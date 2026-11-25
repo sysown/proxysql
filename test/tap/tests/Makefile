@@ -581,6 +581,8 @@ PG_LITE_CLIENT_TESTS := \
 	pgsql-extq_implicit_prepare_refused-t \
 	pgsql-extq_rule_error_stops_batch-t \
 	pgsql-discard_all_txn_block-t \
+	pgsql-set_reset_differential-t \
+	pgsql-set_reset_scenarios-t \
 	pgsql-local_error_txn_state-t \
 	pgsql-reg_test_6521_cancel_idle_session_busy_poll-t \
 	pgsql-reg_test_6345_admin_extended_query_sync-t \
@@ -588,7 +590,7 @@ PG_LITE_CLIENT_TESTS := \
 	test_ffto_pgsql_pipeline-t \
 	test_ffto_pgsql_stmt_portal-t
 
-$(PG_LITE_CLIENT_TESTS): %: %.cpp pg_lite_client.cpp pg_lite_client.h $(TAP_LDIR)/libtap$(SHLIB_EXT)
+$(PG_LITE_CLIENT_TESTS): %: %.cpp pg_lite_client.cpp pg_lite_client.h pgsql_set_reset_harness.h $(TAP_LDIR)/libtap$(SHLIB_EXT)
 	$(CXX) $< pg_lite_client.cpp $(IDIRS) $(LDIRS) $(OPT) $(MYLIBS) $(STATIC_LIBS) -lscram -lusual $(ALLOW_MULTI_DEF) -o $@
 
 # pgsql_mock_backend.cpp is a scriptable fake PostgreSQL server. It exists to

@@ -1,0 +1,391 @@
+/**
+ * @file pgsql-set_reset_scenarios-t.cpp
+ * @brief Tracked-setting checks that are not a message-for-message comparison with PostgreSQL.
+ *
+ * Data loss on the backend (B1), one SET per extended SET (B8), prepared transactions (B11),
+ * refusals and the poisoned transaction after one (D2), pipelined frames in one write, PG 18
+ * search_path reporting, a long pool-reset query and the hostgroup lock (D8). The comment above
+ * each scenario names the task of the SET/RESET tracking plan that makes it pass.
+ *
+ * Every scenario runs in libpq and native backend mode, on a pool pinned to one backend
+ * connection (see pgsql_set_reset_harness.h).
+ *
+ * INFRA: legacy-g4. Runtime state restored in memory only -- never SAVE ... TO DISK.
+ */
+#include "pgsql_set_reset_harness.h"
+
+CommandLine cl;
+
+using namespace srt;
+using nlohmann::json;
+
+static const char* MODE = "";
+
+// Assertions per backend mode.
+static const int B1_CHECKS = 3 * 2 * 2;
+static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 2 + 1 + 1 + 1 + 1 + 1;
+
+static std::string rows_of(const std::string& table) {
+	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
+}
+
+// The tag of the first CommandComplete of a reply, "" when there is none.
+static std::string tag_of(const Reply& r) {
+	for (const auto& m : r.msgs)
+		if (m.size() > 3 && m[0] == 'C' && m[1] == '(') return m.substr(2, m.size() - 3);
+	return "";
+}
+
+static int locked_on_hostgroup(PgConnection& c, std::string& why) {
+	json j;
+	if (!internal_session(c, j, why)) return -2;
+	if (!j.contains("locked_on_hostgroup") || !j["locked_on_hostgroup"].is_number_integer()) {
+		why = "no locked_on_hostgroup in PROXYSQL INTERNAL SESSION";
+		return -2;
+	}
+	return j["locked_on_hostgroup"].get<int>();
+}
+
+// Task 2 (B1, D1). Table srt_b1(id int) made directly on PG. For form x protocol:
+//   BEGIN; INSERT INTO srt_b1 VALUES (1); SET enable_seqscan TO off; SELECT 1; <form>; INSERT INTO srt_b1 VALUES (2); COMMIT
+static void scenario_b1(Env& env) {
+	for (const char* form : { "RESET enable_seqscan", "SET enable_seqscan TO DEFAULT", "RESET ALL" }) {
+		for (const bool ext : { false, true }) {
+			const char* proto = ext ? "extended" : "simple";
+			std::string rows_on_backend = "?";
+			char status_after_form = '?';
+			std::string trace;
+			try {
+				if (!backend_exec("TRUNCATE srt_b1")) throw PgException("cannot truncate srt_b1");
+				if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
+				auto p = connect_to(true, LOGIN_OPTS);
+				const std::vector<std::string> stmts = { "BEGIN", "INSERT INTO srt_b1 VALUES (1)", "SET enable_seqscan TO off",
+					"SELECT 1", form, "INSERT INTO srt_b1 VALUES (2)", "COMMIT" };
+				for (size_t i = 0; i < stmts.size(); i++) {
+					const Reply r = run_frame(*p, { ext ? C(stmts[i]) : Q(stmts[i]) }, (int)i + 1);
+					trace += "[" + fmt(r) + "] ";
+					if (i == 4) status_after_form = r.status;
+				}
+				p.reset();
+				rows_on_backend = rows_of("srt_b1");
+			} catch (const std::exception& e) {
+				trace += std::string("exception: ") + e.what();
+			}
+			ok(rows_on_backend == "1,2", "%s | B1 %s %s keeps both rows", MODE, form, proto);
+			ok(status_after_form == 'T', "%s | B1 %s %s stays in the transaction", MODE, form, proto);
+			if (rows_on_backend != "1,2" || status_after_form != 'T')
+				diag("    rows on the backend '%s', status after the form '%c': %s", rows_on_backend.c_str(), status_after_form, trace.c_str());
+		}
+	}
+}
+
+// Task 3 (B8): only if pg_stat_statements is installed (skip otherwise).
+static long set_timezone_calls() {
+	const std::string v = backend_scalar(
+		"SELECT coalesce(sum(calls), 0) FROM pg_stat_statements WHERE query ~* '^SET\\s+TimeZone\\s*(TO|=)\\s*\\$1'", "");
+	return v.empty() ? -1 : atol(v.c_str());
+}
+
+static void scenario_b8_one_set(Env& env) {
+	if (backend_scalar("SELECT count(*) FROM pg_extension WHERE extname='pg_stat_statements'", "0") != "1" ||
+	    set_timezone_calls() < 0) {
+		skip(1, "pg_stat_statements is not installed");
+		return;
+	}
+	long delta = -1;
+	std::string why;
+	try {
+		if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
+		auto p = connect_to(true, LOGIN_OPTS);
+		run_frame(*p, { C("SELECT 1") }, 1);
+		const long before = set_timezone_calls();
+		why = fmt(run_frame(*p, { C("SET TimeZone TO 'Europe/Paris'") }, 2));
+		run_frame(*p, { C("SELECT 1") }, 3);  // a deferred sync, if any, runs here
+		delta = set_timezone_calls() - before;
+	} catch (const std::exception& e) {
+		why = e.what();
+	}
+	ok(delta == 1, "%s | B8 one SET reaches the backend per extended SET", MODE);
+	if (delta != 1) diag("    calls delta %ld: %s", delta, why.c_str());
+}
+
+// Task 5 (B11): only if max_prepared_transactions > 0 (skip otherwise); gid 'srt_b11'; ROLLBACK PREPARED at the end.
+static void scenario_b11_enabled(Env& env) {
+	const std::string mpt = backend_scalar("SHOW max_prepared_transactions", "0");
+	if (mpt == "0") {
+		skip(2, "needs max_prepared_transactions > 0");
+		return;
+	}
+	backend_exec("ROLLBACK PREPARED 'srt_b11'");  // a leftover from an earlier run, if any
+	std::string show_tz_after_prepare = "?", show_tz_after_commit_prepared = "?", trace;
+	try {
+		if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
+		auto p = connect_to(true, LOGIN_OPTS);
+		const std::vector<Frame> frames = { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") },
+			{ C("SET TimeZone TO 'America/New_York'") }, { C("PREPARE TRANSACTION 'srt_b11'") } };
+		int n = 1;
+		for (const auto& f : frames) trace += "[" + fmt(run_frame(*p, f, n++)) + "] ";
+		auto v = shows_values(run_frame(*p, SH, n++));
+		if (v.size() == 1) show_tz_after_prepare = v[0];
+		trace += "[" + fmt(run_frame(*p, { C("COMMIT PREPARED 'srt_b11'") }, n++)) + "] ";
+		v = shows_values(run_frame(*p, SH, n++));
+		if (v.size() == 1) show_tz_after_commit_prepared = v[0];
+	} catch (const std::exception& e) {
+		trace += std::string("exception: ") + e.what();
+	}
+	backend_exec("ROLLBACK PREPARED 'srt_b11'");
+	ok(show_tz_after_prepare == "America/New_York", "%s | B11 PREPARE TRANSACTION outside an aborted txn keeps the SET", MODE);
+	ok(show_tz_after_commit_prepared == "America/New_York", "%s | B11 COMMIT PREPARED changes no setting", MODE);
+	if (show_tz_after_prepare != "America/New_York" || show_tz_after_commit_prepared != "America/New_York")
+		diag("    after PREPARE '%s', after COMMIT PREPARED '%s': %s", show_tz_after_prepare.c_str(),
+		     show_tz_after_commit_prepared.c_str(), trace.c_str());
+}
+
+// Task 7 (D2): a simple Query before the Sync of a group that holds a reset is refused, and the
+// group is rolled back.
+static void scenario_q_mid_group(Env& env) {
+	for (const char* q : { "SET TimeZone TO 'UTC'", "SELECT 1" }) {
+		std::string err = "?", why;
+		char z = '?';
+		bool shows_match_pre_group = false;
+		try {
+			auto r = connect_to(false, LOGIN_OPTS);
+			run_frame(*r, { C("SET TimeZone TO 'Europe/Paris'") }, 1);
+			const Reply pre = run_frame(*r, SHOWS, 3);
+
+			if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			run_frame(*p, { C("SET TimeZone TO 'Europe/Paris'") }, 1);
+			// [Parse Bind Execute(RESET TimeZone)] Query(q) Sync, in one write.
+			p->beginBuffering();
+			emit_frame(*p, { C("RESET TimeZone"), Q(q) }, 2);
+			p->endBuffering();
+			const Reply g = read_quiet(*p, 1000);
+			why = "group <" + fmt(g) + ">";
+			err = g.first_error;
+			z = g.status;
+			const Reply post = run_frame(*p, SHOWS, 3);
+			const std::string d = diff({ pre }, { post });
+			shows_match_pre_group = d.empty();
+			if (!d.empty()) why += "; SHOWS " + d;
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		ok(err == "0A000" && z == 'I', "%s | simple Query before Sync after a reset is refused: %s", MODE, q);
+		ok(shows_match_pre_group, "%s | state after the refused group equals the state before it: %s", MODE, q);
+		if (err != "0A000" || z != 'I' || !shows_match_pre_group) diag("    %s", why.c_str());
+	}
+}
+
+// Task 7 (D2), Review Focus 1: after a refusal inside an explicit transaction nothing autocommits.
+static void scenario_poisoned_after_refusal(Env& env) {
+	std::string err1 = "?", err2 = "?", commit_tag = "?", rows_on_backend = "?", trace;
+	try {
+		if (!backend_exec("TRUNCATE srt_poison")) throw PgException("cannot truncate srt_poison");
+		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		trace += "[" + fmt(run_frame(*p, { C("BEGIN") }, 1)) + "] ";
+		trace += "[" + fmt(run_frame(*p, { C("INSERT INTO srt_poison VALUES (1)") }, 2)) + "] ";
+		const Reply r3 = run_frame(*p, { C("RESET TimeZone"), C("SELECT 1") }, 3);
+		const Reply r4 = run_frame(*p, { C("INSERT INTO srt_poison VALUES (2)") }, 4);
+		const Reply r5 = run_frame(*p, { C("COMMIT") }, 5);
+		trace += "[" + fmt(r3) + "] [" + fmt(r4) + "] [" + fmt(r5) + "]";
+		err1 = r3.first_error;
+		err2 = r4.first_error;
+		commit_tag = tag_of(r5);
+		p.reset();
+		rows_on_backend = rows_of("srt_poison");
+	} catch (const std::exception& e) {
+		trace += std::string(" exception: ") + e.what();
+	}
+	ok(err1 == "0A000" && err2 == "25P02", "%s | poisoned: refusal, then 25P02", MODE);
+	ok(commit_tag == "ROLLBACK" && rows_on_backend == "", "%s | poisoned: COMMIT ends as ROLLBACK, nothing committed", MODE);
+	if (err1 != "0A000" || err2 != "25P02" || commit_tag != "ROLLBACK" || rows_on_backend != "")
+		diag("    rows on the backend '%s': %s", rows_on_backend.c_str(), trace.c_str());
+}
+
+// Task 7 (D2), Review Focus 2: back-to-back Sync-terminated frames in one write (node-postgres
+// pipeline:true, tokio-postgres). The sync must run between them.
+static void scenario_pipelined_frames_one_write(Env& env) {
+	std::string why;
+	auto run = [](PgConnection& c) {
+		std::vector<Reply> out;
+		run_frame(c, { C("SET TimeZone TO 'Europe/Paris'") }, 1);
+		c.beginBuffering();
+		const int n1 = emit_frame(c, { C("RESET TimeZone") }, 2);
+		const int n2 = emit_frame(c, SH, 3);
+		c.endBuffering();
+		out.push_back(read_reply(c, n1));
+		out.push_back(read_reply(c, n2));
+		return out;
+	};
+	try {
+		auto r = connect_to(false, LOGIN_OPTS);
+		const std::vector<Reply> ref = run(*r);
+		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		const std::vector<Reply> px = run(*p);
+		why = diff(ref, px);
+	} catch (const std::exception& e) {
+		why = e.what();
+	}
+	ok(why.empty(), "%s | pipelined [RESET TimeZone] S [SHOW TimeZone] S in one write", MODE);
+	if (!why.empty()) diag("    %s", why.c_str());
+}
+
+// Task 7 (D2): PostgreSQL 18 reports search_path; the backend's start value must not reach the client.
+static void scenario_pg18_search_path(Env& env) {
+	const std::string ver = backend_scalar("SHOW server_version_num", "0");
+	if (atoi(ver.c_str()) < 180000) {
+		skip(1, "needs PostgreSQL 18 (server_version_num %s)", ver.c_str());
+		return;
+	}
+	bool no_start_value_reported = false;
+	std::string trace;
+	try {
+		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		no_start_value_reported = true;
+		int n = 1;
+		for (const Frame& f : std::vector<Frame>{ { C("SET search_path TO public") }, { C("RESET search_path") }, SHOWS }) {
+			const Reply r = run_frame(*p, f, n++);
+			trace += "[" + fmt(r) + "] ";
+			for (const auto& prm : r.params)
+				if (prm.first == "search_path" && norm(prm.second) == "sa") no_start_value_reported = false;
+		}
+	} catch (const std::exception& e) {
+		no_start_value_reported = false;
+		trace += std::string("exception: ") + e.what();
+	}
+	ok(no_start_value_reported, "%s | PG18: no S(search_path=sa) after RESET search_path", MODE);
+	if (!no_start_value_reported) diag("    %s", trace.c_str());
+}
+
+// Task 9 (D8), Review Focus 4: a pool-reset query longer than query_digests_max_query_length.
+static void scenario_long_reset_query(Env& env) {
+	std::string why;
+	try {
+		const std::string len = adminScalar(env.admin,
+			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_max_query_length'");
+		const size_t max_len = len.empty() ? 65000 : (size_t)atol(len.c_str());
+		// The padding comes first, so the reset form sits past the digest limit.
+		const std::string q = "SELECT '" + std::string(max_len + 64, 'x') + "';\n"
+			"SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;";
+		auto run = [&](PgConnection& c) {
+			run_frame(c, { Q("SET TimeZone TO 'Europe/Paris'") }, 1);
+			run_frame(c, { Q(q) }, 2);
+			return run_frame(c, SHOWS, 3);
+		};
+		auto r = connect_to(false, LOGIN_OPTS);
+		const Reply ref = run(*r);
+		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		const Reply px = run(*p);
+		why = diff({ ref }, { px });
+	} catch (const std::exception& e) {
+		why = e.what();
+	}
+	ok(why.empty(), "%s | asyncpg reset padded past query_digests_max_query_length gives the login value", MODE);
+	if (!why.empty()) diag("    %s", why.c_str());
+}
+
+// Task 9 (D8): an untracked SET in a multi-statement query that holds a reset still locks.
+static void scenario_untracked_set_locks(Env& env) {
+	int hg = -2;
+	std::string why;
+	try {
+		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		why = fmt(run_frame(*p, { Q("RESET ALL; SET work_mem TO '1MB'") }, 1));
+		hg = locked_on_hostgroup(*p, why);
+	} catch (const std::exception& e) {
+		why += std::string(" exception: ") + e.what();
+	}
+	ok(hg >= 0, "%s | RESET ALL; SET work_mem TO '1MB' still locks the hostgroup", MODE);
+	if (hg < 0) diag("    locked_on_hostgroup %d: %s", hg, why.c_str());
+}
+
+// Task 9 (D8): the Npgsql pool reset gives the login value and does not lock.
+static void scenario_npgsql_reset_no_lock(Env& env) {
+	int hg = -2;
+	std::string tz = "?", why;
+	try {
+		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		run_frame(*p, { Q("SET TimeZone TO 'Europe/Paris'") }, 1);
+		why = fmt(run_frame(*p, { Q("SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;"
+		                            "SELECT pg_advisory_unlock_all();DISCARD SEQUENCES;DISCARD TEMP") }, 2));
+		const auto v = shows_values(run_frame(*p, { Q("SHOW TimeZone") }, 3));
+		if (v.size() == 1) tz = v[0];
+		hg = locked_on_hostgroup(*p, why);
+	} catch (const std::exception& e) {
+		why += std::string(" exception: ") + e.what();
+	}
+	ok(hg == -1 && tz == "UTC", "%s | Npgsql reset (SET SESSION AUTHORIZATION DEFAULT;RESET ALL;...) does not lock", MODE);
+	if (hg != -1 || tz != "UTC") diag("    locked_on_hostgroup %d, TimeZone '%s': %s", hg, tz.c_str(), why.c_str());
+}
+
+int main(int, char**) {
+	plan(CHECKS_PER_MODE * 2);
+	if (cl.getEnv()) return exit_status();
+
+	std::unique_ptr<PGconn, decltype(&PQfinish)> admin_owner(nullptr, &PQfinish);
+	{
+		std::stringstream ss;
+		ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
+		   << " user=" << cl.admin_username << " password=" << cl.admin_password << " sslmode=disable";
+		admin_owner.reset(PQconnectdb(ss.str().c_str()));
+	}
+	if (!admin_owner || PQstatus(admin_owner.get()) != CONNECTION_OK)
+		BAIL_OUT("cannot proceed without an admin connection");
+	PGconn* admin = admin_owner.get();
+	const bool native_supported = pgsql_native_supported(admin);
+	const std::string saved_native = adminScalar(admin,
+		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+
+	AuthMethodScope auth(admin);
+	Env env;
+	const bool env_ok = env.init(admin);
+	auto cleanup = [&]() {
+		if (native_supported && !saved_native.empty())
+			setNativeMode(admin, saved_native == "true" || saved_native == "1");
+		env.restore();
+		auth.restore();
+	};
+	if (!auth.ok) { cleanup(); BAIL_OUT("failed to force frontend cleartext auth"); }
+	if (!env_ok) { cleanup(); BAIL_OUT("cannot set up the backend pool"); }
+
+	// Fixtures on PostgreSQL itself: a TEMP table would pin the session.
+	if (!backend_exec("DROP TABLE IF EXISTS srt_b1") || !backend_exec("CREATE TABLE srt_b1 (id int)") ||
+	    !backend_exec("DROP TABLE IF EXISTS srt_poison") || !backend_exec("CREATE TABLE srt_poison (id int)")) {
+		cleanup();
+		BAIL_OUT("cannot create the fixture tables on the backend");
+	}
+
+	static const char* MODE_NAME[2] = { "libpq", "native" };
+	for (int mode = 0; mode < 2; mode++) {
+		const bool native = (mode == 1);
+		if (native && !native_supported) {
+			skip(CHECKS_PER_MODE, "native backend protocol is unavailable");
+			continue;
+		}
+		if (native_supported && !setNativeMode(admin, native)) { cleanup(); BAIL_OUT("cannot set the backend protocol"); }
+		if (!env.open_backend_fresh()) { cleanup(); BAIL_OUT("cannot flush the backend pool"); }
+		MODE = MODE_NAME[mode];
+		scenario_b1(env);
+		scenario_b8_one_set(env);
+		scenario_b11_enabled(env);
+		scenario_q_mid_group(env);
+		scenario_poisoned_after_refusal(env);
+		scenario_pipelined_frames_one_write(env);
+		scenario_pg18_search_path(env);
+		scenario_long_reset_query(env);
+		scenario_untracked_set_locks(env);
+		scenario_npgsql_reset_no_lock(env);
+	}
+
+	backend_exec("DROP TABLE IF EXISTS srt_b1");
+	backend_exec("DROP TABLE IF EXISTS srt_poison");
+	cleanup();
+	return exit_status();
+}
