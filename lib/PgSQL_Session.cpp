@@ -4182,6 +4182,9 @@ handler_again:
 				case PROCESSING_STMT_EXECUTE:
 				case PROCESSING_QUERY:
 					PgSQL_Result_to_PgSQL_wire(myconn, myconn->myds);
+					if (extq_pending_var.idx >= 0) {
+						extq_apply_pending_var();
+					}
 
 					handle_transaction_state();
 					break;
@@ -5198,7 +5201,7 @@ bool PgSQL_Session::is_multi_statement_command(const char* cmd) {
 }
 
 PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string value,
-	std::vector<std::pair<std::string, std::string>>& param_status) {
+	std::vector<std::pair<std::string, std::string>>& param_status, bool pending) {
 	const char* name = pgsql_tracked_variables[idx].set_variable_name;
 	// An INTERVAL time zone cannot be applied again on another backend connection, so the statement
 	// goes to the backend as written and the client keeps that connection.
@@ -5239,6 +5242,11 @@ PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string va
 	// next DateStyle SET fails the validator's assert.
 	if (idx == PGSQL_DATESTYLE && value.empty()) {
 		return PgSQL_Apply_Result::UNCHANGED;
+	}
+
+	if (pending) {
+		extq_record_pending_set(idx, value.c_str());
+		return PgSQL_Apply_Result::APPLIED;
 	}
 
 	uint32_t var_hash_int = SpookyHash::Hash32(value.c_str(), value.length(), 10);
@@ -5396,7 +5404,7 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 						value1 = value;
 					}
 
-					switch (apply_tracked_variable(idx, value1, param_status)) {
+					switch (apply_tracked_variable(idx, value1, param_status, extended_query_phase != EXTQ_PHASE_IDLE)) {
 						case PgSQL_Apply_Result::LOCK:
 							unable_to_parse_set_statement(lock_hostgroup, true);
 							return PgSQL_Local_Reply::NONE;
@@ -5468,18 +5476,10 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		client_myds->DSS = STATE_QUERY_SENT_NET;
 
 		if (extended_query_phase != EXTQ_PHASE_IDLE) {
-			// The SET still goes to the backend (return false, below), but PostgreSQL will not
-			// report the GUC itself: ProxySQL already applied this value on that connection
-			// (variable sync, whose reply is discarded, or -c name=value at startup), so nothing
-			// changes there and the backend stays silent. Send the ParameterStatus ourselves or
-			// the client never learns -- e.g. pgjdbc reads standard_conforming_strings from 'S'
-			// alone and mis-parses every literal after this. It lands ahead of the backend's
-			// CommandComplete rather than at PostgreSQL's usual spot just before ReadyForQuery;
-			// ParameterStatus is legal at any message boundary and no client orders on it.
-			if (param_status.empty() == false) {
-				client_myds->myprot.generate_ok_packet(true, false, NULL, 0, NULL, 'I', NULL, param_status);
-			}
-
+			// The SET goes to the backend as the only SET: the value is pending until its Execute
+			// succeeds (extq_apply_pending_var()), so the variable sync sends nothing for it. The
+			// ParameterStatus is the backend's own in native mode; libpq swallows it, so the
+			// libpq result adds one after the CommandComplete.
 			return PgSQL_Local_Reply::NONE;
 		}
 
@@ -7027,6 +7027,10 @@ void PgSQL_Session::RequestEnd(PgSQL_Data_Stream* myds, bool called_on_failure) 
 
 __cleanup:
 
+	// Not applied by now: the Execute failed, or never ran.
+	if (extq_pending_var.idx >= 0) {
+		extq_drop_pending_var();
+	}
 	GloPgQPro->delete_QP_out(qpo);
 	// if there is an associated myds, clean its status
 	if (myds) {
@@ -10305,6 +10309,36 @@ void PgSQL_Session::extq_refuse_query_variable_sync(PgSQL_Data_Stream* myds) {
 	client_myds->myprot.generate_error_packet(true, send_ready_packet, "Tracked variables out of sync inside an extended-query group",
 		PGSQL_ERROR_CODES::ERRCODE_FEATURE_NOT_SUPPORTED, false, true, NULL, txn_state);
 	RequestEnd(myds, true);
+}
+
+void PgSQL_Session::extq_record_pending_set(int idx, const char* value) {
+	extq_pending_var = PgSQL_Pending_Var {};
+	extq_pending_var.idx = idx;
+	extq_pending_var.unset = (value == nullptr);
+	if (value) {
+		extq_pending_var.value = value;
+	}
+}
+
+void PgSQL_Session::extq_apply_pending_var() {
+	const int idx = extq_pending_var.idx;
+	if (extq_pending_var.unset) {
+		pgsql_variables.client_reset_value(this, idx, true);
+		pgsql_variables.server_reset_value(this, idx, true);
+	} else {
+		const std::string& value = extq_pending_var.value;
+		if (pgsql_variables.client_set_value(this, idx, value, true)) {
+			pgsql_variables.server_set_value(this, idx, value.c_str(), true);
+		}
+		if (idx == PGSQL_DATESTYLE) {
+			current_datestyle = PgSQL_DateStyle_Util::parse_datestyle(value);
+		}
+	}
+	extq_drop_pending_var();
+}
+
+void PgSQL_Session::extq_drop_pending_var() {
+	extq_pending_var.idx = -1;
 }
 
 void PgSQL_Session::extq_enter_discard(char status) {

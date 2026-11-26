@@ -80,9 +80,11 @@ static void scenario_b1(Env& env) {
 }
 
 // Task 3 (B8): only if pg_stat_statements is installed (skip otherwise).
+// Before PostgreSQL 18 a SET keeps its constant ('Europe/Paris', not $1): one entry per value, and the
+// ProxySQL sync SET and the client's SET share it. Every SET TimeZone entry is counted.
 static long set_timezone_calls() {
 	const std::string v = backend_scalar(
-		"SELECT coalesce(sum(calls), 0) FROM pg_stat_statements WHERE query ~* '^SET\\s+TimeZone\\s*(TO|=)\\s*\\$1'", "");
+		"SELECT coalesce(sum(calls), 0) FROM pg_stat_statements WHERE query ~* '^SET\\s+TimeZone\\s*(TO|=)'", "");
 	return v.empty() ? -1 : atol(v.c_str());
 }
 

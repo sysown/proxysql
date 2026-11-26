@@ -1424,7 +1424,7 @@ int main(int argc, char** argv) {
     ok(test_search_path_not_inherited_across_clients(),
        "search_path does not leak from one client connection to the next");
     ok(test_search_path_param_status_on_change(),
-       "changing search_path reports the new value to the client via ParameterStatus");
+       "changing search_path reports the new value to the client via ParameterStatus only where PostgreSQL reports it");
     ok(test_reset_search_path(),
        "RESET search_path returns to the default");
 
@@ -2824,8 +2824,10 @@ bool test_search_path_not_inherited_across_clients() {
     return all_ok && reused;
 }
 
-// A client that changes search_path must be told the new value, not just at connect but on every
-// change. The two tests above cover the same thing for other settings.
+// A client that changes search_path is told the new value as PostgreSQL would tell it: only a
+// server that reports search_path (PostgreSQL 18 and later) sends a ParameterStatus for it. On an
+// older one the client's view must stay as it was: ProxySQL does not invent the message. The two
+// tests above cover the reported settings every version has.
 bool test_search_path_param_status_on_change() {
     diag("=== Test: setting search_path reports the new value back via ParameterStatus ===");
 
@@ -2854,9 +2856,10 @@ bool test_search_path_param_status_on_change() {
 
     const char* after_c = PQparameterStatus(conn.get(), "search_path");
     const std::string after = after_c ? after_c : "";
-    diag("search_path after SET: '%s' (want '%s')", after.c_str(), want.c_str());
+    const bool reported = atoi(get_variable_simple(conn.get(), "server_version_num").c_str()) >= 180000;
+    diag("search_path after SET: '%s' (want '%s')", after.c_str(), reported ? want.c_str() : before.c_str());
 
-    return after == want && after != before;
+    return reported ? (after == want && after != before) : after == before;
 }
 
 // RESET runs through a different handler from SET ... TO DEFAULT, so it needs its own case even

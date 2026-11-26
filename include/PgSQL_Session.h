@@ -165,6 +165,16 @@ enum class PgSQL_Local_Reply : uint8_t { NONE, SENT, SENT_ERROR };
 // refused the value and the 22023 packet is queued. FAILED: client_set_value() failed.
 enum class PgSQL_Apply_Result : uint8_t { APPLIED, UNCHANGED, LOCK, ERROR_SENT, FAILED };
 
+// A tracked setting an extended SET/RESET changes once its Execute succeeds on the backend. Until
+// then both copies keep their value, so the variable sync sends nothing for it.
+struct PgSQL_Pending_Var {            // one per Execute; SET/RESET never take the batch path
+	int idx = -1;                     // -1: nothing pending
+	bool reset = false;               // a reset form (RESET, SET .. TO DEFAULT)
+	bool all = false;                 // RESET ALL
+	std::string value;                // SET value; empty with unset == true means "unset"
+	bool unset = false;
+};
+
 #define EXTQ_PHASE_PROCESSING_MASK \
     (EXTQ_PHASE_PROCESSING_PARSE | EXTQ_PHASE_PROCESSING_DESCRIBE | \
      EXTQ_PHASE_PROCESSING_CLOSE | EXTQ_PHASE_PROCESSING_BIND | \
@@ -431,8 +441,9 @@ private:
 	// Records `value` (already unquoted or decoded) as the client's tracked variable `idx`, the way
 	// SET does: validator and transform, then the stored value when it changed, plus any
 	// ParameterStatus that is owed, appended to `param_status`. SET and set_config() both use it.
+	// pending: an extended SET, recorded with extq_record_pending_set() instead.
 	PgSQL_Apply_Result apply_tracked_variable(int idx, std::string value,
-		std::vector<std::pair<std::string, std::string>>& param_status);
+		std::vector<std::pair<std::string, std::string>>& param_status, bool pending = false);
 	// set_config(): records the calls ProxySQL can follow (answered locally in the simple
 	// protocol), locks the hostgroup for any other one, answers PostgreSQL's predictable errors.
 	// Reads the PGSQL_SCAN_* bits of the query, or at Execute of the statement being executed.
@@ -682,6 +693,14 @@ public:
 	inline bool is_extq_flush_segment() const {
 		return extq_flush_segment;
 	}
+
+	// The change the extended SET being executed makes, applied only when the backend accepts it.
+	PgSQL_Pending_Var extq_pending_var;
+	void extq_record_pending_set(int idx, const char* value);
+	// On the Execute's success (rc 0), before handle_transaction_state(): both copies take the value.
+	void extq_apply_pending_var();
+	// The Execute failed, or the backend skipped it: nothing changes.
+	void extq_drop_pending_var();
 
 	bool handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, const char* var_name, const char* var_value, bool no_quote = false, bool set_transaction = false);
 	std::stack<enum session_status> previous_status;
