@@ -651,6 +651,42 @@ inline bool check_tracked(PgConnection& p, const std::vector<std::string>& shows
 	return good;
 }
 
+inline std::string upper_trimmed(const std::string& sql) {
+	size_t b = sql.find_first_not_of(" \t\n");
+	std::string s = b == std::string::npos ? "" : sql.substr(b);
+	for (auto& ch : s) ch = (char)std::toupper((unsigned char)ch);
+	return s;
+}
+
+inline bool is_reset_form(const std::string& sql) {
+	const std::string s = upper_trimmed(sql);
+	auto ends_with = [&](const char* t) { const size_t n = strlen(t); return s.size() >= n && s.compare(s.size() - n, n, t) == 0; };
+	return s.compare(0, 5, "RESET") == 0 ||
+	       (s.compare(0, 4, "SET ") == 0 && (ends_with("DEFAULT") || s.find("TIME ZONE LOCAL") != std::string::npos ||
+	                                         s.compare(0, 9, "SET NAMES") == 0));
+}
+
+// Whether the refused message arrives inside a transaction: the state after the earlier frames
+// (`before`, a ReadyForQuery status), then, in an extended frame, the transaction control that ran
+// before its first reset form ([BEGIN, RESET, COMMIT]: the COMMIT is refused inside the BEGIN's
+// transaction). A simple Query is refused before any of its statements runs (D8).
+inline bool in_txn_at_refusal(char before, const Frame& f) {
+	bool in_txn = before == 'T' || before == 'E';
+	if (is_simple_frame(f)) return in_txn;
+	for (const Item& it : f) {
+		if (it.k != K::C && it.k != K::CD && it.k != K::CP) continue;
+		const std::string& sql = it.k == K::CP ? it.b : it.a;
+		if (is_reset_form(sql)) break;
+		const std::string s = upper_trimmed(sql);
+		auto starts = [&](const char* t) { return s.compare(0, strlen(t), t) == 0; };
+		if (starts("BEGIN") || starts("START TRANSACTION")) in_txn = true;
+		else if (s.find("AND CHAIN") != std::string::npos && s.find("NO CHAIN") == std::string::npos) continue;
+		else if (starts("COMMIT") || starts("END") || starts("ABORT") || starts("PREPARE TRANSACTION") ||
+		         (starts("ROLLBACK") && !starts("ROLLBACK TO") && !starts("ROLLBACK TRANSACTION TO"))) in_txn = false;
+	}
+	return in_txn;
+}
+
 // One case whose frames assertion is skipped while its frames still run and its leak check stays.
 struct FramesException { const char* case_name; const char* reason; };
 
@@ -711,26 +747,47 @@ inline void run_case(Env& env, const Case& k, const char* mode_name, const char*
 				const std::vector<Reply> px_head(px.begin(), px.begin() + (N - 1));
 				const std::string d = diff(ref_head, px_head);
 				if (!d.empty()) fail(d);
+				// What PostgreSQL holds when the refused frame never ran and its transaction was
+				// rolled back: frames 1..N-1, then ROLLBACK if the refusal hit a transaction.
+				auto r2 = connect_to(false, LOGIN_OPTS);
+				Reply last;
+				last.status = 'I';
+				for (int i = 0; i < N - 1; i++) last = run_frame(*r2, k.frames[i], i + 1);
+				const char expected = in_txn_at_refusal(last.status, k.frames[N - 1]) ? 'E' : 'I';
+				// At 'I' (the transaction was begun inside the refused frame) this ROLLBACK changes nothing.
+				const Reply r2_rollback = expected == 'E' ? run_frame(*r2, { Q("ROLLBACK") }, 901) : Reply();
+				const Reply rs = run_frame(*r2, SHOWS, 902);
+
 				const Reply& rf = px[N - 1];
 				const bool ends_in_z = !rf.msgs.empty() && rf.msgs.back().compare(0, 2, "Z(") == 0;
 				if (rf.first_error != "0A000" || !ends_in_z)
 					fail("frame " + std::to_string(N) + ": expected a refusal E(0A000) ... Z, PROXY <" + fmt(rf) + ">");
+				// Inside a transaction the refusal must leave it failed, never quietly rolled back;
+				// outside one it must not invent one.
+				if (rf.status != expected)
+					fail("frame " + std::to_string(N) + ": the refusal must end in Z(" + std::string(1, expected) + "), PROXY <" + fmt(rf) + ">");
+				// The refused frame is rolled back, so nothing it did may be reported.
+				if (!compared_params(rf).empty())
+					fail("frame " + std::to_string(N) + ": the refused frame reports ParameterStatus, PROXY <" + fmt(rf) + ">");
+				// Probed only on a failed transaction, as before: the status check above already
+				// fails a refusal that left the wrong state, and probing a live one would change it.
 				if (rf.status == 'E') {
 					const Reply a = run_frame(*p, { C("SELECT 1") }, 900);
-					if (fmt_msgs(a) != "E(25P02) Z(E)") fail("after the refusal, SELECT 1: expected E(25P02) Z(E), got <" + fmt(a) + ">");
+					if (fmt_msgs(a) != "E(25P02) Z(E)" || !compared_params(a).empty())
+						fail("after the refusal, SELECT 1: expected E(25P02) Z(E), got <" + fmt(a) + ">");
 					const Reply b = run_frame(*p, { Q("ROLLBACK") }, 901);
-					if (fmt_msgs(b) != "C(ROLLBACK) Z(I)") fail("after the refusal, ROLLBACK: expected C(ROLLBACK) Z(I), got <" + fmt(b) + ">");
+					if (expected == 'E') {
+						// The ROLLBACK must report what it restored, as PostgreSQL's does.
+						const std::string db = diff({ r2_rollback }, { b });
+						if (!db.empty()) fail("after the refusal, ROLLBACK: " + db);
+					} else if (fmt_msgs(b) != "C(ROLLBACK) Z(I)") {
+						fail("after the refusal, ROLLBACK: expected C(ROLLBACK) Z(I), got <" + fmt(b) + ">");
+					}
 					extra.push_back(a);
 					extra.push_back(b);
 				}
 				const Reply ps = run_frame(*p, SHOWS, 902);
 				extra.push_back(ps);
-				// What PostgreSQL holds when the refused frame never ran and its transaction was rolled back.
-				auto r2 = connect_to(false, LOGIN_OPTS);
-				Reply last;
-				for (int i = 0; i < N - 1; i++) last = run_frame(*r2, k.frames[i], i + 1);
-				if (last.status == 'T' || last.status == 'E') run_frame(*r2, { Q("ROLLBACK") }, 901);
-				const Reply rs = run_frame(*r2, SHOWS, 902);
 				const std::string d2 = diff({ rs }, { ps });
 				if (!d2.empty()) fail("SHOWS after the refusal: " + d2);
 				final_shows = shows_values(ps);
