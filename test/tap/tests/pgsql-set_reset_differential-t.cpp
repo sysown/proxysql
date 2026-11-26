@@ -3,8 +3,8 @@
  * @brief Tracked settings after SET / RESET / transaction control: ProxySQL against PostgreSQL.
  *
  * Every case runs its frames straight at PostgreSQL and through ProxySQL, on a backend opened
- * by another client with other start values (Backend::OTHER) or by the case client itself
- * (Backend::SAME), in libpq and native backend mode, in extended and (where it exists) simple
+ * by another client with other start values (Backend::OTHER) or with the case client's login
+ * values (Backend::SAME), in libpq and native backend mode, in extended and (where it exists) simple
  * protocol. See pgsql_set_reset_harness.h for what each case checks.
  *
  * The case tables come from a PostgreSQL 16 model of the fixed design (spec

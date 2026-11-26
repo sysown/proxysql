@@ -14,9 +14,9 @@
  *  - a second client that lands on the same backend (the pool is pinned to one connection) sees
  *    its own login values.
  *
- * The backend is opened on purpose either by another client with different start values
- * (OTHER_OPTS, so RESET / DEFAULT go back to values that are not this client's) or by the case
- * client itself (SAME). The PostgreSQL reference always runs with LOGIN_OPTS.
+ * The backend is opened on purpose by another client, either with different start values
+ * (OTHER_OPTS, so RESET / DEFAULT go back to values that are not this client's) or with the case
+ * client's own login values (SAME). The PostgreSQL reference always runs with LOGIN_OPTS.
  *
  * Everything is header-only and lives in namespace srt. The including test defines `cl`.
  */
@@ -719,7 +719,9 @@ inline void run_case(Env& env, const Case& k, const char* mode_name, const char*
 	}
 
 	// 2. Proxy.
-	const bool opened = (k.backend == Backend::OTHER) ? env.open_backend_as(OTHER_OPTS) : env.open_backend_fresh();
+	// SAME is not left to the case client's first frame: ProxySQL opens a backend with the client's values
+	// of that moment, and a simple variant's first frame (a SET) is answered without one.
+	const bool opened = env.open_backend_as(k.backend == Backend::OTHER ? OTHER_OPTS : LOGIN_OPTS);
 	if (!opened) fail("could not open the backend");
 	std::unique_ptr<PgConnection> p;
 	std::vector<Reply> px;        // frames compared or refused
