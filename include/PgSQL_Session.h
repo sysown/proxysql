@@ -448,7 +448,9 @@ private:
 	// protocol), locks the hostgroup for any other one, answers PostgreSQL's predictable errors.
 	// Reads the PGSQL_SCAN_* bits of the query, or at Execute of the statement being executed.
 	PgSQL_Local_Reply handle_set_config(const char* dig, bool* lock_hostgroup);
-	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(const char* dig, bool* lock_hostgroup);
+	// reset_all / reset_idx: what pgsql_classify_reset_form() found; neither: read from the text.
+	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(const char* dig, bool* lock_hostgroup,
+		bool reset_all = false, int reset_idx = PGSQL_NAME_LAST_HIGH_WM);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_DISCARD_command(const char* dig);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_DEALLOCATE_command(const char* dig);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_special_commands(const char* dig, bool* lock_hostgroup);
@@ -485,6 +487,9 @@ private:
 	// Whether a backend connection held by this session still owes a ReadyForQuery: it carries
 	// extended-query work that no Sync has concluded yet.
 	bool extq_held_unsynced() const;
+	// A connection that holds such work has a tracked setting other than the client's: a reset in the
+	// frame left it at its start value.
+	bool extq_held_backend_stale() const;
 	// Whether a reply ProxySQL gives itself may end with a ReadyForQuery. Not while a held backend
 	// still has unsynced work: the client's ReadyForQuery must come from the Sync that concludes it.
 	bool local_reply_gets_ready() const;
@@ -697,6 +702,15 @@ public:
 	// The change the extended SET being executed makes, applied only when the backend accepts it.
 	PgSQL_Pending_Var extq_pending_var;
 	void extq_record_pending_set(int idx, const char* value);
+	// A reset form (pgsql_classify_reset_form()) goes to the backend as written. On success the client
+	// copy becomes the client's login value and the server copy this backend's start value; the next
+	// frame's sync fixes the backend when they differ.
+	void extq_record_pending_reset(bool all, int idx);
+	// After a reset that left the copies different, the rest of the frame may only carry another reset
+	// form, a Close, a Flush or its Sync: whether the message being sent is one (D2's strict rule).
+	bool extq_may_follow_reset();
+	// The settings a reset covered in the current frame.
+	uint64_t frame_reset_mask = 0;
 	// On the Execute's success (rc 0), before handle_transaction_state(): both copies take the value.
 	void extq_apply_pending_var();
 	// The Execute failed, or the backend skipped it: nothing changes.

@@ -788,9 +788,8 @@ struct LockedResetProbe {
 // fixture, inverted, is what pgsql-set_statement_test-t builds for its matching-values case.
 //
 // The refusal TEXT is what is checked, not merely that a refusal happened: without the lock this
-// very RESET ALL is refused by a different route -- the one routes[] above already covers -- and
-// the two are indistinguishable to a client. A text that is not the startup-mismatch one means the
-// fixture did not hold, and the case fails rather than passing while exercising the wrong route.
+// very RESET ALL is forwarded and runs, as on PostgreSQL. A text that is not the startup-mismatch one
+// means the fixture did not hold, and the case fails rather than passing while exercising the wrong route.
 static LockedResetProbe runLockedResetScenario(PGconn* admin, PGconn* be_db,
                                                const std::string& marker, bool native,
                                                const char* label) {
@@ -1142,7 +1141,7 @@ static DeferredFkProbe runDeferredFkCommitFrame(PGconn* be_db, const std::string
 }
 
 int main(int, char**) {
-	plan(102);
+	plan(96);
 	if (cl.getEnv()) return exit_status();
 
 	auto admin = adminConn();
@@ -1406,7 +1405,7 @@ int main(int, char**) {
 	const Route routes[] = {
 		{ "discard",  "DISCARD ALL" },
 		{ "copy",     "COPY orphsync_t (v) FROM STDIN" },
-		{ "resetall", "RESET ALL" },
+		// No RESET ALL: an extended one is no longer refused, it runs (B4 of the SET/RESET tracking design).
 		{ "badparam", "SET DateStyle TO 'INVALID_STYLE'" },
 	};
 	for (const Route& r : routes) {

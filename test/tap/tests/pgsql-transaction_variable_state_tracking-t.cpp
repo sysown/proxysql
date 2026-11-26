@@ -2884,10 +2884,12 @@ int main(int argc, char** argv) {
     // RESET Pipeline Mode Tests - Verify pipeline invariant fix
     // ============================================================================
 
-    // Test: RESET ALL in pipeline mode should be rejected and pipeline reset
-    // This tests the fix for: When RESET is rejected, reset_extended_query_frame()
-    // must be called to prevent subsequent messages from being processed incorrectly
-    add_test("Pipeline: RESET ALL rejected with proper pipeline reset", [&]() {
+    // Test: RESET ALL in pipeline mode runs, as on PostgreSQL. It used to be refused with 0A000 "RESET
+    // ALL is not supported in pipeline mode" (bug B4 of the SET/RESET tracking design). The SELECT
+    // after it in the same frame runs when the backend was opened with this client's values; on a
+    // backend another client opened, the reset leaves it at that client's values and the SELECT is
+    // refused with 0A000 instead (D2's strict rule). Either way nothing runs out of step.
+    add_test("Pipeline: RESET ALL runs, the statement after it runs or is refused", [&]() {
         auto conn = createNewConnection(ConnType::BACKEND, "", false);
         if (!conn) return false;
 
@@ -2902,7 +2904,7 @@ int main(int argc, char** argv) {
             return false;
         }
 
-        // Step 3: Send RESET ALL (may be rejected due to startup mismatch)
+        // Step 3: Send RESET ALL
         if (PQsendQueryParams(conn.get(), "RESET ALL", 0, NULL, NULL, NULL, NULL, 0) == 0) {
             diag("Failed to send RESET ALL");
             PQexitPipelineMode(conn.get());
@@ -2926,6 +2928,8 @@ int main(int argc, char** argv) {
         // Step 6: Consume results with proper loop (like working tests)
         int count = 0;
         int errors = 0;
+        int refused = 0;
+        int reset_ok = 0;
         int select_ok = 0;
         int sock = PQsocket(conn.get());
         PGresult* res;
@@ -2941,9 +2945,16 @@ int main(int argc, char** argv) {
                 if (status == PGRES_TUPLES_OK) {
                     select_ok++;
                     diag("SELECT 1 returned: %s", PQgetvalue(res, 0, 0));
+                } else if (status == PGRES_COMMAND_OK) {
+                    reset_ok++;
                 } else if (status == PGRES_FATAL_ERROR) {
                     errors++;
-                    diag("Command failed (expected for RESET ALL): %s", PQresultErrorMessage(res));
+                    const char* sqlstate = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+                    if (sqlstate && strcmp(sqlstate, "0A000") == 0 &&
+                        strstr(PQresultErrorMessage(res), "Tracked variables out of sync") != NULL) {
+                        refused++;
+                    }
+                    diag("Command failed: %s", PQresultErrorMessage(res));
                 } else if (status == PGRES_PIPELINE_SYNC) {
                     PQclear(res);
                     count++;
@@ -2966,11 +2977,9 @@ int main(int argc, char** argv) {
         // Cleanup
         executeQuery(conn.get(), "SET DateStyle = 'ISO, MDY'");
 
-        // Test passes if:
-        // 1. RESET failed (errors > 0) - the error was returned
-        // 2. SELECT was NOT executed (select_ok == 0) - frame was reset/discarded
-        diag("Results: errors=%d, select_ok=%d", errors, select_ok);
-        return (errors > 0 && select_ok == 0);
+        // RESET ALL succeeded; the SELECT ran, or only the strict rule refused it.
+        diag("Results: reset_ok=%d, errors=%d, refused=%d, select_ok=%d", reset_ok, errors, refused, select_ok);
+        return reset_ok == 1 && ((errors == 0 && select_ok == 1) || (errors == 1 && refused == 1 && select_ok == 0));
     });
 
     // Test: RESET single variable in pipeline mode

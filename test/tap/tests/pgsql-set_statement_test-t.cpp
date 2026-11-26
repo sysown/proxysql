@@ -862,12 +862,22 @@ bool test_set_then_query_pipeline() {
     return (cmd_count >= 2) && format_changed;
 }
 
-// Test: RESET ALL should fail in pipeline mode (not supported)
-bool test_reset_all_failure_pipeline() {
-    diag("=== Test: RESET ALL failure in pipeline mode ===");
+// Test: RESET ALL runs in pipeline mode, as on PostgreSQL, and puts the setting back to the login
+// value. It used to be refused with 0A000 "RESET ALL is not supported in pipeline mode" (bug B4 of
+// the SET/RESET tracking design): it now goes to the backend and the next statement's sync fixes it.
+bool test_reset_all_succeeds_pipeline() {
+    diag("=== Test: RESET ALL succeeds in pipeline mode ===");
 
     PGConnPtr conn = createNewConnection(BACKEND);
     if (!conn) return false;
+
+    const std::string initial_value = get_variable_simple(conn.get(), "DateStyle");
+    const std::string test_value = (initial_value.find("ISO") != std::string::npos) ?
+        "Postgres, DMY" : "ISO, MDY";
+    if (!set_variable_simple(conn.get(), "DateStyle", test_value)) {
+        diag("Failed to SET DateStyle");
+        return false;
+    }
 
     // Enter pipeline mode
     if (PQenterPipelineMode(conn.get()) != 1) {
@@ -886,6 +896,7 @@ bool test_reset_all_failure_pipeline() {
 
     // Consume results
     int count = 0;
+    bool got_command_ok = false;
     bool got_error = false;
     std::string error_msg;
     int sock = PQsocket(conn.get());
@@ -896,10 +907,12 @@ bool test_reset_all_failure_pipeline() {
 
         while ((res = PQgetResult(conn.get())) != NULL) {
             ExecStatusType status = PQresultStatus(res);
-            if (status == PGRES_FATAL_ERROR) {
+            if (status == PGRES_COMMAND_OK) {
+                got_command_ok = true;
+            } else if (status == PGRES_FATAL_ERROR) {
                 got_error = true;
                 error_msg = PQresultErrorMessage(res);
-                diag("Got expected error: %s", error_msg.c_str());
+                diag("Unexpected error: %s", error_msg.c_str());
             }
             if (status == PGRES_PIPELINE_SYNC) {
                 PQclear(res);
@@ -923,11 +936,10 @@ bool test_reset_all_failure_pipeline() {
 
     PQexitPipelineMode(conn.get());
 
-    // Verify error message mentions pipeline mode
-    bool correct_error = (error_msg.find("pipeline") != std::string::npos) ||
-                        (error_msg.find("not supported") != std::string::npos);
-
-    return got_error && correct_error;
+    const std::string after_value = get_variable_simple(conn.get(), "DateStyle");
+    diag("DateStyle: set to '%s', after RESET ALL: '%s' (login value '%s')",
+        test_value.c_str(), after_value.c_str(), initial_value.c_str());
+    return got_command_ok && !got_error && after_value == initial_value;
 }
 
 // Test: DISCARD ALL, sent alone (nothing else pipelined behind it before Sync -- the
@@ -1255,7 +1267,7 @@ bool test_set_failure_invalid_encoding_pipeline();
 bool test_set_failure_syntax_error_pipeline();
 bool test_set_failure_multiple_set_one_fails();
 bool test_set_different_values_from_original();
-bool test_reset_all_failure_pipeline();
+bool test_reset_all_succeeds_pipeline();
 bool test_discard_all_succeeds_pipeline();
 bool test_reset_single_var_pipeline();
 bool test_reset_simple_query();
@@ -1406,7 +1418,7 @@ int main(int argc, char** argv) {
     ok(test_set_different_values_from_original(), "SET values different from original in pipeline");
 
     // Run RESET and DISCARD tests in pipeline mode
-    ok(test_reset_all_failure_pipeline(), "RESET ALL fails in pipeline mode");
+    ok(test_reset_all_succeeds_pipeline(), "RESET ALL succeeds in pipeline mode and restores the login value");
     ok(test_discard_all_succeeds_pipeline(), "DISCARD ALL succeeds when last before Sync in pipeline mode");
     ok(test_reset_single_var_pipeline(), "RESET single variable works in pipeline mode");
     ok(test_multiple_vars_out_of_sync_pipeline(), "Multiple variables out of sync in pipeline mode");
