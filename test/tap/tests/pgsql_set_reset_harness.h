@@ -281,6 +281,13 @@ inline Reply run_frame(PgConnection& c, const Frame& f, int frame_no) {
 	return read_reply(c, n_ready);
 }
 
+// The cases' error statement. In extended mode it must fail at Execute: PostgreSQL folds `1/0`
+// while planning at Bind, where ProxySQL answers the unnamed portal's BindComplete itself. Simple
+// variants keep `1/0`: it fails before the RowDescription, which libpq backend mode drops when a
+// run-time error follows it.
+inline const std::string EXT_ERROR = "SELECT 1/(random()*0)::int";
+inline const std::string SIMPLE_ERROR = "SELECT 1/0";
+
 // Every frame made only of C/CD items becomes one simple Query joining their SQL with "; ".
 inline bool to_simple(const Case& in, Case& out) {
 	if (in.simple_refuse == -1) return false;
@@ -294,7 +301,7 @@ inline bool to_simple(const Case& in, Case& out) {
 		std::string q;
 		for (size_t i = 0; i < f.size(); i++) {
 			if (i) q += "; ";
-			q += f[i].a;
+			q += (f[i].a == EXT_ERROR) ? SIMPLE_ERROR : f[i].a;
 		}
 		f = Frame{ Q(q) };
 	}
@@ -644,8 +651,12 @@ inline bool check_tracked(PgConnection& p, const std::vector<std::string>& shows
 	return good;
 }
 
+// One case whose frames assertion is skipped while its frames still run and its leak check stays.
+struct FramesException { const char* case_name; const char* reason; };
+
 // Emits exactly 2 TAP assertions: "<mode> | <case> | frames" and "<mode> | <case> | next client".
-inline void run_case(Env& env, const Case& k, const char* mode_name) {
+// With `skip_frames_reason` the first one is a skip instead.
+inline void run_case(Env& env, const Case& k, const char* mode_name, const char* skip_frames_reason = nullptr) {
 	std::string why;
 	bool frames_ok = true;
 	auto fail = [&](const std::string& w) {
@@ -745,8 +756,13 @@ inline void run_case(Env& env, const Case& k, const char* mode_name) {
 			fail(std::string("proxy, after the frames: ") + e.what());
 		}
 	}
-	ok(frames_ok, "%s | %s | frames", mode_name, k.name);
-	if (!frames_ok) diag("    %s", why.c_str());
+	if (skip_frames_reason) {
+		diag("%s | %s | frames: skipped (%s)", mode_name, k.name, frames_ok ? "would pass" : why.c_str());
+		skip(1, "%s", skip_frames_reason);
+	} else {
+		ok(frames_ok, "%s | %s | frames", mode_name, k.name);
+		if (!frames_ok) diag("    %s", why.c_str());
+	}
 
 	// 3. Leak check: the next client on the same backend sees its own login values.
 	p.reset();
@@ -831,8 +847,9 @@ inline bool needs_prepared_txn_off(const char* name) {
 }
 
 // The whole differential test: self-check, then every case and its simple variant in libpq and
-// native backend mode. Two assertions per case run, three for the self-check.
-inline int differential_main(const std::vector<Case>& cases) {
+// native backend mode. Two assertions per case run, three for the self-check. `exception`, if
+// given, names the one case (extended variant only) whose frames assertion is skipped.
+inline int differential_main(const std::vector<Case>& cases, const FramesException* exception = nullptr) {
 	int runs = 0;
 	for (const auto& k : cases) {
 		Case v;
@@ -898,7 +915,9 @@ inline int differential_main(const std::vector<Case>& cases) {
 				diag("%s | %s: skipped", MODE_NAME[mode], k.name);
 				skip(2, "libpq mode rejects named portals and LISTEN");
 			} else {
-				run_case(env, k, MODE_NAME[mode]);
+				// Exact name: the simple variant ("simple variant: ...") is not covered.
+				const bool excepted = exception && strcmp(k.name, exception->case_name) == 0;
+				run_case(env, k, MODE_NAME[mode], excepted ? exception->reason : nullptr);
 			}
 		};
 		for (const auto& k : cases) {
