@@ -1340,11 +1340,55 @@ static void test_digest_unterminated_dollar_quote() {
 }
 
 // ============================================================================
+// 21. D8: a SET, reset form or transaction control after the first statement of a Simple
+//     Query (PGSQL_SCAN_SET_RESET), and the statements of such a query.
+// ============================================================================
+
+static bool later_set_reset(const char* query) {
+	return (pgsql_query_scan(digest_query(query).c_str(), query, PGSQL_SCAN_SET_RESET) & PGSQL_SCAN_SET_RESET) != 0;
+}
+
+static void test_scan_later_set_reset() {
+	ok(later_set_reset("SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;"),
+		"later SET/RESET: the asyncpg reset is flagged");
+	ok(later_set_reset("SELECT 1; SET TimeZone TO 'UTC'"), "later SET/RESET: a SET after a SELECT is flagged");
+	ok(!later_set_reset("RESET ALL"), "later SET/RESET: a first statement alone is not flagged");
+	ok(!later_set_reset("SELECT 'x; RESET ALL'"), "later SET/RESET: a ';' inside a literal");
+	ok(!later_set_reset("SELECT 1 -- ; RESET ALL"), "later SET/RESET: a ';' inside a line comment");
+	ok(!later_set_reset("SELECT $$; RESET ALL$$"), "later SET/RESET: a ';' inside a dollar-quoted string");
+	ok(!later_set_reset("UPDATE t SET a = 1"), "later SET/RESET: SET inside a statement");
+	// Transaction control after the first statement (the tracker reads every statement).
+	ok(later_set_reset("BEGIN; SAVEPOINT a"), "later txn: a SAVEPOINT after BEGIN is flagged");
+	ok(later_set_reset("SELECT 1; COMMIT"), "later txn: a COMMIT after a SELECT is flagged");
+	ok(!later_set_reset("SELECT CASE WHEN x THEN 1 END"), "later txn: END inside a statement");
+	ok(!later_set_reset("SELECT 'x; COMMIT'"), "later txn: COMMIT inside a literal");
+	// Without a digest only the words a reset form or a savepoint end needs open the full digest.
+	ok((pgsql_query_scan(NULL, "SELECT 1; RESET ALL", PGSQL_SCAN_SET_RESET) & PGSQL_SCAN_SET_RESET) != 0,
+		"later SET/RESET, no digest: a trailing RESET is found");
+	ok(pgsql_query_scan(NULL, "UPDATE t SET a = DEFAULT; SELECT 1", PGSQL_SCAN_SET_RESET) == 0,
+		"later SET/RESET, no digest: a gate word in a statement that is no later SET/RESET");
+}
+
+static void test_split_statements() {
+	const char* asyncpg = "SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;";
+	const auto a = pgsql_split_statements(asyncpg, strlen(asyncpg));
+	ok(a.size() == 4 && a[0] == "SELECT pg_advisory_unlock_all()" && a[1] == "CLOSE ALL" && a[3] == "RESET ALL",
+		"split: the asyncpg reset is 4 statements, leading space dropped (got %zu)", a.size());
+	ok(pgsql_split_statements("SELECT 'a;b'", 12).size() == 1, "split: a ';' inside a literal");
+	ok(pgsql_split_statements("SELECT 1;;SELECT 2", 18).size() == 2, "split: an empty statement is dropped");
+	const char* dollar = "DO $$ BEGIN; END $$; RESET ALL";
+	const auto d = pgsql_split_statements(dollar, strlen(dollar));
+	ok(d.size() == 2 && d[1] == "RESET ALL", "split: a ';' inside a dollar-quoted body (got %zu)", d.size());
+	const char* cmt = "/* a; */ SELECT 1 -- b;\n; SELECT \"c;d\"";
+	ok(pgsql_split_statements(cmt, strlen(cmt)).size() == 2, "split: ';' inside comments and a quoted name");
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -1466,6 +1510,10 @@ int main() {
 
 	// 20. Unterminated dollar-quoted strings (14 tests)
 	test_digest_unterminated_dollar_quote(); // 14
+
+	// 21. D8: later SET / RESET / transaction control, and the statements of a query (18 tests)
+	test_scan_later_set_reset();         // 13
+	test_split_statements();             // 5
 
 	test_cleanup_minimal();
 	return exit_status();

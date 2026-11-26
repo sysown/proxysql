@@ -95,6 +95,10 @@ enum : uint32_t {
 	PGSQL_SCAN_SET_CONFIG  = 1u << 2, // the word set_config anywhere (also "set_config")
 	PGSQL_SCAN_PG_SETTINGS = 1u << 3, // the word pg_settings anywhere (also "pg_settings")
 	PGSQL_SCAN_ALL         = PGSQL_SCAN_LISTEN | PGSQL_SCAN_DO | PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS,
+	// A statement after the first starts with SET or RESET, or with a transaction keyword (BEGIN,
+	// START, COMMIT, END, ROLLBACK, ABORT, SAVEPOINT, RELEASE, PREPARE). Only a Simple Query asks
+	// for it: a Parse holds one statement. Not in PGSQL_SCAN_ALL.
+	PGSQL_SCAN_SET_RESET   = 1u << 4,
 };
 
 // Every target found in `digest`, in one walk over it: a statement keyword when any statement
@@ -110,6 +114,8 @@ uint32_t pgsql_digest_scan(const char* digest);
 // Every target standing as a whole word anywhere in `text`, statement keywords included, by the
 // boundary rule of pgsql_text_has_word(). Raw text: words inside literals and comments count.
 // A U&"..." identifier counts as every word target, as in pgsql_digest_scan().
+// PGSQL_SCAN_SET_RESET counts for the words a later reset form or savepoint end needs (reset,
+// default, local, names, savepoint, rollback, release, commit), not for SET itself.
 // Reads at most `len` bytes and stops at a NUL, so a query buffer is read in place.
 uint32_t pgsql_text_find_words(const char* text, size_t len = SIZE_MAX);
 
@@ -139,6 +145,15 @@ char* pgsql_query_digest_and_first_comment_2(const char* const q, int q_len, cha
 char* pgsql_query_digest_and_first_comment_one_it(char* s, int len, char** first_comment, char* buf);
 #ifdef __cplusplus
 }
+
+#include <string_view>
+#include <vector>
+
+// Statement texts of a simple Query, split at top-level ';' with the same quote, dollar-quote and
+// comment rules as pgsql_query_scan(); empty statements dropped. Each one starts past its leading
+// whitespace and comments and ends before its trailing whitespace. Reads at most `len` bytes and
+// stops at a NUL.
+std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len);
 #endif /* __cplusplus */
 
 #endif

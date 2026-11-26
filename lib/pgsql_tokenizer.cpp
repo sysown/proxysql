@@ -3641,6 +3641,20 @@ static const struct { const char* word; uint32_t bit; } pgsql_scan_stmt_targets[
 	{ "LISTEN", PGSQL_SCAN_LISTEN },
 	{ "DO", PGSQL_SCAN_DO },
 };
+// Keywords that begin a statement after the first, for PGSQL_SCAN_SET_RESET.
+static const char* const pgsql_scan_later_keywords[] = {
+	"SET", "RESET", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE",
+};
+// The words that open the full digest for PGSQL_SCAN_SET_RESET when the digest cannot be trusted. Not
+// SET, BEGIN, START, END or PREPARE: ordinary long queries hold them (UPDATE .. SET, CASE .. END, DO ..
+// BEGIN), and each would pay a full digest.
+// shortcut: a value SET, BEGIN, START, END or PREPARE TRANSACTION after the first statement of a query
+// longer than query_digests_max_query_length (or with no digest) is not flagged, and the tracker reads
+// only its first statement; add the word here if a driver sends one.
+static const struct { const char* word; size_t len; } pgsql_scan_later_words[] = {
+	{ "reset", 5 }, { "default", 7 }, { "local", 5 }, { "names", 5 },
+	{ "savepoint", 9 }, { "rollback", 8 }, { "release", 7 }, { "commit", 6 },
+};
 // Whole words anywhere outside comments and literals (a quoted identifier equal to one counts).
 // `next` is the letter after the word's first '_': most '_' of a digest are let go on it.
 // ponytail: a word target must contain '_' -- the digest walk only stops at '_' to look for
@@ -3670,6 +3684,16 @@ static uint32_t pgsql_scan_stmt_start(const char* s) {
 	return bits;
 }
 
+// PGSQL_SCAN_SET_RESET when the statement at `s`, not the first of its query, begins with one of
+// pgsql_scan_later_keywords.
+static uint32_t pgsql_scan_later_stmt(const char* s) {
+	if (s == NULL) return 0;
+	for (const char* k : pgsql_scan_later_keywords) {
+		if ((s[0] | 0x20) == (k[0] | 0x20) && pgsql_stmt_first_keyword_is(s, k)) return PGSQL_SCAN_SET_RESET;
+	}
+	return 0;
+}
+
 // U&"..." is a name written with escapes: U&"set\005fconfig" is set_config. Its letters cannot
 // be compared, so it stands for every word target. `q` points at the '"'.
 static uint32_t pgsql_scan_unicode_name(const char* text, const char* q) {
@@ -3693,6 +3717,9 @@ uint32_t pgsql_text_find_words(const char* text, size_t len) {
 		for (const auto& t : pgsql_scan_stmt_targets) {
 			if ((size_t)(p - w) == strlen(t.word) && strncasecmp(w, t.word, p - w) == 0) bits |= t.bit;
 		}
+		for (const auto& t : pgsql_scan_later_words) {
+			if ((size_t)(p - w) == t.len && strncasecmp(w, t.word, t.len) == 0) bits |= PGSQL_SCAN_SET_RESET;
+		}
 	}
 	return bits;
 }
@@ -3707,7 +3734,7 @@ uint32_t pgsql_digest_scan(const char* digest) {
 		const char c = *p;
 		if (c == ';') {
 			p = pgsql_stmt_skip_lead(p + 1, &lost);
-			found |= pgsql_scan_stmt_start(p);
+			found |= pgsql_scan_stmt_start(p) | pgsql_scan_later_stmt(p);
 			continue;
 		}
 		if (c == '_') {
@@ -3786,4 +3813,63 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 	found |= pgsql_digest_scan(full);
 	free(full);
 	return found & targets;
+}
+
+std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len) {
+	std::vector<std::string_view> out;
+	if (query == NULL) return out;
+	const char* const end = query + strnlen(query, len);
+	// The statement being read: its first and one past its last byte that is no whitespace or comment.
+	const char* first = NULL;
+	const char* last = NULL;
+	for (const char* p = query; p < end;) {
+		const char c = *p;
+		if (c == ';') {
+			if (first != NULL) out.emplace_back(first, last - first);
+			first = last = NULL;
+			p++;
+			continue;
+		}
+		if (isspace((unsigned char)c)) { p++; continue; }
+		if (c == '-' && p + 1 < end && p[1] == '-') {
+			while (p < end && *p != '\n') p++;
+			continue;
+		}
+		if (c == '/' && p + 1 < end && p[1] == '*') {
+			// Nested, as PostgreSQL reads it.
+			for (int depth = 0; p < end;) {
+				if (p + 1 < end && p[0] == '/' && p[1] == '*') { depth++; p += 2; }
+				else if (p + 1 < end && p[0] == '*' && p[1] == '/') { p += 2; if (--depth == 0) break; }
+				else p++;
+			}
+			continue;
+		}
+		if (first == NULL) first = p;
+		const char* q = p + 1;
+		if (c == '\'' || c == '"') {
+			// A doubled quote stays inside, and in a literal a backslash escapes, as the digest reads it.
+			while (q < end) {
+				if (c == '\'' && *q == '\\' && q + 1 < end) { q += 2; continue; }
+				if (*q == c) {
+					if (q + 1 < end && q[1] == c) { q += 2; continue; }
+					q++;
+					break;
+				}
+				q++;
+			}
+		} else if (c == '$' && (p == query || !pgsql_ident_char(p[-1]))) {
+			// $tag$ ... $tag$; an unterminated one runs to the end.
+			const char* t = q;
+			while (t < end && (isalnum((unsigned char)*t) || *t == '_')) t++;
+			if (t < end && *t == '$') {
+				const std::string_view tag(p, t + 1 - p);
+				const size_t close = std::string_view(t + 1, end - t - 1).find(tag);
+				q = (close == std::string_view::npos) ? end : t + 1 + close + tag.size();
+			}
+		}
+		p = q;
+		last = p;
+	}
+	if (first != NULL) out.emplace_back(first, last - first);
+	return out;
 }
