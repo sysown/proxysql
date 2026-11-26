@@ -14,6 +14,20 @@ extern void print_backtrace(void);
 typedef bool (*pgsql_verify_var)(PgSQL_Session* session, int idx, uint32_t client_hash, uint32_t server_hash);
 typedef bool (*pgsql_update_var)(PgSQL_Session* session, int idx, int &_rc);
 
+/**
+ * @brief True when `text` is one reset form: RESET x, RESET ALL, RESET TIME ZONE,
+ *        SET [SESSION] x {TO|=} DEFAULT, SET TIME ZONE {DEFAULT|LOCAL}, SET NAMES DEFAULT or a bare
+ *        SET NAMES.
+ *
+ * The backend puts such a setting back to its own start value, which is not this client's login
+ * value when another client opened the connection.
+ *
+ * @param text A digest or a raw statement text: case-insensitive, comments and one trailing ';' allowed.
+ * @param all Set for RESET ALL.
+ * @param idx The tracked setting, or PGSQL_NAME_LAST_HIGH_WM when it is untracked (or for RESET ALL).
+ */
+bool pgsql_classify_reset_form(const char* text, bool& all, int& idx);
+
 bool update_server_variable(PgSQL_Session* session, int idx, int &_rc);
 bool verify_server_variable(PgSQL_Session* session, int idx, uint32_t client_hash, uint32_t server_hash);
 
