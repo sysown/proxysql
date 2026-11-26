@@ -28,6 +28,15 @@ typedef bool (*pgsql_update_var)(PgSQL_Session* session, int idx, int &_rc);
  */
 bool pgsql_classify_reset_form(const char* text, bool& all, int& idx);
 
+/**
+ * @brief D8: a statement that may follow a reset in a simple multi-statement query besides another reset
+ *        form and a tracked SET: CLOSE, UNLISTEN, DISCARD SEQUENCES|TEMP|TEMPORARY|PLANS, DEALLOCATE,
+ *        SELECT pg_advisory_unlock_all(), and SET SESSION AUTHORIZATION DEFAULT (a no-op in a session not
+ *        locked on a hostgroup).
+ * @param text One statement, NUL-terminated after it.
+ */
+bool pgsql_is_pool_cleanup(const char* text);
+
 bool update_server_variable(PgSQL_Session* session, int idx, int &_rc);
 bool verify_server_variable(PgSQL_Session* session, int idx, uint32_t client_hash, uint32_t server_hash);
 

@@ -12,7 +12,8 @@
  * same class and options PgSQL_Thread uses.
  *
  * Also pgsql_classify_reset_form(), which tells the reset forms (RESET, SET .. TO DEFAULT, ...)
- * an extended frame forwards and resyncs afterwards.
+ * an extended frame forwards and resyncs afterwards, and pgsql_is_pool_cleanup(), the statements a
+ * simple multi-statement query may hold after such a reset.
  */
 
 #include "tap.h"
@@ -111,7 +112,21 @@ static const std::vector<const char*> not_reset_forms = {
 	"SET TimeZone TO DEFAULT, 'UTC'",
 };
 
+// pgsql_is_pool_cleanup(): what may follow a reset in a simple multi-statement query (D8), besides
+// another reset form and a tracked SET.
+static const std::vector<const char*> pool_cleanups = {
+	"CLOSE ALL", "UNLISTEN *", "DISCARD SEQUENCES", "DISCARD TEMP", "discard temporary;", "DISCARD PLANS",
+	"DEALLOCATE ALL", "SELECT pg_advisory_unlock_all()", "select pg_advisory_unlock_all ( );",
+	"SET SESSION AUTHORIZATION DEFAULT",
+};
+static const std::vector<const char*> not_pool_cleanups = {
+	"DISCARD ALL", "DISCARD", "SELECT 1", "SELECT pg_advisory_unlock_all() FROM t", "CLOSEALL",
+	"SET SESSION AUTHORIZATION 'bob'", "SET SESSION AUTHORIZATION DEFAULT, x", "SET ROLE NONE",
+};
+
 static void test_classify_reset_form() {
+	for (const char* t : pool_cleanups) ok(pgsql_is_pool_cleanup(t), "pool cleanup: '%s'", t);
+	for (const char* t : not_pool_cleanups) ok(!pgsql_is_pool_cleanup(t), "not a pool cleanup: '%s'", t);
 	for (const auto& c : reset_forms) {
 		bool all = false;
 		int idx = -1;
@@ -137,7 +152,8 @@ int main(int, char**) {
 		for (int a = 0; a < 2 && pgsql_tracked_variables[i].alias[a]; a++) n_names++;
 	}
 
-	plan(tracked.size() + untracked.size() + 5 * n_names + 1 + reset_forms.size() + not_reset_forms.size());
+	plan(tracked.size() + untracked.size() + 5 * n_names + 1 + reset_forms.size() + not_reset_forms.size() +
+		pool_cleanups.size() + not_pool_cleanups.size());
 
 	ok(pattern.find("timezone") != std::string::npos || pattern.find("TimeZone") != std::string::npos,
 	   "pattern is built from the tracked names: %s", pattern.c_str());

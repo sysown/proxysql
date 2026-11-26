@@ -92,8 +92,10 @@ static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, c
 // What a Simple Query is scanned for. With tracking off only LISTEN is used: a query too long for
 // its digest is then digested in full only when it holds the word LISTEN, as before set_config.
 // A Parse scans for every target: the bits stay with the statement after tracking is turned on.
-static inline uint32_t simple_query_scan_targets() {
-	return set_config_tracking_on() ? PGSQL_SCAN_ALL : PGSQL_SCAN_LISTEN;
+// Only a Simple Query can hold a statement after its first (PGSQL_SCAN_SET_RESET, D8), and only one
+// with a digest uses it: D8 runs where handle_special_commands() does.
+static inline uint32_t simple_query_scan_targets(const char* digest) {
+	return (set_config_tracking_on() ? PGSQL_SCAN_ALL : PGSQL_SCAN_LISTEN) | (digest ? PGSQL_SCAN_SET_RESET : 0);
 }
 
 /*
@@ -2562,7 +2564,7 @@ __implicit_flush:
 								// comments are skipped: the digest keeps them with
 								// query_digests_keep_comment.
 								CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(), query_ptr,
-									simple_query_scan_targets());
+									simple_query_scan_targets(CurrentQuery.get_digest_text()));
 								listen_pending = (CurrentQuery.scan_found & PGSQL_SCAN_LISTEN) != 0;
 								if (listen_pending && listen_can_be_supported() == false) {
 									listen_pending = false;
@@ -4079,6 +4081,30 @@ handler_again:
 					extq_clear();
 					goto __exit_DSS__STATE_NOT_INITIALIZED;
 				}
+				// D8, now that the backend is known and synced. A lock taken after the query was classified
+				// (DISCARD and DEALLOCATE lock a multi-statement query) leaves the backend authoritative.
+				if (status == PROCESSING_QUERY && multi_query.stmts.empty() == false) {
+					if (locked_on_hostgroup != -1) {
+						multi_query = {};
+					} else if (multi_stmts_refused(myconn)) {
+						// Nothing is sent. Inside a transaction the session is poisoned, as for any local error.
+						client_myds->setDSS_STATE_QUERY_SENT_NET();
+						client_myds->myprot.generate_error_packet(true, true, "Tracked variables out of sync inside a multi-statement query",
+							PGSQL_ERROR_CODES::ERRCODE_FEATURE_NOT_SUPPORTED, false, true, NULL, txn_state_for_local_error());
+						RequestEnd(myds, true);
+						finishQuery(myds, myconn, false);
+						goto __exit_DSS__STATE_NOT_INITIALIZED;
+					} else {
+						multi_query.done = 0;
+						// The backend's ParameterStatus for a setting a reset covers carries its start value:
+						// dropped, and the client copy reported at the ReadyForQuery (D2).
+						for (const PgSQL_Multi_Stmt& m : multi_query.stmts) {
+							if (m.kind != PgSQL_Multi_Stmt::RESET) continue;
+							frame_reset_mask |= m.all ? ~0ULL : (1ULL << m.idx);
+							settings_report_pending = true;
+						}
+					}
+				}
 				if (batch) {
 					extq_arm_timeout();
 				} else {
@@ -5045,7 +5071,7 @@ void PgSQL_Session::handler_WCD_SS_MCQ_qpo_QueryRewrite(PtrSize_t* pkt) {
 		CurrentQuery.begin(reinterpret_cast<unsigned char*>(pkt->ptr), pkt->size, true);
 		// begin() clears the scan: without it a rewritten set_config() goes untracked.
 		CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(),
-			reinterpret_cast<const char*>(CurrentQuery.QueryPointer), simple_query_scan_targets());
+			reinterpret_cast<const char*>(CurrentQuery.QueryPointer), simple_query_scan_targets(CurrentQuery.get_digest_text()));
 
 		delete qpo->new_query;
 		stop_timer(begint);
@@ -5180,6 +5206,12 @@ void PgSQL_Session::handler_WCD_SS_MCQ_qpo_LargePacket(PtrSize_t* pkt) {
 	l_free(pkt->size, pkt->ptr);
 }
 
+// A ';' before the digest's last character: the query holds another statement.
+static inline bool digest_holds_more_stmts(const char* dig) {
+	const char* semi = index(dig, ';');
+	return semi && semi != dig + strlen(dig) - 1;
+}
+
 bool PgSQL_Session::is_multi_statement_command(const char* cmd) {
 	const char* dig = CurrentQuery.QueryParserArgs.digest_text;
 #ifdef DEBUG
@@ -5188,26 +5220,28 @@ bool PgSQL_Session::is_multi_statement_command(const char* cmd) {
 		proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 5, "Parsing %s command = %s\n", cmd, nqn.c_str());
 	}
 #endif
-	if (index(dig, ';') && (index(dig, ';') != dig + strlen(dig) - 1)) {
-		std::string nqn;
-		if (pgsql_thread___parse_failure_logs_digest && CurrentQuery.get_digest_text())
-			nqn = std::string(CurrentQuery.get_digest_text());
-		else
-			nqn = std::string((char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
-		proxy_warning(
-			"Unable to parse multi-statements command with %s statement from client"
-			" %s:%d: setting lock hostgroup. Command: %s\n", cmd, client_myds->addr.addr,
-			client_myds->addr.port, nqn.c_str()
-		);
+	if (digest_holds_more_stmts(dig)) {
+		warn_multi_statement_lock(cmd);
 		return true;
 	}
 
 	return false;
 }
 
-PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string value,
-	std::vector<std::pair<std::string, std::string>>& param_status, bool pending) {
-	const char* name = pgsql_tracked_variables[idx].set_variable_name;
+void PgSQL_Session::warn_multi_statement_lock(const char* cmd) {
+	std::string nqn;
+	if (pgsql_thread___parse_failure_logs_digest && CurrentQuery.get_digest_text())
+		nqn = std::string(CurrentQuery.get_digest_text());
+	else
+		nqn = std::string((char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
+	proxy_warning(
+		"Unable to parse multi-statements command with %s statement from client"
+		" %s:%d: setting lock hostgroup. Command: %s\n", cmd, client_myds->addr.addr,
+		client_myds->addr.port, nqn.c_str()
+	);
+}
+
+PgSQL_Apply_Result PgSQL_Session::check_tracked_value(int idx, std::string& value) {
 	// An INTERVAL time zone cannot be applied again on another backend connection, so the statement
 	// goes to the backend as written and the client keeps that connection.
 	if (idx == PGSQL_TIMEZONE && strncasecmp(value.c_str(), "INTERVAL", 8) == 0 &&
@@ -5221,6 +5255,31 @@ PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string va
 			*pgsql_tracked_variables[idx].validator->validate)(
 				value.c_str(), &pgsql_tracked_variables[idx].validator->params, this, &transformed_value) == false
 		) {
+		return PgSQL_Apply_Result::FAILED;
+	}
+
+	if (transformed_value) {
+		value = transformed_value;
+		free(transformed_value);
+	}
+
+	// PostgreSQL keeps the DateStyle it has. Recorded, '' would leave no current style, and the
+	// next DateStyle SET fails the validator's assert.
+	if (idx == PGSQL_DATESTYLE && value.empty()) {
+		return PgSQL_Apply_Result::UNCHANGED;
+	}
+	return PgSQL_Apply_Result::APPLIED;
+}
+
+PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string value,
+	std::vector<std::pair<std::string, std::string>>& param_status, bool pending) {
+	const char* name = pgsql_tracked_variables[idx].set_variable_name;
+	// On FAILED the value is as written: the transform runs only on a value the validator accepts.
+	const PgSQL_Apply_Result checked = check_tracked_value(idx, value);
+	if (checked == PgSQL_Apply_Result::LOCK || checked == PgSQL_Apply_Result::UNCHANGED) {
+		return checked;
+	}
+	if (checked == PgSQL_Apply_Result::FAILED) {
 		char* m = NULL;
 		char* errmsg = NULL;
 		proxy_error("invalid value for parameter \"%s\": \"%s\"\n", name, value.c_str());
@@ -5236,17 +5295,6 @@ PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string va
 			PGSQL_ERROR_CODES::ERRCODE_INVALID_PARAMETER_VALUE, false, true, NULL, txn_state);
 		free(errmsg);
 		return PgSQL_Apply_Result::ERROR_SENT;
-	}
-
-	if (transformed_value) {
-		value = transformed_value;
-		free(transformed_value);
-	}
-
-	// PostgreSQL keeps the DateStyle it has. Recorded, '' would leave no current style, and the
-	// next DateStyle SET fails the validator's assert.
-	if (idx == PGSQL_DATESTYLE && value.empty()) {
-		return PgSQL_Apply_Result::UNCHANGED;
 	}
 
 	if (pending) {
@@ -6182,7 +6230,9 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		}
 		bool reset_all = false;
 		int reset_idx = PGSQL_NAME_LAST_HIGH_WM;
-		if ((strncasecmp(dig, "SET ", 4) == 0 || strncasecmp(dig, "RESET ", 6) == 0) &&
+		const bool is_set = strncasecmp(dig, "SET ", 4) == 0;
+		const bool is_reset = is_set == false && strncasecmp(dig, "RESET ", 6) == 0;
+		if ((is_set || is_reset) &&
 			pgsql_classify_reset_form((const char*)CurrentQuery.QueryPointer, reset_all, reset_idx) &&
 			(reset_all || reset_idx != PGSQL_NAME_LAST_HIGH_WM)) {
 			if (extended_query_phase == EXTQ_PHASE_IDLE) {
@@ -6198,15 +6248,10 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 					PgSQL_Backend* be = (PgSQL_Backend*)mybes->index(i);
 					PgSQL_Connection* c = (be && be->server_myds) ? be->server_myds->myconn : nullptr;
 					if (c == nullptr || c != unnamed->second.bound_conn) continue;
-					for (int v = 0; v < PGSQL_NAME_LAST_HIGH_WM; v++) {
-						if (v == PGSQL_NAME_LAST_LOW_WM || (reset_all == false && v != reset_idx)) continue;
-						const uint32_t start = v < PGSQL_NAME_LAST_LOW_WM ?
-							c->get_startup_parameter_and_hash((enum pgsql_variable_name)v).second : 0;
-						if (client_myds->myconn->get_startup_parameter_and_hash((enum pgsql_variable_name)v).second != start) {
-							client_myds->setDSS_STATE_QUERY_SENT_NET();
-							extq_refuse_query_variable_sync(be->server_myds);
-							return PgSQL_Local_Reply::SENT_ERROR;
-						}
+					if (reset_differs(c, reset_all, reset_idx)) {
+						client_myds->setDSS_STATE_QUERY_SENT_NET();
+						extq_refuse_query_variable_sync(be->server_myds);
+						return PgSQL_Local_Reply::SENT_ERROR;
 					}
 				}
 			}
@@ -6218,13 +6263,26 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		if (frame_reset_mask && extended_query_phase != EXTQ_PHASE_IDLE && extq_held_backend_stale()) {
 			return PgSQL_Local_Reply::NONE;
 		}
-		if (strncasecmp(dig, "SET ", 4) == 0) {
+		// D8: a simple Query with a SET, a reset form or transaction control after its first statement,
+		// or one that starts with SET or RESET and holds more. A SET ProxySQL cannot follow locks the
+		// hostgroup; otherwise the query goes to the backend as written, is checked once it has one
+		// (multi_stmts_refused()) and its statements are applied after its ReadyForQuery.
+		if (((CurrentQuery.scan_found & PGSQL_SCAN_SET_RESET) || ((is_set || is_reset) && digest_holds_more_stmts(dig))) &&
+			extended_query_phase == EXTQ_PHASE_IDLE && mirror == false) {
+			if (classify_multi_stmts() == false) {
+				warn_multi_statement_lock("SET");
+				*lock_hostgroup = true;
+				return PgSQL_Local_Reply::NONE;
+			}
+			if (is_set || is_reset) return PgSQL_Local_Reply::NONE;
+		}
+		if (is_set) {
 			if (is_multi_statement_command("SET") == true) {
 				*lock_hostgroup = true;
 				return PgSQL_Local_Reply::NONE;
 			}
 			return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command(dig, lock_hostgroup);
-		} else if (strncasecmp(dig, "RESET ", 6) == 0) {
+		} else if (is_reset) {
 			if (is_multi_statement_command("RESET") == true) {
 				*lock_hostgroup = true;
 				return PgSQL_Local_Reply::NONE;
@@ -6406,8 +6464,9 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 	// track (SET SCHEMA, SET LOCAL, a SET inside a multi-statement query, ...), so the key
 	// does not describe its settings: a cached entry may not fit it. Same rule as the extended cache.
 	// *lock_hostgroup: this query asked for the lock, which the caller takes only after we return.
+	// Nor a query whose statements change the tracked settings (D8): served from the cache, they never run.
 	if (qpo->cache_ttl > 0 && stmt_type == PGSQL_EXTENDED_QUERY_TYPE_NOT_SET && locked_on_hostgroup < 0 &&
-		*lock_hostgroup == false) {
+		*lock_hostgroup == false && multi_query.stmts.empty()) {
 		CurrentQuery.simple_cache_seed = simple_query_cache_seed(client_myds->myconn);
 		const std::shared_ptr<PgSQL_QC_entry_t> pgsql_qc_entry = GloPgQC->get(
 			CurrentQuery.simple_cache_seed,
@@ -6686,8 +6745,12 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 				PGSQL_QUERY_RESULT_TUPLE : 0);
 #endif
 		const bool result_ready = (query_result->get_result_packet_type() & PGSQL_QUERY_RESULT_READY) != 0;
+		// libpq hands each statement of a multi-statement query over as its own result; native, all in one.
+		const bool multi = multi_query.stmts.empty() == false;
+		if (multi) multi_query.done += query_result->get_command_count();
 		bool resultset_completed = query_result->get_resultset(client_myds->PSarrayOUT);
 		if (ready_may_get_settings(_conn)) note_ready_queued(result_ready);
+		if (multi && result_ready) apply_multi_stmts();
 #ifdef PROXYSQL31
 		if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.stmt_cache_valid &&
 			resultset_completed && !_conn->is_error_present()) {
@@ -6976,6 +7039,8 @@ void PgSQL_Session::LogQuery(PgSQL_Data_Stream* myds) {
 
 void PgSQL_Session::handle_transaction_state() {
 	if (!transaction_state_manager) return;
+	// apply_multi_stmts() gave the tracker every statement of the query.
+	if (multi_query.stmts.empty() == false) return;
 
 	if (locked_on_hostgroup == -1) {
 		switch (status) {
@@ -7082,6 +7147,10 @@ __cleanup:
 	// Not applied by now: the Execute failed, or never ran.
 	if (extq_pending_var.idx >= 0) {
 		extq_drop_pending_var();
+	}
+	// Applied after the query's ReadyForQuery, or the query never ran.
+	if (multi_query.stmts.empty() == false) {
+		multi_query = {};
 	}
 	GloPgQPro->delete_QP_out(qpo);
 	// if there is an associated myds, clean its status
@@ -7848,8 +7917,9 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 				// One statement per message, each one fed to the tracker: the failed one ended it.
 				ended_by = 'R';
 			} else if (failed) {
+				// A multi-statement query of D8 gave the tracker every statement before the failed one.
 				const char* first = pgsql_stmt_skip_lead(digest, NULL);
-				if (first != NULL && pgsql_digest_next_stmt(first, NULL) == NULL) ended_by = 'R';
+				if (multi_query.stmts.empty() == false || (first != NULL && pgsql_digest_next_stmt(first, NULL) == NULL)) ended_by = 'R';
 			} else {
 				ended_by = PgSQL_ExplicitTxnStateMgr::txn_end_in_digest(digest);
 			}
@@ -10496,6 +10566,143 @@ void PgSQL_Session::extq_drop_pending_var() {
 	extq_pending_var.idx = -1;
 }
 
+// The first keyword of a statement that may be transaction control. SQL PREPARE is among them: the
+// tracker ignores it, and the single check refuses it after a reset like any other statement.
+static bool multi_stmt_txn_keyword(const char* text) {
+	for (const char* k : { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" }) {
+		if (pgsql_stmt_first_keyword_is(text, k)) return true;
+	}
+	return false;
+}
+
+bool PgSQL_Session::classify_multi_stmts() {
+	PgSQL_Multi_Query& m = multi_query;
+	const char* query = (const char*)CurrentQuery.QueryPointer;
+	const std::vector<std::string_view> parts = pgsql_split_statements(query, CurrentQuery.QueryLength);
+	m = {};
+	// A copy with each statement NUL-terminated, for the single-statement classifiers.
+	m.text.assign(query, strnlen(query, CurrentQuery.QueryLength));
+	for (const std::string_view& part : parts) {
+		const size_t end = (part.data() - query) + part.size();
+		if (end < m.text.size()) m.text[end] = '\0';
+	}
+	for (const std::string_view& part : parts) {
+		PgSQL_Multi_Stmt st;
+		st.text = m.text.c_str() + (part.data() - query);
+		if (pgsql_classify_reset_form(st.text, st.all, st.idx)) {
+			// Of a setting ProxySQL does not track: locks, as that RESET alone does.
+			st.kind = (st.all || st.idx != PGSQL_NAME_LAST_HIGH_WM) ? PgSQL_Multi_Stmt::RESET : PgSQL_Multi_Stmt::LOCK;
+		} else if (pgsql_is_pool_cleanup(st.text)) {
+			st.kind = PgSQL_Multi_Stmt::CLEANUP;
+		} else if (pgsql_stmt_first_keyword_is(st.text, "SET")) {
+			st.kind = classify_multi_set(st.text, st.idx, st.value);
+		} else if (multi_stmt_txn_keyword(st.text)) {
+			st.kind = PgSQL_Multi_Stmt::TXN;
+		} else if (pgsql_stmt_first_keyword_is(st.text, "COPY")) {
+			// COPY can switch the session to fast forward, where nothing is applied after the ReadyForQuery.
+			st.kind = PgSQL_Multi_Stmt::LOCK;
+		}
+		if (st.kind == PgSQL_Multi_Stmt::LOCK) {
+			m = {};
+			return false;
+		}
+		m.stmts.push_back(std::move(st));
+	}
+	return true;
+}
+
+// Read the way handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command() reads a SET alone.
+PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& idx, std::string& value) {
+	// SET [LOCAL|SESSION] TRANSACTION only changes the transaction already open.
+	if (PgSQL_Variables::is_set_transaction_stmt(text)) return PgSQL_Multi_Stmt::OTHER;
+	char* dig = pgsql_query_full_digest(text);
+	const bool tracked = dig && match_regexes && match_regexes[1]->match(dig);
+	free(dig);
+	std::string nq(text);
+	RE2::GlobalReplace(&nq, re_versioned_set_comment, "SET\\1");
+	RE2::GlobalReplace(&nq, re_inline_comment, "");
+	nq.erase(nq.find_last_not_of(" ;") + 1);
+	if (tracked == false || RE2::PartialMatch(nq, re_set_time_zone_interval)) return PgSQL_Multi_Stmt::LOCK;
+	std::map<std::string, std::vector<std::string>> set;
+	if (pgsql_thread___set_parser_algorithm == 3 || pgsql_thread___query_processor_parser == 1) {
+		set = parsersql_parse_set_pgsql(nq);
+	} else {
+		thread->thr_SetParser->set_query(nq);
+		set = thread->thr_SetParser->parse1v2();
+	}
+	// A PostgreSQL SET names one setting.
+	if (set.size() != 1 || set.begin()->second.empty()) return PgSQL_Multi_Stmt::LOCK;
+	const std::string& var = set.begin()->first;
+	const std::vector<std::string>& ignored = pgsql_variables.ignore_vars;
+	if (std::find(ignored.begin(), ignored.end(), var) != ignored.end()) return PgSQL_Multi_Stmt::OTHER;
+	idx = PGSQL_NAME_LAST_HIGH_WM;
+	for (int i = 0; i < PGSQL_NAME_LAST_HIGH_WM && idx == PGSQL_NAME_LAST_HIGH_WM; i++) {
+		if (i != PGSQL_NAME_LAST_LOW_WM && variable_name_exists(pgsql_tracked_variables[i], var.c_str())) idx = i;
+	}
+	if (idx == PGSQL_NAME_LAST_HIGH_WM) return PgSQL_Multi_Stmt::LOCK;
+	const std::vector<std::string>& values = set.begin()->second;
+	value = values.front();
+	for (size_t i = 1; i < values.size(); i++) value += ", " + values[i];
+	if (IS_PGTRACKED_VAR_OPTION_SET_NO_STRIP_VALUE(pgsql_tracked_variables[idx]) == 0) {
+		PgSQL_Set_Stmt_Parser::unquote_if_quoted(value);
+	}
+	switch (check_tracked_value(idx, value)) {
+	case PgSQL_Apply_Result::APPLIED:
+		return PgSQL_Multi_Stmt::SET;
+	case PgSQL_Apply_Result::UNCHANGED:
+		return PgSQL_Multi_Stmt::CLEANUP;   // nothing to record
+	default:
+		return PgSQL_Multi_Stmt::LOCK;      // an INTERVAL time zone, or a value the validator refuses
+	}
+}
+
+bool PgSQL_Session::reset_differs(PgSQL_Connection* backend, bool all, int idx) {
+	for (int v = 0; v < PGSQL_NAME_LAST_HIGH_WM; v++) {
+		if (v == PGSQL_NAME_LAST_LOW_WM || (all == false && v != idx)) continue;
+		// A non-critical setting is never a startup option: the backend starts with the server's default.
+		const uint32_t start = v < PGSQL_NAME_LAST_LOW_WM ?
+			backend->get_startup_parameter_and_hash((enum pgsql_variable_name)v).second : 0;
+		if (client_myds->myconn->get_startup_parameter_and_hash((enum pgsql_variable_name)v).second != start) return true;
+	}
+	return false;
+}
+
+bool PgSQL_Session::multi_stmts_refused(PgSQL_Connection* backend) {
+	bool stale = false;
+	for (const PgSQL_Multi_Stmt& m : multi_query.stmts) {
+		if (stale && (m.kind == PgSQL_Multi_Stmt::OTHER || m.kind == PgSQL_Multi_Stmt::TXN)) return true;
+		if (stale == false && m.kind == PgSQL_Multi_Stmt::RESET) stale = reset_differs(backend, m.all, m.idx);
+	}
+	return false;
+}
+
+void PgSQL_Session::apply_multi_stmts() {
+	// The statements after the one that failed never ran.
+	const size_t done = std::min<size_t>(multi_query.done, multi_query.stmts.size());
+	for (size_t i = 0; i < done; i++) {
+		const PgSQL_Multi_Stmt& m = multi_query.stmts[i];
+		switch (m.kind) {
+		case PgSQL_Multi_Stmt::SET:
+			extq_record_pending_set(m.idx, m.value.c_str());
+			extq_apply_pending_var();
+			break;
+		case PgSQL_Multi_Stmt::RESET:
+			extq_record_pending_reset(m.all, m.idx);
+			extq_apply_pending_var();
+			break;
+		case PgSQL_Multi_Stmt::TXN:
+			if (transaction_state_manager) {
+				char* digest = pgsql_query_full_digest(m.text);
+				if (digest) transaction_state_manager->handle_transaction(digest, m.text);
+				free(digest);
+			}
+			break;
+		default:
+			break;
+		}
+	}
+}
+
 // The reported setting PostgreSQL names `name`, or -1.
 static int reported_setting_idx(const char* name) {
 	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
@@ -10523,7 +10730,7 @@ void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 // covered here, or its report waits for the next ReadyForQuery.
 bool PgSQL_Session::ready_may_get_settings(const PgSQL_Connection* backend) const {
 	if (backend->native_mode) return frame_reset_mask != 0;
-	return settings_report_pending || extq_pending_var.idx >= 0 ||
+	return settings_report_pending || extq_pending_var.idx >= 0 || multi_query.stmts.empty() == false ||
 		(transaction_state_manager && transaction_state_manager->has_snapshot());
 }
 

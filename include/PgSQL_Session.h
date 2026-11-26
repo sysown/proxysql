@@ -165,6 +165,22 @@ enum class PgSQL_Local_Reply : uint8_t { NONE, SENT, SENT_ERROR };
 // refused the value and the 22023 packet is queued. FAILED: client_set_value() failed.
 enum class PgSQL_Apply_Result : uint8_t { APPLIED, UNCHANGED, LOCK, ERROR_SENT, FAILED };
 
+// D8: one statement of a simple Query that holds a SET, a reset form or transaction control after its
+// first statement, or that starts with SET or RESET and holds more (classify_multi_stmts()). LOCK is
+// only ever returned by the classifier: the query then locks the hostgroup instead.
+struct PgSQL_Multi_Stmt {
+	enum Kind : uint8_t { OTHER, CLEANUP, TXN, SET, RESET, LOCK } kind = OTHER;
+	const char* text = nullptr;       // NUL-terminated, inside PgSQL_Multi_Query::text
+	int idx = -1;                     // SET, RESET: the setting (RESET ALL: unused)
+	bool all = false;                 // RESET ALL
+	std::string value;                // SET: the value to record
+};
+struct PgSQL_Multi_Query {
+	std::string text;                     // the query, with a NUL after each statement
+	std::vector<PgSQL_Multi_Stmt> stmts;  // empty: no such query in flight
+	unsigned int done = 0;                // statements the backend completed (one CommandComplete each)
+};
+
 // A tracked setting an extended SET/RESET changes once its Execute succeeds on the backend. Until
 // then both copies keep their value, so the variable sync sends nothing for it.
 struct PgSQL_Pending_Var {            // one per Execute; SET/RESET never take the batch path
@@ -437,6 +453,21 @@ private:
 	void handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED__get_connection();
 
 	bool is_multi_statement_command(const char* cmd);
+	void warn_multi_statement_lock(const char* cmd);
+	// D8: the simple Query in flight, when it holds a SET, a reset form or transaction control after its
+	// first statement. Classified when it arrives, checked when it is sent, applied after its
+	// ReadyForQuery; cleared at RequestEnd().
+	PgSQL_Multi_Query multi_query;
+	// Fills multi_query from CurrentQuery: false when a SET or RESET in it locks the hostgroup.
+	bool classify_multi_stmts();
+	PgSQL_Multi_Stmt::Kind classify_multi_set(const char* text, int& idx, std::string& value);
+	// Whether a reset form leaves the client's login value and `backend`'s start value different.
+	bool reset_differs(PgSQL_Connection* backend, bool all, int idx);
+	// The single check: after the first reset that differs on `backend`, only another reset form, a
+	// tracked SET or a pool-cleanup statement may follow. Transaction control before it is allowed.
+	bool multi_stmts_refused(PgSQL_Connection* backend);
+	// After the ReadyForQuery: the completed statements, in order, as an extended frame's (D3/D5).
+	void apply_multi_stmts();
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command(const char* dig, bool* lock_hostgroup);
 	// Records `value` (already unquoted or decoded) as the client's tracked variable `idx`, the way
 	// SET does: validator and transform, then the stored value when it changed, plus any
@@ -444,6 +475,9 @@ private:
 	// pending: an extended SET, recorded with extq_record_pending_set() instead.
 	PgSQL_Apply_Result apply_tracked_variable(int idx, std::string value,
 		std::vector<std::pair<std::string, std::string>>& param_status, bool pending = false);
+	// apply_tracked_variable()'s checks, with no reply: `value` after the validator's transform, or LOCK,
+	// UNCHANGED, FAILED (the validator refused it).
+	PgSQL_Apply_Result check_tracked_value(int idx, std::string& value);
 	// set_config(): records the calls ProxySQL can follow (answered locally in the simple
 	// protocol), locks the hostgroup for any other one, answers PostgreSQL's predictable errors.
 	// Reads the PGSQL_SCAN_* bits of the query, or at Execute of the statement being executed.
