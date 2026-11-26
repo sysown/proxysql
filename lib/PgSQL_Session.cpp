@@ -227,8 +227,15 @@ static char classify_poisoned_txn_end(const char* sql, unsigned int sql_len) {
 // COMMIT inside an aborted transaction is a silent rollback with the command tag
 // ROLLBACK. (The "there is no transaction in progress" warning is only for a COMMIT
 // outside any transaction.)
-static void write_poisoned_txn_end(PG_pkt& pgpkt, char /*kind*/) {
+// ProxySQL ended the transaction itself (end_poisoned_transaction()), so no backend
+// reply reaches the client: the ParameterStatus PostgreSQL's ROLLBACK sends for each
+// setting it put back is written here, in both backend modes.
+static void write_poisoned_txn_end(PG_pkt& pgpkt, char /*kind*/, PgSQL_Session* sess) {
 	pgpkt.write_CommandComplete("ROLLBACK");
+	PgSQL_Connection* backend = (sess->mybe && sess->mybe->server_myds) ? sess->mybe->server_myds->myconn : nullptr;
+	for (const auto& [name, value] : sess->changed_settings(backend, ~0ULL)) {
+		pgpkt.write_ParameterStatus(name.c_str(), value.c_str());
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -652,7 +659,7 @@ bool PgSQL_Session::handler_poisoned_simple_query(PtrSize_t* pkt) {
 	} else {
 		// Recovery. Clear the poison and issue a ROLLBACK-shaped response.
 		end_poisoned_transaction();
-		write_poisoned_txn_end(pgpkt, kind);
+		write_poisoned_txn_end(pgpkt, kind, this);
 		pgpkt.write_ReadyForQuery('I');
 	}
 
@@ -5647,7 +5654,7 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 	bool handled = false;
 	const char* discard_value = nq.c_str();
 	// Reported GUCs this command puts back, for the ParameterStatus messages owed to the
-	// client. Collected before reset(), which is what actually reverts them.
+	// client. Filled after reset(), which is what actually reverts them.
 	std::vector<std::pair<std::string, std::string>> param_status = {};
 	// Recorded before the DISCARD ALL branch below: reset() clears extended_query_phase,
 	// and a client that asked to Describe the portal is still owed its NoData reply.
@@ -5763,19 +5770,6 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 			return PgSQL_Local_Reply::SENT_ERROR; // Handled (with error)
 		}
 
-		// reset() puts every tracked variable back to the value the client started the
-		// connection with. A client only learns a reported GUC changed from a
-		// ParameterStatus message, so the ones about to move are collected here, while
-		// their current values still exist.
-		for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
-			if (!IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx])) continue;
-			auto [startup_value, startup_hash] =
-				client_myds->myconn->get_startup_parameter_and_hash((enum pgsql_variable_name)idx);
-			if (startup_value && pgsql_variables.client_get_hash(this, idx) != startup_hash) {
-				param_status.emplace_back(pgsql_tracked_variables[idx].set_variable_name, startup_value);
-			}
-		}
-
 		// Backup the current relevant session values
 		int default_hostgroup = this->default_hostgroup;
 		bool transaction_persistent = this->transaction_persistent;
@@ -5783,8 +5777,10 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		// Re-initialize the session
 		reset();
 		init();
-		// The client copies are back at the login values: compared with what the client was told at ReadyForQuery.
-		settings_report_pending = true;
+		// reset() put every tracked variable back to the value the client started the connection with.
+		// PostgreSQL reports, with this reply, each reported setting whose value is not the one the client
+		// was last told. reset() dropped the backends, so none is asked which settings it reports.
+		param_status = changed_settings(nullptr, ~0ULL);
 
 		// Recover the relevant session values
 		this->default_hostgroup = default_hostgroup;
@@ -9201,7 +9197,7 @@ int PgSQL_Session::handle_post_sync_execute_message(PgSQL_Execute_Message* execu
 		if (execute_msg->send_describe_portal_result) {
 			pgpkt.write_generic('n', ""); // NoData: a transaction end returns no rows
 		}
-		write_poisoned_txn_end(pgpkt, execute_msg->poisoned_txn_end);
+		write_poisoned_txn_end(pgpkt, execute_msg->poisoned_txn_end, this);
 		if (local_reply_gets_ready()) {
 			pgpkt.write_ReadyForQuery('I');
 		}
@@ -10544,9 +10540,9 @@ bool PgSQL_Session::relay_backend_parameter_status(const unsigned char* payload,
 // changed since the client was last told. That value is the client copy, once the frame's boundary has
 // put back what the frame undid. Native mode: the backend reports its own, except for the settings a
 // reset covered this frame, which it reports with its start value (dropped as they arrive). libpq keeps
-// every one to itself; only those it says the backend reports are written (PostgreSQL 16 does not
-// report search_path). They go in before the ReadyForQuery already queued for the client; without one
-// they wait for the next.
+// every one to itself. In both modes only the settings the backend reports are written (PostgreSQL 16
+// does not report search_path). They go in before the ReadyForQuery already queued for the client;
+// without one they wait for the next.
 void PgSQL_Session::report_settings_at_ready(PgSQL_Connection* myconn) {
 	// Ordinary statements stop here: no client copy changed since the last ReadyForQuery.
 	if (settings_report_pending == false) return;
@@ -10561,25 +10557,18 @@ void PgSQL_Session::report_settings_at_ready(PgSQL_Connection* myconn) {
 	if (ready_queued_ptr == nullptr || last == nullptr || last->ptr != ready_queued_ptr || last->size != ready_queued_size) return;
 	ready_queued_ptr = nullptr;
 	const unsigned char* z = (const unsigned char*)last->ptr + last->size - 6;
-	std::string bytes;
-	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
-		if (libpq == false && (frame_reset_mask & (1ULL << idx)) == 0) continue;
-		const PgSQL_Connection* c = client_myds->myconn;
-		if (reported_known[idx] == false || c->var_hash[idx] == reported_hash[idx] || c->variables[idx].value == nullptr ||
-			!IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx])) continue;
-		const char* name = pgsql_tracked_variables[idx].set_variable_name;
-		if (libpq && PQparameterStatus(myconn->pgsql_conn, name) == NULL) continue;
-		const char* value = c->variables[idx].value;
-		const uint32_t len = 4 + strlen(name) + 1 + strlen(value) + 1;
-		bytes += 'S';
-		for (int s = 24; s >= 0; s -= 8) bytes += (char)((len >> s) & 0xff);
-		bytes.append(name, strlen(name) + 1);
-		bytes.append(value, strlen(value) + 1);
-		note_reported_setting(name, value);
-	}
+	const auto changed = changed_settings(myconn, libpq ? ~0ULL : frame_reset_mask);
 	frame_reset_mask = 0;
 	settings_report_pending = false;
-	if (bytes.empty()) return;
+	if (changed.empty()) return;
+	std::string bytes;
+	for (const auto& [name, value] : changed) {
+		const uint32_t len = 4 + name.size() + 1 + value.size() + 1;
+		bytes += 'S';
+		for (int s = 24; s >= 0; s -= 8) bytes += (char)((len >> s) & 0xff);
+		bytes.append(name.c_str(), name.size() + 1);
+		bytes.append(value.c_str(), value.size() + 1);
+	}
 	const size_t keep = last->size - 6;
 	unsigned char* p = (unsigned char*)l_alloc(last->size + bytes.size());
 	memcpy(p, last->ptr, keep);
@@ -10588,6 +10577,21 @@ void PgSQL_Session::report_settings_at_ready(PgSQL_Connection* myconn) {
 	l_free(last->size, last->ptr);
 	last->ptr = p;
 	last->size += bytes.size();
+}
+
+std::vector<std::pair<std::string, std::string>> PgSQL_Session::changed_settings(PgSQL_Connection* backend, uint64_t mask) {
+	std::vector<std::pair<std::string, std::string>> changed;
+	const PgSQL_Connection* c = client_myds->myconn;
+	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
+		if ((mask & (1ULL << idx)) == 0 || reported_known[idx] == false || c->var_hash[idx] == reported_hash[idx] ||
+			c->variables[idx].value == nullptr || !IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx])) continue;
+		const char* name = pgsql_tracked_variables[idx].set_variable_name;
+		if (backend && backend->get_pg_parameter_status(name) == nullptr) continue;
+		changed.emplace_back(name, c->variables[idx].value);
+		reported_value[idx] = c->variables[idx].value;
+		reported_hash[idx] = c->var_hash[idx];
+	}
+	return changed;
 }
 
 void PgSQL_Session::extq_enter_discard(char status) {

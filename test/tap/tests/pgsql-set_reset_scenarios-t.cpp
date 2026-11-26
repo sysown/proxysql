@@ -23,7 +23,7 @@ static const char* MODE = "";
 
 // Assertions per backend mode.
 static const int B1_CHECKS = 3 * 2 * 2;
-static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 2;
+static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2;
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -180,13 +180,14 @@ static void scenario_q_mid_group(Env& env) {
 }
 
 // Task 7 (D2), Review Focus 1: after a refusal inside an explicit transaction nothing autocommits.
+// Task 8 (D7): ProxySQL ends that transaction itself, so its ROLLBACK reports the TimeZone of BEGIN.
 static void scenario_poisoned_after_refusal(Env& env) {
-	std::string err1 = "?", err2 = "?", commit_tag = "?", rows_on_backend = "?", trace;
+	std::string err1 = "?", err2 = "?", commit_tag = "?", rows_on_backend = "?", commit_tz = "(none)", trace;
 	try {
 		if (!backend_exec("TRUNCATE srt_poison")) throw PgException("cannot truncate srt_poison");
 		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
 		auto p = connect_to(true, LOGIN_OPTS);
-		trace += "[" + fmt(run_frame(*p, { C("BEGIN") }, 1)) + "] ";
+		trace += "[" + fmt(run_frame(*p, { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'") }, 1)) + "] ";
 		trace += "[" + fmt(run_frame(*p, { C("INSERT INTO srt_poison VALUES (1)") }, 2)) + "] ";
 		const Reply r3 = run_frame(*p, { C("RESET TimeZone"), C("SELECT 1") }, 3);
 		const Reply r4 = run_frame(*p, { C("INSERT INTO srt_poison VALUES (2)") }, 4);
@@ -195,6 +196,8 @@ static void scenario_poisoned_after_refusal(Env& env) {
 		err1 = r3.first_error;
 		err2 = r4.first_error;
 		commit_tag = tag_of(r5);
+		for (const auto& prm : r5.params)
+			if (prm.first == "TimeZone") commit_tz = prm.second;
 		p.reset();
 		rows_on_backend = rows_of("srt_poison");
 	} catch (const std::exception& e) {
@@ -202,7 +205,8 @@ static void scenario_poisoned_after_refusal(Env& env) {
 	}
 	ok(err1 == "0A000" && err2 == "25P02", "%s | poisoned: refusal, then 25P02", MODE);
 	ok(commit_tag == "ROLLBACK" && rows_on_backend == "", "%s | poisoned: COMMIT ends as ROLLBACK, nothing committed", MODE);
-	if (err1 != "0A000" || err2 != "25P02" || commit_tag != "ROLLBACK" || rows_on_backend != "")
+	ok(commit_tz == "UTC", "%s | poisoned: that ROLLBACK reports S(TimeZone=UTC), the value at BEGIN", MODE);
+	if (err1 != "0A000" || err2 != "25P02" || commit_tag != "ROLLBACK" || rows_on_backend != "" || commit_tz != "UTC")
 		diag("    rows on the backend '%s': %s", rows_on_backend.c_str(), trace.c_str());
 }
 

@@ -728,6 +728,10 @@ public:
 	unsigned int ready_queued_size = 0;
 	void note_ready_queued(bool ready);
 	void note_reported_setting(const char* name, const char* value);
+	// The reported settings in `mask` whose client copy differs from what the client was last told, as
+	// (name, client copy), each noted as told. Only those `backend` reports (PostgreSQL 16 does not report
+	// search_path); with no backend, those the client was told of.
+	std::vector<std::pair<std::string, std::string>> changed_settings(PgSQL_Connection* backend, uint64_t mask);
 	// A ParameterStatus from the backend, in native mode: false when it must not reach the client.
 	bool relay_backend_parameter_status(const unsigned char* payload, uint32_t len);
 	// At the ReadyForQuery the client is owed, already queued: the ParameterStatus PostgreSQL would send
