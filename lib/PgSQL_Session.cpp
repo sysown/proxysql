@@ -3883,7 +3883,10 @@ handler_again:
 							int may_follow = -1;
 							auto stale_in_frame = [&]() -> int {
 								if (extq_query_ends_group) return 1;   // ProxySQL answers a simple SET itself
-								if (extq_held_unsynced() == false && extq_group_open == false) return 0;
+								// Not extq_group_open: a segment answered here, or released after it only parsed
+								// or described, leaves the group open on no connection, and the next message's
+								// sync is an ordinary one.
+								if (extq_held_unsynced() == false && extq_group_holds_work == false) return 0;
 								if (may_follow < 0) may_follow = extq_may_follow_reset();
 								return may_follow ? 2 : 1;
 							};

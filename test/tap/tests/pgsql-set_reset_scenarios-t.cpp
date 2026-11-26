@@ -23,7 +23,7 @@ static const char* MODE = "";
 
 // Assertions per backend mode.
 static const int B1_CHECKS = 3 * 2 * 2;
-static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 2 + 1 + 1 + 1 + 1 + 1;
+static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 2 + 1 + 1 + 1 + 1 + 1 + 2;
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -308,6 +308,68 @@ static void scenario_untracked_set_locks(Env& env) {
 }
 
 // Task 9 (D8): the Npgsql pool reset gives the login value and does not lock.
+// Task 7 fix round 1 (D2: no reset, nothing refused). A segment the client ends with Flush can leave the
+// group open on no connection: ProxySQL answered it itself (the Parse of a statement already in the
+// global cache), or it only parsed and described and its connection went back to the pool. The next
+// segment's first message then runs on a pooled backend, and a setting that differs there is an ordinary
+// sync, not a stale reset. postgres.js sends Parse, Describe, Flush for every query with an untyped
+// parameter. In the released variant another client uses the one pooled connection in between and puts
+// enable_seqscan back to its default there.
+static void scenario_flush_segment_then_sync(Env& env) {
+	static unsigned int seq = 0;
+	for (const bool released : { false, true }) {
+		std::string why;
+		bool good = false;
+		try {
+			if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
+			const std::string sql = "SELECT " + std::to_string(released ? 4343 : 4242) + " AS srt_flushprobe_" +
+				std::to_string(getpid()) + "_" + std::to_string(++seq);
+			if (released == false) {
+				auto a = connect_to(true, LOGIN_OPTS);
+				a->prepareStatement("srt_fp_a", sql, true);   // into the global statement cache; reads to ReadyForQuery
+			}
+			auto b = connect_to(true, LOGIN_OPTS);
+			const Reply set = run_frame(*b, { Q("SET enable_seqscan TO off") }, 1);
+			b->beginBuffering();
+			b->prepareStatement("srt_fp_b", sql, false);
+			if (released) b->describeStatement("srt_fp_b", false);
+			b->sendFlush();
+			b->endBuffering();
+			// ParseComplete; with the Describe also ParameterDescription and RowDescription. No ReadyForQuery.
+			Reply seg;
+			for (const char want : released ? std::string("1tT") : std::string("1")) {
+				char type = 0;
+				std::vector<uint8_t> buf;
+				b->readMessage(type, buf);
+				add_message(seg, type, buf);
+				if (type != want) throw PgException("first segment: got '" + std::string(1, type) + "' <" + fmt(seg) + ">");
+			}
+			if (released) {
+				auto c = connect_to(true, LOGIN_OPTS);
+				const Reply other = run_frame(*c, { Q("SELECT 1") }, 1);
+				if (!other.first_error.empty()) throw PgException("other client: " + fmt(other));
+			}
+			b->beginBuffering();
+			b->bindStatement("srt_fp_b", "", {});
+			b->describePortal("", false);
+			b->executePortal("", 0, false);
+			b->sendSync();
+			b->endBuffering();
+			const Reply r = read_reply(*b, 1);
+			const Reply sh = run_frame(*b, { C("SHOW enable_seqscan") }, 2);
+			const std::string row = std::string("D(") + (released ? "4343" : "4242") + ")";
+			good = set.first_error.empty() && r.first_error.empty() && r.status == 'I' &&
+				std::find(r.msgs.begin(), r.msgs.end(), row) != r.msgs.end() && shows_values(sh) == std::vector<std::string>{ "off" };
+			why = "segment <" + fmt(seg) + ">, frame <" + fmt(r) + ">, SHOW <" + fmt(sh) + ">";
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		ok(good, "%s | Flush segment %s, then a frame on a pooled backend with another enable_seqscan: synced, not refused",
+			MODE, released ? "that only parsed and described, released" : "answered locally (cached Parse)");
+		if (!good) diag("    %s", why.c_str());
+	}
+}
+
 static void scenario_npgsql_reset_no_lock(Env& env) {
 	int hg = -2;
 	std::string tz = "?", why;
@@ -384,6 +446,7 @@ int main(int, char**) {
 		scenario_long_reset_query(env);
 		scenario_untracked_set_locks(env);
 		scenario_npgsql_reset_no_lock(env);
+		scenario_flush_segment_then_sync(env);
 	}
 
 	backend_exec("DROP TABLE IF EXISTS srt_b1");
