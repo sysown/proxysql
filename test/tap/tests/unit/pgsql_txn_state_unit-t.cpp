@@ -143,7 +143,7 @@ static void test_parser_savepoint() {
 
 	auto r3 = parser.parse("savepoint SP1");
 	ok(r3.type == TxnCmd::Type::SAVEPOINT, "parser: case-insensitive savepoint keyword");
-	ok(r3.savepoint == "SP1", "parser: savepoint name preserves original case");
+	ok(r3.savepoint == "sp1", "parser: unquoted savepoint name folds to lowercase");
 }
 
 // ============================================================
@@ -165,7 +165,7 @@ static void test_parser_rollback_to_savepoint() {
 	// Case insensitive
 	auto r3 = parser.parse("rollback to savepoint SP2");
 	ok(r3.type == TxnCmd::Type::ROLLBACK_TO, "parser: case-insensitive rollback to savepoint");
-	ok(r3.savepoint == "SP2", "parser: savepoint name preserved in rollback to");
+	ok(r3.savepoint == "sp2", "parser: unquoted name folds to lowercase in rollback to");
 }
 
 // ============================================================
@@ -187,7 +187,7 @@ static void test_parser_release_savepoint() {
 	// Case insensitive
 	auto r3 = parser.parse("release savepoint SP2");
 	ok(r3.type == TxnCmd::Type::RELEASE, "parser: case-insensitive release savepoint");
-	ok(r3.savepoint == "SP2", "parser: savepoint name preserved in release");
+	ok(r3.savepoint == "sp2", "parser: unquoted name folds to lowercase in release");
 }
 
 // ============================================================
@@ -468,10 +468,10 @@ static void test_statemgr_savepoint_add() {
 	ok(r2 == true, "statemgr: SAVEPOINT sp2 returns true");
 	ok(mgr->get_savepoint_count() == 2, "statemgr: two savepoints after SAVEPOINT sp2");
 
-	// Duplicate savepoint name should fail
+	// PostgreSQL allows a duplicate name: it is pushed, and the newest one is used
 	bool r3 = mgr->handle_transaction("SAVEPOINT sp1");
-	ok(r3 == false, "statemgr: duplicate SAVEPOINT sp1 returns false");
-	ok(mgr->get_savepoint_count() == 2, "statemgr: still two savepoints after duplicate");
+	ok(r3 == true, "statemgr: duplicate SAVEPOINT sp1 returns true");
+	ok(mgr->get_savepoint_count() == 3, "statemgr: three savepoints after duplicate");
 
 	mgr->handle_transaction("COMMIT");
 	ok(mgr->get_savepoint_count() == 0, "statemgr: zero savepoints after COMMIT");
@@ -520,10 +520,10 @@ static void test_statemgr_rollback_to_savepoint() {
 	mgr->handle_transaction("SAVEPOINT sp3");
 	ok(mgr->get_savepoint_count() == 3, "statemgr: three savepoints before ROLLBACK TO");
 
-	// Rollback to sp2 — this should remove sp2 and sp3 state, keeping sp1
+	// Rollback to sp2 — this removes sp3 and keeps sp2 itself, as PostgreSQL does
 	bool r1 = mgr->handle_transaction("ROLLBACK TO SAVEPOINT sp2");
 	ok(r1 == true, "statemgr: ROLLBACK TO sp2 returns true");
-	ok(mgr->get_savepoint_count() == 1, "statemgr: one savepoint after ROLLBACK TO sp2");
+	ok(mgr->get_savepoint_count() == 2, "statemgr: two savepoints after ROLLBACK TO sp2 (sp2 kept)");
 	ok(mgr->is_in_transaction() == true, "statemgr: still in transaction after ROLLBACK TO");
 
 	// Rollback to non-existent savepoint should fail
@@ -848,6 +848,177 @@ static void test_second_abort_changes_nothing() {
 	destroy_test_session(sess);
 }
 
+// A prepared statement may be named "transaction" (unreserved in PostgreSQL): only a literal after
+// TRANSACTION makes it PREPARE TRANSACTION.
+static void test_prepare_named_transaction_is_not_commit() {
+	PgSQL_TxnCmdParser parser;
+	ok(parser.parse("PREPARE transaction AS SELECT 1").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("PREPARE transaction (int) AS SELECT ?").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("PREPARE transaction(int) AS SELECT ?").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("PREPARE TRANSACTION").type == TxnCmd::Type::UNKNOWN,
+		"parser: a prepared statement named transaction is not PREPARE TRANSACTION");
+}
+
+// ============================================================
+// Savepoints as PostgreSQL's stack (D6)
+// ============================================================
+
+static void test_parser_savepoint_name_forms() {
+	PgSQL_TxnCmdParser parser;
+	ok(parser.parse("SAVEPOINT \"a\"\"B\"").savepoint == "a\"B" &&
+		parser.parse("ROLLBACK TO savepoint").savepoint == "savepoint" &&
+		parser.parse("RELEASE SAVEPOINT").savepoint == "savepoint" &&
+		parser.parse("ROLLBACK TO \"to\"").savepoint == "to" &&
+		parser.parse("RELEASE x; SAVEPOINT y").savepoint == "x" &&
+		parser.parse("SAVEPOINT a--c\n").savepoint == "a" &&
+		parser.parse("SAVEPOINT a/* c /* nested */ */").savepoint == "a",
+		"parser: savepoint names: doubled quote, SAVEPOINT as the name, quoted keyword, statement end, comments");
+}
+
+// a at UTC, a again at New York: the newest a is used, and kept, until RELEASE drops it.
+static void test_savepoint_duplicate_names_newest_wins() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_TIMEZONE, "Asia/Kolkata");
+	mgr->handle_transaction("ROLLBACK TO a");
+	ok(both_are(sess, PGSQL_TIMEZONE, "America/New_York"), "statemgr: ROLLBACK TO a uses the newest a");
+	set_both(sess, PGSQL_TIMEZONE, "Asia/Kolkata");
+	mgr->handle_transaction("ROLLBACK TO a");
+	ok(both_are(sess, PGSQL_TIMEZONE, "America/New_York"), "statemgr: ROLLBACK TO a again finds the same a");
+	mgr->handle_transaction("RELEASE a");
+	mgr->handle_transaction("ROLLBACK TO a");
+	ok(both_are(sess, PGSQL_TIMEZONE, "UTC"), "statemgr: after RELEASE a, ROLLBACK TO a uses the outer a");
+
+	mgr->handle_transaction("COMMIT");
+	destroy_test_session(sess);
+}
+
+static void test_savepoint_rollback_to_keeps_savepoint() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT a");
+	mgr->handle_transaction("SAVEPOINT b");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	ok(mgr->handle_transaction("ROLLBACK TO a") == true && mgr->get_savepoint_count() == 1 &&
+		both_are(sess, PGSQL_TIMEZONE, "UTC"),
+		"statemgr: ROLLBACK TO a restores a, keeps a and drops b");
+	ok(mgr->handle_transaction("ROLLBACK TO b") == false, "statemgr: b is gone after ROLLBACK TO a");
+
+	destroy_test_session(sess);
+}
+
+static void test_savepoint_release_drops_later() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT a");
+	mgr->handle_transaction("SAVEPOINT b");
+	mgr->handle_transaction("SAVEPOINT c");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	ok(mgr->handle_transaction("RELEASE b") == true && mgr->get_savepoint_count() == 1 &&
+		both_are(sess, PGSQL_TIMEZONE, "America/New_York"),
+		"statemgr: RELEASE b drops b and c, keeps a and the values");
+	ok(mgr->handle_transaction("ROLLBACK TO c") == false && mgr->handle_transaction("ROLLBACK TO b") == false &&
+		mgr->handle_transaction("ROLLBACK TO a") == true && both_are(sess, PGSQL_TIMEZONE, "UTC"),
+		"statemgr: after RELEASE b only a is left");
+
+	destroy_test_session(sess);
+}
+
+static void test_savepoint_quoted_name_exact() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT \"Sp\"");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	ok(mgr->handle_transaction("ROLLBACK TO sp") == false && both_are(sess, PGSQL_TIMEZONE, "America/New_York"),
+		"statemgr: quoted \"Sp\" does not match sp");
+	ok(mgr->handle_transaction("ROLLBACK TO \"Sp\"") == true && both_are(sess, PGSQL_TIMEZONE, "UTC"),
+		"statemgr: quoted \"Sp\" matches \"Sp\"");
+
+	destroy_test_session(sess);
+}
+
+static void test_savepoint_unquoted_name_folds() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT Sp");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	ok(mgr->handle_transaction("ROLLBACK TO sp") == true && both_are(sess, PGSQL_TIMEZONE, "UTC"),
+		"statemgr: unquoted Sp matches sp");
+	ok(mgr->handle_transaction("RELEASE \"sp\"") == true && mgr->get_savepoint_count() == 0,
+		"statemgr: unquoted Sp matches quoted \"sp\"");
+
+	destroy_test_session(sess);
+}
+
+// The digest can lowercase names and turn their digits into '?': the names come from the statement's text.
+static void test_savepoint_names_from_raw_text() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT sp?", "SAVEPOINT sp1");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	mgr->handle_transaction("SAVEPOINT sp?", "SAVEPOINT sp2");
+	set_both(sess, PGSQL_TIMEZONE, "Asia/Kolkata");
+	ok(mgr->handle_transaction("ROLLBACK TO sp?", "ROLLBACK TO sp1") == true && mgr->get_savepoint_count() == 1 &&
+		both_are(sess, PGSQL_TIMEZONE, "UTC"),
+		"statemgr: names read from the text, not the digest's sp?");
+
+	mgr->handle_transaction("savepoint \"sp\"", "/* lead */ SAVEPOINT \"Sp\"");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	ok(mgr->handle_transaction("rollback to sp", "ROLLBACK TO sp") == false &&
+		mgr->handle_transaction("rollback to \"sp\"", "-- lead\nROLLBACK /* a */ TO/* b */\"Sp\"/* c */;") == true &&
+		both_are(sess, PGSQL_TIMEZONE, "UTC"),
+		"statemgr: quoted name read from the text past comments, not from a lowercased digest");
+
+	destroy_test_session(sess);
+}
+
+// The abort puts back the newest savepoint's values; ROLLBACK TO keeps that savepoint, so a second
+// error after it puts back the same values, not BEGIN's.
+static void test_abort_after_rollback_to_restores_savepoint() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	mgr->set_aborted(true);
+	mgr->handle_transaction("ROLLBACK TO a");
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"), "statemgr: error, ROLLBACK TO a gives a's value");
+	set_both(sess, PGSQL_TIMEZONE, "Asia/Kolkata");
+	mgr->set_aborted(true);
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"), "statemgr: a second error restores a's value, not BEGIN's");
+	ok(mgr->handle_transaction("ROLLBACK TO a") == true && both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"),
+		"statemgr: ROLLBACK TO a again still finds a");
+	mgr->handle_transaction("COMMIT");
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris") && mgr->is_in_transaction() == false,
+		"statemgr: COMMIT keeps a's value");
+
+	destroy_test_session(sess);
+}
+
 // ============================================================
 // reset_state() with active transaction
 // ============================================================
@@ -928,15 +1099,15 @@ static void test_statemgr_savepoint_case_insensitive() {
 	mgr->handle_transaction("SAVEPOINT MyPoint");
 	ok(mgr->get_savepoint_count() == 1, "statemgr: one savepoint after SAVEPOINT MyPoint");
 
-	// Duplicate with different case should fail (case-insensitive match)
+	// The same name in another case: both fold to mypoint, and a duplicate is pushed
 	bool r = mgr->handle_transaction("SAVEPOINT mypoint");
-	ok(r == false, "statemgr: duplicate savepoint with different case returns false");
-	ok(mgr->get_savepoint_count() == 1, "statemgr: still one savepoint after case-insensitive dup");
+	ok(r == true, "statemgr: savepoint with the same folded name returns true");
+	ok(mgr->get_savepoint_count() == 2, "statemgr: two savepoints after the same folded name");
 
-	// Release with different case should succeed
+	// Release with different case releases the newest one only
 	bool r2 = mgr->handle_transaction("RELEASE SAVEPOINT MYPOINT");
 	ok(r2 == true, "statemgr: RELEASE with different case succeeds");
-	ok(mgr->get_savepoint_count() == 0, "statemgr: zero savepoints after case-insensitive RELEASE");
+	ok(mgr->get_savepoint_count() == 1, "statemgr: one savepoint after case-insensitive RELEASE (newest dropped)");
 
 	mgr->handle_transaction("COMMIT");
 	destroy_test_session(sess);
@@ -1008,7 +1179,7 @@ static void test_current_query_short_truncation_limits() {
 }
 
 int main() {
-	plan(149);
+	plan(168);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -1061,11 +1232,20 @@ int main() {
 	test_abort_restores_savepoint();                // 3
 	test_abort_after_release_restores_begin();      // 1
 	test_second_abort_changes_nothing();            // 1
-	// State manager subtotal: 90
+	test_prepare_named_transaction_is_not_commit(); // 1
+	test_parser_savepoint_name_forms();             // 1
+	test_savepoint_duplicate_names_newest_wins();   // 3
+	test_savepoint_rollback_to_keeps_savepoint();   // 2
+	test_savepoint_release_drops_later();           // 2
+	test_savepoint_quoted_name_exact();             // 2
+	test_savepoint_unquoted_name_folds();           // 2
+	test_savepoint_names_from_raw_text();           // 2
+	test_abort_after_rollback_to_restores_savepoint(); // 4
+	// State manager subtotal: 109
 
 	// --- Processlist query truncation (5 tests) ---
 	test_current_query_short_truncation_limits();   // 5
-	// Grand total: 54 + 90 + 5 = 149
+	// Grand total: 54 + 109 + 5 = 168
 
 	test_cleanup_minimal();
 	return exit_status();

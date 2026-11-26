@@ -196,6 +196,14 @@ void PgSQL_ExplicitTxnStateMgr::rollback(bool rollback_and_chain) {
     implicit = false; // AND CHAIN opens an explicit transaction
 }
 
+// The newest savepoint of that name, as PostgreSQL searches; names are already folded (parser).
+int PgSQL_ExplicitTxnStateMgr::find_savepoint(std::string_view name) const {
+	for (size_t idx = savepoint.size(); idx-- > 0;) {
+		if (savepoint[idx] == name) return idx;
+	}
+	return -1;
+}
+
 bool PgSQL_ExplicitTxnStateMgr::rollback_to_savepoint(std::string_view name) {
 	
     if (transaction_state.empty()) {
@@ -205,16 +213,7 @@ bool PgSQL_ExplicitTxnStateMgr::rollback_to_savepoint(std::string_view name) {
     
     assert(session->client_myds && session->client_myds->myconn);
 
-    int tran_state_idx = -1;
-
-    for (size_t idx = 0; idx < savepoint.size(); idx++) {
-		if (savepoint[idx].size() == name.size() && 
-            strncasecmp(savepoint[idx].c_str(), name.data(), name.size()) == 0) {
-            tran_state_idx = idx;
-			break;
-		}
-    }
-
+    const int tran_state_idx = find_savepoint(name);
 	if (tran_state_idx == -1) {
         proxy_warning("Savepoint '%s' not found.\n", name.data());
 		return false;
@@ -225,11 +224,12 @@ bool PgSQL_ExplicitTxnStateMgr::rollback_to_savepoint(std::string_view name) {
 	// The copies can differ while a connection reset is put off; see restore_snapshot().
 	restore_snapshot(transaction_state[tran_state_idx+1]);
 
-    for (size_t idx = tran_state_idx + 1; idx < transaction_state.size(); idx++) {
+	// PostgreSQL keeps the savepoint rolled back to (a new one of the same name, at the same values).
+    for (size_t idx = tran_state_idx + 2; idx < transaction_state.size(); idx++) {
         reset_variable_snapshot(transaction_state[idx]);
     }
-	transaction_state.resize(tran_state_idx + 1);
-	savepoint.resize(tran_state_idx);
+	transaction_state.resize(tran_state_idx + 2);
+	savepoint.resize(tran_state_idx + 1);
 
     return true;
 }
@@ -243,16 +243,7 @@ bool PgSQL_ExplicitTxnStateMgr::release_savepoint(std::string_view name) {
 
     assert(session->client_myds && session->client_myds->myconn);
 
-    int tran_state_idx = -1;
-
-    for (size_t idx = 0; idx < savepoint.size(); idx++) {
-        if (savepoint[idx].size() == name.size() && 
-            strncasecmp(savepoint[idx].c_str(), name.data(), name.size()) == 0) {
-            tran_state_idx = idx;
-            break;
-        }
-    }
-
+    const int tran_state_idx = find_savepoint(name);
     if (tran_state_idx == -1) {
         proxy_warning("SAVEPOINT '%s' not found.\n", name.data());
         return false;
@@ -276,12 +267,7 @@ bool PgSQL_ExplicitTxnStateMgr::add_savepoint(std::string_view name) {
 
     assert(session->client_myds && session->client_myds->myconn);
 
-    auto it = std::find_if(savepoint.begin(), savepoint.end(), [name](std::string_view sp) {
-        return sp.size() == name.size() &&
-            strncasecmp(sp.data(), name.data(), name.size()) == 0;
-        });
-    if (it != savepoint.end()) return false;
-
+    // A name already in use is pushed again, as PostgreSQL does: the newest one is found first.
     PgSQL_Variable_Snapshot var_snapshot{};
 
 	for (int idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
@@ -324,7 +310,7 @@ void PgSQL_ExplicitTxnStateMgr::fill_internal_session(nlohmann::json& j) {
     }
 }
 
-bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input) {
+bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input, std::string_view raw) {
 	TxnCmd cmd = tx_parser.parse(input);
     switch (cmd.type) {
     case TxnCmd::BEGIN:
@@ -340,10 +326,17 @@ bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input) {
         rollback(true);
         break;
     case TxnCmd::SAVEPOINT:
-        return add_savepoint(cmd.savepoint);
     case TxnCmd::RELEASE:
-        return release_savepoint(cmd.savepoint);
     case TxnCmd::ROLLBACK_TO:
+        if (raw.empty() == false) {
+            // The name as written. NUL-terminated copy (the text may not be), past leading comments.
+            const std::string text(raw);
+            const char* stmt = pgsql_stmt_skip_lead(text.c_str(), NULL);
+            TxnCmd from_text = stmt ? tx_parser.parse(stmt) : TxnCmd{};
+            if (from_text.type == cmd.type) cmd.savepoint = std::move(from_text.savepoint);
+        }
+        if (cmd.type == TxnCmd::SAVEPOINT) return add_savepoint(cmd.savepoint);
+        if (cmd.type == TxnCmd::RELEASE) return release_savepoint(cmd.savepoint);
         aborted = false; // it reached here because the backend ran it: no longer aborted
         return rollback_to_savepoint(cmd.savepoint);
 	default:
@@ -443,6 +436,40 @@ void PgSQL_ExplicitTxnStateMgr::sync_with_backend(bool backend_in_txn, char ende
 	}
 }
 
+// Index just past the comment at i: "--" to the end of the line, or "/*" nested as PostgreSQL reads it.
+static size_t skip_comment(std::string_view s, size_t i) {
+	if (s[i] == '-') {
+		const size_t nl = s.find('\n', i);
+		return nl == std::string_view::npos ? s.size() : nl;
+	}
+	int depth = 0;
+	while (i + 1 < s.size()) {
+		if (s[i] == '/' && s[i + 1] == '*') { depth++; i += 2; }
+		else if (s[i] == '*' && s[i + 1] == '/') { i += 2; if (--depth == 0) return i; }
+		else i++;
+	}
+	return s.size();
+}
+
+// A savepoint name as PostgreSQL resolves it: quoted is exact (a doubled quote is one), unquoted folds
+// to lowercase. Then names compare exactly.
+// shortcut: no U&"..." escapes and no NAMEDATALEN (63-byte) cut; both need PostgreSQL's own rules.
+static std::string savepoint_name(std::string_view tok) {
+	std::string name;
+	if (tok.empty() == false && tok[0] == '"') {
+		tok.remove_prefix(1);
+		if (tok.empty() == false && tok.back() == '"') tok.remove_suffix(1);
+		for (size_t i = 0; i < tok.size(); i++) {
+			name += tok[i];
+			if (tok[i] == '"' && i + 1 < tok.size() && tok[i + 1] == '"') i++;
+		}
+	} else {
+		name.assign(tok);
+		for (char& c : name) if (c >= 'A' && c <= 'Z') c += 32;
+	}
+	return name;
+}
+
 TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
     TxnCmd cmd;
 
@@ -505,7 +532,11 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
             while (s < input.size() && fast_isspace(input[s])) s++;
             size_t e = s;
             while (e < input.size() && fast_isspace(input[e]) == false && input[e] != ';' && input[e] != '\'') e++;
-            if (iequals(input.substr(s, e - s), "transaction")) cmd.type = TxnCmd::COMMIT;
+            if (iequals(input.substr(s, e - s), "transaction")) {
+                // Only with a literal (a digest's '?') after it: else it is a statement named "transaction".
+                while (e < input.size() && fast_isspace(input[e])) e++;
+                if (e < input.size() && (input[e] == '\'' || input[e] == '?')) cmd.type = TxnCmd::COMMIT;
+            }
             return cmd;
         }
     } else if (iequals(first_word, "rollback") || iequals(first_word, "abort")) {
@@ -539,21 +570,35 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
         const char c = at_end ? 0 : input[i];
 
         if (in_quote) {
+            // A doubled quote is one quote inside the quoted text.
+            if (c == quote_char && i + 1 < input.size() && input[i + 1] == quote_char) {
+                i++;
+                continue;
+            }
             if (c == quote_char || at_end) {
-                tokens.emplace_back(input.substr(start + 1, i - start - 1));
+                // Quotes kept: a quoted name is exact and never a keyword (savepoint_name()).
+                tokens.emplace_back(input.substr(start, i + 1 - start));
                 in_quote = false;
                 start = i + 1;
             }
             continue;
         }
 
+        const char next = i + 1 < input.size() ? input[i + 1] : 0;
         if (c == '"' || c == '\'') {
             in_quote = true;
             quote_char = c;
             start = i;
         }
+        else if ((c == '/' && next == '*') || (c == '-' && next == '-')) {
+            // The statement's own text can hold comments anywhere.
+            if (start < i) tokens.emplace_back(input.substr(start, i - start));
+            i = skip_comment(input, i) - 1;
+            start = i + 1;
+        }
         else if (fast_isspace(c) || c == ';' || at_end) {
             if (start < i) tokens.emplace_back(input.substr(start, i - start));
+            if (c == ';') break; // the statement ends here
             start = i + 1;
         }
     }
@@ -586,8 +631,10 @@ TxnCmd PgSQL_TxnCmdParser::parse_rollback(size_t& pos) noexcept {
 
     if (pos < tokens.size() && iequals(tokens[pos], "to")) {
         cmd.type = TxnCmd::ROLLBACK_TO;
-        if (++pos < tokens.size() && iequals(tokens[pos], "savepoint")) pos++;
-        if (pos < tokens.size()) cmd.savepoint = tokens[pos++];
+        pos++;
+        // SAVEPOINT is a keyword only before a name: alone it is the name.
+        if (pos + 1 < tokens.size() && iequals(tokens[pos], "savepoint")) pos++;
+        if (pos < tokens.size()) cmd.savepoint = savepoint_name(tokens[pos++]);
     } else if (pos < tokens.size() && iequals(tokens[pos], "and")) {
         if (++pos < tokens.size() && iequals(tokens[pos], "chain")) {
             cmd.type = TxnCmd::ROLLBACK_AND_CHAIN;
@@ -599,14 +646,14 @@ TxnCmd PgSQL_TxnCmdParser::parse_rollback(size_t& pos) noexcept {
 
 TxnCmd PgSQL_TxnCmdParser::parse_savepoint(size_t& pos) noexcept {
     TxnCmd cmd{ TxnCmd::SAVEPOINT };
-    if (pos < tokens.size()) cmd.savepoint = tokens[pos++];
+    if (pos < tokens.size()) cmd.savepoint = savepoint_name(tokens[pos++]);
     return cmd;
 }
 
 TxnCmd PgSQL_TxnCmdParser::parse_release(size_t& pos) noexcept {
     TxnCmd cmd{ TxnCmd::RELEASE };
-    if (pos < tokens.size() && iequals(tokens[pos], "savepoint")) pos++;
-    if (pos < tokens.size()) cmd.savepoint = tokens[pos++];
+    if (pos + 1 < tokens.size() && iequals(tokens[pos], "savepoint")) pos++;
+    if (pos < tokens.size()) cmd.savepoint = savepoint_name(tokens[pos++]);
     return cmd;
 }
 

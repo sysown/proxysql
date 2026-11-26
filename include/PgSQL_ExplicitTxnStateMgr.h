@@ -100,7 +100,9 @@ public:
 	PgSQL_ExplicitTxnStateMgr(PgSQL_Session* sess);
 	~PgSQL_ExplicitTxnStateMgr();
 
-    bool handle_transaction(std::string_view input);
+    // input: the statement's digest. raw: its own text, which savepoint names are read from (a digest
+    // can lowercase them or turn their digits into '?'); empty to read them from input.
+    bool handle_transaction(std::string_view input, std::string_view raw = {});
 	int get_savepoint_count() const { return savepoint.size(); }
     // An explicit transaction: BEGIN seen, or the backend reported one. Not the implicit snapshot.
     bool is_in_transaction() const { return !transaction_state.empty() && implicit == false; }
@@ -171,6 +173,7 @@ private:
     bool add_savepoint(std::string_view name);
     bool rollback_to_savepoint(std::string_view name);
     bool release_savepoint(std::string_view name);
+    int find_savepoint(std::string_view name) const;
 
 	static void reset_variable_snapshot(PgSQL_Variable_Snapshot& var_snapshot) noexcept;
 };

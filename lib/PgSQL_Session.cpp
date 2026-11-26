@@ -6957,10 +6957,15 @@ void PgSQL_Session::handle_transaction_state() {
 		case PROCESSING_STMT_EXECUTE:
 		case PROCESSING_QUERY: {
 			const char* digest_text = nullptr;
+			std::string_view raw; // the statement's own text: savepoint names are read from it
 			std::string query_holder;
 			std::unique_ptr<char, decltype(&free)> aux_digest(nullptr, &free);
 			if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.extended_query_info.stmt_info) {
 				digest_text = CurrentQuery.extended_query_info.stmt_info->digest_text;
+				if (CurrentQuery.extended_query_info.stmt_info->query) {
+					raw = std::string_view(CurrentQuery.extended_query_info.stmt_info->query,
+						CurrentQuery.extended_query_info.stmt_info->query_length);
+				}
 				if (!digest_text && CurrentQuery.extended_query_info.stmt_info->query) {
 					query_holder.assign(CurrentQuery.extended_query_info.stmt_info->query,
 						CurrentQuery.extended_query_info.stmt_info->query_length);
@@ -6969,6 +6974,9 @@ void PgSQL_Session::handle_transaction_state() {
 				}
 			} else {
 				digest_text = CurrentQuery.get_digest_text();
+				if (CurrentQuery.QueryPointer) {
+					raw = std::string_view((const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
+				}
 				if (!digest_text && CurrentQuery.QueryPointer && CurrentQuery.QueryLength > 0) {
 					query_holder.assign((const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
 					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str()));
@@ -6976,7 +6984,7 @@ void PgSQL_Session::handle_transaction_state() {
 				}
 			}
 			if (!digest_text) return;
-			transaction_state_manager->handle_transaction(digest_text);
+			transaction_state_manager->handle_transaction(digest_text, raw);
 		}
 		break;
 		default:
