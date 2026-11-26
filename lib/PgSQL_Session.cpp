@@ -1325,10 +1325,35 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 	}
 	// if we reach here, the username is the same
 	if (myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn)) {
+		// A non-critical setting the backend has and the client does not is unset with
+		// 'SET x TO DEFAULT' (update_server_variable()). That is exact: non-critical settings are
+		// never startup options, so DEFAULT is the value the client should have. Resetting the
+		// connection instead would roll back the client's open transaction.
+		for (int idx = PGSQL_NAME_LAST_LOW_WM + 1; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
+			if (myds->myconn->var_hash[idx] == 0 || client_myds->myconn->var_hash[idx] != 0) continue;
+			if (myds->myconn->var_absent[idx]) {
+				// The backend has no such setting (its SET failed with 42704): nothing to unset.
+				pgsql_variables.server_reset_value(this, idx, true);
+				continue;
+			}
+			if (extq_held_unsynced()) {
+				// No SET can go to a backend holding unsynced extended-query work, and the pipeline
+				// shortcut of the variable sync would record the unset without sending it. This ends
+				// the request: handler_again then finds WAITING_CLIENT_DATA.
+				extq_refuse_query_variable_sync(myds);
+				return true;
+			}
+			changing_variable_idx = (enum pgsql_variable_name)idx;
+			previous_status.push(status);
+			NEXT_IMMEDIATE_NEW(pgsql_tracked_variables[idx].status);
+		}
+		if (myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn) == false) {
+			return false;
+		}
 		// if we reach here, even if the username is the same,
 		// the backend connection has some session variable set
-		// that the client never asked for
-		// because we can't unset variables, we will reset the connection
+		// that the client never asked for, and the loop above cannot unset it
+		// (a critical one): we will reset the connection
 		// 
 		// Sets the previous status of the PgSQL session according to the current status.
 		set_previous_status_mode3();
@@ -10268,11 +10293,16 @@ void PgSQL_Session::extq_group_end() {
 
 // The SET that syncs the variable would end the group's transaction before the Query, committing work
 // PostgreSQL rolls back if the Query fails. The Query is refused, and the connection dropped, which rolls
-// that work back.
+// that work back. A message of a frame is refused the same way (an unset, see
+// handler_again___verify_backend_user_db()), and the rest of its frame with it.
 void PgSQL_Session::extq_refuse_query_variable_sync(PgSQL_Data_Stream* myds) {
 	const char txn_state = txn_state_for_local_error(true);
+	// A part the client ended with Flush gets its ReadyForQuery at the client's Sync.
+	const bool send_ready_packet = extq_flush_segment == false;
 	myds->destroy_MySQL_Connection_From_Pool(false);
-	client_myds->myprot.generate_error_packet(true, true, "Tracked variables out of sync inside an extended-query group",
+	// Left queued, the rest of the frame would run ahead of the client's next one.
+	reset_extended_query_frame();
+	client_myds->myprot.generate_error_packet(true, send_ready_packet, "Tracked variables out of sync inside an extended-query group",
 		PGSQL_ERROR_CODES::ERRCODE_FEATURE_NOT_SUPPORTED, false, true, NULL, txn_state);
 	RequestEnd(myds, true);
 }

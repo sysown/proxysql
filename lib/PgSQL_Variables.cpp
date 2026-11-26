@@ -289,6 +289,13 @@ bool update_server_variable(PgSQL_Session* session, int idx, int &_rc) {
 	bool ret = false;
 
 	const char* value = pgsql_variables.client_get_value(session, idx);
+	if (value == NULL) {
+		// The client has no value: handler_again___verify_backend_user_db() unsets the setting.
+		// Like a value, the backend copy changes before the SET runs; a failing SET drops the
+		// connection, or (42704) marks the setting absent.
+		pgsql_variables.server_reset_value(session, idx, true);
+		return session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, "DEFAULT", true, false);
+	}
 	pgsql_variables.server_set_value(session, idx, value, true);
 	ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, value, no_quote, st);
 	return ret;
