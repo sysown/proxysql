@@ -690,20 +690,6 @@ handler_again:
 							bytes_recv += query_result->add_command_completion(result.get());
 							break;
 						}
-						if (fetch_result_end_st == ASYNC_STMT_EXECUTE_END && myds->sess->extq_pending_var.idx >= 0) {
-							// libpq keeps the backend's ParameterStatus to itself, and a client may depend on it
-							// (pgjdbc reads standard_conforming_strings from it alone). The one an extended SET
-							// owes goes after its CommandComplete, for a value that changes and only for a
-							// setting this backend reports (PostgreSQL 16 does not report search_path).
-							const PgSQL_Pending_Var& pv = myds->sess->extq_pending_var;
-							const char* name = pgsql_tracked_variables[pv.idx].set_variable_name;
-							const char* current = pgsql_variables.client_get_value(myds->sess, pv.idx);
-							if (pv.unset == false && IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[pv.idx]) &&
-								PQparameterStatus(pgsql_conn, name) != NULL && (current == NULL || pv.value != current)) {
-								const std::string payload = std::string(name) + '\0' + pv.value + '\0';
-								bytes_recv += query_result->add_native_backend_message('S', (const unsigned char*)payload.data(), payload.size());
-							}
-						}
 						update_bytes_recv(bytes_recv);
 					}
 					NEXT_IMMEDIATE(ASYNC_USE_RESULT_CONT);
@@ -3561,7 +3547,7 @@ unsigned int PgSQL_Connection::add_local_replies(const std::string& bytes) {
 	while (off + 5 <= bytes.size()) {
 		const unsigned char* p = (const unsigned char*)bytes.data() + off;
 		const uint32_t len = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 8) | (uint32_t)p[4];
-		n += query_result->add_native_backend_message((char)p[0], p + 5, len - 4);
+		n += query_result->add_native_backend_message((char)p[0], p + 5, len - 4, true);
 		off += 1 + len;
 	}
 	return n;

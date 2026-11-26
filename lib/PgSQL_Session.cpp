@@ -1206,6 +1206,7 @@ int PgSQL_Session::handler_again___status_RESYNCHRONIZING_CONNECTION() {
 				return 0;
 			}
 			sync_txn_tracker_with_backend(myconn, false);
+			report_settings_at_ready(myconn);
 			// The client's Sync is answered: its group is over.
 			extq_group_end();
 		}
@@ -3364,6 +3365,7 @@ void PgSQL_Session::handler_minus1_HandleBackendConnection(PgSQL_Data_Stream* my
 				transaction_state_manager->resolve_implicit(true);
 				transaction_state_manager->reset_state();
 			}
+			report_settings_at_ready(myconn);
 			if (myconn->is_pipeline_active() == true) {
 				create_new_session_and_reset_connection(myds);
 			} else {
@@ -3377,6 +3379,7 @@ void PgSQL_Session::handler_minus1_HandleBackendConnection(PgSQL_Data_Stream* my
 			// Still there when the backend's status could not be read (mid-batch): the error
 			// rolled the frame's implicit transaction back all the same.
 			if (transaction_state_manager) transaction_state_manager->resolve_implicit(true);
+			report_settings_at_ready(myconn);
 			myconn->async_state_machine = ASYNC_IDLE;
 			myds->DSS = STATE_MARIADB_GENERIC;
 		}
@@ -4305,6 +4308,9 @@ handler_again:
 				// (#6417). Only at a true cycle boundary: mid-batch the status predates
 				// the batch.
 				sync_txn_tracker_with_backend(myconn, has_pending_messages || group_continues);
+				if (has_pending_messages == false && group_continues == false) {
+					report_settings_at_ready(myconn);
+				}
 				// Pin the backend while named portals are open (same intent as the
 				// active-transaction sticky pin) so a later Execute/Describe/Close of a
 				// named portal routes to the connection that holds it. Kept SEPARATE from
@@ -5467,8 +5473,8 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		if (extended_query_phase != EXTQ_PHASE_IDLE) {
 			// The SET goes to the backend as the only SET: the value is pending until its Execute
 			// succeeds (extq_apply_pending_var()), so the variable sync sends nothing for it. The
-			// ParameterStatus is the backend's own in native mode; libpq swallows it, so the
-			// libpq result adds one after the CommandComplete.
+			// ParameterStatus is the backend's own in native mode; libpq swallows it, so ProxySQL
+			// writes it before the frame's ReadyForQuery (report_settings_at_ready()).
 			return PgSQL_Local_Reply::NONE;
 		}
 
@@ -10234,6 +10240,7 @@ int PgSQL_Session::extq_unit_done(PgSQL_Data_Stream* myds) {
 	// the one-message-at-a-time path does. Without it COMMIT AND CHAIN leaves the tracker saying
 	// no transaction, and a later DISCARD ALL is refused with the wrong error (#6417).
 	sync_txn_tracker_with_backend(myconn, false, backend_error);
+	report_settings_at_ready(myconn);
 	// At 'I' the backend has destroyed every portal; otherwise an open one pins the connection.
 	const bool clear_portals = myconn->last_ready_for_query_status() == 'I';
 	const bool sticky = !clear_portals && named_portals.empty() == false;
@@ -10474,6 +10481,80 @@ void PgSQL_Session::extq_apply_pending_var() {
 
 void PgSQL_Session::extq_drop_pending_var() {
 	extq_pending_var.idx = -1;
+}
+
+// The reported setting PostgreSQL names `name`, or -1.
+static int reported_setting_idx(const char* name) {
+	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
+		if (IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx]) &&
+			strcasecmp(pgsql_tracked_variables[idx].set_variable_name, name) == 0) {
+			return idx;
+		}
+	}
+	return -1;
+}
+
+void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
+	const int idx = reported_setting_idx(name);
+	if (idx < 0 || value == nullptr) return;
+	reported_value[idx] = value;
+	reported_known[idx] = true;
+	reported_hash[idx] = SpookyHash::Hash32(value, strlen(value), 10);
+}
+
+bool PgSQL_Session::relay_backend_parameter_status(const unsigned char* payload, uint32_t len) {
+	const char* name = (const char*)payload;
+	const size_t name_len = strnlen(name, len);
+	if (name_len + 1 >= len) return true;   // malformed: forwarded as it is
+	const int idx = reported_setting_idx(name);
+	if (idx < 0) return true;
+	if (frame_reset_mask & (1ULL << idx)) return false;
+	const char* value = name + name_len + 1;
+	note_reported_setting(name, std::string(value, strnlen(value, len - name_len - 1)).c_str());
+	return true;
+}
+
+// The ParameterStatus PostgreSQL sends with a ReadyForQuery: one for each reported setting whose value
+// changed since the client was last told. That value is the client copy, once the frame's boundary has
+// put back what the frame undid. Native mode: the backend reports its own, except for the settings a
+// reset covered this frame, which it reports with its start value (dropped as they arrive). libpq keeps
+// every one to itself; only those it says the backend reports are written (PostgreSQL 16 does not
+// report search_path). They go in before the ReadyForQuery already queued for the client; without one
+// they wait for the next.
+void PgSQL_Session::report_settings_at_ready(PgSQL_Connection* myconn) {
+	const bool libpq = myconn && myconn->native_mode == false && myconn->pgsql_conn;
+	if (libpq == false && frame_reset_mask == 0) return;
+	PtrSizeArray* out = client_myds->PSarrayOUT;
+	PtrSize_t* last = out->len ? out->index(out->len - 1) : nullptr;
+	const unsigned char* z = last && last->size >= 6 ? (const unsigned char*)last->ptr + last->size - 6 : nullptr;
+	if (z == nullptr || z[0] != 'Z' || z[1] != 0 || z[2] != 0 || z[3] != 0 || z[4] != 5 ||
+		(z[5] != 'I' && z[5] != 'T' && z[5] != 'E')) return;
+	std::string bytes;
+	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
+		if (libpq == false && (frame_reset_mask & (1ULL << idx)) == 0) continue;
+		const PgSQL_Connection* c = client_myds->myconn;
+		if (reported_known[idx] == false || c->var_hash[idx] == reported_hash[idx] || c->variables[idx].value == nullptr ||
+			!IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx])) continue;
+		const char* name = pgsql_tracked_variables[idx].set_variable_name;
+		if (libpq && PQparameterStatus(myconn->pgsql_conn, name) == NULL) continue;
+		const char* value = c->variables[idx].value;
+		const uint32_t len = 4 + strlen(name) + 1 + strlen(value) + 1;
+		bytes += 'S';
+		for (int s = 24; s >= 0; s -= 8) bytes += (char)((len >> s) & 0xff);
+		bytes.append(name, strlen(name) + 1);
+		bytes.append(value, strlen(value) + 1);
+		note_reported_setting(name, value);
+	}
+	frame_reset_mask = 0;
+	if (bytes.empty()) return;
+	const size_t keep = last->size - 6;
+	unsigned char* p = (unsigned char*)l_alloc(last->size + bytes.size());
+	memcpy(p, last->ptr, keep);
+	memcpy(p + keep, bytes.data(), bytes.size());
+	memcpy(p + keep + bytes.size(), z, 6);
+	l_free(last->size, last->ptr);
+	last->ptr = p;
+	last->size += bytes.size();
 }
 
 void PgSQL_Session::extq_enter_discard(char status) {

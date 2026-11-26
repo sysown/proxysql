@@ -512,7 +512,8 @@ public:
 	 *
 	 * @return The number of bytes appended to the query result.
 	 */
-	unsigned int add_native_backend_message(char type, const unsigned char* payload, uint32_t payload_len);
+	// local: one of ProxySQL's own replies, not the backend's.
+	unsigned int add_native_backend_message(char type, const unsigned char* payload, uint32_t payload_len, bool local = false);
 	// Validated contiguous DataRows including their original wire headers.
 	unsigned int add_native_data_rows(const unsigned char* wire, unsigned int size, unsigned int rows);
 

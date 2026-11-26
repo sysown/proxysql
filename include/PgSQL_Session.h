@@ -709,8 +709,20 @@ public:
 	// After a reset that left the copies different, the rest of the frame may only carry another reset
 	// form, a Close, a Flush or its Sync: whether the message being sent is one (D2's strict rule).
 	bool extq_may_follow_reset();
-	// The settings a reset covered in the current frame.
+	// The last value the client was told for each reported setting, by a ParameterStatus ProxySQL
+	// forwarded or wrote, at login included.
+	std::string reported_value[PGSQL_NAME_LAST_LOW_WM];
+	bool reported_known[PGSQL_NAME_LAST_LOW_WM] = {};
+	uint32_t reported_hash[PGSQL_NAME_LAST_LOW_WM] = {};   // of reported_value, as var_hash is
+	// The settings a reset covered in the current frame: the backend's ParameterStatus for them carries
+	// its start value, so it is dropped and ProxySQL reports the client copy at the frame's ReadyForQuery.
 	uint64_t frame_reset_mask = 0;
+	void note_reported_setting(const char* name, const char* value);
+	// A ParameterStatus from the backend, in native mode: false when it must not reach the client.
+	bool relay_backend_parameter_status(const unsigned char* payload, uint32_t len);
+	// At the ReadyForQuery the client is owed, already queued: the ParameterStatus PostgreSQL would send
+	// before it. See the definition.
+	void report_settings_at_ready(PgSQL_Connection* myconn);
 	// On the Execute's success (rc 0), before handle_transaction_state(): both copies take the value.
 	void extq_apply_pending_var();
 	// The Execute failed, or the backend skipped it: nothing changes.

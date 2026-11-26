@@ -1677,8 +1677,10 @@ bool PgSQL_Protocol::welcome_client() {
 			continue;
 
 		const char* val = pgsql_variables.client_get_value(sess, idx);
-		if (val)
+		if (val) {
 			pgpkt.write_ParameterStatus(pgsql_tracked_variables[idx].set_variable_name, val);
+			sess->note_reported_setting(pgsql_tracked_variables[idx].set_variable_name, val);
+		}
 	}
 
 	if (pgsql_thread___server_version)
@@ -1998,6 +2000,7 @@ bool PgSQL_Protocol::generate_ok_packet(bool send, bool ready, const char* msg, 
 		pgpkt.put_uint32(4 + param_name.length() + 1 + param_value.length() + 1);
 		pgpkt.put_string(param_name.c_str());
 		pgpkt.put_string(param_value.c_str());
+		if (sess) sess->note_reported_setting(param_name.c_str(), param_value.c_str());
 	}
 
 	// Write ReadyForQuery
@@ -2989,7 +2992,13 @@ unsigned int PgSQL_Query_Result::add_native_data_rows(const unsigned char* wire,
 	return size;
 }
 
-unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const unsigned char* payload, uint32_t payload_len) {
+unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const unsigned char* payload, uint32_t payload_len, bool local) {
+	if (type == 'S' && local == false && conn && conn->myds && conn->myds->sess &&
+		conn->myds->sess->relay_backend_parameter_status(payload, payload_len) == false) {
+		// A reset's: the backend's start value. The session reports the client's own at ReadyForQuery.
+		conn->native_track_parameter_status(payload, payload_len);
+		return 0;
+	}
 	// Reconstruct the raw client-wire message: type(1) + be32 length(4) + payload.
 	// The length field is (payload_len + 4) per the PostgreSQL wire protocol (it
 	// counts itself but not the type byte).
