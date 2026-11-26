@@ -2563,8 +2563,8 @@ __implicit_flush:
 								// holding the word is digested in full for this check. Leading
 								// comments are skipped: the digest keeps them with
 								// query_digests_keep_comment.
-								CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(), query_ptr,
-									simple_query_scan_targets(CurrentQuery.get_digest_text()));
+								const char* digest = CurrentQuery.get_digest_text();
+								CurrentQuery.scan_found = session_query_scan(this, digest, query_ptr, simple_query_scan_targets(digest));
 								listen_pending = (CurrentQuery.scan_found & PGSQL_SCAN_LISTEN) != 0;
 								if (listen_pending && listen_can_be_supported() == false) {
 									listen_pending = false;
@@ -5070,8 +5070,9 @@ void PgSQL_Session::handler_WCD_SS_MCQ_qpo_QueryRewrite(PtrSize_t* pkt) {
 		CurrentQuery.query_parser_free();
 		CurrentQuery.begin(reinterpret_cast<unsigned char*>(pkt->ptr), pkt->size, true);
 		// begin() clears the scan: without it a rewritten set_config() goes untracked.
-		CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(),
-			reinterpret_cast<const char*>(CurrentQuery.QueryPointer), simple_query_scan_targets(CurrentQuery.get_digest_text()));
+		const char* digest = CurrentQuery.get_digest_text();
+		CurrentQuery.scan_found = session_query_scan(this, digest,
+			reinterpret_cast<const char*>(CurrentQuery.QueryPointer), simple_query_scan_targets(digest));
 
 		delete qpo->new_query;
 		stop_timer(begint);
@@ -10727,8 +10728,9 @@ void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 // reset covered this frame. libpq writes any changed client copy, and the copy can change after the result is
 // moved (extq_apply_pending_var(), the tracker's restores at the boundary), so a pending change or a snapshot
 // to restore also counts. A new setter of settings_report_pending that runs after the transfer must be
-// covered here, or its report waits for the next ReadyForQuery.
-bool PgSQL_Session::ready_may_get_settings(const PgSQL_Connection* backend) const {
+// covered here, or its report waits for the next ReadyForQuery. Inline: every caller is in this file, and as a
+// call it costs more than its tests.
+inline bool PgSQL_Session::ready_may_get_settings(const PgSQL_Connection* backend) const {
 	if (backend->native_mode) return frame_reset_mask != 0;
 	return settings_report_pending || extq_pending_var.idx >= 0 || multi_query.stmts.empty() == false ||
 		(transaction_state_manager && transaction_state_manager->has_snapshot());
@@ -10763,10 +10765,8 @@ bool PgSQL_Session::relay_backend_parameter_status(const unsigned char* payload,
 // reset covered this frame, which it reports with its start value (dropped as they arrive). libpq keeps
 // every one to itself. In both modes only the settings the backend reports are written (PostgreSQL 16
 // does not report search_path). They go in before the ReadyForQuery already queued for the client;
-// without one they wait for the next.
-void PgSQL_Session::report_settings_at_ready(PgSQL_Connection* myconn) {
-	// Ordinary statements stop here: no client copy changed since the last ReadyForQuery.
-	if (settings_report_pending == false) return;
+// without one they wait for the next. Called by report_settings_at_ready() only when settings_report_pending.
+void PgSQL_Session::report_pending_settings(PgSQL_Connection* myconn) {
 	const bool libpq = myconn && myconn->native_mode == false && myconn->pgsql_conn;
 	if (libpq == false && frame_reset_mask == 0) {
 		settings_report_pending = false;   // native: the backend reported every change itself

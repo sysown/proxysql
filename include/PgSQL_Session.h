@@ -762,7 +762,7 @@ public:
 	const void* ready_queued_ptr = nullptr;
 	unsigned int ready_queued_size = 0;
 	void note_ready_queued(bool ready);
-	bool ready_may_get_settings(const PgSQL_Connection* backend) const;
+	inline bool ready_may_get_settings(const PgSQL_Connection* backend) const;   // defined in PgSQL_Session.cpp, its only user
 	void note_reported_setting(const char* name, const char* value);
 	// The reported settings in `mask` whose client copy differs from what the client was last told, as
 	// (name, client copy), each noted as told. Only those `backend` reports (PostgreSQL 16 does not report
@@ -771,8 +771,11 @@ public:
 	// A ParameterStatus from the backend, in native mode: false when it must not reach the client.
 	bool relay_backend_parameter_status(const unsigned char* payload, uint32_t len);
 	// At the ReadyForQuery the client is owed, already queued: the ParameterStatus PostgreSQL would send
-	// before it. See the definition.
-	void report_settings_at_ready(PgSQL_Connection* myconn);
+	// before it. Ordinary statements stop at this test (no client copy changed since the last
+	// ReadyForQuery); inline, as the out-of-line body runs its prologue before any test.
+	void report_settings_at_ready(PgSQL_Connection* myconn) { if (settings_report_pending) report_pending_settings(myconn); }
+	// See the definition.
+	void report_pending_settings(PgSQL_Connection* myconn);
 	// On the Execute's success (rc 0), before handle_transaction_state(): both copies take the value.
 	void extq_apply_pending_var();
 	// The Execute failed, or the backend skipped it: nothing changes.
