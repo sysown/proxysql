@@ -3229,11 +3229,9 @@ bool PgSQL_Session::handler_minus1_ClientLibraryError(PgSQL_Data_Stream* myds) {
 	if (retry_conn == false) {
 		(void)handler_minus1_PoisonTransaction(myds);
 	}
-	if (transaction_state_manager) {
-		// The frame's implicit transaction dies with the connection, and its SETs with it.
-		transaction_state_manager->resolve_implicit(true);
-		transaction_state_manager->reset_state();
-	}
+	// The transaction dies with the connection, and its SETs with it: both copies go back to the values
+	// of BEGIN (of the frame's implicit snapshot outside one), which a poisoned session's ROLLBACK reports.
+	rollback_tracked_txn_state();
 	// Not retried, the frame ends here: its resets no longer filter the next frame's ParameterStatus.
 	if (!retry_conn) frame_reset_mask = 0;
 	myds->destroy_MySQL_Connection_From_Pool(false);
@@ -3302,11 +3300,9 @@ bool PgSQL_Session::handler_minus1_HandleErrorCodes(PgSQL_Data_Stream* myds, int
 		if (retry_conn == false) {
 			handler_minus1_PoisonTransaction(myds);
 		}
-		if (transaction_state_manager) {
-			// The frame's implicit transaction dies with the connection, and its SETs with it.
-			transaction_state_manager->resolve_implicit(true);
-			transaction_state_manager->reset_state();
-		}
+		// The transaction dies with the connection, and its SETs with it: both copies go back to the values
+		// of BEGIN (of the frame's implicit snapshot outside one), which a poisoned session's ROLLBACK reports.
+		rollback_tracked_txn_state();
 		// Not retried, the frame ends here: its resets no longer filter the next frame's ParameterStatus.
 		if (!retry_conn) frame_reset_mask = 0;
 		myds->destroy_MySQL_Connection_From_Pool(false);
