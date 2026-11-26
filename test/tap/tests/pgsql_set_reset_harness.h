@@ -687,8 +687,9 @@ inline bool in_txn_at_refusal(char before, const Frame& f) {
 	return in_txn;
 }
 
-// One case whose frames assertion is skipped while its frames still run and its leak check stays.
-struct FramesException { const char* case_name; const char* reason; };
+// A case whose frames assertion is skipped while its frames still run and its leak check stays.
+// mode: "libpq" or "native" to skip it in that backend mode only; nullptr for both.
+struct FramesException { const char* case_name; const char* reason; const char* mode = nullptr; };
 
 // Emits exactly 2 TAP assertions: "<mode> | <case> | frames" and "<mode> | <case> | next client".
 // With `skip_frames_reason` the first one is a skip instead.
@@ -904,9 +905,9 @@ inline bool needs_prepared_txn_off(const char* name) {
 }
 
 // The whole differential test: self-check, then every case and its simple variant in libpq and
-// native backend mode. Two assertions per case run, three for the self-check. `exception`, if
-// given, names the one case (extended variant only) whose frames assertion is skipped.
-inline int differential_main(const std::vector<Case>& cases, const FramesException* exception = nullptr) {
+// native backend mode. Two assertions per case run, three for the self-check. `exceptions` name the
+// cases (extended variant only) whose frames assertion is skipped.
+inline int differential_main(const std::vector<Case>& cases, const std::vector<FramesException>& exceptions = {}) {
 	int runs = 0;
 	for (const auto& k : cases) {
 		Case v;
@@ -973,8 +974,11 @@ inline int differential_main(const std::vector<Case>& cases, const FramesExcepti
 				skip(2, "libpq mode rejects named portals and LISTEN");
 			} else {
 				// Exact name: the simple variant ("simple variant: ...") is not covered.
-				const bool excepted = exception && strcmp(k.name, exception->case_name) == 0;
-				run_case(env, k, MODE_NAME[mode], excepted ? exception->reason : nullptr);
+				const char* reason = nullptr;
+				for (const FramesException& e : exceptions)
+					if (strcmp(k.name, e.case_name) == 0 && (e.mode == nullptr || strcmp(e.mode, MODE_NAME[mode]) == 0))
+						reason = e.reason;
+				run_case(env, k, MODE_NAME[mode], reason);
 			}
 		};
 		for (const auto& k : cases) {

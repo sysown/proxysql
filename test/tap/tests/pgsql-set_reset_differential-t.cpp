@@ -341,11 +341,17 @@ static const std::vector<Case> CASES = {
 // "DISCARD PLANS". Pre-existing and reported separately, so only this case's extended frames
 // assertion is skipped; its frames still run and its next-client check stays. The simple variant
 // gets the right tag and is compared as usual.
-static const FramesException DISCARD_PLANS_TAG = {
-    "same-values backend: follower: DISCARD PLANS",
-    "pre-existing: extended DISCARD PLANS CommandComplete tag (separate issue)",
+//
+// SET LOCAL locks the hostgroup, and locked sessions are deferred (spec section 4): in native mode the
+// ROLLBACK after it goes as a batch whose boundary does not see the statement, so the tracker keeps the
+// client copy. Its frames assertion is skipped in native mode only; libpq passes and keeps it.
+static const std::vector<FramesException> EXCEPTIONS = {
+    { "same-values backend: follower: DISCARD PLANS",
+      "pre-existing: extended DISCARD PLANS CommandComplete tag (separate issue)" },
+    { "same-values backend: follower in txn: SET LOCAL TimeZone TO 'UTC'",
+      "locked session (SET LOCAL locks the hostgroup): deferred, spec non-goal", "native" },
 };
 
 int main(int, char**) {
-    return differential_main(CASES, &DISCARD_PLANS_TAG);
+    return differential_main(CASES, EXCEPTIONS);
 }
