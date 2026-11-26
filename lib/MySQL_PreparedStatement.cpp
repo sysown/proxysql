@@ -338,29 +338,11 @@ __exit_MySQL_STMT_Global_info___search_select:
 		}
 	}
 
-	params = NULL;
-	if (num_params == 2) {
-		PROXY_TRACE();
-	}
-	if (num_params) {
-		params = (MYSQL_BIND **)malloc(num_params * sizeof(MYSQL_BIND *));
-		uint16_t i;
-		for (i = 0; i < num_params; i++) {
-			params[i] = (MYSQL_BIND *)malloc(sizeof(MYSQL_BIND));
-			// MYSQL_BIND *ps=&(stmt->params[i]);
-			// MYSQL_BIND *pd=params[i];
-			// copy all params
-			// memcpy(pd,ps,sizeof(MYSQL_BIND));
-			memset(params[i], 0, sizeof(MYSQL_BIND));
-		}
-	}
-
 	calculate_mem_usage();
 }
 
 void MySQL_STMT_Global_info::calculate_mem_usage() {
 	total_mem_usage = sizeof(MySQL_STMT_Global_info) +
-		(num_params * (sizeof(MYSQL_BIND) + sizeof(MYSQL_BIND*))) +
 		(num_columns * (sizeof(MYSQL_FIELD) + sizeof(MYSQL_FIELD*))) +
 		query_length + 1;// +
 		//(ref_count_client * 24) +
@@ -518,14 +500,6 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 			free(fields);
 			fields = NULL;
 		}
-		if (num_params) {
-			uint16_t i;
-			for (i = 0; i < num_params; i++) {
-				free(params[i]);
-			}
-			free(params);
-			params = NULL;
-		}
 // till here is copied from destructor
 
 // from here is copied from constructor
@@ -549,23 +523,6 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 				fd->db = (fs->db ? strdup(fs->db) : NULL);
 				fd->catalog = (fs->catalog ? strdup(fs->catalog) : NULL);
 				fd->def = (fs->def ? strdup(fs->def) : NULL);
-			}
-		}
-	
-		params = NULL;
-		if (num_params == 2) {
-			PROXY_TRACE();
-		}
-		if (num_params) {
-			params = (MYSQL_BIND **)malloc(num_params * sizeof(MYSQL_BIND *));
-			uint16_t i;
-			for (i = 0; i < num_params; i++) {
-				params[i] = (MYSQL_BIND *)malloc(sizeof(MYSQL_BIND));
-				// MYSQL_BIND *ps=&(stmt->params[i]);
-				// MYSQL_BIND *pd=params[i];
-				// copy all params
-				// memcpy(pd,ps,sizeof(MYSQL_BIND));
-				memset(params[i], 0, sizeof(MYSQL_BIND));
 			}
 		}
 // till here is copied from constructor
@@ -619,14 +576,6 @@ MySQL_STMT_Global_info::~MySQL_STMT_Global_info() {
 		fields = NULL;
 	}
 
-	if (num_params) {
-		uint16_t i;
-		for (i = 0; i < num_params; i++) {
-			free(params[i]);
-		}
-		free(params);
-		params = NULL;
-	}
 	if (digest_text) {
 		free(digest_text);
 		digest_text = NULL;
