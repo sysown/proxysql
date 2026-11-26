@@ -179,6 +179,9 @@ struct PgSQL_Multi_Query {
 	std::string text;                     // the query, with a NUL after each statement
 	std::vector<PgSQL_Multi_Stmt> stmts;  // empty: no such query in flight
 	unsigned int done = 0;                // statements the backend completed (one CommandComplete each)
+	// Must stay in step with stmts: true exactly when it is not empty. The one test every statement pays
+	// for D8. Set only by classify_multi_stmts(); cleared with the whole struct (multi_query = {}).
+	bool active = false;
 };
 
 // A tracked setting an extended SET/RESET changes once its Execute succeeds on the backend. Until
@@ -755,6 +758,9 @@ public:
 	// report_settings_at_ready() does any work. Set where a client copy changes outside the simple-mode
 	// handlers that write their own ParameterStatus.
 	bool settings_report_pending = false;
+	// The text of the statement being run (simple Query or the Execute's prepared statement); empty when
+	// there is none. Read by the transaction tracker for savepoint names only.
+	std::string_view current_statement_text() const;
 	// The packet of client_myds->PSarrayOUT whose last bytes are the ReadyForQuery a backend result just
 	// queued for the client (PGSQL_QUERY_RESULT_READY), recorded by note_ready_queued(); nullptr when the
 	// result had none (a Flush-ended part, an error before the client's Sync), or was not recorded because

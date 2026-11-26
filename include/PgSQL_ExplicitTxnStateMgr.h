@@ -101,8 +101,10 @@ public:
 	~PgSQL_ExplicitTxnStateMgr();
 
     // input: the statement's digest. raw: its own text, which savepoint names are read from (a digest
-    // can lowercase them or turn their digits into '?'); empty to read them from input.
-    bool handle_transaction(std::string_view input, std::string_view raw = {});
+    // can lowercase them or turn their digits into '?'); empty: the session's current statement
+    // (PgSQL_Session::current_statement_text()), and failing that input.
+    bool handle_transaction(std::string_view input);
+    bool handle_transaction(std::string_view input, std::string_view raw);
 	int get_savepoint_count() const { return savepoint.size(); }
     // An explicit transaction: BEGIN seen, or the backend reported one. Not the implicit snapshot.
     bool is_in_transaction() const { return !transaction_state.empty() && implicit == false; }
@@ -166,12 +168,14 @@ private:
 	bool implicit = false; // transaction_state holds only the implicit snapshot (begin_implicit())
 	bool aborted = false;
 	PgSQL_TxnCmdParser tx_parser;
+	std::string_view savepoint_raw;   // handle_transaction(input, raw) only: raw, for handle_savepoint_cmd()
 
     void start_transaction();
     void commit();
     void rollback(bool rollback_and_chain);
     void restore_snapshot(const PgSQL_Variable_Snapshot& var_snapshot);
     void restore_innermost();
+    __attribute__((noinline)) bool handle_savepoint_cmd(TxnCmd& cmd);
     bool add_savepoint(std::string_view name);
     bool rollback_to_savepoint(std::string_view name);
     bool release_savepoint(std::string_view name);

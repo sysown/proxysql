@@ -4083,9 +4083,12 @@ handler_again:
 				}
 				// D8, now that the backend is known and synced. A lock taken after the query was classified
 				// (DISCARD and DEALLOCATE lock a multi-statement query) leaves the backend authoritative.
-				if (status == PROCESSING_QUERY && multi_query.stmts.empty() == false) {
+				if (multi_query.active && status == PROCESSING_QUERY) {
+#ifdef DEBUG
+					assert(multi_query.stmts.empty() == false);   // active in step with stmts
+#endif
 					if (locked_on_hostgroup != -1) {
-						multi_query = {};
+						multi_query = {};   // clears active too
 					} else if (multi_stmts_refused(myconn)) {
 						// Nothing is sent. Inside a transaction the session is poisoned, as for any local error.
 						client_myds->setDSS_STATE_QUERY_SENT_NET();
@@ -6467,7 +6470,7 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 	// *lock_hostgroup: this query asked for the lock, which the caller takes only after we return.
 	// Nor a query whose statements change the tracked settings (D8): served from the cache, they never run.
 	if (qpo->cache_ttl > 0 && stmt_type == PGSQL_EXTENDED_QUERY_TYPE_NOT_SET && locked_on_hostgroup < 0 &&
-		*lock_hostgroup == false && multi_query.stmts.empty()) {
+		*lock_hostgroup == false && multi_query.active == false) {
 		CurrentQuery.simple_cache_seed = simple_query_cache_seed(client_myds->myconn);
 		const std::shared_ptr<PgSQL_QC_entry_t> pgsql_qc_entry = GloPgQC->get(
 			CurrentQuery.simple_cache_seed,
@@ -6747,7 +6750,7 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 #endif
 		const bool result_ready = (query_result->get_result_packet_type() & PGSQL_QUERY_RESULT_READY) != 0;
 		// libpq hands each statement of a multi-statement query over as its own result; native, all in one.
-		const bool multi = multi_query.stmts.empty() == false;
+		const bool multi = multi_query.active;
 		if (multi) multi_query.done += query_result->get_command_count();
 		bool resultset_completed = query_result->get_resultset(client_myds->PSarrayOUT);
 		if (ready_may_get_settings(_conn)) note_ready_queued(result_ready);
@@ -7038,25 +7041,29 @@ void PgSQL_Session::LogQuery(PgSQL_Data_Stream* myds) {
 	}
 }
 
+std::string_view PgSQL_Session::current_statement_text() const {
+	if (status == PROCESSING_STMT_EXECUTE) {
+		const auto* info = CurrentQuery.extended_query_info.stmt_info;
+		return (info && info->query) ? std::string_view(info->query, info->query_length) : std::string_view();
+	}
+	return CurrentQuery.QueryPointer ? std::string_view((const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength) :
+		std::string_view();
+}
+
 void PgSQL_Session::handle_transaction_state() {
 	if (!transaction_state_manager) return;
 	// apply_multi_stmts() gave the tracker every statement of the query.
-	if (multi_query.stmts.empty() == false) return;
+	if (multi_query.active) return;
 
 	if (locked_on_hostgroup == -1) {
 		switch (status) {
 		case PROCESSING_STMT_EXECUTE:
 		case PROCESSING_QUERY: {
 			const char* digest_text = nullptr;
-			std::string_view raw; // the statement's own text: savepoint names are read from it
 			std::string query_holder;
 			std::unique_ptr<char, decltype(&free)> aux_digest(nullptr, &free);
 			if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.extended_query_info.stmt_info) {
 				digest_text = CurrentQuery.extended_query_info.stmt_info->digest_text;
-				if (CurrentQuery.extended_query_info.stmt_info->query) {
-					raw = std::string_view(CurrentQuery.extended_query_info.stmt_info->query,
-						CurrentQuery.extended_query_info.stmt_info->query_length);
-				}
 				if (!digest_text && CurrentQuery.extended_query_info.stmt_info->query) {
 					query_holder.assign(CurrentQuery.extended_query_info.stmt_info->query,
 						CurrentQuery.extended_query_info.stmt_info->query_length);
@@ -7065,9 +7072,6 @@ void PgSQL_Session::handle_transaction_state() {
 				}
 			} else {
 				digest_text = CurrentQuery.get_digest_text();
-				if (CurrentQuery.QueryPointer) {
-					raw = std::string_view((const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
-				}
 				if (!digest_text && CurrentQuery.QueryPointer && CurrentQuery.QueryLength > 0) {
 					query_holder.assign((const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
 					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str()));
@@ -7075,7 +7079,9 @@ void PgSQL_Session::handle_transaction_state() {
 				}
 			}
 			if (!digest_text) return;
-			transaction_state_manager->handle_transaction(digest_text, raw);
+			// No statement text passed: the tracker asks for it (current_statement_text()) only for a
+			// savepoint command, so other statements do not pay for it.
+			transaction_state_manager->handle_transaction(digest_text);
 		}
 		break;
 		default:
@@ -7149,9 +7155,13 @@ __cleanup:
 	if (extq_pending_var.idx >= 0) {
 		extq_drop_pending_var();
 	}
-	// Applied after the query's ReadyForQuery, or the query never ran.
-	if (multi_query.stmts.empty() == false) {
-		multi_query = {};
+	// Applied after the query's ReadyForQuery, or the query never ran. Every statement ends here, so the
+	// debug build checks here that active stays in step with stmts.
+#ifdef DEBUG
+	assert(multi_query.active == (multi_query.stmts.empty() == false));
+#endif
+	if (multi_query.active) {
+		multi_query = {};   // clears active too
 	}
 	GloPgQPro->delete_QP_out(qpo);
 	// if there is an associated myds, clean its status
@@ -7920,7 +7930,7 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 			} else if (failed) {
 				// A multi-statement query of D8 gave the tracker every statement before the failed one.
 				const char* first = pgsql_stmt_skip_lead(digest, NULL);
-				if (multi_query.stmts.empty() == false || (first != NULL && pgsql_digest_next_stmt(first, NULL) == NULL)) ended_by = 'R';
+				if (multi_query.active || (first != NULL && pgsql_digest_next_stmt(first, NULL) == NULL)) ended_by = 'R';
 			} else {
 				ended_by = PgSQL_ExplicitTxnStateMgr::txn_end_in_digest(digest);
 			}
@@ -10604,11 +10614,12 @@ bool PgSQL_Session::classify_multi_stmts() {
 			st.kind = PgSQL_Multi_Stmt::LOCK;
 		}
 		if (st.kind == PgSQL_Multi_Stmt::LOCK) {
-			m = {};
+			m = {};   // clears active too: in step with stmts
 			return false;
 		}
 		m.stmts.push_back(std::move(st));
 	}
+	m.active = m.stmts.empty() == false;   // the only place that sets it: in step with stmts
 	return true;
 }
 
@@ -10732,7 +10743,8 @@ void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 // call it costs more than its tests.
 inline bool PgSQL_Session::ready_may_get_settings(const PgSQL_Connection* backend) const {
 	if (backend->native_mode) return frame_reset_mask != 0;
-	return settings_report_pending || extq_pending_var.idx >= 0 || multi_query.stmts.empty() == false ||
+	// The snapshot test last: ordinary statements outside a transaction reach it, inline (2 loads, a compare).
+	return settings_report_pending || multi_query.active || extq_pending_var.idx >= 0 ||
 		(transaction_state_manager && transaction_state_manager->has_snapshot());
 }
 

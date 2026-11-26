@@ -313,7 +313,16 @@ void PgSQL_ExplicitTxnStateMgr::fill_internal_session(nlohmann::json& j) {
     }
 }
 
+// raw is parked in a member rather than passed down, so the one-argument call every statement makes
+// keeps nothing alive across parse().
 bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input, std::string_view raw) {
+	savepoint_raw = raw;
+	const bool r = handle_transaction(input);
+	savepoint_raw = {};
+	return r;
+}
+
+bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input) {
 	TxnCmd cmd = tx_parser.parse(input);
     switch (cmd.type) {
     case TxnCmd::BEGIN:
@@ -331,22 +340,29 @@ bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input, std::
     case TxnCmd::SAVEPOINT:
     case TxnCmd::RELEASE:
     case TxnCmd::ROLLBACK_TO:
-        if (raw.empty() == false) {
-            // The name as written. NUL-terminated copy (the text may not be), past leading comments.
-            const std::string text(raw);
-            const char* stmt = pgsql_stmt_skip_lead(text.c_str(), NULL);
-            TxnCmd from_text = stmt ? tx_parser.parse(stmt) : TxnCmd{};
-            if (from_text.type == cmd.type) cmd.savepoint = std::move(from_text.savepoint);
-        }
-        if (cmd.type == TxnCmd::SAVEPOINT) return add_savepoint(cmd.savepoint);
-        if (cmd.type == TxnCmd::RELEASE) return release_savepoint(cmd.savepoint);
-        aborted = false; // it reached here because the backend ran it: no longer aborted
-        return rollback_to_savepoint(cmd.savepoint);
+        return handle_savepoint_cmd(cmd);
 	default:
 		// Unknown command
         return false;
     }
 	return true;
+}
+
+// Out of line (noinline): its string locals would otherwise enlarge handle_transaction()'s frame,
+// which every statement pays.
+bool PgSQL_ExplicitTxnStateMgr::handle_savepoint_cmd(TxnCmd& cmd) {
+    const std::string_view raw = savepoint_raw.empty() && session ? session->current_statement_text() : savepoint_raw;
+    if (raw.empty() == false) {
+        // The name as written. NUL-terminated copy (the text may not be), past leading comments.
+        const std::string text(raw);
+        const char* stmt = pgsql_stmt_skip_lead(text.c_str(), NULL);
+        TxnCmd from_text = stmt ? tx_parser.parse(stmt) : TxnCmd{};
+        if (from_text.type == cmd.type) cmd.savepoint = std::move(from_text.savepoint);
+    }
+    if (cmd.type == TxnCmd::SAVEPOINT) return add_savepoint(cmd.savepoint);
+    if (cmd.type == TxnCmd::RELEASE) return release_savepoint(cmd.savepoint);
+    aborted = false; // it reached here because the backend ran it: no longer aborted
+    return rollback_to_savepoint(cmd.savepoint);
 }
 
 void PgSQL_ExplicitTxnStateMgr::reset_state() {
