@@ -5780,6 +5780,8 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		// Re-initialize the session
 		reset();
 		init();
+		// The client copies are back at the login values: compared with what the client was told at ReadyForQuery.
+		settings_report_pending = true;
 
 		// Recover the relevant session values
 		this->default_hostgroup = default_hostgroup;
@@ -10409,6 +10411,8 @@ void PgSQL_Session::extq_record_pending_reset(bool all, int idx) {
 	extq_pending_var.all = all;
 	// Set now: the backend's ParameterStatus can come with the reset's own reply.
 	frame_reset_mask |= all ? ~0ULL : (1ULL << idx);
+	// Native mode reports these settings itself at the frame's ReadyForQuery.
+	settings_report_pending = true;
 }
 
 // Runs only when a tracked setting differs inside a frame: from the variable check, once per message.
@@ -10438,6 +10442,8 @@ bool PgSQL_Session::extq_may_follow_reset() {
 
 void PgSQL_Session::extq_apply_pending_var() {
 	const int idx = extq_pending_var.idx;
+	// The client copy changes here (SET, reset form, set_config()); libpq mode reports it at ReadyForQuery.
+	settings_report_pending = true;
 	// Outside a transaction the frame's implicit one holds the SET: a later error in the frame undoes it.
 	if (transaction_state_manager) transaction_state_manager->begin_implicit();
 	if (extq_pending_var.reset) {
@@ -10522,8 +10528,13 @@ bool PgSQL_Session::relay_backend_parameter_status(const unsigned char* payload,
 // report search_path). They go in before the ReadyForQuery already queued for the client; without one
 // they wait for the next.
 void PgSQL_Session::report_settings_at_ready(PgSQL_Connection* myconn) {
+	// Ordinary statements stop here: no client copy changed since the last ReadyForQuery.
+	if (settings_report_pending == false) return;
 	const bool libpq = myconn && myconn->native_mode == false && myconn->pgsql_conn;
-	if (libpq == false && frame_reset_mask == 0) return;
+	if (libpq == false && frame_reset_mask == 0) {
+		settings_report_pending = false;   // native: the backend reported every change itself
+		return;
+	}
 	PtrSizeArray* out = client_myds->PSarrayOUT;
 	PtrSize_t* last = out->len ? out->index(out->len - 1) : nullptr;
 	const unsigned char* z = last && last->size >= 6 ? (const unsigned char*)last->ptr + last->size - 6 : nullptr;
@@ -10546,6 +10557,7 @@ void PgSQL_Session::report_settings_at_ready(PgSQL_Connection* myconn) {
 		note_reported_setting(name, value);
 	}
 	frame_reset_mask = 0;
+	settings_report_pending = false;
 	if (bytes.empty()) return;
 	const size_t keep = last->size - 6;
 	unsigned char* p = (unsigned char*)l_alloc(last->size + bytes.size());

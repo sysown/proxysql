@@ -717,6 +717,10 @@ public:
 	// The settings a reset covered in the current frame: the backend's ParameterStatus for them carries
 	// its start value, so it is dropped and ProxySQL reports the client copy at the frame's ReadyForQuery.
 	uint64_t frame_reset_mask = 0;
+	// A client copy may have changed since the last ReadyForQuery the client got: the only case in which
+	// report_settings_at_ready() does any work. Set where a client copy changes outside the simple-mode
+	// handlers that write their own ParameterStatus.
+	bool settings_report_pending = false;
 	void note_reported_setting(const char* name, const char* value);
 	// A ParameterStatus from the backend, in native mode: false when it must not reach the client.
 	bool relay_backend_parameter_status(const unsigned char* payload, uint32_t len);

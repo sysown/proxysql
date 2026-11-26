@@ -145,6 +145,9 @@ void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& 
             pgsql_variables.server_reset_value(session, idx, false);
         }
     }
+    // ROLLBACK, ROLLBACK TO, the abort restore, an aborted COMMIT and resolve_implicit(true) all land
+    // here: the client copy changed, and libpq mode reports it at the next ReadyForQuery.
+    session->settings_report_pending = true;
     // reuse of connection that has extra param set in connection
     session->client_myds->myconn->reorder_dynamic_variables_idx();
 	if (session->mybe) {
