@@ -3354,7 +3354,10 @@ void PgSQL_Session::handler_minus1_HandleBackendConnection(PgSQL_Data_Stream* my
 		if (pgsql_thread___multiplexing && (myconn->reusable == true) && myconn->IsActiveTransaction() == false && 
 			myconn->MultiplexDisabled() == false) {
 			myds->DSS = STATE_NOT_INITIALIZED;
-			// Reset transaction state before returning connection to pool
+			// Reset transaction state before returning connection to pool. A failed COMMIT left the
+			// backend idle and its transaction rolled back: the tracker follows it, as when kept,
+			// or the pooled connection would carry SET values it no longer has.
+			sync_txn_tracker_with_backend(myconn, false, true);
 			if (transaction_state_manager) {
 				// The error rolled back the frame's implicit transaction, and its SETs with it: both
 				// copies go back, or the pooled connection would carry a value it no longer has.
@@ -4429,6 +4432,10 @@ handler_again:
 							RequestEnd(myds, true);
 						} else {
 							handler_minus1_GenerateErrorMessage(myds);
+							// Before RequestEnd() drops the statement: a COMMIT or PREPARE TRANSACTION
+							// that failed and left the backend idle rolled the transaction back, and
+							// only the statement tells it from 'COMMIT; SELECT 1/0'.
+							sync_txn_tracker_with_backend(myconn, false, true);
 							RequestEnd(myds, true);
 							handler_minus1_HandleBackendConnection(myds);
 						}
@@ -7743,6 +7750,8 @@ char PgSQL_Session::txn_state_for_local_error(bool backend_lost) {
 // without it the snapshot can only be dropped.
 void PgSQL_Session::rollback_tracked_txn_state() {
 	if (transaction_state_manager == NULL) return;
+	// A frame's implicit transaction ends with the backend too: its SETs go back on both copies.
+	transaction_state_manager->resolve_implicit(true);
 	if (transaction_state_manager->is_in_transaction() &&
 		mybe && mybe->server_myds && mybe->server_myds->myconn) {
 		transaction_state_manager->handle_transaction("ROLLBACK");
@@ -7766,8 +7775,10 @@ void PgSQL_Session::rollback_tracked_txn_state() {
 void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool mid_batch, bool failed) {
 	if (mid_batch || transaction_state_manager == NULL || myconn == NULL) return;
 	if (myconn->is_pipeline_active()) return;
-	switch (myconn->get_pg_transaction_status()) {
+	const PGTransactionStatusType txn_status = myconn->get_pg_transaction_status();
+	switch (txn_status) {
 	case PQTRANS_IDLE:
+		transaction_state_manager->set_aborted(false);
 		if (transaction_state_manager->has_implicit()) {
 			// The frame's implicit transaction ended: rolled back by its error, else committed.
 			transaction_state_manager->resolve_implicit(failed);
@@ -7797,7 +7808,10 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 				}
 			}
 			char ended_by = 0;
-			if (failed) {
+			if (is_extended_query_status(status) && failed) {
+				// One statement per message, each one fed to the tracker: the failed one ended it.
+				ended_by = 'R';
+			} else if (failed) {
 				const char* first = pgsql_stmt_skip_lead(digest, NULL);
 				if (first != NULL && pgsql_digest_next_stmt(first, NULL) == NULL) ended_by = 'R';
 			} else {
@@ -7808,6 +7822,8 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 		break;
 	case PQTRANS_INTRANS:
 	case PQTRANS_INERROR:
+		// A COMMIT in an aborted transaction is a rollback (PgSQL_ExplicitTxnStateMgr::commit()).
+		transaction_state_manager->set_aborted(txn_status == PQTRANS_INERROR);
 		// PostgreSQL made the frame's statements before its BEGIN part of the transaction.
 		transaction_state_manager->adopt_implicit();
 		if (locked_on_hostgroup == -1) {

@@ -28,6 +28,7 @@
 #include "test_init.h"
 #include "proxysql.h"
 #include "PgSQLTxnEndClassifier.h"
+#include "PgSQL_ExplicitTxnStateMgr.h"
 
 #include <cstring>
 #include <string>
@@ -193,10 +194,21 @@ static void test_length_bounds() {
 		"embedded NUL before more SQL -> 0");
 }
 
+// The session's own digest readers: PREPARE TRANSACTION can make a transaction durable, and the
+// PREPARED forms end no transaction block of the session.
+static void test_digest_txn_ends() {
+	ok(PgSQL_ExplicitTxnStateMgr::commit_in_digest("PREPARE TRANSACTION ?"),
+		"commit_in_digest: 'PREPARE TRANSACTION ?' -> true");
+	ok(PgSQL_ExplicitTxnStateMgr::txn_end_in_digest("COMMIT PREPARED ?") == 0,
+		"txn_end_in_digest: 'COMMIT PREPARED ?' -> 0");
+	ok(PgSQL_ExplicitTxnStateMgr::txn_end_in_digest("ROLLBACK PREPARED ?") == 0,
+		"txn_end_in_digest: 'ROLLBACK PREPARED ?' -> 0");
+}
+
 int main() {
 	const int n_plain = sizeof(plain_cases) / sizeof(plain_cases[0]);
 	const int n_forward = sizeof(forward_cases) / sizeof(forward_cases[0]);
-	plan(1 + 2 * n_plain + 2 * n_forward + 5);
+	plan(1 + 2 * n_plain + 2 * n_forward + 5 + 3);
 
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
@@ -204,6 +216,7 @@ int main() {
 	test_plain_cases();
 	test_forward_cases();
 	test_length_bounds();
+	test_digest_txn_ends();
 
 	test_cleanup_minimal();
 	return exit_status();

@@ -685,6 +685,90 @@ static void test_statemgr_implicit_after_commit_is_new() {
 	destroy_test_session(sess);
 }
 
+// ProxySQL ends a frame's implicit transaction itself (txn_state_for_local_error() on a stale 'T',
+// end_poisoned_transaction()): the backend that ran the SET is dropped, so the SET is undone.
+static void test_rollback_tracked_txn_state_restores_implicit() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->begin_implicit();
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	sess->rollback_tracked_txn_state();
+	ok(both_are(sess, PGSQL_TIMEZONE, "UTC") && mgr->has_implicit() == false,
+		"statemgr: rollback_tracked_txn_state() puts an implicit snapshot's SET back on both copies");
+
+	destroy_test_session(sess);
+}
+
+// ============================================================
+// COMMIT in an aborted transaction; PREPARE TRANSACTION (D4)
+// ============================================================
+
+// BEGIN at UTC; SET TimeZone 'Europe/Paris'; an error; then `end`. PostgreSQL answers it with
+// ROLLBACK, so both copies go back to UTC.
+static void aborted_end_restores(const char* end) {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->set_aborted(true);
+	mgr->handle_transaction(end);
+	ok(both_are(sess, PGSQL_TIMEZONE, "UTC") && mgr->is_in_transaction() == false,
+		"statemgr: '%s' in an aborted transaction is a rollback (both copies back to UTC)", end);
+
+	destroy_test_session(sess);
+}
+
+static void test_aborted_commit_restores() { aborted_end_restores("COMMIT"); }
+static void test_aborted_end_restores() { aborted_end_restores("END"); }
+static void test_aborted_commit_and_chain_restores() { aborted_end_restores("COMMIT AND CHAIN"); }
+static void test_prepare_transaction_aborted_restores() { aborted_end_restores("PREPARE TRANSACTION ?"); }
+
+// Not aborted: PREPARE TRANSACTION keeps the session's SETs, as COMMIT does.
+static void test_prepare_transaction_is_commit() {
+	PgSQL_TxnCmdParser parser;
+	ok(parser.parse("PREPARE TRANSACTION 'g1'").type == TxnCmd::Type::COMMIT &&
+		parser.parse("prepare transaction ?").type == TxnCmd::Type::COMMIT &&
+		parser.parse("PREPARE TRANSACTION'g1'").type == TxnCmd::Type::COMMIT &&
+		parser.parse("PREPARE p AS SELECT 1").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("PREPARE transactions AS SELECT 1").type == TxnCmd::Type::UNKNOWN,
+		"parser: PREPARE TRANSACTION is a COMMIT, SQL PREPARE is not");
+
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	ok(mgr->handle_transaction("PREPARE TRANSACTION ?") == true && mgr->is_in_transaction() == false &&
+		both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"),
+		"statemgr: PREPARE TRANSACTION ends the transaction and keeps Europe/Paris");
+
+	destroy_test_session(sess);
+}
+
+// PostgreSQL leaves the aborted state at a successful ROLLBACK TO: a COMMIT after it commits.
+static void test_rollback_to_clears_aborted() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->set_aborted(true);
+	mgr->handle_transaction("ROLLBACK TO a");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	mgr->handle_transaction("COMMIT");
+	ok(both_are(sess, PGSQL_TIMEZONE, "America/New_York") && mgr->is_in_transaction() == false,
+		"statemgr: COMMIT after ROLLBACK TO in an aborted transaction keeps the later SET");
+
+	destroy_test_session(sess);
+}
+
 // ============================================================
 // reset_state() with active transaction
 // ============================================================
@@ -845,7 +929,7 @@ static void test_current_query_short_truncation_limits() {
 }
 
 int main() {
-	plan(134);
+	plan(142);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -887,11 +971,18 @@ int main() {
 	test_statemgr_implicit_then_ok_drops();         // 2
 	test_statemgr_implicit_then_begin_adopts();     // 3
 	test_statemgr_implicit_after_commit_is_new();   // 3
-	// State manager subtotal: 75
+	test_rollback_tracked_txn_state_restores_implicit(); // 1
+	test_aborted_commit_restores();                 // 1
+	test_aborted_end_restores();                    // 1
+	test_aborted_commit_and_chain_restores();       // 1
+	test_prepare_transaction_is_commit();           // 2
+	test_prepare_transaction_aborted_restores();    // 1
+	test_rollback_to_clears_aborted();              // 1
+	// State manager subtotal: 83
 
 	// --- Processlist query truncation (5 tests) ---
 	test_current_query_short_truncation_limits();   // 5
-	// Grand total: 54 + 75 + 5 = 134
+	// Grand total: 54 + 83 + 5 = 142
 
 	test_cleanup_minimal();
 	return exit_status();

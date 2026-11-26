@@ -116,6 +116,10 @@ public:
     void resolve_implicit(bool failed);
     // At the frame's end with the backend in a transaction: it becomes that transaction's snapshot.
     void adopt_implicit() { implicit = false; }
+    // The backend reported the transaction aborted ('E') at a cycle boundary. PostgreSQL answers a
+    // COMMIT, END or PREPARE TRANSACTION there with ROLLBACK, so the tracker rolls back instead.
+    // A successful ROLLBACK TO leaves the aborted state, as in PostgreSQL.
+    void set_aborted(bool aborted) { this->aborted = aborted; }
     void reset_state();
     // Make the tracker agree with the backend's own transaction status, read at a
     // cycle boundary: end the tracked transaction when it is idle, open one the keywords
@@ -152,6 +156,7 @@ private:
 	std::vector<PgSQL_Variable_Snapshot> transaction_state;
 	std::vector<std::string> savepoint;
 	bool implicit = false; // transaction_state holds only the implicit snapshot (begin_implicit())
+	bool aborted = false;
 	PgSQL_TxnCmdParser tx_parser;
 
     void start_transaction();

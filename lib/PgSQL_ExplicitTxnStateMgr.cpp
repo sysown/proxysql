@@ -101,6 +101,12 @@ void PgSQL_ExplicitTxnStateMgr::resolve_implicit(bool failed) {
 }
 
 void PgSQL_ExplicitTxnStateMgr::commit() {
+    if (aborted) {
+        // PostgreSQL ends an aborted transaction with a rollback (tag ROLLBACK), AND CHAIN included:
+        // the next boundary at 'T' opens the chained transaction's snapshot.
+        rollback(false);
+        return;
+    }
     if (transaction_state.empty()) {
         proxy_warning("Received COMMIT command. There is no transaction in progress\n");
         return;
@@ -118,6 +124,7 @@ void PgSQL_ExplicitTxnStateMgr::commit() {
 }
 
 void PgSQL_ExplicitTxnStateMgr::rollback(bool rollback_and_chain) {
+    aborted = false;
 
     if (transaction_state.empty()) {
         proxy_warning("Received ROLLBACK command. There is no transaction in progress\n");
@@ -347,6 +354,7 @@ bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input) {
     case TxnCmd::RELEASE:
         return release_savepoint(cmd.savepoint);
     case TxnCmd::ROLLBACK_TO:
+        aborted = false; // it reached here because the backend ran it: no longer aborted
         return rollback_to_savepoint(cmd.savepoint);
 	default:
 		// Unknown command
@@ -363,6 +371,7 @@ void PgSQL_ExplicitTxnStateMgr::reset_state() {
     transaction_state.clear();
     savepoint.clear();
     implicit = false;
+    aborted = false;
 }
 
 char PgSQL_ExplicitTxnStateMgr::txn_end_in_digest(const char* digest) {
@@ -501,6 +510,15 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
         cmd_type = TxnCmd::ROLLBACK;
     } else if (iequals(first_word, "commit") || iequals(first_word, "end")) {
         cmd.type = TxnCmd::COMMIT;
+        return cmd;
+    } else if (iequals(first_word, "prepare")) {
+        // PREPARE TRANSACTION keeps the session's SETs as COMMIT does (a rollback if aborted).
+        // Plain PREPARE creates a statement: only the next word is read.
+        size_t s = end;
+        while (s < input.size() && fast_isspace(input[s])) s++;
+        size_t e = s;
+        while (e < input.size() && fast_isspace(input[e]) == false && input[e] != ';' && input[e] != '\'') e++;
+        if (iequals(input.substr(s, e - s), "transaction")) cmd.type = TxnCmd::COMMIT;
         return cmd;
     }
 
