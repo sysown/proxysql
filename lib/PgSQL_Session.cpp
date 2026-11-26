@@ -6649,6 +6649,7 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 }
 
 void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Data_Stream* _myds) {
+	ready_queued_ptr = nullptr;   // set again below when this result carries the client's ReadyForQuery
 	if (_conn == NULL) {
 		// error
 		client_myds->myprot.generate_error_packet(true, true, "Lost connection to PostgreSQL server during query", 
@@ -6686,7 +6687,9 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 				(_conn->native_mode && num_rows > 0)) ?
 				PGSQL_QUERY_RESULT_TUPLE : 0);
 #endif
+		const bool result_ready = (query_result->get_result_packet_type() & PGSQL_QUERY_RESULT_READY) != 0;
 		bool resultset_completed = query_result->get_resultset(client_myds->PSarrayOUT);
+		note_ready_queued(result_ready);
 #ifdef PROXYSQL31
 		if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.stmt_cache_valid &&
 			resultset_completed && !_conn->is_error_present()) {
@@ -10188,8 +10191,11 @@ bool PgSQL_Session::extq_settle(PgSQL_Data_Stream* myds) {
 // end because it is being killed.
 int PgSQL_Session::extq_unit_done(PgSQL_Data_Stream* myds) {
 	PgSQL_Connection* myconn = myds->myconn;
+	ready_queued_ptr = nullptr;
 	if (myconn->query_result) {
+		const bool result_ready = (myconn->query_result->get_result_packet_type() & PGSQL_QUERY_RESULT_READY) != 0;
 		myconn->query_result->get_resultset(client_myds->PSarrayOUT);
+		note_ready_queued(result_ready);
 	}
 	extq_settle(myds);
 	if (myconn->is_error_present() && killed == true &&
@@ -10511,6 +10517,17 @@ void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 	reported_hash[idx] = SpookyHash::Hash32(value, strlen(value), 10);
 }
 
+void PgSQL_Session::note_ready_queued(bool ready) {
+	PtrSizeArray* out = client_myds->PSarrayOUT;
+	// A complete result ends with its ReadyForQuery, so it is the last 6 bytes of its last packet.
+	if (ready && out->len && out->index(out->len - 1)->size >= 6) {
+		ready_queued_ptr = out->index(out->len - 1)->ptr;
+		ready_queued_size = out->index(out->len - 1)->size;
+	} else {
+		ready_queued_ptr = nullptr;
+	}
+}
+
 bool PgSQL_Session::relay_backend_parameter_status(const unsigned char* payload, uint32_t len) {
 	const char* name = (const char*)payload;
 	const size_t name_len = strnlen(name, len);
@@ -10538,11 +10555,12 @@ void PgSQL_Session::report_settings_at_ready(PgSQL_Connection* myconn) {
 		settings_report_pending = false;   // native: the backend reported every change itself
 		return;
 	}
+	// Only before the ReadyForQuery recorded when it was queued, and only while nothing follows it.
 	PtrSizeArray* out = client_myds->PSarrayOUT;
 	PtrSize_t* last = out->len ? out->index(out->len - 1) : nullptr;
-	const unsigned char* z = last && last->size >= 6 ? (const unsigned char*)last->ptr + last->size - 6 : nullptr;
-	if (z == nullptr || z[0] != 'Z' || z[1] != 0 || z[2] != 0 || z[3] != 0 || z[4] != 5 ||
-		(z[5] != 'I' && z[5] != 'T' && z[5] != 'E')) return;
+	if (ready_queued_ptr == nullptr || last == nullptr || last->ptr != ready_queued_ptr || last->size != ready_queued_size) return;
+	ready_queued_ptr = nullptr;
+	const unsigned char* z = (const unsigned char*)last->ptr + last->size - 6;
 	std::string bytes;
 	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
 		if (libpq == false && (frame_reset_mask & (1ULL << idx)) == 0) continue;

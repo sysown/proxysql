@@ -721,6 +721,12 @@ public:
 	// report_settings_at_ready() does any work. Set where a client copy changes outside the simple-mode
 	// handlers that write their own ParameterStatus.
 	bool settings_report_pending = false;
+	// The packet of client_myds->PSarrayOUT whose last bytes are the ReadyForQuery a backend result just
+	// queued for the client (PGSQL_QUERY_RESULT_READY), recorded by note_ready_queued(); nullptr when the
+	// result had none (a Flush-ended part, an error before the client's Sync).
+	const void* ready_queued_ptr = nullptr;
+	unsigned int ready_queued_size = 0;
+	void note_ready_queued(bool ready);
 	void note_reported_setting(const char* name, const char* value);
 	// A ParameterStatus from the backend, in native mode: false when it must not reach the client.
 	bool relay_backend_parameter_status(const unsigned char* payload, uint32_t len);
