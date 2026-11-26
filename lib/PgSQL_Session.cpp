@@ -2969,6 +2969,8 @@ int PgSQL_Session::handler_ProcessingQueryError_CheckBackendConnectionStatus(PgS
 			offline_fatal_pending = true;
 		}
 		if (transaction_state_manager) {
+			// The frame's implicit transaction dies with the connection, and its SETs with it.
+			transaction_state_manager->resolve_implicit(true);
 			transaction_state_manager->reset_state();
 		}
 		myds->destroy_MySQL_Connection_From_Pool(false);
@@ -3218,6 +3220,8 @@ bool PgSQL_Session::handler_minus1_ClientLibraryError(PgSQL_Data_Stream* myds) {
 		(void)handler_minus1_PoisonTransaction(myds);
 	}
 	if (transaction_state_manager) {
+		// The frame's implicit transaction dies with the connection, and its SETs with it.
+		transaction_state_manager->resolve_implicit(true);
 		transaction_state_manager->reset_state();
 	}
 	myds->destroy_MySQL_Connection_From_Pool(false);
@@ -3287,6 +3291,8 @@ bool PgSQL_Session::handler_minus1_HandleErrorCodes(PgSQL_Data_Stream* myds, int
 			handler_minus1_PoisonTransaction(myds);
 		}
 		if (transaction_state_manager) {
+			// The frame's implicit transaction dies with the connection, and its SETs with it.
+			transaction_state_manager->resolve_implicit(true);
 			transaction_state_manager->reset_state();
 		}
 		myds->destroy_MySQL_Connection_From_Pool(false);
