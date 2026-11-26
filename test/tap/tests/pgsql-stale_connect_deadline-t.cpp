@@ -22,7 +22,7 @@ static const int BACKEND_HG = 0;
 // it, large enough that nothing legitimate races it: the only real connect it
 // can govern here is a localhost backend.
 static const int CONNECT_TIMEOUT_MAX_MS = 1000;
-// The reset's DISCARD ALL is blocked by the helper's share lock on pg_depend,
+// A DISCARD ALL reset would be blocked by the helper's share lock on pg_depend,
 // so any value above the statement's startup latency kills it; 100ms leaves
 // scheduler jitter room while still returning promptly.
 static const int RESET_STATEMENT_TIMEOUT_MS = 100;
@@ -286,7 +286,7 @@ int main(int, char**) {
     if (poisoned_pooled != 1)
         cleanup_and_bail(guard, "the poisoned connection was not pooled; the scenario cannot proceed");
 
-    // ---- helper: the catalog lock the reset will block on ------------------
+    // ---- helper: the catalog lock a DISCARD ALL reset would block on --------
     // Needs a role allowed to LOCK a system catalog; the harness's direct
     // backend role is that. lock_timeout bounds the wait so an unexpected
     // conflicting holder fails this setup loudly instead of hanging the test.
@@ -312,32 +312,42 @@ int main(int, char**) {
         cleanup_and_bail(guard, "cannot take the pg_depend share lock");
     }
 
-    // ---- session B, query 1: the pickup and the blocked reset ----------------
-    // The reset runs ON this session; its DISCARD ALL blocks on the helper's
-    // lock and is cancelled by the statement timeout session A armed. The
-    // client seeing that 57014 IS the leak branch: the alternative branch
-    // (backend connection unusable) retries on a fresh connection and the
-    // client would see a result instead of the cancellation.
+    // ---- session B, query 1: the pickup, with no connection reset ------------
+    // Session B does not have session A's bytea_output. That used to make the
+    // pickup reset the connection (DISCARD ALL), which blocked on the helper's
+    // lock, was cancelled by session A's statement timeout and reached the
+    // client as 57014. The SET/RESET tracking fix (D1) unsets a non-critical
+    // setting with 'SET bytea_output TO DEFAULT' instead, because the reset also
+    // rolled back the client's open transaction. No client-driven trigger of
+    // that reset remains:
+    // - the fallback after D1's unset loop in handler_again___verify_backend_user_db()
+    //   needs a critical setting the client lacks, and a client always has every
+    //   critical one;
+    // - start_poison_rollback() sends ROLLBACK only, which takes no catalog lock;
+    // - create_new_session_and_reset_connection() runs with no client attached.
+    // So this checks what replaced the reset: the unset runs, does not touch the
+    // locked catalog, and the connection goes back to the pool. Queries 2 and 3
+    // still check the deadline armed while query 1 waited for its backend.
     auto b = openClient();
     if (!b || PQstatus(b.get()) != CONNECTION_OK)
         cleanup_and_bail(guard, "session B: client connection failed");
     std::string b1_sqlstate, b1_msg;
     const bool b1_ok = runClientQuery(b.get(), "SELECT 'B1'", b1_sqlstate, b1_msg);
-    diag("session B, first query: ok=%d sqlstate=%s error='%s'",
-         (int)b1_ok, b1_sqlstate.c_str(), b1_msg.c_str());
-    ok(!b1_ok && (b1_sqlstate == "57014"
-           || b1_msg.find("canceling statement due to statement timeout") != std::string::npos),
-       "session B's first query surfaces the failed connection reset as a 57014 cancellation");
+    const std::string b1_bytea = b1_ok ? scalar(b.get(), "SELECT current_setting('bytea_output')") : "";
+    diag("session B, first query: ok=%d sqlstate=%s error='%s' bytea_output='%s'",
+         (int)b1_ok, b1_sqlstate.c_str(), b1_msg.c_str(), b1_bytea.c_str());
+    ok(b1_ok && b1_bytea == "hex",
+       "session B's first query succeeds: bytea_output was unset with SET TO DEFAULT, not by a reset blocked on the catalog lock");
 
-    // The failed reset must not quietly pool the connection again.
-    const int drained = poolFreeWithin(admin.get(), BACKEND_HG, 0, 10);
-    ok(drained == 0, "the poisoned connection was destroyed, not reset and pooled (ConnFree=%d)", drained);
+    // Nothing failed, so the connection must be pooled again, not destroyed.
+    const int pooled = poolFreeWithin(admin.get(), BACKEND_HG, 1, 10);
+    ok(pooled == 1, "the connection was kept and pooled after the unset (ConnFree=%d)", pooled);
 
     // The lock has done its job; the backend is fully healthy from here on.
     execOk(helper.get(), "COMMIT");
 
     // ---- session B, query 2: past the deadline window ----------------------
-    // The deadline was armed when query 1's reset started, so sleeping past
+    // The deadline was armed when query 1 started waiting for its backend, so sleeping past
     // pgsql-connect_timeout_server_max after query 1 puts this query beyond
     // it. Nothing is wrong with the hostgroup, so this must succeed: a
     // deadline left armed by the failed reset is refused with
