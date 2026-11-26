@@ -2981,6 +2981,8 @@ int PgSQL_Session::handler_ProcessingQueryError_CheckBackendConnectionStatus(PgS
 			transaction_state_manager->resolve_implicit(true);
 			transaction_state_manager->reset_state();
 		}
+		// Not retried, the frame ends here: its resets no longer filter the next frame's ParameterStatus.
+		if (!retry_conn) frame_reset_mask = 0;
 		myds->destroy_MySQL_Connection_From_Pool(false);
 		myds->fd = 0;
 		if (retry_conn) {
@@ -3232,6 +3234,8 @@ bool PgSQL_Session::handler_minus1_ClientLibraryError(PgSQL_Data_Stream* myds) {
 		transaction_state_manager->resolve_implicit(true);
 		transaction_state_manager->reset_state();
 	}
+	// Not retried, the frame ends here: its resets no longer filter the next frame's ParameterStatus.
+	if (!retry_conn) frame_reset_mask = 0;
 	myds->destroy_MySQL_Connection_From_Pool(false);
 	myds->fd = 0;
 	if (retry_conn) {
@@ -3303,6 +3307,8 @@ bool PgSQL_Session::handler_minus1_HandleErrorCodes(PgSQL_Data_Stream* myds, int
 			transaction_state_manager->resolve_implicit(true);
 			transaction_state_manager->reset_state();
 		}
+		// Not retried, the frame ends here: its resets no longer filter the next frame's ParameterStatus.
+		if (!retry_conn) frame_reset_mask = 0;
 		myds->destroy_MySQL_Connection_From_Pool(false);
 		myconn = myds->myconn;
 		myds->fd = 0;
