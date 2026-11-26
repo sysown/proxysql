@@ -6685,7 +6685,7 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 #endif
 		const bool result_ready = (query_result->get_result_packet_type() & PGSQL_QUERY_RESULT_READY) != 0;
 		bool resultset_completed = query_result->get_resultset(client_myds->PSarrayOUT);
-		note_ready_queued(result_ready);
+		if (ready_may_get_settings(_conn)) note_ready_queued(result_ready);
 #ifdef PROXYSQL31
 		if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.stmt_cache_valid &&
 			resultset_completed && !_conn->is_error_present()) {
@@ -10191,7 +10191,7 @@ int PgSQL_Session::extq_unit_done(PgSQL_Data_Stream* myds) {
 	if (myconn->query_result) {
 		const bool result_ready = (myconn->query_result->get_result_packet_type() & PGSQL_QUERY_RESULT_READY) != 0;
 		myconn->query_result->get_resultset(client_myds->PSarrayOUT);
-		note_ready_queued(result_ready);
+		if (ready_may_get_settings(myconn)) note_ready_queued(result_ready);
 	}
 	extq_settle(myds);
 	if (myconn->is_error_present() && killed == true &&
@@ -10511,6 +10511,18 @@ void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 	reported_value[idx] = value;
 	reported_known[idx] = true;
 	reported_hash[idx] = SpookyHash::Hash32(value, strlen(value), 10);
+}
+
+// Whether the ReadyForQuery a result moves to the client may get settings written before it, so that its
+// place is worth recording: an ordinary statement pays only this test. Native mode writes only the settings a
+// reset covered this frame. libpq writes any changed client copy, and the copy can change after the result is
+// moved (extq_apply_pending_var(), the tracker's restores at the boundary), so a pending change or a snapshot
+// to restore also counts. A new setter of settings_report_pending that runs after the transfer must be
+// covered here, or its report waits for the next ReadyForQuery.
+bool PgSQL_Session::ready_may_get_settings(const PgSQL_Connection* backend) const {
+	if (backend->native_mode) return frame_reset_mask != 0;
+	return settings_report_pending || extq_pending_var.idx >= 0 ||
+		(transaction_state_manager && transaction_state_manager->has_snapshot());
 }
 
 void PgSQL_Session::note_ready_queued(bool ready) {

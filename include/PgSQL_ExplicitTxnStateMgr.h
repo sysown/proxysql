@@ -114,6 +114,8 @@ public:
     // No-op inside a transaction or while an implicit snapshot exists.
     void begin_implicit();
     bool has_implicit() const { return implicit; }
+    // Any snapshot, explicit or implicit: a statement can then put the settings back.
+    bool has_snapshot() const { return !transaction_state.empty(); }
     // At the frame's end with the backend idle. failed: both copies go back to the snapshot.
     void resolve_implicit(bool failed);
     // At the frame's end with the backend in a transaction: it becomes that transaction's snapshot.

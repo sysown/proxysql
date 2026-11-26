@@ -723,10 +723,12 @@ public:
 	bool settings_report_pending = false;
 	// The packet of client_myds->PSarrayOUT whose last bytes are the ReadyForQuery a backend result just
 	// queued for the client (PGSQL_QUERY_RESULT_READY), recorded by note_ready_queued(); nullptr when the
-	// result had none (a Flush-ended part, an error before the client's Sync).
+	// result had none (a Flush-ended part, an error before the client's Sync), or was not recorded because
+	// nothing can be reported before it (ready_may_get_settings()).
 	const void* ready_queued_ptr = nullptr;
 	unsigned int ready_queued_size = 0;
 	void note_ready_queued(bool ready);
+	bool ready_may_get_settings(const PgSQL_Connection* backend) const;
 	void note_reported_setting(const char* name, const char* value);
 	// The reported settings in `mask` whose client copy differs from what the client was last told, as
 	// (name, client copy), each noted as told. Only those `backend` reports (PostgreSQL 16 does not report
