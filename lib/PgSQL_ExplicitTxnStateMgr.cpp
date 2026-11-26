@@ -123,21 +123,11 @@ void PgSQL_ExplicitTxnStateMgr::commit() {
     verify_server_variables(session);
 }
 
-void PgSQL_ExplicitTxnStateMgr::rollback(bool rollback_and_chain) {
-    aborted = false;
-
-    if (transaction_state.empty()) {
-        proxy_warning("Received ROLLBACK command. There is no transaction in progress\n");
-        return;
-    }
-
-    assert(session->client_myds && session->client_myds->myconn);
-
-    const PgSQL_Variable_Snapshot& var_snapshot = transaction_state.front();
-
+// Both copies take the snapshot's values: what ROLLBACK, ROLLBACK TO and an abort leave on the backend.
+void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& var_snapshot) {
     for (int idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
         uint32_t hash = var_snapshot.var_hash[idx];
-        if (hash != 0) { 
+        if (hash != 0) {
             uint32_t client_hash = pgsql_variables.client_get_hash(session, idx);
             uint32_t server_hash = pgsql_variables.server_get_hash(session, idx);
 
@@ -162,6 +152,29 @@ void PgSQL_ExplicitTxnStateMgr::rollback(bool rollback_and_chain) {
 
         verify_server_variables(session);
 	}
+}
+
+void PgSQL_ExplicitTxnStateMgr::restore_innermost() {
+	// PostgreSQL puts the settings back at the abort itself (AbortTransaction, AbortSubTransaction): to
+	// the newest savepoint's values, else to BEGIN's. Nothing is popped: ROLLBACK [TO] or COMMIT repeat it.
+	if (transaction_state.empty() || session->client_myds == NULL || session->client_myds->myconn == NULL ||
+		session->mybe == NULL || session->mybe->server_myds == NULL || session->mybe->server_myds->myconn == NULL) {
+		return;
+	}
+	restore_snapshot(transaction_state.back());
+}
+
+void PgSQL_ExplicitTxnStateMgr::rollback(bool rollback_and_chain) {
+    aborted = false;
+
+    if (transaction_state.empty()) {
+        proxy_warning("Received ROLLBACK command. There is no transaction in progress\n");
+        return;
+    }
+
+    assert(session->client_myds && session->client_myds->myconn);
+
+    restore_snapshot(transaction_state.front());
 
     // Handle transaction state cleanup based on rollback type
     if (rollback_and_chain) {
@@ -209,31 +222,8 @@ bool PgSQL_ExplicitTxnStateMgr::rollback_to_savepoint(std::string_view name) {
 
     assert(tran_state_idx + 1 < (int)transaction_state.size());
 
-	PgSQL_Variable_Snapshot& var_snapshot = transaction_state[tran_state_idx+1];
-	for (int idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
-		uint32_t hash = var_snapshot.var_hash[idx];
-		if (hash != 0) {
-			uint32_t client_hash = pgsql_variables.client_get_hash(session, idx);
-			uint32_t server_hash = pgsql_variables.server_get_hash(session, idx);
-			// Can differ while a connection reset is put off; see rollback().
-			if (hash == client_hash && hash == server_hash)
-				continue;
-			pgsql_variables.client_set_hash_and_value(session, idx, var_snapshot.var_value[idx], hash);
-			pgsql_variables.server_set_hash_and_value(session, idx, var_snapshot.var_value[idx], hash);
-		}
-		else {
-			assert(idx >= PGSQL_NAME_LAST_LOW_WM); // Critical parameters/variables cannot be null
-			pgsql_variables.client_reset_value(session, idx, false);
-			pgsql_variables.server_reset_value(session, idx, false);
-		}
-	}
-    
-    session->client_myds->myconn->reorder_dynamic_variables_idx();
-    if (session->mybe) {
-        session->mybe->server_myds->myconn->reorder_dynamic_variables_idx();
-
-        verify_server_variables(session);
-    }
+	// The copies can differ while a connection reset is put off; see restore_snapshot().
+	restore_snapshot(transaction_state[tran_state_idx+1]);
 
     for (size_t idx = tran_state_idx + 1; idx < transaction_state.size(); idx++) {
         reset_variable_snapshot(transaction_state[idx]);
@@ -503,22 +493,26 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
         cmd_type = TxnCmd::BEGIN;
     } else if (iequals(first_word, "savepoint")) {
         cmd_type = TxnCmd::SAVEPOINT;
-    } else if (iequals(first_word, "release")) {
-        cmd_type = TxnCmd::RELEASE;
+    } else if (first_word.size() == sizeof("release") - 1) {
+        // RELEASE and PREPARE have the same length: this one test stands in for the length test
+        // iequals("release") made, so any other statement makes the same comparisons as before.
+        if (iequals(first_word, "release")) {
+            cmd_type = TxnCmd::RELEASE;
+        } else if (iequals(first_word, "prepare")) {
+            // PREPARE TRANSACTION keeps the session's SETs as COMMIT does (a rollback if aborted).
+            // Plain PREPARE creates a statement: only the next word is read.
+            size_t s = end;
+            while (s < input.size() && fast_isspace(input[s])) s++;
+            size_t e = s;
+            while (e < input.size() && fast_isspace(input[e]) == false && input[e] != ';' && input[e] != '\'') e++;
+            if (iequals(input.substr(s, e - s), "transaction")) cmd.type = TxnCmd::COMMIT;
+            return cmd;
+        }
     } else if (iequals(first_word, "rollback") || iequals(first_word, "abort")) {
         // ABORT is a synonym for ROLLBACK (including ABORT AND CHAIN = ROLLBACK AND CHAIN)
         cmd_type = TxnCmd::ROLLBACK;
     } else if (iequals(first_word, "commit") || iequals(first_word, "end")) {
         cmd.type = TxnCmd::COMMIT;
-        return cmd;
-    } else if (iequals(first_word, "prepare")) {
-        // PREPARE TRANSACTION keeps the session's SETs as COMMIT does (a rollback if aborted).
-        // Plain PREPARE creates a statement: only the next word is read.
-        size_t s = end;
-        while (s < input.size() && fast_isspace(input[s])) s++;
-        size_t e = s;
-        while (e < input.size() && fast_isspace(input[e]) == false && input[e] != ';' && input[e] != '\'') e++;
-        if (iequals(input.substr(s, e - s), "transaction")) cmd.type = TxnCmd::COMMIT;
         return cmd;
     }
 

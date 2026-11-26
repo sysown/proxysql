@@ -7822,8 +7822,9 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 		break;
 	case PQTRANS_INTRANS:
 	case PQTRANS_INERROR:
-		// A COMMIT in an aborted transaction is a rollback (PgSQL_ExplicitTxnStateMgr::commit()).
-		transaction_state_manager->set_aborted(txn_status == PQTRANS_INERROR);
+		// A COMMIT in an aborted transaction is a rollback (PgSQL_ExplicitTxnStateMgr::commit()), and
+		// the abort already put the settings back. Not under a hostgroup lock: the tracker is not fed there.
+		transaction_state_manager->set_aborted(txn_status == PQTRANS_INERROR && locked_on_hostgroup == -1);
 		// PostgreSQL made the frame's statements before its BEGIN part of the transaction.
 		transaction_state_manager->adopt_implicit();
 		if (locked_on_hostgroup == -1) {

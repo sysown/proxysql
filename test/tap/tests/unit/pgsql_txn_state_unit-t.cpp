@@ -705,8 +705,9 @@ static void test_rollback_tracked_txn_state_restores_implicit() {
 // COMMIT in an aborted transaction; PREPARE TRANSACTION (D4)
 // ============================================================
 
-// BEGIN at UTC; SET TimeZone 'Europe/Paris'; an error; then `end`. PostgreSQL answers it with
-// ROLLBACK, so both copies go back to UTC.
+// BEGIN at UTC; SET TimeZone 'Europe/Paris'; SAVEPOINT a; SET 'America/New_York'; an error (the
+// abort puts back the savepoint's Europe/Paris); then `end`. PostgreSQL answers it with ROLLBACK, so
+// both copies go back to UTC.
 static void aborted_end_restores(const char* end) {
 	PgSQL_Session* sess = create_test_session();
 	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
@@ -714,6 +715,8 @@ static void aborted_end_restores(const char* end) {
 
 	mgr->handle_transaction("BEGIN");
 	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
 	mgr->set_aborted(true);
 	mgr->handle_transaction(end);
 	ok(both_are(sess, PGSQL_TIMEZONE, "UTC") && mgr->is_in_transaction() == false,
@@ -765,6 +768,82 @@ static void test_rollback_to_clears_aborted() {
 	mgr->handle_transaction("COMMIT");
 	ok(both_are(sess, PGSQL_TIMEZONE, "America/New_York") && mgr->is_in_transaction() == false,
 		"statemgr: COMMIT after ROLLBACK TO in an aborted transaction keeps the later SET");
+
+	destroy_test_session(sess);
+}
+
+// The abort itself puts the settings back, as PostgreSQL's AbortTransaction / AbortSubTransaction do:
+// to the newest savepoint's values, else to BEGIN's. Nothing is popped.
+
+// (a) No savepoint: BEGIN at Paris, SET New York, error.
+static void test_abort_restores_begin() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+
+	mgr->handle_transaction("BEGIN");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	mgr->set_aborted(true);
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris") && mgr->is_in_transaction() == true,
+		"statemgr: the abort puts both copies back to the BEGIN value and keeps the transaction");
+	mgr->handle_transaction("COMMIT");
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris") && mgr->is_in_transaction() == false,
+		"statemgr: COMMIT after the abort leaves the BEGIN value");
+
+	destroy_test_session(sess);
+}
+
+// (b) Inside a savepoint: the savepoint's values; ROLLBACK TO keeps them, and a later SET commits.
+static void test_abort_restores_savepoint() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	mgr->set_aborted(true);
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris") && mgr->get_savepoint_count() == 1,
+		"statemgr: an abort inside a savepoint puts back its value and pops nothing");
+	mgr->handle_transaction("ROLLBACK TO a");
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"), "statemgr: ROLLBACK TO after the abort repeats it");
+	set_both(sess, PGSQL_TIMEZONE, "Asia/Kolkata");
+	mgr->handle_transaction("COMMIT");
+	ok(both_are(sess, PGSQL_TIMEZONE, "Asia/Kolkata") && mgr->is_in_transaction() == false,
+		"statemgr: the SET after ROLLBACK TO is committed");
+
+	destroy_test_session(sess);
+}
+
+// (c) After RELEASE: the released savepoint's values are gone, so BEGIN's come back.
+static void test_abort_after_release_restores_begin() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->handle_transaction("BEGIN");
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	mgr->handle_transaction("RELEASE a");
+	mgr->set_aborted(true);
+	ok(both_are(sess, PGSQL_TIMEZONE, "UTC"), "statemgr: an abort after RELEASE puts back the BEGIN value");
+
+	destroy_test_session(sess);
+}
+
+// (d) A second error while aborted (25P02) changes nothing.
+static void test_second_abort_changes_nothing() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+
+	mgr->handle_transaction("BEGIN");
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	mgr->set_aborted(true);
+	set_both(sess, PGSQL_TIMEZONE, "Asia/Kolkata");  // stands in for anything a repeat restore would undo
+	mgr->set_aborted(true);
+	ok(both_are(sess, PGSQL_TIMEZONE, "Asia/Kolkata"), "statemgr: a second abort boundary restores nothing");
 
 	destroy_test_session(sess);
 }
@@ -929,7 +1008,7 @@ static void test_current_query_short_truncation_limits() {
 }
 
 int main() {
-	plan(142);
+	plan(149);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -978,11 +1057,15 @@ int main() {
 	test_prepare_transaction_is_commit();           // 2
 	test_prepare_transaction_aborted_restores();    // 1
 	test_rollback_to_clears_aborted();              // 1
-	// State manager subtotal: 83
+	test_abort_restores_begin();                    // 2
+	test_abort_restores_savepoint();                // 3
+	test_abort_after_release_restores_begin();      // 1
+	test_second_abort_changes_nothing();            // 1
+	// State manager subtotal: 90
 
 	// --- Processlist query truncation (5 tests) ---
 	test_current_query_short_truncation_limits();   // 5
-	// Grand total: 54 + 83 + 5 = 142
+	// Grand total: 54 + 90 + 5 = 149
 
 	test_cleanup_minimal();
 	return exit_status();

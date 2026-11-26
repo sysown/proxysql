@@ -119,7 +119,11 @@ public:
     // The backend reported the transaction aborted ('E') at a cycle boundary. PostgreSQL answers a
     // COMMIT, END or PREPARE TRANSACTION there with ROLLBACK, so the tracker rolls back instead.
     // A successful ROLLBACK TO leaves the aborted state, as in PostgreSQL.
-    void set_aborted(bool aborted) { this->aborted = aborted; }
+    // Entering it, both copies take the innermost snapshot, as PostgreSQL's abort puts the settings back.
+    void set_aborted(bool aborted) {
+        if (aborted && this->aborted == false) restore_innermost();
+        this->aborted = aborted;
+    }
     void reset_state();
     // Make the tracker agree with the backend's own transaction status, read at a
     // cycle boundary: end the tracked transaction when it is idle, open one the keywords
@@ -162,6 +166,8 @@ private:
     void start_transaction();
     void commit();
     void rollback(bool rollback_and_chain);
+    void restore_snapshot(const PgSQL_Variable_Snapshot& var_snapshot);
+    void restore_innermost();
     bool add_savepoint(std::string_view name);
     bool rollback_to_savepoint(std::string_view name);
     bool release_savepoint(std::string_view name);
