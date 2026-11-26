@@ -102,7 +102,20 @@ public:
 
     bool handle_transaction(std::string_view input);
 	int get_savepoint_count() const { return savepoint.size(); }
-    bool is_in_transaction() const { return !transaction_state.empty(); }
+    // An explicit transaction: BEGIN seen, or the backend reported one. Not the implicit snapshot.
+    bool is_in_transaction() const { return !transaction_state.empty() && implicit == false; }
+    // PostgreSQL runs an extended frame's statements in one implicit transaction: a later error in
+    // the frame rolls back a SET it ran. Taken when an extended SET is applied outside a transaction,
+    // so only frames that change a tracked setting pay for it. A BEGIN later in the frame makes it the
+    // transaction's own snapshot, as PostgreSQL makes the earlier statements part of that transaction;
+    // a COMMIT or ROLLBACK in the frame ends it, and the next SET takes a new one.
+    // No-op inside a transaction or while an implicit snapshot exists.
+    void begin_implicit();
+    bool has_implicit() const { return implicit; }
+    // At the frame's end with the backend idle. failed: both copies go back to the snapshot.
+    void resolve_implicit(bool failed);
+    // At the frame's end with the backend in a transaction: it becomes that transaction's snapshot.
+    void adopt_implicit() { implicit = false; }
     void reset_state();
     // Make the tracker agree with the backend's own transaction status, read at a
     // cycle boundary: end the tracked transaction when it is idle, open one the keywords
@@ -138,6 +151,7 @@ private:
 	PgSQL_Session* session;
 	std::vector<PgSQL_Variable_Snapshot> transaction_state;
 	std::vector<std::string> savepoint;
+	bool implicit = false; // transaction_state holds only the implicit snapshot (begin_implicit())
 	PgSQL_TxnCmdParser tx_parser;
 
     void start_transaction();

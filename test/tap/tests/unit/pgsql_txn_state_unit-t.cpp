@@ -590,6 +590,102 @@ static void test_statemgr_rollback_to_savepoint_records_apart() {
 }
 
 // ============================================================
+// An extended frame's implicit transaction
+// ============================================================
+
+static bool record_is(PgSQL_Connection* conn, int idx, const char* value) {
+	return conn->variables[idx].value && strcmp(conn->variables[idx].value, value) == 0 &&
+		conn->var_hash[idx] == SpookyHash::Hash32(value, strlen(value), 10);
+}
+
+// What a successful extended SET does: both copies take the value (extq_apply_pending_var()).
+static void set_both(PgSQL_Session* sess, int idx, const char* value) {
+	set_record(sess->client_myds->myconn, idx, value);
+	set_record(sess->mybe->server_myds->myconn, idx, value);
+}
+
+static bool both_are(PgSQL_Session* sess, int idx, const char* value) {
+	return record_is(sess->client_myds->myconn, idx, value) &&
+		record_is(sess->mybe->server_myds->myconn, idx, value);
+}
+
+// [SET TimeZone TO 'Europe/Paris', SELECT 1/0] Sync: PostgreSQL rolls the SET back with the frame.
+static void test_statemgr_implicit_then_failed_restores() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->begin_implicit();
+	ok(mgr->has_implicit() == true && mgr->is_in_transaction() == false,
+		"statemgr: an implicit snapshot is not an explicit transaction");
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->resolve_implicit(true);
+	ok(both_are(sess, PGSQL_TIMEZONE, "UTC"), "statemgr: failed frame puts both copies back to UTC");
+	ok(mgr->has_implicit() == false && mgr->is_in_transaction() == false,
+		"statemgr: no snapshot left after the failed frame");
+
+	destroy_test_session(sess);
+}
+
+// [SET TimeZone TO 'Europe/Paris'] Sync: the frame commits, the SET stays.
+static void test_statemgr_implicit_then_ok_drops() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->begin_implicit();
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->resolve_implicit(false);
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"), "statemgr: committed frame keeps Europe/Paris");
+	ok(mgr->has_implicit() == false && mgr->is_in_transaction() == false,
+		"statemgr: no snapshot left after the committed frame");
+
+	destroy_test_session(sess);
+}
+
+// [SET TimeZone TO 'Europe/Paris', BEGIN] Sync, then ROLLBACK: PostgreSQL makes the SET part of the
+// transaction the BEGIN opens, so the ROLLBACK undoes it.
+static void test_statemgr_implicit_then_begin_adopts() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->begin_implicit();
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	ok(mgr->handle_transaction("BEGIN") == true && mgr->is_in_transaction() == true && mgr->has_implicit() == false,
+		"statemgr: BEGIN turns the implicit snapshot into the transaction's");
+	mgr->adopt_implicit();
+	ok(mgr->is_in_transaction() == true, "statemgr: still in the transaction after adopt_implicit");
+	mgr->handle_transaction("ROLLBACK");
+	ok(both_are(sess, PGSQL_TIMEZONE, "UTC") && mgr->is_in_transaction() == false,
+		"statemgr: ROLLBACK puts both copies back to the value before the frame");
+
+	destroy_test_session(sess);
+}
+
+// [SET a, BEGIN, COMMIT, SET b, SELECT 1/0] Sync: the COMMIT keeps SET a; SET b starts a new implicit
+// transaction, which the error rolls back.
+static void test_statemgr_implicit_after_commit_is_new() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+
+	mgr->begin_implicit();
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("COMMIT");
+	ok(mgr->has_implicit() == false && mgr->is_in_transaction() == false,
+		"statemgr: nothing tracked after the frame's COMMIT");
+	mgr->begin_implicit();
+	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
+	ok(mgr->has_implicit() == true, "statemgr: the SET after the COMMIT starts a new implicit snapshot");
+	mgr->resolve_implicit(true);
+	ok(both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"), "statemgr: failed frame keeps the committed Europe/Paris");
+
+	destroy_test_session(sess);
+}
+
+// ============================================================
 // reset_state() with active transaction
 // ============================================================
 
@@ -749,7 +845,7 @@ static void test_current_query_short_truncation_limits() {
 }
 
 int main() {
-	plan(123);
+	plan(134);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -787,11 +883,15 @@ int main() {
 	test_statemgr_abort_as_rollback();              // 3
 	test_statemgr_rollback_records_apart();         // 4
 	test_statemgr_rollback_to_savepoint_records_apart(); // 2
-	// State manager subtotal: 64
+	test_statemgr_implicit_then_failed_restores();  // 3
+	test_statemgr_implicit_then_ok_drops();         // 2
+	test_statemgr_implicit_then_begin_adopts();     // 3
+	test_statemgr_implicit_after_commit_is_new();   // 3
+	// State manager subtotal: 75
 
 	// --- Processlist query truncation (5 tests) ---
 	test_current_query_short_truncation_limits();   // 5
-	// Grand total: 54 + 64 + 5 = 123
+	// Grand total: 54 + 75 + 5 = 134
 
 	test_cleanup_minimal();
 	return exit_status();

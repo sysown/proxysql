@@ -3350,6 +3350,9 @@ void PgSQL_Session::handler_minus1_HandleBackendConnection(PgSQL_Data_Stream* my
 			myds->DSS = STATE_NOT_INITIALIZED;
 			// Reset transaction state before returning connection to pool
 			if (transaction_state_manager) {
+				// The error rolled back the frame's implicit transaction, and its SETs with it: both
+				// copies go back, or the pooled connection would carry a value it no longer has.
+				transaction_state_manager->resolve_implicit(true);
 				transaction_state_manager->reset_state();
 			}
 			if (myconn->is_pipeline_active() == true) {
@@ -3362,6 +3365,9 @@ void PgSQL_Session::handler_minus1_HandleBackendConnection(PgSQL_Data_Stream* my
 			// that fails (deferred constraint, serialization failure) ends the
 			// transaction on the backend and leaves the tracker saying BEGIN (#6417).
 			sync_txn_tracker_with_backend(myconn, false, true);
+			// Still there when the backend's status could not be read (mid-batch): the error
+			// rolled the frame's implicit transaction back all the same.
+			if (transaction_state_manager) transaction_state_manager->resolve_implicit(true);
 			myconn->async_state_machine = ASYNC_IDLE;
 			myds->DSS = STATE_MARIADB_GENERIC;
 		}
@@ -7756,7 +7762,10 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 	if (myconn->is_pipeline_active()) return;
 	switch (myconn->get_pg_transaction_status()) {
 	case PQTRANS_IDLE:
-		if (transaction_state_manager->is_in_transaction()) {
+		if (transaction_state_manager->has_implicit()) {
+			// The frame's implicit transaction ended: rolled back by its error, else committed.
+			transaction_state_manager->resolve_implicit(failed);
+		} else if (transaction_state_manager->is_in_transaction()) {
 			// The tracker missed how the transaction ended, and the SET variables it tracks
 			// depend on it: a rollback puts back their values at BEGIN. What was just run
 			// tells: a statement that failed and left the backend idle ended the transaction
@@ -7793,6 +7802,8 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 		break;
 	case PQTRANS_INTRANS:
 	case PQTRANS_INERROR:
+		// PostgreSQL made the frame's statements before its BEGIN part of the transaction.
+		transaction_state_manager->adopt_implicit();
 		if (locked_on_hostgroup == -1) {
 			transaction_state_manager->sync_with_backend(true);
 		}
@@ -9306,6 +9317,7 @@ void PgSQL_Session::reset_extended_query_frame(bool backend_saw_error) {
 		mybe->server_myds->myconn->is_pipeline_active() == true) {
 		proxy_warning("extq: frame refused locally with the backend mid-batch; "
 			"discarding the backend connection so its work is rolled back\n");
+		if (transaction_state_manager) transaction_state_manager->resolve_implicit(true);
 		mybe->server_myds->destroy_MySQL_Connection_From_Pool(false);
 	}
 	proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Session=%p client_myds=%p. Discarding all '%lu' messages in extended query frame\n",
@@ -10303,6 +10315,8 @@ void PgSQL_Session::extq_refuse_query_variable_sync(PgSQL_Data_Stream* myds) {
 	const char txn_state = txn_state_for_local_error(true);
 	// A part the client ended with Flush gets its ReadyForQuery at the client's Sync.
 	const bool send_ready_packet = extq_flush_segment == false;
+	// Dropping the connection rolls back the frame's implicit transaction too.
+	if (transaction_state_manager) transaction_state_manager->resolve_implicit(true);
 	myds->destroy_MySQL_Connection_From_Pool(false);
 	// Left queued, the rest of the frame would run ahead of the client's next one.
 	reset_extended_query_frame();
@@ -10322,6 +10336,8 @@ void PgSQL_Session::extq_record_pending_set(int idx, const char* value) {
 
 void PgSQL_Session::extq_apply_pending_var() {
 	const int idx = extq_pending_var.idx;
+	// Outside a transaction the frame's implicit one holds the SET: a later error in the frame undoes it.
+	if (transaction_state_manager) transaction_state_manager->begin_implicit();
 	if (extq_pending_var.unset) {
 		pgsql_variables.client_reset_value(this, idx, true);
 		pgsql_variables.server_reset_value(this, idx, true);

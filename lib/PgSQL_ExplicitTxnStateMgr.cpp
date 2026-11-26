@@ -53,6 +53,11 @@ void verify_server_variables(PgSQL_Session* session) {
 // disagree; they must not assert that they agree, because that aborts the proxy on ordinary SQL.
 void PgSQL_ExplicitTxnStateMgr::start_transaction() {
     if (transaction_state.empty() == false) {
+        if (implicit) {
+            // The frame's statements before the BEGIN belong to the transaction it opens.
+            implicit = false;
+            return;
+        }
         // Transaction already started, do nothing and return
 		proxy_warning("Received BEGIN command. There is already a transaction in progress\n");
         return;
@@ -79,6 +84,22 @@ void PgSQL_ExplicitTxnStateMgr::start_transaction() {
     transaction_state.emplace_back(std::move(var_snapshot));
 }
 
+void PgSQL_ExplicitTxnStateMgr::begin_implicit() {
+	if (transaction_state.empty() == false) return;
+	start_transaction();
+	implicit = true;
+}
+
+void PgSQL_ExplicitTxnStateMgr::resolve_implicit(bool failed) {
+	if (implicit == false) return;
+	// rollback() rewrites the attached backend's copies too; without one the snapshot can only be dropped.
+	if (failed && session->mybe && session->mybe->server_myds && session->mybe->server_myds->myconn) {
+		rollback(false);
+	} else {
+		reset_state();
+	}
+}
+
 void PgSQL_ExplicitTxnStateMgr::commit() {
     if (transaction_state.empty()) {
         proxy_warning("Received COMMIT command. There is no transaction in progress\n");
@@ -92,6 +113,7 @@ void PgSQL_ExplicitTxnStateMgr::commit() {
     }
     transaction_state.clear();
     savepoint.clear();
+    implicit = false;
     verify_server_variables(session);
 }
 
@@ -151,6 +173,7 @@ void PgSQL_ExplicitTxnStateMgr::rollback(bool rollback_and_chain) {
     }
 
     savepoint.clear();
+    implicit = false; // AND CHAIN opens an explicit transaction
 }
 
 bool PgSQL_ExplicitTxnStateMgr::rollback_to_savepoint(std::string_view name) {
@@ -339,6 +362,7 @@ void PgSQL_ExplicitTxnStateMgr::reset_state() {
     }
     transaction_state.clear();
     savepoint.clear();
+    implicit = false;
 }
 
 char PgSQL_ExplicitTxnStateMgr::txn_end_in_digest(const char* digest) {
@@ -398,7 +422,8 @@ void PgSQL_ExplicitTxnStateMgr::sync_with_backend(bool backend_in_txn, char ende
 			rollback(false);
 			return;
 		}
-		if (ended_by != 'C' && backend_attached) {
+		// An implicit snapshot's end is known: its frame's outcome resolves it (resolve_implicit()).
+		if (ended_by != 'C' && backend_attached && implicit == false) {
 			// Unknown end: a tracked SET since BEGIN may or may not have been put back on the
 			// backend. Its value there is unknown, so it is re-sent before the next use, and
 			// the connection cannot carry it unseen to another session.
