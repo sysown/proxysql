@@ -145,6 +145,10 @@ static const std::vector<Case> CASES = {
     { "q split: a backslash escapes a quote inside E''", Backend::OTHER, 0, -1, { { Q("SET search_path TO app; SELECT E'C:\\''; SET search_path TO other") }, SHOWS } },
     { "q split: a BEGIN ATOMIC body is part of CREATE FUNCTION", Backend::OTHER, 0, -1, { { Q("BEGIN; SET search_path TO app; CREATE FUNCTION public.srt_f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; ROLLBACK") }, SHOWS } },
     { "q split: a dollar-quote tag with a non-ASCII letter", Backend::OTHER, 0, -1, { { Q("SET search_path TO app; SELECT $\xc3\xa9$;$\xc3\xa9$; SET search_path TO other") }, SHOWS } },
+    // COMMIT or ROLLBACK with no transaction in progress (PostgreSQL warns): the query's implicit transaction.
+    { "q: SELECT 1; COMMIT without BEGIN", Backend::OTHER, 0, -1, { { Q("SELECT 1; COMMIT") }, SHOWS } },
+    { "q: SET; COMMIT without BEGIN keeps the SET", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; COMMIT") }, SHOWS } },
+    { "q: SET; ROLLBACK without BEGIN undoes the SET", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; ROLLBACK") }, SHOWS } },
     // ================= Appendix B: extra patterns =================
     // ---- extras, backend opened by another client ----
     { "B7 stack: duplicate names, ROLLBACK TO twice, RELEASE, outer", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT a") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK TO a") }, SH, { C("ROLLBACK TO a") }, SH, { C("RELEASE a") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },

@@ -10609,6 +10609,8 @@ const char* PgSQL_Session::classify_multi_stmts() {
 		const size_t end = (part.data() - query) + part.size();
 		if (end < m.text.size()) m.text[end] = '\0';
 	}
+	bool copy = false;      // a COPY statement
+	bool settings = false;  // a SET or reset form to apply
 	for (const std::string_view& part : parts) {
 		PgSQL_Multi_Stmt st;
 		st.text = m.text.c_str() + (part.data() - query);
@@ -10624,15 +10626,21 @@ const char* PgSQL_Session::classify_multi_stmts() {
 		} else if (multi_stmt_txn_keyword(st.text)) {
 			st.kind = PgSQL_Multi_Stmt::TXN;
 		} else if (pgsql_stmt_first_keyword_is(st.text, "COPY")) {
-			// COPY can switch the session to fast forward, where nothing is applied after the ReadyForQuery.
-			st.kind = PgSQL_Multi_Stmt::LOCK;
-			cause = "COPY statement";
+			copy = true;
 		}
 		if (st.kind == PgSQL_Multi_Stmt::LOCK) {
 			m = {};   // clears active too: in step with stmts
 			return cause;
 		}
+		settings |= st.kind == PgSQL_Multi_Stmt::SET || st.kind == PgSQL_Multi_Stmt::RESET;
 		m.stmts.push_back(std::move(st));
+	}
+	// COPY can switch the session to fast forward, where nothing is applied after the ReadyForQuery. With no SET
+	// or reset form there is nothing to apply, and the query goes on as before D8 (`BEGIN; COPY t FROM STDIN;
+	// COMMIT`). With one it locks, as `RESET ..; COPY ..` did.
+	if (copy) {
+		m = {};   // clears active too: in step with stmts
+		return settings ? "COPY statement" : nullptr;
 	}
 	m.active = m.stmts.empty() == false;   // the only place that sets it: in step with stmts
 	return nullptr;

@@ -23,7 +23,7 @@ static const char* MODE = "";
 
 // Assertions per backend mode.
 static const int B1_CHECKS = 3 * 2 * 2;
-static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4;
+static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 4;
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -359,6 +359,57 @@ static void scenario_split_disagrees(Env& env) {
 	}
 }
 
+// A simple Query holding COPY .. FROM STDIN: `rows` go after its CopyInResponse.
+static Reply run_copy_in(PgConnection& c, const std::string& q, const std::string& rows) {
+	c.sendQuery(q);
+	Reply r;
+	for (;;) {
+		char type = 0;
+		std::vector<uint8_t> buf;
+		c.readMessage(type, buf);
+		if (type == 'G') {
+			c.sendMessage('d', std::vector<uint8_t>(rows.begin(), rows.end()));
+			c.sendMessage('c', {});
+		}
+		if (add_message(r, type, buf)) return r;
+	}
+}
+
+// D8, final review I3 and M6: which multi-statement queries lock the hostgroup. COPY without a SET or reset
+// form goes on as before D8 (it never locked); with one it locks, as `RESET ..; COPY` did. An untracked SET
+// found only by the scan (the query does not start with SET) and a SET whose value the validator refuses lock
+// too: the backend then has the say.
+static void scenario_d8_locks(Env& env) {
+	const struct { const char* name; const char* q; bool copy; bool locks; const char* tz; const char* error; } cases[] = {
+		{ "BEGIN; COPY .. FROM STDIN; COMMIT does not lock", "BEGIN; COPY srt_copy FROM STDIN; COMMIT", true, false, "UTC", "" },
+		{ "SET; COPY .. FROM STDIN locks", "SET TimeZone TO 'Europe/Paris'; COPY srt_copy FROM STDIN", true, true, "Europe/Paris", "" },
+		{ "SELECT 1; SET work_mem TO '1MB' locks (scan bit only)", "SELECT 1; SET work_mem TO '1MB'", false, true, "UTC", "" },
+		{ "SELECT 1; SET DateStyle TO 'bogus' locks (refused by the validator)", "SELECT 1; SET DateStyle TO 'bogus'", false, true, "UTC", "22023" },
+	};
+	for (const auto& k : cases) {
+		int hg = -2;
+		std::string tz = "?", rows = "?", why;
+		Reply r;
+		try {
+			if (!backend_exec("TRUNCATE srt_copy")) throw PgException("cannot truncate srt_copy");
+			if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			r = k.copy ? run_copy_in(*p, k.q, "1\n") : run_frame(*p, { Q(k.q) }, 1);
+			why = fmt(r);
+			const auto v = shows_values(run_frame(*p, { Q("SHOW TimeZone") }, 2));
+			if (v.size() == 1) tz = v[0];
+			hg = locked_on_hostgroup(*p, why);
+			rows = rows_of("srt_copy");
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		const bool good = (k.locks ? hg >= 0 : hg == -1) && tz == k.tz && r.first_error == k.error && r.status == 'I' &&
+			(!k.copy || rows == "1");
+		ok(good, "%s | D8 %s", MODE, k.name);
+		if (!good) diag("    locked_on_hostgroup %d, TimeZone '%s', rows '%s': %s", hg, tz.c_str(), rows.c_str(), why.c_str());
+	}
+}
+
 // Task 9 (D8): the Npgsql pool reset gives the login value and does not lock.
 // Task 7 fix round 1 (D2: no reset, nothing refused). A segment the client ends with Flush can leave the
 // group open on no connection: ProxySQL answered it itself (the Parse of a statement already in the
@@ -473,7 +524,8 @@ int main(int, char**) {
 
 	// Fixtures on PostgreSQL itself: a TEMP table would pin the session.
 	if (!backend_exec("DROP TABLE IF EXISTS srt_b1") || !backend_exec("CREATE TABLE srt_b1 (id int)") ||
-	    !backend_exec("DROP TABLE IF EXISTS srt_poison") || !backend_exec("CREATE TABLE srt_poison (id int)")) {
+	    !backend_exec("DROP TABLE IF EXISTS srt_poison") || !backend_exec("CREATE TABLE srt_poison (id int)") ||
+	    !backend_exec("DROP TABLE IF EXISTS srt_copy") || !backend_exec("CREATE TABLE srt_copy (id int)")) {
 		cleanup();
 		BAIL_OUT("cannot create the fixture tables on the backend");
 	}
@@ -498,12 +550,14 @@ int main(int, char**) {
 		scenario_long_reset_query(env);
 		scenario_untracked_set_locks(env);
 		scenario_split_disagrees(env);
+		scenario_d8_locks(env);
 		scenario_npgsql_reset_no_lock(env);
 		scenario_flush_segment_then_sync(env);
 	}
 
 	backend_exec("DROP TABLE IF EXISTS srt_b1");
 	backend_exec("DROP TABLE IF EXISTS srt_poison");
+	backend_exec("DROP TABLE IF EXISTS srt_copy");
 	cleanup();
 	return exit_status();
 }
