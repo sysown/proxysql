@@ -23,7 +23,7 @@ static const char* MODE = "";
 
 // Assertions per backend mode.
 static const int B1_CHECKS = 3 * 2 * 2;
-static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 4;
+static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 5 + 2;
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -318,7 +318,8 @@ static void scenario_untracked_set_locks(Env& env) {
 // the client sees PostgreSQL's values, and the next client on that backend sees its own.
 // - A BEGIN ATOMIC body (Ruling 34): the split ends one by counting CASE and END words, which a body may use as
 //   column labels. Here one body ends early ("AS end") and one late ("AS case"), so the split keeps
-//   PostgreSQL 16's count of 6 while it hides the RESET TimeZone. Locked before it is sent.
+//   PostgreSQL 16's count of 6 while it hides the RESET TimeZone. Nothing is applied, and it locks after its
+//   ReadyForQuery: PostgreSQL completed 6 statements (Ruling 35).
 // The count guard after the ReadyForQuery has no input left that reaches it (none is known that the split reads
 // with another count than PostgreSQL): pgsql_multi_stmt_guard_unit-t checks it.
 // - 0x95 0x5C is one SJIS character (U+8868) that ends in a backslash byte, so byte for byte E'<it>' does
@@ -364,6 +365,65 @@ static void scenario_split_disagrees(Env& env) {
 	}
 }
 
+// Ruling 35: a query with a BEGIN ATOMIC body applies nothing, and after its ReadyForQuery locks unless it starts
+// with CREATE and PostgreSQL completed at most 1 statement. Run inside BEGIN .. ROLLBACK, so the functions and
+// the SET never stay on the pooled backend.
+// - A CREATE FUNCTION alone (its "; END" makes D8 read it): no lock, the next statement runs, the session stays
+//   unpinned.
+// - A SET after the body: PostgreSQL ran 2 statements, so it locks; the client sees PostgreSQL's values inside
+//   the transaction and after its ROLLBACK, and the next client on that backend sees its own.
+static void scenario_atomic_body(Env& env) {
+	{
+		int hg = -2;
+		std::string why;
+		Reply c, s;
+		try {
+			if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			run_frame(*p, { Q("BEGIN") }, 1);
+			c = run_frame(*p, { Q("CREATE FUNCTION public.srt_atomic1() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END") }, 2);
+			s = run_frame(*p, { Q("SELECT 1") }, 3);
+			run_frame(*p, { Q("ROLLBACK") }, 4);
+			why = fmt(c) + " / " + fmt(s);
+			hg = locked_on_hostgroup(*p, why);
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		const bool good = c.first_error.empty() && s.first_error.empty() && s.status == 'T' && hg == -1;
+		ok(good, "%s | BEGIN ATOMIC: a lone CREATE FUNCTION does not lock, the next statement runs", MODE);
+		if (!good) diag("    locked_on_hostgroup %d: %s", hg, why.c_str());
+	}
+	{
+		int hg = -2;
+		std::string why, lwhy, sp_in = "?", sp_after = "?";
+		try {
+			if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			run_frame(*p, { Q("BEGIN") }, 1);
+			why = fmt(run_frame(*p, { Q("CREATE FUNCTION public.srt_atomic2() RETURNS int LANGUAGE sql BEGIN ATOMIC "
+				"SELECT 1 AS case; END; SET search_path TO other") }, 2));
+			hg = locked_on_hostgroup(*p, why);
+			const auto in = shows_values(run_frame(*p, { Q("SHOW search_path") }, 3));
+			run_frame(*p, { Q("ROLLBACK") }, 4);
+			const auto after = shows_values(run_frame(*p, { Q("SHOW search_path") }, 5));
+			if (in.size() == 1) sp_in = in[0];
+			if (after.size() == 1) sp_after = after[0];
+			p.reset();
+			auto p2 = connect_to(true, LOGIN_OPTS);
+			const Reply a = run_frame(*p2, SHOWS, 1);
+			auto r = connect_to(false, LOGIN_OPTS);
+			lwhy = diff({ run_frame(*r, SHOWS, 1) }, { a });
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+			lwhy = "not reached";
+		}
+		const bool good = hg >= 0 && sp_in == "other" && sp_after == LOGIN_SHOWS[1] && lwhy.empty();
+		ok(good, "%s | BEGIN ATOMIC: CREATE FUNCTION then SET locks, the client sees PostgreSQL's values, the next client its own", MODE);
+		if (!good) diag("    locked_on_hostgroup %d, search_path in the transaction '%s', after ROLLBACK '%s': %s; next client: %s",
+			hg, sp_in.c_str(), sp_after.c_str(), why.c_str(), lwhy.c_str());
+	}
+}
+
 // A simple Query holding COPY .. FROM STDIN: `rows` go after its CopyInResponse.
 static Reply run_copy_in(PgConnection& c, const std::string& q, const std::string& rows) {
 	c.sendQuery(q);
@@ -390,6 +450,9 @@ static void scenario_d8_locks(Env& env) {
 		{ "SET; COPY .. FROM STDIN locks", "SET TimeZone TO 'Europe/Paris'; COPY srt_copy FROM STDIN", true, true, "Europe/Paris", "" },
 		{ "SELECT 1; SET work_mem TO '1MB' locks (scan bit only)", "SELECT 1; SET work_mem TO '1MB'", false, true, "UTC", "" },
 		{ "SELECT 1; SET DateStyle TO 'bogus' locks (refused by the validator)", "SELECT 1; SET DateStyle TO 'bogus'", false, true, "UTC", "22023" },
+		// Ruling 35: COPY can take the session to fast forward, where the count after the ReadyForQuery is never read.
+		{ "CREATE FUNCTION .. BEGIN ATOMIC ..; COPY .. FROM STDIN locks", "CREATE OR REPLACE FUNCTION public.srt_c() RETURNS int "
+		  "LANGUAGE sql BEGIN ATOMIC SELECT 1; END; COPY srt_copy FROM STDIN", true, true, "UTC", "" },
 	};
 	for (const auto& k : cases) {
 		int hg = -2;
@@ -556,6 +619,7 @@ int main(int, char**) {
 		scenario_untracked_set_locks(env);
 		scenario_split_disagrees(env);
 		scenario_d8_locks(env);
+		scenario_atomic_body(env);
 		scenario_npgsql_reset_no_lock(env);
 		scenario_flush_segment_then_sync(env);
 	}
@@ -565,6 +629,9 @@ int main(int, char**) {
 	backend_exec("DROP TABLE IF EXISTS srt_copy");
 	backend_exec("DROP FUNCTION IF EXISTS public.srt_a()");
 	backend_exec("DROP FUNCTION IF EXISTS public.srt_b()");
+	backend_exec("DROP FUNCTION IF EXISTS public.srt_c()");
+	backend_exec("DROP FUNCTION IF EXISTS public.srt_atomic1()");
+	backend_exec("DROP FUNCTION IF EXISTS public.srt_atomic2()");
 	cleanup();
 	return exit_status();
 }

@@ -10620,12 +10620,23 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
 	bool atomic_body = false;
 	const std::vector<std::string_view> parts = pgsql_split_statements(query, len, scs && strcmp(scs, "off") == 0, &atomic_body);
-	// The split ends a BEGIN ATOMIC body by counting CASE and END words, which a body can also use as labels
-	// (`SELECT 1 AS end`): its statements cannot be trusted, and the count after the ReadyForQuery cannot
-	// catch every misreading (one that ends a body early and one that ends another late keep it).
-	if (atomic_body) return "a BEGIN ATOMIC body";
-	// A copy with each statement NUL-terminated, for the single-statement classifiers.
 	m.text.assign(query, len);
+	// The split ends a BEGIN ATOMIC body by counting CASE and END words, which a body can also use as labels
+	// (`SELECT 1 AS end`), so none of its statements is trusted or applied, and the count guard cannot catch
+	// every misreading (one body that ends early and one that ends late keep the count). The query goes out as
+	// written; apply_multi_stmts() decides from PostgreSQL's count. COPY can switch the session to fast forward,
+	// where that decision is never reached: a COPY word anywhere locks now.
+	if (atomic_body) {
+		if (pgsql_text_has_word(m.text.c_str(), "COPY")) {
+			m = {};
+			return "a BEGIN ATOMIC body and COPY";
+		}
+		m.atomic_body = true;
+		m.stmts.resize(1);   // a placeholder (OTHER): active stays in step with stmts
+		m.active = true;
+		return nullptr;
+	}
+	// The copy with each statement NUL-terminated, for the single-statement classifiers.
 	for (const std::string_view& part : parts) {
 		const size_t end = (part.data() - query) + part.size();
 		if (end < m.text.size()) m.text[end] = '\0';
@@ -10746,9 +10757,16 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 	// deferred constraint) is no error after all n: PostgreSQL sends the last statement's CommandComplete only
 	// after that commit (exec_simple_query()), so the error is the last statement's. Native mode has already
 	// dropped the backend's ParameterStatus for a setting a reset in the query covers; the client is not told it.
-	if (backend->is_error_present() ? done >= n : done != n) {
-		const std::string what = "a statement split PostgreSQL does not share (" + std::to_string(done) +
-			" completed, " + std::to_string(n) + " split)";
+	// With a BEGIN ATOMIC body nothing is applied. One CREATE FUNCTION|PROCEDURE alone changes no setting: the
+	// query starts with CREATE and PostgreSQL completed at most 1 statement (0: the first failed, nothing ran).
+	// Anything more locks the same way.
+	const bool atomic = multi_query.atomic_body;
+	const bool lone_create = atomic && done <= 1 &&
+		pgsql_stmt_first_keyword_is(pgsql_stmt_skip_lead(multi_query.text.c_str(), NULL), "CREATE");
+	if (atomic ? !lone_create : (backend->is_error_present() ? done >= n : done != n)) {
+		const std::string what = atomic ? "a BEGIN ATOMIC body (" + std::to_string(done) + " completed)" :
+			"a statement split PostgreSQL does not share (" + std::to_string(done) + " completed, " +
+			std::to_string(n) + " split)";
 		warn_multi_statement_lock(what.c_str());
 		if (pgsql_thread___set_query_lock_on_hostgroup == 1) {
 			if (locked_on_hostgroup < 0) {
@@ -10761,6 +10779,7 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 		}
 		return;
 	}
+	if (atomic) return;
 	// The statements after the one that failed never ran.
 	for (size_t i = 0; i < done; i++) {
 		const PgSQL_Multi_Stmt& m = multi_query.stmts[i];

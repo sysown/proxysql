@@ -184,6 +184,9 @@ struct PgSQL_Multi_Query {
 	std::string text;                     // the query, with a NUL after each statement
 	std::vector<PgSQL_Multi_Stmt> stmts;  // empty: no such query in flight
 	unsigned int done = 0;                // statements the backend completed (one CommandComplete each)
+	// A BEGIN ATOMIC body: stmts holds one placeholder, nothing is applied, and apply_multi_stmts() decides from
+	// PostgreSQL's count alone (Ruling 35).
+	bool atomic_body = false;
 	// Must stay in step with stmts: true exactly when it is not empty. The one test every statement pays
 	// for D8. Set only by classify_multi_stmts(); cleared with the whole struct (multi_query = {}).
 	bool active = false;
