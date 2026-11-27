@@ -5986,7 +5986,7 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 	// query holding a '\' is read from its text: any mention locks. Stored as exactly "off".
 	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
 	if (scs != nullptr && strcmp(scs, "off") == 0 && memchr(query, '\\', query_len) != nullptr) {
-		if ((pgsql_text_find_words(query, query_len) & targets) || (scan_found & (targets | PGSQL_SCAN_DO))) {
+		if (pgsql_text_find_words(query, query_len, targets) || (scan_found & (targets | PGSQL_SCAN_DO))) {
 			unable_to_parse_set_statement(lock_hostgroup, true);
 		}
 		return PgSQL_Local_Reply::NONE;
@@ -5994,7 +5994,7 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 	if ((scan_found & (targets | PGSQL_SCAN_DO)) == 0) return PgSQL_Local_Reply::NONE;
 	// A DO body is a literal, '?' in the digest: only one that mentions set_config or pg_settings
 	// in its text is looked at.
-	if ((scan_found & targets) == 0 && (pgsql_text_find_words(query, query_len) & targets) == 0) {
+	if ((scan_found & targets) == 0 && pgsql_text_find_words(query, query_len, targets) == 0) {
 		return PgSQL_Local_Reply::NONE;
 	}
 

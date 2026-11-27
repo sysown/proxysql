@@ -35,6 +35,7 @@
 #include "c_tokenizer.h"
 
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <cstdlib>
@@ -1386,6 +1387,36 @@ static void test_scan_later_set_reset() {
 	}
 }
 
+// A ';' and a comment that runs to the end, repeated (residual finding R1): each ';' used to skip that comment
+// again, so 1 MB took minutes on the worker thread. Timed in a child that alarm() stops after 5 s.
+static void test_scan_later_linear() {
+	for (const char* unit : { ";--", ";/*" }) {
+		for (const bool whole : { false, true }) {
+			std::string out;
+			const bool done = run_time_limited([unit, whole]() {
+				std::string q = "SELECT 1";
+				while (q.size() < ((size_t)1 << 20)) q += unit;
+				const auto t0 = std::chrono::steady_clock::now();
+				const bool flagged = whole ? later_set_reset(q.c_str()) : (pgsql_text_find_words(q.c_str()) & PGSQL_SCAN_SET_RESET) != 0;
+				const std::chrono::duration<double> s = std::chrono::steady_clock::now() - t0;
+				return std::to_string(s.count()) + " s" + (flagged ? ", flagged" : "");
+			}, out);
+			ok(done && strtod(out.c_str(), NULL) < 1.0 && (!whole || out.find("flagged") == std::string::npos),
+				"later SET/RESET: 1 MB of '%s' takes linear time in %s, no later statement (%s)", unit,
+				whole ? "the scan of a long query" : "the word walk", out.c_str());
+		}
+	}
+	// The walk stops at a ';' inside the comment after a ';': the full digest then tells.
+	const std::string pad(2100, 'x');
+	const std::string hidden = "SELECT '" + pad + "'; /* a; b */ RESET ALL";
+	ok(later_set_reset(hidden.c_str()), "later SET/RESET, long query: a RESET after a comment holding a ';' is flagged");
+	const std::string none = "SELECT '" + pad + "'; -- a; b\nSELECT 2";
+	ok(!later_set_reset(none.c_str()), "later SET/RESET, long query: a ';' in a comment after a ';', then a SELECT, is not");
+	ok(pgsql_text_find_words("SELECT 1; RESET ALL") == PGSQL_SCAN_SET_RESET &&
+		pgsql_text_find_words("SELECT 1; RESET ALL", SIZE_MAX, PGSQL_SCAN_ALL) == 0,
+		"find_words: the statements after a ';' are looked at only for PGSQL_SCAN_SET_RESET");
+}
+
 static void test_split_statements() {
 	const char* asyncpg = "SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;";
 	const auto a = pgsql_split_statements(asyncpg, strlen(asyncpg));
@@ -1435,7 +1466,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -1560,6 +1591,7 @@ int main() {
 
 	// 21. D8: later SET / RESET / transaction control, and the statements of a query (18 tests)
 	test_scan_later_set_reset();         // 13
+	test_scan_later_linear();            // 7
 	test_split_statements();             // 5
 
 	test_cleanup_minimal();

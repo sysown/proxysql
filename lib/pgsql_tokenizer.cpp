@@ -3693,37 +3693,46 @@ static uint32_t pgsql_scan_unicode_name(const char* text, const char* q) {
 	return bits;
 }
 
-uint32_t pgsql_text_find_words(const char* text, size_t len) {
+uint32_t pgsql_text_find_words(const char* text, size_t len, uint32_t targets) {
 	if (text == NULL) return 0;
 	uint32_t bits = 0;
 	// The offset is checked before the byte: nothing past `len` is read.
 	auto more = [&](const char* p) { return (size_t)(p - text) < len && *p != '\0'; };
+	// PGSQL_SCAN_SET_RESET: every statement after the first follows a ';'. One inside a literal or a comment
+	// counts as well, and the full digest then tells. later_at() looks past the whitespace and comments right
+	// after a ';', on a pointer of its own: the walk goes on right after the ';' and still reads every word there.
+	// A ';' inside those comments counts too, and ends the lookahead: no lookahead reads past the next ';', so
+	// the walk stays linear (";--;--.." or ";/*;/*.." made every ';' skip to the end).
+	auto later_at = [&](const char* x) {
+		while (more(x)) {
+			if (isspace((unsigned char)*x)) {
+				x++;
+			} else if (*x == '-' && more(x + 1) && x[1] == '-') {
+				for (; more(x) && *x != '\n' && *x != '\r'; x++) {
+					if (*x == ';') return true;
+				}
+			} else if (*x == '/' && more(x + 1) && x[1] == '*') {
+				for (int depth = 0; more(x);) {
+					if (*x == ';') return true;
+					if (*x == '/' && more(x + 1) && x[1] == '*') { depth++; x += 2; }
+					else if (*x == '*' && more(x + 1) && x[1] == '/') { x += 2; if (--depth == 0) break; }
+					else x++;
+				}
+			} else {
+				break;
+			}
+		}
+		const char* w = x;
+		while (more(x) && pgsql_ident_char(*x)) x++;
+		for (const char* k : pgsql_scan_later_keywords) {
+			if ((size_t)(x - w) == strlen(k) && strncasecmp(w, k, x - w) == 0) return true;
+		}
+		return false;
+	};
+	const bool later = (targets & PGSQL_SCAN_SET_RESET) != 0;
 	for (const char* p = text; more(p);) {
 		if (*p == ';') {
-			// PGSQL_SCAN_SET_RESET: every statement after the first follows a ';'. One inside a literal or a
-			// comment counts as well, and the full digest then tells. Past its whitespace and comments, on a
-			// pointer of its own: the walk goes on right after the ';' and still reads every word there.
-			const char* x = p + 1;
-			while (more(x)) {
-				if (isspace((unsigned char)*x)) {
-					x++;
-				} else if (*x == '-' && more(x + 1) && x[1] == '-') {
-					while (more(x) && *x != '\n' && *x != '\r') x++;
-				} else if (*x == '/' && more(x + 1) && x[1] == '*') {
-					for (int depth = 0; more(x);) {
-						if (*x == '/' && more(x + 1) && x[1] == '*') { depth++; x += 2; }
-						else if (*x == '*' && more(x + 1) && x[1] == '/') { x += 2; if (--depth == 0) break; }
-						else x++;
-					}
-				} else {
-					break;
-				}
-			}
-			const char* w = x;
-			while (more(x) && pgsql_ident_char(*x)) x++;
-			for (const char* k : pgsql_scan_later_keywords) {
-				if ((size_t)(x - w) == strlen(k) && strncasecmp(w, k, x - w) == 0) bits |= PGSQL_SCAN_SET_RESET;
-			}
+			if (later && (bits & PGSQL_SCAN_SET_RESET) == 0 && later_at(p + 1)) bits |= PGSQL_SCAN_SET_RESET;
 			p++;
 			continue;
 		}
@@ -3736,7 +3745,7 @@ uint32_t pgsql_text_find_words(const char* text, size_t len) {
 			if ((size_t)(p - w) == strlen(t.word) && strncasecmp(w, t.word, p - w) == 0) bits |= t.bit;
 		}
 	}
-	return bits;
+	return bits & targets;
 }
 
 uint32_t pgsql_digest_scan(const char* digest) {
@@ -3816,7 +3825,7 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 	}
 	// No digest, or one that may miss trailing statements. Only a query holding a target word
 	// at all is digested in full, so the common case costs one scan of the text.
-	const uint32_t words = pgsql_text_find_words(query) & targets;
+	const uint32_t words = pgsql_text_find_words(query, SIZE_MAX, targets);
 	if (words == 0) return 0;
 	// The first statement is also read from the text itself, by pgsql_stmt_skip_lead(), so the
 	// gate does not rest on the digest tokenizer alone for it. Before the tokenizer read
