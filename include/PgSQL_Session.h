@@ -101,6 +101,9 @@ public:
 	  */
 	static PgSQL_DateStyle_t parse_datestyle(std::string_view input, const PgSQL_DateStyle_t* reset_datestyle = nullptr);
 
+	// Whether the word DEFAULT is in the DateStyle list `input`: PostgreSQL reads it as the session's reset value.
+	static bool holds_default(std::string_view input);
+
 	/**
 	  * @brief Converts a PgSQL_DateStyle_t structure to a string representation.
 	  *
@@ -173,6 +176,7 @@ struct PgSQL_Multi_Stmt {
 	const char* text = nullptr;       // NUL-terminated, inside PgSQL_Multi_Query::text
 	int idx = -1;                     // SET, RESET: the setting (RESET ALL: unused)
 	bool all = false;                 // RESET ALL
+	bool datestyle_default = false;   // SET: DateStyle with DEFAULT in its list (PgSQL_Pending_Var)
 	std::string value;                // SET: the value to record
 };
 struct PgSQL_Multi_Query {
@@ -192,6 +196,9 @@ struct PgSQL_Pending_Var {            // one per Execute; SET/RESET never take t
 	bool all = false;                 // RESET ALL
 	std::string value;                // SET value; empty with unset == true means "unset"
 	bool unset = false;
+	// SET DateStyle with DEFAULT in its list: value is the client's reading (DEFAULT is its login value), while
+	// the backend reads DEFAULT as its own start value. Where the two differ the server copy becomes unknown.
+	bool datestyle_default = false;
 };
 
 #define EXTQ_PHASE_PROCESSING_MASK \
@@ -465,7 +472,7 @@ private:
 	// Fills multi_query from CurrentQuery. Returns what locks the hostgroup instead (for
 	// warn_multi_statement_lock()), or nullptr.
 	const char* classify_multi_stmts();
-	PgSQL_Multi_Stmt::Kind classify_multi_set(const char* text, int& idx, std::string& value);
+	PgSQL_Multi_Stmt::Kind classify_multi_set(const char* text, int& idx, std::string& value, bool& datestyle_default);
 	// Whether a reset form leaves the client's login value and `backend`'s start value different.
 	bool reset_differs(PgSQL_Connection* backend, bool all, int idx);
 	// The single check: after the first reset that differs on `backend`, only another reset form, a
@@ -741,7 +748,7 @@ public:
 
 	// The change the extended SET being executed makes, applied only when the backend accepts it.
 	PgSQL_Pending_Var extq_pending_var;
-	void extq_record_pending_set(int idx, const char* value);
+	void extq_record_pending_set(int idx, const char* value, bool datestyle_default = false);
 	// A reset form (pgsql_classify_reset_form()) goes to the backend as written. On success the client
 	// copy becomes the client's login value and the server copy this backend's start value; the next
 	// frame's sync fixes the backend when they differ.

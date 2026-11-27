@@ -788,25 +788,24 @@ static void test_quoted_default_is_a_value() {
             if (v != c.expected) err = "SHOW " + c.show + " is '" + v + "', expected '" + c.expected + "'";
             PQclear(r);
         }
-        // Extended SET x TO DEFAULT matches PostgreSQL since D2 (spec 2026-11-23, B3) and is asserted.
+        // Extended SET x TO DEFAULT matches PostgreSQL since D2 (spec 2026-11-23, B3), and DateStyle
+        // 'DEFAULT' since the final review (I4: the backend reads DEFAULT as its own start value, so the
+        // server copy is left unknown and the next statement's sync sends the client's): both are asserted.
         // Rows that still differ run as todo:
-        // - pipelined SET x TO DEFAULT: on a backend opened with other start values, D2's strict rule
-        //   refuses the SELECT 2 after it (0A000) and the frame rolls back, reset included (by design);
-        // - DateStyle 'DEFAULT' over the extended protocol: a value, not a reset form, so the backend
-        //   reads DEFAULT as its own reset value, not the client's connect-time DateStyle;
+        // - pipelined SET x TO DEFAULT or DateStyle 'DEFAULT': on a backend opened with other start values,
+        //   D2's strict rule refuses the SELECT 2 after it (0A000) and the frame rolls back, the SET
+        //   included (by design);
         // - a new backend connection gets a quoted search_path with its quotes (the value is sent raw
         //   at connect time).
+        const bool datestyle_default = c.sqlstate.empty() && c.show == "DateStyle" && c.set.find("'DEFAULT'") != std::string::npos;
         const bool pipelined_reset = g_proto == Proto::PIPELINE && c.sqlstate.empty() &&
-            c.set.find(" TO DEFAULT") != std::string::npos;
-        const bool datestyle_default = g_proto != Proto::SIMPLE && c.sqlstate.empty() &&
-            c.show == "DateStyle" && c.set.find("'DEFAULT'") != std::string::npos;
+            (c.set.find(" TO DEFAULT") != std::string::npos || datestyle_default);
         const bool quoted_search_path = c.show == "search_path" && c.set.find('\'') != std::string::npos;
         if (pipelined_reset) todo_start("pipeline: D2's strict rule refuses SELECT 2 after the reset on a backend opened with other values; the frame rolls back");
-        else if (datestyle_default) todo_start("extended protocol: the backend reads DEFAULT in a DateStyle list as its own reset value");
         else if (quoted_search_path) todo_start("a new backend connection gets the quoted search_path raw");
         ok(err.empty(), "[%s] quoted DEFAULT: [%s] %s%s%s %s", g_mode.c_str(), c.options.c_str(), c.setup.c_str(),
             c.setup.empty() ? "" : "; ", c.set.c_str(), err.c_str());
-        if (pipelined_reset || datestyle_default || quoted_search_path) todo_end();
+        if (pipelined_reset || quoted_search_path) todo_end();
     }
 }
 

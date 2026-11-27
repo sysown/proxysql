@@ -4102,7 +4102,7 @@ handler_again:
 						// The backend's ParameterStatus for a setting a reset covers carries its start value:
 						// dropped, and the client copy reported at the ReadyForQuery (D2).
 						for (const PgSQL_Multi_Stmt& m : multi_query.stmts) {
-							if (m.kind != PgSQL_Multi_Stmt::RESET) continue;
+							if (m.kind != PgSQL_Multi_Stmt::RESET && m.datestyle_default == false) continue;
 							frame_reset_mask |= m.all ? ~0ULL : (1ULL << m.idx);
 							settings_report_pending = true;
 						}
@@ -5278,6 +5278,8 @@ PgSQL_Apply_Result PgSQL_Session::check_tracked_value(int idx, std::string& valu
 PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string value,
 	std::vector<std::pair<std::string, std::string>>& param_status, bool pending) {
 	const char* name = pgsql_tracked_variables[idx].set_variable_name;
+	// Before the transform, which turns DEFAULT into the client's login DateStyle.
+	const bool datestyle_default = pending && idx == PGSQL_DATESTYLE && PgSQL_DateStyle_Util::holds_default(value);
 	// On FAILED the value is as written: the transform runs only on a value the validator accepts.
 	const PgSQL_Apply_Result checked = check_tracked_value(idx, value);
 	if (checked == PgSQL_Apply_Result::LOCK || checked == PgSQL_Apply_Result::UNCHANGED) {
@@ -5302,7 +5304,7 @@ PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string va
 	}
 
 	if (pending) {
-		extq_record_pending_set(idx, value.c_str());
+		extq_record_pending_set(idx, value.c_str(), datestyle_default);
 		return PgSQL_Apply_Result::APPLIED;
 	}
 
@@ -10483,12 +10485,19 @@ void PgSQL_Session::extq_refuse_query_variable_sync(PgSQL_Data_Stream* myds) {
 	RequestEnd(myds, true);
 }
 
-void PgSQL_Session::extq_record_pending_set(int idx, const char* value) {
+void PgSQL_Session::extq_record_pending_set(int idx, const char* value, bool datestyle_default) {
 	extq_pending_var = PgSQL_Pending_Var {};
 	extq_pending_var.idx = idx;
 	extq_pending_var.unset = (value == nullptr);
 	if (value) {
 		extq_pending_var.value = value;
+	}
+	if (datestyle_default) {
+		extq_pending_var.datestyle_default = true;
+		// As for a reset form: the backend may report its own start value, so its ParameterStatus is dropped and
+		// the client copy reported at the frame's ReadyForQuery.
+		frame_reset_mask |= 1ULL << PGSQL_DATESTYLE;
+		settings_report_pending = true;
 	}
 }
 
@@ -10564,7 +10573,14 @@ void PgSQL_Session::extq_apply_pending_var() {
 	} else {
 		const std::string& value = extq_pending_var.value;
 		if (pgsql_variables.client_set_value(this, idx, value, true)) {
-			pgsql_variables.server_set_value(this, idx, value.c_str(), true);
+			// DEFAULT in a DateStyle list is the backend's start value there. Where that is not the client's login
+			// value the backend's DateStyle is not known: the strict rule covers the rest of the frame (the copies
+			// differ), and the next frame's sync sends the client's.
+			if (extq_pending_var.datestyle_default && reset_differs(mybe->server_myds->myconn, false, PGSQL_DATESTYLE)) {
+				pgsql_variables.server_reset_value(this, idx, true);
+			} else {
+				pgsql_variables.server_set_value(this, idx, value.c_str(), true);
+			}
 		}
 		if (idx == PGSQL_DATESTYLE) {
 			current_datestyle = PgSQL_DateStyle_Util::parse_datestyle(value);
@@ -10622,7 +10638,7 @@ const char* PgSQL_Session::classify_multi_stmts() {
 		} else if (pgsql_is_pool_cleanup(st.text)) {
 			st.kind = PgSQL_Multi_Stmt::CLEANUP;
 		} else if (pgsql_stmt_first_keyword_is(st.text, "SET")) {
-			st.kind = classify_multi_set(st.text, st.idx, st.value);
+			st.kind = classify_multi_set(st.text, st.idx, st.value, st.datestyle_default);
 		} else if (multi_stmt_txn_keyword(st.text)) {
 			st.kind = PgSQL_Multi_Stmt::TXN;
 		} else if (pgsql_stmt_first_keyword_is(st.text, "COPY")) {
@@ -10647,7 +10663,8 @@ const char* PgSQL_Session::classify_multi_stmts() {
 }
 
 // Read the way handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command() reads a SET alone.
-PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& idx, std::string& value) {
+PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& idx, std::string& value,
+	bool& datestyle_default) {
 	// SET [LOCAL|SESSION] TRANSACTION only changes the transaction already open.
 	if (PgSQL_Variables::is_set_transaction_stmt(text)) return PgSQL_Multi_Stmt::OTHER;
 	char* dig = pgsql_query_full_digest(text);
@@ -10681,6 +10698,7 @@ PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& 
 	if (IS_PGTRACKED_VAR_OPTION_SET_NO_STRIP_VALUE(pgsql_tracked_variables[idx]) == 0) {
 		PgSQL_Set_Stmt_Parser::unquote_if_quoted(value);
 	}
+	datestyle_default = idx == PGSQL_DATESTYLE && PgSQL_DateStyle_Util::holds_default(value);
 	switch (check_tracked_value(idx, value)) {
 	case PgSQL_Apply_Result::APPLIED:
 		return PgSQL_Multi_Stmt::SET;
@@ -10706,7 +10724,8 @@ bool PgSQL_Session::multi_stmts_refused(PgSQL_Connection* backend) {
 	bool stale = false;
 	for (const PgSQL_Multi_Stmt& m : multi_query.stmts) {
 		if (stale && (m.kind == PgSQL_Multi_Stmt::OTHER || m.kind == PgSQL_Multi_Stmt::TXN)) return true;
-		if (stale == false && m.kind == PgSQL_Multi_Stmt::RESET) stale = reset_differs(backend, m.all, m.idx);
+		// A DateStyle SET with DEFAULT in its list resets the setting it names, as a reset form does.
+		if (stale == false && (m.kind == PgSQL_Multi_Stmt::RESET || m.datestyle_default)) stale = reset_differs(backend, m.all, m.idx);
 	}
 	return false;
 }
@@ -10740,7 +10759,7 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 		const PgSQL_Multi_Stmt& m = multi_query.stmts[i];
 		switch (m.kind) {
 		case PgSQL_Multi_Stmt::SET:
-			extq_record_pending_set(m.idx, m.value.c_str());
+			extq_record_pending_set(m.idx, m.value.c_str(), m.datestyle_default);
 			extq_apply_pending_var();
 			break;
 		case PgSQL_Multi_Stmt::RESET:
@@ -11342,6 +11361,13 @@ std::vector<std::string> PgSQL_DateStyle_Util::split_datestyle(std::string_view 
 		}
 	}
 	return result;
+}
+
+bool PgSQL_DateStyle_Util::holds_default(std::string_view input) {
+	for (const std::string& token : split_datestyle(input)) {
+		if (strcasecmp(token.c_str(), "DEFAULT") == 0) return true;
+	}
+	return false;
 }
 
 PgSQL_DateStyle_t PgSQL_DateStyle_Util::parse_datestyle(std::string_view input, const PgSQL_DateStyle_t* reset_datestyle) {

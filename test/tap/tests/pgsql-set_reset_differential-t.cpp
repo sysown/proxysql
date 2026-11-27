@@ -149,6 +149,10 @@ static const std::vector<Case> CASES = {
     { "q: SELECT 1; COMMIT without BEGIN", Backend::OTHER, 0, -1, { { Q("SELECT 1; COMMIT") }, SHOWS } },
     { "q: SET; COMMIT without BEGIN keeps the SET", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; COMMIT") }, SHOWS } },
     { "q: SET; ROLLBACK without BEGIN undoes the SET", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; ROLLBACK") }, SHOWS } },
+    // DEFAULT inside a DateStyle list is a value the backend reads as its own start value (final review I4).
+    { "DateStyle: SET = 'DEFAULT' on another client's backend", Backend::OTHER, 0, 0, { { C("SET DateStyle TO 'German'") }, { C("SET DateStyle = 'DEFAULT'") }, SHOWS } },
+    { "DateStyle: SET = 'DEFAULT', then a reader in the same frame (strict rule)", Backend::OTHER, 2, 2, { { C("SET DateStyle TO 'German'") }, { C("SET DateStyle = 'DEFAULT'"), C("SELECT now()::date::text") }, SHOWS } },
+    { "same-values backend: DateStyle: SET = 'DEFAULT', then a reader in the same frame", Backend::SAME, 0, 0, { { C("SET DateStyle TO 'German'") }, { C("SET DateStyle = 'DEFAULT'"), C("SELECT now()::date::text") }, SHOWS } },
     // ================= Appendix B: extra patterns =================
     // ---- extras, backend opened by another client ----
     { "B7 stack: duplicate names, ROLLBACK TO twice, RELEASE, outer", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT a") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK TO a") }, SH, { C("ROLLBACK TO a") }, SH, { C("RELEASE a") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
