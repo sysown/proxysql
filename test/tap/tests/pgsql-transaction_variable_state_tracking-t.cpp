@@ -2885,12 +2885,13 @@ int main(int argc, char** argv) {
     // ============================================================================
 
     // Test: RESET ALL in pipeline mode runs, as on PostgreSQL. It used to be refused with 0A000 "RESET
-    // ALL is not supported in pipeline mode" (bug B4 of the SET/RESET tracking design). The SELECT
-    // after it in the same frame runs when the backend was opened with this client's values; on a
-    // backend another client opened, the reset leaves it at that client's values and the SELECT is
-    // refused with 0A000 instead (D2's strict rule). Either way nothing runs out of step.
-    add_test("Pipeline: RESET ALL runs, the statement after it runs or is refused", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+    // ALL is not supported in pipeline mode" (bug B4 of the SET/RESET tracking design). The client sends
+    // extra_float_digits at login, which is never a startup option of a backend connection: after RESET
+    // ALL the backend has the server's default and the client its login value, on whichever backend the
+    // pool gives. So D2's strict rule always refuses the SELECT after it in the same frame (0A000), and
+    // nothing runs out of step.
+    add_test("Pipeline: RESET ALL runs, the statement after it in the frame is refused", [&]() {
+        auto conn = createNewConnection(ConnType::BACKEND, "-c extra_float_digits=2", false);
         if (!conn) return false;
 
         // Step 1: Set a variable to create marker state
@@ -2977,9 +2978,9 @@ int main(int argc, char** argv) {
         // Cleanup
         executeQuery(conn.get(), "SET DateStyle = 'ISO, MDY'");
 
-        // RESET ALL succeeded; the SELECT ran, or only the strict rule refused it.
+        // RESET ALL succeeded, and the strict rule refused the SELECT.
         diag("Results: reset_ok=%d, errors=%d, refused=%d, select_ok=%d", reset_ok, errors, refused, select_ok);
-        return reset_ok == 1 && ((errors == 0 && select_ok == 1) || (errors == 1 && refused == 1 && select_ok == 0));
+        return reset_ok == 1 && errors == 1 && refused == 1 && select_ok == 0;
     });
 
     // Test: RESET single variable in pipeline mode

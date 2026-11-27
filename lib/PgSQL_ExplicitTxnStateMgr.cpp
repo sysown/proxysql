@@ -108,7 +108,11 @@ void PgSQL_ExplicitTxnStateMgr::commit() {
         return;
     }
     if (transaction_state.empty()) {
-        proxy_warning("Received COMMIT command. There is no transaction in progress\n");
+        if (in_multi_stmt) {
+            proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "COMMIT in a multi-statement query with no transaction in progress\n");
+        } else {
+            proxy_warning("Received COMMIT command. There is no transaction in progress\n");
+        }
         return;
     }
 
@@ -171,7 +175,11 @@ void PgSQL_ExplicitTxnStateMgr::rollback(bool rollback_and_chain) {
     aborted = false;
 
     if (transaction_state.empty()) {
-        proxy_warning("Received ROLLBACK command. There is no transaction in progress\n");
+        if (in_multi_stmt) {
+            proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "ROLLBACK in a multi-statement query with no transaction in progress\n");
+        } else {
+            proxy_warning("Received ROLLBACK command. There is no transaction in progress\n");
+        }
         return;
     }
 
@@ -317,8 +325,10 @@ void PgSQL_ExplicitTxnStateMgr::fill_internal_session(nlohmann::json& j) {
 // keeps nothing alive across parse().
 bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input, std::string_view raw) {
 	savepoint_raw = raw;
+	in_multi_stmt = true;
 	const bool r = handle_transaction(input);
 	savepoint_raw = {};
+	in_multi_stmt = false;
 	return r;
 }
 

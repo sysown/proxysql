@@ -1,3 +1,14 @@
+/**
+ * @file pgsql-stale_connect_deadline-t.cpp
+ * @brief A connect deadline armed while a query waits for its backend must not refuse a later query of
+ *        the same session (a7d74332f, "fix(pgsql): clear stale connect deadline in RequestEnd").
+ *
+ * The defect needed a connection reset (DISCARD ALL) that failed while the session survived. Since the
+ * SET/RESET tracking fix (D1) no client action reaches that reset any more: a non-critical setting the
+ * client lacks is unset with SET .. TO DEFAULT instead (session B's first query). So these assertions
+ * can no longer catch a revert of a7d74332f; they check that the unset replaced the reset, and that a
+ * deadline armed while query 1 waited for its backend does not outlive it.
+ */
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,7 +29,7 @@ CommandLine cl;
 
 static const int BACKEND_HG = 0;
 
-// The deadline the defect arms. Small enough that the test does not wait on
+// The deadline under test. Small enough that the test does not wait on
 // it, large enough that nothing legitimate races it: the only real connect it
 // can govern here is a localhost backend.
 static const int CONNECT_TIMEOUT_MAX_MS = 1000;
@@ -350,7 +361,7 @@ int main(int, char**) {
     // The deadline was armed when query 1 started waiting for its backend, so sleeping past
     // pgsql-connect_timeout_server_max after query 1 puts this query beyond
     // it. Nothing is wrong with the hostgroup, so this must succeed: a
-    // deadline left armed by the failed reset is refused with
+    // deadline left armed would refuse it with
     // "Max connect timeout reached while reaching hostgroup ... after 0ms".
     usleep((CONNECT_TIMEOUT_MAX_MS + 750) * 1000);
     std::string b2_sqlstate, b2_msg;

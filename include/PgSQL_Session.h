@@ -173,7 +173,8 @@ enum class PgSQL_Apply_Result : uint8_t { APPLIED, UNCHANGED, LOCK, ERROR_SENT, 
 // only ever returned by the classifier: the query then locks the hostgroup instead.
 struct PgSQL_Multi_Stmt {
 	enum Kind : uint8_t { OTHER, CLEANUP, TXN, SET, RESET, LOCK } kind = OTHER;
-	const char* text = nullptr;       // NUL-terminated, inside PgSQL_Multi_Query::text
+	size_t off = 0;                   // its text, NUL-terminated: PgSQL_Multi_Query::text.c_str() + off. An offset,
+	                                  // not a pointer, so a copied or moved PgSQL_Multi_Query stays valid
 	int idx = -1;                     // SET, RESET: the setting (RESET ALL: unused)
 	bool all = false;                 // RESET ALL
 	bool datestyle_default = false;   // SET: DateStyle with DEFAULT in its list (PgSQL_Pending_Var)
@@ -764,6 +765,7 @@ public:
 	// The settings a reset covered in the current frame: the backend's ParameterStatus for them carries
 	// its start value, so it is dropped and ProxySQL reports the client copy at the frame's ReadyForQuery.
 	uint64_t frame_reset_mask = 0;
+	static_assert(PGSQL_NAME_LAST_HIGH_WM <= 64, "frame_reset_mask has one bit per tracked setting");
 	// A client copy may have changed since the last ReadyForQuery the client got: the only case in which
 	// report_settings_at_ready() does any work. Set where a client copy changes outside the simple-mode
 	// handlers that write their own ParameterStatus.

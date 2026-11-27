@@ -169,6 +169,9 @@ private:
 	bool aborted = false;
 	PgSQL_TxnCmdParser tx_parser;
 	std::string_view savepoint_raw;   // handle_transaction(input, raw) only: raw, for handle_savepoint_cmd()
+	// handle_transaction(input, raw) only, a statement of a multi-statement query (D8): there `X; COMMIT` with no
+	// transaction in progress is valid (PostgreSQL warns the client), so ProxySQL logs it at debug level.
+	bool in_multi_stmt = false;
 
     void start_transaction();
     void commit();

@@ -1347,9 +1347,9 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 				continue;
 			}
 			if (extq_held_unsynced()) {
-				// No SET can go to a backend holding unsynced extended-query work, and the pipeline
-				// shortcut of the variable sync would record the unset without sending it. This ends
-				// the request: handler_again then finds WAITING_CLIENT_DATA.
+				// No SET can go to a backend holding unsynced extended-query work: it would run inside the
+				// client's frame. Refused, as the variable sync refuses a difference inside a frame (D2).
+				// This ends the request: handler_again then finds WAITING_CLIENT_DATA.
 				extq_refuse_query_variable_sync(myds);
 				return true;
 			}
@@ -10629,19 +10629,20 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	bool settings = false;  // a SET or reset form to apply
 	for (const std::string_view& part : parts) {
 		PgSQL_Multi_Stmt st;
-		st.text = m.text.c_str() + (part.data() - query);
+		st.off = part.data() - query;
+		const char* text = m.text.c_str() + st.off;
 		const char* cause = "SET statement";
-		if (pgsql_classify_reset_form(st.text, st.all, st.idx)) {
+		if (pgsql_classify_reset_form(text, st.all, st.idx)) {
 			// Of a setting ProxySQL does not track: locks, as that RESET alone does.
 			st.kind = (st.all || st.idx != PGSQL_NAME_LAST_HIGH_WM) ? PgSQL_Multi_Stmt::RESET : PgSQL_Multi_Stmt::LOCK;
 			cause = "RESET statement";
-		} else if (pgsql_is_pool_cleanup(st.text)) {
+		} else if (pgsql_is_pool_cleanup(text)) {
 			st.kind = PgSQL_Multi_Stmt::CLEANUP;
-		} else if (pgsql_stmt_first_keyword_is(st.text, "SET")) {
-			st.kind = classify_multi_set(st.text, st.idx, st.value, st.datestyle_default);
-		} else if (multi_stmt_txn_keyword(st.text)) {
+		} else if (pgsql_stmt_first_keyword_is(text, "SET")) {
+			st.kind = classify_multi_set(text, st.idx, st.value, st.datestyle_default);
+		} else if (multi_stmt_txn_keyword(text)) {
 			st.kind = PgSQL_Multi_Stmt::TXN;
-		} else if (pgsql_stmt_first_keyword_is(st.text, "COPY")) {
+		} else if (pgsql_stmt_first_keyword_is(text, "COPY")) {
 			copy = true;
 		}
 		if (st.kind == PgSQL_Multi_Stmt::LOCK) {
@@ -10768,8 +10769,9 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 			break;
 		case PgSQL_Multi_Stmt::TXN:
 			if (transaction_state_manager) {
-				char* digest = pgsql_query_full_digest(m.text);
-				if (digest) transaction_state_manager->handle_transaction(digest, m.text);
+				const char* text = multi_query.text.c_str() + m.off;
+				char* digest = pgsql_query_full_digest(text);
+				if (digest) transaction_state_manager->handle_transaction(digest, text);
 				free(digest);
 			}
 			break;

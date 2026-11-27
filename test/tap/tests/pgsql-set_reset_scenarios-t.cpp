@@ -412,7 +412,6 @@ static void scenario_d8_locks(Env& env) {
 	}
 }
 
-// Task 9 (D8): the Npgsql pool reset gives the login value and does not lock.
 // Task 7 fix round 1 (D2: no reset, nothing refused). A segment the client ends with Flush can leave the
 // group open on no connection: ProxySQL answered it itself (the Parse of a statement already in the
 // global cache), or it only parsed and described and its connection went back to the pool. The next
@@ -475,6 +474,7 @@ static void scenario_flush_segment_then_sync(Env& env) {
 	}
 }
 
+// Task 9 (D8): the Npgsql pool reset gives the login value and does not lock.
 static void scenario_npgsql_reset_no_lock(Env& env) {
 	int hg = -2;
 	std::string tz = "?", why;
