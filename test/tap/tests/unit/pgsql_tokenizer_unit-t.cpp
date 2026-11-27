@@ -1367,6 +1367,23 @@ static void test_scan_later_set_reset() {
 		"later SET/RESET, no digest: a trailing RESET is found");
 	ok(pgsql_query_scan(NULL, "UPDATE t SET a = DEFAULT; SELECT 1", PGSQL_SCAN_SET_RESET) == 0,
 		"later SET/RESET, no digest: a gate word in a statement that is no later SET/RESET");
+	// Past query_digests_max_query_length (2048 here) the digest is not trusted: the full digest is paid only
+	// when a ';' is followed by a keyword the scan looks for, so a long single statement pays nothing.
+	const std::string pad(2100, 'x');
+	const std::string ins = "INSERT INTO t (a, b, c) VALUES (DEFAULT, 'release notes: commit, rollback, reset', '" + pad + "')";
+	ok((pgsql_text_find_words(ins.c_str()) & PGSQL_SCAN_SET_RESET) == 0 && !later_set_reset(ins.c_str()),
+		"later SET/RESET, long query: one INSERT with DEFAULT and gate words opens no full digest");
+	const std::string ddl = "CREATE TABLE t (a int DEFAULT 0, b text DEFAULT 'local names savepoint', c text DEFAULT '" + pad + "')";
+	ok((pgsql_text_find_words(ddl.c_str()) & PGSQL_SCAN_SET_RESET) == 0 && !later_set_reset(ddl.c_str()),
+		"later SET/RESET, long query: DDL with DEFAULT opens no full digest");
+	const std::string in_literal = "SELECT 'a; commit', '" + pad + "'";
+	ok((pgsql_text_find_words(in_literal.c_str()) & PGSQL_SCAN_SET_RESET) != 0 && !later_set_reset(in_literal.c_str()),
+		"later SET/RESET, long query: a ';' inside a literal opens the full digest, which finds nothing");
+	for (const char* later : { "; BEGIN", "; START TRANSACTION", "; END", "; PREPARE TRANSACTION 'g'",
+		"; SET search_path TO 'v'", ";\n-- c\nRESET ALL", "; /* c */ SAVEPOINT a" }) {
+		const std::string q = "SELECT '" + pad + "'" + later;
+		ok(later_set_reset(q.c_str()), "later SET/RESET, long query: a later statement past the digest limit is flagged: %s", later);
+	}
 }
 
 static void test_split_statements() {
@@ -1418,7 +1435,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 

@@ -114,8 +114,9 @@ uint32_t pgsql_digest_scan(const char* digest);
 // Every target standing as a whole word anywhere in `text`, statement keywords included, by the
 // boundary rule of pgsql_text_has_word(). Raw text: words inside literals and comments count.
 // A U&"..." identifier counts as every word target, as in pgsql_digest_scan().
-// PGSQL_SCAN_SET_RESET counts for the words a later reset form or savepoint end needs (reset,
-// default, local, names, savepoint, rollback, release, commit), not for SET itself.
+// PGSQL_SCAN_SET_RESET counts when a ';' (any, also one inside a literal or comment) is followed,
+// past whitespace and comments, by a keyword PGSQL_SCAN_SET_RESET looks for: every statement after
+// the first follows a ';', and a single statement never matches.
 // Reads at most `len` bytes and stops at a NUL, so a query buffer is read in place.
 uint32_t pgsql_text_find_words(const char* text, size_t len = SIZE_MAX);
 

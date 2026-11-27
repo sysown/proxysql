@@ -3645,16 +3645,6 @@ static const struct { const char* word; uint32_t bit; } pgsql_scan_stmt_targets[
 static const char* const pgsql_scan_later_keywords[] = {
 	"SET", "RESET", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE",
 };
-// The words that open the full digest for PGSQL_SCAN_SET_RESET when the digest cannot be trusted. Not
-// SET, BEGIN, START, END or PREPARE: ordinary long queries hold them (UPDATE .. SET, CASE .. END, DO ..
-// BEGIN), and each would pay a full digest.
-// shortcut: a value SET, BEGIN, START, END or PREPARE TRANSACTION after the first statement of a query
-// longer than query_digests_max_query_length (or with no digest) is not flagged, and the tracker reads
-// only its first statement; add the word here if a driver sends one.
-static const struct { const char* word; size_t len; } pgsql_scan_later_words[] = {
-	{ "reset", 5 }, { "default", 7 }, { "local", 5 }, { "names", 5 },
-	{ "savepoint", 9 }, { "rollback", 8 }, { "release", 7 }, { "commit", 6 },
-};
 // Whole words anywhere outside comments and literals (a quoted identifier equal to one counts).
 // `next` is the letter after the word's first '_': most '_' of a digest are let go on it.
 // ponytail: a word target must contain '_' -- the digest walk only stops at '_' to look for
@@ -3709,6 +3699,34 @@ uint32_t pgsql_text_find_words(const char* text, size_t len) {
 	// The offset is checked before the byte: nothing past `len` is read.
 	auto more = [&](const char* p) { return (size_t)(p - text) < len && *p != '\0'; };
 	for (const char* p = text; more(p);) {
+		if (*p == ';') {
+			// PGSQL_SCAN_SET_RESET: every statement after the first follows a ';'. One inside a literal or a
+			// comment counts as well, and the full digest then tells. Past its whitespace and comments, on a
+			// pointer of its own: the walk goes on right after the ';' and still reads every word there.
+			const char* x = p + 1;
+			while (more(x)) {
+				if (isspace((unsigned char)*x)) {
+					x++;
+				} else if (*x == '-' && more(x + 1) && x[1] == '-') {
+					while (more(x) && *x != '\n' && *x != '\r') x++;
+				} else if (*x == '/' && more(x + 1) && x[1] == '*') {
+					for (int depth = 0; more(x);) {
+						if (*x == '/' && more(x + 1) && x[1] == '*') { depth++; x += 2; }
+						else if (*x == '*' && more(x + 1) && x[1] == '/') { x += 2; if (--depth == 0) break; }
+						else x++;
+					}
+				} else {
+					break;
+				}
+			}
+			const char* w = x;
+			while (more(x) && pgsql_ident_char(*x)) x++;
+			for (const char* k : pgsql_scan_later_keywords) {
+				if ((size_t)(x - w) == strlen(k) && strncasecmp(w, k, x - w) == 0) bits |= PGSQL_SCAN_SET_RESET;
+			}
+			p++;
+			continue;
+		}
 		if (*p == '"') bits |= pgsql_scan_unicode_name(text, p);
 		if (!pgsql_ident_char(*p)) { p++; continue; }
 		const char* w = p;
@@ -3716,9 +3734,6 @@ uint32_t pgsql_text_find_words(const char* text, size_t len) {
 		bits |= pgsql_scan_word(w, p - w);
 		for (const auto& t : pgsql_scan_stmt_targets) {
 			if ((size_t)(p - w) == strlen(t.word) && strncasecmp(w, t.word, p - w) == 0) bits |= t.bit;
-		}
-		for (const auto& t : pgsql_scan_later_words) {
-			if ((size_t)(p - w) == t.len && strncasecmp(w, t.word, t.len) == 0) bits |= PGSQL_SCAN_SET_RESET;
 		}
 	}
 	return bits;
