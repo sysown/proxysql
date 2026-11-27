@@ -79,36 +79,38 @@ static void scenario_b1(Env& env) {
 	}
 }
 
-// Task 3 (B8): only if pg_stat_statements is installed (skip otherwise).
-// Before PostgreSQL 18 a SET keeps its constant ('Europe/Paris', not $1): one entry per value, and the
-// ProxySQL sync SET and the client's SET share it. Every SET TimeZone entry is counted.
-static long set_timezone_calls() {
-	const std::string v = backend_scalar(
-		"SELECT coalesce(sum(calls), 0) FROM pg_stat_statements WHERE query ~* '^SET\\s+TimeZone\\s*(TO|=)'", "");
+// Task 3 (B8): one SET reaches the backend per extended SET. The Queries column of
+// stats_pgsql_connection_pool counts every statement ProxySQL sends the backend, its own sync SETs
+// included, and the pool is pinned to one connection that only this client uses. An extended SET that
+// changes TimeZone must cost exactly what one that leaves it as it is costs: the same messages, and no
+// sync SET before it or after it (a deferred sync would run before the SELECT 1 that follows each).
+static long pool_queries(Env& env) {
+	const std::string v = adminScalar(env.admin,
+		"SELECT COALESCE(SUM(Queries),0) FROM stats.stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(env.hg));
 	return v.empty() ? -1 : atol(v.c_str());
 }
 
 static void scenario_b8_one_set(Env& env) {
-	if (backend_scalar("SELECT count(*) FROM pg_extension WHERE extname='pg_stat_statements'", "0") != "1" ||
-	    set_timezone_calls() < 0) {
-		skip(1, "pg_stat_statements is not installed");
-		return;
-	}
-	long delta = -1;
+	long unchanged = -1, changed = -1;
 	std::string why;
 	try {
 		if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
 		auto p = connect_to(true, LOGIN_OPTS);
-		run_frame(*p, { C("SELECT 1") }, 1);
-		const long before = set_timezone_calls();
-		why = fmt(run_frame(*p, { C("SET TimeZone TO 'Europe/Paris'") }, 2));
-		run_frame(*p, { C("SELECT 1") }, 3);  // a deferred sync, if any, runs here
-		delta = set_timezone_calls() - before;
+		run_frame(*p, { C("SELECT 1") }, 1);   // opens the backend and prepares SELECT 1 on it
+		auto cost = [&](const std::string& set, int n) {
+			const long before = pool_queries(env);
+			why += "[" + fmt(run_frame(*p, { C(set) }, n)) + "] ";
+			run_frame(*p, { C("SELECT 1") }, n + 1);
+			return pool_queries(env) - before;
+		};
+		unchanged = cost("SET TimeZone TO 'UTC'", 2);   // the login value: nothing to sync either way
+		changed = cost("SET TimeZone TO 'Europe/Paris'", 4);
 	} catch (const std::exception& e) {
-		why = e.what();
+		why += std::string(" exception: ") + e.what();
 	}
-	ok(delta == 1, "%s | B8 one SET reaches the backend per extended SET", MODE);
-	if (delta != 1) diag("    calls delta %ld: %s", delta, why.c_str());
+	ok(unchanged > 0 && changed == unchanged, "%s | B8 one SET reaches the backend per extended SET", MODE);
+	diag("    statements sent: SET to the same value + SELECT 1 = %ld, SET to a new value + SELECT 1 = %ld%s%s", unchanged, changed,
+		unchanged > 0 && changed == unchanged ? "" : ": ", unchanged > 0 && changed == unchanged ? "" : why.c_str());
 }
 
 // Task 5 (B11): only if max_prepared_transactions > 0 (skip otherwise); gid 'srt_b11'; ROLLBACK PREPARED at the end.
