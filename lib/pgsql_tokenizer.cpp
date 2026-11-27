@@ -3839,7 +3839,8 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 	return found & targets;
 }
 
-std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes) {
+std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes,
+	bool* atomic_body) {
 	std::vector<std::string_view> out;
 	if (query == NULL) return out;
 	const char* const end = query + strnlen(query, len);
@@ -3933,7 +3934,10 @@ std::vector<std::string_view> pgsql_split_statements(const char* query, size_t l
 			const std::string_view w(p, q - p);
 			if (head == 4) {
 				if (parens == 0) {
-					if (after_begin && is(w, "ATOMIC")) atomic++;
+					if (after_begin && is(w, "ATOMIC")) {
+						atomic++;
+						if (atomic_body != NULL) *atomic_body = true;
+					}
 					else if (atomic > 0 && is(w, "CASE")) atomic++;
 					else if (atomic > 0 && is(w, "END")) atomic--;
 					after_begin = is(w, "BEGIN");

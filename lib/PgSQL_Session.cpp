@@ -10618,7 +10618,12 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	// PostgreSQL reads the whole query with the standard_conforming_strings the sync gives the backend: the
 	// client's.
 	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
-	const std::vector<std::string_view> parts = pgsql_split_statements(query, len, scs && strcmp(scs, "off") == 0);
+	bool atomic_body = false;
+	const std::vector<std::string_view> parts = pgsql_split_statements(query, len, scs && strcmp(scs, "off") == 0, &atomic_body);
+	// The split ends a BEGIN ATOMIC body by counting CASE and END words, which a body can also use as labels
+	// (`SELECT 1 AS end`): its statements cannot be trusted, and the count after the ReadyForQuery cannot
+	// catch every misreading (one that ends a body early and one that ends another late keep it).
+	if (atomic_body) return "a BEGIN ATOMIC body";
 	// A copy with each statement NUL-terminated, for the single-statement classifiers.
 	m.text.assign(query, len);
 	for (const std::string_view& part : parts) {
@@ -10737,9 +10742,10 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 	// One CommandComplete per statement: PostgreSQL ran all n, or failed after at most n - 1. Any other count
 	// means the split differs from PostgreSQL's, and no result can be matched to its statement. The backend is
 	// then authoritative, as for a SET ProxySQL cannot follow: nothing is applied, the session locks, and its
-	// connection is reset before another client gets it (no multiplexing). An error after all n (a deferred
-	// constraint at the implicit commit) lands here too: the safe side. Native mode has already dropped the
-	// backend's ParameterStatus for a setting a reset in the query covers; the client is not told it.
+	// connection is reset before another client gets it (no multiplexing). An error at the implicit commit (a
+	// deferred constraint) is no error after all n: PostgreSQL sends the last statement's CommandComplete only
+	// after that commit (exec_simple_query()), so the error is the last statement's. Native mode has already
+	// dropped the backend's ParameterStatus for a setting a reset in the query covers; the client is not told it.
 	if (backend->is_error_present() ? done >= n : done != n) {
 		const std::string what = "a statement split PostgreSQL does not share (" + std::to_string(done) +
 			" completed, " + std::to_string(n) + " split)";

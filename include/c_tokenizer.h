@@ -159,8 +159,10 @@ char* pgsql_query_digest_and_first_comment_one_it(char* s, int len, char** first
 // statements dropped. Each one starts past its leading whitespace and comments and ends before its
 // trailing whitespace. Reads at most `len` bytes and stops at a NUL. The bytes are read as they are:
 // in a client-only encoding (SJIS, BIG5, ...) a character can hold a backslash or ';' byte, so the
-// caller must not split such text.
-std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes = false);
+// caller must not split such text. `atomic_body`, when given, is set when a BEGIN ATOMIC body was met:
+// psql's rule for its end (CASE and END words) misreads a body that uses them as labels (`AS end`).
+std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes = false,
+	bool* atomic_body = nullptr);
 #endif /* __cplusplus */
 
 #endif

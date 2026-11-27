@@ -1473,6 +1473,18 @@ static void test_split_statements() {
 	ok(count("CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO u VALUES (1); INSERT INTO u VALUES (2)); RESET ALL") == 2,
 		"split: a ';' inside parentheses (CREATE RULE with several actions)");
 	ok(count("SELECT 1 -- c\r; RESET ALL") == 2, "split: a line comment ends at a carriage return");
+	// Ruling 34: a BEGIN ATOMIC body is reported, so the caller can lock instead of trusting the split.
+	auto atomic_seen = [](const char* q) {
+		bool seen = false;
+		pgsql_split_statements(q, strlen(q), false, &seen);
+		return seen;
+	};
+	ok(atomic_seen(atomic) && atomic_seen("SET TimeZone TO 'Europe/Paris'; CREATE OR REPLACE FUNCTION public.f() RETURNS int "
+		"LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; RESET TimeZone; SELECT 1 AS end"),
+		"split: a BEGIN ATOMIC body is reported (also one with a column labelled case)");
+	ok(!atomic_seen("BEGIN; RESET ALL; END") && !atomic_seen("CREATE FUNCTION begin() RETURNS int LANGUAGE sql RETURN 1; RESET ALL") &&
+		!atomic_seen("SELECT 'BEGIN ATOMIC'; RESET ALL") && !atomic_seen("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ BEGIN ATOMIC $$"),
+		"split: transaction control, a function named begin, BEGIN ATOMIC in a literal or a $$ body report no BEGIN ATOMIC body");
 }
 
 // ============================================================================
@@ -1480,7 +1492,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 

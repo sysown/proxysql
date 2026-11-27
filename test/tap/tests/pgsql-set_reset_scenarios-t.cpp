@@ -314,12 +314,13 @@ static void scenario_untracked_set_locks(Env& env) {
 }
 
 // D8, final review I1: the statements PostgreSQL ran must be the ones the split saw, or nothing can be
-// applied. Both queries below are read differently by the split: the backend is then authoritative, the
-// session locks, the client sees PostgreSQL's values, and the next client on that backend sees its own.
-// - The split follows psql's BEGIN ATOMIC heuristic, where the column label "end" closes the body: it sees 4
-//   statements where PostgreSQL 16 runs 3 (TimeZone is Europe/Paris, search_path is other). Caught by the
-//   statement count after the ReadyForQuery. (An E'' literal continued past a "--" comment, the case used here
-//   before, is now split as PostgreSQL reads it: differential "q split" case.)
+// applied. Each query below locks the session instead: the backend is then authoritative, nothing is applied,
+// the client sees PostgreSQL's values, and the next client on that backend sees its own.
+// - A BEGIN ATOMIC body (Ruling 34): the split ends one by counting CASE and END words, which a body may use as
+//   column labels. Here one body ends early ("AS end") and one late ("AS case"), so the split keeps
+//   PostgreSQL 16's count of 6 while it hides the RESET TimeZone. Locked before it is sent.
+// The count guard after the ReadyForQuery has no input left that reaches it (none is known that the split reads
+// with another count than PostgreSQL): pgsql_multi_stmt_guard_unit-t checks it.
 // - 0x95 0x5C is one SJIS character (U+8868) that ends in a backslash byte, so byte for byte E'<it>' does
 //   not end. PostgreSQL converts to UTF8 first and runs 3 statements. In a client-only encoding such text is
 //   not split at all.
@@ -327,11 +328,11 @@ static void scenario_split_disagrees(Env& env) {
 	std::string sjis_opts = LOGIN_OPTS;
 	sjis_opts.replace(sjis_opts.find("client_encoding=UTF8"), strlen("client_encoding=UTF8"), "client_encoding=SJIS");
 	const struct { const char* name; std::string opts; std::string q; std::vector<std::string> shows; } cases[] = {
-		// psql's BEGIN ATOMIC heuristic: "end" as a column label closes the body. PostgreSQL runs 3, the split sees 4.
-		{ "a column labelled end inside a BEGIN ATOMIC body", LOGIN_OPTS,
-		  "SET TimeZone TO 'Europe/Paris'; CREATE OR REPLACE FUNCTION public.srt_end() RETURNS int LANGUAGE sql "
-		  "BEGIN ATOMIC SELECT 1 AS end; END; SET search_path TO other",
-		  { "Europe/Paris", "other" } },
+		{ "BEGIN ATOMIC bodies with columns labelled end and case", LOGIN_OPTS,
+		  "SET TimeZone TO 'Europe/Paris'; CREATE OR REPLACE FUNCTION public.srt_b() RETURNS int LANGUAGE sql "
+		  "BEGIN ATOMIC SELECT 1 AS end; SELECT 2 AS end; END; CREATE OR REPLACE FUNCTION public.srt_a() RETURNS int "
+		  "LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; RESET TimeZone; SELECT 1 AS end; SET search_path TO other",
+		  { "UTC", "other" } },
 		{ "SJIS text ending in a backslash byte", sjis_opts,
 		  "SET TimeZone TO 'Europe/Paris'; SELECT E'\x95\x5c'; SET search_path TO other", { "Europe/Paris", "other" } },
 	};
@@ -562,7 +563,8 @@ int main(int, char**) {
 	backend_exec("DROP TABLE IF EXISTS srt_b1");
 	backend_exec("DROP TABLE IF EXISTS srt_poison");
 	backend_exec("DROP TABLE IF EXISTS srt_copy");
-	backend_exec("DROP FUNCTION IF EXISTS public.srt_end()");
+	backend_exec("DROP FUNCTION IF EXISTS public.srt_a()");
+	backend_exec("DROP FUNCTION IF EXISTS public.srt_b()");
 	cleanup();
 	return exit_status();
 }

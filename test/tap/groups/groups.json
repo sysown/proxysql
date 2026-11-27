@@ -472,6 +472,7 @@
   "pgsql_start_client_tls_unit-t" : [ "unit-tests-g1","@proxysql_min_version:3.1" ],
   "pgsql_startup_options_escape_unit-t" : [ "unit-tests-g1" ],
   "pgsql_tokenizer_unit-t" : [ "unit-tests-g1" ],
+  "pgsql_multi_stmt_guard_unit-t" : [ "unit-tests-g1" ],
   "pgsql_txn_end_classifier_unit-t" : [ "unit-tests-g1" ],
   "pgsql_txn_state_unit-t" : [ "unit-tests-g1" ],
   "pgsql_variables_validator_unit-t" : [ "unit-tests-g1" ],
