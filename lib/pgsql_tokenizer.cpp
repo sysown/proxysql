@@ -3855,16 +3855,23 @@ std::vector<std::string_view> pgsql_split_statements(const char* query, size_t l
 	// 4 for a routine, -1 for anything else.
 	int parens = 0, atomic = 0, head = 0;
 	bool after_begin = false;
-	// One past the last E'..' literal: a literal that continues it on a later line ('a'\n'b') is the same
-	// E'..' literal and keeps its escapes.
-	// shortcut: a "--" comment between the two parts is not followed (PostgreSQL allows one); the statement
-	// count after the ReadyForQuery then disagrees and the session locks (apply_multi_stmts()).
+	// One past the last E'..' literal: a literal that continues it ('a'\n'b') is the same E'..' literal and keeps
+	// its escapes. PostgreSQL's {quotecontinue} (scan.l): between the two quotes only [ \t\n\r\f] and "--"
+	// comments, with at least one newline. A comment there ends at a newline (one that ran on to the quote would
+	// hold it). A continued plain literal stays plain: only E'..' needs this.
 	const char* e_closed = NULL;
 	auto continues_e = [&](const char* quote) {
+		if (e_closed == NULL) return false;
 		bool newline = false;
-		for (const char* x = e_closed; e_closed != NULL && x < quote; x++) {
-			if (!isspace((unsigned char)*x)) return false;
-			newline |= *x == '\n' || *x == '\r';
+		for (const char* x = e_closed; x < quote;) {
+			if (x[0] == '-' && x + 1 < quote && x[1] == '-') {
+				while (x < quote && *x != '\n' && *x != '\r') x++;
+			} else if (*x == ' ' || *x == '\t' || *x == '\n' || *x == '\r' || *x == '\f') {
+				newline |= *x == '\n' || *x == '\r';
+				x++;
+			} else {
+				return false;
+			}
 		}
 		return newline;
 	};

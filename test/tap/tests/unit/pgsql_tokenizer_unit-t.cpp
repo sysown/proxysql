@@ -1445,6 +1445,20 @@ static void test_split_statements() {
 	ok(count("SELECT time'x\\'; RESET ALL") == 2, "split: a name ending in e before a literal is no E''");
 	ok(count("SELECT E'a'\n  'b\\'; RESET ALL'") == 1, "split: an E'' literal continued on the next line keeps its escapes");
 	ok(count("SELECT 'a'\n'b\\'; RESET ALL") == 2, "split: a plain literal continued on the next line has none");
+	// PostgreSQL's {quotecontinue} (scan.l): spaces and "--" comments with at least one newline between the parts.
+	const char* repro = "SET TimeZone TO 'Europe/Paris'; SELECT E'a' -- c\n'b\\'; RESET TimeZone; SELECT '; "
+		"SET search_path TO other; SELECT 1";
+	const auto rv = pgsql_split_statements(repro, strlen(repro));
+	ok(rv.size() == 4 && rv[0] == "SET TimeZone TO 'Europe/Paris'" && rv[1] == "SELECT E'a' -- c\n'b\\'; RESET TimeZone; SELECT '" &&
+		rv[2] == "SET search_path TO other" && rv[3] == "SELECT 1",
+		"split: an E'' literal continued past a comment holds the RESET, as PostgreSQL runs it (got %zu)", rv.size());
+	ok(count("SELECT E'a' -- c\n'b\\'; RESET ALL'") == 1, "split: E'' continued, a comment before the newline");
+	ok(count("SELECT E'a'\n-- c\n'b\\'; RESET ALL'") == 1, "split: E'' continued, a comment after the newline");
+	ok(count("SELECT E'a' -- c\r-- d\n'b\\'; RESET ALL'") == 1, "split: E'' continued, comments ending at CR and LF");
+	ok(count("SELECT E'a'\n'b'\n-- c\n'c\\'; RESET ALL'") == 1, "split: E'' continued twice, the escapes go on");
+	ok(count("SELECT E'a' /* c */\n'b\\'; RESET ALL") == 2, "split: a block comment ends the continuation");
+	ok(count("SELECT E'a' 'b\\'; RESET ALL") == 2, "split: no newline, no continuation");
+	ok(count("SELECT 'a' -- c\n'b\\'; RESET ALL") == 2, "split: a plain literal continued past a comment has no escapes");
 	const char* atomic = "BEGIN; SET search_path TO app; CREATE FUNCTION public.srt_f() RETURNS int LANGUAGE sql "
 		"BEGIN ATOMIC SELECT 1; END; ROLLBACK";
 	const auto bv = pgsql_split_statements(atomic, strlen(atomic));
@@ -1466,7 +1480,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
