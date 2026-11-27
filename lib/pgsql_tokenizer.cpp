@@ -3815,24 +3815,48 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 	return found & targets;
 }
 
-std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len) {
+std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes) {
 	std::vector<std::string_view> out;
 	if (query == NULL) return out;
 	const char* const end = query + strnlen(query, len);
+	// A byte of a name, as PostgreSQL's scanner reads one: every byte >= 0x80 is.
+	auto ident = [](char c) { return pgsql_ident_char(c) || (unsigned char)c >= 0x80; };
+	auto is = [](std::string_view w, const char* k) { return w.size() == strlen(k) && strncasecmp(w.data(), k, w.size()) == 0; };
 	// The statement being read: its first and one past its last byte that is no whitespace or comment.
 	const char* first = NULL;
 	const char* last = NULL;
+	// As psql reads it, a ';' ends a statement only outside parentheses (CREATE RULE .. DO (a; b)) and outside
+	// the BEGIN ATOMIC .. END body of CREATE [OR REPLACE] FUNCTION|PROCEDURE (`atomic`, which CASE .. END nests in).
+	// `head` follows the statement's first words to that CREATE: 1 after CREATE, 2 after OR, 3 after REPLACE,
+	// 4 for a routine, -1 for anything else.
+	int parens = 0, atomic = 0, head = 0;
+	bool after_begin = false;
+	// One past the last E'..' literal: a literal that continues it on a later line ('a'\n'b') is the same
+	// E'..' literal and keeps its escapes.
+	// shortcut: a "--" comment between the two parts is not followed (PostgreSQL allows one); the statement
+	// count after the ReadyForQuery then disagrees and the session locks (apply_multi_stmts()).
+	const char* e_closed = NULL;
+	auto continues_e = [&](const char* quote) {
+		bool newline = false;
+		for (const char* x = e_closed; e_closed != NULL && x < quote; x++) {
+			if (!isspace((unsigned char)*x)) return false;
+			newline |= *x == '\n' || *x == '\r';
+		}
+		return newline;
+	};
 	for (const char* p = query; p < end;) {
 		const char c = *p;
-		if (c == ';') {
+		if (c == ';' && parens == 0 && atomic == 0) {
 			if (first != NULL) out.emplace_back(first, last - first);
 			first = last = NULL;
+			head = 0;
+			after_begin = false;
 			p++;
 			continue;
 		}
 		if (isspace((unsigned char)c)) { p++; continue; }
 		if (c == '-' && p + 1 < end && p[1] == '-') {
-			while (p < end && *p != '\n') p++;
+			while (p < end && *p != '\n' && *p != '\r') p++;
 			continue;
 		}
 		if (c == '/' && p + 1 < end && p[1] == '*') {
@@ -3847,9 +3871,12 @@ std::vector<std::string_view> pgsql_split_statements(const char* query, size_t l
 		if (first == NULL) first = p;
 		const char* q = p + 1;
 		if (c == '\'' || c == '"') {
-			// A doubled quote stays inside, and in a literal a backslash escapes, as the digest reads it.
+			// A doubled quote stays inside. A backslash escapes in an E'..' literal, and in every literal while
+			// standard_conforming_strings is off.
+			const bool esc = c == '\'' && (backslash_escapes || continues_e(p) ||
+				(p > query && (p[-1] | 0x20) == 'e' && (p - 1 == query || !ident(p[-2]))));
 			while (q < end) {
-				if (c == '\'' && *q == '\\' && q + 1 < end) { q += 2; continue; }
+				if (esc && *q == '\\' && q + 1 < end) { q += 2; continue; }
 				if (*q == c) {
 					if (q + 1 < end && q[1] == c) { q += 2; continue; }
 					q++;
@@ -3857,15 +3884,40 @@ std::vector<std::string_view> pgsql_split_statements(const char* query, size_t l
 				}
 				q++;
 			}
-		} else if (c == '$' && (p == query || !pgsql_ident_char(p[-1]))) {
-			// $tag$ ... $tag$; an unterminated one runs to the end.
+			if (c == '\'') e_closed = esc ? q : NULL;
+		} else if (c == '$' && (p == query || !ident(p[-1]))) {
+			// $tag$ ... $tag$, the tag a name that does not start with a digit ($1 is a parameter); an
+			// unterminated one runs to the end.
 			const char* t = q;
-			while (t < end && (isalnum((unsigned char)*t) || *t == '_')) t++;
+			if (t < end && ident(*t) && *t != '$' && !isdigit((unsigned char)*t)) {
+				while (t < end && ident(*t) && *t != '$') t++;
+			}
 			if (t < end && *t == '$') {
 				const std::string_view tag(p, t + 1 - p);
 				const size_t close = std::string_view(t + 1, end - t - 1).find(tag);
 				q = (close == std::string_view::npos) ? end : t + 1 + close + tag.size();
 			}
+		} else if (ident(c)) {
+			while (q < end && ident(*q)) q++;
+			const std::string_view w(p, q - p);
+			if (head == 4) {
+				if (parens == 0) {
+					if (after_begin && is(w, "ATOMIC")) atomic++;
+					else if (atomic > 0 && is(w, "CASE")) atomic++;
+					else if (atomic > 0 && is(w, "END")) atomic--;
+					after_begin = is(w, "BEGIN");
+				}
+			} else if (head >= 0) {
+				const bool routine = is(w, "FUNCTION") || is(w, "PROCEDURE");
+				if (head == 0) head = is(w, "CREATE") ? 1 : -1;
+				else if (head == 1) head = routine ? 4 : is(w, "OR") ? 2 : -1;
+				else if (head == 2) head = is(w, "REPLACE") ? 3 : -1;
+				else head = routine ? 4 : -1;
+			}
+		} else if (c == '(') {
+			parens++;
+		} else if (c == ')' && parens > 0) {
+			parens--;
 		}
 		p = q;
 		last = p;

@@ -23,7 +23,7 @@ static const char* MODE = "";
 
 // Assertions per backend mode.
 static const int B1_CHECKS = 3 * 2 * 2;
-static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2;
+static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4;
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -311,6 +311,54 @@ static void scenario_untracked_set_locks(Env& env) {
 	if (hg < 0) diag("    locked_on_hostgroup %d: %s", hg, why.c_str());
 }
 
+// D8, final review I1: the statements PostgreSQL ran must be the ones the split saw, or nothing can be
+// applied. Both queries below are read differently by the split: the backend is then authoritative, the
+// session locks, the client sees PostgreSQL's values, and the next client on that backend sees its own.
+// - An E'' literal continued on the next line keeps reading backslash escapes, also past a "--" comment
+//   before that line, which the split does not follow: it sees 4 statements where PostgreSQL 16 runs 3
+//   (TimeZone stays Europe/Paris, search_path is other). Caught by the statement count after the
+//   ReadyForQuery.
+// - 0x95 0x5C is one SJIS character (U+8868) that ends in a backslash byte, so byte for byte E'<it>' does
+//   not end. PostgreSQL converts to UTF8 first and runs 3 statements. In a client-only encoding such text is
+//   not split at all.
+static void scenario_split_disagrees(Env& env) {
+	std::string sjis_opts = LOGIN_OPTS;
+	sjis_opts.replace(sjis_opts.find("client_encoding=UTF8"), strlen("client_encoding=UTF8"), "client_encoding=SJIS");
+	const struct { const char* name; std::string opts; std::string q; std::vector<std::string> shows; } cases[] = {
+		{ "an E'' literal continued past a comment", LOGIN_OPTS,
+		  "SET TimeZone TO 'Europe/Paris'; SELECT E'a' -- c\n'b\\'; RESET TimeZone; SELECT '; SET search_path TO other",
+		  { "Europe/Paris", "other" } },
+		{ "SJIS text ending in a backslash byte", sjis_opts,
+		  "SET TimeZone TO 'Europe/Paris'; SELECT E'\x95\x5c'; SET search_path TO other", { "Europe/Paris", "other" } },
+	};
+	for (const auto& k : cases) {
+		int hg = -2;
+		std::vector<std::string> shown;
+		std::string why, lwhy;
+		try {
+			if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, k.opts);
+			why = fmt(run_frame(*p, { Q(k.q) }, 1));
+			shown = shows_values(run_frame(*p, { Q("SHOW TimeZone"), Q("SHOW search_path") }, 2));
+			hg = locked_on_hostgroup(*p, why);
+			p.reset();
+			auto p2 = connect_to(true, LOGIN_OPTS);
+			const Reply a = run_frame(*p2, SHOWS, 1);
+			auto r = connect_to(false, LOGIN_OPTS);
+			lwhy = diff({ run_frame(*r, SHOWS, 1) }, { a });
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+			lwhy = "not reached";
+		}
+		const bool good = hg >= 0 && shown == k.shows;
+		ok(good, "%s | split disagrees (%s): locks, the client sees PostgreSQL's values", MODE, k.name);
+		if (!good) diag("    locked_on_hostgroup %d, SHOW %s / %s: %s", hg, shown.size() > 0 ? shown[0].c_str() : "?",
+			shown.size() > 1 ? shown[1].c_str() : "?", why.c_str());
+		ok(lwhy.empty(), "%s | split disagrees (%s): the next client on that backend sees its own values", MODE, k.name);
+		if (!lwhy.empty()) diag("    %s", lwhy.c_str());
+	}
+}
+
 // Task 9 (D8): the Npgsql pool reset gives the login value and does not lock.
 // Task 7 fix round 1 (D2: no reset, nothing refused). A segment the client ends with Flush can leave the
 // group open on no connection: ProxySQL answered it itself (the Parse of a statement already in the
@@ -449,6 +497,7 @@ int main(int, char**) {
 		scenario_pg18_search_path(env);
 		scenario_long_reset_query(env);
 		scenario_untracked_set_locks(env);
+		scenario_split_disagrees(env);
 		scenario_npgsql_reset_no_lock(env);
 		scenario_flush_segment_then_sync(env);
 	}

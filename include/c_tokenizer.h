@@ -149,11 +149,15 @@ char* pgsql_query_digest_and_first_comment_one_it(char* s, int len, char** first
 #include <string_view>
 #include <vector>
 
-// Statement texts of a simple Query, split at top-level ';' with the same quote, dollar-quote and
-// comment rules as pgsql_query_scan(); empty statements dropped. Each one starts past its leading
-// whitespace and comments and ends before its trailing whitespace. Reads at most `len` bytes and
-// stops at a NUL.
-std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len);
+// Statement texts of a simple Query, split at the ';' that end statements as psql reads them: not
+// inside a literal, quoted name, dollar-quoted string, comment, parentheses or the BEGIN ATOMIC body
+// of CREATE [OR REPLACE] FUNCTION|PROCEDURE. A backslash escapes inside E'..' literals, and inside
+// every literal when `backslash_escapes` (the client's standard_conforming_strings is off). Empty
+// statements dropped. Each one starts past its leading whitespace and comments and ends before its
+// trailing whitespace. Reads at most `len` bytes and stops at a NUL. The bytes are read as they are:
+// in a client-only encoding (SJIS, BIG5, ...) a character can hold a backslash or ';' byte, so the
+// caller must not split such text.
+std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes = false);
 #endif /* __cplusplus */
 
 #endif

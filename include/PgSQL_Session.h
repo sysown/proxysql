@@ -456,21 +456,24 @@ private:
 	void handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED__get_connection();
 
 	bool is_multi_statement_command(const char* cmd);
-	void warn_multi_statement_lock(const char* cmd);
+	// "Unable to parse multi-statements command with <what>": the hostgroup locks.
+	void warn_multi_statement_lock(const char* what);
 	// D8: the simple Query in flight, when it holds a SET, a reset form or transaction control after its
 	// first statement. Classified when it arrives, checked when it is sent, applied after its
 	// ReadyForQuery; cleared at RequestEnd().
 	PgSQL_Multi_Query multi_query;
-	// Fills multi_query from CurrentQuery: false when a SET or RESET in it locks the hostgroup.
-	bool classify_multi_stmts();
+	// Fills multi_query from CurrentQuery. Returns what locks the hostgroup instead (for
+	// warn_multi_statement_lock()), or nullptr.
+	const char* classify_multi_stmts();
 	PgSQL_Multi_Stmt::Kind classify_multi_set(const char* text, int& idx, std::string& value);
 	// Whether a reset form leaves the client's login value and `backend`'s start value different.
 	bool reset_differs(PgSQL_Connection* backend, bool all, int idx);
 	// The single check: after the first reset that differs on `backend`, only another reset form, a
 	// tracked SET or a pool-cleanup statement may follow. Transaction control before it is allowed.
 	bool multi_stmts_refused(PgSQL_Connection* backend);
-	// After the ReadyForQuery: the completed statements, in order, as an extended frame's (D3/D5).
-	void apply_multi_stmts();
+	// After the ReadyForQuery: the completed statements, in order, as an extended frame's (D3/D5). A count of
+	// completed statements the split cannot explain locks the hostgroup on `backend` instead.
+	void apply_multi_stmts(PgSQL_Connection* backend);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command(const char* dig, bool* lock_hostgroup);
 	// Records `value` (already unquoted or decoded) as the client's tracked variable `idx`, the way
 	// SET does: validator and transform, then the stored value when it changed, plus any

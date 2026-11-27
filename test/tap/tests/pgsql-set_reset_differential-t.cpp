@@ -139,6 +139,12 @@ static const std::vector<Case> CASES = {
     { "q: COMMIT in aborted txn inside the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SELECT 1/(random()*0)::int") }, { Q("ROLLBACK TO nosuch; RESET TimeZone") }, { C("ROLLBACK") }, SHOWS } },
     { "asyncpg pool reset inside BEGIN, ROLLBACK", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { Q("SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL") }, { C("ROLLBACK") }, SHOWS } },
     { "q single: BEGIN / RESET / SAVEPOINT / SET / ROLLBACK TO / ROLLBACK", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN") }, { Q("RESET TimeZone") }, { Q("SAVEPOINT a") }, { Q("SET TimeZone TO 'America/New_York'") }, { Q("ROLLBACK TO a") }, { Q("SHOW TimeZone") }, { Q("ROLLBACK") }, SHOWS } },
+    // D8 splits the query as PostgreSQL does (statement counts from PostgreSQL 16, psql -c).
+    { "q split: a backslash before a quote ends a literal (standard_conforming_strings on)", Backend::OTHER, 0, -1, { { Q("SET search_path TO app; SELECT 'C:\\'; SET search_path TO other") }, SHOWS } },
+    { "q split: a backslash escapes a quote with standard_conforming_strings off", Backend::OTHER, 0, -1, { { C("SET standard_conforming_strings TO off") }, { Q("SET search_path TO app; SELECT 'C:\\'; SET search_path TO other'") }, SHOWS } },
+    { "q split: a backslash escapes a quote inside E''", Backend::OTHER, 0, -1, { { Q("SET search_path TO app; SELECT E'C:\\''; SET search_path TO other") }, SHOWS } },
+    { "q split: a BEGIN ATOMIC body is part of CREATE FUNCTION", Backend::OTHER, 0, -1, { { Q("BEGIN; SET search_path TO app; CREATE FUNCTION public.srt_f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; ROLLBACK") }, SHOWS } },
+    { "q split: a dollar-quote tag with a non-ASCII letter", Backend::OTHER, 0, -1, { { Q("SET search_path TO app; SELECT $\xc3\xa9$;$\xc3\xa9$; SET search_path TO other") }, SHOWS } },
     // ================= Appendix B: extra patterns =================
     // ---- extras, backend opened by another client ----
     { "B7 stack: duplicate names, ROLLBACK TO twice, RELEASE, outer", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT a") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK TO a") }, SH, { C("ROLLBACK TO a") }, SH, { C("RELEASE a") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },

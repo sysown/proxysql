@@ -1381,6 +1381,36 @@ static void test_split_statements() {
 	ok(d.size() == 2 && d[1] == "RESET ALL", "split: a ';' inside a dollar-quoted body (got %zu)", d.size());
 	const char* cmt = "/* a; */ SELECT 1 -- b;\n; SELECT \"c;d\"";
 	ok(pgsql_split_statements(cmt, strlen(cmt)).size() == 2, "split: ';' inside comments and a quoted name");
+
+	// Statement counts PostgreSQL 16 gives (psql -c, then SHOW search_path), so the split agrees with them.
+	auto count = [](const char* q, bool backslash_escapes = false) {
+		return pgsql_split_statements(q, strlen(q), backslash_escapes).size();
+	};
+	const char* bs = "SET search_path TO app; SELECT 'C:\\'; SET search_path TO other";
+	const auto av = pgsql_split_statements(bs, strlen(bs));
+	ok(av.size() == 3 && av[2] == "SET search_path TO other",
+		"split: standard_conforming_strings on, a backslash before the quote ends no literal (got %zu)", av.size());
+	ok(count("SET search_path TO app; SELECT 'C:\\'; SET search_path TO other'", true) == 2,
+		"split: standard_conforming_strings off, a backslash escapes the quote");
+	ok(count("SELECT E'C:\\''; SET search_path TO other") == 2, "split: a backslash escapes inside E''");
+	ok(count("SELECT e'\\'' ; RESET ALL") == 2, "split: a backslash escapes inside e''");
+	ok(count("SELECT time'x\\'; RESET ALL") == 2, "split: a name ending in e before a literal is no E''");
+	ok(count("SELECT E'a'\n  'b\\'; RESET ALL'") == 1, "split: an E'' literal continued on the next line keeps its escapes");
+	ok(count("SELECT 'a'\n'b\\'; RESET ALL") == 2, "split: a plain literal continued on the next line has none");
+	const char* atomic = "BEGIN; SET search_path TO app; CREATE FUNCTION public.srt_f() RETURNS int LANGUAGE sql "
+		"BEGIN ATOMIC SELECT 1; END; ROLLBACK";
+	const auto bv = pgsql_split_statements(atomic, strlen(atomic));
+	ok(bv.size() == 4 && bv[3] == "ROLLBACK", "split: a BEGIN ATOMIC body is part of CREATE FUNCTION (got %zu)", bv.size());
+	ok(count("CREATE OR REPLACE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; "
+		"SELECT 2; END; RESET ALL") == 2, "split: CASE .. END inside a BEGIN ATOMIC body of CREATE OR REPLACE PROCEDURE");
+	ok(count("CREATE FUNCTION begin() RETURNS int LANGUAGE sql RETURN 1; RESET ALL") == 2,
+		"split: a function named begin has no body to skip");
+	ok(count("BEGIN; RESET ALL; END") == 3, "split: BEGIN .. END outside CREATE FUNCTION is transaction control");
+	ok(count("SET search_path TO app; SELECT $\xc3\xa9$;$\xc3\xa9$; SET search_path TO other") == 3,
+		"split: a dollar-quote tag with a non-ASCII letter");
+	ok(count("CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO u VALUES (1); INSERT INTO u VALUES (2)); RESET ALL") == 2,
+		"split: a ';' inside parentheses (CREATE RULE with several actions)");
+	ok(count("SELECT 1 -- c\r; RESET ALL") == 2, "split: a line comment ends at a carriage return");
 }
 
 // ============================================================================
@@ -1388,7 +1418,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 

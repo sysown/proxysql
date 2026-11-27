@@ -5225,22 +5225,22 @@ bool PgSQL_Session::is_multi_statement_command(const char* cmd) {
 	}
 #endif
 	if (digest_holds_more_stmts(dig)) {
-		warn_multi_statement_lock(cmd);
+		warn_multi_statement_lock((std::string(cmd) + " statement").c_str());
 		return true;
 	}
 
 	return false;
 }
 
-void PgSQL_Session::warn_multi_statement_lock(const char* cmd) {
+void PgSQL_Session::warn_multi_statement_lock(const char* what) {
 	std::string nqn;
 	if (pgsql_thread___parse_failure_logs_digest && CurrentQuery.get_digest_text())
 		nqn = std::string(CurrentQuery.get_digest_text());
 	else
 		nqn = std::string((char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
 	proxy_warning(
-		"Unable to parse multi-statements command with %s statement from client"
-		" %s:%d: setting lock hostgroup. Command: %s\n", cmd, client_myds->addr.addr,
+		"Unable to parse multi-statements command with %s from client"
+		" %s:%d: setting lock hostgroup. Command: %s\n", what, client_myds->addr.addr,
 		client_myds->addr.port, nqn.c_str()
 	);
 }
@@ -6273,8 +6273,8 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		// (multi_stmts_refused()) and its statements are applied after its ReadyForQuery.
 		if (((CurrentQuery.scan_found & PGSQL_SCAN_SET_RESET) || ((is_set || is_reset) && digest_holds_more_stmts(dig))) &&
 			extended_query_phase == EXTQ_PHASE_IDLE && mirror == false) {
-			if (classify_multi_stmts() == false) {
-				warn_multi_statement_lock("SET");
+			if (const char* cause = classify_multi_stmts()) {
+				warn_multi_statement_lock(cause);
 				*lock_hostgroup = true;
 				return PgSQL_Local_Reply::NONE;
 			}
@@ -6754,7 +6754,7 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 		if (multi) multi_query.done += query_result->get_command_count();
 		bool resultset_completed = query_result->get_resultset(client_myds->PSarrayOUT);
 		if (ready_may_get_settings(_conn)) note_ready_queued(result_ready);
-		if (multi && result_ready) apply_multi_stmts();
+		if (multi && result_ready) apply_multi_stmts(_conn);
 #ifdef PROXYSQL31
 		if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.stmt_cache_valid &&
 			resultset_completed && !_conn->is_error_present()) {
@@ -10586,13 +10586,25 @@ static bool multi_stmt_txn_keyword(const char* text) {
 	return false;
 }
 
-bool PgSQL_Session::classify_multi_stmts() {
+const char* PgSQL_Session::classify_multi_stmts() {
 	PgSQL_Multi_Query& m = multi_query;
 	const char* query = (const char*)CurrentQuery.QueryPointer;
-	const std::vector<std::string_view> parts = pgsql_split_statements(query, CurrentQuery.QueryLength);
+	const size_t len = strnlen(query, CurrentQuery.QueryLength);
 	m = {};
+	// PostgreSQL converts a query to the server encoding before it reads it; the split reads the client's
+	// bytes. In a client-only encoding (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) a character can
+	// end in a backslash or a ';', so text there that is not all ASCII is not split.
+	const char* enc = pgsql_variables.client_get_value(this, PGSQL_CLIENT_ENCODING);
+	if (enc && PgSQL_Connection::valid_server_encoding_id(PgSQL_Connection::char_to_encoding(enc)) == 0 &&
+		std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; })) {
+		return "non-ASCII text in a client-only client_encoding";
+	}
+	// PostgreSQL reads the whole query with the standard_conforming_strings the sync gives the backend: the
+	// client's.
+	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
+	const std::vector<std::string_view> parts = pgsql_split_statements(query, len, scs && strcmp(scs, "off") == 0);
 	// A copy with each statement NUL-terminated, for the single-statement classifiers.
-	m.text.assign(query, strnlen(query, CurrentQuery.QueryLength));
+	m.text.assign(query, len);
 	for (const std::string_view& part : parts) {
 		const size_t end = (part.data() - query) + part.size();
 		if (end < m.text.size()) m.text[end] = '\0';
@@ -10600,9 +10612,11 @@ bool PgSQL_Session::classify_multi_stmts() {
 	for (const std::string_view& part : parts) {
 		PgSQL_Multi_Stmt st;
 		st.text = m.text.c_str() + (part.data() - query);
+		const char* cause = "SET statement";
 		if (pgsql_classify_reset_form(st.text, st.all, st.idx)) {
 			// Of a setting ProxySQL does not track: locks, as that RESET alone does.
 			st.kind = (st.all || st.idx != PGSQL_NAME_LAST_HIGH_WM) ? PgSQL_Multi_Stmt::RESET : PgSQL_Multi_Stmt::LOCK;
+			cause = "RESET statement";
 		} else if (pgsql_is_pool_cleanup(st.text)) {
 			st.kind = PgSQL_Multi_Stmt::CLEANUP;
 		} else if (pgsql_stmt_first_keyword_is(st.text, "SET")) {
@@ -10612,15 +10626,16 @@ bool PgSQL_Session::classify_multi_stmts() {
 		} else if (pgsql_stmt_first_keyword_is(st.text, "COPY")) {
 			// COPY can switch the session to fast forward, where nothing is applied after the ReadyForQuery.
 			st.kind = PgSQL_Multi_Stmt::LOCK;
+			cause = "COPY statement";
 		}
 		if (st.kind == PgSQL_Multi_Stmt::LOCK) {
 			m = {};   // clears active too: in step with stmts
-			return false;
+			return cause;
 		}
 		m.stmts.push_back(std::move(st));
 	}
 	m.active = m.stmts.empty() == false;   // the only place that sets it: in step with stmts
-	return true;
+	return nullptr;
 }
 
 // Read the way handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command() reads a SET alone.
@@ -10688,9 +10703,31 @@ bool PgSQL_Session::multi_stmts_refused(PgSQL_Connection* backend) {
 	return false;
 }
 
-void PgSQL_Session::apply_multi_stmts() {
+void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
+	const size_t n = multi_query.stmts.size();
+	const size_t done = multi_query.done;
+	// One CommandComplete per statement: PostgreSQL ran all n, or failed after at most n - 1. Any other count
+	// means the split differs from PostgreSQL's, and no result can be matched to its statement. The backend is
+	// then authoritative, as for a SET ProxySQL cannot follow: nothing is applied, the session locks, and its
+	// connection is reset before another client gets it (no multiplexing). An error after all n (a deferred
+	// constraint at the implicit commit) lands here too: the safe side. Native mode has already dropped the
+	// backend's ParameterStatus for a setting a reset in the query covers; the client is not told it.
+	if (backend->is_error_present() ? done >= n : done != n) {
+		const std::string what = "a statement split PostgreSQL does not share (" + std::to_string(done) +
+			" completed, " + std::to_string(n) + " split)";
+		warn_multi_statement_lock(what.c_str());
+		if (pgsql_thread___set_query_lock_on_hostgroup == 1) {
+			if (locked_on_hostgroup < 0) {
+				locked_on_hostgroup = current_hostgroup;
+				thread->status_variables.stvar[st_var_hostgroup_locked]++;
+				thread->status_variables.stvar[st_var_hostgroup_locked_set_cmds]++;
+			}
+			locked_on_hostgroup_and_all_variables_set = true;
+			backend->set_status(true, STATUS_PGSQL_CONNECTION_NO_MULTIPLEX);
+		}
+		return;
+	}
 	// The statements after the one that failed never ran.
-	const size_t done = std::min<size_t>(multi_query.done, multi_query.stmts.size());
 	for (size_t i = 0; i < done; i++) {
 		const PgSQL_Multi_Stmt& m = multi_query.stmts[i];
 		switch (m.kind) {
