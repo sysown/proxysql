@@ -4048,6 +4048,12 @@ handler_again:
 						goto __exit_DSS__STATE_NOT_INITIALIZED;
 					}
 
+					// D8: in fast forward the ReadyForQuery is not read here and RequestEnd() drops multi_query, so
+					// nothing of the query can be applied (the matcher also takes `SELECT 1 AS copy FROM t AS stdin`):
+					// the backend is authoritative from now on.
+					if (multi_query.active && locked_on_hostgroup == -1) {
+						lock_multi_stmts(myconn, "a COPY .. FROM .. STDIN|STDOUT match (fast forward)");
+					}
 					if (!switch_normal_to_fast_forward_mode(pkt, std::string_view(matched.data(), matched.size()), SESSION_FORWARD_TYPE_COPY_FROM_STDIN_STDOUT)) {
 						// Failed to switch to fast forward mode due to pending packets
 						client_myds->setDSS_STATE_QUERY_SENT_NET();
@@ -10624,13 +10630,8 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	// The split ends a BEGIN ATOMIC body by counting CASE and END words, which a body can also use as labels
 	// (`SELECT 1 AS end`), so none of its statements is trusted or applied, and the count guard cannot catch
 	// every misreading (one body that ends early and one that ends late keep the count). The query goes out as
-	// written; apply_multi_stmts() decides from PostgreSQL's count. COPY can switch the session to fast forward,
-	// where that decision is never reached: a COPY word anywhere locks now.
+	// written; apply_multi_stmts() decides from PostgreSQL's count (or the switch to fast forward locks).
 	if (atomic_body) {
-		if (pgsql_text_has_word(m.text.c_str(), "COPY")) {
-			m = {};
-			return "a BEGIN ATOMIC body and COPY";
-		}
 		m.atomic_body = true;
 		m.stmts.resize(1);   // a placeholder (OTHER): active stays in step with stmts
 		m.active = true;
@@ -10747,6 +10748,19 @@ bool PgSQL_Session::multi_stmts_refused(PgSQL_Connection* backend) {
 	return false;
 }
 
+void PgSQL_Session::lock_multi_stmts(PgSQL_Connection* backend, const char* what) {
+	warn_multi_statement_lock(what);
+	if (pgsql_thread___set_query_lock_on_hostgroup == 1) {
+		if (locked_on_hostgroup < 0) {
+			locked_on_hostgroup = current_hostgroup;
+			thread->status_variables.stvar[st_var_hostgroup_locked]++;
+			thread->status_variables.stvar[st_var_hostgroup_locked_set_cmds]++;
+		}
+		locked_on_hostgroup_and_all_variables_set = true;
+		backend->set_status(true, STATUS_PGSQL_CONNECTION_NO_MULTIPLEX);
+	}
+}
+
 void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 	const size_t n = multi_query.stmts.size();
 	const size_t done = multi_query.done;
@@ -10767,16 +10781,7 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 		const std::string what = atomic ? "a BEGIN ATOMIC body (" + std::to_string(done) + " completed)" :
 			"a statement split PostgreSQL does not share (" + std::to_string(done) + " completed, " +
 			std::to_string(n) + " split)";
-		warn_multi_statement_lock(what.c_str());
-		if (pgsql_thread___set_query_lock_on_hostgroup == 1) {
-			if (locked_on_hostgroup < 0) {
-				locked_on_hostgroup = current_hostgroup;
-				thread->status_variables.stvar[st_var_hostgroup_locked]++;
-				thread->status_variables.stvar[st_var_hostgroup_locked_set_cmds]++;
-			}
-			locked_on_hostgroup_and_all_variables_set = true;
-			backend->set_status(true, STATUS_PGSQL_CONNECTION_NO_MULTIPLEX);
-		}
+		lock_multi_stmts(backend, what.c_str());
 		return;
 	}
 	if (atomic) return;

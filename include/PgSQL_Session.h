@@ -485,6 +485,9 @@ private:
 	// After the ReadyForQuery: the completed statements, in order, as an extended frame's (D3/D5). A count of
 	// completed statements the split cannot explain locks the hostgroup on `backend` instead.
 	void apply_multi_stmts(PgSQL_Connection* backend);
+	// The guard's lock: the session locks on its hostgroup with all variables set, and `backend` is kept out of
+	// the pool. `what` names the cause in the warning.
+	void lock_multi_stmts(PgSQL_Connection* backend, const char* what);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command(const char* dig, bool* lock_hostgroup);
 	// Records `value` (already unquoted or decoded) as the client's tracked variable `idx`, the way
 	// SET does: validator and transform, then the stored value when it changed, plus any

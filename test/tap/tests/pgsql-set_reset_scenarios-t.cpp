@@ -23,7 +23,7 @@ static const char* MODE = "";
 
 // Assertions per backend mode.
 static const int B1_CHECKS = 3 * 2 * 2;
-static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 5 + 2;
+static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 5 + 4;
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -372,6 +372,9 @@ static void scenario_split_disagrees(Env& env) {
 //   unpinned.
 // - A SET after the body: PostgreSQL ran 2 statements, so it locks; the client sees PostgreSQL's values inside
 //   the transaction and after its ROLLBACK, and the next client on that backend sees its own.
+// Ruling 36: the switch to fast forward for a COPY .. FROM .. STDIN match (it also takes a column named copy and
+// a table aliased stdin; RE2 \b also splits `x$copy`) ends the request without its ReadyForQuery: a D8 query
+// locks there, the same way.
 static void scenario_atomic_body(Env& env) {
 	{
 		int hg = -2;
@@ -393,15 +396,22 @@ static void scenario_atomic_body(Env& env) {
 		ok(good, "%s | BEGIN ATOMIC: a lone CREATE FUNCTION does not lock, the next statement runs", MODE);
 		if (!good) diag("    locked_on_hostgroup %d: %s", hg, why.c_str());
 	}
-	{
+	const struct { const char* name; const char* q; } locks[] = {
+		{ "BEGIN ATOMIC: CREATE FUNCTION then SET locks", "CREATE FUNCTION public.srt_atomic2() RETURNS int LANGUAGE sql "
+		  "BEGIN ATOMIC SELECT 1 AS case; END; SET search_path TO other" },
+		{ "fast forward: BEGIN ATOMIC, then a COPY match through x$copy, then SET locks", "CREATE FUNCTION public.srt_rv_cp() "
+		  "RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; SELECT 1 AS x$copy FROM (SELECT 1) AS stdin; SET search_path TO other" },
+		{ "fast forward: SET, then a COPY match (a column named copy) locks",
+		  "SET search_path TO other; SELECT 1 AS copy FROM (SELECT 1) AS stdin" },
+	};
+	for (const auto& k : locks) {
 		int hg = -2;
 		std::string why, lwhy, sp_in = "?", sp_after = "?";
 		try {
 			if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
 			auto p = connect_to(true, LOGIN_OPTS);
 			run_frame(*p, { Q("BEGIN") }, 1);
-			why = fmt(run_frame(*p, { Q("CREATE FUNCTION public.srt_atomic2() RETURNS int LANGUAGE sql BEGIN ATOMIC "
-				"SELECT 1 AS case; END; SET search_path TO other") }, 2));
+			why = fmt(run_frame(*p, { Q(k.q) }, 2));
 			hg = locked_on_hostgroup(*p, why);
 			const auto in = shows_values(run_frame(*p, { Q("SHOW search_path") }, 3));
 			run_frame(*p, { Q("ROLLBACK") }, 4);
@@ -418,7 +428,7 @@ static void scenario_atomic_body(Env& env) {
 			lwhy = "not reached";
 		}
 		const bool good = hg >= 0 && sp_in == "other" && sp_after == LOGIN_SHOWS[1] && lwhy.empty();
-		ok(good, "%s | BEGIN ATOMIC: CREATE FUNCTION then SET locks, the client sees PostgreSQL's values, the next client its own", MODE);
+		ok(good, "%s | %s, the client sees PostgreSQL's values, the next client its own", MODE, k.name);
 		if (!good) diag("    locked_on_hostgroup %d, search_path in the transaction '%s', after ROLLBACK '%s': %s; next client: %s",
 			hg, sp_in.c_str(), sp_after.c_str(), why.c_str(), lwhy.c_str());
 	}
@@ -450,7 +460,8 @@ static void scenario_d8_locks(Env& env) {
 		{ "SET; COPY .. FROM STDIN locks", "SET TimeZone TO 'Europe/Paris'; COPY srt_copy FROM STDIN", true, true, "Europe/Paris", "" },
 		{ "SELECT 1; SET work_mem TO '1MB' locks (scan bit only)", "SELECT 1; SET work_mem TO '1MB'", false, true, "UTC", "" },
 		{ "SELECT 1; SET DateStyle TO 'bogus' locks (refused by the validator)", "SELECT 1; SET DateStyle TO 'bogus'", false, true, "UTC", "22023" },
-		// Ruling 35: COPY can take the session to fast forward, where the count after the ReadyForQuery is never read.
+		// Ruling 35/36: COPY takes the session to fast forward, where the count after the ReadyForQuery is never read:
+		// it locks at the switch.
 		{ "CREATE FUNCTION .. BEGIN ATOMIC ..; COPY .. FROM STDIN locks", "CREATE OR REPLACE FUNCTION public.srt_c() RETURNS int "
 		  "LANGUAGE sql BEGIN ATOMIC SELECT 1; END; COPY srt_copy FROM STDIN", true, true, "UTC", "" },
 	};
@@ -632,6 +643,7 @@ int main(int, char**) {
 	backend_exec("DROP FUNCTION IF EXISTS public.srt_c()");
 	backend_exec("DROP FUNCTION IF EXISTS public.srt_atomic1()");
 	backend_exec("DROP FUNCTION IF EXISTS public.srt_atomic2()");
+	backend_exec("DROP FUNCTION IF EXISTS public.srt_rv_cp()");
 	cleanup();
 	return exit_status();
 }

@@ -3581,7 +3581,7 @@ const char* pgsql_stmt_skip_lead(const char* text, const char** lost) {
 			}
 			p = end;
 		} else if (p[0] == '-' && p[1] == '-') {
-			p = strchr(p, '\n');
+			p = strpbrk(p, "\n\r");   // as PostgreSQL's {comment} ends
 			if (p == NULL) return NULL;
 		} else {
 			return (*p != '\0') ? p : NULL;
@@ -3857,9 +3857,10 @@ std::vector<std::string_view> pgsql_split_statements(const char* query, size_t l
 	int parens = 0, atomic = 0, head = 0;
 	bool after_begin = false;
 	// One past the last E'..' literal: a literal that continues it ('a'\n'b') is the same E'..' literal and keeps
-	// its escapes. PostgreSQL's {quotecontinue} (scan.l): between the two quotes only [ \t\n\r\f] and "--"
-	// comments, with at least one newline. A comment there ends at a newline (one that ran on to the quote would
-	// hold it). A continued plain literal stays plain: only E'..' needs this.
+	// its escapes. PostgreSQL's {quotecontinue} (scan.l): between the two quotes only spaces and "--" comments,
+	// with at least one newline. PostgreSQL 17 counts \v as a space ([ \t\n\r\f\v]); 16 does not, and a \v
+	// there is a syntax error (nothing runs), so 17's rule serves both. A comment there ends at a newline (one
+	// that ran on to the quote would hold it). A continued plain literal stays plain: only E'..' needs this.
 	const char* e_closed = NULL;
 	auto continues_e = [&](const char* quote) {
 		if (e_closed == NULL) return false;
@@ -3867,7 +3868,7 @@ std::vector<std::string_view> pgsql_split_statements(const char* query, size_t l
 		for (const char* x = e_closed; x < quote;) {
 			if (x[0] == '-' && x + 1 < quote && x[1] == '-') {
 				while (x < quote && *x != '\n' && *x != '\r') x++;
-			} else if (*x == ' ' || *x == '\t' || *x == '\n' || *x == '\r' || *x == '\f') {
+			} else if (*x == ' ' || *x == '\t' || *x == '\n' || *x == '\r' || *x == '\f' || *x == '\v') {
 				newline |= *x == '\n' || *x == '\r';
 				x++;
 			} else {

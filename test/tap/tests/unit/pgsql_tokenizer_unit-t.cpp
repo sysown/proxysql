@@ -1459,6 +1459,15 @@ static void test_split_statements() {
 	ok(count("SELECT E'a' /* c */\n'b\\'; RESET ALL") == 2, "split: a block comment ends the continuation");
 	ok(count("SELECT E'a' 'b\\'; RESET ALL") == 2, "split: no newline, no continuation");
 	ok(count("SELECT 'a' -- c\n'b\\'; RESET ALL") == 2, "split: a plain literal continued past a comment has no escapes");
+	// PostgreSQL 17 counts \v as a space (16 rejects it there: a syntax error, nothing runs).
+	ok(count("SELECT E'a'\n\v'b\\'; RESET ALL'") == 1 && count("SELECT E'a'\v\n'b\\'; RESET ALL'") == 1 &&
+		count("SELECT E'a' -- c\n\v'b\\'; RESET ALL'") == 1, "split: E'' continued across \\v (PostgreSQL 17), before or after the newline");
+	const char* vt = "SET TimeZone TO 'Europe/Paris'; SELECT E'a'\n\v'b\\'; RESET TimeZone; SELECT '; SET search_path TO other; SELECT 1";
+	const auto vv = pgsql_split_statements(vt, strlen(vt));
+	ok(vv.size() == 4 && vv[2] == "SET search_path TO other", "split: the \\v repro holds no RESET statement (got %zu)", vv.size());
+	// A line comment ends at CR as well (scan.l: non_newline is [^\n\r]).
+	const char* lead = pgsql_stmt_skip_lead("-- c\rRESET ALL", NULL);
+	ok(lead != NULL && strcmp(lead, "RESET ALL") == 0, "skip_lead: a line comment ends at a carriage return");
 	const char* atomic = "BEGIN; SET search_path TO app; CREATE FUNCTION public.srt_f() RETURNS int LANGUAGE sql "
 		"BEGIN ATOMIC SELECT 1; END; ROLLBACK";
 	const auto bv = pgsql_split_statements(atomic, strlen(atomic));
@@ -1492,7 +1501,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
