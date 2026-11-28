@@ -36,7 +36,14 @@ $(ODIR)/unit-bundles/$(1).registry.cpp: unit-bundle-force
 $(ODIR)/unit-bundles/$(1).registry.o: $(ODIR)/unit-bundles/$(1).registry.cpp $(UNIT_BUNDLE_DIR)/unit_bundle.h $(ODIR)/unit-bundles/build-flags
 	$$(CXX) -I$(UNIT_BUNDLE_DIR) $$(OPT) -c $$< -o $$@
 
-$(foreach test,$(2),$(eval $(call unit_bundle_case,$(test),$(5))))
+# Keep suite-specific compile flags in a separate stamp so changing them
+# only rebuilds the affected cases.
+$(ODIR)/unit-bundles/$(1).case-flags: unit-bundle-force
+	@mkdir -p $$(@D)
+	@printf '%s\n' $(call unit_bundle_quote,$(5)) > $$@.tmp
+	@if cmp -s $$@.tmp $$@; then rm -f $$@.tmp; else mv -f $$@.tmp $$@; fi
+
+$(foreach test,$(2),$(eval $(call unit_bundle_case,$(test),$(5),$(1))))
 endif
 endef
 
@@ -48,7 +55,8 @@ $(ODIR)/unit-bundles/$(1).cpp: $(1).cpp $(filter-out %.d,$(MAKEFILE_LIST))
 		'int $(call unit_test_symbol,$(1))(int argc, char** argv) {' \
 		'    return run_unit_case($(call unit_test_symbol,$(1))_main, argc, argv);' '}' > $$@
 
-$(ODIR)/unit-bundles/$(1).o: $(ODIR)/unit-bundles/$(1).cpp $(UNIT_BUNDLE_DIR)/unit_bundle.h $(ODIR)/unit-bundles/build-flags
+$(ODIR)/unit-bundles/$(1).o: $(ODIR)/unit-bundles/$(1).cpp $(UNIT_BUNDLE_DIR)/unit_bundle.h \
+		$(ODIR)/unit-bundles/build-flags $(ODIR)/unit-bundles/$(3).case-flags
 	$$(CXX) -I$(UNIT_BUNDLE_DIR) $$(IDIRS) $(2) $$(OPT) -Werror=return-type -MMD -MP -c $$< -o $$@
 endef
 

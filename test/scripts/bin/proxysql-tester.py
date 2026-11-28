@@ -106,6 +106,14 @@ internal_tap_tests_versions = [
 #  set to '0'.
 zero_sec_level_tap_tests = ["test_mysql-tls_version-t"]
 
+def kill_unit_suite(process):
+    # The suite and its cases share a process group separate from the runner.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def timer(func):
     def wrapper(*args, **kwargs):
         t = time.process_time()
@@ -886,14 +894,14 @@ CREATE TABLE stats_history.mysql_server_read_only_log (
                         log.debug(f"msg: {buf.decode('utf-8', 'replace').strip()}")
 
                     fop.wait()
+                except KeyboardInterrupt:
+                    if unit_suite:
+                        kill_unit_suite(fop)
+                        fop.wait()
+                    raise
                 except subprocess.TimeoutExpired:
                     if unit_suite:
-                        # Cases run as children of the suite. Kill the whole suite
-                        # so a hung case cannot keep its process and pipes alive.
-                        try:
-                            os.killpg(fop.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+                        kill_unit_suite(fop)
                     else:
                         fop.kill()
                     log.critical(f"TAP test {fo_num+1}/{len(tap_tests)} '{os.path.basename(fo_cmd)}' timed out after {tap_timeout} seconds")

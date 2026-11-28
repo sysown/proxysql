@@ -62,24 +62,25 @@ The mysqlx plugin has **600+ test assertions** across **24 test files** in three
 ### 3.1 Unit Tests (no infrastructure)
 
 Unit tests require no database, no ProxySQL binary, and no network. They link
-against `libproxysql.a` via the custom test harness.
+against `libproxysql.a` via the custom test harness. Build the ProxySQL v4
+dependencies before running these commands.
 
 ```bash
 cd test/tap/tests/unit
-make mysqlx_protocol_unit-t mysqlx_stats_unit-t mysqlx_config_store_unit-t \
-     mysqlx_config_store_pure_unit-t mysqlx_config_store_concurrent_unit-t \
-     mysqlx_route_store_unit-t mysqlx_admin_schema_unit-t \
-     mysqlx_admin_commands_unit-t mysqlx_admin_disk_commands_unit-t \
-     mysqlx_admin_alias_resolution_unit-t \
-     plugin_manager_unit-t plugin_registry_unit-t plugin_config_unit-t \
-     mysqlx_data_stream_unit-t mysqlx_connection_unit-t \
-     mysqlx_session_unit_suite-t \
-     mysqlx_backend_auth_unit-t mysqlx_credential_verify_unit-t \
-     mysqlx_robustness_unit-t mysqlx_tls_unit-t
+tests='mysqlx_protocol_unit-t mysqlx_stats_unit-t mysqlx_config_store_unit-t
+mysqlx_config_store_pure_unit-t mysqlx_config_store_concurrent_unit-t
+mysqlx_route_store_unit-t mysqlx_admin_schema_unit-t
+mysqlx_admin_commands_unit-t mysqlx_admin_disk_commands_unit-t
+mysqlx_admin_alias_resolution_unit-t
+plugin_manager_unit-t plugin_registry_unit-t plugin_config_unit-t
+mysqlx_data_stream_unit-t mysqlx_connection_unit-t
+mysqlx_session_unit_suite-t
+mysqlx_backend_auth_unit-t mysqlx_credential_verify_unit-t
+mysqlx_robustness_unit-t mysqlx_tls_unit-t'
+make PROXYSQL40=1 $tests || exit
 
-# Run all unit tests
-for t in mysqlx_*_unit-t mysqlx_*_unit_suite-t plugin_*_unit-t; do
-    ./$t
+for t in $tests; do
+    "./$t" || exit
 done
 ```
 

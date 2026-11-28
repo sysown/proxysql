@@ -2,6 +2,7 @@
 """Exercise the unit bundle Make rules without building ProxySQL."""
 
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -17,14 +18,18 @@ class UnitBundleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / 'Makefile').write_text(f"""
+CXX := c++
 ODIR := obj
 OPT := -std=c++17 $(CASE_FLAGS)
 CASES ?= first-t other-t
 include {UNIT}/unit_bundle.mk
-$(eval $(call unit_bundle,sample-t,$(CASES),,))
+$(eval $(call unit_bundle,sample-t,$(CASES),,,$(CASE_LOCAL_FLAGS)))
 """)
             (path / 'first-t.cpp').write_text('''
+#include <cstdio>
+#include <unistd.h>
 int main() {
+    std::printf("pid=%ld\\n", static_cast<long>(getpid()));
 #ifdef FAIL_FIRST
     return 9;
 #else
@@ -33,8 +38,11 @@ int main() {
 }
 ''')
             (path / 'other-t.cpp').write_text('''
+#include <cstdio>
 #include <cstring>
+#include <unistd.h>
 int main(int argc, char** argv) {
+    std::printf("pid=%ld\\n", static_cast<long>(getpid()));
     return argc == 2 && std::strcmp(argv[1], "check") == 0 ? 7 : 8;
 }
 ''')
@@ -47,7 +55,11 @@ int main(int argc, char** argv) {
             self.assertIn('1..2', suite.stdout)
             self.assertIn('ok 1 - first-t', suite.stdout)
             self.assertIn('not ok 2 - other-t', suite.stdout)
-            case = subprocess.run(['./sample-t', '--case', 'other-t', 'check'], cwd=path)
+            pids = re.findall(r'pid=(\d+)', suite.stdout)
+            self.assertEqual(len(pids), 2, suite.stdout)
+            self.assertNotEqual(*pids)
+            case = subprocess.run(['./sample-t', '--case', 'other-t', 'check'], cwd=path,
+                                  capture_output=True, text=True)
             self.assertEqual(case.returncode, 7)
             unknown = subprocess.run(['./sample-t', '--case', 'missing-t'], cwd=path,
                                      capture_output=True, text=True)
@@ -62,6 +74,17 @@ int main(int argc, char** argv) {
             self.assertIn('1..1', suite.stdout)
             self.assertIn('not ok 1 - first-t', suite.stdout)
             self.assertNotIn('other-t', suite.stdout)
+
+            subprocess.run(['make', 'sample-t', 'CASES=first-t'],
+                           cwd=path, check=True, capture_output=True, text=True)
+            suite = subprocess.run(['./sample-t'], cwd=path, capture_output=True, text=True)
+            self.assertEqual(suite.returncode, 0, suite.stdout)
+
+            # A case-only flag change must also invalidate an existing bundle.
+            subprocess.run(['make', 'sample-t', 'CASES=first-t', 'CASE_LOCAL_FLAGS=-DFAIL_FIRST'],
+                           cwd=path, check=True, capture_output=True, text=True)
+            suite = subprocess.run(['./sample-t'], cwd=path, capture_output=True, text=True)
+            self.assertIn('not ok 1 - first-t', suite.stdout)
 
 
 if __name__ == '__main__':
