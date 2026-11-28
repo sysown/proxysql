@@ -27,7 +27,7 @@ Exit codes:
 import argparse
 import json
 import os
-import stat
+from pathlib import Path
 import sys
 
 SCRIPT_EXTS = (".cpp", ".sh", ".py", ".php")
@@ -94,6 +94,25 @@ def find_source_tests(tap_root):
     return sources
 
 
+def load_unit_suite_members(tap_root):
+    """Map each compiled unit case to the executable that runs it."""
+    unit_root = Path(tap_root) / "tests" / "unit"
+    manifest = unit_root / "unit_bundle_members.mk"
+    if not manifest.is_file():
+        return {}
+    members = {}
+    for line in manifest.read_text().replace('\\\n', " ").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        suite, cases = line.split(":=", 1)
+        suite = suite.strip()
+        for name in cases.split():
+            if name in members or not (unit_root / (name + ".cpp")).is_file():
+                raise ValueError(f"Invalid or duplicate unit suite member: {name}")
+            members[name] = suite
+    return members
+
+
 def load_groups(groups_path):
     """Load test names from groups.json.
 
@@ -131,6 +150,8 @@ def main():
 
     if args.source:
         found_tests = find_source_tests(tap_root)
+        members = load_unit_suite_members(tap_root)
+        found_tests = {members.get(name, name) for name in found_tests}
         kind = "source"
         missing_on_disk_is_error = False
     else:

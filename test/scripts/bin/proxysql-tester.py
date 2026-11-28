@@ -6,6 +6,7 @@ import os
 import pymysql
 import sys
 import select
+import signal
 import subprocess
 import random
 import time
@@ -831,8 +832,12 @@ CREATE TABLE stats_history.mysql_server_read_only_log (
                         os.environ.get("WORKSPACE", ".") + "/test-scripts/datadir/openssl_level_zero.cnf"
                     )
 
+                unit_suite = test_file.endswith("_unit_suite-t")
                 try:
-                    fop = subprocess.Popen(fo_cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, env=tap_env)
+                    fop = subprocess.Popen(
+                        fo_cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        bufsize=0, env=tap_env, start_new_session=unit_suite,
+                    )
                 except Exception as e:
                     log.critical(f"TAP test {fo_num+1}/{len(tap_tests)} '{os.path.basename(fo_cmd)}' - test threw an exception !!!: {e}")
                     self.padmin_command(f"LOGENTRY '{TAP} test {fo_num+1}/{len(tap_tests)} \'{os.path.basename(fo_cmd)}\' - test threw an exception !!!'")
@@ -882,7 +887,15 @@ CREATE TABLE stats_history.mysql_server_read_only_log (
 
                     fop.wait()
                 except subprocess.TimeoutExpired:
-                    fop.kill()
+                    if unit_suite:
+                        # Cases run as children of the suite. Kill the whole suite
+                        # so a hung case cannot keep its process and pipes alive.
+                        try:
+                            os.killpg(fop.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    else:
+                        fop.kill()
                     log.critical(f"TAP test {fo_num+1}/{len(tap_tests)} '{os.path.basename(fo_cmd)}' timed out after {tap_timeout} seconds")
                     self.padmin_command(f"LOGENTRY '{TAP} test {fo_num+1}/{len(tap_tests)} \'{os.path.basename(fo_cmd)}\' timed out after {tap_timeout} seconds'")
                     # Drain any remaining output

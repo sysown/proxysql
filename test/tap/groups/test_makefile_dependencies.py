@@ -307,7 +307,7 @@ class MakefileDependencyTest(unittest.TestCase):
         targets = {
             "duckdb_listener_unit-t": ("duckdb_listener.cpp", "duckdb_session.cpp", mysql_set, *provider),
             "duckdb_admin_schema_unit-t": ("duckdb_listener.cpp", "duckdb_session.cpp", mysql_set, *provider),
-            "duckdb_session_unit-t": ("duckdb_session.cpp", mysql_set),
+            "duckdb_engine_unit_suite-t": ("duckdb_session.cpp", mysql_set, "duckdb_replica_snapshot.cpp"),
         }
         for target, support_sources in targets.items():
             with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
@@ -328,9 +328,16 @@ class MakefileDependencyTest(unittest.TestCase):
                     f"compile command for {target}", output,
                 )
                 command = shlex.split(compile_line)
-                self.assertEqual(command[1], f"{target}.cpp", compile_line)
+                if target.endswith("_suite-t"):
+                    self.assertIn("obj/unit-bundles/duckdb_session_unit-t.o", command)
+                else:
+                    self.assertEqual(command[1], f"{target}.cpp", compile_line)
+                first_prerequisite = (
+                    "obj/unit-bundles/duckdb_engine_unit-t.o"
+                    if target.endswith("_suite-t") else f"{target}.cpp"
+                )
                 dependency_line = self.required_output_line(
-                    lines, lambda line: line.startswith(f"{target}: {target}.cpp "),
+                    lines, lambda line: line.startswith(f"{target}: {first_prerequisite} "),
                     f"prerequisites for {target}", output,
                 )
                 prerequisites = shlex.split(dependency_line.split(":", 1)[1])

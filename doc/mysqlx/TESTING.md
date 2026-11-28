@@ -73,16 +73,18 @@ make mysqlx_protocol_unit-t mysqlx_stats_unit-t mysqlx_config_store_unit-t \
      mysqlx_admin_alias_resolution_unit-t \
      plugin_manager_unit-t plugin_registry_unit-t plugin_config_unit-t \
      mysqlx_data_stream_unit-t mysqlx_connection_unit-t \
-     mysqlx_session_unit-t mysqlx_thread_unit-t \
-     mysqlx_message_dispatch_unit-t mysqlx_concurrent_unit-t \
+     mysqlx_session_unit_suite-t \
      mysqlx_backend_auth_unit-t mysqlx_credential_verify_unit-t \
      mysqlx_robustness_unit-t mysqlx_tls_unit-t
 
 # Run all unit tests
-for t in mysqlx_*_unit-t plugin_*_unit-t; do
+for t in mysqlx_*_unit-t mysqlx_*_unit_suite-t plugin_*_unit-t; do
     ./$t
 done
 ```
+
+Run a single case from the session suite with
+`./mysqlx_session_unit_suite-t --case mysqlx_session_unit-t`.
 
 Unit tests are also runnable via the test group system:
 

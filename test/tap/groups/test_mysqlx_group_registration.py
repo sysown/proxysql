@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+from check_groups import load_unit_suite_members
+
 
 GROUPS = Path(__file__).with_name("groups.json")
 UNIT_SOURCES = GROUPS.parents[1] / "tests" / "unit"
@@ -9,8 +11,9 @@ UNIT_SOURCES = GROUPS.parents[1] / "tests" / "unit"
 
 def test_mysqlx_and_plugin_units_have_mysqlx_g1():
     groups = json.loads(GROUPS.read_text(encoding="utf-8"))
+    members = load_unit_suite_members(GROUPS.parents[1])
     expected = {
-        source.stem
+        members.get(source.stem, source.stem)
         for source in UNIT_SOURCES.glob("*_unit-t.cpp")
         if source.name.startswith(("mysqlx_", "plugin_"))
     }
