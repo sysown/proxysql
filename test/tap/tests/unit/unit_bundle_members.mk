@@ -70,7 +70,8 @@ mysqlx_session_unit_suite-t := \
 
 duckdb_engine_unit_suite-t := \
 	duckdb_engine_unit-t duckdb_result_unit-t duckdb_session_unit-t \
-	duckdb_replica_storage_unit-t
+	duckdb_replica_storage_unit-t \
+	duckdb_listener_unit-t duckdb_admin_schema_unit-t
 
 genai_g1_unit_suite-t := \
 	genai_config_query_unit-t genai_discovery_schema_unit-t genai_fts_string_unit-t \

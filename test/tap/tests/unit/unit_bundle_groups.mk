@@ -19,9 +19,9 @@ MYSQLX_BUNDLE_INCLUDES := -I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_P
 MYSQLX_BUNDLE_LIBS = $(MYSQLX_BUNDLE_SRCS) $(MYSQLX_PROTO_OBJS) $(UNIT_CORE_BUNDLE_LIBS) $(PROTOBUF_LIB) $(LZ4_LDIR)/liblz4.a -lpthread
 $(eval $(call unit_bundle,mysqlx_session_unit_suite-t,$(mysqlx_session_unit_suite-t),$(UNIT_CORE_BUNDLE_PREREQS) $(MYSQLX_BUNDLE_SRCS) $(MYSQLX_PROTO_OBJS),$$(IDIRS) $(MYSQLX_BUNDLE_INCLUDES) $$(MYSQLX_BUNDLE_LIBS),$(MYSQLX_BUNDLE_INCLUDES)))
 
-DUCKDB_BUNDLE_SRCS := $(DUCKDB_SESSION_SUPPORT_SRCS) \
+DUCKDB_BUNDLE_SRCS := $(DUCKDB_LISTENER_SUPPORT_SRCS) $(DUCKDB_REPLICA_SRCS) \
 	$(addprefix $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_,\
-	session.cpp result.cpp engine.cpp config.cpp replica_types.cpp replica_snapshot.cpp)
+	session.cpp result.cpp engine.cpp config.cpp listener.cpp plugin.cpp admin_schema.cpp)
 DUCKDB_BUNDLE_INCLUDES := -I$(DUCKDB_IDIR) -I$(PROXYSQL_PATH)/plugins/duckdb/include
 DUCKDB_BUNDLE_LIBS = $(DUCKDB_BUNDLE_SRCS) $(TEST_HELPERS_OBJ) $(LDIRS) $(WHOLE_LIBPROXYSQL) \
 	$(DUCKDB_STATIC_LOADER_SRCS) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) \

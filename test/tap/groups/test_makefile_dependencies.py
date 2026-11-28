@@ -297,17 +297,15 @@ class MakefileDependencyTest(unittest.TestCase):
                 self.assertNotIn(f"TASK4_PROBE={probe}", result.stdout)
                 self.assertIn("startup_tls_ownership_unit-t.cpp", result.stdout)
 
-    def test_duckdb_legacy_units_link_their_own_sources_and_support(self):
-        """Direct listener and session builds must carry their implementation dependencies."""
+    def test_duckdb_suite_links_its_implementation_sources(self):
+        """Direct suite builds must carry the listener, session and replica dependencies."""
         mysql_set = "duckdb_mysql_set.cpp"
         provider = (
             "duckdb_prepared_adapter.cpp",
             "duckdb_prepared_provider.cpp",
         )
         targets = {
-            "duckdb_listener_unit-t": ("duckdb_listener.cpp", "duckdb_session.cpp", mysql_set, *provider),
-            "duckdb_admin_schema_unit-t": ("duckdb_listener.cpp", "duckdb_session.cpp", mysql_set, *provider),
-            "duckdb_engine_unit_suite-t": ("duckdb_session.cpp", mysql_set, "duckdb_replica_snapshot.cpp"),
+            "duckdb_engine_unit_suite-t": ("duckdb_listener.cpp", "duckdb_admin_schema.cpp", "duckdb_session.cpp", mysql_set, *provider, "duckdb_replica_snapshot.cpp"),
         }
         for target, support_sources in targets.items():
             with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
@@ -328,14 +326,9 @@ class MakefileDependencyTest(unittest.TestCase):
                     f"compile command for {target}", output,
                 )
                 command = shlex.split(compile_line)
-                if target.endswith("_suite-t"):
-                    self.assertIn("obj/unit-bundles/duckdb_session_unit-t.o", command)
-                else:
-                    self.assertEqual(command[1], f"{target}.cpp", compile_line)
-                first_prerequisite = (
-                    "obj/unit-bundles/duckdb_engine_unit-t.o"
-                    if target.endswith("_suite-t") else f"{target}.cpp"
-                )
+                for case in ("engine", "session", "listener", "admin_schema"):
+                    self.assertIn(f"obj/unit-bundles/duckdb_{case}_unit-t.o", command)
+                first_prerequisite = "obj/unit-bundles/duckdb_engine_unit-t.o"
                 dependency_line = self.required_output_line(
                     lines, lambda line: line.startswith(f"{target}: {first_prerequisite} "),
                     f"prerequisites for {target}", output,
