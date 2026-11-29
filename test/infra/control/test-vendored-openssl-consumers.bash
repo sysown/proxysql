@@ -33,7 +33,7 @@ ensure_stub() {
 
 ensure_stub "${repo_root}/deps/curl/curl-8.23.0"
 ensure_stub "${repo_root}/deps/mariadb-client-library/mariadb-connector-c-3.3.8-src"
-ensure_stub "${repo_root}/deps/postgresql/postgres-REL_16_10/src/interfaces/libpq"
+ensure_stub "${repo_root}/deps/postgresql/postgres-REL_16_16/src/interfaces/libpq"
 ensure_stub "${repo_root}/deps/libusual/libusual-f8d49e2"
 # GNU Make executes recipe lines containing $(MAKE) even with -n. Provide the
 # symlink target so the OpenSSL recursive-make line can be printed from a clean

@@ -457,7 +457,7 @@ pcre2/pcre2/.libs/libpcre2-8.a:
 
 pcre2: pcre2/pcre2/.libs/libpcre2-8.a
 postgresql/postgresql/src/interfaces/libpq/libpq.a: $(OPENSSL_BUILD_STAMP) \
-		postgresql/postgresql-16.10.tar.gz $(wildcard postgresql/*.patch)
+		postgresql/postgresql-16.16.tar.gz $(wildcard postgresql/*.patch)
 	cd postgresql && rm -rf postgresql-*/ postgres-*/ || true
 	cd postgresql && tar -zxf postgresql-*.tar.gz
 	cd postgresql/postgresql && patch -p0 < ../get_result_from_pgconn.patch
