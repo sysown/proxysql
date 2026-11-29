@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the unit bundle Make rules without building ProxySQL."""
 
+import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -20,8 +22,8 @@ class UnitBundleTest(unittest.TestCase):
             (path / 'Makefile').write_text(f"""
 CXX := c++
 ODIR := obj
-OPT := -std=c++17 $(CASE_FLAGS)
-CASES ?= first-t other-t
+OPT := -std=c++17 $(CASE_FLAGS) $(COVERAGE_FLAGS)
+CASES ?= first-t other-t signal-t
 include {UNIT}/unit_bundle.mk
 $(eval $(call unit_bundle,sample-t,$(CASES),,,$(CASE_LOCAL_FLAGS)))
 """)
@@ -29,7 +31,7 @@ $(eval $(call unit_bundle,sample-t,$(CASES),,,$(CASE_LOCAL_FLAGS)))
 #include <cstdio>
 #include <unistd.h>
 int main() {
-    std::printf("pid=%ld\\n", static_cast<long>(getpid()));
+    std::printf("pid=%ld", static_cast<long>(getpid()));
 #ifdef FAIL_FIRST
     return 9;
 #else
@@ -46,16 +48,28 @@ int main(int argc, char** argv) {
     return argc == 2 && std::strcmp(argv[1], "check") == 0 ? 7 : 8;
 }
 ''')
-            subprocess.run(['make', '-j2', 'sample-t'], cwd=path, check=True,
-                           capture_output=True, text=True)
+            (path / 'signal-t.cpp').write_text('''
+#include <csignal>
+int main() {
+    std::raise(SIGTERM);
+    return 0;
+}
+''')
+            coverage_report = os.environ.get('UNIT_BUNDLE_COVERAGE_REPORT')
+            make = ['make', '-j2', 'sample-t']
+            if coverage_report:
+                make.append('COVERAGE_FLAGS=--coverage')
+            subprocess.run(make, cwd=path, check=True, capture_output=True, text=True)
             self.assertFalse((path / 'first-t').exists())
             self.assertFalse((path / 'other-t').exists())
             suite = subprocess.run(['./sample-t'], cwd=path, capture_output=True, text=True)
             self.assertEqual(suite.returncode, 1)
-            self.assertIn('1..2', suite.stdout)
+            self.assertIn('1..3', suite.stdout)
             self.assertIn('ok 1 - first-t', suite.stdout)
             self.assertIn('not ok 2 - other-t', suite.stdout)
-            pids = re.findall(r'pid=(\d+)', suite.stdout)
+            self.assertIn('not ok 3 - signal-t', suite.stdout)
+            self.assertIn(f'# signal-t terminated by signal {signal.SIGTERM}', suite.stdout)
+            pids = re.findall(r'^# pid=(\d+)$', suite.stdout, re.MULTILINE)
             self.assertEqual(len(pids), 2, suite.stdout)
             self.assertNotEqual(*pids)
             case = subprocess.run(['./sample-t', '--case', 'other-t', 'check'], cwd=path,
@@ -64,6 +78,18 @@ int main(int argc, char** argv) {
             unknown = subprocess.run(['./sample-t', '--case', 'missing-t'], cwd=path,
                                      capture_output=True, text=True)
             self.assertEqual(unknown.returncode, 2)
+            self.assertIn('Unknown unit case: missing-t', unknown.stderr)
+            invalid = subprocess.run(['./sample-t', '--case'], cwd=path,
+                                     capture_output=True, text=True)
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn('Usage:', invalid.stderr)
+
+            if coverage_report:
+                subprocess.run(
+                    ['lcov', '--quiet', '--capture', '--directory', str(path / 'obj'),
+                     '--include', str(UNIT / 'unit_bundle.h'), '--output-file', coverage_report],
+                    check=True,
+                )
 
             # A tier change alters the member list and a build profile change
             # alters the flags even if all the source timestamps are unchanged.

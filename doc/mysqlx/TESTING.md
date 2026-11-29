@@ -51,7 +51,6 @@ The mysqlx plugin has **600+ test assertions** across **24 test files** in three
 | `mysqlx_tls_unit-t.cpp` | Unit | 20 | TLS handshake states, Memory BIO pattern, encrypted read/write paths, TLS mode enforcement (DISABLED/PREFERRED/REQUIRED) |
 | `mysqlx_admin_commands_unit-t.cpp` | Unit | 15 | LOAD/SAVE admin command dispatch, alias resolution, error handling |
 | `mysqlx_admin_disk_commands_unit-t.cpp` | Unit | 15 | LOAD FROM DISK / SAVE TO DISK commands, disk-to-memory roundtrip |
-| `mysqlx_admin_alias_resolution_unit-t.cpp` | Unit | 10 | Admin command alias resolution: TO RUN/FROM MEM/FROM RUN aliases |
 
 **Total: 600+ assertions across 24 files.**
 
@@ -62,16 +61,18 @@ The mysqlx plugin has **600+ test assertions** across **24 test files** in three
 ### 3.1 Unit Tests (no infrastructure)
 
 Unit tests require no database, no ProxySQL binary, and no network. They link
-against `libproxysql.a` via the custom test harness. Build the ProxySQL v4
-dependencies before running these commands.
+against `libproxysql.a` via the custom test harness. Run these commands from the
+repository root to build the v4 dependencies, including protobuf, and run
+the tests.
 
 ```bash
-cd test/tap/tests/unit
-tests='mysqlx_protocol_unit-t mysqlx_stats_unit-t mysqlx_config_store_unit-t
+make -C deps PROXYSQL40=1 || exit
+cd test/tap/tests/unit || exit
+tests='mysqlx_protocol_unit-t mysqlx_protocol_socket_unit-t mysqlx_stats_unit-t
+mysqlx_config_store_unit-t
 mysqlx_config_store_pure_unit-t mysqlx_config_store_concurrent_unit-t
 mysqlx_route_store_unit-t mysqlx_admin_schema_unit-t
 mysqlx_admin_commands_unit-t mysqlx_admin_disk_commands_unit-t
-mysqlx_admin_alias_resolution_unit-t
 plugin_manager_unit-t plugin_registry_unit-t plugin_config_unit-t
 mysqlx_data_stream_unit-t mysqlx_connection_unit-t
 mysqlx_session_unit_suite-t
