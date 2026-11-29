@@ -4605,10 +4605,6 @@ void MySQL_Thread::idle_thread_to_kill_idle_sessions() {
 		mysess_idx=0;
 	}
 	unsigned int i;
-	if (curtime < (unsigned long long)mysql_thread___wait_timeout*1000) {
-		return; // this should never happen
-		//min_idle = curtime - (unsigned long long)mysql_thread___wait_timeout*1000;
-	}
 	for (i=0 ; i < SESS_TO_SCAN_idle_thread && mysess_idx < mysql_sessions->len; i++) {
 		uint32_t sess_pos=mysess_idx;
 		MySQL_Session *mysess=(MySQL_Session *)mysql_sessions->index(sess_pos);
@@ -4616,8 +4612,14 @@ void MySQL_Thread::idle_thread_to_kill_idle_sessions() {
 			static_cast<unsigned long long>(mysql_thread___wait_timeout),
 			static_cast<unsigned long long>(mysess->wait_timeout)
 		);
+		// curtime is a monotonic clock, so shortly after boot it can still be
+		// smaller than the wait timeout. No session can have been idle for that
+		// long then (min_idle stays 0), but a killed session must be handed
+		// back to a worker all the same, as PgSQL_Thread does.
 		unsigned long long min_idle = 0;
-		min_idle = curtime - (unsigned long long)effective_wait_timeout*1000;
+		if (curtime > (unsigned long long)effective_wait_timeout*1000) {
+			min_idle = curtime - (unsigned long long)effective_wait_timeout*1000;
+		}
 		if (mysess->idle_since < min_idle) {
 			unsigned long long sess_time = curtime - mysess->idle_since;
 			proxy_warning("Killing client connection %s:%d because inactive for %llums\n", mysess->client_myds->addr.addr, mysess->client_myds->addr.port, sess_time/1000);
