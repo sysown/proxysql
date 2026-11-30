@@ -153,6 +153,12 @@ if [ -s coverage/lcov.info ]; then
          --output-file coverage/lcov.info \
          --ignore-errors unused || true
 
+    # Report coverage for the suite dispatcher from its focused regression test.
+    UNIT_BUNDLE_COVERAGE_REPORT="${REPO_ROOT}/coverage/unit-bundle.info" \
+        python3 "${SCRIPT_DIR}/test_unit_bundles.py"
+    lcov --quiet --add-tracefile coverage/lcov.info \
+         --add-tracefile coverage/unit-bundle.info --output-file coverage/lcov.info
+
     # gcov records the container checkout prefix in SF: entries even though
     # capture is rooted at lib/. Normalize those paths to the git-tree shape
     # used by the TAP coverage producer so Codecov merges both reports.

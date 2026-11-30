@@ -84,7 +84,7 @@ class TSANDependencyBuildTests(unittest.TestCase):
             for dependency in ('postgresql', 'libusual'):
                 for path in (ROOT / 'deps' / dependency).glob('*.patch'):
                     shutil.copy(path, root / 'deps' / dependency / path.name)
-            (root / 'deps/postgresql/postgresql-16.10.tar.gz').touch()
+            (root / 'deps/postgresql/postgresql-16.16.tar.gz').touch()
             (root / 'src/proxysql_global.cpp').touch()
             (root / 'deps/libssl/openssl/.proxysql-build-complete').touch()
             source = root / 'library.c'
