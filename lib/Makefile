@@ -143,7 +143,6 @@ default: libproxysql.a
 .PHONY: default
 
 _OBJ_CXX := ProxySQL_GloVars.oo network.oo debug.oo configfile.oo Query_Cache.oo SpookyV2.oo MySQL_Authentication.oo MySQL_Backend_Auth.oo Aws_Iam_Provider.oo Aws_Locality_Manager.oo MySQL_Passthrough_Auth_Cache.oo gen_utils.oo sqlite3db.oo mysql_connection.oo MySQL_HostGroups_Manager.oo mysql_data_stream.oo MySQL_Thread.oo MySQL_Session.oo MySQL_Protocol.oo mysql_backend.oo Query_Processor.oo MySQL_Query_Processor.oo PgSQL_Query_Processor.oo  ProxySQL_Admin.oo ProxySQL_Config.oo ProxySQL_Restapi.oo MySQL_Monitor.oo MySQL_Logger.oo log_utils.oo thread.oo MySQL_PreparedStatement.oo ProxySQL_Cluster.oo ClickHouse_Authentication.oo ClickHouse_Server.oo ProxySQL_Statistics.oo Chart_bundle_js.oo ProxySQL_HTTP_Server.oo ProxySQL_RESTAPI_Server.oo font-awesome.min.css.oo main-bundle.min.css.oo MySQL_Variables.oo MySQL_User_Variables.oo c_tokenizer.oo proxysql_utils.oo proxysql_coredump.oo proxysql_sslkeylog.oo \
-	ProxySQL_Cluster_Leader.oo TSDB_Cluster_Aggregator.oo \
 	sha256crypt.oo \
 	ProxySQL_PluginManager.oo ProxySQL_PluginCLI.oo ProxySQL_PluginSecrets.oo ProxySQL_PluginListenerGate.oo ProxySQL_PluginConfig.oo ProxySQL_ManagedRuntime.oo \
 	ProxySQL_ServerDiscovery.oo \
@@ -190,9 +189,17 @@ ifeq ($(PROXYSQL31),1)
 _OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo
 endif
 
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += ProxySQL_Cluster_Leader.oo TSDB_Cluster_Aggregator.oo
+endif
+
 # TSDB object files
 ifeq ($(PROXYSQLTSDB),1)
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += TSDB_Dashboard_v40_html.oo
+else
 _OBJ_CXX += TSDB_Dashboard_html.oo
+endif
 endif
 
 # FFTO object files

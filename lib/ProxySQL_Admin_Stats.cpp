@@ -1675,12 +1675,15 @@ void ProxySQL_Admin::stats___proxysql_servers_checksums() {
 	delete resultset;
 }
 
+#ifdef PROXYSQL40
 void ProxySQL_Admin::stats___proxysql_servers_status() {
-	// Same deadlock avoidance as stats___proxysql_servers_checksums:
-	// release sql_query_global_mutex while calling into the cluster nodes mutex.
-	pthread_mutex_unlock(&this->sql_query_global_mutex);
-	SQLite3_result* resultset = GloProxyCluster->get_stats_proxysql_servers_status();
-	pthread_mutex_lock(&this->sql_query_global_mutex);
+	// Snapshot outside the Admin lock, preserving reentrant ownership and
+	// restoring it even if allocation of the snapshot throws.
+	SQLite3_result* resultset = nullptr;
+	{
+		proxysql_admin_global_sql_release_scope released(this->sql_query_global_mutex);
+		resultset = GloProxyCluster->get_stats_proxysql_servers_status();
+	}
 	statsdb->execute("BEGIN");
 	statsdb->execute("DELETE FROM stats_proxysql_servers_status");
 	if (resultset) {
@@ -1713,6 +1716,7 @@ void ProxySQL_Admin::stats___proxysql_servers_status() {
 	delete resultset;
 }
 
+#endif /* PROXYSQL40 */
 void ProxySQL_Admin::stats___proxysql_servers_metrics() {
 	// Same ABBA as stats___proxysql_servers_checksums() above: this Admin
 	// session holds 'sql_query_global_mutex' and

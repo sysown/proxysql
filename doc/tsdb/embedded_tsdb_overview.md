@@ -45,6 +45,6 @@ REST API endpoints are available under `/api/tsdb/` for external integrations.
 
 ## Retention
 
-- Raw metrics (`tsdb_metrics`): `tsdb-retention_days` (default 2 days)
+- Raw metrics (`tsdb_metrics`): `tsdb-retention_days` (default 7 days in v3.1; 2 days in v4)
 - Backend probes (`tsdb_backend_health`): `tsdb-retention_days`
 - Hourly rollups (`tsdb_metrics_hour`): `tsdb-hourly_retention_days` (default 365 days)

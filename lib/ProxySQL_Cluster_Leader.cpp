@@ -23,16 +23,19 @@ bool Cluster_Leader_State::update(const std::string& computed_uuid, unsigned lon
 	if (computed_uuid == current_leader_uuid) {
 		pending_leader_uuid.clear();
 		pending_since_ms = 0;
+		pending = false;
 		return false;
 	}
-	if (pending_since_ms == 0 || pending_leader_uuid != computed_uuid) {
+	if (!pending || pending_leader_uuid != computed_uuid) {
 		pending_leader_uuid = computed_uuid;
 		pending_since_ms = now_ms;
+		pending = true;
 	}
 	if (now_ms - pending_since_ms >= grace_ms) {
 		current_leader_uuid = pending_leader_uuid;
 		pending_leader_uuid.clear();
 		pending_since_ms = 0;
+		pending = false;
 		return true;
 	}
 	return false;
@@ -42,4 +45,5 @@ void Cluster_Leader_State::reset() {
 	current_leader_uuid.clear();
 	pending_leader_uuid.clear();
 	pending_since_ms = 0;
+	pending = false;
 }

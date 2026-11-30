@@ -623,7 +623,6 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	server_selection_unit-t \
   hostgroup_routing_unit-t \
 	transaction_state_unit-t \
-	tsdb_cluster_aggregator_unit-t \
 	pgsql_error_classifier_unit-t \
 	pgsql_monitor_unit-t \
 	mysql_error_classifier_unit-t \
@@ -694,7 +693,6 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	glovars_unit-t \
 	pgsql_servers_ssl_params_unit-t \
 	connection_unhealthy_unit-t \
-	cluster_leader_election_unit-t \
 	connection_max_age_unit-t latency_awareness_selection_unit-t \
 	cluster_sync_unit-t cluster_admin_lock_order_unit-t \
 	parsersql_unit-t parsersql_v30_flow_unit-t parsersql_digest_fallback_unit-t parsersql_first_comment_unit-t \
@@ -854,6 +852,10 @@ UNIT_TESTS += $(AI_GENAI_UNIT_TESTS) \
 	genai_plugin_anomaly_unit-t \
 	genai_plugin_backend_client_unit-t
 endif
+endif
+
+ifeq ($(PROXYSQL40),1)
+UNIT_TESTS += cluster_leader_election_unit-t cluster_leader_membership_unit-t tsdb_cluster_aggregator_unit-t
 endif
 
 .PHONY: all

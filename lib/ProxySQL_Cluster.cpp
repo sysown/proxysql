@@ -196,6 +196,7 @@ extern MySQL_Authentication* GloMyAuth;
 extern PgSQL_Authentication *GloPgAuth;
 extern PgSQL_Query_Processor* GloPgQPro;
 
+#ifdef PROXYSQL40
 // Runs "SELECT GLOBAL_UUID()" on an already-connected peer connection and, on
 // success, stores the result via Update_Node_UUID(). Shared by the
 // post-handshake fetch and the per-poll retry (both query the same statement
@@ -218,6 +219,7 @@ static bool cluster_fetch_peer_uuid(MYSQL *conn, char *hostname, uint16_t port) 
 	return stored;
 }
 
+#endif /* PROXYSQL40 */
 void * ProxySQL_Cluster_Monitor_thread(void *args) {
 	pthread_attr_t thread_attr;
 	size_t tmp_stack_size=0;
@@ -247,7 +249,9 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 	int query_error_counter = 0;
 	char *query_error = NULL;
 	int cluster_check_status_frequency_count = 0;
+#ifdef PROXYSQL40
 	bool uuid_known = false; // set once GLOBAL_UUID() is successfully learned; avoids re-querying every poll iteration
+#endif /* PROXYSQL40 */
 	MYSQL *conn = mysql_init(NULL);
 
 	if (conn==NULL) {
@@ -278,6 +282,12 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 			MYSQL* rc_conn = mysql_real_connect(conn, node->get_host_address(), creds.user.c_str(), creds.pass.c_str(), NULL, node->port, NULL, 0);
 
 			if (rc_conn) {
+#ifdef PROXYSQL40
+				// An endpoint may now serve a new node. Do not retain its old
+				// identity, and retry if this connection's first UUID query fails.
+				uuid_known = false;
+				GloProxyCluster->Update_Node_UUID(node->hostname, node->port, "");
+#endif /* PROXYSQL40 */
 				MySQL_Monitor::update_dns_cache_from_mysql_conn(conn);
 
 #ifdef PROXYSQL40
@@ -324,11 +334,13 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 								proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Sending CLUSTER_NODE_UUID %s to peer %s:%d\n", GloVars.uuid, node->hostname, node->port);
 								proxy_info("Cluster: sending CLUSTER_NODE_UUID %s to peer %s:%d\n", GloVars.uuid, node->hostname, node->port);
 								rc_query = mysql_query(conn, q.c_str());
+#ifdef PROXYSQL40
 								if (rc_query == 0) {
 									if (cluster_fetch_peer_uuid(conn, node->hostname, node->port)) {
 										uuid_known = true;
 									}
 								}
+#endif /* PROXYSQL40 */
 							} else if (strcmp(row[0], PROXYSQL_VERSION_) != 0) {
 								proxy_warning("Cluster: different ProxySQL version with peer %s:%d . Remote: %s . Self: %s\n", node->hostname, node->port, row[0], PROXYSQL_VERSION_);
 							}
@@ -346,11 +358,13 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 						}
 						rc_query = 1;
 					}
+#ifdef PROXYSQL40
 				} else {
 					// connect succeeded but the initial "SELECT @@version" failed:
 					// count it as a check failure for this cycle, same as a
 					// GLOBAL_CHECKSUM() failure further below.
 					GloProxyCluster->Update_Node_Failure(node->hostname, node->port);
+#endif /* PROXYSQL40 */
 				}
 				while ( glovars.shutdown == 0 && rc_query == 0 && rc_bool == true) {
 					unsigned long long start_time=monotonic_time();
@@ -371,6 +385,7 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 						mysql_free_result(result);
 						// FIXME: update metrics are not updated for now. We only check checksum
 						//rc_bool = GloProxyCluster->Update_Node_Metrics(node->hostname, node->port, result, elapsed_time_us);
+#ifdef PROXYSQL40
 
 						if (!uuid_known) {
 							// The initial UUID fetch (right after the version handshake) can
@@ -381,6 +396,7 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 								uuid_known = true;
 							}
 						}
+#endif /* PROXYSQL40 */
 
 						if (update_checksum) {
 							unsigned long long before_query_time=monotonic_time();
@@ -456,7 +472,9 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 							);
 						}
 						if (++query_error_counter == QUERY_ERROR_RATE) query_error_counter = 0;
+#ifdef PROXYSQL40
 						GloProxyCluster->Update_Node_Failure(node->hostname, node->port);
+#endif /* PROXYSQL40 */
 					}
 					unsigned long long end_time=monotonic_time();
 					if (rc_query == 0) {
@@ -479,7 +497,9 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 				}
 			} else {
 				proxy_warning("Cluster: unable to connect to peer %s:%d . Error: %s\n", node->hostname, node->port, mysql_error(conn));
+#ifdef PROXYSQL40
 				GloProxyCluster->Update_Node_Failure(node->hostname, node->port);
+#endif /* PROXYSQL40 */
 				node->resolve_hostname();
 				mysql_close(conn);
 				conn = mysql_init(NULL);
@@ -533,11 +553,13 @@ ProxySQL_Node_Entry::ProxySQL_Node_Entry(char* _hostname, uint16_t _port, uint64
 	global_checksum = 0;
 	ip_addr = NULL;
 	hostname = NULL;
+#ifdef PROXYSQL40
 	uuid = NULL;
 	last_success_at_us = 0;
 	global_version = 0;
 	checks_ok = 0;
 	checks_err = 0;
+#endif /* PROXYSQL40 */
 	if (_hostname) {
 		hostname = strdup(_hostname);
 	}
@@ -576,10 +598,12 @@ ProxySQL_Node_Entry::~ProxySQL_Node_Entry() {
 	if (ip_addr) {
 		free(ip_addr);
 		ip_addr = NULL;
+#ifdef PROXYSQL40
 	}
 	if (uuid) {
 		free(uuid);
 		uuid = NULL;
+#endif /* PROXYSQL40 */
 	}
 	for (int i = 0; i < PROXYSQL_NODE_METRICS_LEN ; i++) {
 		delete metrics[i];
@@ -623,6 +647,7 @@ uint64_t ProxySQL_Node_Entry::get_weight() {
 
 void ProxySQL_Node_Entry::set_weight(uint64_t w) {
 	weight = w;
+#ifdef PROXYSQL40
 }
 
 void ProxySQL_Node_Entry::set_uuid(const char* u) {
@@ -633,6 +658,7 @@ void ProxySQL_Node_Entry::set_uuid(const char* u) {
 	if (u) {
 		uuid = strdup(u);
 	}
+#endif /* PROXYSQL40 */
 }
 
 void ProxySQL_Node_Entry::set_comment(char *s) {
@@ -4283,12 +4309,14 @@ cluster_nodes_metrics_map = std::make_tuple(
 			"Number of frontend client connections currently open on the Cluster node.",
 			metric_tags {}
 		),
+#ifdef PROXYSQL40
 		std::make_tuple (
 			p_cluster_nodes_dyn_gauge::proxysql_servers_alive,
 			"proxysql_servers_alive",
 			"1 when the peer answered the cluster liveness poll within admin-cluster_leader_node_timeout_ms, 0 otherwise.",
 			metric_tags {}
 		),
+#endif /* PROXYSQL40 */
 	}
 );
 
@@ -4345,7 +4373,11 @@ void ProxySQL_Cluster_Nodes::load_servers_list(SQLite3_result *resultset, bool _
 		ProxySQL_Node_Entry *node = NULL;
 		char * h_ = r->fields[0];
 		uint16_t p_ = atoi(r->fields[1]);
+#ifdef PROXYSQL40
+		uint64_t w_ = strtoull(r->fields[2], nullptr, 10);
+#else
 		uint64_t w_ = atoi(r->fields[2]);
+#endif /* PROXYSQL40 */
 		char * c_ = r->fields[3];
 		uint64_t hash_ = generate_hash(h_, p_);
 		std::unordered_map<uint64_t, ProxySQL_Node_Entry *>::iterator ite = umap_proxy_nodes.find(hash_);
@@ -4421,12 +4453,16 @@ bool ProxySQL_Cluster_Nodes::Update_Global_Checksum(char * _h, uint16_t _p, MYSQ
 			} else {
 				proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Global checksum for peer %s:%d is different from fetched one. Local checksum:[0x%lX] Fetched checksum:[0x%llX]\n", node->get_hostname(), node->get_port(), node->global_checksum, v);
 				node->global_checksum = v;
+#ifdef PROXYSQL40
 				node->global_version++;
+#endif /* PROXYSQL40 */
 			}
 		}
 		//pthread_mutex_unlock(&GloVars.checksum_mutex);
+#ifdef PROXYSQL40
 		node->last_success_at_us = monotonic_time();
 		node->checks_ok++;
+#endif /* PROXYSQL40 */
 	}
 	pthread_mutex_unlock(&mutex);
 	return ret;
@@ -4522,6 +4558,7 @@ bool ProxySQL_Cluster_Nodes::Update_Node_Metrics(char * _h, uint16_t _p, MYSQL_R
 	}
 	pthread_mutex_unlock(&mutex);
 	return ret;
+#ifdef PROXYSQL40
 }
 
 void ProxySQL_Cluster_Nodes::Update_Node_UUID(char * _hostname, uint16_t _port, const char * _uuid) {
@@ -4542,6 +4579,7 @@ void ProxySQL_Cluster_Nodes::Update_Node_Failure(char * _hostname, uint16_t _por
 		ite->second->checks_err++;
 	}
 	pthread_mutex_unlock(&mutex);
+#endif /* PROXYSQL40 */
 }
 
 void ProxySQL_Cluster_Nodes::get_peer_to_sync_mysql_query_rules(char **host, uint16_t *port, char** ip_address) {
@@ -5025,6 +5063,7 @@ SQLite3_result * ProxySQL_Cluster_Nodes::stats_proxysql_servers_metrics() {
 	return result;
 }
 
+#ifdef PROXYSQL40
 SQLite3_result * ProxySQL_Cluster_Nodes::stats_proxysql_servers_status(const std::string& leader_uuid, unsigned long long alive_timeout_us) {
 	const int colnum=10;
 	SQLite3_result *result=new SQLite3_result(colnum);
@@ -5112,6 +5151,7 @@ std::vector<Cluster_Leader_Candidate> ProxySQL_Cluster_Nodes::get_leader_candida
 	return candidates;
 }
 
+#endif /* PROXYSQL40 */
 SQLite3_result * ProxySQL_Cluster_Nodes::dump_table_proxysql_servers() {
 	const int colnum=4;
 	SQLite3_result *result=new SQLite3_result(colnum);
@@ -5158,7 +5198,11 @@ vector<pair<string, ProxySQL_Checksum_Value_2*>> get_module_checksums(ProxySQL_N
 	return res;
 }
 
+#ifdef PROXYSQL40
+void ProxySQL_Cluster_Nodes::update_prometheus_nodes_metrics(unsigned long long alive_timeout_us) {
+#else
 void ProxySQL_Cluster_Nodes::update_prometheus_nodes_metrics() {
+#endif /* PROXYSQL40 */
 	using dyn_gauge = p_cluster_nodes_dyn_gauge;
 	using dyn_counter = p_cluster_nodes_dyn_counter;
 
@@ -5181,9 +5225,6 @@ void ProxySQL_Cluster_Nodes::update_prometheus_nodes_metrics() {
 
 	vector<string> cur_node_metrics {};
 	vector<string> cur_node_checksums {};
-
-	const unsigned long long alive_timeout_us =
-		(unsigned long long)__sync_fetch_and_add(&GloProxyCluster->cluster_leader_node_timeout_ms, 0) * 1000ULL;
 
 	// Update metrics for both 'servers_checksums' and 'servers_metrics'
 	for (const auto& node_entry : umap_proxy_nodes) {
@@ -5244,14 +5285,18 @@ void ProxySQL_Cluster_Nodes::update_prometheus_nodes_metrics() {
 		const double last_check_ms = (curtime - read_time_us) / 1000.0;
 		const double response_time_ms = node_metrics->response_time_us / 1000.0;
 		const double conns_connected = node_metrics->Client_Connections_connected;
+#ifdef PROXYSQL40
 		const unsigned long long last_ok = node_entry.second->get_last_success_at_us();
 		const double node_alive = (last_ok != 0 && (curtime - last_ok) < alive_timeout_us) ? 1.0 : 0.0;
+#endif /* PROXYSQL40 */
 
 		vector<tuple<map<string,prometheus::Gauge*>&, dyn_gauge::metric, double>> metric_gauges {
 			std::make_tuple(std::ref(this->metrics.p_proxysql_servers_metrics_last_check_ms), dyn_gauge::proxysql_servers_metrics_last_check_ms, last_check_ms),
 			std::make_tuple(std::ref(this->metrics.p_proxysql_servers_metrics_response_time_ms), dyn_gauge::proxysql_servers_metrics_response_time_ms, response_time_ms),
 			std::make_tuple(std::ref(this->metrics.p_proxysql_servers_metrics_client_conns_connected), dyn_gauge::proxysql_servers_metrics_client_conns_connected, conns_connected),
+#ifdef PROXYSQL40
 			std::make_tuple(std::ref(this->metrics.p_proxysql_servers_alive), dyn_gauge::proxysql_servers_alive, node_alive),
+#endif /* PROXYSQL40 */
 		};
 
 		for (const auto& metric_gauge : metric_gauges) {
@@ -5296,7 +5341,9 @@ void ProxySQL_Cluster_Nodes::update_prometheus_nodes_metrics() {
 		{ metrics.p_proxysql_servers_metrics_response_time_ms, dyn_gauge::proxysql_servers_metrics_response_time_ms },
 		{ metrics.p_proxysql_servers_metrics_last_check_ms, dyn_gauge::proxysql_servers_metrics_last_check_ms },
 		{ metrics.p_proxysql_servers_metrics_client_conns_connected, dyn_gauge::proxysql_servers_metrics_client_conns_connected },
+#ifdef PROXYSQL40
 		{ metrics.p_proxysql_servers_alive, dyn_gauge::proxysql_servers_alive },
+#endif /* PROXYSQL40 */
 
 		{ metrics.p_proxysql_servers_checksums_epoch, dyn_gauge::proxysql_servers_checksums_epoch },
 		{ metrics.p_proxysql_servers_checksums_updated_at, dyn_gauge::proxysql_servers_checksums_updated_at },
@@ -5989,13 +6036,16 @@ cluster_metrics_map = std::make_tuple(
 				{ "reason", "version_one" }
 			}
 		),
+#ifdef PROXYSQL40
 		std::make_tuple (
 			p_cluster_counter::cluster_leader_changes,
 			"proxysql_cluster_leader_changes_total",
 			"Number of times this node observed an effective cluster leader change.",
 			metric_tags {}
 		),
+#endif /* PROXYSQL40 */
 	},
+#ifdef PROXYSQL40
 	cluster_gauge_vector {
 		std::make_tuple (
 			p_cluster_gauge::cluster_leader_status,
@@ -6004,6 +6054,9 @@ cluster_metrics_map = std::make_tuple(
 			metric_tags {}
 		),
 	}
+#else
+	cluster_gauge_vector {}
+#endif /* PROXYSQL40 */
 );
 
 ProxySQL_Cluster::ProxySQL_Cluster() : proxysql_servers_to_monitor(NULL) {
@@ -6019,6 +6072,7 @@ ProxySQL_Cluster::ProxySQL_Cluster() : proxysql_servers_to_monitor(NULL) {
 	cluster_username = strdup((char *)"");
 	cluster_password = strdup((char *)"");
 	cluster_check_interval_ms = 1000;
+#ifdef PROXYSQL40
 	cluster_leader_election = 0;
 	cluster_leader_node_timeout_ms = 3000;
 	cluster_leader_grace_ms = 3000;
@@ -6026,6 +6080,7 @@ ProxySQL_Cluster::ProxySQL_Cluster() : proxysql_servers_to_monitor(NULL) {
 	leader_port = 0;
 	leader_next_check_at = 0;
 	pthread_mutex_init(&leader_mutex, NULL);
+#endif /* PROXYSQL40 */
 	cluster_check_status_frequency = 10;
 	cluster_mysql_query_rules_diffs_before_sync = 3;
 	cluster_mysql_servers_diffs_before_sync = 3;
@@ -6060,16 +6115,27 @@ ProxySQL_Cluster::~ProxySQL_Cluster() {
 		free(admin_mysql_ifaces);
 		admin_mysql_ifaces = NULL;
 	}
+#ifdef PROXYSQL40
 	if (leader_hostname) {
 		free(leader_hostname);
 		leader_hostname = NULL;
 	}
+#endif /* PROXYSQL40 */
 }
 
 void ProxySQL_Cluster::p_update_metrics() {
+#ifdef PROXYSQL40
+	const auto timeout_us = static_cast<unsigned long long>(
+		__sync_fetch_and_add(&cluster_leader_node_timeout_ms, 0)) * 1000ULL;
+	this->nodes.update_prometheus_nodes_metrics(timeout_us);
+#else
 	this->nodes.update_prometheus_nodes_metrics();
+#endif /* PROXYSQL40 */
+#ifdef PROXYSQL40
 	metrics.p_gauge_array[p_cluster_gauge::cluster_leader_status]->Set(is_leader() ? 1 : 0);
+#endif /* PROXYSQL40 */
 };
+#ifdef PROXYSQL40
 
 void ProxySQL_Cluster::leader_election_tick(unsigned long long curtime_us) {
 	if (curtime_us < leader_next_check_at) return;
@@ -6133,6 +6199,7 @@ void ProxySQL_Cluster::get_leader_info(std::string& hostname, int& port, std::st
 	uuid = leader_state.current_leader_uuid;
 	pthread_mutex_unlock(&leader_mutex);
 }
+#endif /* PROXYSQL40 */
 
 // this function returns credentials to the caller, used by monitoring threads
 cluster_creds_t ProxySQL_Cluster::get_credentials() {

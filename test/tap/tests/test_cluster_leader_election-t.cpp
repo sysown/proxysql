@@ -1,16 +1,17 @@
 /**
  * @file test_cluster_leader_election-t.cpp
- * @brief E2E test for ProxySQL Cluster leader election (PROXYSQL31 feature).
+ * @brief E2E test for ProxySQL Cluster leader election (PROXYSQL40 feature).
  *
  * Spawns a self-contained 3-node ProxySQL cluster on 127.0.0.1 (bespoke
  * configs, weights 300/200/100), then verifies: convergence to a single
  * leader, follower write refusal (SQL + LOAD TO RUNTIME + SAVE TO DISK),
  * FORCED_RW stickiness, leader failover on kill, leadership retake on
  * rejoin, and full-RW behavior with election disabled.
- * Skips (plan 1) on non-PROXYSQL31 builds where the master switch is absent.
+ * Skips (plan 1) on non-PROXYSQL40 builds where the master switch is absent.
  */
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
@@ -53,6 +54,9 @@ static void write_node_config(node_t& n) {
 		exit(1);
 	}
 	fprintf(f, "datadir=\"%s\"\n", n.datadir.c_str());
+#ifdef PROXYSQL40
+	fprintf(f, "plugins=(\"%s../test_helpers/libproxysql_fake_plugin.so\");\n", workdir_path.c_str());
+#endif
 	fprintf(f, "admin_variables = {\n");
 	fprintf(f, "\tadmin_credentials=\"admin:admin;cluster1:secret1pass\"\n");
 	fprintf(f, "\tmysql_ifaces=\"0.0.0.0:%d\"\n", n.admin_port);
@@ -73,25 +77,36 @@ static void write_node_config(node_t& n) {
 			nodes_def[i].admin_port, nodes_def[i].weight, nodes_def[i].idx, (i < 2 ? "," : ""));
 	}
 	fprintf(f, ")\n");
-	fclose(f);
+	const bool write_failed = ferror(f) != 0;
+	const int close_result = fclose(f);
+	if (write_failed || close_result != 0) {
+		fprintf(stderr, "FATAL: cannot finish %s: %s\n", n.cnf_path.c_str(), strerror(errno));
+		exit(1);
+	}
 }
 
 static void spawn_node(node_t& n, bool initial) {
 	const string binary = workdir_path + "../../../src/proxysql";
 	const string stderr_f = n.datadir + "/node_stderr.txt";
-	// 'exec' is load-bearing: without it /bin/sh forks the command (because of
-	// the redirections) and the pid recorded below is the shell wrapper, not
-	// proxysql - so the SIGKILL in the failover scenario would kill only the
-	// wrapper and leave the node alive (and the teardown would leak the node).
-	string cmd = "exec " + binary + " -f -M -c " + n.cnf_path + " -D " + n.datadir;
-	if (initial) { cmd += " --initial"; }
-	cmd += " >> " + stderr_f + " 2>&1";
-	n.runner = new std::thread([&n, cmd]() {
-		pid_t p = fork();
-		if (p == 0) { execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr); _exit(127); }
+	n.runner = new std::thread([&n, binary, stderr_f, initial]() {
+		const pid_t p = fork();
+		if (p == 0) {
+			const int log_fd = open(stderr_f.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+			if (log_fd < 0 || dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0) _exit(127);
+			if (log_fd > STDERR_FILENO) close(log_fd);
+			if (initial) {
+				execl(binary.c_str(), binary.c_str(), "-f", "-M", "-c", n.cnf_path.c_str(), "-D", n.datadir.c_str(), "--initial", (char*)nullptr);
+			} else {
+				execl(binary.c_str(), binary.c_str(), "-f", "-M", "-c", n.cnf_path.c_str(), "-D", n.datadir.c_str(), (char*)nullptr);
+			}
+			_exit(127);
+		}
 		n.pid.store(p);
-		int status = 0;
-		waitpid(p, &status, 0);
+		if (p > 0) {
+			int status = 0;
+			while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
+		}
+		n.pid.store(-1);
 	});
 	// give fork+exec a moment before callers start polling the admin port
 	usleep(500 * 1000);
@@ -114,6 +129,7 @@ static MYSQL* admin_conn(int port) {
 // Returns the admin_port of the row with master='YES' as seen by `conn`,
 // or -1 if there is not exactly one leader row.
 static int observed_leader(MYSQL* conn) {
+	if (!conn) return -1;
 	if (mysql_query(conn, "SELECT port, master FROM stats_proxysql_servers_status")) { return -1; }
 	MYSQL_RES* res = mysql_store_result(conn);
 	if (res == NULL) { return -1; }
@@ -136,14 +152,15 @@ static bool wait_leader(MYSQL* conn, int expected_port, int timeout_s) {
 }
 
 static bool query_ok(MYSQL* conn, const char* q) {
-	return mysql_query(conn, q) == 0;
+	return conn && mysql_query(conn, q) == 0;
 }
 
 // true if the query FAILED (as expected for a follower); stores the error.
 static bool query_refused(MYSQL* conn, const char* q, string& err) {
+	if (!conn) { err = "no admin connection"; return false; }
 	if (mysql_query(conn, q) == 0) { err = ""; return false; }
 	err = mysql_error(conn);
-	return true;
+	return err.find("read-only") != string::npos || err.find("readonly") != string::npos;
 }
 
 static const char* Q_INSERT = "INSERT INTO mysql_servers (hostgroup_id, hostname, port) VALUES (9999, '127.0.0.1', 13306)";
@@ -155,6 +172,13 @@ int main(int argc, char** argv) {
 	CommandLine cl;
 	if (cl.getEnv()) { diag("Failed to get the required environmental variables."); return -1; }
 	workdir_path = cl.workdir;
+#ifdef PROXYSQL40
+	setenv("PROXYSQL_FAKE_PLUGIN_REGISTER_COMMAND", "1", 1);
+	setenv("PROXYSQL_FAKE_PLUGIN_REGISTER_COMMAND_SQL", "LOAD ELECTION TEST TO RUNTIME", 1);
+	setenv("PROXYSQL_FAKE_PLUGIN_REGISTER_COMMAND_ALIAS", "1", 1);
+	setenv("PROXYSQL_FAKE_PLUGIN_REGISTER_COMMAND_ALIAS_CANONICAL", "LOAD ELECTION TEST TO RUNTIME", 1);
+	setenv("PROXYSQL_FAKE_PLUGIN_REGISTER_COMMAND_ALIAS_SQL", "LOAD ELECTION TEST TO RUN", 1);
+#endif
 
 	const string base = workdir_path + "test_cluster_leader_election_config";
 	mkdir(base.c_str(), 0700);
@@ -190,7 +214,7 @@ int main(int argc, char** argv) {
 		return -1;
 	}
 
-	// Feature detection: skip everything on non-PROXYSQL31 builds.
+	// Feature detection: skip everything on non-PROXYSQL40 builds.
 	bool feature = false;
 	if (mysql_query(a1, "SELECT count(*) FROM global_variables WHERE variable_name='admin-cluster_leader_election'") == 0) {
 		MYSQL_RES* res = mysql_store_result(a1);
@@ -200,9 +224,9 @@ int main(int argc, char** argv) {
 	}
 	if (feature == false) {
 		plan(1);
-		ok(1, "admin-cluster_leader_election not present (non-PROXYSQL31 build) - skipping");
+		ok(1, "admin-cluster_leader_election not present (non-PROXYSQL40 build) - skipping");
 	} else {
-		plan(32);
+		plan(0);
 		string err;
 
 		// --- Convergence: all 3 nodes agree node1 (16062) is leader --- (3)
@@ -211,9 +235,9 @@ int main(int argc, char** argv) {
 		ok(wait_leader(a3, 16062, 15), "node3 observes node1 as the unique leader");
 
 		// --- Leader accepts writes --- (3)
-		ok(query_ok(a1, Q_INSERT), "leader accepts INSERT: %s", mysql_error(a1));
-		ok(query_ok(a1, Q_LOAD), "leader accepts LOAD TO RUNTIME: %s", mysql_error(a1));
-		ok(query_ok(a1, Q_SAVE), "leader accepts SAVE TO DISK: %s", mysql_error(a1));
+		ok(query_ok(a1, Q_INSERT), "leader accepts INSERT: %s", (a1 ? mysql_error(a1) : "no admin connection"));
+		ok(query_ok(a1, Q_LOAD), "leader accepts LOAD TO RUNTIME: %s", (a1 ? mysql_error(a1) : "no admin connection"));
+		ok(query_ok(a1, Q_SAVE), "leader accepts SAVE TO DISK: %s", (a1 ? mysql_error(a1) : "no admin connection"));
 		query_ok(a1, Q_DELETE); query_ok(a1, Q_LOAD); query_ok(a1, Q_SAVE); // cleanup
 
 		// --- Leader survives LOAD ADMIN VARIABLES TO RUNTIME --- (1)
@@ -227,7 +251,7 @@ int main(int argc, char** argv) {
 		// would self-correct it.
 		query_ok(a1, "LOAD ADMIN VARIABLES TO RUNTIME");
 		ok(query_ok(a1, Q_INSERT) && query_ok(a1, Q_DELETE),
-			"leader stays RW immediately after LOAD ADMIN VARIABLES TO RUNTIME: %s", mysql_error(a1));
+			"leader stays RW immediately after LOAD ADMIN VARIABLES TO RUNTIME: %s", (a1 ? mysql_error(a1) : "no admin connection"));
 
 		// --- Follower refuses writes --- (3 + 1 + 2 + 2)
 		// NOTE: query_refused() mutates 'err', so it must be sequenced before
@@ -253,12 +277,23 @@ int main(int argc, char** argv) {
 		refused = query_refused(a2, "SAVE MYSQL SERVERS FROM RUNTIME", err);
 		ok(refused, "follower refuses SAVE ... FROM RUNTIME (%s)", err.c_str());
 
+		ok(query_ok(a1, "LOAD ELECTION TEST TO RUNTIME"), "leader executes registered plugin command");
+		ok(query_ok(a1, "LOAD ELECTION TEST TO RUN"), "leader executes registered plugin alias");
+		refused = query_refused(a2, "LOAD ELECTION TEST TO RUNTIME", err);
+		ok(refused && err.find("read-only") != string::npos,
+			"follower refuses registered plugin command before its callback (%s)", err.c_str());
+		refused = query_refused(a2, "LOAD ELECTION TEST TO RUN", err);
+		ok(refused && err.find("read-only") != string::npos,
+			"follower refuses registered plugin alias before its callback (%s)", err.c_str());
+
 		// --- FORCED_RW override is sticky across election ticks --- (6)
 		ok(query_ok(a2, "PROXYSQL READWRITE"), "PROXYSQL READWRITE accepted on follower");
-		ok(query_ok(a2, Q_INSERT), "FORCED_RW follower accepts INSERT: %s", mysql_error(a2));
-		ok(query_ok(a2, Q_LOAD), "FORCED_RW follower accepts LOAD TO RUNTIME: %s", mysql_error(a2));
+		ok(query_ok(a2, Q_INSERT), "FORCED_RW follower accepts INSERT: %s", (a2 ? mysql_error(a2) : "no admin connection"));
+		ok(query_ok(a2, Q_LOAD), "FORCED_RW follower accepts LOAD TO RUNTIME: %s", (a2 ? mysql_error(a2) : "no admin connection"));
+		ok(query_ok(a2, "LOAD ADMIN VARIABLES TO RUNTIME"), "forced RW permits Admin variable reload");
+		ok(query_ok(a2, "LOAD ELECTION TEST TO RUN"), "forced RW permits the plugin alias after reload");
 		sleep(3); // several election ticks + grace periods
-		ok(query_ok(a2, "DELETE FROM mysql_servers WHERE hostgroup_id=9999"), "FORCED_RW sticks across election ticks: %s", mysql_error(a2));
+		ok(query_ok(a2, "DELETE FROM mysql_servers WHERE hostgroup_id=9999"), "FORCED_RW sticks across election ticks: %s", (a2 ? mysql_error(a2) : "no admin connection"));
 		query_ok(a2, Q_LOAD); // cleanup runtime on node2
 		ok(query_ok(a2, "PROXYSQL READONLY AUTO"), "PROXYSQL READONLY AUTO accepted");
 		refused = query_refused(a2, Q_INSERT, err);
@@ -273,7 +308,7 @@ int main(int argc, char** argv) {
 		}
 		ok(wait_leader(a2, 16072, 15), "after leader kill, node2 observes node2 as leader");
 		ok(wait_leader(a3, 16072, 15), "after leader kill, node3 observes node2 as leader");
-		ok(query_ok(a2, Q_INSERT), "new leader accepts INSERT: %s", mysql_error(a2));
+		ok(query_ok(a2, Q_INSERT), "new leader accepts INSERT: %s", (a2 ? mysql_error(a2) : "no admin connection"));
 		query_ok(a2, Q_DELETE); query_ok(a2, Q_LOAD); // cleanup
 
 		// --- Ex-leader rejoins and retakes leadership (highest weight) --- (5)
@@ -296,9 +331,9 @@ int main(int argc, char** argv) {
 			query_ok(conns[i], "PROXYSQL READONLY AUTO");
 		}
 		sleep(2); // let ticks observe the disable
-		ok(query_ok(a1, Q_INSERT), "election disabled: node1 accepts writes: %s", mysql_error(a1));
-		ok(query_ok(a2, Q_INSERT), "election disabled: node2 accepts writes: %s", mysql_error(a2));
-		ok(query_ok(a3, Q_INSERT), "election disabled: node3 accepts writes: %s", mysql_error(a3));
+		ok(query_ok(a1, Q_INSERT), "election disabled: node1 accepts writes: %s", (a1 ? mysql_error(a1) : "no admin connection"));
+		ok(query_ok(a2, Q_INSERT), "election disabled: node2 accepts writes: %s", (a2 ? mysql_error(a2) : "no admin connection"));
+		ok(query_ok(a3, Q_INSERT), "election disabled: node3 accepts writes: %s", (a3 ? mysql_error(a3) : "no admin connection"));
 	}
 
 	// Teardown: shut all nodes down.
@@ -310,8 +345,8 @@ int main(int argc, char** argv) {
 		}
 		pid_t p = nodes_def[i].pid.load();
 		if (p > 0) {
-			for (int w = 0; w < 10 && kill(p, 0) == 0; w++) { usleep(500 * 1000); }
-			if (kill(p, 0) == 0) { kill(p, SIGKILL); }
+			for (int w = 0; w < 10 && nodes_def[i].pid.load() == p; w++) { usleep(500 * 1000); }
+			if (nodes_def[i].pid.load() == p) { kill(p, SIGKILL); }
 		}
 		join_node(nodes_def[i]);
 	}

@@ -25,6 +25,7 @@ class Cluster_Leader_State {
 	std::string current_leader_uuid;   // empty = no leader
 	std::string pending_leader_uuid;
 	unsigned long long pending_since_ms = 0;
+	bool pending = false;
 	// Returns true when the effective leader changed.
 	bool update(const std::string& computed_uuid, unsigned long long now_ms, unsigned long long grace_ms);
 	void reset();

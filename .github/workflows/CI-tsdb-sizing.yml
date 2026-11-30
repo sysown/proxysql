@@ -88,11 +88,11 @@ jobs:
             libgnutls28-dev libmysqlclient-dev libunwind8 libunwind-dev \
             uuid-dev libncurses-dev libicu-dev libevent-dev libtirpc-dev
 
-      - name: Build ProxySQL (PROXYSQL31)
+      - name: Build ProxySQL (PROXYSQL40)
         # Release build: the TSDB sizing lab only issues normal admin SQL
         # (PROXYSQL SHUTDOWN, SET tsdb-*, LOAD TSDB VARIABLES TO RUNTIME),
         # none of which requires a debug-only admin command.
-        run: PROXYSQL31=1 make -j$(nproc)
+        run: PROXYSQL40=1 make -j$(nproc)
 
       - name: Create TSDB schema (start once, then stop)
         run: |

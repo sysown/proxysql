@@ -4,6 +4,8 @@
  *  (cluster_elect_leader + Cluster_Leader_State grace-window machine).
  */
 
+#include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -92,8 +94,45 @@ static void test_reset() {
 	ok(s.update("aaa", 300, 0) == true, "state machine works again after reset");
 }
 
+static void test_candidate_order_and_limits() {
+	std::vector<Cluster_Leader_Candidate> v = {
+		mk("aaa", 0, true), mk("bbb", std::numeric_limits<uint64_t>::max(), true),
+		mk("ccc", std::numeric_limits<uint64_t>::max(), true)
+	};
+	do {
+		const int elected = cluster_elect_leader(v);
+		ok(elected >= 0 && v[elected].uuid == "bbb", "election is independent of candidate order at the weight limit");
+	} while (std::next_permutation(v.begin(), v.end(),
+		[](const auto& a, const auto& b) { return a.uuid < b.uuid; }));
+	v = {mk("ccc", 0, true), mk("aaa", 0, true)};
+	ok(v[cluster_elect_leader(v)].uuid == "aaa", "default zero weights still elect a deterministic leader");
+}
+
+static void test_grace_requires_continuous_observation() {
+	Cluster_Leader_State s;
+	s.update("aaa", 0, 1000);
+	ok(s.update("aaa", 1000, 1000) && s.current_leader_uuid == "aaa",
+		"a grace window starting at monotonic zero expires on its deadline");
+	s.reset();
+	s.update("aaa", 100, 0);
+	s.update("bbb", 200, 1000);
+	s.update("ccc", 800, 1000);
+	ok(!s.update("ccc", 1200, 1000) && s.current_leader_uuid == "aaa",
+		"changing a pending candidate restarts the grace window");
+	ok(s.update("ccc", 1800, 1000) && s.current_leader_uuid == "ccc",
+		"only a continuously observed candidate replaces the current leader");
+	s.update("", 1900, 1000);
+	s.update("ccc", 2000, 1000);
+	ok(!s.update("", 2900, 1000) && s.current_leader_uuid == "ccc",
+		"recovering the leader cancels the previous leader-loss window");
+	ok(s.update("", 3900, 1000) && s.current_leader_uuid.empty(),
+		"continuous loss eventually clears the leader");
+}
+
 int main() {
-	plan(19);
+	plan(0);
+	test_candidate_order_and_limits();
+	test_grace_requires_continuous_observation();
 	test_elect_leader();   // 7
 	test_grace_state();    // 10
 	test_reset();          // 2

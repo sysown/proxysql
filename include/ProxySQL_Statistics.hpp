@@ -8,7 +8,9 @@
 #include <vector>
 #include <map>
 #include <mutex>
+#ifdef PROXYSQL40
 #include <atomic>
+#endif /* PROXYSQL40 */
 
 inline constexpr const char *STATSDB_SQLITE_TABLE_MYSQL_CONNECTIONS_V1_4 = "CREATE TABLE mysql_connections (timestamp INT NOT NULL, Client_Connections_aborted INT NOT NULL, Client_Connections_connected INT NOT NULL, Client_Connections_created INT NOT NULL, Server_Connections_aborted INT NOT NULL, Server_Connections_connected INT NOT NULL, Server_Connections_created INT NOT NULL, ConnPool_get_conn_failure INT NOT NULL, ConnPool_get_conn_immediate INT NOT NULL, ConnPool_get_conn_success INT NOT NULL, Questions INT NOT NULL, Slow_queries INT NOT NULL, PRIMARY KEY (timestamp))";
 
@@ -108,9 +110,11 @@ inline constexpr const char *STATSDB_SQLITE_TABLE_TSDB_METRICS_HOUR = "CREATE TA
 
 // Backend health monitoring table
 inline constexpr const char *STATSDB_SQLITE_TABLE_TSDB_BACKEND_HEALTH = "CREATE TABLE tsdb_backend_health (timestamp INT NOT NULL, hostgroup INT NOT NULL, hostname TEXT NOT NULL, port INT NOT NULL, probe_up INT NOT NULL, connect_ms INT, PRIMARY KEY (timestamp, hostgroup, hostname, port)) WITHOUT ROWID";
+#ifdef PROXYSQL40
 
 // Cluster-aggregated metrics table (leader-collected, per-node)
 inline constexpr const char *STATSDB_SQLITE_TABLE_TSDB_METRICS_CLUSTER = "CREATE TABLE tsdb_metrics_cluster (node VARCHAR NOT NULL , timestamp INTEGER NOT NULL , metric_name VARCHAR NOT NULL , labels VARCHAR NOT NULL DEFAULT '{}' , value REAL , PRIMARY KEY (node, timestamp, metric_name, labels)) WITHOUT ROWID";
+#endif /* PROXYSQL40 */
 #endif
 
 class ProxySQL_Statistics {
@@ -137,6 +141,7 @@ class ProxySQL_Statistics {
 	unsigned long long next_timer_tsdb_monitor;
 	unsigned long long next_timer_tsdb_retention;
 	sqlite3_stmt *stmt_insert_tsdb_metric;
+#ifdef PROXYSQL40
 	// Cluster aggregation (leader pulls peers' TSDB via pull+watermark)
 	unsigned long long next_timer_tsdb_cluster_check = 0;
 	pthread_t tsdb_agg_thread;
@@ -160,6 +165,7 @@ class ProxySQL_Statistics {
 	long tsdb_cluster_node_max_ts(const std::string& node);
 	void tsdb_cluster_replicate_self(const std::string& node, long watermark, int limit);
 	bool tsdb_cluster_replicate_peer(const std::string& host, int port, const std::string& node, long watermark, int limit, const std::string& user, const std::string& pass, long persisted_max_ts);
+#endif /* PROXYSQL40 */
 #endif
 	sqlite3_stmt *stmt_insert_backend_health;
 	void MySQL_Threads_Handler_sets_v1(SQLite3_result *);
@@ -186,12 +192,14 @@ class ProxySQL_Statistics {
 		int tsdb_retention_days;
 		int tsdb_monitor_enabled;
 		int tsdb_monitor_interval;
+#ifdef PROXYSQL40
 		int tsdb_cluster_aggregation;
 		int tsdb_cluster_interval;
 		int tsdb_cluster_backfill_hours;
 		int tsdb_cluster_retention_days;
 		int tsdb_cluster_batch_rows;
 		int tsdb_hourly_retention_days;
+#endif /* PROXYSQL40 */
 #endif
 	} variables;
 	ProxySQL_Statistics();
@@ -269,8 +277,12 @@ class ProxySQL_Statistics {
 		const std::map<std::string, std::string>& label_filters,
 		time_t from,
 		time_t to,
+#ifdef PROXYSQL40
 		const std::string& aggregation = "",
 		const std::string& node = "");
+#else
+		const std::string& aggregation = "");
+#endif /* PROXYSQL40 */
 	SQLite3_result* list_tsdb_metric_names();
 	// Backend health queries
 	SQLite3_result* get_backend_health_metrics(time_t from, time_t to, int hostgroup = -1);
@@ -291,6 +303,7 @@ class ProxySQL_Statistics {
 	// Main loops
 	void tsdb_sampler_loop();
 	void tsdb_monitor_loop();
+#ifdef PROXYSQL40
 	// Cluster aggregation (leader-only worker thread)
 	std::atomic<bool> tsdb_agg_active { false };            // thread running (read by REST)
 	std::atomic<long long> tsdb_agg_rows_total { 0 };       // rows replicated since start
@@ -299,6 +312,7 @@ class ProxySQL_Statistics {
 	void tsdb_cluster_aggregation_check(unsigned long long curtime);
 	void tsdb_cluster_aggregation_thread_loop();            // thread body (public for the C trampoline)
 	SQLite3_result * get_tsdb_cluster_nodes();              // implemented in Task 4
+#endif /* PROXYSQL40 */
 #endif
 
 	/** 

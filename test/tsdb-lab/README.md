@@ -134,7 +134,7 @@ schema/index bloat, not growth in the metrics/labels themselves.
 
 `.github/workflows/CI-tsdb-sizing.yml` runs this flow on a nightly schedule (and
 `workflow_dispatch`) — **not** on every PR, since it's a measurement job, not a
-gate. It builds ProxySQL (`PROXYSQL31=1`), creates the schema, expands the fixture
+gate. It builds ProxySQL (`PROXYSQL40=1`), creates the schema, expands the fixture
 with the CI profile (`--raw-window 4h --span 7d --nodes 3`), starts
 ProxySQL again and waits (bounded, reporting the duration) for
 `tsdb_metrics_hour` to stop growing — i.e. for the hourly rollup to catch up the

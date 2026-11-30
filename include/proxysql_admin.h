@@ -12,7 +12,9 @@
 #include <tuple>
 #include <vector>
 #include <array>
+#ifdef PROXYSQL40
 #include <atomic>
+#endif /* PROXYSQL40 */
 #include <limits>
 #include <atomic>
 #include <condition_variable>
@@ -52,12 +54,14 @@ class ProxySQL_Restapi;
 enum SERVER_TYPE {
 	SERVER_TYPE_MYSQL,
 	SERVER_TYPE_PGSQL
+#ifdef PROXYSQL40
 };
 
 enum admin_ro_mode_t {
 	ADMIN_RO_MODE_AUTO = 0,      // read-only iff this node is a cluster follower (leader election)
 	ADMIN_RO_MODE_FORCED_RO = 1, // operator-forced read-only (PROXYSQL READONLY)
 	ADMIN_RO_MODE_FORCED_RW = 2, // operator-forced read-write (PROXYSQL READWRITE)
+#endif /* PROXYSQL40 */
 };
 
 class Scheduler_Row {
@@ -399,9 +403,11 @@ class ProxySQL_Admin {
 
 	prometheus::SerialExposer serial_exposer;
 
+#ifdef PROXYSQL40
 	std::atomic<int> ro_mode { ADMIN_RO_MODE_AUTO };
 	std::atomic<bool> cluster_follower { false };
 
+#endif /* PROXYSQL40 */
 	std::mutex proxysql_servers_mutex;
 
 	void wrlock();
@@ -443,9 +449,11 @@ class ProxySQL_Admin {
 		char * cluster_username;
 		char * cluster_password;
 		int cluster_check_interval_ms;
+#ifdef PROXYSQL40
 		bool cluster_leader_election;
 		int cluster_leader_node_timeout_ms;
 		int cluster_leader_grace_ms;
+#endif /* PROXYSQL40 */
 		int cluster_check_status_frequency;
 		int cluster_mysql_query_rules_diffs_before_sync;
 		int cluster_mysql_servers_diffs_before_sync;
@@ -754,6 +762,7 @@ class ProxySQL_Admin {
 	void start_restapi_worker();
 	/** @brief Join the REST lifecycle worker after it destroys its listener. */
 	void stop_restapi_worker();
+#ifdef PROXYSQL40
 	bool effective_read_only() {
 		int m = ro_mode.load(std::memory_order_relaxed);
 		if (m == ADMIN_RO_MODE_FORCED_RO) return true;
@@ -769,6 +778,10 @@ class ProxySQL_Admin {
 		set_ro_mode(ro ? ADMIN_RO_MODE_FORCED_RO : ADMIN_RO_MODE_FORCED_RW);
 		return ro;
 	}
+#else
+	bool get_read_only() { return variables.admin_read_only; }
+	bool set_read_only(bool ro) { variables.admin_read_only=ro; return variables.admin_read_only; }
+#endif /* PROXYSQL40 */
 	bool has_variable(const char *name);
 	void init_users(std::unique_ptr<SQLite3_result>&& mysql_users_resultset = nullptr, const std::string& checksum = "", const time_t epoch = 0);
 #ifdef PROXYSQL40
@@ -834,6 +847,7 @@ class ProxySQL_Admin {
 	template <typename S>
 	void send_error_msg_to_client(S* sess, const char *msg, uint16_t mysql_err_code=1045);
 #ifdef PROXYSQL40
+	std::string read_only_command_error();
 	template <typename S>
 	bool dispatch_plugin_admin_command(S* sess, const char *sql);
 #endif /* PROXYSQL40 */
@@ -979,7 +993,9 @@ class ProxySQL_Admin {
 
 	void stats___proxysql_servers_checksums();
 	void stats___proxysql_servers_metrics();
+#ifdef PROXYSQL40
 	void stats___proxysql_servers_status();
+#endif /* PROXYSQL40 */
 	void stats___proxysql_message_metrics(bool reset);
 	void stats___mysql_prepared_statements_info();
 	void stats___mysql_gtid_executed();

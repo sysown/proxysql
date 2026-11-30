@@ -5,10 +5,12 @@
 #include "ProxySQL_Statistics.hpp"
 #include "MySQL_HostGroups_Manager.h"
 #include "PgSQL_HostGroups_Manager.h"
+#ifdef PROXYSQL40
 #ifdef PROXYSQLTSDB
 #include "TSDB_Cluster_Aggregator.h"
 #include "ProxySQL_Cluster.hpp"
 #endif
+#endif /* PROXYSQL40 */
 
 #include "../deps/json/json.hpp"
 using json = nlohmann::json;
@@ -172,15 +174,21 @@ ProxySQL_Statistics::ProxySQL_Statistics() {
 #ifdef PROXYSQLTSDB
 	variables.tsdb_enabled = 0;
 	variables.tsdb_sample_interval = 5;
+#ifdef PROXYSQL40
 	variables.tsdb_retention_days = 2;
+#else
+	variables.tsdb_retention_days = 7;
+#endif /* PROXYSQL40 */
 	variables.tsdb_monitor_enabled = 0;
 	variables.tsdb_monitor_interval = 10;
+#ifdef PROXYSQL40
 	variables.tsdb_cluster_aggregation = 1;
 	variables.tsdb_cluster_interval = 10;
 	variables.tsdb_cluster_backfill_hours = 24;
 	variables.tsdb_cluster_retention_days = 1;
 	variables.tsdb_cluster_batch_rows = 10000;
 	variables.tsdb_hourly_retention_days = 365;
+#endif /* PROXYSQL40 */
 #endif
 }
 
@@ -195,12 +203,14 @@ static const struct {
     {"retention_days", 1, 3650},
     {"monitor_enabled", 0, 1},
     {"monitor_interval", 1, 3600},
+#ifdef PROXYSQL40
     {"cluster_aggregation", 0, 1},
     {"cluster_interval", 5, 300},
     {"cluster_backfill_hours", 0, 168},
     {"cluster_retention_days", 1, 30},
     {"cluster_batch_rows", 1000, 100000},
     {"hourly_retention_days", 1, 3650},
+#endif /* PROXYSQL40 */
     {NULL, 0, 0}
 };
 
@@ -219,12 +229,14 @@ bool ProxySQL_Statistics::set_variable(const char *name, const char *value) {
 				else if (i == 2) variables.tsdb_retention_days = (int)intv;
 				else if (i == 3) variables.tsdb_monitor_enabled = (int)intv;
 				else if (i == 4) variables.tsdb_monitor_interval = (int)intv;
+#ifdef PROXYSQL40
 				else if (i == 5) variables.tsdb_cluster_aggregation = (int)intv;
 				else if (i == 6) variables.tsdb_cluster_interval = (int)intv;
 				else if (i == 7) variables.tsdb_cluster_backfill_hours = (int)intv;
 				else if (i == 8) variables.tsdb_cluster_retention_days = (int)intv;
 				else if (i == 9) variables.tsdb_cluster_batch_rows = (int)intv;
 				else if (i == 10) variables.tsdb_hourly_retention_days = (int)intv;
+#endif /* PROXYSQL40 */
 				return true;
 			}
 			return false;
@@ -250,6 +262,7 @@ char *ProxySQL_Statistics::get_variable(const char *name) {
 		return strdup(buf);
 	} else if (!strcasecmp(name, "monitor_interval")) {
 		snprintf(buf, sizeof(buf), "%d", variables.tsdb_monitor_interval);
+#ifdef PROXYSQL40
 		return strdup(buf);
 	} else if (!strcasecmp(name, "cluster_aggregation")) {
 		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_aggregation);
@@ -268,6 +281,7 @@ char *ProxySQL_Statistics::get_variable(const char *name) {
 		return strdup(buf);
 	} else if (!strcasecmp(name, "hourly_retention_days")) {
 		snprintf(buf, sizeof(buf), "%d", variables.tsdb_hourly_retention_days);
+#endif /* PROXYSQL40 */
 		return strdup(buf);
 	}
 	return NULL;
@@ -295,16 +309,20 @@ bool ProxySQL_Statistics::has_variable(const char *name) {
 
 ProxySQL_Statistics::~ProxySQL_Statistics() {
 #ifdef PROXYSQLTSDB
+#ifdef PROXYSQL40
 	if (tsdb_agg_thread_started) {
 		tsdb_agg_stop.store(true);
 		pthread_join(tsdb_agg_thread, NULL);
 		tsdb_agg_thread_started = false;
 	}
+#endif /* PROXYSQL40 */
 	if (stmt_insert_tsdb_metric) {
 		(*proxy_sqlite3_finalize)(stmt_insert_tsdb_metric);
+#ifdef PROXYSQL40
 	}
 	if (stmt_insert_tsdb_cluster_metric) {
 		(*proxy_sqlite3_finalize)(stmt_insert_tsdb_cluster_metric);
+#endif /* PROXYSQL40 */
 	}
 	if (stmt_insert_backend_health) {
 		(*proxy_sqlite3_finalize)(stmt_insert_backend_health);
@@ -365,7 +383,9 @@ void ProxySQL_Statistics::init() {
 	insert_into_tables_defs(tables_defs_statsdb_disk,"tsdb_metrics", STATSDB_SQLITE_TABLE_TSDB_METRICS);
 	insert_into_tables_defs(tables_defs_statsdb_disk,"tsdb_metrics_hour", STATSDB_SQLITE_TABLE_TSDB_METRICS_HOUR);
 	insert_into_tables_defs(tables_defs_statsdb_disk,"tsdb_backend_health", STATSDB_SQLITE_TABLE_TSDB_BACKEND_HEALTH);
+#ifdef PROXYSQL40
 	insert_into_tables_defs(tables_defs_statsdb_disk,"tsdb_metrics_cluster", STATSDB_SQLITE_TABLE_TSDB_METRICS_CLUSTER);
+#endif /* PROXYSQL40 */
 #endif
 
 	disk_upgrade_mysql_connections();
@@ -396,7 +416,9 @@ void ProxySQL_Statistics::init() {
 	statsdb_disk->execute("CREATE INDEX IF NOT EXISTS idx_tsdb_metrics_hour_metric_bucket ON tsdb_metrics_hour(metric_name, bucket)");
 	statsdb_disk->execute("CREATE INDEX IF NOT EXISTS idx_tsdb_backend_health_time ON tsdb_backend_health(timestamp)");
 	statsdb_disk->execute("CREATE INDEX IF NOT EXISTS idx_tsdb_backend_health_host_time ON tsdb_backend_health(hostgroup, hostname, port, timestamp)");
+#ifdef PROXYSQL40
 	statsdb_disk->execute("CREATE INDEX IF NOT EXISTS idx_tsdb_metrics_cluster_node_metric_time ON tsdb_metrics_cluster (node, metric_name, timestamp)");
+#endif /* PROXYSQL40 */
 #endif
 }
 
@@ -1684,12 +1706,16 @@ void ProxySQL_Statistics::tsdb_downsample_metrics() {
             last_hour > 0 ? last_hour : 0,
             current_hour);
 
+#ifdef PROXYSQL40
         // Runs on the admin main loop and can otherwise execute inside the
         // aggregation worker's open wrlocked transaction on the same shared
         // statsdb_disk connection.
         statsdb_disk->wrlock();
+#endif /* PROXYSQL40 */
         statsdb_disk->execute(buf);
+#ifdef PROXYSQL40
         statsdb_disk->wrunlock();
+#endif /* PROXYSQL40 */
     }
 }
 
@@ -1703,22 +1729,32 @@ void ProxySQL_Statistics::tsdb_retention_cleanup() {
     const int retention_days = std::max(1, variables.tsdb_retention_days);
     char delete_buf[256];
 
+#ifdef PROXYSQL40
     // Runs on the admin main loop and can otherwise execute inside the
     // aggregation worker's open wrlocked transaction on the same shared
     // statsdb_disk connection. Single lock span around all four DELETEs.
     statsdb_disk->wrlock();
 
+#endif /* PROXYSQL40 */
     // Retention: delete raw data older than configured days
     snprintf(delete_buf, sizeof(delete_buf),
         "DELETE FROM tsdb_metrics WHERE timestamp < %ld",
         ts - 86400 * retention_days);
     statsdb_disk->execute(delete_buf);
 
+#ifdef PROXYSQL40
     // Retention: delete hourly data older than configured days
     const int hourly_retention_days = std::max(1, variables.tsdb_hourly_retention_days);
+#else
+    // Retention: delete hourly data older than 1 year
+#endif /* PROXYSQL40 */
     snprintf(delete_buf, sizeof(delete_buf),
         "DELETE FROM tsdb_metrics_hour WHERE bucket < %ld",
+#ifdef PROXYSQL40
         ts - 86400L * hourly_retention_days);
+#else
+        ts - 86400 * 365);
+#endif /* PROXYSQL40 */
     statsdb_disk->execute(delete_buf);
 
     // Retention: delete backend probe data older than configured days
@@ -1726,6 +1762,7 @@ void ProxySQL_Statistics::tsdb_retention_cleanup() {
         "DELETE FROM tsdb_backend_health WHERE timestamp < %ld",
         ts - 86400 * retention_days);
     statsdb_disk->execute(delete_buf);
+#ifdef PROXYSQL40
 
     // Retention: delete cluster-aggregated data older than configured days
     const int cluster_retention_days = std::max(1, variables.tsdb_cluster_retention_days);
@@ -1735,6 +1772,7 @@ void ProxySQL_Statistics::tsdb_retention_cleanup() {
     statsdb_disk->execute(delete_buf);
 
     statsdb_disk->wrunlock();
+#endif /* PROXYSQL40 */
 }
 
 // TSDB Status
@@ -1882,8 +1920,12 @@ SQLite3_result* ProxySQL_Statistics::query_tsdb_metrics(
         const std::map<std::string, std::string>& label_filters,
         time_t from,
         time_t to,
+#ifdef PROXYSQL40
         const std::string& aggregation,
         const std::string& node) {
+#else
+        const std::string& aggregation) {
+#endif /* PROXYSQL40 */
 
     if (!statsdb_disk) return NULL;
 
@@ -1893,11 +1935,15 @@ SQLite3_result* ProxySQL_Statistics::query_tsdb_metrics(
         std::swap(from, to);
     }
 
+#ifdef PROXYSQL40
     bool use_hourly = (to - from > 86400);
     if (node.length() > 0) {
         // Cluster-scoped queries are always served from the raw cluster table.
         use_hourly = false;
     }
+#else
+    const bool use_hourly = (to - from > 86400);
+#endif /* PROXYSQL40 */
     const std::string agg = aggregation.empty() ? "raw" : aggregation;
     std::string query;
 
@@ -1915,6 +1961,7 @@ SQLite3_result* ProxySQL_Statistics::query_tsdb_metrics(
             "FROM tsdb_metrics_hour "
             "WHERE metric_name='" + escape_sql_string_literal(metric_name) + "' "
             "AND bucket BETWEEN " + std::to_string(from) + " AND " + std::to_string(to);
+#ifdef PROXYSQL40
     } else if (node.length() > 0) {
         // Include node as a 5th column: self-describing whether the query is
         // node=* (multiple nodes -> otherwise unattributable rows) or a specific
@@ -1927,6 +1974,7 @@ SQLite3_result* ProxySQL_Statistics::query_tsdb_metrics(
         if (node != "*") {
             query += " AND node='" + escape_sql_string_literal(node) + "'";
         }
+#endif /* PROXYSQL40 */
     } else {
         query =
             "SELECT timestamp AS ts, metric_name, labels, value "
@@ -2008,13 +2056,17 @@ void ProxySQL_Statistics::tsdb_sampler_loop() {
         update_modules_metrics();
         auto metrics = GloVars.prometheus_registry->Collect();
         time_t now = time(NULL);
+#ifdef PROXYSQL40
         // Shared statsdb_disk connection: also used by the TSDB cluster-aggregation
         // worker thread (tsdb_cluster_replicate_self/peer). Take both tsdb_mutex
         // (to serialize with other TSDB readers/writers) and the write lock for
         // the whole explicit transaction so the two threads' BEGIN..COMMIT blocks
         // can't interleave on the same sqlite connection.
+#endif /* PROXYSQL40 */
         PthreadMutexGuard lock(tsdb_mutex);
+#ifdef PROXYSQL40
         statsdb_disk->wrlock();
+#endif /* PROXYSQL40 */
         statsdb_disk->execute("BEGIN");
         for (const auto& family : metrics) {
             for (const auto& metric : family.metric) {
@@ -2065,7 +2117,9 @@ void ProxySQL_Statistics::tsdb_sampler_loop() {
             }
         }
         statsdb_disk->execute("COMMIT");
+#ifdef PROXYSQL40
         statsdb_disk->wrunlock();
+#endif /* PROXYSQL40 */
     }
 
 }
@@ -2171,14 +2225,24 @@ void ProxySQL_Statistics::tsdb_monitor_loop() {
 		for (size_t j = i; j < batch_end; ++j) {
 			batch_futures.push_back(std::async(std::launch::async, probe_backend, targets[j].hg, targets[j].host, targets[j].port, now));
 		}
+#ifdef PROXYSQL40
+#else
+
+#endif /* PROXYSQL40 */
 		// Network completion is independent of SQLite. Collect every result
+#ifdef PROXYSQL40
 		// before taking locks so an unreachable backend cannot block
+#else
+		// before taking the TSDB mutex so an unreachable backend cannot block
+#endif /* PROXYSQL40 */
 		// samplers, status queries, downsampling, or retention for the probe
 		// timeout.
+#ifdef PROXYSQL40
 		// Shared statsdb_disk connection: also used by the TSDB cluster-aggregation
 		// worker thread — hold both tsdb_mutex and the write lock for the whole
 		// explicit transaction so it can't interleave with another thread's
 		// BEGIN..COMMIT.
+#endif /* PROXYSQL40 */
 		std::vector<probe_result_t> batch_results;
 		batch_results.reserve(batch_futures.size());
 		for (auto& f : batch_futures) {
@@ -2190,17 +2254,22 @@ void ProxySQL_Statistics::tsdb_monitor_loop() {
 		}
 
 		PthreadMutexGuard lock(tsdb_mutex);
+#ifdef PROXYSQL40
 		statsdb_disk->wrlock();
+#endif /* PROXYSQL40 */
 		statsdb_disk->execute("BEGIN");
 		for (const probe_result_t& res : batch_results) {
 			insert_backend_health_unlocked(
 				res.hg, res.host, res.port, res.probe_up, res.connect_ms, res.timestamp);
 		}
 		statsdb_disk->execute("COMMIT");
+#ifdef PROXYSQL40
 		statsdb_disk->wrunlock();
+#endif /* PROXYSQL40 */
 	}
 }
 
+#ifdef PROXYSQL40
 // TSDB Cluster Aggregation
 // The leader periodically pulls each cluster peer's own tsdb_metrics (pull +
 // per-node watermark) into the local tsdb_metrics_cluster table, so that the
@@ -2548,4 +2617,5 @@ bool ProxySQL_Statistics::tsdb_cluster_replicate_peer(const std::string& host, i
 	return cap_hit;
 }
 
+#endif /* PROXYSQL40 */
 #endif
