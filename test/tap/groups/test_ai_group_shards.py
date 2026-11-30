@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from check_groups import load_unit_suite_members
+
 
 ROOT = Path(__file__).resolve().parents[3]
 GROUPS_JSON = ROOT / "test/tap/groups/groups.json"
@@ -82,9 +84,12 @@ class AiGroupShardTest(unittest.TestCase):
     def setUpClass(cls):
         with GROUPS_JSON.open(encoding="utf-8") as groups_file:
             cls.groups = json.load(groups_file)
+        cls.suite_members = load_unit_suite_members(ROOT / "test/tap")
 
     def members(self, group):
-        return {name for name, tags in self.groups.items() if group in tags}
+        selected = {name for name, tags in self.groups.items() if group in tags}
+        cases = {case for case, suite in self.suite_members.items() if suite in selected}
+        return (selected - set(self.suite_members.values())) | cases
 
     def source_group_environment(self, path):
         clean_env = {
@@ -242,7 +247,7 @@ class AiGroupShardTest(unittest.TestCase):
             memberships = {
                 group
                 for group in ("ai-g1", "ai-g2")
-                if group in self.groups[test_name]
+                if group in self.groups[self.suite_members.get(test_name, test_name)]
             }
             expected = {"ai-g1"} if test_name in EXPECTED_G1 else {"ai-g2"}
             self.assertSetEqual(memberships, expected, test_name)

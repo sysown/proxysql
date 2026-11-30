@@ -6,6 +6,7 @@ import os
 import pymysql
 import sys
 import select
+import signal
 import subprocess
 import random
 import time
@@ -104,6 +105,14 @@ internal_tap_tests_versions = [
 #  includes the variable 'OPENSSL_CONF', pointing to an OpenSSL config file with security level
 #  set to '0'.
 zero_sec_level_tap_tests = ["test_mysql-tls_version-t"]
+
+def kill_unit_suite(process):
+    # The suite and its cases share a process group separate from the runner.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
 
 def timer(func):
     def wrapper(*args, **kwargs):
@@ -831,8 +840,12 @@ CREATE TABLE stats_history.mysql_server_read_only_log (
                         os.environ.get("WORKSPACE", ".") + "/test-scripts/datadir/openssl_level_zero.cnf"
                     )
 
+                unit_suite = test_file.endswith("_unit_suite-t")
                 try:
-                    fop = subprocess.Popen(fo_cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0, env=tap_env)
+                    fop = subprocess.Popen(
+                        fo_cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        bufsize=0, env=tap_env, start_new_session=unit_suite,
+                    )
                 except Exception as e:
                     log.critical(f"TAP test {fo_num+1}/{len(tap_tests)} '{os.path.basename(fo_cmd)}' - test threw an exception !!!: {e}")
                     self.padmin_command(f"LOGENTRY '{TAP} test {fo_num+1}/{len(tap_tests)} \'{os.path.basename(fo_cmd)}\' - test threw an exception !!!'")
@@ -881,8 +894,16 @@ CREATE TABLE stats_history.mysql_server_read_only_log (
                         log.debug(f"msg: {buf.decode('utf-8', 'replace').strip()}")
 
                     fop.wait()
+                except KeyboardInterrupt:
+                    if unit_suite:
+                        kill_unit_suite(fop)
+                        fop.wait()
+                    raise
                 except subprocess.TimeoutExpired:
-                    fop.kill()
+                    if unit_suite:
+                        kill_unit_suite(fop)
+                    else:
+                        fop.kill()
                     log.critical(f"TAP test {fo_num+1}/{len(tap_tests)} '{os.path.basename(fo_cmd)}' timed out after {tap_timeout} seconds")
                     self.padmin_command(f"LOGENTRY '{TAP} test {fo_num+1}/{len(tap_tests)} \'{os.path.basename(fo_cmd)}\' timed out after {tap_timeout} seconds'")
                     # Drain any remaining output

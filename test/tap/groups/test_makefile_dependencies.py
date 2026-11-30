@@ -297,47 +297,60 @@ class MakefileDependencyTest(unittest.TestCase):
                 self.assertNotIn(f"TASK4_PROBE={probe}", result.stdout)
                 self.assertIn("startup_tls_ownership_unit-t.cpp", result.stdout)
 
-    def test_duckdb_legacy_units_link_their_own_sources_and_support(self):
-        """Direct listener and session builds must carry their implementation dependencies."""
-        mysql_set = "duckdb_mysql_set.cpp"
-        provider = (
+    def test_duckdb_suite_links_its_implementation_sources(self):
+        """Direct suite builds must carry the listener, session and replica dependencies."""
+        target = "duckdb_engine_unit_suite-t"
+        support_sources = (
+            "duckdb_admin_schema.cpp",
+            "duckdb_config.cpp",
+            "duckdb_engine.cpp",
+            "duckdb_listener.cpp",
+            "duckdb_mysql_select_compat.cpp",
+            "duckdb_mysql_select_context.cpp",
+            "duckdb_mysql_select_metadata.cpp",
+            "duckdb_mysql_set.cpp",
+            "duckdb_plugin.cpp",
             "duckdb_prepared_adapter.cpp",
             "duckdb_prepared_provider.cpp",
+            "duckdb_replica.cpp",
+            "duckdb_replica_admin.cpp",
+            "duckdb_replica_binlog.cpp",
+            "duckdb_replica_snapshot.cpp",
+            "duckdb_replica_types.cpp",
+            "duckdb_replica_values.cpp",
+            "duckdb_result.cpp",
+            "duckdb_session.cpp",
         )
-        targets = {
-            "duckdb_listener_unit-t": ("duckdb_listener.cpp", "duckdb_session.cpp", mysql_set, *provider),
-            "duckdb_admin_schema_unit-t": ("duckdb_listener.cpp", "duckdb_session.cpp", mysql_set, *provider),
-            "duckdb_session_unit-t": ("duckdb_session.cpp", mysql_set),
-        }
-        for target, support_sources in targets.items():
-            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
-                (Path(tmp) / "libsqlparser.a").touch()
-                result = subprocess.run(
-                    [
-                        "make", "--no-print-directory", "-B", "-n", "-p",
-                        "-C", str(TAP_TESTS_DIR / "unit"), "MAKE=true",
-                        "PROXYSQL40=1", "CXX=duckdb-test-cxx", f"PARSERSQL_LDIR={tmp}", target,
-                    ],
-                    cwd=ROOT, text=True, capture_output=True, check=False, timeout=30,
-                )
-                output = result.stdout + result.stderr
-                self.assertEqual(result.returncode, 0, output)
-                lines = result.stdout.replace("\\\n", " ").splitlines()
-                compile_line = self.required_output_line(
-                    lines, lambda line: line.startswith("duckdb-test-cxx ") and f"-o {target}" in line,
-                    f"compile command for {target}", output,
-                )
-                command = shlex.split(compile_line)
-                self.assertEqual(command[1], f"{target}.cpp", compile_line)
-                dependency_line = self.required_output_line(
-                    lines, lambda line: line.startswith(f"{target}: {target}.cpp "),
-                    f"prerequisites for {target}", output,
-                )
-                prerequisites = shlex.split(dependency_line.split(":", 1)[1])
-                for source in support_sources:
-                    with self.subTest(source=source):
-                        self.assertEqual(sum(Path(arg).name == source for arg in command), 1, compile_line)
-                        self.assertEqual(sum(Path(arg).name == source for arg in prerequisites), 1, dependency_line)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "libsqlparser.a").touch()
+            result = subprocess.run(
+                [
+                    "make", "--no-print-directory", "-B", "-n", "-p",
+                    "-C", str(TAP_TESTS_DIR / "unit"), "MAKE=true",
+                    "PROXYSQL40=1", "CXX=duckdb-test-cxx", f"PARSERSQL_LDIR={tmp}", target,
+                ],
+                cwd=ROOT, text=True, capture_output=True, check=False, timeout=30,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            lines = result.stdout.replace("\\\n", " ").splitlines()
+            compile_line = self.required_output_line(
+                lines, lambda line: line.startswith("duckdb-test-cxx ") and f"-o {target}" in line,
+                f"compile command for {target}", output,
+            )
+            command = shlex.split(compile_line)
+            for case in ("engine", "session", "listener", "result", "admin_schema", "replica_storage"):
+                self.assertIn(f"obj/unit-bundles/duckdb_{case}_unit-t.o", command)
+            first_prerequisite = "obj/unit-bundles/duckdb_engine_unit-t.o"
+            dependency_line = self.required_output_line(
+                lines, lambda line: line.startswith(f"{target}: {first_prerequisite} "),
+                f"prerequisites for {target}", output,
+            )
+            prerequisites = shlex.split(dependency_line.split(":", 1)[1])
+            for source in support_sources:
+                with self.subTest(source=source):
+                    self.assertEqual(sum(Path(arg).name == source for arg in command), 1, compile_line)
+                    self.assertEqual(sum(Path(arg).name == source for arg in prerequisites), 1, dependency_line)
 
     def test_parsersql_archive_rebuilds_its_direct_consumers(self):
         """ParserSQL ABI changes must invalidate each object which includes its headers."""
