@@ -12,6 +12,17 @@ The behavior of the TSDB subsystem is controlled by the following global variabl
 | `tsdb-monitor_enabled` | int | `0` | `0/1` | Backend probe switch |
 | `tsdb-monitor_interval` | int | `10` | `1..3600` | Probe interval (seconds) |
 
+The following variables are available only in v4 builds:
+
+| Variable | Type | Default | Range | Description |
+|---|---|---:|---|---|
+| `tsdb-cluster_aggregation` | int | `1` | `0/1` | Collect peer history on the elected leader |
+| `tsdb-cluster_interval` | int | `10` | `5..300` | Seconds between aggregation cycles |
+| `tsdb-cluster_backfill_hours` | int | `24` | `0..168` | Initial history horizon; existing cursors resume after outages |
+| `tsdb-cluster_retention_days` | int | `1` | `1..30` | Cluster history retention |
+| `tsdb-cluster_batch_rows` | int | `10000` | `1000..100000` | Maximum samples per node per cycle |
+| `tsdb-hourly_retention_days` | int | `365` | `1..3650` | Hourly retention; fixed at 365 days in v3.1 |
+
 ### Apply Changes
 
 ```sql
@@ -95,3 +106,20 @@ FROM stats_history.tsdb_backend_health
 WHERE timestamp > unixepoch() - 3600
 ORDER BY timestamp DESC;
 ```
+
+## Cluster history (v4 only)
+
+`stats_history.tsdb_metrics_cluster` contains `node`, `timestamp`, `metric_name`,
+`labels` and `value`, with primary key `(node, timestamp, metric_name, labels)`.
+The leader pulls compatible peers over the authenticated Admin channel. Replication
+pages by the full sample key. Restart and completed-page recovery replay the last
+stored timestamp idempotently. Recovery is limited by the source's raw retention;
+an existing cursor is not advanced to a moving backfill horizon.
+
+Configure TSDB while nodes are writable, then return them to election AUTO mode.
+`GET /api/tsdb/query?metric=<metric>&cluster_node=<percent-encoded-host:port>`
+queries one node; `cluster_node=*` queries all nodes. Without `cluster_node`,
+queries use local history and `node` remains an ordinary metric label filter.
+`GET /api/tsdb/nodes` lists each node's latest stored timestamp and row count;
+SQL failures return an error response. `/api/tsdb/status` includes aggregation
+activity, replicated row count, last cycle time and batch-cap status.

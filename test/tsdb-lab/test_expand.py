@@ -33,6 +33,11 @@ def write_seed(path):
 
 
 class TestParseDuration(unittest.TestCase):
+    def test_rejects_nonpositive(self):
+        for value in ("0m", "-1d", "-24h"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                expand.parse_duration(value)
+
     def test_units(self):
         self.assertEqual(expand.parse_duration("30m"), 1800)
         self.assertEqual(expand.parse_duration("24h"), 86400)

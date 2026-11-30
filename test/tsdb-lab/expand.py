@@ -4,7 +4,7 @@ shaped stats database.
 
 Fidelity is STRUCTURAL, not analytical: metric names, label sets, cardinality
 and volume are real, but the fixture block is repeated, so counters restart at
-every block seam. That is fine for storage sizing, replication load and query
+every block seam. That is fine for storage sizing, sample volume and query
 cost; it is NOT suitable for rate()/dashboard realism.
 
 Run against a STOPPED ProxySQL instance's proxysql_stats.db.
@@ -29,7 +29,10 @@ def parse_duration(s):
     mult = {"m": 60, "h": 3600, "d": 86400}.get(unit)
     if mult is None:
         raise ValueError("bad duration unit in %r (use m/h/d)" % s)
-    return int(s[:-1]) * mult
+    seconds = int(s[:-1]) * mult
+    if seconds <= 0:
+        raise ValueError("duration must be positive: %r" % s)
+    return seconds
 
 
 def read_seed(path):

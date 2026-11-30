@@ -24,14 +24,24 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 WORKSPACE="${WORKSPACE:-$(git rev-parse --show-toplevel)}"
 DURATION_S="${DURATION_S:-600}"
+if ! [[ "${DURATION_S}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "DURATION_S must be a positive integer" >&2
+    exit 1
+fi
 INFRA_ID="tsdb-lab"
 TAP_GROUP="legacy-g5"
 
 LAB_DIR="${WORKSPACE}/test/tsdb-lab"
 CAPTURE_DIR="${LAB_DIR}/.capture"
 FIXTURES_DIR="${LAB_DIR}/fixtures"
-FIXTURE_CSV_GZ="${FIXTURES_DIR}/seed-10min.csv.gz"
-FIXTURE_README="${FIXTURES_DIR}/seed-10min.README"
+# Smoke captures must not overwrite the canonical ten-minute fixture.
+if [ "${DURATION_S}" = 600 ]; then
+    FIXTURE_STEM="${FIXTURES_DIR}/seed-10min"
+else
+    FIXTURE_STEM="${CAPTURE_DIR}/seed-${DURATION_S}s"
+fi
+FIXTURE_CSV_GZ="${FIXTURE_STEM}.csv.gz"
+FIXTURE_README="${FIXTURE_STEM}.README"
 PROXYSQL_BIN="${WORKSPACE}/src/proxysql"
 
 # 3-node cluster: admin ports 16362/16372/16382, mysql = admin+1.
@@ -72,19 +82,18 @@ admin_sql_ok() {
 cleanup() {
     local rc=$?
     log "Tearing down capture cluster..."
-    for i in "${!NODE_IDX[@]}"; do
-        admin_sql_ok "${ADMIN_PORT[$i]}" "PROXYSQL SHUTDOWN" || true
+    # Signals target only children started by this invocation. Never send
+    # shutdown commands to a listener identified solely by its port.
+    for pid in "${PIDS[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || true
     done
-    sleep 1
-    for pid in "${PIDS[@]:-}"; do
-        [ -n "${pid:-}" ] || continue
-        if kill -0 "$pid" 2>/dev/null; then
-            for _ in $(seq 1 10); do
-                kill -0 "$pid" 2>/dev/null || break
-                sleep 0.5
-            done
-            kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
-        fi
+    for pid in "${PIDS[@]}"; do
+        for _ in $(seq 1 20); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.5
+        done
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
     done
     local leftover=0
     for p in "${ADMIN_PORT[@]}"; do
@@ -103,7 +112,7 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 if [ ! -x "${PROXYSQL_BIN}" ]; then
     err "${PROXYSQL_BIN} not found or not executable."
-    err "Build it first: PROXYSQL31=1 make debug -j\$(nproc)"
+    err "Build it first: PROXYSQL40=1 make debug -j\$(nproc)"
     exit 1
 fi
 
@@ -171,7 +180,7 @@ write_node_config() {
         printf 'datadir="%s"\n' "${datadir}"
         printf 'admin_variables=\n{\n'
         printf '\tadmin_credentials="admin:admin;%s:%s"\n' "${CLUSTER_USER}" "${CLUSTER_PASS}"
-        printf '\tmysql_ifaces="0.0.0.0:%d"\n' "${ADMIN_PORT[$i]}"
+        printf '\tmysql_ifaces="127.0.0.1:%d"\n' "${ADMIN_PORT[$i]}"
         printf '\tcluster_username="%s"\n' "${CLUSTER_USER}"
         printf '\tcluster_password="%s"\n' "${CLUSTER_PASS}"
         printf '\tcluster_check_interval_ms=200\n'
@@ -181,7 +190,7 @@ write_node_config() {
         printf '}\n'
         printf 'mysql_variables=\n{\n'
         printf '\tthreads=2\n'
-        printf '\tinterfaces="0.0.0.0:%d"\n' "${MYSQL_PORT[$i]}"
+        printf '\tinterfaces="127.0.0.1:%d"\n' "${MYSQL_PORT[$i]}"
         printf '}\n'
         printf 'proxysql_servers=\n(\n'
         for j in "${!NODE_IDX[@]}"; do
@@ -201,12 +210,7 @@ for i in "${!NODE_IDX[@]}"; do
     cnf="${datadir}/node.cnf"
     write_node_config "$i" "${cnf}" "${datadir}"
 
-    # 'exec' is load-bearing: without it, /bin/sh forks proxysql and the pid
-    # captured via $! is the shell wrapper, not proxysql itself, so teardown
-    # (kill "$pid") would miss the real process. See
-    # test/tap/tests/test_cluster_leader_election-t.cpp for the same pattern.
-    cmd="exec ${PROXYSQL_BIN} -f -M -c ${cnf} -D ${datadir} --initial >> ${datadir}/stderr.log 2>&1"
-    sh -c "${cmd}" &
+    "${PROXYSQL_BIN}" -f -M -c "${cnf}" -D "${datadir}" --initial >> "${datadir}/stderr.log" 2>&1 &
     PIDS[$i]=$!
     log "spawned node${n} (pid ${PIDS[$i]}, admin=${ADMIN_PORT[$i]}, mysql=${MYSQL_PORT[$i]})"
 done
@@ -367,7 +371,7 @@ log "Dumping stats_history.tsdb_metrics from leader (admin port ${leader_admin_p
 
 RAW_TSV="$(mktemp "${CAPTURE_DIR}/tsdb_metrics.XXXXXX.tsv")"
 mysql --connect-timeout=5 -h127.0.0.1 -P"${leader_admin_port}" -uadmin -padmin -N -B -e \
-    "SELECT timestamp, metric_name, labels, value FROM stats_history.tsdb_metrics WHERE timestamp >= ${CAPTURE_START_TS} ORDER BY timestamp" \
+    "SELECT timestamp, metric_name, labels, value FROM stats_history.tsdb_metrics WHERE timestamp >= ${CAPTURE_START_TS} AND timestamp < ${CAPTURE_END_TS} ORDER BY timestamp" \
     > "${RAW_TSV}"
 
 ROW_COUNT="$(wc -l < "${RAW_TSV}" | tr -d ' ')"
@@ -464,7 +468,7 @@ with gzip.open('${FIXTURE_CSV_GZ}', 'rt') as f:
 ")"
 
 cat > "${FIXTURE_README}" <<EOF
-# seed-10min.csv.gz provenance
+# $(basename "${FIXTURE_CSV_GZ}") provenance
 
 Captured by: test/tsdb-lab/capture.bash
 Capture date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -489,7 +493,7 @@ Build tier: PROXYSQL31 debug (src/proxysql)
 - Distinct series (metric_name, labels): ${SERIES_COUNT}
 - Compressed size: ${FIXTURE_BYTES} bytes
 - Capture window: [${CAPTURE_START_TS}, ${CAPTURE_END_TS}) unix epoch seconds
-- Source query: SELECT timestamp, metric_name, labels, value FROM stats_history.tsdb_metrics WHERE timestamp >= ${CAPTURE_START_TS} ORDER BY timestamp
+- Source query: SELECT timestamp, metric_name, labels, value FROM stats_history.tsdb_metrics WHERE timestamp >= ${CAPTURE_START_TS} AND timestamp < ${CAPTURE_END_TS} ORDER BY timestamp
 
 ## Structural fidelity
 

@@ -454,7 +454,11 @@ class ProxySQL_Cluster_Nodes {
 	~ProxySQL_Cluster_Nodes();
 	void load_servers_list(SQLite3_result *, bool _lock);
 	bool Update_Node_Metrics(char * _h, uint16_t _p, MYSQL_RES *_r, unsigned long long _response_time);
+#ifdef PROXYSQL40
+	bool Update_Global_Checksum(char * _h, uint16_t _p, MYSQL_RES *_r, unsigned long long response_time_us = 0);
+#else
 	bool Update_Global_Checksum(char * _h, uint16_t _p, MYSQL_RES *_r);
+#endif
 	bool Update_Node_Checksums(char * _h, uint16_t _p, MYSQL_RES *_r);
 #ifdef PROXYSQL40
 	void Update_Node_UUID(char * _hostname, uint16_t _port, const char * _uuid);
@@ -470,7 +474,7 @@ class ProxySQL_Cluster_Nodes {
 	SQLite3_result * stats_proxysql_servers_checksums();
 	SQLite3_result * stats_proxysql_servers_metrics();
 #ifdef PROXYSQL40
-	SQLite3_result * stats_proxysql_servers_status(const std::string& leader_uuid, unsigned long long alive_timeout_us);
+	SQLite3_result * stats_proxysql_servers_status(const std::string& leader_uuid);
 #endif /* PROXYSQL40 */
 	void get_peer_to_sync_mysql_query_rules(char **host, uint16_t *port, char** ip_address);
 	void get_peer_to_sync_runtime_mysql_servers(char **host, uint16_t *port, char **peer_checksum, char** ip_address);
@@ -679,11 +683,13 @@ public:
 	int cluster_leader_election;          // 0/1, __sync access
 	int cluster_leader_node_timeout_ms;
 	int cluster_leader_grace_ms;
+private:
 	pthread_mutex_t leader_mutex;         // guards leader_state + leader_hostname/leader_port
 	Cluster_Leader_State leader_state;
 	char * leader_hostname;               // NULL = no leader
 	int leader_port;
 	unsigned long long leader_next_check_at; // monotonic us, 0 initially
+public:
 	void leader_election_tick(unsigned long long curtime_us);
 	bool is_leader();
 	void get_leader_info(std::string& hostname, int& port, std::string& uuid);
@@ -735,9 +741,15 @@ public:
 	bool Update_Node_Metrics(char* _h, uint16_t _p, MYSQL_RES* _r, unsigned long long _response_time) {
 		return nodes.Update_Node_Metrics(_h, _p, _r, _response_time);
 	}
+#ifdef PROXYSQL40
+	bool Update_Global_Checksum(char* _h, uint16_t _p, MYSQL_RES* _r, unsigned long long response_time_us = 0) {
+		return nodes.Update_Global_Checksum(_h, _p, _r, response_time_us);
+	}
+#else
 	bool Update_Global_Checksum(char* _h, uint16_t _p, MYSQL_RES* _r) {
 		return nodes.Update_Global_Checksum(_h, _p, _r);
 	}
+#endif
 	bool Update_Node_Checksums(char* _h, uint16_t _p, MYSQL_RES* _r = NULL) {
 		return nodes.Update_Node_Checksums(_h, _p, _r);
 	}

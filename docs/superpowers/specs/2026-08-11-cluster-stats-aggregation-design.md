@@ -27,9 +27,9 @@ the existing authenticated admin channel as `stats_history.tsdb_metrics`
 `stats_history` schema).
 
 **Durability promise (user requirement):** replicated history. Every node
-keeps sampling its own TSDB locally (7-day retention, leader-independent);
+keeps sampling its own TSDB locally (2-day default raw retention in v4, leader-independent);
 the leader's aggregated view backfills from peers' local retention, so a
-leader failover produces no gaps in the cluster view.
+leader failover can recover samples still present in source retention.
 
 ## Design
 
@@ -57,19 +57,13 @@ Per cycle (every `tsdb-cluster_interval` seconds), for each node listed in
   `tsdb_metrics_cluster`; if none, initialized to
   `now − tsdb-cluster_backfill_hours`. Recovered from the table itself on
   restart/re-election — no separate persistent state.
-- **Peers**: dedicated MySQL connection per cycle (cluster credentials, same
-  SSL-enforce and connect-timeout settings as the cluster monitor threads):
-  `SELECT timestamp, metric_name, labels, value FROM
-  stats_history.tsdb_metrics WHERE timestamp >= ? ORDER BY timestamp LIMIT
-  <tsdb-cluster_batch_rows>`, looped until caught up or the per-cycle cap is
-  reached (bounds leader load; catch-up resumes next cycle). `>=` (not `>`):
-  a previous cycle's `LIMIT` can cut in the middle of a same-timestamp
-  group, so the boundary group is re-fetched every cycle until fully
-  replicated; `INSERT OR IGNORE` plus the `(node, timestamp, metric_name,
-  labels)` primary key make the re-fetch idempotent and loss-free.
-- **Self**: no self-connection — a local `INSERT ... SELECT` from the
-  leader's own `tsdb_metrics` through the same watermark logic, so the
-  leader appears in the cluster view identically to every other node.
+- **Peers**: dedicated authenticated MySQL connections validate peer version and
+  plugin-set compatibility. Each cycle selects at most `tsdb-cluster_batch_rows`
+  ordered by `(timestamp, metric_name, labels)`, resuming after the last complete
+  key of a full batch. Partial batches and restarts replay the latest stored
+  timestamp inclusively. `INSERT OR IGNORE` makes these retries idempotent.
+- **Self**: a local bounded SELECT feeds the same transactional insertion path;
+  no network connection is needed.
 - Rows inserted in batched transactions, tagged with the node's
   `hostname:port` exactly as it appears in `proxysql_servers` (operator-
   facing identity, stable across `--initial` re-inits; UUID is not used).
@@ -134,8 +128,8 @@ with loaded-node numbers before GA.
 
 ### 5. Query surface
 
-- `/api/tsdb/query` gains `node=<hostname:port>` — routes the query to
-  `tsdb_metrics_cluster`; `node=*` spans all nodes (existing `agg`
+- `/api/tsdb/query` gains `cluster_node=<hostname:port>` — routes the query to
+  `tsdb_metrics_cluster`; `cluster_node=*` spans all nodes (existing `agg`
   semantics apply across them).
 - New `/api/tsdb/nodes`: nodes present in the cluster table, each with its
   watermark age — an instant health view of the aggregation itself.
@@ -202,7 +196,7 @@ engages.
   5. **Failover**: kill the leader; the new leader backfills rows predating
      its leadership (synthetic rows present in its cluster table) — the
      durability promise asserted directly.
-  6. `node=` query API returns per-node series; `/api/tsdb/nodes` lists all
+  6. `cluster_node=` query API returns per-node series; `/api/tsdb/nodes` lists all
      three with sane watermark ages.
   7. Diagnostic (non-assert): log `tsdb_metrics_cluster` size via
      `page_count × page_size` for future default-sizing work.
@@ -214,3 +208,12 @@ engages.
 - Distributed quotas and leader-only monitoring (later deliverables of the
   roadmap).
 - Default tuning — deliberately deferred until sizing data exists (§4).
+
+## Recovery and configuration
+
+Aggregation is v4-only (`PROXYSQL40`). Full-key bounded pages advance through
+large timestamp groups. Restart replays the stored boundary timestamp; committed
+rows deduplicate retries. The backfill horizon applies only to initial replication,
+not an existing recovery cursor. Initial backfill is limited by cluster retention.
+Runtime settings use atomic access. Peer version and plugin-set compatibility are
+validated on the replication connection.

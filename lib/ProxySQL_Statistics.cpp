@@ -8,6 +8,9 @@
 #ifdef PROXYSQL40
 #ifdef PROXYSQLTSDB
 #include "TSDB_Cluster_Aggregator.h"
+#include "ProxySQL_ClusterPluginHash.h"
+class MySQL_LDAP_Authentication;
+extern MySQL_LDAP_Authentication* GloMyLdapAuth;
 #include "ProxySQL_Cluster.hpp"
 #endif
 #endif /* PROXYSQL40 */
@@ -265,22 +268,22 @@ char *ProxySQL_Statistics::get_variable(const char *name) {
 #ifdef PROXYSQL40
 		return strdup(buf);
 	} else if (!strcasecmp(name, "cluster_aggregation")) {
-		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_aggregation);
+		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_aggregation.load());
 		return strdup(buf);
 	} else if (!strcasecmp(name, "cluster_interval")) {
-		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_interval);
+		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_interval.load());
 		return strdup(buf);
 	} else if (!strcasecmp(name, "cluster_backfill_hours")) {
-		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_backfill_hours);
+		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_backfill_hours.load());
 		return strdup(buf);
 	} else if (!strcasecmp(name, "cluster_retention_days")) {
-		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_retention_days);
+		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_retention_days.load());
 		return strdup(buf);
 	} else if (!strcasecmp(name, "cluster_batch_rows")) {
-		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_batch_rows);
+		snprintf(buf, sizeof(buf), "%d", variables.tsdb_cluster_batch_rows.load());
 		return strdup(buf);
 	} else if (!strcasecmp(name, "hourly_retention_days")) {
-		snprintf(buf, sizeof(buf), "%d", variables.tsdb_hourly_retention_days);
+		snprintf(buf, sizeof(buf), "%d", variables.tsdb_hourly_retention_days.load());
 #endif /* PROXYSQL40 */
 		return strdup(buf);
 	}
@@ -418,6 +421,7 @@ void ProxySQL_Statistics::init() {
 	statsdb_disk->execute("CREATE INDEX IF NOT EXISTS idx_tsdb_backend_health_host_time ON tsdb_backend_health(hostgroup, hostname, port, timestamp)");
 #ifdef PROXYSQL40
 	statsdb_disk->execute("CREATE INDEX IF NOT EXISTS idx_tsdb_metrics_cluster_node_metric_time ON tsdb_metrics_cluster (node, metric_name, timestamp)");
+	statsdb_disk->execute("CREATE INDEX IF NOT EXISTS idx_tsdb_metrics_cluster_time ON tsdb_metrics_cluster (timestamp)");
 #endif /* PROXYSQL40 */
 #endif
 }
@@ -1744,7 +1748,7 @@ void ProxySQL_Statistics::tsdb_retention_cleanup() {
 
 #ifdef PROXYSQL40
     // Retention: delete hourly data older than configured days
-    const int hourly_retention_days = std::max(1, variables.tsdb_hourly_retention_days);
+    const int hourly_retention_days = std::max(1, variables.tsdb_hourly_retention_days.load());
 #else
     // Retention: delete hourly data older than 1 year
 #endif /* PROXYSQL40 */
@@ -1765,7 +1769,7 @@ void ProxySQL_Statistics::tsdb_retention_cleanup() {
 #ifdef PROXYSQL40
 
     // Retention: delete cluster-aggregated data older than configured days
-    const int cluster_retention_days = std::max(1, variables.tsdb_cluster_retention_days);
+    const int cluster_retention_days = std::max(1, variables.tsdb_cluster_retention_days.load());
     snprintf(delete_buf, sizeof(delete_buf),
         "DELETE FROM tsdb_metrics_cluster WHERE timestamp < %ld",
         ts - 86400L * cluster_retention_days);
@@ -2329,7 +2333,7 @@ void ProxySQL_Statistics::tsdb_cluster_aggregation_check(unsigned long long curt
 		tsdb_agg_peer_stall_count.clear();
 		tsdb_agg_peer_stall_logged.clear();
 		tsdb_agg_peer_cap_hit_count.clear();
-		tsdb_agg_peer_progress_stall_count.clear();
+		tsdb_agg_cursors.clear();
 		if (pthread_create(&tsdb_agg_thread, NULL, tsdb_cluster_agg_thread_fn, this) == 0) {
 			tsdb_agg_thread_started = true;
 			tsdb_agg_active.store(true);
@@ -2350,6 +2354,7 @@ void ProxySQL_Statistics::tsdb_cluster_aggregation_check(unsigned long long curt
 }
 
 void ProxySQL_Statistics::tsdb_cluster_aggregation_thread_loop() {
+	tsdb_agg_cursors.clear();
 	while (tsdb_agg_stop.load() == false) {
 		tsdb_cluster_aggregation_cycle();
 		tsdb_agg_last_cycle_ts.store((long long)time(NULL));
@@ -2389,9 +2394,12 @@ void ProxySQL_Statistics::tsdb_cluster_aggregation_cycle() {
 		// (backfill-adjusted) watermark — which moves every cycle for an empty
 		// peer — mask a permanently-stalled/never-replicated peer.
 		long persisted_max_ts = tsdb_cluster_node_max_ts(node);
+		if (persisted_max_ts < 0) continue; // Do not restart replication after a local read error.
 		long wm = tsdb_agg_effective_watermark(persisted_max_ts, now, variables.tsdb_cluster_backfill_hours);
+		if (persisted_max_ts == 0)
+			wm = std::max(wm, now - 86400L * variables.tsdb_cluster_retention_days.load());
 		if (node == self_node) {
-			tsdb_cluster_replicate_self(node, wm, limit);
+			if (tsdb_cluster_replicate_self(node, wm, limit)) cap_hit = true;
 		} else {
 			if (creds.user.length() == 0) continue; // clustering unconfigured
 			bool hit = tsdb_cluster_replicate_peer(r->fields[0], atoi(r->fields[1]), node, wm, limit, creds.user, creds.pass, persisted_max_ts);
@@ -2408,7 +2416,7 @@ long ProxySQL_Statistics::tsdb_cluster_node_max_ts(const std::string& node) {
 	SQLite3_result *res = NULL;
 	std::string q = "SELECT COALESCE(MAX(timestamp),0) FROM tsdb_metrics_cluster WHERE node='" + escape_sql_string_literal(node) + "'";
 	statsdb_disk->execute_statement(q.c_str(), &error, &cols, &affected_rows, &res);
-	long max_ts = 0;
+	long max_ts = -1;
 	if (error == NULL && res != NULL && res->rows_count > 0) {
 		max_ts = atol(res->rows[0]->fields[0]);
 	}
@@ -2431,39 +2439,58 @@ SQLite3_result * ProxySQL_Statistics::get_tsdb_cluster_nodes() {
 	return res; // may be NULL on error; callers must handle
 }
 
-void ProxySQL_Statistics::tsdb_cluster_replicate_self(const std::string& node, long watermark, int limit) {
-	std::string esc_node = escape_sql_string_literal(node);
-	// >= (not >): the sampler stamps every series in a tick with the same time_t,
-	// so rows arrive in same-timestamp groups. The watermark for the next cycle is
-	// re-derived as MAX(timestamp) already replicated (tsdb_cluster_node_max_ts), so
-	// re-fetching the boundary group is required whenever a previous cycle's LIMIT
-	// cut in the middle of it — otherwise the unreplicated remainder of that group
-	// is skipped forever. INSERT OR IGNORE + the (node, timestamp, metric_name,
-	// labels) PK make re-fetching the boundary group idempotent.
-	//
-	// No separate no-progress guard here (unlike tsdb_cluster_replicate_peer):
-	// this is a single INSERT..SELECT, and cheaply detecting "the whole LIMIT was
-	// consumed by one timestamp group" would require an extra read-only query to
-	// learn the max timestamp actually selected, which would complicate the
-	// single-statement path for a self-replication stall that shares the exact
-	// same root cause and the exact same operational remedy (raise
-	// tsdb-cluster_batch_rows) as the peer path. In any multi-node cluster the
-	// peer path's identical per-tick fan-out already surfaces the warning; a
-	// single-node cluster stalling here is a known limitation of this path.
-	std::string sql =
-		"INSERT OR IGNORE INTO tsdb_metrics_cluster (node, timestamp, metric_name, labels, value) "
-		"SELECT '" + esc_node + "', timestamp, metric_name, labels, value FROM tsdb_metrics "
-		"WHERE timestamp >= " + std::to_string(watermark) + " ORDER BY timestamp LIMIT " + std::to_string(limit);
-	// Even a single statement must take the write lock: on the shared statsdb_disk
-	// connection, an unlocked write here could execute inside another thread's
-	// still-open explicit transaction (tsdb_sampler_loop / tsdb_monitor_loop use
-	// the same connection from the admin thread). Hold tsdb_mutex as well to
-	// serialize with other TSDB readers/writers (same lock order as admin thread:
-	// tsdb_mutex first, then wrlock).
+// Store a bounded page atomically. Advance the full-key cursor only after
+// COMMIT succeeds. After a restart or partial batch, replay MAX(timestamp)
+// inclusively to recover partial groups and any late-arriving boundary rows.
+bool ProxySQL_Statistics::tsdb_cluster_store_batch(const std::string& node, SQLite3_result* rows, int limit) {
 	PthreadMutexGuard lock(tsdb_mutex);
 	statsdb_disk->wrlock();
-	statsdb_disk->execute(sql.c_str());
+	const auto db = statsdb_disk->get_db();
+	const long long before = (*proxy_sqlite3_total_changes64)(db);
+	bool success = statsdb_disk->execute("BEGIN");
+	if (success && stmt_insert_tsdb_cluster_metric == nullptr) {
+		const char* sql = "INSERT OR IGNORE INTO tsdb_metrics_cluster (node,timestamp,metric_name,labels,value) VALUES (?1,?2,?3,?4,?5)";
+		success = (*proxy_sqlite3_prepare_v2)(db, sql, -1, &stmt_insert_tsdb_cluster_metric, nullptr) == SQLITE_OK;
+	}
+	Tsdb_Agg_Cursor next;
+	for (const auto* row : rows->rows) {
+		if (!success) break;
+		auto* stmt = stmt_insert_tsdb_cluster_metric;
+		success = (*proxy_sqlite3_bind_text)(stmt, 1, node.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK
+			&& (*proxy_sqlite3_bind_int64)(stmt, 2, atoll(row->fields[0])) == SQLITE_OK
+			&& (*proxy_sqlite3_bind_text)(stmt, 3, row->fields[1], -1, SQLITE_TRANSIENT) == SQLITE_OK
+			&& (*proxy_sqlite3_bind_text)(stmt, 4, row->fields[2] ? row->fields[2] : "{}", -1, SQLITE_TRANSIENT) == SQLITE_OK
+			&& (*proxy_sqlite3_bind_double)(stmt, 5, row->fields[3] ? atof(row->fields[3]) : 0.0) == SQLITE_OK
+			&& (*proxy_sqlite3_step)(stmt) == SQLITE_DONE;
+		(*proxy_sqlite3_reset)(stmt);
+		(*proxy_sqlite3_clear_bindings)(stmt);
+		next = {atol(row->fields[0]), row->fields[1], row->fields[2] ? row->fields[2] : "{}", true};
+	}
+	if (success) success = statsdb_disk->execute("COMMIT");
+	if (!success) statsdb_disk->execute("ROLLBACK");
+	const long long inserted = (*proxy_sqlite3_total_changes64)(db) - before;
 	statsdb_disk->wrunlock();
+	if (!success) return false;
+	tsdb_agg_rows_total.fetch_add(inserted);
+	const bool capped = rows->rows_count == limit;
+	next.active = capped;
+	tsdb_agg_cursors[node] = next;
+	return capped;
+}
+
+bool ProxySQL_Statistics::tsdb_cluster_replicate_self(const std::string& node, long watermark, int limit) {
+	SQLite3_result* rows = nullptr;
+	char* error = nullptr;
+	int cols = 0, affected = 0;
+	const auto query = tsdb_agg_select_query("tsdb_metrics", watermark, tsdb_agg_cursors[node], limit);
+	{
+		PthreadMutexGuard lock(tsdb_mutex);
+		statsdb_disk->execute_statement(query.c_str(), &error, &cols, &affected, &rows);
+	}
+	const bool capped = !error && rows && tsdb_cluster_store_batch(node, rows, limit);
+	if (error) { proxy_error("TSDB self replication failed: %s\n", error); free(error); }
+	delete rows;
+	return capped;
 }
 
 bool ProxySQL_Statistics::tsdb_cluster_replicate_peer(const std::string& host, int port, const std::string& node, long watermark, int limit, const std::string& user, const std::string& pass, long persisted_max_ts) {
@@ -2491,130 +2518,52 @@ bool ProxySQL_Statistics::tsdb_cluster_replicate_peer(const std::string& host, i
 		return false;
 	}
 
-	// Peer is reachable: track per-peer watermark progress for stall visibility.
-	// Worker-thread-only maps, no locking needed.
-	// Compared against the PERSISTED watermark (MAX(timestamp) actually
-	// replicated), not the effective/backfill-adjusted one: for a
-	// never-replicated (or permanently disabled) peer the persisted value is
-	// stable at 0 across cycles, whereas the effective watermark keeps moving
-	// with `now` every cycle and would mask a permanent stall as "progress".
-	std::map<std::string, long>::iterator wm_it = tsdb_agg_peer_last_wm.find(node);
-	if (wm_it != tsdb_agg_peer_last_wm.end() && wm_it->second == persisted_max_ts) {
-		int stalled = ++tsdb_agg_peer_stall_count[node];
-		if (stalled >= 10 && tsdb_agg_peer_stall_logged[node] == false) {
-			proxy_info("TSDB cluster aggregation: no new samples from %s — peer TSDB likely disabled\n", node.c_str());
-			tsdb_agg_peer_stall_logged[node] = true;
+	// Use the same compatibility contract as the cluster monitor; this is a
+	// separate connection and must not bypass version/plugin-set validation.
+	bool compatible = false;
+	if (mysql_query(conn, PROXYSQL_CLUSTER_PEER_IDENTITY_QUERY) == 0) {
+		MYSQL_RES* identity = mysql_store_result(conn);
+		if (identity) {
+			MYSQL_ROW row = mysql_fetch_row(identity);
+			const char* version = GloMyLdapAuth ? PROXYSQL_VERSION "-Enterprise" : PROXYSQL_VERSION;
+			const bool hash_published = mysql_num_fields(identity) >= 2 && row && row[1];
+			compatible = row && row[0] && strcmp(row[0], version) == 0
+				&& proxysql_cluster_plugin_set_compatible(proxysql_cluster_local_plugin_set_hash(),
+					hash_published, hash_published ? row[1] : "");
+			mysql_free_result(identity);
 		}
-	} else {
-		tsdb_agg_peer_last_wm[node] = persisted_max_ts;
-		tsdb_agg_peer_stall_count[node] = 0;
-		tsdb_agg_peer_stall_logged[node] = false;
 	}
+	if (!compatible) { mysql_close(conn); return false; }
 
-	char q[512];
-	// >= (not >): see the comment in tsdb_cluster_replicate_self() — the sampler
-	// stamps every series in a tick with the same time_t, so a LIMIT can cut inside
-	// a same-timestamp group. The watermark is re-derived from MAX(timestamp)
-	// already replicated, so the boundary group must be re-fetched or its
-	// unreplicated remainder is skipped forever. INSERT OR IGNORE below makes
-	// re-fetching it idempotent.
-	snprintf(q, sizeof(q),
-		"SELECT timestamp, metric_name, labels, value FROM stats_history.tsdb_metrics "
-		"WHERE timestamp >= %ld ORDER BY timestamp LIMIT %d",
-		watermark, limit);
-	bool cap_hit = false;
-	bool no_progress = false;
-	if (mysql_query(conn, q) == 0) {
-		MYSQL_RES *res = mysql_store_result(conn);
-		if (res) {
-			int rc = 0;
-			if (stmt_insert_tsdb_cluster_metric == NULL) {
-				sqlite3 *mydb3 = statsdb_disk->get_db();
-				const char *query = "INSERT OR IGNORE INTO tsdb_metrics_cluster (node, timestamp, metric_name, labels, value) VALUES (?1, ?2, ?3, ?4, ?5)";
-				rc = (*proxy_sqlite3_prepare_v2)(mydb3, query, -1, &stmt_insert_tsdb_cluster_metric, 0);
-				if (rc != SQLITE_OK) {
-					proxy_error("Failed to prepare statement: %s\n", (*proxy_sqlite3_errmsg)(mydb3));
-					mysql_free_result(res);
-					mysql_close(conn);
-					return false;
-				}
-			}
-			int rows = 0;
-			long last_row_ts = watermark;
-			// Same shared-connection concern as tsdb_cluster_replicate_self(): take the
-			// write lock for the whole explicit transaction so it can't interleave with
-			// tsdb_sampler_loop's / tsdb_monitor_loop's BEGIN..COMMIT on the admin thread.
-			// Hold tsdb_mutex as well (same order as admin thread: tsdb_mutex first,
-			// then wrlock) to serialize with other TSDB readers/writers.
-			// All rows were already buffered locally by mysql_store_result() above, so no
-			// network I/O happens while the lock is held.
-			PthreadMutexGuard lock(tsdb_mutex);
-			statsdb_disk->wrlock();
-			statsdb_disk->execute("BEGIN");
-			sqlite3 *mydb = statsdb_disk->get_db();
-			long long changes_before = (*proxy_sqlite3_total_changes64)(mydb);
+	const auto query = tsdb_agg_select_query("stats_history.tsdb_metrics", watermark, tsdb_agg_cursors[node], limit);
+	bool capped = false;
+	if (mysql_query(conn, query.c_str()) == 0) {
+		MYSQL_RES* result = mysql_store_result(conn);
+		if (result && mysql_num_fields(result) == 4) {
+			SQLite3_result rows(4);
 			MYSQL_ROW row;
-			while ((row = mysql_fetch_row(res))) {
-				rc = (*proxy_sqlite3_bind_text)(stmt_insert_tsdb_cluster_metric, 1, node.c_str(), -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, statsdb_disk);
-				rc = (*proxy_sqlite3_bind_int64)(stmt_insert_tsdb_cluster_metric, 2, atoll(row[0])); ASSERT_SQLITE_OK(rc, statsdb_disk);
-				rc = (*proxy_sqlite3_bind_text)(stmt_insert_tsdb_cluster_metric, 3, row[1], -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, statsdb_disk);
-				rc = (*proxy_sqlite3_bind_text)(stmt_insert_tsdb_cluster_metric, 4, (row[2] ? row[2] : "{}"), -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, statsdb_disk);
-				rc = (*proxy_sqlite3_bind_double)(stmt_insert_tsdb_cluster_metric, 5, (row[3] ? atof(row[3]) : 0.0)); ASSERT_SQLITE_OK(rc, statsdb_disk);
-				SAFE_SQLITE3_STEP2(stmt_insert_tsdb_cluster_metric);
-				rc = (*proxy_sqlite3_clear_bindings)(stmt_insert_tsdb_cluster_metric); ASSERT_SQLITE_OK(rc, statsdb_disk);
-				rc = (*proxy_sqlite3_reset)(stmt_insert_tsdb_cluster_metric); ASSERT_SQLITE_OK(rc, statsdb_disk);
-				last_row_ts = atol(row[0]);
-				rows++;
-			}
-			statsdb_disk->execute("COMMIT");
-			// Counter reflects net-new replicated rows; boundary re-fetches are ignored by
-			// the PK and not counted. Read the "after" counter before releasing the write
-			// lock, otherwise an unrelated writer that runs between wrunlock() and this
-			// read can inflate the delta.
-			long long inserted_rows = (*proxy_sqlite3_total_changes64)(mydb) - changes_before;
-			statsdb_disk->wrunlock();
-			tsdb_agg_rows_total.fetch_add(inserted_rows);
-			Tsdb_Agg_Fetch_Result fr = tsdb_agg_apply_fetch(watermark, rows, last_row_ts, limit);
-			cap_hit = (fr.caught_up == false);
-			// fr.new_watermark is informational here: the watermark is re-derived
-			// from MAX(timestamp) in the table each cycle (restart-safe by design).
-			// No-progress: an entire full-limit fetch landed inside the single
-			// timestamp group at `watermark` (last_row_ts never moved past it).
-			// The watermark can never advance past this point until the batch
-			// size is raised — the next cycle will re-issue the identical query.
-			no_progress = (rows == limit && last_row_ts == watermark);
-			mysql_free_result(res);
+			while ((row = mysql_fetch_row(result))) rows.add_row(row);
+			capped = tsdb_cluster_store_batch(node, &rows, limit);
 		}
+		if (result) mysql_free_result(result);
 	} else {
 		proxy_debug(PROXY_DEBUG_ADMIN, 4, "TSDB cluster aggregation: query failed on %s : %s\n", node.c_str(), mysql_error(conn));
 	}
 	mysql_close(conn);
-
-	// Falling-behind visibility: warn once per episode when the peer keeps
-	// hitting the per-cycle row cap for 3+ consecutive cycles.
-	if (cap_hit) {
-		int hits = ++tsdb_agg_peer_cap_hit_count[node];
-		if (hits == 3) {
-			proxy_warning("TSDB cluster aggregation: peer %s is falling behind - hit the per-cycle row cap (%d rows) for %d consecutive cycles\n", node.c_str(), limit, hits);
-		}
+	if (capped) {
+		if (++tsdb_agg_peer_cap_hit_count[node] == 3)
+			proxy_warning("TSDB cluster aggregation: peer %s hit the per-cycle row cap (%d rows) for three consecutive cycles\n", node.c_str(), limit);
 	} else {
 		tsdb_agg_peer_cap_hit_count[node] = 0;
 	}
-
-	// Stuck visibility: a full-limit fetch that never moved past the timestamp
-	// group it started from means the watermark cannot advance at all — raising
-	// tsdb-cluster_batch_rows is the only way forward. Same episode-tracking
-	// style as the cap-hit warning above (log once per episode, at hits==3).
-	if (no_progress) {
-		int hits = ++tsdb_agg_peer_progress_stall_count[node];
-		if (hits == 3) {
-			proxy_warning("TSDB cluster aggregation: tsdb-cluster_batch_rows smaller than per-timestamp series count for node %s; aggregation cannot progress - raise tsdb-cluster_batch_rows\n", node.c_str());
-		}
+	if (!capped && tsdb_agg_peer_last_wm.count(node) && tsdb_agg_peer_last_wm[node] == persisted_max_ts) {
+		if (++tsdb_agg_peer_stall_count[node] == 10)
+			proxy_info("TSDB cluster aggregation: no new samples from %s\n", node.c_str());
 	} else {
-		tsdb_agg_peer_progress_stall_count[node] = 0;
+		tsdb_agg_peer_stall_count[node] = 0;
 	}
-
-	return cap_hit;
+	tsdb_agg_peer_last_wm[node] = persisted_max_ts;
+	return capped;
 }
 
 #endif /* PROXYSQL40 */

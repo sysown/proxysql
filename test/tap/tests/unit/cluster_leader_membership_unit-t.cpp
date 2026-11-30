@@ -58,8 +58,9 @@ int main() {
 	ok(cluster_elect_leader(candidates) == 0, "a live identified member is eligible");
 	ok(candidates[0].weight == 125 && candidates[0].port == port, "election candidates preserve runtime membership attributes");
 	node->last_success_at_us = monotonic_time() - 2000000;
-	ok(!nodes.Update_Global_Checksum(host, port, checksum.reset()) && node->get_checks_ok() == 2 && nodes.get_leader_candidates(1000000)[0].alive,
+	ok(!nodes.Update_Global_Checksum(host, port, checksum.reset(), 1234) && node->get_checks_ok() == 2 && nodes.get_leader_candidates(1000000)[0].alive,
 		"an unchanged checksum refreshes liveness as well as a changed checksum");
+	ok(node->get_metrics_curr()->response_time_us == 1234, "unchanged checksums refresh the measured poll latency");
 	auto last_success = node->get_last_success_at_us();
 	nodes.Update_Node_Failure(host, port);
 	ok(node->get_checks_err() == 1 && node->get_last_success_at_us() == last_success && nodes.get_leader_candidates(1000000)[0].alive,

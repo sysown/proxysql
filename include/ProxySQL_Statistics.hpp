@@ -10,6 +10,7 @@
 #include <mutex>
 #ifdef PROXYSQL40
 #include <atomic>
+#include "TSDB_Cluster_Aggregator.h"
 #endif /* PROXYSQL40 */
 
 inline constexpr const char *STATSDB_SQLITE_TABLE_MYSQL_CONNECTIONS_V1_4 = "CREATE TABLE mysql_connections (timestamp INT NOT NULL, Client_Connections_aborted INT NOT NULL, Client_Connections_connected INT NOT NULL, Client_Connections_created INT NOT NULL, Server_Connections_aborted INT NOT NULL, Server_Connections_connected INT NOT NULL, Server_Connections_created INT NOT NULL, ConnPool_get_conn_failure INT NOT NULL, ConnPool_get_conn_immediate INT NOT NULL, ConnPool_get_conn_success INT NOT NULL, Questions INT NOT NULL, Slow_queries INT NOT NULL, PRIMARY KEY (timestamp))";
@@ -160,10 +161,11 @@ class ProxySQL_Statistics {
 	std::map<std::string, int> tsdb_agg_peer_stall_count;    // consecutive unchanged cycles per peer
 	std::map<std::string, bool> tsdb_agg_peer_stall_logged;  // once-flag: already logged the stall
 	std::map<std::string, int> tsdb_agg_peer_cap_hit_count;  // consecutive cap-hit cycles per peer
-	std::map<std::string, int> tsdb_agg_peer_progress_stall_count; // consecutive no-progress-within-batch cycles per peer
+	std::map<std::string, Tsdb_Agg_Cursor> tsdb_agg_cursors; // worker-owned, replayed after restart
 	void tsdb_cluster_aggregation_cycle();
+	bool tsdb_cluster_store_batch(const std::string& node, SQLite3_result* rows, int limit);
 	long tsdb_cluster_node_max_ts(const std::string& node);
-	void tsdb_cluster_replicate_self(const std::string& node, long watermark, int limit);
+	bool tsdb_cluster_replicate_self(const std::string& node, long watermark, int limit);
 	bool tsdb_cluster_replicate_peer(const std::string& host, int port, const std::string& node, long watermark, int limit, const std::string& user, const std::string& pass, long persisted_max_ts);
 #endif /* PROXYSQL40 */
 #endif
@@ -193,12 +195,12 @@ class ProxySQL_Statistics {
 		int tsdb_monitor_enabled;
 		int tsdb_monitor_interval;
 #ifdef PROXYSQL40
-		int tsdb_cluster_aggregation;
-		int tsdb_cluster_interval;
-		int tsdb_cluster_backfill_hours;
-		int tsdb_cluster_retention_days;
-		int tsdb_cluster_batch_rows;
-		int tsdb_hourly_retention_days;
+		std::atomic<int> tsdb_cluster_aggregation {0};
+		std::atomic<int> tsdb_cluster_interval {0};
+		std::atomic<int> tsdb_cluster_backfill_hours {0};
+		std::atomic<int> tsdb_cluster_retention_days {0};
+		std::atomic<int> tsdb_cluster_batch_rows {0};
+		std::atomic<int> tsdb_hourly_retention_days {0};
 #endif /* PROXYSQL40 */
 #endif
 	} variables;

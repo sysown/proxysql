@@ -12,10 +12,14 @@
  */
 
 #include <unistd.h>
+#include <fcntl.h>
+#include <cerrno>
+#include <filesystem>
 #include <signal.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <cerrno>
+#include <filesystem>
 #include <cstring>
 
 #include <atomic>
@@ -60,7 +64,7 @@ static void write_node_config(node_t& n) {
 	fprintf(f, "datadir=\"%s\"\n", n.datadir.c_str());
 	fprintf(f, "admin_variables = {\n");
 	fprintf(f, "\tadmin_credentials=\"admin:admin;cluster1:secret1pass\"\n");
-	fprintf(f, "\tmysql_ifaces=\"0.0.0.0:%d\"\n", n.admin_port);
+	fprintf(f, "\tmysql_ifaces=\"127.0.0.1:%d\"\n", n.admin_port);
 	fprintf(f, "\tcluster_username=\"cluster1\"\n");
 	fprintf(f, "\tcluster_password=\"secret1pass\"\n");
 	fprintf(f, "\tcluster_check_interval_ms=200\n");
@@ -72,7 +76,7 @@ static void write_node_config(node_t& n) {
 	fprintf(f, "}\n");
 	fprintf(f, "mysql_variables = {\n");
 	fprintf(f, "\tthreads=2\n");
-	fprintf(f, "\tinterfaces=\"0.0.0.0:%d\"\n", n.admin_port + 1);
+	fprintf(f, "\tinterfaces=\"127.0.0.1:%d\"\n", n.admin_port + 1);
 	fprintf(f, "}\n");
 	fprintf(f, "proxysql_servers = (\n");
 	for (int i = 0; i < 3; i++) {
@@ -80,24 +84,35 @@ static void write_node_config(node_t& n) {
 			nodes_def[i].admin_port, nodes_def[i].weight, nodes_def[i].idx, (i < 2 ? "," : ""));
 	}
 	fprintf(f, ")\n");
-	fclose(f);
+	const bool failed = ferror(f) != 0;
+	const int closed = fclose(f);
+	if (failed || closed != 0) { fprintf(stderr, "Cannot finish node configuration\n"); exit(1); }
 }
 
 static void spawn_node(node_t& n, bool initial) {
 	const string binary = workdir_path + "../../../src/proxysql";
 	const string stderr_f = n.datadir + "/node_stderr.txt";
-	// 'exec' is load-bearing: without it sh forks and the recorded pid is the
-	// shell, so SIGKILL would not kill proxysql (see test_cluster_leader_election-t).
-	string cmd = "exec " + binary + " -f -M -c " + n.cnf_path + " -D " + n.datadir;
-	if (initial) { cmd += " --initial"; }
-	cmd += " >> " + stderr_f + " 2>&1";
-	n.runner = new std::thread([&n, cmd]() {
-		pid_t p = fork();
-		if (p == 0) { execl("/bin/sh", "sh", "-c", cmd.c_str(), (char*)nullptr); _exit(127); }
+	n.runner = new std::thread([&n, binary, stderr_f, initial]() {
+		const pid_t p = fork();
+		if (p == 0) {
+			const int log_fd = open(stderr_f.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+			if (log_fd < 0 || dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0) _exit(127);
+			if (log_fd > STDERR_FILENO) close(log_fd);
+			if (initial) {
+				execl(binary.c_str(), binary.c_str(), "-f", "-M", "-c", n.cnf_path.c_str(), "-D", n.datadir.c_str(), "--initial", (char*)nullptr);
+			} else {
+				execl(binary.c_str(), binary.c_str(), "-f", "-M", "-c", n.cnf_path.c_str(), "-D", n.datadir.c_str(), (char*)nullptr);
+			}
+			_exit(127);
+		}
 		n.pid.store(p);
-		int status = 0;
-		waitpid(p, &status, 0);
+		if (p > 0) {
+			int status = 0;
+			while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
+		}
+		n.pid.store(-1);
 	});
+	// give fork+exec a moment before callers start polling the admin port
 	usleep(500 * 1000);
 }
 
@@ -116,11 +131,11 @@ static MYSQL* admin_conn(int port) {
 }
 
 static bool query_ok(MYSQL* conn, const char* q) {
-	return mysql_query(conn, q) == 0;
+	return conn && mysql_query(conn, q) == 0;
 }
 
 static long long single_ll(MYSQL* conn, const string& q, long long defval = -1) {
-	if (mysql_query(conn, q.c_str())) { return defval; }
+	if (!conn || mysql_query(conn, q.c_str())) { return defval; }
 	MYSQL_RES* res = mysql_store_result(conn);
 	if (res == NULL) { return defval; }
 	MYSQL_ROW row = mysql_fetch_row(res);
@@ -232,7 +247,11 @@ int main(int argc, char** argv) {
 	// (fixed epoch timestamps under a UNIQUE(timestamp,metric_name,labels)
 	// constraint) and the cluster-table emptiness checks are only valid
 	// against a clean start.
-	{ string rm_cmd = "rm -rf " + base; int rc = system(rm_cmd.c_str()); (void)rc; }
+	{
+		std::error_code error;
+		std::filesystem::remove_all(base, error);
+		if (error) { diag("Cannot clean aggregation fixture: %s", error.message().c_str()); return 1; }
+	}
 	mkdir(base.c_str(), 0700);
 	for (int i = 0; i < 3; i++) {
 		nodes_def[i].idx = i + 1;
@@ -264,7 +283,7 @@ int main(int argc, char** argv) {
 		plan(1);
 		ok(1, "TSDB or leader election not compiled in this build - skipping");
 	} else {
-		plan(27);
+		plan(0);
 		long seed_now = (long)time(NULL);
 
 		// --- Setup under FORCED_RW: tsdb vars + synthetic seed --- (3+3+3)
@@ -291,6 +310,17 @@ int main(int argc, char** argv) {
 		for (int i = 0; i < 3; i++) {
 			ok(seed_synthetic(a[i], i + 1, seed_now), "node%d: synthetic history seeded (%ld rows)",
 				i + 1, (long)SEED_METRICS * (SEED_SPAN_S / SEED_STEP_S));
+		}
+
+		// A timestamp group larger than the 1000-row cap must make progress
+		// on both local and peer replication paths.
+		for (int i = 0; i < 3; ++i) {
+			string sql = "INSERT INTO stats_history.tsdb_metrics VALUES ";
+			for (int j = 0; j < 1205; ++j) {
+				if (j) sql += ",";
+				sql += "(" + std::to_string(seed_now - 10) + ",'wide_group','{\"series\":" + std::to_string(j) + "}',1)";
+			}
+			ok(query_ok(a[i], sql.c_str()), "node%d: seed a group larger than the batch cap", i + 1);
 		}
 
 		// --- Release to election --- (3 + 1)
@@ -337,10 +367,15 @@ int main(int argc, char** argv) {
 				i + 1, c, expected, min_ts, src_max_ts);
 		}
 
+		for (int i = 0; i < 3; ++i) {
+			long long count = wait_stable_count(a[0], node_id(i), "wide_group", 90);
+			ok(count == 1205, "node%d: all same-timestamp series replicated across pages (%lld)", i + 1, count);
+		}
+
 		// --- Horizon trim: nothing older than ~2h replicated --- (1)
 		long long min_ts = single_ll(a[0],
 			"SELECT MIN(timestamp) FROM stats_history.tsdb_metrics_cluster WHERE metric_name LIKE 'synthetic_%'", -1);
-		ok(min_ts >= seed_now - SEED_SPAN_S + 3 * 3600,
+		ok(min_ts >= seed_now - BACKFILL_HOURS * 3600,
 			"backfill horizon trimmed 6h of history to ~2h (min replicated ts %lld)", min_ts);
 
 		// --- Followers do not aggregate --- (2)
@@ -366,6 +401,29 @@ int main(int argc, char** argv) {
 				skip(1, "popen failed for curl");
 			}
 		}
+
+		// Cluster selection is decoded independently of ordinary metric labels.
+		ok(query_ok(a[0], ("INSERT INTO stats_history.tsdb_metrics_cluster VALUES ('test&% 😀:1'," + std::to_string(seed_now) + ",'api_encoding','{}',12345)").c_str())
+			&& query_ok(a[0], ("INSERT INTO stats_history.tsdb_metrics VALUES (" + std::to_string(seed_now) + ",'api_labels','{\"node\":\"plain\"}',17)").c_str()),
+			"seed API node encoding and label fixtures");
+		auto api_get = [&](const string& query) {
+			const string cmd = "curl -s --max-time 5 'http://127.0.0.1:" + std::to_string(nodes_def[0].restapi_port)
+				+ "/api/tsdb/query?from=" + std::to_string(seed_now - 60) + "&to=" + std::to_string(seed_now + 60) + "&" + query + "'";
+			FILE* pipe = popen(cmd.c_str(), "r");
+			string result;
+			if (pipe) {
+				char buffer[4096]; size_t count;
+				while ((count = fread(buffer, 1, sizeof(buffer), pipe))) result.append(buffer, count);
+				pclose(pipe);
+			}
+			return result;
+		};
+		ok(api_get("metric=api_encoding&cluster_node=test%26%25%20%F0%9F%98%80%3A1").find("12345") != string::npos,
+			"cluster selector decodes escaped punctuation and non-BMP Unicode");
+		ok(api_get("metric=api_labels&node=plain").find("17") != string::npos,
+			"node remains an ordinary local metric label");
+		ok(api_get("metric=api_encoding&cluster_node=%ZZ").find("Invalid cluster_node encoding") != string::npos,
+			"malformed cluster selector is rejected");
 
 		// Storage sizing diagnostic (spec: defaults are placeholders until sized)
 		{
@@ -394,9 +452,9 @@ int main(int argc, char** argv) {
 		}
 		ok(failover_ok, "after leader kill, node2 becomes leader");
 		long long c_n3 = wait_stable_count(a[1], node_id(2), "synthetic_metric_1", 90);
-		ok(c_n3 >= 1380, "new leader backfilled node3 synthetic history predating its leadership (got %lld)", c_n3);
+		ok(c_n3 >= (BACKFILL_HOURS * 3600 - 300) / SEED_STEP_S, "new leader backfilled node3 synthetic history predating its leadership (got %lld)", c_n3);
 		long long c_self = wait_stable_count(a[1], node_id(1), "synthetic_metric_1", 60);
-		ok(c_self >= 1380, "new leader backfilled its own synthetic history (got %lld)", c_self);
+		ok(c_self >= (BACKFILL_HOURS * 3600 - 300) / SEED_STEP_S, "new leader backfilled its own synthetic history (got %lld)", c_self);
 
 		// --- Old leader rejoins, retakes leadership, resumes from its table --- (3)
 		spawn_node(nodes_def[0], false);

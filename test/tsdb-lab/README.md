@@ -24,6 +24,7 @@ bash test/tsdb-lab/capture.bash
 
 # Quick smoke run with a shorter window:
 DURATION_S=90 bash test/tsdb-lab/capture.bash
+# Output: test/tsdb-lab/.capture/seed-90s.csv.gz (canonical fixture unchanged)
 ```
 
 `capture.bash` is a human-run script (not CI): it brings up the `legacy-g5`
@@ -48,7 +49,7 @@ python3 test/tsdb-lab/expand.py \
   --raw-window 24h \
   --span 14d
 
-# Multi-node: same metrics on each node (N copies)
+# Multi-node: N copies in the cluster table; local raw/hourly tiers remain single copies
 python3 test/tsdb-lab/expand.py \
   --db /tmp/proxysql_stats.db \
   --nodes 5

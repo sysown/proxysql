@@ -18,4 +18,4 @@ Queries combine disjoint recent and archived ranges with consistent node identit
 
 ## Isolation and lifecycle
 
-Runtime configuration is installed as a synchronized snapshot. Replication validates peer version and compatibility before importing data. Read-only enforcement applies to core and plugin configuration commands. Plugin workers stop before their database handles or providers are destroyed; long-running analytical work has explicit memory, thread, duration and result-size limits.
+Runtime configuration is installed as a synchronized snapshot. Replication validates peer version and compatibility before importing data. Read-only enforcement applies to core configuration commands. Plugin Admin commands remain available by default; command-specific restrictions require a separate explicit policy. Plugin workers stop before their database handles or providers are destroyed; long-running analytical work has explicit memory, thread, duration and result-size limits.

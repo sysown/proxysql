@@ -53,6 +53,9 @@ on:
     # stampede on GitHub's infrastructure.
     - cron: '22 3 * * *'
 
+permissions:
+  contents: read
+
 jobs:
   measure:
     runs-on: ubuntu-latest
@@ -78,6 +81,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Test sizing tools
+        run: python3 -m unittest discover -s test/tsdb-lab -p 'test_*.py' -v
+
       - name: Install build dependencies
         # Package list per INSTALL.md's "Debian / Ubuntu based" from-source
         # build section.
@@ -99,8 +105,8 @@ jobs:
           mkdir -p /tmp/tsdb-lab-ci
           cat > /tmp/tsdb-lab-ci/n.cnf <<'EOF'
           datadir="/tmp/tsdb-lab-ci"
-          admin_variables = { admin_credentials="admin:admin"; mysql_ifaces="0.0.0.0:16392" }
-          mysql_variables = { threads=2; interfaces="0.0.0.0:16393" }
+          admin_variables = { admin_credentials="admin:admin"; mysql_ifaces="127.0.0.1:16392" }
+          mysql_variables = { threads=2; interfaces="127.0.0.1:16393" }
           EOF
           src/proxysql --initial -f -c /tmp/tsdb-lab-ci/n.cnf -D /tmp/tsdb-lab-ci &
           echo "started pid $!"
@@ -139,6 +145,7 @@ jobs:
             mysql -uadmin -padmin -h127.0.0.1 -P16392 -e "SELECT 1" >/dev/null 2>&1 && break
             sleep 1
           done
+          initial_count=$(mysql -uadmin -padmin -h127.0.0.1 -P16392 -N -B -e "SELECT COUNT(*) FROM stats_history.tsdb_metrics_hour")
           mysql -uadmin -padmin -h127.0.0.1 -P16392 -e \
             "SET tsdb-enabled='1'; LOAD TSDB VARIABLES TO RUNTIME;"
 
@@ -150,7 +157,7 @@ jobs:
           for iter in $(seq 1 "$max_iterations"); do
             cur=$(mysql -uadmin -padmin -h127.0.0.1 -P16392 -N -B \
               -e "SELECT COUNT(*) FROM stats_history.tsdb_metrics_hour" 2>/dev/null || echo "")
-            if [ "$cur" = "$prev" ] && [ -n "$cur" ]; then
+            if [ "$cur" = "$prev" ] && [[ "$cur" =~ ^[0-9]+$ ]] && [ "$cur" -gt "$initial_count" ]; then
               stable=$((stable + 1))
             else
               stable=0
@@ -161,6 +168,10 @@ jobs:
             fi
             sleep 5
           done
+          if [ "$stable" -lt 3 ]; then
+            echo "Rollup did not grow and stabilize before the deadline" >&2
+            exit 1
+          fi
           wait_end=$(date +%s)
           echo "rollup catch-up: $((wait_end - wait_start))s wall time, " \
                "tsdb_metrics_hour final row count=${prev} " \

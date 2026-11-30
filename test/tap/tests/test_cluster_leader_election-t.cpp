@@ -59,7 +59,7 @@ static void write_node_config(node_t& n) {
 #endif
 	fprintf(f, "admin_variables = {\n");
 	fprintf(f, "\tadmin_credentials=\"admin:admin;cluster1:secret1pass\"\n");
-	fprintf(f, "\tmysql_ifaces=\"0.0.0.0:%d\"\n", n.admin_port);
+	fprintf(f, "\tmysql_ifaces=\"127.0.0.1:%d\"\n", n.admin_port);
 	fprintf(f, "\tcluster_username=\"cluster1\"\n");
 	fprintf(f, "\tcluster_password=\"secret1pass\"\n");
 	fprintf(f, "\tcluster_check_interval_ms=200\n");
@@ -69,7 +69,7 @@ static void write_node_config(node_t& n) {
 	fprintf(f, "}\n");
 	fprintf(f, "mysql_variables = {\n");
 	fprintf(f, "\tthreads=2\n");
-	fprintf(f, "\tinterfaces=\"0.0.0.0:%d\"\n", n.admin_port + 1);
+	fprintf(f, "\tinterfaces=\"127.0.0.1:%d\"\n", n.admin_port + 1);
 	fprintf(f, "}\n");
 	fprintf(f, "proxysql_servers = (\n");
 	for (int i = 0; i < 3; i++) {
@@ -235,9 +235,12 @@ int main(int argc, char** argv) {
 		ok(wait_leader(a3, 16062, 15), "node3 observes node1 as the unique leader");
 
 		// --- Leader accepts writes --- (3)
-		ok(query_ok(a1, Q_INSERT), "leader accepts INSERT: %s", (a1 ? mysql_error(a1) : "no admin connection"));
-		ok(query_ok(a1, Q_LOAD), "leader accepts LOAD TO RUNTIME: %s", (a1 ? mysql_error(a1) : "no admin connection"));
-		ok(query_ok(a1, Q_SAVE), "leader accepts SAVE TO DISK: %s", (a1 ? mysql_error(a1) : "no admin connection"));
+		const bool query_succeeded_1 = query_ok(a1, Q_INSERT);
+		ok(query_succeeded_1, "leader accepts INSERT: %s", (a1 ? mysql_error(a1) : "no admin connection"));
+		const bool query_succeeded_2 = query_ok(a1, Q_LOAD);
+		ok(query_succeeded_2, "leader accepts LOAD TO RUNTIME: %s", (a1 ? mysql_error(a1) : "no admin connection"));
+		const bool query_succeeded_3 = query_ok(a1, Q_SAVE);
+		ok(query_succeeded_3, "leader accepts SAVE TO DISK: %s", (a1 ? mysql_error(a1) : "no admin connection"));
 		query_ok(a1, Q_DELETE); query_ok(a1, Q_LOAD); query_ok(a1, Q_SAVE); // cleanup
 
 		// --- Leader survives LOAD ADMIN VARIABLES TO RUNTIME --- (1)
@@ -289,12 +292,15 @@ int main(int argc, char** argv) {
 
 		// --- FORCED_RW override is sticky across election ticks --- (6)
 		ok(query_ok(a2, "PROXYSQL READWRITE"), "PROXYSQL READWRITE accepted on follower");
-		ok(query_ok(a2, Q_INSERT), "FORCED_RW follower accepts INSERT: %s", (a2 ? mysql_error(a2) : "no admin connection"));
-		ok(query_ok(a2, Q_LOAD), "FORCED_RW follower accepts LOAD TO RUNTIME: %s", (a2 ? mysql_error(a2) : "no admin connection"));
+		const bool query_succeeded_4 = query_ok(a2, Q_INSERT);
+		ok(query_succeeded_4, "FORCED_RW follower accepts INSERT: %s", (a2 ? mysql_error(a2) : "no admin connection"));
+		const bool query_succeeded_5 = query_ok(a2, Q_LOAD);
+		ok(query_succeeded_5, "FORCED_RW follower accepts LOAD TO RUNTIME: %s", (a2 ? mysql_error(a2) : "no admin connection"));
 		ok(query_ok(a2, "LOAD ADMIN VARIABLES TO RUNTIME"), "forced RW permits Admin variable reload");
 		ok(query_ok(a2, "LOAD ELECTION TEST TO RUN"), "forced RW permits the plugin alias after reload");
 		sleep(3); // several election ticks + grace periods
-		ok(query_ok(a2, "DELETE FROM mysql_servers WHERE hostgroup_id=9999"), "FORCED_RW sticks across election ticks: %s", (a2 ? mysql_error(a2) : "no admin connection"));
+		const bool query_succeeded_6 = query_ok(a2, "DELETE FROM mysql_servers WHERE hostgroup_id=9999");
+		ok(query_succeeded_6, "FORCED_RW sticks across election ticks: %s", (a2 ? mysql_error(a2) : "no admin connection"));
 		query_ok(a2, Q_LOAD); // cleanup runtime on node2
 		ok(query_ok(a2, "PROXYSQL READONLY AUTO"), "PROXYSQL READONLY AUTO accepted");
 		refused = query_refused(a2, Q_INSERT, err);
@@ -309,7 +315,8 @@ int main(int argc, char** argv) {
 		}
 		ok(wait_leader(a2, 16072, 15), "after leader kill, node2 observes node2 as leader");
 		ok(wait_leader(a3, 16072, 15), "after leader kill, node3 observes node2 as leader");
-		ok(query_ok(a2, Q_INSERT), "new leader accepts INSERT: %s", (a2 ? mysql_error(a2) : "no admin connection"));
+		const bool query_succeeded_7 = query_ok(a2, Q_INSERT);
+		ok(query_succeeded_7, "new leader accepts INSERT: %s", (a2 ? mysql_error(a2) : "no admin connection"));
 		query_ok(a2, Q_DELETE); query_ok(a2, Q_LOAD); // cleanup
 
 		// --- Ex-leader rejoins and retakes leadership (highest weight) --- (5)
@@ -332,9 +339,12 @@ int main(int argc, char** argv) {
 			query_ok(conns[i], "PROXYSQL READONLY AUTO");
 		}
 		sleep(2); // let ticks observe the disable
-		ok(query_ok(a1, Q_INSERT), "election disabled: node1 accepts writes: %s", (a1 ? mysql_error(a1) : "no admin connection"));
-		ok(query_ok(a2, Q_INSERT), "election disabled: node2 accepts writes: %s", (a2 ? mysql_error(a2) : "no admin connection"));
-		ok(query_ok(a3, Q_INSERT), "election disabled: node3 accepts writes: %s", (a3 ? mysql_error(a3) : "no admin connection"));
+		const bool query_succeeded_8 = query_ok(a1, Q_INSERT);
+		ok(query_succeeded_8, "election disabled: node1 accepts writes: %s", (a1 ? mysql_error(a1) : "no admin connection"));
+		const bool query_succeeded_9 = query_ok(a2, Q_INSERT);
+		ok(query_succeeded_9, "election disabled: node2 accepts writes: %s", (a2 ? mysql_error(a2) : "no admin connection"));
+		const bool query_succeeded_10 = query_ok(a3, Q_INSERT);
+		ok(query_succeeded_10, "election disabled: node3 accepts writes: %s", (a3 ? mysql_error(a3) : "no admin connection"));
 	}
 
 	// Teardown: shut all nodes down.

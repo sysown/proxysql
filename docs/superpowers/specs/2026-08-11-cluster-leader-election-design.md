@@ -1,7 +1,7 @@
 # ProxySQL Cluster Leader Election — Design
 
 Date: 2026-08-11
-Status: approved for planning
+Status: implemented for v4; see `doc/cluster_leader_election.md` for operator guidance
 Scope: first deliverable of the "cluster as a single entity" effort — liveness,
 deterministic leader election, and read-only config steering.
 
@@ -155,15 +155,10 @@ handler.
 | `admin-cluster_leader_node_timeout_ms` | `3000` | Liveness horizon; floor 1000. Should be ≥ 3× `cluster_check_interval_ms` in practice (documented, not enforced). |
 | `admin-cluster_leader_grace_ms` | `3000` | Stability window before acting on a leadership change. |
 
-**Tier gating strategy:** all election/liveness/tri-state code compiles
-unconditionally in every tier; only the **registration of
-`admin-cluster_leader_election`** (and its config-file/default handling) is
-wrapped in `#ifdef PROXYSQL31`. In the Stable tier the variable does not
-exist, so the feature cannot be enabled. Rationale: keeps the `#ifdef`
-surface to a few lines, avoids the FFTO-style stale-object/tier-mismatch
-link failures, and keeps the election logic unit-testable in all tiers.
-The two tuning variables are registered unconditionally (harmless without
-the master switch).
+**Tier gating strategy:** all new election, liveness and tri-state behavior,
+including every variable and command, is guarded by `PROXYSQL40`. v3.0 and
+v3.1 preserve their existing behavior. Build and test this feature with
+`PROXYSQL40=1`.
 
 ### 6. Edge cases
 
@@ -180,8 +175,9 @@ the master switch).
   (`SELECT @@version` gate), so no compatibility machinery is needed.
 - **Operator changes `weight` at runtime**: takes effect on the next
   election tick after the `proxysql_servers` change syncs; grace window
-  applies, so a planned leader move is: raise weight on the target, load to
-  runtime on the current leader, wait one grace period.
+  applies, so a planned leader move is: connect to the current leader, update the target
+  node's weight in `proxysql_servers`, run `LOAD PROXYSQL SERVERS TO RUNTIME`
+  there, then allow cluster synchronization and the grace period to converge.
 
 ### 7. Testing
 

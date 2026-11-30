@@ -375,13 +375,20 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 						query_error_counter = 0;
 						MYSQL_RES *result = mysql_store_result(conn);
 						if (!peer_resultset_ok(result, 1, query1, node->hostname, node->port)) {
+#ifdef PROXYSQL40
+							GloProxyCluster->Update_Node_Failure(node->hostname, node->port);
+#endif
 							mysql_free_result(result);
 							rc_query = 1;
 							continue;
 						}
 						//unsigned long long after_query_time=monotonic_time();
 						//unsigned long long elapsed_time_us = (after_query_time - before_query_time);
+#ifdef PROXYSQL40
+						bool update_checksum = GloProxyCluster->Update_Global_Checksum(node->hostname, node->port, result, monotonic_time() - start_time);
+#else
 						bool update_checksum = GloProxyCluster->Update_Global_Checksum(node->hostname, node->port, result);
+#endif
 						mysql_free_result(result);
 						// FIXME: update metrics are not updated for now. We only check checksum
 						//rc_bool = GloProxyCluster->Update_Node_Metrics(node->hostname, node->port, result, elapsed_time_us);
@@ -4430,7 +4437,11 @@ bool ProxySQL_Cluster_Nodes::Update_Node_Checksums(char * _h, uint16_t _p, MYSQL
 	return ret;
 }
 // if it returns true , the checksum changed
+#ifdef PROXYSQL40
+bool ProxySQL_Cluster_Nodes::Update_Global_Checksum(char * _h, uint16_t _p, MYSQL_RES *_r, unsigned long long response_time_us) {
+#else
 bool ProxySQL_Cluster_Nodes::Update_Global_Checksum(char * _h, uint16_t _p, MYSQL_RES *_r) {
+#endif
 	bool ret = true;
 	uint64_t hash_ = generate_hash(_h, _p);
 	pthread_mutex_lock(&mutex);
@@ -4462,6 +4473,7 @@ bool ProxySQL_Cluster_Nodes::Update_Global_Checksum(char * _h, uint16_t _p, MYSQ
 #ifdef PROXYSQL40
 		node->last_success_at_us = monotonic_time();
 		node->checks_ok++;
+		if (response_time_us) node->get_metrics_curr()->response_time_us = response_time_us;
 #endif /* PROXYSQL40 */
 	}
 	pthread_mutex_unlock(&mutex);
@@ -5064,7 +5076,7 @@ SQLite3_result * ProxySQL_Cluster_Nodes::stats_proxysql_servers_metrics() {
 }
 
 #ifdef PROXYSQL40
-SQLite3_result * ProxySQL_Cluster_Nodes::stats_proxysql_servers_status(const std::string& leader_uuid, unsigned long long alive_timeout_us) {
+SQLite3_result * ProxySQL_Cluster_Nodes::stats_proxysql_servers_status(const std::string& leader_uuid) {
 	const int colnum=10;
 	SQLite3_result *result=new SQLite3_result(colnum);
 	result->add_column_definition(SQLITE_TEXT,"hostname");
@@ -5077,7 +5089,6 @@ SQLite3_result * ProxySQL_Cluster_Nodes::stats_proxysql_servers_status(const std
 	result->add_column_definition(SQLITE_TEXT,"checks_OK");
 	result->add_column_definition(SQLITE_TEXT,"checks_ERR");
 	result->add_column_definition(SQLITE_TEXT,"uuid");
-	(void)alive_timeout_us; // liveness is derivable from check_age_us; kept for future use
 
 	char buf[64];
 	int k;
@@ -5127,8 +5138,7 @@ SQLite3_result * ProxySQL_Cluster_Nodes::stats_proxysql_servers_status(const std
 SQLite3_result * ProxySQL_Cluster::get_stats_proxysql_servers_status() {
 	std::string l_host; int l_port = 0; std::string l_uuid;
 	get_leader_info(l_host, l_port, l_uuid);
-	unsigned long long timeout_us = (unsigned long long)__sync_fetch_and_add(&cluster_leader_node_timeout_ms, 0) * 1000ULL;
-	return nodes.stats_proxysql_servers_status(l_uuid, timeout_us);
+	return nodes.stats_proxysql_servers_status(l_uuid);
 }
 
 std::vector<Cluster_Leader_Candidate> ProxySQL_Cluster_Nodes::get_leader_candidates(unsigned long long alive_timeout_us) {

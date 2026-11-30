@@ -83,7 +83,7 @@ magnitude faster than SQL over the admin port.
 - `--db <path>`: target stats DB (must exist with schema; the tool refuses
   to create tables — it is a data tool, not a schema tool).
 - Idempotence: inserts use `INSERT OR IGNORE` so a re-run over the same
-  target is safe (the PKs already dedupe).
+  target is idempotent only with the same explicit `--now` (the PKs dedupe identical timestamps).
 - Header comment documents the counter-sawtooth caveat.
 
 ### 3. CI workflow (`.github/workflows/CI-tsdb-sizing.yml`)
@@ -91,7 +91,7 @@ magnitude faster than SQL over the admin port.
 Nightly / manual dispatch — **not** per-PR (it is a measurement job, not a
 gate on every change).
 
-1. Build ProxySQL (debug or release, `PROXYSQL31=1`).
+1. Build ProxySQL (debug or release, `PROXYSQL40=1`).
 2. Create a datadir, start ProxySQL once to materialize the stats schema,
    stop it.
 3. Run `expand.py` with the CI profile (`--raw-window 24h --span 14d
@@ -136,7 +136,7 @@ exact raw row count for a given `--raw-window`; timestamp bounds inside the
 window; no gap larger than the sample interval at block seams; hourly bucket
 count and aggregate arithmetic (avg/max/min/count) for a known block;
 `--nodes N` produces N× rows in the cluster table under distinct node ids;
-re-running is a no-op (idempotence).
+re-running with the same `--now` is a no-op (idempotence).
 
 ### 5. Deliberate non-goals
 
@@ -228,7 +228,7 @@ on a 32-core dev machine with no contention. Every other read or write that
 shares `wrlock` blocks for the same interval; in production this pass runs
 after any restart or `tsdb-enabled` toggle that needs to catch up whatever
 raw window has accumulated, and a loaded node has materially more series
-than this fixture's idle-node-derived 417 (see Motivation), so the real
+than this loaded fixture's 417 (see Motivation), so the real
 worst case is plausibly minutes, not tens of seconds. That is a real,
 reproduced availability cost — this measurement is the concrete justification
 for chunking the downsample pass rather than running it as one unbounded

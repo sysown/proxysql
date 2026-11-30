@@ -16,9 +16,9 @@ Election follows the cluster's availability-oriented model. During a network par
 
 | Admin variable | Default | Meaning |
 |---|---:|---|
-| `cluster_leader_election` | `false` | Enable automatic leader selection and follower read-only mode |
-| `cluster_leader_node_timeout_ms` | `3000` | Time since the last successful poll after which a peer expires |
-| `cluster_leader_grace_ms` | `3000` | Continuous observation required before applying a leader change |
+| `admin-cluster_leader_election` | `false` | Enable automatic leader selection and follower read-only mode |
+| `admin-cluster_leader_node_timeout_ms` | `3000` | Time since the last successful poll after which a peer expires |
+| `admin-cluster_leader_grace_ms` | `3000` | Continuous observation required before applying a leader change |
 
 Configure the same membership and election settings on all nodes. Load membership before enabling election on a live deployment:
 

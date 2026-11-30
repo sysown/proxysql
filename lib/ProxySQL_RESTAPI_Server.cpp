@@ -420,14 +420,39 @@ public:
             if (!s_to.empty()) to = atol(s_to.c_str());
             string agg = req.get_arg("agg");
 #ifdef PROXYSQL40
-            string node = req.get_arg("node");
+            // A separate control name preserves existing metric labels named node.
+            string node = req.get_arg("cluster_node");
+            string decoded;
+            bool valid_node = true;
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            for (size_t i = 0; i < node.size(); ++i) {
+                char c = node[i];
+                if (c == '%') {
+                    if (i + 2 >= node.size() || hex(node[i+1]) < 0 || hex(node[i+2]) < 0) { valid_node = false; break; }
+                    c = static_cast<char>(hex(node[i+1]) * 16 + hex(node[i+2]));
+                    i += 2;
+                } else if (c == '+') c = ' ';
+                if (c == '\0') { valid_node = false; break; }
+                decoded += c;
+            }
+            if (!valid_node) {
+                auto response = std::shared_ptr<http_response>(new string_response(json{{"error", "Invalid cluster_node encoding"}}.dump(), http::http_utils::http_bad_request));
+                add_headers(response);
+                return response;
+            }
+            node = std::move(decoded);
 #endif /* PROXYSQL40 */
 
             std::map<string, string> labels;
             auto all_args = req.get_args();
             for (auto const& [key, val] : all_args) {
 #ifdef PROXYSQL40
-                if (key != "metric" && key != "from" && key != "to" && key != "agg" && key != "node") {
+                if (key != "metric" && key != "from" && key != "to" && key != "agg" && key != "cluster_node") {
 #else
                 if (key != "metric" && key != "from" && key != "to" && key != "agg") {
 #endif /* PROXYSQL40 */
@@ -491,6 +516,11 @@ public:
 		}
 		json nodes_arr = json::array();
 		SQLite3_result *res = GloProxyStats->get_tsdb_cluster_nodes();
+		if (!res) {
+			auto response = std::shared_ptr<http_response>(new string_response(json{{"error", "TSDB node query failed"}}.dump(), http::http_utils::http_internal_server_error));
+			add_headers(response);
+			return response;
+		}
 		time_t now = time(NULL);
 		if (res) {
 			for (std::vector<SQLite3_row *>::iterator it = res->rows.begin(); it != res->rows.end(); ++it) {
