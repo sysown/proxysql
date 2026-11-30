@@ -113,7 +113,7 @@ const char * TSDB_Dashboard_html_c = R"HTML(
                 const resp = await fetch(url);
                 if (!resp.ok) throw new Error('Query failed');
                 const data = await resp.json();
-                
+
                 const ctx = document.getElementById('tsdbChart').getContext('2d');
                 if (myChart) myChart.destroy();
 
@@ -127,7 +127,7 @@ const char * TSDB_Dashboard_html_c = R"HTML(
 
                 const datasets = {};
                 const colors = [
-                    '#3498db', '#e74c3c', '#2ecc71', '#f1c40f', '#9b59b6', 
+                    '#3498db', '#e74c3c', '#2ecc71', '#f1c40f', '#9b59b6',
                     '#1abc9c', '#e67e22', '#34495e', '#95a5a6', '#d35400'
                 ];
                 let colorIdx = 0;

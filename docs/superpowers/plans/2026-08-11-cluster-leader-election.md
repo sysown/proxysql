@@ -1046,7 +1046,7 @@ Open the template at `lib/ProxySQL_Admin_Stats.cpp:1516-1563` first and copy its
 
 `lib/ProxySQL_Admin.cpp` — re-enable the three commented blocks exactly:
 - `:1345` → `bool stats_proxysql_servers_status = false;`
-- `:1492-1496` → 
+- `:1492-1496` →
 ```cpp
 	if (strstr(query_no_space,"stats_proxysql_servers_status"))
 		{ stats_proxysql_servers_status = true; refresh = true; }
