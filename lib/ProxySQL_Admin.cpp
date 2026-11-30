@@ -7715,12 +7715,6 @@ std::string ProxySQL_Admin::read_only_command_error() {
 
 template <typename S>
 bool ProxySQL_Admin::dispatch_plugin_admin_command(S* sess, const char* sql) {
-	// Registered Admin commands mutate module state. Apply the same policy
-	// before callbacks run, including commands reached through aliases.
-	if (effective_read_only()) {
-		send_error_msg_to_client(sess, read_only_command_error().c_str());
-		return true;
-	}
 	// The plugin may hand the mutex this Admin session holds for the statement
 	// off while it waits on work that itself enters Admin. Release fully,
 	// whatever the nesting depth, and restore exactly the released levels, so

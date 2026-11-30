@@ -40,7 +40,7 @@ PROXYSQL READONLY AUTO;  -- return to automatic election control
 
 Overrides survive election ticks and routine Admin-variable reloads. The commands change runtime mode; `admin-read_only` remains the configured variable. An explicit change to that variable updates the runtime mode as well.
 
-Read-only mode refuses direct SQL changes, LOAD/SAVE configuration commands and registered plugin Admin commands, including aliases. Reads and the operator override commands remain available. Internal cluster synchronization continues applying configuration.
+Read-only mode refuses direct SQL changes and core LOAD/SAVE configuration commands. Registered plugin Admin commands and their aliases remain available on followers and in forced read-only mode; election does not impose a command restriction on plugins. Reads and the operator override commands remain available. Internal cluster synchronization continues applying configuration.
 
 If no candidate is eligible, a member remains read-only. To repair membership, connect to a reachable node, use `PROXYSQL READWRITE`, correct and load `proxysql_servers`, then return to `PROXYSQL READONLY AUTO`.
 

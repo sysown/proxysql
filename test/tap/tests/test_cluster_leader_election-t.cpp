@@ -279,12 +279,13 @@ int main(int argc, char** argv) {
 
 		ok(query_ok(a1, "LOAD ELECTION TEST TO RUNTIME"), "leader executes registered plugin command");
 		ok(query_ok(a1, "LOAD ELECTION TEST TO RUN"), "leader executes registered plugin alias");
-		refused = query_refused(a2, "LOAD ELECTION TEST TO RUNTIME", err);
-		ok(refused && err.find("read-only") != string::npos,
-			"follower refuses registered plugin command before its callback (%s)", err.c_str());
-		refused = query_refused(a2, "LOAD ELECTION TEST TO RUN", err);
-		ok(refused && err.find("read-only") != string::npos,
-			"follower refuses registered plugin alias before its callback (%s)", err.c_str());
+		ok(query_ok(a2, "LOAD ELECTION TEST TO RUNTIME"), "follower executes registered plugin command");
+		ok(query_ok(a2, "LOAD ELECTION TEST TO RUN"), "follower executes registered plugin alias");
+		ok(query_ok(a2, "PROXYSQL READONLY"), "follower accepts forced read-only mode");
+		ok(query_ok(a2, "LOAD ELECTION TEST TO RUNTIME"), "forced read-only permits registered plugin command");
+		ok(query_ok(a2, "LOAD ELECTION TEST TO RUN"), "forced read-only permits registered plugin alias");
+		refused = query_refused(a2, Q_LOAD, err);
+		ok(refused, "forced read-only still refuses core configuration LOAD (%s)", err.c_str());
 
 		// --- FORCED_RW override is sticky across election ticks --- (6)
 		ok(query_ok(a2, "PROXYSQL READWRITE"), "PROXYSQL READWRITE accepted on follower");
