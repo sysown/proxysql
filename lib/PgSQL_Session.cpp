@@ -1345,7 +1345,11 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 		// 'SET x TO DEFAULT' (update_server_variable()). That is exact: non-critical settings are
 		// never startup options, so DEFAULT is the value the client should have. Resetting the
 		// connection instead would roll back the client's open transaction.
-		for (int idx = PGSQL_NAME_LAST_LOW_WM + 1; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
+		// Walks the backend's non-critical settings only. A copy: server_reset_value() rebuilds
+		// dynamic_variables_idx in place, which would invalidate an iterator over it.
+		const std::vector<uint32_t> backend_dynamic = myds->myconn->dynamic_variables_idx;
+		for (const uint32_t u : backend_dynamic) {
+			const int idx = (int)u;
 			if (myds->myconn->var_hash[idx] == 0 || client_myds->myconn->var_hash[idx] != 0) continue;
 			if (myds->myconn->var_absent[idx]) {
 				// The backend has no such setting (its SET failed with 42704): nothing to unset.
