@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <climits>
+#include <string_view>
 
 #ifdef DEBUG
 //#define VALGRIND_ENABLE_ERROR_REPORTING
@@ -205,6 +206,7 @@ bool SQLite3_row::add_fields(char **_fields, const unsigned long *_sizes) {
 SQLite3DB::SQLite3DB() {
 	db=NULL;
 	url=NULL;
+	quarantined=false;
 	assert_on_error=0;
 	pthread_rwlock_init(&rwlock, NULL);
 }
@@ -238,6 +240,7 @@ int SQLite3DB::open(char *__url, int flags) {
 	// we shouldn't call open if url is not NULL
 	assert(url==NULL); // we always assert() here
 	assert(db==NULL);
+	quarantined=false;
 	url=strdup(__url);
 	int rc;
 	rc=(*proxy_sqlite3_open_v2)(url, &db, flags , NULL);
@@ -252,6 +255,16 @@ int SQLite3DB::open(char *__url, int flags) {
 	return 0;
 }
 
+bool SQLite3DB::quarantine() {
+	quarantined = true;
+	if (db == NULL) return true;
+	const int rc = (*proxy_sqlite3_close_v2)(db);
+	if (rc == SQLITE_OK) db = NULL;
+	// Even if SQLite cannot close immediately, the wrapper remains permanently
+	// disabled and get_db() no longer exposes the live transactional handle.
+	return true;
+}
+
 /**
  * @brief Executes a SQL statement.
  * 
@@ -259,8 +272,7 @@ int SQLite3DB::open(char *__url, int flags) {
  * @return True if the execution was successful, false otherwise.
  */
 bool SQLite3DB::execute(const char *str) {
-	assert(url);
-	assert(db);
+	if (url == NULL || db == NULL || quarantined) return false;
 	char *err=NULL;
 	int rc=0;
 	do {
@@ -294,6 +306,8 @@ bool SQLite3DB::execute(const char *str) {
  * @return The status of the preparation operation.
  */
 int SQLite3DB::prepare_v2(const char *str, sqlite3_stmt **statement) {
+	if (statement != NULL) *statement = NULL;
+	if (db == NULL || quarantined) return SQLITE_MISUSE;
 	int rc;
 	do {
 		rc = (*proxy_sqlite3_prepare_v2)(db, str, -1, statement, 0);
@@ -309,6 +323,7 @@ void stmt_deleter_t::operator()(sqlite3_stmt* x) const {
 }
 
 std::pair<int,stmt_unique_ptr> SQLite3DB::prepare_v2(const char* query) {
+	if (db == NULL || quarantined) return {SQLITE_MISUSE, stmt_unique_ptr(nullptr)};
 	int rc { 0 };
 	sqlite3_stmt* stmt { nullptr };
 
@@ -362,9 +377,16 @@ SQLite3_result* SQLite3DB::execute_statement(const char *str, char **_error, int
  * @return True if the execution was successful, false otherwise.
  */
 bool SQLite3DB::execute_statement(const char *str, char **error, int *cols, int *affected_rows, SQLite3_result **resultset) {
+	*error=NULL;
+	*cols=0;
+	*affected_rows=0;
+	*resultset=NULL;
+	if (db == NULL || quarantined) {
+		*error=strdup("SQLite connection is quarantined");
+		return false;
+	}
 	int rc;
 	sqlite3_stmt *statement=NULL;
-	*error=NULL;
 	bool ret=false;
 	VALGRIND_DISABLE_ERROR_REPORTING;
 	do {
@@ -429,9 +451,16 @@ __exit_execute_statement:
  * @return True if the execution was successful, false otherwise.
  */
 bool SQLite3DB::execute_statement_raw(const char *str, char **error, int *cols, int *affected_rows, sqlite3_stmt **statement) {
+	*error=NULL;
+	*cols=0;
+	*affected_rows=0;
+	*statement=NULL;
+	if (db == NULL || quarantined) {
+		*error=strdup("SQLite connection is quarantined");
+		return false;
+	}
 	int rc;
 	//sqlite3_stmt *statement=NULL;
-	*error=NULL;
 	bool ret=false;
 	VALGRIND_DISABLE_ERROR_REPORTING;
 	if((*proxy_sqlite3_prepare_v2)(db, str, -1, statement, 0) != SQLITE_OK) {
@@ -508,8 +537,15 @@ SQLite3_result* SQLite3DB::execute_prepared(sqlite3_stmt* statement, char** erro
  * @return True if the execution was successful, false otherwise.
  */
 bool SQLite3DB::execute_prepared(sqlite3_stmt* statement, char** error, int* cols, int* affected_rows, SQLite3_result** resultset) {
-	int rc;
 	*error = NULL;
+	*cols = 0;
+	*affected_rows = 0;
+	*resultset = NULL;
+	if (db == NULL || quarantined || statement == NULL) {
+		*error = strdup("SQLite connection is quarantined");
+		return false;
+	}
+	int rc;
 	bool ret = false;
 	*cols = (*proxy_sqlite3_column_count)(statement);
 	if (*cols == 0) { // not a SELECT
@@ -580,24 +616,44 @@ int SQLite3DB::return_one_int(const char *str) {
  * @return The number of tables matching the structure.
  */
 int SQLite3DB::check_table_structure(const char *table_name, const char *table_def) {
-	const char *q1="SELECT COUNT(*) FROM sqlite_master WHERE type=\"table\" AND name=\"%s\" AND sql=\"%s\"";
-	int count=0;
-	int l=strlen(q1)+strlen(table_name)+strlen(table_def)+1;
-	sqlite3_stmt *statement;
-	char *buff=(char *)calloc(1,l);
-	sprintf(buff, q1, table_name , table_def);
-	if((*proxy_sqlite3_prepare_v2)(db, buff, -1, &statement, 0) != SQLITE_OK) {
-	  proxy_debug(PROXY_DEBUG_SQLITE, 1, "SQLITE: Error on (*proxy_sqlite3_prepare_v2)() running query \"%s\" : %s\n", buff, (*proxy_sqlite3_errmsg)(db));
-	  (*proxy_sqlite3_finalize)(statement);
-	  free(buff);
-	  assert(0);
+	if (db == NULL || quarantined) return 0;
+	// SQLite stores an uppercase CREATE TABLE prefix without IF NOT EXISTS.
+	// Normalize only these leading keywords; preserve names and the table body.
+	std::string canonical_def(table_def);
+	const char* cursor = table_def;
+	constexpr char whitespace[] = " \t\n\r\f";
+	auto consume_keyword = [&](std::string_view keyword) {
+		const char* start = cursor + strspn(cursor, whitespace);
+		if (strncasecmp(start, keyword.data(), keyword.size()) != 0 ||
+			(start[keyword.size()] != '\0' &&
+			 strchr(whitespace, start[keyword.size()]) == nullptr)) return false;
+		cursor = start + keyword.size();
+		cursor += strspn(cursor, whitespace);
+		return true;
+	};
+	if (consume_keyword("CREATE") && consume_keyword("TABLE")) {
+		const char* table_start = cursor;
+		if (consume_keyword("IF")) {
+			table_start = consume_keyword("NOT") && consume_keyword("EXISTS") ? cursor : nullptr;
+		}
+		if (table_start != nullptr) canonical_def = std::string("CREATE TABLE ") + table_start;
 	}
+	const char *q1="SELECT COUNT(*) FROM sqlite_master WHERE type=\"table\" AND name=?1 AND sql=?2";
+	int count=0;
+	sqlite3_stmt *statement=NULL;
+	if((*proxy_sqlite3_prepare_v2)(db, q1, -1, &statement, 0) != SQLITE_OK) {
+	  proxy_debug(PROXY_DEBUG_SQLITE, 1, "SQLITE: Error on (*proxy_sqlite3_prepare_v2)() running query \"%s\" : %s\n", q1, (*proxy_sqlite3_errmsg)(db));
+	  (*proxy_sqlite3_finalize)(statement);
+	  assert(0);
+	  return 0;
+	}
+	int rc=(*proxy_sqlite3_bind_text)(statement, 1, table_name, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, this);
+	rc=(*proxy_sqlite3_bind_text)(statement, 2, canonical_def.c_str(), -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, this);
 	int result=0;
 	while ((result=(*proxy_sqlite3_step)(statement))==SQLITE_ROW) {
 	  count+=(*proxy_sqlite3_column_int)(statement,0);
 	}
 	(*proxy_sqlite3_finalize)(statement);
-	free(buff);
 	return count;
 }
 
@@ -1140,7 +1196,11 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 	proxy_sqlite3_bind_null = NULL;
 	proxy_sqlite3_bind_text = NULL;
 	proxy_sqlite3_bind_blob = NULL;
+	proxy_sqlite3_bind_parameter_count = NULL;
+	proxy_sqlite3_bind_parameter_name = NULL;
 	proxy_sqlite3_column_name = NULL;
+	proxy_sqlite3_column_blob = NULL;
+	proxy_sqlite3_column_decltype = NULL;
 	proxy_sqlite3_column_text = NULL;
 	proxy_sqlite3_column_bytes = NULL;
 	proxy_sqlite3_column_type = NULL;
@@ -1159,6 +1219,7 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 	proxy_sqlite3_clear_bindings = NULL;
 	proxy_sqlite3_close_v2 = NULL;
 	proxy_sqlite3_get_autocommit = NULL;
+	proxy_sqlite3_set_authorizer = NULL;
 	proxy_sqlite3_free = NULL;
 	proxy_sqlite3_status = NULL;
 	proxy_sqlite3_status64 = NULL;
@@ -1169,6 +1230,7 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 	proxy_sqlite3_prepare_v2 = NULL;
 	proxy_sqlite3_open_v2 = NULL;
 	proxy_sqlite3_exec = NULL;
+	proxy_sqlite3_stmt_readonly = NULL;
 	if (plugin_name && allow_load_plugin == true) {
 		int fd = -1;
 		fd = ::open(plugin_name, O_RDONLY);
@@ -1214,6 +1276,21 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 			proxy_load_sqlite3 = (int (*)()) dlsym(handle_sqlite3_plugin, "proxy_load_sqlite3"); dlsym_error = dlerror();
 			if (dlsym_error!=NULL) { cerr << "Cannot load symbol proxy_load_sqlite3: " << dlsym_error << '\n'; exit(EXIT_FAILURE); }
 			(*proxy_load_sqlite3)();
+#ifdef PROXYSQL40
+			// An older SQLite plugin may not expose this optional capability.
+			// Preserve a pointer supplied by its loader and consume optional lookup
+			// errors so they cannot contaminate later required symbol checks.
+			if (!proxy_sqlite3_bind_parameter_name) {
+				dlerror();
+				proxy_sqlite3_bind_parameter_name = reinterpret_cast<decltype(proxy_sqlite3_bind_parameter_name)>(dlsym(handle_sqlite3_plugin, "sqlite3_bind_parameter_name"));
+				dlerror();
+			}
+			if (!proxy_sqlite3_set_authorizer) {
+				dlerror();
+				proxy_sqlite3_set_authorizer = reinterpret_cast<decltype(proxy_sqlite3_set_authorizer)>(dlsym(handle_sqlite3_plugin, "sqlite3_set_authorizer"));
+				dlerror();
+			}
+#endif
 		}
 		if (handle_sqlite3_plugin==NULL || dlsym_error) {
 			proxy_error("Unable to load SQLite3 plugin from %s\n", plugin_name);
@@ -1228,7 +1305,11 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 		proxy_sqlite3_bind_null = sqlite3_bind_null;
 		proxy_sqlite3_bind_text = sqlite3_bind_text;
 		proxy_sqlite3_bind_blob = sqlite3_bind_blob;
+		proxy_sqlite3_bind_parameter_count = sqlite3_bind_parameter_count;
+		proxy_sqlite3_bind_parameter_name = sqlite3_bind_parameter_name;
 		proxy_sqlite3_column_name = sqlite3_column_name;
+		proxy_sqlite3_column_blob = sqlite3_column_blob;
+		proxy_sqlite3_column_decltype = sqlite3_column_decltype;
 		proxy_sqlite3_column_text = sqlite3_column_text;
 		proxy_sqlite3_column_bytes = sqlite3_column_bytes;
 		proxy_sqlite3_column_type = sqlite3_column_type; /* signature matches */
@@ -1247,6 +1328,7 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 		proxy_sqlite3_clear_bindings = sqlite3_clear_bindings;
 		proxy_sqlite3_close_v2 = sqlite3_close_v2;
 		proxy_sqlite3_get_autocommit = sqlite3_get_autocommit;
+		proxy_sqlite3_set_authorizer = sqlite3_set_authorizer;
 		proxy_sqlite3_free = sqlite3_free;
 		proxy_sqlite3_status = sqlite3_status;
 		proxy_sqlite3_status64 = sqlite3_status64;
@@ -1257,6 +1339,7 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 		proxy_sqlite3_prepare_v2 = sqlite3_prepare_v2;
 		proxy_sqlite3_open_v2 = sqlite3_open_v2;
 		proxy_sqlite3_exec = sqlite3_exec;
+		proxy_sqlite3_stmt_readonly = sqlite3_stmt_readonly;
 		proxy_info("Loaded built-in SQLite3\n");
 	}
 	assert(proxy_sqlite3_config);
@@ -1295,6 +1378,12 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 	assert(proxy_sqlite3_prepare_v2);
 	assert(proxy_sqlite3_open_v2);
 	assert(proxy_sqlite3_exec);
+#ifdef PROXYSQL40
+	assert(proxy_sqlite3_bind_parameter_count);
+	assert(proxy_sqlite3_column_blob);
+	assert(proxy_sqlite3_column_decltype);
+	assert(proxy_sqlite3_stmt_readonly);
+#endif
 	{
 		/* moved here, so if needed by multiple modules it applies to all of them */
 		int i=(*proxy_sqlite3_config)(SQLITE_CONFIG_URI, 1);

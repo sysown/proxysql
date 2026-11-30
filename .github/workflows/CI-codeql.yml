@@ -1,28 +1,17 @@
 name: CI-CodeQL
-run-name: '${{ github.event.workflow_run && github.event.workflow_run.head_branch || github.ref_name }} ${{ github.workflow }} ${{ github.event.workflow_run && github.event.workflow_run.head_sha || github.sha }}'
-
+run-name: v3.0 CI-CodeQL ${{ github.sha }} (${{ github.event_name }})
 on:
+  schedule:
+    - cron: '30 2 * * *'
   workflow_dispatch:
-  workflow_run:
-    workflows: [ CI-trigger ]
-    types: [ completed ]
-
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run && github.event.workflow_run.head_branch || github.ref_name }}
-  cancel-in-progress: true
-
+  group: CI-CodeQL-nightly-v3.0
+  cancel-in-progress: false
+permissions:
+  actions: read
+  contents: read
+  security-events: write
 jobs:
   run:
-    if: ${{ github.event.workflow_run && github.event.workflow_run.conclusion == 'success' || ! github.event.workflow_run }}
-    # `write-all` is required because reusable-workflow permissions are the
-    # intersection of caller + callee. Without it the workflow_run event's
-    # GITHUB_TOKEN has no cache-writable scope, so the callee's
-    # actions/cache/save@v4 fails with 'cache write denied: token has no
-    # writable scopes' (GitHub started enforcing this for workflow_run in
-    # early July 2026 alongside the Node.js 20 -> 24 actions deprecation).
-    # The callee at ci-<group>.yml@GH-Actions also declares write-all.
-    permissions: write-all
+    if: ${{ github.repository == 'sysown/proxysql' && github.ref == 'refs/heads/v3.0' }}
     uses: sysown/proxysql/.github/workflows/ci-codeql.yml@GH-Actions
-    secrets: inherit
-    with:
-      trigger: ${{ toJson(github) }}

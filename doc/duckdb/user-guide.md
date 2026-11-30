@@ -69,24 +69,39 @@ COMMIT;
 ```
 
 On the PostgreSQL protocol, `ReadyForQuery` reports idle, in-transaction, or
-failed-transaction state based on the actual DuckDB connection. After an error
+failed-transaction state by tracking supported text transaction commands and
+their outcomes. After an error
 invalidates an explicit transaction, issue `ROLLBACK` before continuing.
 
 ## Session settings
 
-DuckDB-native settings are sent to the engine. In this example, `SET` and
-`SELECT` are two separate requests:
+DuckDB session settings are sent to the engine and apply only to the client's
+own connection. In this example, `SET` and `SELECT` are two separate requests:
 
 ```sql
-SET threads=4;
-SELECT current_setting('threads');
+SET search_path='main';
+SELECT current_setting('search_path');
 ```
 
-Only narrow client-compatibility commands are accepted as no-ops:
+Every client `SET` and `RESET` runs in session scope. Engine-wide settings are
+shared by all clients of the embedded database, so clients cannot change them:
+`SET GLOBAL`, engine-wide options such as `memory_limit`/`max_memory`,
+`threads`/`worker_threads`, `max_temp_directory_size` and
+`enable_external_access`, engine-wide configuration `PRAGMA`s, and `EXPLAIN` of a `SET`,
+`RESET` or `PRAGMA` statement all return an error. The settings ProxySQL
+manages are changed through their `duckdb-*` Admin variables
+(`duckdb-memory_limit`, `duckdb-threads`, `duckdb-enable_external_access`)
+followed by `LOAD DUCKDB VARIABLES TO RUNTIME`. Other engine-wide settings have
+no Admin variable and cannot be changed by clients. `SET VARIABLE` user
+variables are unaffected. Session-local `PRAGMA` commands such as
+`PRAGMA enable_optimizer` are allowed; configuration assignments written as
+`PRAGMA name=value` are refused, so use `SET SESSION` for session settings.
 
-- `SET autocommit=0`
-- `SET autocommit=1`
-- a single `SET NAMES ...` command
+On the MySQL listener, `SET autocommit=0` is refused (MySQL error 1235 / SQLSTATE
+`0A000`), because native implicit transactions are not implemented.
+`SET autocommit=1` is accepted when already enabled. A single `SET NAMES`
+command is accepted; use `utf8`, `utf8mb3`, or `utf8mb4` for MySQL prepared
+execution.
 
 Other `SET` statements are not swallowed. A `SET NAMES` packet containing a
 second statement is rejected by the normal one-statement preparation path.
@@ -112,16 +127,45 @@ CURRENT_DATABASE()` return `memory` for `:memory:` and the configured
 
 ## Result values
 
-Both frontend protocols currently describe all columns as text. SQL NULL is
+Both frontend protocols expose numeric column types, including decimal scale
+and unsigned ranges. Booleans use MySQL TINYINT with 0/1 values or PostgreSQL
+BOOLEAN with f/t values. BLOBs use MySQL binary metadata or PostgreSQL BYTEA with
+hex text encoding. MySQL DATE, TIME and microsecond TIMESTAMP use native temporal
+metadata; exceptional dates/floats use text fallback. Other temporal variants
+and unmapped columns use text metadata. SQL NULL is
 preserved as a real null value, and embedded NUL bytes in supported strings are
-length-aware internally.
+length-aware internally. See [Protocol compatibility](protocol-compatibility.md)
+for the type mappings and text fallbacks.
+
+Finite `DOUBLE` values are rendered with enough significant digits to preserve
+their value when parsed back as a double by a client.
+
+Second-, millisecond-, and nanosecond-resolution timestamps convert directly,
+including in `RETURNING` results. They retain text metadata and preserve the
+original timestamp precision without casting neighboring columns to text.
+
+`TIME WITH TIME ZONE` (`TIMETZ`) also converts directly, preserving fractional
+seconds and UTC offsets, including in `RETURNING`. It retains text metadata.
+
+`TIMESTAMP WITH TIME ZONE` (`TIMESTAMPTZ`) converts directly with text metadata,
+including in `RETURNING`. With ICU loaded, the connection's TimeZone and Calendar
+settings control the display. The stored instant is preserved. Loading ICU
+requires external access; see [Extension behavior](security.md#extension-behavior).
+
+UUID values also convert directly, including in `RETURNING`, as canonical
+lowercase strings with text metadata.
+
+`TIME_NS`, `ENUM`, and `BIT` support direct `RETURNING` results with text
+metadata. Nanosecond precision, enum labels, and leading zeroes in bit strings
+are preserved.
 
 Many DuckDB values are rendered directly. For types outside the direct
-compatibility list, the plugin prepares a wrapper that casts result columns to
+compatibility list, the plugin prepares a wrapper that casts only unsupported columns to
 `VARCHAR` before executing the statement. This makes common nested and special
 types readable without executing the original statement twice. A DML
-`RETURNING` shape that cannot be wrapped can still return NULL for an
-unsupported result type; see [Protocol compatibility](protocol-compatibility.md).
+`RETURNING` shape that cannot be wrapped is rejected before execution when its
+result type is unsupported. Cast the returned expression to `VARCHAR`; see
+[Protocol compatibility](protocol-compatibility.md).
 
 ## One statement per request
 
@@ -148,16 +192,37 @@ verify the new database explicitly.
 
 ## Client-library guidance
 
-Choose APIs that issue simple text queries:
+Use `mysql_query`/`mysql_real_query` or `PQexec` for text queries. Native
+prepared reads and writes are available with `PROXYSQL40=1`, including DML
+inside an explicit client transaction. See the
+[protocol compatibility guide](protocol-compatibility.md#prepared-queries) for
+types, encoding and parser limitations. Parameterize untrusted values rather
+than concatenating them into SQL. For example, with an existing typed table
+`t(v BIGINT)`, a MariaDB C API client can bind an integer predicate:
 
-- MySQL: `mysql_query`, `mysql_real_query`, or equivalent non-prepared APIs.
-- PostgreSQL: `PQexec` or a driver mode that uses the simple Query message.
+```c
+MYSQL_STMT *stmt = mysql_stmt_init(conn);
+const char *sql = "SELECT v FROM t WHERE v = ?";
+mysql_stmt_prepare(stmt, sql, strlen(sql));
+long long value = 42;
+MYSQL_BIND bind[1] = {0};
+bind[0].buffer_type = MYSQL_TYPE_LONGLONG;
+bind[0].buffer = &value;
+mysql_stmt_bind_param(stmt, bind);
+mysql_stmt_execute(stmt);
+/* Bind and fetch the result, check every return value, then close stmt. */
+```
 
-Do not use client-side prepared-statement APIs for this initial plugin version.
-PostgreSQL drivers often choose extended protocol automatically for parameters;
-configure simple-query mode or send fully formed trusted SQL where appropriate.
-Never replace parameter binding with unsafe string concatenation for untrusted
-input.
+With libpq, supply the parameter OID and a resolvable output type:
+
+```c
+Oid types[] = {20}; /* int8 */
+PGresult *r = PQprepare(conn, "by_value", "SELECT CAST($1 AS BIGINT)", 1, types);
+/* Check PQresultStatus(r), then PQclear(r). */
+const char *values[] = {"42"};
+r = PQexecPrepared(conn, "by_value", 1, values, NULL, NULL, 0);
+/* Check, consume and PQclear(r). */
+```
 
 ## Closing sessions
 

@@ -3,6 +3,9 @@
 #ifndef C_TOKENIZER_H
 #define C_TOKENIZER_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #define PROXYSQL_TOKENIZER_BUFFSIZE	128
 
 #ifndef FIRST_COMMENT_MAX_LENGTH
@@ -49,6 +52,81 @@ char* mysql_query_strip_comments(char* s, int len, bool lowercase);
 char* mysql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts);
 char* pgsql_query_strip_comments(char* s, int len, bool lowercase);
 char* pgsql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts);
+
+// Total size, in bytes including the final null terminator, that
+// pgsql_query_digest_and_first_comment() writes for a query of 'q_len' bytes with 'opts'. With
+// query_digests_keep_comment the digest can be longer than the query, because each kept comment
+// is copied verbatim plus a separator space; a caller-supplied 'buf' must be at least this big.
+int pgsql_query_digest_buffer_size(int q_len, const options* opts);
+
+// True when `text` begins with `keyword` as a complete SQL keyword. Nothing is skipped:
+// give it a statement start from pgsql_stmt_skip_lead() or pgsql_digest_next_stmt().
+// The character after the keyword only has to be a non-identifier one, so a quoted name
+// abutting it still matches, while a longer word starting with the keyword does not.
+bool pgsql_stmt_first_keyword_is(const char* text, const char* keyword);
+
+// First token of the statement `text` starts, past leading whitespace, block comments
+// (nested) and line comments, or NULL when there is none. A digest keeps block comments with
+// query_digests_keep_comment, so `/*c*/ listen ch` is a LISTEN; raw query text can hold both
+// kinds. When a block comment has no terminator NULL is returned and, if `lost` is not NULL,
+// *lost points at it (see pgsql_digest_next_stmt()); otherwise *lost is set to NULL.
+const char* pgsql_stmt_skip_lead(const char* text, const char** lost);
+
+// Start of the statement after the one `stmt` points into, in a query digest holding a
+// multi-statement Simple Query, as pgsql_stmt_skip_lead() finds it, or NULL when there is none.
+// The digest has already turned string literals into '?', but quoted identifiers and (with
+// query_digests_keep_comment) block comments survive, so a ';' inside them is not a boundary.
+// A digest can also stop making sense: a kept comment longer than FIRST_COMMENT_MAX_LENGTH
+// loses its terminator, and a digest cut at query_digests_max_query_length can end inside a
+// quote. On a block comment or quote with no terminator NULL is returned and, if `lost` is not
+// NULL, *lost points at its opening "/*" or quote: from there on, the comment or quoted text
+// itself included, the scan cannot tell statements apart. Otherwise *lost is set to NULL.
+const char* pgsql_digest_next_stmt(const char* stmt, const char** lost);
+
+// True when `keyword` appears anywhere in `text` as a whole word, by the boundary rule of
+// pgsql_stmt_first_keyword_is() on both sides. For the part of a digest left in *lost, which
+// starts at the unterminated comment or quote, so a word inside that comment counts too.
+bool pgsql_text_has_word(const char* text, const char* keyword);
+
+// What pgsql_digest_scan() and pgsql_query_scan() report, as bits.
+enum : uint32_t {
+	PGSQL_SCAN_LISTEN      = 1u << 0, // a statement starts with LISTEN
+	PGSQL_SCAN_DO          = 1u << 1, // a statement starts with DO
+	PGSQL_SCAN_SET_CONFIG  = 1u << 2, // the word set_config anywhere (also "set_config")
+	PGSQL_SCAN_PG_SETTINGS = 1u << 3, // the word pg_settings anywhere (also "pg_settings")
+	PGSQL_SCAN_ALL         = PGSQL_SCAN_LISTEN | PGSQL_SCAN_DO | PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS,
+};
+
+// Every target found in `digest`, in one walk over it: a statement keyword when any statement
+// begins with it, by the rule of pgsql_stmt_first_keyword_is() (a Simple Query can carry several
+// statements, and checking only the first lets `SELECT 1; LISTEN ch` through, issue #6438); a
+// word target when it stands as a whole word outside kept comments, or as a quoted identifier.
+// A U&"..." identifier cannot be compared, so it counts as every word target: it can over-match.
+// From the point the scan is lost at -- the opening of an unterminated comment or quote -- any
+// whole-word occurrence of any target counts, so a damaged digest errs toward a match. That
+// includes the text of a kept comment cut at FIRST_COMMENT_MAX_LENGTH.
+uint32_t pgsql_digest_scan(const char* digest);
+
+// Every target standing as a whole word anywhere in `text`, statement keywords included, by the
+// boundary rule of pgsql_text_has_word(). Raw text: words inside literals and comments count.
+// A U&"..." identifier counts as every word target, as in pgsql_digest_scan().
+// Reads at most `len` bytes and stops at a NUL, so a query buffer is read in place.
+uint32_t pgsql_text_find_words(const char* text, size_t len = SIZE_MAX);
+
+// Digest of the whole of `query` (NUL-terminated), with the current query_digests_* options
+// except that nothing is cut at query_digests_max_query_length and comments are dropped.
+// For the rare checks that must see every statement where the session has no digest, or one
+// that may be cut. The caller frees the result; NULL for a NULL or oversized query.
+char* pgsql_query_full_digest(const char* query);
+
+// The targets of a query, the way pgsql_digest_scan() reports them. `digest` is the session's
+// digest of `query` and is used as is unless it is NULL (pgsql-query_digests off), empty, or
+// the query is longer than query_digests_max_query_length -- then the digest can end before a
+// trailing statement. In those cases a present-but-empty digest is not trusted either: the
+// raw query is read instead, its first statement directly and then all of it digested in
+// full; only when it holds a target as a word at all, so other queries pay one scan of
+// their text. Only the bits in `targets` are looked for and reported.
+uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets = PGSQL_SCAN_ALL);
 
 // For TAP Test
 char* mysql_query_digest_first_stage(const char* const q, int q_len, char** const fst_cmnt, char* const buf);

@@ -1,3 +1,4 @@
+#include "AdminResponseDrain.h"
 #include "../deps/json/json.hpp"
 using json = nlohmann::json;
 #define PROXYJSON
@@ -21,6 +22,7 @@ using json = nlohmann::json;
 #include "PgSQL_HostGroups_Manager.h"
 #include "mysql.h"
 #include "proxysql_admin.h"
+#include "proxysql_admin_global_sql_lock.h"
 #include "re2/re2.h"
 #include "re2/regexp.h"
 #include "proxysql.h"
@@ -130,6 +132,8 @@ extern int admin___web_verbosity;
 extern char * proxysql_version;
 
 #include "proxysql_find_charset.h"
+#include "ProxySQL_StartupGate.h"
+#include "ProxySQL_ClusterPluginHash.h"
 
 extern int admin_load_main_;
 extern bool admin_nostart_;
@@ -786,6 +790,11 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 		bool rc = false;
 
 		if (admin_nostart_) {
+#ifdef PROXYSQL40
+			// Close the startup gate before releasing the main thread into
+			// phase 3, so no other Admin command runs during the plugin lifecycle.
+			proxysql_startup_gate_close_for_start();
+#endif /* PROXYSQL40 */
 			rc = __sync_bool_compare_and_swap(&GloVars.global.nostart, 1, 0);
 		}
 
@@ -866,16 +875,19 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 		if (GloVars.prometheus_registry)
 			GloVars.prometheus_registry->ResetCounters();
 
-		// Signal shutdown and wait for completion
+		// Teardown drains this Admin client before deleting SPA. Acknowledge
+		// the request and return so the session can flush its reply and exit;
+		// waiting here for reload would deadlock against shutdown_threads().
+		// STOP rebuilds Admin in --no-start mode; clients reconnect afterward.
+		SPA->send_ok_msg_to_client(sess, "ProxySQL stop requested", 0, query_no_space);
+		// Admin exits its I/O loop once shutdown is set. Drain both protocol
+		// buffers, including TLS ciphertext, while this client is still live.
+		if (!proxysql_drain_admin_response(*sess->client_myds, 1000)) {
+			proxy_warning("STOP response did not fully drain before shutdown\n");
+		}
 		__sync_bool_compare_and_swap(&glovars.shutdown, 0, 1);
 		GloMTH->signal_all_threads(0);
 		GloPTH->signal_all_threads(0);
-
-		while (__sync_fetch_and_add(&glovars.shutdown, 0) == 1) {
-			usleep(1000);
-		}
-
-		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 
 		return false;
 	}
@@ -1111,7 +1123,7 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 		proxy_info("Received %s command\n", query_no_space);
 		proxy_warning("A misconfigured configdb will cause undefined behaviors\n");
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
-		SPA->flush_configdb();
+		SPA->flush_configdb_locked();
 		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 		return false;
 	}
@@ -1323,17 +1335,18 @@ bool is_valid_global_variable(const char *var_name) {
 	} else if (name.size() > 11 && name.compare(0, 11, "clickhouse-") == 0 && GloClickHouseServer && GloClickHouseServer->has_variable(var_name + 11)) {
 		return true;
 	#endif /* PROXYSQLCLICKHOUSE */
-	// `mcp-*` and `genai-*` variables live in the genai plugin
+	// `mcp-*`, `genai-*`, and `mysqlx-*` variables live in plugins
 	// (carve-out Steps 4.C and 5).  Core no longer holds an
-	// authoritative list, so we accept any `mcp-<name>` /
-	// `genai-<name>` token as a valid global_variables key here so
+	// authoritative list, so we accept their namespaced tokens as valid
+	// global_variables keys here so
 	// the SET / UPDATE admin path can reach `main.global_variables`.
-	// The plugin's `LOAD {MCP,GENAI} VARIABLES TO RUNTIME` is what
+	// The owning plugin's `LOAD {MCP,GENAI,MYSQLX} VARIABLES TO RUNTIME` is what
 	// actually validates each name at push-into-runtime time.
 	//
-	// Trade-off: a typo (e.g. `SET mcp-prot=9090`) writes the row
-	// silently and goes ignored at runtime.  Acceptable until a
-	// chassis-side `register_variable_namespace` ABI exists.
+	// Trade-off: a typo (e.g. `SET mcp-prot=9090`) reaches the owning
+	// namespace. The plugin then rejects or ignores it according to its
+	// LOAD contract. Acceptable until a chassis-side
+	// `register_variable_namespace` ABI exists.
 	//
 	// Step 7 removed the surrounding `#ifdef PROXYSQLGENAI` — these
 	// loose prefix checks are unconditional now: SET only succeeds
@@ -1341,6 +1354,8 @@ bool is_valid_global_variable(const char *var_name) {
 	} else if (name.size() > 4 && name.compare(0, 4, "mcp-") == 0) {
 		return true;
 	} else if (name.size() > 6 && name.compare(0, 6, "genai-") == 0) {
+		return true;
+	} else if (name.size() > 7 && name.compare(0, 7, "mysqlx-") == 0) {
 		return true;
 	} else {
 		return false;
@@ -1729,7 +1744,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -1797,7 +1812,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -1869,7 +1884,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_info("Tried to load invalid user %s\n", name);
 					char *s=(char *)"Invalid name %s";
 					char *m=(char *)malloc(strlen(s)+strlen(name)+1);
-					sprintf(m,s,name);
+					snprintf(m,strlen(s)+strlen(name)+1,s,name);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -1947,7 +1962,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 	}
 #endif /* PROXYSQLCLICKHOUSE */
 
-	if ((query_no_space_length>17) && ( (!strcasecmp("SAVE MYSQL DIGEST TO DISK", query_no_space) ) )) {
+	if ((query_no_space_length>17) && ( !strcasecmp("SAVE MYSQL DIGEST TO DISK", query_no_space)  )) {
 		proxy_info("Received %s command\n", query_no_space);
         unsigned long long curtime1=monotonic_time();
 		int r1 = SPA->FlushDigestTableToDisk<SERVER_TYPE_MYSQL>(SPA->statsdb_disk);
@@ -1959,7 +1974,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 		return false;
 	}
 
-	if ((query_no_space_length > 17) && ((!strcasecmp("SAVE PGSQL DIGEST TO DISK", query_no_space)))) {
+	if ((query_no_space_length > 17) && (!strcasecmp("SAVE PGSQL DIGEST TO DISK", query_no_space))) {
 		proxy_info("Received %s command\n", query_no_space);
 		unsigned long long curtime1 = monotonic_time();
 		int r1 = SPA->FlushDigestTableToDisk<SERVER_TYPE_PGSQL>(SPA->statsdb_disk);
@@ -2059,7 +2074,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -2424,7 +2439,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -2510,6 +2525,8 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 			if (is_admin_command_or_alias(LOAD_PGSQL_SERVERS_FROM_MEMORY, query_no_space, query_no_space_length)) {
 				ProxySQL_Admin* SPA = (ProxySQL_Admin*)pa;
 				SPA->pgsql_servers_wrlock();
+				// Always a plain OK, as in v3.0.11: the LOAD never fails or is
+				// partially rejected (maintainer decision, #6448).
 				SPA->load_pgsql_servers_to_runtime();
 				SPA->pgsql_servers_wrunlock();
 				proxy_debug(PROXY_DEBUG_ADMIN, 4, "Loaded pgsql servers to RUNTIME\n");
@@ -2520,6 +2537,8 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 			if (is_admin_command_or_alias(LOAD_MYSQL_SERVERS_FROM_MEMORY, query_no_space, query_no_space_length)) {
 				ProxySQL_Admin* SPA = (ProxySQL_Admin*)pa;
 				SPA->mysql_servers_wrlock();
+				// Always a plain OK, as in v3.0.11: the LOAD never fails or is
+				// partially rejected (maintainer decision, #6448).
 				SPA->load_mysql_servers_to_runtime();
 				SPA->mysql_servers_wrunlock();
 				proxy_debug(PROXY_DEBUG_ADMIN, 4, "Loaded mysql servers to RUNTIME\n");
@@ -2565,7 +2584,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -2629,10 +2648,13 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 			// a race condition
 			// load_proxysql_servers_to_runtime() calls ProxySQL_Cluster::load_servers_list()
 			// that then calls ProxySQL_Cluster_Nodes::load_servers_list(), holding a mutex
-			pthread_mutex_unlock(&SPA->sql_query_global_mutex);
-			SPA->load_proxysql_servers_to_runtime(true);
-			// we re-acquired the mutex because it will be released by the calling function
-			pthread_mutex_lock(&SPA->sql_query_global_mutex);
+			// The release window restores exactly the levels it released, because
+			// the mutex will be released by the calling function; see
+			// include/proxysql_admin_global_sql_lock.h.
+			{
+				proxysql_admin_global_sql_release_scope released(SPA->sql_query_global_mutex);
+				SPA->load_proxysql_servers_to_runtime(true);
+			}
 			//SPA->mysql_servers_wrunlock();
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "Loaded ProxySQL servers to RUNTIME\n");
 			SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
@@ -2655,10 +2677,13 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 			// a race condition
 			// save_proxysql_servers_runtime_to_database() calls ProxySQL_Cluster::dump_table_proxysql_servers()
 			// that then holds a mutex
-			pthread_mutex_unlock(&SPA->sql_query_global_mutex);
-			SPA->save_proxysql_servers_runtime_to_database(false);
-			// we re-acquired the mutex because it will be released by the calling function
-			pthread_mutex_lock(&SPA->sql_query_global_mutex);
+			// The release window restores exactly the levels it released, because
+			// the mutex will be released by the calling function; see
+			// include/proxysql_admin_global_sql_lock.h.
+			{
+				proxysql_admin_global_sql_release_scope released(SPA->sql_query_global_mutex);
+				SPA->save_proxysql_servers_runtime_to_database(false);
+			}
 			//SPA->mysql_servers_wrunlock();
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "Saved ProxySQL servers from RUNTIME\n");
 			SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
@@ -2689,7 +2714,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -2733,7 +2758,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -2793,6 +2818,11 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 		) {
 			proxy_info("Received %s command\n", query_no_space);
 			ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+			const bool pgsql = query_no_space[5] == 'P' || query_no_space[5] == 'p';
+			if ((pgsql && !GloPgQPro) || (!pgsql && !GloMyQPro)) {
+				SPA->send_error_msg_to_client(sess, "Global Query Processor not started: cannot save unavailable runtime state");
+				return false;
+			}
 			if (query_no_space[5] == 'P' || query_no_space[5] == 'p') {
 				SPA->save_pgsql_firewall_from_runtime(false);
 				proxy_debug(PROXY_DEBUG_ADMIN, 4, "Saved pgsql firewall from RUNTIME\n");
@@ -2838,7 +2868,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -2870,11 +2900,12 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 			proxy_info("Received %s command\n", query_no_space);
 			ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
 			char* err = NULL;
+			std::string skipped_rules_warning {};
 
 			if (query_no_space[5] == 'P' || query_no_space[5] == 'p')
-				err = SPA->load_pgsql_query_rules_to_runtime();
+				err = SPA->load_pgsql_query_rules_to_runtime(nullptr, nullptr, "", 0, &skipped_rules_warning);
 			else
-				err = SPA->load_mysql_query_rules_to_runtime();
+				err = SPA->load_mysql_query_rules_to_runtime(nullptr, nullptr, "", 0, true, &skipped_rules_warning);
 
 			if (err==NULL) {
 				if (query_no_space[5] == 'P' || query_no_space[5] == 'p')
@@ -2882,7 +2913,12 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 				else
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Loaded mysql query rules to RUNTIME\n");
 
-				SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
+				// A rule skipped for an invalid client_addr/proxy_addr is still a
+				// successful load, but the client must not get a bare OK: the
+				// warning message names the skipped rule_ids (issue #6426).
+				SPA->send_ok_msg_to_client(sess,
+					skipped_rules_warning.empty() ? NULL : skipped_rules_warning.c_str(),
+					0, query_no_space);
 			} else {
 				SPA->send_error_msg_to_client(sess, err);
 			}
@@ -2909,6 +2945,11 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 			) {
 			proxy_info("Received %s command\n", query_no_space);
 			ProxySQL_Admin* SPA = (ProxySQL_Admin*)pa;
+			const bool pgsql = query_no_space[5] == 'P' || query_no_space[5] == 'p';
+			if ((pgsql && !GloPgQPro) || (!pgsql && !GloMyQPro)) {
+				SPA->send_error_msg_to_client(sess, "Global Query Processor not started: cannot save unavailable runtime state");
+				return false;
+			}
 			if (query_no_space[5] == 'P' || query_no_space[5] == 'p') {
 				SPA->save_pgsql_query_rules_from_runtime(false);
 				SPA->save_pgsql_query_rules_fast_routing_from_runtime(false);
@@ -2965,7 +3006,7 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 					proxy_debug(PROXY_DEBUG_ADMIN, 4, "Unable to open or parse config file %s\n", GloVars.config_file);
 					char *s=(char *)"Unable to open or parse config file %s";
 					char *m=(char *)malloc(strlen(s)+strlen(GloVars.config_file)+1);
-					sprintf(m,s,GloVars.config_file);
+					snprintf(m,strlen(s)+strlen(GloVars.config_file)+1,s,GloVars.config_file);
 					SPA->send_error_msg_to_client(sess, m);
 					free(m);
 				}
@@ -3133,6 +3174,27 @@ static SQLite3_result* transform_pragma_table_info_to_pg_attribute(SQLite3_resul
 	return new_result;
 }
 
+/**
+ * @brief Sends a SQLite3 resultset (or an error) to the admin client using the
+ *   wire protocol matching the session type.
+ *
+ * 'SQLite3_to_MySQL' must never be used for 'PgSQL_Session': its protocol object
+ * is a 'PgSQL_Protocol', and serializing MySQL packets through it crashes (#6136).
+ *
+ * @param query_type For PostgreSQL clients, the statement whose first word is used
+ *   as the CommandComplete tag. Ignored for MySQL clients.
+ */
+template<typename S>
+void admin_send_resultset(S* sess, SQLite3_result* resultset, char* error, int affected_rows, const char* query_type = "SELECT") {
+	if constexpr (std::is_same_v<S, MySQL_Session>) {
+		sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+	} else if constexpr (std::is_same_v<S, PgSQL_Session>) {
+		SQLite3_to_Postgres(sess->client_myds->PSarrayOUT, resultset, error, affected_rows, query_type);
+	} else {
+		assert(0);
+	}
+}
+
 template<typename S>
 void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 
@@ -3153,6 +3215,14 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	bool transform_pg_attribute_result = false;
 
 	if constexpr (std::is_same_v<S,MySQL_Session>) {
+		// The packet must hold the command byte: 'query_length - 1' below underflowed
+		// for a packet with an empty payload (GHSA-w9p8-gf9c-hffr).
+		if (pkt->size < sizeof(mysql_hdr) + 1) {
+			proxy_warning("Malformed query packet: %u bytes\n", pkt->size);
+			SPA->send_error_msg_to_client(sess, "Malformed query packet");
+			run_query = false;
+			goto __run_query;
+		}
 		query_length = pkt->size - sizeof(mysql_hdr);
 		query = (char*)l_alloc(query_length);
 		memcpy(query, (char*)pkt->ptr + sizeof(mysql_hdr) + 1, query_length - 1);
@@ -3169,7 +3239,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		}
 
 		switch (hdr.type) {
-		case PG_PKT_STARTUP_V2:
+		case PG_PKT_STARTUP_UNSUPPORTED:
 		case PG_PKT_STARTUP:
 		case PG_PKT_CANCEL:
 		case PG_PKT_SSLREQ:
@@ -3221,8 +3291,30 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		goto __run_query;
 	}
 
-	// add global mutex, see bug #1188
-	pthread_mutex_lock(&pa->sql_query_global_mutex);
+	// add global mutex, see bug #1188. The depth counter records the
+	// per-thread ownership so every re-entrant door of the same mutex
+	// (plugin services reached from this statement) re-enters instead of
+	// double-locking the non-recursive mutex; see
+	// include/proxysql_admin_global_sql_lock.h.
+#ifdef PROXYSQL40
+	// Plugin init/start/runtime_ready may call back into Admin and the
+	// Hostgroup Manager. Wait for the plugin lifecycle to finish before running
+	// any command, and do so before taking sql_query_global_mutex, so a plugin
+	// callback that needs it cannot be blocked by a waiting session.
+	//
+	// The gate is re-checked once the mutex is held: with --no-start, a
+	// session queued on the mutex while PROXYSQL START closed the gate must not
+	// run during the plugin lifecycle, or plugin init() (which can need this
+	// mutex while holding the plugin manager) and this statement (which can
+	// need the plugin manager while holding this mutex) deadlock. Such a
+	// session releases the mutex and waits for the gate to reopen.
+	proxysql_startup_gate_lock_for_admin(
+		[pa] { proxysql_admin_global_sql_lock(pa->sql_query_global_mutex); },
+		[pa] { proxysql_admin_global_sql_unlock(pa->sql_query_global_mutex); },
+		[] { return glovars.shutdown != 0; });
+#else
+	proxysql_admin_global_sql_lock(pa->sql_query_global_mutex);
+#endif /* PROXYSQL40 */
 
 		if (strcasestr(query_no_space, "INFORMATION_SCHEMA.TABLES") != nullptr) {
 			const char* info_table_name = "SELECT table_name FROM INFORMATION_SCHEMA.TABLES WHERE table_schema = DATABASE() AND table_name = '";
@@ -3432,13 +3524,13 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 				}
 
 				if (resultset) {
-					sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+					admin_send_resultset(sess, resultset, error, affected_rows);
 					delete resultset;
 					run_query=false;
 					goto __run_query;
 				}
 			} else {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, error, affected_rows);
 				run_query=false;
 				goto __run_query;
 			}
@@ -3486,13 +3578,13 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 				}
 
 				if (resultset) {
-					sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+					admin_send_resultset(sess, resultset, error, affected_rows);
 					delete resultset;
 					run_query = false;
 					goto __run_query;
 				}
 			} else {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, error, affected_rows);
 				run_query = false;
 				goto __run_query;
 			}
@@ -3505,7 +3597,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			resultset = GloMyAuth->get_current_mysql_users();
 			pthread_mutex_unlock(&users_mutex);
 			if (resultset != nullptr) {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, error, affected_rows);
 				run_query=false;
 				goto __run_query;
 			}
@@ -3518,7 +3610,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			resultset = GloPgAuth->get_current_pgsql_users();
 			pthread_mutex_unlock(&users_mutex);
 			if (resultset != nullptr) {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, error, affected_rows);
 				run_query = false;
 				goto __run_query;
 			}
@@ -3526,40 +3618,40 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	}
 
 	if (sess->session_type == PROXYSQL_SESSION_ADMIN) { // no stats
-		if (!strncasecmp(CLUSTER_QUERY_MYSQL_QUERY_RULES, query_no_space, sizeof(CLUSTER_QUERY_MYSQL_QUERY_RULES) - 1)) {
+		if (GloMyQPro && !strncasecmp(CLUSTER_QUERY_MYSQL_QUERY_RULES, query_no_space, sizeof(CLUSTER_QUERY_MYSQL_QUERY_RULES) - 1)) {
 			GloMyQPro->wrlock();
 			resultset = GloMyQPro->get_current_query_rules_inner();
 			if (resultset == NULL) {
 				GloMyQPro->wrunlock(); // unlock first
 				resultset = GloMyQPro->get_current_query_rules();
 				if (resultset) {
-					sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+					admin_send_resultset(sess, resultset, error, affected_rows);
 					delete resultset;
 					run_query=false;
 					goto __run_query;
 				}
 			} else {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, error, affected_rows);
 				//delete resultset; // DO NOT DELETE . This is the inner resultset of Query_Processor
 				GloMyQPro->wrunlock();
 				run_query=false;
 				goto __run_query;
 			}
 		}
-		if (!strncasecmp(CLUSTER_QUERY_MYSQL_QUERY_RULES_FAST_ROUTING, query_no_space, sizeof(CLUSTER_QUERY_MYSQL_QUERY_RULES_FAST_ROUTING) - 1)) {
+		if (GloMyQPro && !strncasecmp(CLUSTER_QUERY_MYSQL_QUERY_RULES_FAST_ROUTING, query_no_space, sizeof(CLUSTER_QUERY_MYSQL_QUERY_RULES_FAST_ROUTING) - 1)) {
 			GloMyQPro->wrlock();
 			resultset = GloMyQPro->get_current_query_rules_fast_routing_inner();
 			if (resultset == NULL) {
 				GloMyQPro->wrunlock(); // unlock first
 				resultset = GloMyQPro->get_current_query_rules_fast_routing();
 				if (resultset) {
-					sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+					admin_send_resultset(sess, resultset, error, affected_rows);
 					delete resultset;
 					run_query=false;
 					goto __run_query;
 				}
 			} else {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, error, affected_rows);
 				//delete resultset; // DO NOT DELETE . This is the inner resultset of Query_Processor
 				GloMyQPro->wrunlock();
 				run_query=false;
@@ -3569,14 +3661,14 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	}
 
 	if (sess->session_type == PROXYSQL_SESSION_ADMIN) { // no stats
-		if (!strncasecmp(CLUSTER_QUERY_PGSQL_QUERY_RULES, query_no_space, sizeof(CLUSTER_QUERY_PGSQL_QUERY_RULES) - 1)) {
+		if (GloPgQPro && !strncasecmp(CLUSTER_QUERY_PGSQL_QUERY_RULES, query_no_space, sizeof(CLUSTER_QUERY_PGSQL_QUERY_RULES) - 1)) {
 			GloPgQPro->wrlock();
 			resultset = GloPgQPro->get_current_query_rules_inner();
 			if (resultset == NULL) {
 				GloPgQPro->wrunlock(); // unlock first
 				resultset = GloPgQPro->get_current_query_rules();
 				if (resultset) {
-					sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+					admin_send_resultset(sess, resultset, error, affected_rows);
 					delete resultset;
 					run_query = false;
 					goto __run_query;
@@ -3585,21 +3677,21 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 						"get_current_query_rules() returned NULL for pgsql query rules\n");
 				}
 			} else {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, error, affected_rows);
 				// DO NOT DELETE: this is the inner resultset of Query_Processor
 				GloPgQPro->wrunlock();
 				run_query = false;
 				goto __run_query;
 			}
 		}
-		if (!strncasecmp(CLUSTER_QUERY_PGSQL_QUERY_RULES_FAST_ROUTING, query_no_space, sizeof(CLUSTER_QUERY_PGSQL_QUERY_RULES_FAST_ROUTING) - 1)) {
+		if (GloPgQPro && !strncasecmp(CLUSTER_QUERY_PGSQL_QUERY_RULES_FAST_ROUTING, query_no_space, sizeof(CLUSTER_QUERY_PGSQL_QUERY_RULES_FAST_ROUTING) - 1)) {
 			GloPgQPro->wrlock();
 			resultset = GloPgQPro->get_current_query_rules_fast_routing_inner();
 			if (resultset == NULL) {
 				GloPgQPro->wrunlock(); // unlock first
 				resultset = GloPgQPro->get_current_query_rules_fast_routing();
 				if (resultset) {
-					sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+					admin_send_resultset(sess, resultset, error, affected_rows);
 					delete resultset;
 					run_query = false;
 					goto __run_query;
@@ -3608,7 +3700,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 						"get_current_query_rules_fast_routing() returned NULL for pgsql fast routing\n");
 				}
 			} else {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, error, affected_rows);
 				// DO NOT DELETE: this is the inner resultset of Query_Processor
 				GloPgQPro->wrunlock();
 				run_query = false;
@@ -3641,7 +3733,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	// SELECT COUNT(*) FROM runtime_mysql_query_rules_fast_routing
 	// we just return the count
 	if (strcmp("SELECT COUNT(*) FROM runtime_mysql_query_rules_fast_routing", query_no_space)==0) {
-		int cnt = GloMyQPro->get_current_query_rules_fast_routing_count();
+		int cnt = GloMyQPro ? GloMyQPro->get_current_query_rules_fast_routing_count() : 0;
 		l_free(query_length,query);
 		char buf[256];
 		snprintf(buf, sizeof(buf), "SELECT %d AS 'COUNT(*)'", cnt);
@@ -3654,7 +3746,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	// SELECT COUNT(*) FROM runtime_pgsql_query_rules_fast_routing
 	// we just return the count
 	if (strcmp("SELECT COUNT(*) FROM runtime_pgsql_query_rules_fast_routing", query_no_space) == 0) {
-		int cnt = GloPgQPro->get_current_query_rules_fast_routing_count();
+		int cnt = GloPgQPro ? GloPgQPro->get_current_query_rules_fast_routing_count() : 0;
 		l_free(query_length, query);
 		char buf[256];
 		snprintf(buf, sizeof(buf), "SELECT %d AS 'COUNT(*)'", cnt);
@@ -3692,7 +3784,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 					SPA->admindb->execute("DELETE FROM stats.stats_mysql_query_digest_reset");
 					SPA->vacuum_stats(true);
 					// purge the digest map, asynchronously, in single thread
-					int r1 = GloMyQPro->purge_query_digests(true, false);
+					int r1 = GloMyQPro ? GloMyQPro->purge_query_digests(true, false) : 0;
 					SPA->send_ok_msg_to_client(sess, NULL, r1, query_no_space);
 					run_query=false;
 					goto __run_query;
@@ -3726,7 +3818,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 					SPA->admindb->execute("DELETE FROM stats.stats_pgsql_query_digest_reset");
 					SPA->vacuum_stats(true);
 					// purge the digest map, asynchronously, in single thread
-					int r1 = GloPgQPro->purge_query_digests(true, false);
+					int r1 = GloPgQPro ? GloPgQPro->purge_query_digests(true, false) : 0;
 					SPA->send_ok_msg_to_client(sess, NULL, r1, query_no_space);
 					run_query = false;
 					goto __run_query;
@@ -3748,17 +3840,17 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			enum SERVER_TYPE type = std::get<1>(result);
 			time_t last_seen = std::get<2>(result);
 
-			if (last_seen > 0) {
-				if (type == SERVER_TYPE_MYSQL) {
-					ret = GloMyQPro->purge_query_digests(true, false, last_seen);
-				} else if (type == SERVER_TYPE_PGSQL) {
-					ret = GloPgQPro->purge_query_digests(true, false, last_seen);
-				}
-
-				pa->send_ok_msg_to_client(sess, NULL, ret, query_no_space);
-			} else {
+			if (last_seen <= 0) {
 				pa->send_error_msg_to_client(sess, "Invalid timestamp");
+				run_query = false;
+				goto __run_query;
 			}
+			if (type == SERVER_TYPE_MYSQL && GloMyQPro) {
+				ret = GloMyQPro->purge_query_digests(true, false, last_seen);
+			} else if (type == SERVER_TYPE_PGSQL && GloPgQPro) {
+				ret = GloPgQPro->purge_query_digests(true, false, last_seen);
+			}
+			pa->send_ok_msg_to_client(sess, NULL, ret, query_no_space);
 
 			run_query = false;
 			goto __run_query;
@@ -3842,8 +3934,9 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 						backup_shun_on_failures = pgsql_thread___shun_on_failures;
 						pgsql_thread___shun_on_failures = 1;
 						// Set the error twice to surpass 'pgsql_thread___shun_on_failures' value.
-						pgsrvc->connect_error(i_errcode, false);
-						pgsrvc->connect_error(i_errcode, false);
+						// The error number is MySQL's, which means nothing to PgSQL: use a code that counts.
+						pgsrvc->connect_error(PGSQL_ERROR_CODES::ERRCODE_UNKNOWN, nullptr, false);
+						pgsrvc->connect_error(PGSQL_ERROR_CODES::ERRCODE_UNKNOWN, nullptr, false);
 						pgsql_thread___shun_on_failures = backup_shun_on_failures;
 						SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 					} else {
@@ -4226,7 +4319,8 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			}
 			char *err=NULL;
 			SQLite3_result *resultset=SPA->generate_show_table_status(strA, &err);
-			sess->SQLite3_to_MySQL(resultset, err, 0, &sess->client_myds->myprot);
+			// Pass the normalized statement so PostgreSQL clients get a 'SHOW' CommandComplete tag.
+			admin_send_resultset(sess, resultset, err, 0, query_no_space);
 			if (resultset) delete resultset;
 			if (err) free(err);
 			run_query=false;
@@ -4247,7 +4341,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			}
 			char *err=NULL;
 			SQLite3_result *resultset=SPA->generate_show_fields_from(strA, &err);
-			sess->SQLite3_to_MySQL(resultset, err, 0, &sess->client_myds->myprot);
+			admin_send_resultset(sess, resultset, err, 0, query_no_space);
 			if (resultset) delete resultset;
 			if (err) free(err);
 			run_query=false;
@@ -4448,6 +4542,23 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			goto __run_query;
 		}
 	}
+
+#ifdef PROXYSQL40
+	// Cluster peer identity: version and plugin-set hash in one row. Must
+	// precede the "SELECT @@version" prefix match below. The hash is empty
+	// until the plugin lifecycle has finished.
+	if (query_no_space_length == sizeof(PROXYSQL_CLUSTER_PEER_IDENTITY_QUERY) - 1 &&
+		!strncasecmp(PROXYSQL_CLUSTER_PEER_IDENTITY_QUERY, query_no_space, query_no_space_length)) {
+		l_free(query_length,query);
+		const std::string q = std::string("SELECT '") +
+			(GloMyLdapAuth == nullptr ? PROXYSQL_VERSION : PROXYSQL_VERSION "-Enterprise") +
+			"' AS '@@version', '" + proxysql_cluster_local_plugin_set_hash() +
+			"' AS '@@proxysql_plugin_set_hash'";
+		query = l_strdup(q.c_str());
+		query_length = q.size() + 1;
+		goto __run_query;
+	}
+#endif /* PROXYSQL40 */
 
 	if (!strncasecmp("SELECT @@version", query_no_space, sizeof("SELECT @@version") - 1)) {
 		l_free(query_length,query);
@@ -4752,7 +4863,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		if (error) {
 			proxy_error("Error: %s\n", error);
 			char buf[1024];
-			sprintf(buf,"%s", error);
+			snprintf(buf,sizeof(buf),"%s", error);
 			SPA->send_error_msg_to_client(sess, buf);
 			run_query=false;
 		} else if (resultset) {
@@ -4775,7 +4886,9 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		if (fileName.size() == 0) {
 			std::stringstream ss;
 			ss << "ProxySQL Admin Error: empty file name";
-			sess->SQLite3_to_MySQL(resultset, (char*)ss.str().c_str(), affected_rows, &sess->client_myds->myprot);
+			admin_send_resultset(sess, resultset, (char*)ss.str().c_str(), affected_rows);
+			run_query = false;
+			goto __run_query;
 		}
 		std::string data;
 		data.reserve(100000);
@@ -4797,7 +4910,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		if (rc) {
 			std::stringstream ss;
 			ss << "ProxySQL Admin Error: Cannot extract configuration";
-			sess->SQLite3_to_MySQL(resultset, (char*)ss.str().c_str(), affected_rows, &sess->client_myds->myprot);
+			admin_send_resultset(sess, resultset, (char*)ss.str().c_str(), affected_rows);
 		} else {
 			std::ofstream out;
 			out.open(fileName);
@@ -4807,7 +4920,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 				if (!out) {
 					std::stringstream ss;
 					ss << "ProxySQL Admin Error: Error writing file " << fileName;
-					sess->SQLite3_to_MySQL(resultset, (char*)ss.str().c_str(), affected_rows, &sess->client_myds->myprot);
+					admin_send_resultset(sess, resultset, (char*)ss.str().c_str(), affected_rows);
 				} else {
 					std::stringstream ss;
 					ss << "File " << fileName << " is saved.";
@@ -4816,7 +4929,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			} else {
 				std::stringstream ss;
 				ss << "ProxySQL Admin Error: Cannot open file " << fileName;
-				sess->SQLite3_to_MySQL(resultset, (char*)ss.str().c_str(), affected_rows, &sess->client_myds->myprot);
+				admin_send_resultset(sess, resultset, (char*)ss.str().c_str(), affected_rows);
 			}
 		}
 		run_query = false;
@@ -4844,7 +4957,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		if (rc) {
 			std::stringstream ss;
 			ss << "ProxySQL Admin Error: Cannot write proxysql.cnf";
-			sess->SQLite3_to_MySQL(resultset, (char*)ss.str().c_str(), affected_rows, &sess->client_myds->myprot);
+			admin_send_resultset(sess, resultset, (char*)ss.str().c_str(), affected_rows);
 		} else {
 			char *pta[1];
 			pta[0]=NULL;
@@ -4852,7 +4965,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			SQLite3_result* resultset = new SQLite3_result(1);
 			resultset->add_column_definition(SQLITE_TEXT,"Data");
 			resultset->add_row(pta);
-			sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+			admin_send_resultset(sess, resultset, error, affected_rows);
 			delete resultset;
 		}
 		run_query = false;
@@ -5230,7 +5343,11 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		SQLite3_result* resultset = new SQLite3_result(1);
 		resultset->add_column_definition(SQLITE_TEXT,"Data");
 
-		if (__sync_fetch_and_add(&GloMTH->status_variables.threads_initialized, 0) == 1) {
+		if (GloVars.prometheus_registry) {
+			// Collected with the global SQL mutex held. The Cluster node metrics
+			// refresh reached from here only tries 'ProxySQL_Cluster_Nodes::mutex'
+			// (see ProxySQL_Cluster_Nodes::update_prometheus_nodes_metrics()), so
+			// this statement never waits for a Cluster peer thread.
 			auto result = pa->serial_exposer({});
 			pta[0] = (char*)result.second.c_str();
 			resultset->add_row(pta);
@@ -5238,7 +5355,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			resultset->add_row(pta);
 		}
 
-		sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
+		admin_send_resultset(sess, resultset, error, affected_rows, query_no_space);
 		delete resultset;
 		run_query = false;
 
@@ -5630,44 +5747,22 @@ __run_query:
 				}
 			}
 
-			if constexpr (std::is_same_v<S, MySQL_Session>) {
-				sess->SQLite3_to_MySQL(resultset, error, affected_rows, &sess->client_myds->myprot);
-			} else if constexpr (std::is_same_v<S, PgSQL_Session>) {
-				SQLite3_to_Postgres(sess->client_myds->PSarrayOUT, resultset, error, affected_rows, query);
-			} else {
-				assert(0);
-			}
+			admin_send_resultset(sess, resultset, error, affected_rows, query);
 		} else {
 			char *a = (char *)"ProxySQL Admin Error: ";
 			char *new_msg = (char *)malloc(strlen(error)+strlen(a)+1);
-			sprintf(new_msg, "%s%s", a, error);
+			snprintf(new_msg, strlen(error)+strlen(a)+1, "%s%s", a, error);
 
-			if constexpr (std::is_same_v<S, MySQL_Session>) {
-				sess->SQLite3_to_MySQL(resultset, new_msg, affected_rows, &sess->client_myds->myprot);
-			} else if constexpr (std::is_same_v<S, PgSQL_Session>) {
-				SQLite3_to_Postgres(sess->client_myds->PSarrayOUT, resultset, new_msg, affected_rows, query);
-			} else {
-				assert(0);
-			}
+			admin_send_resultset(sess, resultset, new_msg, affected_rows, query);
 
 			free(new_msg);
 			free(error);
 		}
 		delete resultset;
 	}
-	if (run_query == true) {
-		pthread_mutex_unlock(&pa->sql_query_global_mutex);
-	} else {
-		// The admin module may have already been freed in case of "PROXYSQL STOP"
-		if (query_no_space && strcasecmp(query_no_space, "PROXYSQL STOP") == 0) {
-			// Command is "PROXYSQL STOP"
-			if (admin_nostart_ && __sync_fetch_and_add((uint8_t*)&GloVars.global.nostart, 0)) {
-				pthread_mutex_unlock(&pa->sql_query_global_mutex);
-			}
-		} else {
-			pthread_mutex_unlock(&pa->sql_query_global_mutex);
-		}
-	}
+	// Main drains Admin clients before destroying this object, including
+	// the session issuing STOP. Every statement releases its own acquisition.
+	proxysql_admin_global_sql_unlock(pa->sql_query_global_mutex);
 
 	if (query_no_space) {
 		l_free(query_length, query_no_space);

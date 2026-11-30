@@ -18,6 +18,17 @@ database.
 Use dedicated credentials where possible, restrict endpoint reachability, and
 assume mutually untrusted users must not share this initial plugin instance.
 
+Clients cannot change engine-wide settings. The ones ProxySQL manages
+(`memory_limit`, `threads`, `enable_external_access`) are changed only through
+their `duckdb-*` Admin variables; every other option DuckDB applies globally
+cannot be changed at runtime at all. Client `SET` and `RESET` statements are
+confined to the client's own session. `SET GLOBAL`, engine-wide configuration `PRAGMA`s and
+`EXPLAIN` of a `SET`, `RESET` or `PRAGMA` statement are refused, so one client
+cannot raise limits or change access for every other client. Session-local
+`PRAGMA` commands such as `PRAGMA enable_optimizer` remain allowed. Configuration
+assignments written as `PRAGMA name=value` are refused; use `SET SESSION` for
+session settings.
+
 ## Listener exposure
 
 Both listeners default to `0.0.0.0`, which exposes them on every available
@@ -39,7 +50,7 @@ inside an independently authenticated encrypted channel.
 
 ## External access is denied by default
 
-ProxySQL sets DuckDB `enable_external_access=false`, overriding DuckDB's own
+ProxySQL sets `duckdb-enable_external_access=false`, overriding DuckDB's own
 default. Keep it false unless all endpoint users are trusted with filesystem
 capabilities of the ProxySQL operating-system account.
 
@@ -50,13 +61,13 @@ Enabling external access can permit operations such as:
 - attaching other database files;
 - interacting with other external state supported by the DuckDB build.
 
-This setting is independent of `read_only`. A read-only main database does not
+This setting is independent of `duckdb-read_only`. A read-only main database does not
 make arbitrary filesystem reads safe and does not replace the external-access
 gate.
 
-Changing `enable_external_access` in `duckdb_variables` and running LOAD does
-not reconfigure the already-open engine. Restart is required. Do not interpret
-the runtime table alone as proof that the live engine adopted the change.
+Changing `duckdb-enable_external_access` from `true` to `false` applies live.
+The reverse direction is rejected while the database is open and waits for the
+next open. Runtime is read back from DuckDB and reports the effective value.
 
 ## Extension behavior
 
@@ -73,7 +84,7 @@ For a file-backed database:
 - make the ProxySQL service account the owner;
 - avoid world-readable or world-writable permissions;
 - protect backups with the same controls as the live file;
-- do not point `database_path` at a sensitive existing file.
+- do not point `duckdb-database_path` at a sensitive existing file.
 
 The plugin passes the configured path to DuckDB. Operating-system permissions
 are the final boundary for that path.
@@ -81,7 +92,7 @@ are the final boundary for that path.
 ## Resource isolation
 
 DuckDB shares the ProxySQL process. A memory- or CPU-intensive query can affect
-normal proxy duties. Set a conservative `memory_limit`, choose `threads`
+normal proxy duties. Set a conservative `duckdb-memory_limit`, choose `duckdb-threads`
 deliberately, cap connections, and limit which users can reach the plugin.
 
 There is currently no per-query timeout. Network isolation and credential
@@ -93,17 +104,17 @@ The plugin rejects multiple statements in one request, closing a statement
 smuggling path where earlier side effects could be hidden by the final result.
 That is not a substitute for normal SQL-injection defenses.
 
-Use parameterization only with APIs the plugin supports. Because prepared
-statement protocols are not currently supported, do not fall back to unsafe
-string concatenation for untrusted values. Validate and quote data in a trusted
-application layer, or avoid exposing such query construction until an
-appropriate supported interface exists.
+Bind untrusted values as native prepared statement parameters. The DuckDB
+access mode and external-access setting apply to both prepared and ordinary
+SQL. Translated analytical SELECT operations use a private read-only transaction.
+These engine controls do not provide an operating-system sandbox. See the
+[prepared-query restrictions](protocol-compatibility.md#prepared-queries).
 
 ## Operational checklist
 
 - Bind only required interfaces.
 - Use dedicated active users and strong passwords.
-- Keep `enable_external_access=false` by default.
+- Keep `duckdb-enable_external_access=false` by default.
 - Use a dedicated database directory with restrictive permissions.
 - Set memory and connection limits before admitting traffic.
 - Verify backup confidentiality and restore procedures.

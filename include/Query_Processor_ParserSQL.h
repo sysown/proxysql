@@ -48,23 +48,18 @@ struct UserVariableQueryDecision {
 };
 
 /**
- * @brief Computes a query digest using the MySQL-flavour ParserSQL parser.
+ * @brief Initialize digest metadata for the selected ParserSQL integration.
  *
- * Parses the query, normalizes it into digest text (replacing literals with
- * placeholders), and stores both the normalized text and its SpookyHash in
- * `qp->digest_text` / `qp->digest`.
- *
- * Controlled by `mysql-query_processor_parser`.
- *
- * @param qp           Output structure. `digest_text`, `first_comment`, and
- *                      `query_prefix` are set; `digest` receives the 64-bit hash.
- * @param query         Raw SQL query bytes.
- * @param query_length  Length of `query` in bytes.
+ * v3.0 uses ParserSQL's AST emitter for eligible complete statements and the
+ * legacy tokenizer for fallback cases; both use SpookyHash. Its
+ * experimental parser mode does not extract first-comment annotations.
+ * Newer tiers retain legacy-tokenizer digests pending the design in #6508.
+ * The caller owns allocated digest text unless it points at qp->buf.
  */
 void parsersql_digest_init_mysql(SQP_par_t* qp, const char* query, int query_length);
 
 /**
- * @brief Computes a query digest using the PostgreSQL-flavour ParserSQL parser.
+ * @brief PostgreSQL variant of the selected ParserSQL digest integration.
  *
  * Identical to parsersql_digest_init_mysql() but targets PostgreSQL syntax.
  *
@@ -118,10 +113,17 @@ enum PGSQL_QUERY_command parsersql_command_type_pgsql(const char* query, int que
  * Controlled by `mysql-set_parser_algorithm` (value 3).
  *
  * @param query  The SET statement to parse.
+ * @param session_scope_only Require only session assignments (including
+ *               LOCAL). Reject the whole map before scope normalization if any
+ *               target is global, persistent, or a user variable. Used by
+ *               session-variable tracking.
  * @return       Map from normalised variable name to its value(s). Empty map
- *               if the query is not a valid SET statement.
+ *               if the query is not a valid SET statement or is not parsed in
+ *               full (trailing `;` and whitespace are allowed; trailing tokens,
+ *               including a second statement, are not).
  */
-std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(const std::string& query);
+std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
+    const std::string& query, bool session_scope_only = false);
 
 /**
  * @brief Parses a PostgreSQL SET statement into variable-value pairs.
@@ -135,6 +137,46 @@ std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(const 
  *               if the query is not a valid SET statement.
  */
 std::map<std::string, std::vector<std::string>> parsersql_parse_set_pgsql(const std::string& query);
+
+/** What a query does with PostgreSQL's set_config(), as far as the query text shows. */
+enum class PgSetConfigVerdict : uint8_t {
+	NOT_SET_CONFIG, ///< changes no setting
+	TRACK,          ///< the bare call with literal arguments, session-level: follow it
+	LOCAL_ERROR,    ///< PostgreSQL refuses it before it runs: answer with `message`
+	LOCK,           ///< changes, or may change, a setting in a way that cannot be followed
+};
+/** The error of a LOCAL_ERROR verdict; the caller maps it to a SQLSTATE. */
+enum class PgSetConfigError : uint8_t {
+	NONE,
+	UNDEFINED_FUNCTION, ///< 42883: an argument of the wrong type, function lookup fails
+	INVALID_BOOLEAN,    ///< 22P02: is_local is a string that is no boolean
+	NULL_NAME,          ///< 22004: the setting name is NULL
+	EMPTY_NAME,         ///< 42704: the setting name is ''
+};
+struct PgSetConfigCall {
+	bool qualified = false; ///< the call explicitly names pg_catalog
+	PgSetConfigVerdict verdict = PgSetConfigVerdict::NOT_SET_CONFIG;
+	PgSetConfigError error = PgSetConfigError::NONE;
+	std::string message;     ///< LOCAL_ERROR: PostgreSQL's text, verbatim
+	std::string name;        ///< TRACK: setting name, decoded, case as written
+	bool value_null = false; ///< TRACK: the value is NULL (reset to the default)
+	std::string value;       ///< TRACK: value, decoded
+	std::string column;      ///< TRACK: name of the result column
+};
+
+/**
+ * @brief Classifies a PostgreSQL query for set_config() tracking.
+ *
+ * Pure: no session state and no ProxySQL globals, so it can move to the ParserSQL repository
+ * with its tests. Call it only for a query whose digest scan found set_config, pg_settings or
+ * DO: anything ParserSQL does not parse in full is LOCK. Tracked-name lookup, ignored names and
+ * value validation are the caller's.
+ *
+ * @param standard_conforming_strings The client's setting: when off, PostgreSQL reads '\' in
+ *        plain strings as an escape and ParserSQL does not, so every call is LOCK.
+ */
+PgSetConfigCall parsersql_classify_set_config_pgsql(const char* query, size_t len,
+	bool standard_conforming_strings);
 
 UserVariableQueryDecision mysql_user_variable_query_disposition(
 	const char* query, size_t query_length,

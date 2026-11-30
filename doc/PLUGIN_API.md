@@ -41,14 +41,13 @@ startup phase before the database takes precedence).
 
 ### Startup Sequence
 
-ProxySQL uses a **four-phase** plugin lifecycle.  Every phase but Phase B
-is mandatory; Phase B is optional via the `register_schemas` descriptor
-field and only enabled when the plugin declares ABI version 2 or higher.
+ProxySQL uses an ordered six-phase plugin lifecycle. Schema registration is
+optional via the `register_schemas` descriptor field and is enabled only when
+the plugin declares ABI version 2 or higher.
 
-1. **Phase A — load.**  ProxySQL parses `proxysql.cnf` and populates the
-   `plugins` list.  For each plugin path, ProxySQL calls `dlopen()`,
-   resolves the `proxysql_plugin_descriptor_v1` symbol, and validates
-   the descriptor (`abi_version`, `name`, callback pointers).
+1. **Phase A — discover and register CLI.**  ProxySQL parses `proxysql.cnf`,
+   loads and validates each plugin, then invokes `register_cli_options` (ABI
+   6+) before the one definitive command-line parse.
 2. **Phase B — register_schemas (optional, ABI 2+).**  If the
    descriptor wires `register_schemas`, the loader invokes it with a
    `ProxySQL_PluginServices` whose `register_table` /
@@ -61,21 +60,23 @@ field and only enabled when the plugin declares ABI version 2 or higher.
    NOT touch DB handles here.  Plugins that leave `register_schemas`
    null (or that declare ABI 1) skip this phase entirely. Such plugins
    cannot declare persistent `config_db` tables; plugins that do must use
-   ABI 2+ and `register_schemas`. Other setup remains valid in Phase D.
+   ABI 2+ and `register_schemas`. Other setup remains valid in Phase E.
 3. **Phase C — admin materialization.**  The admin module initializes
    and materializes the SQLite schemas collected during Phase B
    (`merge_plugin_tables` + `CREATE TABLE`).  On DDL failure ProxySQL
    aborts startup.
-4. **Phase D — init.**  The plugin's `init()` callback is called,
-   receiving a fully live `ProxySQL_PluginServices` (DB handles now
-   valid). Commands, hooks, runtime callbacks, and non-persistent tables may
+4. **Phase D — early action (ABI 6+).**  After Admin is live, ProxySQL invokes
+   `early_action` once. It may continue normal startup or request a successful
+   or failed process exit (for example after bootstrap).
+5. **Phase E — init.**  The plugin's `init()` callback receives fully live
+   services. Commands, hooks, runtime callbacks, and non-persistent tables may
    be registered here, but `config_db` table registration is rejected because
    disk restoration has already run. Plugins that used Phase B finish their
    context setup here.
-5. **Phase E — start.**  The plugin's `start()` callback is called.
-   The plugin should start its threads, open listener sockets, and
-   load runtime configuration.  After this returns, ProxySQL is ready
-   and the plugin is live.
+6. **Phase F — start.**  The plugin's `start()` callback starts plugin-owned
+   workers and other active resources. After core runtime dependencies exist,
+   ABI-8 plugins also receive `runtime_ready()` immediately before listener
+   validation/start.
 
 ### Shutdown Sequence
 
@@ -105,51 +106,69 @@ All types are defined in `include/ProxySQL_Plugin.h`:
 ```cpp
 struct ProxySQL_PluginDescriptor {
     const char *name;                         // Human-readable plugin name
-    uint32_t abi_version;                     // Always PROXYSQL_PLUGIN_ABI_VERSION
+    uint32_t abi_version;                     // PROXYSQL_PLUGIN_ABI_VERSION (currently 16)
     proxysql_plugin_init_cb init;             // bool (*)(ProxySQL_PluginServices *)
     proxysql_plugin_start_cb start;           // bool (*)()
     proxysql_plugin_stop_cb stop;             // bool (*)()
     proxysql_plugin_status_json_cb status_json;  // const char *(*)()
     proxysql_plugin_register_schemas_cb register_schemas; // ABI 2+, optional
+    proxysql_plugin_register_cli_options_cb register_cli_options; // ABI 6+, optional
+    proxysql_plugin_early_action_cb early_action; // ABI 6+, optional
+    proxysql_plugin_runtime_ready_cb runtime_ready; // ABI 8+, optional
 };
 ```
 
 | Field              | Type          | Description                                               |
 |--------------------|---------------|-----------------------------------------------------------|
 | `name`             | `const char*` | Plugin identifier, used in logging.                        |
-| `abi_version`      | `uint32_t`    | Set from `PROXYSQL_PLUGIN_ABI_VERSION`. Layout `1` is the pre-chassis descriptor; `2` adds `register_schemas`; `3` adds `register_runtime_view`; `4` appends `db_kind` to runtime views; `5` appends optional Admin-mutex handoff callbacks to `ProxySQL_PluginCommandContext`. The loader accepts layout versions `[1, 5]` only when the plugin's DEBUG tag exactly matches the core. |
-| `init`             | callback      | Phase D — called with live services; register commands/hooks and finish context setup here. Persistent `config_db` tables must have been declared through `register_schemas` in Phase B. |
-| `start`            | callback      | Phase E — start threads, open sockets, load config.        |
+| `abi_version`      | `uint32_t`    | Set from `PROXYSQL_PLUGIN_ABI_VERSION`. An ABI-16 core accepts generic plugin layouts 1–10, 13, and 16. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15 are rejected because their by-value discovery payload is incompatible with ABI 16. The plugin's DEBUG tag must also match the core. See the ABI reference for the per-version matrix. |
+| `init`             | callback      | Phase E — called with live services; register commands, hooks, and non-persistent tables here. Persistent `config_db` tables must have been declared through `register_schemas` in Phase B. |
+| `start`            | callback      | Phase F — start threads, open sockets, load config.        |
 | `stop`             | callback      | Called on shutdown.  Pairs with `init`, not `start`: if `init` returned true and `start` later failed, `stop` is still called so the plugin can release resources it allocated in `init`. |
 | `status_json`      | callback      | Return a static JSON string describing plugin status.      |
 | `register_schemas` | callback      | Phase B (ABI 2+).  Optional; leave null to skip Phase B entirely.  Services passed here have `register_table` / `register_command` / `register_command_alias` / `register_runtime_view` LIVE but DB-handle getters returning `nullptr`. |
+| `register_cli_options` | callback | ABI 6+. Registers options before the one definitive core parse. |
+| `early_action` | callback | ABI 6+. Runs once after Admin is live and may continue startup or request process exit. |
+| `runtime_ready` | callback | ABI 8+. Runs after core runtime dependencies exist and before listener validation. |
 
-All callbacks return `bool` (except `status_json` which returns `const char*`).
-Return `true` on success, `false` on failure. A `false` return from
-`register_schemas`, `init`, or `start` causes ProxySQL to exit.
+Lifecycle and registration callbacks return `bool` (except `status_json`,
+which returns `const char*`). `early_action` instead returns
+`ProxySQL_PluginEarlyActionResult`: `continue_startup`, `exit_success`, or
+`exit_failure`. Return `true` on success and `false` on failure from boolean
+callbacks. A `false` return from `register_schemas`, `init`, or `start` causes
+ProxySQL to exit.
 
 #### ABI version
 
 `include/ProxySQL_Plugin.h` exposes a layout version and a build-mode tag:
 
-- `PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION` is currently `5`.
+- `PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION` is currently `16`.
 - `PROXYSQL_PLUGIN_ABI_DEBUG_BIT` is bit 30. It is set when the plugin is
   compiled with `-DDEBUG` and clear otherwise.
 - `PROXYSQL_PLUGIN_ABI_VERSION` combines those values. Its raw value is
-  therefore `5` in a release build and `0x40000005` in a DEBUG build.
+therefore `16` in a release build and `0x40000010` in a DEBUG build.
 
 Plugins MUST assign `abi_version` from `PROXYSQL_PLUGIN_ABI_VERSION` rather
 than hard-coding either raw value. The loader first requires the DEBUG bit to
 match the running core exactly, because DEBUG-only fields change core object
-layouts. It then masks that bit and checks that the layout portion is in the
-supported `[1, 5]` range. A release plugin cannot load into a DEBUG core, or
-vice versa, even when both use layout version 5.
+layouts. It then masks that bit. An ABI-16 core accepts generic plugin layouts
+1–10, 13, and 16. Layouts 11 and 12 are reserved and rejected. Layouts 14 and
+15 are rejected because their by-value discovery payload is incompatible with
+ABI 16. A release plugin cannot load into a DEBUG core, or
+vice versa, even when both use layout version 16.
+
+The plugin named `aws` requires layout 16 or newer. Pre-integration AWS
+binaries used conflicting layouts 10, 11, and 12, and ABI-14/15 builds use an
+incompatible discovery payload. They must be rebuilt.
+Upstream ABI-10 plugins retain their original `with_admin_db_lock` offset;
+AWS services are appended at ABI 13 and discovery services at ABI 14.
 
 Pre-chassis builds do not expose this API. Their legacy six-field descriptor
-uses `abi_version = 1`. All chassis changes since layout 2 have been tail
-additions or changes to tail-extensible callback payloads, so older plugins
-retain the prefix they were compiled against. See `ProxySQL_Plugin.h` for the
-exact rules.
+uses `abi_version = 1`. Accepted layouts through ABI 13 (1–10 and 13) remain
+prefix-compatible.
+ABI 16 intentionally rejects ABI 14 and 15 because their by-value discovery
+payload cannot be converted safely through the unversioned callback. See
+`ProxySQL_Plugin.h` for the exact rules.
 
 ### The Entry Point
 
@@ -181,8 +200,218 @@ struct ProxySQL_PluginServices {
     proxysql_plugin_register_command_alias_cb register_command_alias;
     // ABI 3 tail extension:
     proxysql_plugin_register_runtime_view_cb register_runtime_view;
+    // ABI 7 tail extension:
+    ProxySQL_PluginSecretResult (*put_secret)(...);
+    ProxySQL_PluginSecretResult (*get_secret)(...);
+    ProxySQL_PluginSecretResult (*erase_secret)(...);
+    // ABI 8 tail extensions:
+    bool (*set_listener_gate)(const ProxySQL_PluginListenerGate&);
+    ProxySQL_PluginMysqlConfigResult (*apply_mysql_config)(
+        const ProxySQL_PluginMysqlConfigPlan&);
+    // ABI 9 tail extension:
+    ProxySQL_PluginMysqlConfigResult (*apply_mysql_config_v2)(
+        const ProxySQL_PluginMysqlConfigPlanV2&);
+    // ABI 10 tail:
+    bool (*with_admin_db_lock)(bool (*body)(void* opaque), void* opaque);
+    // ABI 13 tail extensions (AWS integration):
+    // live only while init() is running:
+    proxysql_plugin_install_aws_iam_token_source_cb install_aws_iam_token_source;
+    proxysql_plugin_get_aws_iam_limits_cb get_aws_iam_limits;
+    proxysql_plugin_install_aws_metadata_provider_cb install_aws_metadata_provider;
+    // live during register_schemas() and init():
+    proxysql_plugin_refresh_mysql_aws_locality_stats_cb refresh_mysql_aws_locality_stats;
+    // live only while init() is running:
+    proxysql_plugin_uninstall_aws_iam_token_source_cb uninstall_aws_iam_token_source;
+    // ABI 14 tail extensions (provider-neutral server discovery):
+    // reserved: server modules are no longer supported; always returns false
+    proxysql_plugin_register_server_module_cb register_server_module;
+    proxysql_plugin_install_server_discovery_controller_cb install_server_discovery_controller;
+    proxysql_plugin_uninstall_server_discovery_controller_cb uninstall_server_discovery_controller;
+    proxysql_plugin_post_server_desired_set_cb post_server_desired_set;
 };
 ```
+
+#### Managed configuration (ABI 15)
+
+ABI 15 introduced the management-provider descriptor accessor and the configuration
+lock/database/runtime callbacks declared in `ProxySQL_Plugin.h`. The complete
+ABI-14 service prefix remains unchanged. Core reads the descriptor accessor only
+for compatible layouts that include this tail; the separate
+`ProxySQL_ManagedConfigurationServiceV1` contract stays at version 1. This is
+layout history, not a statement that ABI-15 binaries can load into an ABI-16
+core. Rebuild both plugins against the matching core headers and DEBUG setting.
+
+Managed configuration does not include listener addresses or ports. Listener
+configuration remains part of ordinary ProxySQL startup configuration; the
+management adapter does not rebind, stage, persist, or restart listeners.
+
+#### Typed server-discovery claims (ABI 16)
+
+ABI 16 changes the server-discovery payload shared by a discovery controller
+and core. `ProxySQL_ServerHostgroupClaim` now contains a typed native role
+monitor configuration. Core materializes that claim in the corresponding
+native topology table. The plugin owns endpoint inventory and attributes; the
+native monitor owns writer/reader placement, failover, lag, health, and
+shunning.
+
+`ProxySQL_ServerRow` no longer contains `topology_role_epoch` or
+`force_topology_role`. For an existing endpoint in a monitored pair, a desired
+set updates inventory attributes but preserves the native monitor's current
+hostgroup placement. The desired set supplies initial placement for a new
+endpoint. A claim with monitor kind `none` leaves placement under plugin
+control. In both cases, core preserves the effective runtime status of an
+existing endpoint. The desired row status initializes only a new endpoint.
+A runtime row in `OFFLINE_HARD` belongs to a server being removed (it lingers
+until its used connections end) and counts as absent: its status and placement
+are not preserved, and it is not kept in other claims. An endpoint live only
+as `OFFLINE_HARD` takes the desired row and status.
+
+An installed discovery controller with active claims owns the complete runtime
+server inventory for its protocol. A desired set replaces its selected claimed
+pair, preserves rows in other active claims, and removes runtime rows outside
+all active claims. This convergence changes runtime only; it does not remove
+rows from Admin MEMORY or disk.
+
+A server reload follows the same ownership rule from the other side.
+`LOAD MYSQL|PGSQL SERVERS TO RUNTIME`, a plugin configuration publication and
+a Cluster pull keep the live runtime rows of hostgroups held by active claims
+(except `OFFLINE_HARD` rows) and ignore configuration or peer rows in those
+hostgroups. Kept servers are not re-created, their status and connection pools
+survive, and the controller does not need to republish them. Hostgroups
+outside every claim are still replaced by the reload. If keeping the live rows
+fails, the change is rolled back, the error is logged and the reload replaces
+the claimed hostgroups as it does for unclaimed ones.
+
+The reload never rejects ignored rows (#6448). For each claimed hostgroup
+with at least one ignored row it logs one warning with two counts, naming the
+rows "configured" (Admin LOAD, managed install, plugin publication) or "peer"
+(Cluster pull): servers that are not live, and live servers whose weight,
+compression, max_connections, max_replication_lag, use_ssl, max_latency_ms,
+comment, `gtid_port` (MySQL) or `OFFLINE_SOFT` / `OFFLINE_HARD` status differ.
+A claimed hostgroup without ignored rows logs nothing. Such operator edits, for example
+`UPDATE mysql_servers SET status='OFFLINE_SOFT'` followed by `LOAD`, have no
+effect on a claimed hostgroup; ONLINE/SHUNNED differences belong to the
+monitors and are not counted.
+
+The reload of a managed discovery install keeps only the claims that the
+install leaves unchanged: same hostgroups (including the blue/green pair),
+role monitor kind, `writer_is_also_reader`, and for Aurora claims
+`domain_name` and `aurora_port`. Fields of another monitor kind are ignored,
+as claim validation ignores them. A removed or changed claim keeps nothing; a change of monitor
+tuning alone keeps the rows. Releasing the claims keeps nothing. Core cannot
+see that an unchanged claim now points at another database cluster: a
+controller that re-targets the same hostgroups must release or change the claim
+in a separate install, or accept that the old servers stay until its next
+desired set replaces them.
+
+The runtime snapshot published to the controller still carries the
+configuration rows only; the live rows are not exposed through the plugin
+service table. It is the accepted configuration/policy projection, not a live
+health or inventory view: a deliberate configuration-only snapshot may differ
+from the effective Hostgroups Manager retained managed inventory.
+
+A save from runtime into Admin MEMORY follows the same rule: discovered
+servers are runtime state, never configuration. `SAVE MYSQL|PGSQL SERVERS FROM
+RUNTIME` and the save that follows a Cluster v1 or v2 pull (with
+`cluster_mysql_servers_save_to_disk` / `cluster_pgsql_servers_save_to_disk`)
+leave the `mysql_servers` / `pgsql_servers` rows of hostgroups held by the
+active manager's claims, or by a retiring manager's claims until its
+controllers release them, as they are, and save the runtime rows of every
+other hostgroup. A SAVE in the retirement window therefore preserves those
+rows, while a reload in that same window keeps nothing. After a
+v1 pull those hostgroups keep the node's own rows; after a v2 pull they keep the
+peer's configuration rows, which the pull wrote before loading. The
+`runtime_mysql_servers` / `runtime_pgsql_servers` tables still show the live
+rows. The scoped save of a desired set with `memory` or `memory_and_disk`
+persistence is a separate path and still writes the rows it materializes.
+
+Limits of this rule:
+
+- Cluster: a node that installs a ready-made runtime resultset (Cluster v1 and
+  v2 pulls, plugin configuration publication and restore) still stores and
+  serves that resultset to its peers, with its checksum, although its runtime
+  differs in claimed hostgroups. A peer without an active claim that pulls from
+  it installs those rows, which are the source rows of that pull, not the live
+  rows of the node it pulls from. The served rows are not rebuilt from the live
+  table on purpose: a pulling peer installs them only if they hash to the
+  advertised checksum, and changing that checksum restarts the epoch-driven
+  pulls between nodes whose claimed rows differ.
+- Startup: the boot-time load runs before plugins start, so it installs the
+  saved configuration rows, as before. A controller that restarts while
+  discovery fails therefore serves the saved rows of its hostgroups, if any;
+  with runtime-only discovery they stay empty until the first desired set, as
+  before this rule.
+- Manager retirement: the active manager is unpublished before its controllers
+  release their claims. A reload in that window keeps nothing, which the
+  release that follows would also do.
+
+These structures changed layout, so core accepts server-discovery controller
+registration only from ABI-16 plugins. Build the controller and core from
+matching headers and with the same DEBUG setting.
+
+#### `apply_mysql_config_v2` (ABI 9)
+
+ABI 9 preserves the complete ABI-8 `ProxySQL_PluginMysqlConfigPlan` and rule
+row. `ProxySQL_PluginMysqlConfigPlanV2` embeds that base plan and adds a
+separate array of `{rule_id, attributes}` rows. Attributes must be JSON objects
+and every ID must refer to one base-plan rule.
+
+The callback is synchronous: the plugin owns the plan arrays and strings only
+until the call returns. Core copies and validates them before taking locks, then
+publishes storage and live MySQL state as one generation. Validation failure,
+runtime failure, or transaction failure leaves the previous generation active.
+Interfaces are the exception to live publication: they are merged into
+`mysql-interfaces` in main and disk, but core never opens or closes MySQL
+listeners at runtime. They take effect at the next startup, and core logs a
+warning when the staged value differs from the active listeners.
+Phase B provides a rejecting stub. ABI-8 plugins continue using the unchanged
+V1 callback; ABI-9 plugins that require attributes should fail closed rather
+than falling back and losing behavior.
+
+The publisher takes Admin's global SQL mutex before its own locks. Do not call
+it from an Admin command handler while that mutex is held. Release it first
+through `ProxySQL_PluginCommandContext::release_admin_mutex`, as
+`MYSQL ROUTER RECONCILE` does.
+
+#### `with_admin_db_lock` (ABI 10)
+
+`get_admindb()` and `get_statsdb()` return the same SQLite connections Admin
+sessions use, and SQLite transaction state belongs to the connection. A plugin
+thread that runs `BEGIN ... COMMIT` on those handles must run it inside
+`with_admin_db_lock(body, opaque)`. The service holds Admin's global SQL mutex
+while `body(opaque)` runs and returns its result. Otherwise the plugin's
+transaction can absorb or roll back statements from a concurrent Admin session.
+The callback must not throw, and it must not be called while the mutex is
+already held, for example from an Admin command that has not released it.
+Phase B provides a stub that returns false.
+
+#### AWS integration services (ABI 13)
+
+`install_aws_iam_token_source` allows an optional external provider to supply
+IAM database-authentication tokens. The provider passes a newly allocated
+source, a destroy callback, and an extra `dlopen()` handle. Core retains that
+handle until all session leases drain, then destroys the source and closes the
+module. A plugin must not call this callback outside `init()` or retain the
+service pointer after initialization. Without an installed provider, IAM
+authentication remains available as a policy but fails closed.
+
+`install_aws_metadata_provider` installs an optional external asynchronous
+metadata provider for MySQL locality selection. Core owns the retained lease
+registry: new leases are rejected during shutdown, active manager/callback
+leases drain, the provider's `shutdown()` and destroy callback run, and the
+extra module handle closes last. Without an installed provider, locality uses
+configured weights and reports the fixed `provider_unavailable` category.
+
+`refresh_mysql_aws_locality_stats` projects the current MySQL-owned immutable
+locality snapshot into a schema supplied by the calling plugin. It performs no
+provider or network I/O and is live during `register_schemas()` so an external
+provider can register its stats table and runtime-view callback together.
+Public core deliberately registers no locality table on its own.
+
+`uninstall_aws_iam_token_source` lets the same plugin roll back its IAM source
+when a later initialization step fails. It rejects a null or different source,
+stops new leases, drains active leases, destroys the source, and releases the
+retained module handle before returning.
 
 ### Service Callbacks
 
@@ -323,7 +552,7 @@ already registered (by this or another plugin) or if `refresh` is
 `nullptr`.
 
 `register_runtime_view` is live both during `register_schemas` (Phase B)
-and `init` (Phase D). Plugins typically register views alongside the
+and `init` (Phase E). Plugins typically register views alongside the
 editable tables they project. See the separation-of-duties contract
 under [Admin Integration Patterns](#admin-integration-patterns) below
 for why this exists.
@@ -565,9 +794,11 @@ void register_stats_table(ProxySQL_PluginServices& services,
 - **No dependency resolution**: Plugins are loaded in the order listed in
   `proxysql.cnf`. If one plugin depends on another, the dependency must be
   listed first.
-- **ABI compatibility**: The current core accepts layout versions `[1, 5]`
-  after masking `PROXYSQL_PLUGIN_ABI_DEBUG_BIT`, and separately requires that
-  DEBUG bit to exactly match the core. Newly built plugins must set
+- **ABI compatibility**: An ABI-16 core accepts generic plugin layouts 1–10,
+  13, and 16. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15
+  are rejected because their by-value discovery payload is incompatible with
+  ABI 16. The core also requires the `PROXYSQL_PLUGIN_ABI_DEBUG_BIT` setting to
+  match exactly. Newly built plugins must set
   `abi_version = PROXYSQL_PLUGIN_ABI_VERSION`.
 - **Compiler coupling**: Plugins must match the ProxySQL core's C++ compiler
   and standard library due to `std::string` in `ProxySQL_PluginCommandResult`.

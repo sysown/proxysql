@@ -142,6 +142,7 @@ ProxySQL_GlobalVariables::~ProxySQL_GlobalVariables() {
 	checksums_values.pgsql_servers.in_shutdown = true;
 	checksums_values.pgsql_users.in_shutdown = true;
 	checksums_values.pgsql_variables.in_shutdown = true;
+	#ifndef PROXYSQL40
 	if (global.gr_bootstrap_uri) {
 		free(global.gr_bootstrap_uri);
 		global.gr_bootstrap_uri = nullptr;
@@ -194,6 +195,7 @@ ProxySQL_GlobalVariables::~ProxySQL_GlobalVariables() {
 		free(global.gr_bootstrap_ssl_mode);
 		global.gr_bootstrap_ssl_mode = nullptr;
 	}
+	#endif /* !PROXYSQL40 */
 	if (global.tls_cert_file) {
 		free(global.tls_cert_file);
 		global.tls_cert_file = nullptr;
@@ -235,6 +237,10 @@ ProxySQL_GlobalVariables::ProxySQL_GlobalVariables() :
 	global.foreground=false;
 	global.my_monitor=true;
 	global.pg_monitor=true;
+	mysql_workers=true;
+	pgsql_workers=true;
+	mysql_admin=true;
+	pgsql_admin=true;
 #ifdef IDLE_THREADS
 	global.idle_threads=false;
 #endif /* IDLE_THREADS */
@@ -267,6 +273,7 @@ ProxySQL_GlobalVariables::ProxySQL_GlobalVariables() :
 #ifdef PROXYSQLCLICKHOUSE
 	global.clickhouse_server=false;
 #endif /* PROXYSQLCLICKHOUSE */
+	#ifndef PROXYSQL40
 	global.gr_bootstrap_mode = 0;
 	global.gr_bootstrap_uri = nullptr;
 	global.gr_bootstrap_account = nullptr;
@@ -285,6 +292,7 @@ ProxySQL_GlobalVariables::ProxySQL_GlobalVariables() :
 	global.gr_bootstrap_ssl_crlpath = nullptr;
 	global.gr_bootstrap_ssl_key = nullptr;
 	global.gr_bootstrap_ssl_mode = nullptr;
+	#endif /* !PROXYSQL40 */
 	global.ssl_keylog_enabled = false;
 	global.tls_load_count = 0;
 	global.tls_last_load_timestamp = 0;
@@ -308,6 +316,12 @@ ProxySQL_GlobalVariables::ProxySQL_GlobalVariables() :
 #endif /* DEBUG */
 	opt->add((const char *)"",0,0,0,(const char *)"Starts only the admin service",(const char *)"-n",(const char *)"--no-start");
 	opt->add((const char *)"",0,0,0,(const char *)"Do not start Monitor Module",(const char *)"-M",(const char *)"--no-monitor");
+	opt->add("",0,1,0,"Enable component at startup (true/false or 1/0)","--mysql-workers");
+	opt->add("",0,1,0,"Enable component at startup (true/false or 1/0)","--pgsql-workers");
+	opt->add("",0,1,0,"Enable component at startup (true/false or 1/0)","--mysql-admin");
+	opt->add("",0,1,0,"Enable component at startup (true/false or 1/0)","--pgsql-admin");
+	opt->add("",0,1,0,"Enable component at startup (true/false or 1/0)","--mysql-monitor");
+	opt->add("",0,1,0,"Enable component at startup (true/false or 1/0)","--pgsql-monitor");
 	opt->add((const char *)"",0,0,0,(const char *)"Run in foreground",(const char *)"-f",(const char *)"--foreground");
 #ifdef SO_REUSEPORT
 	opt->add((const char *)"",0,0,0,(const char *)"Use SO_REUSEPORT",(const char *)"-r",(const char *)"--reuseport");
@@ -326,10 +340,13 @@ ProxySQL_GlobalVariables::ProxySQL_GlobalVariables() :
 	opt->add((const char *)"",0,0,0,(const char *)"Do not check for the latest version of ProxySQL",(const char *)"--no-version-check");
 #ifdef PROXYSQL40
 	opt->add((const char *)"",0,0,0,(const char *)"Bypass plugin chassis: do not load any plugin .so listed in the config file. Useful as a kill switch when a plugin misbehaves.",(const char *)"--no-plugins");
+	opt->add((const char *)"",0,1,0,(const char *)"Directory containing named ProxySQL plugin modules",(const char *)"--plugin-dir");
+	opt->add((const char *)"",0,1,0,(const char *)"Load a named plugin or an explicit absolute .so path; may be repeated",(const char *)"--load-plugin");
 #endif /* PROXYSQL40 */
 	opt->add((const char *)"",0,1,0,(const char *)"Administration Unix Socket",(const char *)"-S",(const char *)"--admin-socket");
 
 	opt->add((const char *)"",0,0,0,(const char *)"Enable SQLite3 Server",(const char *)"--sqlite3-server");
+	#ifndef PROXYSQL40
 	// Bootstrap General options
 	opt->add((const char *)"",0,1,0,(const char *)"Start ProxySQL in Group Replication bootstrap mode."
 		" An URI needs to be specified for creating a connection to the bootstrap server, if no URI is provided,"
@@ -358,6 +375,7 @@ ProxySQL_GlobalVariables::ProxySQL_GlobalVariables() :
 	// TODO: Complete information about this mode and it's relation with 'ssl-ca'. E.g: For 'VERIFY_CA' mode,
 	// MariaDB connector related options. Not direct option 'MYSQL_OPT_SSL_MODE'.
 	opt->add((const char *)"",0,1,0,(const char *)"SSL connection mode for using during bootstrap during normal operation with the backend servers. Only PREFERRED, and DISABLED are supported.",(const char *)"--ssl-mode");
+	#endif /* !PROXYSQL40 */
 #ifdef PROXYSQLCLICKHOUSE
 	opt->add((const char *)"",0,0,0,(const char *)"Enable ClickHouse Server",(const char *)"--clickhouse-server");
 #endif /* PROXYSQLCLICKHOUSE */
@@ -375,7 +393,30 @@ void ProxySQL_GlobalVariables::install_signal_handler() {
 }
 
 void ProxySQL_GlobalVariables::parse(int argc, const char * argv[]) {
-	opt->parse(argc, argv);
+	// ezOptionParser only recognizes separate option/value arguments. Accept
+	// --component=value too, so an explicit disable is never silently ignored.
+	std::vector<std::string> normalized;
+	for (int i = 0; i < argc; ++i) {
+		const std::string argument(argv[i]);
+		const auto separator = argument.find('=');
+		bool component_option = false;
+		if (separator != std::string::npos) {
+			const std::string option = argument.substr(0, separator);
+			for (const char* name : { "--mysql-workers", "--pgsql-workers",
+				"--mysql-admin", "--pgsql-admin", "--mysql-monitor", "--pgsql-monitor" }) {
+				if (option == name) component_option = true;
+			}
+		}
+		if (component_option) {
+			normalized.push_back(argument.substr(0, separator));
+			normalized.push_back(argument.substr(separator + 1));
+		} else {
+			normalized.push_back(argument);
+		}
+	}
+	std::vector<const char*> arguments;
+	for (const auto& argument : normalized) arguments.push_back(argument.c_str());
+	opt->parse(static_cast<int>(arguments.size()), arguments.data());
 };
 
 void update_string_var_if_set(char** cur_val, ez::ezOptionParser* opt, const char* cmd_opt) {
@@ -490,6 +531,7 @@ void ProxySQL_GlobalVariables::process_opts_pre() {
 	}
 #endif /* PROXYSQLCLICKHOUSE */
 
+	#ifndef PROXYSQL40
 	update_string_var_if_set(&global.gr_bootstrap_uri, opt, "--bootstrap");
 	global.gr_bootstrap_mode = opt->isSet("--bootstrap");
 	update_ulong_var_if_set(global.gr_bootstrap_conf_base_port, opt, "--conf-base-port");
@@ -508,6 +550,7 @@ void ProxySQL_GlobalVariables::process_opts_pre() {
 	update_string_var_if_set(&global.gr_bootstrap_ssl_crlpath, opt, "--ssl-crlpath");
 	update_string_var_if_set(&global.gr_bootstrap_ssl_key, opt, "--ssl-key");
 	update_string_var_if_set(&global.gr_bootstrap_ssl_mode, opt, "--ssl-mode");
+	#endif /* !PROXYSQL40 */
 
 	config_file = GloVars.__cmd_proxysql_config_file;
 	if (!config_file) {
@@ -556,6 +599,38 @@ void ProxySQL_GlobalVariables::process_opts_post() {
 		global.my_monitor=false;
 		global.pg_monitor=false;
 	}
+
+	// Config was read first. Explicit component switches override it and -M.
+	auto startup_permission = [this](const char* option, bool& enabled) {
+		if (!opt->isSet(option)) return;
+		auto invalid_value = [option]() {
+			proxy_error("Invalid value for %s: expected true, false, 1 or 0\n", option);
+			exit(EXIT_FAILURE);
+		};
+		auto* group = opt->get(option);
+		std::vector<std::vector<std::string>> occurrences;
+		group->getMultiStrings(occurrences);
+		// parseIndex also records a final switch with no argument, which
+		// ezOptionParser otherwise omits from its parsed value collection.
+		if (occurrences.size() != group->parseIndex.size()) invalid_value();
+		for (const auto& values : occurrences) {
+			if (values.size() != 1) invalid_value();
+			const std::string& value = values.front();
+			if (value == "true" || value == "1") {
+				enabled = true;
+			} else if (value == "false" || value == "0") {
+				enabled = false;
+			} else {
+				invalid_value();
+			}
+		}
+	};
+	startup_permission("--mysql-workers", mysql_workers);
+	startup_permission("--pgsql-workers", pgsql_workers);
+	startup_permission("--mysql-admin", mysql_admin);
+	startup_permission("--pgsql-admin", pgsql_admin);
+	startup_permission("--mysql-monitor", global.my_monitor);
+	startup_permission("--pgsql-monitor", global.pg_monitor);
 
 #ifdef SO_REUSEPORT
 	{

@@ -22,6 +22,41 @@ related dialect-aware parsing paths.
 the tarball (renaming `ParserSQL-*` → `parsersql-*` for case-insensitive
 filesystem friendliness) and runs `make lib` inside it.
 
+## Local patches
+
+`utf8-identifiers.patch` adds validated UTF-8 identifier tokenization and
+regression tests to ParserSQL 1.1.1, and makes PostgreSQL integer parsing treat
+an adjacent non-ASCII byte as trailing junk (`FETCH 1é` stays invalid). The
+dependency recipe applies it before building; the upstream release tarball
+remains unchanged. This fixes non-ASCII identifiers in MCP read-only validation
+without suppressing lexer errors.
+
+`mysql-analytical-ast.patch` is applied after the UTF-8 patch and carries the
+MySQL analytical AST and SQL provenance changes from [draft PR #72](https://github.com/ProxySQL/ParserSQL/pull/72), based on upstream commit
+`c7adfcb1d578f3121f876bebf2ee5b4978cbf7af` and ending at
+`71dca32cd26ae2e7512ab00788cf944b49788205`, plus a local expression/query
+recursion guard and regression tests for MySQL and PostgreSQL. The guard defaults
+to a hard ceiling of 128 active expression/query parser entries; callers may
+choose a lower `ParserConfig.max_parse_depth`. This bounds those recursive
+paths, not every unrelated DDL grammar. Its tokenizer test hunk is
+adapted to coexist with the UTF-8 patch. This local patch workflow is authorized
+while the changes are developed upstream; track further parser changes here
+and submit the upstream PR at the end of the work. The vendored archive remains
+the original 1.1.1 release.
+
+Upstream correspondence: the 1.1.1 archive equals upstream `c7adfcb`. Applying
+`utf8-identifiers.patch` and then `mysql-analytical-ast.patch` yields a tree
+that is byte-identical to branch `fix/mysql-analytical-ast-admission` of
+[PR #72](https://github.com/ProxySQL/ParserSQL/pull/72) at
+`7018f12fab540bb3e3489ebc4dd5c31756904a2f` (commits `24bae10`, `71dca32`,
+`42612d4` recursion bound, `7018f12` UTF-8) for every tracked file. The branch
+head `edb64ee` adds only regenerated upstream PostgreSQL-compatibility baselines
+(`tests/pg_compat/*.jsonl`, `docs/compatibility/postgresql-18.md`) that this
+vendored build does not carry. When that PR is released, bump the
+archive and delete both patches and their `deps/Makefile` entries. Any new
+parser change must be made in that PR first and then regenerated here, then
+re-verified with the same byte comparison.
+
 ## Upstream
 
 - Repository: **https://github.com/ProxySQL/ParserSQL**
@@ -45,8 +80,10 @@ rm parsersql && ln -s parsersql-X.Y.Z parsersql
 ```
 
 The Makefile auto-detects the version via `parsersql-*.tar.gz` and
-`ParserSQL-*/` glob patterns, so no Makefile change is required for
-a routine bump.
+`ParserSQL-*/` glob patterns. Revalidate and, if needed, rebase both local patches against the new release
+and run their regression tests before rebuilding. Once upstream includes each
+change, remove its patch and its application and dependency from `deps/Makefile`
+instead of applying it again.
 
 ## Working on the parser: fix it upstream, don't work around it
 
@@ -107,6 +144,36 @@ Reasons:
 
 Significant audits / bumps:
 
+- **v1.1.1 (2026-10-11)** — Correctness release for `SET ... TRANSACTION`
+  and several PostgreSQL `SET` forms. MySQL `SET [GLOBAL|SESSION|LOCAL|
+  PERSIST|PERSIST_ONLY] TRANSACTION` keeps its scope in the AST and digest,
+  every characteristic is a canonical `NODE_TRANSACTION_OPTION`, and
+  whitespace/comments/keyword case are normalized. PG `SET SESSION
+  CHARACTERISTICS AS TRANSACTION` is marked with
+  `FLAG_SET_TRANSACTION_CHARACTERISTICS`. SET statements that mix
+  `TRANSACTION` with other items are rejected. PG `SET ROLE`, `SET SESSION
+  AUTHORIZATION`, `SET CONSTRAINTS` and multi-value `search_path` digests
+  are now emitted in full (they were `SET ` / first value only).
+  ([Release notes](https://github.com/ProxySQL/ParserSQL/releases/tag/v1.1.1),
+  [PR #71](https://github.com/ProxySQL/ParserSQL/pull/71))
+  The archive is generated with the command above from upstream commit
+  `c7adfcb1d578f3121f876bebf2ee5b4978cbf7af`, with SHA-256
+  `3c4f4916c38d89ad9ea584e6f6ba7caaf38d0daba8b3053cd088f98bb572fe38`.
+- **v1.1.0 (2026-10-10)** — Expands native PostgreSQL and MySQL grammar,
+  including structured transaction starts, table DDL and query sources;
+  adds AST traversal, cloning, replacement and parameterization APIs; and
+  improves large IN-list parsing. Also preserves source spans during
+  canonicalization and rejects expression-valued PostgreSQL generic SET
+  assignments, including malformed `search_path` values.
+  ([Release notes](https://github.com/ProxySQL/ParserSQL/releases/tag/v1.1.0),
+  [SET regression fix](https://github.com/ProxySQL/ParserSQL/pull/70))
+  The archive is generated with the command above from upstream commit
+  `a123f6e94dff79f0823909401cc7a3ef4eff9e56`, with SHA-256
+  `2d14704f15f94ce707e6349e77a1f34dc99349c83831d7038dc4adda3ca29c66`.
+  AST-based digest text/hashes can change as emission and grammar improve;
+  consumers should review persisted digest-based rules when upgrading.
+  Parsing support does not imply query-engine execution support or complete
+  PostgreSQL/MySQL grammar coverage.
 - **v1.0.11 (2026-08-12)** — Adds lossless literal and user-variable AST
   nodes, full-input coverage for MySQL parsing, and user-variable usage
   classification. ProxySQL's typed SET adapter can therefore preserve exact

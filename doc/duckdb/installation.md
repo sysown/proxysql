@@ -8,9 +8,21 @@ The DuckDB plugin requires the ProxySQL v4.0 Plugin Chassis build tier:
 PROXYSQL40=1
 ```
 
-The current vendored engine is DuckDB 1.4.5. Its source archive is stored with
-Git LFS, so a source build also requires Git LFS and the usual ProxySQL C/C++
-build toolchain.
+The current vendored engine is DuckDB 2.0.0. Its source archive is vendored
+directly in git, so a source build only needs the usual ProxySQL C/C++
+build toolchain (C++17), CMake 3.14 or newer, and XZ-capable tar (GNU tar
+needs `xz` / `xz-utils`).
+
+DuckDB 2.0 creates new persistent database files in a format that DuckDB 1.x
+cannot read. Existing 1.x files keep their storage format when opened by 2.0.
+Back up database files before upgrading. For a rollback, restore the backup or
+export/import into a file explicitly created with an older `STORAGE_VERSION`;
+replacing the plugin alone does not downgrade a 2.0 database. See
+[storage compatibility](https://duckdb.org/docs/2.0/internals/storage).
+
+DuckDB 2.0 also switches to the PEG SQL parser and disables single-arrow lambda
+syntax by default. Test application SQL before upgrading; use `lambda x: ...`
+for lambdas. External DuckDB extensions require matching 2.0 builds.
 
 The plugin must be compiled with the same build mode as the ProxySQL core. In
 particular, a DEBUG plugin cannot load into a release core, and a release
@@ -19,11 +31,9 @@ plugin initialization.
 
 ## Source installation
 
-Fetch and verify the vendored source:
+Verify the vendored source:
 
 ```bash
-git lfs install
-git lfs pull --include="deps/duckdb/duckdb-1.4.5.tar.gz"
 deps/duckdb/verify-source.bash
 ```
 
@@ -93,7 +103,7 @@ configuration to disk, and restart. See the
 [five-minute tutorial](quickstart.md#6-make-the-database-persistent).
 
 Do not grant broader filesystem permissions merely to make DuckDB open a path.
-Use a dedicated directory and keep `enable_external_access=false` unless its
+Use a dedicated directory and keep `duckdb-enable_external_access=false` unless its
 security consequences are explicitly accepted.
 
 ## Endpoint users
@@ -115,7 +125,7 @@ After restarting ProxySQL:
 1. Check the ProxySQL log for plugin load, engine-open, or listener-bind errors.
 2. Confirm the configured ports are listening.
 3. Connect using `mysql` on 6031 or `psql` on 6034.
-4. Query `runtime_duckdb_variables` through ProxySQL Admin.
+4. Query the `duckdb-*` rows in `runtime_global_variables` through ProxySQL Admin.
 5. Run `SELECT 42` through each protocol you intend to support.
 
 If startup fails, see [Troubleshooting](troubleshooting.md).

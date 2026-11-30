@@ -354,6 +354,7 @@ bool MySQL_Protocol::generate_pkt_EOF(bool send, void **ptr, unsigned int *len, 
 	if (sess) {
 		switch (sess->session_type) {
 			case PROXYSQL_SESSION_SQLITE:
+			case PROXYSQL_SESSION_DUCKDB:
 			case PROXYSQL_SESSION_ADMIN:
 			case PROXYSQL_SESSION_STATS:
 				internal_status |= SERVER_STATUS_NO_BACKSLASH_ESCAPES;
@@ -510,6 +511,10 @@ MySQLFrontendAuthError MySQL_Protocol::consume_frontend_auth_error() {
 #endif
 
 bool MySQL_Protocol::generate_pkt_OK(bool send, void **ptr, unsigned int *len, uint8_t sequence_id, unsigned int affected_rows, uint64_t last_insert_id, uint16_t status, uint16_t warnings, char *msg, bool eof_identifier) {
+	return generate_pkt_OK64(send, ptr, len, sequence_id, affected_rows, last_insert_id, status, warnings, msg, eof_identifier);
+}
+
+bool MySQL_Protocol::generate_pkt_OK64(bool send, void **ptr, unsigned int *len, uint8_t sequence_id, uint64_t affected_rows, uint64_t last_insert_id, uint16_t status, uint16_t warnings, char *msg, bool eof_identifier) {
 	if ((*myds)->sess->mirror==true) {
 		return true;
 	}
@@ -575,6 +580,7 @@ bool MySQL_Protocol::generate_pkt_OK(bool send, void **ptr, unsigned int *len, u
 	if (sess) {
 		switch (sess->session_type) {
 			case PROXYSQL_SESSION_SQLITE:
+			case PROXYSQL_SESSION_DUCKDB:
 			case PROXYSQL_SESSION_ADMIN:
 			case PROXYSQL_SESSION_STATS:
 				internal_status |= SERVER_STATUS_NO_BACKSLASH_ESCAPES;
@@ -955,6 +961,27 @@ bool MySQL_Protocol::generate_pkt_field(bool send, void **ptr, unsigned int *len
 // FIXME FIXME function not completed yet!
 // see https://dev.mysql.com/doc/internals/en/com-stmt-prepare-response.html
 bool MySQL_Protocol::generate_STMT_PREPARE_RESPONSE(uint8_t sequence_id, MySQL_STMT_Global_info *stmt_info, uint32_t _stmt_id) {
+	pthread_rwlock_rdlock(&stmt_info->rwlock_);
+	int Trx_id = (*myds)->sess->FindOneActiveTransaction();
+	int setStatus = (Trx_id >= 0 ? SERVER_STATUS_IN_TRANS : 0);
+	if ((*myds)->sess->autocommit) setStatus += SERVER_STATUS_AUTOCOMMIT;
+	bool result = generate_STMT_PREPARE_RESPONSE(sequence_id,
+		_stmt_id ? _stmt_id : static_cast<uint32_t>(stmt_info->statement_id),
+		stmt_info->num_params, stmt_info->num_columns, stmt_info->fields,
+		stmt_info->warning_count, setStatus);
+	pthread_rwlock_unlock(&stmt_info->rwlock_);
+	return result;
+}
+
+bool MySQL_Protocol::generate_STMT_PREPARE_RESPONSE(uint8_t sequence_id, uint32_t stmt_id,
+	uint16_t num_params, uint16_t num_columns, MYSQL_FIELD *const *fields,
+	uint16_t warnings, uint16_t server_status) {
+	if (num_columns && !fields) return false;
+	for (uint16_t i = 0; i < num_columns; ++i) {
+		const MYSQL_FIELD *field = fields[i];
+		if (!field || !field->db || !field->table || !field->org_table ||
+			!field->name || !field->org_name) return false;
+	}
 	uint8_t sid=sequence_id;
 	uint16_t i;
 	char *okpack=(char *)malloc(16); // first packet
@@ -965,45 +992,33 @@ bool MySQL_Protocol::generate_STMT_PREPARE_RESPONSE(uint8_t sequence_id, MySQL_S
 	okpack[4]=0;
 	okpack[13]=0;
 	okpack[15]=0;
-	pthread_rwlock_rdlock(&stmt_info->rwlock_);
-	if (_stmt_id) {
-		memcpy(okpack+5,&_stmt_id,sizeof(uint32_t));
-	} else {
-		memcpy(okpack+5,&stmt_info->statement_id,sizeof(uint32_t));
-	}
-	memcpy(okpack+9,&stmt_info->num_columns,sizeof(uint16_t));
-	memcpy(okpack+11,&stmt_info->num_params,sizeof(uint16_t));
-	memcpy(okpack+14,&stmt_info->warning_count,sizeof(uint16_t));
+	memcpy(okpack+5,&stmt_id,sizeof(uint32_t));
+	memcpy(okpack+9,&num_columns,sizeof(uint16_t));
+	memcpy(okpack+11,&num_params,sizeof(uint16_t));
+	memcpy(okpack+14,&warnings,sizeof(uint16_t));
 	(*myds)->PSarrayOUT->add((void *)okpack,16);
 	sid++;
-	int setStatus = SERVER_STATUS_AUTOCOMMIT;
-	if (myds) {
-		setStatus = 0;
-		unsigned int Trx_id = (*myds)->sess->FindOneActiveTransaction();
-		setStatus = (Trx_id >= 0 ? SERVER_STATUS_IN_TRANS : 0 );
-		if ((*myds)->sess->autocommit) setStatus += SERVER_STATUS_AUTOCOMMIT;
-	}
 	bool deprecate_eof_active = false;
 	if (*myds && (*myds)->myconn) {
 		if ((*myds)->myconn->options.client_flag & CLIENT_DEPRECATE_EOF) {
 			deprecate_eof_active = true;
 		}
 	}
-	if (stmt_info->num_params) {
-		for (i=0; i<stmt_info->num_params; i++) {
+	if (num_params) {
+		for (i=0; i<num_params; i++) {
 			generate_pkt_field(true,NULL,NULL,sid,
 				(char *)"", (char *)"", (char *)"", (char *)"?", (char *)"",
 				63,0,253,128,0,false,0,NULL); // NOTE: charset is 63 = binary !
 			sid++;
 		}
 		if (!deprecate_eof_active) {
-			generate_pkt_EOF(true,NULL,NULL,sid,0,setStatus);
+			generate_pkt_EOF(true,NULL,NULL,sid,0,server_status);
 			sid++;
 		}
 	}
-	if (stmt_info->num_columns) {
-		for (i=0; i<stmt_info->num_columns; i++) {
-			MYSQL_FIELD *fd=stmt_info->fields[i];
+	if (num_columns) {
+		for (i=0; i<num_columns; i++) {
+			MYSQL_FIELD *fd=fields[i];
 			generate_pkt_field(true,NULL,NULL,sid,
 				fd->db,
 				fd->table, fd->org_table,
@@ -1012,11 +1027,10 @@ bool MySQL_Protocol::generate_STMT_PREPARE_RESPONSE(uint8_t sequence_id, MySQL_S
 			sid++;
 		}
 		if (!deprecate_eof_active) {
-			generate_pkt_EOF(true,NULL,NULL,sid,0,setStatus);
+			generate_pkt_EOF(true,NULL,NULL,sid,0,server_status);
 			sid++;
 		}
 	}
-	pthread_rwlock_unlock(&stmt_info->rwlock_);
 	return true;
 }
 
@@ -1612,9 +1626,8 @@ bool MySQL_Protocol::verify_user_pass(
 		// EXCHANGE are deliberately two different scopes:
 		//   - Reservation (this denial): applies to every session type that
 		//     consumes GloMyAuth's USERNAME_FRONTEND credential scope, i.e.
-		//     PROXYSQL_SESSION_MYSQL *and* PROXYSQL_SESSION_SQLITE -- the
-		//     SQLite3-server frontend (ProxySQL's own admin-clone SQL port)
-		//     reads the same mysql_users rows. Narrowing this to MYSQL-only
+		//     MySQL, SQLite and DuckDB frontends. The
+		//     SQLite and DuckDB listeners read the same mysql_users rows. Narrowing this to MYSQL-only
 		//     reopened a cleartext fall-through on the SQLite3 port: a stored
 		//     "$ED$short" value would again be compared literally and the
 		//     stored string itself would authenticate there -- exactly what
@@ -1625,7 +1638,7 @@ bool MySQL_Protocol::verify_user_pass(
 		//     MYSQL-only. That is a protocol capability -- only a MySQL-wire
 		//     client can complete a MySQL Auth Switch -- not a trust
 		//     decision, so it is scoped independently of this reservation.
-		if ((session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE) && proxysql_ed25519_has_prefix(password)) {
+		if ((session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB) && proxysql_ed25519_has_prefix(password)) {
 			ret = false;
 		} else
 #endif
@@ -1640,18 +1653,15 @@ bool MySQL_Protocol::verify_user_pass(
 				ret=true;
 			}
 		} else if (auth_plugin_id == 2) { // caching_sha2_password
-			// ## FIXME: Current limitation
-			// For now, if a 'COM_CHANGE_USER' is received with a hashed 'password' for
-			// 'caching_sha2_password', we fail to authenticate. This is part of the broader limitation of
-			// 'Auth Switch' support for 'caching_sha2_password' (See
-			// https://proxysql.com/documentation/authentication-methods/#limitations).
-			//
-			// ## Future Fix
-			// The right approach is to perform an 'Auth Switch Request' or to accept the hash if the clear
-			// text password is already known and the hash can be verified. This processing is now performed
-			// in 'process_pkt_COM_CHANGE_USER', state at which it should be determine if we can accept the
-			// hash, or if we should prepare the state machine for a 'Auth Switch Request'. Progress for this
-			// is tracked in https://github.com/sysown/proxysql/issues/4618.
+			// Fail closed.
+			// - v3.1+ (PROXYSQL31): process_pkt_COM_CHANGE_USER never sends a
+			//   'caching_sha2_password' response here for the session types that can complete
+			//   an Auth Switch: it answers with an 'Auth Switch Request' and the handshake state
+			//   machine verifies the response (#4618). Only sessions that cannot switch get here.
+			// - v3.0 Stable: COM_CHANGE_USER with inline 'caching_sha2_password' data is a
+			//   documented limitation (https://proxysql.com/documentation/authentication-methods/#limitations).
+			//   The #4618 support is deliberately not backported to keep the Stable
+			//   authentication core unchanged.
 			ret = false;
 #ifdef PROXYSQLED25519
 		} else if (auth_plugin_id == AUTH_MYSQL_ED25519) {
@@ -1670,7 +1680,7 @@ bool MySQL_Protocol::verify_user_pass(
 			// SCRAMBLE_LENGTH (20) bytes, so it needs the same bound as the
 			// cleartext branch above. This is the COMMON path -- stored passwords are
 			// normally hashed ('*'-prefixed).
-			if ((session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE) &&
+			if ((session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB) &&
 				auth_response_has(pass_len, SCRAMBLE_LENGTH)) {
 				ret=proxy_scramble_sha1((char *)pass,(*myds)->myconn->scramble_buff,password+1, reply);
 				if (ret) {
@@ -1682,7 +1692,7 @@ bool MySQL_Protocol::verify_user_pass(
 				}
 			}
 		} else {
-			if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
+			if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
 				proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , username='%s' , session_type=%d\n", (*myds), (*myds)->sess, user, session_type);
 				unsigned char md1_buf[SHA_DIGEST_LENGTH];
 				unsigned char md2_buf[SHA_DIGEST_LENGTH];
@@ -1765,6 +1775,20 @@ bool MySQL_Protocol::process_pkt_COM_CHANGE_USER(unsigned char *pkt, unsigned in
 	cur += db_len + 1;
 	// Skip field 'character-set' (size 2)
 	if (static_cast<size_t>(packet_end - (pkt + cur)) < sizeof(uint16_t)) {
+		cleanse_and_free_auth_response(pass, pass_len + 1);
+		return false;
+	}
+	uint16_t charset = 0;
+	memcpy(&charset, pkt + cur, sizeof(charset));
+	if (charset == 0) {
+		const MARIADB_CHARSET_INFO* default_charset =
+			proxysql_find_charset_name(mysql_thread___default_variables[SQL_CHARACTER_SET]);
+		assert(default_charset);
+		charset = default_charset->nr;
+	}
+	if (!proxysql_find_charset_nr(charset)) {
+		proxy_error("Client %s:%d is trying to use unknown charset %u. Disconnecting\n",
+			(*myds)->addr.addr, (*myds)->addr.port, charset);
 		cleanse_and_free_auth_response(pass, pass_len + 1);
 		return false;
 	}
@@ -1896,7 +1920,7 @@ bool MySQL_Protocol::process_pkt_COM_CHANGE_USER(unsigned char *pkt, unsigned in
 	#ifdef PROXYSQL31
 		&& !target_policy.has_spiffe_id
 	#endif
-		&& (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE)) {
+		&& (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB)) {
 		// Rationale for the pre-mutation ordering and the two eligible
 		// cases is documented on the doxygen block above this gate.
 		proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5,
@@ -1980,6 +2004,41 @@ bool MySQL_Protocol::process_pkt_COM_CHANGE_USER(unsigned char *pkt, unsigned in
 		if (pass_len==0 && strlen(password)==0) {
 			ret=true;
 		} else {
+#ifdef PROXYSQL31
+			// v3.1+ only (#4618): the Stable tier keeps the pre-#4618 behaviour below.
+			// A 'caching_sha2_password' client cannot be verified from the COM_CHANGE_USER
+			// packet alone: libmysqlclient-style clients send no auth data and wait for a
+			// scramble, while Connector/J-style clients send a SHA-256 scramble that can
+			// only be checked against a clear-text password, never against a stored
+			// hash. Answer with an 'Auth Switch Request' instead, and let the regular
+			// handshake state machine (process_pkt_handshake_response) authenticate the
+			// response exactly as it would a fresh connection on this transport: fast
+			// auth, full auth over TLS or RSA, stored '*'/'$A$' hashes, additional
+			// password. The switch keeps the plugin advertised in this connection's
+			// initial handshake: 'caching_sha2_password', or 'mysql_native_password'
+			// (same as PPHR_3/PPHR_4auth0 do for a fresh connection). See #4618.
+			const bool client_sha2 =
+				strcmp(client_auth_plugin, plugins[AUTH_MYSQL_CACHING_SHA2_PASSWORD]) == 0;
+			const bool switch_capable_session =
+				session_type == PROXYSQL_SESSION_MYSQL ||
+				session_type == PROXYSQL_SESSION_SQLITE ||
+				session_type == PROXYSQL_SESSION_DUCKDB;
+			if (client_sha2 && switch_capable_session) {
+				(*myds)->switching_auth_type =
+					sent_auth_plugin_id == AUTH_MYSQL_CACHING_SHA2_PASSWORD
+						? AUTH_MYSQL_CACHING_SHA2_PASSWORD : AUTH_MYSQL_NATIVE_PASSWORD;
+				// Start a new exchange: the initial login may have left a full-auth stage
+				// (5) behind, which would make the sha2 state machine read the scramble
+				// as a clear-text password.
+				(*myds)->switching_auth_stage = 0;
+				(*myds)->auth_in_progress = 0;
+				(*myds)->sess->change_user_auth_switch = true;
+
+				generate_pkt_auth_switch_request(true, NULL, NULL);
+				(*myds)->myconn->userinfo->set((char *)user, NULL, db, NULL);
+				ret = false;
+			} else
+#endif // PROXYSQL31
 			// If pass not sent within 'COM_CHANGE_USER' packet, an 'Auth Switch Request'
 			// is required. We default to 'mysql_native_password'. See #3504 for more context.
 			if (pass_len == 0) {
@@ -2009,7 +2068,7 @@ bool MySQL_Protocol::process_pkt_COM_CHANGE_USER(unsigned char *pkt, unsigned in
 
 		userinfo->username=strdup((const char *)user);
 		userinfo->password=strdup((const char *)password);
-		if (db) userinfo->set_schemaname(db,strlen(db));
+		if (db) userinfo->set_schemaname(db,strlen(db), charset);
 	} else {
 		// we always duplicate username and password, or crashes happen
 		userinfo->username=strdup((const char *)user);
@@ -2017,40 +2076,15 @@ bool MySQL_Protocol::process_pkt_COM_CHANGE_USER(unsigned char *pkt, unsigned in
 	}
 	cleanse_and_free_password(password);
 	free_account_details(account_details);
+	if ((*myds)->sess->change_user_auth_switch) {
+		// Auth Switch Response has no charset field. Retain the CHANGE_USER
+		// packet's charset and the selected schema's independent encoding.
+		(*myds)->tmp_charset = charset;
+		userinfo->set_schemaname(db, db_len, charset);
+	}
 	userinfo->set(NULL,NULL,NULL,NULL); // just to call compute_hash()
 	if (ret) {
-		// we need to process charset if present in CHANGE_USER
-		uint16_t charset=0;
-		int bytes_processed = (db-(char *)pkt);
-		bytes_processed += strlen(db) + 1;
-		int bytes_left = len - bytes_processed;
-		if (bytes_left > 2) {
-			char *p = db;
-			p += strlen(db);
-			p++; // null byte
-			memcpy(&charset, p, sizeof(charset));
-		}
-		// see bug #810
-		if (charset==0) {
-			const MARIADB_CHARSET_INFO *ci = NULL;
-			ci = proxysql_find_charset_name(mysql_thread___default_variables[SQL_CHARACTER_SET]);
-			if (!ci) {
-				// LCOV_EXCL_START
-				proxy_error("Cannot find charset [%s]\n", mysql_thread___default_variables[SQL_CHARACTER_SET]);
-				assert(0);
-				// LCOV_EXCL_STOP
-			}
-			charset=ci->nr;
-		}
-		// reject connections from unknown charsets
-		const MARIADB_CHARSET_INFO * c = proxysql_find_charset_nr(charset);
-		if (!c) {
-			proxy_error("Client %s:%d is trying to use unknown charset %u. Disconnecting\n", (*myds)->addr.addr, (*myds)->addr.port, charset);
-			proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s' . Client %s:%d is trying to use unknown charset %u. Disconnecting\n", (*myds), (*myds)->sess, user, (*myds)->addr.addr, (*myds)->addr.port, charset);
-			ret = false;
-			return ret;
-		}
-		// set the default charset for this session
+		// The database field may be empty, selecting the configured UTF-8 schema.
 		(*myds)->sess->default_charset = charset;
 		if ((*myds)->sess->user_attributes) {
 #ifndef PROXYSQL31
@@ -2179,12 +2213,25 @@ int MySQL_Protocol::PPHR_decrypt_caching_sha2_rsa_response(
 	vars1.db = (*myds)->myconn->userinfo->schemaname;
 	vars1.charset = (*myds)->tmp_charset;
 	vars1.capabilities = (*myds)->myconn->options.client_flag;
+	PPHR_keep_compression(vars1);
 	auth_plugin_id = (*myds)->switching_auth_type;
 	(*myds)->switching_auth_stage = 5;
 	frontend_auth_error_ = MySQLFrontendAuthError::NONE;
 	return 2;
 }
 #endif
+
+#ifdef PROXYSQL31
+// A continuation packet of the auth exchange (Auth Switch response, caching_sha2 full
+// auth, RSA) carries no capability or compression data: PPHR_SetConnAttrs would rebuild
+// the compression settings from empty temporaries and clear the zstd choice the first
+// packet negotiated, while the connection keeps compressing. zstd clients would then get
+// zlib frames. Carry the already negotiated zstd choice into the continuation.
+void MySQL_Protocol::PPHR_keep_compression(MyProt_tmp_auth_vars& vars1) {
+	vars1.use_zstd_compression = (*myds)->myconn->options.compression_zstd;
+	vars1.zstd_compression_level = (*myds)->myconn->options.zstd_compression_level;
+}
+#endif // PROXYSQL31
 
 // this function was inline in process_pkt_handshake_response() , split for readibility
 int MySQL_Protocol::PPHR_1(unsigned char *pkt, unsigned int len, bool& ret, MyProt_tmp_auth_vars& vars1) { // process_pkt_handshake_response inner 1
@@ -2202,7 +2249,24 @@ int MySQL_Protocol::PPHR_1(unsigned char *pkt, unsigned int len, bool& ret, MyPr
 		(*myds)->switching_auth_stage=5;
 	}
 	(*myds)->auth_in_progress = 0;
+	// Response to a COM_CHANGE_USER 'Auth Switch Request' for 'caching_sha2_password'
+	// (process_pkt_COM_CHANGE_USER): the raw 32-byte SHA-256 scramble, not NUL
+	// terminated, or a single 0x00 when the client has no password. The initial
+	// handshake never switches to 'caching_sha2_password', so stage 0 with this plugin
+	// is only reached from COM_CHANGE_USER. v3.1+ only: the Stable tier never sends that
+	// switch.
+#ifdef PROXYSQL31
+	// Check the stream's own state first: PPHR_1 can run on a stream without a session
+	// (the protocol unit tests build one), so 'sess' is only read when it can matter.
+	const bool change_user_sha2_scramble =
+		(*myds)->switching_auth_stage == 0 &&
+		(*myds)->switching_auth_type == AUTH_MYSQL_CACHING_SHA2_PASSWORD &&
+		(*myds)->sess != nullptr &&
+		(*myds)->sess->change_user_auth_switch;
+	if (len==5 && !(change_user_sha2_scramble && *pkt == '\0')) {
+#else
 	if (len==5) {
+#endif // PROXYSQL31
 		ret = false;
 		vars1.user = (unsigned char *)(*myds)->myconn->userinfo->username;
 		if ((*myds)->switching_auth_stage == 5 && *pkt == 2) {
@@ -2268,6 +2332,12 @@ int MySQL_Protocol::PPHR_1(unsigned char *pkt, unsigned int len, bool& ret, MyPr
 		return 1;
 #endif
 	}
+#ifdef PROXYSQL31
+	if (change_user_sha2_scramble) {
+		// a lone 0x00 is the empty-password response
+		vars1.pass_len = (payload_length == 1 && *pkt == '\0') ? 0 : payload_length;
+	} else
+#endif // PROXYSQL31
 	if (auth_plugin_id == AUTH_MYSQL_NATIVE_PASSWORD
 #ifdef PROXYSQLED25519
 		|| auth_plugin_id == AUTH_MYSQL_ED25519 // raw 64-byte signature, not NUL-terminated
@@ -2301,6 +2371,9 @@ int MySQL_Protocol::PPHR_1(unsigned char *pkt, unsigned int len, bool& ret, MyPr
 	vars1.charset=(*myds)->tmp_charset;
 	proxy_debug(PROXY_DEBUG_MYSQL_PROTOCOL,2,"Session=%p , DS=%p . Encrypted: %d , switching_auth: %d, auth_plugin_id: %d\n", (*myds)->sess, (*myds), (*myds)->encrypted, (*myds)->switching_auth_stage, auth_plugin_id);
 	vars1.capabilities = (*myds)->myconn->options.client_flag;
+#ifdef PROXYSQL31
+	PPHR_keep_compression(vars1);
+#endif // PROXYSQL31
 	return 2;
 }
 
@@ -2328,7 +2401,7 @@ static bool mysql_decode_length_ll_checked(unsigned char* ptr, const unsigned ch
 		return false;
 	}
 
-	const int decoded_len = mysql_decode_length_ll(ptr, len);
+	const int decoded_len = mysql_decode_length_ll(ptr, static_cast<size_t>(end - ptr), len);
 	if (decoded_len <= 0) {
 		return false;
 	}
@@ -2427,9 +2500,9 @@ bool MySQL_Protocol::PPHR_2(unsigned char *pkt, unsigned int len, bool& ret, MyP
 			proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s' . missing auth response length in handshake response\n", (*myds), (*myds)->sess, vars1.user);
 			return false;
 		}
-		uint64_t passlen64;
-		int pass_len_enc=mysql_decode_length_ll(pkt,&passlen64);
-		if (pass_len_enc <= 0 || static_cast<size_t>(packet_end - pkt) < static_cast<size_t>(pass_len_enc)) {
+		uint64_t passlen64 = 0;
+		int pass_len_enc = 0;
+		if (!mysql_decode_length_ll_checked(pkt, packet_end, &passlen64, &pass_len_enc)) {
 			ret = false;
 			proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s' . malformed auth response length in handshake response\n", (*myds), (*myds)->sess, vars1.user);
 			return false;
@@ -2484,7 +2557,7 @@ bool MySQL_Protocol::PPHR_2(unsigned char *pkt, unsigned int len, bool& ret, MyP
 		if (vars1.db) {
 			// TODO: Not ideal, but the flow is currently complex. Resource management should be simplified in
 			// a future rework, so we can 'centralize' the update to the session state with auth results.
-			userinfo->set_schemaname(vars1.db, strlen(vars1.db));
+			userinfo->set_schemaname(vars1.db, strlen(vars1.db), vars1.charset);
 		}
 	} else {
 		vars1.db = NULL;
@@ -2552,6 +2625,15 @@ bool MySQL_Protocol::PPHR_2(unsigned char *pkt, unsigned int len, bool& ret, MyP
 		vars1.use_zstd_compression = true;
 		vars1.zstd_compression_level = *extra_pkt;
 	}
+#ifdef PROXYSQL31
+	// Record the client's zstd request on the connection now. When this packet is answered
+	// with an Auth Switch, PPHR_SetConnAttrs does not run for it, and the continuation
+	// packets only see what is stored here (PPHR_keep_compression). PPHR_SetConnAttrs
+	// still validates it against the capabilities when authentication completes, and
+	// compression is enabled only after the final OK.
+	(*myds)->myconn->options.compression_zstd = vars1.use_zstd_compression;
+	(*myds)->myconn->options.zstd_compression_level = vars1.zstd_compression_level;
+#endif // PROXYSQL31
 	return true;
 }
 
@@ -2972,7 +3054,7 @@ void MySQL_Protocol::PPHR_6auth2(
 	MyProt_tmp_auth_vars& vars1
 	) {
 	enum proxysql_session_type session_type = (*myds)->sess->session_type;
-	if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
+	if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
 		if (
 			caching_sha2_fast_auth_verify(
 				vars1.password, (*myds)->myconn->scramble_buff, vars1.pass, vars1.pass_len
@@ -2992,7 +3074,7 @@ void MySQL_Protocol::PPHR_7auth1(
 	enum proxysql_session_type session_type = (*myds)->sess->session_type;
 	// As in verify_user_pass(): proxy_scramble_sha1() reads SCRAMBLE_LENGTH (20)
 	// bytes from 'vars1.pass', which is sized from the client-declared length.
-	if ((session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) &&
+	if ((session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) &&
 		auth_response_has(vars1.pass_len, SCRAMBLE_LENGTH)) {
 		ret=proxy_scramble_sha1((char *)vars1.pass,(*myds)->myconn->scramble_buff,vars1.password+1, reply);
 		if (ret) {
@@ -3015,7 +3097,7 @@ void MySQL_Protocol::PPHR_7auth2(
 	account_details_t& attr1
 ) {
 	enum proxysql_session_type session_type = (*myds)->sess->session_type;
-	if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
+	if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
 		proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , username='%s' , session_type=%d\n", (*myds), (*myds)->sess, vars1.user, session_type);
 /*
 		uint8_t hash_stage1[SHA_DIGEST_LENGTH];
@@ -3161,7 +3243,7 @@ void MySQL_Protocol::PPHR_sha2full(
 		}
 		if (ret == true) {
 			enum proxysql_session_type session_type = (*myds)->sess->session_type;
-			if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
+			if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB || session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
 				// currently proxysql doesn't know the clear text password for that specific user, let's set it!
 				GloMyAuth->set_clear_text_password((char *)vars1.user, USERNAME_FRONTEND, (const char *)vars1.pass, passtype);
 				// Update 'vars1' password with 'clear text' one, so session can be later updated with it
@@ -3263,7 +3345,12 @@ void MySQL_Protocol::PPHR_ed25519_switch(bool& ret, MyProt_tmp_auth_vars& vars1)
 	(*myds)->switching_auth_stage = 1;
 	(*myds)->auth_in_progress = 1;
 	generate_pkt_auth_switch_request(true, NULL, NULL);
-	(*myds)->myconn->userinfo->set((char *)vars1.user, NULL, vars1.db, NULL);
+	MySQL_Connection_userinfo *userinfo = (*myds)->myconn->userinfo;
+	// vars1.db may borrow userinfo->schemaname: set() frees and replaces the stored
+	// schema when given a non-NULL value, which would invalidate this pointer. Use the
+	// no-update sentinel to keep the live schema (and its charset) in that case.
+	char *schema_to_set = vars1.db == userinfo->schemaname ? nullptr : vars1.db;
+	userinfo->set((char *)vars1.user, NULL, schema_to_set, NULL);
 	proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s' . Sent client_ed25519 Auth Switch\n",
 		(*myds)->sess, (*myds), vars1.user);
 }
@@ -3381,6 +3468,7 @@ void MySQL_Protocol::PPHR_next_auth_stage(MyProt_tmp_auth_vars& vars1, PASSWORD_
 			if (
 				session_type == PROXYSQL_SESSION_MYSQL ||
 				session_type == PROXYSQL_SESSION_SQLITE ||
+				session_type == PROXYSQL_SESSION_DUCKDB ||
 				session_type == PROXYSQL_SESSION_ADMIN ||
 				session_type == PROXYSQL_SESSION_STATS
 			) {
@@ -3500,6 +3588,25 @@ bool MySQL_Protocol::PPHR_verify_password(MyProt_tmp_auth_vars& vars1, account_d
 			ret = false;
 			return ret;
 		}
+
+#ifdef PROXYSQL31
+		// COM_CHANGE_USER never enters pass-through (spec §5.4). process_pkt_COM_CHANGE_USER
+		// rejects a pass-through target, but only for the row it saw when the command
+		// arrived. Since #4618 a caching_sha2_password COM_CHANGE_USER is answered with an
+		// Auth Switch, and its response is verified here against the row as it is now: if
+		// the row became pass-through eligible in between, the probe or cache-hit branch
+		// below must not run. Same generic failure as the COM_CHANGE_USER gate.
+		if (mysql_thread___passthrough_auth_enabled
+			&& (empty_pw_case || unknown_user_case)
+			&& (*myds)->sess->change_user_auth_switch) {
+			proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5,
+				"COM_CHANGE_USER Auth Switch response for pass-through-eligible user '%s' "
+				"rejected (pass-through is not supported via CHANGE_USER, spec §5.4)\n",
+				vars1.user ? (const char*)vars1.user : "(null)");
+			ret = false;
+			return ret;
+		}
+#endif // PROXYSQL31
 
 		if (mysql_thread___passthrough_auth_enabled
 			&& auth_plugin_id == AUTH_MYSQL_CACHING_SHA2_PASSWORD
@@ -3736,6 +3843,8 @@ bool MySQL_Protocol::PPHR_verify_password(MyProt_tmp_auth_vars& vars1, account_d
 	}
 
 	if (vars1.password == NULL) {
+		if ((*myds)->sess->session_type == PROXYSQL_SESSION_DUCKDB)
+			return false;
 		// this is a workaround for bug #603
 		if (
 			((*myds)->sess->session_type == PROXYSQL_SESSION_ADMIN)
@@ -3818,7 +3927,7 @@ bool MySQL_Protocol::PPHR_verify_password(MyProt_tmp_auth_vars& vars1, account_d
 			// cleartext/native password comparison below.
 			// Session scope matches the $ED$ reservation rule: MYSQL (the
 			// only session type the ed25519 exchange is offered on) and
-			// SQLITE (shares the USERNAME_FRONTEND credential rows, so the
+			// SQLITE and DUCKDB (share the USERNAME_FRONTEND credential rows, so the
 			// fail-closed reservation must hold there too). ADMIN/STATS are
 			// deliberately excluded: their credentials flow through this
 			// same function under PROXYSQL31, and routing a $ED$-prefixed
@@ -3826,7 +3935,8 @@ bool MySQL_Protocol::PPHR_verify_password(MyProt_tmp_auth_vars& vars1, account_d
 			// unrecoverable admin-port lockout -- they fall through to the
 			// pre-existing cleartext comparison instead.
 			if (((*myds)->sess->session_type == PROXYSQL_SESSION_MYSQL ||
-				(*myds)->sess->session_type == PROXYSQL_SESSION_SQLITE) &&
+				(*myds)->sess->session_type == PROXYSQL_SESSION_SQLITE ||
+				(*myds)->sess->session_type == PROXYSQL_SESSION_DUCKDB) &&
 				(auth_plugin_id == AUTH_MYSQL_ED25519 || proxysql_ed25519_has_prefix(vars1.password))) {
 				// signature collected by PPHR_1 after the Auth Switch; a stored
 				// "$ED$" key with a non-ed25519 response fails the length check
@@ -4115,7 +4225,17 @@ __exit_do_auth:
 			userinfo->username=strdup((const char *)vars1.user);
 		userinfo->clear_password();
 		userinfo->password=strdup((const char *)vars1.password);
-		if (vars1.db) userinfo->set_schemaname(vars1.db,strlen(vars1.db));
+		if (vars1.db) {
+			const uint32_t schema_charset = (*myds)->sess->change_user_auth_switch
+				? userinfo->schemaname_charset : vars1.charset;
+			// vars1.db may borrow userinfo->schemaname; set_schemaname can free and
+			// replace it, so refresh the borrowed pointer before the debug log uses it.
+			const bool borrows_schema = vars1.db == userinfo->schemaname;
+			userinfo->set_schemaname(vars1.db, strlen(vars1.db), schema_charset);
+			if (borrows_schema) {
+				vars1.db = userinfo->schemaname;
+			}
+		}
 		userinfo->passtype = vars1.passtype;
 	} else {
 		// we always duplicate username and password, or crashes happen
@@ -4298,15 +4418,73 @@ void * MySQL_Protocol::Query_String_to_packet(uint8_t sid, std::string *s, unsig
 //
 // returns stmt_meta, or a new one
 // See https://dev.mysql.com/doc/internals/en/com-stmt-execute.html for reference
+/**
+ * @brief Tells whether the server accepts a COM_STMT_SEND_LONG_DATA value for a
+ *   parameter of the given declared type.
+ * @details MySQL and MariaDB accept long data only for string and blob
+ *   parameters, and reject the execution for any other type (VARCHAR is
+ *   accepted by MariaDB, rejected by MySQL; it is forwarded by length, so it is
+ *   allowed).
+ */
+static bool is_long_data_param_type(enum enum_field_types buffer_type) {
+	switch (buffer_type) {
+		case MYSQL_TYPE_STRING:
+		case MYSQL_TYPE_VAR_STRING:
+		case MYSQL_TYPE_VARCHAR:
+		case MYSQL_TYPE_TINY_BLOB:
+		case MYSQL_TYPE_MEDIUM_BLOB:
+		case MYSQL_TYPE_LONG_BLOB:
+		case MYSQL_TYPE_BLOB:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/** @brief Detects unsupported long-data parameters, including empty entries. */
+static bool has_invalid_long_data(StmtLongDataHandler* handler, uint32_t stmt_id,
+	const MYSQL_BIND* binds, uint16_t num_params) {
+	if (!handler) return false;
+#ifdef PROXYSQL31
+	if (!handler->has_data(stmt_id)) return false;
+#endif
+	for (uint16_t i = 0; i < num_params; ++i) {
+		if (is_long_data_param_type(binds[i].buffer_type)) continue;
+		unsigned long* length = nullptr;
+		my_bool* is_null = nullptr;
+		handler->get(stmt_id, i, &length, &is_null);
+		// get() fills length for an existing entry even when realloc(ptr, 0)
+		// has freed its buffer. A null data pointer does not mean no long data.
+		if (length) return true;
+	}
+	return false;
+}
+
 stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
-	PtrSize_t& pkt, MySQL_STMT_Global_info *stmt_info, stmt_execute_metadata_t **stmt_meta
+	PtrSize_t& pkt, MySQL_STMT_Global_info *stmt_info, stmt_execute_metadata_t **stmt_meta,
+	const unsigned char *effective_types
+) {
+	// Legacy callers may use an uninitialized protocol for short-packet checks.
+	if (pkt.size < 14) return nullptr;
+	return decode_stmt_execute(pkt, stmt_info->num_params,
+		myds && *myds && (*myds)->sess ? (*myds)->sess->SLDH : nullptr,
+		stmt_meta, effective_types, stmt_info->query, stmt_info->username, stmt_info->schemaname);
+}
+
+stmt_execute_metadata_t * MySQL_Protocol::decode_stmt_execute(
+	PtrSize_t& pkt, uint16_t num_params, StmtLongDataHandler *long_data,
+	stmt_execute_metadata_t **stmt_meta, const unsigned char *effective_types,
+	const char *query, const char *username, const char *schemaname
 ) {
 	stmt_execute_metadata_t *ret=NULL; //return NULL in case of failure
-	if (pkt.size < 14) {
-		// some error!
-		return ret;
+	if (!stmt_meta || !pkt.ptr || pkt.size < 14) return ret;
+	// Cached bind arrays were allocated for their original parameter count.
+	if (*stmt_meta && (*stmt_meta)->num_params != num_params) return ret;
+	if (num_params && !*stmt_meta && !effective_types) {
+		const size_t flag_offset = 14 + (static_cast<size_t>(num_params) + 7) / 8;
+		if (pkt.size <= flag_offset || !static_cast<unsigned char*>(pkt.ptr)[flag_offset])
+			return ret;
 	}
-	uint16_t num_params=stmt_info->num_params;
 	if (num_params==2) {
 		PROXY_TRACE();
 	}
@@ -4316,9 +4494,7 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 	} else { // this is the first time that this PS is executed
 		ret= new stmt_execute_metadata_t();
 	}
-	if (*stmt_meta==NULL) {
-		memcpy(&ret->stmt_id,p,4); // stmt-id
-	}
+	memcpy(&ret->stmt_id,p,4); // Client handle can differ from the last execution.
 	p+=4; // stmt-id
 	memcpy(&ret->flags,p,1); p+=1; // flags
 	p+=4; // iteration-count
@@ -4335,13 +4511,29 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 		size_t null_bitmap_length=(num_params+7)/8;
 		if (pkt.size < (14+1+null_bitmap_length)) {
 			// some data missing?
-			delete ret;
+			// The packet is still owned (and freed) by the caller: detach it,
+			// or the destructor frees it too (double-free).
+			ret->pkt = NULL;
+			// Only free when metadata not obtained from cache (i.e. first execute),
+			// or sess_STMTs_meta is left with a dangling pointer.
+			if (!*stmt_meta) { delete ret; }
 			return NULL;
 		}
 		memcpy(&new_params_bound_flag,p+null_bitmap_length,1);
-		uint8_t *null_bitmap=NULL;
-		null_bitmap=(uint8_t *)malloc(null_bitmap_length);
-		memcpy(null_bitmap,p,null_bitmap_length);
+		// With new_params_bound_flag set, 2 type bytes per parameter follow the flag,
+		// and the loop below reads them from the packet (GHSA-p5xc-69qx-m4q5).
+		if (new_params_bound_flag &&
+			pkt.size - (14+1+null_bitmap_length) < static_cast<size_t>(num_params) * 2) {
+			proxy_warning("Malformed COM_STMT_EXECUTE packet: %u parameter types exceed packet size %lu\n",
+				num_params, static_cast<unsigned long>(pkt.size));
+			// Same ownership rules as the NULL bitmap check above.
+			ret->pkt = NULL;
+			if (!*stmt_meta) { delete ret; }
+			return NULL;
+		}
+		// Read in place: the size check above covers the whole bitmap, and the
+		// packet outlives this function (see ret->pkt).
+		const uint8_t *null_bitmap=(const uint8_t *)p;
 		p+=null_bitmap_length;
 		p+=1; // new_params_bound_flag
 
@@ -4376,7 +4568,7 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 				// Otherwise we will assume a value to be 'NULL' when the
 				// binding type could have actually been changed from the
 				// previous 'MYSQL_TYPE_NULL'. For more context see #3603.
-				if (binds[i].buffer_type == MYSQL_TYPE_NULL)
+				if ((effective_types ? effective_types[2*i] : binds[i].buffer_type) == MYSQL_TYPE_NULL)
 					is_null = 1;
 			}
 			is_nulls[i]=is_null;
@@ -4384,22 +4576,20 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 			// set length, defaults to 0
 			// for parameters with not fixed length, that will be assigned later
 			// we moved this initialization here due to #3585
-			binds[i].is_unsigned=0;
 			lengths[i]=0;
 			binds[i].length=&lengths[i];
 			// NOTE: We nullify buffers here to reflect that memory wasn't
 			// initalized. See #3546.
 			binds[i].buffer = NULL;
 		}
-		free(null_bitmap); // we are done with it
 
-		if (new_params_bound_flag) {
+		if (new_params_bound_flag || effective_types) {
 			// the client is rebinding the parameters
 			// the client is sending again the type of each parameter
 			for (i=0;i<num_params;i++) {
 				// set buffer_type and is_unsigned
 				uint16_t buffer_type=0;
-				memcpy(&buffer_type,p,2);
+				memcpy(&buffer_type, effective_types ? effective_types + 2*i : (unsigned char *)p, 2);
 				binds[i].is_unsigned=0;
 				if (buffer_type >= 32768) { // is_unsigned bit
 					buffer_type-=32768;
@@ -4412,27 +4602,60 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 					is_nulls[i]= 1;
 				}
 
-				p+=2;
+				if (new_params_bound_flag) p+=2;
 
 			}
 		}
 
-		for (i=0;i<num_params;i++) {
-			if (p > static_cast<char*>(pkt.ptr) + pkt.size) {
-				// Required to prevent double-free in dtor
-				if (ret->pkt) { ret->pkt = NULL; }
-				// Only free when metadata not obtained from cache (i.e. first execute)
-				if (!*stmt_meta) { delete ret; }
+		// Reject long data sent for a parameter that is not a string or a blob,
+		// as the server does. Forwarding it with the declared type would make the
+		// client library read sizeof(type) bytes from the long data buffer and
+		// send them as a binary value of that type (e.g. a whole MYSQL_TIME read
+		// from a shorter buffer). Checked before any bind buffer is allocated.
+		if (has_invalid_long_data(long_data, ret->stmt_id, binds, num_params)) {
+			// Required to prevent double-free in dtor
+			ret->pkt = NULL;
+			// Only free when metadata not obtained from cache (i.e. first execute)
+			if (!*stmt_meta) { delete ret; }
+			return NULL;
+		}
 
-				return NULL;
+		// Every read below must stay within the packet: values are forwarded to the backend,
+		// so an over-read would disclose ProxySQL's heap (GHSA-r23x-jg5r-jmcc).
+		const char * const end = static_cast<char*>(pkt.ptr) + pkt.size;
+		auto avail = [&](size_t n) -> bool { return p <= end && static_cast<size_t>(end - p) >= n; };
+		auto malformed = [&](uint16_t processed) -> stmt_execute_metadata_t* {
+			proxy_warning("Malformed COM_STMT_EXECUTE packet: parameter %u exceeds packet size %lu\n",
+				processed, static_cast<unsigned long>(pkt.size));
+			// Free the temporal buffers allocated so far, not the ones owned by SLDH
+			for (uint16_t j = 0; j < processed; j++) {
+				const enum enum_field_types t = binds[j].buffer_type;
+				if (t == MYSQL_TYPE_TIME || t == MYSQL_TYPE_DATE || t == MYSQL_TYPE_TIMESTAMP || t == MYSQL_TYPE_DATETIME) {
+					unsigned long *_l = NULL;
+					my_bool *_is_null = NULL;
+					if (binds[j].buffer && binds[j].buffer != (long_data ? long_data->get(ret->stmt_id, j, &_l, &_is_null) : nullptr)) {
+						free(binds[j].buffer);
+					}
+				}
+				binds[j].buffer = NULL;
 			}
+			// Required to prevent double-free in dtor
+			if (ret->pkt) { ret->pkt = NULL; }
+			// Only free when metadata not obtained from cache (i.e. first execute)
+			if (!*stmt_meta) { delete ret; }
+			return NULL;
+		};
+		for (i=0;i<num_params;i++) {
 			unsigned long *_l = 0;
-			my_bool * _is_null;
-			void *_data = (*myds)->sess->SLDH->get(ret->stmt_id, i, &_l, &_is_null);
-			if (_data) {
+			my_bool * _is_null = NULL;
+			void *_data = long_data ? long_data->get(ret->stmt_id, i, &_l, &_is_null) : nullptr;
+			if (_l) {
 				// Data was sent via STMT_SEND_LONG_DATA so no data in the packet.
 				binds[i].length = _l;
-				binds[i].buffer = _data;
+				// libmariadb treats a null bind buffer as SQL NULL, even at length
+				// zero. Supply a non-null buffer for an empty string/blob value.
+				static char empty_long_data = 0;
+				binds[i].buffer = _data ? _data : &empty_long_data;
 				binds[i].is_null = _is_null;
 				continue;
 			} else if (is_nulls[i]==true) {
@@ -4443,27 +4666,35 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 			enum enum_field_types buffer_type=binds[i].buffer_type;
 			switch (buffer_type) {
 				case MYSQL_TYPE_TINY:
+					if (!avail(1)) return malformed(i);
 					binds[i].buffer=p;
 					p+=1;
 					break;
 				case MYSQL_TYPE_SHORT:
 				case MYSQL_TYPE_YEAR:
+					if (!avail(2)) return malformed(i);
 					binds[i].buffer=p;
 					p+=2;
 					break;
 				case MYSQL_TYPE_FLOAT:
 				case MYSQL_TYPE_LONG:
 				case MYSQL_TYPE_INT24:
+					if (!avail(4)) return malformed(i);
 					binds[i].buffer=p;
 					p+=4;
 					break;
 				case MYSQL_TYPE_DOUBLE:
 				case MYSQL_TYPE_LONGLONG:
+					if (!avail(8)) return malformed(i);
 					binds[i].buffer=p;
 					p+=8;
 					break;
 				case MYSQL_TYPE_TIME:
 					{
+						// The decoding below reads fixed offsets: only the lengths defined by the protocol are valid
+						if (!avail(1)) return malformed(i);
+						const uint8_t tlen = static_cast<uint8_t>(p[0]);
+						if ((tlen != 0 && tlen != 8 && tlen != 12) || !avail(1 + tlen)) return malformed(i);
 						binds[i].buffer=malloc(sizeof(MYSQL_TIME)); // NOTE: remember to free() this
 						uint8_t l;
 						memcpy(&l,p,1);
@@ -4488,6 +4719,10 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 				case MYSQL_TYPE_TIMESTAMP:
 				case MYSQL_TYPE_DATETIME:
 					{
+						// The decoding below reads fixed offsets: only the lengths defined by the protocol are valid
+						if (!avail(1)) return malformed(i);
+						const uint8_t dlen = static_cast<uint8_t>(p[0]);
+						if ((dlen != 0 && dlen != 4 && dlen != 7 && dlen != 11) || !avail(1 + dlen)) return malformed(i);
 						binds[i].buffer=malloc(sizeof(MYSQL_TIME)); // NOTE: remember to free() this
 						uint8_t l;
 						memcpy(&l,p,1);
@@ -4528,18 +4763,11 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 					{
 						uint8_t l=0;
 						uint32_t len { 0 };
-						l=mysql_decode_length((unsigned char *)p, &len);
+						if (!avail(1)) return malformed(i);
+						l=mysql_decode_length((unsigned char *)p, end - p, &len);
+						if (l == 0 || !avail(l) || static_cast<size_t>(end - (p + l)) < len) return malformed(i);
 						if (l>1) {
 							PROXY_TRACE();
-						}
-
-						if (p + l > static_cast<char*>(pkt.ptr) + pkt.size || len > pkt.size) {
-							// Required to prevent double-free in dtor
-							if (ret->pkt) { ret->pkt = NULL; }
-							// Only free when metadata not obtained from cache (i.e. first execute)
-							if (!*stmt_meta) { delete ret; }
-
-							return NULL;
 						}
 
 						p+=l;
@@ -4549,13 +4777,10 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 					}
 					break;
 				default:
-					// LCOV_EXCL_START
 					proxy_error("Unsupported field type %d in zero-based parameters[%d] "
 							"of query %s from user %s with default schema %s\n",
-							buffer_type, i, stmt_info->query, stmt_info->username, stmt_info->schemaname);
-					assert(0);
-					break;
-					// LCOV_EXCL_STOP
+							buffer_type, i, query, username, schemaname);
+					return malformed(i);
 			}
 		}
 	}

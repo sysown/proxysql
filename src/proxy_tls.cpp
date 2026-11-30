@@ -1,6 +1,11 @@
 #include "proxysql.h"
+#include "PgSQL_Data_Stream.h"
 #include "cpp.h"
 #include "openssl/x509v3.h"
+
+// Declared in proxysql_admin.h. Kept as a free function to avoid pulling the
+// admin class into this file; it only queues the listener reload.
+extern void ProxySQL_request_restapi_reload();
 
 static long
 get_file_size (const char *filename) {
@@ -343,6 +348,8 @@ int ssl_mkit(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int days, boo
 		write_x509(ssl_ca_fp, x1);
 		x2 = generate_x509(pk, (const unsigned char *)"ProxySQL_Auto_Generated_Server_Certificate", t, 3650, x1, pk);
 		write_x509(ssl_cert_fp, x2);
+		// The CA is only needed while generating the server certificate.
+		X509_free(x1);
 	} else {
 		proxy_info("SSL keys/certificates found in datadir (%s): loading them.\n", GloVars.datadir);
 		if (bootstrap == true) {
@@ -373,6 +380,9 @@ int ssl_mkit(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int days, boo
 		SSL_METHOD *ssl_method;
 		ssl_method = (SSL_METHOD *)TLS_server_method();
 		GloVars.global.tmp_ssl_ctx = SSL_CTX_new(ssl_method);
+#ifdef PROXYSQL31
+		pgsql_install_alpn(GloVars.global.tmp_ssl_ctx);
+#endif
 
 		if (SSL_CTX_set_dh_auto(GloVars.global.ssl_ctx, 1) == 0) {
 			proxy_error("Error in SSL while initializing DH: %s . Shutting down.\n",ERR_error_string(ERR_get_error(), NULL));
@@ -517,6 +527,12 @@ int ProxySQL_create_or_load_TLS(bool bootstrap, std::string& msg) {
 		GloVars.global.tls_load_count++;
 		GloVars.global.tls_last_load_timestamp = time(NULL);
 		GloVars.global.tls_last_load_ok = false;
+	}
+	if (ret == 0 && !bootstrap) {
+		// Queue the REST listener restart on its lifecycle worker. A /sync
+		// handler may itself be the caller of PROXYSQL RELOAD TLS, so waiting
+		// for the listener here would deadlock MHD_stop_daemon.
+		ProxySQL_request_restapi_reload();
 	}
 	X509_free(x509);
 	EVP_PKEY_free(pkey);

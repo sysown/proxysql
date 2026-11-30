@@ -26,7 +26,7 @@ using MysqlxIdentityLookup =
 	std::function<std::optional<MysqlxResolvedIdentity>(const std::string& username)>;
 
 // Resolved per-session backend TLS decision for a given combination of
-// runtime mode (mysqlx_tls_backend_mode), per-endpoint operator override
+// runtime mode (mysqlx-tls_backend_mode), per-endpoint operator override
 // (mysqlx_backend_endpoints.use_ssl), and frontend TLS state
 // (client_ds_.is_encrypted()). Held by handler_connecting_server() across
 // the cache lookup and the fresh-connection setup so both sides see the
@@ -128,6 +128,7 @@ public:
 		X_TLS_CONNECT_DONE,
 		X_SESSION_CLOSING,
 		X_SESSION_CLOSED,
+		X_SESSION_DRAINING,
 		X_SESSION_RESET_WAITING,
 		// Raw-byte splice between client and backend. Reached after a
 		// CapabilitiesSet(tls=true) on a route configured with
@@ -225,6 +226,7 @@ public:
 	// state a debugger could not also observe and cannot mutate the
 	// session).
 #ifdef MYSQLX_TEST_BUILD
+	void expire_drain_for_test() { drain_deadline_ms_ = 1; }
 	void inject_identity_for_test(const MysqlxResolvedIdentity& id) { identity_ = id; }
 	void inject_identity_for_test(const std::string& username);
 	int  resolve_backend_target_for_test() { return resolve_backend_target(); }
@@ -307,6 +309,8 @@ private:
 	void handler_waiting_client_msg();
 	void handler_waiting_server_msg();
 	void handler_session_closing();
+	void handler_session_draining();
+	bool client_output_pending() const;
 	void handler_connecting_server();
 	void handler_session_reset_waiting();
 
@@ -446,10 +450,21 @@ private:
 	Mysqlx_Thread* thread_ptr_;
 	Status status_;
 	bool healthy;
+	uint64_t drain_deadline_ms_;
 	std::string username_;
 	std::string schema_;
 	std::string auth_method_;
 	std::vector<uint8_t> auth_challenge_;
+	// Plaintext secret supplied by a successfully authenticated frontend
+	// PLAIN exchange. Kept only for the lifetime of this frontend session
+	// so a mapped backend connection can authenticate with PLAIN once the
+	// proxy->backend leg is actually encrypted. Never persisted, never
+	// written to logs, and wiped (OPENSSL_cleanse) on reset/destruction.
+	// Required because identity_->password may be a *stored* hash
+	// (caching_sha2_password `$A$...`) that cannot be replayed as a
+	// backend secret.
+	std::string frontend_plain_secret_;
+	bool frontend_plain_secret_present_ { false };
 	int target_hostgroup_;
 	std::string target_address_;
 	int target_port_;

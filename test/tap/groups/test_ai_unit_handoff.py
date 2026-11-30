@@ -45,20 +45,24 @@ class AIUnitHandoffTests(unittest.TestCase):
         cls.groups = json.loads(GROUPS_JSON.read_text())
         cls.top_makefile = TOP_MAKEFILE.read_text()
         cls.unit_makefile = UNIT_MAKEFILE.read_text()
+        cls.unit_manifest = (TAP_ROOT / "ai_genai_unit_tests.mk").read_text()
         cls.expected = {
             name
             for name, memberships in cls.groups.items()
             if name.startswith("genai_")
-            and name.endswith("_unit-t")
+            and name.endswith(("_unit-t", "_unit_suite-t"))
             and ({"ai-g1", "ai-g2"} & set(memberships))
         }
 
-    def test_group_contract_contains_exactly_eleven_genai_units(self):
-        self.assertEqual(len(self.expected), 11)
+    def test_group_contract_contains_two_suites_and_the_thread_test(self):
+        self.assertEqual(self.expected, {
+            "genai_g1_unit_suite-t", "genai_g2_unit_suite-t", "genai_thread_unit-t",
+        })
 
     def test_unit_makefile_build_contract_matches_group_declarations(self):
+        self.assertIn("include $(PROXYSQL_PATH)/test/tap/ai_genai_unit_tests.mk", self.unit_makefile)
         configured = set(
-            parse_make_list(self.unit_makefile, "AI_GENAI_UNIT_TESTS")
+            parse_make_list(self.unit_manifest, "AI_GENAI_UNIT_TESTS")
         )
         self.assertEqual(configured, self.expected)
         self.assertTrue(configured.isdisjoint(UNRELATED_GENAI_UNITS))
@@ -67,8 +71,9 @@ class AIUnitHandoffTests(unittest.TestCase):
         )
 
     def test_top_level_stage_contract_is_runner_discoverable(self):
+        self.assertIn("include $(dir $(lastword $(MAKEFILE_LIST)))ai_genai_unit_tests.mk", self.top_makefile)
         configured = set(
-            parse_make_list(self.top_makefile, "AI_GENAI_UNIT_TESTS")
+            parse_make_list(self.unit_manifest, "AI_GENAI_UNIT_TESTS")
         )
         self.assertEqual(configured, self.expected)
         self.assertTrue(configured.isdisjoint(UNRELATED_GENAI_UNITS))
@@ -80,6 +85,10 @@ class AIUnitHandoffTests(unittest.TestCase):
         self.assertRegex(Path(stage_values[0]).name, r"^tap_tests_.+")
         self.assertRegex(
             self.top_makefile, r"(?m)^ai_genai_unit_tests:\s*"
+        )
+        self.assertIn(
+            'ln "$(AI_GENAI_STAGE_DIR)/$$test_name" "tests/unit/$$test_name"',
+            self.top_makefile,
         )
 
     def test_built_manifest_and_stage_match_contract_when_present(self):

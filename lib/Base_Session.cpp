@@ -28,6 +28,7 @@ template Base_Session<PgSQL_Session,PgSQL_Data_Stream,PgSQL_Backend,PgSQL_Thread
 template MySQL_Backend * Base_Session<MySQL_Session,MySQL_Data_Stream,MySQL_Backend,MySQL_Thread>::find_backend(int);
 template PgSQL_Backend * Base_Session<PgSQL_Session,PgSQL_Data_Stream,PgSQL_Backend,PgSQL_Thread>::find_backend(int);
 
+template MySQL_Backend * Base_Session<MySQL_Session,MySQL_Data_Stream,MySQL_Backend,MySQL_Thread>::create_backend(int, MySQL_Data_Stream *);
 template MySQL_Backend * Base_Session<MySQL_Session,MySQL_Data_Stream,MySQL_Backend,MySQL_Thread>::find_or_create_backend(int, MySQL_Data_Stream *);
 template PgSQL_Backend * Base_Session<PgSQL_Session,PgSQL_Data_Stream,PgSQL_Backend,PgSQL_Thread>::find_or_create_backend(int, PgSQL_Data_Stream *);
 
@@ -234,9 +235,22 @@ void Base_Session<S,DS,B,T>::writeout() {
 			}
 			int retbytes=client_myds->write_to_net_poll();
 			total_written+=retbytes;
+#ifdef PROXYSQL31
+			// Keep draining while the last write made progress and the client
+			// still has output pending (queued bytes, a borrowed span, a partly
+			// staged packet, or packets still in PSarrayOUT). The old check was
+			// "a full 32 KiB ring was written", which no longer describes an
+			// output ring that is 1 KiB and often sends a borrowed packet
+			// instead of ring bytes. A zero/negative return means the socket
+			// pushed back; the event loop will retry on POLLOUT.
+			if (retbytes > 0 && client_myds->available_data_out()) {
+				runloop=true;
+			}
+#else
 			if (retbytes==QUEUE_T_DEFAULT_SIZE) { // optimization to solve memory bloat
 				runloop=true;
 			}
+#endif
 			while (runloop && (disable_throttle || total_written < mwpl)) {
 				runloop=false; // the default
 				client_myds->array2buffer_full();
@@ -249,9 +263,15 @@ void Base_Session<S,DS,B,T>::writeout() {
 					if (fds.revents==POLLOUT) {
 						retbytes=client_myds->write_to_net_poll();
 						total_written+=retbytes;
+#ifdef PROXYSQL31
+						if (retbytes > 0 && client_myds->available_data_out()) {
+							runloop=true;
+						}
+#else
 						if (retbytes==QUEUE_T_DEFAULT_SIZE) { // optimization to solve memory bloat
 							runloop=true;
 						}
+#endif
 					}
 				}
 			}
@@ -267,7 +287,11 @@ void Base_Session<S,DS,B,T>::writeout() {
 			client_myds->pause_until = thread->curtime + add_;
 		}
 		else {
+#ifdef PROXYSQL31
+			if (total_written >= WRITEOUT_THROTTLE_BYTES) {
+#else
 			if (total_written >= QUEUE_T_DEFAULT_SIZE) {
+#endif
 				unsigned long long time_diff = thread->curtime - last_sent_;
 				if (time_diff == 0) { // sending data really too fast!
 					unsigned long long add_ = 1000000 / tps + 1000000 / tps * ((unsigned long long)total_written - (unsigned long long)mwpl) / mwpl;
@@ -576,8 +600,14 @@ void Base_Session<S,DS,B,T>::update_expired_conns(const vector<function<bool(Typ
 			const bool multiplex_disabled = myconn->MultiplexDisabled(false);
 			const bool is_idle = myconn->async_state_machine == ASYNC_IDLE;
 
+			// A PostgreSQL connection still holding a client's extended-query group (no Sync yet) belongs
+			// to that client: handing it back would roll its work back behind its back.
+			bool holds_group = false;
+			if constexpr (std::is_same_v<S, PgSQL_Session>) {
+				holds_group = myconn->is_pipeline_active();
+			}
 			// Make sure the connection is reusable before performing any check
-			if (myconn->reusable == true && is_active_transaction == false && multiplex_disabled == false && is_idle) {
+			if (myconn->reusable == true && is_active_transaction == false && multiplex_disabled == false && is_idle && !holds_group) {
 				for (const function<bool(TypeConn*)>& check : checks) {
 					if (check(myconn)) {
 						// If a connection is found to be expired based on the provided checks,
@@ -733,6 +763,9 @@ std::string proxysql_session_type_str(enum proxysql_session_type session_type) {
 	}
 	else if (session_type == PROXYSQL_SESSION_SQLITE) {
 		return "PROXYSQL_SESSION_SQLITE";
+	}
+	else if (session_type == PROXYSQL_SESSION_DUCKDB) {
+		return "PROXYSQL_SESSION_DUCKDB";
 	}
 	else if (session_type == PROXYSQL_SESSION_CLICKHOUSE) {
 		return "PROXYSQL_SESSION_CLICKHOUSE";

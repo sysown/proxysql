@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Regression contracts for TAP Makefile dependency boundaries."""
 
+import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -137,7 +139,7 @@ class MakefileDependencyTest(unittest.TestCase):
                     result.stdout,
                 )
                 self.assertIn(
-                    "-DPROXYSQL_VENDORED_OPENSSL_VERSION=\\\"3.5.7\\\"",
+                    "-DPROXYSQL_VENDORED_OPENSSL_VERSION=\\\"3.5.9\\\"",
                     compile_line,
                     result.stdout,
                 )
@@ -220,6 +222,228 @@ class MakefileDependencyTest(unittest.TestCase):
                 f"probe line for {probe}",
                 result.stdout,
             )
+
+    def test_startup_tls_probe_builds_the_daemon_for_each_tier(self):
+        """The standalone TLS test must build its daemon before linking the wrapper."""
+        for tier in ((), ("PROXYSQL31=1",), ("PROXYSQL40=1",)):
+            with self.subTest(tier=tier), tempfile.TemporaryDirectory() as tmp:
+                probe_makefile = Path(tmp) / "probe.mk"
+                probe = "startup_tls_daemon_prerequisite"
+                self.write_dependency_probe(probe_makefile, "$(PROXYSQL_BINARY)", probe)
+                result = subprocess.run(
+                    [
+                        "make", "--no-print-directory", "-B", "-n",
+                        "-C", str(TAP_TESTS_DIR / "unit"),
+                        "-f", "Makefile", "-f", str(probe_makefile),
+                        "MAKE=true", "UNAME_S=Linux", *tier, "startup_tls_ownership_unit-t",
+                    ],
+                    cwd=ROOT, text=True, capture_output=True, check=False, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                lines = result.stdout.splitlines()
+                probe_line = self.required_output_line(
+                    lines, lambda line: f"TASK4_PROBE={probe}" in line,
+                    "daemon prerequisite for the startup TLS probe", result.stdout,
+                )
+                compile_line = self.required_output_line(
+                    lines, lambda line: "startup_tls_ownership_unit-t.cpp" in line,
+                    "startup TLS wrapper compile line", result.stdout,
+                )
+                self.assertLess(lines.index(probe_line), lines.index(compile_line))
+
+    def test_startup_tls_probe_checks_daemon_sources_on_incremental_build(self):
+        """A source-only daemon change must reach the daemon's own Makefile."""
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "libproxysql.a"
+            binary = Path(tmp) / "proxysql"
+            archive.touch()
+            os.utime(archive, (1, 1))
+            binary.touch()
+            result = subprocess.run(
+                [
+                    "make", "--no-print-directory", "-n",
+                    "-C", str(TAP_TESTS_DIR / "unit"), "MAKE=true",
+                    "UNAME_S=Linux", "PROXYSQL40=1", "PSQLDEBUG=-DDEBUG",
+                    f"LIBPROXYSQLAR={archive}", f"PROXYSQL_BINARY={binary}",
+                    "-W", str(ROOT / "src/main.cpp"), "startup_tls_ownership_unit-t",
+                ],
+                cwd=ROOT, text=True, capture_output=True, check=False, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            daemon_call = f"true -C {ROOT / 'src'} proxysql"
+            self.assertIn(daemon_call, result.stdout)
+            lines = result.stdout.splitlines()
+            daemon_line = next(i for i, line in enumerate(lines) if daemon_call in line)
+            self.assertIn('OPTZ="-O0 -ggdb -DDEBUG"', "\n".join(lines[daemon_line:daemon_line + 6]))
+
+    def test_startup_tls_probe_skips_daemon_build_on_other_platforms(self):
+        """The Linux-only probe must skip without building a daemon elsewhere."""
+        for platform in ("Darwin", "FreeBSD"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+                probe_makefile = Path(tmp) / "probe.mk"
+                probe = "startup_tls_daemon_prerequisite"
+                self.write_dependency_probe(probe_makefile, "$(PROXYSQL_BINARY)", probe)
+                result = subprocess.run(
+                    [
+                        "make", "--no-print-directory", "-B", "-n",
+                        "-C", str(TAP_TESTS_DIR / "unit"),
+                        "-f", "Makefile", "-f", str(probe_makefile),
+                        "MAKE=true", f"UNAME_S={platform}", "PROXYSQL40=1",
+                        "startup_tls_ownership_unit-t",
+                    ],
+                    cwd=ROOT, text=True, capture_output=True, check=False, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn(f"TASK4_PROBE={probe}", result.stdout)
+                self.assertIn("startup_tls_ownership_unit-t.cpp", result.stdout)
+
+    def test_duckdb_suite_links_its_implementation_sources(self):
+        """Direct suite builds must carry the listener, session and replica dependencies."""
+        target = "duckdb_engine_unit_suite-t"
+        support_sources = (
+            "duckdb_admin_schema.cpp",
+            "duckdb_config.cpp",
+            "duckdb_engine.cpp",
+            "duckdb_listener.cpp",
+            "duckdb_mysql_select_compat.cpp",
+            "duckdb_mysql_select_context.cpp",
+            "duckdb_mysql_select_metadata.cpp",
+            "duckdb_mysql_set.cpp",
+            "duckdb_plugin.cpp",
+            "duckdb_prepared_adapter.cpp",
+            "duckdb_prepared_provider.cpp",
+            "duckdb_replica.cpp",
+            "duckdb_replica_admin.cpp",
+            "duckdb_replica_binlog.cpp",
+            "duckdb_replica_snapshot.cpp",
+            "duckdb_replica_types.cpp",
+            "duckdb_replica_values.cpp",
+            "duckdb_result.cpp",
+            "duckdb_session.cpp",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "libsqlparser.a").touch()
+            result = subprocess.run(
+                [
+                    "make", "--no-print-directory", "-B", "-n", "-p",
+                    "-C", str(TAP_TESTS_DIR / "unit"), "MAKE=true",
+                    "PROXYSQL40=1", "CXX=duckdb-test-cxx", f"PARSERSQL_LDIR={tmp}", target,
+                ],
+                cwd=ROOT, text=True, capture_output=True, check=False, timeout=30,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            lines = result.stdout.replace("\\\n", " ").splitlines()
+            compile_line = self.required_output_line(
+                lines, lambda line: line.startswith("duckdb-test-cxx ") and f"-o {target}" in line,
+                f"compile command for {target}", output,
+            )
+            command = shlex.split(compile_line)
+            for case in ("engine", "session", "listener", "result", "admin_schema", "replica_storage"):
+                self.assertIn(f"obj/unit-bundles/duckdb_{case}_unit-t.o", command)
+            first_prerequisite = "obj/unit-bundles/duckdb_engine_unit-t.o"
+            dependency_line = self.required_output_line(
+                lines, lambda line: line.startswith(f"{target}: {first_prerequisite} "),
+                f"prerequisites for {target}", output,
+            )
+            prerequisites = shlex.split(dependency_line.split(":", 1)[1])
+            for source in support_sources:
+                with self.subTest(source=source):
+                    self.assertEqual(sum(Path(arg).name == source for arg in command), 1, compile_line)
+                    self.assertEqual(sum(Path(arg).name == source for arg in prerequisites), 1, dependency_line)
+
+    def test_parsersql_archive_rebuilds_its_direct_consumers(self):
+        """ParserSQL ABI changes must invalidate each object which includes its headers."""
+        cases = (
+            (ROOT / "lib", ".oo", ("Query_Processor_ParserSQL",)),
+            (ROOT / "plugins/duckdb", ".o", (
+                "duckdb_mysql_set", "duckdb_mysql_select_compat")),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            archive = scratch / "libsqlparser.a"
+            archive.touch()
+            duckdb_archive = scratch / "libduckdb_static.a"
+            duckdb_archive.touch()
+            stamp = scratch / "buildflags"
+            stamp.touch()
+            object_dir = scratch / "obj"
+            object_dir.mkdir()
+            plugin = scratch / "plugin"
+            (plugin / "src").mkdir(parents=True)
+            for name in cases[1][2]:
+                (plugin / "src" / f"{name}.cpp").touch()
+            for directory, suffix, names in cases:
+                with self.subTest(directory=directory):
+                    objects = [object_dir / f"{name}{suffix}" for name in names]
+                    for obj in objects:
+                        obj.touch()
+                    command = [
+                        "make", "--no-print-directory", "-n", "-C", str(directory),
+                        "MAKE=true", "CXX=parser-test-cxx", f"ODIR={object_dir}",
+                        f"PARSERSQL_LDIR={scratch}", "HEADERS=", f"BUILD_FLAGS_STAMP={stamp}",
+                        f"BUILDFLAGS_STAMP={stamp}", f"DUCKDB_AR={duckdb_archive}",
+                        f"PLUGIN_DIR={plugin}", "-o", str(stamp), "-o", str(duckdb_archive),
+                        "-W", str(archive), *(str(obj) for obj in objects),
+                    ]
+                    result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True,
+                                            check=False, timeout=30)
+                    output = result.stdout + result.stderr
+                    self.assertEqual(result.returncode, 0, output)
+                    for obj in objects:
+                        line = self.required_output_line(
+                            result.stdout.splitlines(),
+                            lambda item: item.startswith("parser-test-cxx ") and
+                            f"-o {obj} " in item,
+                            f"recompile for {obj.name}", output,
+                        )
+                        self.assertIn(f"{obj.stem}.cpp", line, line)
+
+
+    def test_custom_prepared_clients_propagate_instrumentation_flags(self):
+        targets = (
+            "test_duckdb_mysql_analytical-t",
+            "test_embedded_prepared_schema_mysql-t",
+            "test_embedded_prepared_admin_cluster-t",
+            "test_embedded_prepared_admin_mysql-t",
+            "test_embedded_prepared_admin_pgsql-t",
+            "test_duckdb_prepared_mysql-t",
+            "test_duckdb_prepared_pgsql-t",
+            "test_duckdb_prepared_pgsql_extended-t",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_makefile = Path(tmp) / "prerequisites.mk"
+            probe_makefile.write_text(
+                "$(POSTGRESQL_STATIC_LIBS) $(MARIADB_LDIR)/libmariadbclient.a "
+                "$(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a "
+                "$(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a:\n\t@:\n"
+            )
+            for target in targets:
+                with self.subTest(target=target):
+                    result = subprocess.run(
+                        [
+                            "make", "--no-print-directory", "-B", "-n",
+                            "-C", str(TAP_TESTS_DIR), "-f", "Makefile",
+                            "-f", str(probe_makefile), "MAKE=true",
+                            "CXX=instrument-test-cxx",
+                            "WGCOV=-fprofile-arcs -ftest-coverage",
+                            "LWGCOV=--coverage", "WASAN=-fsanitize=address", target,
+                        ],
+                        cwd=ROOT, text=True, capture_output=True, check=False, timeout=30,
+                    )
+                    output = result.stdout + result.stderr
+                    self.assertEqual(result.returncode, 0, output)
+                    lines = result.stdout.replace("\\\n", " ").splitlines()
+                    line = self.required_output_line(
+                        lines,
+                        lambda item: item.startswith("instrument-test-cxx ") and
+                        f"-o {target}" in item,
+                        f"compile and link command for {target}", output,
+                    )
+                    command = shlex.split(line)
+                    self.assertIn(f"{target}.cpp", command, line)
+                    for flag in ("-fprofile-arcs", "-ftest-coverage", "--coverage", "-fsanitize=address"):
+                        self.assertIn(flag, command, line)
 
     def test_mysqlx_bridge_targets_share_one_unit_submake(self):
         result = subprocess.run(

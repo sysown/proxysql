@@ -29,6 +29,9 @@
 #include "PgSQL_Query_Processor.h"
 
 #include <cstring>
+#include <unistd.h>
+#include <string>
+#include <thread>
 
 // Extern declarations for Glo* pointers (defined in test_globals.cpp)
 extern MySQL_Query_Processor *GloMyQPro;
@@ -269,6 +272,83 @@ static void test_mysql_switch_to_fast_forward_matcher() {
 		"MySQL QP: both matching rules increment their hit counters");
 
 	GloMyQPro->end_thread();
+	delete session;
+	rules_mem_sts_t fixture_rules = GloMyQPro->reset_all(true);
+	free_mysql_rules_mem_sts(&fixture_rules);
+}
+
+/** @brief Runs @p action with stderr redirected and returns what it wrote. */
+template <typename F>
+static std::string capture_stderr_of(F action) {
+	FILE* captured = tmpfile();
+	fflush(stderr);
+	const int saved = dup(STDERR_FILENO);
+	dup2(fileno(captured), STDERR_FILENO);
+	action();
+	fflush(stderr);
+	dup2(saved, STDERR_FILENO);
+	close(saved);
+	std::string log;
+	char buffer[512];
+	rewind(captured);
+	while (fgets(buffer, sizeof(buffer), captured) != nullptr) log += buffer;
+	fclose(captured);
+	return log;
+}
+
+static size_t count_occurrences(const std::string& text, const std::string& needle) {
+	size_t count = 0;
+	for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + 1)) ++count;
+	return count;
+}
+
+/**
+ * @brief A broken rule regex is reported once per rules load, not once per
+ *   worker: only the first worker that installs a rules version logs (#6411).
+ */
+static void test_regex_compile_error_reported_once_per_load() {
+	rules_mem_sts_t previous_rules = GloMyQPro->reset_all(true);
+	free_mysql_rules_mem_sts(&previous_rules);
+	GloMyQPro->insert(mysql_simple_rule(6411, true, "("));
+	GloMyQPro->sort();
+	GloMyQPro->commit();
+
+	MySQL_Session* session = new MySQL_Session();
+	__sync_fetch_and_add(&MyHGM->status.client_connections, 1);
+	session->client_myds = new MySQL_Data_Stream();
+	session->client_myds->fd = 0;
+	session->client_myds->init(MYDS_FRONTEND, session, 0);
+	MySQL_Connection* connection = new MySQL_Connection();
+	session->client_myds->attach_connection(connection);
+	connection->set_is_client();
+	connection->userinfo->set((char*)"re_qp", (char*)"", (char*)"test", (char*)"");
+	session->client_myds->addr.addr = strdup("127.0.0.1");
+	session->client_myds->addr.port = 3306;
+	session->client_myds->proxy_addr.addr = strdup("127.0.0.1");
+	session->client_myds->proxy_addr.port = 6033;
+
+	unsigned char query[] = { 9, 0, 0, 0, PROXYSQL_COM_QUERY, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1' };
+	// Each "worker" is a thread with its own private rule copy.
+	auto worker_run = [&]() {
+		return capture_stderr_of([&]() {
+			std::thread worker([&]() {
+				GloMyQPro->init_thread();
+				GloMyQPro->process_query(session, query, sizeof(query), nullptr);
+				GloMyQPro->end_thread();
+			});
+			worker.join();
+		});
+	};
+	const std::string marker = "Query rule 6411: match_pattern '(' cannot be compiled";
+	const std::string first = worker_run();
+	const std::string second = worker_run();
+	ok(count_occurrences(first, marker) == 1 && count_occurrences(second, marker) == 0,
+		"MySQL QP: a broken rule regex is logged by the first worker only");
+	GloMyQPro->commit();
+	const std::string after_reload = worker_run();
+	ok(count_occurrences(after_reload, marker) == 1,
+		"MySQL QP: the broken rule is reported again after the next rules load");
+
 	delete session;
 	rules_mem_sts_t fixture_rules = GloMyQPro->reset_all(true);
 	free_mysql_rules_mem_sts(&fixture_rules);
@@ -714,8 +794,8 @@ static void test_pgsql_rule_creation_all_fields() {
 	ok(rule->flagIN == 0, "PgSQL QP: flagIN stored correctly");
 	ok(rule->client_addr != nullptr && strcmp(rule->client_addr, "10.0.0.%") == 0,
 		"PgSQL QP: client_addr stored correctly");
-	ok(rule->client_addr_wildcard_position == 7,
-		"PgSQL QP: client_addr wildcard position computed correctly");
+	ok(rule->client_addr_pred.match == QP_ADDR_MATCH_WILDCARD,
+		"PgSQL QP: client_addr '10.0.0.%' selects wildcard matching");
 	ok(rule->proxy_addr != nullptr && strcmp(rule->proxy_addr, "127.0.0.1") == 0,
 		"PgSQL QP: proxy_addr stored correctly");
 	ok(rule->proxy_port == 6432, "PgSQL QP: proxy_port stored correctly");
@@ -766,11 +846,11 @@ static void test_pgsql_rule_creation_all_fields() {
 }
 
 // ============================================================================
-// 11. PgSQL: client_addr wildcard at position 0 (catch-all '%')
+// 11. PgSQL: client_addr address-form selection
 // ============================================================================
 
 /**
- * @brief Test client_addr wildcard position computation edge cases.
+ * @brief Test that each client_addr form selects the right matching mode.
  */
 static void test_pgsql_client_addr_wildcard() {
 	// Catch-all: client_addr = "%"
@@ -780,8 +860,8 @@ static void test_pgsql_client_addr_wildcard() {
 		nullptr, -1, nullptr, nullptr, nullptr, false, nullptr,
 		-1, nullptr, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
 		nullptr, nullptr, -1, -1, -1, false, nullptr, nullptr);
-	ok(r1->client_addr_wildcard_position == 0,
-		"PgSQL QP: client_addr catch-all sets wildcard position to 0");
+	ok(r1->client_addr_pred.match == QP_ADDR_MATCH_WILDCARD,
+		"PgSQL QP: client_addr catch-all '%' selects wildcard matching");
 	free(r1->client_addr);
 	free(r1);
 
@@ -792,8 +872,8 @@ static void test_pgsql_client_addr_wildcard() {
 		nullptr, -1, nullptr, nullptr, nullptr, false, nullptr,
 		-1, nullptr, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
 		nullptr, nullptr, -1, -1, -1, false, nullptr, nullptr);
-	ok(r2->client_addr_wildcard_position == -1,
-		"PgSQL QP: client_addr without wildcard has position -1");
+	ok(r2->client_addr_pred.match == QP_ADDR_MATCH_EXACT,
+		"PgSQL QP: client_addr without a wildcard is matched exactly");
 	free(r2->client_addr);
 	free(r2);
 
@@ -806,9 +886,68 @@ static void test_pgsql_client_addr_wildcard() {
 		nullptr, nullptr, -1, -1, -1, false, nullptr, nullptr);
 	ok(r3->client_addr == nullptr,
 		"PgSQL QP: null client_addr is stored as null");
-	ok(r3->client_addr_wildcard_position == -1,
-		"PgSQL QP: null client_addr has wildcard position -1");
+	ok(r3->client_addr_pred.match == QP_ADDR_MATCH_NONE,
+		"PgSQL QP: null client_addr sets no address criterion");
 	free(r3);
+
+	// CIDR prefix
+	auto *r4 = PgSQL_Query_Processor::new_query_rule(
+		4, true, nullptr, nullptr, 0,
+		"10.0.128.0/20",        // client_addr = CIDR
+		nullptr, -1, nullptr, nullptr, nullptr, false, nullptr,
+		-1, nullptr, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		nullptr, nullptr, -1, -1, -1, false, nullptr, nullptr);
+	ok(r4->client_addr_pred.match == QP_ADDR_MATCH_CIDR,
+		"PgSQL QP: client_addr with a CIDR prefix selects CIDR matching");
+	ok(r4->client_addr_pred.cidr_count == 1,
+		"PgSQL QP: one CIDR prefix parsed");
+	ok(r4->client_addr_pred.cidrs[0].prefix_len == 20,
+		"PgSQL QP: CIDR prefix length parsed");
+	free(r4->client_addr);
+	free(r4);
+
+	// A malformed CIDR must not be installed in a state where it could match.
+	auto *r5 = PgSQL_Query_Processor::new_query_rule(
+		5, true, nullptr, nullptr, 0,
+		"10.0.0.0/33",          // prefix length out of range for IPv4
+		nullptr, -1, nullptr, nullptr, nullptr, false, nullptr,
+		-1, nullptr, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		nullptr, nullptr, -1, -1, -1, false, nullptr, nullptr);
+	ok(r5->client_addr_pred.match == QP_ADDR_MATCH_NONE,
+		"PgSQL QP: malformed CIDR leaves the address criterion inert");
+	ok(r5->client_addr_pred.cidr_count == 0,
+		"PgSQL QP: malformed CIDR parses no prefixes");
+	free(r5->client_addr);
+	free(r5);
+
+	// A bare '_' used to be compared literally and so never matched anything.
+	// It has to select wildcard matching, otherwise the path this change fixes
+	// silently regresses.
+	auto *r6 = PgSQL_Query_Processor::new_query_rule(
+		6, true, nullptr, nullptr, 0,
+		"10.0.1_.5",            // bare '_', no '%'
+		nullptr, -1, nullptr, nullptr, nullptr, false, nullptr,
+		-1, nullptr, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		nullptr, nullptr, -1, -1, -1, false, nullptr, nullptr);
+	ok(r6->client_addr_pred.match == QP_ADDR_MATCH_WILDCARD,
+		"PgSQL QP: bare '_' selects wildcard matching");
+	free(r6->client_addr);
+	free(r6);
+
+	// A Unix socket path is how a socket listener spells itself in proxy_addr.
+	// It must stay on the exact-match path rather than being mistaken for a
+	// malformed prefix merely because it contains '/'.
+	auto *r7 = PgSQL_Query_Processor::new_query_rule(
+		7, true, nullptr, nullptr, 0,
+		nullptr,                // no client_addr
+		"/tmp/proxysql.sock",   // Unix listener path
+		0, nullptr, nullptr, nullptr, false, nullptr,
+		-1, nullptr, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+		nullptr, nullptr, -1, -1, -1, false, nullptr, nullptr);
+	ok(r7->proxy_addr_pred.match == QP_ADDR_MATCH_EXACT,
+		"PgSQL QP: Unix socket path in proxy_addr stays exact, not CIDR");
+	free(r7->proxy_addr);
+	free(r7);
 }
 
 // ============================================================================
@@ -1624,7 +1763,7 @@ static void test_pgsql_memory_tracking() {
 // ============================================================================
 
 int main() {
-	plan(276);
+	plan(285);
 
 	test_init_minimal();
 	test_init_query_processor();
@@ -1633,6 +1772,7 @@ int main() {
 	// MySQL tests
 	test_mysql_switch_to_fast_forward_attributes(); // 11 tests
 	test_mysql_switch_to_fast_forward_matcher();    // 6 tests
+	test_regex_compile_error_reported_once_per_load(); // 2 tests
 	test_mysql_rule_creation();              // 18 tests
 	test_mysql_insert_and_retrieve();        // 2 tests
 	test_mysql_rule_sorting();               // 4 tests
@@ -1649,7 +1789,7 @@ int main() {
 
 	// PgSQL tests — new
 	test_pgsql_rule_creation_all_fields();   // 36 tests
-	test_pgsql_client_addr_wildcard();       // 4 tests
+	test_pgsql_client_addr_wildcard();       // 11 tests
 	test_pgsql_rule_attributes_flagouts();   // 7 tests
 	test_pgsql_stats_commands_counters();    // 4 tests
 	test_pgsql_stats_query_rules();          // 3 tests

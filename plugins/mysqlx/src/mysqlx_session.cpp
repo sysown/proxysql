@@ -32,7 +32,7 @@
 // session state machine.
 //
 // Inputs:
-//   * mode -- mysqlx_tls_backend_mode runtime variable, parsed by
+//   * mode -- mysqlx-tls_backend_mode runtime variable, parsed by
 //     MysqlxConfigStore. Drives the four documented modes.
 //   * endpoint_use_ssl_override -- mysqlx_backend_endpoints.use_ssl=1
 //     for the resolved endpoint (target_use_ssl_ at the call site).
@@ -100,9 +100,130 @@ MysqlxBackendTlsDecision mysqlx_resolve_backend_tls_decision(
 	return out;
 }
 
+// Core SHA-256 crypt implementation (lib/sha256crypt.cpp). MySQL stores
+// caching_sha2_password credentials as `$A$<rounds>$<salt><digest>`, where
+// <digest> is the SHA-256 crypt digest of the plaintext with
+// `$5$rounds=<rounds*1000>$<salt>`. Reuse the same core routine that
+// MySQL_Protocol::PPHR_verify_sha2 uses rather than duplicating the
+// algorithm in the plugin.
+extern "C" char * sha256_crypt_r(const char *key, const char *salt, char *buffer, int buflen);
+
 namespace {
 
 constexpr size_t CHALLENGE_LENGTH = 20;
+
+// Wipe a std::string that held a credential. clear() alone leaves the
+// bytes in the string's capacity, which may outlive the logical value
+// (pooled sessions, allocator reuse). OPENSSL_cleanse is the same
+// primitive OpenSSL uses for key material.
+void secure_clear_string(std::string& s) {
+	if (!s.empty()) {
+		OPENSSL_cleanse(&s[0], s.size());
+	}
+	s.clear();
+}
+
+bool is_sha256_crypt_char(char c) {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '.' || c == '/';
+}
+
+int sha2_rounds_hex_value(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+
+bool is_hex_char(char c) {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+	       (c >= 'A' && c <= 'F');
+}
+
+struct Sha2HashShape {
+	unsigned int rounds_k = 0;
+	std::string salt;
+	std::string digest;
+};
+
+// Parse and validate the 70-byte caching_sha2_password verifier shape only.
+// No KDF is performed; the caller decides whether to verify or merely select
+// a mechanism.
+bool parse_caching_sha2_hash_shape(const std::string& stored, Sha2HashShape& out) {
+	if (stored.size() != 70) return false;
+	if (stored[0] != '$' || stored[1] != 'A' || stored[2] != '$' || stored[6] != '$') {
+		return false;
+	}
+	unsigned int rounds_k = 0;
+	for (size_t i = 3; i < 6; ++i) {
+		const int v = sha2_rounds_hex_value(stored[i]);
+		if (v < 0) return false;
+		rounds_k = (rounds_k << 4) | static_cast<unsigned int>(v);
+	}
+	// $A$000$ is rejected upstream (sha2_password-t.cc); do not let
+	// sha256_crypt_r silently clamp zero rounds to its 1000 minimum.
+	if (rounds_k == 0) return false;
+	const std::string salt = stored.substr(7, 20);
+	const std::string digest = stored.substr(27, 43);
+	// MySQL's generate_user_salt() keeps arbitrary 7-bit bytes, excluding
+	// only NUL and `$` (mysys/crypt_genhash_impl.cc). Those two cannot be
+	// embedded in the `$5$rounds=...$<salt>` setting we hand to crypt.
+	for (char c : salt) {
+		if (c == '\0' || c == '$') return false;
+	}
+	for (char c : digest) {
+		if (!is_sha256_crypt_char(c)) return false;
+	}
+	out.rounds_k = rounds_k;
+	out.salt = salt;
+	out.digest = digest;
+	return true;
+}
+
+bool is_recognized_stored_hash(const std::string& stored) {
+	if (stored.size() == 41 && stored[0] == '*') {
+		for (size_t i = 1; i < stored.size(); ++i) {
+			if (!is_hex_char(stored[i])) return false;
+		}
+		return true;
+	}
+	Sha2HashShape shape;
+	return parse_caching_sha2_hash_shape(stored, shape);
+}
+
+// Verify a MySQL caching_sha2_password stored hash without throwing.
+// Format (70 bytes): "$A$" + 3 uppercase-hex digits (rounds/1000) + "$"
+// + 20-char salt + 43-char digest. Malformed input MUST fail closed; the
+// previous code path (derive_stored_hash) treated the stored hash as a
+// literal cleartext password, so a $A$ user could never log in over
+// frontend PLAIN.
+bool verify_caching_sha2_hash(const std::string& stored, const std::string& password) {
+	// MySQL's MAX_PLAINTEXT_LENGTH. sha256_crypt_r allocates the key on
+	// the stack and its first pass is O(key_len^2); an X auth frame can
+	// carry up to 16 MiB, so bound before invoking crypt. An embedded
+	// NUL would make c_str() verify a truncated secret that then differs
+	// from the value replayed to the backend.
+	constexpr size_t MYSQL_MAX_PLAINTEXT_LENGTH = 256;
+	if (password.size() > MYSQL_MAX_PLAINTEXT_LENGTH) return false;
+	if (password.find('\0') != std::string::npos) return false;
+	Sha2HashShape shape;
+	if (!parse_caching_sha2_hash_shape(stored, shape)) return false;
+
+	const std::string setting =
+		"$5$rounds=" +
+		std::to_string(static_cast<unsigned long long>(shape.rounds_k) * 1000ULL) +
+		"$" + shape.salt;
+	char crypt_buf[128];
+	char* out = sha256_crypt_r(password.c_str(), setting.c_str(), crypt_buf, sizeof(crypt_buf));
+	if (out == nullptr) return false;
+	const std::string result(out);
+	const size_t digest_pos = result.rfind('$');
+	if (digest_pos == std::string::npos ||
+	    result.size() - digest_pos - 1 != shape.digest.size()) {
+		return false;
+	}
+	return CRYPTO_memcmp(result.data() + digest_pos + 1,
+	                     shape.digest.data(), shape.digest.size()) == 0;
+}
 
 // Hard cap on the amount of bytes a single Compression message is allowed to
 // produce after decompression. The X Protocol spec leaves this open-ended;
@@ -175,6 +296,7 @@ MysqlxSession::MysqlxSession()
 	, to_process(false)
 	, status_(NONE)
 	, healthy(true)
+	, drain_deadline_ms_(0)
 	, target_hostgroup_(0)
 	, target_port_(0)
 	, target_use_ssl_(false)
@@ -210,6 +332,8 @@ MysqlxSession::~MysqlxSession() {
 	if (client_ds_.get_fd() >= 0) {
 		close(client_ds_.get_fd());
 	}
+	secure_clear_string(frontend_plain_secret_);
+	frontend_plain_secret_present_ = false;
 	reset_compression_state();
 }
 
@@ -235,6 +359,7 @@ void MysqlxSession::init(int fd, Mysqlx_Thread* thread_ptr, const std::string& l
 	client_ds_.set_nonblocking();
 	status_ = CONNECTING_CLIENT;
 	healthy = true;
+	drain_deadline_ms_ = 0;
 	to_process = false;
 	thread_ptr_ = thread_ptr;
 	backend_conn_ = nullptr;
@@ -245,6 +370,8 @@ void MysqlxSession::init(int fd, Mysqlx_Thread* thread_ptr, const std::string& l
 	route_name_.clear();
 	listener_route_name_ = listener_route;
 	identity_.reset();
+	secure_clear_string(frontend_plain_secret_);
+	frontend_plain_secret_present_ = false;
 	start_time_ = monotonic_time_ms();
 	last_active_time_ = start_time_;
 	compression_algo_ = MYSQLX_COMPR_NONE;
@@ -261,6 +388,7 @@ void MysqlxSession::init(int fd, Mysqlx_Thread* thread_ptr, const std::string& l
 void MysqlxSession::reset() {
 	status_ = NONE;
 	healthy = true;
+	drain_deadline_ms_ = 0;
 	to_process = false;
 	username_.clear();
 	schema_.clear();
@@ -274,6 +402,8 @@ void MysqlxSession::reset() {
 	route_name_.clear();
 	listener_route_name_.clear();
 	identity_.reset();
+	secure_clear_string(frontend_plain_secret_);
+	frontend_plain_secret_present_ = false;
 	compression_algo_ = MYSQLX_COMPR_NONE;
 	compression_combine_mixed_messages_ = false;
 	compression_max_combine_messages_ = 0;
@@ -289,6 +419,13 @@ void MysqlxSession::reset() {
 int MysqlxSession::handler() {
 	if (!to_process) return 0;
 	to_process = false;
+
+	// Closing sessions only flush output. Keep a periodic retry scheduled so
+	// a fully blocked peer cannot prevent the drain deadline from expiring.
+	if (status_ == X_SESSION_DRAINING) {
+		handler_session_draining();
+		return healthy ? 0 : -1;
+	}
 
 	// Passthrough fast path. Skip the X-Protocol read/parse stage —
 	// any bytes on the client fd are now opaque (TLS handshake +
@@ -314,13 +451,25 @@ int MysqlxSession::handler() {
 		return healthy ? 0 : -1;
 	}
 
-	ssize_t r = client_ds_.read_from_net();
-	if (client_ds_.has_parse_error()) {
-		healthy = false; return -1;
-	}
-	if (r == 0) { healthy = false; return -1; }
-	if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-		healthy = false; return -1;
+	// Once the client has requested a TLS upgrade we must not read raw
+	// socket bytes until the SSL object exists. The client's next bytes
+	// are a TLS ClientHello, not an X-Protocol frame: feeding them to the
+	// frame parser marks the session unhealthy (the TLS record header
+	// decodes as an oversize payload) and drops the connection. This
+	// window exists while the plaintext CapabilitiesSet Ok is still
+	// draining and while handler_tls_accept_init() initializes SSL, so
+	// both the backpressure retry and the very next poll tick are safe.
+	const bool defer_client_read =
+		status_ == X_TLS_ACCEPT_INIT && !client_ds_.ssl_init_done();
+	if (!defer_client_read) {
+		ssize_t r = client_ds_.read_from_net();
+		if (client_ds_.has_parse_error()) {
+			healthy = false; return -1;
+		}
+		if (r == 0) { healthy = false; return -1; }
+		if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+			healthy = false; return -1;
+		}
 	}
 
 handler_again:
@@ -338,7 +487,18 @@ handler_again:
 		case X_PASSTHROUGH_FORWARD:  handler_passthrough_forward(); break;
 		case X_SESSION_RESET_WAITING: handler_session_reset_waiting(); break;
 		case X_SESSION_CLOSING:      handler_session_closing(); break;
+		case X_SESSION_DRAINING:
+			handler_session_draining();
+			return healthy ? 0 : -1;
 		default: break;
+	}
+
+	// Frames preceding close_notify may not finish the response. Consume the
+	// deferred EOF now; the peer can leave TCP open without another poll event.
+	if ((status_ == WAITING_SERVER_XMSG || status_ == X_SESSION_RESET_WAITING) &&
+	    server_ds().get_ssl() &&
+	    (SSL_get_shutdown(server_ds().get_ssl()) & SSL_RECEIVED_SHUTDOWN)) {
+		to_process = true;
 	}
 
 	if (to_process) {
@@ -809,6 +969,15 @@ void MysqlxSession::handle_auth_plain(const std::string& auth_data) {
 
 	username_ = auth_data.substr(1, second_nul - 1);
 	std::string password = auth_data.substr(second_nul + 1);
+	// Wipe the local plaintext on every return path, including failures and
+	// the successful copy into frontend_plain_secret_.
+	struct LocalSecretGuard {
+		std::string& value;
+		~LocalSecretGuard() { secure_clear_string(value); }
+	} password_guard{password};
+	(void)password_guard;
+	secure_clear_string(frontend_plain_secret_);
+	frontend_plain_secret_present_ = false;
 
 	if (!identity_lookup_) {
 		// No identity source wired — refuse auth rather than falling through
@@ -830,16 +999,27 @@ void MysqlxSession::handle_auth_plain(const std::string& auth_data) {
 		return;
 	}
 
-	std::vector<uint8_t> stored_hash;
-	if (!derive_stored_hash(identity_->password, stored_hash)) {
-		send_error(1045, "Access denied for user");
-		healthy = false;
-		return;
+	// Two stored-credential shapes are accepted for PLAIN:
+	//   * caching_sha2_password `$A$...` (MySQL 8 default). Verify with
+	//     the core SHA-256 crypt routine. Previously this shape was
+	//     treated as a literal password, so every caching_sha2 X user
+	//     failed PLAIN authentication.
+	//   * cleartext or `*HEX40` mysql_native_password: verify the
+	//     mysql41 double-SHA1 form exactly as before.
+	bool password_ok = false;
+	if (identity_->password.size() >= 3 &&
+	    identity_->password.compare(0, 3, "$A$") == 0) {
+		password_ok = verify_caching_sha2_hash(identity_->password, password);
+	} else {
+		std::vector<uint8_t> stored_hash;
+		if (derive_stored_hash(identity_->password, stored_hash)) {
+			std::vector<uint8_t> input_hash_vec = mysqlx_mysql41_hash(password);
+			password_ok = input_hash_vec.size() == 20 &&
+			              stored_hash.size() == 20 &&
+			              CRYPTO_memcmp(input_hash_vec.data(), stored_hash.data(), 20) == 0;
+		}
 	}
-
-	std::vector<uint8_t> input_hash_vec = mysqlx_mysql41_hash(password);
-	if (input_hash_vec.size() != 20 ||
-	    CRYPTO_memcmp(input_hash_vec.data(), stored_hash.data(), 20) != 0) {
+	if (!password_ok) {
 		send_error(1045, "Access denied for user");
 		healthy = false;
 		return;
@@ -857,6 +1037,16 @@ void MysqlxSession::handle_auth_plain(const std::string& auth_data) {
 		status_ = X_SESSION_CLOSING;
 		return;
 	}
+
+	// Retain the verified PLAIN secret for the mapped backend-auth
+	// fallback. The stored credential may be a hash and therefore cannot
+	// be replayed to the backend; this is the only copy of the plaintext
+	// we have. It is wiped on reset/destruction and only handed to a
+	// backend connection while the proxy->backend leg is TLS-active (see
+	// MysqlxConnection::send_authenticate_start).
+	secure_clear_string(frontend_plain_secret_);
+	frontend_plain_secret_ = password;
+	frontend_plain_secret_present_ = true;
 
 	last_active_time_ = monotonic_time_ms();
 	send_auth_ok();
@@ -1405,18 +1595,15 @@ void MysqlxSession::handler_waiting_server_msg() {
 	}
 
 	ssize_t r = server_ds().read_from_net();
-	if (r == 0) {
-		send_error(2013, "Lost connection to backend during query");
-		// Mark non-reusable so return_backend_to_pool deletes the
-		// connection instead of caching a dead socket. Without this,
-		// the next session that pulls from the pool gets a backend
-		// whose fd is closed / EOF.
-		if (backend_conn_) backend_conn_->set_reusable(false);
-		return_backend_to_pool();
-		healthy = false;
-		return;
-	}
+	// A TLS peer can put its final response record(s) and close_notify in
+	// the same read. read_from_net() then returns 0 (clean shutdown) even
+	// though complete frames are already buffered. Do not turn that valid
+	// response into a 2013 before draining it: mark the backend dead now,
+	// drain below, and only report the EOF if no terminal frame arrived.
+	const bool backend_eof = (r == 0);
+	if (backend_eof && backend_conn_) backend_conn_->set_reusable(false);
 	if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+		flush_compression_batch();
 		send_error(2013, "Backend read error during query");
 		if (backend_conn_) backend_conn_->set_reusable(false);
 		return_backend_to_pool();
@@ -1498,6 +1685,32 @@ void MysqlxSession::handler_waiting_server_msg() {
 		}
 	}
 
+	if (backend_eof && !got_terminal) {
+		// Flush buffered non-terminal frames before the terminal ERROR so
+		// combined compression preserves the response order on EOF.
+		flush_compression_batch();
+		send_error(2013, "Lost connection to backend during query");
+		client_ds_.write_to_net();
+		// backend_eof already marked the connection non-reusable, so
+		// return_backend_to_pool() evicts it instead of caching a dead fd.
+		return_backend_to_pool();
+		// Preserve the response/error 2013 and any compressed bytes
+		// already queued for the client: enter a close-after-drain
+		// state instead of marking the session unhealthy immediately.
+		// The session stays healthy while the frontend socket drains;
+		// handler_session_draining() flips healthy=false (and lets
+		// process_all_sessions() delete it) once both plaintext and
+		// encrypted output buffers are empty or the bounded deadline
+		// expires.
+		const uint64_t drain_now = monotonic_time_ms();
+		drain_deadline_ms_ = drain_now + 5000;
+		last_active_time_ = drain_now;
+		status_ = X_SESSION_DRAINING;
+		healthy = true;
+		to_process = true;
+		return;
+	}
+
 	if (got_terminal) {
 		// Phase 3: drain any pending batched-Compression frames before
 		// we write to the wire. The terminal frame is the natural end
@@ -1522,12 +1735,21 @@ void MysqlxSession::handler_waiting_server_msg() {
 		last_active_time_ = monotonic_time_ms();
 		status_ = WAITING_CLIENT_XMSG;
 		to_process = true;
+	} else {
+		// close_notify may follow a partial response without a TCP FIN.
+		// Run again to report EOF after draining the plaintext above.
+		SSL* ssl = server_ds().get_ssl();
+		if (ssl && (SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN)) to_process = true;
 	}
 }
 
 void MysqlxSession::handler_session_reset_waiting() {
 	if (server_ds().get_fd() < 0) {
 		if (backend_conn_) backend_conn_->set_reusable(false);
+		// Complete the pending reset with an error before releasing the backend.
+		flush_compression_batch();
+		send_error(2013, "Lost connection to backend during session reset");
+		client_ds_.write_to_net();
 		return_backend_to_pool();
 		status_ = WAITING_CLIENT_XMSG;
 		to_process = true;
@@ -1539,6 +1761,10 @@ void MysqlxSession::handler_session_reset_waiting() {
 		// Backend died while waiting for the SESS_RESET response — treat
 		// the connection as dead, don't recycle it.
 		if (backend_conn_) backend_conn_->set_reusable(false);
+		// Preserve queued notices ahead of the terminal reset error.
+		flush_compression_batch();
+		send_error(2013, "Lost connection to backend during session reset");
+		client_ds_.write_to_net();
 		return_backend_to_pool();
 		status_ = WAITING_CLIENT_XMSG;
 		to_process = true;
@@ -1614,6 +1840,44 @@ void MysqlxSession::handler_session_closing() {
 	status_ = X_SESSION_CLOSED;
 }
 
+void MysqlxSession::handler_session_draining() {
+	// Best-effort drain of the preserved response (including the
+	// terminal 2013) before teardown. Account for both the plaintext
+	// write buffer and any TLS-encrypted bytes still queued, as well
+	// as a not-yet-flushed compression batch.
+	flush_compression_batch();
+	ssize_t wr = client_ds_.write_to_net();
+	if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+		healthy = false;
+		status_ = X_SESSION_CLOSED;
+		drain_deadline_ms_ = 0;
+		return;
+	}
+	if (!client_output_pending()) {
+		healthy = false;
+		status_ = X_SESSION_CLOSED;
+		drain_deadline_ms_ = 0;
+		return;
+	}
+	if (drain_deadline_ms_ != 0 &&
+	    monotonic_time_ms() >= drain_deadline_ms_) {
+		healthy = false;
+		status_ = X_SESSION_CLOSED;
+		drain_deadline_ms_ = 0;
+		return;
+	}
+	// process_all_sessions() runs once per normal poll iteration. Reschedule
+	// even without POLLOUT, then return to poll instead of spinning here.
+	to_process = true;
+}
+
+bool MysqlxSession::client_output_pending() const {
+	return client_ds_.write_buffer_size() > 0 ||
+	       client_ds_.has_ssl_pending_write() ||
+	       compress_batch_count_ > 0 ||
+	       !compress_batch_framed_.empty();
+}
+
 // handler_passthrough_backend_connecting
 //
 // Drives the passthrough entry sequence after the client has sent
@@ -1638,6 +1902,11 @@ void MysqlxSession::handler_session_closing() {
 // transitions are encoded by which intermediate fields are populated
 // (backend_conn_ presence, connecting state, pending bytes).
 void MysqlxSession::handler_passthrough_backend_connecting() {
+	const MysqlxConfigStore* config_store =
+		thread_ptr_ ? thread_ptr_->get_config_store() : nullptr;
+	const uint64_t connect_timeout =
+		config_store ? config_store->get_connect_timeout() : 10000;
+
 	// Step 1: ensure backend_conn_ exists with a TCP connect in
 	// flight. We pull from the cache only when the cache key would
 	// match — a passthrough connection is single-use anyway, so for
@@ -1647,7 +1916,7 @@ void MysqlxSession::handler_passthrough_backend_connecting() {
 	if (!backend_conn_) {
 		backend_conn_ = new MysqlxConnection();
 		backend_conn_->set_hostgroup(target_hostgroup_);
-		backend_conn_->set_connect_timeout(10000);
+		backend_conn_->set_connect_timeout(connect_timeout);
 		// Mark non-reusable up front: passthrough connections never
 		// re-enter the pool (the proxy did not see plaintext past
 		// CapabilitiesSet, so it has no idea what session state
@@ -2008,6 +2277,27 @@ void MysqlxSession::enter_passthrough_for_test(int backend_fd) {
 
 void MysqlxSession::handler_tls_accept_init() {
 	if (!client_ds_.ssl_init_done()) {
+		// Flush the plaintext CapabilitiesSet Ok before creating the SSL
+		// object. write_to_net() enters its TLS branch as soon as ssl_
+		// exists, so initializing SSL while write_buf_ still holds the
+		// Ok would strand the acknowledgement forever: the client never
+		// starts its ClientHello and the handshake cannot progress.
+		// Preserve partial writes and EAGAIN: stay in this state until
+		// the plaintext buffer drains, then initialize TLS. poll() keeps
+		// POLLOUT armed while write_buffer_size() > 0.
+		if (client_ds_.write_buffer_size() > 0) {
+			const ssize_t wr = client_ds_.write_to_net();
+			if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+				// The client is gone (EPIPE/ECONNRESET/...). Do not keep
+				// retrying a dead socket or initialize TLS on top of it.
+				healthy = false;
+				status_ = X_SESSION_CLOSING;
+				return;
+			}
+			if (client_ds_.write_buffer_size() > 0) {
+				return;
+			}
+		}
 		SSL_CTX* ctx = thread_ptr_ ? thread_ptr_->get_ssl_ctx() : nullptr;
 		if (!ctx) {
 			// NO_SSL_CTX class — distinct from "handshake failed"
@@ -2240,7 +2530,8 @@ void MysqlxSession::handler_connecting_server() {
 		backend_conn_->set_hostgroup(target_hostgroup_);
 		backend_conn_->set_user(username_.c_str());
 		backend_conn_->set_schema(schema_.c_str());
-		backend_conn_->set_connect_timeout(10000);
+		backend_conn_->set_connect_timeout(
+			cs_for_tls ? cs_for_tls->get_connect_timeout() : 10000);
 
 		int rc = backend_conn_->start_connect(target_address_.c_str(), target_port_);
 		if (rc == -1) {
@@ -2288,7 +2579,7 @@ void MysqlxSession::handler_connecting_server() {
 
 		// Backend TLS posture is resolved once at the top of
 		// handler_connecting_server() (search for "desired_backend_tls"
-		// above) using mysqlx_tls_backend_mode + per-endpoint
+		// above) using mysqlx-tls_backend_mode + per-endpoint
 		// use_ssl override + frontend TLS state. Replicate the decision
 		// here onto the freshly-allocated MysqlxConnection.
 		//
@@ -2326,6 +2617,28 @@ void MysqlxSession::handler_connecting_server() {
 					? identity_->backend_password
 					: identity_->password;
 			backend_conn_->set_backend_password(backend_password.c_str());
+
+			// Mapped fallback for frontend PLAIN: only a fully recognized
+			// stored verifier (*+40 hex or valid 70-byte $A$ shape) is
+			// replay-incompatible. Cleartext, empty, and malformed stored
+			// passwords keep the historical MYSQL41 path. Hand the
+			// connection the verified frontend PLAIN secret only for the
+			// implicit mapped identity (same user, no explicit
+			// backend_username/backend_password). The connection itself
+			// gates PLAIN on verified TLS, so this can never leak the
+			// secret over a plaintext proxy->backend leg. Explicit
+			// service-account mappings keep their own credentials.
+			const bool mapped_fallback =
+				identity_->backend_auth_mode == MysqlxBackendAuthMode::mapped &&
+				identity_->backend_username.empty() &&
+				identity_->backend_password.empty() &&
+				frontend_plain_secret_present_ &&
+				is_recognized_stored_hash(identity_->password);
+			if (mapped_fallback) {
+				backend_conn_->set_backend_plain_password(frontend_plain_secret_.c_str());
+			} else {
+				backend_conn_->clear_backend_plain_password();
+			}
 		}
 	}
 
@@ -2337,7 +2650,8 @@ void MysqlxSession::handler_connecting_server() {
 		}
 		if (auth_rc == -1) {
 			if (backend_conn_->get_auth_state() == MysqlxConnection::BACKEND_AUTH_TLS_HANDSHAKE ||
-			    backend_conn_->backend_ds().ssl_handshake_failed()) {
+			    backend_conn_->backend_ds().ssl_handshake_failed() ||
+			    backend_conn_->get_tls_error_class() != MysqlxTlsErrorClass::UNKNOWN) {
 				// Issue #5698: emit a classified error code/message
 				// based on what the OpenSSL error queue / cert chain
 				// said. step_auth_tls_handshake() recorded the class

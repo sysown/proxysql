@@ -14,13 +14,32 @@
 #include <array>
 #include <atomic>
 #include <limits>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <string>
 
-#include "ProxySQL_RESTAPI_Server.hpp"
+// Forward declaration: the REST server header itself pulls in proxysql.h,
+// which reaches this header through cpp.h. Including it here creates a
+// circular include where AdminRestApiServer's type is not yet declared.
+class ProxySQL_RESTAPI_Server;
 
 #include "ProxySQL_Plugin.h"
 
 #include "proxysql_typedefs.h"
 #include "query_digest_topk.h"
+
+/**
+ * @brief Queue a REST API listener reload on the REST lifecycle worker.
+ *
+ * TLS reloads can originate from an active REST handler (for example a /sync
+ * script that runs PROXYSQL RELOAD TLS). Restarting the listener from that
+ * call stack would wait for the very callback that is blocked on the admin
+ * reply. The dedicated REST listener lifecycle worker consumes this request
+ * off the admin command's call stack; it does not guarantee that reconfiguration
+ * has completed when the SQL reply is returned.
+ */
+void ProxySQL_request_restapi_reload();
 
 #define PROCESSLIST_MAX_QUERY_LEN_DEFAULT    (2 * 1024 * 1024)  //  2 MiB
 #define PROCESSLIST_MAX_QUERY_LEN_MIN        (1 * 1024)         //  1 KiB
@@ -140,6 +159,7 @@ struct admin_metrics_map_idx {
 	};
 };
 
+#ifndef PROXYSQL40
 /**
  * @brief Holds the retrieved info from the bootstrapping server.
  * @details Used during ProxySQL_Admin initialization.
@@ -155,6 +175,9 @@ struct bootstrap_info_t {
 
 	~bootstrap_info_t();
 };
+#else
+struct bootstrap_info_t {};
+#endif /* PROXYSQL40 */
 
 /**
  * Atomically replaces mysql_users with users returned by the bootstrap query.
@@ -205,6 +228,11 @@ struct peer_runtime_mysql_servers_t {
 	peer_runtime_mysql_servers_t();
 	peer_runtime_mysql_servers_t(SQLite3_result*, const runtime_mysql_servers_checksum_t&);
 };
+
+#ifdef PROXYSQL40
+struct ProxySQL_PluginMysqlConfigPlan;
+struct ProxySQL_PluginMysqlConfigResult;
+#endif
 
 struct peer_mysql_servers_v2_t {
 	SQLite3_result* resultset { nullptr };
@@ -379,6 +407,27 @@ class ProxySQL_Admin {
 	void wrlock();
 	void wrunlock();
 
+	void restapi_worker_loop();
+	void apply_restapi_config(bool force_tls_reload);
+	static void * restapi_worker_main(void *arg);
+	struct RestapiWorkerSettings {
+		bool valid { false };
+		int port { 0 };
+		bool enabled { false };
+		bool use_ssl { false };
+		bool verify_client { false };
+		std::string interface_name {};
+		std::string ca_config {};
+	};
+	RestapiWorkerSettings restapi_worker_applied {};
+	pthread_t restapi_worker_thread {};
+	bool restapi_worker_started { false };
+	std::mutex restapi_queue_mutex;
+	std::condition_variable restapi_queue_cv;
+	bool restapi_queue_pending { false };
+	bool restapi_queue_force_tls { false };
+	bool restapi_queue_stop { false };
+
 	struct {
 		char *admin_credentials;
 		char *stats_credentials;
@@ -434,12 +483,23 @@ class ProxySQL_Admin {
 		bool restapi_enabled_old;
 		int restapi_port;
 		int restapi_port_old;
+		bool restapi_use_ssl;
+		bool restapi_ssl_verify_client;
+		char* restapi_interface;
+		char* restapi_ssl_ca;
 		bool web_enabled;
 		bool web_enabled_old;
 		int web_verbosity;
 		int web_port;
 		int web_port_old;
 		int p_memory_metrics_interval;
+#ifdef PROXYSQL31
+		/**
+		 * @brief Entry count growth, in percent, of a query digest map that triggers a new scan when the
+		 *   digest memory metrics are collected (#6673). 0 scans on every collection.
+		 */
+		int stats_query_digest_memory_refresh_pct;
+#endif
 #ifdef DEBUG
 		bool debug;
 #endif /* DEBUG */
@@ -490,7 +550,10 @@ class ProxySQL_Admin {
 	void dump_ssl_ciphers();
 	void insert_into_tables_defs(std::vector<table_def_t *> *, const char *table_name, const char *table_def);
 	void drop_tables_defs(std::vector<table_def_t *> *tables_defs);
-	void check_and_build_standard_tables(SQLite3DB *db, std::vector<table_def_t *> *tables_defs);
+	bool check_and_build_standard_tables(SQLite3DB *db, std::vector<table_def_t *> *tables_defs);
+#ifdef PROXYSQL40
+	bool restore_plugin_config_runtime_state();
+#endif
 
 #ifdef DEBUG
 	void flush_debug_levels_runtime_to_database(SQLite3DB *db, bool replace);
@@ -536,7 +599,13 @@ class ProxySQL_Admin {
 	void __delete_inactive_users(enum cred_username_type usertype);
 	template<enum SERVER_TYPE>
 	void add_admin_users();
-	void __refresh_users(std::unique_ptr<SQLite3_result>&& all_users = nullptr, const std::string& checksum = "", const time_t epoch = 0);
+	bool __refresh_users(std::unique_ptr<SQLite3_result>&& all_users = nullptr,
+		const std::string& checksum = "", const time_t epoch = 0,
+		std::string* atomic_error = nullptr
+#ifdef PROXYSQL40
+		, const ProxySQL_PluginMysqlUsersChecksumSnapshot* exact_checksum = nullptr
+#endif
+	);
 	void __add_active_users_ldap();
 
 	void flush_mysql_variables___runtime_to_database(SQLite3DB *db, bool replace, bool del, bool onlyifempty, bool runtime=false, bool use_lock=true);
@@ -544,6 +613,7 @@ class ProxySQL_Admin {
 
 	void flush_GENERIC_variables__checksum__database_to_runtime(const std::string& modname, const std::string& checksum, const time_t epoch);
 	bool flush_GENERIC_variables__retrieve__database_to_runtime(const std::string& modname, char* &error, int& cols, int& affected_rows, SQLite3_result* &resultset);
+	void flush_mysql_variables___runtime_to_database_unlocked(SQLite3DB *db, bool replace, bool del, bool onlyifempty, bool runtime);
 	/**
 	 * @brief Apply generic variables from a result set and report per-row statistics.
 	 * @param accepted_variables Optional output containing only names successfully applied by this generic pass.
@@ -593,6 +663,8 @@ class ProxySQL_Admin {
 
 	// PostgreSQL
 	void __refresh_pgsql_users(std::unique_ptr<SQLite3_result>&& pgsql_users_resultset = nullptr, const std::string& checksum = "", const time_t epoch = 0);
+	void __refresh_pgsql_users(std::unique_ptr<SQLite3_result>&&, const std::string&, time_t,
+		bool local_snapshot);
 	//void __add_active_pgsql_users(char* user = NULL);
 	//void __delete_inactive_pgsql_users();
 	void flush_pgsql_variables___runtime_to_database(SQLite3DB* db, bool replace, bool del, bool onlyifempty, bool runtime = false, bool use_lock = true);
@@ -637,13 +709,15 @@ class ProxySQL_Admin {
 	bool all_modules_started;
 	ProxySQL_Admin();
 	~ProxySQL_Admin();
-	SQLite3DB *admindb;	// in memory
-	SQLite3DB *statsdb;	// in memory
-	SQLite3DB *configdb; // on disk
-	SQLite3DB *monitordb;	// in memory
-	SQLite3DB *statsdb_disk; // on disk
+	// Null until init(): callers such as get_mysql_servers_v2() test
+	// `GloAdmin->admindb` before use, which requires a defined value.
+	SQLite3DB *admindb {nullptr};	// in memory
+	SQLite3DB *statsdb {nullptr};	// in memory
+	SQLite3DB *configdb {nullptr}; // on disk
+	SQLite3DB *monitordb {nullptr};	// in memory
+	SQLite3DB *statsdb_disk {nullptr}; // on disk
 #ifdef DEBUG
-	SQLite3DB *debugdb_disk; // on disk for debug
+	SQLite3DB *debugdb_disk {nullptr}; // on disk for debug
 	int debug_output;
 #endif
 	int pipefd[2];
@@ -668,7 +742,18 @@ class ProxySQL_Admin {
 	 * @brief Loads the RESTAPI server config to runtime if all modules are ready, no-op otherwise.
 	 * @details Modules ready when 'all_modules_started=true'. See 'all_modules_started'.
 	 */
-	void load_restapi_server();
+	/**
+	 * @brief Queue a REST listener (re)configuration on the lifecycle worker.
+	 *
+	 * Never tears down/starts MHD from the caller: a caller may be a /sync
+	 * script waiting for an admin reply. The joinable worker owns
+	 * AdminRestApiServer exclusively.
+	 */
+	void load_restapi_server(bool force_tls_reload = false);
+	/** @brief Start the joinable worker that owns REST listener reconfiguration. */
+	void start_restapi_worker();
+	/** @brief Join the REST lifecycle worker after it destroys its listener. */
+	void stop_restapi_worker();
 	bool effective_read_only() {
 		int m = ro_mode.load(std::memory_order_relaxed);
 		if (m == ADMIN_RO_MODE_FORCED_RO) return true;
@@ -678,8 +763,31 @@ class ProxySQL_Admin {
 	void set_ro_mode(admin_ro_mode_t m) { ro_mode.store((int)m, std::memory_order_relaxed); }
 	admin_ro_mode_t get_ro_mode() { return (admin_ro_mode_t)ro_mode.load(std::memory_order_relaxed); }
 	void set_cluster_follower(bool f) { cluster_follower.store(f, std::memory_order_relaxed); }
+	bool get_read_only() { return effective_read_only(); }
+	bool set_read_only(bool ro) {
+		variables.admin_read_only = ro;
+		set_ro_mode(ro ? ADMIN_RO_MODE_FORCED_RO : ADMIN_RO_MODE_FORCED_RW);
+		return ro;
+	}
 	bool has_variable(const char *name);
 	void init_users(std::unique_ptr<SQLite3_result>&& mysql_users_resultset = nullptr, const std::string& checksum = "", const time_t epoch = 0);
+#ifdef PROXYSQL40
+	bool init_users_under_lock(std::unique_ptr<SQLite3_result>&& mysql_users_resultset, std::string& error,
+		const ProxySQL_PluginMysqlUsersChecksumSnapshot* exact_checksum = nullptr);
+	ProxySQL_PluginMysqlConfigResult apply_plugin_mysql_config(const ProxySQL_PluginMysqlConfigPlan& plan);
+	ProxySQL_PluginMysqlConfigResult apply_plugin_mysql_config_v2(const ProxySQL_PluginMysqlConfigPlanV2& plan);
+	/** Apply a validated operational variable under the caller's configuration lock. */
+	bool set_managed_variable_locked(const std::string& name, const std::string& value);
+	bool commit_managed_admin_variables_locked(std::string& error);
+	/** @brief Refresh the engine half of the managed activation: rebuild the
+	 *  'runtime_global_variables' projection and the '<engine>_variables'
+	 *  checksum from live values. Without this a managed node looks in-sync to
+	 *  its Cluster peers while silently diverging, and no pull is triggered. */
+	void commit_managed_engine_variables_projection(bool pgsql);
+	SQLite3_result* get_mysql_users_snapshot();
+	SQLite3_result* get_mysql_servers_snapshot();
+	SQLite3_result* get_mysql_group_replication_hostgroups_snapshot();
+#endif
 	void init_mysql_servers();
 	void init_mysql_query_rules();
 	void init_mysql_firewall();
@@ -710,6 +818,13 @@ class ProxySQL_Admin {
 	 *   ```
 	 */
 	void save_mysql_servers_runtime_to_database(bool _runtime);
+	bool save_mysql_servers_runtime_to_database_scoped(
+		const std::vector<uint32_t>& hostgroups);
+	bool save_mysql_servers_memory_to_disk_scoped(
+		const std::vector<uint32_t>& hostgroups);
+	size_t drain_server_discovery_updates();
+	void shutdown_server_discovery_updates();
+	void close_server_discovery_wake_pipe();
 	void admin_shutdown();
 	void shutdown_threads();
 	bool is_command(std::string);
@@ -742,8 +857,19 @@ class ProxySQL_Admin {
 	void flush_admin_variables__from_memory_to_disk();
 	void flush_ldap_variables__from_memory_to_disk();
 	void flush_pgsql_variables__from_memory_to_disk();
+	/**
+	 * @brief Installs the MySQL server tables in the Hostgroups Manager. Caller holds mysql_servers_wrlock().
+	 * @details Never fails and is never partially rejected: an SQLite error on a table is logged and
+	 *   that table is skipped. With PROXYSQL40, discovery controllers are notified
+	 *   after the installation ('emit_runtime_install') and cannot reject it. With PROXYSQL40 and
+	 *   'emit_runtime_install', this function also takes ProxySQL_ServerRuntimeInstallLock itself
+	 *   (reentrant per thread); lock order: Admin servers lock -> runtime install -> HGM.
+	 *   With PROXYSQL40, the live rows of 'retained_hostgroups' are kept instead of being replaced
+	 *   by the loaded rows; nullptr means the hostgroups of the active managed discovery claims.
+	 */
 	void load_mysql_servers_to_runtime(const incoming_servers_t& incoming_servers = {}, const runtime_mysql_servers_checksum_t& peer_runtime_mysql_server = {},
-		const mysql_servers_v2_checksum_t& peer_mysql_server_v2 = {});
+		const mysql_servers_v2_checksum_t& peer_mysql_server_v2 = {}, bool hgm_acquire_lock = true,
+		bool emit_runtime_install = true, const std::vector<uint32_t>* retained_hostgroups = nullptr);
 	void save_mysql_servers_from_runtime();
 	/**
 	 * @brief Performs the load to runtime of the current configuration in 'main' for 'mysql_query_rules' and
@@ -769,7 +895,13 @@ class ProxySQL_Admin {
 	 *
 	 * @return Error message in case of not being able to perform the operation, 'NULL' otherwise.
 	 */
-	char* load_mysql_query_rules_to_runtime(SQLite3_result* SQLite3_query_rules_resultset=NULL, SQLite3_result* SQLite3_query_rules_fast_routing_resultset=NULL, const std::string& checksum = "", const time_t epoch = 0);
+	/**
+	 * @brief If non-NULL, receives a summary of the rules skipped during the
+	 *   load because of an invalid client_addr/proxy_addr (issue #6426). The
+	 *   load itself still succeeds; the caller shows the summary as the OK
+	 *   packet's warning message.
+	 */
+	char* load_mysql_query_rules_to_runtime(SQLite3_result* SQLite3_query_rules_resultset=NULL, SQLite3_result* SQLite3_query_rules_fast_routing_resultset=NULL, const std::string& checksum = "", const time_t epoch = 0, bool acquire_lock = true, std::string* skipped_rules_warning = nullptr);
 	void save_mysql_query_rules_from_runtime(bool);
 	void save_mysql_query_rules_fast_routing_from_runtime(bool);
 	char* load_mysql_firewall_to_runtime();
@@ -864,7 +996,7 @@ class ProxySQL_Admin {
 	ProxySQL_Config& proxysql_config();
 	ProxySQL_Restapi& proxysql_restapi();
 
-	void flush_error_log();
+	static void flush_error_log();
 	bool GenericRefreshStatistics(const char *query_no_space, unsigned int query_no_space_length, bool admin);
 	SQLite3_result * generate_show_table_status(const char *, char **err);
 	SQLite3_result * generate_show_fields_from(const char *tablename, char **err);
@@ -881,6 +1013,8 @@ class ProxySQL_Admin {
 	unsigned long long scheduler_run_once() { return scheduler->run_once(); }
 
 	void flush_configdb(); // 923
+	// Admin command dispatch already holds sql_query_global_mutex.
+	void flush_configdb_locked();
 
 	// Cluster
 	void load_proxysql_servers_to_runtime(bool _lock=true, const std::string& checksum = "", const time_t epoch = 0);
@@ -922,18 +1056,27 @@ class ProxySQL_Admin {
 	void save_pgsql_variables_from_runtime() { flush_pgsql_variables___runtime_to_database(admindb, true, true, false); }
 
 	void init_pgsql_users(std::unique_ptr<SQLite3_result>&& pgsql_users_resultset = nullptr, const std::string& checksum = "", const time_t epoch = 0);
+#ifdef PROXYSQL40
+	bool init_pgsql_users_under_lock(std::unique_ptr<SQLite3_result>&&, std::string& error);
+#endif
 	void flush_pgsql_users__from_memory_to_disk();
 	void flush_pgsql_users__from_disk_to_memory();
 
 	void save_pgsql_users_runtime_to_database(bool _runtime);
 
+	/** @brief PostgreSQL counterpart of load_mysql_servers_to_runtime(); never fails. */
 	void load_pgsql_servers_to_runtime(const incoming_pgsql_servers_t& incoming_pgsql_servers = {}, const runtime_pgsql_servers_checksum_t& peer_runtime_pgsql_server = {},
-		const pgsql_servers_v2_checksum_t& peer_pgsql_server_v2 = {});
+		const pgsql_servers_v2_checksum_t& peer_pgsql_server_v2 = {}, bool emit_runtime_install = true,
+		const std::vector<uint32_t>* retained_hostgroups = nullptr);
 
 	char* load_pgsql_query_rules_to_runtime(SQLite3_result* SQLite3_query_rules_resultset = NULL, 
-		SQLite3_result* SQLite3_query_rules_fast_routing_resultset = NULL, const std::string& checksum = "", const time_t epoch = 0);
+		SQLite3_result* SQLite3_query_rules_fast_routing_resultset = NULL, const std::string& checksum = "", const time_t epoch = 0, std::string* skipped_rules_warning = nullptr);
 
 	void save_pgsql_servers_runtime_to_database(bool _runtime);
+	bool save_pgsql_servers_runtime_to_database_scoped(
+		const std::vector<uint32_t>& hostgroups);
+	bool save_pgsql_servers_memory_to_disk_scoped(
+		const std::vector<uint32_t>& hostgroups);
 	void save_pgsql_firewall_from_runtime(bool);
 	void save_pgsql_query_rules_from_runtime(bool);
 	void save_pgsql_query_rules_fast_routing_from_runtime(bool);

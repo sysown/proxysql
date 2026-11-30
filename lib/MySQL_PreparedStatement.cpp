@@ -1,6 +1,8 @@
 #include "proxysql.h"
 #include "cpp.h"
 #include <string_view>
+#include <limits>
+#include <algorithm>
 
 #ifndef SPOOKYV2
 #include "SpookyV2.h"
@@ -18,6 +20,27 @@ extern MySQL_STMT_Manager_v14 *GloMyStmt;
 //#endif
 
 const int PS_GLOBAL_STATUS_FIELD_NUM = 9;
+
+#ifdef PROXYSQL31
+static bool has_cache_locking_tokens(const char* query, size_t length) {
+	// Do not depend on a truncated digest or the routing heuristic's suffix
+	// check. Scan the entire SQL once, including executable comments. Quoted
+	// or commented FOR/LOCK tokens can cause safe false misses; interpreting
+	// their quoting would depend on SQL mode and server version.
+	auto word_byte = [](unsigned char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+	};
+	for (size_t i = 0; i < length;) {
+		if (!word_byte(query[i])) { ++i; continue; }
+		const size_t start = i;
+		while (i < length && word_byte(query[i])) ++i;
+		const size_t size = i - start;
+		if ((size == 3 && strncasecmp(query + start, "FOR", 3) == 0) ||
+			(size == 4 && strncasecmp(query + start, "LOCK", 4) == 0)) return true;
+	}
+	return false;
+}
+#endif
 
 static uint64_t stmt_compute_hash(char *user,
                                   char *schema, char *query,
@@ -73,32 +96,65 @@ StmtLongDataHandler::~StmtLongDataHandler() {
 	delete long_datas;
 }
 
-bool StmtLongDataHandler::add(uint32_t _stmt_id, uint16_t _param_id,
-                              void *_data, unsigned long _size) {
-	stmt_long_data_t *sld = NULL;
-	unsigned int i;
-	for (i = 0; i < long_datas->len; i++) {
-		sld = (stmt_long_data_t *)long_datas->index(i);
-		if (sld->stmt_id == _stmt_id && sld->param_id == _param_id) {
-			// we found it!
-			unsigned long _new_size = sld->size + _size;
-			sld->data = realloc(sld->data, _new_size);
-			memcpy((unsigned char *)sld->data + sld->size, _data, _size);
-			sld->size = _new_size;
-			return true;
-		}
-	}
-	// if we reached here, we didn't find it
-	sld = (stmt_long_data_t *)malloc(sizeof(stmt_long_data_t));
-	sld->stmt_id = _stmt_id;
-	sld->param_id = _param_id;
-	sld->size = _size;
-	sld->data = malloc(_size);
-	sld->is_null = 0; // because the client is sending data, the field cannot be NULL
-	memcpy(sld->data, _data, _size);
-	long_datas->add(sld);
-	return false;  // a new entry was created
+bool StmtLongDataHandler::add(uint32_t stmt_id, uint16_t param_id,
+                              void *data, unsigned long size) {
+ bool appended = false;
+ return add_checked(stmt_id, param_id, data, size, &appended) && appended;
 }
+
+bool StmtLongDataHandler::add_checked(uint32_t stmt_id, uint16_t param_id,
+                                     const void *data, unsigned long size,
+                                     bool *appended) {
+ if (appended) *appended = false;
+ if (size && !data) return false;
+ for (unsigned int i = 0; i < long_datas->len; ++i) {
+  auto *entry = static_cast<stmt_long_data_t *>(long_datas->index(i));
+  if (entry->stmt_id != stmt_id || entry->param_id != param_id) continue;
+  if (size > std::numeric_limits<unsigned long>::max() - entry->size) return false;
+  const unsigned long total = entry->size + size;
+  void *replacement = realloc(entry->data, total ? total : 1);
+  if (!replacement) return false;
+  if (size) memcpy(static_cast<unsigned char *>(replacement) + entry->size, data, size);
+  entry->data = replacement;
+  entry->size = total;
+  if (appended) *appended = true;
+  return true;
+ }
+ // Reserve the pointer array with checked allocation rather than PtrArray::add,
+ // whose legacy expansion assumes allocation succeeds.
+ if (long_datas->len == long_datas->size) {
+  if (long_datas->len == std::numeric_limits<unsigned int>::max()) return false;
+  const size_t needed = static_cast<size_t>(long_datas->len) + 1;
+  const size_t capacity = std::min<size_t>(std::numeric_limits<unsigned int>::max(),
+      std::max<size_t>(4, needed > std::numeric_limits<size_t>::max() / 2 ? needed : needed * 2));
+  if (capacity > std::numeric_limits<size_t>::max() / sizeof(void *)) return false;
+  void *replacement = realloc(long_datas->pdata, capacity * sizeof(void *));
+  if (!replacement) return false;
+  long_datas->pdata = static_cast<void **>(replacement);
+  long_datas->size = static_cast<unsigned int>(capacity);
+ }
+ auto *entry = static_cast<stmt_long_data_t *>(malloc(sizeof(stmt_long_data_t)));
+ if (!entry) return false;
+ entry->data = malloc(size ? size : 1);
+ if (!entry->data) { free(entry); return false; }
+ entry->stmt_id = stmt_id;
+ entry->param_id = param_id;
+ entry->size = size;
+ entry->is_null = 0;
+ if (size) memcpy(entry->data, data, size);
+ long_datas->pdata[long_datas->len++] = entry;
+ return true;
+}
+
+#ifdef PROXYSQL31
+bool StmtLongDataHandler::has_data(uint32_t stmt_id) const {
+	for (unsigned int i = 0; i < long_datas->len; ++i) {
+		if (((stmt_long_data_t *)long_datas->index(i))->stmt_id == stmt_id)
+			return true; // Includes zero-length LongData.
+	}
+	return false;
+}
+#endif
 
 unsigned int StmtLongDataHandler::reset(uint32_t _stmt_id) {
 	unsigned int cnt = 0;
@@ -167,6 +223,9 @@ MySQL_STMT_Global_info::MySQL_STMT_Global_info(uint64_t id,
 	}
 
 	is_select_NOT_for_update = false;
+#ifdef PROXYSQL31
+	has_cache_locking_tokens = ::has_cache_locking_tokens(q, ql);
+#endif
 	{  // see bug #899 . Most of the code is borrowed from
 	   // Query_Info::is_select_NOT_for_update()
 		if (ql >= 7) {
@@ -722,9 +781,9 @@ MySQL_STMTs_local_v14::~MySQL_STMTs_local_v14() {
 	// if we call this destructor the connection is being destroyed anyway
 
 	if (is_client_) {
-		for (std::map<uint32_t, uint64_t>::iterator it = client_stmt_to_global_ids.begin();
+		for (auto it = client_stmt_to_global_ids.begin();
 			it != client_stmt_to_global_ids.end(); ++it) {
-			uint64_t global_stmt_id = it->second;
+			uint64_t global_stmt_id = it->second.global_id;
 			GloMyStmt->ref_count_client(global_stmt_id, -1);
 		}
 	} else {
@@ -777,7 +836,7 @@ uint32_t MySQL_STMTs_local_v14::generate_new_client_stmt_id(uint64_t global_stat
 		ret=local_max_stmt_id;
 	}
 	assert(ret);
-	client_stmt_to_global_ids.insert(std::make_pair(ret,global_statement_id));
+	client_stmt_to_global_ids.insert(std::make_pair(ret, client_stmt_t{ global_statement_id, {} }));
 	global_stmt_to_client_ids.insert(std::make_pair(global_statement_id,ret));
 	GloMyStmt->ref_count_client(global_statement_id, 1, false); // do not lock!
 	return ret;
@@ -787,7 +846,7 @@ uint64_t MySQL_STMTs_local_v14::find_global_stmt_id_from_client(uint32_t client_
 	uint64_t ret=0;
 	auto s = client_stmt_to_global_ids.find(client_stmt_id);
 	if (s != client_stmt_to_global_ids.end()) {
-		ret = s->second;
+		ret = s->second.global_id;
 	}
 	return ret;
 }
@@ -815,7 +874,7 @@ void MySQL_STMTs_local_v14::erase_client_min_gtid(uint32_t client_stmt_id) {
 bool MySQL_STMTs_local_v14::client_close(uint32_t client_statement_id) {
 	auto s = client_stmt_to_global_ids.find(client_statement_id);
 	if (s != client_stmt_to_global_ids.end()) {  // found
-		uint64_t global_stmt_id = s->second;
+		uint64_t global_stmt_id = s->second.global_id;
 		erase_client_min_gtid(client_statement_id);
 		client_stmt_to_global_ids.erase(s);
 		GloMyStmt->ref_count_client(global_stmt_id, -1);

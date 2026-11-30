@@ -14,10 +14,14 @@
 #include <sys/epoll.h>
 #endif // IDLE_THREADS
 #include <atomic>
+#include <deque>
 
 #include "prometheus_helpers.h"
 
 #include "PgSQL_Set_Stmt_Parser.h"
+#ifdef PROXYSQL31
+#include "PgSQL_Waiter_List.h"
+#endif // PROXYSQL31
 
 enum class AUTHENTICATION_METHOD {
 	NO_PASSWORD,
@@ -149,9 +153,12 @@ struct CopyCmdMatcher {
 	}
 };
 
+template<class Worker, class Session, class Connection, class Pool> class Worker_Scheduler;
+
 class __attribute__((aligned(64))) PgSQL_Thread : public Base_Thread
 {
 private:
+	template<class, class, class, class> friend class Worker_Scheduler;
 	unsigned int servers_table_version_previous;
 	unsigned int servers_table_version_current;
 	unsigned long long last_processing_idles;
@@ -161,6 +168,11 @@ private:
 
 	PtrArray* cached_connections;
 	unsigned int push_local_counter;	// round-robin counter for bounded local caching: cache 1-in-N where N = pgsql_threads
+#ifdef PROXYSQL31
+	bool collecting_releases = false;
+	std::vector<unsigned> released_hostgroups;
+	std::deque<PgSQL_Session*> session_continuations;
+#endif
 
 #ifdef IDLE_THREADS
 	struct epoll_event events[MY_EPOLL_THREAD_MAXEVENTS];
@@ -175,6 +187,7 @@ private:
 	void worker_thread_assigns_sessions_to_idle_thread(PgSQL_Thread * thr);
 	void worker_thread_gets_sessions_from_idle_thread();
 	void idle_thread_gets_sessions_from_worker_thread();
+	/// Hand resumed sessions from this idle thread to a worker.
 	void idle_thread_assigns_sessions_to_worker_thread(PgSQL_Thread * thr);
 	void idle_thread_check_if_worker_thread_has_unprocess_resumed_sessions_and_signal_it(PgSQL_Thread * thr);
 	void idle_thread_prepares_session_to_send_to_worker_thread(int i);
@@ -217,6 +230,10 @@ public:
 	void* gen_args;	// this is a generic pointer to create any sort of structure
 
 	ProxySQL_Poll<PgSQL_Data_Stream> mypolls;
+#ifdef PROXYSQL31
+	PgSQL_Waiter_Lists waiter_lists;
+	unsigned long long last_b_rearm_us = 0;
+#endif // PROXYSQL31
 	pthread_t thread_id;
 	unsigned long long pre_poll_time;
 	unsigned long long last_maintenance_time;
@@ -234,6 +251,55 @@ public:
 
 	int pipefd[2];
 	PgSQL_Session_Interrupt_Queue_t sess_intrpt_queue;
+#ifdef PROXYSQL31
+
+	/*
+	 * Adaptive poll timeout.
+	 *
+	 * A worker that has drained its own sessions blocks in poll() on its own
+	 * file descriptors. When it is waiting for a backend connection, the
+	 * connection that would unblock it is freed by a *different* worker into
+	 * the shared pool, and nothing in this worker's fd set ever fires. It
+	 * therefore sleeps for the whole poll timeout before retrying. Measured:
+	 * max_ms tracked pgsql-poll_timeout (~8s at 2000ms, ~1.3s at 500ms) and
+	 * collapsed to 74ms with threads=1, where no cross-worker handoff exists.
+	 *
+	 * Waking peers is not a fix: under starvation every worker wants a
+	 * connection, a returning connection carries no indication of which
+	 * worker can use it, and a wakeup may just be client traffic.
+	 *
+	 * So only the timeout is shortened, and only when both hold:
+	 *   - a session in this worker just failed to get a connection from the
+	 *     pool (partition_pool_nulls, already counted for the partition gate)
+	 *   - this worker has demonstrated recent throughput
+	 *
+	 * The second condition is what bounds the CPU cost. Throughput proves
+	 * connections are being returned at a high rate, so a short sleep is
+	 * near-certain to find one. With no recent throughput there is no
+	 * evidence any connection is coming, so the full timeout is kept and the
+	 * worker does not spin. A rolling window is used rather than an
+	 * instantaneous rate so that a single quiet iteration does not disengage
+	 * it mid-episode.
+	 */
+	static constexpr unsigned int      APT_BUCKETS      = 10;
+	static constexpr unsigned long long APT_BUCKET_US   = 200000;	// 200ms => 2s window
+	// Queries across the window before shortening is considered justified.
+	// At this rate a connection returns far more often than once per
+	// APT_SHORT_TTW_MS, so the shortened sleep is expected to be productive.
+	static constexpr unsigned long long APT_MIN_QUERIES = 2000;
+	static constexpr int               APT_SHORT_TTW_MS = 1;
+
+	unsigned long long apt_buckets[APT_BUCKETS] = {};
+	unsigned long long apt_window_total = 0;
+	unsigned long long apt_last_queries = 0;
+	unsigned long long apt_bucket_start = 0;
+	unsigned int       apt_idx = 0;
+
+	/// Roll the query-rate window forward to curtime. Called once per loop
+	/// iteration, not per query.
+	void apt_update_window();
+	int run_ComputePollTimeout();
+#endif // PROXYSQL31
 
 	//bool epoll_thread;
 	bool poll_timeout_bool;
@@ -339,7 +405,13 @@ public:
 	void run___cleanup_mirror_queue();
 
 	//void ProcessAllMyDS_BeforePoll();
-	//void ProcessAllMyDS_AfterPoll();
+#ifdef PROXYSQL31
+	// PostgreSQL's scan records readiness only; session handlers perform I/O.
+	void ProcessAllMyDS_AfterPoll();
+	void process_poll_housekeeping();
+	std::vector<PgSQL_Data_Stream*> ready_listeners;
+	bool notification_pipe_ready = false;
+#endif
 
 	/**
 	 * @brief The main loop for the PgSQL_Thread object.
@@ -412,6 +484,14 @@ public:
 	 *
 	 */
 	void unregister_session(int);
+#ifdef PROXYSQL31
+	void enter_waiter(PgSQL_Session *sess, unsigned hid);
+	void leave_waiter(PgSQL_Session *sess, bool restore_client = true);
+	void drop_from_poll(PgSQL_Data_Stream *ds);
+	void queue_session_continuation(PgSQL_Session *sess);
+	void cancel_session_continuation(PgSQL_Session *sess);
+	void close_scheduled_session(unsigned index);
+#endif // PROXYSQL31
 
 	/**
 	 * @brief Returns a pointer to the `pollfd` structure for a specific data stream.
@@ -431,24 +511,14 @@ public:
 	struct pollfd* get_pollfd(unsigned int i);
 
 	/**
-	 * @brief Processes data on a specific data stream.
-	 *                       
-	 * @param myds A pointer to the `PgSQL_Data_Stream` object to process.
-	 * @param n The index of the data stream in the `mypolls` array.
-	 *
-	 * @return `true` if processing is successful, `false` if the session should be removed.
-	 *
-	 * @details This function handles data events on a specific data stream. It checks for events
-	 * such as `POLLIN`, `POLLOUT`, `POLLERR`, and `POLLHUP`. Based on the events, it reads data
-	 * from the network, processes packets, and updates the session's status. It also handles
-	 * timeout events and connection failures.
-	 *
-	 * @note This function is called by the `run()` function after the `poll()` call to process
-	 * events on each data stream. It is responsible for managing data flow and updating
-	 * session states.
-	 *
+	 * Process readiness in the poll scan on Stable. With PROXYSQL31, record it
+	 * for deferred consumption in the session handler. Returns false when the
+	 * scan must revisit a poll slot removed by migration or connection cleanup.
 	 */
 	bool process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigned int n);
+#ifdef PROXYSQL31
+	bool consume_data_stream_readiness(PgSQL_Data_Stream *myds);
+#endif
 
 	//void ProcessAllSessions_SortingSessions();
 
@@ -635,7 +705,7 @@ public:
 	 * @note This function is used to manage the thread's local connection cache.
 	 *
 	 */
-	void push_MyConn_local(PgSQL_Connection*);
+	void push_MyConn_local(PgSQL_Connection*, PgSQL_Session* releasing_session = nullptr);
 
 	/**
 	 * @brief Returns all connections in the thread's local cache to the global pool.
@@ -911,6 +981,9 @@ public:
 		//! ProxySQL session wait timeout. Unit: 'ms'.
 		bool monitor_wait_timeout;
 		bool monitor_writer_is_also_reader;
+#ifdef PROXYSQL31
+		bool monitor_unshun_on_ping_success;
+#endif
 		bool monitor_replication_lag_group_by_host;
 		//! How frequently a replication lag check is performed. Unit: 'ms'.
 		int monitor_replication_lag_interval;
@@ -1079,6 +1152,7 @@ public:
 		bool stats_time_query_processor;
 		bool query_cache_stores_empty_result;
 		bool kill_backend_connection_when_disconnect;
+		bool use_native_backend_protocol;
 		int data_packets_history_size;
 		char* server_version;
 		char* server_encoding;
@@ -1285,6 +1359,10 @@ public:
 	 *
 	 */
 	bool set_variable(char* name, const char* value);
+#ifdef PROXYSQL40
+	// Read existing metadata/validators without invoking runtime setters.
+	bool validate_variable(const char* name, const char* value) const;
+#endif
 
 	/**
 	 * @brief Returns a list of all available thread variables.
@@ -1798,6 +1876,10 @@ public:
 	 *
 	 */
 	void kill_connection_or_query(uint32_t sess_thd_id, uint32_t secret_key, const char* username, bool query);
+private:
+	// Keep configured counts when startup permissions suppress actual workers.
+	// Append fields to preserve existing member offsets used by plugin readers.
+	unsigned int configured_num_threads = 0;
 };
 	
 	

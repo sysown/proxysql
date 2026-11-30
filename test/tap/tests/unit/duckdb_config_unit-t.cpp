@@ -2,11 +2,12 @@
 #include "tap.h"
 
 #include <climits>
+#include <map>
 #include <string>
 #include <vector>
 
 int main() {
-	plan(21);
+	plan(31);
 
 	// --- iface parsing -------------------------------------------------
 	std::vector<DuckDBIface> ifaces;
@@ -56,6 +57,17 @@ int main() {
 	ok(cfg.enable_external_access() == false, "enable_external_access defaults to false");
 	ok(cfg.max_connections() > 0, "max_connections has a positive default");
 
+	ok(cfg.mysql_dialect() == "native", "MySQL dialect defaults to native");
+	ok(cfg.set("mysql_dialect", "mysql_analytical", err) && cfg.mysql_dialect() == "mysql_analytical",
+	   "MySQL analytical dialect is accepted");
+	ok(!cfg.set("mysql_dialect", "MYSQL_ANALYTICAL", err) && !err.empty() &&
+	   cfg.mysql_dialect() == "mysql_analytical", "invalid dialect is rejected without changing the value");
+	ok(!cfg.set("mysql_dialect", "", err) && !cfg.set("mysql_dialect", "true", err) &&
+	   !cfg.set("mysql_dialect", "native ", err) && cfg.mysql_dialect() == "mysql_analytical",
+	   "empty, boolean and whitespace variants are rejected without changing the value");
+	ok(cfg.set("mysql_dialect", "native", err) && cfg.mysql_dialect() == "native",
+	   "native dialect is accepted");
+
 	// --- set / get -----------------------------------------------------
 	err.clear();
 	ok(cfg.set("threads", "4", err) && cfg.threads() == 4, "threads round-trips");
@@ -92,12 +104,30 @@ int main() {
 
 	// --- enable_external_access set/get ---------------------------------
 	err.clear();
-	ok(cfg.set("enable_external_access", "true", err) && cfg.enable_external_access() == true,
-	   "enable_external_access round-trips to true");
+	ok(cfg.set("enable_external_access", "1", err) && cfg.enable_external_access() == true,
+	   "enable_external_access alias '1' round-trips to true");
+	ok(cfg.get("enable_external_access") == "true",
+	   "boolean aliases are stored in canonical form");
+
+	err.clear();
+	ok(cfg.set("database_path", "", err) && cfg.get("database_path") == ":memory:",
+	   "an empty database path is stored as the canonical in-memory alias");
+
+	cfg.set("read_only", "false", err);
+	std::map<std::string, std::string> replacement = cfg.values();
+	replacement["threads"] = "6";
+	err.clear();
+	ok(cfg.replace_values(replacement, err) && cfg.threads() == 6,
+	   "a complete validated value snapshot replaces the store");
+	replacement["threads"] = "invalid";
+	err.clear();
+	ok(!cfg.replace_values(replacement, err) && cfg.threads() == 6,
+	   "a rejected replacement leaves the previous store untouched");
 
 	err.clear();
 	ok(cfg.set("enable_external_access", "not-a-bool", err) == false && !err.empty(),
 	   "non-boolean enable_external_access is rejected with a message");
 
+	ok(!cfg.set("mysql_compatibility", "true", err), "retired custom-lexer compatibility setting is rejected");
 	return exit_status();
 }

@@ -29,6 +29,8 @@ using json = nlohmann::json;
 #include "PgSQL_Logger.hpp"
 #include "PgSQL_Variables_Validator.h"
 #include <fcntl.h>
+#include <cerrno>
+#include <climits>
 
 using std::vector;
 using std::function;
@@ -52,22 +54,25 @@ extern MySQL_Monitor* GloMyMon;
 extern PgSQL_Monitor* GloPgMon;
 extern PgSQL_Logger* GloPgSQL_Logger;
 
-typedef struct mythr_st_vars {
+
+#include "Worker_Scheduler.h"
+
+typedef struct pgsql_thr_st_vars {
 	enum PgSQL_Thread_status_variable v_idx;
 	p_th_counter::metric m_idx;
 	char* name;
 	uint32_t conv;
-} mythr_st_vars_t;
+} pgsql_thr_st_vars_t;
 
-typedef struct mythr_g_st_vars {
+typedef struct pgsql_thr_g_st_vars {
 	enum PgSQL_Thread_status_variable v_idx;
 	p_th_gauge::metric m_idx;
 	char* name;
 	uint32_t conv;
-} mythr_g_st_vars_t;
+} pgsql_thr_g_st_vars_t;
 
 // Note: the order here is not important. 
-mythr_st_vars_t PgSQL_Thread_status_variables_counter_array[]{
+pgsql_thr_st_vars_t PgSQL_Thread_status_variables_counter_array[]{
 	/*{st_var_backend_stmt_prepare, p_th_counter::com_backend_stmt_prepare, (char*)"Com_backend_stmt_prepare"},
 	{ st_var_backend_stmt_execute, p_th_counter::com_backend_stmt_execute, (char*)"Com_backend_stmt_execute" },
 	{ st_var_backend_stmt_close,   p_th_counter::com_backend_stmt_close,   (char*)"Com_backend_stmt_close" },
@@ -107,7 +112,7 @@ mythr_st_vars_t PgSQL_Thread_status_variables_counter_array[]{
 	{ st_var_client_host_error_killed_connections, p_th_counter::client_host_error_killed_connections, (char*)"client_host_error_killed_connections" },*/
 };
 
-mythr_g_st_vars_t PgSQL_Thread_status_variables_gauge_array[]{
+pgsql_thr_g_st_vars_t PgSQL_Thread_status_variables_gauge_array[]{
 	/*{st_var_hostgroup_locked,            p_th_gauge::client_connections_hostgroup_locked,  (char*)"Client_Connections_hostgroup_locked"}*/
 };
 
@@ -158,6 +163,7 @@ PgSQL_Listeners_Manager::~PgSQL_Listeners_Manager() {
 }
 
 int PgSQL_Listeners_Manager::add(const char* iface, unsigned int num_threads, int** perthrsocks) {
+	const std::string original_iface { iface };
 	for (unsigned int i = 0; i < ifaces->len; i++) {
 		iface_info* ifi = (iface_info*)ifaces->index(i);
 		if (strcmp(ifi->iface, iface) == 0) {
@@ -202,7 +208,7 @@ int PgSQL_Listeners_Manager::add(const char* iface, unsigned int num_threads, in
 			for (i = 0; i < num_threads; i++) {
 				s = listen_on_port(address, atoi(port), PROXYSQL_LISTEN_LEN, true);
 				ioctl_FIONBIO(s, 1);
-				iface_info* ifi = new iface_info((char*)iface, address, atoi(port), s);
+				iface_info* ifi = new iface_info((char*)original_iface.c_str(), address, atoi(port), s);
 				ifaces->add(ifi);
 				l_perthrsocks[i] = s;
 			}
@@ -223,7 +229,7 @@ int PgSQL_Listeners_Manager::add(const char* iface, unsigned int num_threads, in
 	}
 	if (s > 0) {
 		ioctl_FIONBIO(s, 1);
-		iface_info* ifi = new iface_info((char*)iface, address, atoi(port), s);
+		iface_info* ifi = new iface_info((char*)original_iface.c_str(), address, atoi(port), s);
 		ifaces->add(ifi);
 	}
 	if (is_ipv6 == false) {
@@ -366,6 +372,9 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"monitor_wait_timeout",
 */
 	(char*)"monitor_writer_is_also_reader",
+#ifdef PROXYSQL31
+	(char*)"monitor_unshun_on_ping_success",
+#endif
 	(char*)"max_allowed_packet",
 	(char*)"tcp_keepalive_time",
 	(char*)"use_tcp_keepalive",
@@ -423,6 +432,9 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"server_encoding",
 	(char*)"keep_multiplexing_variables",
 	(char*)"kill_backend_connection_when_disconnect",
+#ifdef PROXYSQL31
+	(char*)"use_native_backend_protocol",
+#endif
 	(char*)"sessions_sort",
 #ifdef IDLE_THREADS
 	(char*)"session_idle_show_processlist",
@@ -1106,6 +1118,14 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.monitor_replication_lag_use_percona_heartbeat = strdup((char*)"");
 	variables.monitor_wait_timeout = true;
 	variables.monitor_writer_is_also_reader = true;
+#ifdef PROXYSQL31
+	// On by default in 4.0, opt-in in 3.1.
+#ifdef PROXYSQL40
+	variables.monitor_unshun_on_ping_success = true;
+#else
+	variables.monitor_unshun_on_ping_success = false;
+#endif
+#endif
 	variables.max_allowed_packet = 64 * 1024 * 1024;
 	variables.automatic_detect_sqli = false;
 	variables.firewall_whitelist_enabled = false;
@@ -1136,7 +1156,13 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.default_query_timeout = 24 * 3600 * 1000;
 	variables.query_processor_iterations = 0;
 	variables.query_processor_first_comment_parsing = 2;
+	// Regex engine for query rules (issue #6411): PCRE (1) everywhere, except
+	// v4.0, which defaults to PCRE2 (3). v3.1 keeps 1 for upgrade compatibility.
+#ifdef PROXYSQL40
+	variables.query_processor_regex = 3;
+#else
 	variables.query_processor_regex = 1;
+#endif
 	variables.query_processor_parser = 0;
 	variables.set_query_lock_on_hostgroup = 1;
 	variables.set_parser_algorithm = 2; // before 2.6.0 this was 1
@@ -1197,6 +1223,11 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.stats_time_query_processor = false;
 	variables.query_cache_stores_empty_result = true;
 	variables.kill_backend_connection_when_disconnect = true;
+#ifdef PROXYSQL31
+	variables.use_native_backend_protocol = true;
+#else
+	variables.use_native_backend_protocol = false;
+#endif
 	variables.sessions_sort = true;
 #ifdef IDLE_THREADS
 	variables.session_idle_ms = 1;
@@ -1239,7 +1270,7 @@ unsigned int PgSQL_Threads_Handler::get_global_version() {
 
 int PgSQL_Threads_Handler::listener_add(const char* address, int port) {
 	char* s = (char*)malloc(strlen(address) + 32);
-	sprintf(s, "%s:%d", address, port);
+	snprintf(s, strlen(address) + 32, "%s:%d", address, port);
 	int ret = listener_add((const char*)s);
 	free(s);
 	return ret;
@@ -1267,6 +1298,18 @@ int PgSQL_Threads_Handler::listener_add(const char* iface) {
 				}
 			}
 			free(perthrsocks);
+		}
+		// Wait until every worker has added the socket to its poll set, as
+		// listener_del() waits for its removal. A worker can leave its bootstrap
+		// spin just before the add is posted and take it only after its next
+		// poll(). A PROXYSQL STOP in that window finds no listener to remove,
+		// closes the socket, and the worker then adds the closed FD and asserts
+		// on POLLNVAL (#6718).
+		for (i = 0; i < num_threads; i++) {
+			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads[i].worker;
+			while (__sync_fetch_and_add(&thr->mypolls.pending_listener_add, 0)) {
+				usleep(std::min(std::max(pgsql_thread___poll_timeout/20, 10000), 40000));
+			}
 		}
 	}
 	return rc;
@@ -1496,7 +1539,7 @@ char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public fu
 		std::unordered_map<std::string, std::tuple<bool*, bool>>::const_iterator it = VariablesPointers_bool.find(nameS);
 		if (it != VariablesPointers_bool.end()) {
 			bool* v = std::get<0>(it->second);
-			return strdup((*v ? "true" : "false"));
+			return strdup(*v ? "true" : "false");
 		}
 	}
 
@@ -1623,7 +1666,7 @@ char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public fu
 		// if (!strcasecmp(name, "monitor_replication_lag_use_percona_heartbeat")) return strdup(variables.monitor_replication_lag_use_percona_heartbeat);
 	}
 	if (!strcasecmp(name, "threads")) {
-		snprintf(intbuf, sizeof(intbuf), "%d", (num_threads ? num_threads : DEFAULT_NUM_THREADS));
+		snprintf(intbuf, sizeof(intbuf), "%d", (configured_num_threads ? configured_num_threads : (num_threads ? num_threads : DEFAULT_NUM_THREADS)));
 		return strdup(intbuf);
 	}
 	if (!strcasecmp(name, "stacksize")) {
@@ -1637,6 +1680,73 @@ char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public fu
 
 
 
+#ifdef PROXYSQL40
+bool PgSQL_Threads_Handler::validate_variable(const char* name, const char* value) const {
+ if (!name || !value) return false;
+ std::string key(name);
+ std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+ auto boolean = [&]() { return !strcasecmp(value,"true") || !strcasecmp(value,"false") || !strcmp(value,"0") || !strcmp(value,"1"); };
+ auto number = [&](long long low, long long high) {
+  char* end = nullptr; errno = 0; long long v = strtoll(value,&end,10);
+  return value[0] && end && !*end && errno != ERANGE && v >= low && v <= high;
+ };
+ auto integer = VariablesPointers_int.find(key);
+ if (integer != VariablesPointers_int.end() && !std::get<3>(integer->second))
+  return number(std::get<1>(integer->second),std::get<2>(integer->second));
+ if (VariablesPointers_bool.count(key)) return boolean();
+ if (key == "binlog_reader_connect_retry_msec") return number(200,120000);
+ if (key == "wait_timeout") return number(0,20LL*24*3600*1000);
+ if (key == "eventslog_format") return number(1,2);
+ if (key == "eventslog_flush_timeout" || key == "eventslog_flush_size" ||
+     key == "auditlog_flush_timeout" || key == "auditlog_flush_size") return number(0,INT_MAX);
+ if (key == "eventslog_rate_limit") return number(1,INT_MAX);
+ if (key == "data_packets_history_size") return number(0,INT_MAX-1);
+ if (key == "stacksize") return number(256*1024,4*1024*1024);
+ if (key == "threads") return number(1,255);
+ if (key == "interfaces") return value[0] && (!variables.interfaces[0] || !strcmp(value,variables.interfaces));
+ if (key == "server_encoding") return value[0] && PgSQL_Connection::char_to_encoding(value) != -1;
+ if (key == "monitor_replication_lag_use_percona_heartbeat") {
+  if (!value[0]) return true;
+  re2::RE2::Options options(RE2::Quiet); options.set_case_sensitive(false);
+  re2::RE2 pattern("`?([a-z\\d_]+)`?\\.`?([a-z\\d_]+)`?",options);
+  return re2::RE2::FullMatch(value,pattern);
+ }
+ if (key == "monitor_username" || key == "default_schema" || key == "server_version" ||
+     key == "keep_multiplexing_variables") return value[0];
+ if (key == "auditlog_filename" || key == "eventslog_filename") {
+  const size_t n = strlen(value);
+  if (n && value[n-1] == '/') return false;
+  if (value[0] != '/') return true;
+  std::string path(value); const auto split = path.rfind('/');
+  DIR* directory = opendir(split == 0 ? "/" : path.substr(0,split).c_str());
+  if (!directory) return false;
+  closedir(directory); return true;
+ }
+ if (key == "monitor_password" || key == "monitor_dbname" || key == "init_connect" ||
+     key == "firewall_whitelist_errormsg" || key == "ldap_user_variable" || key == "add_ldap_user_comment" ||
+     key == "ssl_p2s_ca" || key == "ssl_p2s_capath" || key == "ssl_p2s_cert" || key == "ssl_p2s_key" ||
+     key == "ssl_p2s_cipher" || key == "ssl_p2s_crl" || key == "ssl_p2s_crlpath") return true;
+ if (key.compare(0,8,"default_") == 0) {
+  for (int i=0; i<PGSQL_NAME_LAST_LOW_WM; ++i) {
+   const auto &variable = pgsql_tracked_variables[i];
+   if (key != std::string("default_") + variable.internal_variable_name) continue;
+   char* transformed = nullptr;
+   bool accepted = !variable.validator || !variable.validator->validate ||
+      (*variable.validator->validate)(value,&variable.validator->params,nullptr,&transformed);
+   free(transformed);
+   return accepted;
+  }
+ }
+ return false;
+}
+#endif
+
+/**
+ * @brief Validate and update a PostgreSQL runtime variable through the admin interface.
+ * @param name Null-terminated variable name.
+ * @param value Null-terminated value; nullptr is rejected. Empty log filenames disable logging.
+ * @return True if the variable accepts the supplied value, false otherwise.
+ */
 bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// this is the public function, accessible from admin
 	// IN:
 	// name: variable name
@@ -1737,7 +1847,7 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 		if (!strcasecmp(name, "monitor_replication_lag_use_percona_heartbeat")) {
 			if (vallen == 0) { // empty string
 				free(variables.monitor_replication_lag_use_percona_heartbeat);
-				variables.monitor_replication_lag_use_percona_heartbeat = strdup((value));
+				variables.monitor_replication_lag_use_percona_heartbeat = strdup(value);
 				return true;
 			}
 			else {
@@ -1916,6 +2026,11 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 			if (strcmp(value, "(null)"))
 				variables.init_connect = strdup(value);
 		}
+#ifndef PROXYSQL31
+		if (variables.init_connect) {
+			proxy_warning("pgsql-init_connect is ignored: it requires ProxySQL v3.1 or later\n");
+		}
+#endif // PROXYSQL31
 		return true;
 	}
 	if (!strcasecmp(name, "firewall_whitelist_errormsg")) {
@@ -2059,7 +2174,7 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 	}
 
 	if (!strcasecmp(name, "auditlog_filename")) {
-		if (value[strlen(value) - 1] == '/') {
+		if (vallen > 0 && value[vallen - 1] == '/') {
 			proxy_error("%s is an invalid value for auditlog_filename, please specify a filename not just the path\n", value);
 			return false;
 		}
@@ -2086,7 +2201,7 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 		}
 	}
 	if (!strcasecmp(name, "eventslog_filename")) {
-		if (value[strlen(value) - 1] == '/') {
+		if (vallen > 0 && value[vallen - 1] == '/') {
 			proxy_error("%s is an invalid value for eventslog_filename, please specify a filename not just the path\n", value);
 			return false;
 		}
@@ -2126,7 +2241,8 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 	if (!strcasecmp(name, "threads")) {
 		unsigned int intv = atoi(value);
 		if ((num_threads == 0 || num_threads == intv || pgsql_threads == NULL) && intv > 0 && intv < 256) {
-			num_threads = intv;
+			configured_num_threads = intv;
+			num_threads = GloVars.pgsql_workers ? intv : 0;
 			//this->status_variables.p_gauge_array[p_th_gauge::mysql_thread_workers]->Set(intv);
 			return true;
 		}
@@ -2194,6 +2310,9 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_bool["enforce_autocommit_on_reads"] = make_tuple(&variables.enforce_autocommit_on_reads, false);
 		VariablesPointers_bool["firewall_whitelist_enabled"] = make_tuple(&variables.firewall_whitelist_enabled, false);
 		VariablesPointers_bool["kill_backend_connection_when_disconnect"] = make_tuple(&variables.kill_backend_connection_when_disconnect, false);
+#ifdef PROXYSQL31
+		VariablesPointers_bool["use_native_backend_protocol"] = make_tuple(&variables.use_native_backend_protocol, false);
+#endif
 		VariablesPointers_bool["log_unhealthy_connections"] = make_tuple(&variables.log_unhealthy_connections, false);
 #ifdef PROXYSQLFFTO
 		VariablesPointers_bool["ffto_enabled"] = make_tuple(&variables.ffto_enabled, false);
@@ -2202,6 +2321,9 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_bool["monitor_replication_lag_group_by_host"] = make_tuple(&variables.monitor_replication_lag_group_by_host, false);
 		VariablesPointers_bool["monitor_wait_timeout"] = make_tuple(&variables.monitor_wait_timeout, false);
 		VariablesPointers_bool["monitor_writer_is_also_reader"] = make_tuple(&variables.monitor_writer_is_also_reader, false);
+#ifdef PROXYSQL31
+		VariablesPointers_bool["monitor_unshun_on_ping_success"] = make_tuple(&variables.monitor_unshun_on_ping_success, false);
+#endif
 		VariablesPointers_bool["multiplexing"] = make_tuple(&variables.multiplexing, false);
 		VariablesPointers_bool["preserve_client_on_broken_backend_in_tx"] = make_tuple(&variables.preserve_client_on_broken_backend_in_tx, false);
 		VariablesPointers_bool["query_cache_stores_empty_result"] = make_tuple(&variables.query_cache_stores_empty_result, false);
@@ -2303,7 +2425,13 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_rules_fast_routing_algorithm"] = make_tuple(&variables.query_rules_fast_routing_algorithm, 1, 2, false);
 		VariablesPointers_int["query_processor_iterations"] = make_tuple(&variables.query_processor_iterations, 0, 1000 * 1000, false);
 		VariablesPointers_int["query_processor_first_comment_parsing"] = make_tuple(&variables.query_processor_first_comment_parsing, 0, 3, false);
+		// See MySQL_Thread.cpp: engine 3 (PCRE2) is unavailable on the Stable
+		// tier (issue #6411).
+#ifdef PROXYSQL31
+		VariablesPointers_int["query_processor_regex"] = make_tuple(&variables.query_processor_regex, 1, 3, false);
+#else
 		VariablesPointers_int["query_processor_regex"] = make_tuple(&variables.query_processor_regex, 1, 2, false);
+#endif
 		VariablesPointers_int["query_processor_parser"] = make_tuple(&variables.query_processor_parser, 0, 1, false);
 		VariablesPointers_int["query_retries_on_failure"] = make_tuple(&variables.query_retries_on_failure, 0, 1000, false);
 		VariablesPointers_int["set_query_lock_on_hostgroup"] = make_tuple(&variables.set_query_lock_on_hostgroup, 0, 1, false);
@@ -2398,7 +2526,7 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 	size_t fv = 0;
 	for (i = 0; i < PGSQL_NAME_LAST_LOW_WM; i++) {
 		char* m = (char*)malloc(strlen(pgsql_tracked_variables[i].internal_variable_name) + 1 + strlen((char*)"default_"));
-		sprintf(m, "default_%s", pgsql_tracked_variables[i].internal_variable_name);
+		snprintf(m, strlen(pgsql_tracked_variables[i].internal_variable_name) + 1 + strlen((char*)"default_"), "default_%s", pgsql_tracked_variables[i].internal_variable_name);
 		ret[fv] = m;
 		fv++;
 	}
@@ -2441,22 +2569,19 @@ void PgSQL_Threads_Handler::print_version() {
 }
 
 void PgSQL_Threads_Handler::init(unsigned int num, size_t stack) {
+	if (num) configured_num_threads = num;
+	if (!configured_num_threads) configured_num_threads = num_threads ? num_threads : DEFAULT_NUM_THREADS;
+	if (!GloVars.pgsql_workers) {
+		num_threads = 0;
+		return;
+	}
+
 	if (stack) {
 		stacksize = stack;
+	} else if (stacksize == 0) {
+		stacksize = DEFAULT_STACK_SIZE;
 	}
-	else {
-		if (stacksize == 0) stacksize = DEFAULT_STACK_SIZE;
-	}
-	if (num) {
-		num_threads = num;
-		//this->status_variables.p_gauge_array[p_th_gauge::mysql_thread_workers]->Set(num);
-	}
-	else {
-		if (num_threads == 0) {
-			num_threads = DEFAULT_NUM_THREADS; //default
-			//this->status_variables.p_gauge_array[p_th_gauge::mysql_thread_workers]->Set(DEFAULT_NUM_THREADS);
-		}
-	}
+	num_threads = configured_num_threads;
 	int rc = pthread_attr_setstacksize(&attr, stacksize);
 	assert(rc == 0);
 	pgsql_threads = (proxysql_pgsql_thread_t*)calloc(num_threads, sizeof(proxysql_pgsql_thread_t));
@@ -2572,6 +2697,11 @@ void PgSQL_Threads_Handler::wait_for_all_threads_to_exit_run_loop() {
 }
 
 void PgSQL_Threads_Handler::start_listeners() {
+	if (!GloVars.pgsql_workers) {
+		bootstrapping_listeners = false;
+		return;
+	}
+
 	// we set bootstrapping_listeners to true
 	// In this way PgSQL_Thread will knows there are more listeners to add
 	// and it will continue looping until all listeners are added
@@ -2955,10 +3085,6 @@ PgSQL_Thread::~PgSQL_Thread() {
 		delete sr;
 		sr = match_regexes[1];
 		delete sr;
-		sr = match_regexes[2];
-		delete sr;
-		sr = match_regexes[3];
-		delete sr;
 		free(match_regexes);
 		match_regexes = NULL;
 	}
@@ -3010,16 +3136,15 @@ bool PgSQL_Thread::init() {
 	assert(i == 0);
 
 	thr_SetParser = new PgSQL_Set_Stmt_Parser("");
-	match_regexes = (Session_Regex**)malloc(sizeof(Session_Regex*) * 4);
+	match_regexes = (Session_Regex**)malloc(sizeof(Session_Regex*) * 2);
 	//	match_regexes[0]=new Session_Regex((char *)"^SET (|SESSION |@@|@@session.)SQL_LOG_BIN( *)(:|)=( *)");
 	match_regexes[0] = NULL; // NOTE: historically we used match_regexes[0] for SET SQL_LOG_BIN . Not anymore
 
-	std::stringstream ss;
-	//ss << "^SET (|SESSION |@@|@@session.|@@local.)`?(" << pgsql_variables.variables_regexp << "SESSION_TRACK_GTIDS|TX_ISOLATION|TX_READ_ONLY|TRANSACTION_ISOLATION|TRANSACTION_READ_ONLY)`?( *)(:|)=( *)";
-	ss << "^SET(?: +)(|SESSION +)`?(" << pgsql_variables.variables_regexp << ")`?( *)(|=|TO)( *)";
-	match_regexes[1] = new Session_Regex((char*)ss.str().c_str());
-	match_regexes[2] = new Session_Regex((char*)"^SET(?: +)(|SESSION +)TRANSACTION(?: +)(?:(?:(ISOLATION(?: +)LEVEL)(?: +)(REPEATABLE(?: +)READ|READ(?: +)COMMITTED|READ(?: +)UNCOMMITTED|SERIALIZABLE))|(?:(READ)(?: +)(WRITE|ONLY)))");
-	match_regexes[3] = new Session_Regex((char*)"^SET(?: +)(|SESSION +)`?(client_encoding|names)`?( *)(|=|TO)( *)");
+	const std::string set_tracked_vars_regexp = PgSQL_Variables::build_set_tracked_vars_regexp(pgsql_variables.variables_regexp);
+	match_regexes[1] = new Session_Regex((char*)set_tracked_vars_regexp.c_str());
+	// SET [LOCAL|SESSION] TRANSACTION ... is recognised by PgSQL_Variables::is_set_transaction(),
+	// which reads comments the way PostgreSQL does (they nest), so no regex slot is needed for it.
+	// client_encoding / NAMES are tracked variables matched by match_regexes[1].
 
 	copy_cmd_matcher = new CopyCmdMatcher();
 
@@ -3089,11 +3214,84 @@ void PgSQL_Thread::poll_listener_del(int sock) {
 	}
 }
 
+#ifdef PROXYSQL31
+void PgSQL_Thread::drop_from_poll(PgSQL_Data_Stream *ds) {
+	if (!ds) return;
+	const int idx = ds->poll_fds_idx;
+	if (idx >= 0 && static_cast<unsigned>(idx) < mypolls.len && mypolls.myds[idx] == ds) {
+		mypolls.remove_index_fast(idx);
+	} else if (idx >= 0 || ds->mypolls == &mypolls) {
+		// Preserve defensive cleanup for inconsistent registration metadata.
+		// Normal admission/rearm/teardown uses the maintained index above.
+		for (unsigned i = 0; i < mypolls.len;) {
+			if (mypolls.myds[i] == ds) mypolls.remove_index_fast(i);
+			else ++i;
+		}
+	}
+	ds->poll_fds_idx = -1;
+	ds->mypolls = NULL;
+}
+
+#endif // PROXYSQL31
 void PgSQL_Thread::unregister_session(int idx) {
 	if (mysql_sessions == NULL) return;
+#ifdef PROXYSQL31
+	PgSQL_Session* sess = (PgSQL_Session*)mysql_sessions->index(idx);
+	cancel_session_continuation(sess);
+	leave_waiter(sess, false);
+	drop_from_poll(sess->client_myds);
+	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
+	proxy_debug(PROXY_DEBUG_NET, 1, "Thread=%p, Session=%p -- Unregistered session\n", this, sess);
+#else
 	proxy_debug(PROXY_DEBUG_NET, 1, "Thread=%p, Session=%p -- Unregistered session\n", this, mysql_sessions->index(idx));
+#endif // PROXYSQL31
 	mysql_sessions->remove_index_fast(idx);
 }
+#ifdef PROXYSQL31
+
+void PgSQL_Thread::queue_session_continuation(PgSQL_Session *sess) {
+    queue_session_work(session_continuations, sess);
+}
+
+void PgSQL_Thread::cancel_session_continuation(PgSQL_Session *sess) {
+    cancel_session_work(session_continuations, sess);
+}
+
+void PgSQL_Thread::close_scheduled_session(unsigned index) {
+    auto *sess = static_cast<PgSQL_Session*>(mysql_sessions->index(index));
+    char location[1024];
+    if (sess->client_myds && sess->killed)
+        proxy_warning("Closing killed client connection %s:%d\n", sess->client_myds->addr.addr, sess->client_myds->addr.port);
+    snprintf(location, sizeof(location), "%s:%d:%s()", __FILE__, __LINE__, __func__);
+    GloPgSQL_Logger->log_audit_entry(PGSQL_LOG_EVENT_TYPE::AUTH_CLOSE, sess, NULL, location);
+    unregister_session(index);
+    delete sess;
+}
+
+void PgSQL_Thread::enter_waiter(PgSQL_Session *sess, unsigned hid) {
+	if (sess->waiter_node.session) return;
+	sess->waiter_node.session = sess;
+	sess->waiter_node.hid = hid;
+	if (sess->client_myds && sess->client_myds->fd >= 0) {
+		const int idx = sess->client_myds->poll_fds_idx;
+		if (idx < 0) mypolls.add(waiter_client_poll_events(), sess->client_myds->fd, sess->client_myds, curtime);
+		else mypolls.fds[idx].events = waiter_client_poll_events();
+	}
+	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
+	waiter_lists.push_back(sess->waiter_node);
+}
+
+void PgSQL_Thread::leave_waiter(PgSQL_Session *sess, bool restore_client) {
+	if (!sess->waiter_node.session) return;
+	waiter_lists.unlink(sess->waiter_node);
+	sess->waiter_node = PgSQL_Waiter_Node{};
+	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
+		const int idx = sess->client_myds->poll_fds_idx;
+		if (idx < 0) mypolls.add(POLLIN | POLLOUT, sess->client_myds->fd, sess->client_myds, curtime);
+		else mypolls.fds[idx].events = POLLIN | POLLOUT;
+	}
+}
+#endif // PROXYSQL31
 
 
 // this function was inline in PgSQL_Thread::run()
@@ -3113,7 +3311,8 @@ void PgSQL_Thread::run___get_multiple_idle_connections(int& num_idles) {
 
 		sess->to_process = 1;
 		myds->wait_until = curtime + pgsql_thread___ping_timeout_server * 1000;	// max_timeout
-		mc->last_time_used = curtime;
+		// last_time_used is left alone so a failed ping logs how long the connection sat
+		// idle; a successful one re-stamps it when the connection goes back to the pool.
 		myds->myprot.init(&myds, myds->myconn->userinfo, NULL);
 		sess->status = PINGING_SERVER;
 		myds->DSS = STATE_MARIADB_PING;
@@ -3141,6 +3340,46 @@ void PgSQL_Thread::run___cleanup_mirror_queue() {
 		}
 	}
 }
+#ifdef PROXYSQL31
+
+int PgSQL_Thread::run_ComputePollTimeout() {
+	int ttw = (mypolls.poll_timeout ? (mypolls.poll_timeout / 1000 < (unsigned int)pgsql_thread___poll_timeout ? mypolls.poll_timeout / 1000 : pgsql_thread___poll_timeout) : pgsql_thread___poll_timeout);
+	// Buffered next-command work survives run_SetAllSession_ToProcess0().
+	// A reply throttle may have paused it during the preceding writeout;
+	// sleep until its deadline, but never block with eligible work queued.
+	if (tune_queued_work_poll_timeout(session_continuations, curtime, ttw)) return 0;
+
+	// Adaptive poll timeout. partition_pool_nulls holds the count from the
+	// process_all_sessions() pass that just ran: update_partition_gate()
+	// consumes the previous tick's value at the top of that function, so
+	// what is left here is this iteration's. A non-zero value means a
+	// session in this worker wanted a backend connection and did not get
+	// one, and the connection that unblocks it may be freed by a peer
+	// worker without ever touching this worker's fds. See the rationale
+	// on APT_* in PgSQL_Thread.h.
+	//
+	// The window check is the CPU guard: without demonstrated throughput
+	// there is no evidence a connection is about to be returned, so the
+	// full timeout is kept rather than spinning.
+	apt_update_window();
+	if (
+		(partition_pool_nulls > 0 || !waiter_lists.empty())
+		&& apt_window_total >= APT_MIN_QUERIES
+		&& ttw > APT_SHORT_TTW_MS
+	) {
+		ttw = APT_SHORT_TTW_MS;
+	}
+
+	if (!waiter_lists.empty()) {
+		// Waiters cannot republish their backend timeout on a client-only
+		// wake. Preserve the configured retry interval and input read rearm.
+		const auto elapsed = curtime >= last_b_rearm_us ? curtime - last_b_rearm_us : 0;
+		const int rearm_ms = elapsed < 50000 ? (50000 - elapsed + 999) / 1000 : 50;
+		ttw = std::min(ttw, std::min(std::max(1, pgsql_thread___poll_timeout_on_failure), rearm_ms));
+	}
+	return ttw;
+}
+#endif // PROXYSQL31
 
 // main loop
 void PgSQL_Thread::run() {
@@ -3240,7 +3479,11 @@ void PgSQL_Thread::run() {
 		GloPgSQL_Logger->flush();
 
 		pre_poll_time = curtime;
+#ifdef PROXYSQL31
+		int ttw = run_ComputePollTimeout();
+#else
 		int ttw = (mypolls.poll_timeout ? (mypolls.poll_timeout / 1000 < (unsigned int)pgsql_thread___poll_timeout ? mypolls.poll_timeout / 1000 : pgsql_thread___poll_timeout) : pgsql_thread___poll_timeout);
+#endif // PROXYSQL31
 #ifdef IDLE_THREADS
 		if (GloVars.global.idle_threads && idle_maintenance_thread) {
 			memset(events, 0, sizeof(struct epoll_event) * MY_EPOLL_THREAD_MAXEVENTS); // let's make valgrind happy. It also seems that needs to be zeroed anyway
@@ -3272,6 +3515,26 @@ void PgSQL_Thread::run() {
 	 * Purpose: Enables efficient I/O multiplexing across all PostgreSQL connections
 	 */
 	// poll is called with a timeout of mypolls.poll_timeout if set , or pgsql_thread___poll_timeout
+#ifdef PROXYSQL31
+			const bool b_rearm = (curtime >= last_b_rearm_us + 50000);
+			if (b_rearm) {
+				last_b_rearm_us = curtime;
+				waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
+					// Periodically allow input reads for every waiter. Between
+					// these windows only terminal events should wake the worker.
+					for (auto *n = head; n; n = n->next) {
+						auto *sess = static_cast<PgSQL_Session*>(n->session);
+						if (sess->client_myds && sess->client_myds->fd >= 0) {
+							const int idx = sess->client_myds->poll_fds_idx;
+							const short events = POLLIN | waiter_client_poll_events();
+							if (idx < 0) mypolls.add(events, sess->client_myds->fd, sess->client_myds, curtime);
+							else mypolls.fds[idx].events = events;
+						}
+					}
+					(void)waiter_count;
+				});
+			}
+#endif // PROXYSQL31
 			rc = poll(mypolls.fds, mypolls.len, ttw);
 			proxy_debug(PROXY_DEBUG_NET, 5, "%s\n", "Returning poll");
 #ifdef IDLE_THREADS
@@ -3324,6 +3587,9 @@ void PgSQL_Thread::run() {
 		else {
 			maintenance_loop = false;
 		}
+		// Sessions read init_connect from this thread's copy; refresh it if
+		// LOAD PGSQL SERVERS TO RUNTIME changed it.
+		refresh_hostgroup_strings(PgHGM);
 
 		handle_kill_queues();
 
@@ -3394,7 +3660,27 @@ void PgSQL_Thread::run() {
 		}
 #endif // IDLE_THREADS
 
+#ifdef PROXYSQL31
+		{
+			ProcessAllMyDS_AfterPoll();
+			process_poll_housekeeping();
+		}
+#else
 		ProcessAllMyDS_AfterPoll<PgSQL_Thread>();
+#endif
+#ifdef PROXYSQL31
+		if (last_b_rearm_us == pre_poll_time) {
+			waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
+				// End the read window without losing the disconnect watch.
+				for (auto *n = head; n; n = n->next) {
+					auto *sess = static_cast<PgSQL_Session*>(n->session);
+					if (sess->client_myds && sess->client_myds->poll_fds_idx >= 0)
+						mypolls.fds[sess->client_myds->poll_fds_idx].events = waiter_client_poll_events();
+				}
+				(void)waiter_count;
+			});
+		}
+#endif // PROXYSQL31
 
 #ifdef IDLE_THREADS
 		__run_skip_2 :
@@ -3403,7 +3689,25 @@ void PgSQL_Thread::run() {
 			unsigned int w = rand_fast() % (GloPTH->num_threads);
 			PgSQL_Thread* thr = GloPTH->pgsql_threads[w].worker;
 			if (resume_mysql_sessions->len) {
+#ifdef PROXYSQL31
+				// Compare a random worker and its neighbor, assigning the whole
+				// batch to the lighter one. Include pending resumptions so later
+				// handoffs account for work already promised to that worker.
+				// The atomic hint can lag active-session changes until the next
+				// worker loop; it never reads another thread's PtrArray directly.
+				unsigned int nthr = GloPTH->num_threads;
+				if (nthr > 1) {
+					unsigned int w2 = (w + 1) % nthr;
+					PgSQL_Thread *thr2 = GloPTH->pgsql_threads[w2].worker;
+					unsigned int load1 = thr->worker_load.load(std::memory_order_relaxed);
+					unsigned int load2 = thr2->worker_load.load(std::memory_order_relaxed);
+					idle_thread_assigns_sessions_to_worker_thread((load2 < load1) ? thr2 : thr);
+				} else {
+					idle_thread_assigns_sessions_to_worker_thread(thr);
+				}
+#else
 				idle_thread_assigns_sessions_to_worker_thread(thr);
+#endif // PROXYSQL31
 			}
 			else {
 				idle_thread_check_if_worker_thread_has_unprocess_resumed_sessions_and_signal_it(thr);
@@ -3512,10 +3816,16 @@ void PgSQL_Thread::idle_thread_assigns_sessions_to_worker_thread(PgSQL_Thread * 
 	pthread_mutex_lock(&thr->myexchange.mutex_resumes);
 	if (shutdown == 0 && thr->shutdown == 0)
 		if (resume_mysql_sessions->len) {
+#ifdef PROXYSQL31
+			const unsigned int transferred = resume_mysql_sessions->len;
+#endif // PROXYSQL31
 			while (resume_mysql_sessions->len) {
 				PgSQL_Session* mysess = (PgSQL_Session*)resume_mysql_sessions->remove_index_fast(0);
 				thr->myexchange.resume_mysql_sessions->add(mysess);
 			}
+#ifdef PROXYSQL31
+			thr->worker_load.fetch_add(transferred, std::memory_order_relaxed);
+#endif // PROXYSQL31
 			send_signal = true; // signal only if there are sessions to resume
 		}
 	pthread_mutex_unlock(&thr->myexchange.mutex_resumes);
@@ -3564,12 +3874,77 @@ void PgSQL_Thread::worker_thread_gets_sessions_from_idle_thread() {
 			mypolls.add(POLLIN, myds->fd, myds, monotonic_time());
 		}
 	}
+#ifdef PROXYSQL31
+	// Refresh even after an empty drain: active sessions may have closed or
+	// moved idle. Keep this under the queue lock so pending additions cannot
+	// be overwritten, and draining does not briefly reduce the load hint.
+	worker_load.store(mysql_sessions->len, std::memory_order_relaxed);
+#endif // PROXYSQL31
 	pthread_mutex_unlock(&myexchange.mutex_resumes);
 }
 #endif // IDLE_THREADS
 
 
+#ifdef PROXYSQL31
+void PgSQL_Thread::ProcessAllMyDS_AfterPoll() {
+	// Do not accept, read, decrypt, frame packets or relay notifications here.
+	// Capture every stream's readiness before a handler can mutate the poll set.
+	ready_listeners.clear();
+	notification_pipe_ready = false;
+	for (unsigned n = 0; n < mypolls.len; ++n) {
+		auto *ds = mypolls.myds[n];
+		if (!ds) {
+			if (mypolls.fds[n].fd == pipefd[0] && mypolls.fds[n].revents)
+				notification_pipe_ready = true;
+			continue;
+		}
+		if (!mypolls.fds[n].revents) {
+			if (poll_timeout_bool) check_timing_out_session<PgSQL_Thread>(n);
+			continue;
+		}
+		check_for_invalid_fd<PgSQL_Thread>(n);
+		if (ds->myds_type == MYDS_LISTENER) {
+			ready_listeners.push_back(ds);
+			continue;
+		}
+		if (!process_data_on_data_stream(ds, n)) --n;
+	}
+}
+
+void PgSQL_Thread::process_poll_housekeeping() {
+	// The notification pipe and listeners have no owning session handler.
+	if (notification_pipe_ready) {
+		for (unsigned n = 0; n < mypolls.len; ++n) {
+			if (!mypolls.myds[n] && mypolls.fds[n].fd == pipefd[0]) {
+				read_one_byte_from_pipe<PgSQL_Thread>(n);
+				break;
+			}
+		}
+		notification_pipe_ready = false;
+	}
+	for (auto *ds : ready_listeners) {
+		const int n = ds->poll_fds_idx;
+		if (n >= 0 && static_cast<unsigned>(n) < mypolls.len && mypolls.myds[n] == ds)
+			listener_handle_new_connection(ds, n);
+	}
+	ready_listeners.clear();
+}
+#endif
+
 bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigned int n) {
+#ifdef PROXYSQL31
+	assert(myds->sess);
+	if (myds->myds_type == MYDS_FRONTEND && myds->sess->waiter_node.session &&
+		waiter_client_terminal(mypolls.fds[n].revents)) {
+		if (mypolls.fds[n].revents & POLLNVAL) {
+			myds->fd = -1; // Already closed; destruction must not close it again.
+			if (myds->myconn) myds->myconn->fd = -1;
+		}
+		myds->shut_soft();
+		myds->sess->set_unhealthy();
+		return true;
+	}
+#endif
 	if (mypolls.fds[n].revents) {
 #ifdef IDLE_THREADS
 		if (myds->myds_type == MYDS_FRONTEND) {
@@ -3592,6 +3967,10 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 #endif // IDLE_THREADS
 		mypolls.last_recv[n] = curtime;
 		myds->revents = mypolls.fds[n].revents;
+#ifdef PROXYSQL31
+		myds->pending_poll_revents |= mypolls.fds[n].revents;
+		myds->pending_poll_events |= mypolls.fds[n].events;
+#endif
 		myds->sess->to_process = 1;
 		assert(myds->sess->status != session_status___NONE);
 	}
@@ -3613,8 +3992,25 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 			myds->sess->to_process = 1;
 		}
 	}
+#ifdef PROXYSQL31
+	return true;
+}
+
+bool PgSQL_Thread::consume_data_stream_readiness(PgSQL_Data_Stream *myds) {
+	const short ready = myds->pending_poll_revents;
+	if (!ready) return true;
+	const short requested = myds->pending_poll_events;
+	// Clear before doing work: handler() can re-enter and a connection can be
+	// detached/reused. A poll notification must never be consumed twice.
+	myds->pending_poll_revents = myds->pending_poll_events = 0;
+	myds->revents = ready;
+#endif
 	if (myds->myds_type == MYDS_BACKEND && myds->sess->status != FAST_FORWARD) {
+#ifdef PROXYSQL31
+		if (ready) {
+#else
 		if (mypolls.fds[n].revents) {
+#endif
 			// this part of the code fixes an important bug
 			// if a connection in use but idle (ex: running a transaction)
 			// get data, immediately destroy the session
@@ -3622,6 +4018,18 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 			// this can happen, for example, with a low wait_timeout and running transaction
 			if (myds->sess->status == WAITING_CLIENT_DATA) {
 				if (myds->myconn->async_state_machine == ASYNC_IDLE) {
+					// The rule below is MySQL's: that server never speaks first, so readable
+					// bytes on an idle backend mean it died. A connection subscribed by
+					// LISTEN is the one case where PostgreSQL does speak first, and the
+					// client holding it is the one that asked for those notifications.
+					// Only that case is treated differently; every other connection keeps
+					// the old behaviour exactly.
+					if (myds->myconn->get_status(STATUS_PGSQL_CONNECTION_LISTEN) &&
+						myds->myconn->native_mode && myds->sess->client_myds) {
+						if (myds->myconn->native_relay_async_messages(myds->sess->client_myds->PSarrayOUT) >= 0) {
+							return true;
+						}
+					}
 					proxy_warning("Detected broken idle connection on %s:%d\n", myds->myconn->parent->address, myds->myconn->parent->port);
 					myds->destroy_MySQL_Connection_From_Pool(false);
 					myds->sess->set_unhealthy();
@@ -3631,12 +4039,24 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 		}
 		return true;
 	}
+#ifdef PROXYSQL31
+	if (ready) {
+		if (myds->DSS < STATE_MARIADB_BEGIN || myds->DSS > STATE_MARIADB_END) {
+#else
 	if (mypolls.fds[n].revents) {
 		if (mypolls.myds[n]->DSS < STATE_MARIADB_BEGIN || mypolls.myds[n]->DSS > STATE_MARIADB_END) {
+#endif
 			// only if we aren't using MariaDB Client Library
 			int rb = 0;
+			// TLS in fast forward (COPY included): read the socket once per poll pass, then only decrypt
+			// what is already buffered. Reading it on every turn of these loops let a peer that keeps
+			// sending hold the thread here; what is left in the socket is reported by the next poll().
+			// Other sessions read the socket on every turn, as before.
+			const bool fast_forward = myds->sess->session_fast_forward != SESSION_FORWARD_TYPE_NONE;
+			bool allow_recv = true;
 			do {
-				rb = myds->read_from_net();
+				rb = myds->read_from_net(allow_recv);
+				allow_recv = !fast_forward;
 				if (rb > 0 && myds->myds_type == MYDS_FRONTEND) {
 					status_variables.stvar[st_var_queries_frontends_bytes_recv] += rb;
 				}
@@ -3659,7 +4079,7 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 */
 							proxy_debug(PROXY_DEBUG_NET, 5, "Session=%p, DataStream=%p , thread_session_id=%u -- in fast_forward mode and SSL read %d bytes\n", myds->sess, myds, myds->sess->thread_session_id, rb);
 							while (rb > 0) {
-								rb = myds->read_from_net();
+								rb = myds->read_from_net(false); // decrypt every whole record already received
 								if (rb > 0 && myds->myds_type == MYDS_FRONTEND) {
 									status_variables.stvar[st_var_queries_frontends_bytes_recv] += rb;
 								}
@@ -3669,19 +4089,9 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 							rb = 0; // exit loop
 						}
 						else { // we are in fast_forward mode and encrypted == false
-							struct pollfd _fds;
-							nfds_t _nfds = 1;
-							_fds.fd = mypolls.fds[n].fd;
-							_fds.events = POLLIN;
-							_fds.revents = 0;
-							int _rc = poll(&_fds, _nfds, 0);
-							if ((_rc > 0) && _fds.revents == POLLIN) {
-								// there is more data
-								myds->revents = _fds.revents;
-							}
-							else {
-								rb = 0; // exit loop
-							}
+							// Read the socket once per poll pass, as the TLS branch does. Reading it again while
+							// poll() reported more data held the thread for as long as the backend kept sending.
+							rb = 0; // exit loop
 						}
 					}
 					else {
@@ -3692,7 +4102,11 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 					bool set_rb_zero = true;
 					if (rb > 0 && myds->myds_type == MYDS_FRONTEND) {
 						if (myds->encrypted == true) {
+#ifdef PROXYSQL31
+							if (myds->ssl_handshake_is_complete()) {
+#else
 							if (SSL_is_init_finished(myds->ssl)) {
+#endif
 								if (myds->data_in_rbio()) {
 									set_rb_zero = false;
 								}
@@ -3706,13 +4120,24 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 
 		}
 		else {
+#ifdef PROXYSQL31
+			if (ready) {
+				myds->myconn->handler(ready);
+#else
 			if (mypolls.fds[n].revents) {
 				myds->myconn->handler(mypolls.fds[n].revents);
+#endif
 			}
 		}
+#ifdef PROXYSQL31
+		if ((requested & POLLOUT)
+			&&
+			((ready & POLLERR) || (ready & POLLHUP))
+#else
 		if ((mypolls.fds[n].events & POLLOUT)
 			&&
 			((mypolls.fds[n].revents & POLLERR) || (mypolls.fds[n].revents & POLLHUP))
+#endif
 			) {
 			myds->set_net_failure();
 		}
@@ -3852,6 +4277,41 @@ void PgSQL_Thread::ProcessAllSessions_MaintenanceLoop(PgSQL_Session * sess, unsi
 	}
 }
 
+#ifdef PROXYSQL31
+void PgSQL_Thread::apt_update_window() {
+	const unsigned long long q = status_variables.stvar[st_var_queries];
+	// Cumulative counter; only the delta since the last iteration is new work.
+	const unsigned long long delta = (q >= apt_last_queries) ? (q - apt_last_queries) : 0;
+	apt_last_queries = q;
+
+	if (apt_bucket_start == 0) {
+		apt_bucket_start = curtime;
+	}
+
+	const unsigned long long elapsed = (curtime > apt_bucket_start) ? (curtime - apt_bucket_start) : 0;
+	if (elapsed >= APT_BUCKET_US * APT_BUCKETS) {
+		// Idle longer than the whole window: everything in it is stale, and
+		// advancing bucket by bucket would be a pointless loop.
+		memset(apt_buckets, 0, sizeof(apt_buckets));
+		apt_window_total = 0;
+		apt_idx = 0;
+		apt_bucket_start = curtime;
+	} else {
+		unsigned long long advance = elapsed / APT_BUCKET_US;
+		while (advance--) {
+			apt_idx = (apt_idx + 1) % APT_BUCKETS;
+			apt_window_total -= apt_buckets[apt_idx];
+			apt_buckets[apt_idx] = 0;
+			apt_bucket_start += APT_BUCKET_US;
+		}
+	}
+
+	apt_buckets[apt_idx] += delta;
+	apt_window_total += delta;
+}
+
+#endif // PROXYSQL31
+
 void PgSQL_Thread::process_all_sessions() {
 	unsigned int n;
 	unsigned int total_active_transactions_ = 0;
@@ -3869,6 +4329,10 @@ void PgSQL_Thread::process_all_sessions() {
 	if (sess_sort && mysql_sessions->len > 3 && partition_wanted) {
 		ProcessAllSessions_Partition<PgSQL_Session>();
 	}
+#ifdef PROXYSQL31
+    Worker_Scheduler<PgSQL_Thread, PgSQL_Session, PgSQL_Connection, PgSQL_HostGroups_Manager> scheduler(*this, *PgHGM);
+    bool no_backend_loop_needed = false;
+#endif
 	for (n = 0; n < mysql_sessions->len; n++) {
 		PgSQL_Session* sess = (PgSQL_Session*)mysql_sessions->index(n);
 #ifdef DEBUG
@@ -3899,11 +4363,12 @@ void PgSQL_Thread::process_all_sessions() {
 #endif // IDLE_THREADS
 			{
 				ProcessAllSessions_MaintenanceLoop(sess, sess_time, total_active_transactions_);
+
 			}
 #ifdef IDLE_THREADS
 			else
 			{
-				if ((sess_time / 1000 > (unsigned long long)pgsql_thread___wait_timeout)) {
+				if (sess_time / 1000 > (unsigned long long)pgsql_thread___wait_timeout) {
 					sess->killed = true;
 					sess->to_process = 1;
 					proxy_warning("Killing client connection %s:%d because inactive for %llums\n", sess->client_myds->addr.addr, sess->client_myds->addr.port, sess_time / 1000);
@@ -3916,6 +4381,15 @@ void PgSQL_Thread::process_all_sessions() {
 			// removing this logic in 2.0.15
 			//sess->active_transactions = -1;
 		}
+#ifdef PROXYSQL31
+		// A query pause still drains recorded socket readiness. Pool waiters
+		// watch disconnects continuously and rearm input reads periodically;
+		// consume those reads without executing another client command.
+		if (sess->healthy && !sess->killed && sess->to_process &&
+			(sess->pause_until > curtime || sess->waiter_node.session)) {
+			if (scheduler.run_session(sess, PgSQL_Pool_Acquire_Mode::Normal, true) == PgSQL_Session_Run_Result::Close) sess->healthy = 0;
+		}
+#endif
 		if (sess->healthy == 0) {
 			char _buf[1024];
 			if (sess->client_myds) {
@@ -3940,10 +4414,34 @@ void PgSQL_Thread::process_all_sessions() {
 			n--;
 			delete sess;
 		}
+#ifdef PROXYSQL31
+		else if (sess->waiter_node.session && sess->killed) {
+			// Cleanup must not depend on reaching this node in the checkout scan:
+			// an earlier vanilla miss can stop that scan for the hostgroup.
+			char location[1024];
+			snprintf(location, sizeof(location), "%s:%d:%s()", __FILE__, __LINE__, __func__);
+			GloPgSQL_Logger->log_audit_entry(PGSQL_LOG_EVENT_TYPE::AUTH_CLOSE, sess, NULL, location);
+			unregister_session(n);
+			--n;
+			delete sess;
+		} else if (sess->waiter_node.session) {
+			continue;
+		}
+#endif // PROXYSQL31
 		else {
 			if (sess->to_process == 1) {
 				if (sess->pause_until <= curtime) {
+#ifdef PROXYSQL31
+					if (sess->continuation_queued || !(sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn)) {
+						if (!sess->continuation_queued) no_backend_loop_needed = true;
+						continue;
+					}
+#endif // PROXYSQL31
+#ifdef PROXYSQL31
+					rc = scheduler.run_session(sess) == PgSQL_Session_Run_Result::Close ? -1 : 0;
+#else
 					rc = sess->handler();
+#endif
 					//total_active_transactions_+=sess->active_transactions;
 					if (rc == -1 || sess->killed == true) {
 						char _buf[1024];
@@ -3955,7 +4453,13 @@ void PgSQL_Thread::process_all_sessions() {
 						n--;
 						delete sess;
 					}
+
 				}
+#ifdef PROXYSQL31
+				else if (sess->killed) {
+					no_backend_loop_needed = true;
+				}
+#endif
 			}
 			else {
 				if (sess->killed == true) {
@@ -3972,7 +4476,14 @@ void PgSQL_Thread::process_all_sessions() {
 				}
 			}
 		}
+#ifdef PROXYSQL31
+		scheduler.dispatch_released();
+#endif
 	}
+#ifdef PROXYSQL31
+		scheduler.run_late(no_backend_loop_needed);
+
+#endif // PROXYSQL31
 	if (maintenance_loop) {
 		unsigned int total_active_transactions_tmp;
 		total_active_transactions_tmp = __sync_add_and_fetch(&status_variables.active_transactions, 0);
@@ -4025,6 +4536,12 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___unshun_algorithm = GloPTH->get_variable_int((char*)"unshun_algorithm");
 	pgsql_thread___free_connections_pct = GloPTH->get_variable_int((char*)"free_connections_pct");
 	pgsql_thread___kill_backend_connection_when_disconnect = (bool)GloPTH->get_variable_int((char*)"kill_backend_connection_when_disconnect");
+#ifdef PROXYSQL31
+	pgsql_thread___use_native_backend_protocol = (bool)GloPTH->get_variable_int((char*)"use_native_backend_protocol");
+#else
+	// Stable builds do not expose this setting and always use libpq.
+	pgsql_thread___use_native_backend_protocol = false;
+#endif
 	pgsql_thread___max_allowed_packet = GloPTH->get_variable_int((char*)"max_allowed_packet");
 	pgsql_thread___set_query_lock_on_hostgroup = GloPTH->get_variable_int((char*)"set_query_lock_on_hostgroup");
 	pgsql_thread___verbose_query_error = (bool)GloPTH->get_variable_int((char*)"verbose_query_error");
@@ -4072,6 +4589,9 @@ void PgSQL_Thread::refresh_variables() {
 	mysql_thread___monitor_wait_timeout = (bool)GloPTH->get_variable_int((char*)"monitor_wait_timeout");
 	*/
 	pgsql_thread___monitor_writer_is_also_reader = (bool)GloPTH->get_variable_int((char*)"monitor_writer_is_also_reader");
+#ifdef PROXYSQL31
+	pgsql_thread___monitor_unshun_on_ping_success = (bool)GloPTH->get_variable_int((char*)"monitor_unshun_on_ping_success");
+#endif
 	pgsql_thread___monitor_enabled = (bool)GloPTH->get_variable_int((char*)"monitor_enabled");
 	pgsql_thread___monitor_history = GloPTH->get_variable_int((char*)"monitor_history");
 	pgsql_thread___monitor_connect_interval = GloPTH->get_variable_int((char*)"monitor_connect_interval");
@@ -4455,7 +4975,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	{ // uptime
 		unsigned long long t1 = monotonic_time();
 		pta[0] = (char*)"ProxySQL_Uptime";
-		sprintf(buf, "%llu", (t1 - GloVars.global.start_time) / 1000 / 1000);
+		snprintf(buf, sizeof(buf), "%llu", (t1 - GloVars.global.start_time) / 1000 / 1000);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
@@ -4488,47 +5008,47 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	}
 	{	// Connections created
 		pta[0] = (char*)"Client_Connections_aborted";
-		sprintf(buf, "%lu", PgHGM->status.client_connections_aborted);
+		snprintf(buf, sizeof(buf), "%lu", PgHGM->status.client_connections_aborted);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{	// Connections
 		pta[0] = (char*)"Client_Connections_connected";
-		sprintf(buf, "%d", PgHGM->status.client_connections);
+		snprintf(buf, sizeof(buf), "%d", PgHGM->status.client_connections);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{	// Connections created
 		pta[0] = (char*)"Client_Connections_created";
-		sprintf(buf, "%lu", PgHGM->status.client_connections_created);
+		snprintf(buf, sizeof(buf), "%lu", PgHGM->status.client_connections_created);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{
 		// Connections
 		pta[0] = (char*)"Server_Connections_aborted";
-		sprintf(buf, "%lu", PgHGM->status.server_connections_aborted);
+		snprintf(buf, sizeof(buf), "%lu", PgHGM->status.server_connections_aborted);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{
 		// Connections
 		pta[0] = (char*)"Server_Connections_connected";
-		sprintf(buf, "%lu", PgHGM->status.server_connections_connected);
+		snprintf(buf, sizeof(buf), "%lu", PgHGM->status.server_connections_connected);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{
 		// Connections
 		pta[0] = (char*)"Server_Connections_created";
-		sprintf(buf, "%lu", PgHGM->status.server_connections_created);
+		snprintf(buf, sizeof(buf), "%lu", PgHGM->status.server_connections_created);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{
 		// Connections delayed
 		pta[0] = (char*)"Server_Connections_delayed";
-		sprintf(buf, "%lu", PgHGM->status.server_connections_delayed);
+		snprintf(buf, sizeof(buf), "%lu", PgHGM->status.server_connections_delayed);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
@@ -4572,31 +5092,31 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	}*/
 	{	// Queries commit
 		pta[0] = (char*)"Commit";
-		sprintf(buf, "%llu", PgHGM->status.commit_cnt);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.commit_cnt);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{	// Queries filtered commit
 		pta[0] = (char*)"Commit_filtered";
-		sprintf(buf, "%llu", PgHGM->status.commit_cnt_filtered);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.commit_cnt_filtered);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{	// Queries rollback
 		pta[0] = (char*)"Rollback";
-		sprintf(buf, "%llu", PgHGM->status.rollback_cnt);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.rollback_cnt);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{	// Queries filtered rollback
 		pta[0] = (char*)"Rollback_filtered";
-		sprintf(buf, "%llu", PgHGM->status.rollback_cnt_filtered);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.rollback_cnt_filtered);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{	// Queries backend RESET_CONNECTION
 		pta[0] = (char*)"Backend_reset_connection";
-		sprintf(buf, "%llu", PgHGM->status.backend_reset_connection);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.backend_reset_connection);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
@@ -4608,7 +5128,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	}*/
 	{	// Queries backend SET client_encoding 
 		pta[0] = (char*)"Backend_set_client_encoding";
-		sprintf(buf, "%llu", PgHGM->status.backend_set_client_encoding);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.backend_set_client_encoding);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
@@ -4620,7 +5140,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	}*/
 	{	// Queries frontend SET client_encoding 
 		pta[0] = (char*)"Frontend_set_client_encoding";
-		sprintf(buf, "%llu", PgHGM->status.frontend_set_client_encoding);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.frontend_set_client_encoding);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
@@ -4631,7 +5151,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 		result->add_row(pta);
 	}*/
 /*
-	for (unsigned int i = 0; i < sizeof(PgSQL_Thread_status_variables_counter_array) / sizeof(mythr_st_vars_t); i++) {
+	for (unsigned int i = 0; i < sizeof(PgSQL_Thread_status_variables_counter_array) / sizeof(pgsql_thr_st_vars_t); i++) {
 		if (PgSQL_Thread_status_variables_counter_array[i].name) {
 			if (strlen(PgSQL_Thread_status_variables_counter_array[i].name)) {
 				pta[0] = PgSQL_Thread_status_variables_counter_array[i].name;
@@ -4648,7 +5168,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 		}
 	}
 	// Gauge variables
-	for (unsigned int i = 0; i < sizeof(PgSQL_Thread_status_variables_gauge_array) / sizeof(mythr_g_st_vars_t); i++) {
+	for (unsigned int i = 0; i < sizeof(PgSQL_Thread_status_variables_gauge_array) / sizeof(pgsql_thr_g_st_vars_t); i++) {
 		if (PgSQL_Thread_status_variables_gauge_array[i].name) {
 			if (strlen(PgSQL_Thread_status_variables_gauge_array[i].name)) {
 				pta[0] = PgSQL_Thread_status_variables_gauge_array[i].name;
@@ -4679,7 +5199,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	}
 	{	// Queries that are SELECT for update or equivalent
 		pta[0] = (char*)"Selects_for_update__autocommit0";
-		sprintf(buf, "%llu", PgHGM->status.select_for_update_or_equivalent);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.select_for_update_or_equivalent);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
@@ -4697,19 +5217,19 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	}
 	{	// Access_Denied_Wrong_Password
 		pta[0] = (char*)"Access_Denied_Wrong_Password";
-		sprintf(buf, "%llu", PgHGM->status.access_denied_wrong_password);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.access_denied_wrong_password);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{	// Access_Denied_Max_Connections
 		pta[0] = (char*)"Access_Denied_Max_Connections";
-		sprintf(buf, "%llu", PgHGM->status.access_denied_max_connections);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.access_denied_max_connections);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
 	{	// Access_Denied_Max_User_Connections
 		pta[0] = (char*)"Access_Denied_Max_User_Connections";
-		sprintf(buf, "%llu", PgHGM->status.access_denied_max_user_connections);
+		snprintf(buf, sizeof(buf), "%llu", PgHGM->status.access_denied_max_user_connections);
 		pta[1] = buf;
 		result->add_row(pta);
 	}
@@ -5323,11 +5843,20 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 				case PROCESSING_STMT_EXECUTE:
 					pta[13] = strdup("Execute");
 					break;
+				case PROCESSING_EXTQ_BATCH:
+					pta[13] = strdup("Execute batch");
+					break;
 				case PROCESSING_STMT_DESCRIBE:
 					pta[13] = strdup("Describe");
 					break;
 				case PROCESSING_STMT_PREPARE:
 					pta[13] = strdup("Prepare");
+					break;
+				case PROCESSING_STMT_BIND:
+					pta[13] = strdup("Bind");
+					break;
+				case PROCESSING_STMT_CLOSE:
+					pta[13] = strdup("Close");
 					break;
 				case CONNECTING_CLIENT:
 					pta[13] = strdup("Connecting client");
@@ -5366,9 +5895,13 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 				}
 				if (sess->mirror == false) {
 					int idx = sess->client_myds->poll_fds_idx;
-					unsigned long long last_sent = sess->thread->mypolls.last_sent[idx];
-					unsigned long long last_recv = sess->thread->mypolls.last_recv[idx];
-					unsigned long long last_time = (last_sent > last_recv ? last_sent : last_recv);
+					// Pool waiters can be outside poll; their session age remains available.
+					unsigned long long last_time = sess->start_time;
+					auto& polls = sess->thread->mypolls;
+					if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
+						polls.myds[idx] == sess->client_myds) {
+						last_time = std::max(polls.last_sent[idx], polls.last_recv[idx]);
+					}
 					if (last_time > sess->thread->curtime) {
 						last_time = sess->thread->curtime;
 					}
@@ -5753,7 +6286,7 @@ void PgSQL_Threads_Handler::p_update_metrics() {
 	get_pgsql_frontend_buffers_bytes();
 	get_pgsql_session_internal_bytes();
 /*
-	for (unsigned int i = 0; i < sizeof(PgSQL_Thread_status_variables_counter_array) / sizeof(mythr_st_vars_t); i++) {
+	for (unsigned int i = 0; i < sizeof(PgSQL_Thread_status_variables_counter_array) / sizeof(pgsql_thr_st_vars_t); i++) {
 		if (PgSQL_Thread_status_variables_counter_array[i].name) {
 			get_status_variable(
 				PgSQL_Thread_status_variables_counter_array[i].v_idx,
@@ -5763,7 +6296,7 @@ void PgSQL_Threads_Handler::p_update_metrics() {
 		}
 	}
 	// Gauge variables
-	for (unsigned int i = 0; i < sizeof(PgSQL_Thread_status_variables_gauge_array) / sizeof(mythr_g_st_vars_t); i++) {
+	for (unsigned int i = 0; i < sizeof(PgSQL_Thread_status_variables_gauge_array) / sizeof(pgsql_thr_g_st_vars_t); i++) {
 		if (PgSQL_Thread_status_variables_gauge_array[i].name) {
 			get_status_variable(
 				PgSQL_Thread_status_variables_gauge_array[i].v_idx,
@@ -5805,7 +6338,15 @@ void PgSQL_Thread::Get_Memory_Stats() {
 			}
 		}
 		else {
+#ifdef PROXYSQL31
+			// Epoll/idle worker: sessions may be owned/moved by another thread,
+			// so they are not inspected individually. Report the default per
+			// connection rings. PostgreSQL has no per-connection output
+			// compression, so the large output ring cannot occur here.
+			status_variables.stvar[st_var_mysql_frontend_buffers_bytes] += (mysql_sessions->len * (QUEUE_IN_DEFAULT_SIZE + QUEUE_OUT_DEFAULT_SIZE));
+#else
 			status_variables.stvar[st_var_mysql_frontend_buffers_bytes] += (mysql_sessions->len * QUEUE_T_DEFAULT_SIZE * 2);
+#endif
 			status_variables.stvar[st_var_mysql_session_internal_bytes] += (mysql_sessions->len * sizeof(PgSQL_Connection));
 #if !defined(__FreeBSD__) && !defined(__APPLE__)
 			status_variables.stvar[st_var_mysql_session_internal_bytes] += ((sizeof(int) + sizeof(int) + sizeof(std::_Rb_tree_node_base)) * mysql_sessions->len);
@@ -5873,7 +6414,7 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 	return NULL;
 }
 
-void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c) {
+void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releasing_session) {
 	// Bounded local cache: cache 1-in-N releases (N = pgsql_threads), push the
 	// rest to the shared HGM pool so peer workers can pick them up.
 	// At N=1 always cache (no sibling to share with).
@@ -5883,11 +6424,30 @@ void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c) {
 	PgSQL_SrvC* mysrvc = (PgSQL_SrvC*)c->parent;
 	if (mysrvc->status == MYSQL_SERVER_STATUS_ONLINE) {
 		if (c->async_state_machine == ASYNC_IDLE) {
+#ifdef PROXYSQL31
+            if (collecting_releases) released_hostgroups.push_back(mysrvc->myhgc->hid);
+            if (releasing_session) releasing_session->note_backend_release(mysrvc->myhgc->hid);
+#endif
 			unsigned int n = (GloPTH && GloPTH->num_threads > 0) ? GloPTH->num_threads : 1;
+#ifdef PROXYSQL31
+			// With multiple workers, bypass local caching when there are waiters.
+			// return_local_connections() only publishes the cache at the end
+			// of the pass, and a pass walks every session this worker owns --
+			// so the time a cached connection stays invisible to peer workers
+			// grows with client count, precisely when starvation is worst.
+			// The 1-in-N ratio below is fixed and does not scale with that.
+			if (n == 1 || (!pool_has_waiters() && waiter_lists.empty())) {
+				if ((push_local_counter++ % n) == 0) {
+					cached_connections->add(c);
+					return;
+				}
+			}
+#else
 			if ((push_local_counter++ % n) == 0) {
 				cached_connections->add(c);
 				return;
 			}
+#endif // PROXYSQL31
 		}
 	}
 	PgHGM->push_MyConn_to_pool(c);
@@ -5979,7 +6539,15 @@ bool PgSQL_Thread::Scan_Sessions_to_Kill___handle_query_cancellation(PgSQL_Sessi
 					should_kill = true;
 				}
 			}
-			if (should_kill && sess->mybe && sess->mybe->server_myds) {
+			// An idle session has nothing to cancel, and nothing there clears cancel_query:
+			// BeforePoll, which wakes at once while it is set, would spin the thread.
+			// The rollback-only reset is internal cleanup after the client's transaction
+			// has ended. It also has no client statement to cancel or flag consumer.
+			const bool internal_rollback = sess->status == RESETTING_CONNECTION_V2 &&
+				sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn &&
+				sess->mybe->server_myds->myconn->reset_session_rollback_only;
+			if (should_kill && sess->mybe && sess->mybe->server_myds &&
+				sess->status != WAITING_CLIENT_DATA && !internal_rollback) {
 				proxy_info("Query cancellation requested [Session ID=%u]\n", it->thread_id);
 				sess->mybe->server_myds->cancel_query = true;
 				sess->mybe->server_myds->kill_type = 1;

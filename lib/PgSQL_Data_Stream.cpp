@@ -10,6 +10,7 @@
 #include "PgSQL_Data_Stream.h"
 
 #include "openssl/x509v3.h"
+#include "openssl/crypto.h"   // OPENSSL_cleanse - a wipe the compiler is not allowed to drop
 
 #define RESULTSET_BUFLEN_DS_16K 16000
 #define RESULTSET_BUFLEN_DS_1M 1000*1024
@@ -44,6 +45,36 @@ static void __dump_pkt(const char* func, unsigned char* _ptr, unsigned int len) 
 }
 #endif
 
+#ifdef PROXYSQL31
+// Allocate the owned ring. `capacity` is fixed for the life of the queue;
+// PostgreSQL has no per-connection output compression, so queueOUT never grows.
+// After init, buffer == storage and head == tail == 0: the common case.
+#define queue_init(_q,_s) { \
+	_q.capacity=_s; \
+	_q.size=_s; \
+	_q.storage=malloc(_q.capacity); \
+	_q.buffer=_q.storage; \
+	_q.head=0; \
+	_q.tail=0; \
+	_q.partial=0; \
+	_q.pkt.ptr=NULL; \
+	_q.pkt.size=0; \
+}
+
+// Destroy the owned ring and any packet still owned by the queue. `buffer` is
+// deliberately not freed: when a span is borrowed, buffer points at pkt.ptr
+// (a PSarrayOUT packet), which is not ours to free a second time. pkt.ptr is
+// the queue's responsibility whether it is a staged packet or a borrowed span.
+#define queue_destroy(_q) { \
+	if (_q.storage) free(_q.storage); \
+	_q.storage=NULL; \
+	_q.buffer=NULL; \
+	if (_q.pkt.ptr) { \
+		l_free(_q.pkt.size,_q.pkt.ptr); \
+		_q.pkt.ptr=NULL; \
+	} \
+}
+#else
 #define queue_init(_q,_s) { \
     _q.size=_s; \
     _q.buffer=malloc(_q.size); \
@@ -62,7 +93,11 @@ static void __dump_pkt(const char* func, unsigned char* _ptr, unsigned int len) 
 		queueOUT.pkt.ptr=NULL; \
 	} \
 }
+#endif // PROXYSQL31
 
+// Compact queued bytes to offset 0. Valid only for queueIN: queueOUT can hold a
+// borrowed span (buffer != storage) or a partially staged packet, and moving its
+// bytes would invalidate the pointer handed to send().
 #define queue_zero(_q) { \
   if (_q.tail != 0) { \
 	memmove(_q.buffer, (unsigned char *)_q.buffer + _q.tail, _q.head - _q.tail); \
@@ -71,9 +106,15 @@ static void __dump_pkt(const char* func, unsigned char* _ptr, unsigned int len) 
   _q.tail=0; \
 }
 
+// Space left in the current span. For a borrowed span head == size, so this is
+// 0 and array2buffer() will not try to append to it.
 #define queue_available(_q) (_q.size-_q.head)
+// Bytes queued in the current span. Non-zero while a borrowed span is in flight.
 #define queue_data(_q) (_q.head-_q.tail)
 
+// Consume `_s` bytes from the front of the span. Reaching head means the span is
+// fully sent, so both offsets reset to 0. That reset is also how
+// release_borrowed_out_span() detects that a borrowed span has drained.
 #define queue_r(_q, _s) { \
   _q.tail+=_s; \
   if (_q.tail==_q.head) { \
@@ -82,8 +123,10 @@ static void __dump_pkt(const char* func, unsigned char* _ptr, unsigned int len) 
   } \
 }
 
+// Append `_s` bytes at head. Only ever used on an owned ring (buffer == storage).
 #define queue_w(_q,_s) (_q.head+=_s)
 
+// Read cursor for send()/SSL_write(); write cursor for array2buffer().
 #define queue_r_ptr(_q) ((unsigned char *)_q.buffer+_q.tail)
 #define queue_w_ptr(_q) ((unsigned char *)_q.buffer+_q.head)
 
@@ -139,6 +182,23 @@ void PgSQL_Data_Stream::queue_encrypted_bytes(const char* buf, size_t len) {
 	//proxy_info("New ssl_write_len size: %u\n", ssl_write_len);
 }
 
+#ifdef PROXYSQL31
+// Best effort: the stream is about to be shut down, so push any pending alert
+// to the client now instead of leaving it in the queue.
+void PgSQL_Data_Stream::flush_tls_output_on_failure() {
+	char buf[MY_SSL_BUFFER];
+	if (ssl_write_len > 0) {
+		ssize_t w = send(fd, ssl_write_buf, ssl_write_len, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (w < 0 || (size_t)w < ssl_write_len) return; // ssl_write_len stays stale: TLS output state is dead, callers always shut_soft()
+		ssl_write_len = 0;
+	}
+	int n;
+	while ((n = BIO_read(wbio_ssl, buf, sizeof(buf))) > 0) {
+		if (send(fd, buf, n, MSG_NOSIGNAL | MSG_DONTWAIT) != n) return;
+	}
+}
+#endif // PROXYSQL31
+
 enum pgsql_sslstatus PgSQL_Data_Stream::do_ssl_handshake() {
 	char buf[MY_SSL_BUFFER];
 	enum pgsql_sslstatus status;
@@ -188,6 +248,23 @@ enum pgsql_sslstatus PgSQL_Data_Stream::do_ssl_handshake() {
 				return PGSQL_SSLSTATUS_FAIL;
 			}
 		}
+#ifdef PROXYSQL31
+		// As PostgreSQL: with no SSLRequest first, only ALPN says the client speaks its protocol.
+		if (direct_tls) {
+			const unsigned char* alpn = nullptr;
+			unsigned int alpn_len = 0;
+			SSL_get0_alpn_selected(ssl, &alpn, &alpn_len);
+			if (alpn == nullptr) {
+				proxy_error("received direct SSL connection request without ALPN protocol negotiation extension. Client %s:%d\n", addr.addr, addr.port);
+				// With TLS 1.2 our Finished is still queued: send it, so the client sees the handshake complete.
+				flush_tls_output_on_failure();
+				return PGSQL_SSLSTATUS_FAIL;
+			}
+		}
+		// Publish the fast path only after the certificate checks above.
+		tls13_handshake_complete = myds_type == MYDS_FRONTEND &&
+			SSL_version(ssl) == TLS1_3_VERSION;
+#endif
 	}
 	status = get_sslstatus(ssl, n);
 	//proxy_info("SSL status = %d\n", status);
@@ -207,6 +284,11 @@ enum pgsql_sslstatus PgSQL_Data_Stream::do_ssl_handshake() {
 			}
 		} while (n > 0);
 	}
+#ifdef PROXYSQL31
+	else if (status == PGSQL_SSLSTATUS_FAIL && myds_type == MYDS_FRONTEND) {
+		flush_tls_output_on_failure();
+	}
+#endif
 	return status;
 }
 
@@ -254,8 +336,13 @@ PgSQL_Data_Stream::PgSQL_Data_Stream() {
 	PSarrayIN = NULL;
 	PSarrayOUT = NULL;
 	//resultset = NULL;
+#ifdef PROXYSQL31
+	queue_init(queueIN, QUEUE_IN_DEFAULT_SIZE);
+	queue_init(queueOUT, QUEUE_OUT_DEFAULT_SIZE);
+#else
 	queue_init(queueIN, QUEUE_T_DEFAULT_SIZE);
 	queue_init(queueOUT, QUEUE_T_DEFAULT_SIZE);
+#endif
 	mybe = NULL;
 	active = 1;
 	mypolls = NULL;
@@ -269,6 +356,7 @@ PgSQL_Data_Stream::PgSQL_Data_Stream() {
 	ssl = NULL;
 	rbio_ssl = NULL;
 	wbio_ssl = NULL;
+	backend_tls_adopted = false;
 	ssl_write_len = 0;
 	ssl_write_buf = NULL;
 	net_failure = false;
@@ -362,7 +450,7 @@ PgSQL_Data_Stream::~PgSQL_Data_Stream() {
 	if (myds_type == MYDS_BACKEND || myds_type == MYDS_BACKEND_NOT_CONNECTED) {
 		assert(myconn == NULL);
 	}
-	if ((myconn) && (myds_type == MYDS_FRONTEND)) { delete myconn; myconn = NULL; }
+	if (myconn && (myds_type == MYDS_FRONTEND)) { delete myconn; myconn = NULL; }
 	if (encrypted) {
 		if (ssl) {
 			// NOTE: SSL standard requires a final 'close_notify' alert on socket
@@ -396,6 +484,15 @@ PgSQL_Data_Stream::~PgSQL_Data_Stream() {
 	}
 
 	free_scram_state(scram_state);
+	clear_pending_auth_secret();
+}
+
+void PgSQL_Data_Stream::clear_pending_auth_secret() {
+	if (pending_auth_secret) {
+		OPENSSL_cleanse(pending_auth_secret, strlen(pending_auth_secret));
+		free(pending_auth_secret);
+		pending_auth_secret = NULL;
+	}
 }
 
 // this function initializes a PgSQL_Data_Stream 
@@ -418,12 +515,21 @@ void PgSQL_Data_Stream::init() {
 	}
 }
 
+#ifdef PROXYSQL31
+void PgSQL_Data_Stream::reinit_queues() {
+	if (queueIN.storage == NULL)
+		queue_init(queueIN, QUEUE_IN_DEFAULT_SIZE);
+	if (queueOUT.storage == NULL)
+		queue_init(queueOUT, QUEUE_OUT_DEFAULT_SIZE);
+}
+#else
 void PgSQL_Data_Stream::reinit_queues() {
 	if (queueIN.buffer == NULL)
 		queue_init(queueIN, QUEUE_T_DEFAULT_SIZE);
 	if (queueOUT.buffer == NULL)
 		queue_init(queueOUT, QUEUE_T_DEFAULT_SIZE);
 }
+#endif // PROXYSQL31
 
 // this function initializes a PgSQL_Data_Stream with arguments
 void PgSQL_Data_Stream::init(PgSQL_DS_type _type, PgSQL_Session* _sess, int _fd) {
@@ -467,7 +573,10 @@ void PgSQL_Data_Stream::shut_hard() {
 
 void PgSQL_Data_Stream::check_data_flow() {
 	// This does not apply to frontend data streams because response data is buffered during extended queries.
-	if ((myds_type != MYDS_FRONTEND) && (PSarrayIN->len || queue_data(queueIN)) && (PSarrayOUT->len || queue_data(queueOUT))) {
+	// Nor to fast forward: during a COPY FROM the backend may send an error or a notice while client data
+	// is still queued for it, and the session relays that message to the client.
+	if ((myds_type != MYDS_FRONTEND) && !(sess && sess->session_fast_forward) &&
+		(PSarrayIN->len || queue_data(queueIN)) && (PSarrayOUT->len || queue_data(queueOUT))) {
 		// there is data at both sides of the data stream: this is considered a fatal error
 		proxy_error("Session=%p, DataStream=%p -- Data at both ends of a PgSQL data stream: IN <%d bytes %d packets> , OUT <%d bytes %d packets>\n", sess, this, PSarrayIN->len, queue_data(queueIN), PSarrayOUT->len, queue_data(queueOUT));
 		shut_soft();
@@ -490,7 +599,13 @@ void PgSQL_Data_Stream::check_data_flow() {
 	}
 }
 
-int PgSQL_Data_Stream::read_from_net() {
+int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
+	if (myds_type == MYDS_FRONTEND && (revents & POLLERR) && !(revents & POLLIN)) {
+		// An error-only event has no POLLIN to drive recv(). Deactivate the
+		// frontend now so paused sessions are reaped by the worker too.
+		shut_soft();
+		return -1;
+	}
 	if (encrypted) {
 		//proxy_info("Entering\n");
 	}
@@ -523,6 +638,39 @@ int PgSQL_Data_Stream::read_from_net() {
 				// we are reading the very first packet
 				// to avoid issue with SSL, we will only read the header and eventually the first packet
 				r = recv(fd, queue_w_ptr(queueIN), 5, 0);
+#ifdef PROXYSQL31
+				// v3.1+ only: on the Stable tier these bytes still read as a packet and close the connection, as before.
+				// Direct TLS (PostgreSQL 17+ sslnegotiation=direct): the client opens with a TLS handshake record
+				// (0x16) instead of a startup packet. Spotted in this read, so no extra syscall: as PostgreSQL's
+				// raw_buf, the bytes already read are replayed into OpenSSL. EOF and EAGAIN are left to the code below.
+				// The Unix socket refusal matches PostgreSQL; an SSLRequest on a Unix socket still gets 'S' here,
+				// where PostgreSQL answers 'N' (unchanged ProxySQL behaviour, outside direct TLS).
+				if (r > 0 && myds_type == MYDS_FRONTEND && !first_byte_checked) {
+					first_byte_checked = true;
+					const unsigned char* first = (const unsigned char*)queue_w_ptr(queueIN);
+					if (first[0] == 0x16) {
+						const char* refusal = !pgsql_thread___have_ssl ? "pgsql-have_ssl is false" :
+							(client_addr && client_addr->sa_family == AF_UNIX) ? "not supported on a Unix socket" : nullptr;
+						if (refusal) {
+							proxy_error("Direct TLS connection from %s:%d refused: %s\n", addr.addr, addr.port, refusal);
+							shut_soft();
+							return -1;
+						}
+						if (!start_client_tls()) {
+							shut_soft();
+							return -1;
+						}
+						direct_tls = true;
+						// TLS bytes, not a packet: never committed to queueIN. The handshake is driven here, as
+						// the TLS branch does, so it cannot complete inside SSL_read() past do_ssl_handshake()'s checks.
+						if (BIO_write(rbio_ssl, first, r) <= 0 || do_ssl_handshake() == PGSQL_SSLSTATUS_FAIL) {
+							shut_soft();
+							return -1;
+						}
+						return 0; // the rest of the ClientHello is read by the TLS branch on the next POLLIN
+					}
+				}
+#endif // PROXYSQL31
 				if (r == 5) {
 					// let's try to read a whole packet
 					unsigned int read_pos = 0;
@@ -577,9 +725,16 @@ int PgSQL_Data_Stream::read_from_net() {
 		if (s < MY_SSL_BUFFER) {
 			return 0;	// no enough space for reads
 		}
-		char buf[MY_SSL_BUFFER];
+		// Nothing left to decrypt is not an EOF: return before the EOF handling below.
+		if (!allow_recv && !data_in_rbio()) {
+			return 0;
+		}
+		// In fast forward one socket read takes as much as a plain read does (a whole queueIN), as the
+		// socket is read once per poll pass. Other sessions read MY_SSL_BUFFER on every turn, as before.
+		char buf[QUEUE_T_DEFAULT_SIZE];
+		const size_t recv_len = (sess && sess->session_fast_forward) ? sizeof(buf) : MY_SSL_BUFFER;
 		//ssize_t n = read(fd, buf, sizeof(buf));
-		int n = recv(fd, buf, sizeof(buf), 0);
+		int n = allow_recv ? recv(fd, buf, recv_len, 0) : 0;
 		//proxy_info("SSL recv of %d bytes\n", n);
 		proxy_debug(PROXY_DEBUG_NET, 7, "Session=%p: recv() read %d bytes. num_write: %lu ,  num_read: %lu\n", sess, n, BIO_number_written(rbio_ssl), BIO_number_read(rbio_ssl));
 		if (n > 0 || BIO_number_written(rbio_ssl) > BIO_number_read(rbio_ssl)) {
@@ -600,14 +755,22 @@ int PgSQL_Data_Stream::read_from_net() {
 				}
 				src += n2;
 				len -= n2;
+#ifdef PROXYSQL31
+				if (!ssl_handshake_is_complete()) {
+#else
 				if (!SSL_is_init_finished(ssl)) {
+#endif
 					//proxy_info("SSL_is_init_finished NOT completed\n");
 					if (do_ssl_handshake() == PGSQL_SSLSTATUS_FAIL) {
 						//proxy_info("SSL_is_init_finished failed!!\n");
 						shut_soft();
 						return -1;
 					}
+#ifdef PROXYSQL31
+					if (!ssl_handshake_is_complete()) {
+#else
 					if (!SSL_is_init_finished(ssl)) {
+#endif
 						//proxy_info("SSL_is_init_finished yet NOT completed\n");
 						return 0;
 					}
@@ -651,6 +814,12 @@ int PgSQL_Data_Stream::read_from_net() {
 			}
 		}
 		else {
+			// Nothing to decrypt: n is recv()'s own result, so handle it as a plain read does.
+			// SSL_get_error() below would test errno, which recv() returning 0 leaves stale.
+			if (n == 0 || (n == -1 && errno != EINTR && errno != EAGAIN)) {
+				shut_soft();
+				return -1;
+			}
 			r = n;
 			//r += SSL_read (ssl, queue_w_ptr(queueIN), s);
 			//proxy_info("Read %d bytes from SSL\n", r);
@@ -716,8 +885,40 @@ int PgSQL_Data_Stream::read_from_net() {
 	return r;
 }
 
+#ifdef PROXYSQL31
+// Finish a borrowed output span, if one is active and fully sent.
+//
+// array2buffer() borrows a packet when the ring is empty and the packet is
+// larger than the ring: queueOUT.buffer points at queueOUT.pkt.ptr and the whole
+// packet is one span. send()/SSL_write() advances tail. queue_r() resets both
+// offsets to 0 only when the last byte has been accepted, which is the signal
+// used here. Until then the packet must stay alive and buffer must keep pointing
+// at it; this function is the single place that returns the queue to its owned
+// ring.
+//
+// Ownership: the borrowed packet came from PSarrayOUT and is owned by the queue
+// from the borrow until this release. Once fully accepted, record it in the
+// optional data packet history, which also frees it when history is disabled,
+// then restore the owned ring. Must not run before the span is drained, or
+// send() would read freed memory.
+static void release_borrowed_out_span(PgSQL_Data_Stream* ds) {
+	pgsql_queue_t& q = ds->queueOUT;
+	if (q.buffer == q.storage) return;	// nothing borrowed
+	if (q.head != 0 || q.tail != 0) return;	// span still in flight
+	if (q.pkt.ptr) {
+		add_to_data_packet_history_without_alloc(ds->data_packets_history_OUT, q.pkt.ptr, q.pkt.size);
+		q.pkt.ptr = NULL;
+		q.pkt.size = 0;
+	}
+	q.buffer = q.storage;
+	q.size = q.capacity;
+	q.partial = 0;
+}
+#endif // PROXYSQL31
+
 int PgSQL_Data_Stream::write_to_net() {
 	int bytes_io = 0;
+	int send_error = 0;
 	int s = queue_data(queueOUT);
 	int n;
 	if (encrypted) {
@@ -786,9 +987,9 @@ int PgSQL_Data_Stream::write_to_net() {
 					shut_soft();
 					return 0;
 				}
-				else {
-					return -1;
-				}
+				// SSL_write may already have consumed plaintext. EAGAIN/EINTR
+				// defer only the ciphertext flush; account for that plaintext
+				// below so a retry cannot encrypt and send it a second time.
 			}
 		}
 	}
@@ -798,6 +999,7 @@ int PgSQL_Data_Stream::write_to_net() {
 #else
 		bytes_io = send(fd, queue_r_ptr(queueOUT), s, MSG_NOSIGNAL);
 #endif
+		if (bytes_io < 0) send_error = errno;
 		proxy_debug(PROXY_DEBUG_NET, 7, "Session=%p, Datastream=%p: send() wrote %d bytes in FD %d\n", sess, this, bytes_io, fd);
 	}
 	if (encrypted) {
@@ -806,10 +1008,11 @@ int PgSQL_Data_Stream::write_to_net() {
 	//VALGRIND_ENABLE_ERROR_REPORTING;
 	if (bytes_io < 0) {
 		if (encrypted == false) {
-			if ((poll_fds_idx < 0) || (mypolls->fds[poll_fds_idx].revents & POLLOUT)) { // in write_to_net_poll() we has remove this safety
-				// so we enforce it here
+			// Readiness is a snapshot, not a reservation of socket capacity.
+			// A previous send in this pass can consume it; retain queued bytes
+			// and let POLLOUT retry instead of closing a healthy slow client.
+			if (send_error != EINTR && send_error != EAGAIN && send_error != EWOULDBLOCK)
 				shut_soft();
-			}
 		}
 		else {
 			int ssl_ret = SSL_get_error(ssl, bytes_io);
@@ -818,6 +1021,9 @@ int PgSQL_Data_Stream::write_to_net() {
 	}
 	else {
 		queue_r(queueOUT, bytes_io);
+#ifdef PROXYSQL31
+		release_borrowed_out_span(this);
+#endif
 		/**
 		 * @brief Update send timestamp in ProxySQL_Poll for PostgreSQL activity tracking
 		 *
@@ -852,21 +1058,35 @@ int PgSQL_Data_Stream::write_to_net() {
 	return bytes_io;
 }
 
+// True when the client still has output to send. This covers all three states
+// of the send path:
+//   - queue_data(queueOUT): bytes queued in the ring, or a borrowed span that
+//     is still in flight (head > tail);
+//   - queueOUT.partial: a packet that is still being copied into the ring. Once
+//     the ring drains, queue_data() is 0 but the rest of the packet is still
+//     pending, so callers must not treat the client as idle;
+//   - PSarrayOUT->len: packets not staged yet.
 bool PgSQL_Data_Stream::available_data_out() {
 	int buflen = queue_data(queueOUT);
+#ifdef PROXYSQL31
+	if (buflen || queueOUT.partial || PSarrayOUT->len) {
+#else
 	if (buflen || PSarrayOUT->len) {
+#endif
 		return true;
 	}
 	return false;
 }
 
 void PgSQL_Data_Stream::remove_pollout() {
+	if (!mypolls || poll_fds_idx < 0) return;
 	struct pollfd* _pollfd;
 	_pollfd = &mypolls->fds[poll_fds_idx];
 	_pollfd->events = 0;
 }
 
 void PgSQL_Data_Stream::set_pollout() {
+	if (!mypolls || poll_fds_idx < 0) return;
 	struct pollfd* _pollfd;
 	_pollfd = &mypolls->fds[poll_fds_idx];
 	if (DSS > STATE_MARIADB_BEGIN && DSS < STATE_MARIADB_END) {
@@ -883,14 +1103,22 @@ void PgSQL_Data_Stream::set_pollout() {
 				_pollfd->events |= POLLOUT;
 			}
 			else {
+#ifdef PROXYSQL31
+				if (!ssl_handshake_is_complete()) {
+#else
 				if (!SSL_is_init_finished(ssl)) {
+#endif
 					//proxy_info("SSL_is_init_finished NOT completed\n");
 					if (do_ssl_handshake() == PGSQL_SSLSTATUS_FAIL) {
 						//proxy_info("SSL_is_init_finished failed!!\n");
 						shut_soft();
 						return;
 					}
+#ifdef PROXYSQL31
+					if (!ssl_handshake_is_complete()) {
+#else
 					if (!SSL_is_init_finished(ssl)) {
+#endif
 						//proxy_info("SSL_is_init_finished yet NOT completed\n");
 						return;
 					}
@@ -921,7 +1149,11 @@ int PgSQL_Data_Stream::write_to_net_poll() {
 		}
 	*/
 	if (encrypted) {
+#ifdef PROXYSQL31
+		if (!ssl_handshake_is_complete()) {
+#else
 		if (!SSL_is_init_finished(ssl)) {
+#endif
 			//proxy_info("SSL_is_init_finished completed: NO!\n");
 			if (do_ssl_handshake() == PGSQL_SSLSTATUS_FAIL) {
 				//proxy_info("SSL_is_init_finished failed!!\n");
@@ -991,10 +1223,14 @@ int PgSQL_Data_Stream::write_to_net_poll() {
 	}
 	if (call_write_to_net) {
 		if (sess->session_type == PROXYSQL_SESSION_PGSQL) {
-			if (poll_fds_idx > -1) { // NOTE: attempt to force writes
-				if (net_failure == false)
-					rc += write_to_net();
+#ifndef PROXYSQL31
+			if (poll_fds_idx > -1) {
+#endif
+			if (net_failure == false)
+				rc += write_to_net();
+#ifndef PROXYSQL31
 			}
+#endif
 		}
 		else {
 			rc += write_to_net();
@@ -1015,6 +1251,36 @@ int PgSQL_Data_Stream::read_pkts() {
 	return rc;
 }
 
+/*
+ * Move packets from PSarrayOUT into the output send span.
+ *
+ * Two modes:
+ *
+ *   Staging (buffer == storage)
+ *       Copy packet bytes into the owned ring until it is full or PSarrayOUT is
+ *       empty. This is used for ordinary protocol chatter. A packet larger than
+ *       the ring is copied across several calls, with queueOUT.partial tracking
+ *       progress.
+ *
+ *   Borrowing (buffer != storage)
+ *       If the ring is empty and the next packet is larger than the ring, point
+ *       buffer/size at the packet and publish it as a single span. No copy is
+ *       made; the packet now belongs to the queue and is freed by
+ *       release_borrowed_out_span() after send()/SSL_write() accepts it. This is
+ *       the normal case for a 32 KiB result slab.
+ *
+ * Invariants:
+ *   - Borrowing only happens when queue_data(queueOUT) == 0, so the ring and the
+ *     packet are never interleaved in one span.
+ *   - A packet that does not fit is left in PSarrayOUT until the ring has
+ *     drained; the guard below exits before assigning it.
+ *   - While a span is borrowed this function does nothing (early return). The
+ *     caller's writeout() loop drains the existing span first.
+ *
+ * Return value is the number of bytes made available this call (the span length
+ * when borrowing). array2buffer_full() loops until it returns 0. Callers do not
+ * otherwise interpret the value.
+ */
 int PgSQL_Data_Stream::array2buffer() {
 	int ret = 0;
 	unsigned int idx = 0;
@@ -1025,6 +1291,13 @@ int PgSQL_Data_Stream::array2buffer() {
 			goto __exit_array2buffer;
 		}
 	}
+#ifdef PROXYSQL31
+	// A borrowed span is already the send buffer. Do not copy into it: buffer
+	// points at the packet, not at the owned ring.
+	if (queueOUT.buffer != queueOUT.storage) {
+		return 0;
+	}
+#endif
 	while (cont) {
 		//VALGRIND_DISABLE_ERROR_REPORTING;
 		if (queue_available(queueOUT) == 0) {
@@ -1033,6 +1306,16 @@ int PgSQL_Data_Stream::array2buffer() {
 		if (queueOUT.partial == 0) { // read a new packet
 			if (PSarrayOUT->len - idx) {
 				proxy_debug(PROXY_DEBUG_PKT_ARRAY, 5, "Session=%p . DataStream: %p -- Removing a packet from array\n", sess, this);
+#ifdef PROXYSQL31
+				// A packet that does not fit in storage is sent in place, but only
+				// once the ring is empty. Leave it queued until then.
+				{
+					PtrSize_t* next = PSarrayOUT->index(idx);
+					if (next->size > queueOUT.capacity && queue_data(queueOUT) != 0) {
+						goto __exit_array2buffer;
+					}
+				}
+#endif
 				if (queueOUT.pkt.ptr) {
 					//l_free(queueOUT.pkt.size,queueOUT.pkt.ptr);
 					add_to_data_packet_history_without_alloc(data_packets_history_OUT, queueOUT.pkt.ptr, queueOUT.pkt.size);
@@ -1052,6 +1335,20 @@ int PgSQL_Data_Stream::array2buffer() {
 				
 #ifdef DEBUG
 				{ __dump_pkt(__func__, (unsigned char*)queueOUT.pkt.ptr, queueOUT.pkt.size); }
+#endif
+#ifdef PROXYSQL31
+				// Ring is empty and this packet does not fit in it.
+				if (queue_data(queueOUT) == 0 && queueOUT.pkt.ptr &&
+						queueOUT.pkt.size > queueOUT.capacity) {
+					queueOUT.buffer = queueOUT.pkt.ptr;
+					queueOUT.size = queueOUT.pkt.size;
+					queueOUT.head = queueOUT.pkt.size;
+					queueOUT.tail = 0;
+					queueOUT.partial = 0;
+					pkts_sent += 1;
+					ret = static_cast<int>(queueOUT.pkt.size);
+					goto __exit_array2buffer;
+				}
 #endif
 			}
 			else {
@@ -1177,6 +1474,158 @@ int PgSQL_Data_Stream::array2buffer_full() {
 	return rc;
 }
 
+// Borrow the backend's TLS so this stream can relay raw bytes during fast
+// forward. Its transport is displaced by memory buffers because this side does
+// its own recv() and send(). release_backend_tls() puts it back.
+bool PgSQL_Data_Stream::adopt_backend_tls() {
+	// Nothing to borrow is not a failure: a plaintext backend relays as it is.
+	if (myconn == NULL || ssl != NULL) return true;
+	if (myconn->is_connected() == false || myconn->get_pg_ssl_in_use() == 0) return true;
+	if (myconn->saved_backend_rbio != NULL || myconn->saved_backend_wbio != NULL) {
+		// A previous borrower never gave it back. Overwriting would lose it, so
+		// refuse and make sure the connection is destroyed rather than pooled.
+		proxy_error("Backend TLS transport was never released by a previous relay. Not reusing this connection. Session=%p, DataStream=%p\n", (void*)sess, (void*)this);
+		myconn->healthy = false;
+		myconn->reusable = false;
+		return false;
+	}
+	SSL* ssl_obj = myconn->get_pg_ssl_object();
+	if (ssl_obj == NULL) {
+		// Relaying without an SSL object would put plaintext on an encrypted
+		// socket, so refuse and drop the connection.
+		proxy_error("Backend reports TLS in use but exposes no SSL object. Not relaying. Session=%p, DataStream=%p\n", (void*)sess, (void*)this);
+		myconn->healthy = false;
+		myconn->reusable = false;
+		return false;
+	}
+#ifdef PROXYSQL31
+	tls13_handshake_complete = false;
+#endif
+	encrypted = true;
+	ssl = ssl_obj;
+	if (myconn->native_mode) {
+		// The native path built this SSL with two memory BIOs and keeps reading and
+		// writing through those same pointers. Share them rather than installing a
+		// pair here: SSL_set_bio() would free the ones still in use, and the next
+		// query on the connection would touch freed memory. Nothing is displaced,
+		// so there is nothing for release_backend_tls() to put back.
+		assert(myconn->native_rbio != NULL && myconn->native_wbio != NULL);
+		rbio_ssl = myconn->native_rbio;
+		wbio_ssl = myconn->native_wbio;
+		return true;
+	}
+	backend_tls_adopted = true;
+	// libpq's BIO carries the PGconn as app data and cannot be rebuilt from out
+	// here, so hold a reference: SSL_set_bio() frees whatever it replaces.
+	myconn->saved_backend_rbio = SSL_get_rbio(ssl);
+	myconn->saved_backend_wbio = SSL_get_wbio(ssl);
+	if (myconn->saved_backend_rbio) BIO_up_ref(myconn->saved_backend_rbio);
+	if (myconn->saved_backend_wbio && myconn->saved_backend_wbio != myconn->saved_backend_rbio) {
+		BIO_up_ref(myconn->saved_backend_wbio);
+	}
+	rbio_ssl = BIO_new(BIO_s_mem());
+	wbio_ssl = BIO_new(BIO_s_mem());
+	if (rbio_ssl == NULL || wbio_ssl == NULL) {
+		// Installing a half-built pair would leave the relay without a transport.
+		// Give the saved references back and refuse, so nothing is left displaced.
+		proxy_error("Cannot allocate the memory BIOs for a fast forward relay. Session=%p, DataStream=%p\n", (void*)sess, (void*)this);
+		if (rbio_ssl) BIO_free(rbio_ssl);
+		if (wbio_ssl) BIO_free(wbio_ssl);
+		rbio_ssl = NULL;
+		wbio_ssl = NULL;
+		if (myconn->saved_backend_wbio && myconn->saved_backend_wbio != myconn->saved_backend_rbio) {
+			BIO_free(myconn->saved_backend_wbio);
+		}
+		if (myconn->saved_backend_rbio) BIO_free(myconn->saved_backend_rbio);
+		myconn->saved_backend_rbio = NULL;
+		myconn->saved_backend_wbio = NULL;
+		ssl = NULL;
+		encrypted = false;
+		backend_tls_adopted = false;
+		myconn->healthy = false;
+		myconn->reusable = false;
+		return false;
+	}
+	SSL_set_bio(ssl, rbio_ssl, wbio_ssl);
+	return true;
+}
+
+// Bytes the relay never delivered leave the TLS stream out of step, so the connection is
+// destroyed rather than pooled: nothing else will ever send them. Only the stream's own
+// partial write counts on a native borrow -- there the BIOs belong to the connection, whose
+// next read and next flush still deliver whatever is left sitting in them.
+void PgSQL_Data_Stream::refuse_reuse_on_stranded_tls() {
+	const int unread = (backend_tls_adopted && rbio_ssl) ? BIO_pending(rbio_ssl) : 0;
+	const int unsent = (backend_tls_adopted && wbio_ssl) ? BIO_pending(wbio_ssl) : 0;
+	const unsigned long stranded = (unsigned long)(unsent > 0 ? unsent : 0) + (unsigned long)ssl_write_len;
+	if (unread <= 0 && stranded == 0) return;
+	const PgSQL_SrvC* srv = myconn->parent;
+	proxy_warning("Backend TLS left %d unread and %lu undelivered bytes leaving fast forward mode; not reusing this connection. hostgroup=%d backend=%s:%d Session=%p\n",
+		(unread > 0 ? unread : 0), stranded,
+		((srv && srv->myhgc) ? (int)srv->myhgc->hid : -1),
+		((srv && srv->address) ? srv->address : "?"),
+		(srv ? srv->port : 0), (void*)sess);
+	myconn->healthy = false;
+	myconn->reusable = false;
+}
+
+// Undo adopt_backend_tls(), while the connection is still attached. Without it
+// libpq keeps writing into our buffers and the next query never reaches the
+// backend, in this session or in whichever one gets the connection next.
+void PgSQL_Data_Stream::release_backend_tls() {
+#ifdef PROXYSQL31
+	tls13_handshake_complete = false;
+#endif
+	if (backend_tls_adopted == false) {
+		if (myconn != NULL && myconn->native_mode && ssl != NULL) {
+			// A native borrow shares the connection's own BIOs, so there is nothing to
+			// hand back. The stream still has to stop claiming the TLS: leaving these
+			// set makes the next query on this session take the encrypted path for a
+			// transport the connection is driving itself. The BIO pointers stay as the
+			// connection owns them.
+			// Still check whether the relay stopped mid-TLS-record: the connection's
+			// writer looks only at its own buffer and never sends what was left here.
+			refuse_reuse_on_stranded_tls();
+			// This buffer belongs to the stream, not the connection, and nothing else frees it.
+			if (ssl_write_buf) {
+				free(ssl_write_buf);
+				ssl_write_buf = NULL;
+			}
+			ssl_write_len = 0;
+			encrypted = false;
+			ssl = NULL;
+		}
+		return; // nothing was borrowed here
+	}
+	if (myconn == NULL || ssl == NULL || myconn->saved_backend_rbio == NULL) {
+		// Cannot hand it back, but our side is still cleared below: leaving 'encrypted'
+		// set would make ~PgSQL_Data_Stream() SSL_free() the connection's own SSL, which
+		// libpq frees again at PQfinish(). The connection keeps the saved reference, and
+		// is destroyed rather than pooled.
+		proxy_error("Cannot restore the backend TLS transport. Session=%p, DataStream=%p\n", (void*)sess, (void*)this);
+		if (myconn) { myconn->healthy = false; myconn->reusable = false; }
+	} else {
+		refuse_reuse_on_stranded_tls();
+		// Frees the memory pair and takes back the reference held since adopt.
+		SSL_set_bio(ssl, myconn->saved_backend_rbio,
+			(myconn->saved_backend_wbio ? myconn->saved_backend_wbio : myconn->saved_backend_rbio));
+		myconn->saved_backend_rbio = NULL;
+		myconn->saved_backend_wbio = NULL;
+	}
+	// Ciphertext a partial write left behind belongs to the connection we are
+	// giving up; it must not leak into whatever this stream is used for next.
+	if (ssl_write_buf) {
+		free(ssl_write_buf);
+		ssl_write_buf = NULL;
+	}
+	ssl_write_len = 0;
+	rbio_ssl = NULL;
+	wbio_ssl = NULL;
+	ssl = NULL;
+	encrypted = false;
+	backend_tls_adopted = false;
+}
+
 int PgSQL_Data_Stream::assign_fd_from_pgsql_conn() {
 	assert(myconn);
 	//proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Sess=%p, myds=%p, oldFD=%d, newFD=%d\n", this->sess, this, fd, myconn->myconn.net.fd);
@@ -1189,7 +1638,11 @@ void PgSQL_Data_Stream::unplug_backend() {
 	DSS = STATE_NOT_INITIALIZED;
 	myconn = NULL;
 	myds_type = MYDS_BACKEND_NOT_CONNECTED;
-	mypolls->remove_index_fast(poll_fds_idx);
+	// Idle-backend pings can complete or fail before poll registration,
+	// leaving mypolls == NULL with no poll entry to remove. Calling a member
+	// through NULL is undefined even when poll_fds_idx == -1; this caused
+	// crashes in v3.0.12. See https://github.com/sysown/proxysql/pull/6626.
+	if (mypolls) mypolls->remove_index_fast(poll_fds_idx);
 	mypolls = NULL;
 	fd = 0;
 }
@@ -1218,19 +1671,19 @@ void PgSQL_Data_Stream::return_MySQL_Connection_To_Pool() {
 			sess->last_HG_affected_rows = -1;
 		}
 	}
-	unsigned long long intv = pgsql_thread___connection_max_age_ms;
-	intv *= 1000;
-	if (
-		(((intv) && (mc->last_time_used > mc->creation_time + intv)) ||
-		(mc->local_stmts->get_num_backend_stmts() > (unsigned int)GloPTH->variables.max_stmts_per_connection))
-		&&
-		// NOTE: If the current session if in 'PINGING_SERVER' status, there is
-		// no need to reset the session. The destruction and creation of a new
-		// session in case this session has exceeded the time specified by
-		// 'connection_max_age_ms' will be deferred to the next time the session
-		// is used outside 'PINGING_SERVER' operation. For more context see #3502.
-		sess->status != PINGING_SERVER
-		) {
+	const bool too_many_stmts = mc->local_stmts->get_num_backend_stmts() > (unsigned int)GloPTH->variables.max_stmts_per_connection;
+	const bool expired = mc->is_expired(mc->last_time_used);
+	// NOTE: If the current session if in 'PINGING_SERVER' status, there is
+	// no need to reset the session. The destruction and creation of a new
+	// session in case this session has too many prepared statements will be
+	// deferred to the next time the session is used outside 'PINGING_SERVER'
+	// operation. For more context see #3502. A connection that already
+	// exceeded 'connection_max_age_ms' is destroyed regardless of the session
+	// status, otherwise the exemption would keep an aged connection in the
+	// pool for as long as the session keeps pinging.
+	if (expired) {
+		destroy_MySQL_Connection_From_Pool(true);
+	} else if (sess->status != PINGING_SERVER && too_many_stmts) {
 		sess->create_new_session_and_reset_connection(this);
 	} else {
 		detach_connection();
@@ -1238,7 +1691,7 @@ void PgSQL_Data_Stream::return_MySQL_Connection_To_Pool() {
 #ifdef STRESSTEST_POOL
 		PgHGM->push_MyConn_to_pool(mc);  // #644
 #else
-		sess->thread->push_MyConn_local(mc);
+		sess->thread->push_MyConn_local(mc, sess);
 #endif
 	}
 }
@@ -1260,13 +1713,21 @@ void PgSQL_Data_Stream::destroy_MySQL_Connection_From_Pool(bool sq) {
 	// This arm ends in PgSQL_Connection::reset(), which clears 'reusable' and pools the
 	// connection. An unhealthy one must not take it: the transport is fine and
 	// PQtransactionStatus() reports idle, so no other condition here can reject it.
-	if (sq && mysrvc->status == MYSQL_SERVER_STATUS_ONLINE &&
+	// Nor may a connection still holding a group's unsynced work (a client gone after a Flush): the
+	// reset would end that work with a Sync, committing it. It is closed, which rolls it back.
+	if (sq && mysrvc->status == MYSQL_SERVER_STATUS_ONLINE && mc->is_pipeline_active() == false &&
 		mc->healthy == true &&
+		mc->is_expired(sess->thread->curtime) == false &&
 		mc->async_state_machine == ASYNC_IDLE &&
 		mc->is_connection_in_reusable_state() == true) {
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Trying to reset PgSQL_Connection %p, server %s:%d\n", mc, mysrvc->address, mysrvc->port);
 		sess->create_new_session_and_reset_connection(this);
 	} else {
+		if (sq && mc->is_pipeline_active()) {
+			// The expected way out for a client gone after a Flush, so not a warning; traced for debugging.
+			proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 5, "Closing PgSQL_Connection %p, server %s:%d: it holds unsynced extended-query work, which closing rolls back\n",
+				mc, mysrvc->address, mysrvc->port);
+		}
 		mc->last_time_used = sess->thread->curtime;
 		mc->send_quit = sq;
 		detach_connection();
@@ -1285,7 +1746,11 @@ bool PgSQL_Data_Stream::data_in_rbio() {
 void PgSQL_Data_Stream::reset_connection() {
 	if (myconn) {
 		// 'healthy' mirrors the same guard on the MySQL side (MySQL_Data_Stream::reset_connection)
+		// A session torn down while still in fast forward (a COPY in progress) relayed the backend's
+		// bytes without parsing them, so the connection's own state is still the one from before the
+		// relay. The backend may have closed, or may still be streaming COPY data: never pool it.
 		if (pgsql_thread___multiplexing && (DSS == STATE_MARIADB_GENERIC || DSS == STATE_READY) &&
+			sess && sess->session_fast_forward == SESSION_FORWARD_TYPE_NONE &&
 			myconn->healthy == true && myconn->reusable == true &&
 			myconn->IsActiveTransaction() == false && myconn->MultiplexDisabled() == false && myconn->async_state_machine == ASYNC_IDLE &&
 			myconn->is_pipeline_active() == false) {
@@ -1303,6 +1768,10 @@ void PgSQL_Data_Stream::reset_connection() {
 		}
 	}
 }
+
+// Upper bounds for the size of messages received from clients, see buffer2array().
+static constexpr uint32_t PGSQL_MAX_PREAUTH_MESSAGE_SIZE = 65536;
+static constexpr uint32_t PGSQL_MAX_MESSAGE_SIZE = 0x40000000; // PostgreSQL's 1GB message limit
 
 int PgSQL_Data_Stream::buffer2array() {
 	int ret = 0;
@@ -1343,9 +1812,29 @@ int PgSQL_Data_Stream::buffer2array() {
 			return 0;
 		}
 
+		// The length prefix is untrusted: bound it before allocating (GHSA-33xp-q4g3-r79r).
+		// Before authentication only startup, SSL and authentication messages are valid;
+		// PostgreSQL itself limits these to 10000 bytes (startup) and 65535 (auth tokens).
+		// After it, no message may exceed PostgreSQL's 1GB message size limit.
+		uint32_t max_pkgsize = UINT32_MAX;
+		if (myds_type == MYDS_FRONTEND) {
+			max_pkgsize = (sess == nullptr || sess->status == CONNECTING_CLIENT)
+				? PGSQL_MAX_PREAUTH_MESSAGE_SIZE : PGSQL_MAX_MESSAGE_SIZE;
+		}
+		if (pkgsize > max_pkgsize) {
+			proxy_error("Oversized packet (size=%u, max=%u) received from client %s:%d\n", pkgsize, max_pkgsize, addr.addr ? addr.addr : "", addr.port);
+			shut_soft();
+			return 0;
+		}
+
 		// PostgreSQL packets should always be >= 5 bytes.
-		queueIN.pkt.size = pkgsize;
 		queueIN.pkt.ptr = l_alloc(pkgsize);
+		if (queueIN.pkt.ptr == NULL) {
+			proxy_error("Failed to allocate %u bytes for packet received from %s:%d\n", pkgsize, addr.addr ? addr.addr : "", addr.port);
+			shut_soft();
+			return 0;
+		}
+		queueIN.pkt.size = pkgsize;
 
 		memcpy(queueIN.pkt.ptr, header, sizeof(header)); // immediately copy the header into the packet
 		queueIN.partial = sizeof(header);
@@ -1367,3 +1856,57 @@ int PgSQL_Data_Stream::buffer2array() {
 	}
 	return ret;
 }
+
+#ifdef PROXYSQL31
+bool PgSQL_Data_Stream::start_client_tls() {
+	rbio_ssl = BIO_new(BIO_s_mem());
+	wbio_ssl = BIO_new(BIO_s_mem());
+	ssl = GloVars.get_SSL_new();
+	if (rbio_ssl == nullptr || wbio_ssl == nullptr || ssl == nullptr) {
+		// The BIOs are not attached to ssl yet, so SSL_free() would not free them.
+		if (rbio_ssl) BIO_free(rbio_ssl);
+		if (wbio_ssl) BIO_free(wbio_ssl);
+		if (ssl) SSL_free(ssl);
+		rbio_ssl = nullptr;
+		wbio_ssl = nullptr;
+		ssl = nullptr;
+		// The SSLRequest path has set encrypted already: left set, writeout() would use the null ssl.
+		encrypted = false;
+		proxy_error("Cannot start TLS for client %s:%d: out of memory\n", addr.addr, addr.port);
+		return false;
+	}
+	// Keep records within libpq's guaranteed read window. See PGSQL_TLS_MAX_SEND_FRAGMENT.
+	SSL_set_max_send_fragment(ssl, PGSQL_TLS_MAX_SEND_FRAGMENT);
+	DSS = STATE_SSL_INIT;
+#ifdef PROXYSQL31
+	tls13_handshake_complete = false;
+#endif
+	SSL_set_ex_data(ssl, pgsql_client_ssl_ex_index(), this);
+	SSL_set_fd(ssl, fd);
+	SSL_set_accept_state(ssl);
+	SSL_set_bio(ssl, rbio_ssl, wbio_ssl);
+	encrypted = true; // the SSLRequest path has already set it, the direct TLS path has not
+	proxysql_keylog_attach_callback(GloVars.get_SSL_ctx());
+	return true;
+}
+
+int pgsql_client_ssl_ex_index() {
+	static const int idx = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+	return idx;
+}
+
+int pgsql_alpn_select_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
+	const unsigned char* in, unsigned int inlen, void*) {
+	if (SSL_get_ex_data(ssl, pgsql_client_ssl_ex_index()) == nullptr) return SSL_TLSEXT_ERR_NOACK;
+	static const unsigned char pg_alpn[] = { 10, 'p','o','s','t','g','r','e','s','q','l' };
+	if (SSL_select_next_proto(const_cast<unsigned char**>(out), outlen, pg_alpn, sizeof(pg_alpn), in, inlen)
+		!= OPENSSL_NPN_NEGOTIATED) {
+		return SSL_TLSEXT_ERR_ALERT_FATAL;
+	}
+	return SSL_TLSEXT_ERR_OK;
+}
+
+void pgsql_install_alpn(SSL_CTX* ctx) {
+	if (ctx) SSL_CTX_set_alpn_select_cb(ctx, pgsql_alpn_select_cb, nullptr);
+}
+#endif // PROXYSQL31

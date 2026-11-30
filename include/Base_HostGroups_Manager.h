@@ -21,6 +21,10 @@ class MetricsCollector;
 #include "GTID_Server_Data.h"
 #ifdef PROXYSQL31
 #include "HostgroupPoolStats.h"
+#include "Hostgroup_Strings.h"
+#endif
+#ifdef PROXYSQL40
+#include "Aws_Locality_Types.h"
 #endif
 
 
@@ -28,6 +32,8 @@ class MetricsCollector;
 #include <thread>
 #include <iostream>
 #include <mutex>
+#include <shared_mutex>
+#include <string>
 
 // Headers for declaring Prometheus counters
 #include "prometheus/counter.h"
@@ -92,6 +98,13 @@ class BaseHGC {	// MySQL Host Group Container
 	HostgroupPoolStats pool_stats;
 #endif
 	std::atomic<uint32_t> num_online_servers;
+#ifdef PROXYSQL31
+	std::atomic<uint64_t> backup_servers_selected;
+	// Per-hostgroup throttle for the backup-weight selection warning. A
+	// function-local static would be shared by every hostgroup and thread, so
+	// one busy hostgroup would silence the warning everywhere else.
+	time_t last_log_time_backup_selection;
+#endif
 	time_t last_log_time_num_online_servers;
 	unsigned long long current_time_now;
 	uint32_t new_connections_now;
@@ -103,10 +116,20 @@ class BaseHGC {	// MySQL Host Group Container
 		char * init_connect;
 		char * comment;
 		char * ignore_session_variables_text; // this is the original version (text format) of ignore_session_variables
+#ifdef PROXYSQL40
+		char * aws_iam_region;
+#endif // PROXYSQL40
+#ifdef PROXYSQL40
+		AwsLocalityPolicy aws_locality_policy;
+#endif
 		uint32_t max_num_online_servers;
 		uint32_t throttle_connections_per_sec;
 		int32_t monitor_slave_lag_when_null;
 		int32_t default_query_timeout;
+#ifdef PROXYSQL31
+		int64_t backup_weight_threshold;
+		int8_t backup_availability;
+#endif
 		int8_t autocommit;
 		int8_t free_connections_pct;
 		int8_t handle_warnings;
@@ -116,6 +139,17 @@ class BaseHGC {	// MySQL Host Group Container
 		bool initialized; // this variable controls if attributes were ever configured or not. Used by reset_attributes()
 		nlohmann::json * ignore_session_variables_json = nullptr; // the JSON format of ignore_session_variables
 	} attributes;
+	/**
+	 * @brief Replace an attribute string. Called by the reload paths and by
+	 *   reset_attributes(): under the Hostgroup Manager lock once the hostgroup
+	 *   is published, and without it only from the constructor, before any
+	 *   other thread can see the hostgroup. Worker threads do not read these
+	 *   strings here: they use their own copy (HostgroupStrings).
+	 */
+	void set_attribute_init_connect(const char* value);
+#ifdef PROXYSQL40
+	void set_attribute_aws_iam_region(const char* value);
+#endif // PROXYSQL40
 	struct {
 		int64_t weight;
 		int64_t max_connections;
@@ -169,6 +203,7 @@ class Base_HostGroups_Manager {
 	HGC * MyHGC_find(unsigned int);
 	HGC * MyHGC_lookup(unsigned int);
 	SQLite3_result * execute_query(char *query, char **error);
+	SQLite3_result * execute_query_under_lock(const char *query, char **error);
 #ifdef PROXYSQL31
 	HostgroupPoolStats * get_hostgroup_pool_stats(unsigned int hid);
 	SQLite3_result * SQL3_Hostgroup_Connection_Pool(bool reset);

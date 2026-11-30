@@ -2,6 +2,8 @@
 #include "mysqlx_protocol.h"
 #include "mysqlx_thread.h"
 #include "mysqlx_config_store.h"
+#include "ProxySQL_Admin_Tables_Definitions.h"
+#include "sqlite3db.h"
 #include "tap.h"
 #include "test_globals.h"
 #include "test_init.h"
@@ -10,13 +12,17 @@
 #include "mysqlx_connection.pb.h"
 #include "mysqlx_session.pb.h"
 #include "mysqlx_datatypes.pb.h"
+#include "mysqlx_notice.pb.h"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <vector>
+
+extern const char* mysqlx_session_status_string_for_test(int status);
 
 // Lazy process-global thread+store fixture for tests whose auth flow
 // runs all the way through `resolve_backend_target()`. The hardened
@@ -1281,6 +1287,20 @@ static MysqlxConfigStore& fix_c_config_store(int passthrough_port) {
 	return store;
 }
 
+static bool configure_connect_timeout(MysqlxConfigStore& store, int timeout_ms) {
+	SQLite3DB db;
+	db.open((char*)":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX);
+	if (!db.execute(ADMIN_SQLITE_TABLE_GLOBAL_VARIABLES) ||
+	    !db.execute(ADMIN_SQLITE_RUNTIME_GLOBAL_VARIABLES)) {
+		return false;
+	}
+	std::string sql =
+		"INSERT INTO global_variables (variable_name, variable_value) VALUES "
+		"('mysqlx-connect_timeout', '" + std::to_string(timeout_ms) + "')";
+	std::string err;
+	return db.execute(sql.c_str()) && store.install_variables_from_global(db, err) && err.empty();
+}
+
 // effective_route_tls_mode() lookup correctness: with the listener's
 // route name set on the session and the thread's config store
 // populated, the per-route tls_mode round-trips through
@@ -1379,6 +1399,49 @@ static void test_capabilities_set_tls_refused_on_disabled_route() {
 	close(fds[1]);
 }
 
+static void test_regular_backend_uses_configured_connect_timeout() {
+	diag(">>> %s", __func__);
+	int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = 0;
+	inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+	bool setup_ok = listen_fd >= 0 &&
+		bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) == 0 &&
+		listen(listen_fd, 1) == 0;
+	socklen_t alen = sizeof(addr);
+	if (setup_ok) setup_ok = getsockname(listen_fd, (struct sockaddr*)&addr, &alen) == 0;
+
+	Mysqlx_Thread thr;
+	thr.init(0);
+	MysqlxConfigStore& store = fix_c_config_store(ntohs(addr.sin_port));
+	setup_ok = setup_ok && configure_connect_timeout(store, 4321);
+	thr.set_config_store(&store);
+
+	int client_fds[2] {-1, -1};
+	setup_ok = setup_ok && socketpair(AF_UNIX, SOCK_STREAM, 0, client_fds) == 0;
+	MysqlxSession sess;
+	if (setup_ok) {
+		sess.init(client_fds[0], &thr);
+		MysqlxResolvedIdentity identity {};
+		identity.username = "timeout_user";
+		identity.default_route = "route_pt";
+		sess.inject_identity_for_test(identity);
+		setup_ok = sess.resolve_backend_target_for_test() == 0;
+		sess.set_status(MysqlxSession::CONNECTING_SERVER);
+		sess.to_process = true;
+		sess.handler();
+	}
+	ok(setup_ok && sess.backend_conn() != nullptr &&
+	   sess.backend_conn()->get_connect_timeout() == 4321,
+	   "regular backend connection uses mysqlx-connect_timeout");
+
+	if (listen_fd >= 0) close(listen_fd);
+	if (client_fds[0] >= 0) close(client_fds[0]);
+	if (client_fds[1] >= 0) close(client_fds[1]);
+}
+
 // End-to-end passthrough entry: the client sends CapabilitiesGet ->
 // CapabilitiesSet(tls=true) on a tls_mode='passthrough' route. The
 // session must:
@@ -1427,6 +1490,7 @@ static void test_route_passthrough_full_entry_path() {
 	Mysqlx_Thread thr;
 	thr.init(0);
 	MysqlxConfigStore& store = fix_c_config_store(listener_port);
+	bool timeout_configured = configure_connect_timeout(store, 6789);
 	thr.set_config_store(&store);
 
 	int client_fds[2];
@@ -1471,10 +1535,17 @@ static void test_route_passthrough_full_entry_path() {
 	              serialized.size());
 	sess.to_process = true;
 	sess.handler();
+	if (sess.backend_conn() == nullptr) {
+		sess.to_process = true;
+		sess.handler();
+	}
 
 	ok(sess.get_status() == MysqlxSession::X_PASSTHROUGH_BACKEND_CONNECTING ||
 	   sess.get_status() == MysqlxSession::X_PASSTHROUGH_FORWARD,
 	   "session entered passthrough setup after CapabilitiesSet(tls=true) on passthrough route");
+	ok(timeout_configured && sess.backend_conn() != nullptr &&
+	   sess.backend_conn()->get_connect_timeout() == 6789,
+	   "passthrough backend connection uses mysqlx-connect_timeout");
 
 	// Accept the proxy's incoming connect on the loopback listener.
 	int backend_fd = -1;
@@ -1541,15 +1612,162 @@ static void test_route_passthrough_full_entry_path() {
 	close(client_fds[0]); close(client_fds[1]);
 }
 
+
+// Reset failure must answer the client even when no terminal backend frame arrived.
+static void test_reset_backend_loss_reports_error() {
+	for (int scenario = 0; scenario < 4; ++scenario) {
+		int client_fds[2] { -1, -1 }, backend_fds[2] { -1, -1 };
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, client_fds) != 0 ||
+		    (scenario && socketpair(AF_UNIX, SOCK_STREAM, 0, backend_fds) != 0)) {
+			BAIL_OUT("reset EOF socketpair setup failed");
+		}
+		set_nonblocking_fd(client_fds[0]);
+		if (scenario) set_nonblocking_fd(backend_fds[0]);
+		timeval timeout { 0, 250000 };
+		if (setsockopt(client_fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
+			BAIL_OUT("reset EOF receive timeout setup failed");
+
+		Mysqlx_Thread thr;
+		thr.init(0);
+		MysqlxSession sess;
+		sess.init(client_fds[0], &thr);
+		auto* conn = new MysqlxConnection();
+		conn->set_fd(backend_fds[0]);
+		conn->set_state(MysqlxConnection::IDLE);
+		conn->set_reusable(true);
+		sess.backend_conn() = conn;
+		sess.server_ds().init(XDS_BACKEND, backend_fds[0]);
+		sess.set_status(MysqlxSession::X_SESSION_RESET_WAITING);
+		sess.set_response_state_for_test(RESP_WAITING_SESS_RESET);
+
+		if (scenario == 2) {
+			Mysqlx::Notice::Frame notice;
+			notice.set_type(Mysqlx::Notice::Frame_Type_WARNING);
+			std::string body;
+			notice.SerializeToString(&body);
+			write_x_frame(backend_fds[1], Mysqlx::ServerMessages_Type_NOTICE,
+				reinterpret_cast<const uint8_t*>(body.data()), body.size());
+		} else if (scenario == 3) {
+			const uint8_t partial[] { 1, 0, 0, 0 };
+			if (write(backend_fds[1], partial, sizeof(partial)) != sizeof(partial))
+				BAIL_OUT("reset EOF partial frame write failed");
+		}
+		if (scenario) shutdown(backend_fds[1], SHUT_WR);
+		for (int tick = 0; tick < 2; ++tick) {
+			sess.to_process = true;
+			sess.handler();
+		}
+
+		uint8_t response[512] {};
+		if (scenario == 2) {
+			const ssize_t n = read_x_frame(client_fds[1], response, sizeof(response));
+			ok(n >= 5 && response[4] == Mysqlx::ServerMessages_Type_NOTICE,
+			   "reset EOF forwards a completed notice before the terminal error");
+		}
+		const ssize_t n = read_x_frame(client_fds[1], response, sizeof(response));
+		Mysqlx::Error error;
+		ok(n > 5 && response[4] == Mysqlx::ServerMessages_Type_ERROR &&
+		   error.ParseFromArray(response + 5, static_cast<int>(n - 5)) && error.code() == 2013,
+		   "reset backend loss scenario %d reports terminal ERROR 2013", scenario);
+		ok(sess.backend_conn() == nullptr && thr.get_cached_connection_count() == 0 &&
+		   sess.get_status() == MysqlxSession::WAITING_CLIENT_XMSG,
+		   "reset backend loss scenario %d evicts the backend and returns to client wait", scenario);
+		close(client_fds[1]);
+		if (scenario) close(backend_fds[1]);
+	}
+}
+
+static void test_backend_eof_drains_blocked_frontend() {
+	for (bool timeout : { false, true }) {
+		int frontend[2], backend[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, frontend) ||
+		    socketpair(AF_UNIX, SOCK_STREAM, 0, backend)) BAIL_OUT("drain socketpair failed");
+		for (int fd : {frontend[0], frontend[1], backend[0]}) set_nonblocking_fd(fd);
+		int size = 4096;
+		if (setsockopt(frontend[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)))
+			BAIL_OUT("drain send buffer setup failed");
+		char padding[1024] {};
+		size_t filled = 0;
+		for (;;) {
+			ssize_t n = send(frontend[0], padding, sizeof(padding), MSG_NOSIGNAL);
+			if (n > 0) filled += static_cast<size_t>(n);
+			else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+			else BAIL_OUT("could not fill frontend socket");
+		}
+		Mysqlx_Thread thread;
+		thread.init(0);
+		MysqlxSession session;
+		session.init(frontend[0], &thread);
+		auto* connection = new MysqlxConnection();
+		connection->set_fd(backend[0]);
+		connection->set_state(MysqlxConnection::IDLE);
+		session.backend_conn() = connection;
+		session.server_ds().init(XDS_BACKEND, backend[0]);
+		session.set_status(MysqlxSession::WAITING_SERVER_XMSG);
+		session.set_last_active_time(1); // Simulate a long-running request.
+		session.set_response_state_for_test(RESP_WAITING_STMT_EXECUTE);
+		Mysqlx::Notice::Frame notice;
+		notice.set_type(Mysqlx::Notice::Frame_Type_WARNING);
+		std::string body;
+		notice.SerializeToString(&body);
+		write_x_frame(backend[1], Mysqlx::ServerMessages_Type_NOTICE,
+			reinterpret_cast<const uint8_t*>(body.data()), body.size());
+		shutdown(backend[1], SHUT_WR);
+		for (int tick = 0; tick < 2; ++tick) { session.to_process = true; session.handler(); }
+		ok(session.is_healthy() && session.get_status() == MysqlxSession::X_SESSION_DRAINING &&
+		   session.client_ds().write_buffer_size() > 0,
+		   "backend EOF retains response/error while frontend is blocked (timeout=%d)", timeout);
+		ok(session.get_last_active_time() > 1 &&
+		   session.get_last_active_time() >= session.get_start_time(),
+		   "entering drain refreshes stale idle activity (timeout=%d)", timeout);
+		session.handler();
+		ok(session.is_healthy() && session.to_process,
+		   "blocked frontend reschedules deadline checks without a writable event (timeout=%d)", timeout);
+		if (timeout) {
+			session.expire_drain_for_test();
+			ok(session.handler() < 0 && !session.is_healthy() &&
+			   session.get_status() == MysqlxSession::X_SESSION_CLOSED,
+			   "drain deadline closes a permanently blocked frontend");
+		} else {
+			while (filled) {
+				ssize_t n = read(frontend[1], padding, std::min(filled, sizeof(padding)));
+				if (n <= 0) BAIL_OUT("could not drain socket padding");
+				filled -= static_cast<size_t>(n);
+			}
+			std::vector<uint8_t> received;
+			for (int tick = 0; tick < 64; ++tick) {
+				session.handler();
+				uint8_t buffer[1024];
+				ssize_t n;
+				while ((n = read(frontend[1], buffer, sizeof(buffer))) > 0)
+					received.insert(received.end(), buffer, buffer + n);
+				if (!session.is_healthy()) break;
+			}
+			ok(!session.is_healthy() && session.get_status() == MysqlxSession::X_SESSION_CLOSED &&
+			   session.client_ds().write_buffer_size() == 0,
+			   "frontend closes only after preserved output drains");
+			size_t error_offset = 5 + body.size();
+			Mysqlx::Error error;
+			ok(received.size() > error_offset + 5 &&
+			   received[4] == Mysqlx::ServerMessages_Type_NOTICE &&
+			   received[error_offset + 4] == Mysqlx::ServerMessages_Type_ERROR &&
+			   error.ParseFromArray(received.data() + error_offset + 5,
+			       static_cast<int>(received.size() - error_offset - 5)) && error.code() == 2013,
+			   "frontend receives the preserved notice followed by complete error 2013");
+		}
+		close(frontend[1]);
+		close(backend[1]);
+	}
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IOLBF, 0);
-	// 87 (pre-existing) + 11 (Fix B EAGAIN backlog tests:
-	// drains_across_ticks contributes 5 ok()s; backlog_cap_kills
-	// contributes 6 ok()s) + 11 (Fix C per-route tls_mode tests:
-	// disabled_advertise=2; tls_refused_on_disabled=2;
-	// passthrough_full_entry_path=7)
-	plan(112);
+	// Includes two regression assertions proving mysqlx-connect_timeout is
+	// applied to regular and TLS-passthrough backend connections.
+	plan(133);
 	diag("=== mysqlx_session_unit-t starting ===");
+	ok(std::strcmp(mysqlx_session_status_string_for_test(MysqlxSession::X_SESSION_DRAINING),
+	               "X_SESSION_DRAINING") == 0, "draining session stats report the named state");
 
 	test_session_init();
 	test_session_state_transitions();
@@ -1569,6 +1787,8 @@ int main() {
 	test_sess_close_in_main_loop();
 	test_con_close_in_main_loop();
 	test_reset();
+	test_reset_backend_loss_reports_error();
+	test_backend_eof_drains_blocked_frontend();
 	test_parse_error_detection();
 	test_session_timestamps();
 
@@ -1588,6 +1808,7 @@ int main() {
 	// Fix C: per-route tls_mode wiring through entry path (#5710).
 	test_route_tls_mode_disabled_no_tls_in_advertise();
 	test_capabilities_set_tls_refused_on_disabled_route();
+	test_regular_backend_uses_configured_connect_timeout();
 	test_route_passthrough_full_entry_path();
 
 	return exit_status();

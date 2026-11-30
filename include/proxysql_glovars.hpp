@@ -1,7 +1,7 @@
 #ifndef __CLASS_PROXYSQL_GLOVARS_H
 #define __CLASS_PROXYSQL_GLOVARS_H
 
-#define CLUSTER_SYNC_INTERFACES_ADMIN "('admin-mysql_ifaces','admin-restapi_port','admin-telnet_admin_ifaces','admin-telnet_stats_ifaces','admin-web_port','admin-pgsql_ifaces')"
+#define CLUSTER_SYNC_INTERFACES_ADMIN "('admin-mysql_ifaces','admin-restapi_port','admin-restapi_interface','admin-telnet_admin_ifaces','admin-telnet_stats_ifaces','admin-web_port','admin-pgsql_ifaces')"
 #define CLUSTER_SYNC_INTERFACES_MYSQL "('mysql-interfaces')"
 #define CLUSTER_SYNC_INTERFACES_PGSQL "('pgsql-interfaces')"
 
@@ -113,6 +113,15 @@ class ProxySQL_GlobalVariables {
 	SSL_CTX *get_SSL_ctx();
 	SSL *get_SSL_new();
 	void get_SSL_pem_mem(char **key, char **cert);
+	/**
+	 * @brief Duplicate ProxySQL's configured CA certificate PEM.
+	 *
+	 * On success, sets *ca to a malloc()-allocated NUL-terminated copy of the
+	 * configured TLS CA file. Sets *ca to nullptr when no CA file is
+	 * configured or the file cannot be read. The caller owns *ca and must
+	 * free() it.
+	 */
+	void get_SSL_ca_pem_mem(char **ca);
 	std::shared_ptr<prometheus::Registry> prometheus_registry { nullptr };
 	struct  {
 		unsigned long long start_time;
@@ -150,6 +159,7 @@ class ProxySQL_GlobalVariables {
 		bool clickhouse_server;
 #endif /* PROXYSQLCLICKHOUSE */
 
+	#ifndef PROXYSQL40
 		int gr_bootstrap_mode;
 		char* gr_bootstrap_uri;
 		char* gr_bootstrap_account;
@@ -168,6 +178,7 @@ class ProxySQL_GlobalVariables {
 		char* gr_bootstrap_ssl_crlpath;
 		char* gr_bootstrap_ssl_key;
 		char* gr_bootstrap_ssl_mode;
+	#endif /* !PROXYSQL40 */
 		pthread_mutex_t ext_glomth_mutex;
 		pthread_mutex_t ext_glopth_mutex;
 		bool ssl_keylog_enabled;
@@ -215,6 +226,17 @@ class ProxySQL_GlobalVariables {
 	void process_opts_post();
 	void parse(int argc, const char * argv[]);
 	void install_signal_handler();
+#ifdef PROXYSQL40
+	// Append managed startup fields to preserve the older public data prefix.
+	// The profile only selects startup configuration/lifecycle.
+	bool aws_managed{false};
+#endif
+	// Append startup permissions to preserve the existing public data prefix
+	// read by plugins. Shared Auth/HGM objects remain available.
+	bool mysql_workers{true};
+	bool pgsql_workers{true};
+	bool mysql_admin{true};
+	bool pgsql_admin{true};
 };
 
 #ifdef PROXYSQL40

@@ -14,7 +14,7 @@ export WORKSPACE="${REPO_ROOT}"
 # Default INFRA_ID if not provided
 export INFRA_ID="${INFRA_ID:-dev-$USER}"
 
-NUM_NODES=${PROXYSQL_CLUSTER_NODES:-9}
+NUM_NODES=${PROXYSQL_CLUSTER_NODES:-6}
 if [[ "${SKIP_CLUSTER_START}" == "1" ]] || [[ "${SKIP_CLUSTER_START}" == "true" ]] || [[ "${NUM_NODES}" == "0" ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] >>> Cluster init SKIPPED (SKIP_CLUSTER_START=${SKIP_CLUSTER_START}, Nodes=${NUM_NODES})"
     exit 0
@@ -71,7 +71,7 @@ SAVE PROXYSQL SERVERS TO DISK;
 SQL
 
 # 2. Configure the nodes
-for i in $(seq 1 "${NUM_NODES}"); do
+for ((i = 1; i <= NUM_NODES; i++)); do
     NODE="proxy-node${i}"
     echo ">>> Configuring Node: ${NODE}"
     

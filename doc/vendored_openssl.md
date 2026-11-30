@@ -1,7 +1,8 @@
 # Vendored OpenSSL maintenance
 
-ProxySQL builds against a mandatory vendored OpenSSL 3.5 LTS source archive.
-The current pin is OpenSSL 3.5.7. OpenSSL 3.5 is supported upstream through
+ProxySQL builds against the OpenSSL version pinned by its mandatory vendored
+OpenSSL 3.5 LTS source archive.
+The current pin is OpenSSL 3.5.9. OpenSSL 3.5 is supported upstream through
 8 April 2030; moving to another release series requires a separately reviewed
 design rather than an incidental dependency update.
 
@@ -9,6 +10,14 @@ This document is the supported maintenance procedure for
 [issue #6115](https://github.com/sysown/proxysql/issues/6115).
 
 ## Build selection and version checks
+
+`DEPS_MODE=auto` can restore a verified ProxySQL-produced build of that exact
+vendored dependency; `DEPS_MODE=source` uses source-origin outputs and
+`DEPS_MODE=prebuilt` requires a registered matching artifact. This preserves the
+fixed headers/static-library paths and version checks below. Follow
+[compiled dependency reuse](dependency-artifacts.md) to publish and register new
+artifacts after a pin, recipe, or toolchain change. The focused source recipe is
+`deps/libssl/build.mk`.
 
 Host- or environment-selected `OPENSSL_ROOT_DIR` is forbidden: do not export
 it or use it to select a system OpenSSL installation. CMake dependency builds
@@ -19,38 +28,22 @@ is not an operator override.
 
 The focused version test verifies three separate contracts for this pin:
 
-1. the OpenSSL header string is exactly `3.5.7`;
-2. the runtime version string has the prefix `OpenSSL 3.5.7`; and
-3. the runtime numeric version encodes major/minor/patch `3/5/7`.
+1. the OpenSSL header string is exactly `3.5.9`;
+2. the runtime version string has the prefix `OpenSSL 3.5.9`; and
+3. the runtime numeric version encodes major/minor/patch `3/5/9`.
 
-## Hydrate and verify a checkout
+## Verify a checkout
 
-Install Git LFS before cloning, or install it and hydrate an existing checkout:
-
-```bash
-git lfs install
-git lfs pull --include=deps/libssl/openssl-3.5.7.tar.gz
-deps/libssl/verify-source.bash
-```
-
-`verify-source.bash` rejects an unhydrated LFS pointer, a checksum mismatch,
-invalid gzip data, unsafe paths, and an unexpected archive layout before the
-build extracts anything. If a generated GitHub source archive is used instead
-of a Git checkout, it must also contain the hydrated OpenSSL archive; repository
-archives must have **Include Git LFS objects in archives** enabled.
-
-The source archive is the official OpenSSL release asset. Its expected SHA-256
-is recorded in `deps/libssl/openssl-3.5.7.tar.gz.sha256`. Verify the checked-in
-object and LFS metadata with:
+The OpenSSL source archive is vendored directly in git — no Git LFS, no
+extra fetch step. A plain `git clone` contains the full archive. Verify it
+before building:
 
 ```bash
 deps/libssl/verify-source.bash
-git lfs ls-files --name-only | grep -Fx deps/libssl/openssl-3.5.7.tar.gz
-git check-attr filter diff merge text -- deps/libssl/openssl-3.5.7.tar.gz
 ```
 
-The attributes must report `filter=lfs`, `diff=lfs`, `merge=lfs`, and
-`text=unset`.
+`verify-source.bash` rejects a checksum mismatch, invalid gzip data, unsafe
+paths, and an unexpected archive layout before the build extracts anything.
 
 ## Authenticate a proposed patch release
 
@@ -103,39 +96,39 @@ required to exercise the upstream test suite.
 
 Make all version-dependent changes in one commit:
 
-1. Replace `deps/libssl/openssl-<old>.tar.gz` with the authenticated archive and
-   ensure the new archive is stored by Git LFS.
+1. Replace `deps/libssl/openssl-<old>.tar.gz` with the authenticated archive,
+   committed directly to git (no Git LFS — LFS bandwidth is metered and
+   was the reason LFS was removed).
 2. Replace the checksum file with `openssl-<new>.tar.gz.sha256`; retain the
    official digest and archive basename.
 3. Change `deps/libssl/openssl` to point to the new versioned directory.
 4. Change `OPENSSL_VERSION` in `common_mk/openssl_flags.mk`.
-5. Replace the exact old archive rule in `.gitattributes` with the exact new
-   path. Do not add a wildcard rule or retain the old path.
-6. Update the version, archive path, expected archive root, and recovery command
+5. Update the version, archive path, and expected archive root
    in `deps/libssl/verify-source.bash`.
-7. Update version-specific expectations and fixtures in
+6. Update version-specific expectations and fixtures in
    `test/infra/control/test-vendored-openssl-source.bash`,
    `test/infra/control/test-vendored-openssl-build-contract.bash`, and
    `test/tap/tests/unit/vendored_openssl_version_unit-t.cpp`.
-8. Update the current version and digest in this guide,
+7. Update the current version and digest in this guide,
    `deps/libssl/README.md`, and the top-level `README.md`.
 
-Search for stale references before committing:
+Search for stale references before committing. Set `old_version` to the pin
+being replaced (for example, `3.5.7` when upgrading to `3.5.9`):
 
 ```bash
 old_version=3.5.7
 rg -n "$old_version|openssl-$old_version" \
-  .gitattributes README.md common_mk deps doc test
-git lfs ls-files
-git check-attr filter diff merge text -- \
-  "deps/libssl/openssl-${new_version}.tar.gz"
+  README.md common_mk deps doc test
 deps/libssl/verify-source.bash
 ```
 
-Review `git diff --cached` and commit the archive pointer, digest, pin, symlink,
-verifier, tests, LFS rule, and documentation together. Never merge a version
-update whose source object can only be found in one maintainer's local LFS
-store.
+Review matches rather than expecting zero results. Historical artifact
+registrations in `deps/artifacts/lock.json`, negative system-library fixtures,
+and historical notes intentionally retain old versions. Do not retag old
+artifacts: their version and source identity prevent reuse for the new pin.
+
+Review `git diff --cached` and commit the archive, digest, pin, symlink,
+verifier, tests, and documentation together.
 
 ## ProxySQL acceptance checks
 
@@ -149,9 +142,10 @@ test/infra/control/test-openssl-linkage-check.bash
 test/infra/control/test-no-system-openssl-links.bash
 test/infra/control/test-no-system-openssl-links-regressions.bash
 test/infra/control/test-openssl-package-contract.bash
-test/infra/control/validate-openssl-lfs-workflows.bash
+test/infra/control/validate-openssl-checkout-workflows.bash
 test/infra/control/test-re2-platform-link.bash
 test/infra/control/test-libusual-incremental.bash
+python3 test/infra/control/test_router_openssl_build.py
 ```
 
 Then perform clean Stable 3.0, Innovative 3.1, and Chassis 4.0 builds. Check the
@@ -173,11 +167,28 @@ the APIs coexist in the same executable. It is a post-build check, not a
 dependency-free lint check.
 
 The MariaDB check builds the patched connector in a temporary directory and
-tests CA isolation, file rotation, failed-load retries, cache hits, CRL-option
-isolation, and repeated thread cleanup. To additionally instrument the connector
-and cache fixture with AddressSanitizer:
+tests explicit and default CA isolation, file rotation, failed-load retries,
+cache hits, CRL-option isolation, repeated thread cleanup, and release of the
+per-thread cache when a thread exits without calling `mysql_thread_end()`,
+using generated certificate fixtures. To additionally exercise the real connector with the
+host's installed default CA bundle, set `CA_CACHE_TEST_SYSTEM_DEFAULTS=1`:
 
 ```bash
+CA_CACHE_TEST_SYSTEM_DEFAULTS=1 \
+  test/infra/control/test-mariadb-default-trust-store.bash
+```
+
+This mode requires a readable system bundle at one of the supported discovery
+paths. It checks store reuse across connections, CRL-option isolation, and live
+store lifetime after thread-cache cleanup. The `CI-macos-unit-smoke` pull-request
+workflow enables it after building ProxySQL and also runs when the MariaDB test
+script or fixtures change.
+
+The integration mode can be combined with AddressSanitizer instrumentation of
+the connector and test fixtures:
+
+```bash
+CA_CACHE_TEST_SYSTEM_DEFAULTS=1 \
 CA_CACHE_SANITIZER_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
   test/infra/control/test-mariadb-default-trust-store.bash
 ```
@@ -199,8 +210,7 @@ and OpenSSL error-queue TAP groups. The release matrix must cover:
 Inspect each produced executable and plugin with the linkage checker or the
 platform-equivalent `readelf`, `ldd`, or `otool` evidence. Install packages in
 clean representative containers and verify that they run without a system
-OpenSSL runtime. Finally run `git lfs fsck` and verify a GitHub-generated source
-archive for the candidate commit with `deps/libssl/verify-source.bash`.
+OpenSSL runtime.
 
 ## FIPS boundary
 

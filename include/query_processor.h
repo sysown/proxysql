@@ -23,6 +23,7 @@
 KHASH_MAP_INIT_STR(khStrInt, int)
 
 #include "proxysql_typedefs.h"
+#include "gen_utils.h"
 
 #define WUS_NOT_FOUND   0	// couldn't find any filter
 #define WUS_OFF         1	// allow the query
@@ -153,6 +154,112 @@ class QP_query_digest_stats {
 	char **get_row(umap_query_digest_text *digest_text_umap, query_digest_stats_pointers_t *qdsp);
 };
 
+/**
+ * @brief How an address value on a query rule is to be compared.
+ *
+ * This replaces the former `client_addr_wildcard_position`, which overloaded a
+ * single int with two meanings ("no wildcard" vs "wildcard present") and
+ * silently reduced a value to a literal strcmp whenever it contained no '%'.
+ * That made both a bare '_' and a CIDR prefix load cleanly and then never
+ * match anything.
+ */
+enum qp_addr_match_t {
+	/// No address criterion on the rule.
+	QP_ADDR_MATCH_NONE = 0,
+	/// Byte-exact comparison against the rendered address text.
+	QP_ADDR_MATCH_EXACT,
+	/// mywildcmp() against the rendered address text ('%' and '_').
+	QP_ADDR_MATCH_WILDCARD,
+	/// Numeric containment against the parsed CIDR prefixes.
+	QP_ADDR_MATCH_CIDR
+};
+
+/**
+ * @brief A parsed address criterion, resolved once when the rule is loaded.
+ *
+ * The parsed prefixes are held inline so QP_rule_t stays trivially copyable and
+ * rule evaluation never parses or allocates.
+ */
+typedef struct _qp_addr_predicate_t {
+	int match;
+	int cidr_count;
+	IP_CIDR_t cidrs[MAX_CIDR_PREFIXES_PER_RULE];
+} qp_addr_predicate_t;
+
+/**
+ * @brief Which query rule field an address value belongs to.
+ *
+ * The two fields accept deliberately disjoint sets of forms, so one selector
+ * settles both questions at once:
+ *
+ *  - client_addr is the client identity as ProxySQL renders it, which is the
+ *    real TCP peer unless a PROXY protocol header supplied one. It is always a
+ *    rendered address: it accepts '%' and '_' wildcards, and it can never be a
+ *    filesystem path -- a leading '/' is always a mistake there.
+ *  - proxy_addr is the listener's own identity. For a Unix listener that is a
+ *    socket path such as "/tmp/proxysql.sock", which is compared literally and
+ *    must not be read as a prefix; it has never accepted wildcards.
+ */
+enum qp_addr_field_t {
+	QP_ADDR_FIELD_CLIENT = 0,
+	QP_ADDR_FIELD_PROXY
+};
+
+/**
+ * @brief Is @p value a CIDR prefix list for @p field, or a plain value?
+ *
+ * Field-aware by design so the admin validator (validate_qp_addr_value) and the
+ * runtime predicate (qp_addr_predicate_init) cannot disagree:
+ *
+ *  - client_addr is always a rendered address: any value holding a '/' that
+ *    does not start with one is a CIDR list.
+ *  - proxy_addr is the listener's configured string, which for a Unix listener
+ *    is a socket path that may be relative ('./proxysql.sock',
+ *    'run/proxysql.sock'). The CIDR form is taken only when the text before
+ *    the first '/' -- cut at the first ',' and trimmed -- is an inet_pton
+ *    valid IPv4 or IPv6 literal; everything else is a path or a plain
+ *    address and is compared exactly.
+ */
+bool qp_addr_value_is_cidr(const char *value, qp_addr_field_t field);
+
+/**
+ * @brief Resolve @p value into @p pred, deciding the comparison mode.
+ *
+ * A CIDR list is detected by qp_addr_value_is_cidr(), so a relative Unix
+ * socket path in proxy_addr is compared exactly rather than being mistaken
+ * for a malformed prefix list. A NULL or empty value leaves the predicate in
+ * QP_ADDR_MATCH_NONE. A value containing '%' or '_' is a textual wildcard,
+ * for client_addr only. Anything else is compared exactly.
+ *
+ * @param pred  Predicate to fill. Left in QP_ADDR_MATCH_NONE on failure.
+ * @param value The configured client_addr / proxy_addr value.
+ * @param field Which field @p value came from, see qp_addr_field_t.
+ * @return true when @p value is well formed. On false the caller is expected to
+ *         report the rule as rejected rather than load it, and
+ *         qp_addr_predicate_matches() returns false for a MATCH_NONE
+ *         predicate -- it never falls back to comparing the raw strings.
+ */
+bool qp_addr_predicate_init(qp_addr_predicate_t *pred, const char *value, qp_addr_field_t field);
+
+/**
+ * @brief Validate a configured client_addr / proxy_addr value before the rule
+ *   is installed to runtime.
+ *
+ * Lives next to qp_addr_predicate_init() so both sides consult one classifier
+ * (qp_addr_value_is_cidr); it used to be file-static in ProxySQL_Admin.cpp,
+ * which made the two decisions impossible to unit test together. Rejects a
+ * malformed prefix list on both fields, and -- for client_addr only -- a
+ * leading '/' or a '%' that is not the last character. A proxy_addr Unix
+ * listener path is unconstrained: it may exceed INET6_ADDRSTRLEN and contain
+ * '%'.
+ *
+ * @param rule_id Rule id, for the error message.
+ * @param field   Which field @p value came from.
+ * @param value   Configured value; NULL and "" both mean "no criterion".
+ * @return true when the value is usable.
+ */
+bool validate_qp_addr_value(const char *rule_id, const qp_addr_field_t field, const char *value);
+
 typedef struct _Query_Processor_rule_t {
 	int rule_id;
 	bool active;
@@ -160,8 +267,9 @@ typedef struct _Query_Processor_rule_t {
 	char *schemaname;
 	int flagIN;
 	char *client_addr;
-	int client_addr_wildcard_position;
+	qp_addr_predicate_t client_addr_pred;
 	char *proxy_addr;
+	qp_addr_predicate_t proxy_addr_pred;
 	int proxy_port;
 	uint64_t digest;
 	char *match_digest;
@@ -317,14 +425,24 @@ void __reset_rules(std::vector<QP_rule_t*>* qrs);
  * @param current_flagIN Current query flag.
  * @param username Session username.
  * @param schemaname Session schema name.
- * @param client_addr Client address.
- * @param proxy_addr Proxy listener address.
+ * @param client_addr Client identity, as rendered text. This is the real TCP
+ *        peer unless a PROXY protocol header supplied one.
+ * @param client_sa Client address, as a parsed sockaddr. Required for rules
+ *        whose client_addr is a CIDR prefix; may be NULL otherwise. Derived
+ *        from @p client_addr, never from the transport peer, so that a prefix
+ *        rule and its textual equivalent cannot disagree.
+ * @param proxy_addr Proxy listener address, as rendered text.
+ * @param proxy_sa Proxy listener address, as a parsed sockaddr. Required for
+ *        rules whose proxy_addr is a CIDR prefix; may be NULL otherwise.
  * @param proxy_port Proxy listener port.
- * @param digest Parsed query digest.
- * @param digest_text Parsed digest text.
+ * @param digest Parsed query digest, or 0 when the query has none
+ *   (*-query_digests=0). The rule's 'digest' criterion is skipped when 0.
+ * @param digest_text Parsed digest text, or NULL when the query has none. The
+ *   rule's 'match_digest' criterion is skipped when NULL; "" is evaluated.
  * @param query_text Original query text.
  * @param rewritten_query Rewritten query text produced by a previous rule, if any.
- * @param query_processor_regex Regex engine selector: PCRE (1) or RE2 (2).
+ * @param query_processor_regex Regex engine selector: PCRE (1), RE2 (2) or
+ *   PCRE2 (3, available only when PROXYSQL31 is defined -- issue #6411).
  * @return true when all rule criteria match, otherwise false.
  */
 bool rule_matches_query(
@@ -333,7 +451,9 @@ bool rule_matches_query(
 	const char* username,
 	const char* schemaname,
 	const char* client_addr,
+	const struct sockaddr* client_sa,
 	const char* proxy_addr,
+	const struct sockaddr* proxy_sa,
 	int proxy_port,
 	uint64_t digest,
 	const char* digest_text,
@@ -421,7 +541,37 @@ public:
 	void wrunlock(); // explicit unlock
 	void commit(); // this applies all the changes in memory
 
+#ifdef PROXYSQL31
+	/**
+	 * @brief Returns an estimate of the memory used by the query digest maps (#6673).
+	 * @details The expensive part of the estimate, the bytes of the strings owned by the digest entries,
+	 *   is only computed with a full scan of the maps when the cached sample is missing or stale:
+	 *   - no sample was taken yet;
+	 *   - entries were removed or the maps replaced (purge, reset) since the sample;
+	 *   - the entry count of either map shrank, or grew by more than 'refresh_pct' percent since the sample.
+	 *   Otherwise the cached string bytes are scaled linearly with the current entry counts. 'refresh_pct'
+	 *   is a refresh policy, not an accuracy bound on the returned value. With 'refresh_pct == 0' every
+	 *   call above the threshold scans, as before.
+	 *
+	 *   Below 'DIGEST_STATS_FAST_MINSIZE' entries nothing is scanned and the string bytes are not counted
+	 *   (unchanged behaviour); the sample is dropped, so crossing the threshold again starts with a scan.
+	 *
+	 *   While get_query_digests_v2() has moved the live maps out (a stats_*_query_digest read), the maps
+	 *   hold only the digests seen during that window. The last value computed on the complete maps is
+	 *   returned instead, and nothing is sampled or cached. If no such value exists, or entries were removed
+	 *   since it was computed (the epoch changed), the estimate is computed from the partial maps, still
+	 *   without caching it.
+	 *
+	 *   Concurrent collectors (SQL stats, Prometheus) are serialized on 'digest_size_cache_mutex', so only
+	 *   one of them scans and the others reuse its sample. That mutex is never taken by query workers.
+	 * @param refresh_pct Entry count growth, in percent, that triggers a new scan.
+	 */
+	unsigned long long get_query_digests_total_size(unsigned int refresh_pct = 5);
+	/** @brief Number of full scans performed by get_query_digests_total_size(). For tests and diagnostics. */
+	unsigned long long get_query_digests_total_size_scans();
+#else
 	unsigned long long get_query_digests_total_size();
+#endif
 	unsigned long long get_rules_mem_used();
 	unsigned long long get_new_req_conns_count();
 
@@ -479,6 +629,13 @@ public:
 
 protected:
 	volatile unsigned int version;
+	// Highest rules version whose regex compile errors were already logged.
+	// Each worker compiles its private copy of the rules lazily, on its next
+	// query; only the first worker that installs a given version logs them,
+	// so a broken rule is reported once per load, not once per worker (#6411).
+	// "First to install" rather than "worker 0": an idle worker may never
+	// recompile, and its errors would never be reported.
+	std::atomic<unsigned int> rules_errors_reported_version {0};
 	std::vector<QP_rule_t*> rules;
 
 	Query_Processor_Output* process_query(TypeSession* sess, bool stmt_exec, const char* query, unsigned int len,
@@ -494,6 +651,52 @@ private:
 	umap_query_digest digest_umap;
 	umap_query_digest_text digest_text_umap;
 	pthread_rwlock_t digest_rwlock;
+#ifdef PROXYSQL31
+	/**
+	 * @brief Incremented, with 'digest_rwlock' held for writing, whenever digest entries can have been
+	 *   removed or the maps replaced. Invalidates the cached estimate of get_query_digests_total_size().
+	 *   Inserting a new digest does not increment it: growth is tracked by the entry counts.
+	 */
+	uint64_t digest_maps_epoch = 0;
+	/**
+	 * @brief Number of get_query_digests_v2() calls that currently hold the live digest entries in their
+	 *   own maps. Changed with 'digest_rwlock' held for writing. While it is non-zero the live maps are
+	 *   partial and get_query_digests_total_size() returns its last complete value.
+	 */
+	unsigned int digest_maps_detached = 0;
+	/** @brief Serializes get_query_digests_total_size() callers and protects 'digest_size_cache'. */
+	pthread_mutex_t digest_size_cache_mutex;
+	struct {
+		bool valid = false;
+		uint64_t epoch = 0;
+		size_t umap_size = 0;            ///< digest_umap entries at sample time
+		size_t text_umap_size = 0;       ///< digest_text_umap entries at sample time
+		unsigned long long umap_bytes = 0;      ///< string bytes owned by digest_umap entries
+		unsigned long long text_umap_bytes = 0; ///< string bytes owned by digest_text_umap entries
+		unsigned long long scans = 0;    ///< full scans performed
+		bool has_total = false;          ///< 'total' holds a value computed on the complete maps
+		uint64_t total_epoch = 0;        ///< 'digest_maps_epoch' when 'total' was computed
+		unsigned long long total = 0;    ///< last value returned with the complete maps
+	} digest_size_cache;
+#endif
+	/** @brief Invalidates the cached digest size estimate. Caller holds 'digest_rwlock' for writing. */
+	inline void digest_maps_changed() {
+#ifdef PROXYSQL31
+		digest_maps_epoch++;
+#endif
+	}
+	/** @brief The live digest entries were moved out of the maps. Caller holds 'digest_rwlock' for writing. */
+	inline void digest_maps_detach() {
+#ifdef PROXYSQL31
+		digest_maps_detached++;
+#endif
+	}
+	/** @brief The live digest entries were moved back. Caller holds 'digest_rwlock' for writing. */
+	inline void digest_maps_reattach() {
+#ifdef PROXYSQL31
+		digest_maps_detached--;
+#endif
+	}
 	pthread_rwlock_t rwlock;
 	khash_t(khStrInt)* rules_fast_routing;
 	char* rules_fast_routing___keys_values;

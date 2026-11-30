@@ -67,7 +67,7 @@ dpkg -i proxysql_3.0.4-ubuntu24_amd64.deb
 Distribution-agnostic `.tar.gz` builds are also published on the
 [releases page](https://github.com/sysown/proxysql/releases) — handy for hosts
 where a `.deb`/`.rpm` is inconvenient (any glibc 2.34+ Linux, `amd64` or
-`arm64`). ProxySQL embeds the pinned OpenSSL 3.5.7 libraries and does not need
+`arm64`). ProxySQL embeds the pinned OpenSSL 3.5.9 libraries and does not need
 host OpenSSL shared libraries; GnuTLS remains a dynamic runtime dependency.
 This vendoring is not a FIPS compliance claim—future FIPS module support is
 tracked separately in [issue #6116](https://github.com/sysown/proxysql/issues/6116).
@@ -78,15 +78,20 @@ sha256sum -c proxysql-<version>-linux-amd64.tar.gz.sha256
 tar xzf proxysql-<version>-linux-amd64.tar.gz
 ```
 The archive contains `bin/proxysql`, a sample `etc/proxysql.cnf`, the `systemd/`
-units, and helper tools. The v4.0 build additionally ships the runtime plugins
-under `lib/proxysql/` (`ProxySQL_MySQLX_Plugin.so`, `ProxySQL_GenAI_Plugin.so`).
+units, and helper tools. The v4.0 build additionally includes runtime plugins
+for MySQL X, GenAI, and the real
+[MySQL Router compatibility foundation](doc/mysql-router-plugin.md). The
+Router plugin is distinct from the MySQL X protocol plugin and is not yet
+included in release packages; source builds install
+`proxysql_mysql_router.so` under `/usr/lib/proxysql/plugins/`.
+See [AWS locality-aware backend selection](doc/aws-locality-awareness.md) for
+the optional external-provider contract and MySQL configuration controls.
 
-Building ProxySQL from source requires Git LFS so the pinned OpenSSL source is
-hydrated before dependency builds start:
+Building ProxySQL from source needs nothing beyond a normal `git clone`:
+the pinned OpenSSL source archive is vendored directly in git. Verify it
+before building dependencies:
 
 ```bash
-git lfs install
-git lfs pull --include=deps/libssl/openssl-3.5.7.tar.gz
 deps/libssl/verify-source.bash
 ```
 

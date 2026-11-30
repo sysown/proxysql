@@ -18,7 +18,13 @@ enum class MySQLFrontendAuthError : uint8_t {
 };
 #endif
 
+#ifdef PROXYSQL31
+// Result slabs. 32 KiB stays in the jemalloc tcache (lg_tcache_max=16).
+// A slab larger than the output ring is sent in place, so this is not copied again.
+#define RESULTSET_BUFLEN (32 * 1024)
+#else
 #define RESULTSET_BUFLEN 16300
+#endif // PROXYSQL31
 
 extern MySQL_Variables mysql_variables;
 
@@ -42,6 +48,8 @@ enum proxysql_auth_plugins {
 	AUTH_MYSQL_ED25519, // MariaDB client_ed25519 (value 3)
 #endif
 };
+
+class StmtLongDataHandler;
 
 class MySQL_ResultSet {
 	private:
@@ -90,8 +98,8 @@ class MySQL_ResultSet {
 };
 
 
-uint8_t mysql_decode_length(unsigned char *ptr, uint32_t *len);
-uint8_t mysql_decode_length_ll(unsigned char *ptr, uint64_t *len);
+uint8_t mysql_decode_length(unsigned char *ptr, size_t avail, uint32_t *len);
+uint8_t mysql_decode_length_ll(unsigned char *ptr, size_t avail, uint64_t *len);
 
 /**
  * @brief ProxySQL replacement function for 'mysql_stmt_close'. Closes a
@@ -181,6 +189,7 @@ class MySQL_Protocol {
 	// - a pointer to unsigned int, used to return the size of the packet if not NULL 
 	// for now,  they all return true
 	bool generate_pkt_OK(bool send, void **ptr, unsigned int *len, uint8_t sequence_id, unsigned int affected_rows, uint64_t last_insert_id, uint16_t status, uint16_t warnings, char *msg, bool eof_identifier=false);
+	bool generate_pkt_OK64(bool send, void **ptr, unsigned int *len, uint8_t sequence_id, uint64_t affected_rows, uint64_t last_insert_id, uint16_t status, uint16_t warnings, char *msg, bool eof_identifier=false);
 	bool generate_pkt_ERR(bool send, void **ptr, unsigned int *len, uint8_t sequence_id, uint16_t error_code, const char *sql_state, const char *sql_message, bool track=false);
 	bool generate_pkt_EOF(bool send, void **ptr, unsigned int *len, uint8_t sequence_id, uint16_t warnings, uint16_t status, MySQL_ResultSet *myrs=NULL);
 //	bool generate_COM_INIT_DB(bool send, void **ptr, unsigned int *len, char *schema);
@@ -208,6 +217,9 @@ class MySQL_Protocol {
 
 	// all the following functions were inline inside process_pkt_handshake_response() , but it was split for readibility
 	int PPHR_1(unsigned char *pkt, unsigned int len, bool& ret, MyProt_tmp_auth_vars& vars1);
+#ifdef PROXYSQL31
+	void PPHR_keep_compression(MyProt_tmp_auth_vars& vars1);
+#endif // PROXYSQL31
 	bool PPHR_2(unsigned char *pkt, unsigned int len, bool& ret, MyProt_tmp_auth_vars& vars1);
 	void PPHR_3(MyProt_tmp_auth_vars& vars1);
 	bool PPHR_4auth0(unsigned char *pkt, unsigned int len, bool& ret, MyProt_tmp_auth_vars& vars1);
@@ -286,10 +298,29 @@ class MySQL_Protocol {
 
 	// prepared statements
 	bool generate_STMT_PREPARE_RESPONSE(uint8_t sequence_id, MySQL_STMT_Global_info *stmt_info, uint32_t _stmt_id=0);
+	// Fields and their NUL-terminated db, table, org_table, name and org_name
+	// strings remain caller-owned and valid for this synchronous call.
+	bool generate_STMT_PREPARE_RESPONSE(uint8_t sequence_id, uint32_t stmt_id,
+		uint16_t num_params, uint16_t num_columns, MYSQL_FIELD *const *fields,
+		uint16_t warnings, uint16_t server_status);
 	void generate_STMT_PREPARE_RESPONSE_OK(uint8_t sequence_id, uint32_t stmt_id);
 
+	// On success the returned metadata owns pkt.ptr; binds can borrow its bytes
+	// or long_data buffers. On failure the caller retains the packet and any
+	// cached metadata. Release old packet/temporal buffers before reuse.
+	// effective_types, when supplied, must have 2 * num_params bytes.
+	// A cached metadata object must have the same parameter count. A fresh
+	// execution must supply packet types or effective_types when parameters exist.
+	// long_data may be null; the cache pointer itself must not be null.
+	static stmt_execute_metadata_t *decode_stmt_execute(
+		PtrSize_t& pkt, uint16_t num_params, StmtLongDataHandler *long_data,
+		stmt_execute_metadata_t **stmt_meta, const unsigned char *effective_types = nullptr,
+		const char *query = "", const char *username = "", const char *schemaname = ""
+	);
+
 	stmt_execute_metadata_t * get_binds_from_pkt(
-		PtrSize_t& pkt, MySQL_STMT_Global_info *stmt_info, stmt_execute_metadata_t **stmt_meta
+		PtrSize_t& pkt, MySQL_STMT_Global_info *stmt_info, stmt_execute_metadata_t **stmt_meta,
+		const unsigned char *effective_types = nullptr
 	);
 
 	bool generate_COM_QUERY_from_COM_FIELD_LIST(PtrSize_t *pkt);

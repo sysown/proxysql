@@ -20,7 +20,7 @@ if [ -z "${INFRA_ID}" ]; then echo "Error: INFRA_ID is not set."; exit 1; fi
 
 NETWORK_NAME="${INFRA_ID}_backend"
 CLUSTER_CONFIG="${SCRIPT_DIR}/proxysql-cluster-node.cnf"
-NUM_NODES=${PROXYSQL_CLUSTER_NODES:-9}
+NUM_NODES=${PROXYSQL_CLUSTER_NODES:-6}
 
 if [[ "${SKIP_CLUSTER_START}" == "1" ]] || [[ "${SKIP_CLUSTER_START}" == "true" ]] || [[ "${NUM_NODES}" == "0" ]]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] >>> Cluster start SKIPPED (SKIP_CLUSTER_START=${SKIP_CLUSTER_START}, Nodes=${NUM_NODES})"
@@ -33,7 +33,7 @@ if command -v docker &> /dev/null; then
     # Ensure network exists
     docker network inspect "${NETWORK_NAME}" >/dev/null 2>&1 || docker network create "${NETWORK_NAME}"
 
-    for i in $(seq 1 "${NUM_NODES}"); do
+    for ((i = 1; i <= NUM_NODES; i++)); do
         NODE_NAME="proxy-node${i}"
         CONTAINER_NAME="${NODE_NAME}.${INFRA_ID}"
         NODE_DIR="${WORKSPACE}/ci_infra_logs/${INFRA_ID}/${NODE_NAME}"
@@ -52,7 +52,7 @@ if command -v docker &> /dev/null; then
     done
 fi
 
-for i in $(seq 1 "${NUM_NODES}"); do
+for ((i = 1; i <= NUM_NODES; i++)); do
     NODE_NAME="proxy-node${i}"
     CONTAINER_NAME="${NODE_NAME}.${INFRA_ID}"
     echo -n "Waiting for ${NODE_NAME} ..."

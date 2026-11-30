@@ -12,10 +12,8 @@
  * The file is organised into three sections:
  *
  *   **Section 1 — Digest adapter**
- *   Uses `Emitter::DIGEST` mode to produce normalised query text from a full AST, then
- *   hashes it with SpookyHash for backward compatibility with ProxySQL's existing digest
- *   infrastructure.  For statements that parse only to the token level (Tier 2 — no full
- *   AST), it falls back to `Digest<D>` which normalises at the token level instead.
+ *   v3.0 retains experimental ParserSQL-generated digests without first-comment
+ *   extraction. Newer tiers retain legacy-tokenizer digests pending #6508.
  *
  *   **Section 2 — Command type mapping**
  *   Translates ParserSQL's `StmtType` enum to ProxySQL's `MYSQL_COM_QUERY_command` /
@@ -33,6 +31,9 @@
 #include "Query_Processor_ParserSQL.h"
 #include "sql_parser/parser.h"
 #include "sql_parser/digest.h"
+#include "sql_parser/set_parser.h"
+#include "sql_parser/subquery_parse_callback.h"
+#include "c_tokenizer.h"
 #include "sql_parser/emitter.h"
 #include "sql_parser/ast.h"
 #include "sql_parser/common.h"
@@ -394,76 +395,234 @@ static std::string emit_delimited_ident_raw(
 // ---------------------------------------------------------------------------
 // Section 1: Digest adapter
 // ---------------------------------------------------------------------------
+//
+// v3.0 restores its established ParserSQL digest flow (#6507), keeping 1.1.1.
+// The existing newer-tier integration remains gated separately.
 
-/**
- * @brief MySQL digest: normalise then SpookyHash.
- *
- * Two-tier strategy:
- *   - If the parser produces a full AST (Tier 1), `Emitter::DIGEST` mode walks
- *     it and emits normalised text with literals replaced by placeholders (?).
- *   - If the parser only reached the token level (Tier 2 — partial parse of
- *     unsupported statement types), `Digest<D>` performs token-level
- *     normalisation as a fallback.
- *
- * The resulting normalised text is hashed with SpookyHash::Hash64 to produce
- * the 64-bit digest that ProxySQL uses for query rule matching and statistics.
- */
-void parsersql_digest_init_mysql(SQP_par_t* qp, const char* query, int query_length) {
-    qp->digest_text = NULL;
-    qp->first_comment = NULL;
-    qp->query_prefix = NULL;
-    qp->digest = 0;
-
-    auto result = tl_mysql_parser.parse(query, query_length);
-
-    if (result.status == ParseResult::OK || result.status == ParseResult::PARTIAL) {
-        std::string normalized;
-        if (result.ast) {
-            // Tier 1: full AST available — use Emitter in DIGEST mode
-            Emitter<Dialect::MySQL> emitter(tl_mysql_parser.arena(), EmitMode::DIGEST);
-            emitter.emit(result.ast);
-            StringRef ref = emitter.result();
-            normalized.assign(ref.ptr, ref.len);
-        } else {
-            // Tier 2: token-level fallback for statements without full AST support
-            Digest<Dialect::MySQL> digest(tl_mysql_parser.arena());
-            DigestResult dr = digest.compute(query, query_length);
-            normalized.assign(dr.normalized.ptr, dr.normalized.len);
-        }
-        qp->digest_text = strdup(normalized.c_str());
-        // SpookyHash is preserved for backward compatibility with existing digest stats
-        qp->digest = SpookyHash::Hash64(normalized.c_str(), normalized.size(), 0);
+/** Load the legacy tokenizer options for dialect @p D. */
+template <Dialect D>
+static void parsersql_tokenizer_options(options& opts, int& max_digest_length) {
+    if constexpr (D == Dialect::MySQL) {
+        opts.lowercase = mysql_thread___query_digests_lowercase;
+        opts.replace_null = mysql_thread___query_digests_replace_null;
+        opts.replace_number = mysql_thread___query_digests_no_digits;
+        opts.keep_comment = mysql_thread___query_digests_keep_comment;
+        opts.grouping_limit = mysql_thread___query_digests_grouping_limit;
+        opts.groups_grouping_limit = mysql_thread___query_digests_groups_grouping_limit;
+        opts.max_query_length = mysql_thread___query_digests_max_query_length;
+        max_digest_length = mysql_thread___query_digests_max_digest_length;
+    } else {
+        opts.lowercase = pgsql_thread___query_digests_lowercase;
+        opts.replace_null = pgsql_thread___query_digests_replace_null;
+        opts.replace_number = pgsql_thread___query_digests_no_digits;
+        opts.keep_comment = pgsql_thread___query_digests_keep_comment;
+        opts.grouping_limit = pgsql_thread___query_digests_grouping_limit;
+        opts.groups_grouping_limit = pgsql_thread___query_digests_groups_grouping_limit;
+        opts.max_query_length = pgsql_thread___query_digests_max_query_length;
+        max_digest_length = pgsql_thread___query_digests_max_digest_length;
     }
-
-    tl_mysql_parser.reset();
+    // Standalone adapter callers may not have initialized worker variables.
+    // Runtime configuration requires positive limits; use the normal defaults.
+    if (opts.max_query_length <= 0) opts.max_query_length = 65000;
+    if (max_digest_length <= 0) max_digest_length = 2048;
 }
 
-/** PostgreSQL variant of the digest adapter. See parsersql_digest_init_mysql for details. */
-void parsersql_digest_init_pgsql(SQP_par_t* qp, const char* query, int query_length) {
+/**
+ * @brief Produce the digest text, hash and first comment with the legacy tokenizer.
+ *
+ * This is the only digest path, taken in parser mode as well as in legacy mode,
+ * so that *-query_processor_parser never changes a digest. The command type is
+ * not computed here; query_parser_command_type() asks ParserSQL lazily when the
+ * command type is actually needed.
+ */
+template <Dialect D>
+static void parsersql_tokenizer_digest(SQP_par_t* qp, const char* query, int query_length) {
+    options opts {};
+    int max_digest_length;
+    parsersql_tokenizer_options<D>(opts, max_digest_length);
+    char* buffer = nullptr;
+    if constexpr (D == Dialect::MySQL) {
+        if (query_length < QUERY_DIGEST_BUF) buffer = qp->buf;
+        qp->digest_text = mysql_query_digest_and_first_comment(
+            query, query_length, &qp->first_comment, buffer, &opts);
+    } else {
+        // With query_digests_keep_comment the digest can be longer than the query,
+        // so the fixed buffer is only used when it is known to be large enough.
+        if (pgsql_query_digest_buffer_size(query_length, &opts) <= static_cast<int>(QUERY_DIGEST_BUF)) {
+            buffer = qp->buf;
+        }
+        qp->digest_text = pgsql_query_digest_and_first_comment(
+            query, query_length, &qp->first_comment, buffer, &opts);
+    }
+    // A query without SQL tokens (only comments or whitespace) keeps its empty
+    // digest text and the hash of "", exactly as in legacy mode, so it is
+    // counted in the digest stats in both modes (#6454).
+    if (qp->digest_text) {
+        const size_t length = strnlen(qp->digest_text, max_digest_length);
+        qp->digest = SpookyHash::Hash64(qp->digest_text, length, 0);
+    }
+}
+#ifndef PROXYSQL31
+static enum MYSQL_COM_QUERY_command stmt_type_to_mysql_command(StmtType st);
+static enum PGSQL_QUERY_command stmt_type_to_pgsql_command(StmtType st);
+
+static bool parsersql_is_literal_expr(const AstNode* node) {
+    switch (node->type) {
+        case NodeType::NODE_LITERAL_INT:
+        case NodeType::NODE_LITERAL_FLOAT:
+        case NodeType::NODE_LITERAL_STRING:
+        case NodeType::NODE_LITERAL_NULL:
+        case NodeType::NODE_LITERAL_HEX:
+        case NodeType::NODE_LITERAL_BIT:
+        case NodeType::NODE_PLACEHOLDER:
+            return true;
+        case NodeType::NODE_UNARY_OP:
+            if (node->value_len != 1 || (node->value_ptr[0] != '-' && node->value_ptr[0] != '+')) {
+                return false;
+            }
+            [[fallthrough]];
+        case NodeType::NODE_EXPRESSION:
+        case NodeType::NODE_TUPLE:
+        case NodeType::NODE_VALUES_ROW:
+            for (const AstNode* child = node->first_child; child; child = child->next_sibling) {
+                if (!parsersql_is_literal_expr(child)) return false;
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
+/**
+ * @brief True if the DIGEST emitter would hide a non-literal expression in @p node.
+ *
+ * In DIGEST mode ParserSQL renders every IN / NOT IN list that is not a single
+ * subquery as "IN (?)", and keeps only the first row of a VALUES clause,
+ * whatever the omitted elements are. The legacy tokenizer only replaces
+ * literals. ProxySQL string-matches the digest text for routing and
+ * multiplexing decisions (LAST_INSERT_ID / @@IDENTITY routing, GET_LOCK(,
+ * user variables, ...), so hiding e.g. "IN (LAST_INSERT_ID())" or
+ * "VALUES (1),(GET_LOCK('x',1))" changed behaviour versus
+ * query_processor_parser=0 (#6428). Such statements must use the legacy
+ * tokenizer. Lists made only of literals and placeholders lose nothing.
+ */
+static bool parsersql_digest_hides_expression(const AstNode* node) {
+    // The collapsed children, if any, are always a suffix of the child list.
+    const AstNode* hidden = nullptr;
+    if (node->type == NodeType::NODE_IN_LIST) {
+        const AstNode* expr = node->first_child;
+        const AstNode* first_val = expr ? expr->next_sibling : nullptr;
+        // A single subquery is emitted in full, not collapsed.
+        if (!first_val || first_val->type != NodeType::NODE_SUBQUERY || first_val->next_sibling) {
+            hidden = first_val;
+        }
+    } else if (node->type == NodeType::NODE_VALUES_CLAUSE && node->value_len == 0) {
+        // Only the first row is emitted.
+        hidden = node->first_child ? node->first_child->next_sibling : nullptr;
+    }
+    for (const AstNode* child = hidden; child; child = child->next_sibling) {
+        if (!parsersql_is_literal_expr(child)) return true;
+    }
+    // Literal-only children cannot contain another list: search only the emitted ones.
+    for (const AstNode* child = node->first_child; child != hidden; child = child->next_sibling) {
+        if (parsersql_digest_hides_expression(child)) return true;
+    }
+    return false;
+}
+
+// Temporary v3.0 compatibility path pending #6508. Incomplete ASTs use the
+// legacy digest, so a parsed prefix does not discard trailing SQL.
+// First-comment annotations remain unavailable in this mode (#6507).
+template <Dialect D>
+static void parsersql_native_digest(SQP_par_t* qp, const char* query,
+                                   int query_length, Parser<D>& parser) {
+    const auto parsed = parser.parse(query, query_length);
+    if constexpr (D == Dialect::MySQL) {
+        qp->parsersql_command_type = stmt_type_to_mysql_command(parsed.stmt_type);
+    } else {
+        qp->parsersql_command_type = stmt_type_to_pgsql_command(parsed.stmt_type);
+    }
+    const auto fallback = [&]() {
+        // Retain the bounded legacy fallback for unsupported/incomplete input,
+        // arena exhaustion and expressions hidden by DIGEST emission (#6428).
+        // This is conditional; ordinary parsed queries never run this tokenizer.
+        qp->parsersql_command_type = -1;
+        parsersql_tokenizer_digest<D>(qp, query, query_length);
+        free(qp->first_comment);
+        qp->first_comment = nullptr;
+        parser.reset();
+    };
+    if (parsed.status != ParseResult::OK || !parsed.full_input || !parsed.ast ||
+        parsersql_digest_hides_expression(parsed.ast)) {
+        fallback();
+        return;
+    }
+    Emitter<D> emitter(parser.arena(), EmitMode::DIGEST);
+    emitter.emit(parsed.ast);
+    const StringRef normalized = emitter.result();
+    // AST allocation can succeed while the emitter exhausts the same arena.
+    // Digest consumers require C strings, so embedded NUL also needs fallback.
+    if (!normalized.ptr || memchr(normalized.ptr, '\0', normalized.len)) {
+        fallback();
+        return;
+    }
+    // Copy before reset: both emitter and token-digest output live in the arena.
+    if (normalized.len < QUERY_DIGEST_BUF) {
+        if (normalized.len) memcpy(qp->buf, normalized.ptr, normalized.len);
+        qp->buf[normalized.len] = '\0';
+        qp->digest_text = qp->buf;
+    } else {
+        qp->digest_text = static_cast<char*>(malloc(static_cast<size_t>(normalized.len) + 1));
+        if (!qp->digest_text) {
+            fallback();
+            return;
+        }
+        memcpy(qp->digest_text, normalized.ptr, normalized.len);
+        qp->digest_text[normalized.len] = '\0';
+    }
+    if (qp->digest_text) {
+        qp->digest = SpookyHash::Hash64(qp->digest_text, normalized.len, 0);
+    }
+    parser.reset();
+}
+#endif
+
+/**
+ * @brief Dispatch digest generation according to the build-tier contract.
+ */
+template <Dialect D>
+static void parsersql_digest_init(SQP_par_t* qp, const char* query, int query_length) {
     qp->digest_text = NULL;
     qp->first_comment = NULL;
     qp->query_prefix = NULL;
     qp->digest = 0;
-
-    auto result = tl_pgsql_parser.parse(query, query_length);
-
-    if (result.status == ParseResult::OK || result.status == ParseResult::PARTIAL) {
-        std::string normalized;
-        if (result.ast) {
-            Emitter<Dialect::PostgreSQL> emitter(tl_pgsql_parser.arena(), EmitMode::DIGEST);
-            emitter.emit(result.ast);
-            StringRef ref = emitter.result();
-            normalized.assign(ref.ptr, ref.len);
-        } else {
-            Digest<Dialect::PostgreSQL> digest(tl_pgsql_parser.arena());
-            DigestResult dr = digest.compute(query, query_length);
-            normalized.assign(dr.normalized.ptr, dr.normalized.len);
-        }
-        qp->digest_text = strdup(normalized.c_str());
-        qp->digest = SpookyHash::Hash64(normalized.c_str(), normalized.size(), 0);
+#ifndef PROXYSQL31
+    qp->parsersql_command_type = -1;
+#endif
+    if (!query || query_length < 0) return;
+    if constexpr (D == Dialect::PostgreSQL) {
+        // PgSQL_Query_Info includes the protocol terminator in QueryLength.
+        if (query_length > 0 && query[query_length - 1] == '\0') --query_length;
     }
+    // An empty query is digested too, as in legacy mode: it gets digest text ""
+    // and the hash of "" (#6454).
+#ifdef PROXYSQL31
+    parsersql_tokenizer_digest<D>(qp, query, query_length);
+#else
+    if constexpr (D == Dialect::MySQL) {
+        parsersql_native_digest<D>(qp, query, query_length, tl_mysql_parser);
+    } else {
+        parsersql_native_digest<D>(qp, query, query_length, tl_pgsql_parser);
+    }
+#endif
+}
 
-    tl_pgsql_parser.reset();
+void parsersql_digest_init_mysql(SQP_par_t* qp, const char* query, int query_length) {
+    parsersql_digest_init<Dialect::MySQL>(qp, query, query_length);
+}
+
+void parsersql_digest_init_pgsql(SQP_par_t* qp, const char* query, int query_length) {
+    parsersql_digest_init<Dialect::PostgreSQL>(qp, query, query_length);
 }
 
 // ---------------------------------------------------------------------------
@@ -678,6 +837,55 @@ static bool assignment_has_user_target(const AstNode* assignment) {
         target->first_child && target->first_child->type == NodeType::NODE_USER_VARIABLE;
 }
 
+struct ReplayContextTarget {
+    std::string name;
+    bool affects_session { false };
+};
+
+static bool is_scope(const std::string& value, const char* scope) {
+    const size_t scope_length = std::strlen(scope);
+    return value.size() == scope_length &&
+        strncasecmp(value.data(), scope, scope_length) == 0;
+}
+
+static ReplayContextTarget replay_context_target(const AstNode* target) {
+    if (!target || target->type != NodeType::NODE_VAR_TARGET) return {};
+
+    std::vector<std::string> identifiers;
+    for (const AstNode* child = target->first_child; child;
+         child = child->next_sibling) {
+        if (child->type == NodeType::NODE_USER_VARIABLE) return {};
+        if (child->type == NodeType::NODE_IDENTIFIER &&
+            child->value_ptr && child->value_len != 0) {
+            identifiers.emplace_back(child->value_ptr, child->value_len);
+        }
+    }
+    if (identifiers.empty()) return {};
+
+    bool affects_session = true;
+    std::string name = identifiers.back();
+    if (identifiers.size() > 1) {
+        // MySQL does not combine a scope keyword with an @/@@ target.
+        // In particular, LOCAL @@global.x must not mask the global scope.
+        if (!name.empty() && name[0] == '@') return {};
+        const std::string& scope = identifiers.front();
+        affects_session = is_scope(scope, "SESSION") || is_scope(scope, "LOCAL");
+    } else if (name.size() > 2 && name[0] == '@' && name[1] == '@') {
+        const size_t dot = name.find('.', 2);
+        if (dot != std::string::npos) {
+            const std::string scope = name.substr(2, dot - 2);
+            affects_session = is_scope(scope, "SESSION") || is_scope(scope, "LOCAL");
+        }
+    }
+
+    if (!name.empty() && name[0] == '@' &&
+        (name.size() == 1 || name[1] != '@')) {
+        return {};
+    }
+    return {normalize_set_var_name(std::move(name)), affects_session};
+}
+
+
 UserVariableSetAnalysis parsersql_analyze_user_variable_set_mysql(
     const char* query, size_t query_length)
 {
@@ -712,11 +920,37 @@ UserVariableSetAnalysis parsersql_analyze_user_variable_set_mysql(
     }
 
     std::vector<UserVariableAssignment> assignments;
+    std::vector<SessionVariableAssignment> session_assignments;
     for (const AstNode* child = result.ast->first_child; child; child = child->next_sibling) {
         if (!assignment_has_user_target(child)) {
+#ifndef PROXYSQL31
             analysis.status = UserVariableSetStatus::UNSUPPORTED;
             tl_mysql_parser.reset();
             return analysis;
+#else
+            const AstNode* target = child->type == NodeType::NODE_VAR_ASSIGNMENT
+                ? child->first_child : nullptr;
+            const ReplayContextTarget session_target = replay_context_target(target);
+            const AstNode* rhs = target ? target->next_sibling : nullptr;
+            UserVariableLiteralKind kind;
+            if (!session_target.affects_session || session_target.name.empty() ||
+                !rhs || rhs->next_sibling ||
+                !(supported_user_variable_rhs(rhs, kind) || rhs->type == NodeType::NODE_IDENTIFIER ||
+                    ((rhs->type == NodeType::NODE_COLUMN_REF || rhs->type == NodeType::NODE_LITERAL_INT) && !rhs->first_child))) {
+                analysis.status = UserVariableSetStatus::UNSUPPORTED;
+                tl_mysql_parser.reset();
+                return analysis;
+            }
+            const std::string value = rhs->source_ptr ? copy_ref(rhs->source()) : copy_ref(rhs->value());
+            if (rhs->type != NodeType::NODE_LITERAL_STRING && !strcasecmp(value.c_str(), "DEFAULT") &&
+                session_target.name != "sql_select_limit" && session_target.name != "max_join_size") {
+                analysis.status = UserVariableSetStatus::UNSUPPORTED;
+                tl_mysql_parser.reset();
+                return analysis;
+            }
+            session_assignments.push_back({session_target.name, value, rhs->type == NodeType::NODE_LITERAL_STRING});
+            continue;
+#endif
         }
 
         const AstNode* target = child->first_child;
@@ -746,7 +980,7 @@ UserVariableSetAnalysis parsersql_analyze_user_variable_set_mysql(
             return analysis;
         }
 
-        if (!is_ascii(variable->value())) {
+        if (!is_ascii(variable->value()) || std::memchr(variable->value_ptr, '\0', variable->value_len)) {
             analysis.status = UserVariableSetStatus::UNSUPPORTED;
             analysis.assignments.clear();
             tl_mysql_parser.reset();
@@ -764,6 +998,7 @@ UserVariableSetAnalysis parsersql_analyze_user_variable_set_mysql(
 
     analysis.status = UserVariableSetStatus::SUPPORTED;
     analysis.assignments = std::move(assignments);
+    analysis.session_assignments = std::move(session_assignments);
     tl_mysql_parser.reset();
     return analysis;
 }
@@ -865,50 +1100,6 @@ bool mysql_user_variable_fallback_uses_qpo_epilogue(
     return unsafe_fallback || replay_context_change;
 }
 
-struct ReplayContextTarget {
-    std::string name;
-    bool affects_session { false };
-};
-
-static bool is_scope(const std::string& value, const char* scope) {
-    const size_t scope_length = std::strlen(scope);
-    return value.size() == scope_length &&
-        strncasecmp(value.data(), scope, scope_length) == 0;
-}
-
-static ReplayContextTarget replay_context_target(const AstNode* target) {
-    if (!target || target->type != NodeType::NODE_VAR_TARGET) return {};
-
-    std::vector<std::string> identifiers;
-    for (const AstNode* child = target->first_child; child;
-         child = child->next_sibling) {
-        if (child->type == NodeType::NODE_USER_VARIABLE) return {};
-        if (child->type == NodeType::NODE_IDENTIFIER &&
-            child->value_ptr && child->value_len != 0) {
-            identifiers.emplace_back(child->value_ptr, child->value_len);
-        }
-    }
-    if (identifiers.empty()) return {};
-
-    bool affects_session = true;
-    std::string name = identifiers.back();
-    if (identifiers.size() > 1) {
-        const std::string& scope = identifiers.front();
-        affects_session = is_scope(scope, "SESSION") || is_scope(scope, "LOCAL");
-    } else if (name.size() > 2 && name[0] == '@' && name[1] == '@') {
-        const size_t dot = name.find('.', 2);
-        if (dot != std::string::npos) {
-            const std::string scope = name.substr(2, dot - 2);
-            affects_session = is_scope(scope, "SESSION") || is_scope(scope, "LOCAL");
-        }
-    }
-
-    if (!name.empty() && name[0] == '@' &&
-        (name.size() == 1 || name[1] != '@')) {
-        return {};
-    }
-    return {normalize_set_var_name(std::move(name)), affects_session};
-}
 
 bool parsersql_set_changes_user_variable_replay_context_mysql(
     const char* query, size_t query_length)
@@ -1112,17 +1303,54 @@ static std::map<std::string, std::vector<std::string>> walk_set_stmt(
     return result;
 }
 
+// Keep the tokenizer's error state available to the session tracker. The
+// general ParserSQL 1.0.11 entry point can report OK after dropping a malformed
+// SET assignment, including a GLOBAL assignment with a missing RHS.
+static ParseResult parse_mysql_set_for_session(const std::string& query) {
+    ParseResult result;
+    Tokenizer<Dialect::MySQL> tokenizer;
+    tokenizer.reset(query.data(), query.size());
+    if (tokenizer.next_token().type != TokenType::TK_SET) return result;
+
+    SetParser<Dialect::MySQL> parser(tokenizer, tl_mysql_parser.arena());
+    parser.set_subquery_callback(&parse_subquery_select<Dialect::MySQL>);
+    result.ast = parser.parse();
+    if (tokenizer.peek().type == TokenType::TK_SEMICOLON) tokenizer.skip();
+    result.full_input = tokenizer.peek().type == TokenType::TK_EOF;
+    result.status = tokenizer.has_error() ? ParseResult::ERROR : ParseResult::OK;
+    return result;
+}
+
 std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
-    const std::string& query)
+    const std::string& query, bool session_scope_only)
 {
-    auto result = tl_mysql_parser.parse(query.c_str(), query.size());
-    if (result.status == ParseResult::OK || result.status == ParseResult::PARTIAL) {
-        if (result.ast && result.ast->type == NodeType::NODE_SET_STMT) {
-            auto parsed = walk_set_stmt<Dialect::MySQL>(
-                result.ast, tl_mysql_parser.arena(), query.c_str(), query.size());
-            tl_mysql_parser.reset();
-            return parsed;
+    auto result = session_scope_only ? parse_mysql_set_for_session(query)
+        : tl_mysql_parser.parse(query.c_str(), query.size());
+    // Only a complete parse may be tracked, as in parsersql_digest_init(): an
+    // OK result with full_input == false covers only a prefix of the input
+    // (`SET a=1 junk`, `SET a=1; SELECT 1`), and a partial AST also cannot
+    // prove that all targets are session-scoped. An empty map makes the
+    // session forward the statement instead.
+    if (result.status != ParseResult::OK || !result.full_input || !result.ast) {
+        tl_mysql_parser.reset();
+        return {};
+    }
+    if (session_scope_only) {
+        // Check before the walker strips scopes or coalesces duplicate names.
+        for (const AstNode* child = result.ast ? result.ast->first_child : nullptr;
+             child; child = child->next_sibling) {
+            if (child->type == NodeType::NODE_VAR_ASSIGNMENT &&
+                !replay_context_target(child->first_child).affects_session) {
+                tl_mysql_parser.reset();
+                return {};
+            }
         }
+    }
+    if (result.ast->type == NodeType::NODE_SET_STMT) {
+        auto parsed = walk_set_stmt<Dialect::MySQL>(
+            result.ast, tl_mysql_parser.arena(), query.c_str(), query.size());
+        tl_mysql_parser.reset();
+        return parsed;
     }
     tl_mysql_parser.reset();
     return {};
@@ -1131,7 +1359,15 @@ std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
 std::map<std::string, std::vector<std::string>> parsersql_parse_set_pgsql(
     const std::string& query)
 {
-    auto result = tl_pgsql_parser.parse(query.c_str(), query.size());
+    // Simple-query protocol payloads can include their terminating NUL in
+    // QueryLength. It is framing, not SQL: after a trailing comma ParserSQL
+    // otherwise tries to parse it as another value. Exclude only that final
+    // byte; never truncate at an embedded NUL and silently discard SQL.
+    size_t query_length = query.size();
+    if (query_length && query[query_length - 1] == '\0') --query_length;
+    if (std::memchr(query.data(), '\0', query_length)) return {};
+
+    auto result = tl_pgsql_parser.parse(query.c_str(), query_length);
     // PG walker: only act on a clean OK parse. PARTIAL means the parser hit
     // unexpected syntax mid-statement (e.g. `public,,schema1` -> the empty
     // element after the first comma) and produced an AST that captures only
@@ -1145,20 +1381,489 @@ std::map<std::string, std::vector<std::string>> parsersql_parse_set_pgsql(
     // for malformed-input rejection (which is what algorithms 0/1/2 do for
     // these cases too).
     //
-    // The MySQL walker keeps accepting PARTIAL: MySQL SET frequently uses
-    // PARTIAL legitimately for un-parseable RHS expressions (e.g.
-    // `SET x = (SELECT ...)`), where the walker falls back to
-    // `extract_paren_expr` on a NODE_SUBQUERY placeholder. PG search_path
-    // tracked variables don't have analogous shapes.
-    if (result.status == ParseResult::OK) {
+    // An OK result with full_input == false also covers only a prefix of
+    // the input (`SET a = 1 junk`, `SET a = 1; SELECT 1`). ast_covers_full_input()
+    // additionally rejects trailing bytes the AST does not reach.
+    if (result.status == ParseResult::OK && result.full_input) {
         if (result.ast && result.ast->type == NodeType::NODE_SET_STMT &&
-            ast_covers_full_input(result.ast, query.c_str(), (int)query.size())) {
+            ast_covers_full_input(result.ast, query.c_str(), (int)query_length)) {
             auto parsed = walk_set_stmt<Dialect::PostgreSQL>(
-                result.ast, tl_pgsql_parser.arena(), query.c_str(), query.size());
+                result.ast, tl_pgsql_parser.arena(), query.c_str(), query_length);
             tl_pgsql_parser.reset();
             return parsed;
         }
     }
     tl_pgsql_parser.reset();
     return {};
+}
+
+// ---------------------------------------------------------------------------
+// set_config() classifier. Pure (query text in, verdict out) so that it and its tests can move
+// to the ParserSQL repository. Every rule below mirrors what PostgreSQL 16 was measured to do.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool sc_eq_ci(const char* a, size_t alen, const char* b) {
+    const size_t blen = strlen(b);
+    return alen == blen && strncasecmp(a, b, alen) == 0;
+}
+
+// One part of a name as written: quoted it must match exactly ("SET_CONFIG" is another
+// function), unquoted in any case.
+bool sc_name_part_is(const char* p, size_t len, const char* want) {
+    if (len >= 2 && p[0] == '"' && p[len - 1] == '"') {
+        return len - 2 == strlen(want) && memcmp(p + 1, want, len - 2) == 0;
+    }
+    return sc_eq_ci(p, len, want);
+}
+
+enum class ScName { OTHER, SET_CONFIG, PG_CATALOG_SET_CONFIG, ELSEWHERE_SET_CONFIG };
+
+// A FUNCTION_CALL's name: `set_config`, `"set_config"`, `pg_catalog.set_config` (any quoting).
+// set_config in another schema is someone else's function, which may call ours: LOCK.
+ScName sc_function_name(StringRef v) {
+    if (v.len == 0) return ScName::OTHER;
+    const char* last_dot = nullptr;
+    int dots = 0;
+    bool quoted = false;
+    for (uint32_t i = 0; i < v.len; i++) {
+        if (v.ptr[i] == '"') quoted = !quoted;
+        else if (v.ptr[i] == '.' && !quoted) { last_dot = v.ptr + i; dots++; }
+    }
+    const char* fn = last_dot ? last_dot + 1 : v.ptr;
+    if (!sc_name_part_is(fn, v.ptr + v.len - fn, "set_config")) return ScName::OTHER;
+    if (dots == 0) return ScName::SET_CONFIG;
+    if (dots == 1 && sc_name_part_is(v.ptr, last_dot - v.ptr, "pg_catalog")) return ScName::PG_CATALOG_SET_CONFIG;
+    return ScName::ELSEWHERE_SET_CONFIG;
+}
+
+// An identifier node naming `want`, quotes or not (an over-match only costs a lock).
+bool sc_ident_is(const AstNode* n, const char* want) {
+    StringRef v = n->value();
+    if (v.len >= 2 && v.ptr[0] == '"' && v.ptr[v.len - 1] == '"') { v.ptr++; v.len -= 2; }
+    return sc_eq_ci(v.ptr, v.len, want);
+}
+
+bool sc_subtree_has_ident(const AstNode* n, const char* want) {
+    for (; n; n = n->next_sibling) {
+        if (n->type == NodeType::NODE_IDENTIFIER && sc_ident_is(n, want)) return true;
+        if (sc_subtree_has_ident(n->first_child, want)) return true;
+    }
+    return false;
+}
+
+// `word` as a whole word anywhere in [p, p + len), any case: a DO body is only text to ParserSQL.
+bool sc_text_has_word(const char* p, size_t len, const char* word) {
+    const size_t wl = strlen(word);
+    auto ident = [](char c) { return isalnum((unsigned char)c) || c == '_' || c == '$'; };
+    for (size_t i = 0; i + wl <= len; i++) {
+        if ((i == 0 || !ident(p[i - 1])) && strncasecmp(p + i, word, wl) == 0 && (i + wl == len || !ident(p[i + wl]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ScWalk {
+    int calls = 0;                  // set_config calls and names seen anywhere
+    const AstNode* call = nullptr;  // the last FUNCTION_CALL naming set_config itself
+    bool qualified = false;         // ... written as pg_catalog.set_config
+    bool lock = false;              // a form that changes a setting and cannot be followed
+};
+
+void sc_walk(const AstNode* n, ScWalk& w) {
+    for (; n; n = n->next_sibling) {
+        switch (n->type) {
+            case NodeType::NODE_FUNCTION_CALL: {
+                const ScName k = sc_function_name(n->value());
+                if (k == ScName::SET_CONFIG || k == ScName::PG_CATALOG_SET_CONFIG) {
+                    w.calls++;
+                    w.call = n;
+                    w.qualified = (k == ScName::PG_CATALOG_SET_CONFIG);
+                } else if (k == ScName::ELSEWHERE_SET_CONFIG) {
+                    w.calls++;
+                    w.lock = true;
+                }
+                break;
+            }
+            case NodeType::NODE_IDENTIFIER:
+                // The table-function form (FROM set_config(...)), CALL set_config(...).
+                if (sc_ident_is(n, "set_config")) { w.calls++; w.lock = true; }
+                break;
+            case NodeType::NODE_BINARY_OP:
+                // U&"set\005fconfig"(...) reaches ParserSQL as U & "set\005fconfig"(...): its name
+                // cannot be read, so it counts as a call.
+                if (n->value_len == 1 && n->value_ptr[0] == '&' && n->first_child &&
+                    n->first_child->type == NodeType::NODE_COLUMN_REF && sc_ident_is(n->first_child, "u")) {
+                    w.calls++;
+                    w.lock = true;
+                }
+                break;
+            case NodeType::NODE_UPDATE_STMT:
+                // pg_settings is a view whose UPDATE rule calls set_config().
+                if (n->first_child && n->first_child->type == NodeType::NODE_TABLE_REF &&
+                    sc_subtree_has_ident(n->first_child->first_child, "pg_settings")) {
+                    w.lock = true;
+                }
+                break;
+            case NodeType::NODE_DO_STMT: {
+                const AstNode* body = n->first_child;
+                if (!body || body->type != NodeType::NODE_LITERAL_STRING ||
+                    sc_text_has_word(body->value_ptr, body->value_len, "set_config") ||
+                    sc_text_has_word(body->value_ptr, body->value_len, "pg_settings")) {
+                    w.lock = true;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        sc_walk(n->first_child, w);
+    }
+}
+
+// The last byte any node of the tree covers, by its value or its source text.
+const char* sc_rightmost(const AstNode* n, const char* qs, const char* qe) {
+    const char* best = nullptr;
+    for (; n; n = n->next_sibling) {
+        if (n->source_ptr && n->source_ptr >= qs && n->source_ptr + n->source_len <= qe) {
+            const char* e = n->source_ptr + n->source_len;
+            if (!best || e > best) best = e;
+        }
+        if (n->value_ptr && n->value_ptr >= qs && n->value_ptr + n->value_len <= qe) {
+            const char* e = n->value_ptr + n->value_len;
+            if (!best || e > best) best = e;
+        }
+        const char* c = sc_rightmost(n->first_child, qs, qe);
+        if (c && (!best || c > best)) best = c;
+    }
+    return best;
+}
+
+// Only spaces, comments and one ';' in [p, e). ParserSQL accepts `SELECT f(),` with the ','
+// outside the tree, so a reply built from the tree needs this.
+bool sc_rest_is_cosmetic(const char* p, const char* e) {
+    bool semicolon = false;
+    while (p < e) {
+        if (isspace((unsigned char)*p) || *p == '\0') { p++; continue; }
+        if (p + 1 < e && p[0] == '-' && p[1] == '-') {
+            while (p < e && *p != '\n') p++;
+            continue;
+        }
+        if (p + 1 < e && p[0] == '/' && p[1] == '*') {
+            int depth = 1;
+            p += 2;
+            while (p < e && depth > 0) {
+                if (p + 1 < e && p[0] == '/' && p[1] == '*') { depth++; p += 2; }
+                else if (p + 1 < e && p[0] == '*' && p[1] == '/') { depth--; p += 2; }
+                else p++;
+            }
+            if (depth > 0) return false;
+            continue;
+        }
+        if (*p == ';' && !semicolon) { semicolon = true; p++; continue; }
+        return false;
+    }
+    return true;
+}
+
+void sc_put_utf8(uint32_t cp, std::string& out) {
+    if (cp < 0x80) out += (char)cp;
+    else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) {
+        out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F));
+    } else {
+        out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F));
+    }
+}
+
+// The bytes of a string literal as PostgreSQL reads them with standard_conforming_strings on:
+// '...', E'...' or $tag$...$tag$. False when ProxySQL cannot be sure of them: an escape giving
+// NUL or a lone byte >= 0x80, a bad or surrogate \u, or any other spelling.
+bool sc_decode_string(StringRef src, std::string& out) {
+    const char* p = src.ptr;
+    const size_t n = src.len;
+    out.clear();
+    if (n >= 2 && p[0] == '\'' && p[n - 1] == '\'') {
+        for (size_t i = 1; i + 1 < n; i++) {
+            out += p[i];
+            if (p[i] == '\'') i++; // '' inside is one quote
+        }
+        return true;
+    }
+    if (n >= 3 && (p[0] == 'E' || p[0] == 'e') && p[1] == '\'' && p[n - 1] == '\'') {
+        auto hexval = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        const size_t end = n - 1;
+        for (size_t i = 2; i < end; i++) {
+            char c = p[i];
+            if (c == '\'') { out += '\''; i++; continue; }
+            if (c != '\\') { out += c; continue; }
+            if (++i >= end) return false;
+            c = p[i];
+            uint32_t v = 0;
+            if (c >= '0' && c <= '7') {
+                int digits = 0;
+                while (digits < 3 && i < end && p[i] >= '0' && p[i] <= '7') { v = v * 8 + (p[i] - '0'); i++; digits++; }
+                i--;
+                if (v == 0 || v >= 0x80) return false;
+                out += (char)v;
+            } else if (c == 'x' && i + 1 < end && hexval(p[i + 1]) >= 0) {
+                int digits = 0;
+                while (digits < 2 && i + 1 < end && hexval(p[i + 1]) >= 0) { v = v * 16 + hexval(p[i + 1]); i++; digits++; }
+                if (v == 0 || v >= 0x80) return false;
+                out += (char)v;
+            } else if (c == 'u' || c == 'U') {
+                const int want = (c == 'u') ? 4 : 8;
+                for (int d = 0; d < want; d++) {
+                    if (i + 1 >= end || hexval(p[i + 1]) < 0) return false;
+                    v = v * 16 + hexval(p[++i]);
+                }
+                if (v == 0 || (v >= 0xD800 && v <= 0xDFFF) || v > 0x10FFFF) return false;
+                sc_put_utf8(v, out);
+            } else {
+                switch (c) {
+                    case 'b': out += '\b'; break;
+                    case 'f': out += '\f'; break;
+                    case 'n': out += '\n'; break;
+                    case 'r': out += '\r'; break;
+                    case 't': out += '\t'; break;
+                    default:
+                        if ((unsigned char)c >= 0x80) return false;
+                        out += c;
+                }
+            }
+        }
+        return true;
+    }
+    if (n >= 2 && p[0] == '$') {
+        const char* close = (const char*)memchr(p + 1, '$', n - 1);
+        if (!close) return false;
+        const size_t tag = close - p + 1;
+        if (n < 2 * tag || memcmp(p, p + n - tag, tag) != 0) return false;
+        out.assign(p + tag, n - 2 * tag);
+        return true;
+    }
+    return false;
+}
+
+// What an argument is, by how it is written, as PostgreSQL types it for function lookup.
+enum class ScType { UNKNOWN, BOOLEAN, INTEGER, BIGINT, NUMERIC };
+struct ScArg {
+    ScType type = ScType::UNKNOWN;
+    bool is_null = false;
+    bool truth = false;  // BOOLEAN
+    std::string text;    // UNKNOWN string, decoded
+};
+
+const char* sc_type_name(ScType t) {
+    switch (t) {
+        case ScType::UNKNOWN: return "unknown";
+        case ScType::BOOLEAN: return "boolean";
+        case ScType::INTEGER: return "integer";
+        case ScType::BIGINT: return "bigint";
+        case ScType::NUMERIC: return "numeric";
+    }
+    return "unknown";
+}
+
+// A whole number literal, sign included: integer, bigint or numeric by range.
+ScType sc_int_type(StringRef digits, bool negative) {
+    while (digits.len > 1 && digits.ptr[0] == '0') { digits.ptr++; digits.len--; }
+    if (digits.len > 19) return ScType::NUMERIC;
+    const unsigned long long v = strtoull(std::string(digits.ptr, digits.len).c_str(), nullptr, 10);
+    const unsigned long long int4 = negative ? 2147483648ULL : 2147483647ULL;
+    const unsigned long long int8 = negative ? 9223372036854775808ULL : 9223372036854775807ULL;
+    return v <= int4 ? ScType::INTEGER : v <= int8 ? ScType::BIGINT : ScType::NUMERIC;
+}
+
+bool sc_is_digits(StringRef v) {
+    if (v.len == 0) return false;
+    for (uint32_t i = 0; i < v.len; i++) if (!isdigit((unsigned char)v.ptr[i])) return false;
+    return true;
+}
+
+// False when the argument is not a plain literal (a parameter, a cast, an expression...).
+bool sc_read_arg(const AstNode* a, ScArg* out) {
+    switch (a->type) {
+        case NodeType::NODE_LITERAL_NULL:
+            out->is_null = true;
+            return true;
+        case NodeType::NODE_LITERAL_STRING:
+            return sc_decode_string(a->source(), out->text);
+        case NodeType::NODE_LITERAL_INT:
+            // ParserSQL gives the keywords true/false this node type, without a source text.
+            if (sc_eq_ci(a->value_ptr, a->value_len, "true") || sc_eq_ci(a->value_ptr, a->value_len, "false")) {
+                out->type = ScType::BOOLEAN;
+                out->truth = (a->value_ptr[0] | 0x20) == 't';
+                return true;
+            }
+            if (!sc_is_digits(a->value())) return false;
+            out->type = sc_int_type(a->value(), false);
+            return true;
+        case NodeType::NODE_LITERAL_FLOAT:
+            out->type = ScType::NUMERIC;
+            return true;
+        case NodeType::NODE_UNARY_OP: {
+            const AstNode* c = a->first_child;
+            if (a->value_len != 1 || (a->value_ptr[0] != '-' && a->value_ptr[0] != '+') || !c || c->next_sibling) return false;
+            if (c->type == NodeType::NODE_LITERAL_FLOAT) { out->type = ScType::NUMERIC; return true; }
+            if (c->type != NodeType::NODE_LITERAL_INT || !sc_is_digits(c->value())) return false;
+            out->type = sc_int_type(c->value(), a->value_ptr[0] == '-');
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+// PostgreSQL's boolean input (parse_bool_with_len) after trimming spaces: 1 true, 0 false,
+// -1 not a boolean.
+int sc_parse_bool(const std::string& raw) {
+    size_t b = 0, e = raw.size();
+    while (b < e && isspace((unsigned char)raw[b])) b++;
+    while (e > b && isspace((unsigned char)raw[e - 1])) e--;
+    const char* s = raw.data() + b;
+    const size_t len = e - b;
+    if (len == 0) return -1;
+    auto prefix_of = [&](const char* w) { return len <= strlen(w) && strncasecmp(s, w, len) == 0; };
+    // Lowercase letters only: '|0x20' alone would read the control bytes \x10 and \x11 as '0' and '1'.
+    switch ((s[0] >= 'A' && s[0] <= 'Z') ? (s[0] | 0x20) : s[0]) {
+        case 't': return prefix_of("true") ? 1 : -1;
+        case 'f': return prefix_of("false") ? 0 : -1;
+        case 'y': return prefix_of("yes") ? 1 : -1;
+        case 'n': return prefix_of("no") ? 0 : -1;
+        case 'o':
+            if (sc_eq_ci(s, len, "on")) return 1;
+            if (len >= 2 && prefix_of("off")) return 0;
+            return -1;
+        case '1': return len == 1 ? 1 : -1;
+        case '0': return len == 1 ? 0 : -1;
+        default: return -1;
+    }
+}
+
+PgSetConfigCall sc_verdict(PgSetConfigVerdict v) {
+    PgSetConfigCall c;
+    c.verdict = v;
+    return c;
+}
+
+PgSetConfigCall sc_error(PgSetConfigError e, std::string message, bool qualified = false) {
+    PgSetConfigCall c;
+    c.verdict = PgSetConfigVerdict::LOCAL_ERROR;
+    c.error = e;
+    c.qualified = qualified;
+    c.message = std::move(message);
+    return c;
+}
+
+// The walk of a parsed tree; tl_pgsql_parser is reset by the caller.
+PgSetConfigCall sc_classify_tree(const AstNode* root, const char* q, size_t len) {
+    ScWalk w;
+    sc_walk(root, w);
+    if (w.lock) return sc_verdict(PgSetConfigVerdict::LOCK);
+    if (w.calls == 0) return sc_verdict(PgSetConfigVerdict::NOT_SET_CONFIG);
+
+    // The bare form: SELECT set_config(a, b, c) [[AS] alias], nothing else.
+    const AstNode* list = root->first_child;
+    const AstNode* item = list ? list->first_child : nullptr;
+    const AstNode* call = item ? item->first_child : nullptr;
+    const AstNode* alias = call ? call->next_sibling : nullptr;
+    const bool bare = root->type == NodeType::NODE_SELECT_STMT && w.calls == 1 &&
+        list && list->type == NodeType::NODE_SELECT_ITEM_LIST && !list->next_sibling &&
+        item && item->type == NodeType::NODE_SELECT_ITEM && !item->next_sibling &&
+        call == w.call && (call->flags & ~8u) == 0 && // 8: qualified name; others: DISTINCT, ...
+        (!alias || (alias->type == NodeType::NODE_ALIAS && !alias->next_sibling));
+    if (!bare) return sc_verdict(PgSetConfigVerdict::LOCK);
+    const char* covered = sc_rightmost(root, q, q + len);
+    if (!covered || !sc_rest_is_cosmetic(covered, q + len)) return sc_verdict(PgSetConfigVerdict::LOCK);
+
+    ScArg args[3];
+    int nargs = 0;
+    for (const AstNode* a = call->first_child; a; a = a->next_sibling) {
+        if (nargs == 3 || !sc_read_arg(a, &args[nargs])) return sc_verdict(PgSetConfigVerdict::LOCK);
+        nargs++;
+    }
+    if (nargs != 3) return sc_verdict(PgSetConfigVerdict::LOCK);
+    const ScArg& name = args[0];
+    const ScArg& value = args[1];
+    const ScArg& is_local = args[2];
+
+    // Other argument types can select a user overload even with pg_catalog implicitly first.
+    if (!w.qualified && (name.type != ScType::UNKNOWN || value.type != ScType::UNKNOWN ||
+        is_local.type != ScType::BOOLEAN)) return sc_verdict(PgSetConfigVerdict::LOCK);
+
+    // PostgreSQL's order: function lookup, is_local input, then the name.
+    if (name.type != ScType::UNKNOWN || value.type != ScType::UNKNOWN ||
+        (is_local.type != ScType::UNKNOWN && is_local.type != ScType::BOOLEAN)) {
+        return sc_error(PgSetConfigError::UNDEFINED_FUNCTION, std::string("function ") +
+            (w.qualified ? "pg_catalog." : "") + "set_config(" + sc_type_name(name.type) + ", " +
+            sc_type_name(value.type) + ", " + sc_type_name(is_local.type) + ") does not exist", w.qualified);
+    }
+    bool local = false;
+    if (is_local.type == ScType::BOOLEAN) {
+        local = is_local.truth;
+    } else if (!is_local.is_null) {
+        const int b = sc_parse_bool(is_local.text);
+        if (b < 0) {
+            return sc_error(PgSetConfigError::INVALID_BOOLEAN,
+                "invalid input syntax for type boolean: \"" + is_local.text + "\"", w.qualified);
+        }
+        local = (b == 1);
+    }
+    if (name.is_null) return sc_error(PgSetConfigError::NULL_NAME, "SET requires parameter name", w.qualified);
+    if (name.text.empty()) return sc_error(PgSetConfigError::EMPTY_NAME, "unrecognized configuration parameter \"\"", w.qualified);
+    if (local) return sc_verdict(PgSetConfigVerdict::LOCK); // transaction-scoped, as SET LOCAL
+
+    PgSetConfigCall c = sc_verdict(PgSetConfigVerdict::TRACK);
+    c.qualified = w.qualified;
+    c.name = name.text;
+    c.value_null = value.is_null;
+    c.value = value.text;
+    c.column = "set_config";
+    if (alias) {
+        StringRef a = alias->source();
+        if (a.len >= 2 && a.ptr[0] == '"' && a.ptr[a.len - 1] == '"') {
+            c.column.clear();
+            for (uint32_t i = 1; i + 1 < a.len; i++) {
+                c.column += a.ptr[i];
+                if (a.ptr[i] == '"') i++; // "" inside is one quote
+            }
+        } else {
+            c.column.assign(alias->value_ptr, alias->value_len);
+            for (char& ch : c.column) ch = (char)tolower((unsigned char)ch);
+        }
+        // PostgreSQL cuts a longer name to 63 bytes with a NOTICE; leave that to it.
+        if (c.column.empty() || c.column.size() > 63) return sc_verdict(PgSetConfigVerdict::LOCK);
+    }
+    return c;
+}
+
+} // namespace
+
+PgSetConfigCall parsersql_classify_set_config_pgsql(const char* query, size_t len,
+    bool standard_conforming_strings)
+{
+    // With standard_conforming_strings off PostgreSQL reads '\' in a plain string as an escape
+    // and ParserSQL does not: the two can disagree on where a string ends.
+    if (!standard_conforming_strings || query == nullptr) return sc_verdict(PgSetConfigVerdict::LOCK);
+    // A Simple Query's length can include its terminating NUL: framing, not SQL.
+    if (len && query[len - 1] == '\0') --len;
+    if (memchr(query, '\0', len)) return sc_verdict(PgSetConfigVerdict::LOCK);
+
+    auto result = tl_pgsql_parser.parse(query, len);
+    PgSetConfigCall c = sc_verdict(PgSetConfigVerdict::LOCK);
+    // Not parsed in full (a multi-statement query lands here too): it cannot be followed.
+    if (result.status == ParseResult::OK && result.full_input && result.ast) {
+        c = sc_classify_tree(result.ast, query, len);
+    }
+    tl_pgsql_parser.reset();
+    return c;
 }

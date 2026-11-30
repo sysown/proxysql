@@ -44,8 +44,9 @@ if [ -n "${PROXYSQL_CONFIG_OVERRIDE:-}" ] && [ -f "${PROXYSQL_CONFIG_OVERRIDE}" 
     echo ">>> Using per-group ProxySQL config override: ${GENERIC_CONFIG}"
 fi
 
-# Cluster configuration
-NUM_NODES=${PROXYSQL_CLUSTER_NODES:-9}
+# Six peers plus the primary: seven processes, with explicit overrides retained.
+# Keep bootstrap journal traffic below the former ten-process startup burst.
+NUM_NODES=${PROXYSQL_CLUSTER_NODES:-6}
 if [[ "${SKIP_CLUSTER_START}" == "1" ]] || [[ "${SKIP_CLUSTER_START}" == "true" ]]; then
     NUM_NODES=0
 fi
@@ -59,7 +60,10 @@ docker network inspect ${NETWORK_NAME} >/dev/null 2>&1 || docker network create 
 
 echo ">>> Preparing ProxySQL data directory: ${PROXY_DATA_DIR}"
 mkdir -p "${PROXY_DATA_DIR}"
-docker_fs_exec "chmod -R 777 ." "${INFRA_LOGS_PATH}/${INFRA_ID}"
+# Skip sockets (e.g. the shared PostgreSQL socket): Docker Desktop file sharing
+# rejects chmod on them with EINVAL, which aborts this script on a re-run.
+# Skip symlinks too: chmod follows them, while the former chmod -R did not.
+docker_fs_exec "find . ! -type s ! -type l -exec chmod 777 {} +" "${INFRA_LOGS_PATH}/${INFRA_ID}"
 docker_fs_exec "rm -f proxysql/proxysql.db proxysql/*.pem" "${INFRA_LOGS_PATH}/${INFRA_ID}"
 
 docker rm -f "${PROXY_CONTAINER}" >/dev/null 2>&1 || true
@@ -167,6 +171,18 @@ if [ "${PROXYSQL_LOAD_GENAI_PLUGIN:-0}" = "1" ]; then
     echo ">>> Mounting genai plugin .so into ProxySQL container"
 fi
 
+MYSQL_ROUTER_PLUGIN_SRC="${WORKSPACE}/plugins/mysql_router/proxysql_mysql_router.so"
+MYSQL_ROUTER_PLUGIN_MOUNT=""
+if [ "${PROXYSQL_LOAD_MYSQL_ROUTER_PLUGIN:-0}" = "1" ]; then
+    if [ ! -f "${MYSQL_ROUTER_PLUGIN_SRC}" ]; then
+        echo "ERROR: PROXYSQL_LOAD_MYSQL_ROUTER_PLUGIN=1 but plugin .so missing at ${MYSQL_ROUTER_PLUGIN_SRC}" >&2
+        echo "       Build it first: make -C plugins/mysql_router PROXYSQL40=1" >&2
+        exit 1
+    fi
+    MYSQL_ROUTER_PLUGIN_MOUNT="-v ${MYSQL_ROUTER_PLUGIN_SRC}:/usr/lib/proxysql/plugins/proxysql_mysql_router.so:ro"
+    echo ">>> Mounting mysql_router plugin .so into ProxySQL container"
+fi
+
 # Same pattern for the duckdb plugin (an embedded-DuckDB SQL engine
 # reachable over the MySQL and PgSQL wire protocols; needs no backend
 # database of its own). Groups that need it (e.g. duckdb-e2e-g1) set
@@ -263,11 +279,13 @@ docker run -d \
     -v "${COVERAGE_DATA_DIR}:/gcov" \
     ${MYSQLX_PLUGIN_MOUNT} \
     ${GENAI_PLUGIN_MOUNT} \
+    ${MYSQL_ROUTER_PLUGIN_MOUNT} \
     ${DUCKDB_PLUGIN_MOUNT} \
     ${GCOV_MOUNTS} \
     ${PGSQL_SOCKET_MOUNT} \
     -e GCOV_PREFIX="/gcov" \
     -e GCOV_PREFIX_STRIP="2" \
+    -e PROXYSQL_CLUSTER_NODES="${NUM_NODES}" \
     "${PROXYSQL_SANITIZER_ENV[@]}" \
     proxysql-ci-base:latest \
     /bin/bash -c "${STARTUP_CMD}"
@@ -297,7 +315,7 @@ done
 if [ $COUNT -ge $MAX_WAIT ]; then echo " TIMEOUT"; exit 1; fi
 
 # Wait for cluster nodes
-for i in $(seq 1 "${NUM_NODES}"); do
+for ((i = 1; i <= NUM_NODES; i++)); do
     ADMIN_PORT=$((6032 + i * 10))
     echo -n "Waiting for proxy-node${i} (port ${ADMIN_PORT}) "
     COUNT=0
@@ -327,7 +345,7 @@ if [ "${NUM_NODES}" -gt 0 ]; then
     # the primary must be in the list, otherwise the node drops its monitor thread
     # for the primary and never detects checksum changes again.
     PROXYSQL_SERVERS_SQL="${PROXYSQL_SERVERS_SQL} INSERT INTO proxysql_servers (hostname,port,weight,comment) VALUES ('proxysql',6032,0,'primary');"
-    for i in $(seq 1 "${CORE_NODES}"); do
+    for ((i = 1; i <= CORE_NODES; i++)); do
         PORT=$((6032 + i * 10))
         PROXYSQL_SERVERS_SQL="${PROXYSQL_SERVERS_SQL} INSERT INTO proxysql_servers (hostname,port,weight,comment) VALUES ('proxysql',${PORT},0,'core-node${i}');"
     done
@@ -349,7 +367,7 @@ SAVE PROXYSQL SERVERS TO DISK;
 SQL
 
     # Configure each node
-    for i in $(seq 1 "${NUM_NODES}"); do
+    for ((i = 1; i <= NUM_NODES; i++)); do
         ADMIN_PORT=$((6032 + i * 10))
         RESTAPI_PORT=$((7070 + i))
         echo ">>> Configuring proxy-node${i} (port ${ADMIN_PORT})"
@@ -383,7 +401,7 @@ SAVE SCHEDULER TO DISK;
 SQL
 
     # Install on core nodes
-    for i in $(seq 1 "${CORE_NODES}"); do
+    for ((i = 1; i <= CORE_NODES; i++)); do
         ADMIN_PORT=$((6032 + i * 10))
         ${MYSQL_CMD} -P${ADMIN_PORT} <<SQL
 INSERT OR REPLACE INTO scheduler (interval_ms, filename) VALUES (12000, '/tmp/check_all_nodes.bash');

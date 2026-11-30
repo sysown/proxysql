@@ -76,6 +76,18 @@ if [ "${COVERAGE_MODE}" = "1" ]; then
     fi
 fi
 
+# The no-infra PostgreSQL user-sync asset test checks the repository's ignore
+# rule. Sparse CI workspaces may omit this root file, and the build handoff
+# contains only source/test subtrees. Restore the tested revision's asset.
+if [ "${TAP_GROUP:-}" = "no-infra-g1" ] && [ ! -f "${WORKSPACE}/.gitignore" ]; then
+    if ! git -C "${WORKSPACE}" cat-file -e HEAD:.gitignore 2>/dev/null; then
+        echo ">>> ERROR: no-infra-g1 requires .gitignore tracked at HEAD" >&2
+        exit 1
+    fi
+    git -C "${WORKSPACE}" show HEAD:.gitignore > "${WORKSPACE}/.gitignore"
+    echo ">>> Materialized .gitignore from HEAD for no-infra source asset tests"
+fi
+
 # 1. Determine Required Infras
 INFRAS_TO_CHECK=""
 BASE_GROUP=$(echo "${TAP_GROUP}" | sed -E "s/[-_]g[0-9]+.*//") # Strip -g1, -g2, _g1, _g2 etc.
@@ -106,9 +118,6 @@ if [ -z "${INFRA_TYPE}" ]; then
     case "${TAP_GROUP}" in
         mysql56-single*) export INFRA_TYPE="${DEFAULT_MYSQL_INFRA:-infra-dbdeployer-mysql56-single}" ;;
         mysql84*)  export INFRA_TYPE=infra-mysql84 ;;
-        mysql90*)  export INFRA_TYPE=infra-mysql90 ;;
-        mysql93*)  export INFRA_TYPE=infra-mysql93 ;;
-        mariadb*)  export INFRA_TYPE=infra-mariadb10 ;;
         legacy*)   export INFRA_TYPE=infra-mysql57 ;;
     esac
     if [ -n "${INFRA_TYPE}" ]; then
@@ -206,16 +215,27 @@ if [ "${SKIP_PROXYSQL}" = "1" ]; then
         echo ">>> WARNING: ProxySQL binary not found at ${PROXYSQL_BIN}, skipping version filtering"
     fi
 
-    # Extract test names belonging to this group, filtering by @proxysql_min_version
-    TEST_NAMES=$(python3 -c "
+    # Extract test names belonging to this group, filtering by @proxysql_min_version.
+    #
+    # The first line emitted is a stats marker carrying how many tests the group
+    # has in total and how many were dropped by TEST_PY_TAP_EXCL. The empty-
+    # selection branch below needs that to tell "the tier's version filter
+    # removed everything" (a legitimate skip) from "an exclusion filter removed
+    # everything" (a caller mistake that must not be reported as a healthy
+    # skip). Stripped from TEST_NAMES below.
+    TEST_SELECTION="$(python3 -c "
 import json, sys, os, re
 from packaging import version
 proxysql_ver = '${PROXYSQL_VERSION}'
 excl = os.environ.get('TEST_PY_TAP_EXCL', '')
 with open('${GROUPS_JSON}') as f:
     groups = json.load(f)
+total = 0
+excluded = 0
+selected = []
 for test_name, test_groups in sorted(groups.items()):
     if '${TAP_GROUP}' in test_groups:
+        total += 1
         # Check @proxysql_min_version tag
         skip = False
         if proxysql_ver:
@@ -227,18 +247,76 @@ for test_name, test_groups in sorted(groups.items()):
                         skip = True
                     break
         if not skip and excl and re.search(excl, test_name):
+            excluded += 1
             continue
         if not skip:
-            print(test_name)
-")
+            selected.append(test_name)
+print('#STATS total=%d excluded=%d' % (total, excluded))
+for name in selected:
+    print(name)
+")"
+    GROUP_TEST_COUNT="$(printf '%s\n' "${TEST_SELECTION}" | sed -n '1s/^#STATS total=\([0-9]*\) excluded=\([0-9]*\)$/\1/p')"
+    EXCL_DROPPED="$(printf '%s\n' "${TEST_SELECTION}" | sed -n '1s/^#STATS total=\([0-9]*\) excluded=\([0-9]*\)$/\2/p')"
+    TEST_NAMES="$(printf '%s\n' "${TEST_SELECTION}" | sed '1{/^#STATS /d}')"
+    : "${GROUP_TEST_COUNT:=0}" "${EXCL_DROPPED:=0}"
+    # ${#TEST_NAMES} is the LENGTH of the newline-joined string, not a count
+    # of entries, so it would print "43 selected" for a handful of tests.
+    SELECTED_COUNT="$(printf '%s\n' "${TEST_NAMES}" | grep -c . || true)"
+    : "${SELECTED_COUNT:=0}"
+    echo ">>> group '${TAP_GROUP}': ${GROUP_TEST_COUNT} test(s) in groups.json, ${EXCL_DROPPED} dropped by TEST_PY_TAP_EXCL, ${SELECTED_COUNT} selected"
 
     if [ -z "${TEST_NAMES}" ]; then
-        echo "ERROR: No tests found for group '${TAP_GROUP}' in groups.json"
-        exit 1
+        # Two very different situations produce an empty TEST_NAMES, and they
+        # must NOT be conflated:
+        #
+        #   (a) the group exists in groups.json and every one of its tests is
+        #       gated out by @proxysql_min_version against the binary under
+        #       test. Legitimate on a downgrade tier -- ai-g2 runs on v3.1 (1
+        #       test) and has nothing at all on v3.0; mysqlx/duckdb are wholly
+        #       4.0-only. SKIP.
+        #
+        #   (b) the group name is not in groups.json at all -- a typo, a stale
+        #       shard list, or garbage. That is always a caller bug and must
+        #       fail, or a cross-tier sweep would report green having run
+        #       nothing. (This is not hypothetical: a shard list built from a
+        #       bash array named GROUPS ended up holding the runner user's
+        #       numeric group IDs, and every one of them "skipped".)
+        #
+        # So: verify the group is known before treating emptiness as a skip.
+        if ! python3 -c "
+import json, sys
+groups = json.load(open('${GROUPS_JSON}'))
+sys.exit(0 if any('${TAP_GROUP}' in v for v in groups.values()) else 1)
+"; then
+            echo "ERROR: TAP_GROUP='${TAP_GROUP}' does not appear in ${GROUPS_JSON}"
+            echo "       This is a caller bug (typo, stale group list), not a version skip." >&2
+            exit 1
+        fi
+
+        if [ "${EXCL_DROPPED:-0}" -gt 0 ]; then
+            # (c) the selection was emptied by TEST_PY_TAP_EXCL, not by the
+            # version filter. Reporting this as a healthy version skip would
+            # mean a filter that matches everything silently stands in for
+            # having run the group. Fail, so the filter is noticed.
+            echo "ERROR: TAP_GROUP='${TAP_GROUP}' has ${GROUP_TEST_COUNT} test(s) but all ${EXCL_DROPPED} were removed by TEST_PY_TAP_EXCL='${TEST_PY_TAP_EXCL}'" >&2
+            echo "       Refusing to report a version skip: nothing was excluded by @proxysql_min_version." >&2
+            exit 1
+        fi
+
+        echo ">>> SKIPPING group '${TAP_GROUP}': it exists, but no test is selectable by ProxySQL ${PROXYSQL_VERSION:-<unknown>} (all gated by @proxysql_min_version)"
+        if [ "${TAP_REQUIRE_TESTS:-0}" = "1" ]; then
+            echo "ERROR: No tests found for group '${TAP_GROUP}' in groups.json (TAP_REQUIRE_TESTS=1)"
+            exit 1
+        fi
+        exit 0
     fi
 
     # Search for test binaries in known test directories
     TEST_DIRS="${WORKSPACE}/test/tap/tests/unit ${WORKSPACE}/test/tap/tests"
+
+    source "${SCRIPT_DIR}/unit-test-execution.bash"
+    UNIT_LOG_DIR="${INFRA_LOGS_PATH}/${INFRA_ID}/unit-test-logs"
+    mkdir -p "${UNIT_LOG_DIR}"
 
     TOTAL=0
     PASSED=0
@@ -264,13 +342,14 @@ for test_name, test_groups in sorted(groups.items()):
 
         TOTAL=$((TOTAL + 1))
         echo ">>> Running: ${TEST_NAME}"
-        if "${TEST_BIN}"; then
+        if proxysql_run_unit_test "${UNIT_LOG_DIR}/${TEST_NAME}.log" "${TEST_BIN}"; then
             PASSED=$((PASSED + 1))
             echo ">>> PASSED: ${TEST_NAME}"
         else
+            rc=$?
             FAILED=$((FAILED + 1))
-            FAILED_TESTS="${FAILED_TESTS} ${TEST_NAME}"
-            echo ">>> FAILED: ${TEST_NAME}"
+            FAILED_TESTS="${FAILED_TESTS} ${TEST_NAME}(rc=${rc})"
+            echo ">>> FAILED: ${TEST_NAME} (rc=${rc})"
         fi
     done
 
@@ -313,6 +392,31 @@ if [ -z "${MYSQL_BINLOG_BIN}" ]; then
     MYSQL_BINLOG_BIN="$(command -v mysqlbinlog 2>/dev/null || true)"
 fi
 
+cleanup_test_runner() {
+    local exit_code=$?
+    trap - EXIT
+    set +e
+
+    # Run group cleanup on success, failure, interruption, or a crashed test
+    # container. This hook operates from the host while ProxySQL and its
+    # backing infrastructure are still reachable.
+    if [ -n "${TAP_GROUP}" ]; then
+        local pre_cleanup_hook="${WORKSPACE}/test/tap/groups/${TAP_GROUP}/pre-cleanup.bash"
+        if [ ! -f "${pre_cleanup_hook}" ]; then
+            pre_cleanup_hook="${WORKSPACE}/test/tap/groups/${BASE_GROUP}/pre-cleanup.bash"
+        fi
+        if [ -f "${pre_cleanup_hook}" ]; then
+            echo ">>> Executing group pre-cleanup hook: ${pre_cleanup_hook}"
+            "${pre_cleanup_hook}" || true
+        fi
+    fi
+
+    echo ">>> Cleaning up Test Runner container"
+    docker rm -f "${TEST_CONTAINER}" >/dev/null 2>&1 || true
+    exit "${exit_code}"
+}
+trap cleanup_test_runner EXIT
+
 # Execution: run the container
 docker run \
     --name "${TEST_CONTAINER}" \
@@ -320,6 +424,7 @@ docker run \
     --network "${NETWORK_NAME}" \
     --cap-add=NET_ADMIN \
     --cap-add=SYS_ADMIN \
+    --cap-add=SYS_PTRACE \
     -v "${WORKSPACE}:${WORKSPACE}" \
     -v "${WORKSPACE}:/opt/proxysql:ro" \
     -v "${PROXY_DATA_DIR_HOST}:/var/lib/proxysql" \
@@ -332,6 +437,14 @@ docker run \
     -e ROOT_PASSWORD="${ROOT_PASSWORD}" \
     -e TEST_PY_TAP_INCL="${TEST_PY_TAP_INCL}" \
     -e RUN_DUCKDB_BENCH="${RUN_DUCKDB_BENCH:-}" \
+    -e RUN_DUCKDB_REPLICA_BENCH="${RUN_DUCKDB_REPLICA_BENCH:-}" \
+    -e REPLICA_BENCH_ROWS="${REPLICA_BENCH_ROWS:-}" \
+    -e REPLICA_BENCH_SECONDS="${REPLICA_BENCH_SECONDS:-}" \
+    -e REPLICA_BENCH_RATE="${REPLICA_BENCH_RATE:-}" \
+    -e REPLICA_BENCH_TXN_ROWS="${REPLICA_BENCH_TXN_ROWS:-}" \
+    -e REPLICA_BENCH_READERS="${REPLICA_BENCH_READERS:-}" \
+    -e REPLICA_BENCH_LARGE_TXN_ROWS="${REPLICA_BENCH_LARGE_TXN_ROWS:-}" \
+    -e REPLICA_BENCH_TIMEOUT="${REPLICA_BENCH_TIMEOUT:-}" \
     -e BENCH_WARMUP="${BENCH_WARMUP:-}" \
     -e BENCH_ITERS="${BENCH_ITERS:-}" \
     -e BENCH_ROWS="${BENCH_ROWS:-}" \
@@ -421,7 +534,10 @@ docker run \
                     echo \">>> Copying .gcno files adjacent to .gcda files in /gcov...\"
                     matched=0
                     unmatched=0
-                    cd /gcov && find . -name '*.gcda' -type f | while read gcda; do
+                    # Feed the loop by process substitution, not a pipe: a piped
+                    # while loop runs in a subshell and its counters are lost.
+                    cd /gcov
+                    while read gcda; do
                         relpath=\"\${gcda#./}\"
                         base=\"\${relpath%.gcda}\"
                         bname=\$(basename \"\${base}\")
@@ -434,7 +550,7 @@ docker run \
                         else
                             unmatched=\$((unmatched + 1))
                         fi
-                    done
+                    done < <(find . -name '*.gcda' -type f)
                     rm -f \"\${GCNO_INDEX}\"
                     echo \">>> .gcno copy: matched=\${matched} unmatched=\${unmatched}\"
 
@@ -449,9 +565,20 @@ docker run \
                             local coverage_log=\"\${COVERAGE_REPORT_DIR}/coverage-generation.log\"
                             echo \">>> Running fastcov on /gcov...\"
                             cd /gcov
+                            # Capture the exit code: under set -e a non-zero fastcov
+                            # exit used to end this subshell without a message.
+                            # Exit 6 (excl_not_found) means sources are missing,
+                            # e.g. a plugin not in the sparse checkout (#6696).
+                            # The job still fails, but the report it wrote is kept.
+                            local fastcov_rc=0
                             fastcov -b -j\$(nproc) -l \
                                 -e /usr deps \
-                                -d . -o \"\${coverage_file}\" >> \"\${coverage_log}\" 2>&1
+                                -d . -o \"\${coverage_file}\" >> \"\${coverage_log}\" 2>&1 || fastcov_rc=\$?
+                            if [ \"\${fastcov_rc}\" -ne 0 ]; then
+                                echo \">>> ERROR: fastcov exited with code \${fastcov_rc} (see \${coverage_log}); last errors:\" >&2
+                                grep -F '[error]' \"\${coverage_log}\" | tail -n 10 | sed 's/^/>>>     /' >&2 || true
+                                coverage_failed=1
+                            fi
                             if [ ! -s \"\${coverage_file}\" ]; then
                                 echo \">>> ERROR: fastcov produced an empty coverage report (see \${coverage_log})\" >&2
                                 exit 1
@@ -596,22 +723,3 @@ docker run \
         # Execute the Python tester
         python3 "${WORKSPACE}/test/scripts/bin/proxysql-tester.py"
     "
-
-# Execute group-specific pre-cleanup hook if it exists
-# This runs before the test runner container is removed, allowing cleanup
-# of ProxySQL-specific configuration while admin is still accessible
-if [ -n "${TAP_GROUP}" ]; then
-    PRE_CLEANUP_HOOK="${WORKSPACE}/test/tap/groups/${TAP_GROUP}/pre-cleanup.bash"
-    if [ ! -f "${PRE_CLEANUP_HOOK}" ]; then
-        PRE_CLEANUP_HOOK="${WORKSPACE}/test/tap/groups/${BASE_GROUP}/pre-cleanup.bash"
-    fi
-
-    if [ -f "${PRE_CLEANUP_HOOK}" ]; then
-        echo ">>> Executing group pre-cleanup hook: ${PRE_CLEANUP_HOOK}"
-        "${PRE_CLEANUP_HOOK}" || true  # Allow cleanup to fail
-    fi
-fi
-
-# Clean up only the runner container
-echo ">>> Cleaning up Test Runner container"
-docker rm -f "${TEST_CONTAINER}" >/dev/null 2>&1 || true

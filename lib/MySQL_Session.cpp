@@ -1,3 +1,4 @@
+#include "Embedded_Plugin_Service.h"
 #include "../deps/json/json.hpp"
 #include <atomic>
 using json = nlohmann::json;
@@ -18,6 +19,10 @@ using json = nlohmann::json;
 #include "MySQL_Query_Processor.h"
 #include "Query_Processor_ParserSQL.h"
 #include "MySQL_PreparedStatement.h"
+#include "Embedded_MySQL_Prepared.h"
+#ifdef PROXYSQL40
+#include "Embedded_Admin_MySQL_Prepared.h"
+#endif
 // GenAI_Thread.h, AI_Features_Manager.h, LLM_Bridge.h moved to
 // plugins/genai/include/ in Step 5.  Step 4.A removed all session-side
 // GENAI:/LLM: prefix dispatch, so MySQL_Session no longer references
@@ -25,6 +30,8 @@ using json = nlohmann::json;
 #include "MySQL_Logger.hpp"
 #include "StatCounters.h"
 #include "MySQL_Authentication.hpp"
+#include "MySQL_Backend_Auth.h"
+#include "Aws_Iam_Provider.h"
 #include "MySQL_Passthrough_Auth_Cache.h"
 #include "MySQL_LDAP_Authentication.hpp"
 #include "MySQL_Protocol.h"
@@ -79,6 +86,13 @@ using json = nlohmann::json;
 
 #define SHOW_STATUS_LIKE_SSL_VERSION "SHOW STATUS LIKE 'Ssl_version"
 #define SHOW_STATUS_LIKE_SSL_VERSION_LEN 29
+
+#ifdef PROXYSQL40
+static void record_aws_iam_backend_connection(bool success) {
+	AwsIamTokenSourceLease source = acquire_global_aws_iam_token_source();
+	if (source) source->record_backend_connection(success);
+}
+#endif // PROXYSQL40
 
 #define EXPMARIA
 
@@ -211,6 +225,24 @@ static const std::set<std::string> mysql_variables_strings = {
 	"wsrep_trx_fragment_unit",
 };
 
+static const RE2 re_inline_comment("(?U)/\\*.*\\*/");
+static const RE2 re_versioned_set_comment("^/\\*!\\d\\d\\d\\d\\d SET(.*)\\*/");
+static const RE2 re_session_dot_upper("SESSION.");
+static const RE2 re_session_space_upper("SESSION ");
+static const RE2 re_session_dot_lower("session.");
+static const RE2 re_session_space_lower("session ");
+
+// quiet + case insensitive, shared by the patterns below that need it
+static const re2::RE2::Options re_ci_quiet_options = [] {
+	re2::RE2::Options o(RE2::Quiet);
+	o.set_case_sensitive(false);
+	return o;
+}();
+// case listed in #1373, tried only when parseSetCommand() found nothing
+static const RE2 re_issue_1373_sql_mode("^SET @@SQL_MODE *(?:|:)= *(?:'||\")(.*)(?:'||\") *, *@@sql_auto_is_null *(?:|:)= *(?:(?:\\w|\\d)*) *, @@wait_timeout *(?:|:)= *(?:\\d*)$",
+	re_ci_quiet_options);
+static const RE2 re_kill_command("^KILL\\s+(CONNECTION |QUERY |)\\s*(\\d+)\\s*$", re_ci_quiet_options);
+
 #include "proxysql_find_charset.h"
 
 extern MySQL_Authentication *GloMyAuth;
@@ -221,6 +253,21 @@ extern MySQL_Logger *GloMyLogger;
 extern MySQL_STMT_Manager_v14 *GloMyStmt;
 
 extern SQLite3_Server *GloSQLite3Server;
+
+#ifdef PROXYSQL40
+// Returns the session's cached policy by reference: the caller in
+// handler_again___verify_backend_user_schema() runs for every query.
+static const MySQLBackendAuthPolicy& resolved_backend_auth_policy_for_session(
+	MySQL_Session& session)
+{
+	const char *backend_username =
+		session.client_myds != nullptr &&
+		session.client_myds->myconn != nullptr &&
+		session.client_myds->myconn->userinfo != nullptr
+			? session.client_myds->myconn->userinfo->username : nullptr;
+	return session.backend_auth_policy_for(backend_username);
+}
+#endif // PROXYSQL40
 
 #ifdef PROXYSQLCLICKHOUSE
 extern ClickHouse_Authentication *GloClickHouseAuth;
@@ -270,9 +317,21 @@ KillArgs::KillArgs(char* u, char* p, char* h, unsigned int P, unsigned int _hid,
 	}
 }
 
-KillArgs::KillArgs(char* u, char* p, char* h, unsigned int P, unsigned int _hid, unsigned long i, int kt, int _use_ssl, MySQL_Thread *_mt, char *ip) {
+KillArgs::KillArgs(char* u, char* p, char* h, unsigned int P,
+	unsigned int _hid, unsigned long i, int kt, int _use_ssl,
+	MySQL_Thread *_mt, char *ip) :
+	KillArgs(u, p, h, P, _hid, i, kt, _use_ssl, _mt, ip,
+		MySQLBackendAuthType::PASSWORD, h, "", u,
+		std::chrono::steady_clock::now() + std::chrono::seconds(5)) {}
+
+KillArgs::KillArgs(char* u, char* p, char* h, unsigned int P,
+	unsigned int _hid, unsigned long i, int kt, int _use_ssl,
+	MySQL_Thread *_mt, char *ip, MySQLBackendAuthType auth_type,
+	const char *endpoint, const char *aws_region, const char *db_user,
+	std::chrono::steady_clock::time_point deadline) {
 	username=u ? strdup(u) : nullptr;
-	password=p ? strdup(p) : nullptr;
+	password=auth_type == MySQLBackendAuthType::AWS_IAM
+		? nullptr : (p ? strdup(p) : nullptr);
 	hostname=h ? strdup(h) : nullptr;
 	ip_addr = NULL;
 	if (ip)
@@ -283,6 +342,11 @@ KillArgs::KillArgs(char* u, char* p, char* h, unsigned int P, unsigned int _hid,
 	kill_type=kt;
 	use_ssl=_use_ssl;
 	mt=_mt;
+	backend_auth_type=auth_type;
+	configured_endpoint=endpoint != nullptr ? endpoint : "";
+	region=aws_region != nullptr ? aws_region : "";
+	database_user=db_user != nullptr ? db_user : "";
+	token_deadline=deadline;
 }
 
 KillArgs::~KillArgs() {
@@ -302,6 +366,15 @@ const char* KillArgs::get_host_address() const {
 	return host_address;
 }
 
+#ifdef PROXYSQL40
+static void cleanse_iam_connector_password(MYSQL *mysql) {
+	if (mysql == nullptr || mysql->passwd == nullptr) return;
+	OPENSSL_cleanse(mysql->passwd, strlen(mysql->passwd));
+	free(mysql->passwd);
+	mysql->passwd = nullptr;
+}
+#endif // PROXYSQL40
+
 
 /**
  * @brief Thread function to kill a query or connection on a MySQL server.
@@ -314,6 +387,17 @@ const char* KillArgs::get_host_address() const {
  */
 void* kill_query_thread(void *arg) {
 	KillArgs *ka=(KillArgs *)arg;
+#ifdef PROXYSQL40
+	const bool iam_mode =
+		ka->backend_auth_type == MySQLBackendAuthType::AWS_IAM;
+	AwsIamTokenResult iam_result;
+	AwsIamTokenSourceLease iam_source;
+#else
+	// AWS IAM backend authentication is a v4.0 feature.
+	constexpr bool iam_mode = false;
+#endif // PROXYSQL40
+	const char *connect_user = ka->username;
+	const char *connect_password = ka->password;
 	//! It initializes a new MySQL_Thread object to handle MySQL-related operations.
 	std::unique_ptr<MySQL_Thread> mysql_thr(new MySQL_Thread());
 	set_thread_name("KillQuery", GloVars.set_thread_name);
@@ -337,10 +421,89 @@ void* kill_query_thread(void *arg) {
 
 	//! If SSL is enabled and port information is available, it retrieves SSL parameters for the server from MyHGM and configures the MySQL connection accordingly.
 	if (ka->use_ssl && ka->port) {
-		ssl_params = MyHGM->get_Server_SSL_Params(ka->hostname, ka->port, ka->username);
+		const char *ssl_endpoint = iam_mode && !ka->configured_endpoint.empty()
+			? ka->configured_endpoint.c_str() : ka->hostname;
+		const char *ssl_user = iam_mode && !ka->database_user.empty()
+			? ka->database_user.c_str() : ka->username;
+		ssl_params = MyHGM->get_Server_SSL_Params(
+			const_cast<char *>(ssl_endpoint), ka->port,
+			const_cast<char *>(ssl_user));
 		MySQL_Connection::set_ssl_params(mysql,ssl_params);
 		mysql_options(mysql, MARIADB_OPT_SSL_KEYLOG_CALLBACK, (void*)proxysql_keylog_write_line_callback);
 	}
+
+#ifdef PROXYSQL40
+	if (iam_mode) {
+		iam_source = acquire_global_aws_iam_token_source();
+		AwsIamConnectionConfigInput input;
+		input.database_user = ka->database_user;
+		input.configured_endpoint = ka->configured_endpoint;
+		input.port = ka->port;
+		input.region = ka->region;
+		input.use_ssl = ka->use_ssl != 0;
+		input.ssl_ca = ssl_params != nullptr
+			? ssl_params->ssl_ca
+			: (mysql_thread___ssl_p2s_ca != nullptr ? mysql_thread___ssl_p2s_ca : "");
+		input.ssl_capath = ssl_params != nullptr
+			? ssl_params->ssl_capath
+			: (mysql_thread___ssl_p2s_capath != nullptr ? mysql_thread___ssl_p2s_capath : "");
+		input.support_compiled = iam_source && iam_source->support_compiled();
+		const AwsIamConnectionConfigResult config =
+			validate_mysql_aws_iam_connection(input);
+		if (config.status != AwsIamConnectionConfigStatus::OK ||
+			!iam_source) {
+			proxy_error(
+				"AWS IAM kill helper failure user='%s' hostgroup=%u endpoint='%s'"
+				" region='%s' category='%s' code='' request_id=''\n",
+				ka->database_user.c_str(), ka->hid,
+				ka->configured_endpoint.c_str(), ka->region.c_str(),
+				!iam_source
+					? "token_source_unavailable" : config.failure_code.c_str());
+			goto __exit_kill_query_thread;
+		}
+
+		iam_result = iam_source->request_blocking(
+			config.key, ka->token_deadline);
+		if (iam_result.status != AwsIamStatus::OK || iam_result.token.empty()) {
+			proxy_error(
+				"AWS IAM kill helper failure user='%s' hostgroup=%u endpoint='%s'"
+				" region='%s' category='%s' code='%s' request_id='%s'\n",
+				ka->database_user.c_str(), ka->hid,
+				ka->configured_endpoint.c_str(), ka->region.c_str(),
+				iam_result.failure.category.empty()
+					? "token_request_failed" : iam_result.failure.category.c_str(),
+				iam_result.failure.aws_error_code.c_str(),
+				iam_result.failure.request_id.c_str());
+			goto __exit_kill_query_thread;
+		}
+		const auto remaining = ka->token_deadline -
+			std::chrono::steady_clock::now();
+		const auto connect_timeout_seconds =
+			std::chrono::duration_cast<std::chrono::seconds>(remaining).count();
+		if (connect_timeout_seconds <= 0) {
+			proxy_error(
+				"AWS IAM kill helper failure user='%s' hostgroup=%u endpoint='%s'"
+				" region='%s' category='helper_deadline_exceeded' code='' request_id=''\n",
+				ka->database_user.c_str(), ka->hid,
+				ka->configured_endpoint.c_str(), ka->region.c_str());
+			goto __exit_kill_query_thread;
+		}
+
+		my_bool enabled = 1;
+		my_bool reconnect = 0;
+		const unsigned int connect_timeout =
+			static_cast<unsigned int>(connect_timeout_seconds);
+		mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &connect_timeout);
+		mysql_options(mysql, MYSQL_OPT_SSL_ENFORCE, &enabled);
+		mysql_options(mysql, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &enabled);
+		mysql_options(mysql, MYSQL_ENABLE_CLEARTEXT_PLUGIN, &enabled);
+		mysql_options(mysql, MYSQL_OPT_RECONNECT, &reconnect);
+		mysql_options(mysql, MARIADB_OPT_TLS_SERVER_NAME,
+			config.key.endpoint.c_str());
+		connect_user = ka->database_user.c_str();
+		connect_password = iam_result.token.c_str();
+	}
+#endif // PROXYSQL40
 
 	MYSQL *ret;
 
@@ -362,7 +525,8 @@ void* kill_query_thread(void *arg) {
 			default:
 				break;
 		}
-		ret=mysql_real_connect(mysql, ka->get_host_address(), ka->username, ka->password, NULL, ka->port, NULL, 0);
+		ret=mysql_real_connect(mysql, ka->get_host_address(), connect_user,
+			connect_password, NULL, ka->port, NULL, 0);
 	} else {
 		switch (ka->kill_type) {
 			case KILL_QUERY:
@@ -374,11 +538,24 @@ void* kill_query_thread(void *arg) {
 			default:
 				break;
 		}
-		ret=mysql_real_connect(mysql,"localhost",ka->username,ka->password,NULL,0,ka->hostname,0);
+		ret=mysql_real_connect(mysql,"localhost",connect_user,connect_password,NULL,0,ka->hostname,0);
 	}
+#ifdef PROXYSQL40
+	if (iam_mode) {
+		cleanse_iam_connector_password(mysql);
+		iam_result.token.clear();
+		iam_source->record_backend_connection(ret != nullptr);
+	}
+#endif // PROXYSQL40
 	if (!ret) {
 		int myerr = mysql_errno(mysql);
-		if (ssl_params != NULL && myerr == 2026) {
+		if (iam_mode) {
+			proxy_error(
+				"AWS IAM kill helper failure user='%s' hostgroup=%u endpoint='%s'"
+				" region='%s' category='backend_connect' code='' request_id=''\n",
+				ka->database_user.c_str(), ka->hid,
+				ka->configured_endpoint.c_str(), ka->region.c_str());
+		} else if (ssl_params != NULL && myerr == 2026) {
 			proxy_error("Failed to connect to server %s:%d to run KILL %s %lu.  SSL Params: %s , %s , %s , %s , %s , %s , %s , %s\n",
 				ka->hostname, ka->port, ( ka->kill_type==KILL_QUERY ? "QUERY" : "CONNECTION" ) , ka->id,
 				ssl_params->ssl_ca.c_str() , ssl_params->ssl_cert.c_str() , ssl_params->ssl_key.c_str() , ssl_params->ssl_capath.c_str() ,
@@ -410,6 +587,12 @@ void* kill_query_thread(void *arg) {
 	mysql_query(mysql,buf);
 __exit_kill_query_thread:
 	//! clean-up
+#ifdef PROXYSQL40
+	if (iam_mode) {
+		cleanse_iam_connector_password(mysql);
+		iam_result.token.clear();
+	}
+#endif // PROXYSQL40
 	if (mysql)
 		mysql_close(mysql);
 	delete ka;
@@ -447,6 +630,7 @@ Query_Info::Query_Info()
 	affected_rows=0;
 	last_insert_id = 0;
 	rows_sent=0;
+	multi_result=false;
 	start_time=0;
 	end_time=0;
 	stmt_client_id=0;
@@ -490,6 +674,7 @@ void Query_Info::begin(unsigned char *_p, int len, bool mysql_header) {
 	affected_rows=0;
 	last_insert_id = 0;
 	rows_sent=0;
+	multi_result=false;
 	sess->gtid_hid=-1;
 	stmt_client_id=0;
 }
@@ -500,6 +685,9 @@ void Query_Info::begin(unsigned char *_p, int len, bool mysql_header) {
  * Updates query counters and performs clean-up.
  */
 void Query_Info::end() {
+#ifdef PROXYSQL31
+	stmt_cache_valid = false;
+#endif
 	query_parser_update_counters();
 	query_parser_free();
 	if ((end_time-start_time) > (unsigned int)mysql_thread___long_query_time*1000) {
@@ -682,6 +870,11 @@ bool Query_Info::is_select_NOT_for_update() {
 
 
 void MySQL_Session::set_status(enum session_status e) {
+#ifdef PROXYSQL40
+	if (e != WAITING_AWS_IAM_TOKEN && aws_iam_waiter_id != 0) {
+		cancel_aws_iam_wait();
+	}
+#endif // PROXYSQL40
 	if (e==session_status___NONE) {
 		if (mybe) {
 			if (mybe->server_myds) {
@@ -694,6 +887,237 @@ void MySQL_Session::set_status(enum session_status e) {
 	}
 	status=e;
 }
+
+#ifdef PROXYSQL40
+// AWS IAM backend authentication (v4.0 only: the token source is installed by
+// the plugin chassis). Nothing below is compiled into v3.0/v3.1 builds.
+void MySQL_Session::accept_aws_iam_completion(
+	uint64_t opaque_id, AwsIamTokenResult&& result) {
+	// The worker registry has already consumed opaque_id. Re-check the
+	// session-side gate because a timeout/state transition may have won just
+	// before this drain.
+	if (status != WAITING_AWS_IAM_TOKEN || aws_iam_waiter_id != opaque_id ||
+		aws_iam_connection == nullptr) {
+		return;
+	}
+	aws_iam_completion = std::move(result);
+	aws_iam_completion_ready = true;
+	pause_until = 0;
+	to_process = 1;
+}
+
+// Policy returned by backend_auth_policy_for() when no backend row can resolve
+// to anything but PASSWORD. Its database_user is empty: callers read it only for
+// AWS_IAM and INVALID.
+static const MySQLBackendAuthPolicy k_password_backend_auth_policy = [] {
+	MySQLBackendAuthPolicy policy;
+	policy.type = MySQLBackendAuthType::PASSWORD;
+	return policy;
+}();
+
+const MySQLBackendAuthPolicy& MySQL_Session::backend_auth_policy_for(const char *backend_username) {
+	// No backend row uses a non-PASSWORD policy (no AWS IAM user configured):
+	// skip the cache lookup and its username compare, which run for every query.
+	// Users apply to new client connections only, so the session keeps the
+	// policy it resolved across a later LOAD MYSQL USERS:
+	// - the first decision taken here is stored in the cache, so the session
+	//   keeps PASSWORD if its user gets another policy later;
+	// - a session that cached another policy (AWS IAM resolved while such rows
+	//   existed) takes the full path, which returns that cached policy.
+	// A null username still takes the full path (it resolves to INVALID).
+	if (backend_username != nullptr && !GloMyAuth->has_non_password_backend_auth() &&
+		(!cached_backend_auth_policy_valid || cached_backend_auth_policy.type == MySQLBackendAuthType::PASSWORD)) {
+		if (!cached_backend_auth_policy_valid) {
+			cached_backend_auth_policy = k_password_backend_auth_policy;
+			cached_backend_auth_policy_user = backend_username;
+			cached_backend_auth_policy_valid = true;
+		}
+		return k_password_backend_auth_policy;
+	}
+	const char *user = backend_username != nullptr ? backend_username : "";
+	if (!cached_backend_auth_policy_valid || cached_backend_auth_policy_user != user) {
+		cached_backend_auth_policy = resolve_mysql_backend_auth_policy(*GloMyAuth, backend_username);
+		cached_backend_auth_policy_user = user;
+		cached_backend_auth_policy_valid = true;
+	}
+	return cached_backend_auth_policy;
+}
+
+void MySQL_Session::cancel_aws_iam_wait() {
+	if (!aws_iam_state_used) {
+		// Nothing to release or clear; keep the one side effect callers rely on.
+		pause_until = 0;
+		return;
+	}
+	if (!aws_iam_completion_ready && aws_iam_token_source_lease &&
+		aws_iam_request_handle.value != 0) {
+		aws_iam_token_source_lease->cancel(aws_iam_request_handle);
+	}
+	if (aws_iam_waiter_id != 0 && thread != nullptr) {
+		thread->cancel_aws_iam_waiter(aws_iam_waiter_id);
+	}
+	if (aws_iam_waiting_session_counted && aws_iam_token_source_lease) {
+		aws_iam_token_source_lease->record_waiting_session(false);
+	}
+	aws_iam_waiting_session_counted = false;
+
+	if (aws_iam_connection != nullptr) {
+		if (mybe != nullptr && mybe->server_myds != nullptr &&
+			mybe->server_myds->myconn == aws_iam_connection) {
+			// Not yet detached (a failure before the token wait started).
+			mybe->server_myds->destroy_MySQL_Connection_From_Pool(false);
+		} else {
+			// The detached reservation held during the token wait.
+			if (thread != nullptr) aws_iam_connection->last_time_used = thread->curtime;
+			aws_iam_connection->send_quit = false;
+			MyHGM->destroy_MyConn_from_pool(aws_iam_connection);
+		}
+	}
+
+	aws_iam_completion.token.clear();
+	aws_iam_completion = AwsIamTokenResult {};
+	aws_iam_token_key = AwsIamTokenKey {};
+	aws_iam_request_handle = {};
+	aws_iam_connection = nullptr;
+	aws_iam_waiter_id = 0;
+	aws_iam_deadline_us = 0;
+	aws_iam_completion_ready = false;
+	aws_iam_connect_token_key = AwsIamTokenKey {};
+	aws_iam_connect_token_generation = 0;
+	aws_iam_fresh_token_retry_attempted = false;
+	pause_until = 0;
+	aws_iam_token_source_lease = AwsIamTokenSourceLease {};
+	aws_iam_state_used = false;
+}
+
+void MySQL_Session::fail_aws_iam_backend(
+	const char *failure_code, const AwsIamRedactedFailure *provider_failure) {
+	const std::string database_user = aws_iam_token_key.database_user;
+	const std::string endpoint = aws_iam_token_key.endpoint;
+	const std::string region = aws_iam_token_key.region;
+	const char *category = provider_failure != nullptr &&
+		!provider_failure->category.empty()
+		? provider_failure->category.c_str()
+		: (failure_code != nullptr ? failure_code : "unknown");
+	const char *aws_code = provider_failure != nullptr
+		? provider_failure->aws_error_code.c_str() : "";
+	const char *request_id = provider_failure != nullptr
+		? provider_failure->request_id.c_str() : "";
+
+	proxy_error(
+		"AWS IAM backend token failure user='%s' hostgroup=%d endpoint='%s' region='%s'"
+		" category='%s' code='%s' request_id='%s'\n",
+		database_user.c_str(), current_hostgroup, endpoint.c_str(), region.c_str(),
+		category, aws_code, request_id);
+
+	MySQL_Data_Stream *backend = mybe != nullptr ? mybe->server_myds : nullptr;
+	cancel_aws_iam_wait();
+	while (!previous_status.empty()) previous_status.pop();
+
+	static const char generic_error[] = "Unable to connect to backend";
+	if (client_myds != nullptr) {
+		client_myds->setDSS_STATE_QUERY_SENT_NET();
+		client_myds->myprot.generate_pkt_ERR(
+			true, NULL, NULL, client_myds->pkt_sid + 1, 9002,
+			(char *)"HY000", generic_error, true);
+		client_myds->pkt_sid++;
+	}
+	RequestEnd(backend, 9002, generic_error);
+	if (backend != nullptr) backend->max_connect_time = 0;
+	// RequestEnd deliberately leaves fast-forward sessions in their current
+	// state. Make every IAM failure terminal explicitly, matching the existing
+	// CONNECTING_SERVER failure disposition and preventing waiter re-entry.
+	set_status(WAITING_CLIENT_DATA);
+}
+
+void MySQL_Session::fail_invalid_backend_auth_policy(
+	MySQL_Data_Stream *backend, const char *database_user,
+	const char *failure_code)
+{
+	proxy_error(
+		"Invalid backend authentication policy user='%s' hostgroup=%d category='%s'\n",
+		database_user != nullptr ? database_user : "", current_hostgroup,
+		failure_code != nullptr ? failure_code : "invalid_policy");
+
+	static const char generic_error[] = "Unable to connect to backend";
+	if (client_myds != nullptr) {
+		client_myds->setDSS_STATE_QUERY_SENT_NET();
+		client_myds->myprot.generate_pkt_ERR(
+			true, NULL, NULL, client_myds->pkt_sid + 1, 9002,
+			(char *)"HY000", generic_error, true);
+		client_myds->pkt_sid++;
+	}
+	RequestEnd(backend, 9002, generic_error);
+	while (!previous_status.empty()) previous_status.pop();
+	if (backend != nullptr && backend->myconn != nullptr) {
+		backend->destroy_MySQL_Connection_From_Pool(false);
+	}
+	if (backend != nullptr) backend->max_connect_time = 0;
+	set_status(WAITING_CLIENT_DATA);
+}
+
+int MySQL_Session::handler_again___status_WAITING_AWS_IAM_TOKEN() {
+	if (status != WAITING_AWS_IAM_TOKEN || aws_iam_waiter_id == 0 ||
+		aws_iam_connection == nullptr || mybe == nullptr ||
+		mybe->server_myds == nullptr ||
+		mybe->server_myds->myconn != nullptr) {
+		fail_aws_iam_backend("invalid_wait_state");
+		return 0;
+	}
+
+	const unsigned long long backend_deadline = mybe->server_myds->max_connect_time;
+	if ((backend_deadline != 0 && thread->curtime >= backend_deadline) ||
+		(aws_iam_deadline_us != 0 && thread->curtime >= aws_iam_deadline_us)) {
+		fail_aws_iam_backend(
+			backend_deadline != 0 && backend_deadline <= aws_iam_deadline_us
+				? "backend_deadline" : "token_timeout");
+		return 0;
+	}
+
+	if (!aws_iam_completion_ready) return 0;
+	if (aws_iam_completion.status != AwsIamStatus::OK ||
+		aws_iam_completion.token.empty()) {
+		AwsIamRedactedFailure failure = aws_iam_completion.failure;
+		fail_aws_iam_backend("token_request_failed", &failure);
+		return 0;
+	}
+	if (previous_status.empty() || previous_status.top() != CONNECTING_SERVER) {
+		fail_aws_iam_backend("invalid_resume_state");
+		return 0;
+	}
+
+	MySQL_Connection *connection = aws_iam_connection;
+	AwsIamTokenKey key = std::move(aws_iam_token_key);
+	AwsIamTokenResult completion = std::move(aws_iam_completion);
+	aws_iam_connect_token_key = key;
+	aws_iam_connect_token_generation = completion.generation;
+	previous_status.pop();
+	if (aws_iam_waiting_session_counted && aws_iam_token_source_lease) {
+		aws_iam_token_source_lease->record_waiting_session(false);
+	}
+	aws_iam_waiting_session_counted = false;
+	aws_iam_request_handle = {};
+	aws_iam_connection = nullptr;
+	aws_iam_waiter_id = 0;
+	aws_iam_deadline_us = 0;
+	aws_iam_completion_ready = false;
+	aws_iam_completion = AwsIamTokenResult {};
+	aws_iam_token_key = AwsIamTokenKey {};
+	pause_until = 0;
+	set_status(CONNECTING_SERVER);
+	aws_iam_token_source_lease = AwsIamTokenSourceLease {};
+
+	// Attach and connect in one step, as for any other new connection: the
+	// backend stream gets the connection and its socket together.
+	mybe->server_myds->attach_connection(connection);
+	connection->attach_aws_iam_token(key, std::move(completion));
+	connection->handler(0);
+	mybe->server_myds->fd = connection->fd;
+	mybe->server_myds->DSS = STATE_MARIADB_CONNECTING;
+	connection->reusable = true;
+	return 0;
+}
+#endif // PROXYSQL40
 
 /**
  * @brief Constructs a new MySQL session object.
@@ -710,6 +1134,8 @@ MySQL_Session::MySQL_Session() {
 	autocommit=true;
 	autocommit_handled=false;
 	sending_set_autocommit=false;
+	committing_tracked_set=false;
+	pending_tracked_set.reset();
 	autocommit_on_hostgroup=-1;
 	killed=false;
 	session_type=PROXYSQL_SESSION_MYSQL;
@@ -786,7 +1212,28 @@ MySQL_Session::MySQL_Session() {
  * @brief Resets the MySQL session to its initial state.
  */
 void MySQL_Session::reset() {
+	const bool was_healthy = healthy;
+	// Registered embedded endpoints own native statements outside proxy metadata.
+	if (session_type == PROXYSQL_SESSION_DUCKDB
+#ifdef PROXYSQL40
+	    || admin_prepared_registered
+#endif
+	) {
+		if (auto error = embedded::reset_mysql_prepared(*this)) {
+			proxy_error("Embedded prepared reset failed: %s\n", error->message.c_str());
+			healthy = false;
+			return;
+		}
+	}
+	if (was_healthy && !healthy) return;
+#ifndef PROXYSQL31
 	pending_user_variable_set.reset();
+#endif
+
+#ifdef PROXYSQL40
+	cancel_aws_iam_wait();
+	cached_backend_auth_policy_valid = false;
+#endif // PROXYSQL40
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;
 	current_query_user_variable_context_change = false;
@@ -797,6 +1244,8 @@ void MySQL_Session::reset() {
 	autocommit=true;
 	autocommit_handled=false;
 	sending_set_autocommit=false;
+	committing_tracked_set=false;
+	pending_tracked_set.reset();
 	autocommit_on_hostgroup=-1;
 	warning_in_hg = -1;
 	current_hostgroup=-1;
@@ -853,7 +1302,7 @@ void MySQL_Session::reset() {
 	//gtid_trxid = 0;
 	gtid_hid = -1;
 	memset(gtid_buf,0,sizeof(gtid_buf));
-	if (session_type == PROXYSQL_SESSION_SQLITE) {
+	if (session_type == PROXYSQL_SESSION_SQLITE && thread) {
 		SQLite3_Session *sqlite_sess = (SQLite3_Session *)thread->gen_args;
 		if (sqlite_sess && sqlite_sess->sessdb) {
 			sqlite3 *db = sqlite_sess->sessdb->get_db();
@@ -873,6 +1322,23 @@ void MySQL_Session::reset() {
  * @brief Destructor for the MySQL session.
  */
 MySQL_Session::~MySQL_Session() {
+#ifdef PROXYSQL40
+	if (admin_prepared_registered) {
+		embedded::unregister_admin_mysql_prepared(*this);
+		embedded::destroy_mysql_prepared(*this);
+		admin_prepared_registered = false;
+	}
+#endif
+	if (session_type == PROXYSQL_SESSION_DUCKDB) {
+		embedded::teardown_plugin_mysql(*this);
+		embedded::destroy_mysql_prepared(*this);
+	}
+#ifdef PROXYSQL31
+	if (thread) {
+		thread->cancel_session_continuation(this);
+		thread->leave_waiter(this);
+	}
+#endif // PROXYSQL31
 	reset();
  // we moved this out to allow CHANGE_USER
 
@@ -1261,6 +1727,49 @@ void MySQL_Session::generate_proxysql_internal_session_json(json &j) {
 	}
 }
 
+/**
+ * @brief Returns true if 'query' is a 'LOAD DATA [LOW_PRIORITY|CONCURRENT] LOCAL INFILE'
+ *   statement, tolerating leading whitespace/comments and any whitespace between keywords.
+ * @details Only used to return a descriptive error to the client; the policy itself is
+ *   enforced by the connector (see MySQL_Connection::apply_local_infile_policy()).
+ */
+static bool is_load_data_local_infile(const char* query, size_t len) {
+	// Called for every COM_QUERY: reject on the first byte, without the keyword
+	// matcher, unless the statement can still start with LOAD (an 'L', or leading
+	// whitespace or a comment that the full parser below has to skip).
+	if (len < 4) return false;
+	const unsigned char first = static_cast<unsigned char>(query[0]);
+	if (first != 'L' && first != 'l' && first != '/' && !isspace(first)) return false;
+	const char* p = query;
+	const char* end = query + len;
+	auto skip_ws = [&]() {
+		while (p < end) {
+			if (isspace(static_cast<unsigned char>(*p))) {
+				p++;
+			} else if (end - p >= 2 && p[0] == '/' && p[1] == '*' && (end - p < 3 || p[2] != '!')) {
+				const char* c = p + 2;
+				while (end - c >= 2 && !(c[0] == '*' && c[1] == '/')) c++;
+				if (end - c < 2) return;
+				p = c + 2;
+			} else {
+				return;
+			}
+		}
+	};
+	auto match = [&](const char* kw) -> bool {
+		size_t l = strlen(kw);
+		if (static_cast<size_t>(end - p) < l || strncasecmp(p, kw, l) != 0) return false;
+		if (p + l < end && (isalnum(static_cast<unsigned char>(p[l])) || p[l] == '_' || p[l] == '$')) return false;
+		p += l;
+		skip_ws();
+		return true;
+	};
+	skip_ws();
+	if (!match("LOAD") || !match("DATA")) return false;
+	if (!match("LOW_PRIORITY")) match("CONCURRENT");
+	return match("LOCAL") && match("INFILE");
+}
+
 bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	bool deprecate_eof_active = client_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
 
@@ -1370,7 +1879,7 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 			Hdr.pkt_length=pkt_2.size-5;
 			memcpy((char *)pkt_2.ptr+4,(char *)pkt->ptr+4,1);
 			memcpy(pkt_2.ptr,&Hdr,sizeof(mysql_hdr));
-			strcpy((char *)pkt_2.ptr+5,(char *)"SET NAMES ");
+			memcpy((char *)pkt_2.ptr+5, "SET NAMES ", sizeof("SET NAMES ") - 1);
 			memcpy((char *)pkt_2.ptr+15,idx+1,pkt->size-1-(idx-(char *)pkt->ptr));
 			l_free(pkt->size,pkt->ptr);
 			pkt->size=pkt_2.size;
@@ -1394,7 +1903,7 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 			Hdr.pkt_length=pkt_2.size-5;
 			memcpy((char *)pkt_2.ptr+4,(char *)pkt->ptr+4,1);
 			memcpy(pkt_2.ptr,&Hdr,sizeof(mysql_hdr));
-			strcpy((char *)pkt_2.ptr+5,(char *)"SET NAMES ");
+			memcpy((char *)pkt_2.ptr+5, "SET NAMES ", sizeof("SET NAMES ") - 1);
 			memcpy((char *)pkt_2.ptr+15,idx+1,pkt->size-1-(idx-(char *)pkt->ptr));
 			l_free(pkt->size,pkt->ptr);
 			pkt->size=pkt_2.size;
@@ -1567,7 +2076,7 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	}
 
 	// 'LOAD DATA LOCAL INFILE' is unsupported. We report an specific error to inform clients about this fact. For more context see #833.
-	if ( (pkt->size >= 22 + 5) && (strncasecmp((char *)"LOAD DATA LOCAL INFILE",(char *)pkt->ptr+5, 22)==0) ) {
+	if ( (pkt->size > 5) && is_load_data_local_infile((char *)pkt->ptr+5, pkt->size-5) ) {
 		if (mysql_thread___enable_load_data_local_infile == false) {
 			client_myds->DSS=STATE_QUERY_SENT_NET;
 			string errmsg = "Unsupported 'LOAD DATA LOCAL INFILE' command";
@@ -2036,7 +2545,8 @@ int MySQL_Session::handler_again___status_AUTHENTICATING_BACKEND_FOR_CLIENT() {
 		// the backend conn before returning it, mirroring the client-side guard
 		// above (NULL-safe: len==0 falls back to mysql_thread___default_schema).
 		if (mybe && mybe->server_myds && mybe->server_myds->myconn) {
-			MySQL_Connection_userinfo *bui = mybe->server_myds->myconn->userinfo;
+			MySQL_Connection *backend_conn = mybe->server_myds->myconn;
+			MySQL_Connection_userinfo *bui = backend_conn->userinfo;
 			if (bui && bui->schemaname == NULL) {
 				bui->set_schemaname(
 					default_schema, default_schema ? strlen(default_schema) : 0);
@@ -2173,7 +2683,8 @@ int MySQL_Session::handler_again___status_AUTHENTICATING_BACKEND_FOR_CLIENT() {
 	// fresh connection has fd == -1, so connect_start runs
 	// mysql_real_connect_start with the borrowed credential below.
 	MySQL_Connection *mc = MyHGM->get_MyConn_from_pool(
-		mybe->hostgroup_id, this, true /*ff*/, NULL, 0, -1);
+		mybe->hostgroup_id, this, true /*ff*/, NULL, 0, -1,
+		MySQLBackendAuthType::PASSWORD);
 	if (mc == NULL) {
 		// Pool throttle fired or no backend. Pass-through does not retry
 		// (a credential verdict requires a reachable backend; retrying just
@@ -2235,6 +2746,21 @@ int MySQL_Session::handler_again___status_RESETTING_CONNECTION() {
 	if (myds->mypolls==NULL) {
 		thread->mypolls.add(POLLIN|POLLOUT, myds->fd, myds, thread->curtime);
 	}
+#ifdef PROXYSQL40
+	const char *backend_username = myconn->userinfo != nullptr
+		? myconn->userinfo->username : nullptr;
+	const MySQLBackendAuthPolicy policy =
+		resolve_mysql_backend_auth_policy(*GloMyAuth, backend_username);
+	if (!myconn->can_reset_for_backend_auth_policy(policy)) {
+		myds->destroy_MySQL_Connection_From_Pool(false);
+		myds->fd = 0;
+		delete mybe->server_myds;
+		mybe->server_myds = NULL;
+		while (!previous_status.empty()) previous_status.pop();
+		set_status(session_status___NONE);
+		return -1;
+	}
+#endif // PROXYSQL40
 	myds->DSS=STATE_MARIADB_QUERY;
 	// we recreate local_stmts : see issue #752
 	delete myconn->local_stmts;
@@ -2337,7 +2863,34 @@ void MySQL_Session::handler_again___new_thread_to_kill_connection() {
 				}
 			}
 
-			KillArgs *ka = new KillArgs(ui->username, auth_password, myds->myconn->parent->address, myds->myconn->parent->port, myds->myconn->parent->myhgc->hid, myds->myconn->mysql->thread_id, KILL_QUERY, myds->myconn->parent->use_ssl, thread, myds->myconn->connected_host_details.ip);
+			MySQL_Connection *connection = myds->myconn;
+			KillArgs *ka = nullptr;
+#ifdef PROXYSQL40
+			if (connection->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
+				const char *database_user = connection->userinfo != nullptr &&
+					connection->userinfo->username != nullptr
+						? connection->userinfo->username : "";
+				const std::string region_copy = connection->aws_iam_region();
+				const char *region = region_copy.c_str();
+				ka = new KillArgs(
+					const_cast<char *>(database_user), nullptr,
+					connection->parent->address, connection->parent->port,
+					connection->parent->myhgc->hid, connection->mysql->thread_id,
+					KILL_QUERY, connection->parent->use_ssl, thread,
+					connection->connected_host_details.ip,
+					MySQLBackendAuthType::AWS_IAM, connection->parent->address,
+					region, database_user,
+					std::chrono::steady_clock::now() + std::chrono::seconds(5));
+			} else
+#endif // PROXYSQL40
+			{
+				ka = new KillArgs(
+					ui->username, auth_password, connection->parent->address,
+					connection->parent->port, connection->parent->myhgc->hid,
+					connection->mysql->thread_id, KILL_QUERY,
+					connection->parent->use_ssl, thread,
+					connection->connected_host_details.ip);
+			}
 			pthread_attr_t attr;
 			pthread_attr_init(&attr);
 			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -2460,11 +3013,13 @@ bool MySQL_Session::handler_again___verify_init_connect() {
 	if (mybe->server_myds->myconn->options.init_connect_sent==false) {
 		// we needs to set it to true
 		mybe->server_myds->myconn->options.init_connect_sent=true;
-		char * tmp_init_connect = mysql_thread___init_connect;
-		char * init_connect_hg = mybe->server_myds->myconn->parent->myhgc->attributes.init_connect;
-		if (init_connect_hg != NULL && strlen(init_connect_hg) != 0) {
+		const char * tmp_init_connect = mysql_thread___init_connect;
+		// This thread's copy: a concurrent reload replaces the hostgroup's own.
+		const HostgroupStrings* hg_strings =
+			thread->hostgroup_strings_for(mybe->server_myds->myconn->parent->myhgc->hid);
+		if (hg_strings != nullptr && !hg_strings->init_connect.empty()) {
 			// mysql_hostgroup_attributes takes priority
-			tmp_init_connect = init_connect_hg;
+			tmp_init_connect = hg_strings->init_connect.c_str();
 		}
 		if (tmp_init_connect) {
 			// we send init connect queries only if set
@@ -2660,6 +3215,11 @@ bool MySQL_Session::handler_again___verify_backend_user_variables(MySQL_Connecti
 	}
 
 	const MySQL_User_Variable_State& desired = client_myds->myconn->user_variables;
+	UserVariableLiteralContext unresolved_context;
+	if (desired.unresolved_context(unresolved_context)) {
+		set_previous_status_mode3();
+		NEXT_IMMEDIATE_NEW(SETTING_USER_VARIABLE_CONTEXT);
+	}
 	unsigned int not_matching = 0;
 	const unsigned int matches = myconn->user_variables.count_matches(desired, not_matching);
 	if (
@@ -2670,9 +3230,18 @@ bool MySQL_Session::handler_again___verify_backend_user_variables(MySQL_Connecti
 	}
 
 	constexpr size_t query_packet_overhead = sizeof(mysql_hdr) + 1;
+	// The handshake does not advertise the server's max_allowed_packet, and
+	// options.max_allowed_pkt is normally unset on backend connections. Use
+	// the proxy's query limit in that case, as for ordinary client queries;
+	// a smaller actual server limit is reported by the replay error path.
+#ifdef PROXYSQL31
+	const uint32_t packet_limit = myconn->options.max_allowed_pkt
+		? myconn->options.max_allowed_pkt : mysql_thread___max_allowed_packet;
+#else
+	const uint32_t packet_limit = myconn->options.max_allowed_pkt;
+#endif
 	const MySQL_User_Variable_Replay_Packet_Budget packet_budget =
-		mysql_user_variable_replay_packet_budget(
-			myconn->options.max_allowed_pkt, query_packet_overhead);
+		mysql_user_variable_replay_packet_budget(packet_limit, query_packet_overhead);
 	if (packet_budget.status == MySQL_User_Variable_Replay_Packet_Budget_Status::PACKET_LIMIT_TOO_SMALL) {
 		handler_again___fail_user_variable_replay(
 			mybe->server_myds,
@@ -2684,6 +3253,11 @@ bool MySQL_Session::handler_again___verify_backend_user_variables(MySQL_Connecti
 	}
 	const MySQL_User_Variable_Replay_Plan plan = desired.build_replay_plan(
 		myconn->user_variables, packet_budget.max_query_bytes);
+	if (plan.status == MySQL_User_Variable_Replay_Status::UNRESOLVED_CONTEXT) {
+		handler_again___fail_user_variable_replay(mybe->server_myds,
+			ER_UNKNOWN_ERROR, "HY000", "Unresolved user-variable literal context");
+		return true;
+	}
 	if (plan.status == MySQL_User_Variable_Replay_Status::ASSIGNMENT_TOO_LARGE) {
 		handler_again___fail_user_variable_replay(
 			mybe->server_myds,
@@ -2858,6 +3432,16 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 
 bool MySQL_Session::handler_again___verify_backend_user_schema() {
 	MySQL_Data_Stream *myds=mybe->server_myds;
+#ifdef PROXYSQL40
+	const MySQLBackendAuthPolicy& requested_policy =
+		resolved_backend_auth_policy_for_session(*this);
+	if (requested_policy.type == MySQLBackendAuthType::INVALID) {
+		fail_invalid_backend_auth_policy(
+			myds, requested_policy.database_user.c_str(),
+			requested_policy.failure_code.c_str());
+		return true;
+	}
+#endif // PROXYSQL40
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session %p , client: %s , backend: %s\n", this, client_myds->myconn->userinfo->username, mybe->server_myds->myconn->userinfo->username);
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session %p , client: %s , backend: %s\n", this, client_myds->myconn->userinfo->schemaname, mybe->server_myds->myconn->userinfo->schemaname);
 	if (client_myds->myconn->userinfo->hash!=mybe->server_myds->myconn->userinfo->hash) {
@@ -2874,7 +3458,13 @@ bool MySQL_Session::handler_again___verify_backend_user_schema() {
 		}
 	}
 	// if we reach here, the username is the same
+#ifdef PROXYSQL40
+	const MySQLBackendAuthType requested_type = requested_policy.type;
+	if (myds->myconn->requires_CHANGE_USER(
+		client_myds->myconn, requested_type)) {
+#else
 	if (myds->myconn->requires_CHANGE_USER(client_myds->myconn)) {
+#endif // PROXYSQL40
 		// if we reach here, even if the username is the same,
 		// the backend connection has some session variable set
 		// that the client never asked for
@@ -3482,10 +4072,25 @@ bool MySQL_Session::handler_again___status_SETTING_MULTI_STMT(int *_rc) {
 	return ret;
 }
 
+// MariaDB has no SESSION_TRACK_GTIDS. Its equivalent of OWN_GTID is tracking the
+// 'last_gtid' system variable, reported in the OK packet of each committed
+// transaction. The expression adds it to the tracked variables without dropping
+// the ones already tracked: '*' already includes it, and CONCAT() with '*' fails.
+static const char MARIADB_TRACK_LAST_GTID[] =
+	"IF(@@session.session_track_system_variables='*'"
+	" OR FIND_IN_SET('last_gtid',@@session.session_track_system_variables),"
+	"@@session.session_track_system_variables,"
+	"CONCAT_WS(',',NULLIF(@@session.session_track_system_variables,''),'last_gtid'))";
+
 bool MySQL_Session::handler_again___status_SETTING_SESSION_TRACK_GTIDS(int *_rc) {
 	bool ret=false;
 	assert(mybe->server_myds->myconn);
-	ret = handler_again___status_SETTING_GENERIC_VARIABLE(_rc, (char *)"SESSION_TRACK_GTIDS", mybe->server_myds->myconn->options.session_track_gtids, true);
+	const char *server_version = mybe->server_myds->myconn->mysql->server_version;
+	if (server_version != nullptr && strstr(server_version, "MariaDB") != nullptr) {
+		ret = handler_again___status_SETTING_GENERIC_VARIABLE(_rc, (char *)"session_track_system_variables", MARIADB_TRACK_LAST_GTID, true);
+	} else {
+		ret = handler_again___status_SETTING_GENERIC_VARIABLE(_rc, (char *)"SESSION_TRACK_GTIDS", mybe->server_myds->myconn->options.session_track_gtids, true);
+	}
 	return ret;
 }
 
@@ -3578,6 +4183,36 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 	}
 	if (mybe->server_myds->max_connect_time) {
 		if (thread->curtime >= mybe->server_myds->max_connect_time) {
+#ifdef PROXYSQL40
+			MySQL_Connection *timed_out_connection = mybe->server_myds->myconn;
+			if (timed_out_connection != nullptr &&
+				timed_out_connection->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
+				record_aws_iam_backend_connection(false);
+				const char *database_user = timed_out_connection->userinfo != nullptr &&
+					timed_out_connection->userinfo->username != nullptr
+						? timed_out_connection->userinfo->username : "";
+				const std::string region_copy = timed_out_connection->aws_iam_region();
+				const char *region = region_copy.c_str();
+				proxy_error(
+					"AWS IAM backend connection failure user='%s' hostgroup=%u endpoint='%s'"
+					" region='%s' category='backend_connect' code='timeout' request_id=''\n",
+					database_user, timed_out_connection->parent->myhgc->hid,
+					timed_out_connection->parent->address, region);
+				timed_out_connection->connect_cont(MYSQL_WAIT_TIMEOUT);
+				static const char generic_error[] = "Unable to connect to backend";
+				client_myds->setDSS_STATE_QUERY_SENT_NET();
+				client_myds->myprot.generate_pkt_ERR(
+					true, NULL, NULL, 1, 9002, (char *)"HY000", generic_error, true);
+				RequestEnd(mybe->server_myds, 9002, generic_error);
+				while (!previous_status.empty()) previous_status.pop();
+				mybe->server_myds->destroy_MySQL_Connection_From_Pool(false);
+				aws_iam_connect_token_key = AwsIamTokenKey {};
+				aws_iam_connect_token_generation = 0;
+				aws_iam_fresh_token_retry_attempted = false;
+				mybe->server_myds->max_connect_time = 0;
+				NEXT_IMMEDIATE_NEW(WAITING_CLIENT_DATA);
+			}
+#endif // PROXYSQL40
 			if (mirror) {
 				PROXY_TRACE();
 			}
@@ -3624,6 +4259,11 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 	}
 	if (mybe->server_myds->myconn==NULL) {
 		handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED__get_connection();
+#ifdef PROXYSQL40
+		if (status != CONNECTING_SERVER) {
+			return true;
+		}
+#endif // PROXYSQL40
 	}
 	if (mybe->server_myds->myconn==NULL) {
 		if (mirror) {
@@ -3636,6 +4276,12 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 	// 'mysql_thread___connect_retries_delay'. In case of 'async_connect' failing, 'pause_until' should also
 	// be set to 'mysql_thread___connect_retries_delay'. Complementary NOTE below.
 	if (mybe->server_myds->myconn==NULL) {
+#ifdef PROXYSQL31
+        if (established_checkout_unavailable) {
+            *_rc = 1;
+            return false;
+        }
+#endif
 		pause_until=thread->curtime+mysql_thread___connect_retries_delay*1000;
 		*_rc=1;
 		return false;
@@ -3650,6 +4296,14 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 		}
 		enum session_status st=status;
 		if (mybe->server_myds->myconn->async_state_machine==ASYNC_IDLE) {
+#ifdef PROXYSQL40
+			if (mybe->server_myds->myconn->backend_auth_type() ==
+				MySQLBackendAuthType::AWS_IAM) {
+				aws_iam_connect_token_key = AwsIamTokenKey {};
+				aws_iam_connect_token_generation = 0;
+				aws_iam_fresh_token_retry_attempted = false;
+			}
+#endif // PROXYSQL40
 			if (handle_session_track_capabilities() == false) {
 				pause_until = thread->curtime + mysql_thread___connect_retries_delay*1000;
 				return false;
@@ -3677,6 +4331,14 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 		}
 		switch (rc) {
 			case 0:
+#ifdef PROXYSQL40
+				if (myconn->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
+					record_aws_iam_backend_connection(true);
+					aws_iam_connect_token_key = AwsIamTokenKey {};
+					aws_iam_connect_token_generation = 0;
+					aws_iam_fresh_token_retry_attempted = false;
+				}
+#endif // PROXYSQL40
 				myds->myds_type=MYDS_BACKEND;
 				myds->DSS=STATE_MARIADB_GENERIC;
 				status=WAITING_CLIENT_DATA;
@@ -3777,11 +4439,71 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 			case -1:
 			case -2:
 			{
-				pending_user_variable_set.reset();
 				current_query_user_variable_safe = false;
 				current_query_user_variable_unsafe_fallback = false;
 				current_query_user_variable_context_change = false;
-				MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, myconn->parent->myhgc->hid, myconn->parent->address, myconn->parent->port, mysql_errno(myconn->mysql));
+				const unsigned int connect_errno = mysql_errno(myconn->mysql);
+				MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, myconn->parent->myhgc->hid, myconn->parent->address, myconn->parent->port, connect_errno);
+#ifdef PROXYSQL40
+				if (myconn->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
+					record_aws_iam_backend_connection(false);
+					const AwsIamTokenKey failed_key = aws_iam_connect_token_key;
+					const uint64_t failed_generation =
+						aws_iam_connect_token_generation;
+					const unsigned int failed_hostgroup = myconn->parent->myhgc->hid;
+					AwsIamTokenSourceLease invalidation_source;
+					if (connect_errno == ER_ACCESS_DENIED_ERROR &&
+						!aws_iam_fresh_token_retry_attempted &&
+						failed_generation != 0 &&
+						!failed_key.endpoint.empty() && failed_key.port != 0 &&
+						!failed_key.region.empty() &&
+						!failed_key.database_user.empty()) {
+						invalidation_source = acquire_global_aws_iam_token_source();
+					}
+					if (invalidation_source) {
+						proxy_error(
+							"AWS IAM backend connection failure user='%s' hostgroup=%u endpoint='%s'"
+							" region='%s' category='backend_auth_rejected' code='' request_id=''\n",
+							failed_key.database_user.c_str(), failed_hostgroup,
+							failed_key.endpoint.c_str(), failed_key.region.c_str());
+						invalidation_source->invalidate(
+							failed_key, failed_generation);
+						myds->connect_retries_on_failure = 0;
+						myds->destroy_MySQL_Connection_From_Pool(false);
+						aws_iam_connect_token_key = AwsIamTokenKey {};
+						aws_iam_connect_token_generation = 0;
+						aws_iam_fresh_token_retry_attempted = true;
+						NEXT_IMMEDIATE_NEW(CONNECTING_SERVER);
+					}
+					if (connect_errno == ER_ACCESS_DENIED_ERROR &&
+						aws_iam_fresh_token_retry_attempted) {
+						proxy_error(
+							"AWS IAM backend connection failure user='%s' hostgroup=%u endpoint='%s'"
+							" region='%s' category='backend_auth_rejected' code='' request_id=''"
+							" hint='verify_system_clock_for_sigv4_clock_skew'\n",
+							failed_key.database_user.c_str(), failed_hostgroup,
+							failed_key.endpoint.c_str(), failed_key.region.c_str());
+					} else {
+						proxy_error(
+							"AWS IAM backend connection failure user='%s' hostgroup=%u endpoint='%s'"
+							" region='%s' category='backend_connect' code='' request_id=''\n",
+							failed_key.database_user.c_str(), failed_hostgroup,
+							failed_key.endpoint.c_str(), failed_key.region.c_str());
+					}
+					static const char generic_error[] = "Unable to connect to backend";
+					client_myds->setDSS_STATE_QUERY_SENT_NET();
+					client_myds->myprot.generate_pkt_ERR(
+						true, NULL, NULL, 1, 9002, (char *)"HY000", generic_error, true);
+					RequestEnd(myds, 9002, generic_error);
+					while (!previous_status.empty()) previous_status.pop();
+					myds->destroy_MySQL_Connection_From_Pool(false);
+					aws_iam_connect_token_key = AwsIamTokenKey {};
+					aws_iam_connect_token_generation = 0;
+					aws_iam_fresh_token_retry_attempted = false;
+					myds->max_connect_time = 0;
+					NEXT_IMMEDIATE_NEW(WAITING_CLIENT_DATA);
+				}
+#endif // PROXYSQL40
 				/*
 				 * Pass-through divert (spec §6.4).
 				 *
@@ -3959,6 +4681,24 @@ bool MySQL_Session::handler_again___status_CHANGING_USER_SERVER(int *_rc) {
 	if (myds->mypolls==NULL) {
 		thread->mypolls.add(POLLIN|POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 	}
+#ifdef PROXYSQL40
+	const MySQLBackendAuthPolicy& requested_policy =
+		resolved_backend_auth_policy_for_session(*this);
+	const MySQLBackendAuthType requested_type = requested_policy.type;
+	if (requested_type == MySQLBackendAuthType::INVALID) {
+		fail_invalid_backend_auth_policy(
+			myds, requested_policy.database_user.c_str(),
+			requested_policy.failure_code.c_str());
+		NEXT_IMMEDIATE_NEW(WAITING_CLIENT_DATA);
+	}
+	if (myconn->backend_auth_type() == MySQLBackendAuthType::AWS_IAM ||
+		requested_type == MySQLBackendAuthType::AWS_IAM) {
+		myds->destroy_MySQL_Connection_From_Pool(false);
+		myds->fd = 0;
+		myds->DSS = STATE_NOT_INITIALIZED;
+		NEXT_IMMEDIATE_NEW(CONNECTING_SERVER);
+	}
+#endif // PROXYSQL40
 	// we recreate local_stmts : see issue #752
 	delete myconn->local_stmts;
 	myconn->local_stmts=new MySQL_STMTs_local_v14(false); // false by default, it is a backend
@@ -4049,7 +4789,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 		thread->mypolls.add(POLLIN|POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 	}
 	bool ac = autocommit;
-	if (autocommit == false) { // also IsAutoCommit==false
+	if (autocommit == false && !committing_tracked_set) { // also IsAutoCommit==false
 		if (mysql_thread___enforce_autocommit_on_reads == false) {
 			if (mybe->server_myds->myconn->IsAutoCommit() == false) {
 				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
@@ -4070,14 +4810,44 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 			}
 		}
 	}
-	int rc=myconn->async_set_autocommit(myds->revents, ac);
+	// Preserve intermediate OFF->ON transitions even if this backend started
+	// with autocommit enabled inside an explicit transaction.
+	static char commit_sql[] = "SET autocommit=0,autocommit=1";
+	int rc = committing_tracked_set
+		? myconn->async_send_simple_command(myds->revents, commit_sql, sizeof(commit_sql) - 1, true)
+		: myconn->async_set_autocommit(myds->revents, ac);
 	if (rc==0) {
 		st=previous_status.top();
 		previous_status.pop();
 		myds->DSS = STATE_MARIADB_GENERIC;
+		if (committing_tracked_set) {
+			assert(pending_tracked_set);
+			mysql_variables.apply_set_plan(this, pending_tracked_set->session_variables);
+			client_myds->myconn->user_variables = std::move(pending_tracked_set->user_variables);
+			user_variable_tracking_latched = true;
+			thread->status_variables.stvar[st_var_user_variable_assignments_tracked] +=
+				pending_tracked_set->assignments;
+			pending_tracked_set.reset();
+			// Only the implicit commit reached this backend. All other desired
+			// values, including a final autocommit=0, remain deferred.
+			myconn->set_autocommit(true);
+			myconn->options.last_set_autocommit = 1;
+			myconn->set_status(false, STATUS_MYSQL_CONNECTION_HAS_SAVEPOINT);
+			handler_rc0_RefreshActiveTransactions(myconn);
+			gtid_hid = -1;
+			handler_rc0_Process_GTID(myconn);
+			uint16_t set_status = NumActiveTransactions() ? SERVER_STATUS_IN_TRANS : 0;
+			if (autocommit) set_status |= SERVER_STATUS_AUTOCOMMIT;
+			client_myds->myprot.generate_pkt_OK(true, NULL, NULL, 1, 0, 0, set_status, 0, NULL);
+			RequestEnd(myds);
+			finishQuery(myds, myconn, false);
+			return false;
+		}
 		NEXT_IMMEDIATE_NEW(st);
 	} else {
 		if (rc==-1) {
+			// Failed transaction effects must not publish the staged SET.
+			pending_tracked_set.reset();
 			// the command failed
 			int myerr=mysql_errno(myconn->mysql);
 			MyHGM->p_update_mysql_error_counter(
@@ -4091,7 +4861,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 				bool retry_conn=false;
 				// client error, serious
 				detected_broken_connection(__FILE__ , __LINE__ , __func__ , "during SET AUTOCOMMIT", myconn, myerr, mysql_error(myconn->mysql));
-				if ((myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
+				if (!committing_tracked_set && (myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
 					retry_conn=true;
 				}
 				myds->destroy_MySQL_Connection_From_Pool(false);
@@ -4112,6 +4882,13 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 				client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,mysql_errno(myconn->mysql),sqlstate,mysql_error(myconn->mysql));
 					myds->destroy_MySQL_Connection_From_Pool(true);
 					myds->fd=0;
+				if (committing_tracked_set) {
+					if (transaction_persistent_hostgroup == current_hostgroup) {
+						transaction_persistent_hostgroup = -1;
+					}
+					active_transactions = NumActiveTransactions();
+					if (active_transactions == 0) transaction_started_at = 0;
+				}
 				RequestEnd(myds);
 				status=WAITING_CLIENT_DATA;
 				client_myds->DSS=STATE_SLEEP;
@@ -4139,6 +4916,15 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		status=WAITING_CLIENT_DATA;
 		return;
 	} else {
+		if (mysql_thread___enable_load_data_local_infile == false && pkt.size > 5
+			&& is_load_data_local_infile((char *)pkt.ptr+5, pkt.size-5)) {
+			l_free(pkt.size,pkt.ptr);
+			client_myds->setDSS_STATE_QUERY_SENT_NET();
+			client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,1047,(char *)"08S01",(char *)"Unsupported 'LOAD DATA LOCAL INFILE' command");
+			client_myds->DSS=STATE_SLEEP;
+			status=WAITING_CLIENT_DATA;
+			return;
+		}
 		thread->status_variables.stvar[st_var_frontend_stmt_prepare]++;
 		thread->status_variables.stvar[st_var_queries]++;
 		// if we reach here, we are not on MySQL module
@@ -4198,7 +4984,7 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					string nqn = string((char *)CurrentQuery.QueryPointer,l);
 					char *err_msg = (char *)"Session trying to reach HG %d while locked on HG %d . Rejecting query: %s";
 					char *buf = (char *)malloc(strlen(err_msg)+strlen(nqn.c_str())+strlen(end)+64);
-					sprintf(buf, err_msg, current_hostgroup, locked_on_hostgroup, nqn.c_str());
+					snprintf(buf, strlen(err_msg)+strlen(nqn.c_str())+strlen(end)+64, err_msg, current_hostgroup, locked_on_hostgroup, nqn.c_str());
 					client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,client_myds->pkt_sid+1,9005,(char *)"HY000",buf, true);
 					thread->status_variables.stvar[st_var_hostgroup_locked_queries]++;
 					RequestEnd(NULL, 9005, buf);
@@ -4271,6 +5057,18 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 //
 // all break were replaced with a return
 void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_EXECUTE(PtrSize_t& pkt) {
+#ifdef PROXYSQL31
+	CurrentQuery.stmt_cache_valid = false;
+#endif
+	CurrentQuery.stmt_meta = nullptr;
+	if (pkt.size < 14) {
+		l_free(pkt.size, pkt.ptr);
+		client_myds->setDSS_STATE_QUERY_SENT_NET();
+		client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, 1, 1210, (char *)"HY000", (char *)"Malformed COM_STMT_EXECUTE");
+		client_myds->DSS = STATE_SLEEP;
+		status = WAITING_CLIENT_DATA;
+		return;
+	}
 	if (session_type != PROXYSQL_SESSION_MYSQL) { // only MySQL module supports prepared statement!!
 		l_free(pkt.size,pkt.ptr);
 		client_myds->setDSS_STATE_QUERY_SENT_NET();
@@ -4288,7 +5086,9 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		uint64_t stmt_global_id=0;
 		memcpy(&client_stmt_id,(char *)pkt.ptr+5,sizeof(uint32_t));
 		CurrentQuery.stmt_client_id=client_stmt_id;
-		stmt_global_id=client_myds->myconn->local_stmts->find_global_stmt_id_from_client(client_stmt_id);
+		MySQL_STMTs_local_v14::client_stmt_t *client_stmt =
+			client_myds->myconn->local_stmts->find_client_stmt(client_stmt_id);
+		if (client_stmt) stmt_global_id = client_stmt->global_id;
 		if (stmt_global_id == 0) {
 			l_free(pkt.size,pkt.ptr);
 			client_myds->setDSS_STATE_QUERY_SENT_NET();
@@ -4331,31 +5131,57 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				(begint.tv_sec*1000000000+begint.tv_nsec);
 		}
 		assert(qpo);	// GloMyQPro->process_mysql_query() should always return a qpo
-		// we now take the metadata associated with STMT_EXECUTE from MySQL_STMTs_meta
-		bool stmt_meta_found=true; // let's be optimistic and we assume we will found it
-		stmt_execute_metadata_t *stmt_meta=sess_STMTs_meta->find(stmt_global_id);
-		if (stmt_meta==NULL) { // we couldn't find any metadata
-			stmt_meta_found=false;
-		}
-		stmt_meta=client_myds->myprot.get_binds_from_pkt(pkt,stmt_info, &stmt_meta);
-		if (stmt_meta==NULL) {
-			l_free(pkt.size,pkt.ptr);
+		auto reject_execute = [&](const char *message) {
 			client_myds->setDSS_STATE_QUERY_SENT_NET();
-			client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,1045,(char *)"28000",(char *)"Error in prepared statement execution", true);
-			client_myds->DSS=STATE_SLEEP;
-			status=WAITING_CLIENT_DATA;
-			//__sync_fetch_and_sub(&stmt_info->ref_count,1); // decrease reference count
-			stmt_info=NULL;
+			client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, 1, 1210, (char *)"HY000", message, true);
+			status = PROCESSING_STMT_EXECUTE;
+			LogQuery(NULL, 1210, message);
+			RequestEnd(NULL, 1210, message);
+			// No decoded metadata owns this packet yet. Keep it alive through
+			// logging, and consume LongData even for a rejected execution.
+			SLDH->reset(client_stmt_id);
+			l_free(pkt.size, pkt.ptr);
+		};
+		const unsigned char *execute_bytes = (const unsigned char *)pkt.ptr;
+		const unsigned char *effective_types = nullptr;
+		// Only locate the raw type block. NULL bits, lengths and parameter values
+		// are opaque to cache key construction. Retain types even on noncached
+		// executions, including LongData, for a later new_params_bound_flag=0.
+		bool valid_types = true;
+		if (stmt_info->num_params) {
+			size_t flag_offset = 14 + (stmt_info->num_params + 7) / 8;
+			size_t types_size = size_t(stmt_info->num_params) * 2;
+			auto &types = client_stmt->param_types;
+			if (pkt.size <= flag_offset || execute_bytes[flag_offset] > 1) {
+				valid_types = false;
+			} else if (execute_bytes[flag_offset]) {
+				if (pkt.size - flag_offset - 1 < types_size) {
+					valid_types = false;
+				} else {
+					types.assign(execute_bytes + flag_offset + 1, execute_bytes + flag_offset + 1 + types_size);
+				}
+			} else if (types.size() != types_size) {
+				valid_types = false;
+			}
+			if (valid_types) effective_types = types.data();
+		}
+		if (!valid_types) {
+			reject_execute("Missing COM_STMT_EXECUTE parameter types");
 			return;
 		}
-		if (stmt_meta_found==false) {
-			// previously we didn't find any metadata
-			// but as we reached here, stmt_meta is not null and we save the metadata
-			sess_STMTs_meta->insert(stmt_global_id,stmt_meta);
-		}
-
-		CurrentQuery.stmt_meta=stmt_meta;
-		//current_hostgroup=qpo->destination_hostgroup;
+		// Decode values only for a backend miss (or parameter logging on a hit).
+		auto decode_binds = [&]() -> bool {
+			stmt_execute_metadata_t *stmt_meta = sess_STMTs_meta->find(stmt_global_id);
+			bool found = stmt_meta != nullptr;
+			stmt_meta = client_myds->myprot.get_binds_from_pkt(pkt, stmt_info, &stmt_meta, effective_types);
+			if (!stmt_meta) {
+				reject_execute("Error in prepared statement execution");
+				return false;
+			}
+			if (!found) sess_STMTs_meta->insert(stmt_global_id, stmt_meta);
+			CurrentQuery.stmt_meta = stmt_meta;
+			return true;
+		};
 
 		// When first_comment_parsing is set to 1 (before query rules) or 3 (before_and_after query rules),
 		// query rules may strip the min_gtid annotation during STMT_PREPARE. So we persist it per client
@@ -4371,6 +5197,7 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 
 		rc_break=handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_QUERY_qpo(&pkt, &lock_hostgroup, ps_type_execute_stmt);
 		if (rc_break==true) {
+			SLDH->reset(client_stmt_id);
 			return;
 		}
 		if (mysql_thread___set_query_lock_on_hostgroup == 1) { // algorithm introduced in 2.0.6
@@ -4393,16 +5220,74 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					string nqn = string((char *)CurrentQuery.stmt_info->query,l);
 					char *err_msg = (char *)"Session trying to reach HG %d while locked on HG %d . Rejecting query: %s";
 					char *buf = (char *)malloc(strlen(err_msg)+strlen(nqn.c_str())+strlen(end)+64);
-					sprintf(buf, err_msg, current_hostgroup, locked_on_hostgroup, nqn.c_str());
+					snprintf(buf, strlen(err_msg)+strlen(nqn.c_str())+strlen(end)+64, err_msg, current_hostgroup, locked_on_hostgroup, nqn.c_str());
 					client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,client_myds->pkt_sid+1,9005,(char *)"HY000",buf, true);
 					thread->status_variables.stvar[st_var_hostgroup_locked_queries]++;
-					RequestEnd(NULL, 9005, buf);
+					RequestEnd_and_free_pkt(&pkt, 9005, buf);
 					free(buf);
-					l_free(pkt.size,pkt.ptr);
+					SLDH->reset(client_stmt_id);
 					return;
 				}
 			}
 		}
+#ifdef PROXYSQL31
+		// Initial prototype: ordinary executions only; no cursor, LongData,
+		// transaction, locked session or causal-read requirement. Keep the
+		// existing query-rule TTL, soft refresh and admission policies.
+		uint32_t iterations = 0;
+		memcpy(&iterations, execute_bytes + 10, sizeof(iterations));
+		if (qpo->cache_ttl > 0 && execute_bytes[9] == 0 && iterations == 1
+			&& !SLDH->has_data(client_stmt_id) && autocommit && NumActiveTransactions() == 0
+			&& locked_on_hostgroup < 0 && !qpo->min_gtid && qpo->max_lag_ms < 0 && qpo->gtid_from_hostgroup < 0
+			&& stmt_info->is_select_NOT_for_update && !stmt_info->has_cache_locking_tokens) {
+			// The global statement hash includes exact SQL, username and schema.
+			// Skip packet header, command and client-local statement ID. All other
+			// execute bytes participate unchanged, plus the effective type block.
+			SpookyHash hash;
+			hash.Init(stmt_info->hash, pkt.size);
+			hash.Update(execute_bytes + 9, pkt.size - 9);
+			if (effective_types) hash.Update(effective_types, size_t(stmt_info->num_params) * 2);
+			// Parameter interpretation and result bytes also depend on tracked
+			// session settings. Hash values, not their 32-bit comparison hashes.
+			// Only the low-index variables have configured defaults; dynamic
+			// variables above that boundary remain unset until explicitly tracked.
+			for (unsigned int i = 0; i < SQL_NAME_LAST_HIGH_WM; ++i) {
+				const char* value = client_myds->myconn->variables[i].value;
+				if (!value && i < SQL_NAME_LAST_LOW_WM) value = mysql_thread___default_variables[i];
+				const size_t length = value ? strlen(value) + 1 : 0;
+				hash.Update(&length, sizeof(length));
+				if (length) hash.Update(value, length);
+			}
+			CurrentQuery.stmt_cache_key[0] = 0x5053434143484501ULL; // Binary cache domain/version, not SQL.
+			CurrentQuery.stmt_cache_key[1] = current_hostgroup;
+			hash.Final(&CurrentQuery.stmt_cache_key[2], &CurrentQuery.stmt_cache_key[3]);
+			CurrentQuery.stmt_cache_valid = true;
+			uint32_t result_length = 0;
+			unsigned char *result = GloMyQC->get(
+				client_myds->myconn->userinfo->hash,
+				(const unsigned char *)CurrentQuery.stmt_cache_key, sizeof(CurrentQuery.stmt_cache_key),
+				&result_length, thread->curtime/1000, qpo->cache_ttl,
+				client_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF, &CurrentQuery.rows_sent);
+			if (result) {
+				if (mysql_thread___eventslog_stmt_parameters > 0 && !decode_binds()) {
+					free(result);
+					return;
+				}
+				client_myds->buffer2resultset(result, result_length);
+				free(result);
+				client_myds->PSarrayOUT->copy_add(client_myds->resultset, 0, client_myds->resultset->len);
+				while (client_myds->resultset->len) client_myds->resultset->remove_index(client_myds->resultset->len-1, NULL);
+				current_hostgroup = -1;
+				status = PROCESSING_STMT_EXECUTE;
+				LogQuery(NULL);
+				if (CurrentQuery.stmt_meta) cleanup_stmt_execute();
+				else l_free(pkt.size, pkt.ptr);
+				RequestEnd(NULL);
+				return;
+			}
+		}
+#endif // PROXYSQL31
+		if (!decode_binds()) return;
 		mybe=find_or_create_backend(current_hostgroup);
 		status=PROCESSING_STMT_EXECUTE;
 		mybe->server_myds->connect_retries_on_failure=mysql_thread___connect_retries_on_failure;
@@ -4449,6 +5334,10 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			break;
 		case PROXYSQL_SESSION_SQLITE:
 			handler_function(this, (void *)GloSQLite3Server, &pkt);
+			l_free(pkt.size,pkt.ptr);
+			break;
+		case PROXYSQL_SESSION_DUCKDB:
+			handler_function(this, nullptr, &pkt);
 			l_free(pkt.size,pkt.ptr);
 			break;
 #ifdef PROXYSQLCLICKHOUSE
@@ -4503,6 +5392,13 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 }
 
 
+bool mysql_multi_packet_append_ok(uint64_t accumulated_size, uint64_t pkt_size) {
+	if (pkt_size < sizeof(mysql_hdr)) {
+		return false;
+	}
+	return accumulated_size + (pkt_size - sizeof(mysql_hdr)) <= MYSQL_MAX_MULTI_PACKET_SIZE + sizeof(mysql_hdr);
+}
+
 // this function was inline inside MySQL_Session::get_pkts_from_client
 // where:
 // status = WAITING_CLIENT_DATA
@@ -4549,6 +5445,12 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP_MULTI_PAC
 // here we only process the not so common ones
 // we return false if the enum_mysql_command is not found
 bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM__various(PtrSize_t* pkt, bool* wrong_pass) {
+	if (session_type == PROXYSQL_SESSION_DUCKDB && embedded::handle_mysql_prepared(*this, *pkt)) return true;
+#ifdef PROXYSQL40
+	if ((session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) &&
+	    embedded::handle_admin_mysql_prepared(*this, *pkt, admin_prepared_registered))
+		return true;
+#endif
 	unsigned char c;
 	c=*((unsigned char *)pkt->ptr+sizeof(mysql_hdr));
 	switch ((enum_mysql_command)c) {
@@ -4804,8 +5706,8 @@ int MySQL_Session::GPFC_WaitingClientData_FastForwardSession(PtrSize_t& pkt) {
 	// If this is a 'fast_forward' session that hasn't yet received a backend connection, we don't
 	// forward 'COM_QUIT' packets, since this will make the act of obtaining a connection pointless.
 	// Instead, we intercept the 'COM_QUIT' packet and end the 'MySQL_Session'.
-	unsigned char command = *(static_cast<unsigned char*>(pkt.ptr)+sizeof(mysql_hdr));
-	if (command == _MYSQL_COM_QUIT) {
+	// A packet with an empty payload has no command byte; it is forwarded as is.
+	if (mysql_command_packet_size_ok(pkt.size) && *(static_cast<unsigned char*>(pkt.ptr)+sizeof(mysql_hdr)) == _MYSQL_COM_QUIT) {
 		proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Got COM_QUIT packet\n");
 		if (GloMyLogger) { GloMyLogger->log_audit_entry(PROXYSQL_MYSQL_AUTH_QUIT, this, NULL); }
 		l_free(pkt.size,pkt.ptr);
@@ -4849,6 +5751,12 @@ int MySQL_Session::GPFC_WaitingClientData_FastForwardSession(PtrSize_t& pkt) {
 
 
 void MySQL_Session::GPFC_PreparedStatements(PtrSize_t& pkt, unsigned char c) {
+	if (session_type == PROXYSQL_SESSION_DUCKDB && embedded::handle_mysql_prepared(*this, pkt)) return;
+#ifdef PROXYSQL40
+	if ((session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) &&
+	    embedded::handle_admin_mysql_prepared(*this, pkt, admin_prepared_registered))
+		return;
+#endif
 	switch ((enum_mysql_command)c) {
 		case _MYSQL_COM_STMT_PREPARE:
 			if (GloMyLdapAuth) {
@@ -4888,6 +5796,23 @@ int MySQL_Session::GPFC_Replication_SwitchToFastForward(PtrSize_t& pkt, unsigned
 		client_myds->DSS=STATE_SLEEP;
 		status=WAITING_CLIENT_DATA;
 		return 0;
+	}
+
+	// Replication owns the connection after this handoff. Further queued client
+	// commands violate that protocol and cannot be replayed as normal traffic.
+	// Close before the handoff requeues this packet and changes session state.
+	if (client_myds->PSarrayIN->len) {
+		static std::atomic<time_t> last_warning{0};
+		const time_t now = time(NULL);
+		time_t previous = last_warning.load(std::memory_order_relaxed);
+		if (now - previous >= 10 && last_warning.compare_exchange_strong(
+			previous, now, std::memory_order_relaxed)) {
+			proxy_warning("Closing client with pipelined replication command %u from %s:%d\n",
+				(unsigned int)c, client_myds->addr.addr ? client_myds->addr.addr : "", client_myds->addr.port);
+		}
+		l_free(pkt.size, pkt.ptr);
+		pkt = {};
+		return -1;
 	}
 
 	// In this switch we handle commands that download binlog events from MySQL
@@ -5048,6 +5973,10 @@ int MySQL_Session::enter_permanent_fast_forward(PtrSize_t& pkt, int destination_
 }
 
 void MySQL_Session::GPFC_QueryRule_FinalizeFastForwardHandoff() {
+#ifndef PROXYSQL31
+	pending_user_variable_set.reset();
+#endif
+
 	CurrentQuery.set_end_time(thread->curtime);
 	CurrentQuery.end();
 	CurrentQuery.MyComQueryCmd = MYSQL_COM_QUERY___NONE;
@@ -5058,7 +5987,6 @@ void MySQL_Session::GPFC_QueryRule_FinalizeFastForwardHandoff() {
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;
 	current_query_user_variable_context_change = false;
-	pending_user_variable_set.reset();
 }
 
 int MySQL_Session::GPFC_QueryRule_SwitchToFastForward(PtrSize_t& pkt) {
@@ -5070,6 +5998,31 @@ int MySQL_Session::GPFC_QueryRule_SwitchToFastForward(PtrSize_t& pkt) {
 		RequestEnd(nullptr, 1815, message);
 		l_free(pkt.size, pkt.ptr);
 		pkt = {};
+		// RequestEnd() only queues the error in PSarrayOUT and the caller
+		// returns -1, which makes the caller hand the session back to the
+		// thread to be deleted. Flush now, exactly like the wrong-pass epilogue,
+		// otherwise the client only observes a bare TCP close. A nonblocking
+		// socket can still leave bytes queued (EAGAIN after a partial write);
+		// under normal use the ~100-byte error packet fits the send buffer, and
+		// keeping the session alive instead of tearing down is NOT possible
+		// here without further plumbing: RequestEnd() already freed 'qpo', and
+		// returning 0 would make the caller fall through into
+		// find_or_create_backend() and touch freed state. See the reviewer
+		// discussion on the #6440 comment for the follow-up option.
+		client_myds->array2buffer_full();
+		for (int flush_attempt = 0; flush_attempt < 2 &&
+			client_myds->queueOUT.head != client_myds->queueOUT.tail; flush_attempt++) {
+			client_myds->write_to_net();
+		}
+		if (client_myds->queueOUT.head != client_myds->queueOUT.tail) {
+			static std::atomic<time_t> gpee_flush_ts{0};
+			const time_t flush_now = time(NULL);
+			if (flush_now - gpee_flush_ts.load(std::memory_order_relaxed) >= 10) {
+				gpee_flush_ts.store(flush_now, std::memory_order_relaxed);
+				proxy_warning("Fast-forward rejection for session_id=%u could not be fully flushed to the client before teardown\n",
+					thread_session_id);
+			}
+		}
 		return -1;
 	};
 
@@ -5153,6 +6106,25 @@ __get_pkts_from_client:
 	// if client_myds == NULL , it is a mirror
 	//     process mirror only status==WAITING_CLIENT_DATA
 	for (unsigned int j=0; j< ( client_myds->PSarrayIN ? client_myds->PSarrayIN->len : 0)  || (mirror==true && status==WAITING_CLIENT_DATA) ;) {
+		// Client pipelining (#5930): a client may send several commands without
+		// waiting for the responses (e.g. MariaDB Connector/J batches). MySQL
+		// processes them sequentially from the socket; ProxySQL used to treat any
+		// packet received while a command was in flight as unexpected and to close
+		// the connection. The packet is now left in PSarrayIN (FIFO) and processed
+		// once the command in flight completes and the session is back to
+		// WAITING_CLIENT_DATA (see handler()). A COM_QUIT received while busy keeps
+		// the previous behaviour: the connection is closed immediately.
+		if (mirror==false && client_pkts_must_be_deferred()) {
+			const PtrSize_t* nxt_pkt = client_myds->PSarrayIN->index(0);
+			const bool is_com_quit = nxt_pkt->size == sizeof(mysql_hdr) + 1
+				&& *(static_cast<unsigned char*>(nxt_pkt->ptr) + sizeof(mysql_hdr)) == _MYSQL_COM_QUIT;
+			if (is_com_quit == false) {
+				proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5,
+					"Session=%p , client_myds=%p . Deferring %u packet(s) from client while session is in status %d\n",
+					this, client_myds, client_myds->PSarrayIN->len, status);
+				return 0;
+			}
+		}
 		if (mirror==false) {
 			client_myds->PSarrayIN->remove_index(0,&pkt);
 		}
@@ -5164,6 +6136,21 @@ __get_pkts_from_client:
 				}
 				switch (client_myds->DSS) {
 					case STATE_SLEEP_MULTI_PACKET:
+						// Bound the reassembled message before growing it: no limit applied while
+						// continuation packets kept coming, and the 32-bit size wrapped after ~4GiB,
+						// so the next allocation was smaller than the copy into it (GHSA-w9p8-gf9c-hffr).
+						if (client_myds->multi_pkt.ptr != NULL &&
+							mysql_multi_packet_append_ok(client_myds->multi_pkt.size, pkt.size) == false) {
+							proxy_warning("Closing client connection from %s: multi-packet message larger than %llu bytes\n",
+								(client_myds->addr.addr ? client_myds->addr.addr : "unknown"),
+								(unsigned long long)MYSQL_MAX_MULTI_PACKET_SIZE);
+							l_free(pkt.size, pkt.ptr);
+							l_free(client_myds->multi_pkt.size, client_myds->multi_pkt.ptr);
+							client_myds->multi_pkt.ptr = NULL;
+							client_myds->multi_pkt.size = 0;
+							handler_ret = -1;
+							return handler_ret;
+						}
 						if (handler___status_WAITING_CLIENT_DATA___STATE_SLEEP_MULTI_PACKET(pkt)) {
 							// if handler___status_WAITING_CLIENT_DATA___STATE_SLEEP_MULTI_PACKET
 							// returns true it meansa we need to reiterate
@@ -5190,6 +6177,16 @@ __get_pkts_from_client:
 
 						if (session_fast_forward) { // if it is fast forward
 							handler_ret = GPFC_WaitingClientData_FastForwardSession(pkt);
+							return handler_ret;
+						}
+						// A packet with an empty payload has no command byte: reading it went one
+						// byte past the allocation, and the stale byte picked the command handler,
+						// which could then underflow 'pkt.size - 5' (GHSA-w9p8-gf9c-hffr).
+						if (mysql_command_packet_size_ok(pkt.size) == false) {
+							proxy_warning("Closing client connection from %s: command packet without payload\n",
+								(client_myds->addr.addr ? client_myds->addr.addr : "unknown"));
+							l_free(pkt.size, pkt.ptr);
+							handler_ret = -1;
 							return handler_ret;
 						}
 						c=*((unsigned char *)pkt.ptr+sizeof(mysql_hdr));
@@ -5404,7 +6401,7 @@ __get_pkts_from_client:
 												string nqn = string((char *)CurrentQuery.QueryPointer,l);
 												char *err_msg = (char *)"Session trying to reach HG %d while locked on HG %d . Rejecting query: %s";
 												char *buf = (char *)malloc(strlen(err_msg)+strlen(nqn.c_str())+strlen(end)+64);
-sprintf(buf, err_msg, current_hostgroup, locked_on_hostgroup, nqn.c_str());
+snprintf(buf, strlen(err_msg)+strlen(nqn.c_str())+strlen(end)+64, err_msg, current_hostgroup, locked_on_hostgroup, nqn.c_str());
 												client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,client_myds->pkt_sid+1,9005,(char *)"HY000",buf, true);
 												thread->status_variables.stvar[st_var_hostgroup_locked_queries]++;
 												RequestEnd(NULL, 9005, buf);
@@ -5560,7 +6557,7 @@ int MySQL_Session::handler_ProcessingQueryError_CheckBackendConnectionStatus(MyS
 		// Retry the query if retries are allowed and conditions permit
 		if (myds->query_retries_on_failure > 0) {
 			myds->query_retries_on_failure--;
-			if ((myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
+			if (CurrentQuery.multi_result==false && (myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
 				if (myds->myconn->MyRS && myds->myconn->MyRS->transfer_started) {
 				// transfer to frontend has started, we cannot retry
 				} else {
@@ -5706,16 +6703,16 @@ void MySQL_Session::handler_rc0_PROCESSING_STMT_EXECUTE(MySQL_Data_Stream *myds)
 	}
 	MySQL_Stmt_Result_to_MySQL_wire(CurrentQuery.mysql_stmt, myds->myconn);
 	LogQuery(myds);
-	if (CurrentQuery.stmt_meta) {
-		if (CurrentQuery.stmt_meta->pkt) {
-			uint32_t stmt_global_id=0;
-			memcpy(&stmt_global_id,(char *)(CurrentQuery.stmt_meta->pkt)+5,sizeof(uint32_t));
-			SLDH->reset(stmt_global_id);
-			free(CurrentQuery.stmt_meta->pkt);
-			CurrentQuery.stmt_meta->pkt=NULL;
-		}
+	cleanup_stmt_execute();
+}
 
-		// free for all the buffer types in which we allocate
+void MySQL_Session::cleanup_stmt_execute() {
+	if (CurrentQuery.stmt_meta) {
+		// free for all the buffer types in which we allocate.
+		// This must happen before SLDH->reset(): a parameter sent via
+		// COM_STMT_SEND_LONG_DATA points to the SLDH buffer instead of a buffer
+		// allocated by get_binds_from_pkt(), even for temporal types. That buffer
+		// is owned (and freed) by SLDH, so freeing it here too is a double-free.
 		for (int i = 0; i < CurrentQuery.stmt_meta->num_params; i++) {
 			enum enum_field_types buffer_type =
 				CurrentQuery.stmt_meta->binds[i].buffer_type;
@@ -5726,12 +6723,17 @@ void MySQL_Session::handler_rc0_PROCESSING_STMT_EXECUTE(MySQL_Data_Stream *myds)
 				(buffer_type == MYSQL_TYPE_TIMESTAMP) ||
 				(buffer_type == MYSQL_TYPE_DATETIME)
 			) {
-				free(CurrentQuery.stmt_meta->binds[i].buffer);
+				void *buffer = CurrentQuery.stmt_meta->binds[i].buffer;
+				unsigned long *long_data_size = NULL;
+				my_bool *long_data_is_null = NULL;
+				if (buffer && buffer != SLDH->get(CurrentQuery.stmt_meta->stmt_id, i, &long_data_size, &long_data_is_null)) {
+					free(buffer);
+				}
 			}
 			// The stmt_execute_metadata_t is cached in sess_STMTs_meta and reused
 			// across executes. For every non-TIME parameter, binds[i].buffer does
-			// NOT own memory: it aliases either the STMT_EXECUTE packet just freed
-			// above (stmt_meta->pkt) or an SLDH long-data buffer just reset via
+			// NOT own memory: it aliases either the STMT_EXECUTE packet freed
+			// below (stmt_meta->pkt) or an SLDH long-data buffer freed below via
 			// SLDH->reset(). Leaving those pointers set makes them dangle until the
 			// next get_binds_from_pkt() re-points them. That re-point normally
 			// happens before use, but when a session spans multiple hostgroups the
@@ -5739,6 +6741,14 @@ void MySQL_Session::handler_rc0_PROCESSING_STMT_EXECUTE(MySQL_Data_Stream *myds)
 			// where the cached, dangling binds can be consumed against freed memory
 			// (issue #5883). Null every buffer here so no dangling alias survives.
 			CurrentQuery.stmt_meta->binds[i].buffer = NULL;
+		}
+
+		if (CurrentQuery.stmt_meta->pkt) {
+			uint32_t stmt_global_id=0;
+			memcpy(&stmt_global_id,(char *)(CurrentQuery.stmt_meta->pkt)+5,sizeof(uint32_t));
+			SLDH->reset(stmt_global_id);
+			free(CurrentQuery.stmt_meta->pkt);
+			CurrentQuery.stmt_meta->pkt=NULL;
 		}
 	}
 	CurrentQuery.mysql_stmt=NULL;
@@ -5931,6 +6941,9 @@ void MySQL_Session::handler_minus1_GenerateErrorMessage(MySQL_Data_Stream *myds,
 void MySQL_Session::handler_minus1_HandleBackendConnection(MySQL_Data_Stream *myds, MySQL_Connection *myconn) {
 	if (myds->myconn) {
 		myds->myconn->reduce_auto_increment_delay_token();
+		// Failed statements can leave a transaction open without setting IN_TRANS (#6611).
+		if (transaction_persistent && transaction_persistent_hostgroup == -1 && myconn->IsActiveTransaction())
+			transaction_persistent_hostgroup = current_hostgroup;
 		if (mysql_thread___multiplexing && (myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
 			myds->DSS=STATE_NOT_INITIALIZED;
 			if (mysql_thread___autocommit_false_not_reusable && myds->myconn->IsAutoCommit()==false) {
@@ -6013,12 +7026,22 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA() {
  */
 void MySQL_Session::handler_rc0_Process_GTID(MySQL_Connection *myconn) {
 	if (myconn->get_gtid(mybe->gtid_uuid,&mybe->gtid_trxid)) {
-		if (mysql_thread___update_gtid_from_ok) {
+		// An untrackable value (#6465) stays in mybe->gtid_uuid so causal
+		// routing fails closed on it, but it is not a GTID: it is neither
+		// recorded as executed nor forwarded to the client. The client gets
+		// no GTID rather than the previous one.
+		const bool trackable = strcmp(mybe->gtid_uuid, SESSION_GTID_UNTRACKABLE) != 0;
+		if (trackable && mysql_thread___update_gtid_from_ok) {
 			MyHGM->update_gtid_from_ok(myconn->parent, mybe->gtid_uuid);
 		}
 		if (mysql_thread___client_session_track_gtid) {
-			gtid_hid = current_hostgroup;
-			memcpy(gtid_buf,mybe->gtid_uuid,sizeof(gtid_buf));
+			if (trackable) {
+				gtid_hid = current_hostgroup;
+				memcpy(gtid_buf,mybe->gtid_uuid,sizeof(gtid_buf));
+			} else {
+				gtid_hid = -1;
+				gtid_buf[0] = '\0';
+			}
 		}
 	}
 }
@@ -6062,7 +7085,11 @@ void MySQL_Session::handler_rc0_Process_Variables(MySQL_Connection *myconn) {
 					value = std::to_string(ci->nr);
 				}
 
+				const bool explicit_database_charset = client_myds->myconn->user_variable_database_charset_explicit;
 				mysql_variables.client_set_value(this, idx, value);
+				if (idx == SQL_CHARACTER_SET_DATABASE) {
+					client_myds->myconn->user_variable_database_charset_explicit = explicit_database_charset;
+				}
 				mysql_variables.server_set_value(this, idx, value.c_str());
 			}
 		}
@@ -6118,7 +7145,89 @@ void MySQL_Session::handler_rc0_RefreshActiveTransactions(MySQL_Connection* myco
 	}
 }
 
+bool MySQL_Session::client_pkts_must_be_deferred() const {
+	if (mirror || session_fast_forward != SESSION_FORWARD_TYPE_NONE || client_authenticated == false) {
+		return false;
+	}
+	switch (status) {
+		case WAITING_CLIENT_DATA:
+		case CONNECTING_CLIENT:
+		case FAST_FORWARD:
+		case session_status___NONE:
+			return false;
+		case CONNECTING_SERVER:
+			// see GPFC_Statuses2(): packets of a split first packet in fast forward
+			return previous_status.empty() || previous_status.top() != FAST_FORWARD;
+		default:
+			return true;
+	}
+}
+
+bool MySQL_Session::client_may_pipeline() const {
+	if (mirror || session_fast_forward != SESSION_FORWARD_TYPE_NONE || client_authenticated == false) {
+		return false;
+	}
+	return status == WAITING_CLIENT_DATA || client_pkts_must_be_deferred();
+}
+
+#ifdef PROXYSQL31
+Session_Run_Result MySQL_Session::run_step(Pool_Acquire_Mode mode, bool io_only) {
+    // Readiness has already been consumed by MySQL's poll scan.
+    if (io_only) return Session_Run_Result::WaitIO;
+    pool_acquire_mode = mode;
+    established_checkout_unavailable = false;
+    scheduler_managed = true;
+    yield_after_release = false;
+    to_process = 1;
+    const int rc = handler();
+    scheduler_managed = false;
+    pool_acquire_mode = Pool_Acquire_Mode::Normal;
+    if (rc == -1 || !healthy || killed) {
+        healthy = false;
+        to_process = 0;
+        return Session_Run_Result::Close;
+    }
+    if (rc == 1) {
+        to_process = 0;
+        return Session_Run_Result::Runnable;
+    }
+    if (established_checkout_unavailable) {
+        to_process = 1;
+        return Session_Run_Result::EstablishedUnavailable;
+    }
+    to_process = 0;
+    return waiter_node.session ? Session_Run_Result::WaitBackend : Session_Run_Result::WaitIO;
+}
+
+void MySQL_Session::note_backend_release(unsigned int hostgroup) {
+    if (scheduler_managed && thread && thread->waiter_lists.head(hostgroup))
+        yield_after_release = true;
+}
+#endif
+
 int MySQL_Session::handler() {
+	int rc = handler_pass();
+	// Execute the client packets deferred while a command was in flight (#5930).
+	// Every pass consumes at least one packet: in WAITING_CLIENT_DATA
+	// get_pkts_from_client() never defers.
+	while (
+		rc == 0 && status == WAITING_CLIENT_DATA && mirror == false && killed == false && healthy
+		&& client_myds && client_myds->PSarrayIN && client_myds->PSarrayIN->len
+	) {
+#ifdef PROXYSQL31
+        // handler_pass() has completed cleanup and attempted the current reply.
+        // Let the scheduler serve an older waiter before another client command.
+        if (scheduler_managed && yield_after_release) return 1;
+#endif
+		proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5,
+			"Session=%p , client_myds=%p . Processing %u deferred packet(s) from client\n",
+			this, client_myds, client_myds->PSarrayIN->len);
+		rc = handler_pass();
+	}
+	return rc;
+}
+
+int MySQL_Session::handler_pass() {
 	int handler_ret = 0;
 	bool prepared_stmt_with_no_params = false;
 	bool wrong_pass=false;
@@ -6228,6 +7337,16 @@ handler_again:
 				}
 			}
 			break;
+#ifdef PROXYSQL40
+		case WAITING_AWS_IAM_TOKEN:
+			{
+				handler_again___status_WAITING_AWS_IAM_TOKEN();
+				if (status != WAITING_AWS_IAM_TOKEN) {
+					goto handler_again;
+				}
+			}
+			break;
+#endif // PROXYSQL40
 		case PINGING_SERVER:
 			{
 				int rc=handler_again___status_PINGING_SERVER();
@@ -6399,6 +7518,8 @@ handler_again:
 				}
 				gtid_hid = -1;
 				if (rc==0) {
+
+#ifndef PROXYSQL31
 					if (status == PROCESSING_QUERY && pending_user_variable_set) {
 						const std::vector<UserVariableAssignment>& assignments =
 							pending_user_variable_set->assignments;
@@ -6406,6 +7527,8 @@ handler_again:
 							client_myds->myconn->user_variables,
 							myconn->user_variables,
 							assignments)) {
+							// Temporary v3.0 path (#6507): retries clear this flag.
+							current_query_user_variable_safe = true;
 							user_variable_tracking_latched = true;
 							thread->status_variables.stvar[st_var_user_variable_assignments_tracked] +=
 								assignments.size();
@@ -6425,6 +7548,7 @@ handler_again:
 						}
 						pending_user_variable_set.reset();
 					}
+#endif
 					if (status == PROCESSING_QUERY &&
 						mysql_user_variable_backend_result_requires_binding(
 							true,
@@ -6512,7 +7636,6 @@ handler_again:
 					finishQuery(myds,myconn,prepared_stmt_with_no_params);
 				} else {
 					if (rc==-1) {
-						pending_user_variable_set.reset();
 						current_query_user_variable_safe = false;
 						current_query_user_variable_unsafe_fallback = false;
 						current_query_user_variable_context_change = false;
@@ -6535,7 +7658,27 @@ handler_again:
 							if (rc1 == 1)
 								NEXT_IMMEDIATE(CONNECTING_SERVER);
 						}
-						if (myerr >= 2000 && myerr < 3000) {
+						if (myerr == 2000 /* CR_UNKNOWN_ERROR */
+							&& strcmp(mysql_error(myconn->mysql), "Load data local infile forbidden") == 0) {
+							// The connector refused a backend 'LOAD DATA LOCAL INFILE' file request: the
+							// feature is disabled (see MySQL_Connection::apply_local_infile_policy()), or the
+							// statement doesn't start with 'LOAD' (connector's AUTO mode). The connection isn't broken:
+							// report the error to the client, and discard the backend connection since
+							// the server may still have pending results.
+							proxy_warning(
+								"Refused 'LOAD DATA LOCAL INFILE' file request from backend (%d,%s,%d) for user '%s'\n",
+								myconn->parent->myhgc->hid, myconn->parent->address, myconn->parent->port,
+								client_myds->myconn->userinfo->username
+							);
+							handler_minus1_GenerateErrorMessage(myds, myconn, wrong_pass);
+							myds->destroy_MySQL_Connection_From_Pool(false);
+							myds->fd=0;
+							RequestEnd(myds, myerr);
+							if (errmsg) {
+								free(errmsg);
+								errmsg = NULL;
+							}
+						} else if (myerr >= 2000 && myerr < 3000) {
 							if (handler_minus1_ClientLibraryError(myds, myerr, &errmsg)) {
 								NEXT_IMMEDIATE(CONNECTING_SERVER);
 							} else {
@@ -6565,6 +7708,7 @@ handler_again:
 								break;
 							// rc==2 : a multi-resultset (or multi statement) was detected, and the current statement is completed
 							case 2:
+								CurrentQuery.multi_result = true;
 								MySQL_Result_to_MySQL_wire(myconn->mysql, myconn->MyRS, myconn->warning_count, myconn->myds);
 								  if (myconn->MyRS) { // we also need to clear MyRS, so that the next staement will recreate it if needed
 										if (myconn->MyRS_reuse) {
@@ -6722,6 +7866,70 @@ bool MySQL_Session::handler_again___status_SHOW_WARNINGS(MySQL_Data_Stream* myds
  *
  * @return True if the handling was successful and false otherwise.
  */
+bool MySQL_Session::handler_again___status_SETTING_USER_VARIABLE_CONTEXT(int* rc) {
+	MySQL_Data_Stream* myds = mybe->server_myds;
+	MySQL_Connection* myconn = myds->myconn;
+	UserVariableLiteralContext context;
+	if (!client_myds->myconn->user_variables.unresolved_context(context)) {
+		const auto saved = previous_status.top();
+		previous_status.pop();
+		NEXT_IMMEDIATE_NEW(saved);
+	}
+	const auto& schema = context.database_schema;
+	if (!schema) {
+		handler_again___fail_user_variable_replay(myds, ER_WRONG_DB_NAME, "42000",
+			"Invalid database identifier in captured user-variable context");
+		return true;
+	}
+	std::string query = "SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME=@@collation_server";
+	if (context.database_charset) {
+		const auto* charset = proxysql_find_charset_nr(context.database_charset);
+		if (!charset) {
+			handler_again___fail_user_variable_replay(myds, ER_UNKNOWN_CHARACTER_SET, "HY000",
+				"Unknown captured database character set");
+			return true;
+		}
+		query = std::string("SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME=COLLATION(CONVERT('' USING ") + charset->csname + "))";
+	} else if (!schema->empty()) {
+		const auto* schema_charset = proxysql_find_charset_nr(context.database_schema_charset);
+		if (!schema_charset) {
+			handler_again___fail_user_variable_replay(myds, ER_UNKNOWN_CHARACTER_SET, "HY000",
+				"Unknown captured database-name character set");
+			return true;
+		}
+		static constexpr char hex[] = "0123456789ABCDEF";
+		query = "SELECT c.ID FROM information_schema.COLLATIONS c JOIN information_schema.SCHEMATA s ON c.COLLATION_NAME=s.DEFAULT_COLLATION_NAME WHERE s.SCHEMA_NAME=CONVERT(CONVERT(X'";
+		for (unsigned char c : *schema) {
+			query.push_back(hex[c >> 4]);
+			query.push_back(hex[c & 15]);
+		}
+		query += std::string("' USING ") + schema_charset->csname + ") USING utf8mb4)";
+	}
+	myds->DSS = STATE_MARIADB_QUERY;
+	if (myds->mypolls == nullptr) {
+		thread->mypolls.add(POLLIN | POLLOUT, myds->fd, myds, thread->curtime);
+	}
+	std::string collation;
+	const int result = myconn->async_query_scalar(myds->revents, query, collation);
+	if (result == 1) return false;
+	char* end = nullptr;
+	const unsigned long id = strtoul(collation.c_str(), &end, 10);
+	const auto* charset = result == 0 && end != collation.c_str() && *end == 0 && id <= UINT32_MAX
+		? proxysql_find_charset_nr(id) : nullptr;
+	if (!charset) {
+		handler_again___fail_user_variable_replay(myds,
+			mysql_user_variable_replay_error_code(mysql_errno(myconn->mysql)), "HY000",
+			"Unable to resolve the captured user-variable database collation");
+		return true;
+	}
+	client_myds->myconn->user_variables.resolve_context(context, charset->nr);
+	myds->DSS = STATE_MARIADB_GENERIC;
+	myds->revents |= POLLOUT;
+	const auto saved = previous_status.top();
+	previous_status.pop();
+	NEXT_IMMEDIATE_NEW(saved);
+}
+
 bool MySQL_Session::handler_again___status_SETTING_USER_VARIABLES(int* rc) {
 	assert(mybe->server_myds->myconn);
 	MySQL_Data_Stream* myds = mybe->server_myds;
@@ -6816,6 +8024,9 @@ bool MySQL_Session::handler_again___multiple_statuses(int *rc) {
 		case SETTING_USER_VARIABLES:
 			ret = handler_again___status_SETTING_USER_VARIABLES(rc);
 			break;
+		case SETTING_USER_VARIABLE_CONTEXT:
+			ret = handler_again___status_SETTING_USER_VARIABLE_CONTEXT(rc);
+			break;
 		default:
 			break;
 	}
@@ -6908,6 +8119,15 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE_
 	client_myds->DSS=STATE_SLEEP;
 }
 
+static void send_plugin_mysql_database_error(MySQL_Data_Stream* client, uint8_t sequence,
+                                             uint16_t code) {
+	client->setDSS_STATE_QUERY_SENT_NET();
+	client->myprot.generate_pkt_ERR(true, nullptr, nullptr, sequence, code,
+		code == 1049 ? "42000" : "HY000",
+		code == 1049 ? "Unknown database" : "Cannot select embedded database");
+	client->DSS = STATE_SLEEP;
+}
+
 void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(PtrSize_t *pkt, bool *wrong_pass) {
 	bool is_encrypted = client_myds->encrypted;
 	bool handshake_response_return = client_myds->myprot.process_pkt_handshake_response((unsigned char *)pkt->ptr,pkt->size);
@@ -6953,9 +8173,11 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 			(default_hostgroup == 0 && session_type == PROXYSQL_SESSION_CLICKHOUSE)
 			||
 			//(default_hostgroup>=0 && session_type == PROXYSQL_SESSION_MYSQL)
-			(default_hostgroup>=0 && ( session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE ) )
+			(default_hostgroup>=0 && ( session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB ) )
 			||
 			(
+				session_type != PROXYSQL_SESSION_DUCKDB
+				&&
 				client_myds->encrypted==false
 				&&
 				strncmp(client_myds->myconn->userinfo->username,mysql_thread___monitor_username,strlen(mysql_thread___monitor_username))==0
@@ -6969,6 +8191,7 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 				}
 			}
 		}
+		const char* requested_database = client_myds->myconn->userinfo->schemaname;
 		l_free(pkt->size,pkt->ptr);
 		//if (client_myds->encrypted==false) {
 			if (client_myds->myconn->userinfo->schemaname==NULL) {
@@ -6991,12 +8214,13 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 			if (
 				( max_connections_reached == false )
 				&&
-				( session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_CLICKHOUSE || session_type == PROXYSQL_SESSION_SQLITE)
+				( session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_CLICKHOUSE || session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB)
 			) {
 			//if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_CLICKHOUSE) {
 				client_authenticated=true;
 				switch (session_type) {
 					case PROXYSQL_SESSION_SQLITE:
+					case PROXYSQL_SESSION_DUCKDB:
 //#if defined(TEST_AURORA) || defined(TEST_GALERA) || defined(TEST_GROUPREP)
 						free_users=1;
 						break;
@@ -7074,7 +8298,7 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 					proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session=%p , DS=%p . User '%s' has exceeded the 'max_user_connections' resource (current value: %d)\n", this, client_myds, client_myds->myconn->userinfo->username, used_users);
 					char *a=(char *)"User '%s' has exceeded the 'max_user_connections' resource (current value: %d)";
 					char *b=(char *)malloc(strlen(a)+strlen(client_myds->myconn->userinfo->username)+16);
-					sprintf(b,a,client_myds->myconn->userinfo->username,used_users);
+					snprintf(b,strlen(a)+strlen(client_myds->myconn->userinfo->username)+16,a,client_myds->myconn->userinfo->username,used_users);
 					GloMyLogger->log_audit_entry(PROXYSQL_MYSQL_AUTH_ERR, this, NULL, b);
 					client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,2,1226,(char *)"42000", b, true);
 					proxy_warning("User '%s' has exceeded the 'max_user_connections' resource (current value: %d)\n",client_myds->myconn->userinfo->username,used_users);
@@ -7142,7 +8366,7 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 					} else {
 						char *a=(char *)"User '%s' can only connect locally";
 						char *b=(char *)malloc(strlen(a)+strlen(client_myds->myconn->userinfo->username));
-						sprintf(b,a,client_myds->myconn->userinfo->username);
+						snprintf(b,strlen(a)+strlen(client_myds->myconn->userinfo->username),a,client_myds->myconn->userinfo->username);
 						GloMyLogger->log_audit_entry(PROXYSQL_MYSQL_AUTH_ERR, this, NULL, b);
 						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL, _pid, 1040,(char *)"42000", b, true);
 						free(b);
@@ -7159,8 +8383,18 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 					// connection, but as a consequence of a 'COM_USER_CHANGE' which
 					// requires an 'Auth Switch'. Thus, we impose a 'pid' of '3' for the
 					// response 'OK' packet. See #3504 for more context.
-					if (change_user_auth_switch) {
+					// A 'caching_sha2_password' switch (#4618, v3.1+) exchanges a variable
+					// number of packets before the OK (fast auth, full auth over TLS or RSA),
+					// so it follows the client's sequence id like the initial handshake does.
+					const bool switching_user = change_user_auth_switch;
+					if (switching_user) {
+#ifdef PROXYSQL31
+						if (client_myds->switching_auth_sent != AUTH_MYSQL_CACHING_SHA2_PASSWORD) {
+							_pid = 3;
+						}
+#else
 						_pid = 3;
+#endif // PROXYSQL31
 						change_user_auth_switch = 0;
 					}
 					if (use_ssl == true && is_encrypted == false) {
@@ -7169,7 +8403,7 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 
 						char *_a=(char *)"ProxySQL Error: Access denied for user '%s' (using password: %s). SSL is required";
 						char *_s=(char *)malloc(strlen(_a)+strlen(client_myds->myconn->userinfo->username)+32);
-						sprintf(_s, _a, client_myds->myconn->userinfo->username, (client_myds->myconn->userinfo->password ? "YES" : "NO"));
+						snprintf(_s, strlen(_a)+strlen(client_myds->myconn->userinfo->username)+32, _a, client_myds->myconn->userinfo->username, (client_myds->myconn->userinfo->password ? "YES" : "NO"));
 						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL, _pid, 1045,(char *)"28000", _s, true);
 						proxy_error("ProxySQL Error: Access denied for user '%s' (using password: %s). SSL is required\n", client_myds->myconn->userinfo->username, (client_myds->myconn->userinfo->password ? "YES" : "NO"));
 						proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION,8,"Session=%p , DS=%p . Access denied for user '%s' (using password: %s). SSL is required\n", this, client_myds, client_myds->myconn->userinfo->username, (client_myds->myconn->userinfo->password ? "YES" : "NO"));
@@ -7177,6 +8411,18 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 						free(_s);
 						__sync_fetch_and_add(&MyHGM->status.access_denied_wrong_password, 1);
 					} else {
+						if (session_type == PROXYSQL_SESSION_DUCKDB && !switching_user &&
+						    requested_database && *requested_database) {
+							const uint16_t code = embedded::plugin_mysql_select_database(
+								*this, requested_database, strlen(requested_database));
+							if (code) {
+								*wrong_pass = true;
+								send_plugin_mysql_database_error(client_myds, _pid, code);
+								GloMyLogger->log_audit_entry(PROXYSQL_MYSQL_AUTH_ERR, this, NULL);
+								__sync_add_and_fetch(&MyHGM->status.client_connections_aborted, 1);
+								return;
+							}
+						}
 						// we are good!
 						//client_myds->myprot.generate_pkt_OK(true,NULL,NULL, (is_encrypted ? 3 : 2), 0,0,0,0,NULL,false);
 						proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION,8,"Session=%p , DS=%p . STATE_CLIENT_AUTH_OK\n", this, client_myds);
@@ -7184,7 +8430,18 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 						client_myds->myprot.generate_pkt_OK(true, NULL, NULL, _pid, 0, 0, 2, 0, NULL);
 						handshake_err = false;
 						status=WAITING_CLIENT_DATA;
+						// STATE_CLIENT_AUTH_OK makes the output path enable compression and move
+						// to STATE_SLEEP once the OK is flushed -- but only on a connection that
+						// is not compressed yet. After a COM_CHANGE_USER 'Auth Switch' the
+						// connection already went through that at login, and a compressed one
+						// would stay in STATE_CLIENT_AUTH_OK and reject the next command as an
+						// unexpected packet. Go straight to STATE_SLEEP, like the COM_CHANGE_USER
+						// path that needs no switch does. v3.1+ only; Stable keeps the old state.
+#ifdef PROXYSQL31
+						client_myds->DSS = switching_user ? STATE_SLEEP : STATE_CLIENT_AUTH_OK;
+#else
 						client_myds->DSS=STATE_CLIENT_AUTH_OK;
+#endif // PROXYSQL31
 					}
 				}
 			}
@@ -7280,7 +8537,10 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Got COM_INIT_DB packet\n");
 	if (session_type == PROXYSQL_SESSION_MYSQL) {
 		__sync_fetch_and_add(&MyHGM->status.frontend_init_db, 1);
-		client_myds->myconn->userinfo->set_schemaname((char *)pkt->ptr+sizeof(mysql_hdr)+1,pkt->size-sizeof(mysql_hdr)-1);
+		client_myds->myconn->user_variable_database_charset_explicit = false;
+		const char* charset = mysql_variables.client_get_value(this, SQL_CHARACTER_SET_CLIENT);
+		client_myds->myconn->userinfo->set_schemaname((char *)pkt->ptr+sizeof(mysql_hdr)+1,
+			pkt->size-sizeof(mysql_hdr)-1, charset && *charset ? strtoul(charset, nullptr, 10) : default_charset);
 		l_free(pkt->size,pkt->ptr);
 		client_myds->setDSS_STATE_QUERY_SENT_NET();
 		unsigned int nTrx=NumActiveTransactions();
@@ -7290,6 +8550,23 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		GloMyLogger->log_audit_entry(PROXYSQL_MYSQL_INITDB, this, NULL);
 		client_myds->DSS=STATE_SLEEP;
 	} else {
+		constexpr size_t payload_offset = sizeof(mysql_hdr) + 1;
+		if (session_type == PROXYSQL_SESSION_DUCKDB && pkt->size >= payload_offset) {
+			const auto* database = static_cast<const char*>(pkt->ptr) + payload_offset;
+			const uint16_t code = embedded::plugin_mysql_select_database(
+				*this, database, pkt->size - payload_offset);
+			if (code) {
+				l_free(pkt->size, pkt->ptr);
+				send_plugin_mysql_database_error(client_myds, 1, code);
+				return;
+			}
+		}
+		if (session_type == PROXYSQL_SESSION_DUCKDB && client_myds && client_myds->myconn &&
+		    client_myds->myconn->userinfo && pkt->size > payload_offset) {
+			const char* charset = mysql_variables.client_get_value(this, SQL_CHARACTER_SET_CLIENT);
+			client_myds->myconn->userinfo->set_schemaname((char *)pkt->ptr+sizeof(mysql_hdr)+1,
+				pkt->size-sizeof(mysql_hdr)-1, charset && *charset ? strtoul(charset, nullptr, 10) : default_charset);
+		}
 		l_free(pkt->size,pkt->ptr);
 		client_myds->setDSS_STATE_QUERY_SENT_NET();
 		unsigned int nTrx=NumActiveTransactions();
@@ -7312,7 +8589,10 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		string errmsg = "";
 		string schemaname = parser.parse_USE_query(errmsg);
 		if (schemaname != "") {
-			client_myds->myconn->userinfo->set_schemaname((char *)schemaname.c_str(),schemaname.length());
+			client_myds->myconn->user_variable_database_charset_explicit = false;
+			const char* charset = mysql_variables.client_get_value(this, SQL_CHARACTER_SET_CLIENT);
+			client_myds->myconn->userinfo->set_schemaname((char *)schemaname.c_str(), schemaname.length(),
+				charset && *charset ? strtoul(charset, nullptr, 10) : default_charset);
 			if (mirror==false) {
 				RequestEnd(NULL);
 			}
@@ -7386,6 +8666,29 @@ void MySQL_Session::handler_WCD_SS_MCQ_qpo_QueryRewrite(PtrSize_t *pkt) {
 }
 
 /**
+ * @brief Complete the current request and release the client packet exactly once.
+ *
+ * For COM_STMT_EXECUTE, MySQL_Protocol::get_binds_from_pkt() stores the client
+ * packet in stmt_meta->pkt, and RequestEnd() -> Query_Info::end() frees it
+ * (fix for bug #796). Calling l_free() on the same packet afterwards is a
+ * double-free that silently corrupts the heap (#5639, #6233). Capture the
+ * ownership before RequestEnd(), which resets CurrentQuery.stmt_meta, and only
+ * free the packet here when stmt_meta does not own it.
+ *
+ * @param[in,out] pkt The client packet being answered without a backend.
+ * @param myerrno Error code forwarded to RequestEnd().
+ * @param errmsg Error message forwarded to RequestEnd().
+ */
+void MySQL_Session::RequestEnd_and_free_pkt(PtrSize_t *pkt, const unsigned int myerrno, const char *errmsg) {
+	const bool stmt_meta_owns_pkt =
+		(CurrentQuery.stmt_meta != NULL && CurrentQuery.stmt_meta->pkt == pkt->ptr);
+	RequestEnd(NULL, myerrno, errmsg);
+	if (!stmt_meta_owns_pkt) {
+		l_free(pkt->size,pkt->ptr);
+	}
+}
+
+/**
  * @brief Handle the generation and sending of an OK message packet in response to a successful query execution.
  *
  * This (formely inline) function is responsible for setting up and sending an OK message packet to the client in response
@@ -7401,8 +8704,7 @@ void MySQL_Session::handler_WCD_SS_MCQ_qpo_OK_msg(PtrSize_t *pkt) {
 	uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
 	if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
 	client_myds->myprot.generate_pkt_OK(true,NULL,NULL,client_myds->pkt_sid+1,0,0,setStatus,0,qpo->OK_msg);
-	RequestEnd(NULL, 0);
-	l_free(pkt->size,pkt->ptr);
+	RequestEnd_and_free_pkt(pkt, 0);
 }
 
 /**
@@ -7418,8 +8720,7 @@ void MySQL_Session::handler_WCD_SS_MCQ_qpo_error_msg(PtrSize_t *pkt) {
 	client_myds->DSS=STATE_QUERY_SENT_NET;
 	client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,client_myds->pkt_sid+1,1148,(char *)"42000",qpo->error_msg);
 	MyHGM->add_mysql_errors(current_hostgroup, (char *)"", 0, client_myds->myconn->userinfo->username, (client_myds->addr.addr ? client_myds->addr.addr : (char *)"unknown" ), client_myds->myconn->userinfo->schemaname, 1148, (char *)qpo->error_msg);
-	RequestEnd(NULL, 1148, qpo->error_msg);
-	l_free(pkt->size,pkt->ptr);
+	RequestEnd_and_free_pkt(pkt, 1148, qpo->error_msg);
 }
 
 /**
@@ -7438,18 +8739,7 @@ void MySQL_Session::handler_WCD_SS_MCQ_qpo_LargePacket(PtrSize_t *pkt) {
 	string errmsg = "Got a packet bigger than 'max_allowed_packet' bytes";
 	client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,client_myds->pkt_sid+1,1153,(char *)"08S01", errmsg.c_str(), true);
 	MyHGM->add_mysql_errors(current_hostgroup, (char *)"", 0, client_myds->myconn->userinfo->username, (client_myds->addr.addr ? client_myds->addr.addr : (char *)"unknown" ), client_myds->myconn->userinfo->schemaname, 1153, (char *)errmsg.c_str());
-	// Issue #5639: when called from the COM_STMT_EXECUTE path,
-	// MySQL_Protocol::get_binds_from_pkt() has set stmt_meta->pkt to alias
-	// pkt->ptr. RequestEnd() -> Query_Info::end() then free()s stmt_meta->pkt
-	// (the fix for bug #796), so the l_free() below would be a double-free of
-	// the same buffer. Capture the alias before RequestEnd() (which may reset
-	// stmt_meta) and skip the second free when the alias was present.
-	const bool stmt_meta_owns_pkt =
-		(CurrentQuery.stmt_meta != NULL && CurrentQuery.stmt_meta->pkt == pkt->ptr);
-	RequestEnd(NULL, 1153, errmsg.c_str());
-	if (!stmt_meta_owns_pkt) {
-		l_free(pkt->size,pkt->ptr);
-	}
+	RequestEnd_and_free_pkt(pkt, 1153, errmsg.c_str());
 }
 
 bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_QUERY_qpo(PtrSize_t *pkt, bool *lock_hostgroup, ps_type prepare_stmt_type) {
@@ -7464,8 +8754,15 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		tracking for MySQL 5.7+
 */
 	bool exit_after_SetParse = true;
-	unsigned char command_type=*((unsigned char *)pkt->ptr+sizeof(mysql_hdr));
+#ifdef PROXYSQL31
+	std::optional<UserVariableSetAnalysis> local_variable_set;
+	MySQL_User_Variable_State staged_user_variables;
+	MySQL_Session_Set_Plan staged_session_variables;
+#endif
+#ifndef PROXYSQL31
 	pending_user_variable_set.reset();
+#endif
+	unsigned char command_type=*((unsigned char *)pkt->ptr+sizeof(mysql_hdr));
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;
 	current_query_user_variable_context_change = false;
@@ -7578,15 +8875,82 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	if (accepts_new_udv_assignments && raw_query_has_at) {
 		UserVariableSetAnalysis analysis = parsersql_analyze_user_variable_set_mysql(
 			raw_query, CurrentQuery.QueryLength);
+#ifdef PROXYSQL31
+		UserVariableLiteralContext context;
+		if (analysis.status == UserVariableSetStatus::SUPPORTED) {
+			auto charset_number = [&](int idx, uint32_t fallback) {
+				const char* value = mysql_variables.client_get_value(this, idx);
+				return value && *value ? static_cast<uint32_t>(strtoul(value, nullptr, 10)) : fallback;
+			};
+			const uint32_t charset = charset_number(SQL_CHARACTER_SET, 33);
+			const char* sql_mode = mysql_variables.client_get_value(this, SQL_SQL_MODE);
+			bool ansi_quotes = false;
+			if (sql_mode) {
+				for (auto mode : split_string(sql_mode, ',')) {
+					const auto begin = mode.find_first_not_of(" \t\r\n");
+					if (begin == std::string::npos) continue;
+					mode = mode.substr(begin, mode.find_last_not_of(" \t\r\n") - begin + 1);
+					for (const char* alias : {"ANSI_QUOTES", "ANSI", "DB2", "MAXDB", "MSSQL", "ORACLE", "POSTGRESQL"}) {
+						if (!strcasecmp(mode.c_str(), alias)) ansi_quotes = true;
+					}
+				}
+			}
+			context = {
+				charset_number(SQL_CHARACTER_SET_CLIENT, charset),
+				charset_number(SQL_COLLATION_CONNECTION,
+					charset_number(SQL_CHARACTER_SET_CONNECTION, charset)),
+				client_myds->myconn->options.no_backslash_escapes, ansi_quotes
+			};
+			const char* character_action = mysql_variables.client_get_value(this, SQL_CHARACTER_ACTION);
+			if (character_action && !strcmp(character_action, "2") &&
+				mysql_variables.client_get_hash(this, SQL_COLLATION_CONNECTION) == 0) {
+				context.connection_collation = 0;
+				context.resolve_database_collation = true;
+				context.database_charset = client_myds->myconn->user_variable_charset_database_charset;
+				context.database_schema_charset = client_myds->myconn->user_variable_charset_schema_charset;
+				context.database_schema = client_myds->myconn->user_variable_charset_schema;
+			}
+			for (auto& assignment : analysis.assignments) {
+				if (assignment.kind == UserVariableLiteralKind::STRING) assignment.context = context;
+				if (!mysql_user_variable_literal_is_replayable(assignment)) {
+					analysis.status = UserVariableSetStatus::UNSUPPORTED;
+					break;
+				}
+			}
+		}
+		if (analysis.status == UserVariableSetStatus::SUPPORTED) {
+			for (const auto& assignment : analysis.session_assignments) {
+				std::string value = assignment.value;
+				if (assignment.quoted_string) {
+					value.clear();
+					if (!mysql_decode_set_string(assignment.value, context, value)) {
+						analysis.status = UserVariableSetStatus::UNSUPPORTED;
+						break;
+					}
+				}
+				if (!mysql_variables.stage_set_variable(assignment.name, value,
+					staged_session_variables)) {
+					analysis.status = UserVariableSetStatus::UNSUPPORTED;
+					break;
+				}
+			}
+		}
+#endif
 		if (analysis.is_set_statement) {
 			switch (analysis.status) {
 			case UserVariableSetStatus::SUPPORTED: {
-				MySQL_User_Variable_State staged;
+#ifndef PROXYSQL31
+				MySQL_User_Variable_State staged_user_variables;
+#endif
 				const MySQL_User_Variable_Apply_Result apply_result =
-					client_myds->myconn->user_variables.stage(analysis.assignments, staged);
+					client_myds->myconn->user_variables.stage(analysis.assignments, staged_user_variables);
 				if (mysql_user_variable_set_uses_qpo_epilogue(
 					analysis.status, apply_result)) {
+#ifdef PROXYSQL31
+					local_variable_set = std::move(analysis);
+#else
 					pending_user_variable_set = std::move(analysis);
+#endif
 					current_query_user_variable_safe = true;
 					goto __exit_set_destination_hostgroup;
 				}
@@ -7617,6 +8981,8 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		}
 	}
 
+
+#ifndef PROXYSQL31
 	if (plain_text_com_query && client_myds && client_myds->myconn &&
 		client_myds->myconn->user_variables.size() != 0 &&
 		parsersql_set_changes_user_variable_replay_context_mysql(
@@ -7629,12 +8995,17 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		return false;
 	}
 
+#endif
 	const UserVariableQueryDecision user_variable_decision =
 		mysql_user_variable_raw_query_disposition(
 			raw_query, CurrentQuery.QueryLength,
 			must_classify_and_sync_user_variables(),
 			plain_text_com_query,
+#ifdef PROXYSQL31
+			local_variable_set.has_value(),
+#else
 			pending_user_variable_set.has_value(),
+#endif
 			digest_available);
 	if (user_variable_decision.disposition == UserVariableQueryDisposition::SAFE) {
 		current_query_user_variable_safe =
@@ -7696,8 +9067,8 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			}
 			int rc;
 			string nq=string((char *)CurrentQuery.QueryPointer,CurrentQuery.QueryLength);
-			RE2::GlobalReplace(&nq,(char *)"^/\\*!\\d\\d\\d\\d\\d SET(.*)\\*/",(char *)"SET\\1");
-			RE2::GlobalReplace(&nq,(char *)"(?U)/\\*.*\\*/",(char *)"");
+			RE2::GlobalReplace(&nq,re_versioned_set_comment,"SET\\1");
+			RE2::GlobalReplace(&nq,re_inline_comment,"");
 			// remove trailing space and semicolon if present. See issue#4380
 			size_t pos = nq.find_last_not_of(" ;");
 			if (pos != nq.npos) {
@@ -7717,7 +9088,8 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			// the client formatted the query. See issue #5686 follow-up and
 			// the customer report on PR #5708.
 			if (strncasecmp(dig, (char *)"SET STATEMENT ", 14) == 0 && strcasestr(dig, (char *)" FOR ")) {
-				return false;
+				// Forward without tracking a session SET, but still apply query-rule routing.
+				goto __exit_set_destination_hostgroup;
 			}
 			if (
 				(
@@ -7739,7 +9111,13 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					set = thread->thr_SetParser->parse1v2(); // use algorithm v2
 				} else if (mysql_thread___set_parser_algorithm == 3
 				|| mysql_thread___query_processor_parser == 1) {
-					set = parsersql_parse_set_mysql(nq);
+					set = parsersql_parse_set_mysql(nq, true);
+					if (set.empty()) {
+						// Forward the whole statement before touching tracked state:
+						// GLOBAL/PERSIST targets must not become session assignments.
+						unable_to_parse_set_statement(lock_hostgroup);
+						return false;
+					}
 				} else {
 					assert(0);
 				}
@@ -7770,16 +9148,8 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					auto values = std::begin(it->second);
 					if (var == "sql_mode") {
 						std::string value1 = *values;
-						if (strcasestr(value1.c_str(),"NO_BACKSLASH_ESCAPES") != NULL) {
-							// client is setting NO_BACKSLASH_ESCAPES in sql_mode
-							// Because we will reply with an OK packet without
-							// first setting sql_mode to the backend (this is
-							// by design) we need to set no_backslash_escapes
-							// in the client connection
-							if (client_myds && client_myds->myconn) { // some extra sanity check
-								client_myds->myconn->set_no_backslash_escapes(true);
-							}
-						}
+						client_myds->myconn->set_no_backslash_escapes(
+							strcasestr(value1.c_str(), "NO_BACKSLASH_ESCAPES") != nullptr);
 						if (
 							( strcasecmp(value1.c_str(),(char *)"CONCAT") == 0 )
 							||
@@ -8119,11 +9489,11 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 							if (value2.length()) {
 								m=(char *)"Unknown character set '%s' or collation '%s'";
 								errmsg=(char *)malloc(value1.length() + value2.length() + strlen(m));
-								sprintf(errmsg,m,value1.c_str(), value2.c_str());
+								snprintf(errmsg,value1.length() + value2.length() + strlen(m),m,value1.c_str(), value2.c_str());
 							} else {
 								m=(char *)"Unknown character set: '%s'";
 								errmsg=(char *)malloc(value1.length()+strlen(m));
-								sprintf(errmsg,m,value1.c_str());
+								snprintf(errmsg,value1.length()+strlen(m),m,value1.c_str());
 							}
 							client_myds->DSS=STATE_QUERY_SENT_NET;
 							client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,1115,(char *)"42000",errmsg, true);
@@ -8266,19 +9636,13 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 
 					string nq1 = string(query_no_space);
 					free(query_no_space);
-					RE2::GlobalReplace(&nq1,(char *)"SESSION.",(char *)"");
-					RE2::GlobalReplace(&nq1,(char *)"SESSION ",(char *)"");
-					RE2::GlobalReplace(&nq1,(char *)"session.",(char *)"");
-					RE2::GlobalReplace(&nq1,(char *)"session ",(char *)"");
+					RE2::GlobalReplace(&nq1,re_session_dot_upper,"");
+					RE2::GlobalReplace(&nq1,re_session_space_upper,"");
+					RE2::GlobalReplace(&nq1,re_session_dot_lower,"");
+					RE2::GlobalReplace(&nq1,re_session_space_lower,"");
 					//fprintf(stderr,"%s\n",nq1.c_str());
-					re2::RE2::Options *opt2=new re2::RE2::Options(RE2::Quiet);
-					opt2->set_case_sensitive(false);
-					char *pattern=(char *)"^SET @@SQL_MODE *(?:|:)= *(?:'||\")(.*)(?:'||\") *, *@@sql_auto_is_null *(?:|:)= *(?:(?:\\w|\\d)*) *, @@wait_timeout *(?:|:)= *(?:\\d*)$";
-					re2::RE2 *re=new RE2(pattern, *opt2);
 					string s1;
-					rc=RE2::FullMatch(nq1, *re, &s1);
-					delete re;
-					delete opt2;
+					rc=RE2::FullMatch(nq1, re_issue_1373_sql_mode, &s1);
 					if (rc) {
 						uint32_t sql_mode_int=SpookyHash::Hash32(s1.c_str(),s1.length(),10);
 						if (mysql_variables.client_get_hash(this, SQL_SQL_MODE) != sql_mode_int) {
@@ -8347,6 +9711,24 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			} else if (match_regexes && match_regexes[2]->match(dig)) {
 				MySQL_Set_Stmt_Parser parser(nq);
 				std::map<std::string, std::vector<std::string>> set = parser.parse2();
+				if (set.empty()) {
+					// The digest matched but the query was not fully parsed: forward it
+					// rather than acknowledge a statement that nothing applied (#6420).
+					unable_to_parse_set_statement(lock_hostgroup);
+					return false;
+				}
+
+				// Reject locally before changing either next-transaction characteristic (#6612).
+				if (set.begin()->first[0] == ':' && nTrx != 0 && command_type == _MYSQL_COM_QUERY &&
+					prepare_stmt_type == ps_type_not_set) {
+					client_myds->DSS = STATE_QUERY_SENT_NET;
+					client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, 1,
+						ER_CANT_CHANGE_TX_CHARACTERISTICS, "25001",
+						"Transaction characteristics can't be changed while a transaction is in progress");
+					RequestEnd(nullptr, ER_CANT_CHANGE_TX_CHARACTERISTICS);
+					l_free(pkt->size, pkt->ptr);
+					return true;
+				}
 
 				for(auto it = std::begin(set); it != std::end(set); ++it) {
 
@@ -8425,7 +9807,7 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					char *errmsg = NULL;
 					m=(char *)"Unknown character set: '%s'";
 					errmsg=(char *)malloc(charset.length()+strlen(m));
-					sprintf(errmsg,m,charset.c_str());
+					snprintf(errmsg,charset.length()+strlen(m),m,charset.c_str());
 					client_myds->DSS=STATE_QUERY_SENT_NET;
 					client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,1115,(char *)"42000",errmsg, true);
 					client_myds->DSS=STATE_SLEEP;
@@ -8461,7 +9843,7 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 
 	// handle case #1797
 	// handle case #2564
-       if ((pkt->size==SELECT_CONNECTION_ID_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_CONNECTION_ID,(char *)pkt->ptr+5,pkt->size-5)==0)) {
+       if (pkt->size==SELECT_CONNECTION_ID_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_CONNECTION_ID,(char *)pkt->ptr+5,pkt->size-5)==0) {
 		char buf[32];
 		char buf2[32];
 		snprintf(buf, sizeof(buf), "%u", thread_session_id);
@@ -8688,6 +10070,10 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			return true;
 		}
 	//}
+	// A query-cache hit is served even when the rule also sets
+	// gtid_from_hostgroup, min_gtid or max_lag_ms: by design, a rule with
+	// cache_ttl opts into cached (possibly stale) results, and the causal-read
+	// constraint only applies to queries that reach a backend. Not a bug.
 	if (qpo->cache_ttl>0 && ((prepare_stmt_type & ps_type_prepare_stmt) == 0)) {
 		bool deprecate_eof_active = client_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
 		uint32_t resbuf=0;
@@ -8725,6 +10111,7 @@ __exit_set_destination_hostgroup:
 			current_hostgroup=qpo->destination_hostgroup;
 		}
 	}
+	route_unusable_tracked_gtid_to_writer();
 
 	if (mysql_thread___set_query_lock_on_hostgroup == 1) { // algorithm introduced in 2.0.6
 		if (locked_on_hostgroup >= 0) {
@@ -8734,12 +10121,57 @@ __exit_set_destination_hostgroup:
 				snprintf(buf, sizeof(buf), "ProxySQL Error: connection is locked to hostgroup %d but trying to reach hostgroup %d", locked_on_hostgroup, current_hostgroup);
 				client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,client_myds->pkt_sid+1,9006,(char *)"Y0000",buf);
 				thread->status_variables.stvar[st_var_hostgroup_locked_queries]++;
-				RequestEnd(NULL, 9006, buf);
-				l_free(pkt->size,pkt->ptr);
+				RequestEnd_and_free_pkt(pkt, 9006, buf);
 				return true;
 			}
 		}
 	}
+#ifdef PROXYSQL31
+	if (local_variable_set) {
+		bool prior_autocommit = autocommit;
+		bool implicit_commit = false;
+		for (bool value : staged_session_variables.autocommit) {
+			implicit_commit |= !prior_autocommit && value;
+			prior_autocommit = value;
+		}
+		const int commit_hostgroup = implicit_commit && NumActiveTransactions(true)
+			? FindOneActiveTransaction(true) : -1;
+		if (!staged_session_variables.autocommit.empty()) {
+			__sync_fetch_and_add(&MyHGM->status.autocommit_cnt, 1);
+			if (commit_hostgroup < 0) __sync_fetch_and_add(&MyHGM->status.autocommit_cnt_filtered, 1);
+		}
+		if (commit_hostgroup >= 0) {
+			pending_tracked_set.emplace(PendingTrackedSet{
+				std::move(staged_session_variables), std::move(staged_user_variables),
+				local_variable_set->assignments.size()});
+			// Preserve SET autocommit's immediate transaction effect without
+			// forwarding the mixed statement or synchronizing its variables.
+			current_hostgroup = commit_hostgroup;
+			mybe = find_or_create_backend(commit_hostgroup);
+			assert(mybe->server_myds->myconn);
+			mybe->server_myds->mysql_real_query.init(pkt); // owns packet until RequestEnd
+			client_myds->DSS = STATE_QUERY_SENT_NET;
+			committing_tracked_set = true;
+			previous_status.push(WAITING_CLIENT_DATA);
+			status = CHANGING_AUTOCOMMIT;
+			return true;
+		}
+		mysql_variables.apply_set_plan(this, staged_session_variables);
+		client_myds->myconn->user_variables = std::move(staged_user_variables);
+		user_variable_tracking_latched = true;
+		thread->status_variables.stvar[st_var_user_variable_assignments_tracked] +=
+			local_variable_set->assignments.size();
+		// Only frontend desired state changes; normal pre-query synchronization
+		// materializes it later.
+		client_myds->DSS = STATE_QUERY_SENT_NET;
+		uint16_t set_status = NumActiveTransactions() ? SERVER_STATUS_IN_TRANS : 0;
+		if (autocommit) set_status |= SERVER_STATUS_AUTOCOMMIT;
+		client_myds->myprot.generate_pkt_OK(true, NULL, NULL, 1, 0, 0, set_status, 0, NULL);
+		RequestEnd(NULL);
+		l_free(pkt->size, pkt->ptr);
+		return true;
+	}
+#endif
 	return false;
 }
 
@@ -8811,8 +10243,10 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	gtid_hid=-1;
 	proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Got COM_CHANGE_USER packet\n");
 	//if (session_type == PROXYSQL_SESSION_MYSQL) {
-	if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE) {
+	if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE ||
+	    session_type == PROXYSQL_SESSION_DUCKDB) {
 		reset();
+		if (!healthy) { l_free(pkt->size, pkt->ptr); return; }
 		init();
 		if (client_authenticated) {
 			if (use_ldap_auth == false) {
@@ -8898,13 +10332,15 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_RESET_CONNECTION(PtrSize_t *pkt) {
 	proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Got MYSQL_COM_RESET_CONNECTION packet\n");
 
-	if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE) {
+	if (session_type == PROXYSQL_SESSION_MYSQL || session_type == PROXYSQL_SESSION_SQLITE ||
+	    session_type == PROXYSQL_SESSION_DUCKDB) {
 		// Backup the current relevant session values
 		int default_hostgroup = this->default_hostgroup;
 		bool transaction_persistent = this->transaction_persistent;
 
 		// Re-initialize the session
 		reset();
+		if (!healthy) { l_free(pkt->size, pkt->ptr); return; }
 		init();
 
 		// Recover the relevant session values
@@ -8942,14 +10378,80 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	}
 }
 
+bool MySQL_Session::route_unusable_tracked_gtid_to_writer() {
+	// Same gating as the GTID constraint in get_connection(): only a
+	// 'gtid_from_hostgroup' rule whose tracked value would be enforced there.
+	if (qpo == nullptr || qpo->min_gtid != nullptr || qpo->gtid_from_hostgroup < 0) return false;
+	if (session_fast_forward != SESSION_FORWARD_TYPE_NONE || qpo->create_new_conn) return false;
+	// A transaction-persistent or locked hostgroup cannot change; the
+	// constraint is then handled fail-closed in get_connection().
+	if (transaction_persistent_hostgroup != -1 || locked_on_hostgroup >= 0) return false;
+	if (current_hostgroup == qpo->gtid_from_hostgroup) return false;
+	MySQL_Backend* gtid_from_backend = find_backend(qpo->gtid_from_hostgroup);
+	if (gtid_from_backend == nullptr || gtid_from_backend->gtid_uuid[0] == '\0') return false;
+	char uuid[64];
+	uint64_t trxid = 0;
+	if (parse_gtid_set_for_routing(gtid_from_backend->gtid_uuid, uuid, sizeof(uuid), &trxid)) return false;
+	// The server the value came from has every committed transaction by
+	// definition. Routing here, rather than switching the backend in
+	// get_connection(), keeps the query attached to the backend that serves
+	// it and honours a connection already attached to the writer.
+	// The caller selects 'mybe' from current_hostgroup after this returns
+	// (find_or_create_backend), so get_connection() recognizes this case
+	// from mybe->hostgroup_id. Repeating find_backend() and the set parse
+	// there is intentional: it only happens for gtid_from_hostgroup rules,
+	// and get_connection() must also handle the cases not rerouted here.
+	current_hostgroup = qpo->gtid_from_hostgroup;
+	return true;
+}
+
 void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED__get_connection() {
 		// Get a MySQL Connection
+#ifdef PROXYSQL40
+		const char *backend_username =
+			client_myds != nullptr && client_myds->myconn != nullptr &&
+			client_myds->myconn->userinfo != nullptr
+				? client_myds->myconn->userinfo->username : nullptr;
+		const MySQLBackendAuthPolicy& backend_auth_policy = backend_auth_policy_for(backend_username);
+		const MySQLBackendAuthType backend_auth_type = backend_auth_policy.type;
+		const bool force_fresh_iam_connection =
+			backend_auth_type == MySQLBackendAuthType::AWS_IAM &&
+			aws_iam_fresh_token_retry_attempted;
+		// Only a backend row whose 'backend_auth' is malformed is INVALID: a
+		// missing row is PASSWORD (issue #6413). It is not an AWS IAM failure.
+		if (backend_auth_type == MySQLBackendAuthType::INVALID) {
+			fail_invalid_backend_auth_policy(mybe != nullptr ? mybe->server_myds : nullptr,
+				backend_auth_policy.database_user.c_str(), backend_auth_policy.failure_code.c_str());
+			return;
+		}
+#else
+		// AWS IAM backend authentication is a v4.0 feature: v3.0/v3.1 always
+		// connect with a password, and the IAM terms below fold away.
+		constexpr MySQLBackendAuthType backend_auth_type = MySQLBackendAuthType::PASSWORD;
+		constexpr bool force_fresh_iam_connection = false;
+#endif // PROXYSQL40
+
+#ifdef PROXYSQL31
+        const auto acquire_mode = pool_acquire_mode;
+        // Complex acquisition policies retain the ordinary recovery path.
+        // In particular, never reinterpret an IAM/fresh/causal-read request
+        // as an unconstrained established-connection checkout.
+        if (acquire_mode == Pool_Acquire_Mode::EstablishedOnly &&
+            (backend_auth_type != MySQLBackendAuthType::PASSWORD || force_fresh_iam_connection ||
+             session_fast_forward || qpo->create_new_conn || qpo->min_gtid ||
+             qpo->gtid_from_hostgroup >= 0 || qpo->max_lag_ms >= 0)) {
+            established_checkout_unavailable = true;
+            return;
+        }
+#endif
 
 		MySQL_Connection *mc=NULL;
 		MySQL_Backend * _gtid_from_backend = NULL;
 		char uuid[64];
 		char * gtid_uuid=NULL;
 		uint64_t trxid = 0;
+		// Set when an unusable tracked GTID is read from its source hostgroup.
+		bool gtid_writer_fallback = false;
 		unsigned long long now_us = 0;
 		if (qpo->max_lag_ms >= 0) {
 			if (qpo->max_lag_ms > 360000) { // this is an absolute time, we convert it to relative
@@ -8963,7 +10465,9 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				}
 			}
 		}
-		if (session_fast_forward == SESSION_FORWARD_TYPE_NONE && qpo->create_new_conn == false) {
+		if (!force_fresh_iam_connection &&
+			session_fast_forward == SESSION_FORWARD_TYPE_NONE &&
+			qpo->create_new_conn == false) {
 			if (qpo->min_gtid) {
 				gtid_uuid = qpo->min_gtid;
 				with_gtid = true;
@@ -8977,32 +10481,78 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				}
 			}
 
-			char *sep_pos = NULL;
-			if (gtid_uuid != NULL) {
-				sep_pos = index(gtid_uuid,':');
-				if (sep_pos == NULL) {
-					gtid_uuid = NULL; // gtid is invalid
+			if (gtid_uuid != NULL && !parse_gtid_set_for_routing(gtid_uuid, uuid, sizeof(uuid), &trxid)) {
+				// A tracked OWN_GTID value is a GTID SET ('uuid:582-584',
+				// 'uuid:636:638'), not a single GTID; tagged GTIDs and
+				// multi-UUID values cannot be honoured at all. Failure must
+				// drop the QUERY from the readers, not the constraint:
+				// silently unconstrained selection serves stale reads while
+				// the query is still counted as GTID-consistent (issue
+				// #6415). Two fail-closed outcomes:
+				//   - with gtid_from_hostgroup, the server the tracked value
+				//     came from has every committed transaction by
+				//     definition: route_unusable_tracked_gtid_to_writer()
+				//     already routed the query to that hostgroup while the
+				//     destination was chosen, exactly as a rule with
+				//     destination_hostgroup=writer would. Read it there
+				//     without a constraint;
+				//   - otherwise (min_gtid-only rules, or a hostgroup locked
+				//     by a transaction or SET), no reachable hostgroup is
+				//     known to have the value: keep a predicate no server
+				//     can satisfy, so the query waits in the same
+				//     "Waiting for replication" state a genuinely lagging
+				//     constraint produces instead of serving stale data.
+				// Both clear with_gtid so the causal-read stats are not
+				// inflated, and log rate-limited so admins can see why a
+				// deployment stopped using its readers.
+				const bool routed_to_gtid_source = qpo->gtid_from_hostgroup >= 0 &&
+					mybe->hostgroup_id == qpo->gtid_from_hostgroup;
+				static std::atomic<time_t> gtid_invalid_warn_ts{0};
+				const time_t gtid_warn_now = thread->curtime / 1000000;
+				// One CAS (not load-then-store) so concurrent sessions that
+				// all reach this warning in the same 10 s window burst only
+				// once: whoever claims the timestamp logs, the others skip.
+				time_t gtid_warn_prev = gtid_invalid_warn_ts.load(std::memory_order_relaxed);
+				if (gtid_warn_now - gtid_warn_prev >= 10 &&
+					gtid_invalid_warn_ts.compare_exchange_strong(gtid_warn_prev,
+						gtid_warn_now, std::memory_order_relaxed)) {
+					proxy_warning(
+						"GTID causal read: tracked value '%s' is not usable for routing (multi-UUID set, tagged GTID, or a value too long to track). %s\n",
+						gtid_uuid,
+						routed_to_gtid_source ?
+							"Routing the query to the writer hostgroup" :
+							"No writer hostgroup available: the read waits on an unsatisfiable constraint"
+					);
+				}
+				with_gtid = false;
+				trxid = 0;
+				if (routed_to_gtid_source) {
+					gtid_uuid = NULL;
+					gtid_writer_fallback = true;
+				} else {
+					// A value that cannot be a normalized UUID (the tracked
+					// ids are 32 hex digits) and a trxid no replica can hold:
+					// gtid_exists() excludes every server, which yields the
+					// standard causal-read wait instead of stale data.
+					uuid[0] = 'z';
+					uuid[1] = '\0';
+					trxid = UINT64_MAX;
+					gtid_uuid = uuid;
 				}
 			}
 
 			if (gtid_uuid != NULL) {
-				int l = sep_pos - gtid_uuid;
-				trxid = strtoull(sep_pos+1, NULL, 10);
-				int m;
-				int n=0;
-				for (m=0; m<l; m++) {
-					if (gtid_uuid[m] != '-') {
-						uuid[n]=gtid_uuid[m];
-						n++;
-					}
-				}
-				uuid[n]='\0';
 #ifndef STRESSTEST_POOL
-				mc=thread->get_MyConn_local(mybe->hostgroup_id, this, uuid, trxid, -1);
+				mc=thread->get_MyConn_local(mybe->hostgroup_id, this, uuid, trxid, -1, backend_auth_type);
 #endif // STRESSTEST_POOL
 			} else {
+				// The causal-read constraint could not be honoured: when
+				// reading from the writer its lag filter must not also
+				// suppress the only server that still provides
+				// read-your-writes.
+				const int fallback_max_lag = gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms;
 #ifndef STRESSTEST_POOL
-				mc=thread->get_MyConn_local(mybe->hostgroup_id, this, NULL, 0, (int)qpo->max_lag_ms);
+				mc=thread->get_MyConn_local(mybe->hostgroup_id, this, NULL, 0, fallback_max_lag, backend_auth_type);
 #endif // STRESSTEST_POOL
 			}
 		}
@@ -9022,11 +10572,52 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 #endif // STRESSTEST_POOL
 
 		if (mc==NULL) {
+#ifdef PROXYSQL31
+            // Local-cache misses can still hide capacity from normal recovery:
+            // cached connections count as used until published. A fresh or
+            // incompatible request must see its hostgroup's capacity without
+            // flushing compatible cached connections for unrelated hostgroups.
+            // Speculation remains read-only with respect to cache publication.
+            if (acquire_mode == Pool_Acquire_Mode::Normal)
+                thread->return_local_connections(mybe->hostgroup_id);
+#endif
 			if (trxid) {
-				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this, (session_fast_forward || qpo->create_new_conn), uuid, trxid, -1);
+#ifdef PROXYSQL31
+				// IAM checkouts may require asynchronous token acquisition or a fresh
+				// connection, so retain their separate waiter FIFO classification.
+				last_pool_ff = (session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
+				last_pool_gtid = true;
+				last_pool_max_lag_ms = -1;
+#endif // PROXYSQL31
+				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
+					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection),
+					uuid, trxid, -1, backend_auth_type
+#ifdef PROXYSQL31
+                    , acquire_mode
+#endif
+                );
 			} else {
-				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this, (session_fast_forward || qpo->create_new_conn), NULL, 0, (int)qpo->max_lag_ms);
+#ifdef PROXYSQL31
+				last_pool_ff = (session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
+				last_pool_gtid = false;
+				last_pool_max_lag_ms = gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms;
+#endif // PROXYSQL31
+				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
+					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection),
+					NULL, 0, gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms, backend_auth_type
+#ifdef PROXYSQL31
+                    , acquire_mode
+#endif
+                );
 			}
+#ifdef PROXYSQL31
+            if (!mc && acquire_mode == Pool_Acquire_Mode::EstablishedOnly) {
+                established_checkout_unavailable = true;
+                return;
+            }
+#endif
 			thread->note_pool_attempt(mc == NULL);
 #ifdef STRESSTEST_POOL
 			if (mc && (loops < NUM_SLOW_LOOPS - 1)) {
@@ -9063,8 +10654,15 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 		if (mc) {
 			mybe->server_myds->attach_connection(mc);
 			thread->status_variables.stvar[st_var_ConnPool_get_conn_success]++;
+#ifdef PROXYSQL31
+			pause_until = 0;
+			thread->leave_waiter(this);
+#endif // PROXYSQL31
 		} else {
 			thread->status_variables.stvar[st_var_ConnPool_get_conn_failure]++;
+#ifdef PROXYSQL31
+			thread->enter_waiter(this, mybe->hostgroup_id);
+#endif // PROXYSQL31
 		}
 		if (qpo->max_lag_ms >= 0) {
 			if (qpo->max_lag_ms <= 360000) { // this is a relative time , we convert it to absolute
@@ -9107,6 +10705,78 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Sess=%p -- MySQL Connection has no FD\n", this);
 		MySQL_Connection *myconn=mybe->server_myds->myconn;
 		myconn->userinfo->set(client_myds->myconn->userinfo);
+#ifdef PROXYSQL40
+		myconn->set_backend_auth_type(backend_auth_policy.type);
+
+		if (backend_auth_policy.type == MySQLBackendAuthType::AWS_IAM) {
+			MySrvC *server = myconn->parent;
+			aws_iam_state_used = true;
+			aws_iam_connection = myconn;
+			std::unique_ptr<MySQLServers_SslParams> ssl_params(
+				MyHGM->get_Server_SSL_Params(
+					server->address, server->port, myconn->userinfo->username));
+			AwsIamConnectionConfigInput input;
+			input.database_user = backend_auth_policy.database_user;
+			input.configured_endpoint = server->address != nullptr ? server->address : "";
+			input.port = server->port;
+			// This thread's copy: a concurrent reload replaces the hostgroup's own.
+			const HostgroupStrings* hg_strings = server->myhgc != nullptr
+				? thread->hostgroup_strings_for(server->myhgc->hid) : nullptr;
+			input.region = hg_strings != nullptr ? hg_strings->aws_iam_region : "";
+			input.use_ssl = server->use_ssl != 0;
+			input.ssl_ca = ssl_params != nullptr
+				? ssl_params->ssl_ca
+				: (mysql_thread___ssl_p2s_ca != nullptr ? mysql_thread___ssl_p2s_ca : "");
+			input.ssl_capath = ssl_params != nullptr
+				? ssl_params->ssl_capath
+				: (mysql_thread___ssl_p2s_capath != nullptr ? mysql_thread___ssl_p2s_capath : "");
+			AwsIamTokenSourceLease lease = acquire_global_aws_iam_token_source();
+			input.support_compiled = lease && lease->support_compiled();
+
+			AwsIamConnectionConfigResult config =
+				validate_mysql_aws_iam_connection(input);
+			aws_iam_token_key = config.key;
+			if (config.status != AwsIamConnectionConfigStatus::OK || !lease) {
+				if (aws_iam_token_key.database_user.empty()) {
+					aws_iam_token_key = {
+						input.configured_endpoint, input.port, input.region,
+						input.database_user };
+				}
+				fail_aws_iam_backend(
+					!lease
+						? "token_source_unavailable" : config.failure_code.c_str());
+				return;
+			}
+
+			aws_iam_deadline_us = thread->curtime + 5000000ULL;
+			aws_iam_waiter_id = thread->register_aws_iam_waiter(this);
+			if (aws_iam_waiter_id == 0) {
+				fail_aws_iam_backend("worker_inbox_unavailable");
+				return;
+			}
+
+			aws_iam_token_source_lease = std::move(lease);
+			// The core invariant is that a connection attached to the backend
+			// stream has a socket. This one has none until the token arrives, so
+			// keep the reservation (it still counts against max_connections) in
+			// the session and leave the backend stream empty while waiting.
+			mybe->server_myds->detach_connection();
+			previous_status.push(CONNECTING_SERVER);
+			set_status(WAITING_AWS_IAM_TOKEN);
+			aws_iam_token_source_lease->record_waiting_session(true);
+			aws_iam_waiting_session_counted = true;
+			unsigned long long wake_deadline = aws_iam_deadline_us;
+			if (mybe->server_myds->max_connect_time != 0 &&
+				mybe->server_myds->max_connect_time < wake_deadline) {
+				wake_deadline = mybe->server_myds->max_connect_time;
+			}
+			pause_until = wake_deadline;
+			aws_iam_request_handle = aws_iam_token_source_lease->request(
+				aws_iam_token_key, aws_iam_waiter_id,
+				thread->aws_iam_completion_sink());
+			return;
+		}
+#endif // PROXYSQL40
 
 		myconn->handler(0);
 		mybe->server_myds->fd=myconn->fd;
@@ -9146,9 +10816,36 @@ void MySQL_Session::MySQL_Stmt_Result_to_MySQL_wire(MYSQL_STMT *stmt, MySQL_Conn
 	if (MyRS) {
 		assert(MyRS->result);
 		MyRS->init_with_stmt(myconn);
+#ifdef PROXYSQL31
+		bool transfer_started = MyRS->transfer_started;
+		unsigned int result_start = client_myds->PSarrayOUT->len;
+#endif
 		bool resultset_completed=MyRS->get_resultset(client_myds->PSarrayOUT);
 		CurrentQuery.rows_sent = MyRS->num_rows;
 		assert(resultset_completed); // the resultset should always be completed if MySQL_Result_to_MySQL_wire is called
+#ifdef PROXYSQL31
+		// Error handling can clear CurrentQuery.mysql_stmt while retaining MyRS.
+		if (CurrentQuery.stmt_cache_valid && stmt && !transfer_started && resultset_completed
+			&& MyRS->resultset_size <= UINT32_MAX && qpo && qpo->cache_ttl > 0
+			&& mysql_stmt_errno(stmt) == 0 && mysql_errno(stmt->mysql) == 0
+			&& !(stmt->mysql->server_status & (SERVER_MORE_RESULTS_EXIST | SERVER_STATUS_IN_TRANS))
+			&& (mysql_warning_count(stmt->mysql) == 0 || mysql_thread___query_cache_handle_warnings == 1)
+			&& (MyRS->num_rows || qpo->cache_empty_result == 1
+				|| (qpo->cache_empty_result == -1 && thread->variables.query_cache_stores_empty_result))) {
+			// Cache the existing binary wire result; never convert rows to text.
+			// Earlier queued responses must not become part of this entry.
+			client_myds->resultset->copy_add(client_myds->PSarrayOUT, result_start, client_myds->PSarrayOUT->len - result_start);
+			client_myds->resultset_length = MyRS->resultset_size;
+			unsigned char *result = client_myds->resultset2buffer(false);
+			while (client_myds->resultset->len) client_myds->resultset->remove_index(client_myds->resultset->len-1, NULL);
+			if (result) GloMyQC->set(client_myds->myconn->userinfo->hash,
+				(const unsigned char *)CurrentQuery.stmt_cache_key, sizeof(CurrentQuery.stmt_cache_key),
+				result, client_myds->resultset_length, thread->curtime/1000, thread->curtime/1000,
+				thread->curtime/1000 + qpo->cache_ttl,
+				client_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF, MyRS->num_rows);
+			client_myds->resultset_length = 0;
+		}
+#endif // PROXYSQL31
 	} else {
 		MYSQL *mysql=stmt->mysql;
 		// no result set
@@ -9183,12 +10880,16 @@ void MySQL_Session::MySQL_Result_to_MySQL_wire(MYSQL *mysql, MySQL_ResultSet *My
 	if (MyRS) {
 		assert(MyRS->result);
 		bool transfer_started=MyRS->transfer_started;
+		unsigned int result_start = client_myds->PSarrayOUT->len;
 		bool resultset_completed=MyRS->get_resultset(client_myds->PSarrayOUT);
 		CurrentQuery.rows_sent = MyRS->num_rows;
 		bool com_field_list=client_myds->com_field_list;
 		assert(resultset_completed); // the resultset should always be completed if MySQL_Result_to_MySQL_wire is called
 		if (transfer_started==false) { // we have all the resultset when MySQL_Result_to_MySQL_wire was called
-			if (qpo && qpo->cache_ttl>0 && com_field_list==false) { // the resultset should be cached
+			// A cache entry holds exactly one result. Responses with several results
+			// (multi-statement or CALL) are never cached, see #6229.
+			if (qpo && qpo->cache_ttl>0 && com_field_list==false
+				&& CurrentQuery.multi_result==false && !(mysql->server_status & SERVER_MORE_RESULTS_EXIST)) { // the resultset should be cached
 				if (mysql_errno(mysql)==0 &&
 					(mysql_warning_count(mysql)==0 ||
 					 mysql_thread___query_cache_handle_warnings==1)) { // no errors
@@ -9215,12 +10916,14 @@ void MySQL_Session::MySQL_Result_to_MySQL_wire(MYSQL *mysql, MySQL_ResultSet *My
 							(thread->variables.query_cache_stores_empty_result || MyRS->num_rows)
 						)
 					) {
-						client_myds->resultset->copy_add(client_myds->PSarrayOUT,0,client_myds->PSarrayOUT->len);
+						// Earlier queued responses must not become part of this entry:
+						// the buffer is sized for this result only.
+						client_myds->resultset->copy_add(client_myds->PSarrayOUT, result_start, client_myds->PSarrayOUT->len - result_start);
 						client_myds->resultset_length=MyRS->resultset_size;
 						unsigned char *aa=client_myds->resultset2buffer(false);
 						while (client_myds->resultset->len) client_myds->resultset->remove_index(client_myds->resultset->len-1,NULL);
 						bool deprecate_eof_active = client_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
-						GloMyQC->set(
+						if (aa) GloMyQC->set(
 							client_myds->myconn->userinfo->hash ,
 							CurrentQuery.QueryPointer,
 							CurrentQuery.QueryLength,
@@ -9287,7 +10990,7 @@ void MySQL_Session::SQLite3_to_MySQL(SQLite3_result *result, char *error, int af
 			setStatus |= (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
 		} else {
 			// this is for SQLite3 Server
-			if (session_type == PROXYSQL_SESSION_SQLITE) {
+			if (session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB) {
 				//if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
 			} else {
 				// for sessions that are not SQLITE . Admin and Clickhouse .
@@ -9347,7 +11050,7 @@ void MySQL_Session::SQLite3_to_MySQL(SQLite3_result *result, char *error, int af
 				if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
 			} else {
 				// this is for SQLite3 Server
-				if (session_type == PROXYSQL_SESSION_SQLITE) {
+				if (session_type == PROXYSQL_SESSION_SQLITE || session_type == PROXYSQL_SESSION_DUCKDB) {
 					//if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
 				} else {
 					// for sessions that are not SQLITE . Admin and Clickhouse .
@@ -9367,6 +11070,9 @@ unsigned long long MySQL_Session::IdleTime() {
 	if (client_myds==0) return 0;
 	if (status!=WAITING_CLIENT_DATA && status!=CONNECTING_CLIENT) return 0;
 	int idx=client_myds->poll_fds_idx;
+	// An off-poll frontend has no poll-based idle timestamp.
+	if (idx < 0 || static_cast<unsigned int>(idx) >= thread->mypolls.len ||
+		thread->mypolls.myds[idx] != client_myds) return 0;
 	unsigned long long last_sent=thread->mypolls.last_sent[idx];
 	unsigned long long last_recv=thread->mypolls.last_recv[idx];
 	unsigned long long last_time=(last_sent > last_recv ? last_sent : last_recv);
@@ -9398,6 +11104,10 @@ void MySQL_Session::LogQuery(MySQL_Data_Stream *myds, const unsigned int myerrno
 }
 
 void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrno, const char * errmsg) {
+#ifndef PROXYSQL31
+	pending_user_variable_set.reset();
+#endif
+
 #ifdef PROXYSQL31
 	hostgroup_pool_wait.finish(thread ? thread->curtime : monotonic_time());
 #endif
@@ -9410,13 +11120,17 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 		qdt = CurrentQuery.stmt_info->digest_text;
 	}
 
-	if (qdt && myds && myds->myconn) {
+	// A tracked mixed SET only sent the implicit autocommit operation. Its
+	// original digest must not update backend flags or overwrite frontend SQL
+	// mode with the backend's still-deferred value.
+	if (qdt && myds && myds->myconn && !committing_tracked_set) {
 		myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe);
 	}
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;
 	current_query_user_variable_context_change = false;
-	pending_user_variable_set.reset();
+	committing_tracked_set = false;
+	pending_tracked_set.reset();
 
 	switch (status) {
 		case PROCESSING_STMT_EXECUTE:
@@ -9435,8 +11149,9 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 	if (myds) {
 		// if there is a mysql connection, clean its status
 		if (myds->myconn) {
+			// 'async_free_result()' also computes the transaction status, before freeing
+			// anything that could clear the connection error
 			myds->myconn->async_free_result();
-			myds->myconn->compute_unknown_transaction_status();
 		}
 		myds->free_mysql_real_query();
 	}
@@ -9510,10 +11225,24 @@ void MySQL_Session::Memory_Stats() {
 		internal+=sizeof(MySQL_Query_Processor_Output);
 	if (client_myds) {
 		internal+=sizeof(MySQL_Data_Stream);
+#ifdef PROXYSQL31
+		// Rings are fixed at creation: 32 KiB input, 1 KiB output unless the
+		// connection is compressed and grew it to 32 KiB. A packet removed from
+		// PSarrayOUT is owned by queueOUT.pkt, whether it is being borrowed as
+		// the send span or copied into the ring; PSarrayOUT->total_size() below
+		// no longer counts it, so account for any packet still owned here.
+		if (client_myds->queueIN.storage)
+			frontend+=client_myds->queueIN.capacity;
+		if (client_myds->queueOUT.storage)
+			frontend+=client_myds->queueOUT.capacity;
+		if (client_myds->queueOUT.pkt.ptr)
+			frontend+=client_myds->queueOUT.pkt.size;
+#else
 		if (client_myds->queueIN.buffer)
 			frontend+=QUEUE_T_DEFAULT_SIZE;
 		if (client_myds->queueOUT.buffer)
 			frontend+=QUEUE_T_DEFAULT_SIZE;
+#endif
 		if (client_myds->myconn) {
 			internal+=sizeof(MySQL_Connection);
 		}
@@ -9534,10 +11263,21 @@ void MySQL_Session::Memory_Stats() {
 			internal+=sizeof(MySQL_Backend);
 		if (_mybe->server_myds) {
 			internal+=sizeof(MySQL_Data_Stream);
+#ifdef PROXYSQL31
+			// Same accounting as the client stream above: fixed rings plus any
+			// output packet that PSarrayOUT no longer references.
+			if (_mybe->server_myds->queueIN.storage)
+				backend+=_mybe->server_myds->queueIN.capacity;
+			if (_mybe->server_myds->queueOUT.storage)
+				backend+=_mybe->server_myds->queueOUT.capacity;
+			if (_mybe->server_myds->queueOUT.pkt.ptr)
+				backend+=_mybe->server_myds->queueOUT.pkt.size;
+#else
 			if (_mybe->server_myds->queueIN.buffer)
 				backend+=QUEUE_T_DEFAULT_SIZE;
 			if (_mybe->server_myds->queueOUT.buffer)
 				backend+=QUEUE_T_DEFAULT_SIZE;
+#endif
 			if (_mybe->server_myds->myconn) {
 				MySQL_Connection *myconn=_mybe->server_myds->myconn;
 				internal+=sizeof(MySQL_Connection);
@@ -9561,6 +11301,12 @@ void MySQL_Session::Memory_Stats() {
 void MySQL_Session::create_new_session_and_reset_connection(MySQL_Data_Stream *_myds) {
 	MySQL_Data_Stream *new_myds = NULL;
 	MySQL_Connection * mc = _myds->myconn;
+#ifdef PROXYSQL40
+	if (mc->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
+		_myds->destroy_MySQL_Connection_From_Pool(false);
+		return;
+	}
+#endif // PROXYSQL40
 	// we remove the connection from the original data stream
 	_myds->detach_connection();
 	_myds->unplug_backend();
@@ -9608,15 +11354,9 @@ bool MySQL_Session::handle_command_query_kill(PtrSize_t *pkt) {
 							return false;
 						}
 						string nq=string(qu,strlen(qu));
-						re2::RE2::Options *opt2=new re2::RE2::Options(RE2::Quiet);
-						opt2->set_case_sensitive(false);
-						char *pattern=(char *)"^KILL\\s+(CONNECTION |QUERY |)\\s*(\\d+)\\s*$";
-						re2::RE2 *re=new RE2(pattern, *opt2);
 						int id=0;
 						string tk;
-						RE2::FullMatch(nq, *re, &tk, &id);
-						delete re;
-						delete opt2;
+						RE2::FullMatch(nq, re_kill_command, &tk, &id);
 						proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 2, "filtered query= \"%s\"\n", qu);
 						free(qu);
 						if (id) {
@@ -9663,7 +11403,7 @@ void MySQL_Session::add_ldap_comment_to_pkt(PtrSize_t *_pkt) {
 	char *fe=client_myds->myconn->userinfo->fe_username;
 	char *a = (char *)" /* %s=%s */";
 	char *b = (char *)malloc(strlen(a)+strlen(fe)+strlen(mysql_thread___add_ldap_user_comment));
-	sprintf(b,a,mysql_thread___add_ldap_user_comment,fe);
+	snprintf(b,strlen(a)+strlen(fe)+strlen(mysql_thread___add_ldap_user_comment),a,mysql_thread___add_ldap_user_comment,fe);
 	PtrSize_t _new_pkt;
 	_new_pkt.ptr = malloc(strlen(b) + _pkt->size);
 	memcpy(_new_pkt.ptr , _pkt->ptr, 5);
@@ -9859,6 +11599,19 @@ void MySQL_Session::unable_to_parse_set_statement(bool *lock_hostgroup) {
  * @param pkt Reference to the packet containing the command and associated data.
  */
 void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_RESET(PtrSize_t& pkt) {
+	// Header (4) + command (1) + statement id (4). See GHSA-85h9-mr8r-6j4j.
+	if (pkt.size < 9) {
+		proxy_warning(
+			"Received malformed COM_STMT_RESET packet of %lu bytes\n",
+			static_cast<unsigned long>(pkt.size)
+		);
+		l_free(pkt.size, pkt.ptr);
+		client_myds->setDSS_STATE_QUERY_SENT_NET();
+		client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, 1, 1210, (char *)"HY000", (char *)"Malformed COM_STMT_RESET");
+		client_myds->DSS = STATE_SLEEP;
+		status = WAITING_CLIENT_DATA;
+		return;
+	}
 	uint32_t stmt_global_id=0;
 	memcpy(&stmt_global_id,(char *)pkt.ptr+5,sizeof(uint32_t));
 	SLDH->reset(stmt_global_id);
@@ -9926,7 +11679,15 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	memcpy(&stmt_global_id,(char *)pkt.ptr+5,sizeof(uint32_t));
 	uint16_t stmt_param_id=0;
 	memcpy(&stmt_param_id,(char *)pkt.ptr+9,sizeof(uint16_t));
-	SLDH->add(stmt_global_id,stmt_param_id,(char *)pkt.ptr+11,pkt.size-11);
+	bool long_data_appended = false;
+	if (!SLDH->add_checked(stmt_global_id,stmt_param_id,(char *)pkt.ptr+11,pkt.size-11,&long_data_appended)) {
+		// COM_STMT_SEND_LONG_DATA has no response packet, so an allocation failure cannot be
+		// reported to the client. Keeping the earlier chunks would execute the statement with a
+		// truncated parameter; close the session instead of continuing with partial data.
+		proxy_error("Cannot buffer COM_STMT_SEND_LONG_DATA for statement %u parameter %u; closing session\n",
+			stmt_global_id, static_cast<unsigned>(stmt_param_id));
+		healthy = 0;
+	}
 	client_myds->DSS=STATE_SLEEP;
 	status=WAITING_CLIENT_DATA;
 	l_free(pkt.size,pkt.ptr);
@@ -10029,7 +11790,7 @@ char* MySQL_Session::get_current_query(int max_length) {
 			memcpy(res, query_ptr, cp_len);
 			memcpy(res + cp_len, "...", 3);
 		} else {
-			strncpy(res, query_ptr, query_len);
+			memcpy(res, query_ptr, query_len);
 		}
 		res[query_len] = '\0';
 	}
