@@ -8,6 +8,7 @@
 #include "MySQL_Variables.h"
 #include "MySQLFFTO.hpp"
 #include "MySQLProtocolUtils.h"
+#include "MySQL_Query_Attributes.h"
 #ifndef SPOOKYV2
 #include "SpookyV2.h"
 #define SPOOKYV2
@@ -140,7 +141,21 @@ void MySQLFFTO::process_client_packet(const unsigned char* data, size_t len) {
     if (len == 0) return;
     uint8_t command = data[0];
     if (command == _MYSQL_COM_QUERY) {
-        begin_tracked_query(std::string(reinterpret_cast<const char*>(data + 1), len - 1), false);
+        size_t sql_offset = 1;
+#ifdef PROXYSQL31
+        // A client that negotiated CLIENT_QUERY_ATTRIBUTES sends a parameter block before
+        // the SQL text (#6762). Fast forward relays it untouched; only the SQL is observed.
+        if (m_session && m_session->client_myds && m_session->client_myds->myconn
+            && (m_session->client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
+            uint64_t attrs_count = 0;
+            size_t attrs_len = 0;
+            if (!mysql_query_attributes_parse(data + 1, len - 1, &attrs_count, &attrs_len)) {
+                return; // malformed: the backend will reject it, there is no query to track
+            }
+            sql_offset += attrs_len;
+        }
+#endif // PROXYSQL31
+        begin_tracked_query(std::string(reinterpret_cast<const char*>(data + sql_offset), len - sql_offset), false);
     } else if (command == _MYSQL_COM_STMT_PREPARE) {
         if (m_state == AWAITING_RESPONSE || m_rs.active()) {
             finalize_in_flight_best_effort();

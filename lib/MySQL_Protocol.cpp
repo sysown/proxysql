@@ -1397,6 +1397,18 @@ bool MySQL_Protocol::generate_pkt_initial_handshake(bool send, void **ptr, unsig
 	}
 
 	uint32_t server_capabilities = mysql_thread___server_capabilities;
+#ifdef PROXYSQL31
+	// CLIENT_QUERY_ATTRIBUTES (#6762) changes how COM_QUERY and COM_STMT_EXECUTE are laid out,
+	// so it is advertised only when mysql-enable_client_query_attributes is set, and only to
+	// MySQL sessions: the Admin, SQLite3 and ClickHouse interfaces do not decode it. The bit is
+	// recorded per connection in 'options.server_capabilities': PPHR_2() honours the client's
+	// request only if this greeting advertised it.
+	server_capabilities &= ~CLIENT_QUERY_ATTRIBUTES;
+	if (mysql_thread___enable_client_query_attributes
+		&& (*myds)->sess != nullptr && (*myds)->sess->session_type == PROXYSQL_SESSION_MYSQL) {
+		server_capabilities |= CLIENT_QUERY_ATTRIBUTES;
+	}
+#endif // PROXYSQL31
 	(*myds)->myconn->options.server_capabilities=server_capabilities;
   memcpy(_ptr+l,&server_capabilities, sizeof(server_capabilities)/2); l+=sizeof(server_capabilities)/2;
   const MARIADB_CHARSET_INFO *ci = NULL;
@@ -2452,6 +2464,14 @@ bool MySQL_Protocol::PPHR_2(unsigned char *pkt, unsigned int len, bool& ret, MyP
 		&& mysql_thread___session_track_variables != session_track_variables::ENFORCED) {
 		vars1.capabilities &= ~CLIENT_DEPRECATE_EOF;
 	}
+#ifdef PROXYSQL31
+	// CLIENT_QUERY_ATTRIBUTES is negotiated only if the greeting sent on this connection
+	// advertised it (see generate_pkt_initial_handshake()). 'options.client_flag' then tells
+	// the session which COM_QUERY and COM_STMT_EXECUTE layout this client uses.
+	if (((*myds)->myconn->options.server_capabilities & CLIENT_QUERY_ATTRIBUTES) == 0) {
+		vars1.capabilities &= ~CLIENT_QUERY_ATTRIBUTES;
+	}
+#endif // PROXYSQL31
 	(*myds)->myconn->options.client_flag = vars1.capabilities;
 	pkt += sizeof(uint32_t);
 	vars1.max_pkt = CPY4(pkt);

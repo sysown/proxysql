@@ -386,6 +386,10 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"connect_timeout_server_max",
 	(char *)"enable_client_deprecate_eof",
 	(char *)"enable_server_deprecate_eof",
+#ifdef PROXYSQL31
+	(char *)"enable_client_query_attributes",
+	(char *)"enable_server_query_attributes",
+#endif
 	(char *)"enable_load_data_local_infile",
 	(char *)"eventslog_filename",
 	(char *)"eventslog_filesize",
@@ -1597,6 +1601,12 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.query_digests_groups_grouping_limit= 10; // changed in 2.6.0 , was 0
 	variables.enable_client_deprecate_eof=true;
 	variables.enable_server_deprecate_eof=true;
+#ifdef PROXYSQL31
+	// Query attributes (#6762) are opt-in: enabling them changes the COM_QUERY and
+	// COM_STMT_EXECUTE layout used with every client and backend that supports them.
+	variables.enable_client_query_attributes=false;
+	variables.enable_server_query_attributes=false;
+#endif
 	variables.enable_load_data_local_infile=false;
 	variables.log_mysql_warnings_enabled=false;
 	variables.data_packets_history_size=0;
@@ -3014,6 +3024,10 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_bool["default_reconnect"]               = make_tuple(&variables.default_reconnect,               false);
 		VariablesPointers_bool["enable_client_deprecate_eof"]     = make_tuple(&variables.enable_client_deprecate_eof,     false);
 		VariablesPointers_bool["enable_server_deprecate_eof"]     = make_tuple(&variables.enable_server_deprecate_eof,     false);
+#ifdef PROXYSQL31
+		VariablesPointers_bool["enable_client_query_attributes"]  = make_tuple(&variables.enable_client_query_attributes,  false);
+		VariablesPointers_bool["enable_server_query_attributes"]  = make_tuple(&variables.enable_server_query_attributes,  false);
+#endif
 #ifdef PROXYSQLFFTO
 		VariablesPointers_bool["ffto_enabled"]                    = make_tuple(&variables.ffto_enabled,                    false);
 #endif
@@ -5634,6 +5648,10 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_BOOL(default_reconnect);
 	REFRESH_VARIABLE_BOOL(enable_client_deprecate_eof);
 	REFRESH_VARIABLE_BOOL(enable_server_deprecate_eof);
+#ifdef PROXYSQL31
+	REFRESH_VARIABLE_BOOL(enable_client_query_attributes);
+	REFRESH_VARIABLE_BOOL(enable_server_query_attributes);
+#endif
 	REFRESH_VARIABLE_BOOL(enable_load_data_local_infile);
 	REFRESH_VARIABLE_BOOL(log_mysql_warnings_enabled);
 	REFRESH_VARIABLE_INT(client_host_cache_size);
