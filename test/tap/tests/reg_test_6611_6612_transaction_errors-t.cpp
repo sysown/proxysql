@@ -183,8 +183,9 @@ static bool duplicate(const CommandLine& cl, Fixture& f, const std::string& tag,
 	ok(scalar(db.get(), probe) == "0" && routed(f.admin, probe, f.writer),
 		"%s: failed first DML pins following read to writer with autocommit=0", tag.c_str());
 	if (!checked(db.get(), "ROLLBACK")) return false;
+	// The client keeps autocommit=0: the read reports the client's value.
 	const std::string after = "SELECT @@autocommit AS issue6611_after_" + tag;
-	ok(scalar(db.get(), after) == "1" && routed(f.admin, after, f.reader),
+	ok(scalar(db.get(), after) == "0" && routed(f.admin, after, f.reader),
 		"%s: ROLLBACK releases transaction routing", tag.c_str());
 	return true;
 }
