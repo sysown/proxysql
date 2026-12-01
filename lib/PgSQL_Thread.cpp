@@ -381,6 +381,9 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"automatic_detect_sqli",
 	(char*)"firewall_whitelist_enabled",
 	(char*)"firewall_whitelist_errormsg",
+#ifdef PROXYSQL31
+	(char*)"proxy_protocol_networks",
+#endif
 	(char*)"throttle_connections_per_sec_to_hostgroup",
 	(char*)"max_transaction_idle_time",
 	(char*)"max_transaction_time",
@@ -1130,6 +1133,9 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.automatic_detect_sqli = false;
 	variables.firewall_whitelist_enabled = false;
 	variables.firewall_whitelist_errormsg = strdup((char*)"Firewall blocked this query");
+#ifdef PROXYSQL31
+	variables.proxy_protocol_networks = strdup((char*)"");
+#endif
 	variables.use_tcp_keepalive = true; // changed in 2.6.0 , was false
 	variables.tcp_keepalive_time = 120; // changed in 2.6.0 , was 0
 	variables.throttle_connections_per_sec_to_hostgroup = 1000000;
@@ -1478,6 +1484,9 @@ char* PgSQL_Threads_Handler::get_variable_string(char* name) {
 	if (!strcmp(name, "auditlog_filename")) return strdup(variables.auditlog_filename);
 	if (!strcmp(name, "interfaces")) return strdup(variables.interfaces);
 	if (!strcmp(name, "keep_multiplexing_variables")) return strdup(variables.keep_multiplexing_variables);
+#ifdef PROXYSQL31
+	if (!strcmp(name, "proxy_protocol_networks")) return strdup(variables.proxy_protocol_networks);
+#endif
 	// LCOV_EXCL_START
 	proxy_error("Not existing variable: %s\n", name); assert(0);
 	return NULL;
@@ -1589,6 +1598,9 @@ char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public fu
 		}
 	}
 	if (!strcasecmp(name, "firewall_whitelist_errormsg")) return strdup(variables.firewall_whitelist_errormsg);
+#ifdef PROXYSQL31
+	if (!strcasecmp(name, "proxy_protocol_networks")) return strdup(variables.proxy_protocol_networks);
+#endif
 	if (!strcasecmp(name, "server_version")) return strdup(variables.server_version);
 	if (!strcasecmp(name, "server_encoding")) return strdup(variables.server_encoding);
 	if (!strcasecmp(name, "auditlog_filename")) return strdup(variables.auditlog_filename);
@@ -1710,6 +1722,10 @@ bool PgSQL_Threads_Handler::validate_variable(const char* name, const char* valu
   re2::RE2::Options options(RE2::Quiet); options.set_case_sensitive(false);
   re2::RE2 pattern("`?([a-z\\d_]+)`?\\.`?([a-z\\d_]+)`?",options);
   return re2::RE2::FullMatch(value,pattern);
+ }
+ if (key == "proxy_protocol_networks") {
+  ProxyProtocolInfo ppi;
+  return !value[0] || !strcmp(value,"*") || ppi.is_valid_subnet_list(value);
  }
  if (key == "monitor_username" || key == "default_schema" || key == "server_version" ||
      key == "keep_multiplexing_variables") return value[0];
@@ -2033,6 +2049,19 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 #endif // PROXYSQL31
 		return true;
 	}
+#ifdef PROXYSQL31
+	if (!strcasecmp(name, "proxy_protocol_networks")) {
+		// '' disables PROXY protocol, '*' trusts every peer, else a comma-separated list of subnets in CIDR notation
+		ProxyProtocolInfo ppi;
+		if (vallen == 0 || strcmp(value, "*") == 0 || ppi.is_valid_subnet_list(value)) {
+			free(variables.proxy_protocol_networks);
+			variables.proxy_protocol_networks = strdup(value);
+			return true;
+		}
+		proxy_error("Invalid value for pgsql-proxy_protocol_networks: '%s'\n", value);
+		return false;
+	}
+#endif // PROXYSQL31
 	if (!strcasecmp(name, "firewall_whitelist_errormsg")) {
 		if (variables.firewall_whitelist_errormsg) free(variables.firewall_whitelist_errormsg);
 		variables.firewall_whitelist_errormsg = NULL;
@@ -2917,6 +2946,9 @@ PgSQL_Threads_Handler::~PgSQL_Threads_Handler() {
 	if (variables.server_encoding) free(variables.server_encoding);
 	if (variables.keep_multiplexing_variables) free(variables.keep_multiplexing_variables);
 	if (variables.firewall_whitelist_errormsg) free(variables.firewall_whitelist_errormsg);
+#ifdef PROXYSQL31
+	if (variables.proxy_protocol_networks) free(variables.proxy_protocol_networks);
+#endif
 	if (variables.init_connect) free(variables.init_connect);
 	if (variables.ldap_user_variable) free(variables.ldap_user_variable);
 	if (variables.add_ldap_user_comment) free(variables.add_ldap_user_comment);
@@ -3055,6 +3087,9 @@ PgSQL_Thread::~PgSQL_Thread() {
 	//if (pgsql_thread___default_schema) { free(pgsql_thread___default_schema); pgsql_thread___default_schema = NULL; }
 	if (pgsql_thread___keep_multiplexing_variables) { free(pgsql_thread___keep_multiplexing_variables); pgsql_thread___keep_multiplexing_variables = NULL; }
 	if (pgsql_thread___firewall_whitelist_errormsg) { free(pgsql_thread___firewall_whitelist_errormsg); pgsql_thread___firewall_whitelist_errormsg = NULL; }
+#ifdef PROXYSQL31
+	if (pgsql_thread___proxy_protocol_networks) { free(pgsql_thread___proxy_protocol_networks); pgsql_thread___proxy_protocol_networks = NULL; }
+#endif
 	if (pgsql_thread___init_connect) { free(pgsql_thread___init_connect); pgsql_thread___init_connect = NULL; }
 	//if (mysql_thread___ldap_user_variable) { free(mysql_thread___ldap_user_variable); mysql_thread___ldap_user_variable = NULL; }
 	//if (mysql_thread___add_ldap_user_comment) { free(mysql_thread___add_ldap_user_comment); mysql_thread___add_ldap_user_comment = NULL; }
@@ -4649,6 +4684,10 @@ void PgSQL_Thread::refresh_variables() {
 	*/
 	if (pgsql_thread___firewall_whitelist_errormsg) free(pgsql_thread___firewall_whitelist_errormsg);
 	pgsql_thread___firewall_whitelist_errormsg = GloPTH->get_variable_string((char*)"firewall_whitelist_errormsg");
+#ifdef PROXYSQL31
+	if (pgsql_thread___proxy_protocol_networks) free(pgsql_thread___proxy_protocol_networks);
+	pgsql_thread___proxy_protocol_networks = GloPTH->get_variable_string((char*)"proxy_protocol_networks");
+#endif
 	/*
 	if (mysql_thread___ldap_user_variable) free(mysql_thread___ldap_user_variable);
 	mysql_thread___ldap_user_variable = GloPTH->get_variable_string((char*)"ldap_user_variable");
@@ -5729,6 +5768,15 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 					}
 				}
 
+#ifdef PROXYSQL31
+				// A PROXY header from pgsql-proxy_protocol_networks replaced the client address:
+				// report the original client, as MySQL does, not the load balancer's socket.
+				if (sess->mirror == false && sess->client_myds->PROXY_info && sess->client_myds->addr.addr) {
+					pta[4] = strdup(sess->client_myds->addr.addr);
+					snprintf(port, sizeof(port), "%d", sess->client_myds->addr.port);
+					pta[5] = strdup(port);
+				} else
+#endif // PROXYSQL31
 				if (sess->mirror == false) {
 					switch (sess->client_myds->client_addr->sa_family) {
 					case AF_INET: {
