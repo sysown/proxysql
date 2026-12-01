@@ -633,6 +633,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	mysql_users_rejected_attributes_unit-t \
 	mysql_user_variables_unit-t \
 	mysql_decompress_payload_unit-t \
+	mysql_compressed_large_packet_unit-t \
 	mysql_resolution_unit-t \
 	mariadb_tls_server_name_unit-t \
 	pgsql_variables_validator_unit-t pgsql_startup_options_escape_unit-t \
