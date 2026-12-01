@@ -23,7 +23,8 @@
  *   A text column is described in the connection's character_set_results, so
  *   clients with different settings receive different descriptors for the same
  *   statement. That is not a definition change: two clients, latin1 and
- *   utf8mb4, alternately execute one statement, and the ProxySQL log must not
+ *   utf8mb4, alternately execute one statement (a VARCHAR and a LONGTEXT
+ *   column), and the ProxySQL log must not
  *   report a metadata refresh for it (a real change on another statement,
  *   logged, marks the end of the checked log range).
  */
@@ -183,7 +184,8 @@ int main(int, char**) {
 	{
 		const string table = "test.reg_stmt_coldef_charset";
 		const string other = "test.reg_stmt_coldef_charset_ctl";
-		const string sql = "SELECT /* ;hostgroup=0,charset_" + tag + " */ c FROM " + table;
+		// A VARCHAR, and a LONGTEXT whose reported length is capped at 4294967295.
+		const string sql = "SELECT /* ;hostgroup=0,charset_" + tag + " */ c, t FROM " + table;
 		const string control = "SELECT /* ;hostgroup=0,refreshed_" + tag + " */ c FROM " + other;
 		const string log_dir = get_env("REGULAR_INFRA_DATADIR");
 		std::fstream log_fence {}, log_scan {};
@@ -199,9 +201,9 @@ int main(int, char**) {
 		Column l_col {}, u_col {}, ctl_col {};
 		bool done = latin1 && utf8mb4 &&
 			run(first, "DROP TABLE IF EXISTS " + table) && run(first, "DROP TABLE IF EXISTS " + other) &&
-			run(first, "CREATE TABLE " + table + " (id INT PRIMARY KEY, c VARCHAR(10))") &&
+			run(first, "CREATE TABLE " + table + " (id INT PRIMARY KEY, c VARCHAR(10), t LONGTEXT)") &&
 			run(first, "CREATE TABLE " + other + " (id INT PRIMARY KEY, c VARCHAR(10))") &&
-			run(first, "INSERT INTO " + table + " VALUES (1, 'a')") &&
+			run(first, "INSERT INTO " + table + " VALUES (1, 'a', 'b')") &&
 			run(first, "INSERT INTO " + other + " VALUES (1, 'a')") &&
 			prepare_metadata(latin1, sql, l_col, &l_stmt) && prepare_metadata(utf8mb4, sql, u_col, &u_stmt);
 		for (int i = 0; done && i < 5; i++) {

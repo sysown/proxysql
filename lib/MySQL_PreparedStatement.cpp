@@ -388,6 +388,11 @@ static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 	if (a_binary || a->charsetnr == b->charsetnr) {
 		return a->length == b->length;
 	}
+	// The server caps a reported length at 4294967295 bytes (e.g. LONGTEXT), so
+	// a capped length says nothing about the length in characters.
+	if (a->length == 4294967295UL || b->length == 4294967295UL) {
+		return true;
+	}
 	const MARIADB_CHARSET_INFO* ca = proxysql_find_charset_nr(a->charsetnr);
 	const MARIADB_CHARSET_INFO* cb = proxysql_find_charset_nr(b->charsetnr);
 	if (!ca || !cb || ca->char_maxlen == 0 || cb->char_maxlen == 0) {
