@@ -11,16 +11,21 @@
  * from a connection without a header, so the test does not depend on how the runner reaches ProxySQL.
  *
  * Checked:
- *   - an invalid subnet list is rejected and the runtime value is kept;
+ *   - invalid subnet lists are rejected and the runtime value is kept: garbage, prefixes out
+ *     of range for the address family (including one that would wrap to /0), an oversized token;
  *   - with the variable empty a header is skipped: the session uses the real peer, no PROXY_V1;
  *   - from a trusted peer the header's source address and port replace the client address,
  *     over plaintext and over TLS (sslmode=require after the header);
  *   - from a peer outside the listed subnets the header is skipped;
  *   - PROXY UNKNOWN never overrides the address (GHSA-gw94-85m2-x8v2);
  *   - a header with no CRLF within the PROXY v1 maximum length closes the connection;
+ *   - a complete but malformed header closes the connection when the peer is trusted, and is
+ *     skipped like any other header when it is not;
  *   - clients that send no header are not affected.
  *
- * Runtime state is restored in memory at the end — never SAVE ... TO DISK.
+ * The variable is restored at the end in both scopes the test touches, runtime and memory,
+ * each to the value it had: a pending, not yet loaded, admin change survives the test.
+ * Nothing is saved to disk.
  */
 
 #include <atomic>
@@ -185,6 +190,11 @@ string query_one(PGconn* conn, const string& q) {
 	return v;
 }
 
+string memory_networks(PGconn* admin) {
+	return query_one(admin,
+		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-proxy_protocol_networks'");
+}
+
 string runtime_networks(PGconn* admin) {
 	return query_one(admin,
 		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-proxy_protocol_networks'");
@@ -268,13 +278,14 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(26);
+	plan(35);
 
 	PGConnPtr admin = open_admin();
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("cannot connect to PgSQL admin: %s", PQerrorMessage(admin.get()));
 	}
 	const string original = runtime_networks(admin.get());
+	const string original_memory = memory_networks(admin.get());
 	ok(original != "<none>", "pgsql-proxy_protocol_networks exists in runtime_global_variables (value '%s')", original.c_str());
 
 	// Real TCP peer, as ProxySQL sees it without a header.
@@ -289,9 +300,19 @@ int main(int argc, char** argv) {
 
 	// Validation: an invalid subnet list is rejected, the runtime value is kept.
 	set_networks(admin.get(), "");
-	set_networks(admin.get(), "not-a-subnet/99");
-	ok(runtime_networks(admin.get()) == "", "invalid value rejected, runtime keeps '' (got '%s')",
-		runtime_networks(admin.get()).c_str());
+	const std::pair<const char*, string> invalid_values[] = {
+		{ "garbage", "not-a-subnet/99" },
+		{ "IPv6 prefix that would wrap to /0", "::1/256" },
+		{ "IPv4 prefix above 32", "192.0.2.0/33" },
+		{ "IPv4 prefix valid only for IPv6", "192.0.2.0/64" },
+		{ "characters after the prefix", "192.0.2.0/24x" },
+		{ "an 80-character address", string(80, '1') + "/32" },
+	};
+	for (const auto& iv : invalid_values) {
+		set_networks(admin.get(), "198.51.100.0/24," + iv.second);
+		ok(runtime_networks(admin.get()) == "", "%s rejected, runtime keeps '' (got '%s')", iv.first,
+			runtime_networks(admin.get()).c_str());
+	}
 
 	// Empty: PROXY protocol disabled, the header is skipped and the connection still works.
 	{
@@ -351,6 +372,13 @@ int main(int argc, char** argv) {
 	// Malformed headers close the connection; they are never read as a packet.
 	ok(raw_payload_is_closed("PROXY TCP4 " + string(120, '1')), "header with no CRLF within 107 bytes: connection closed");
 	ok(raw_payload_is_closed("PROXY "), "truncated header: connection closed");
+	// A complete line that is not a valid header, from a trusted peer: the client is unknown.
+	ok(raw_payload_is_closed("PROXY TCP4 not-an-ip 192.0.2.20 5555 6133\r\n"),
+		"trusted peer, source address that is not an IP address: connection closed");
+	ok(raw_payload_is_closed("PROXY TCP4 192.0.2.10 192.0.2.20 5555\r\n"),
+		"trusted peer, missing destination port: connection closed");
+	ok(raw_payload_is_closed("PROXY TCP5 192.0.2.10 192.0.2.20 5555 6133\r\n"),
+		"trusted peer, unknown protocol token: connection closed");
 
 	// A subnet list that does not contain the peer: the header is skipped.
 	ok(set_networks(admin.get(), "198.51.100.0/24,2001:db8::/32"), "networks set to a list not containing the peer");
@@ -358,6 +386,10 @@ int main(int argc, char** argv) {
 		Observed o = connect_via_relay(TCP4_HEADER, "disable");
 		ok(o.connected, "untrusted peer: connection succeeds");
 		ok(o.addr == real_peer && !o.proxy_v1, "untrusted peer: header skipped, client_addr is the real peer (got %s)", o.addr.c_str());
+		// A malformed header from an untrusted peer is skipped like any other.
+		Observed m = connect_via_relay("PROXY TCP4 not-an-ip 192.0.2.20 5555 6133\r\n", "disable");
+		ok(m.connected && m.addr == real_peer && !m.proxy_v1,
+			"untrusted peer: malformed header skipped, client_addr is the real peer (got %s)", m.addr.c_str());
 	}
 
 	// A subnet list that contains the peer (IPv4 only, as the runner reaches ProxySQL over IPv4).
@@ -369,7 +401,13 @@ int main(int argc, char** argv) {
 		ok(o.connected && o.addr == SRC_ADDR, "trusted subnet: client_addr is %s (got %s)", SRC_ADDR, o.addr.c_str());
 	}
 
-	ok(set_networks(admin.get(), original == "<none>" ? "" : original), "pgsql-proxy_protocol_networks restored");
+	// Runtime first, then the memory value, which may have differed from it (no LOAD after it).
+	const bool runtime_restored = set_networks(admin.get(), original == "<none>" ? "" : original);
+	const bool memory_restored = exec_admin(admin.get(),
+		"SET pgsql-proxy_protocol_networks='" + (original_memory == "<none>" ? string("") : original_memory) + "'");
+	ok(runtime_restored && memory_restored && runtime_networks(admin.get()) == original
+		&& memory_networks(admin.get()) == original_memory,
+		"pgsql-proxy_protocol_networks restored in runtime ('%s') and in memory ('%s')", original.c_str(), original_memory.c_str());
 
 	return exit_status();
 }

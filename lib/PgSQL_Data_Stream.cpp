@@ -1942,11 +1942,10 @@ bool PgSQL_Data_Stream::read_proxy_protocol_header(const unsigned char* head) {
 	}
 	bytes_info.bytes_recv += rest;
 	hdr[len] = '\0';
-	apply_proxy_protocol_header(hdr, len);
-	return true;
+	return apply_proxy_protocol_header(hdr, len);
 }
 
-void PgSQL_Data_Stream::apply_proxy_protocol_header(const char* header, size_t len) {
+bool PgSQL_Data_Stream::apply_proxy_protocol_header(const char* header, size_t len) {
 	// Same rules as the MySQL listener (MySQL_Data_Stream::buffer2array()): '*' trusts every peer,
 	// otherwise the real TCP peer must be in one of the listed subnets.
 	const char* networks = pgsql_thread___proxy_protocol_networks ? pgsql_thread___proxy_protocol_networks : "";
@@ -1960,7 +1959,7 @@ void PgSQL_Data_Stream::apply_proxy_protocol_header(const char* header, size_t l
 	if (accept_proxy == false) {
 		proxy_warning("Skipping PROXY header from IP %s because not matching pgsql-proxy_protocol_networks\n",
 			addr.addr ? addr.addr : "");
-		return;
+		return true;
 	}
 	if (ppi.parseProxyProtocolHeader(header, len)) {
 		delete PROXY_info;
@@ -1985,8 +1984,13 @@ void PgSQL_Data_Stream::apply_proxy_protocol_header(const char* header, size_t l
 		}
 		PROXY_info->proxy_port = addr.port;
 	} else {
-		proxy_warning("Unable to parse PROXY header from IP %s . Skipping PROXY header\n", addr.addr ? addr.addr : "");
+		// A trusted peer sent a line that is not a valid PROXY header: the client it speaks for
+		// is unknown. The connection is closed, as the PROXY protocol requires and as the MySQL
+		// listener does, instead of going on as if the load balancer were the client.
+		proxy_warning("Malformed PROXY header from IP %s . Closing connection\n", addr.addr ? addr.addr : "");
+		return false;
 	}
+	return true;
 }
 
 int pgsql_client_ssl_ex_index() {

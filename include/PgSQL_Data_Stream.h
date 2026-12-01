@@ -306,12 +306,16 @@ public:
 	 * Call only when the first 5 bytes of the connection, already read into @p head, are "PROXY".
 	 * The rest of the line is read up to CRLF, and no further, so the startup packet that follows
 	 * is read as usual. When the peer matches pgsql-proxy_protocol_networks, addr is set to the
-	 * source address in the header; otherwise the header is dropped with a warning.
-	 * @return false when the header is incomplete or longer than PROXY v1 allows; the caller must close the stream.
+	 * source address in the header; a header from any other peer is dropped with a warning.
+	 * @return false when the header is incomplete, longer than PROXY v1 allows, or malformed
+	 *   and sent by a trusted peer; the caller must close the stream.
 	 */
 	bool read_proxy_protocol_header(const unsigned char* head);
-	/** @brief Applies a parsed PROXY header: accepts it only from pgsql-proxy_protocol_networks. */
-	void apply_proxy_protocol_header(const char* header, size_t len);
+	/**
+	 * @brief Applies a PROXY header: accepts it only from pgsql-proxy_protocol_networks.
+	 * @return false when a trusted peer sent a malformed header; the caller must close the stream.
+	 */
+	bool apply_proxy_protocol_header(const char* header, size_t len);
 #endif
 	void shut_soft();
 	void shut_hard();
