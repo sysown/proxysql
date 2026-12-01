@@ -17,24 +17,30 @@ namespace {
  * @brief Reads an address literal of @p family at @p p, up to the next space.
  * @param p Advanced past the address on success.
  * @param out Receives the address text, NUL terminated.
- * @return false if the token is empty, does not fit an address literal, or is not a valid
- *   address of @p family.
+ * @return false if the token is empty, does not fit an address literal, contains a NUL byte,
+ *   or is not a valid address of @p family.
  */
 bool parse_address_field(const char*& p, const char* end, int family, char* out, size_t out_size) {
 	const char* start = p;
 	while (p < end && *p != ' ' && *p != '\r' && *p != '\n') p++;
 	const size_t len = static_cast<size_t>(p - start);
 	if (len == 0 || len >= out_size || len > INET6_ADDRSTRLEN) return false;
+	// inet_pton() stops at a NUL: "192.0.2.10\0junk" would pass as 192.0.2.10.
+	if (memchr(start, '\0', len) != nullptr) return false;
 	memcpy(out, start, len);
 	out[len] = '\0';
 	unsigned char bin[sizeof(struct in6_addr)];
 	return inet_pton(family, out, bin) == 1;
 }
 
-/** @brief Reads a decimal TCP port (0-65535) at @p p: digits only, at most five. */
+/**
+ * @brief Reads a decimal TCP port (0-65535) at @p p: digits only, at most five, and, as the
+ *   PROXY protocol specifies, no leading zero ("0" itself is valid).
+ */
 bool parse_port_field(const char*& p, const char* end, uint16_t& port) {
 	unsigned int value = 0;
 	int digits = 0;
+	if (end - p >= 2 && p[0] == '0' && p[1] >= '0' && p[1] <= '9') return false;
 	while (p < end && *p >= '0' && *p <= '9') {
 		if (++digits > 5) return false;
 		value = value * 10 + static_cast<unsigned int>(*p - '0');
