@@ -1074,6 +1074,33 @@ static void test_null_rule() {
 		"null rule returns false");
 }
 
+/**
+ * @brief match_pattern is evaluated on the given byte length of the original
+ *   and of the rewritten query, so text after a NUL byte in a string literal
+ *   is matched.
+ */
+static void test_match_pattern_byte_length() {
+	const char query[] = "SELECT 'first\0second'";
+	const char rewritten[] = "SELECT 'first\0updated'";
+	QP_rule_t rule = make_rule();
+#ifdef PROXYSQL31
+	const int engines[] = {1, 2, 3};
+#else
+	const int engines[] = {1, 2};
+#endif
+	for (const int engine : engines) {
+		rule.match_pattern = const_cast<char*>("second'");
+		ok(rule_matches_query(&rule, 0, "u", "d", nullptr, nullptr, nullptr,
+			nullptr, 6033, 0, nullptr, query, nullptr, engine, sizeof(query) - 1),
+			"engine %d: match_pattern matches text after a NUL byte of the query", engine);
+		rule.match_pattern = const_cast<char*>("updated'");
+		ok(rule_matches_query(&rule, 0, "u", "d", nullptr, nullptr, nullptr,
+			nullptr, 6033, 0, nullptr, query, rewritten, engine,
+			sizeof(query) - 1, sizeof(rewritten) - 1),
+			"engine %d: match_pattern matches text after a NUL byte of the rewritten query", engine);
+	}
+}
+
 // ============================================================================
 // Main
 // ============================================================================
@@ -1082,15 +1109,15 @@ int main() {
 #ifdef PROXYSQL31
 	// Engine-3 tests run only on the Innovative/Plugin tiers.
 #	ifdef DEBUG
-	plan(248);
+	plan(254);
 #	else
-	plan(238);
+	plan(244);
 #	endif
 #else
 #	ifdef DEBUG
-	plan(240);
+	plan(244);
 #	else
-	plan(230);
+	plan(234);
 #	endif
 #endif
 
@@ -1141,6 +1168,7 @@ int main() {
 #endif
 	test_combined_criteria();
 	test_null_rule();
+	test_match_pattern_byte_length();
 
 	test_cleanup_minimal();
 	return exit_status();
