@@ -6777,7 +6777,9 @@ bool MySQL_Session::handler_rc0_PROCESSING_STMT_PREPARE(enum session_status& st,
 void MySQL_Session::handler_rc0_PROCESSING_STMT_EXECUTE(MySQL_Data_Stream *myds) {
 	thread->status_variables.stvar[st_var_backend_stmt_execute]++;
 	PROXY_TRACE2();
-	if (CurrentQuery.mysql_stmt) {
+	// After several results the statement handle describes the last one, not
+	// the statement: do not use it to update the statement's metadata.
+	if (CurrentQuery.mysql_stmt && CurrentQuery.multi_result == false) {
 		// See issue #1574. Metadata needs to be updated in case of need also
 		// during STMT_EXECUTE, so a failure in the prepared statement
 		// metadata cache is only hit once. This way we ensure that the next
@@ -6856,7 +6858,8 @@ bool MySQL_Session::handler_minus1_ClientLibraryError(MySQL_Data_Stream *myds, i
 	detected_broken_connection(__FILE__ , __LINE__ , __func__ , "running query", myconn, myerr, mysql_error(myconn->mysql) , true);
 	if (myds->query_retries_on_failure > 0) {
 		myds->query_retries_on_failure--;
-		if ((myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
+		// A result of a multi-result request was already sent: never retry it.
+		if (CurrentQuery.multi_result==false && (myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
 			if (myds->myconn->MyRS && myds->myconn->MyRS->transfer_started) {
 			// transfer to frontend has started, we cannot retry
 			} else {
@@ -6929,7 +6932,8 @@ bool MySQL_Session::handler_minus1_HandleErrorCodes(MySQL_Data_Stream *myds, int
 			myconn->parent->connect_error(myerr);
 			if (myds->query_retries_on_failure > 0) {
 				myds->query_retries_on_failure--;
-				if ((myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
+				// A result of a multi-result request was already sent: never retry it.
+				if (CurrentQuery.multi_result==false && (myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
 					retry_conn=true;
 					proxy_warning("Retrying query.\n");
 				}
@@ -7800,7 +7804,12 @@ handler_again:
 							// rc==2 : a multi-resultset (or multi statement) was detected, and the current statement is completed
 							case 2:
 								CurrentQuery.multi_result = true;
-								MySQL_Result_to_MySQL_wire(myconn->mysql, myconn->MyRS, myconn->warning_count, myconn->myds);
+								if (status == PROCESSING_STMT_EXECUTE) {
+									// a prepared CALL returning several results
+									MySQL_Stmt_Result_to_MySQL_wire(CurrentQuery.mysql_stmt, myconn);
+								} else {
+									MySQL_Result_to_MySQL_wire(myconn->mysql, myconn->MyRS, myconn->warning_count, myconn->myds);
+								}
 								  if (myconn->MyRS) { // we also need to clear MyRS, so that the next staement will recreate it if needed
 										if (myconn->MyRS_reuse) {
 											delete myconn->MyRS_reuse;
@@ -7809,7 +7818,7 @@ handler_again:
 										myconn->MyRS_reuse = myconn->MyRS;
 										myconn->MyRS=NULL;
 									}
-									NEXT_IMMEDIATE(PROCESSING_QUERY);
+									NEXT_IMMEDIATE(status); // PROCESSING_QUERY or PROCESSING_STMT_EXECUTE
 								break;
 							// rc==3 , a multi statement query is still running
 							// start sending to frontend if mysql_thread___threshold_resultset_size is reached
