@@ -29,10 +29,10 @@
  *   logged, marks the end of the checked log range).
  *
  *   With character_set_results=NULL the server reports the length of a TEXT
- *   column in bytes of its own character set, and multiplied by the maximum
- *   character size otherwise, even with the same collation: a NULL client and
- *   a utf8mb4 client alternately executing one statement over a utf8mb4 TEXT
- *   column do not refresh it either.
+ *   column in bytes of its own character set, and converted otherwise, even
+ *   with the same collation: a NULL client alternating with a utf8mb4 client
+ *   over a utf8mb4 TEXT column, or with a latin1 client over a utf32 TEXT
+ *   column, does not refresh the statement either.
  *
  *   With character_set_results=NULL the server reports a column's own
  *   collation, here utf8mb4_0900_bin (309), which the client library does not
@@ -178,7 +178,7 @@ int main(int, char**) {
 		{"character set", "VARBINARY(10)", "'a'", "VARCHAR(10)"},
 		{"flags", "INT NULL", "1", "INT NOT NULL"},
 	};
-	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 4 + 1 + 1 + 2);
+	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 4 + 1 + 2 + 2);
 
 	MYSQL* first = connect_proxy(cl);
 	MYSQL* second = connect_proxy(cl);
@@ -281,57 +281,63 @@ int main(int, char**) {
 		run(first, "DROP TABLE IF EXISTS " + other);
 	}
 
-	// A TEXT column: character_set_results=NULL reports 65535, utf8mb4 4 times
-	// that, with the same collation. Not a definition change.
-	{
-		const string table = "test.reg_stmt_coldef_text_null";
-		const string fence_table = "test.reg_stmt_coldef_text_fence";
-		const string sql = "SELECT /* ;hostgroup=0,text_null_" + tag + " */ x FROM " + table;
-		const string fence_sql = "SELECT /* ;hostgroup=0,text_fence_" + tag + " */ c FROM " + fence_table;
+	// A TEXT column: character_set_results=NULL reports its length in bytes of
+	// its own character set, another client the converted length, also with the
+	// same collation (utf8mb4: 65535 and 262140; utf32 with latin1: 65535 and
+	// 16383). Not a definition change.
+	const auto text_alternation = [&](const char* label, const string& column, const char* other_charset) {
+		const string table = string("test.reg_stmt_coldef_text_") + label;
+		const string fence_table = string("test.reg_stmt_coldef_text_fence_") + label;
+		const string sql = "SELECT /* ;hostgroup=0,text_" + string(label) + "_" + tag + " */ x FROM " + table;
+		const string fence_sql = "SELECT /* ;hostgroup=0,fence_" + string(label) + "_" + tag + " */ c FROM " + fence_table;
 		const string log_dir = get_env("REGULAR_INFRA_DATADIR");
 		std::fstream log_fence {}, log_scan {};
 		const bool have_log = !log_dir.empty() &&
 			open_file_and_seek_end(log_dir + "/proxysql.log", log_fence) == 0 &&
 			open_file_and_seek_end(log_dir + "/proxysql.log", log_scan) == 0;
 		MYSQL* null_results = connect_proxy(cl);
-		MYSQL* utf8mb4 = connect_proxy(cl, "utf8mb4");
+		MYSQL* other = connect_proxy(cl, other_charset);
 		MYSQL_STMT* n_stmt = nullptr;
-		MYSQL_STMT* u_stmt = nullptr;
+		MYSQL_STMT* o_stmt = nullptr;
 		MYSQL_STMT* f_stmt = nullptr;
-		Column n_col {}, u_col {}, f_col {};
-		bool done = null_results && utf8mb4 && run(null_results, "SET character_set_results=NULL") &&
+		Column n_col {}, o_col {}, f_col {};
+		bool done = null_results && other && run(null_results, "SET character_set_results=NULL") &&
 			run(first, "DROP TABLE IF EXISTS " + table) && run(first, "DROP TABLE IF EXISTS " + fence_table) &&
-			run(first, "CREATE TABLE " + table + " (id INT PRIMARY KEY, x TEXT CHARACTER SET utf8mb4 "
-				"COLLATE utf8mb4_general_ci)") &&
+			run(first, "CREATE TABLE " + table + " (id INT PRIMARY KEY, x " + column + ")") &&
 			run(first, "CREATE TABLE " + fence_table + " (id INT PRIMARY KEY, c VARCHAR(10))") &&
 			run(first, "INSERT INTO " + table + " VALUES (1, 'a')") &&
 			run(first, "INSERT INTO " + fence_table + " VALUES (1, 'a')") &&
-			prepare_metadata(null_results, sql, n_col, &n_stmt) && prepare_metadata(utf8mb4, sql, u_col, &u_stmt);
+			prepare_metadata(null_results, sql, n_col, &n_stmt) && prepare_metadata(other, sql, o_col, &o_stmt);
 		for (int i = 0; done && i < 5; i++) {
-			done = execute(n_stmt) && execute(u_stmt);
+			done = execute(n_stmt) && execute(o_stmt);
 		}
 		const bool fence_done = done && prepare_metadata(first, fence_sql, f_col, &f_stmt) && execute(f_stmt) &&
 			run(first, "ALTER TABLE " + fence_table + " MODIFY c VARCHAR(20)") && execute(f_stmt);
 		if (have_log) {
-			const bool fenced = fence_done && wait_for_log_match(log_fence, "Updating metadata.*text_fence_" + tag, 10000);
-			const auto& [inspected, lines] = get_matching_lines(log_scan, "Updating metadata.*text_null_" + tag);
+			const bool fenced = fence_done &&
+				wait_for_log_match(log_fence, "Updating metadata.*fence_" + string(label) + "_" + tag, 10000);
+			const auto& [inspected, lines] = get_matching_lines(log_scan,
+				"Updating metadata.*text_" + string(label) + "_" + tag);
 			for (const auto& line : lines) diag("Logged: %s", std::get<LINE_MATCH_T::LINE>(line).c_str());
-			ok(fenced && lines.empty(), "character_set_results=NULL and utf8mb4 clients alternately execute one "
-				"statement over a utf8mb4 TEXT column without refreshing it (fence logged: %d, %zu refreshes logged "
-				"in %zu lines)", fenced, lines.size(), inspected);
+			ok(fenced && lines.empty(), "character_set_results=NULL and %s clients alternately execute one statement "
+				"over a %s column without refreshing it (fence logged: %d, %zu refreshes logged in %zu lines)",
+				other_charset, column.c_str(), fenced, lines.size(), inspected);
 		} else if (log_dir.empty()) {
 			skip(1, "REGULAR_INFRA_DATADIR is not set: the ProxySQL log is not available");
 		} else {
-			ok(false, "character_set_results=NULL and utf8mb4 clients over a TEXT column (log not readable)");
+			ok(false, "character_set_results=NULL and %s clients over a %s column (log not readable)",
+				other_charset, column.c_str());
 		}
 		if (n_stmt) mysql_stmt_close(n_stmt);
-		if (u_stmt) mysql_stmt_close(u_stmt);
+		if (o_stmt) mysql_stmt_close(o_stmt);
 		if (f_stmt) mysql_stmt_close(f_stmt);
 		if (null_results) mysql_close(null_results);
-		if (utf8mb4) mysql_close(utf8mb4);
+		if (other) mysql_close(other);
 		run(first, "DROP TABLE IF EXISTS " + table);
 		run(first, "DROP TABLE IF EXISTS " + fence_table);
-	}
+	};
+	text_alternation("utf8mb4", "TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci", "utf8mb4");
+	text_alternation("utf32", "TEXT CHARACTER SET utf32", "latin1");
 
 	// A capped length is a lower bound: MEDIUMTEXT changed to LONGTEXT is still a
 	// definition change when the clients use different character sets (the

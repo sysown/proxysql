@@ -413,13 +413,17 @@ static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 		a->type == MYSQL_TYPE_LONG_BLOB) {
 		// TINYTEXT, TEXT, MEDIUMTEXT, LONGTEXT: the server reports the length in
 		// bytes of the column's own character set with character_set_results=NULL,
-		// and multiplied by the result character set's maximum character size
-		// otherwise (capped at 4294967295), even with the same collation. The four
-		// sizes differ by a factor of at least 64: two descriptors are of the same
-		// size when the larger length is at most 4 times the smaller one.
+		// and converted to the result character set otherwise (capped at
+		// 4294967295), even with the same collation. A conversion changes a length
+		// by a factor of at most 4 either way (utf32 to latin1: 65535 to 16383,
+		// slightly more than 4), while the four sizes differ by a factor of at
+		// least 64: two descriptors are of the same size when the larger length is
+		// at most 8 times the smaller one. A change of the column's character set
+		// within the same size (e.g. a utf32 TEXT to a latin1 TEXT) is therefore
+		// not detected.
 		const uint64_t small = std::min<uint64_t>(a->length, b->length);
 		const uint64_t large = std::max<uint64_t>(a->length, b->length);
-		return large <= small * 4;
+		return large <= small * 8;
 	}
 	if (a->charsetnr == b->charsetnr) {
 		return a->length == b->length;
