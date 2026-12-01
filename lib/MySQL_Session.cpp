@@ -868,6 +868,38 @@ bool Query_Info::is_select_NOT_for_update() {
 	return true;
 }
 
+/**
+ * @brief Checks if the query can run on a backend connection in autocommit
+ *   mode while the client has autocommit=0.
+ * @details With 'mysql-enforce_autocommit_on_reads=false', a SELECT that is not
+ *   a locking read runs without first applying the client's autocommit=0, so
+ *   that it does not start a transaction on the backend. A query that reads
+ *   the autocommit variable ('@@autocommit', '@@session.autocommit',
+ *   '@@local.autocommit') must see the client's value: it returns false, and
+ *   the backend's autocommit is aligned first. The text check is deliberately
+ *   broad: any query containing both '@@' and 'autocommit' is aligned.
+ * @return True if the query is a SELECT not FOR UPDATE that does not read the
+ *   autocommit variable, false otherwise.
+ */
+bool Query_Info::can_run_with_backend_autocommit() {
+	if (is_select_NOT_for_update() == false) {
+		return false;
+	}
+	const char* sql = stmt_info ? stmt_info->query : reinterpret_cast<const char*>(QueryPointer);
+	const size_t length = stmt_info ? stmt_info->query_length : (QueryLength > 0 ? QueryLength : 0);
+	if (sql == NULL || memmem(sql, length, "@@", 2) == NULL) {
+		return true;
+	}
+	static const char name[] = "autocommit";
+	const size_t name_length = sizeof(name) - 1;
+	for (size_t i = 0; i + name_length <= length; i++) {
+		if (strncasecmp(sql + i, name, name_length) == 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
 
 void MySQL_Session::set_status(enum session_status e) {
 #ifdef PROXYSQL40
@@ -3381,7 +3413,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 		if (mysql_thread___enforce_autocommit_on_reads == false && autocommit == false) {
 			// enforce_autocommit_on_reads is disabled
 			// we need to check if it is a SELECT not FOR UPDATE
-			if (CurrentQuery.is_select_NOT_for_update()==false) {
+			if (CurrentQuery.can_run_with_backend_autocommit()==false) {
 				// Sets the previous status of the MySQL session according to the current status.
 				set_previous_status_mode3();
 				NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
@@ -3402,7 +3434,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 					// about autocommit=0 and SAVEPOINT
 					mybe->server_myds->myconn->AutocommitFalse_AndSavepoint() == false
 				) {
-					if (CurrentQuery.is_select_NOT_for_update()==true) {
+					if (CurrentQuery.can_run_with_backend_autocommit()==true) {
 						// client wants autocommit=0
 						// enforce_autocommit_on_reads=false
 						// there is no transaction
@@ -4793,7 +4825,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 		if (mysql_thread___enforce_autocommit_on_reads == false) {
 			if (mybe->server_myds->myconn->IsAutoCommit() == false) {
 				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
-					if (CurrentQuery.is_select_NOT_for_update()==true) {
+					if (CurrentQuery.can_run_with_backend_autocommit()==true) {
 						// client wants autocommit=0
 						// enforce_autocommit_on_reads=false
 						// there is no transaction
