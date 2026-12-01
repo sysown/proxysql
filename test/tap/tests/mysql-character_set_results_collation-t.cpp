@@ -133,13 +133,16 @@ int main(int, char**) {
 			if (tracking || track == 0) break;
 			usleep(50 * 1000); // bounded polling, at most 5 seconds
 		}
-		if (track == 1 && !tracking) {
-			skip(4, "session tracking is not enabled on the backend connection");
-			mysql_close(proxy);
-			continue;
+		if (track == 1) {
+			// Every supported backend (MySQL 5.7+, MariaDB 10.2+) reports all variables.
+			ok(tracking, "session_track_variables=1: backend session_track_system_variables is '*'");
+		} else {
+			// A pooled backend connection may still report variables from an earlier
+			// session: check the setting instead.
+			const std::string value = scalar(admin,
+				"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-session_track_variables'");
+			ok(value == "0", "session_track_variables=0 is applied. Got '%s'", value.c_str());
 		}
-		ok(true, "session_track_variables=%d: backend session_track_system_variables is%s '*'",
-			track, tracking ? "" : " not");
 		const long first = column_collation(proxy);
 		ok(first == expected, "session_track_variables=%d: a text column reports utf8mb4_bin through ProxySQL. "
 			"Expected %ld, got %ld", track, expected, first);
