@@ -116,16 +116,35 @@ static bool save_rules(MYSQL* admin) {
 	return true;
 }
 
-// Restores the runtime rules, then the memory rules, as they were at the start.
+/**
+ * @brief Restores the runtime rules, then the memory rules, as they were at the
+ *   start. Every step runs even if an earlier one failed; the snapshots are
+ *   dropped only when everything was restored.
+ */
 static bool restore_rules(MYSQL* admin) {
-	return admin_exec(admin, "DELETE FROM mysql_query_rules") &&
-		admin_exec(admin, "INSERT INTO mysql_query_rules SELECT * FROM nul_byte_runtime_rules") &&
-		admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME") &&
-		admin_exec(admin, "DELETE FROM mysql_query_rules") &&
-		admin_exec(admin, "INSERT INTO mysql_query_rules SELECT * FROM nul_byte_memory_rules") &&
-		admin_exec(admin, "DROP TABLE nul_byte_runtime_rules") &&
-		admin_exec(admin, "DROP TABLE nul_byte_memory_rules");
+	bool runtime = admin_exec(admin, "DELETE FROM mysql_query_rules");
+	runtime = admin_exec(admin, "INSERT INTO mysql_query_rules SELECT * FROM nul_byte_runtime_rules") && runtime;
+	runtime = admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME") && runtime;
+	bool memory = admin_exec(admin, "DELETE FROM mysql_query_rules");
+	memory = admin_exec(admin, "INSERT INTO mysql_query_rules SELECT * FROM nul_byte_memory_rules") && memory;
+	if (!runtime || !memory) {
+		diag("Query rules not fully restored (runtime: %d, memory: %d); the snapshots "
+			"nul_byte_runtime_rules and nul_byte_memory_rules are kept on this admin connection",
+			runtime, memory);
+		return false;
+	}
+	admin_exec(admin, "DROP TABLE nul_byte_runtime_rules");
+	admin_exec(admin, "DROP TABLE nul_byte_memory_rules");
+	return true;
 }
+
+/**
+ * @brief Restores mysql-query_processor_regex: the runtime value first (and
+ *   waits for the worker serving 'proxy' to use it), then the memory value,
+ *   which may differ if it was changed without loading it.
+ */
+static bool restore_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& runtime_value,
+		const std::string& memory_value);
 
 /**
  * @brief Runs a query given with its byte length. Returns the first column of
@@ -153,11 +172,18 @@ static std::string with_nul(const char* before, const char* after) {
 	return s;
 }
 
+// Reports a failed rule load: the case that follows would run with old rules.
+static void load_case_rules(MYSQL* admin, const char* engine, const std::vector<std::string>& rules) {
+	if (!load_rules(admin, rules)) {
+		diag("engine %s: loading the rules of the next case failed", engine);
+	}
+}
+
 static void check_engine(MYSQL* admin, MYSQL* proxy, const char* engine) {
 	const std::string error_value = std::string("ERROR: ") + rule_error;
 
 	// 1. A rule that matches text following the NUL byte.
-	load_rules(admin, {
+	load_case_rules(admin, engine, {
 		std::string("INSERT INTO mysql_query_rules (rule_id,active,match_pattern,error_msg,apply) "
 			"VALUES (1,1,'nul_marker_after','") + rule_error + "',1)"
 	});
@@ -166,7 +192,7 @@ static void check_engine(MYSQL* admin, MYSQL* proxy, const char* engine) {
 		engine, got.c_str());
 
 	// 2. A rewrite keeps the bytes that follow the NUL byte.
-	load_rules(admin, {
+	load_case_rules(admin, engine, {
 		"INSERT INTO mysql_query_rules (rule_id,active,match_pattern,replace_pattern,apply) "
 			"VALUES (1,1,'nul_rw','NUL_RW',1)"
 	});
@@ -175,7 +201,7 @@ static void check_engine(MYSQL* admin, MYSQL* proxy, const char* engine) {
 		"engine %s: replace_pattern keeps the bytes after a NUL byte. Got '%s'", engine, got.c_str());
 
 	// 3. A later rule matches text after the NUL byte of a rewritten query.
-	load_rules(admin, {
+	load_case_rules(admin, engine, {
 		"INSERT INTO mysql_query_rules (rule_id,active,match_pattern,replace_pattern,apply) "
 			"VALUES (1,1,'nul_first','NUL_FIRST',0)",
 		std::string("INSERT INTO mysql_query_rules (rule_id,active,match_pattern,error_msg,apply) "
@@ -215,26 +241,44 @@ int main(int, char**) {
 	ok(run(proxy, with_nul("SELECT HEX('a", "b')")) == "610062",
 		"the backend returns the bytes of a string literal holding a NUL byte");
 
-	const std::string orig_engine = single_value(admin,
+	// The runtime and the memory value can differ (a SET not yet loaded).
+	const std::string runtime_engine = single_value(admin,
+		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-query_processor_regex'");
+	const std::string memory_engine = single_value(admin,
 		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-query_processor_regex'");
-	diag("Original mysql-query_processor_regex=%s", orig_engine.c_str());
+	diag("Original mysql-query_processor_regex: runtime=%s memory=%s", runtime_engine.c_str(), memory_engine.c_str());
+	if (runtime_engine.empty() || memory_engine.empty()) {
+		BAIL_OUT("Cannot read mysql-query_processor_regex");
+	}
 	if (!save_rules(admin)) {
 		BAIL_OUT("Cannot save the query rules");
 	}
 
 	for (const char* engine : {"1", "2"}) {
 		if (!set_regex_engine(admin, proxy, engine)) {
-			skip(4, "Cannot select regex engine %s", engine);
+			// Engines 1 and 2 exist on every build: not being able to select one is a failure.
+			for (int i = 0; i < 4; i++) {
+				ok(false, "engine %s: cannot select the regex engine", engine);
+			}
 			continue;
 		}
 		check_engine(admin, proxy, engine);
 	}
 
-	bool restored = set_regex_engine(admin, proxy, orig_engine.empty() ? "1" : orig_engine);
+	bool restored = restore_regex_engine(admin, proxy, runtime_engine, memory_engine);
 	restored = restore_rules(admin) && restored;
 	ok(restored, "Restored the regex engine and the query rules");
 	mysql_close(proxy);
 	mysql_close(admin);
 
 	return exit_status();
+}
+
+static bool restore_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& runtime_value,
+		const std::string& memory_value) {
+	bool restored = set_regex_engine(admin, proxy, runtime_value);
+	if (memory_value != runtime_value) {
+		restored = admin_exec(admin, "SET mysql-query_processor_regex=" + memory_value) && restored;
+	}
+	return restored;
 }
