@@ -18,6 +18,11 @@
  *   records the variables a backend reports as changed). It runs the same
  *   statements on the backend directly as the reference, when the backend is
  *   reachable. mysql-session_track_variables is restored at the end.
+ *
+ *   It also checks that utf32 and utf16, which cannot be a client character set,
+ *   work as character_set_results, and that a client collation equal to the
+ *   one ProxySQL records for the character set name is aligned with a single
+ *   SET statement (Com_set_option of the backend connection).
  */
 
 #include <cstdio>
@@ -81,6 +86,19 @@ static long select_collation(MYSQL* mysql) {
 	return nr;
 }
 
+// The backend connection's count of SET statements (Com_set_option), or -1.
+static long set_statements(MYSQL* mysql) {
+	if (mysql_query(mysql, "SHOW SESSION STATUS LIKE 'Com_set_option'")) return -1;
+	long value = -1;
+	MYSQL_RES* res = mysql_store_result(mysql);
+	if (res) {
+		MYSQL_ROW row = mysql_fetch_row(res);
+		if (row && row[1]) value = atol(row[1]);
+		mysql_free_result(res);
+	}
+	return value;
+}
+
 static bool admin_exec(MYSQL* admin, const std::string& q) {
 	if (mysql_query(admin, q.c_str())) {
 		diag("Admin query failed: '%s': %s", q.c_str(), mysql_error(admin));
@@ -97,7 +115,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return EXIT_FAILURE;
 	}
-	plan(1 + 2 * 4 + 1 + 1);
+	plan(1 + 2 * 4 + 1 + 3 + 1);
 
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
@@ -172,6 +190,48 @@ int main(int, char**) {
 		ok(variables == "utf8mb4,latin1,utf8mb4,utf8mb4_bin", "session_track_variables=%d: results, client, "
 			"connection and collation_connection are utf8mb4,latin1,utf8mb4,utf8mb4_bin. Got '%s'",
 			track, variables.c_str());
+		mysql_close(proxy);
+	}
+
+	// Character sets that cannot be a client character set (SET NAMES refuses
+	// them) are aligned with 'SET character_set_results=<name>'.
+	for (const char* charset : {"utf32", "utf16"}) {
+		MYSQL* proxy = mysql_init(NULL);
+		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+			diag("Client connect failed: %s", mysql_error(proxy));
+			restore_tracking();
+			return exit_status();
+		}
+		const std::string id = scalar(proxy, (std::string("SELECT ID FROM information_schema.COLLATIONS "
+			"WHERE CHARACTER_SET_NAME='") + charset + "' AND IS_DEFAULT='Yes'").c_str());
+		const std::string set = std::string("SET character_set_results=") + charset;
+		const bool done = admin_exec(proxy, "SET NAMES utf8mb4") && admin_exec(proxy, set);
+		// (Results are now encoded in that character set: the collation of the
+		// column is what the client can check.)
+		const long nr = done ? select_collation(proxy) : -1;
+		ok(done && !id.empty() && nr == atol(id.c_str()), "'%s': a text column reports collation %s. Got %ld",
+			set.c_str(), id.c_str(), nr);
+		mysql_close(proxy);
+	}
+
+	// When the client's collation is the one ProxySQL records for the character
+	// set name, the backend is aligned with a single SET statement.
+	{
+		MYSQL* proxy = mysql_init(NULL);
+		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+			diag("Client connect failed: %s", mysql_error(proxy));
+			restore_tracking();
+			return exit_status();
+		}
+		// Reading a session variable keeps the backend connection for the session.
+		const bool ready = admin_exec(proxy, "SET NAMES utf8mb4 COLLATE utf8mb4_bin") &&
+			!scalar(proxy, "SELECT @@sql_mode").empty();
+		const long before = set_statements(proxy);
+		const bool done = ready && admin_exec(proxy, "SET character_set_results=utf8mb4") &&
+			select_collation(proxy) > 0;
+		const long after = set_statements(proxy);
+		ok(done && before >= 0 && after - before == 1, "'SET character_set_results=utf8mb4' after SET NAMES ... "
+			"COLLATE utf8mb4_bin: the backend receives one SET statement. Got %ld", after - before);
 		mysql_close(proxy);
 	}
 
