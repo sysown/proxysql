@@ -466,6 +466,7 @@
   "reg_test_stmt_close_short_packet-t" : [ "mysql84-g6","mysql95-g1" ],
   "reg_test_stmt_error_autocommit0_rollback-t" : [ "legacy-g2","mysql84-g2","mysql90-g2","mysql95-g2" ],
   "reg_test_stmt_execute_bind_overread-t" : [ "mysql84-g6","mysql95-g1" ],
+  "reg_test_stmt_execute_call_multi_result-t" : [ "legacy-g1","mysql84-g1","mysql90-g1","mysql95-g1" ],
   "reg_test_stmt_inv_param_offset-t" : [ "mysql-auto_increment_delay_multiplex=0-g2","mysql-multiplexing=false-g2","mysql-query_digests=0-g2","mysql-query_digests_keep_comment=1-g2","mysql57-core-g2","mysql84-g7","mysql90-g2","mysql95-g2" ],
   "reg_test_stmt_long_data_param_type-t" : [ "mariadb10-galera-g1","mysql84-g6","mysql95-g1" ],
   "reg_test_stmt_metadata_column_definition-t" : [ "legacy-g6","mysql-auto_increment_delay_multiplex=0-g1","mysql-multiplexing=false-g1","mysql-query_digests=0-g1","mysql-query_digests_keep_comment=1-g1","mysql84-g6","mysql90-g1","mysql95-g1" ],
