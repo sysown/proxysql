@@ -871,10 +871,13 @@ bool Query_Info::is_select_NOT_for_update() {
 /**
  * @brief Checks if a SQL text reads the session's autocommit variable.
  * @details Matches '@@autocommit', '@@session.autocommit' and
- *   '@@local.autocommit' in any case, the name optionally backquoted, and not
- *   followed by an identifier character. '@@global.autocommit' is not the
- *   session's value and does not match. Text inside string literals ('...' or
- *   "...") is skipped.
+ *   '@@local.autocommit' in any case, with optional spaces around the '.', the
+ *   name optionally backquoted, and not followed by an identifier character.
+ *   '@@global.autocommit' is not the session's value and does not match.
+ *   Skipped: string literals ('...', "..."; a backslash always escapes the next
+ *   byte), backquoted identifiers that are not the variable's name, and
+ *   comments ('/' '*' ... '*' '/', '-- ', '#'). The content of executable
+ *   comments ('/' '*' '!' ... '*' '/') is scanned, as the server executes it.
  */
 static bool reads_session_autocommit(const char* sql, size_t length) {
 	const char* const end = sql + length;
@@ -885,30 +888,63 @@ static bool reads_session_autocommit(const char* sql, size_t length) {
 	const auto identifier_char = [](char c) {
 		return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
 	};
-	for (const char* p = sql; p < end; ) {
-		if (*p == '\'' || *p == '"') {
-			const char quote = *p++;
-			while (p < end) {
-				if (*p == '\\' && p + 1 < end) {
-					p += 2;
-				} else if (*p == quote) {
-					p++;
-					if (p < end && *p == quote) {
-						p++; // doubled quote inside the literal
-					} else {
-						break;
-					}
+	const auto skip_spaces = [end](const char* p) {
+		while (p < end && isspace(static_cast<unsigned char>(*p))) p++;
+		return p;
+	};
+	// Skips a quoted literal or identifier starting at 'p' (on its quote).
+	const auto skip_quoted = [end](const char* p) {
+		const char quote = *p++;
+		while (p < end) {
+			if (*p == '\\' && quote != '`' && p + 1 < end) {
+				p += 2;
+			} else if (*p == quote) {
+				p++;
+				if (p < end && *p == quote) {
+					p++; // doubled quote inside the literal or identifier
 				} else {
-					p++;
+					break;
 				}
+			} else {
+				p++;
 			}
+		}
+		return p;
+	};
+	for (const char* p = sql; p < end; ) {
+		if (*p == '\'' || *p == '"' || *p == '`') {
+			p = skip_quoted(p);
+			continue;
+		}
+		if (*p == '/' && p + 1 < end && p[1] == '*') {
+			if (p + 2 < end && p[2] == '!') {
+				p += 3; // executable comment: scan its content
+				while (p < end && isdigit(static_cast<unsigned char>(*p))) p++; // version
+				continue;
+			}
+			const char* close = static_cast<const char*>(memmem(p + 2, end - (p + 2), "*/", 2));
+			p = close ? close + 2 : end;
+			continue;
+		}
+		if (*p == '*' && p + 1 < end && p[1] == '/') {
+			p += 2; // end of an executable comment
+			continue;
+		}
+		if (*p == '#' || (*p == '-' && p + 2 < end && p[1] == '-' && isspace(static_cast<unsigned char>(p[2])))) {
+			const char* newline = static_cast<const char*>(memchr(p, '\n', end - p));
+			p = newline ? newline + 1 : end;
 			continue;
 		}
 		if (*p == '@' && p + 1 < end && p[1] == '@') {
 			const char* q = p + 2;
-			size_t n = skip_ci(q, "session.");
-			if (n == 0) n = skip_ci(q, "local.");
-			q += n;
+			size_t n = skip_ci(q, "session");
+			if (n == 0) n = skip_ci(q, "local");
+			if (n && (q + n == end || !identifier_char(q[n]))) {
+				const char* dot = skip_spaces(q + n);
+				if (dot < end && *dot == '.') {
+					q = skip_spaces(dot + 1);
+				}
+			}
 			const bool backquoted = q < end && *q == '`';
 			if (backquoted) q++;
 			n = skip_ci(q, "autocommit");
@@ -3499,8 +3535,10 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 						// there is no transaction
 						// this seems to be the first query, and a SELECT not FOR UPDATE
 						// we will switch back to autcommit=1
-						if (status == PROCESSING_QUERY) {
-							previous_status.push(PROCESSING_QUERY);
+						// (also for a prepared read, which would otherwise run with the
+						// backend's autocommit=0 left by an earlier statement)
+						if (status == PROCESSING_QUERY || status == PROCESSING_STMT_EXECUTE) {
+							previous_status.push(status);
 							NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
 						}
 					}

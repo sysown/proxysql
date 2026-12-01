@@ -23,6 +23,8 @@
  *      next to another '@@' variable) still run with the backend in
  *      autocommit mode, as before (the backend's session value is read
  *      through performance_schema to tell the two apart);
+ *   A prepared read that follows such a read runs with the backend's autocommit
+ *   switched back on, so it opens no transaction either.
  *   4. with 'mysql-autocommit_false_is_transaction=1' the read does not report
  *      an open transaction and keeps the backend connection as a read of another
  *      session variable does.
@@ -77,23 +79,32 @@ static std::string text_value(MYSQL* conn, const std::string& q) {
 	return v;
 }
 
+// Returns the last column of the first row of a prepared execution, or "ERROR: ...".
 static std::string prepared_value(MYSQL* conn, const char* q) {
 	MYSQL_STMT* stmt = mysql_stmt_init(conn);
 	if (!stmt) return "ERROR: mysql_stmt_init";
 	std::string v {};
-	char buffer[64] = {0};
-	unsigned long length = 0;
-	MYSQL_BIND bind;
-	memset(&bind, 0, sizeof(bind));
-	bind.buffer_type = MYSQL_TYPE_STRING;
-	bind.buffer = buffer;
-	bind.buffer_length = sizeof(buffer) - 1;
-	bind.length = &length;
-	if (mysql_stmt_prepare(stmt, q, strlen(q)) || mysql_stmt_execute(stmt) ||
-		mysql_stmt_bind_result(stmt, &bind) || mysql_stmt_store_result(stmt) || mysql_stmt_fetch(stmt)) {
+	if (mysql_stmt_prepare(stmt, q, strlen(q))) {
+		v = std::string("ERROR: ") + mysql_stmt_error(stmt);
+		mysql_stmt_close(stmt);
+		return v;
+	}
+	const unsigned int columns = mysql_stmt_field_count(stmt);
+	std::vector<std::vector<char>> buffers(columns, std::vector<char>(64, 0));
+	std::vector<unsigned long> lengths(columns, 0);
+	std::vector<MYSQL_BIND> binds(columns);
+	for (unsigned int i = 0; i < columns; i++) {
+		memset(&binds[i], 0, sizeof(MYSQL_BIND));
+		binds[i].buffer_type = MYSQL_TYPE_STRING;
+		binds[i].buffer = buffers[i].data();
+		binds[i].buffer_length = buffers[i].size() - 1;
+		binds[i].length = &lengths[i];
+	}
+	if (columns == 0 || mysql_stmt_execute(stmt) || mysql_stmt_bind_result(stmt, binds.data()) ||
+		mysql_stmt_store_result(stmt) || mysql_stmt_fetch(stmt)) {
 		v = std::string("ERROR: ") + mysql_stmt_error(stmt);
 	} else {
-		v.assign(buffer, length);
+		v.assign(buffers[columns - 1].data(), lengths[columns - 1]);
 	}
 	mysql_stmt_close(stmt);
 	return v;
@@ -203,27 +214,38 @@ int main(int, char**) {
 		"SELECT @@session.autocommit",
 		"SELECT @@local.autocommit",
 		"select @@SESSION.AutoCommit + 0",
+		"SELECT @@session . autocommit",
+		"SELECT 1 AS `client's value`, @@autocommit",
+		"SELECT /*!40101 @@autocommit */",
 	};
 	const std::vector<std::string> not_reads = {
 		"SELECT @@global.autocommit, " + backend_value,
 		"SELECT '@@autocommit' AS literal, " + backend_value,
 		"SELECT 1 AS autocommit_x, @@version_comment AS v, " + backend_value,
+		"SELECT 1 AS `@@autocommit`, " + backend_value,
+		"SELECT /* @@autocommit */ " + backend_value,
+		"SELECT -- @@autocommit\n " + backend_value,
 	};
-	plan(1 + 2 * 2 * reads.size() + 1 + 2 + not_reads.size() + 1 + 2 + 1);
+	plan(1 + 2 * 2 * reads.size() + 1 + 2 + not_reads.size() + 1 + 1 + 2 + 1);
 
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
 		diag("Admin connect failed: %s", mysql_error(admin));
 		return exit_status();
 	}
-	const std::string enforce_orig = text_value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-enforce_autocommit_on_reads'");
-	const std::string trx_orig = text_value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-autocommit_false_is_transaction'");
-	const std::string reuse_orig = text_value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-autocommit_false_not_reusable'");
-	diag("Original values: enforce_autocommit_on_reads=%s autocommit_false_is_transaction=%s "
-		"autocommit_false_not_reusable=%s", enforce_orig.c_str(), trx_orig.c_str(), reuse_orig.c_str());
+	// The runtime and the memory value can differ (a SET not yet loaded).
+	const std::vector<std::string> names = {
+		"enforce_autocommit_on_reads", "autocommit_false_is_transaction", "autocommit_false_not_reusable"};
+	std::vector<std::pair<std::string, std::string>> originals; // runtime, memory
+	for (const auto& name : names) {
+		const std::string runtime = text_value(admin,
+			"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-" + name + "'");
+		const std::string memory = text_value(admin,
+			"SELECT variable_value FROM global_variables WHERE variable_name='mysql-" + name + "'");
+		diag("Original mysql-%s: runtime=%s memory=%s", name.c_str(), runtime.c_str(), memory.c_str());
+		if (runtime.empty() || memory.empty()) BAIL_OUT("Cannot read mysql-%s", name.c_str());
+		originals.emplace_back(runtime, memory);
+	}
 
 	MYSQL* proxy = connect_proxy();
 	if (!proxy) return exit_status();
@@ -271,6 +293,25 @@ int main(int, char**) {
 			q.c_str(), backend.c_str());
 	}
 
+	// A prepared read after the variable was read: the backend's autocommit is
+	// switched back on, so the read opens no transaction.
+	{
+		exec(proxy, "CREATE DATABASE IF NOT EXISTS test");
+		exec(proxy, "CREATE TABLE IF NOT EXISTS test.autocommit_variable_reads (id INT PRIMARY KEY) ENGINE=InnoDB");
+		exec(proxy, "SET autocommit=0");
+		text_value(proxy, "SELECT @@autocommit");
+		MYSQL_STMT* stmt = mysql_stmt_init(proxy);
+		const char q[] = "SELECT id FROM test.autocommit_variable_reads";
+		const bool executed = stmt && !mysql_stmt_prepare(stmt, q, strlen(q)) && !mysql_stmt_execute(stmt) &&
+			!mysql_stmt_store_result(stmt);
+		ok(executed && !in_transaction(proxy), "autocommit=0, a prepared read after 'SELECT @@autocommit' "
+			"does not report a transaction (status %u)", proxy->server_status);
+		if (stmt) mysql_stmt_close(stmt);
+		exec(proxy, "ROLLBACK");
+		exec(proxy, "DROP TABLE IF EXISTS test.autocommit_variable_reads");
+		exec(proxy, "SET autocommit=0");
+	}
+
 	// Control: a plain read with autocommit=0 still opens no transaction.
 	const std::string one = text_value(proxy, "SELECT 1");
 	ok(one == "1" && !in_transaction(proxy),
@@ -291,11 +332,18 @@ int main(int, char**) {
 			read.holds, control.holds);
 	}
 
-	const auto restore = [](const std::string& value) { return value.empty() ? std::string("false") : value; };
-	ok(set_global(admin, "enforce_autocommit_on_reads", restore(enforce_orig)) &&
-		set_global(admin, "autocommit_false_is_transaction", restore(trx_orig)) &&
-		set_global(admin, "autocommit_false_not_reusable", restore(reuse_orig)),
-		"Restored the global variables");
+	// Restore the runtime values, then the memory values; every step runs.
+	bool restored = true;
+	for (size_t i = 0; i < names.size(); i++) {
+		restored = exec(admin, "SET mysql-" + names[i] + "='" + originals[i].first + "'") && restored;
+	}
+	restored = exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && restored;
+	for (size_t i = 0; i < names.size(); i++) {
+		if (originals[i].second != originals[i].first) {
+			restored = exec(admin, "SET mysql-" + names[i] + "='" + originals[i].second + "'") && restored;
+		}
+	}
+	ok(restored, "Restored the global variables");
 	mysql_close(admin);
 	return exit_status();
 }
