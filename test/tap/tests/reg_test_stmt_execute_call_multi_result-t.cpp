@@ -14,11 +14,15 @@
  *   - two, one and no result sets (each executed three times);
  *   - a result set, then an error raised with SIGNAL;
  *   - two result sets with the same number of columns but other names and types;
+ *   - an empty result set between two others;
  *   - a result set larger than mysql-threshold_resultset_size between two small ones.
  *   It checks every result (column name and type, first value, row count), the
  *   final OK or the error, that the connection then serves text and prepared
  *   queries, and, when the backend is reachable directly, that the backend
  *   returns the same, also for a CALL executed with CURSOR_TYPE_READ_ONLY.
+ *
+ *   It also checks that an execute following a multi-result execute on the same
+ *   session updates the statement's metadata again (num_columns after an ALTER).
  *
  *   OUT parameters: backend connections do not request CLIENT_PS_MULTI_RESULTS,
  *   so the backend does not send the OUT parameter result set (flagged
@@ -111,16 +115,20 @@ std::vector<std::string> execute(MYSQL_STMT* stmt, bool detailed = false) {
 					std::to_string(field ? field->type : -1) + ":";
 				if (meta) mysql_free_result(meta);
 			}
-			const int fetched = mysql_stmt_fetch(stmt);
-			if (fetched && fetched != MYSQL_DATA_TRUNCATED) {
+			int fetched = mysql_stmt_fetch(stmt);
+			unsigned long long rows = 0;
+			if (fetched == 0 || fetched == MYSQL_DATA_TRUNCATED) {
+				description += std::string(values[0].data(), std::min<size_t>(length, values[0].size()));
+				rows = 1;
+				while ((fetched = mysql_stmt_fetch(stmt)) == 0 || fetched == MYSQL_DATA_TRUNCATED) rows++;
+			}
+			// MYSQL_NO_DATA ends the rows (an empty result set has none); anything else is an error.
+			if (fetched != MYSQL_NO_DATA) {
 				out.push_back("FETCH " + std::to_string(fetched) + ": " + mysql_stmt_error(stmt));
 				mysql_stmt_free_result(stmt);
 				return out;
 			}
-			description += std::string(values[0].data(), std::min<size_t>(length, values[0].size()));
 			if (detailed) {
-				unsigned long long rows = 1;
-				while (mysql_stmt_fetch(stmt) != MYSQL_NO_DATA) rows++;
 				description += "#" + std::to_string(rows);
 			}
 			out.push_back(description);
@@ -242,6 +250,11 @@ int main() {
 			return r.size() == 3 && name_of(r[0]) == "a" && name_of(r[1]) == "b" &&
 				type_of(r[0]) != type_of(r[1]) && ends_with(r[0], ":1#1") && ends_with(r[1], ":x#1") && r[2] == "<ok>";
 		}},
+		{"empty result set between two others", "CALL reg_stmt_call.empty_result()", false,
+			[](const std::vector<std::string>& r) {
+			return r.size() == 4 && ends_with(r[0], ":7201#1") && name_of(r[1]) == "b" && ends_with(r[1], ":#0") &&
+				ends_with(r[2], ":7202#1") && r[3] == "<ok>";
+		}},
 		{"large result set between small ones", "CALL reg_stmt_call.large_result()", false,
 			[](const std::vector<std::string>& r) {
 			return r.size() == 4 && ends_with(r[0], ":1#1") && ends_with(r[1], std::string(1000, 'y') + "#8192") &&
@@ -251,10 +264,10 @@ int main() {
 	// Compared with the backend only, each on a fresh connection: the client
 	// library reports an error for a CALL with a cursor, as the backend directly.
 	const std::vector<Detailed> reference = {
-		detailed[1], detailed[2], detailed[3],
+		detailed[1], detailed[2], detailed[3], detailed[4],
 		{"two result sets with CURSOR_TYPE_READ_ONLY", "CALL reg_stmt_call.two_results()", true, nullptr},
 	};
-	plan(2 * (calls.size() * 3 + detailed.size() + 2) + reference.size() + 1);
+	plan(2 * (calls.size() * 3 + detailed.size() + 2) + 1 + reference.size() + 1);
 
 	MYSQL* setup = connect_to(cl.host, cl.username, cl.password, cl.port, false);
 	if (!setup) return exit_status();
@@ -268,6 +281,12 @@ int main() {
 		"DROP PROCEDURE IF EXISTS reg_stmt_call.two_shapes",
 		"DROP PROCEDURE IF EXISTS reg_stmt_call.large_result",
 		"DROP TABLE IF EXISTS reg_stmt_call.numbers",
+		"DROP PROCEDURE IF EXISTS reg_stmt_call.empty_result",
+		"CREATE PROCEDURE reg_stmt_call.empty_result() BEGIN SELECT 7201 AS a; "
+			"SELECT 1 AS b FROM DUAL WHERE 1 = 0; SELECT 7202 AS c; END",
+		"DROP TABLE IF EXISTS reg_stmt_call.columns",
+		"CREATE TABLE reg_stmt_call.columns (id INT PRIMARY KEY)",
+		"INSERT INTO reg_stmt_call.columns VALUES (1)",
 		"CREATE PROCEDURE reg_stmt_call.two_results() BEGIN "
 			"SELECT REPEAT('x',3000) AS c1, 1 AS c2; SELECT 7001 AS c3; END",
 		"CREATE PROCEDURE reg_stmt_call.one_result() BEGIN SELECT 7002 AS c1; END",
@@ -292,14 +311,13 @@ int main() {
 		const char* mode = deprecate_eof ? "CLIENT_DEPRECATE_EOF" : "EOF";
 		MYSQL* mysql = connect_to(cl.host, cl.username, cl.password, cl.port, deprecate_eof);
 		if (!mysql) {
-			skip(calls.size() * 3 + detailed.size() + 2, "%s: cannot connect", mode);
-			continue;
+			BAIL_OUT("%s: cannot connect to ProxySQL", mode);
 		}
 		for (const Call& call : calls) {
 			MYSQL_STMT* stmt = mysql_stmt_init(mysql);
 			if (!stmt || mysql_stmt_prepare(stmt, call.sql, strlen(call.sql))) {
 				diag("Prepare failed: %s", stmt ? mysql_stmt_error(stmt) : mysql_error(mysql));
-				skip(3, "%s %s: cannot prepare", mode, call.label);
+				for (int i = 0; i < 3; i++) ok(false, "%s %s: cannot prepare", mode, call.label);
 				if (stmt) mysql_stmt_close(stmt);
 				continue;
 			}
@@ -330,11 +348,42 @@ int main() {
 		mysql_close(mysql);
 	}
 
+	// After a multi-result execute, the next execute on the session updates the
+	// statement metadata again: the flag a multi-result execute sets does not
+	// stay set for later executes.
+	{
+		MYSQL* mysql = connect_to(cl.host, cl.username, cl.password, cl.port, true);
+		MYSQL* admin = mysql_init(nullptr);
+		if (!mysql || !mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, nullptr,
+				cl.admin_port, nullptr, 0)) {
+			BAIL_OUT("Cannot connect to ProxySQL");
+		}
+		const std::string select = "SELECT /* ;hostgroup=0,multi_result_reset */ * FROM reg_stmt_call.columns";
+		MYSQL_STMT* call = mysql_stmt_init(mysql);
+		MYSQL_STMT* stmt = mysql_stmt_init(mysql);
+		const char two[] = "CALL reg_stmt_call.two_results()";
+		const bool done = call && stmt && !mysql_stmt_prepare(call, two, strlen(two)) &&
+			execute(call).size() == 3 &&
+			!mysql_stmt_prepare(stmt, select.c_str(), select.size()) && execute(stmt).size() == 1 &&
+			run(mysql, "ALTER TABLE reg_stmt_call.columns ADD COLUMN c2 INT") && execute(stmt).size() == 1;
+		const std::string columns = text_scalar(admin, ("SELECT num_columns FROM stats_mysql_prepared_statements_info "
+			"WHERE query='" + select + "'").c_str());
+		ok(done && columns == "2", "an execute after a multi-result execute updates the statement metadata "
+			"(num_columns '%s')", columns.c_str());
+		if (call) mysql_stmt_close(call);
+		if (stmt) mysql_stmt_close(stmt);
+		mysql_close(mysql);
+		mysql_close(admin);
+	}
+
 	// Reference: the backend itself returns the same results.
 	for (const Detailed& d : reference) {
 		MYSQL* direct = connect_to(cl.mysql_host, cl.mysql_username, cl.mysql_password, cl.mysql_port, true);
 		MYSQL* proxy = connect_to(cl.host, cl.username, cl.password, cl.port, true);
-		if (!direct || !proxy) {
+		if (!proxy) {
+			BAIL_OUT("Cannot connect to ProxySQL");
+		}
+		if (!direct) {
 			skip(1, "%s: the backend is not reachable directly", d.label);
 		} else {
 			const auto backend = run_detailed(direct, d);

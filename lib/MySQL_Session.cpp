@@ -5190,6 +5190,9 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	CurrentQuery.stmt_cache_valid = false;
 #endif
 	CurrentQuery.stmt_meta = nullptr;
+	// Query_Info::begin() is not called for COM_STMT_EXECUTE: clear the flag a
+	// previous multi-result execute left set.
+	CurrentQuery.multi_result = false;
 	if (pkt.size < 14) {
 		l_free(pkt.size, pkt.ptr);
 		client_myds->setDSS_STATE_QUERY_SENT_NET();
