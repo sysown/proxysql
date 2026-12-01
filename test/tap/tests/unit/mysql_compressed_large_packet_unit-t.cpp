@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <cstring>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include <zlib.h>
@@ -71,7 +72,18 @@ static bool round_trip(bool zstd, size_t first_size, size_t& decoded, size_t& fr
 	}
 	memcpy(expected.data() + first_size, "end", 3);
 
+	// The peer is drained by its own thread: a frame larger than the socket
+	// buffer is sent in one blocking send() when the stream publishes it as a
+	// single span (as builds with the larger output ring do).
 	std::vector<unsigned char> wire;
+	std::thread reader([&wire, fd = fds[1]]() {
+		std::vector<unsigned char> buffer(1 << 16);
+		for (;;) {
+			const ssize_t n = recv(fd, buffer.data(), buffer.size(), 0);
+			if (n <= 0) break;
+			wire.insert(wire.end(), buffer.data(), buffer.data() + n);
+		}
+	});
 	bool valid = true;
 	{
 		MySQL_Data_Stream stream;
@@ -100,16 +112,10 @@ static bool round_trip(bool zstd, size_t first_size, size_t& decoded, size_t& fr
 				valid = false;
 				break;
 			}
-			const size_t end = wire.size();
-			wire.resize(end + sent);
-			if (recv(fds[1], wire.data() + end, sent, MSG_WAITALL) != sent) {
-				diag("recv() did not return %d bytes", sent);
-				valid = false;
-				break;
-			}
 		}
 	}
-	// fds[0] was closed by the stream's destructor.
+	// The stream's destructor closed fds[0]: the reader reaches end of file.
+	reader.join();
 	close(fds[1]);
 
 	unsigned char sequence = 0;
