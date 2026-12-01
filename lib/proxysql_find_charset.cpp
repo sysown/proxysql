@@ -21,6 +21,27 @@ const MARIADB_CHARSET_INFO * proxysql_find_charset_nr(unsigned int nr) {
 	return NULL;
 }
 
+bool proxysql_charset_name_selects_collation(const MARIADB_CHARSET_INFO* ci) {
+	if (ci == NULL) {
+		return false;
+	}
+	const MARIADB_CHARSET_INFO* named = proxysql_find_charset_name(ci->csname);
+	if (named == NULL || named->nr != ci->nr) {
+		return false;
+	}
+	if (ci->nr == 255) { // utf8mb4_0900_ai_ci
+		return true;
+	}
+	const MARIADB_CHARSET_INFO* c = mariadb_compiled_charsets;
+	do {
+		if (!strcasecmp(c->csname, ci->csname)) {
+			return c->nr == ci->nr; // the first collation of the character set
+		}
+		++c;
+	} while (c[0].nr != 0);
+	return false;
+}
+
 /**
  * @brief Finds the default (first) collation for the supplied 'charset name'.
  * @details Previously, this function just returned the first collation found (default). Since v2.5.3, this

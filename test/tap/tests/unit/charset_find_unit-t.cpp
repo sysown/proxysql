@@ -1,12 +1,13 @@
 /**
  * @file charset_find_unit-t.cpp
- * @brief Unit tests for the four charset lookup functions in proxysql_find_charset.cpp.
+ * @brief Unit tests for the charset lookup functions in proxysql_find_charset.cpp.
  *
  * Tests:
  *   - proxysql_find_charset_nr()
  *   - proxysql_find_charset_name()
  *   - proxysql_find_charset_collate_names()
  *   - proxysql_find_charset_collate()
+ *   - proxysql_charset_name_selects_collation()
  *
  * These are pure lookup functions over the static mariadb_compiled_charsets table.
  * Coverage gaps addressed: NULL return paths, utf8mb3 translation, edge cases.
@@ -264,11 +265,43 @@ static void test_find_charset_collate_case_insensitive() {
 }
 
 // ============================================================================
+// 5. proxysql_charset_name_selects_collation — does 'SET character_set_results=<name>'
+//    give the backend this collation?
+// ============================================================================
+
+static bool selects(unsigned int nr, const char* default_collation) {
+	mysql_thread___default_variables[SQL_COLLATION_CONNECTION] = (char *)default_collation;
+	return proxysql_charset_name_selects_collation(proxysql_find_charset_nr(nr));
+}
+
+static void test_charset_name_selects_collation() {
+	ok(!proxysql_charset_name_selects_collation(NULL), "selects(NULL) is false");
+	// No configured default: the first compiled collation of the name.
+	ok(selects(45, NULL), "utf8mb4_general_ci (45), no default: selected by name");
+	ok(!selects(46, NULL), "utf8mb4_bin (46), no default: not selected by name");
+	ok(selects(8, NULL), "latin1_swedish_ci (8), no default: selected by name");
+	ok(!selects(5, NULL), "latin1_german1_ci (5, a lower number than the primary 8), no default: not selected by name");
+	// The configured default is the primary collation the server selects.
+	ok(selects(45, "utf8mb4_general_ci"), "45 with default utf8mb4_general_ci: selected by name");
+	ok(selects(255, "utf8mb4_0900_ai_ci"), "utf8mb4_0900_ai_ci (255) with default utf8mb4_0900_ai_ci: selected by name");
+	ok(!selects(45, "utf8mb4_0900_ai_ci"), "45 with default utf8mb4_0900_ai_ci: not selected by name");
+	// A configured default that is no server's primary collation: the server
+	// selects the primary one, not the configured one.
+	ok(!selects(46, "utf8mb4_bin"), "46 with default utf8mb4_bin: not selected by name");
+	ok(!selects(224, "utf8mb4_unicode_ci"), "utf8mb4_unicode_ci (224) with default utf8mb4_unicode_ci: not selected by name");
+	ok(!selects(45, "utf8mb4_bin"), "45 with default utf8mb4_bin: not selected by name");
+	// Character sets that cannot be a client character set.
+	ok(selects(60, "utf8mb4_0900_ai_ci"), "utf32_general_ci (60): selected by name");
+	ok(selects(54, "utf8mb4_0900_ai_ci"), "utf16_general_ci (54): selected by name");
+	ok(selects(33, "utf8mb4_0900_ai_ci"), "utf8_general_ci (33): selected by name");
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 
 int main() {
-	plan(62);
+	plan(62 + 14);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -293,6 +326,9 @@ int main() {
 	test_find_charset_collate_known();          // 8
 	test_find_charset_collate_not_found();      // 2
 	test_find_charset_collate_case_insensitive(); // 3
+
+	// 5. proxysql_charset_name_selects_collation
+	test_charset_name_selects_collation(); // 14
 
 	// Reset thread-local to avoid any leaks
 	mysql_thread___default_variables[SQL_COLLATION_CONNECTION] = NULL;
