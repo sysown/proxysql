@@ -26,7 +26,10 @@
  *   MySQL 8.0 and later, where it is not utf8mb4's primary collation; and that a
  *   client collation that is the backend's primary one for its character set
  *   (latin1_swedish_ci) is aligned with a single SET statement (Com_set_option
- *   of the backend connection).
+ *   of the backend connection); and that a client without its own
+ *   character_set_connection and collation_connection (after SET CHARACTER SET)
+ *   can set character_set_results=utf8mb4 (the session no longer loops on
+ *   resetting the backend connection).
  */
 
 #include <cstdio>
@@ -152,7 +155,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return EXIT_FAILURE;
 	}
-	plan(1 + 2 * 4 + 1 + 3 + 1 + 1);
+	plan(1 + 2 * 4 + 1 + 3 + 1 + 1 + 1);
 
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
@@ -277,6 +280,31 @@ int main(int, char**) {
 		const long after = set_statements(proxy);
 		ok(done && before >= 0 && after - before == 1, "'SET character_set_results=latin1' after SET NAMES ... "
 			"COLLATE utf8mb4_bin: the backend receives one SET statement. Got %ld", after - before);
+		mysql_close(proxy);
+	}
+
+	// After 'SET CHARACTER SET' the client has no value of its own for
+	// character_set_connection and collation_connection. Aligning
+	// character_set_results must not give the backend one (with
+	// 'SET NAMES ... COLLATE ...', which sets them too): the backend connection
+	// was then reset to drop them, and needed character_set_results again,
+	// endlessly. On MySQL 8.0 and later 'utf8mb4' is recorded as
+	// utf8mb4_general_ci, not the primary collation. A read timeout turns that
+	// hang into an error.
+	{
+		MYSQL* proxy = mysql_init(NULL);
+		const unsigned int timeout = 10;
+		mysql_options(proxy, MYSQL_OPT_READ_TIMEOUT, &timeout);
+		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+			diag("Client connect failed: %s", mysql_error(proxy));
+			restore_tracking();
+			return exit_status();
+		}
+		const bool done = exec_query(proxy, "SET CHARACTER SET latin1") &&
+			exec_query(proxy, "SET character_set_results=utf8mb4");
+		const std::string results = done ? scalar(proxy, "SELECT @@character_set_results") : "";
+		ok(results == "utf8mb4", "'SET CHARACTER SET latin1', then 'SET character_set_results=utf8mb4': "
+			"the next query returns, character_set_results is utf8mb4. Got '%s'", results.c_str());
 		mysql_close(proxy);
 	}
 

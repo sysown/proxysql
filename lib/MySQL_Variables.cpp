@@ -496,11 +496,24 @@ bool update_server_variable(MySQL_Session* session, int idx, int &_rc) {
 			// collation_connection: they are recorded with the new value, and
 			// the next verification aligns again the ones the client set
 			// differently.
+			// Only when the client has a value for all three: a backend value
+			// the client has none for (e.g. character_set_connection and
+			// collation_connection after 'SET CHARACTER SET') makes
+			// requires_CHANGE_USER() reset the connection, and the reset
+			// connection needs character_set_results again, endlessly. Such a
+			// client gets 'SET character_set_results=<name>', which leaves the
+			// other variables as they are.
 			const bool client_charset_allowed = strcasecmp(ci->csname, "ucs2") && strcasecmp(ci->csname, "utf16") &&
 				strcasecmp(ci->csname, "utf16le") && strcasecmp(ci->csname, "utf32");
+			bool client_sets_names_variables = true;
+			for (const int other : {SQL_CHARACTER_SET_CLIENT, SQL_CHARACTER_SET_CONNECTION, SQL_COLLATION_CONNECTION}) {
+				if (mysql_variables.client_get_hash(session, other) == 0) {
+					client_sets_names_variables = false;
+				}
+			}
 			const MySQL_Connection* backend = session->mybe->server_myds->myconn;
 			const char* server_version = backend && backend->mysql ? backend->mysql->server_version : NULL;
-			if (proxysql_charset_name_selects_collation(ci, server_version) || !client_charset_allowed) {
+			if (proxysql_charset_name_selects_collation(ci, server_version) || !client_charset_allowed || !client_sets_names_variables) {
 				ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, ci->csname, no_quote, st);
 			} else {
 				const std::string nr = std::to_string(ci->nr);
