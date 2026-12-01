@@ -28,10 +28,12 @@
  *   report a metadata refresh for it (a real change on another statement,
  *   logged, marks the end of the checked log range).
  *
- *   A length change is also followed when the cached descriptor is in a
- *   collation ProxySQL does not know: with character_set_results=NULL the
- *   server reports a column's own collation, here utf8mb4_0900_bin (MySQL 8.0
- *   and later; the case is skipped on servers without it).
+ *   With character_set_results=NULL the server reports a column's own
+ *   collation, here utf8mb4_0900_bin (309), which the client library does not
+ *   list (MySQL 8.0 and later; skipped on servers without it). Such a
+ *   descriptor is sized as utf8mb4: a client with character_set_results=NULL
+ *   and a utf8mb4 client alternately executing one statement do not refresh
+ *   it (no refresh logged), and a later length change is still followed.
  */
 
 #include <cstdio>
@@ -170,7 +172,7 @@ int main(int, char**) {
 		{"character set", "VARBINARY(10)", "'a'", "VARCHAR(10)"},
 		{"flags", "INT NULL", "1", "INT NOT NULL"},
 	};
-	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 4 + 1 + 1);
+	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 4 + 1 + 2);
 
 	MYSQL* first = connect_proxy(cl);
 	MYSQL* second = connect_proxy(cl);
@@ -318,8 +320,60 @@ int main(int, char**) {
 			if (res) mysql_free_result(res);
 		}
 		if (id.empty()) {
-			skip(1, "the server has no utf8mb4_0900_bin collation");
+			skip(2, "the server has no utf8mb4_0900_bin collation");
 		} else {
+			// A character_set_results=NULL client and a utf8mb4 client alternate.
+			{
+				const string alt_table = "test.reg_stmt_coldef_unknown_alt";
+				const string alt_sql = "SELECT /* ;hostgroup=0,unknown_alt_" + tag + " */ u FROM " + alt_table;
+				const string fence_table = "test.reg_stmt_coldef_unknown_fence";
+				const string fence_sql = "SELECT /* ;hostgroup=0,unknown_fence_" + tag + " */ c FROM " + fence_table;
+				const string log_dir = get_env("REGULAR_INFRA_DATADIR");
+				std::fstream log_fence {}, log_scan {};
+				const bool have_log = !log_dir.empty() &&
+					open_file_and_seek_end(log_dir + "/proxysql.log", log_fence) == 0 &&
+					open_file_and_seek_end(log_dir + "/proxysql.log", log_scan) == 0;
+				MYSQL* null_results = connect_proxy(cl);
+				MYSQL* utf8mb4 = connect_proxy(cl, "utf8mb4");
+				MYSQL_STMT* n_stmt = nullptr;
+				MYSQL_STMT* u_stmt = nullptr;
+				MYSQL_STMT* f_stmt = nullptr;
+				Column n_col {}, u_col {}, f_col {};
+				bool done = null_results && utf8mb4 && run(null_results, "SET character_set_results=NULL") &&
+					run(first, "DROP TABLE IF EXISTS " + alt_table) && run(first, "DROP TABLE IF EXISTS " + fence_table) &&
+					run(first, "CREATE TABLE " + alt_table + " (id INT PRIMARY KEY, u VARCHAR(10) CHARACTER SET utf8mb4 "
+						"COLLATE utf8mb4_0900_bin)") &&
+					run(first, "CREATE TABLE " + fence_table + " (id INT PRIMARY KEY, c VARCHAR(10))") &&
+					run(first, "INSERT INTO " + alt_table + " VALUES (1, 'a')") &&
+					run(first, "INSERT INTO " + fence_table + " VALUES (1, 'a')") &&
+					prepare_metadata(null_results, alt_sql, n_col, &n_stmt) && prepare_metadata(utf8mb4, alt_sql, u_col, &u_stmt);
+				for (int i = 0; done && i < 5; i++) {
+					done = execute(n_stmt) && execute(u_stmt);
+				}
+				// A real definition change on another statement is refreshed and logged.
+				const bool fence_done = done && prepare_metadata(first, fence_sql, f_col, &f_stmt) && execute(f_stmt) &&
+					run(first, "ALTER TABLE " + fence_table + " MODIFY c VARCHAR(20)") && execute(f_stmt);
+				if (have_log) {
+					const bool fenced = fence_done &&
+						wait_for_log_match(log_fence, "Updating metadata.*unknown_fence_" + tag, 10000);
+					const auto& [inspected, lines] = get_matching_lines(log_scan, "Updating metadata.*unknown_alt_" + tag);
+					for (const auto& line : lines) diag("Logged: %s", std::get<LINE_MATCH_T::LINE>(line).c_str());
+					ok(fenced && lines.empty(), "character_set_results=NULL (utf8mb4_0900_bin) and utf8mb4 clients "
+						"alternately execute one statement without refreshing it (fence logged: %d, %zu refreshes logged "
+						"in %zu lines)", fenced, lines.size(), inspected);
+				} else if (log_dir.empty()) {
+					skip(1, "REGULAR_INFRA_DATADIR is not set: the ProxySQL log is not available");
+				} else {
+					ok(false, "character_set_results=NULL and utf8mb4 clients do not refresh the statement (log not readable)");
+				}
+				if (n_stmt) mysql_stmt_close(n_stmt);
+				if (u_stmt) mysql_stmt_close(u_stmt);
+				if (f_stmt) mysql_stmt_close(f_stmt);
+				if (null_results) mysql_close(null_results);
+				if (utf8mb4) mysql_close(utf8mb4);
+				run(first, "DROP TABLE IF EXISTS " + alt_table);
+				run(first, "DROP TABLE IF EXISTS " + fence_table);
+			}
 			MYSQL* own = connect_proxy(cl);
 			MYSQL* latin1 = connect_proxy(cl, "latin1");
 			MYSQL* reader = connect_proxy(cl, "latin1");

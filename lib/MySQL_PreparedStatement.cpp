@@ -367,6 +367,25 @@ void MySQL_STMT_Global_info::calculate_mem_usage() {
 }
 
 /**
+ * @brief The maximum number of bytes of a character in collation 'nr', or 0
+ *   when it is not known.
+ * @details MySQL 8.0 and later number collations from 255 (up to 323 in 8.4)
+ *   and all of those are utf8mb4; the client library does not list all of them
+ *   (e.g. utf8mb4_0900_bin, 309). With character_set_results=NULL, the server
+ *   reports a column's own collation, which can be one of them.
+ */
+static unsigned int max_bytes_per_char(unsigned int nr) {
+	const MARIADB_CHARSET_INFO* ci = proxysql_find_charset_nr(nr);
+	if (ci) {
+		return ci->char_maxlen;
+	}
+	if (nr >= 255 && nr < 2048) { // from 2048: MariaDB's uca1400 collations, of several character sets
+		return 4;
+	}
+	return 0;
+}
+
+/**
  * @brief Compares what a table defines for a result column, as two backends
  *   describe it.
  * @details A text column is described in the backend connection's
@@ -374,8 +393,8 @@ void MySQL_STMT_Global_info::calculate_mem_usage() {
  *   and a length in bytes of that set, to clients with different settings. A
  *   text column therefore compares as text, with its length in characters; a
  *   binary column (character set 63) compares its character set and length
- *   exactly. Text columns in different character sets, one of them unknown,
- *   compare as different.
+ *   exactly. When the size of a character is not known for one of the two
+ *   collations, the lengths in bytes are compared.
  */
 static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 	if (a->type != b->type || a->decimals != b->decimals || a->flags != b->flags) {
@@ -389,21 +408,20 @@ static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 	if (a_binary || a->charsetnr == b->charsetnr) {
 		return a->length == b->length;
 	}
-	const MARIADB_CHARSET_INFO* ca = proxysql_find_charset_nr(a->charsetnr);
-	const MARIADB_CHARSET_INFO* cb = proxysql_find_charset_nr(b->charsetnr);
-	if (!ca || !cb || ca->char_maxlen == 0 || cb->char_maxlen == 0) {
-		// A collation ProxySQL does not know (e.g. a column's own collation with
-		// character_set_results=NULL): the lengths cannot be compared, so the
-		// definitions are not known to be the same. Refreshing costs at most an
-		// update of the cached descriptor.
-		return false;
+	const unsigned int a_max = max_bytes_per_char(a->charsetnr);
+	const unsigned int b_max = max_bytes_per_char(b->charsetnr);
+	if (a_max == 0 || b_max == 0) {
+		// The lengths in characters are not known: the lengths in bytes must
+		// match. Clients describing the column in other character sets then
+		// refresh the cached descriptor when they alternate.
+		return a->length == b->length;
 	}
 	// Compare lengths in characters. The server caps a reported length at
 	// 4294967295 bytes (e.g. LONGTEXT): a capped length gives only a lower bound
 	// of the length in characters, which the other length must reach.
 	constexpr unsigned long cap = 4294967295UL;
-	const unsigned long a_chars = a->length / ca->char_maxlen;
-	const unsigned long b_chars = b->length / cb->char_maxlen;
+	const unsigned long a_chars = a->length / a_max;
+	const unsigned long b_chars = b->length / b_max;
 	const bool a_capped = (a->length == cap);
 	const bool b_capped = (b->length == cap);
 	if (a_capped && b_capped) {
