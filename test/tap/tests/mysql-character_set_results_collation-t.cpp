@@ -17,7 +17,9 @@
  *   mysql-session_track_variables disabled and enabled (ProxySQL then also
  *   records the variables a backend reports as changed). It runs the same
  *   statements on the backend directly as the reference, when the backend is
- *   reachable. mysql-session_track_variables is restored at the end.
+ *   reachable. Every mysql- global variable is saved, runtime and memory, and
+ *   restored at the end: changing one with LOAD MYSQL VARIABLES TO RUNTIME also
+ *   loads any memory value not loaded yet.
  *
  *   It also checks that utf32 and utf16, which cannot be a client character set,
  *   work as character_set_results, and that a client collation equal to the
@@ -99,14 +101,47 @@ static long set_statements(MYSQL* mysql) {
 	return value;
 }
 
-static bool admin_exec(MYSQL* admin, const std::string& q) {
-	if (mysql_query(admin, q.c_str())) {
-		diag("Admin query failed: '%s': %s", q.c_str(), mysql_error(admin));
+static bool exec_query(MYSQL* conn, const std::string& q) {
+	if (mysql_query(conn, q.c_str())) {
+		diag("Query failed: '%s': %s", q.c_str(), mysql_error(conn));
 		return false;
 	}
-	MYSQL_RES* r = mysql_store_result(admin);
+	MYSQL_RES* r = mysql_store_result(conn);
 	if (r) mysql_free_result(r);
 	return true;
+}
+
+/**
+ * @brief Saves every mysql- global variable, runtime and memory values, in
+ *   temporary tables of the admin connection.
+ */
+static bool save_variables(MYSQL* admin) {
+	// Materialize the runtime snapshot before copying it.
+	scalar(admin, "SELECT COUNT(*) FROM runtime_global_variables");
+	return exec_query(admin, "CREATE TEMPORARY TABLE results_collation_runtime_vars AS SELECT * FROM "
+			"runtime_global_variables WHERE variable_name LIKE 'mysql-%'") &&
+		exec_query(admin, "CREATE TEMPORARY TABLE results_collation_memory_vars AS SELECT * FROM "
+			"global_variables WHERE variable_name LIKE 'mysql-%'");
+}
+
+/**
+ * @brief Restores the runtime values, then the memory values, saved by
+ *   save_variables(). Every step runs even if an earlier one failed; the
+ *   snapshots are dropped only when everything was restored.
+ */
+static bool restore_variables(MYSQL* admin) {
+	bool runtime = exec_query(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM results_collation_runtime_vars");
+	runtime = exec_query(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && runtime;
+	const bool memory = exec_query(admin,
+		"INSERT OR REPLACE INTO global_variables SELECT * FROM results_collation_memory_vars");
+	if (!runtime || !memory) {
+		diag("Variables not fully restored (runtime: %d, memory: %d); the snapshots results_collation_runtime_vars "
+			"and results_collation_memory_vars are kept on this admin connection", runtime, memory);
+		return false;
+	}
+	bool dropped = exec_query(admin, "DROP TABLE results_collation_runtime_vars");
+	dropped = exec_query(admin, "DROP TABLE results_collation_memory_vars") && dropped;
+	return dropped;
 }
 
 int main(int, char**) {
@@ -122,31 +157,18 @@ int main(int, char**) {
 		diag("Admin connect failed: %s", mysql_error(admin));
 		return exit_status();
 	}
-	// The runtime and the memory value can differ (a SET not yet loaded).
-	const std::string track_runtime = scalar(admin,
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-session_track_variables'");
-	const std::string track_memory = scalar(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-session_track_variables'");
-	if (track_runtime.empty() || track_memory.empty()) {
-		BAIL_OUT("Cannot read mysql-session_track_variables");
+	if (!save_variables(admin)) {
+		BAIL_OUT("Cannot save the global variables");
 	}
-	// Restores the runtime value, then the memory value; every step runs.
-	const auto restore_tracking = [&]() {
-		bool restored = admin_exec(admin, "SET mysql-session_track_variables=" + track_runtime);
-		restored = admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && restored;
-		if (track_memory != track_runtime) {
-			restored = admin_exec(admin, "SET mysql-session_track_variables=" + track_memory) && restored;
-		}
-		return restored;
-	};
+	const auto restore_tracking = [&]() { return restore_variables(admin); };
 
 	long expected = -1;
 	// With mysql-session_track_variables enabled ProxySQL also records the
 	// variables the backend reports as changed: the client's collation must
 	// survive that too.
 	for (const int track : {0, 1}) {
-		admin_exec(admin, "SET mysql-session_track_variables=" + std::to_string(track));
-		admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+		exec_query(admin, "SET mysql-session_track_variables=" + std::to_string(track));
+		exec_query(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
 		MYSQL* proxy = mysql_init(NULL);
 		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
 			diag("Client connect failed: %s", mysql_error(proxy));
@@ -205,7 +227,7 @@ int main(int, char**) {
 		const std::string id = scalar(proxy, (std::string("SELECT ID FROM information_schema.COLLATIONS "
 			"WHERE CHARACTER_SET_NAME='") + charset + "' AND IS_DEFAULT='Yes'").c_str());
 		const std::string set = std::string("SET character_set_results=") + charset;
-		const bool done = admin_exec(proxy, "SET NAMES utf8mb4") && admin_exec(proxy, set);
+		const bool done = exec_query(proxy, "SET NAMES utf8mb4") && exec_query(proxy, set);
 		// (Results are now encoded in that character set: the collation of the
 		// column is what the client can check.)
 		const long nr = done ? select_collation(proxy) : -1;
@@ -224,10 +246,10 @@ int main(int, char**) {
 			return exit_status();
 		}
 		// Reading a session variable keeps the backend connection for the session.
-		const bool ready = admin_exec(proxy, "SET NAMES utf8mb4 COLLATE utf8mb4_bin") &&
+		const bool ready = exec_query(proxy, "SET NAMES utf8mb4 COLLATE utf8mb4_bin") &&
 			!scalar(proxy, "SELECT @@sql_mode").empty();
 		const long before = set_statements(proxy);
-		const bool done = ready && admin_exec(proxy, "SET character_set_results=utf8mb4") &&
+		const bool done = ready && exec_query(proxy, "SET character_set_results=utf8mb4") &&
 			select_collation(proxy) > 0;
 		const long after = set_statements(proxy);
 		ok(done && before >= 0 && after - before == 1, "'SET character_set_results=utf8mb4' after SET NAMES ... "
@@ -244,7 +266,7 @@ int main(int, char**) {
 	}
 	mysql_close(backend);
 
-	ok(restore_tracking(), "Restored mysql-session_track_variables");
+	ok(restore_tracking(), "Restored the global variables");
 	mysql_close(admin);
 	return exit_status();
 }

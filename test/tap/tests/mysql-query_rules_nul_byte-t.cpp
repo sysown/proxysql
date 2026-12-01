@@ -15,8 +15,10 @@
  * 2. a rewrite keeps the bytes that follow a NUL byte;
  * 3. a rule matches text after a NUL byte in a query rewritten by an earlier rule.
  *
- * Each case replaces the query rules. The memory and runtime rules and
- * 'mysql-query_processor_regex' are saved first and restored at the end.
+ * Each case replaces the query rules. The memory and runtime rules, and every
+ * mysql- global variable (runtime and memory: selecting the regex engine with
+ * LOAD MYSQL VARIABLES TO RUNTIME also loads any memory value not loaded yet),
+ * are saved first and restored at the end.
  */
 
 #include <cstdio>
@@ -69,19 +71,15 @@ static bool load_rules(MYSQL* admin, const std::vector<std::string>& rules) {
 }
 
 /**
- * @brief Selects a regex engine and waits until the worker serving 'proxy'
- *   compiles rules with it.
+ * @brief Waits until the worker serving 'proxy' compiles rules with the regex
+ *   engine 'engine' (the runtime value of mysql-query_processor_regex).
  * @details A worker reads the new value of the variable on its own schedule,
  *   and compiles the rules with the value it has at that moment. The wait
  *   reloads a probe rule whose pattern uses a lookahead, valid for PCRE (1) and
  *   PCRE2 (3) but not for RE2 (2), until the probe answers as the requested
- *   engine does: blocked for 1 and 3, not applied for 2.
+ *   engine does: blocked for 1 and 3, not applied for 2. It replaces the rules.
  */
-static bool set_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& engine) {
-	if (!admin_exec(admin, "SET mysql-query_processor_regex=" + engine) ||
-		!admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME")) {
-		return false;
-	}
+static bool wait_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& engine) {
 	const bool lookahead_supported = engine != "2";
 	const std::string probe_rule =
 		"INSERT INTO mysql_query_rules (rule_id,active,match_pattern,error_msg,apply) "
@@ -98,6 +96,47 @@ static bool set_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& engi
 	}
 	diag("The worker did not switch to regex engine %s", engine.c_str());
 	return false;
+}
+
+// Selects a regex engine, then waits until the worker serving 'proxy' uses it.
+static bool set_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& engine) {
+	return admin_exec(admin, "SET mysql-query_processor_regex=" + engine) &&
+		admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") &&
+		wait_regex_engine(admin, proxy, engine);
+}
+
+/**
+ * @brief Saves every mysql- global variable, runtime and memory values, in
+ *   temporary tables of the admin connection.
+ */
+static bool save_variables(MYSQL* admin) {
+	// Materialize the runtime snapshot before copying it.
+	single_value(admin, "SELECT COUNT(*) FROM runtime_global_variables");
+	return admin_exec(admin, "CREATE TEMPORARY TABLE nul_byte_runtime_vars AS SELECT * FROM "
+			"runtime_global_variables WHERE variable_name LIKE 'mysql-%'") &&
+		admin_exec(admin, "CREATE TEMPORARY TABLE nul_byte_memory_vars AS SELECT * FROM "
+			"global_variables WHERE variable_name LIKE 'mysql-%'");
+}
+
+/**
+ * @brief Restores the runtime values (and waits for the worker serving 'proxy'
+ *   to use the regex engine 'runtime_engine'), then the memory values, saved by
+ *   save_variables(). Every step runs even if an earlier one failed; the
+ *   snapshots are dropped only when everything was restored. Replaces the rules.
+ */
+static bool restore_variables(MYSQL* admin, MYSQL* proxy, const std::string& runtime_engine) {
+	bool runtime = admin_exec(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM nul_byte_runtime_vars");
+	runtime = admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && runtime;
+	runtime = wait_regex_engine(admin, proxy, runtime_engine) && runtime;
+	const bool memory = admin_exec(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM nul_byte_memory_vars");
+	if (!runtime || !memory) {
+		diag("Variables not fully restored (runtime: %d, memory: %d); the snapshots nul_byte_runtime_vars "
+			"and nul_byte_memory_vars are kept on this admin connection", runtime, memory);
+		return false;
+	}
+	bool dropped = admin_exec(admin, "DROP TABLE nul_byte_runtime_vars");
+	dropped = admin_exec(admin, "DROP TABLE nul_byte_memory_vars") && dropped;
+	return dropped;
 }
 
 static const char* saved_tables[][2] = {
@@ -133,18 +172,10 @@ static bool restore_rules(MYSQL* admin) {
 			runtime, memory);
 		return false;
 	}
-	admin_exec(admin, "DROP TABLE nul_byte_runtime_rules");
-	admin_exec(admin, "DROP TABLE nul_byte_memory_rules");
-	return true;
+	bool dropped = admin_exec(admin, "DROP TABLE nul_byte_runtime_rules");
+	dropped = admin_exec(admin, "DROP TABLE nul_byte_memory_rules") && dropped;
+	return dropped;
 }
-
-/**
- * @brief Restores mysql-query_processor_regex: the runtime value first (and
- *   waits for the worker serving 'proxy' to use it), then the memory value,
- *   which may differ if it was changed without loading it.
- */
-static bool restore_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& runtime_value,
-		const std::string& memory_value);
 
 /**
  * @brief Runs a query given with its byte length. Returns the first column of
@@ -164,7 +195,7 @@ static std::string run(MYSQL* proxy, const std::string& sql) {
 	return v;
 }
 
-// std::string literals so that the embedded NUL byte is kept.
+// Builds the string with an explicit NUL byte, so that the embedded NUL byte is kept.
 static std::string with_nul(const char* before, const char* after) {
 	std::string s(before);
 	s.push_back('\0');
@@ -241,14 +272,14 @@ int main(int, char**) {
 	ok(run(proxy, with_nul("SELECT HEX('a", "b')")) == "610062",
 		"the backend returns the bytes of a string literal holding a NUL byte");
 
-	// The runtime and the memory value can differ (a SET not yet loaded).
 	const std::string runtime_engine = single_value(admin,
 		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-query_processor_regex'");
-	const std::string memory_engine = single_value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-query_processor_regex'");
-	diag("Original mysql-query_processor_regex: runtime=%s memory=%s", runtime_engine.c_str(), memory_engine.c_str());
-	if (runtime_engine.empty() || memory_engine.empty()) {
+	diag("Original runtime mysql-query_processor_regex: %s", runtime_engine.c_str());
+	if (runtime_engine.empty()) {
 		BAIL_OUT("Cannot read mysql-query_processor_regex");
+	}
+	if (!save_variables(admin)) {
+		BAIL_OUT("Cannot save the global variables");
 	}
 	if (!save_rules(admin)) {
 		BAIL_OUT("Cannot save the query rules");
@@ -265,20 +296,12 @@ int main(int, char**) {
 		check_engine(admin, proxy, engine);
 	}
 
-	bool restored = restore_regex_engine(admin, proxy, runtime_engine, memory_engine);
+	// The variables first: waiting for the regex engine replaces the rules.
+	bool restored = restore_variables(admin, proxy, runtime_engine);
 	restored = restore_rules(admin) && restored;
-	ok(restored, "Restored the regex engine and the query rules");
+	ok(restored, "Restored the global variables and the query rules");
 	mysql_close(proxy);
 	mysql_close(admin);
 
 	return exit_status();
-}
-
-static bool restore_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& runtime_value,
-		const std::string& memory_value) {
-	bool restored = set_regex_engine(admin, proxy, runtime_value);
-	if (memory_value != runtime_value) {
-		restored = admin_exec(admin, "SET mysql-query_processor_regex=" + memory_value) && restored;
-	}
-	return restored;
 }
