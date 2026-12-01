@@ -15,8 +15,8 @@
  * 2. a rewrite keeps the bytes that follow a NUL byte;
  * 3. a rule matches text after a NUL byte in a query rewritten by an earlier rule.
  *
- * Each case replaces the runtime rule set; the rules and
- * 'mysql-query_processor_regex' are restored at the end.
+ * Each case replaces the query rules. The memory and runtime rules and
+ * 'mysql-query_processor_regex' are saved first and restored at the end.
  */
 
 #include <cstdio>
@@ -60,21 +60,71 @@ static std::string single_value(MYSQL* conn, const std::string& q) {
 	return v;
 }
 
-static bool set_regex_engine(MYSQL* admin, const std::string& engine) {
-	const bool ret = admin_exec(admin, "SET mysql-query_processor_regex=" + engine)
-		&& admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-	// Let the worker threads pick up the new thread-local value before the
-	// rules are recompiled.
-	usleep(500 * 1000);
-	return ret;
-}
-
 static bool load_rules(MYSQL* admin, const std::vector<std::string>& rules) {
 	if (!admin_exec(admin, "DELETE FROM mysql_query_rules")) return false;
 	for (const auto& rule : rules) {
 		if (!admin_exec(admin, rule)) return false;
 	}
 	return admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
+}
+
+/**
+ * @brief Selects a regex engine and waits until the worker serving 'proxy'
+ *   compiles rules with it.
+ * @details A worker reads the new value of the variable on its own schedule,
+ *   and compiles the rules with the value it has at that moment. The wait
+ *   reloads a probe rule whose pattern uses a lookahead, valid for PCRE (1) and
+ *   PCRE2 (3) but not for RE2 (2), until the probe answers as the requested
+ *   engine does: blocked for 1 and 3, not applied for 2.
+ */
+static bool set_regex_engine(MYSQL* admin, MYSQL* proxy, const std::string& engine) {
+	if (!admin_exec(admin, "SET mysql-query_processor_regex=" + engine) ||
+		!admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME")) {
+		return false;
+	}
+	const bool lookahead_supported = engine != "2";
+	const std::string probe_rule =
+		"INSERT INTO mysql_query_rules (rule_id,active,match_pattern,error_msg,apply) "
+		"VALUES (1,1,'^SELECT ''nul_probe(?=_x)','nul_probe blocked',1)";
+	for (int attempt = 0; attempt < 100; attempt++) {
+		if (!load_rules(admin, {probe_rule})) return false;
+		const bool blocked = mysql_query(proxy, "SELECT 'nul_probe_x'") != 0;
+		if (!blocked) {
+			MYSQL_RES* r = mysql_store_result(proxy);
+			if (r) mysql_free_result(r);
+		}
+		if (blocked == lookahead_supported) return true;
+		usleep(50 * 1000); // bounded polling, at most 5 seconds
+	}
+	diag("The worker did not switch to regex engine %s", engine.c_str());
+	return false;
+}
+
+static const char* saved_tables[][2] = {
+	{"nul_byte_memory_rules", "mysql_query_rules"},
+	{"nul_byte_runtime_rules", "runtime_mysql_query_rules"},
+};
+
+static bool save_rules(MYSQL* admin) {
+	// Materialize the runtime snapshot before copying it.
+	single_value(admin, "SELECT COUNT(*) FROM runtime_mysql_query_rules");
+	for (const auto& t : saved_tables) {
+		if (!admin_exec(admin, std::string("CREATE TEMPORARY TABLE ") + t[0] + " AS SELECT * FROM " + t[1])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Restores the runtime rules, then the memory rules, as they were at the start.
+static bool restore_rules(MYSQL* admin) {
+	return admin_exec(admin, "DELETE FROM mysql_query_rules") &&
+		admin_exec(admin, "INSERT INTO mysql_query_rules SELECT * FROM nul_byte_runtime_rules") &&
+		admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME") &&
+		admin_exec(admin, "DELETE FROM mysql_query_rules") &&
+		admin_exec(admin, "INSERT INTO mysql_query_rules SELECT * FROM nul_byte_memory_rules") &&
+		admin_exec(admin, "DROP TABLE nul_byte_runtime_rules") &&
+		admin_exec(admin, "DROP TABLE nul_byte_memory_rules");
 }
 
 /**
@@ -168,19 +218,22 @@ int main(int, char**) {
 	const std::string orig_engine = single_value(admin,
 		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-query_processor_regex'");
 	diag("Original mysql-query_processor_regex=%s", orig_engine.c_str());
+	if (!save_rules(admin)) {
+		BAIL_OUT("Cannot save the query rules");
+	}
 
 	for (const char* engine : {"1", "2"}) {
-		if (!set_regex_engine(admin, engine)) {
+		if (!set_regex_engine(admin, proxy, engine)) {
 			skip(4, "Cannot select regex engine %s", engine);
 			continue;
 		}
 		check_engine(admin, proxy, engine);
 	}
 
+	bool restored = set_regex_engine(admin, proxy, orig_engine.empty() ? "1" : orig_engine);
+	restored = restore_rules(admin) && restored;
+	ok(restored, "Restored the regex engine and the query rules");
 	mysql_close(proxy);
-	bool restored = load_rules(admin, {});
-	restored = set_regex_engine(admin, orig_engine.empty() ? "1" : orig_engine) && restored;
-	ok(restored, "Restored the regex engine and cleared the test rules");
 	mysql_close(admin);
 
 	return exit_status();
