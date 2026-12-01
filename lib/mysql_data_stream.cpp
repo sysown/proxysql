@@ -1597,6 +1597,8 @@ int MySQL_Data_Stream::buffer2array() {
 							if (sess) {
 								sess->set_unhealthy();
 							}
+							// Nothing that follows the header in the buffer is turned into a packet.
+							return 0;
 						}
 					} else { // the PROXY header was not accepted
 						if (addr.addr) {

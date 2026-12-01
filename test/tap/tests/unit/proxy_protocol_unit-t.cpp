@@ -156,6 +156,19 @@ static void test_parse_strict_fields() {
     ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 12a4 6133\r\n"), "parseProxyProtocol: non-numeric port rejected");
     ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 -1 6133\r\n"), "parseProxyProtocol: negative port rejected");
     ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 1234\r\n"), "parseProxyProtocol: missing destination port rejected");
+    // The PROXY protocol writes ports without leading zeroes; "0" itself is valid (see the TCP6 case).
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 080 6133\r\n"), "parseProxyProtocol: source port with a leading zero rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 1234 00\r\n"), "parseProxyProtocol: destination port 00 rejected");
+    // inet_pton() stops at a NUL byte: the rest of the token must not be ignored.
+    {
+        const char src_nul[] = "PROXY TCP4 192.0.2.10\0junk 192.0.2.20 1234 6133\r\n";
+        const char dst_nul[] = "PROXY TCP4 192.0.2.10 192.0.2.20\0junk 1234 6133\r\n";
+        ProxyProtocolInfo a, b;
+        ok(a.parseProxyProtocolHeader(src_nul, sizeof(src_nul) - 1) == false && a.source_address[0] == '\0',
+           "parseProxyProtocol: NUL byte inside the source address rejected");
+        ok(b.parseProxyProtocolHeader(dst_nul, sizeof(dst_nul) - 1) == false && b.source_address[0] == '\0',
+           "parseProxyProtocol: NUL byte inside the destination address rejected");
+    }
     // Exactly one space between fields, and nothing after the last one.
     ok(parse_fails("PROXY TCP4 192.0.2.10  192.0.2.20 1234 6133\r\n"), "parseProxyProtocol: two spaces between fields rejected");
     ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 1234 6133 extra\r\n"), "parseProxyProtocol: trailing field rejected");
@@ -300,7 +313,7 @@ static void test_client_in_no_subnet() {
 }
 
 int main() {
-    plan(35 + 14 + 27);
+    plan(35 + 18 + 27);
     test_init_minimal();
 
     test_parse_valid_tcp4();                  // 1
@@ -312,7 +325,7 @@ int main() {
     test_parse_tcp4_valid_source();           // 3
     test_parse_invalid_prefix();              // 1
     test_parse_empty();                       // 1
-    test_parse_strict_fields();               // 14
+    test_parse_strict_fields();               // 18
     test_subnet_hardening();                  // 27
     test_valid_subnet_ipv4();                 // 3
     test_valid_subnet_ipv6();                 // 2
