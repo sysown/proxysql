@@ -19,8 +19,8 @@
  *   - from a peer outside the listed subnets the header is skipped;
  *   - PROXY UNKNOWN never overrides the address (GHSA-gw94-85m2-x8v2);
  *   - a header with no CRLF within the PROXY v1 maximum length closes the connection;
- *   - a complete but malformed header closes the connection when the peer is trusted, and is
- *     skipped like any other header when it is not;
+ *   - a complete but malformed header closes the connection when the peer is trusted, on the
+ *     proxy listener and on the Admin one, and is skipped like any other header when it is not;
  *   - clients that send no header are not affected.
  *
  * The variable is restored at the end in both scopes the test touches, runtime and memory,
@@ -255,9 +255,13 @@ Observed connect_via_relay(const string& header, const char* sslmode) {
 	return o;
 }
 
-/** Sends @p payload on a raw socket and reports whether ProxySQL closed the connection. */
-bool raw_payload_is_closed(const string& payload) {
-	const int fd = connect_tcp(cl.pgsql_host, cl.pgsql_port);
+/**
+ * Sends @p payload on a raw socket and reports whether ProxySQL closed the connection.
+ * @param admin_listener Connect to the PgSQL Admin listener instead of the proxy one.
+ */
+bool raw_payload_is_closed(const string& payload, bool admin_listener = false) {
+	const int fd = admin_listener ? connect_tcp(cl.pgsql_admin_host, cl.pgsql_admin_port)
+		: connect_tcp(cl.pgsql_host, cl.pgsql_port);
 	if (fd < 0) return false;
 	write_all(fd, payload.data(), payload.size());
 	struct pollfd p { fd, POLLIN, 0 };
@@ -278,7 +282,7 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(35);
+	plan(38);
 
 	PGConnPtr admin = open_admin();
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
@@ -379,6 +383,13 @@ int main(int argc, char** argv) {
 		"trusted peer, missing destination port: connection closed");
 	ok(raw_payload_is_closed("PROXY TCP5 192.0.2.10 192.0.2.20 5555 6133\r\n"),
 		"trusted peer, unknown protocol token: connection closed");
+	ok(raw_payload_is_closed("PROXY TCP4 192.0.2.10 192.0.2.20 05555 6133\r\n"),
+		"trusted peer, port with a leading zero: connection closed");
+	ok(raw_payload_is_closed(string("PROXY TCP4 192.0.2.10") + string(1, '\0') + "junk 192.0.2.20 5555 6133\r\n"),
+		"trusted peer, NUL byte inside the source address: connection closed");
+	// The Admin listener reads the header the same way.
+	ok(raw_payload_is_closed("PROXY TCP4 not-an-ip 192.0.2.20 5555 6133\r\n", true),
+		"Admin listener, trusted peer, malformed header: connection closed");
 
 	// A subnet list that does not contain the peer: the header is skipped.
 	ok(set_networks(admin.get(), "198.51.100.0/24,2001:db8::/32"), "networks set to a list not containing the peer");

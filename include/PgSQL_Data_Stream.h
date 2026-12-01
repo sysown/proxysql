@@ -306,7 +306,8 @@ public:
 	 * Call only when the first 5 bytes of the connection, already read into @p head, are "PROXY".
 	 * The rest of the line is read up to CRLF, and no further, so the startup packet that follows
 	 * is read as usual. When the peer matches pgsql-proxy_protocol_networks, addr is set to the
-	 * source address in the header; a header from any other peer is dropped with a warning.
+	 * source address in the header, except for "PROXY UNKNOWN", which carries no usable address:
+	 * addr then keeps the socket peer. A header from any other peer is dropped with a warning.
 	 * @return false when the header is incomplete, longer than PROXY v1 allows, or malformed
 	 *   and sent by a trusted peer; the caller must close the stream.
 	 */
