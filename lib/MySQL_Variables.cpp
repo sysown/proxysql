@@ -485,12 +485,22 @@ bool update_server_variable(MySQL_Session* session, int idx, int &_rc) {
 			}
 		} else {
 			mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
-			// Send the collation id, not the character set name: a name selects
-			// the character set's default collation, while the client's value
-			// can be another collation (e.g. after SET NAMES ... COLLATE ...),
-			// which the server reports in the result set metadata.
-			const std::string collation_nr = std::to_string(ci->nr);
-			ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, collation_nr.c_str(), true, st);
+			// 'SET character_set_results=<name>' selects the character set's
+			// default collation, while the client's value can be another
+			// collation (e.g. after SET NAMES ... COLLATE ...), which the server
+			// reports in the result set metadata. 'SET NAMES <name> COLLATE
+			// <collation>' sets that collation with names only, which every
+			// server (and a ProxySQL in front of one) accepts. It also sets
+			// character_set_client, character_set_connection and
+			// collation_connection: they are recorded with the new value, and
+			// the next verification aligns again the ones the client set
+			// differently.
+			const std::string nr = std::to_string(ci->nr);
+			for (const int other : {SQL_CHARACTER_SET_CLIENT, SQL_CHARACTER_SET_CONNECTION, SQL_COLLATION_CONNECTION}) {
+				mysql_variables.server_set_value(session, other, nr.c_str());
+			}
+			const std::string names = std::string(ci->csname) + " COLLATE " + ci->name;
+			ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, "NAMES", names.c_str(), true, true);
 		}
 	} else if (idx==SQL_COLLATION_CONNECTION) {
 		const MARIADB_CHARSET_INFO *ci = NULL;
