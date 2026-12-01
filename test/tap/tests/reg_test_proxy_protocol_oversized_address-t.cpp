@@ -1,6 +1,10 @@
 /**
  * @file reg_test_proxy_protocol_oversized_address-t.cpp
  * @brief Verify oversized PROXY protocol v1 address fields do not corrupt ProxySQL.
+ *
+ * A header with an oversized address is not a valid PROXY header. From a peer that is not in
+ * mysql-proxy_protocol_networks it is skipped and the connection works with the real client
+ * address. From a trusted peer the connection is closed. Either way ProxySQL keeps serving.
  */
 
 #include <string>
@@ -97,26 +101,45 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(5);
+	plan(7);
 
 	MYSQL* admin = connect_admin(cl);
 	if (!admin) {
 		return exit_status();
 	}
 
-	MYSQL_QUERY(admin, "SET mysql-proxy_protocol_networks='*'");
-	MYSQL_QUERY(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-
 	string oversized_source(INET6_ADDRSTRLEN + 64, 'A');
 	string header = "PROXY TCP4 " + oversized_source + " 192.168.0.11 56324 443\r\n";
 
+	// Untrusted peer: the header is skipped whatever it contains.
+	MYSQL_QUERY(admin, "SET mysql-proxy_protocol_networks=''");
+	MYSQL_QUERY(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+
+	MYSQL* skipped = connect_mysql_with_proxy_header(cl, header);
+	ok(skipped != nullptr, "Untrusted peer: oversized PROXY header does not abort the client connection");
+	ok(skipped != nullptr && session_has_proxy_v1(skipped) == false, "Untrusted peer: oversized PROXY header is ignored");
+	ok(skipped != nullptr && run_select_one(skipped), "Untrusted peer: connection remains usable after oversized PROXY header");
+
+	if (skipped) {
+		mysql_close(skipped);
+	}
+
+	// Trusted peer: a malformed header closes the connection.
+	MYSQL_QUERY(admin, "SET mysql-proxy_protocol_networks='*'");
+	MYSQL_QUERY(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+
 	MYSQL* malformed = connect_mysql_with_proxy_header(cl, header);
-	ok(malformed != nullptr, "Malformed oversized PROXY header does not abort the client connection");
-	ok(malformed != nullptr && session_has_proxy_v1(malformed) == false, "Oversized PROXY header is ignored");
-	ok(malformed != nullptr && run_select_one(malformed), "Connection remains usable after oversized PROXY header");
+	ok(malformed == nullptr, "Trusted peer: oversized PROXY header closes the client connection");
 
 	if (malformed) {
 		mysql_close(malformed);
+	}
+
+	MYSQL* numeric = connect_mysql_with_proxy_header(cl, "PROXY TCP4 not-an-ip 192.168.0.11 56324 443\r\n");
+	ok(numeric == nullptr, "Trusted peer: a source address that is not an IP address closes the client connection");
+
+	if (numeric) {
+		mysql_close(numeric);
 	}
 
 	MYSQL* clean = connect_mysql(cl);

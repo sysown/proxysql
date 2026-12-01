@@ -1589,8 +1589,13 @@ int MySQL_Data_Stream::buffer2array() {
 								proxy_info("Ignoring PROXY UNKNOWN header from IP %s; using real TCP peer as client address\n", addr.addr);
 							}
 						} else {
-							if (addr.addr) {
-								proxy_warning("Unable to parse PROXY header from IP %s . Skipping PROXY header\n", addr.addr);
+							// A trusted peer sent a line that is not a valid PROXY header: the client
+							// it speaks for is unknown. The connection is closed, as the PROXY protocol
+							// requires, instead of going on as if the load balancer were the client:
+							// client_addr rules, logs and auditing would all see the wrong address.
+							proxy_warning("Malformed PROXY header from IP %s . Closing connection\n", addr.addr ? addr.addr : "");
+							if (sess) {
+								sess->set_unhealthy();
 							}
 						}
 					} else { // the PROXY header was not accepted
