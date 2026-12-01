@@ -9,7 +9,8 @@
  *   ProxySQL aligns the backend one variable at a time, and sent
  *   'SET character_set_results=<character set name>': the server selected the
  *   character set's default collation, and the metadata no longer matched what
- *   the client set.
+ *   the client set. The other character set variables must keep the values the
+ *   client set.
  *
  *   The test sets utf8mb4_bin with SET NAMES, changes character_set_client,
  *   and checks the collation id of a text column through ProxySQL, with
@@ -103,8 +104,23 @@ int main(int, char**) {
 		diag("Admin connect failed: %s", mysql_error(admin));
 		return exit_status();
 	}
-	const std::string track_orig = scalar(admin,
+	// The runtime and the memory value can differ (a SET not yet loaded).
+	const std::string track_runtime = scalar(admin,
+		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-session_track_variables'");
+	const std::string track_memory = scalar(admin,
 		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-session_track_variables'");
+	if (track_runtime.empty() || track_memory.empty()) {
+		BAIL_OUT("Cannot read mysql-session_track_variables");
+	}
+	// Restores the runtime value, then the memory value; every step runs.
+	const auto restore_tracking = [&]() {
+		bool restored = admin_exec(admin, "SET mysql-session_track_variables=" + track_runtime);
+		restored = admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && restored;
+		if (track_memory != track_runtime) {
+			restored = admin_exec(admin, "SET mysql-session_track_variables=" + track_memory) && restored;
+		}
+		return restored;
+	};
 
 	long expected = -1;
 	// With mysql-session_track_variables enabled ProxySQL also records the
@@ -116,6 +132,7 @@ int main(int, char**) {
 		MYSQL* proxy = mysql_init(NULL);
 		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
 			diag("Client connect failed: %s", mysql_error(proxy));
+			restore_tracking();
 			return exit_status();
 		}
 		if (expected < 0) {
@@ -149,9 +166,12 @@ int main(int, char**) {
 		const long next = select_collation(proxy);
 		ok(next == expected, "session_track_variables=%d: the next query still reports utf8mb4_bin. "
 			"Expected %ld, got %ld", track, expected, next);
-		const std::string results = scalar(proxy, "SELECT @@character_set_results");
-		ok(results == "utf8mb4", "session_track_variables=%d: @@character_set_results is utf8mb4. Got '%s'",
-			track, results.c_str());
+		// The other variables keep the values the client set.
+		const std::string variables = scalar(proxy, "SELECT CONCAT_WS(',', @@character_set_results, "
+			"@@character_set_client, @@character_set_connection, @@collation_connection)");
+		ok(variables == "utf8mb4,latin1,utf8mb4,utf8mb4_bin", "session_track_variables=%d: results, client, "
+			"connection and collation_connection are utf8mb4,latin1,utf8mb4,utf8mb4_bin. Got '%s'",
+			track, variables.c_str());
 		mysql_close(proxy);
 	}
 
@@ -164,8 +184,7 @@ int main(int, char**) {
 	}
 	mysql_close(backend);
 
-	ok(admin_exec(admin, "SET mysql-session_track_variables=" + (track_orig.empty() ? std::string("0") : track_orig)) &&
-		admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME"), "Restored mysql-session_track_variables");
+	ok(restore_tracking(), "Restored mysql-session_track_variables");
 	mysql_close(admin);
 	return exit_status();
 }
