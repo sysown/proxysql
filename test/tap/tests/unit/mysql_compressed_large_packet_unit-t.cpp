@@ -17,8 +17,9 @@
  *   For zlib and zstd this test queues a 32 MiB + 17 bytes entry followed by a
  *   3 byte entry, drains the stream through a socket pair, and checks that the
  *   compressed packets carry consecutive sequence ids, valid lengths, and
- *   decompress to the queued bytes in order. A 4 MiB entry is the control: it
- *   took the path that already worked.
+ *   decompress to the queued bytes in order. Also: entries of 16 MiB - 1,
+ *   16 MiB and 16 MiB + 1 bytes, and an incompressible 32 MiB entry. A 4 MiB
+ *   entry is the control: it took the path that already worked.
  */
 
 #include "tap.h"
@@ -45,7 +46,7 @@ static unsigned int read_uint24(const unsigned char* header) {
  *   stream, sends them, and decodes what the peer receives.
  * @return true when the decoded bytes equal the queued ones.
  */
-static bool round_trip(bool zstd, size_t first_size, size_t& decoded, size_t& frames) {
+static bool round_trip(bool zstd, size_t first_size, size_t& decoded, size_t& frames, bool random = false) {
 	decoded = 0;
 	frames = 0;
 	int fds[2];
@@ -56,8 +57,17 @@ static bool round_trip(bool zstd, size_t first_size, size_t& decoded, size_t& fr
 
 	std::vector<unsigned char> expected(first_size + 3);
 	constexpr size_t mib = 1024 * 1024;
-	for (size_t offset = 0; offset < first_size; offset += mib) {
-		memset(expected.data() + offset, 'A' + (offset / mib) % 26, std::min(mib, first_size - offset));
+	if (random) {
+		// Incompressible bytes: each compressed frame is larger than its input.
+		unsigned int seed = 0x12345678U;
+		for (size_t i = 0; i < first_size; ++i) {
+			seed = seed * 1103515245U + 12345U;
+			expected[i] = static_cast<unsigned char>(seed >> 16);
+		}
+	} else {
+		for (size_t offset = 0; offset < first_size; offset += mib) {
+			memset(expected.data() + offset, 'A' + (offset / mib) % 26, std::min(mib, first_size - offset));
+		}
 	}
 	memcpy(expected.data() + first_size, "end", 3);
 
@@ -147,7 +157,7 @@ static bool round_trip(bool zstd, size_t first_size, size_t& decoded, size_t& fr
 }
 
 int main() {
-	plan(5);
+	plan(1 + 2 * 6);
 
 	ok(test_init_minimal() == 0, "initialize test globals");
 	// The default of mysql-protocol_compression_level.
@@ -163,6 +173,13 @@ int main() {
 		rc = round_trip(zstd, 32 * mib + 17, decoded, frames);
 		ok(rc, "%s: a 32 MiB entry round-trips in frames of at most 16 MiB (%zu bytes in %zu frames)",
 			codec, decoded, frames);
+		// Around the largest length a compressed header can carry.
+		for (const size_t size : {16 * mib - 1, 16 * mib, 16 * mib + 1}) {
+			rc = round_trip(zstd, size, decoded, frames);
+			ok(rc, "%s: a %zu byte entry round-trips (%zu bytes in %zu frames)", codec, size, decoded, frames);
+		}
+		rc = round_trip(zstd, 32 * mib + 17, decoded, frames, true);
+		ok(rc, "%s: a 32 MiB incompressible entry round-trips (%zu bytes in %zu frames)", codec, decoded, frames);
 	}
 
 	test_cleanup_minimal();
