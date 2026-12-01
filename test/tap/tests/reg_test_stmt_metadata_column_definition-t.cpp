@@ -19,10 +19,18 @@
  *     4. prepares the same text on a second connection, which ProxySQL answers
  *        from its cache, and compares the column descriptor with the one of a
  *        control statement that is not cached.
+ *
+ *   A text column is described in the connection's character_set_results, so
+ *   clients with different settings receive different descriptors for the same
+ *   statement. That is not a definition change: two clients, latin1 and
+ *   utf8mb4, alternately execute one statement, and the ProxySQL log must not
+ *   report a metadata refresh for it (a real change on another statement,
+ *   logged, marks the end of the checked log range).
  */
 
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 
@@ -51,8 +59,9 @@ struct Case {
 	const char* after;
 };
 
-MYSQL* connect_proxy(const CommandLine& cl) {
+MYSQL* connect_proxy(const CommandLine& cl, const char* charset = nullptr) {
 	MYSQL* mysql = mysql_init(NULL);
+	if (charset) mysql_options(mysql, MYSQL_SET_CHARSET_NAME, charset);
 	if (!mysql_real_connect(mysql, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
 		diag("Connection failed: %s", mysql_error(mysql));
 		mysql_close(mysql);
@@ -135,7 +144,7 @@ int main(int, char**) {
 		{"character set", "VARBINARY(10)", "'a'", "VARCHAR(10)"},
 		{"flags", "INT NULL", "1", "INT NOT NULL"},
 	};
-	plan(2 * (sizeof(cases) / sizeof(cases[0])));
+	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 3);
 
 	MYSQL* first = connect_proxy(cl);
 	MYSQL* second = connect_proxy(cl);
@@ -168,6 +177,58 @@ int main(int, char**) {
 		ok(done && same(cached, expected), "%s: a cached PREPARE reports the new descriptor. Expected '%s', got '%s'",
 			c.label, describe(expected).c_str(), describe(cached).c_str());
 		run(first, "DROP TABLE IF EXISTS " + table);
+	}
+
+	// Clients with different character sets share one cached statement.
+	{
+		const string table = "test.reg_stmt_coldef_charset";
+		const string other = "test.reg_stmt_coldef_charset_ctl";
+		const string sql = "SELECT /* ;hostgroup=0,charset_" + tag + " */ c FROM " + table;
+		const string control = "SELECT /* ;hostgroup=0,refreshed_" + tag + " */ c FROM " + other;
+		const string log_dir = get_env("REGULAR_INFRA_DATADIR");
+		std::fstream log_fence {}, log_scan {};
+		const bool have_log = !log_dir.empty() &&
+			open_file_and_seek_end(log_dir + "/proxysql.log", log_fence) == 0 &&
+			open_file_and_seek_end(log_dir + "/proxysql.log", log_scan) == 0;
+
+		MYSQL* latin1 = connect_proxy(cl, "latin1");
+		MYSQL* utf8mb4 = connect_proxy(cl, "utf8mb4");
+		MYSQL_STMT* l_stmt = nullptr;
+		MYSQL_STMT* u_stmt = nullptr;
+		MYSQL_STMT* ctl_stmt = nullptr;
+		Column l_col {}, u_col {}, ctl_col {};
+		bool done = latin1 && utf8mb4 &&
+			run(first, "DROP TABLE IF EXISTS " + table) && run(first, "DROP TABLE IF EXISTS " + other) &&
+			run(first, "CREATE TABLE " + table + " (id INT PRIMARY KEY, c VARCHAR(10))") &&
+			run(first, "CREATE TABLE " + other + " (id INT PRIMARY KEY, c VARCHAR(10))") &&
+			run(first, "INSERT INTO " + table + " VALUES (1, 'a')") &&
+			run(first, "INSERT INTO " + other + " VALUES (1, 'a')") &&
+			prepare_metadata(latin1, sql, l_col, &l_stmt) && prepare_metadata(utf8mb4, sql, u_col, &u_stmt);
+		for (int i = 0; done && i < 5; i++) {
+			done = execute(l_stmt) && execute(u_stmt);
+		}
+		ok(done, "latin1 and utf8mb4 clients alternately execute one statement");
+		// A real definition change on another statement is refreshed and logged.
+		const bool control_done = done &&
+			prepare_metadata(first, control, ctl_col, &ctl_stmt) && execute(ctl_stmt) &&
+			run(first, "ALTER TABLE " + other + " MODIFY c VARCHAR(20)") && execute(ctl_stmt);
+		if (have_log) {
+			const bool fenced = control_done && wait_for_log_match(log_fence, "Updating metadata.*refreshed_" + tag, 10000);
+			ok(fenced, "a definition change on another statement is logged as a metadata refresh");
+			const auto& [inspected, lines] = get_matching_lines(log_scan, "Updating metadata.*charset_" + tag);
+			for (const auto& line : lines) diag("Logged: %s", std::get<LINE_MATCH_T::LINE>(line).c_str());
+			ok(fenced && lines.empty(), "different character sets do not refresh the shared statement "
+				"(%zu refreshes logged in %zu lines)", lines.size(), inspected);
+		} else {
+			skip(2, "REGULAR_INFRA_DATADIR is not set: the ProxySQL log is not available");
+		}
+		if (l_stmt) mysql_stmt_close(l_stmt);
+		if (u_stmt) mysql_stmt_close(u_stmt);
+		if (ctl_stmt) mysql_stmt_close(ctl_stmt);
+		if (latin1) mysql_close(latin1);
+		if (utf8mb4) mysql_close(utf8mb4);
+		run(first, "DROP TABLE IF EXISTS " + table);
+		run(first, "DROP TABLE IF EXISTS " + other);
 	}
 
 	mysql_close(first);
