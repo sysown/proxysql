@@ -374,7 +374,8 @@ void MySQL_STMT_Global_info::calculate_mem_usage() {
  *   and a length in bytes of that set, to clients with different settings. A
  *   text column therefore compares as text, with its length in characters; a
  *   binary column (character set 63) compares its character set and length
- *   exactly.
+ *   exactly. Text columns in different character sets, one of them unknown,
+ *   compare as different.
  */
 static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 	if (a->type != b->type || a->decimals != b->decimals || a->flags != b->flags) {
@@ -391,7 +392,11 @@ static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 	const MARIADB_CHARSET_INFO* ca = proxysql_find_charset_nr(a->charsetnr);
 	const MARIADB_CHARSET_INFO* cb = proxysql_find_charset_nr(b->charsetnr);
 	if (!ca || !cb || ca->char_maxlen == 0 || cb->char_maxlen == 0) {
-		return true; // the lengths cannot be compared: keep the cached descriptor
+		// A collation ProxySQL does not know (e.g. a column's own collation with
+		// character_set_results=NULL): the lengths cannot be compared, so the
+		// definitions are not known to be the same. Refreshing costs at most an
+		// update of the cached descriptor.
+		return false;
 	}
 	// Compare lengths in characters. The server caps a reported length at
 	// 4294967295 bytes (e.g. LONGTEXT): a capped length gives only a lower bound

@@ -27,9 +27,15 @@
  *   column), and the ProxySQL log must not
  *   report a metadata refresh for it (a real change on another statement,
  *   logged, marks the end of the checked log range).
+ *
+ *   A length change is also followed when the cached descriptor is in a
+ *   collation ProxySQL does not know: with character_set_results=NULL the
+ *   server reports a column's own collation, here utf8mb4_0900_bin (MySQL 8.0
+ *   and later; the case is skipped on servers without it).
  */
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -164,7 +170,7 @@ int main(int, char**) {
 		{"character set", "VARBINARY(10)", "'a'", "VARCHAR(10)"},
 		{"flags", "INT NULL", "1", "INT NOT NULL"},
 	};
-	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 3 + 1);
+	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 4 + 1 + 1);
 
 	MYSQL* first = connect_proxy(cl);
 	MYSQL* second = connect_proxy(cl);
@@ -232,6 +238,15 @@ int main(int, char**) {
 			done = execute(l_stmt) && execute(u_stmt);
 		}
 		ok(done, "latin1 and utf8mb4 clients alternately execute one statement");
+		// The backend describes the column differently to the two clients (each
+		// prepares its own text, not cached): otherwise the check below would pass
+		// whatever the comparison does.
+		Column l_desc {}, u_desc {};
+		const bool described = done &&
+			prepare_metadata(latin1, "SELECT /* ;hostgroup=0,desc_latin1_" + tag + " */ c, t FROM " + table, l_desc) &&
+			prepare_metadata(utf8mb4, "SELECT /* ;hostgroup=0,desc_utf8mb4_" + tag + " */ c, t FROM " + table, u_desc);
+		ok(described && !same(l_desc, u_desc), "the backend describes the column differently to the latin1 and "
+			"utf8mb4 clients ('%s', '%s')", describe(l_desc).c_str(), describe(u_desc).c_str());
 		// A real definition change on another statement is refreshed and logged.
 		const bool control_done = done &&
 			prepare_metadata(first, control, ctl_col, &ctl_stmt) && execute(ctl_stmt) &&
@@ -287,6 +302,51 @@ int main(int, char**) {
 		if (utf8mb4) mysql_close(utf8mb4);
 		if (reader) mysql_close(reader);
 		run(first, "DROP TABLE IF EXISTS " + table);
+	}
+
+	// The cached descriptor is in a collation ProxySQL does not know: a later
+	// length change, reported in another character set, still refreshes it.
+	{
+		const string table = "test.reg_stmt_coldef_unknown";
+		const string sql = "SELECT /* ;hostgroup=0,unknown_" + tag + " */ u FROM " + table;
+		const string control = "SELECT /* ;hostgroup=0,unknown_control_" + tag + " */ u FROM " + table;
+		string id {};
+		if (mysql_query(first, "SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME='utf8mb4_0900_bin'") == 0) {
+			MYSQL_RES* res = mysql_store_result(first);
+			MYSQL_ROW row = res ? mysql_fetch_row(res) : nullptr;
+			if (row && row[0]) id = row[0];
+			if (res) mysql_free_result(res);
+		}
+		if (id.empty()) {
+			skip(1, "the server has no utf8mb4_0900_bin collation");
+		} else {
+			MYSQL* own = connect_proxy(cl);
+			MYSQL* latin1 = connect_proxy(cl, "latin1");
+			MYSQL* reader = connect_proxy(cl, "latin1");
+			MYSQL_STMT* o_stmt = nullptr;
+			MYSQL_STMT* l_stmt = nullptr;
+			Column o_col {}, l_col {}, cached {}, expected {};
+			const bool done = own && latin1 && reader &&
+				run(own, "SET character_set_results=NULL") &&
+				run(first, "DROP TABLE IF EXISTS " + table) &&
+				run(first, "CREATE TABLE " + table + " (id INT PRIMARY KEY, u VARCHAR(10) CHARACTER SET utf8mb4 "
+					"COLLATE utf8mb4_0900_bin)") &&
+				run(first, "INSERT INTO " + table + " VALUES (1, 'a')") &&
+				prepare_metadata(own, sql, o_col, &o_stmt) && execute(o_stmt) &&
+				run(first, "ALTER TABLE " + table + " MODIFY u VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin") &&
+				prepare_metadata(latin1, sql, l_col, &l_stmt) && execute(l_stmt) &&
+				prepare_metadata(reader, sql, cached) && prepare_metadata(reader, control, expected);
+			diag("character_set_results=NULL descriptor: %s", describe(o_col).c_str());
+			ok(done && o_col.charsetnr == static_cast<unsigned int>(atoi(id.c_str())) && same(cached, expected),
+				"VARCHAR(10) to VARCHAR(20) after a descriptor in utf8mb4_0900_bin (%s): a cached PREPARE reports the "
+				"new descriptor. Expected '%s', got '%s'", id.c_str(), describe(expected).c_str(), describe(cached).c_str());
+			if (o_stmt) mysql_stmt_close(o_stmt);
+			if (l_stmt) mysql_stmt_close(l_stmt);
+			if (own) mysql_close(own);
+			if (latin1) mysql_close(latin1);
+			if (reader) mysql_close(reader);
+			run(first, "DROP TABLE IF EXISTS " + table);
+		}
 	}
 
 	mysql_close(first);
