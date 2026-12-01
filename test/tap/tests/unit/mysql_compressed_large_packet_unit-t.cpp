@@ -16,8 +16,8 @@
  *
  *   For zlib and zstd this test queues a 32 MiB + 17 bytes entry followed by a
  *   3 byte entry, drains the stream through a socket pair, and checks that the
- *   compressed packets carry consecutive sequence ids, valid lengths, and
- *   decompress to the queued bytes in order. Also: entries of 16 MiB - 1,
+ *   compressed packets carry consecutive sequence ids, valid lengths, at most
+ *   10 MiB of payload each, and decompress to the queued bytes in order. Also: entries of 16 MiB - 1,
  *   16 MiB and 16 MiB + 1 bytes, and an incompressible 32 MiB entry. A 4 MiB
  *   entry is the control: it took the path that already worked.
  */
@@ -134,7 +134,10 @@ static bool round_trip(bool zstd, size_t first_size, size_t& decoded, size_t& fr
 			valid = false;
 			break;
 		}
-		if (encoded_size > wire.size() - offset - 7 || frame_size > expected.size() - decoded) {
+		// One frame carries at most MAX_COMPRESSED_PACKET_SIZE (10 MiB) of payload;
+		// its compressed form can be larger when the data is incompressible.
+		if (encoded_size > wire.size() - offset - 7 || frame_size > expected.size() - decoded ||
+			frame_size > 10 * 1024 * 1024) {
 			diag("frame %zu: invalid lengths %zu/%zu", frames, encoded_size, advertised);
 			valid = false;
 			break;
@@ -177,7 +180,7 @@ int main() {
 		bool rc = round_trip(zstd, 4 * mib, decoded, frames);
 		ok(rc, "%s: a 4 MiB entry round-trips (%zu bytes in %zu frames)", codec, decoded, frames);
 		rc = round_trip(zstd, 32 * mib + 17, decoded, frames);
-		ok(rc, "%s: a 32 MiB entry round-trips in frames of at most 16 MiB (%zu bytes in %zu frames)",
+		ok(rc, "%s: a 32 MiB entry round-trips in frames of at most 10 MiB (%zu bytes in %zu frames)",
 			codec, decoded, frames);
 		// Around the largest length a compressed header can carry.
 		for (const size_t size : {16 * mib - 1, 16 * mib, 16 * mib + 1}) {

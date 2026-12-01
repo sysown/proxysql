@@ -238,9 +238,12 @@ int main() {
 		{"no result set", "CALL reg_stmt_call.no_result()", {"<ok>"}},
 	};
 	const std::vector<Detailed> detailed = {
-		// See the note on OUT parameters above: only the final OK is returned.
+		// See the note on OUT parameters above: only the final OK is returned. A
+		// forwarded OUT parameter result set (flagged SERVER_PS_OUT_PARAMS, with
+		// b = 2 * 21) before it is the protocol's other valid answer.
 		{"OUT parameters", "CALL reg_stmt_call.out_params(?, ?)", false, [](const std::vector<std::string>& r) {
-			return r.size() >= 1 && r.back() == "<ok>";
+			return (r.size() == 1 && r[0] == "<ok>") ||
+				(r.size() == 2 && r[0].compare(0, 6, "OUT b:") == 0 && ends_with(r[0], ":42#1") && r[1] == "<ok>");
 		}},
 		{"error after a result set", "CALL reg_stmt_call.error_after_result()", false, [](const std::vector<std::string>& r) {
 			return r.size() == 2 && ends_with(r[0], ":7101#1") && r[1] == "ERROR: error_after_result";
