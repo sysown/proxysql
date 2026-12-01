@@ -11,6 +11,7 @@
 
 #include "MySQL_PreparedStatement.h"
 #include "MySQL_Protocol.h"
+#include "proxysql_find_charset.h"
 
 //extern MySQL_STMT_Manager *GloMyStmt;
 //static uint32_t add_prepared_statement_calls = 0;
@@ -365,6 +366,41 @@ void MySQL_STMT_Global_info::calculate_mem_usage() {
 	}
 }
 
+/**
+ * @brief Compares what a table defines for a result column, as two backends
+ *   describe it.
+ * @details A text column is described in the backend connection's
+ *   character_set_results: the same statement reports another character set,
+ *   and a length in bytes of that set, to clients with different settings. A
+ *   text column therefore compares as text, with its length in characters; a
+ *   binary column (character set 63) compares its character set and length
+ *   exactly.
+ */
+static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
+	if (a->type != b->type || a->decimals != b->decimals || a->flags != b->flags) {
+		return false;
+	}
+	const bool a_binary = (a->charsetnr == 63);
+	const bool b_binary = (b->charsetnr == 63);
+	if (a_binary != b_binary) {
+		return false;
+	}
+	if (a_binary || a->charsetnr == b->charsetnr) {
+		return a->length == b->length;
+	}
+	// The server caps a reported length at 4294967295 bytes (e.g. LONGTEXT), so
+	// a capped length says nothing about the length in characters.
+	if (a->length == 4294967295UL || b->length == 4294967295UL) {
+		return true;
+	}
+	const MARIADB_CHARSET_INFO* ca = proxysql_find_charset_nr(a->charsetnr);
+	const MARIADB_CHARSET_INFO* cb = proxysql_find_charset_nr(b->charsetnr);
+	if (!ca || !cb || ca->char_maxlen == 0 || cb->char_maxlen == 0) {
+		return true; // the lengths cannot be compared: keep the cached descriptor
+	}
+	return a->length / ca->char_maxlen == b->length / cb->char_maxlen;
+}
+
 void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 	int i;
 	bool need_refresh = false;
@@ -378,9 +414,11 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 	}
 	for (i = 0; i < num_columns; i++) {
 		if (need_refresh == false) { // don't bother to check if need_refresh == true
-			bool ok = true;
 			MYSQL_FIELD *fs = &(stmt->fields[i]);
 			MYSQL_FIELD *fd = fields[i];
+			// A column can keep its name while its definition changes (e.g.
+			// ALTER TABLE ... MODIFY): compare the descriptor's attributes too.
+			bool ok = same_column_definition(fd, fs);
 			if (ok) {
 				ok = false;
 				if (fd->name == NULL && fs->name == NULL) {
@@ -460,7 +498,12 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 		if (digest_text && strncasecmp(digest_text, "EXPLAIN", strlen("EXPLAIN"))==0) {
 			// do not print any message in case of EXPLAIN
 		} else {
-			proxy_warning("Updating metadata for stmt %lu , user %s, query %s\n", statement_id, username, query);
+			// At most one message per statement per minute.
+			const time_t now = time(NULL);
+			if (now - metadata_warning_time >= 60) {
+				metadata_warning_time = now;
+				proxy_warning("Updating metadata for stmt %lu , user %s, query %s\n", statement_id, username, query);
+			}
 		}
 // from here is copied from destructor
 		if (num_columns) {
