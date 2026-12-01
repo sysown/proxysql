@@ -378,9 +378,13 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 	}
 	for (i = 0; i < num_columns; i++) {
 		if (need_refresh == false) { // don't bother to check if need_refresh == true
-			bool ok = true;
 			MYSQL_FIELD *fs = &(stmt->fields[i]);
 			MYSQL_FIELD *fd = fields[i];
+			// A column can keep its name while its definition changes (e.g.
+			// ALTER TABLE ... MODIFY): compare the descriptor's attributes too.
+			bool ok = fd->type == fs->type && fd->length == fs->length &&
+				fd->decimals == fs->decimals && fd->charsetnr == fs->charsetnr &&
+				fd->flags == fs->flags;
 			if (ok) {
 				ok = false;
 				if (fd->name == NULL && fs->name == NULL) {
