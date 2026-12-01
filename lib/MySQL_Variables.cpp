@@ -485,7 +485,12 @@ bool update_server_variable(MySQL_Session* session, int idx, int &_rc) {
 			}
 		} else {
 			mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
-			ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, ci->csname, no_quote, st);
+			// Send the collation id, not the character set name: a name selects
+			// the character set's default collation, while the client's value
+			// can be another collation (e.g. after SET NAMES ... COLLATE ...),
+			// which the server reports in the result set metadata.
+			const std::string collation_nr = std::to_string(ci->nr);
+			ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, collation_nr.c_str(), true, st);
 		}
 	} else if (idx==SQL_COLLATION_CONNECTION) {
 		const MARIADB_CHARSET_INFO *ci = NULL;
