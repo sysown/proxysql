@@ -868,6 +868,97 @@ bool Query_Info::is_select_NOT_for_update() {
 	return true;
 }
 
+/**
+ * @brief Checks if a SQL text reads the session's autocommit variable.
+ * @details Matches '@@autocommit', '@@session.autocommit' and
+ *   '@@local.autocommit' in any case, the name optionally backquoted, and not
+ *   followed by an identifier character. '@@global.autocommit' is not the
+ *   session's value and does not match. Text inside string literals ('...' or
+ *   "...") is skipped.
+ */
+static bool reads_session_autocommit(const char* sql, size_t length) {
+	const char* const end = sql + length;
+	const auto skip_ci = [end](const char* p, const char* word) -> size_t {
+		const size_t n = strlen(word);
+		return (static_cast<size_t>(end - p) >= n && strncasecmp(p, word, n) == 0) ? n : 0;
+	};
+	const auto identifier_char = [](char c) {
+		return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
+	};
+	for (const char* p = sql; p < end; ) {
+		if (*p == '\'' || *p == '"') {
+			const char quote = *p++;
+			while (p < end) {
+				if (*p == '\\' && p + 1 < end) {
+					p += 2;
+				} else if (*p == quote) {
+					p++;
+					if (p < end && *p == quote) {
+						p++; // doubled quote inside the literal
+					} else {
+						break;
+					}
+				} else {
+					p++;
+				}
+			}
+			continue;
+		}
+		if (*p == '@' && p + 1 < end && p[1] == '@') {
+			const char* q = p + 2;
+			size_t n = skip_ci(q, "session.");
+			if (n == 0) n = skip_ci(q, "local.");
+			q += n;
+			const bool backquoted = q < end && *q == '`';
+			if (backquoted) q++;
+			n = skip_ci(q, "autocommit");
+			if (n) {
+				q += n;
+				if (backquoted ? (q < end && *q == '`') : (q == end || !identifier_char(*q))) {
+					return true;
+				}
+			}
+			p += 2;
+			continue;
+		}
+		p++;
+	}
+	return false;
+}
+
+/**
+ * @brief Checks if the query can run on a backend connection in autocommit
+ *   mode while the client has autocommit=0.
+ * @details With 'mysql-enforce_autocommit_on_reads=false', a SELECT that is not
+ *   a locking read runs without first applying the client's autocommit=0, so
+ *   that it does not start a transaction on the backend. A query that reads
+ *   the session's autocommit variable must see the client's value: it returns
+ *   false, and the backend's autocommit is aligned first.
+ *
+ *   Not when 'mysql-autocommit_false_is_transaction' or
+ *   'mysql-autocommit_false_not_reusable' is enabled: there a backend
+ *   connection with autocommit=0 is an active transaction (kept by the
+ *   session, and by 'transaction_persistent' on the hostgroup the read was
+ *   routed to) or is not returned to the pool. Such reads keep running in
+ *   backend autocommit mode, as before.
+ * @return True if the query is a SELECT not FOR UPDATE that can run with the
+ *   backend in autocommit mode, false otherwise.
+ */
+bool Query_Info::can_run_with_backend_autocommit() {
+	if (is_select_NOT_for_update() == false) {
+		return false;
+	}
+	if (mysql_thread___autocommit_false_is_transaction || mysql_thread___autocommit_false_not_reusable) {
+		return true;
+	}
+	const char* sql = stmt_info ? stmt_info->query : reinterpret_cast<const char*>(QueryPointer);
+	const size_t length = stmt_info ? stmt_info->query_length : (QueryLength > 0 ? QueryLength : 0);
+	if (sql == NULL || memmem(sql, length, "@@", 2) == NULL) {
+		return true;
+	}
+	return reads_session_autocommit(sql, length) == false;
+}
+
 
 void MySQL_Session::set_status(enum session_status e) {
 #ifdef PROXYSQL40
@@ -3381,7 +3472,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 		if (mysql_thread___enforce_autocommit_on_reads == false && autocommit == false) {
 			// enforce_autocommit_on_reads is disabled
 			// we need to check if it is a SELECT not FOR UPDATE
-			if (CurrentQuery.is_select_NOT_for_update()==false) {
+			if (CurrentQuery.can_run_with_backend_autocommit()==false) {
 				// Sets the previous status of the MySQL session according to the current status.
 				set_previous_status_mode3();
 				NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
@@ -3402,7 +3493,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 					// about autocommit=0 and SAVEPOINT
 					mybe->server_myds->myconn->AutocommitFalse_AndSavepoint() == false
 				) {
-					if (CurrentQuery.is_select_NOT_for_update()==true) {
+					if (CurrentQuery.can_run_with_backend_autocommit()==true) {
 						// client wants autocommit=0
 						// enforce_autocommit_on_reads=false
 						// there is no transaction
@@ -4793,7 +4884,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 		if (mysql_thread___enforce_autocommit_on_reads == false) {
 			if (mybe->server_myds->myconn->IsAutoCommit() == false) {
 				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
-					if (CurrentQuery.is_select_NOT_for_update()==true) {
+					if (CurrentQuery.can_run_with_backend_autocommit()==true) {
 						// client wants autocommit=0
 						// enforce_autocommit_on_reads=false
 						// there is no transaction
