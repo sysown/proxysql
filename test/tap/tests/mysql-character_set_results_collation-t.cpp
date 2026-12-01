@@ -1,0 +1,171 @@
+/**
+ * @file mysql-character_set_results_collation-t.cpp
+ * @brief The backend's character_set_results keeps the client's collation.
+ *
+ * @details The server reports the collation of character_set_results in the
+ *   result set metadata of a text column. After
+ *   'SET NAMES utf8mb4 COLLATE utf8mb4_bin', character_set_results is
+ *   utf8mb4_bin. When the client then changes another character set variable,
+ *   ProxySQL aligns the backend one variable at a time, and sent
+ *   'SET character_set_results=<character set name>': the server selected the
+ *   character set's default collation, and the metadata no longer matched what
+ *   the client set.
+ *
+ *   The test sets utf8mb4_bin with SET NAMES, changes character_set_client,
+ *   and checks the collation id of a text column through ProxySQL, with
+ *   mysql-session_track_variables disabled and enabled (ProxySQL then also
+ *   records the variables a backend reports as changed). It runs the same
+ *   statements on the backend directly as the reference, when the backend is
+ *   reachable. mysql-session_track_variables is restored at the end.
+ */
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+
+#include "mysql.h"
+
+#include "command_line.h"
+#include "tap.h"
+#include "utils.h"
+
+namespace {
+
+std::string scalar(MYSQL* mysql, const char* sql) {
+	if (mysql_query(mysql, sql)) return std::string("ERROR: ") + mysql_error(mysql);
+	std::string v {};
+	MYSQL_RES* res = mysql_store_result(mysql);
+	if (res) {
+		MYSQL_ROW row = mysql_fetch_row(res);
+		if (row && row[0]) v = row[0];
+		mysql_free_result(res);
+	}
+	return v;
+}
+
+// Applies the client's settings and returns the collation id reported for a
+// text column, or -1 on error.
+long column_collation(MYSQL* mysql) {
+	for (const char* sql : {"SET NAMES utf8mb4 COLLATE utf8mb4_bin", "SET character_set_client=latin1"}) {
+		if (mysql_query(mysql, sql)) {
+			diag("'%s' failed: %s", sql, mysql_error(mysql));
+			return -1;
+		}
+	}
+	if (mysql_query(mysql, "SELECT 'a' AS c")) {
+		diag("SELECT failed: %s", mysql_error(mysql));
+		return -1;
+	}
+	MYSQL_RES* res = mysql_store_result(mysql);
+	if (!res) return -1;
+	const long nr = mysql_fetch_field_direct(res, 0)->charsetnr;
+	mysql_free_result(res);
+	return nr;
+}
+
+} // namespace
+
+// The collation id of a text column in the next result.
+static long select_collation(MYSQL* mysql) {
+	if (mysql_query(mysql, "SELECT 'a' AS c")) {
+		diag("SELECT failed: %s", mysql_error(mysql));
+		return -1;
+	}
+	MYSQL_RES* res = mysql_store_result(mysql);
+	if (!res) return -1;
+	const long nr = mysql_fetch_field_direct(res, 0)->charsetnr;
+	mysql_free_result(res);
+	return nr;
+}
+
+static bool admin_exec(MYSQL* admin, const std::string& q) {
+	if (mysql_query(admin, q.c_str())) {
+		diag("Admin query failed: '%s': %s", q.c_str(), mysql_error(admin));
+		return false;
+	}
+	MYSQL_RES* r = mysql_store_result(admin);
+	if (r) mysql_free_result(r);
+	return true;
+}
+
+int main(int, char**) {
+	CommandLine cl;
+	if (cl.getEnv()) {
+		diag("Failed to get the required environmental variables.");
+		return EXIT_FAILURE;
+	}
+	plan(1 + 2 * 4 + 1 + 1);
+
+	MYSQL* admin = mysql_init(NULL);
+	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
+		diag("Admin connect failed: %s", mysql_error(admin));
+		return exit_status();
+	}
+	const std::string track_orig = scalar(admin,
+		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-session_track_variables'");
+
+	long expected = -1;
+	// With mysql-session_track_variables enabled ProxySQL also records the
+	// variables the backend reports as changed: the client's collation must
+	// survive that too.
+	for (const int track : {0, 1}) {
+		admin_exec(admin, "SET mysql-session_track_variables=" + std::to_string(track));
+		admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+		MYSQL* proxy = mysql_init(NULL);
+		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+			diag("Client connect failed: %s", mysql_error(proxy));
+			return exit_status();
+		}
+		if (expected < 0) {
+			const std::string bin_id = scalar(proxy,
+				"SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME='utf8mb4_bin'");
+			ok(!bin_id.empty() && bin_id.find("ERROR") == std::string::npos,
+				"utf8mb4_bin has collation id '%s'", bin_id.c_str());
+			expected = atol(bin_id.c_str());
+		}
+		// Wait until the worker applies the variable: with tracking enabled it
+		// configures every backend connection to report all variables.
+		bool tracking = false;
+		for (int attempt = 0; attempt < 100; attempt++) {
+			tracking = scalar(proxy, "SELECT @@session_track_system_variables") == "*";
+			if (tracking || track == 0) break;
+			usleep(50 * 1000); // bounded polling, at most 5 seconds
+		}
+		if (track == 1) {
+			// Every supported backend (MySQL 5.7+, MariaDB 10.2+) reports all variables.
+			ok(tracking, "session_track_variables=1: backend session_track_system_variables is '*'");
+		} else {
+			// A pooled backend connection may still report variables from an earlier
+			// session: check the setting instead.
+			const std::string value = scalar(admin,
+				"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-session_track_variables'");
+			ok(value == "0", "session_track_variables=0 is applied. Got '%s'", value.c_str());
+		}
+		const long first = column_collation(proxy);
+		ok(first == expected, "session_track_variables=%d: a text column reports utf8mb4_bin through ProxySQL. "
+			"Expected %ld, got %ld", track, expected, first);
+		const long next = select_collation(proxy);
+		ok(next == expected, "session_track_variables=%d: the next query still reports utf8mb4_bin. "
+			"Expected %ld, got %ld", track, expected, next);
+		const std::string results = scalar(proxy, "SELECT @@character_set_results");
+		ok(results == "utf8mb4", "session_track_variables=%d: @@character_set_results is utf8mb4. Got '%s'",
+			track, results.c_str());
+		mysql_close(proxy);
+	}
+
+	MYSQL* backend = mysql_init(NULL);
+	if (mysql_real_connect(backend, cl.mysql_host, cl.mysql_username, cl.mysql_password, NULL, cl.mysql_port, NULL, 0)) {
+		const long direct = column_collation(backend);
+		ok(direct == expected, "reference: the backend itself reports utf8mb4_bin. Expected %ld, got %ld", expected, direct);
+	} else {
+		skip(1, "backend not reachable directly: %s", mysql_error(backend));
+	}
+	mysql_close(backend);
+
+	ok(admin_exec(admin, "SET mysql-session_track_variables=" + (track_orig.empty() ? std::string("0") : track_orig)) &&
+		admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME"), "Restored mysql-session_track_variables");
+	mysql_close(admin);
+	return exit_status();
+}
