@@ -871,15 +871,21 @@ bool Query_Info::is_select_NOT_for_update() {
 /**
  * @brief Checks if a SQL text reads the session's autocommit variable.
  * @details Matches '@@autocommit', '@@session.autocommit' and
- *   '@@local.autocommit' in any case, with optional spaces around the '.', the
- *   name optionally backquoted, and not followed by an identifier character.
- *   '@@global.autocommit' is not the session's value and does not match.
- *   Skipped: string literals ('...', "..."; a backslash always escapes the next
- *   byte), backquoted identifiers that are not the variable's name, and
- *   comments ('/' '*' ... '*' '/', '-- ', '#'). The content of executable
- *   comments ('/' '*' '!' ... '*' '/') is scanned, as the server executes it.
+ *   '@@local.autocommit' in any case, with optional spaces and comments around
+ *   the '.', the name optionally backquoted, and not followed by an identifier
+ *   character. '@@global.autocommit' is not the session's value and does not
+ *   match. Skipped: string literals ('...', "..."), backquoted identifiers that
+ *   are not the variable's name, and comments ('/' '*' ... '*' '/', '#', and
+ *   '--' followed by a space or a control character). The content of
+ *   executable comments ('/' '*' '!' ... '*' '/', and MariaDB's
+ *   '/' '*' 'M' '!' ... '*' '/') is scanned, as the server may execute it. A
+ *   query is treated as a read also when the server does not execute that
+ *   content (a MariaDB comment on MySQL, a version above the server's): the
+ *   read then runs as with mysql-enforce_autocommit_on_reads=true.
+ * @param backslash_escapes Whether a backslash in a string literal escapes the
+ *   next byte, as it does unless the SQL mode includes NO_BACKSLASH_ESCAPES.
  */
-static bool reads_session_autocommit(const char* sql, size_t length) {
+static bool reads_session_autocommit(const char* sql, size_t length, bool backslash_escapes) {
 	const char* const end = sql + length;
 	const auto skip_ci = [end](const char* p, const char* word) -> size_t {
 		const size_t n = strlen(word);
@@ -888,15 +894,44 @@ static bool reads_session_autocommit(const char* sql, size_t length) {
 	const auto identifier_char = [](char c) {
 		return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
 	};
-	const auto skip_spaces = [end](const char* p) {
-		while (p < end && isspace(static_cast<unsigned char>(*p))) p++;
+	// Skips the comment at 'p', or the delimiters of an executable comment
+	// (whose content is kept). Returns 'p' when there is none.
+	const auto skip_comment = [end](const char* p) {
+		if (p + 1 < end && p[0] == '/' && p[1] == '*') {
+			const char* q = p + 2;
+			if (q + 1 < end && q[0] == 'M' && q[1] == '!') q++; // MariaDB executable comment
+			if (q < end && *q == '!') {
+				q++;
+				while (q < end && isdigit(static_cast<unsigned char>(*q))) q++; // version
+				return q;
+			}
+			const char* close = static_cast<const char*>(memmem(p + 2, end - (p + 2), "*/", 2));
+			return close ? close + 2 : end;
+		}
+		if (p + 1 < end && p[0] == '*' && p[1] == '/') {
+			return p + 2; // end of an executable comment
+		}
+		if (p < end && (*p == '#' || (*p == '-' && p + 2 < end && p[1] == '-' &&
+				(isspace(static_cast<unsigned char>(p[2])) || iscntrl(static_cast<unsigned char>(p[2])))))) {
+			const char* newline = static_cast<const char*>(memchr(p, '\n', end - p));
+			return newline ? newline + 1 : end;
+		}
 		return p;
 	};
+	// Skips spaces and comments between two tokens.
+	const auto skip_gap = [end, &skip_comment](const char* p) {
+		for (;;) {
+			while (p < end && isspace(static_cast<unsigned char>(*p))) p++;
+			const char* next = skip_comment(p);
+			if (next == p) return p;
+			p = next;
+		}
+	};
 	// Skips a quoted literal or identifier starting at 'p' (on its quote).
-	const auto skip_quoted = [end](const char* p) {
+	const auto skip_quoted = [end, backslash_escapes](const char* p) {
 		const char quote = *p++;
 		while (p < end) {
-			if (*p == '\\' && quote != '`' && p + 1 < end) {
+			if (*p == '\\' && backslash_escapes && quote != '`' && p + 1 < end) {
 				p += 2;
 			} else if (*p == quote) {
 				p++;
@@ -916,23 +951,9 @@ static bool reads_session_autocommit(const char* sql, size_t length) {
 			p = skip_quoted(p);
 			continue;
 		}
-		if (*p == '/' && p + 1 < end && p[1] == '*') {
-			if (p + 2 < end && p[2] == '!') {
-				p += 3; // executable comment: scan its content
-				while (p < end && isdigit(static_cast<unsigned char>(*p))) p++; // version
-				continue;
-			}
-			const char* close = static_cast<const char*>(memmem(p + 2, end - (p + 2), "*/", 2));
-			p = close ? close + 2 : end;
-			continue;
-		}
-		if (*p == '*' && p + 1 < end && p[1] == '/') {
-			p += 2; // end of an executable comment
-			continue;
-		}
-		if (*p == '#' || (*p == '-' && p + 2 < end && p[1] == '-' && isspace(static_cast<unsigned char>(p[2])))) {
-			const char* newline = static_cast<const char*>(memchr(p, '\n', end - p));
-			p = newline ? newline + 1 : end;
+		const char* after_comment = skip_comment(p);
+		if (after_comment != p) {
+			p = after_comment;
 			continue;
 		}
 		if (*p == '@' && p + 1 < end && p[1] == '@') {
@@ -940,9 +961,9 @@ static bool reads_session_autocommit(const char* sql, size_t length) {
 			size_t n = skip_ci(q, "session");
 			if (n == 0) n = skip_ci(q, "local");
 			if (n && (q + n == end || !identifier_char(q[n]))) {
-				const char* dot = skip_spaces(q + n);
+				const char* dot = skip_gap(q + n);
 				if (dot < end && *dot == '.') {
-					q = skip_spaces(dot + 1);
+					q = skip_gap(dot + 1);
 				}
 			}
 			const bool backquoted = q < end && *q == '`';
@@ -992,7 +1013,14 @@ bool Query_Info::can_run_with_backend_autocommit() {
 	if (sql == NULL || memmem(sql, length, "@@", 2) == NULL) {
 		return true;
 	}
-	return reads_session_autocommit(sql, length) == false;
+	// The SQL mode of the session (NO_BACKSLASH_ESCAPES) decides where a string
+	// literal ends. It may come from the server's global setting, which ProxySQL
+	// does not track: a query that reads the variable with either reading is
+	// treated as reading it. A query treated as a read that is not one runs as
+	// with mysql-enforce_autocommit_on_reads=true: with the client's
+	// autocommit=0, as on the server directly.
+	return reads_session_autocommit(sql, length, true) == false &&
+		reads_session_autocommit(sql, length, false) == false;
 }
 
 

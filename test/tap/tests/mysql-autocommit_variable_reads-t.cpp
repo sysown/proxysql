@@ -13,14 +13,16 @@
  *
  *   The test checks:
  *   1. each form of the session variable returns the client's value, text and
- *      binary protocol, after 'SET autocommit=0' and 'SET autocommit=1';
+ *      binary protocol, after 'SET autocommit=0' and 'SET autocommit=1',
+ *      with comments around the '.' of '@@session.autocommit', and with
+ *      NO_BACKSLASH_ESCAPES (a backslash then does not escape a quote);
  *   2. such a read does not report an open transaction, and keeps (or not) the
  *      backend connection exactly as a read of another session variable does
  *      (any SELECT of a session variable not listed in
  *      mysql-keep_multiplexing_variables keeps the backend connection);
  *   3. reads that do not read the session variable ('@@global.autocommit', the
- *      text '@@autocommit' in a string literal, a column named 'autocommit_x'
- *      next to another '@@' variable) still run with the backend in
+ *      text '@@autocommit' in a string literal or a comment, a column named
+ *      'autocommit_x' next to another '@@' variable) still run with the backend in
  *      autocommit mode, as before (the backend's session value is read
  *      through performance_schema to tell the two apart);
  *   A prepared read that follows such a read runs with the backend's autocommit
@@ -29,7 +31,9 @@
  *      an open transaction and keeps the backend connection as a read of another
  *      session variable does.
  *
- *   The changed global variables are restored at the end.
+ *   Every mysql- global variable is saved, runtime and memory, and restored at
+ *   the end: changing one with LOAD MYSQL VARIABLES TO RUNTIME also loads any
+ *   memory value not loaded yet.
  */
 
 #include <cstdio>
@@ -120,14 +124,23 @@ static MYSQL* connect_proxy() {
 	return conn;
 }
 
-// True when the session holds a backend connection.
-static bool holds_backend(MYSQL* conn) {
+// 1 when the session holds a backend connection, 0 when it does not, -1 when
+// the session cannot be inspected.
+static int holds_backend(MYSQL* conn) {
 	const json j = fetch_internal_session(conn, false);
-	if (!j.contains("backends") || !j["backends"].is_array()) return false;
-	for (const auto& backend : j["backends"]) {
-		if (backend.is_object() && backend.contains("conn")) return true;
+	if (!j.is_object() || !j.contains("thread_session_id")) {
+		diag("PROXYSQL INTERNAL SESSION failed or returned no session: %s", mysql_error(conn));
+		return -1;
 	}
-	return false;
+	if (!j.contains("backends")) return 0; // the session never had a backend
+	if (!j["backends"].is_array()) {
+		diag("PROXYSQL INTERNAL SESSION: 'backends' is not an array");
+		return -1;
+	}
+	for (const auto& backend : j["backends"]) {
+		if (backend.is_object() && backend.contains("conn")) return 1;
+	}
+	return 0;
 }
 
 static bool in_transaction(MYSQL* conn) {
@@ -137,18 +150,19 @@ static bool in_transaction(MYSQL* conn) {
 struct Observed {
 	std::string value;
 	bool in_transaction;
-	bool holds;
+	int holds; // see holds_backend()
 };
+
+static bool wait_false_is_transaction(MYSQL* conn, bool value);
+static bool wait_enforce(MYSQL* conn, bool enforce);
 
 /**
  * @brief Runs 'q' on a fresh connection with autocommit=0, once the worker
  *   serving it applies the expected variables. Reports the value, whether a
  *   transaction is reported, and whether the session keeps the backend.
  */
-static bool wait_false_is_transaction(MYSQL* conn, bool value);
-static bool wait_enforce(MYSQL* conn, bool enforce);
 static Observed observe_fresh(const char* q, bool false_is_transaction) {
-	Observed o {"ERROR: connect", false, false};
+	Observed o {"ERROR: connect", false, -1};
 	MYSQL* conn = connect_proxy();
 	if (!conn) return o;
 	if (!wait_false_is_transaction(conn, false_is_transaction) || !wait_enforce(conn, false)) {
@@ -160,6 +174,38 @@ static Observed observe_fresh(const char* q, bool false_is_transaction) {
 	}
 	mysql_close(conn);
 	return o;
+}
+
+/**
+ * @brief Saves every mysql- global variable, runtime and memory values, in
+ *   temporary tables of the admin connection.
+ */
+static bool save_variables(MYSQL* admin) {
+	// Materialize the runtime snapshot before copying it.
+	text_value(admin, "SELECT COUNT(*) FROM runtime_global_variables");
+	return exec(admin, "CREATE TEMPORARY TABLE autocommit_reads_runtime_vars AS SELECT * FROM "
+			"runtime_global_variables WHERE variable_name LIKE 'mysql-%'") &&
+		exec(admin, "CREATE TEMPORARY TABLE autocommit_reads_memory_vars AS SELECT * FROM "
+			"global_variables WHERE variable_name LIKE 'mysql-%'");
+}
+
+/**
+ * @brief Restores the runtime values, then the memory values, saved by
+ *   save_variables(). Every step runs even if an earlier one failed; the
+ *   snapshots are dropped only when everything was restored.
+ */
+static bool restore_variables(MYSQL* admin) {
+	bool runtime = exec(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM autocommit_reads_runtime_vars");
+	runtime = exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && runtime;
+	const bool memory = exec(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM autocommit_reads_memory_vars");
+	if (!runtime || !memory) {
+		diag("Variables not fully restored (runtime: %d, memory: %d); the snapshots autocommit_reads_runtime_vars "
+			"and autocommit_reads_memory_vars are kept on this admin connection", runtime, memory);
+		return false;
+	}
+	bool dropped = exec(admin, "DROP TABLE autocommit_reads_runtime_vars");
+	dropped = exec(admin, "DROP TABLE autocommit_reads_memory_vars") && dropped;
+	return dropped;
 }
 
 static bool set_global(MYSQL* admin, const std::string& name, const std::string& value) {
@@ -194,9 +240,10 @@ static bool wait_enforce(MYSQL* conn, bool enforce) {
  */
 static bool wait_false_is_transaction(MYSQL* conn, bool value) {
 	for (int attempt = 0; attempt < 100; attempt++) {
-		const bool reported = exec(conn, "SET autocommit=0") && exec(conn, "DO 1") && in_transaction(conn);
-		exec(conn, "SET autocommit=1");
-		if (reported == value) return true;
+		const bool executed = exec(conn, "SET autocommit=0") && exec(conn, "DO 1");
+		const bool reported = executed && in_transaction(conn);
+		const bool reset = exec(conn, "SET autocommit=1");
+		if (executed && reset && reported == value) return true;
 		usleep(50 * 1000); // bounded polling, at most 5 seconds
 	}
 	diag("The worker did not apply mysql-autocommit_false_is_transaction=%d", value);
@@ -215,6 +262,8 @@ int main(int, char**) {
 		"SELECT @@local.autocommit",
 		"select @@SESSION.AutoCommit + 0",
 		"SELECT @@session . autocommit",
+		"SELECT @@session/* c */.autocommit",
+		"SELECT @@local./* c */autocommit",
 		"SELECT 1 AS `client's value`, @@autocommit",
 		"SELECT /*!40101 @@autocommit */",
 	};
@@ -225,27 +274,16 @@ int main(int, char**) {
 		"SELECT 1 AS `@@autocommit`, " + backend_value,
 		"SELECT /* @@autocommit */ " + backend_value,
 		"SELECT -- @@autocommit\n " + backend_value,
+		"SELECT --\x01 @@autocommit\n " + backend_value, // '--' and a control character start a comment
 	};
-	plan(1 + 2 * 2 * reads.size() + 1 + 2 + not_reads.size() + 1 + 1 + 2 + 1);
+	plan(1 + 2 * 2 * reads.size() + 1 + 2 + 2 + not_reads.size() + 1 + 1 + 2 + 1);
 
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
 		diag("Admin connect failed: %s", mysql_error(admin));
 		return exit_status();
 	}
-	// The runtime and the memory value can differ (a SET not yet loaded).
-	const std::vector<std::string> names = {
-		"enforce_autocommit_on_reads", "autocommit_false_is_transaction", "autocommit_false_not_reusable"};
-	std::vector<std::pair<std::string, std::string>> originals; // runtime, memory
-	for (const auto& name : names) {
-		const std::string runtime = text_value(admin,
-			"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-" + name + "'");
-		const std::string memory = text_value(admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='mysql-" + name + "'");
-		diag("Original mysql-%s: runtime=%s memory=%s", name.c_str(), runtime.c_str(), memory.c_str());
-		if (runtime.empty() || memory.empty()) BAIL_OUT("Cannot read mysql-%s", name.c_str());
-		originals.emplace_back(runtime, memory);
-	}
+	if (!save_variables(admin)) BAIL_OUT("Cannot save the global variables");
 
 	MYSQL* proxy = connect_proxy();
 	if (!proxy) return exit_status();
@@ -274,6 +312,27 @@ int main(int, char**) {
 	ok(getter == "0", "'SET @@session.autocommit = OFF' then 'SELECT @@session.autocommit' returns 0. Got '%s'",
 		getter.c_str());
 
+	// With NO_BACKSLASH_ESCAPES a backslash does not escape the quote that follows
+	// it: the literal '\' ends there, and the query reads the variable.
+	{
+		const char q[] = "SELECT '\\', @@autocommit";
+		std::string text = "ERROR: connect";
+		std::string binary = text;
+		MYSQL* conn = connect_proxy();
+		if (conn) {
+			if (wait_false_is_transaction(conn, false) && exec(conn, "SET sql_mode='NO_BACKSLASH_ESCAPES'") &&
+				wait_enforce(conn, false)) {
+				text = text_value(conn, q);
+				binary = prepared_value(conn, q);
+			} else {
+				text = binary = "ERROR: setup";
+			}
+			mysql_close(conn);
+		}
+		ok(text == "0", "NO_BACKSLASH_ESCAPES, autocommit=0, text '%s' returns '0'. Got '%s'", q, text.c_str());
+		ok(binary == "0", "NO_BACKSLASH_ESCAPES, autocommit=0, prepared '%s' returns '0'. Got '%s'", q, binary.c_str());
+	}
+
 	// 2. No transaction is reported, and the backend connection is kept exactly as
 	// for a read of another session variable, each on a fresh connection.
 	{
@@ -281,8 +340,8 @@ int main(int, char**) {
 		const Observed read = observe_fresh("SELECT @@autocommit", false);
 		ok(read.value == "0" && !read.in_transaction, "autocommit=0, 'SELECT @@autocommit' does not report a "
 			"transaction (value '%s')", read.value.c_str());
-		ok(read.holds == control.holds, "autocommit=0, 'SELECT @@autocommit' keeps the backend connection as "
-			"'SELECT @@sql_mode' does (%d, %d)", read.holds, control.holds);
+		ok(read.holds >= 0 && read.holds == control.holds, "autocommit=0, 'SELECT @@autocommit' keeps the backend "
+			"connection as 'SELECT @@sql_mode' does (%d, %d)", read.holds, control.holds);
 	}
 	exec(proxy, "SET autocommit=0");
 
@@ -326,24 +385,14 @@ int main(int, char**) {
 	{
 		const Observed control = observe_fresh("SELECT @@sql_mode", true);
 		const Observed read = observe_fresh("SELECT @@autocommit", true);
-		ok(read.value.find("ERROR") == std::string::npos && !read.in_transaction && read.holds == control.holds,
+		ok(read.value.find("ERROR") == std::string::npos && !read.in_transaction && read.holds >= 0 &&
+			read.holds == control.holds,
 			"autocommit_false_is_transaction=true: 'SELECT @@autocommit' reports no transaction and keeps the "
 			"backend connection as 'SELECT @@sql_mode' does (value '%s', %d, %d)", read.value.c_str(),
 			read.holds, control.holds);
 	}
 
-	// Restore the runtime values, then the memory values; every step runs.
-	bool restored = true;
-	for (size_t i = 0; i < names.size(); i++) {
-		restored = exec(admin, "SET mysql-" + names[i] + "='" + originals[i].first + "'") && restored;
-	}
-	restored = exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && restored;
-	for (size_t i = 0; i < names.size(); i++) {
-		if (originals[i].second != originals[i].first) {
-			restored = exec(admin, "SET mysql-" + names[i] + "='" + originals[i].second + "'") && restored;
-		}
-	}
-	ok(restored, "Restored the global variables");
+	ok(restore_variables(admin), "Restored the global variables");
 	mysql_close(admin);
 	return exit_status();
 }
