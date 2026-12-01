@@ -132,7 +132,8 @@ static bool configure(Fixture& f, const CommandLine& cl) {
 		if (!checked(f.admin, std::string("CREATE TEMP TABLE tx6611_") + table + " AS SELECT * FROM mysql_" + (std::string(table) == "rules" ? "query_rules" : table))) return false;
 	if (!checked(f.admin, "CREATE TEMP TABLE tx6611_vars AS SELECT * FROM global_variables WHERE variable_name IN "
 		"('mysql-query_processor_parser','mysql-set_parser_algorithm','mysql-query_digests','mysql-commands_stats',"
-		"'mysql-autocommit_false_is_transaction','mysql-enforce_autocommit_on_reads','mysql-auto_increment_delay_multiplex')")) return false;
+		"'mysql-autocommit_false_is_transaction','mysql-autocommit_false_not_reusable','mysql-enforce_autocommit_on_reads',"
+		"'mysql-auto_increment_delay_multiplex')")) return false;
 	f.saved = true;
 	f.writer = scalar(f.admin, "SELECT default_hostgroup FROM runtime_mysql_users WHERE frontend=1 AND username=" + quote(cl.username));
 	f.reader = scalar(f.admin, "SELECT MAX(hostgroup_id)+1 FROM mysql_servers");
@@ -151,6 +152,7 @@ static bool configure(Fixture& f, const CommandLine& cl) {
 		checked(f.admin, "SET mysql-query_digests=1") &&
 		checked(f.admin, "SET mysql-commands_stats=1") &&
 		checked(f.admin, "SET mysql-autocommit_false_is_transaction=0") &&
+		checked(f.admin, "SET mysql-autocommit_false_not_reusable=0") &&
 		checked(f.admin, "SET mysql-enforce_autocommit_on_reads=0") &&
 		checked(f.admin, "SET mysql-auto_increment_delay_multiplex=0") &&
 		checked(f.admin, "LOAD MYSQL VARIABLES TO RUNTIME");

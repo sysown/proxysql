@@ -355,19 +355,22 @@ int main(int, char**) {
 	// A prepared read after the variable was read: the backend's autocommit is
 	// switched back on, so the read opens no transaction.
 	{
+		const std::string table = "test.autocommit_variable_reads_" + std::to_string(getpid());
 		exec(proxy, "CREATE DATABASE IF NOT EXISTS test");
-		exec(proxy, "CREATE TABLE IF NOT EXISTS test.autocommit_variable_reads (id INT PRIMARY KEY) ENGINE=InnoDB");
+		const bool created = exec(proxy, "CREATE TABLE " + table + " (id INT PRIMARY KEY) ENGINE=InnoDB");
 		exec(proxy, "SET autocommit=0");
-		text_value(proxy, "SELECT @@autocommit");
+		// The read aligns the backend's autocommit to the client's 0 first.
+		const std::string probe = text_value(proxy, "SELECT @@autocommit");
 		MYSQL_STMT* stmt = mysql_stmt_init(proxy);
-		const char q[] = "SELECT id FROM test.autocommit_variable_reads";
-		const bool executed = stmt && !mysql_stmt_prepare(stmt, q, strlen(q)) && !mysql_stmt_execute(stmt) &&
-			!mysql_stmt_store_result(stmt);
-		ok(executed && !in_transaction(proxy), "autocommit=0, a prepared read after 'SELECT @@autocommit' "
-			"does not report a transaction (status %u)", proxy->server_status);
+		const std::string q = "SELECT id FROM " + table;
+		const bool executed = created && stmt && !mysql_stmt_prepare(stmt, q.c_str(), q.size()) &&
+			!mysql_stmt_execute(stmt) && !mysql_stmt_store_result(stmt);
+		ok(probe == "0" && executed && !in_transaction(proxy), "autocommit=0, a prepared read after 'SELECT "
+			"@@autocommit' (which returned '%s') does not report a transaction (status %u)", probe.c_str(),
+			proxy->server_status);
 		if (stmt) mysql_stmt_close(stmt);
 		exec(proxy, "ROLLBACK");
-		exec(proxy, "DROP TABLE IF EXISTS test.autocommit_variable_reads");
+		if (created) exec(proxy, "DROP TABLE " + table);
 		exec(proxy, "SET autocommit=0");
 	}
 

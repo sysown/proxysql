@@ -353,12 +353,15 @@ int main() {
 
 	// After a multi-result execute, the next execute on the session updates the
 	// statement metadata again: the flag a multi-result execute sets does not
-	// stay set for later executes.
+	// stay set for later executes. Both statements are prepared first, and the
+	// ALTER runs on another connection: a text query or a PREPARE on the tested
+	// session would clear the flag on its own.
 	{
 		MYSQL* mysql = connect_to(cl.host, cl.username, cl.password, cl.port, true);
+		MYSQL* other = connect_to(cl.host, cl.username, cl.password, cl.port, false);
 		MYSQL* admin = mysql_init(nullptr);
-		if (!mysql || !mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, nullptr,
-				cl.admin_port, nullptr, 0)) {
+		if (!mysql || !other || !mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password,
+				nullptr, cl.admin_port, nullptr, 0)) {
 			BAIL_OUT("Cannot connect to ProxySQL");
 		}
 		const std::string select = "SELECT /* ;hostgroup=0,multi_result_reset */ * FROM reg_stmt_call.columns";
@@ -366,9 +369,9 @@ int main() {
 		MYSQL_STMT* stmt = mysql_stmt_init(mysql);
 		const char two[] = "CALL reg_stmt_call.two_results()";
 		const bool done = call && stmt && !mysql_stmt_prepare(call, two, strlen(two)) &&
-			execute(call).size() == 3 &&
 			!mysql_stmt_prepare(stmt, select.c_str(), select.size()) && execute(stmt).size() == 1 &&
-			run(mysql, "ALTER TABLE reg_stmt_call.columns ADD COLUMN c2 INT") && execute(stmt).size() == 1;
+			execute(call).size() == 3 &&
+			run(other, "ALTER TABLE reg_stmt_call.columns ADD COLUMN c2 INT") && execute(stmt).size() == 1;
 		const std::string columns = text_scalar(admin, ("SELECT num_columns FROM stats_mysql_prepared_statements_info "
 			"WHERE query='" + select + "'").c_str());
 		ok(done && columns == "2", "an execute after a multi-result execute updates the statement metadata "
@@ -376,6 +379,7 @@ int main() {
 		if (call) mysql_stmt_close(call);
 		if (stmt) mysql_stmt_close(stmt);
 		mysql_close(mysql);
+		mysql_close(other);
 		mysql_close(admin);
 	}
 
