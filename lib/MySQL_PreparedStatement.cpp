@@ -393,8 +393,9 @@ static unsigned int max_bytes_per_char(unsigned int nr) {
  *   and a length in bytes of that set, to clients with different settings. A
  *   text column therefore compares as text, with its length in characters; a
  *   binary column (character set 63) compares its character set and length
- *   exactly. When the size of a character is not known for one of the two
- *   collations, the lengths in bytes are compared.
+ *   exactly, a TINYTEXT/TEXT/MEDIUMTEXT/LONGTEXT column its size. When the size
+ *   of a character is not known for one of the two collations, the lengths in
+ *   bytes are compared.
  */
 static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 	if (a->type != b->type || a->decimals != b->decimals || a->flags != b->flags) {
@@ -405,7 +406,22 @@ static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 	if (a_binary != b_binary) {
 		return false;
 	}
-	if (a_binary || a->charsetnr == b->charsetnr) {
+	if (a_binary) {
+		return a->length == b->length;
+	}
+	if (a->type == MYSQL_TYPE_TINY_BLOB || a->type == MYSQL_TYPE_BLOB || a->type == MYSQL_TYPE_MEDIUM_BLOB ||
+		a->type == MYSQL_TYPE_LONG_BLOB) {
+		// TINYTEXT, TEXT, MEDIUMTEXT, LONGTEXT: the server reports the length in
+		// bytes of the column's own character set with character_set_results=NULL,
+		// and multiplied by the result character set's maximum character size
+		// otherwise (capped at 4294967295), even with the same collation. The four
+		// sizes differ by a factor of at least 64: two descriptors are of the same
+		// size when the larger length is at most 4 times the smaller one.
+		const uint64_t small = std::min<uint64_t>(a->length, b->length);
+		const uint64_t large = std::max<uint64_t>(a->length, b->length);
+		return large <= small * 4;
+	}
+	if (a->charsetnr == b->charsetnr) {
 		return a->length == b->length;
 	}
 	const unsigned int a_max = max_bytes_per_char(a->charsetnr);
