@@ -177,6 +177,9 @@ static const std::vector<Case> CASES = {
     { "B9 ROLLBACK TO restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     { "B2 [SET, RESET, SHOW] non-critical", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off"), C("RESET enable_seqscan"), C("SHOW enable_seqscan") }, { C("SELECT 1") }, SHOWS } },
     { "B2 inside BEGIN", Backend::OTHER, 0, 0, { { C("BEGIN"), C("SET enable_seqscan TO off"), C("RESET enable_seqscan"), C("SHOW enable_seqscan") }, { C("COMMIT") }, SHOWS } },
+    // One statement per frame: the simple variant is then one Query per statement, not a multi-statement Query.
+    { "B2 one statement per frame", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SHOW enable_seqscan") }, SHOWS } },
+    { "B2 one statement per frame, inside BEGIN", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SHOW enable_seqscan") }, { C("COMMIT") }, SHOWS } },
     { "encoding: RESET ALL then SET with a backslash", Backend::OTHER, 1, 0, { { C("RESET ALL"), C("SET search_path TO 'x\\y'") }, SHOWS } },
     { "encoding: RESET ALL then SET with a non-ASCII value", Backend::OTHER, 1, 0, { { C("RESET ALL"), C("SET search_path TO 'schéma'") }, SHOWS } },
     { "follower: SET search_path TO 'x'", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET search_path TO 'x'") }, SHOWS } },
@@ -271,6 +274,8 @@ static const std::vector<Case> CASES = {
     { "same-values backend: B9 ROLLBACK TO restores and reports", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     { "same-values backend: B2 [SET, RESET, SHOW] non-critical", Backend::SAME, 0, 0, { { C("SET enable_seqscan TO off"), C("RESET enable_seqscan"), C("SHOW enable_seqscan") }, { C("SELECT 1") }, SHOWS } },
     { "same-values backend: B2 inside BEGIN", Backend::SAME, 0, 0, { { C("BEGIN"), C("SET enable_seqscan TO off"), C("RESET enable_seqscan"), C("SHOW enable_seqscan") }, { C("COMMIT") }, SHOWS } },
+    { "same-values backend: B2 one statement per frame", Backend::SAME, 0, 0, { { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SHOW enable_seqscan") }, SHOWS } },
+    { "same-values backend: B2 one statement per frame, inside BEGIN", Backend::SAME, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SHOW enable_seqscan") }, { C("COMMIT") }, SHOWS } },
     { "same-values backend: encoding: RESET ALL then SET with a backslash", Backend::SAME, 1, 0, { { C("RESET ALL"), C("SET search_path TO 'x\\y'") }, SHOWS } },
     { "same-values backend: encoding: RESET ALL then SET with a non-ASCII value", Backend::SAME, 1, 0, { { C("RESET ALL"), C("SET search_path TO 'schéma'") }, SHOWS } },
     { "same-values backend: follower: SET search_path TO 'x'", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET search_path TO 'x'") }, SHOWS } },
@@ -358,6 +363,15 @@ static const std::vector<Case> CASES = {
     { "same-values backend: form spelling: SET TIME ZONE LOCAL, spaces and case", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SET  time  zone  local") }, SHOWS } },
     { "same-values backend: form spelling: mixed case SET = Default", Backend::SAME, 0, 0, { { C("SET search_path TO public") }, { C("Set Search_Path = Default") }, SHOWS } },
     { "same-values backend: form spelling: leading line comment, RESET ALL", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("-- c\nRESET ALL") }, SHOWS } },
+    // ---- unset loop (B1): the backend holds non-critical settings the client reset; each is unset with DEFAULT ----
+    { "unset loop: two non-critical settings unset one after the other", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off") }, { C("SET enable_hashjoin TO off") }, { C("RESET enable_seqscan") }, { C("RESET enable_hashjoin") }, { C("SELECT 1") }, SHOWS } },
+    { "unset loop: same, same-values backend", Backend::SAME, 0, 0, { { C("SET enable_seqscan TO off") }, { C("SET enable_hashjoin TO off") }, { C("RESET enable_seqscan") }, { C("RESET enable_hashjoin") }, { C("SELECT 1") }, SHOWS } },
+    { "unset loop: in txn, ROLLBACK restores the setting", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SELECT 1") }, { C("ROLLBACK") }, SHOWS } },
+    { "unset loop: in txn, ROLLBACK restores, same-values backend", Backend::SAME, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SELECT 1") }, { C("ROLLBACK") }, SHOWS } },
+    { "unset loop: in txn, COMMIT keeps the unset", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SELECT 1") }, { C("COMMIT") }, SHOWS } },
+    { "unset loop: savepoint, ROLLBACK TO restores", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SAVEPOINT a") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SELECT 1") }, { C("ROLLBACK TO a") }, { C("SELECT 1") }, { C("COMMIT") }, SHOWS } },
+    { "unset loop: RESET ALL with non-critical and critical changes", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off") }, { C("SET enable_hashjoin TO off") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET ALL") }, { C("SELECT 1") }, SHOWS } },
+    { "unset loop: in txn, error, then ROLLBACK", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C(EXT_ERROR) }, { C("ROLLBACK") }, SHOWS } },
 };
 
 // Extended DISCARD PLANS: ProxySQL answers with CommandComplete tag "DISCARD", PostgreSQL with
