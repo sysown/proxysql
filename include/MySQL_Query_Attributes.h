@@ -49,16 +49,17 @@ bool mysql_query_attributes_parse(const unsigned char* payload, size_t len, uint
 enum class mysql_stmt_execute_attrs_rc {
 	OK,             ///< The packet now has the legacy layout.
 	MALFORMED,      ///< Truncated or inconsistent; the packet is unchanged.
-	HAS_ATTRIBUTES  ///< More parameters than the statement has: query attributes; the packet is unchanged.
+	HAS_ATTRIBUTES  ///< Query attributes: more parameters than the statement has, or a named one; the packet is unchanged.
 };
 
 /**
  * @brief Rewrites, in place, a COM_STMT_EXECUTE sent with CLIENT_QUERY_ATTRIBUTES into the
  *        layout used without the capability.
  *
- * Removes the parameter count and the parameter names, and clears the
- * PARAMETER_COUNT_AVAILABLE flag. The NULL bitmap, bind flag, types and values are kept
- * byte for byte. The packet never grows.
+ * Removes the parameter count and the (empty) parameter names, and clears the
+ * PARAMETER_COUNT_AVAILABLE flag. A parameter with a name is a query attribute for the
+ * server, whether or not it fills a placeholder: such a packet is reported, not rewritten.
+ * The NULL bitmap, bind flag, types and values are kept byte for byte. The packet never grows.
  *
  * @param pkt The whole packet, MySQL header included.
  * @param pkt_size In: size of @p pkt. Out: size after the rewrite. The header is not updated.

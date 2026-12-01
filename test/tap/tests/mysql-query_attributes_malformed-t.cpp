@@ -162,6 +162,18 @@ int main(int argc, char** argv) {
 	if (orig_client != "true" && orig_client != "false") {
 		BAIL_OUT("mysql-enable_client_query_attributes is not available: %s", orig_client.c_str());
 	}
+	// Puts back what the test changes: used at the end, and before aborting once the variables
+	// were touched. Runtime first, then the memory values, which may have differed from it (no
+	// LOAD after them).
+	auto restore = [&]() -> bool {
+		const bool restored = exec(admin, "SET mysql-enable_client_query_attributes='" + orig_client + "'")
+			&& exec(admin, "SET mysql-enable_server_query_attributes='" + orig_server + "'")
+			&& exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME")
+			&& exec(admin, "SET mysql-enable_client_query_attributes='" + mem_client + "'")
+			&& exec(admin, "SET mysql-enable_server_query_attributes='" + mem_server + "'");
+		exec(direct, "DROP TABLE IF EXISTS test.qa_malformed");
+		return restored;
+	};
 	const bool enabled = exec(admin, "SET mysql-enable_client_query_attributes='true'")
 		&& exec(admin, "SET mysql-enable_server_query_attributes='true'")
 		&& exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
@@ -169,12 +181,14 @@ int main(int argc, char** argv) {
 		&& exec(direct, "DROP TABLE IF EXISTS test.qa_malformed")
 		&& exec(direct, "CREATE TABLE test.qa_malformed (id INT PRIMARY KEY)");
 	if (!enabled || !table) {
+		restore();
 		BAIL_OUT("cannot prepare the test");
 	}
 
 	MYSQL* proxy = connect_to(cl.host, cl.port, cl.username, cl.password, CLIENT_QUERY_ATTRIBUTES);
 	MYSQL* legacy = connect_to(cl.host, cl.port, cl.username, cl.password, 0);
 	if (proxy == nullptr || legacy == nullptr) {
+		restore();
 		BAIL_OUT("cannot connect to ProxySQL");
 	}
 	ok(mariadb_query_attributes_negotiated(proxy), "a client requesting CLIENT_QUERY_ATTRIBUTES negotiates it");
@@ -264,14 +278,7 @@ int main(int argc, char** argv) {
 		ok(ids == "600,700,701,702,710", "the backend received exactly the accepted statements (%s)", ids.c_str());
 	}
 
-	// Runtime first, then the memory values, which may have differed from it (no LOAD after them).
-	const bool restored = exec(admin, "SET mysql-enable_client_query_attributes='" + orig_client + "'")
-		&& exec(admin, "SET mysql-enable_server_query_attributes='" + orig_server + "'")
-		&& exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME")
-		&& exec(admin, "SET mysql-enable_client_query_attributes='" + mem_client + "'")
-		&& exec(admin, "SET mysql-enable_server_query_attributes='" + mem_server + "'");
-	ok(restored, "variables restored in runtime and in memory");
-	exec(direct, "DROP TABLE IF EXISTS test.qa_malformed");
+	ok(restore(), "variables restored in runtime and in memory");
 
 	mysql_close(proxy);
 	mysql_close(legacy);

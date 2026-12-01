@@ -36,7 +36,7 @@
  int	ma_net_real_write(NET *net,const char *packet, size_t len);
 --- include/mysql.h
 +++ include/mysql.h
-@@ -609,6 +609,22 @@
+@@ -609,6 +609,24 @@
  unsigned long STDCALL mysql_get_client_version(void);
  my_bool STDCALL mariadb_connection(MYSQL *mysql);
  const char * STDCALL mysql_get_server_name(MYSQL *mysql);
@@ -53,7 +53,9 @@
 + * types and names, values); it is not copied and must stay valid until that command has
 + * been sent. Without it a negotiated connection sends zero parameters. The block is
 + * dropped as soon as the next command is sent, so it can never reach a later one; it is
-+ * ignored on a connection that did not negotiate the capability. */
++ * ignored on a connection that did not negotiate the capability. If sending the command
++ * reconnects to a server that does not have the capability, the command fails: the query
++ * is not run without its attributes. */
 +my_bool STDCALL mariadb_query_attributes_negotiated(MYSQL *mysql);
 +void STDCALL mariadb_set_query_attributes(MYSQL *mysql, const char *attrs, size_t length);
  MARIADB_CHARSET_INFO * STDCALL mariadb_get_charset_by_name(const char *csname);
@@ -120,7 +122,43 @@
      my_bool disable_flush)
 --- libmariadb/mariadb_lib.c
 +++ libmariadb/mariadb_lib.c
-@@ -407,6 +407,29 @@
+@@ -401,12 +401,58 @@
+   }
+ }
+ 
++/* Query attributes: chooses what precedes the SQL text of a COM_QUERY on the connection as
++   it is now. A reconnect runs a new handshake and may negotiate differently, so this is
++   called again after one. 'attrs' is the block attached by the caller, or NULL.
++   Returns 1 when 'attrs' cannot be sent because the connection no longer has the
++   capability: the query must not be run without its attributes. */
++static my_bool
++ma_query_attrs_prefix(MYSQL *mysql, enum enum_server_command command,
++                      const char *attrs, size_t attrs_len,
++                      const char **prefix, size_t *prefix_len)
++{
++  *prefix= NULL;
++  *prefix_len= 0;
++  if (command != COM_QUERY)
++    return 0;
++  if (!(mysql->client_flag & CLIENT_QUERY_ATTRIBUTES))
++    return attrs != NULL;
++  if (attrs)
++  {
++    *prefix= attrs;
++    *prefix_len= attrs_len;
++  }
++  else
++  {
++    /* int<lenenc> parameter_count= 0, int<lenenc> parameter_set_count= 1 */
++    *prefix= "\0\1";
++    *prefix_len= 2;
++  }
++  return 0;
++}
++
+ int
+ mthd_my_send_cmd(MYSQL *mysql,enum enum_server_command command, const char *arg,
+ 	       size_t length, my_bool skip_check, void *opt_arg)
  {
    NET *net= &mysql->net;
    int result= -1;
@@ -129,6 +167,8 @@
 +     with a later command. */
 +  const char *qattrs= NULL;
 +  size_t qattrs_len= 0;
++  const char *prefix= NULL;
++  size_t prefix_len= 0;
 +  if (mysql->extension && mysql->extension->query_attrs)
 +  {
 +    qattrs= mysql->extension->query_attrs;
@@ -136,21 +176,33 @@
 +    mysql->extension->query_attrs= NULL;
 +    mysql->extension->query_attrs_length= 0;
 +  }
-+  if (command == COM_QUERY && (mysql->client_flag & CLIENT_QUERY_ATTRIBUTES))
-+  {
-+    if (!qattrs)
-+    {
-+      /* int<lenenc> parameter_count= 0, int<lenenc> parameter_set_count= 1 */
-+      qattrs= "\0\1";
-+      qattrs_len= 2;
-+    }
-+  }
-+  else
-+    qattrs= NULL; /* not a COM_QUERY, or the capability was not negotiated */
++  if (command != COM_QUERY || !(mysql->client_flag & CLIENT_QUERY_ATTRIBUTES))
++    qattrs= NULL; /* not a COM_QUERY, or the capability was not negotiated: ignored */
    if (mysql->net.pvio == 0)
    {
      /* Do reconnect if possible */
-@@ -452,8 +475,10 @@
+@@ -447,13 +493,31 @@
+   if (!arg)
+     arg="";
+ 
++  if (ma_query_attrs_prefix(mysql, command, qattrs, qattrs_len, &prefix, &prefix_len))
++  {
++    my_set_error(mysql, CR_UNKNOWN_ERROR, SQLSTATE_UNKNOWN,
++                 "Query attributes are not supported by the server reconnected to");
++    goto end;
++  }
++
+   if (net->extension->multi_status== COM_MULTI_ENABLED)
+   {
++    if (prefix)
++    {
++      /* COM_MULTI is a MariaDB extension and query attributes a MySQL one: no server
++         has both. A COM_QUERY is never buffered without the header this connection
++         requires, nor without the attributes attached to it. */
++      my_set_error(mysql, CR_UNKNOWN_ERROR, SQLSTATE_UNKNOWN,
++                   "COM_MULTI is not supported on a connection with CLIENT_QUERY_ATTRIBUTES");
++      goto end;
++    }
      return net_add_multi_command(net, command, (const uchar *)arg, length);
    }
  
@@ -158,23 +210,30 @@
 -			length ? length : (ulong) strlen(arg), 0))
 +  if (!length)
 +    length= strlen(arg);
-+  if (qattrs ? ma_net_write_command_prefix(net, (uchar) command, qattrs, qattrs_len, arg, length, 0)
++  if (prefix ? ma_net_write_command_prefix(net, (uchar) command, prefix, prefix_len, arg, length, 0)
 +             : ma_net_write_command(net,(uchar) command,arg, length, 0))
    {
      if (net->last_errno == ER_NET_PACKET_TOO_LARGE)
      {
-@@ -463,8 +488,8 @@
+@@ -463,8 +527,15 @@
      end_server(mysql);
      if (mariadb_reconnect(mysql))
        goto end;
 -    if (ma_net_write_command(net,(uchar) command,arg,
 -			  length ? length : (ulong) strlen(arg), 0))
-+    if (qattrs ? ma_net_write_command_prefix(net, (uchar) command, qattrs, qattrs_len, arg, length, 0)
++    /* the new connection negotiated its own capabilities */
++    if (ma_query_attrs_prefix(mysql, command, qattrs, qattrs_len, &prefix, &prefix_len))
++    {
++      my_set_error(mysql, CR_UNKNOWN_ERROR, SQLSTATE_UNKNOWN,
++                   "Query attributes are not supported by the server reconnected to");
++      goto end;
++    }
++    if (prefix ? ma_net_write_command_prefix(net, (uchar) command, prefix, prefix_len, arg, length, 0)
 +               : ma_net_write_command(net,(uchar) command,arg, length, 0))
      {
        my_set_error(mysql, CR_SERVER_GONE_ERROR, SQLSTATE_UNKNOWN, 0);
        goto end;
-@@ -2735,6 +2760,27 @@
+@@ -2735,6 +2806,27 @@
  
  
  

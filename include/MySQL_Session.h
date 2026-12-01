@@ -384,6 +384,25 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	int GPFC_QueryRule_SwitchToFastForward(PtrSize_t&);
 	int enter_permanent_fast_forward(PtrSize_t&, int);
 	bool GPFC_QueryUSE(PtrSize_t&, int&);
+#ifdef PROXYSQL31
+	/**
+	 * @brief Splits the parameter block from a COM_QUERY received with CLIENT_QUERY_ATTRIBUTES (#6762).
+	 * @details On return @p pkt has the layout used without the capability (command byte, then SQL),
+	 *   and 'query_attrs' holds the block if it carries attributes.
+	 * @return false if the block is malformed: an error was sent, @p pkt was freed, and the command
+	 *   must not be processed.
+	 */
+	bool GPFC_QueryAttributes(PtrSize_t& pkt);
+	/**
+	 * @brief Undoes GPFC_QueryAttributes(): puts the parameter block back in front of the SQL.
+	 * @details For a query that leaves the session as the client sent it (query-rule switch to
+	 *   fast forward). A query without attributes gets the header for zero parameters, which the
+	 *   capability makes mandatory. No-op when the client did not negotiate the capability.
+	 *   'query_attrs' is consumed. @p pkt is a logical packet: it is not split at 16MB here.
+	 * @return false if the packet cannot be rebuilt; @p pkt is then unchanged.
+	 */
+	bool GPFC_QueryAttributes_Restore(PtrSize_t& pkt);
+#endif // PROXYSQL31
 
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_RESET(PtrSize_t&);
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_CLOSE(PtrSize_t&);
@@ -512,14 +531,6 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	 *   pooled one had not negotiated CLIENT_QUERY_ATTRIBUTES. Limits that to one attempt per query.
 	 */
 	bool query_attrs_fresh_conn_tried { false };
-	/**
-	 * @brief Splits the parameter block from a COM_QUERY received with CLIENT_QUERY_ATTRIBUTES.
-	 * @details On return @p pkt has the layout used without the capability (command byte, then SQL),
-	 *   and 'query_attrs' holds the block if it carries attributes.
-	 * @return false if the block is malformed: an error was sent, @p pkt was freed, and the command
-	 *   must not be processed.
-	 */
-	bool GPFC_QueryAttributes(PtrSize_t& pkt);
 	/**
 	 * @brief Query attributes to send with a COM_QUERY to a backend.
 	 * @param query_ptr The SQL about to be sent.

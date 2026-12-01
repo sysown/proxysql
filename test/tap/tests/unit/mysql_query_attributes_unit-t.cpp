@@ -250,11 +250,22 @@ void test_stmt_execute() {
 	ok(to_legacy(pkt, 2) == OK && pkt == stmt_execute_legacy(0, string(1, '\x02'), 0, {}, lenenc_str("abc")),
 		"2 parameters without types: only the count is removed");
 
-	// Names that are not empty are dropped too.
+	// A named parameter is a query attribute for the server even when it fills a placeholder:
+	// the name cannot be forwarded, so the execution is refused, not run without it.
 	const vector<Attr> named = { { 253, "first", false, "" }, { 8, string(300, 'x'), false, "" } };
-	pkt = stmt_execute(0x08, true, 2, string(1, '\0'), 1, named, values);
-	ok(to_legacy(pkt, 2) == OK && pkt == stmt_execute_legacy(0, string(1, '\0'), 1, two, values),
-		"parameter names of any length are removed");
+	string before = stmt_execute(0x08, true, 2, string(1, '\0'), 1, named, values);
+	pkt = before;
+	ok(to_legacy(pkt, 2) == HAS_ATTRIBUTES && pkt == before,
+		"as many parameters as the statement has, all named: attributes, packet unchanged");
+	before = stmt_execute(0x08, true, 2, string(1, '\0'), 1, { two[0], { 8, "n", false, "" } }, values);
+	pkt = before;
+	ok(to_legacy(pkt, 2) == HAS_ATTRIBUTES && pkt == before,
+		"one named parameter among unnamed ones: attributes, packet unchanged");
+
+	// new_params_bind_flag is 0 or 1.
+	before = stmt_execute(0x08, true, 2, string(1, '\0'), 2, two, values);
+	pkt = before;
+	ok(to_legacy(pkt, 2) == MALFORMED && pkt == before, "new_params_bind_flag 2: malformed, packet unchanged");
 
 	// A cursor flag survives; only PARAMETER_COUNT_AVAILABLE is cleared.
 	pkt = stmt_execute(0x09, true, 2, string(1, '\0'), 1, two, values);
@@ -268,7 +279,7 @@ void test_stmt_execute() {
 		"no parameters, count 0 announced by the flag: count removed");
 
 	// Query attributes: more parameters than the statement has.
-	string before = stmt_execute(0x08, true, 3, string(1, '\0'), 1,
+	before = stmt_execute(0x08, true, 3, string(1, '\0'), 1,
 		{ two[0], two[1], { 253, "attr", false, "" } }, values + lenenc_str("v"));
 	pkt = before;
 	ok(to_legacy(pkt, 2) == HAS_ATTRIBUTES && pkt == before, "3 parameters for a 2-parameter statement: attributes, packet unchanged");
@@ -314,11 +325,11 @@ void test_stmt_execute() {
 } // namespace
 
 int main() {
-	plan(18 + 7 + 14);
+	plan(18 + 7 + 16);
 	test_init_minimal();
 
 	test_com_query();     // 18 + 7 (one per rejected type)
-	test_stmt_execute();  // 14
+	test_stmt_execute();  // 16
 
 	return exit_status();
 }

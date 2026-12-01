@@ -54,13 +54,16 @@ Admin, SQLite3 Server and ClickHouse interfaces.
 - Prepared statements keep working on connections that negotiated the capability, on both
   sides: the changed `COM_STMT_EXECUTE` layout is handled.
 - Fast forward sessions: the backend connection follows what the client negotiated, regardless
-  of `mysql-enable_server_query_attributes`, because packets are relayed unchanged.
+  of `mysql-enable_server_query_attributes`, because packets are relayed unchanged. This
+  includes a session switched to fast forward by a query rule (`switch_to_fast_forward`): the
+  query that triggers the switch is relayed in the client's layout, with its attributes.
 
 ## What is not supported
 
-- **Query attributes on prepared statements** (`COM_STMT_EXECUTE` with more parameters than the
-  statement has). The execution is refused with error `9025`; the statement and the connection
-  stay usable.
+- **Query attributes on prepared statements**: a `COM_STMT_EXECUTE` with more parameters than
+  the statement has, or with a named parameter. MySQL exposes a named parameter as a query
+  attribute even when it fills a placeholder, and the name cannot be forwarded. The execution
+  is refused with error `9025`; the statement and the connection stay usable.
 - **Queries ProxySQL answers itself.** For a query answered without a backend (for example
   `SET` statements ProxySQL tracks, or `PROXYSQL INTERNAL SESSION`) the attributes have no effect.
 
@@ -78,15 +81,17 @@ cached as usual.
 | `1835` (`ER_MALFORMED_PACKET`) | The parameter block of a `COM_QUERY` is truncated or malformed. Nothing is sent to a backend; the connection stays usable. |
 | `9024` | The query carries attributes and the backend connection did not negotiate the capability. |
 | `9025` | Query attributes on a prepared statement. |
+| `1153` (`ER_NET_PACKET_TOO_LARGE`) | The query and its attributes together exceed `mysql-max_allowed_packet`. |
 
 ProxySQL never drops attributes silently. Error `9024` means the backend does not support
 query attributes, or `mysql-enable_server_query_attributes` is `false`.
 
 Right after `mysql-enable_server_query_attributes` is enabled, the connection pool still holds
 connections opened without the capability. When an attributed query is given one of them,
-ProxySQL returns it to the pool and opens a new connection for that query, once. This is not
-possible for a connection bound to the session (open transaction, multiplexing disabled): the
-query then gets error `9024`.
+ProxySQL returns it to the pool and opens a new connection for that query, once. The routing
+constraints of the query (`min_gtid`, `gtid_from_hostgroup`, `max_lag_ms`) still select the
+server the new connection is opened on. This is not possible for a connection bound to the
+session (open transaction, multiplexing disabled): the query then gets error `9024`.
 
 ## Replication clients
 
@@ -105,7 +110,9 @@ same layout either way.
 - The bundled MariaDB Connector/C is patched (`deps/mariadb-client-library/query_attributes.patch`).
   On a connection that negotiated the capability it sends the parameter header with every
   `COM_QUERY`, with zero parameters unless a block was attached for that command with
-  `mariadb_set_query_attributes()`, and it builds `COM_STMT_EXECUTE` in the matching layout. The
+  `mariadb_set_query_attributes()`, and it builds `COM_STMT_EXECUTE` in the matching layout. If
+  sending a command reconnects (ProxySQL does not enable that), the layout is chosen again for
+  the new connection, and an attributed query fails if the capability is gone. The
   patch is compiled on every tier and stays dormant unless the capability is requested in the
   connect flags, which only v3.1+ code does.
 - Tests: `mysql_query_attributes_unit-t` (wire helpers, part of `mysql_unit_suite-t`), `mysql_query_attributes_libmysql-t`

@@ -27,15 +27,20 @@
  *   - a pooled connection created before the backend variable was enabled is replaced;
  *   - prepared statements on a connection that negotiated the capability: without and with
  *     placeholders, executed repeatedly with the bind metadata sent once; and the error for
- *     query attributes on a prepared statement;
+ *     query attributes on a prepared statement, including a named parameter that fills a
+ *     placeholder, which MySQL also exposes as an attribute;
  *   - a command spanning two protocol packets (17MB SQL text), and a 4MB attribute value;
+ *   - mysql-max_allowed_packet applies to the query and its attributes together;
  *   - fast forward sessions: the backend connection follows what the client negotiated, in
- *     both directions, prepared statements are relayed, and FFTO still sees the SQL text.
+ *     both directions, prepared statements are relayed, and FFTO still sees the SQL text;
+ *   - a query rule that switches the session to fast forward: the query that triggers the
+ *     switch reaches the backend with its parameter header, with and without attributes.
  *
- * Shared admin state is left as it was found. The test adds its own query rules, with rule ids
- * below the configured ones so they are evaluated first, and its own hostgroups, and removes
- * only those. Variables and the user's fast_forward flag are restored in both scopes the test
- * touches, runtime and memory, each to the value it had. Nothing is saved to disk.
+ * Shared admin state is left as it was found, also when the test aborts. The test adds its own
+ * query rules, with rule ids below the configured ones so they are evaluated first, and its own
+ * hostgroups, picked among the unused ones, and removes only those. Variables and the user's
+ * fast_forward flag are restored in both scopes the test touches, runtime and memory, each to
+ * the value it had. Nothing is saved to disk.
  */
 
 #include <unistd.h>
@@ -70,7 +75,7 @@ const unsigned int ERR_BACKEND = 9024; // ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND
 const unsigned int ERR_STMT = 9025;    // ER_PROXYSQL_QUERY_ATTRIBUTES_STMT
 
 int WHG = 0;     // the user's default hostgroup: the primary, where the component is installed
-long long RULE_ID_BASE = 0; // the test's rules use RULE_ID_BASE .. RULE_ID_BASE+2, below every configured rule
+long long RULE_ID_BASE = 0; // the test's rules use RULE_ID_BASE .. RULE_ID_BASE+3, below every configured rule
 string HINT;     // "/* hostgroup=WHG */": keeps test queries off the replicas
 
 struct QAttr {
@@ -250,6 +255,66 @@ bool restore_vars(MYSQL* admin, const vector<VarSnapshot>& all_vars) {
 		}
 	}
 	return good;
+}
+
+/**
+ * What the test changes outside its own tables. Taken before the first change and put back by
+ * restore_state(), at the end of the test and before it aborts.
+ */
+struct SavedState {
+	MYSQL* admin = nullptr;
+	MYSQL* direct = nullptr;
+	vector<VarSnapshot> vars;
+	string ff_runtime;  ///< the user's fast_forward flag in runtime_mysql_users
+	string ff_memory;   ///< and in mysql_users
+	bool users_changed = false;
+	bool component_installed = false;
+};
+SavedState saved;
+
+void remove_temp_hostgroups(MYSQL* admin);
+
+/** Runtime first, then the memory value: each scope gets the value it had. */
+bool restore_user_fast_forward(MYSQL* admin) {
+	if (saved.users_changed == false) return true;
+	const string where = string(" WHERE username='") + cl.username + "'";
+	const bool good = admin_exec(admin, "UPDATE mysql_users SET fast_forward=" + saved.ff_runtime + where)
+		&& admin_exec(admin, "LOAD MYSQL USERS TO RUNTIME")
+		&& admin_exec(admin, "UPDATE mysql_users SET fast_forward=" + saved.ff_memory + where);
+	const string now_runtime = admin_value(admin, "SELECT fast_forward FROM runtime_mysql_users" + where + " AND frontend=1 LIMIT 1");
+	const string now_memory = admin_value(admin, "SELECT fast_forward FROM mysql_users" + where + " ORDER BY frontend DESC LIMIT 1");
+	if (now_runtime != saved.ff_runtime || now_memory != saved.ff_memory) {
+		diag("fast_forward not restored: runtime %s (was %s), memory %s (was %s)", now_runtime.c_str(),
+			saved.ff_runtime.c_str(), now_memory.c_str(), saved.ff_memory.c_str());
+		return false;
+	}
+	saved.users_changed = !good;
+	return good;
+}
+
+/** Puts back everything in 'saved'. Safe to call at any point after the snapshots were taken. */
+bool restore_state() {
+	MYSQL* admin = saved.admin;
+	MYSQL* direct = saved.direct;
+	const bool rules_removed = admin_exec(admin, string("DELETE FROM mysql_query_rules WHERE comment='") + RULES_COMMENT + "'")
+		&& admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
+	remove_temp_hostgroups(admin);
+	const bool users_restored = restore_user_fast_forward(admin);
+	const bool vars_restored = restore_vars(admin, saved.vars);
+	run(direct, "DROP TABLE IF EXISTS test.qa_mirror");
+	run(direct, "DROP TABLE IF EXISTS test.qa_ps");
+	run(direct, "DROP TABLE IF EXISTS test.qa_ff");
+	if (saved.component_installed) {
+		run(direct, "UNINSTALL COMPONENT 'file://component_query_attributes'");
+		saved.component_installed = false;
+	}
+	return rules_removed && users_restored && vars_restored;
+}
+
+/** Aborts the test, after putting the shared state back. */
+void bail(const char* why) {
+	restore_state();
+	BAIL_OUT("%s", why);
 }
 
 bool set_vars(MYSQL* admin, bool client_on, bool server_on) {
@@ -455,15 +520,26 @@ void test_proxysql_generated_queries(MYSQL* direct) {
 /**
  * @brief Adds, in memory, a hostgroup that points at the primary. Its connection pool starts
  *   empty, so a test knows exactly which pooled connections it holds.
+ * @return The hostgroup id, or -1.
  */
-bool add_temp_hostgroup(MYSQL* admin, int hg) {
+int add_temp_hostgroup(MYSQL* admin) {
+	// A hostgroup nobody uses, in memory or in runtime: the test never touches servers it did
+	// not add.
+	int hg = -1;
+	for (int candidate = WHG + 7700; candidate < WHG + 7800 && hg < 0; candidate++) {
+		const string id = std::to_string(candidate);
+		if (admin_value(admin, "SELECT (SELECT COUNT(*) FROM mysql_servers WHERE hostgroup_id=" + id
+			+ ") + (SELECT COUNT(*) FROM runtime_mysql_servers WHERE hostgroup_id=" + id + ")") == "0") {
+			hg = candidate;
+		}
+	}
 	const Result srv = run(admin, "SELECT hostname, port FROM runtime_mysql_servers WHERE hostgroup_id="
 		+ std::to_string(WHG) + " LIMIT 1");
-	return srv.ok && srv.rows.size() == 1
-		&& admin_exec(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=" + std::to_string(hg))
+	const bool added = hg >= 0 && srv.ok && srv.rows.size() == 1
 		&& admin_exec(admin, "INSERT INTO mysql_servers (hostgroup_id,hostname,port,comment) VALUES ("
 			+ std::to_string(hg) + ",'" + srv.rows[0][0] + "'," + srv.rows[0][1] + ",'" + RULES_COMMENT + "')")
 		&& admin_exec(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+	return added ? hg : -1;
 }
 
 void remove_temp_hostgroups(MYSQL* admin) {
@@ -478,8 +554,8 @@ void remove_temp_hostgroups(MYSQL* admin) {
  * tests use.
  */
 void test_retry(MYSQL* admin, MYSQL* direct) {
-	const int retry_hg = WHG + 7700;
-	MYSQL* proxy = add_temp_hostgroup(admin, retry_hg) ? connect_proxy() : nullptr;
+	const int retry_hg = add_temp_hostgroup(admin);
+	MYSQL* proxy = retry_hg >= 0 ? connect_proxy() : nullptr;
 	if (proxy == nullptr) {
 		for (int i = 0; i < 3; i++) ok(false, "cannot set up the retry test");
 		remove_temp_hostgroups(admin);
@@ -532,7 +608,7 @@ void test_prepared_statements(MYSQL* direct, MYSQL* proxy) {
 		&& run(direct, "DROP TABLE IF EXISTS test.qa_ps").ok
 		&& run(direct, "CREATE TABLE test.qa_ps (id INT PRIMARY KEY, v VARCHAR(64))").ok;
 	if (!setup) {
-		for (int i = 0; i < 7; i++) ok(false, "cannot create test.qa_ps");
+		for (int i = 0; i < 9; i++) ok(false, "cannot create test.qa_ps");
 		return;
 	}
 
@@ -621,6 +697,40 @@ void test_prepared_statements(MYSQL* direct, MYSQL* proxy) {
 			"query attribute on a statement without placeholders: error %u (got %u: %s)", ERR_STMT,
 			stmt ? mysql_stmt_errno(stmt) : 0, stmt ? mysql_stmt_error(stmt) : "");
 		if (stmt) mysql_stmt_close(stmt);
+	}
+
+	// A parameter that fills a placeholder and has a name. MySQL exposes it as a query
+	// attribute as well; ProxySQL cannot forward the name, so it refuses the execution
+	// instead of running the statement without it.
+	{
+		auto exec_named = [](MYSQL* conn, int id, unsigned int* err) -> bool {
+			MYSQL_STMT* stmt = mysql_stmt_init(conn);
+			const string q = "INSERT INTO test.qa_ps (id, v) VALUES (" + std::to_string(id)
+				+ ", CONCAT(?, '/', COALESCE(mysql_query_attribute_string('p1'), 'no attribute')))";
+			char value[] = "x";
+			unsigned long value_len = 1;
+			MYSQL_BIND nb[1];
+			memset(nb, 0, sizeof(nb));
+			nb[0].buffer_type = MYSQL_TYPE_STRING;
+			nb[0].buffer = value;
+			nb[0].buffer_length = 1;
+			nb[0].length = &value_len;
+			const char* names[1] = { "p1" };
+			const bool good = stmt && mysql_stmt_prepare(stmt, q.data(), q.size()) == 0
+				&& mysql_stmt_bind_named_param(stmt, nb, 1, names) == 0 && mysql_stmt_execute(stmt) == 0;
+			*err = stmt ? mysql_stmt_errno(stmt) : 0;
+			if (stmt) mysql_stmt_close(stmt);
+			return good;
+		};
+		unsigned int err = 0;
+		const bool direct_ok = exec_named(direct, 300, &err);
+		const Result seen = run(direct, "SELECT v FROM test.qa_ps WHERE id=300");
+		ok(direct_ok && seen.first() == "x/x",
+			"direct MySQL: a named statement parameter is also a query attribute (%s, error %u)", dump(seen).c_str(), err);
+		run(direct, "DELETE FROM test.qa_ps WHERE id=300");
+		const bool proxy_ok = exec_named(proxy, 301, &err);
+		ok(!proxy_ok && err == ERR_STMT, "named statement parameter through ProxySQL: error %u, not run without its name (got %u)",
+			ERR_STMT, err);
 	}
 
 	const Result rows = run(direct, "SELECT GROUP_CONCAT(CONCAT(id, '=', v) ORDER BY id SEPARATOR ';') FROM test.qa_ps");
@@ -730,10 +840,10 @@ void test_combination(MYSQL* admin, bool client_on, bool server_on) {
  * connection, so the swap is observed, not assumed.
  */
 void test_stale_pool(MYSQL* admin) {
-	const int stale_hg = WHG + 7701;
+	const int stale_hg = add_temp_hostgroup(admin);
 	const string hint = "/* hostgroup=" + std::to_string(stale_hg) + " */";
 	const string id_q = "SELECT " + hint + " mysql_query_attribute_string('example_attr'), CONNECTION_ID()";
-	MYSQL* proxy = (add_temp_hostgroup(admin, stale_hg) && set_vars(admin, true, false)) ? connect_proxy() : nullptr;
+	MYSQL* proxy = (stale_hg >= 0 && set_vars(admin, true, false)) ? connect_proxy() : nullptr;
 	if (proxy == nullptr) {
 		for (int i = 0; i < 4; i++) ok(false, "cannot set up the stale pool test");
 		remove_temp_hostgroups(admin);
@@ -776,10 +886,8 @@ void test_stale_pool(MYSQL* admin) {
  * the relayed traffic, must still see the SQL text and not the parameter block.
  */
 void test_fast_forward(MYSQL* admin, MYSQL* direct) {
-	const string orig_ff = admin_value(admin, string("SELECT fast_forward FROM mysql_users WHERE username='")
-		+ cl.username + "' LIMIT 1");
-	const bool setup = (orig_ff == "0" || orig_ff == "1")
-		&& run(direct, "CREATE DATABASE IF NOT EXISTS test").ok
+	saved.users_changed = true;
+	const bool setup = run(direct, "CREATE DATABASE IF NOT EXISTS test").ok
 		&& run(direct, "DROP TABLE IF EXISTS test.qa_ff").ok
 		&& run(direct, "CREATE TABLE test.qa_ff (id INT PRIMARY KEY)").ok
 		&& admin_exec(admin, string("UPDATE mysql_users SET fast_forward=1 WHERE username='") + cl.username + "'")
@@ -847,11 +955,92 @@ void test_fast_forward(MYSQL* admin, MYSQL* direct) {
 	}
 
 	// mysql-ffto_enabled is restored with the other variables, at the end of the test.
-	if (orig_ff == "0" || orig_ff == "1") {
-		admin_exec(admin, "UPDATE mysql_users SET fast_forward=" + orig_ff + " WHERE username='" + cl.username + "'");
-		admin_exec(admin, "LOAD MYSQL USERS TO RUNTIME");
-	}
+	restore_user_fast_forward(admin);
 	run(direct, "DROP TABLE IF EXISTS test.qa_ff");
+}
+
+/**
+ * mysql-max_allowed_packet limits the command the client sent. The attributes are split from
+ * the query when it is received and sent again with it: the limit applies to both together.
+ */
+void test_packet_limit(MYSQL* admin) {
+	string orig_limit;
+	for (const VarSnapshot& v : saved.vars) {
+		if (v.name == "mysql-max_allowed_packet") orig_limit = v.runtime;
+	}
+	const bool setup = !orig_limit.empty() && set_vars(admin, true, true)
+		&& admin_exec(admin, "SET mysql-max_allowed_packet=1048576")
+		&& admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+	MYSQL* proxy = setup ? connect_proxy() : nullptr;
+	if (proxy == nullptr) {
+		for (int i = 0; i < 2; i++) ok(false, "cannot set up the packet limit test");
+	} else {
+		const string len_q = "SELECT " + HINT + " LENGTH(mysql_query_attribute_string('example_attr'))";
+		// (The component's function returns at most 1023 bytes of the value.)
+		Result r = run(proxy, len_q, { attr_str("example_attr", string(100000, 'a')) });
+		ok(r.ok && atoi(r.first().c_str()) > 0, "1MB limit: a query with a 100KB attribute is executed (%s)", dump(r).c_str());
+		r = run(proxy, len_q, { attr_str("example_attr", string(2 * 1024 * 1024, 'b')) });
+		ok(!r.ok && r.err == 1153, "1MB limit: a short query with a 2MB attribute is refused with error 1153 (%s)", dump(r).c_str());
+		mysql_close(proxy);
+	}
+	// Runtime now, for the tests that follow; the memory value is restored at the end.
+	if (!orig_limit.empty()) {
+		admin_exec(admin, "SET mysql-max_allowed_packet=" + orig_limit);
+		admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+	}
+}
+
+/**
+ * A query rule with switch_to_fast_forward hands the query that matched it, and the session,
+ * to a backend connection that uses the layout the client negotiated. That query was split
+ * when it was received: it must be relayed with its parameter header, attributes or not.
+ */
+void test_rule_fast_forward(MYSQL* admin) {
+	const string rule_id = std::to_string(RULE_ID_BASE + 3);
+	const string rule = string("INSERT INTO mysql_query_rules (rule_id,active,username,match_pattern,destination_hostgroup,")
+		+ "apply,attributes,comment) VALUES (" + rule_id + ",1,'" + cl.username + "','qa_rule_ff'," + std::to_string(WHG)
+		+ ",1,'{\"switch_to_fast_forward\":true}','" + RULES_COMMENT + "')";
+	// The backend variable is off: the fast forward connection follows the client anyway.
+	const bool setup = admin_exec(admin, rule) && admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME")
+		&& set_vars(admin, true, false);
+	MYSQL* with_attr = setup ? connect_proxy() : nullptr;
+	MYSQL* without_attr = setup ? connect_proxy() : nullptr;
+	if (with_attr == nullptr || without_attr == nullptr) {
+		for (int i = 0; i < 3; i++) ok(false, "cannot set up the query rule fast forward test");
+	} else {
+		Result r = run(with_attr, "SELECT 'qa_rule_ff'," + ATTR_Q_TAIL, { attr_str("example_attr", "switched") });
+		ok(r.ok && r.rows.size() == 1 && r.rows[0][1] == "switched",
+			"the query that switches the session to fast forward keeps its attribute (%s)", dump(r).c_str());
+		// Not intercepted by ProxySQL in a fast forward session: MySQL rejects it.
+		const Result internal = run(with_attr, "PROXYSQL INTERNAL SESSION");
+		const Result none = run(with_attr, "SELECT" + ATTR_Q_TAIL);
+		r = run(with_attr, "SELECT" + ATTR_Q_TAIL, { attr_str("example_attr", "relayed") });
+		ok(!internal.ok && internal.err == 1064 && none.ok && none.first() == NULL_MARK && r.ok && r.first() == "relayed",
+			"the session is in fast forward, and the queries after the switch are relayed in the same layout (%s, %s, %s)",
+			dump(internal).c_str(), dump(none).c_str(), dump(r).c_str());
+
+		r = run(without_attr, "SELECT 'qa_rule_ff', 7");
+		const Result next = run(without_attr, "SELECT 8");
+		ok(r.ok && r.rows.size() == 1 && r.rows[0][1] == "7" && next.ok && next.first() == "8",
+			"a switching query without attributes gets the header for zero parameters (%s, then %s)",
+			dump(r).c_str(), dump(next).c_str());
+	}
+	if (with_attr) mysql_close(with_attr);
+	if (without_attr) mysql_close(without_attr);
+
+	// A client that did not negotiate the capability: nothing is added to its query.
+	MYSQL* legacy = (setup && set_vars(admin, false, true)) ? connect_proxy() : nullptr;
+	if (legacy == nullptr) {
+		ok(false, "cannot connect a legacy client for the query rule fast forward test");
+	} else {
+		const Result r = run(legacy, "SELECT 'qa_rule_ff', 5");
+		const Result next = run(legacy, "SELECT 6");
+		ok(r.ok && r.rows.size() == 1 && r.rows[0][1] == "5" && next.ok && next.first() == "6",
+			"legacy client: the switching query is relayed as it is (%s, then %s)", dump(r).c_str(), dump(next).c_str());
+		mysql_close(legacy);
+	}
+	admin_exec(admin, "DELETE FROM mysql_query_rules WHERE rule_id=" + rule_id + " AND comment='" + RULES_COMMENT + "'");
+	admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
 }
 
 } // namespace
@@ -862,7 +1051,7 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(3 + 9 + 3 + 7 + 2 + 3 + 3 + 1 + 7 + 4 + 4 * 6 + 4 + 8 + 1);
+	plan(3 + 9 + 3 + 7 + 2 + 3 + 3 + 1 + 9 + 4 + 4 * 6 + 4 + 2 + 4 + 8 + 1);
 
 	MYSQL* admin = connect_admin();
 	MYSQL* direct = connect_direct();
@@ -870,13 +1059,25 @@ int main(int argc, char** argv) {
 		BAIL_OUT("cannot connect to ProxySQL admin or to MySQL");
 	}
 
-	const vector<VarSnapshot> saved_vars = {
+	// Snapshots, before the first change.
+	saved.admin = admin;
+	saved.direct = direct;
+	saved.vars = {
 		snapshot_var(admin, "mysql-enable_client_query_attributes"),
 		snapshot_var(admin, "mysql-enable_server_query_attributes"),
 		snapshot_var(admin, "mysql-ffto_enabled"),
+		snapshot_var(admin, "mysql-max_allowed_packet"),
 	};
-	const string& orig_client = saved_vars[0].runtime;
-	const string& orig_server = saved_vars[1].runtime;
+	saved.ff_runtime = admin_value(admin, string("SELECT fast_forward FROM runtime_mysql_users WHERE username='")
+		+ cl.username + "' AND frontend=1 LIMIT 1");
+	saved.ff_memory = admin_value(admin, string("SELECT fast_forward FROM mysql_users WHERE username='")
+		+ cl.username + "' ORDER BY frontend DESC LIMIT 1");
+	if ((saved.ff_runtime != "0" && saved.ff_runtime != "1") || (saved.ff_memory != "0" && saved.ff_memory != "1")) {
+		BAIL_OUT("cannot read the fast_forward flag of user %s (runtime '%s', memory '%s')", cl.username,
+			saved.ff_runtime.c_str(), saved.ff_memory.c_str());
+	}
+	const string& orig_client = saved.vars[0].runtime;
+	const string& orig_server = saved.vars[1].runtime;
 	ok(orig_client == "false" || orig_client == "true", "mysql-enable_client_query_attributes exists (value '%s')", orig_client.c_str());
 	ok(orig_server == "false" || orig_server == "true", "mysql-enable_server_query_attributes exists (value '%s')", orig_server.c_str());
 
@@ -886,15 +1087,14 @@ int main(int argc, char** argv) {
 	diag("primary hostgroup %d, direct MySQL %s:%d", WHG, cl.mysql_host, cl.mysql_port);
 
 	// The backend function that reads query attributes.
-	bool installed_here = false;
 	if (run(direct, "SELECT COUNT(*) FROM mysql.component WHERE component_urn='file://component_query_attributes'").first() == "0") {
-		installed_here = run(direct, "INSTALL COMPONENT 'file://component_query_attributes'").ok;
+		saved.component_installed = run(direct, "INSTALL COMPONENT 'file://component_query_attributes'").ok;
 	}
 	const Result probe = run(direct, "SELECT mysql_query_attribute_string('example_attr')", { attr_str("example_attr", "probe") });
 	ok(probe.ok && probe.first() == "probe", "direct MySQL returns the attribute through the query_attributes component (%s)",
 		dump(probe).c_str());
 	if (!probe.ok || probe.first() != "probe") {
-		BAIL_OUT("the query_attributes component is not usable on the backend");
+		bail("the query_attributes component is not usable on the backend");
 	}
 	// The test's own query rules get ids below every configured rule, so they are evaluated
 	// first; the configured rules are left alone. Rule ids may be negative.
@@ -902,11 +1102,11 @@ int main(int argc, char** argv) {
 	RULE_ID_BASE = atoll(admin_value(admin, "SELECT COALESCE(MIN(rule_id), 0) FROM mysql_query_rules").c_str()) - 10;
 
 	if (!set_vars(admin, true, true)) {
-		BAIL_OUT("cannot enable query attributes");
+		bail("cannot enable query attributes");
 	}
 	MYSQL* proxy = connect_proxy();
 	if (proxy == nullptr) {
-		BAIL_OUT("cannot connect to ProxySQL");
+		bail("cannot connect to ProxySQL");
 	}
 
 	test_basic(direct, proxy);                // 9
@@ -916,7 +1116,7 @@ int main(int argc, char** argv) {
 	test_proxysql_generated_queries(direct);  // 3
 	test_retry(admin, direct);                // 3
 	test_mirror(admin, direct, proxy);        // 1
-	test_prepared_statements(direct, proxy);  // 7
+	test_prepared_statements(direct, proxy);  // 9
 	test_multi_packet(direct);                // 4
 	mysql_close(proxy);
 
@@ -926,16 +1126,12 @@ int main(int argc, char** argv) {
 		}
 	}
 	test_stale_pool(admin);                   // 4
+	test_packet_limit(admin);                 // 2
+	test_rule_fast_forward(admin);            // 4
 	test_fast_forward(admin, direct);         // 8
 
-	// Restore.
-	const bool rules_removed = admin_exec(admin, string("DELETE FROM mysql_query_rules WHERE comment='") + RULES_COMMENT + "'")
-		&& admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
-	const bool vars_restored = restore_vars(admin, saved_vars);
-	ok(rules_removed && vars_restored, "the test's query rules are removed; variables restored in runtime and in memory");
-	run(direct, "DROP TABLE IF EXISTS test.qa_mirror");
-	run(direct, "DROP TABLE IF EXISTS test.qa_ps");
-	if (installed_here) run(direct, "UNINSTALL COMPONENT 'file://component_query_attributes'");
+	ok(restore_state(), "the test's query rules and hostgroups are removed; variables and the user's"
+		" fast_forward flag are restored in runtime and in memory");
 
 	mysql_close(direct);
 	mysql_close(admin);

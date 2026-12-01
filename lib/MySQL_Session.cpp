@@ -5774,6 +5774,34 @@ bool MySQL_Session::GPFC_QueryAttributes(PtrSize_t& pkt) {
 	return true;
 }
 
+bool MySQL_Session::GPFC_QueryAttributes_Restore(PtrSize_t& pkt) {
+	if ((client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES) == 0) {
+		return true; // nothing was removed
+	}
+	// The parameter header is mandatory once the capability is negotiated: a query without
+	// attributes carries a count of 0 and a parameter set count of 1.
+	static const char no_params[] = { 0x00, 0x01 };
+	const char* block = query_attrs.empty() ? no_params : query_attrs.data();
+	const size_t block_len = query_attrs.empty() ? sizeof(no_params) : query_attrs.size();
+	constexpr size_t cmd_end = sizeof(mysql_hdr) + 1;
+	if (pkt.size < cmd_end || block_len > std::numeric_limits<unsigned int>::max() - pkt.size) {
+		return false;
+	}
+	PtrSize_t restored {};
+	restored.size = pkt.size + block_len;
+	restored.ptr = l_alloc(restored.size);
+	unsigned char* out = static_cast<unsigned char*>(restored.ptr);
+	const unsigned char* in = static_cast<const unsigned char*>(pkt.ptr);
+	memcpy(out, in, cmd_end);
+	memcpy(out + cmd_end, block, block_len);
+	memcpy(out + cmd_end + block_len, in + cmd_end, pkt.size - cmd_end);
+	l_free(pkt.size, pkt.ptr);
+	pkt = restored;
+	mysql_pkt_update_payload_length(pkt);
+	query_attrs.clear();
+	return true;
+}
+
 bool MySQL_Session::query_attributes_for_backend(const char* query_ptr, const char** attrs, size_t* len) const {
 	if (query_attrs.empty() || status != PROCESSING_QUERY) return false;
 	if (mybe == NULL || mybe->server_myds == NULL) return false;
@@ -6118,6 +6146,16 @@ int MySQL_Session::GPFC_QueryRule_SwitchToFastForward(PtrSize_t& pkt) {
 		return reject_transition(message);
 	}
 
+#ifdef PROXYSQL31
+	// Query attributes (#6762). From here on the session relays packets unchanged, to a backend
+	// connection that negotiates CLIENT_QUERY_ATTRIBUTES exactly as the client did. This query was
+	// split when it was received: it must reach that backend in the client's layout again, with
+	// its parameter header, like every query that follows it.
+	if (!GPFC_QueryAttributes_Restore(pkt)) {
+		char message[] = "Unable to reconstruct COM_QUERY for fast-forward";
+		return reject_transition(message);
+	}
+#endif // PROXYSQL31
 	PtrSize_t reconstructed {};
 	if (!reconstruct_fast_forward_query(pkt, reconstructed)) {
 		char message[] = "Unable to reconstruct COM_QUERY for fast-forward";
@@ -7615,8 +7653,9 @@ handler_again:
 					if (query_attrs_fresh_conn_tried == false && mysql_thread___enable_server_query_attributes
 						&& myconn->reusable == true && myconn->IsActiveTransaction() == false
 						&& myconn->MultiplexDisabled() == false) {
+						// Not qpo->create_new_conn: that also drops the GTID causal-read constraint
+						// of the query. get_connection() reads this flag instead.
 						query_attrs_fresh_conn_tried = true;
-						qpo->create_new_conn = true;
 						myds->DSS = STATE_NOT_INITIALIZED;
 						myds->return_MySQL_Connection_To_Pool();
 						goto handler_again;
@@ -8926,7 +8965,13 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		handler_WCD_SS_MCQ_qpo_QueryRewrite(pkt);
 	}
 
-	if (pkt->size > (unsigned int) mysql_thread___max_allowed_packet) {
+	size_t command_size = pkt->size;
+#ifdef PROXYSQL31
+	// The attributes were split from the packet and go to the backend with the query (#6762):
+	// mysql-max_allowed_packet applies to the two together, as the client sent them.
+	command_size += query_attrs.size();
+#endif // PROXYSQL31
+	if (command_size > (unsigned int) mysql_thread___max_allowed_packet) {
 		handler_WCD_SS_MCQ_qpo_LargePacket(pkt);
 		reset_warning_hostgroup_flag_and_release_connection();
 		return true;
@@ -10586,12 +10631,22 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
         // as an unconstrained established-connection checkout.
         if (acquire_mode == Pool_Acquire_Mode::EstablishedOnly &&
             (backend_auth_type != MySQLBackendAuthType::PASSWORD || force_fresh_iam_connection ||
-             session_fast_forward || qpo->create_new_conn || qpo->min_gtid ||
+             session_fast_forward || qpo->create_new_conn || query_attrs_fresh_conn_tried || qpo->min_gtid ||
              qpo->gtid_from_hostgroup >= 0 || qpo->max_lag_ms >= 0)) {
             established_checkout_unavailable = true;
             return;
         }
 #endif
+
+#ifdef PROXYSQL31
+		// Query attributes (#6762): the pooled connection given to this query had not negotiated
+		// CLIENT_QUERY_ATTRIBUTES, so a new one is wanted. Unlike a 'create_new_conn' rule, the
+		// routing constraints of the query (min_gtid, gtid_from_hostgroup, max_lag_ms) still
+		// select the server it is opened on.
+		const bool fresh_conn_for_query_attrs = query_attrs_fresh_conn_tried;
+#else
+		constexpr bool fresh_conn_for_query_attrs = false;
+#endif // PROXYSQL31
 
 		MySQL_Connection *mc=NULL;
 		MySQL_Backend * _gtid_from_backend = NULL;
@@ -10689,7 +10744,10 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				}
 			}
 
-			if (gtid_uuid != NULL) {
+			if (fresh_conn_for_query_attrs) {
+				// no connection from the thread's cache: the constraints computed above are
+				// applied by the hostgroup manager, which opens the new connection
+			} else if (gtid_uuid != NULL) {
 #ifndef STRESSTEST_POOL
 				mc=thread->get_MyConn_local(mybe->hostgroup_id, this, uuid, trxid, -1, backend_auth_type);
 #endif // STRESSTEST_POOL
@@ -10734,12 +10792,14 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				// IAM checkouts may require asynchronous token acquisition or a fresh
 				// connection, so retain their separate waiter FIFO classification.
 				last_pool_ff = (session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+					fresh_conn_for_query_attrs ||
 					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
 				last_pool_gtid = true;
 				last_pool_max_lag_ms = -1;
 #endif // PROXYSQL31
 				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
-					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection),
+					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+						fresh_conn_for_query_attrs),
 					uuid, trxid, -1, backend_auth_type
 #ifdef PROXYSQL31
                     , acquire_mode
@@ -10748,12 +10808,14 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 			} else {
 #ifdef PROXYSQL31
 				last_pool_ff = (session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+					fresh_conn_for_query_attrs ||
 					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
 				last_pool_gtid = false;
 				last_pool_max_lag_ms = gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms;
 #endif // PROXYSQL31
 				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
-					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection),
+					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+						fresh_conn_for_query_attrs),
 					NULL, 0, gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms, backend_auth_type
 #ifdef PROXYSQL31
                     , acquire_mode

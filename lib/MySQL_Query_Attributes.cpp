@@ -37,12 +37,13 @@ bool read_lenenc(const unsigned char* buf, size_t len, size_t& pos, uint64_t& va
 	return true;
 }
 
-/** @brief Skips a length-encoded string at @p pos. */
-bool skip_lenenc_string(const unsigned char* buf, size_t len, size_t& pos) {
+/** @brief Skips a length-encoded string at @p pos; @p str_len, if given, receives its length. */
+bool skip_lenenc_string(const unsigned char* buf, size_t len, size_t& pos, uint64_t* str_len = nullptr) {
 	uint64_t n = 0;
 	if (!read_lenenc(buf, len, pos, n)) return false;
 	if (n > len - pos) return false;
 	pos += static_cast<size_t>(n);
+	if (str_len) *str_len = n;
 	return true;
 }
 
@@ -171,14 +172,25 @@ mysql_stmt_execute_attrs_rc mysql_stmt_execute_to_legacy_layout(unsigned char* p
 	size_t types_end = rd;
 	if (n > 0) {
 		if (len - rd < null_bytes + 1) return mysql_stmt_execute_attrs_rc::MALFORMED;
-		has_types = pkt[rd + null_bytes] == 1;
+		// new_params_bind_flag is 0 or 1. Anything else is refused here: read as "no types"
+		// it would leave the types and names in front of the values.
+		const unsigned char bind_flag = pkt[rd + null_bytes];
+		if (bind_flag > 1) return mysql_stmt_execute_attrs_rc::MALFORMED;
+		has_types = bind_flag == 1;
 		types_end = rd + null_bytes + 1;
 		if (has_types) {
+			bool named = false;
 			for (size_t i = 0; i < n; i++) {
 				if (len - types_end < 2) return mysql_stmt_execute_attrs_rc::MALFORMED;
 				types_end += 2;
-				if (!skip_lenenc_string(pkt, len, types_end)) return mysql_stmt_execute_attrs_rc::MALFORMED;
+				uint64_t name_len = 0;
+				if (!skip_lenenc_string(pkt, len, types_end, &name_len)) return mysql_stmt_execute_attrs_rc::MALFORMED;
+				if (name_len > 0) named = true;
 			}
+			// A parameter with a name is a query attribute for the server, even when it also
+			// fills a placeholder. The name cannot be forwarded, so the execution is refused
+			// like any other attribute on a prepared statement, not run without it.
+			if (named) return mysql_stmt_execute_attrs_rc::HAS_ATTRIBUTES;
 		}
 	}
 
