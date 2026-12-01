@@ -62,11 +62,30 @@ struct Case {
 
 MYSQL* connect_proxy(const CommandLine& cl, const char* charset = nullptr) {
 	MYSQL* mysql = mysql_init(NULL);
-	if (charset) mysql_options(mysql, MYSQL_SET_CHARSET_NAME, charset);
+	if (charset && mysql_options(mysql, MYSQL_SET_CHARSET_NAME, charset)) {
+		diag("Cannot request character set %s", charset);
+		mysql_close(mysql);
+		return nullptr;
+	}
 	if (!mysql_real_connect(mysql, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
 		diag("Connection failed: %s", mysql_error(mysql));
 		mysql_close(mysql);
 		return nullptr;
+	}
+	if (charset) {
+		// The checks that depend on the character set must not run with another one.
+		std::string results {};
+		if (mysql_query(mysql, "SELECT @@character_set_results") == 0) {
+			MYSQL_RES* res = mysql_store_result(mysql);
+			MYSQL_ROW row = res ? mysql_fetch_row(res) : nullptr;
+			if (row && row[0]) results = row[0];
+			if (res) mysql_free_result(res);
+		}
+		if (results != charset) {
+			diag("Requested character set %s, the session uses '%s'", charset, results.c_str());
+			mysql_close(mysql);
+			return nullptr;
+		}
 	}
 	return mysql;
 }
@@ -145,7 +164,7 @@ int main(int, char**) {
 		{"character set", "VARBINARY(10)", "'a'", "VARCHAR(10)"},
 		{"flags", "INT NULL", "1", "INT NOT NULL"},
 	};
-	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 3);
+	plan(2 * (sizeof(cases) / sizeof(cases[0])) + 3 + 1);
 
 	MYSQL* first = connect_proxy(cl);
 	MYSQL* second = connect_proxy(cl);
@@ -192,6 +211,9 @@ int main(int, char**) {
 		const bool have_log = !log_dir.empty() &&
 			open_file_and_seek_end(log_dir + "/proxysql.log", log_fence) == 0 &&
 			open_file_and_seek_end(log_dir + "/proxysql.log", log_scan) == 0;
+		if (!log_dir.empty() && !have_log) {
+			diag("REGULAR_INFRA_DATADIR is set but %s/proxysql.log cannot be opened", log_dir.c_str());
+		}
 
 		MYSQL* latin1 = connect_proxy(cl, "latin1");
 		MYSQL* utf8mb4 = connect_proxy(cl, "utf8mb4");
@@ -221,8 +243,11 @@ int main(int, char**) {
 			for (const auto& line : lines) diag("Logged: %s", std::get<LINE_MATCH_T::LINE>(line).c_str());
 			ok(fenced && lines.empty(), "different character sets do not refresh the shared statement "
 				"(%zu refreshes logged in %zu lines)", lines.size(), inspected);
-		} else {
+		} else if (log_dir.empty()) {
 			skip(2, "REGULAR_INFRA_DATADIR is not set: the ProxySQL log is not available");
+		} else {
+			ok(false, "a definition change on another statement is logged as a metadata refresh (log not readable)");
+			ok(false, "different character sets do not refresh the shared statement (log not readable)");
 		}
 		if (l_stmt) mysql_stmt_close(l_stmt);
 		if (u_stmt) mysql_stmt_close(u_stmt);
@@ -231,6 +256,37 @@ int main(int, char**) {
 		if (utf8mb4) mysql_close(utf8mb4);
 		run(first, "DROP TABLE IF EXISTS " + table);
 		run(first, "DROP TABLE IF EXISTS " + other);
+	}
+
+	// A capped length is a lower bound: MEDIUMTEXT changed to LONGTEXT is still a
+	// definition change when the clients use different character sets (the
+	// utf8mb4 descriptor of the LONGTEXT reports the capped length).
+	{
+		const string table = "test.reg_stmt_coldef_capped";
+		const string sql = "SELECT /* ;hostgroup=0,capped_" + tag + " */ m FROM " + table;
+		const string control = "SELECT /* ;hostgroup=0,capped_control_" + tag + " */ m FROM " + table;
+		MYSQL* latin1 = connect_proxy(cl, "latin1");
+		MYSQL* utf8mb4 = connect_proxy(cl, "utf8mb4");
+		MYSQL* reader = connect_proxy(cl, "utf8mb4");
+		MYSQL_STMT* l_stmt = nullptr;
+		MYSQL_STMT* u_stmt = nullptr;
+		Column l_col {}, u_col {}, cached {}, expected {};
+		const bool done = latin1 && utf8mb4 && reader &&
+			run(first, "DROP TABLE IF EXISTS " + table) &&
+			run(first, "CREATE TABLE " + table + " (id INT PRIMARY KEY, m MEDIUMTEXT CHARACTER SET latin1)") &&
+			run(first, "INSERT INTO " + table + " VALUES (1, 'a')") &&
+			prepare_metadata(latin1, sql, l_col, &l_stmt) && execute(l_stmt) &&
+			run(first, "ALTER TABLE " + table + " MODIFY m LONGTEXT CHARACTER SET latin1") &&
+			prepare_metadata(utf8mb4, sql, u_col, &u_stmt) && execute(u_stmt) &&
+			prepare_metadata(reader, sql, cached) && prepare_metadata(reader, control, expected);
+		ok(done && same(cached, expected), "MEDIUMTEXT to LONGTEXT across character sets: a cached PREPARE "
+			"reports the new descriptor. Expected '%s', got '%s'", describe(expected).c_str(), describe(cached).c_str());
+		if (l_stmt) mysql_stmt_close(l_stmt);
+		if (u_stmt) mysql_stmt_close(u_stmt);
+		if (latin1) mysql_close(latin1);
+		if (utf8mb4) mysql_close(utf8mb4);
+		if (reader) mysql_close(reader);
+		run(first, "DROP TABLE IF EXISTS " + table);
 	}
 
 	mysql_close(first);
