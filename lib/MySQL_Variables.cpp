@@ -486,8 +486,8 @@ bool update_server_variable(MySQL_Session* session, int idx, int &_rc) {
 		} else {
 			mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
 			// 'SET character_set_results=<name>' selects the character set's
-			// primary collation: enough when the client's value is that
-			// collation (see proxysql_charset_name_selects_collation()), and
+			// primary collation on the backend: enough when the client's value
+			// is that collation (see proxysql_charset_name_selects_collation()), and
 			// the only form for character sets that cannot be a client
 			// character set (ucs2, utf16, utf16le, utf32), which SET NAMES
 			// refuses. Otherwise 'SET NAMES <name> COLLATE <collation>' sets
@@ -498,7 +498,9 @@ bool update_server_variable(MySQL_Session* session, int idx, int &_rc) {
 			// differently.
 			const bool client_charset_allowed = strcasecmp(ci->csname, "ucs2") && strcasecmp(ci->csname, "utf16") &&
 				strcasecmp(ci->csname, "utf16le") && strcasecmp(ci->csname, "utf32");
-			if (proxysql_charset_name_selects_collation(ci) || !client_charset_allowed) {
+			const MySQL_Connection* backend = session->mybe->server_myds->myconn;
+			const char* server_version = backend && backend->mysql ? backend->mysql->server_version : NULL;
+			if (proxysql_charset_name_selects_collation(ci, server_version) || !client_charset_allowed) {
 				ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, ci->csname, no_quote, st);
 			} else {
 				const std::string nr = std::to_string(ci->nr);

@@ -22,9 +22,11 @@
  *   loads any memory value not loaded yet.
  *
  *   It also checks that utf32 and utf16, which cannot be a client character set,
- *   work as character_set_results, and that a client collation equal to the
- *   one ProxySQL records for the character set name is aligned with a single
- *   SET statement (Com_set_option of the backend connection).
+ *   work as character_set_results; that utf8mb4_general_ci is kept also on
+ *   MySQL 8.0 and later, where it is not utf8mb4's primary collation; and that a
+ *   client collation that is the backend's primary one for its character set
+ *   (latin1_swedish_ci) is aligned with a single SET statement (Com_set_option
+ *   of the backend connection).
  */
 
 #include <cstdio>
@@ -150,7 +152,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return EXIT_FAILURE;
 	}
-	plan(1 + 2 * 4 + 1 + 3 + 1);
+	plan(1 + 2 * 4 + 1 + 3 + 1 + 1);
 
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
@@ -236,8 +238,29 @@ int main(int, char**) {
 		mysql_close(proxy);
 	}
 
-	// When the client's collation is the one ProxySQL records for the character
-	// set name, the backend is aligned with a single SET statement.
+	// utf8mb4_general_ci is utf8mb4's primary collation on MySQL 5.7 and
+	// MariaDB, not on MySQL 8.0 and later (utf8mb4_0900_ai_ci): the client's
+	// collation is kept on every backend.
+	{
+		MYSQL* proxy = mysql_init(NULL);
+		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+			diag("Client connect failed: %s", mysql_error(proxy));
+			restore_tracking();
+			return exit_status();
+		}
+		const std::string id = scalar(proxy,
+			"SELECT ID FROM information_schema.COLLATIONS WHERE COLLATION_NAME='utf8mb4_general_ci'");
+		const bool done = exec_query(proxy, "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci") &&
+			exec_query(proxy, "SET character_set_client=latin1");
+		const long nr = done ? select_collation(proxy) : -1;
+		ok(done && !id.empty() && nr == atol(id.c_str()), "utf8mb4_general_ci, then character_set_client=latin1: "
+			"a text column reports utf8mb4_general_ci (%s). Got %ld", id.c_str(), nr);
+		mysql_close(proxy);
+	}
+
+	// When the client's collation is the backend's primary collation of the
+	// character set (latin1_swedish_ci on every supported server), the backend is
+	// aligned with a single SET statement.
 	{
 		MYSQL* proxy = mysql_init(NULL);
 		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
@@ -249,10 +272,10 @@ int main(int, char**) {
 		const bool ready = exec_query(proxy, "SET NAMES utf8mb4 COLLATE utf8mb4_bin") &&
 			!scalar(proxy, "SELECT @@sql_mode").empty();
 		const long before = set_statements(proxy);
-		const bool done = ready && exec_query(proxy, "SET character_set_results=utf8mb4") &&
+		const bool done = ready && exec_query(proxy, "SET character_set_results=latin1") &&
 			select_collation(proxy) > 0;
 		const long after = set_statements(proxy);
-		ok(done && before >= 0 && after - before == 1, "'SET character_set_results=utf8mb4' after SET NAMES ... "
+		ok(done && before >= 0 && after - before == 1, "'SET character_set_results=latin1' after SET NAMES ... "
 			"COLLATE utf8mb4_bin: the backend receives one SET statement. Got %ld", after - before);
 		mysql_close(proxy);
 	}

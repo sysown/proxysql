@@ -21,16 +21,28 @@ const MARIADB_CHARSET_INFO * proxysql_find_charset_nr(unsigned int nr) {
 	return NULL;
 }
 
-bool proxysql_charset_name_selects_collation(const MARIADB_CHARSET_INFO* ci) {
-	if (ci == NULL) {
+bool proxysql_charset_name_selects_collation(const MARIADB_CHARSET_INFO* ci, const char* server_version) {
+	if (ci == NULL || server_version == NULL || *server_version == '\0') {
 		return false;
 	}
-	const MARIADB_CHARSET_INFO* named = proxysql_find_charset_name(ci->csname);
-	if (named == NULL || named->nr != ci->nr) {
+	const bool mariadb = strstr(server_version, "MariaDB") != NULL;
+	if (mariadb && strncmp(server_version, "5.5.5-", 6) == 0) {
+		server_version += 6; // replication version prefix of MariaDB 10.x
+	}
+	int major = 0;
+	int minor = 0;
+	if (sscanf(server_version, "%d.%d", &major, &minor) < 1 || major == 0) {
 		return false;
 	}
-	if (ci->nr == 255) { // utf8mb4_0900_ai_ci
-		return true;
+	const bool utf8mb4 = !strcasecmp(ci->csname, "utf8mb4");
+	if (!mariadb && major >= 8 && utf8mb4) {
+		return ci->nr == 255; // utf8mb4_0900_ai_ci
+	}
+	if (mariadb && (major > 11 || (major == 11 && minor >= 5))) {
+		if (utf8mb4 || !strcasecmp(ci->csname, "utf8") || !strcasecmp(ci->csname, "ucs2") ||
+			!strcasecmp(ci->csname, "utf16") || !strcasecmp(ci->csname, "utf32")) {
+			return false; // a uca1400 collation, not in the compiled table
+		}
 	}
 	const MARIADB_CHARSET_INFO* c = mariadb_compiled_charsets;
 	do {
