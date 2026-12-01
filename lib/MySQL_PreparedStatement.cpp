@@ -388,17 +388,29 @@ static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 	if (a_binary || a->charsetnr == b->charsetnr) {
 		return a->length == b->length;
 	}
-	// The server caps a reported length at 4294967295 bytes (e.g. LONGTEXT), so
-	// a capped length says nothing about the length in characters.
-	if (a->length == 4294967295UL || b->length == 4294967295UL) {
-		return true;
-	}
 	const MARIADB_CHARSET_INFO* ca = proxysql_find_charset_nr(a->charsetnr);
 	const MARIADB_CHARSET_INFO* cb = proxysql_find_charset_nr(b->charsetnr);
 	if (!ca || !cb || ca->char_maxlen == 0 || cb->char_maxlen == 0) {
 		return true; // the lengths cannot be compared: keep the cached descriptor
 	}
-	return a->length / ca->char_maxlen == b->length / cb->char_maxlen;
+	// Compare lengths in characters. The server caps a reported length at
+	// 4294967295 bytes (e.g. LONGTEXT): a capped length gives only a lower bound
+	// of the length in characters, which the other length must reach.
+	constexpr unsigned long cap = 4294967295UL;
+	const unsigned long a_chars = a->length / ca->char_maxlen;
+	const unsigned long b_chars = b->length / cb->char_maxlen;
+	const bool a_capped = (a->length == cap);
+	const bool b_capped = (b->length == cap);
+	if (a_capped && b_capped) {
+		return true;
+	}
+	if (a_capped) {
+		return b_chars >= a_chars;
+	}
+	if (b_capped) {
+		return a_chars >= b_chars;
+	}
+	return a_chars == b_chars;
 }
 
 void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
