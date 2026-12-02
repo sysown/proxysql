@@ -19,8 +19,9 @@
  *   - prepared statements sent by the bundled connector in the CLIENT_QUERY_ATTRIBUTES layout
  *     (parameter count, empty parameter names) are executed.
  *
- * The two variables are restored at the end in both scopes the test touches, runtime and
- * memory, each to the value it had. Nothing is saved to disk.
+ * Every mysql- variable is restored at the end in both scopes, runtime and memory, each to the
+ * value it had: the test's LOAD MYSQL VARIABLES TO RUNTIME loads them all, not only the two it
+ * sets. Nothing is saved to disk.
  */
 
 #include <cstring>
@@ -28,6 +29,7 @@
 #include <vector>
 
 #include "mysql.h"
+#include "mysql_variables_snapshot.h"
 
 #include "tap.h"
 #include "command_line.h"
@@ -151,14 +153,8 @@ int main(int argc, char** argv) {
 	if (admin == nullptr || direct == nullptr) {
 		BAIL_OUT("cannot connect to ProxySQL admin or to MySQL");
 	}
-	const string orig_client = query_value(admin,
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-enable_client_query_attributes'");
-	const string orig_server = query_value(admin,
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-enable_server_query_attributes'");
-	const string mem_client = query_value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-enable_client_query_attributes'");
-	const string mem_server = query_value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-enable_server_query_attributes'");
+	const mysql_vars::Snapshot saved_vars = mysql_vars::take(admin);
+	const string orig_client = mysql_vars::runtime_of(saved_vars, "mysql-enable_client_query_attributes");
 	if (orig_client != "true" && orig_client != "false") {
 		BAIL_OUT("mysql-enable_client_query_attributes is not available: %s", orig_client.c_str());
 	}
@@ -166,11 +162,7 @@ int main(int argc, char** argv) {
 	// were touched. Runtime first, then the memory values, which may have differed from it (no
 	// LOAD after them).
 	auto restore = [&]() -> bool {
-		const bool restored = exec(admin, "SET mysql-enable_client_query_attributes='" + orig_client + "'")
-			&& exec(admin, "SET mysql-enable_server_query_attributes='" + orig_server + "'")
-			&& exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME")
-			&& exec(admin, "SET mysql-enable_client_query_attributes='" + mem_client + "'")
-			&& exec(admin, "SET mysql-enable_server_query_attributes='" + mem_server + "'");
+		const bool restored = mysql_vars::restore(admin, saved_vars);
 		exec(direct, "DROP TABLE IF EXISTS test.qa_malformed");
 		return restored;
 	};

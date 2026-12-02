@@ -58,6 +58,18 @@ Admin, SQLite3 Server and ClickHouse interfaces.
   includes a session switched to fast forward by a query rule (`switch_to_fast_forward`): the
   query that triggers the switch is relayed in the client's layout, with its attributes.
 
+## Fast forward and servers without query attributes
+
+ProxySQL advertises the capability before it knows which user connects, so a fast forward user
+negotiates it like any other when `mysql-enable_client_query_attributes` is `true`; clients
+built on libmysqlclient 8.0.23+ always do. Such a session can only use a backend connection that
+negotiated it too, which a server without query attributes (MySQL before 8.0.23, MariaDB)
+cannot provide. ProxySQL retries the connection (`mysql-connect_retries_on_failure`) and then
+returns error `1815` ("Fast-forward connection attempt failed; server lacks the required
+capabilities"), as it does for a `CLIENT_DEPRECATE_EOF` mismatch. Keep
+`mysql-enable_client_query_attributes` off while fast forward users reach such servers.
+Clients that do not negotiate the capability are not affected.
+
 ## What is not supported
 
 - **Query attributes on prepared statements**: a `COM_STMT_EXECUTE` with more parameters than
@@ -82,13 +94,16 @@ cached as usual.
 | `9024` | The query carries attributes and the backend connection did not negotiate the capability. |
 | `9025` | Query attributes on a prepared statement. |
 | `1153` (`ER_NET_PACKET_TOO_LARGE`) | The query and its attributes together exceed `mysql-max_allowed_packet`. |
+| `1815` | Fast forward: the client negotiated query attributes and the server does not support them. |
 
 ProxySQL never drops attributes silently. Error `9024` means the backend does not support
 query attributes, or `mysql-enable_server_query_attributes` is `false`.
 
 Right after `mysql-enable_server_query_attributes` is enabled, the connection pool still holds
 connections opened without the capability. When an attributed query is given one of them,
-ProxySQL returns it to the pool and opens a new connection for that query, once. The routing
+ProxySQL returns it to the pool and opens a new connection for that query, once. This happens
+before the session's settings are applied to the pooled connection, so settings that apply to
+the next transaction only (`SET TRANSACTION ...`) still apply to the query. The routing
 constraints of the query (`min_gtid`, `gtid_from_hostgroup`, `max_lag_ms`) still select the
 server the new connection is opened on. This is not possible for a connection bound to the
 session (open transaction, multiplexing disabled): the query then gets error `9024`.

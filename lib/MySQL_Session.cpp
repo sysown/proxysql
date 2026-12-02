@@ -7725,6 +7725,51 @@ handler_again:
 				if (myds->mypolls==NULL) {
 					thread->mypolls.add(POLLIN|POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 				}
+#ifdef PROXYSQL31
+				// Query attributes (#6762): the query can only be sent to a backend connection that
+				// negotiated CLIENT_QUERY_ATTRIBUTES. Otherwise it is refused: sending the SQL alone
+				// would run it with different semantics. Checked on the connection actually in use,
+				// for every send, so pooled connections and retries are covered. Checked before the
+				// connection is synchronized with the session: a connection given back to the pool
+				// must not carry state applied for this client, such as a pending SET TRANSACTION
+				// characteristic, which ProxySQL stops tracking once it is sent.
+				if (unlikely(query_attrs.empty() == false) && status == PROCESSING_QUERY
+					&& myconn->async_state_machine == ASYNC_IDLE
+					&& myconn->query_attributes_negotiated() == false) {
+					// The pool may still hold connections created while
+					// mysql-enable_server_query_attributes was off. If this one carries no session
+					// state, give it back and ask for a fresh connection, once: it negotiates the
+					// capability if the server supports it. A connection bound to this session
+					// (transaction, multiplexing disabled) cannot be swapped.
+					if (query_attrs_fresh_conn_tried == false && mysql_thread___enable_server_query_attributes
+						&& myconn->reusable == true && myconn->IsActiveTransaction() == false
+						&& myconn->MultiplexDisabled() == false) {
+						// Not qpo->create_new_conn: that also drops the GTID causal-read constraint
+						// of the query. get_connection() reads this flag instead.
+						query_attrs_fresh_conn_tried = true;
+						myds->DSS = STATE_NOT_INITIALIZED;
+						myds->return_MySQL_Connection_To_Pool();
+						goto handler_again;
+					}
+					char buf[160];
+					snprintf(buf, sizeof(buf),
+						"ProxySQL Error: the query carries query attributes, but the backend connection in"
+						" hostgroup %d does not support them", current_hostgroup);
+					proxy_warning("Query with query attributes refused: the backend connection to %s:%d (hostgroup %d)"
+						" did not negotiate CLIENT_QUERY_ATTRIBUTES. See mysql-enable_server_query_attributes\n",
+						myconn->parent->address, myconn->parent->port, current_hostgroup);
+					client_myds->setDSS_STATE_QUERY_SENT_NET();
+					client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, client_myds->pkt_sid + 1,
+						ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, (char *)"HY000", buf, true);
+					MyHGM->add_mysql_errors(current_hostgroup, myconn->parent->address, myconn->parent->port,
+						client_myds->myconn->userinfo->username,
+						(client_myds->addr.addr ? client_myds->addr.addr : (char *)"unknown"),
+						client_myds->myconn->userinfo->schemaname, ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, buf);
+					RequestEnd(myds, ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, buf);
+					finishQuery(myds, myconn, false);
+					break;
+				}
+#endif // PROXYSQL31
 				if (default_hostgroup>=0) {
 					if (handler_again___verify_backend_user_schema()) {
 						goto handler_again;
@@ -7812,48 +7857,6 @@ handler_again:
 					}
 				}
 
-#ifdef PROXYSQL31
-				// Query attributes (#6762): the query can only be sent to a backend connection that
-				// negotiated CLIENT_QUERY_ATTRIBUTES. Otherwise it is refused: sending the SQL alone
-				// would run it with different semantics. Checked on the connection actually in use,
-				// for every send, so pooled connections and retries are covered.
-				if (unlikely(query_attrs.empty() == false) && status == PROCESSING_QUERY
-					&& myconn->async_state_machine == ASYNC_IDLE
-					&& myconn->query_attributes_negotiated() == false) {
-					// The pool may still hold connections created while
-					// mysql-enable_server_query_attributes was off. If this one carries no session
-					// state, give it back and ask for a fresh connection, once: it negotiates the
-					// capability if the server supports it. A connection bound to this session
-					// (transaction, multiplexing disabled) cannot be swapped.
-					if (query_attrs_fresh_conn_tried == false && mysql_thread___enable_server_query_attributes
-						&& myconn->reusable == true && myconn->IsActiveTransaction() == false
-						&& myconn->MultiplexDisabled() == false) {
-						// Not qpo->create_new_conn: that also drops the GTID causal-read constraint
-						// of the query. get_connection() reads this flag instead.
-						query_attrs_fresh_conn_tried = true;
-						myds->DSS = STATE_NOT_INITIALIZED;
-						myds->return_MySQL_Connection_To_Pool();
-						goto handler_again;
-					}
-					char buf[160];
-					snprintf(buf, sizeof(buf),
-						"ProxySQL Error: the query carries query attributes, but the backend connection in"
-						" hostgroup %d does not support them", current_hostgroup);
-					proxy_warning("Query with query attributes refused: the backend connection to %s:%d (hostgroup %d)"
-						" did not negotiate CLIENT_QUERY_ATTRIBUTES. See mysql-enable_server_query_attributes\n",
-						myconn->parent->address, myconn->parent->port, current_hostgroup);
-					client_myds->setDSS_STATE_QUERY_SENT_NET();
-					client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, client_myds->pkt_sid + 1,
-						ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, (char *)"HY000", buf, true);
-					MyHGM->add_mysql_errors(current_hostgroup, myconn->parent->address, myconn->parent->port,
-						client_myds->myconn->userinfo->username,
-						(client_myds->addr.addr ? client_myds->addr.addr : (char *)"unknown"),
-						client_myds->myconn->userinfo->schemaname, ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, buf);
-					RequestEnd(myds, ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, buf);
-					finishQuery(myds, myconn, false);
-					break;
-				}
-#endif // PROXYSQL31
 				if (myconn->async_state_machine==ASYNC_IDLE) {
 					SetQueryTimeout();
 				}
@@ -9150,6 +9153,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	// The attributes were split from the packet and go to the backend with the query (#6762):
 	// mysql-max_allowed_packet applies to the two together, as the client sent them.
 	command_size += query_attrs.size();
+	if (query_attrs.empty() && (client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
+		command_size += 2; // the parameter header of a query without attributes: count 0, set count 1
+	}
 #endif // PROXYSQL31
 	if (command_size > (unsigned int) mysql_thread___max_allowed_packet) {
 		handler_WCD_SS_MCQ_qpo_LargePacket(pkt);
