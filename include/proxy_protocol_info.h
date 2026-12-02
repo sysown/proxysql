@@ -45,8 +45,12 @@ public:
 	//             and the real TCP peer remains authoritative.  The
 	//             caller MUST NOT override client_addr from this frame.
 	//   - false AND header_was_unknown == false :
-	//             the frame was malformed.  The caller treats it as a
-	//             skip with a warning and does not override client_addr.
+	//             the frame was malformed: unknown protocol token, an
+	//             address that is not a literal of the announced family,
+	//             a port that is not a number up to 65535, or anything
+	//             else between the fields.  The caller must not override
+	//             client_addr, and closes the connection: the client the
+	//             trusted peer speaks for is unknown.
 	//
 	// Changing this contract requires updating the matching branch in
 	// MySQL_Data_Stream::buffer2array() — the new UNKNOWN handling there

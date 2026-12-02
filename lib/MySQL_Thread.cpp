@@ -2786,7 +2786,10 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 			variables.proxy_protocol_networks=strdup(value);
 			return true;
 		} else {
-			return true;
+			// Rejected, and reported as such: the previous list stays in effect, and Admin
+			// warns and puts it back in the configuration. Reporting success here left the
+			// invalid list in memory while every peer of the old list stayed trusted.
+			return false;
 		}
 	}
 	// SSL proxy to server variables

@@ -12,7 +12,8 @@
  *
  * Secondary case: "PROXY TCP4xyz ..." — the previous prefix-only memcmp
  * accepted it as TCP4. The fix requires a space delimiter after the
- * protocol token, so this header must be ignored entirely.
+ * protocol token, so this header is malformed: the forged address is
+ * never recorded, and the connection from the trusted peer is closed.
  */
 
 #include <string>
@@ -140,18 +141,29 @@ int main(int argc, char** argv) {
 		const string header = "PROXY TCP4xyz " + forged_ip + " 1.2.3.4 12345 3306\r\n";
 
 		MYSQL* c = connect_with_proxy_header(cl, header);
-		ok(c != nullptr, "TCP4xyz: connection with bogus protocol token succeeds (header skipped)");
+		ok(c == nullptr, "TCP4xyz: connection with bogus protocol token is closed");
 		if (c) {
-			ok(session_has_proxy_v1(c) == false,
-				"TCP4xyz: malformed header is NOT recorded as PROXY_V1");
+			mysql_close(c);
+		}
 
-			const string recorded = fetch_recorded_client_addr(c);
+		// ProxySQL keeps serving, and a client without a header is reported with its own address.
+		MYSQL* plain = mysql_init(nullptr);
+		if (plain && !mysql_real_connect(plain, cl.host, cl.username, cl.password, nullptr, cl.port, nullptr, 0)) {
+			diag("Connection without a PROXY header failed: %s", mysql_error(plain));
+			mysql_close(plain);
+			plain = nullptr;
+		}
+		if (plain) {
+			ok(session_has_proxy_v1(plain) == false,
+				"TCP4xyz: the next connection, without a header, has no PROXY_V1");
+
+			const string recorded = fetch_recorded_client_addr(plain);
 			diag("Recorded client_addr.address after TCP4xyz: '%s'", recorded.c_str());
 			ok(recorded != forged_ip,
 				"TCP4xyz: client_addr.address is NOT the forged '%s'",
 				forged_ip.c_str());
 
-			mysql_close(c);
+			mysql_close(plain);
 		} else {
 			ok(false, "TCP4xyz: skipping PROXY_V1 absence check (connection failed)");
 			ok(false, "TCP4xyz: skipping client_addr check (connection failed)");
