@@ -137,6 +137,9 @@ static const std::vector<Case> CASES = {
     { "q: BEGIN; RESET (left open), COMMIT", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone") }, { C("COMMIT") }, SHOWS } },
     { "q: ROLLBACK AND CHAIN in the query", Backend::OTHER, 3, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { Q("RESET TimeZone; ROLLBACK AND CHAIN") }, SH, { C("COMMIT") }, SHOWS } },
     { "q: COMMIT in aborted txn inside the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SELECT 1/(random()*0)::int") }, { Q("ROLLBACK TO nosuch; RESET TimeZone") }, { C("ROLLBACK") }, SHOWS } },
+    // A comment between the words of a transaction statement: the tracker reads its digest, not its text. Read as
+    // a plain ROLLBACK it would restore BEGIN's Paris instead of the savepoint's Kolkata.
+    { "q: comment inside ROLLBACK TO in the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SET TimeZone TO 'Asia/Kolkata'; SAVEPOINT a; SET TimeZone TO 'America/New_York'; ROLLBACK /* c */ TO a") }, SH, { C("COMMIT") }, SHOWS } },
     { "asyncpg pool reset inside BEGIN, ROLLBACK", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { Q("SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL") }, { C("ROLLBACK") }, SHOWS } },
     { "q single: BEGIN / RESET / SAVEPOINT / SET / ROLLBACK TO / ROLLBACK", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN") }, { Q("RESET TimeZone") }, { Q("SAVEPOINT a") }, { Q("SET TimeZone TO 'America/New_York'") }, { Q("ROLLBACK TO a") }, { Q("SHOW TimeZone") }, { Q("ROLLBACK") }, SHOWS } },
     // D8 splits the query as PostgreSQL does (statement counts from PostgreSQL 16, psql -c).

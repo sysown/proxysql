@@ -10638,13 +10638,29 @@ void PgSQL_Session::extq_drop_pending_var() {
 	extq_pending_var.idx = -1;
 }
 
-// The first keyword of a statement that may be transaction control. SQL PREPARE is among them: the
-// tracker ignores it, and the single check refuses it after a reset like any other statement.
-static bool multi_stmt_txn_keyword(const char* text) {
-	for (const char* k : { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" }) {
-		if (pgsql_stmt_first_keyword_is(text, k)) return true;
+// The first word of a statement the split returned (it starts at the word): equal to a keyword exactly when
+// pgsql_stmt_first_keyword_is() matches it, so one pass over the word serves every keyword test below.
+static std::string_view multi_stmt_first_word(const char* text) {
+	size_t n = 0;
+	while (isalnum((unsigned char)text[n]) || text[n] == '_' || text[n] == '$') n++;
+	return std::string_view(text, n);
+}
+
+static bool multi_stmt_word_is(std::string_view w, const char* keyword) {
+	return w.size() == strlen(keyword) && strncasecmp(w.data(), keyword, w.size()) == 0;
+}
+
+static bool multi_stmt_word_in(std::string_view w, std::initializer_list<const char*> keywords) {
+	for (const char* k : keywords) {
+		if (multi_stmt_word_is(w, k)) return true;
 	}
 	return false;
+}
+
+// The first keyword of a statement that may be transaction control. SQL PREPARE is among them: the
+// tracker ignores it, and the single check refuses it after a reset like any other statement.
+static bool multi_stmt_txn_keyword(std::string_view word) {
+	return multi_stmt_word_in(word, { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" });
 }
 
 const char* PgSQL_Session::classify_multi_stmts() {
@@ -10655,9 +10671,14 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	// PostgreSQL converts a query to the server encoding before it reads it; the split reads the client's
 	// bytes. In a client-only encoding (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) a character can
 	// end in a backslash or a ';', so text there that is not all ASCII is not split.
-	const char* enc = pgsql_variables.client_get_value(this, PGSQL_CLIENT_ENCODING);
-	if (enc && PgSQL_Connection::valid_server_encoding_id(PgSQL_Connection::char_to_encoding(enc)) == 0 &&
-		std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; })) {
+	// The encoding is looked up (a table search) only when client_encoding changes.
+	const uint32_t enc_hash = pgsql_variables.client_get_hash(this, PGSQL_CLIENT_ENCODING);
+	if (enc_hash != multi_enc_hash) {
+		const char* enc = pgsql_variables.client_get_value(this, PGSQL_CLIENT_ENCODING);
+		multi_enc_client_only = enc && PgSQL_Connection::valid_server_encoding_id(PgSQL_Connection::char_to_encoding(enc)) == 0;
+		multi_enc_hash = enc_hash;
+	}
+	if (multi_enc_client_only && std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; })) {
 		return "non-ASCII text in a client-only client_encoding";
 	}
 	// PostgreSQL reads the whole query with the standard_conforming_strings the sync gives the backend: the
@@ -10683,22 +10704,27 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	}
 	bool copy = false;      // a COPY statement
 	bool settings = false;  // a SET or reset form to apply
+	m.stmts.reserve(parts.size());
 	for (const std::string_view& part : parts) {
 		PgSQL_Multi_Stmt st;
 		st.off = part.data() - query;
 		const char* text = m.text.c_str() + st.off;
+		// Each classifier matches only statements that start with one of its words: those words pick which to run.
+		const std::string_view word = multi_stmt_first_word(text);
+		const bool set = multi_stmt_word_is(word, "SET");
 		const char* cause = "SET statement";
-		if (pgsql_classify_reset_form(text, st.all, st.idx)) {
+		if ((set || multi_stmt_word_is(word, "RESET")) && pgsql_classify_reset_form(text, st.all, st.idx)) {
 			// Of a setting ProxySQL does not track: locks, as that RESET alone does.
 			st.kind = (st.all || st.idx != PGSQL_NAME_LAST_HIGH_WM) ? PgSQL_Multi_Stmt::RESET : PgSQL_Multi_Stmt::LOCK;
 			cause = "RESET statement";
-		} else if (pgsql_is_pool_cleanup(text)) {
+		} else if ((set || multi_stmt_word_in(word, { "CLOSE", "UNLISTEN", "DEALLOCATE", "DISCARD", "SELECT" })) &&
+			pgsql_is_pool_cleanup(text)) {
 			st.kind = PgSQL_Multi_Stmt::CLEANUP;
-		} else if (pgsql_stmt_first_keyword_is(text, "SET")) {
+		} else if (set) {
 			st.kind = classify_multi_set(text, st.idx, st.value, st.datestyle_default);
-		} else if (multi_stmt_txn_keyword(text)) {
+		} else if (multi_stmt_txn_keyword(word)) {
 			st.kind = PgSQL_Multi_Stmt::TXN;
-		} else if (pgsql_stmt_first_keyword_is(text, "COPY")) {
+		} else if (multi_stmt_word_is(word, "COPY")) {
 			copy = true;
 		}
 		if (st.kind == PgSQL_Multi_Stmt::LOCK) {
@@ -10839,9 +10865,15 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 		case PgSQL_Multi_Stmt::TXN:
 			if (transaction_state_manager) {
 				const char* text = multi_query.text.c_str() + m.off;
-				char* digest = pgsql_query_full_digest(text);
-				if (digest) transaction_state_manager->handle_transaction(digest, text);
-				free(digest);
+				// The tracker splits words on whitespace and reads quotes, so the statement as written reads as its
+				// digest does unless a comment sits between its words: only then is it digested.
+				if (strstr(text, "--") == nullptr && strstr(text, "/*") == nullptr) {
+					transaction_state_manager->handle_transaction(text, text);
+				} else {
+					char* digest = pgsql_query_full_digest(text);
+					if (digest) transaction_state_manager->handle_transaction(digest, text);
+					free(digest);
+				}
 			}
 			break;
 		default:

@@ -3843,6 +3843,7 @@ std::vector<std::string_view> pgsql_split_statements(const char* query, size_t l
 	bool* atomic_body) {
 	std::vector<std::string_view> out;
 	if (query == NULL) return out;
+	out.reserve(8);   // one allocation for the usual query, not one per doubling
 	const char* const end = query + strnlen(query, len);
 	// A byte of a name, as PostgreSQL's scanner reads one: every byte >= 0x80 is.
 	auto ident = [](char c) { return pgsql_ident_char(c) || (unsigned char)c >= 0x80; };

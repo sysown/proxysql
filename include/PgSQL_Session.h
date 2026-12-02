@@ -473,6 +473,9 @@ private:
 	// first statement. Classified when it arrives, checked when it is sent, applied after its
 	// ReadyForQuery; cleared at RequestEnd().
 	PgSQL_Multi_Query multi_query;
+	// classify_multi_stmts(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding.
+	uint32_t multi_enc_hash = 0;
+	bool multi_enc_client_only = false;
 	// Fills multi_query from CurrentQuery. Returns what locks the hostgroup instead (for
 	// warn_multi_statement_lock()), or nullptr.
 	const char* classify_multi_stmts();

@@ -211,19 +211,24 @@ bool pgsql_classify_reset_form(const char* text, bool& all, int& idx) {
 
 bool pgsql_is_pool_cleanup(const char* text) {
 	const char* p = reset_form_lead(text);
+	// SELECT first, and decided alone: it is the statement D8 most often asks about, and only
+	// SELECT pg_advisory_unlock_all() is a cleanup.
+	const char* q = reset_form_kw(p, "SELECT");
+	if (q != nullptr) {
+		q = reset_form_lead(reset_form_kw(reset_form_lead(q), "pg_advisory_unlock_all"));
+		if (q == nullptr || *q != '(') return false;
+		q = reset_form_lead(q + 1);
+		return q && *q == ')' && reset_form_ends(q + 1);
+	}
 	if (reset_form_kw(p, "CLOSE") || reset_form_kw(p, "UNLISTEN") || reset_form_kw(p, "DEALLOCATE")) return true;
-	const char* q = reset_form_lead(reset_form_kw(p, "DISCARD"));
+	q = reset_form_lead(reset_form_kw(p, "DISCARD"));
 	for (const char* what : { "SEQUENCES", "TEMP", "TEMPORARY", "PLANS" }) {
 		const char* e = reset_form_kw(q, what);
 		if (e && reset_form_ends(e)) return true;
 	}
 	q = reset_form_lead(reset_form_kw(reset_form_lead(reset_form_kw(p, "SET")), "SESSION"));
 	q = reset_form_kw(reset_form_lead(reset_form_kw(q, "AUTHORIZATION")), "DEFAULT");
-	if (q && reset_form_ends(q)) return true;
-	q = reset_form_lead(reset_form_kw(reset_form_lead(reset_form_kw(p, "SELECT")), "pg_advisory_unlock_all"));
-	if (q == nullptr || *q != '(') return false;
-	q = reset_form_lead(q + 1);
-	return q && *q == ')' && reset_form_ends(q + 1);
+	return q && reset_form_ends(q);
 }
 
 bool PgSQL_Variables::client_set_hash_and_value(PgSQL_Session* session, int idx, const std::string& value, uint32_t hash) {
