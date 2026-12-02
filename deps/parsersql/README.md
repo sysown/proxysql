@@ -53,9 +53,24 @@ that is byte-identical to branch `fix/mysql-analytical-ast-admission` of
 head `edb64ee` adds only regenerated upstream PostgreSQL-compatibility baselines
 (`tests/pg_compat/*.jsonl`, `docs/compatibility/postgresql-18.md`) that this
 vendored build does not carry. When that PR is released, bump the
-archive and delete both patches and their `deps/Makefile` entries. Any new
+archive and delete all the patches and their `deps/Makefile` entries. Any new
 parser change must be made in that PR first and then regenerated here, then
 re-verified with the same byte comparison.
+
+`digest-keep-aliases.patch` is applied last. The DIGEST emitter dropped every
+alias (`SELECT a AS x FROM t AS y WHERE y.id = 1` became
+`SELECT a FROM t WHERE y.id = ?`), so statements differing only in their
+aliases shared a digest and qualified references lost the alias they resolve
+to. `Emitter::emit_alias()` now emits the alias in DIGEST mode as in NORMAL
+mode, except that an alias written as a string literal (`'x'`, and `"x"` in
+MySQL) is emitted as `?`, as the token-level digest and ProxySQL's legacy
+digest do. Explicit, unquoted aliases then match those digests; an implicit
+alias is emitted as `AS x`, and a delimited identifier keeps its quotes. The
+patch adds `tests/test_digest.cpp` cases. The DIGEST emitter is used by the
+v3.0 `mysql-query_processor_parser=1` and `pgsql-query_processor_parser=1`
+digests (#6759). The same change is prepared for upstream ParserSQL
+(`include/sql_parser/emitter.h`); drop this patch and its `deps/Makefile`
+entries once the vendored release contains it.
 
 ## Upstream
 

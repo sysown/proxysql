@@ -501,12 +501,13 @@ libscram/lib/libscram.a: postgresql/postgresql/src/interfaces/libpq/libpq.a $(OP
 libscram: libscram/lib/libscram.a
 
 
-parsersql/parsersql/libsqlparser.a: $(wildcard parsersql/parsersql-*.tar.gz) parsersql/utf8-identifiers.patch parsersql/mysql-analytical-ast.patch
+parsersql/parsersql/libsqlparser.a: $(wildcard parsersql/parsersql-*.tar.gz) parsersql/utf8-identifiers.patch parsersql/mysql-analytical-ast.patch parsersql/digest-keep-aliases.patch
 	cd parsersql && rm -rf parsersql-*/ ParserSQL-*/ || true
 	cd parsersql && tar -zxf parsersql-*.tar.gz
 	cd parsersql && for d in ParserSQL-*/; do [ -d "$$d" ] && mv "$$d" "parsersql-$${d#ParserSQL-}"; done || true
 	cd parsersql/parsersql && patch -p1 < ../utf8-identifiers.patch
 	cd parsersql/parsersql && patch -p1 < ../mysql-analytical-ast.patch
+	cd parsersql/parsersql && patch -p1 < ../digest-keep-aliases.patch
 	cd parsersql/parsersql && CC=${CC} CXX=${CXX} ${MAKE} lib
 
 parsersql: parsersql/parsersql/libsqlparser.a

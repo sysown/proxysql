@@ -161,7 +161,9 @@ static bool configure(Fixture& f, const CommandLine& cl) {
 		checked(f.admin, "SET mysql-autocommit_false_not_reusable=0") &&
 		checked(f.admin, "SET mysql-enforce_autocommit_on_reads=0") &&
 		checked(f.admin, "SET mysql-auto_increment_delay_multiplex=0") &&
-		checked(f.admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+		checked(f.admin, "LOAD MYSQL VARIABLES TO RUNTIME") &&
+		// routed() expects each probe digest exactly once: drop the counts of a previous run.
+		checked(f.admin, "SELECT COUNT(*) FROM stats_mysql_query_digest_reset");
 }
 
 /** Check that a unique probe digest executed exactly once in the expected hostgroup. */
