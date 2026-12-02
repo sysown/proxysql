@@ -189,9 +189,17 @@ ifeq ($(PROXYSQL31),1)
 _OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo
 endif
 
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += ProxySQL_Cluster_Leader.oo TSDB_Cluster_Aggregator.oo
+endif
+
 # TSDB object files
 ifeq ($(PROXYSQLTSDB),1)
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += TSDB_Dashboard_v40_html.oo
+else
 _OBJ_CXX += TSDB_Dashboard_html.oo
+endif
 endif
 
 # FFTO object files

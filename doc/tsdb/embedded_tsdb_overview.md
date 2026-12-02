@@ -45,6 +45,13 @@ REST API endpoints are available under `/api/tsdb/` for external integrations.
 
 ## Retention
 
-- Raw metrics (`tsdb_metrics`): `tsdb-retention_days`
+- Raw metrics (`tsdb_metrics`): `tsdb-retention_days` (default 7 days in v3.1; 2 days in v4)
 - Backend probes (`tsdb_backend_health`): `tsdb-retention_days`
-- Hourly rollups (`tsdb_metrics_hour`): fixed 365 days
+- Hourly rollups (`tsdb_metrics_hour`): 365 days in v3.1; configurable in v4 with `tsdb-hourly_retention_days` (default 365; range 1..3650)
+
+## Cluster aggregation (v4 only)
+
+The elected leader can collect peer samples in `tsdb_metrics_cluster`, keyed by
+`(node, timestamp, metric_name, labels)`. Collection requires both TSDB and election to be enabled; both are disabled by default.
+The six v4 configuration variables, recovery behavior and `cluster_node` query
+selector are documented in [the reference manual](embedded_tsdb_reference.md#cluster-history-v4-only).
