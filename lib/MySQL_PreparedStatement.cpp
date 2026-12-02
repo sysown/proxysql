@@ -11,6 +11,7 @@
 
 #include "MySQL_PreparedStatement.h"
 #include "MySQL_Protocol.h"
+#include "proxysql_find_charset.h"
 
 //extern MySQL_STMT_Manager *GloMyStmt;
 //static uint32_t add_prepared_statement_calls = 0;
@@ -365,6 +366,96 @@ void MySQL_STMT_Global_info::calculate_mem_usage() {
 	}
 }
 
+/**
+ * @brief The maximum number of bytes of a character in collation 'nr', or 0
+ *   when it is not known.
+ * @details MySQL 8.0 and later number collations from 255 (up to 323 in 8.4)
+ *   and all of those are utf8mb4; the client library does not list all of them
+ *   (e.g. utf8mb4_0900_bin, 309). With character_set_results=NULL, the server
+ *   reports a column's own collation, which can be one of them.
+ */
+static unsigned int max_bytes_per_char(unsigned int nr) {
+	const MARIADB_CHARSET_INFO* ci = proxysql_find_charset_nr(nr);
+	if (ci) {
+		return ci->char_maxlen;
+	}
+	if (nr >= 255 && nr < 2048) { // from 2048: MariaDB's uca1400 collations, of several character sets
+		return 4;
+	}
+	return 0;
+}
+
+/**
+ * @brief Compares what a table defines for a result column, as two backends
+ *   describe it.
+ * @details A text column is described in the backend connection's
+ *   character_set_results: the same statement reports another character set,
+ *   and a length in bytes of that set, to clients with different settings. A
+ *   text column therefore compares as text, with its length in characters; a
+ *   binary column (character set 63) compares its character set and length
+ *   exactly, a TINYTEXT/TEXT/MEDIUMTEXT/LONGTEXT column its size. When the size
+ *   of a character is not known for one of the two collations, the lengths in
+ *   bytes are compared.
+ */
+static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
+	if (a->type != b->type || a->decimals != b->decimals || a->flags != b->flags) {
+		return false;
+	}
+	const bool a_binary = (a->charsetnr == 63);
+	const bool b_binary = (b->charsetnr == 63);
+	if (a_binary != b_binary) {
+		return false;
+	}
+	if (a_binary) {
+		return a->length == b->length;
+	}
+	if (a->type == MYSQL_TYPE_TINY_BLOB || a->type == MYSQL_TYPE_BLOB || a->type == MYSQL_TYPE_MEDIUM_BLOB ||
+		a->type == MYSQL_TYPE_LONG_BLOB) {
+		// TINYTEXT, TEXT, MEDIUMTEXT, LONGTEXT: the server reports the length in
+		// bytes of the column's own character set with character_set_results=NULL,
+		// and converted to the result character set otherwise (capped at
+		// 4294967295), even with the same collation. A conversion changes a length
+		// by a factor of about 4 either way (utf32 to latin1: 65535 to 16383,
+		// slightly more than 4), while the four sizes differ by a factor of at
+		// least 64: two descriptors are of the same size when the larger length is
+		// at most 8 times the smaller one. A change of the column's character set
+		// within the same size (e.g. a utf32 TEXT to a latin1 TEXT) is therefore
+		// not detected.
+		const uint64_t small = std::min<uint64_t>(a->length, b->length);
+		const uint64_t large = std::max<uint64_t>(a->length, b->length);
+		return large <= small * 8;
+	}
+	if (a->charsetnr == b->charsetnr) {
+		return a->length == b->length;
+	}
+	const unsigned int a_max = max_bytes_per_char(a->charsetnr);
+	const unsigned int b_max = max_bytes_per_char(b->charsetnr);
+	if (a_max == 0 || b_max == 0) {
+		// The lengths in characters are not known: the lengths in bytes must
+		// match. Clients describing the column in other character sets then
+		// refresh the cached descriptor when they alternate.
+		return a->length == b->length;
+	}
+	// Compare lengths in characters. The server caps a reported length at
+	// 4294967295 bytes (e.g. LONGTEXT): a capped length gives only a lower bound
+	// of the length in characters, which the other length must reach.
+	constexpr unsigned long cap = 4294967295UL;
+	const unsigned long a_chars = a->length / a_max;
+	const unsigned long b_chars = b->length / b_max;
+	const bool a_capped = (a->length == cap);
+	const bool b_capped = (b->length == cap);
+	if (a_capped && b_capped) {
+		return true;
+	}
+	if (a_capped) {
+		return b_chars >= a_chars;
+	}
+	if (b_capped) {
+		return a_chars >= b_chars;
+	}
+	return a_chars == b_chars;
+}
+
 void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 	int i;
 	bool need_refresh = false;
@@ -378,9 +469,11 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 	}
 	for (i = 0; i < num_columns; i++) {
 		if (need_refresh == false) { // don't bother to check if need_refresh == true
-			bool ok = true;
 			MYSQL_FIELD *fs = &(stmt->fields[i]);
 			MYSQL_FIELD *fd = fields[i];
+			// A column can keep its name while its definition changes (e.g.
+			// ALTER TABLE ... MODIFY): compare the descriptor's attributes too.
+			bool ok = same_column_definition(fd, fs);
 			if (ok) {
 				ok = false;
 				if (fd->name == NULL && fs->name == NULL) {
@@ -460,7 +553,12 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 		if (digest_text && strncasecmp(digest_text, "EXPLAIN", strlen("EXPLAIN"))==0) {
 			// do not print any message in case of EXPLAIN
 		} else {
-			proxy_warning("Updating metadata for stmt %lu , user %s, query %s\n", statement_id, username, query);
+			// At most one message per statement per minute.
+			const time_t now = time(NULL);
+			if (now - metadata_warning_time >= 60) {
+				metadata_warning_time = now;
+				proxy_warning("Updating metadata for stmt %lu , user %s, query %s\n", statement_id, username, query);
+			}
 		}
 // from here is copied from destructor
 		if (num_columns) {

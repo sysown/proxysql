@@ -794,6 +794,18 @@ void PgSQL_Session::generate_proxysql_internal_session_json(json& j) {
 		j["client"]["client_addr"]["port"] = client_myds->addr.port;
 		j["client"]["proxy_addr"]["address"] = (client_myds->proxy_addr.addr ? client_myds->proxy_addr.addr : "");
 		j["client"]["proxy_addr"]["port"] = client_myds->proxy_addr.port;
+#ifdef PROXYSQL31
+		if (client_myds->PROXY_info != nullptr) {
+			const ProxyProtocolInfo* ppi = client_myds->PROXY_info;
+			j["client"]["PROXY_V1"]["source_address"] = ppi->source_address;
+			j["client"]["PROXY_V1"]["destination_address"] = ppi->destination_address;
+			j["client"]["PROXY_V1"]["proxy_address"] = ppi->proxy_address;
+			j["client"]["PROXY_V1"]["source_port"] = ppi->source_port;
+			j["client"]["PROXY_V1"]["destination_port"] = ppi->destination_port;
+			j["client"]["PROXY_V1"]["proxy_port"] = ppi->proxy_port;
+			j["client"]["PROXY_V1"]["header_was_unknown"] = ppi->header_was_unknown;
+		}
+#endif // PROXYSQL31
 		j["client"]["encrypted"] = client_myds->encrypted;
 		if (client_myds->encrypted) {
 			const SSL_CIPHER* cipher = SSL_get_current_cipher(client_myds->ssl);

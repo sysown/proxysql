@@ -20,6 +20,7 @@
 #include "proxy_protocol_info.h"
 
 #include <cstring>
+#include <string>
 #include <arpa/inet.h>
 
 // Helper: create a sockaddr_in for IPv4 testing
@@ -134,9 +135,96 @@ static void test_parse_empty() {
     ok(result == false, "parseProxyProtocol: empty packet rejected");
 }
 
+static bool parse_fails(const char* header) {
+    ProxyProtocolInfo ppi;
+    const bool rc = ppi.parseProxyProtocolHeader(header, strlen(header));
+    // A rejected header must leave no address behind for a caller to use by mistake.
+    return rc == false && ppi.header_was_unknown == false && ppi.source_address[0] == '\0';
+}
+
+static void test_parse_strict_fields() {
+    // Addresses must be literals of the announced family: a token such as "not-an-ip" used to
+    // be accepted and published as the client address.
+    ok(parse_fails("PROXY TCP4 not-an-ip 192.0.2.20 1234 6133\r\n"), "parseProxyProtocol: non-numeric source address rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 not-an-ip 1234 6133\r\n"), "parseProxyProtocol: non-numeric destination address rejected");
+    ok(parse_fails("PROXY TCP4 2001:db8::1 2001:db8::2 1234 6133\r\n"), "parseProxyProtocol: IPv6 addresses in a TCP4 header rejected");
+    ok(parse_fails("PROXY TCP6 192.0.2.10 192.0.2.20 1234 6133\r\n"), "parseProxyProtocol: IPv4 addresses in a TCP6 header rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.256 192.0.2.20 1234 6133\r\n"), "parseProxyProtocol: out-of-range IPv4 octet rejected");
+    // Ports are decimal numbers up to 65535; sscanf(%hu) used to wrap larger values.
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 65536 6133\r\n"), "parseProxyProtocol: source port 65536 rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 1234 99999999\r\n"), "parseProxyProtocol: 8-digit destination port rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 12a4 6133\r\n"), "parseProxyProtocol: non-numeric port rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 -1 6133\r\n"), "parseProxyProtocol: negative port rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 1234\r\n"), "parseProxyProtocol: missing destination port rejected");
+    // The PROXY protocol writes ports without leading zeroes; "0" itself is valid (see the TCP6 case).
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 080 6133\r\n"), "parseProxyProtocol: source port with a leading zero rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 1234 00\r\n"), "parseProxyProtocol: destination port 00 rejected");
+    // inet_pton() stops at a NUL byte: the rest of the token must not be ignored.
+    {
+        const char src_nul[] = "PROXY TCP4 192.0.2.10\0junk 192.0.2.20 1234 6133\r\n";
+        const char dst_nul[] = "PROXY TCP4 192.0.2.10 192.0.2.20\0junk 1234 6133\r\n";
+        ProxyProtocolInfo a, b;
+        ok(a.parseProxyProtocolHeader(src_nul, sizeof(src_nul) - 1) == false && a.source_address[0] == '\0',
+           "parseProxyProtocol: NUL byte inside the source address rejected");
+        ok(b.parseProxyProtocolHeader(dst_nul, sizeof(dst_nul) - 1) == false && b.source_address[0] == '\0',
+           "parseProxyProtocol: NUL byte inside the destination address rejected");
+    }
+    // Exactly one space between fields, and nothing after the last one.
+    ok(parse_fails("PROXY TCP4 192.0.2.10  192.0.2.20 1234 6133\r\n"), "parseProxyProtocol: two spaces between fields rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 1234 6133 extra\r\n"), "parseProxyProtocol: trailing field rejected");
+    ok(parse_fails("PROXY TCP4 192.0.2.10 192.0.2.20 1234 6133\n"), "parseProxyProtocol: line not ended by CRLF rejected");
+
+    const char* header = "PROXY TCP6 2001:db8::10 2001:db8::20 65535 0\r\n";
+    ProxyProtocolInfo ppi;
+    const bool rc = ppi.parseProxyProtocolHeader(header, strlen(header));
+    ok(rc == true && strcmp(ppi.source_address, "2001:db8::10") == 0 && strcmp(ppi.destination_address, "2001:db8::20") == 0
+       && ppi.source_port == 65535 && ppi.destination_port == 0,
+       "parseProxyProtocol: TCP6 addresses and the port limits 65535 and 0 parsed");
+}
+
 // ============================================================
 // is_valid_subnet() / is_valid_subnet_list() tests
 // ============================================================
+
+static void test_subnet_hardening() {
+    ProxyProtocolInfo ppi;
+    // The prefix used to be read with %hhu: 256 wrapped to 0 and the subnet matched everything.
+    ok(ppi.is_valid_subnet("::1/256") == false, "is_valid_subnet: ::1/256 rejected (prefix does not wrap)");
+    ok(ppi.is_valid_subnet("::1/129") == false, "is_valid_subnet: IPv6 prefix 129 rejected");
+    ok(ppi.is_valid_subnet("192.0.2.0/33") == false, "is_valid_subnet: IPv4 prefix 33 rejected");
+    ok(ppi.is_valid_subnet("192.0.2.0/64") == false, "is_valid_subnet: IPv4 prefix 64 rejected");
+    ok(ppi.is_valid_subnet("192.0.2.0/1000") == false, "is_valid_subnet: 4-digit prefix rejected");
+    ok(ppi.is_valid_subnet("192.0.2.0/-1") == false, "is_valid_subnet: negative prefix rejected");
+    ok(ppi.is_valid_subnet("192.0.2.0/8abc") == false, "is_valid_subnet: characters after the prefix rejected");
+    ok(ppi.is_valid_subnet("192.0.2.0/") == false, "is_valid_subnet: empty prefix rejected");
+    ok(ppi.is_valid_subnet("/8") == false, "is_valid_subnet: empty address rejected");
+    // The address used to be copied into a 46-byte buffer with no limit.
+    const std::string long_token = std::string(80, '1') + "/32";
+    ok(ppi.is_valid_subnet(long_token.c_str()) == false, "is_valid_subnet: 80-character address rejected");
+    const std::string huge_token = std::string(4096, 'a') + "/32";
+    ok(ppi.is_valid_subnet(huge_token.c_str()) == false, "is_valid_subnet: 4096-character address rejected");
+    ok(ppi.is_valid_subnet_list(("10.0.0.0/8," + long_token).c_str()) == false, "is_valid_subnet_list: a list with an oversized token rejected");
+    // Still valid.
+    ok(ppi.is_valid_subnet("::/0") == true, "is_valid_subnet: ::/0 valid");
+    ok(ppi.is_valid_subnet("192.0.2.1/32") == true, "is_valid_subnet: IPv4 /32 valid");
+    ok(ppi.is_valid_subnet("2001:db8::1/128") == true, "is_valid_subnet: IPv6 /128 valid");
+    ok(ppi.is_valid_subnet("192.0.2.0/24 ") == true, "is_valid_subnet: a space after the prefix is tolerated, as before");
+
+    // Matching: an invalid subnet matches nothing, and no prefix needs an out-of-range shift.
+    auto v6 = make_ipv6("2001:db8::1234");
+    auto v4 = make_ipv4("198.51.100.7");
+    ok(ppi.is_in_network((struct sockaddr *)&v6, "::1/256") == false, "is_in_network: ::1/256 does not match an unrelated IPv6 peer");
+    ok(ppi.is_in_network((struct sockaddr *)&v4, "198.51.100.7/33") == false, "is_in_network: an IPv4 /33 matches nothing");
+    ok(ppi.is_in_network((struct sockaddr *)&v6, "::/0") == true, "is_in_network: ::/0 matches every IPv6 address");
+    ok(ppi.is_in_network((struct sockaddr *)&v4, "::/0") == false, "is_in_network: an IPv6 subnet does not match an IPv4 peer");
+    ok(ppi.is_in_network((struct sockaddr *)&v6, "0.0.0.0/0") == false, "is_in_network: an IPv4 subnet does not match an IPv6 peer");
+    ok(ppi.is_in_network((struct sockaddr *)&v4, "198.51.100.6/31") == true, "is_in_network: /31 includes the second address");
+    ok(ppi.is_in_network((struct sockaddr *)&v4, "198.51.100.8/31") == false, "is_in_network: /31 excludes the next pair");
+    ok(ppi.is_in_network((struct sockaddr *)&v4, "128.0.0.0/1") == true, "is_in_network: /1 compares only the first bit");
+    ok(ppi.is_in_network((struct sockaddr *)&v4, "0.0.0.0/1") == false, "is_in_network: /1 rejects the other half");
+    ok(ppi.is_in_network((struct sockaddr *)&v6, "2001:db8::1200/120") == true, "is_in_network: IPv6 /120");
+    ok(ppi.is_in_network((struct sockaddr *)&v6, "2001:db8::1300/120") == false, "is_in_network: IPv6 /120 rejects the next block");
+}
 
 static void test_valid_subnet_ipv4() {
     ProxyProtocolInfo ppi;
@@ -225,7 +313,7 @@ static void test_client_in_no_subnet() {
 }
 
 int main() {
-    plan(35);
+    plan(35 + 18 + 27);
     test_init_minimal();
 
     test_parse_valid_tcp4();                  // 1
@@ -237,6 +325,8 @@ int main() {
     test_parse_tcp4_valid_source();           // 3
     test_parse_invalid_prefix();              // 1
     test_parse_empty();                       // 1
+    test_parse_strict_fields();               // 18
+    test_subnet_hardening();                  // 27
     test_valid_subnet_ipv4();                 // 3
     test_valid_subnet_ipv6();                 // 2
     test_invalid_subnet();                    // 2

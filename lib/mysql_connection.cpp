@@ -1951,6 +1951,13 @@ handler_again:
 			}
 */
 			update_warning_count_from_statement();
+			if (!mysql_stmt_errno(query.stmt) && !mysql_errno(mysql) && mysql_stmt_more_results(query.stmt)) {
+				// A CALL returns one result per result set of the procedure, then
+				// its final OK (CLIENT_PS_MULTI_RESULTS). Return control to the
+				// session (async_query() returns 2) so it sends this result before
+				// the next one is read.
+				async_state_machine = ASYNC_NEXT_RESULT_START;
+			}
 			break;
 //		case ASYNC_STMT_EXECUTE_SUCCESSFUL:
 //			break;
@@ -1958,6 +1965,21 @@ handler_again:
 //			break;
 
 		case ASYNC_NEXT_RESULT_START:
+			if (query.stmt) {
+				// The previous result of the prepared statement was already sent.
+				if (query.stmt_result) {
+					mysql_free_result(query.stmt_result);
+					query.stmt_result = NULL;
+				}
+				mysql_stmt_free_result(query.stmt);
+				async_exit_status = mysql_stmt_next_result_start(&interr, query.stmt);
+				if (async_exit_status) {
+					next_event(ASYNC_NEXT_RESULT_CONT);
+				} else {
+					NEXT_IMMEDIATE(ASYNC_STMT_EXECUTE_STORE_RESULT_START);
+				}
+				break;
+			}
 			async_exit_status = mysql_next_result_start(&interr, mysql);
 			if (async_exit_status) {
 				next_event(ASYNC_NEXT_RESULT_CONT);
@@ -1972,11 +1994,18 @@ handler_again:
 
 		case ASYNC_NEXT_RESULT_CONT:
 			if (event) {
-				async_exit_status = mysql_next_result_cont(&interr, mysql, mysql_status(event, true));
+				if (query.stmt) {
+					async_exit_status = mysql_stmt_next_result_cont(&interr, query.stmt, mysql_status(event, true));
+				} else {
+					async_exit_status = mysql_next_result_cont(&interr, mysql, mysql_status(event, true));
+				}
 			}
 			if (async_exit_status) {
 				next_event(ASYNC_NEXT_RESULT_CONT);
 			} else {
+				if (query.stmt) {
+					NEXT_IMMEDIATE(ASYNC_STMT_EXECUTE_STORE_RESULT_START);
+				}
 #ifdef PROXYSQL_USE_RESULT
 				NEXT_IMMEDIATE(ASYNC_USE_RESULT_START);
 #else
@@ -2580,6 +2609,7 @@ int MySQL_Connection::async_query(short event, char *stmt, unsigned long length,
 	if (async_state_machine==ASYNC_STMT_EXECUTE_END) {
 		PROXY_TRACE2();
 		query.stmt_meta=NULL;
+		processing_multi_statement=false; // the last result of a multi-result execute was read
 		async_state_machine=ASYNC_QUERY_END;
 		compute_unknown_transaction_status();
 		if (mysql_stmt_errno(query.stmt)) {

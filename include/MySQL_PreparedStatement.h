@@ -56,6 +56,7 @@ class MySQL_STMT_Global_info {
 	int ref_count_client;
 	int ref_count_server;
 	uint64_t statement_id;
+	time_t metadata_warning_time = 0; // last "Updating metadata" message, see update_metadata()
 	uint16_t num_columns;
 	uint16_t num_params;
 	uint16_t warning_count;

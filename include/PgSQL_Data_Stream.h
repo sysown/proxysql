@@ -6,6 +6,7 @@
 
 #include "PgSQL_Protocol.h"
 #include "scram.h"
+#include "proxy_protocol_info.h"
 
 #ifndef uchar
 typedef unsigned char uchar;
@@ -227,6 +228,10 @@ public:
 	bool startup_gss_done = false;
 	// The first byte of a client connection is checked once, to spot a direct TLS ClientHello.
 	bool first_byte_checked = false;
+	// A PROXY protocol v1 header is accepted once, before the first packet (pgsql-proxy_protocol_networks).
+	bool proxy_header_checked = false;
+	// Set when a PROXY header was accepted from a trusted network; owned by this stream.
+	ProxyProtocolInfo* PROXY_info = nullptr;
 	// TLS started on a ClientHello with no SSLRequest first; ALPN postgresql is then required.
 	bool direct_tls = false;
 #endif
@@ -296,6 +301,22 @@ public:
 	 * holds no SSL object or BIOs and is not marked encrypted, and the caller must close it.
 	 */
 	bool start_client_tls();
+	/**
+	 * @brief Consumes a PROXY protocol v1 header from a client stream.
+	 * Call only when the first 5 bytes of the connection, already read into @p head, are "PROXY".
+	 * The rest of the line is read up to CRLF, and no further, so the startup packet that follows
+	 * is read as usual. When the peer matches pgsql-proxy_protocol_networks, addr is set to the
+	 * source address in the header, except for "PROXY UNKNOWN", which carries no usable address:
+	 * addr then keeps the socket peer. A header from any other peer is dropped with a warning.
+	 * @return false when the header is incomplete, longer than PROXY v1 allows, or malformed
+	 *   and sent by a trusted peer; the caller must close the stream.
+	 */
+	bool read_proxy_protocol_header(const unsigned char* head);
+	/**
+	 * @brief Applies a PROXY header: accepts it only from pgsql-proxy_protocol_networks.
+	 * @return false when a trusted peer sent a malformed header; the caller must close the stream.
+	 */
+	bool apply_proxy_protocol_header(const char* header, size_t len);
 #endif
 	void shut_soft();
 	void shut_hard();

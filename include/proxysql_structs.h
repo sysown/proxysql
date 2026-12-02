@@ -1275,6 +1275,9 @@ __thread int pgsql_thread___eventslog_flush_timeout;
 __thread int pgsql_thread___eventslog_flush_size;
 __thread int pgsql_thread___eventslog_rate_limit;
 __thread char* pgsql_thread___firewall_whitelist_errormsg;
+#ifdef PROXYSQL31
+__thread char* pgsql_thread___proxy_protocol_networks;
+#endif
 __thread bool pgsql_thread___firewall_whitelist_enabled;
 __thread int pgsql_thread___query_processor_iterations;
 __thread int pgsql_thread___query_processor_first_comment_parsing;
@@ -1646,6 +1649,9 @@ extern __thread int pgsql_thread___eventslog_flush_timeout;
 extern __thread int pgsql_thread___eventslog_flush_size;
 extern __thread int pgsql_thread___eventslog_rate_limit;
 extern __thread char* pgsql_thread___firewall_whitelist_errormsg;
+#ifdef PROXYSQL31
+extern __thread char* pgsql_thread___proxy_protocol_networks;
+#endif
 extern __thread bool pgsql_thread___firewall_whitelist_enabled;
 extern __thread int pgsql_thread___query_processor_iterations;
 extern __thread int pgsql_thread___query_processor_first_comment_parsing;

@@ -2477,6 +2477,9 @@ void *child_mysql(void *arg) {
 				myds->read_pkts();
 			}
 		}
+		// Set while reading, e.g. for a malformed PROXY protocol header from a trusted peer:
+		// the connection is closed, as on the MySQL listeners.
+		if (sess->healthy == 0) goto __exit_child_mysql;
 		sess->to_process=1;
 		int rc=sess->handler();
 		if (rc==-1) goto __exit_child_mysql;

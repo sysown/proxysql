@@ -394,6 +394,10 @@ PgSQL_Data_Stream::~PgSQL_Data_Stream() {
 		free(proxy_addr.addr);
 		proxy_addr.addr = NULL;
 	}
+#ifdef PROXYSQL31
+	delete PROXY_info;
+	PROXY_info = nullptr;
+#endif // PROXYSQL31
 
 	free_pgsql_real_query();
 
@@ -639,6 +643,21 @@ int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
 				// to avoid issue with SSL, we will only read the header and eventually the first packet
 				r = recv(fd, queue_w_ptr(queueIN), 5, 0);
 #ifdef PROXYSQL31
+				// PROXY protocol v1 (pgsql-proxy_protocol_networks): a load balancer may send a text
+				// header before the startup packet. The 5 bytes read here cannot be a valid first
+				// packet ("ROXY" as a length is far above the queue capacity), so this does not change
+				// how any PostgreSQL client is read. The header is consumed, never committed to
+				// queueIN, and the startup packet is then read as the first packet, as usual.
+				if (r == 5 && myds_type == MYDS_FRONTEND && !proxy_header_checked && !first_byte_checked
+					&& memcmp(queue_w_ptr(queueIN), "PROXY", 5) == 0) {
+					proxy_header_checked = true;
+					if (!read_proxy_protocol_header((const unsigned char*)queue_w_ptr(queueIN))) {
+						shut_soft();
+						return -1;
+					}
+					bytes_info.bytes_recv += r;
+					return 0; // the startup packet (or a direct TLS ClientHello) is read on the next POLLIN
+				}
 				// v3.1+ only: on the Stable tier these bytes still read as a packet and close the connection, as before.
 				// Direct TLS (PostgreSQL 17+ sslnegotiation=direct): the client opens with a TLS handshake record
 				// (0x16) instead of a startup packet. Spotted in this read, so no extra syscall: as PostgreSQL's
@@ -647,6 +666,7 @@ int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
 				// where PostgreSQL answers 'N' (unchanged ProxySQL behaviour, outside direct TLS).
 				if (r > 0 && myds_type == MYDS_FRONTEND && !first_byte_checked) {
 					first_byte_checked = true;
+					proxy_header_checked = true; // the PROXY header can only come first
 					const unsigned char* first = (const unsigned char*)queue_w_ptr(queueIN);
 					if (first[0] == 0x16) {
 						const char* refusal = !pgsql_thread___have_ssl ? "pgsql-have_ssl is false" :
@@ -1887,6 +1907,89 @@ bool PgSQL_Data_Stream::start_client_tls() {
 	SSL_set_bio(ssl, rbio_ssl, wbio_ssl);
 	encrypted = true; // the SSLRequest path has already set it, the direct TLS path has not
 	proxysql_keylog_attach_callback(GloVars.get_SSL_ctx());
+	return true;
+}
+
+// HAProxy PROXY protocol v1: the longest valid line, "PROXY TCP6 <addr> <addr> <port> <port>\r\n", is 107 bytes.
+#define PROXY_V1_MAX_HEADER_LEN 107
+
+bool PgSQL_Data_Stream::read_proxy_protocol_header(const unsigned char* head) {
+	char hdr[PROXY_V1_MAX_HEADER_LEN + 1];
+	memcpy(hdr, head, 5);
+	// Peek rather than read: the bytes after CRLF are the startup packet (or a TLS ClientHello),
+	// which must be left in the socket for the first-packet read. The sender writes the header at
+	// once (as the spec requires), so it is complete here; a partial header closes the connection,
+	// which the spec allows and the MySQL listener does too.
+	const ssize_t n = recv(fd, hdr + 5, PROXY_V1_MAX_HEADER_LEN - 5, MSG_PEEK);
+	const size_t avail = (n > 0) ? 5 + (size_t)n : 0;
+	size_t len = 0; // header length including CRLF, 0 if no CRLF was found
+	for (size_t i = 5; i + 1 < avail; i++) {
+		if (hdr[i] == '\r' && hdr[i + 1] == '\n') {
+			len = i + 2;
+			break;
+		}
+	}
+	if (len == 0) {
+		proxy_warning("Incomplete or oversized PROXY header from client %s:%d. Closing connection\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
+	const size_t rest = len - 5;
+	if (recv(fd, hdr + 5, rest, 0) != (ssize_t)rest) {
+		proxy_warning("Unable to read PROXY header from client %s:%d. Closing connection\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
+	bytes_info.bytes_recv += rest;
+	hdr[len] = '\0';
+	return apply_proxy_protocol_header(hdr, len);
+}
+
+bool PgSQL_Data_Stream::apply_proxy_protocol_header(const char* header, size_t len) {
+	// Same rules as the MySQL listener (MySQL_Data_Stream::buffer2array()): '*' trusts every peer,
+	// otherwise the real TCP peer must be in one of the listed subnets.
+	const char* networks = pgsql_thread___proxy_protocol_networks ? pgsql_thread___proxy_protocol_networks : "";
+	ProxyProtocolInfo ppi;
+	bool accept_proxy = false;
+	if (strcmp(networks, "*") == 0) {
+		accept_proxy = true;
+	} else if (networks[0] != '\0' && client_addr && ppi.is_client_in_any_subnet(client_addr, networks)) {
+		accept_proxy = true;
+	}
+	if (accept_proxy == false) {
+		proxy_warning("Skipping PROXY header from IP %s because not matching pgsql-proxy_protocol_networks\n",
+			addr.addr ? addr.addr : "");
+		return true;
+	}
+	if (ppi.parseProxyProtocolHeader(header, len)) {
+		delete PROXY_info;
+		PROXY_info = new ProxyProtocolInfo(ppi);
+		// Keep the load balancer's address, then report the original client everywhere addr is used
+		// (processlist, query rules client_addr, events and audit logs).
+		if (addr.addr) {
+			snprintf(PROXY_info->proxy_address, sizeof(PROXY_info->proxy_address), "%s", addr.addr);
+			free(addr.addr);
+		}
+		PROXY_info->proxy_port = addr.port;
+		addr.addr = strdup(PROXY_info->source_address);
+		addr.port = PROXY_info->source_port;
+	} else if (ppi.header_was_unknown) {
+		// GHSA-gw94-85m2-x8v2: the addresses after PROXY UNKNOWN must be ignored; the real TCP peer
+		// stays the client address. The header is still recorded, for the session's JSON.
+		delete PROXY_info;
+		PROXY_info = new ProxyProtocolInfo(ppi);
+		if (addr.addr) {
+			snprintf(PROXY_info->proxy_address, sizeof(PROXY_info->proxy_address), "%s", addr.addr);
+			proxy_info("Ignoring PROXY UNKNOWN header from IP %s; using real TCP peer as client address\n", addr.addr);
+		}
+		PROXY_info->proxy_port = addr.port;
+	} else {
+		// A trusted peer sent a line that is not a valid PROXY header: the client it speaks for
+		// is unknown. The connection is closed, as the PROXY protocol requires and as the MySQL
+		// listener does, instead of going on as if the load balancer were the client.
+		proxy_warning("Malformed PROXY header from IP %s . Closing connection\n", addr.addr ? addr.addr : "");
+		return false;
+	}
 	return true;
 }
 
