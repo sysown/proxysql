@@ -18,7 +18,10 @@
  *     over plaintext and over TLS (sslmode=require after the header);
  *   - from a peer outside the listed subnets the header is skipped;
  *   - PROXY UNKNOWN never overrides the address (GHSA-gw94-85m2-x8v2);
- *   - a header with no CRLF within the PROXY v1 maximum length closes the connection;
+ *   - a header split by the network (within its first 5 bytes, and between CR and LF) is
+ *     completed on the next reads, from a trusted and from an untrusted peer;
+ *   - a header with no CRLF within the PROXY v1 maximum length closes the connection, on the
+ *     proxy and on the Admin listener, and so does a peer that stops sending within a header;
  *   - a complete but malformed header closes the connection when the peer is trusted, on the
  *     proxy listener and on the Admin one, and is skipped like any other header when it is not;
  *   - clients that send no header are not affected.
@@ -29,6 +32,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <sstream>
@@ -92,10 +96,12 @@ bool write_all(int fd, const char* buf, size_t len) {
 /**
  * One-connection relay on 127.0.0.1: on accept it connects to ProxySQL, sends @p header in one
  * write (as a load balancer does), then forwards bytes both ways until either side closes.
+ * With @p split the header is sent in three writes 200ms apart, as a network may deliver it:
+ * the first 3 bytes, the rest up to and including CR, then LF.
  */
 class ProxyHeaderRelay {
 public:
-	explicit ProxyHeaderRelay(string header) : header_(std::move(header)) {
+	explicit ProxyHeaderRelay(string header, bool split = false) : header_(std::move(header)), split_(split) {
 		listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
 		struct sockaddr_in sa {};
 		sa.sin_family = AF_INET;
@@ -124,7 +130,17 @@ private:
 		const int client = accept(listen_fd_, nullptr, nullptr);
 		if (client < 0) return;
 		const int server = connect_tcp(cl.pgsql_host, cl.pgsql_port);
-		if (server < 0 || !write_all(server, header_.data(), header_.size())) {
+		bool sent = server >= 0;
+		if (sent && split_ && header_.size() > 4) {
+			const size_t cuts[] = { 0, 3, header_.size() - 1, header_.size() };
+			for (int i = 0; i < 3 && sent; i++) {
+				if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				sent = write_all(server, header_.data() + cuts[i], cuts[i + 1] - cuts[i]);
+			}
+		} else if (sent) {
+			sent = write_all(server, header_.data(), header_.size());
+		}
+		if (!sent) {
 			if (server >= 0) close(server);
 			close(client);
 			return;
@@ -149,6 +165,7 @@ private:
 	}
 
 	string header_;
+	bool split_ = false;
 	int listen_fd_ = -1;
 	int port_ = 0;
 	std::atomic<bool> stop_ { false };
@@ -235,8 +252,8 @@ struct Observed {
 	json session;
 };
 
-Observed connect_via_relay(const string& header, const char* sslmode) {
-	ProxyHeaderRelay relay(header);
+Observed connect_via_relay(const string& header, const char* sslmode, bool split = false) {
+	ProxyHeaderRelay relay(header, split);
 	Observed o;
 	if (relay.port() == 0) {
 		diag("relay setup failed");
@@ -258,12 +275,14 @@ Observed connect_via_relay(const string& header, const char* sslmode) {
 /**
  * Sends @p payload on a raw socket and reports whether ProxySQL closed the connection.
  * @param admin_listener Connect to the PgSQL Admin listener instead of the proxy one.
+ * @param half_close Close the sending side after the payload, as a peer that stops there.
  */
-bool raw_payload_is_closed(const string& payload, bool admin_listener = false) {
+bool raw_payload_is_closed(const string& payload, bool admin_listener = false, bool half_close = false) {
 	const int fd = admin_listener ? connect_tcp(cl.pgsql_admin_host, cl.pgsql_admin_port)
 		: connect_tcp(cl.pgsql_host, cl.pgsql_port);
 	if (fd < 0) return false;
 	write_all(fd, payload.data(), payload.size());
+	if (half_close) shutdown(fd, SHUT_WR);
 	struct pollfd p { fd, POLLIN, 0 };
 	bool closed = false;
 	if (poll(&p, 1, 5000) > 0) {
@@ -282,7 +301,7 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(38);
+	plan(41);
 
 	PGConnPtr admin = open_admin();
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
@@ -342,6 +361,13 @@ int main(int argc, char** argv) {
 		ok(proxy_address == real_peer && !unknown, "PROXY_V1.proxy_address keeps the real peer %s (got %s)", real_peer.c_str(), proxy_address.c_str());
 	}
 	{
+		// A header split by the network, inside its first 5 bytes and between CR and LF.
+		Observed o = connect_via_relay(TCP4_HEADER, "disable", true);
+		ok(o.connected && o.proxy_v1 && o.addr == SRC_ADDR && o.port == SRC_PORT,
+			"networks='*': header delivered in three parts is accepted, client_addr is %s:%d (got %s:%d)",
+			SRC_ADDR, SRC_PORT, o.addr.c_str(), o.port);
+	}
+	{
 		// The processlist reports the original client while the session is open.
 		ProxyHeaderRelay relay(TCP4_HEADER);
 		PGConnPtr c = open_client("127.0.0.1", relay.port(), "disable");
@@ -375,7 +401,8 @@ int main(int argc, char** argv) {
 	}
 	// Malformed headers close the connection; they are never read as a packet.
 	ok(raw_payload_is_closed("PROXY TCP4 " + string(120, '1')), "header with no CRLF within 107 bytes: connection closed");
-	ok(raw_payload_is_closed("PROXY "), "truncated header: connection closed");
+	ok(raw_payload_is_closed("PROXY ", false, true), "truncated header, then the peer stops sending: connection closed");
+	ok(raw_payload_is_closed("PROXY TCP4 " + string(120, '1'), true), "Admin listener, no CRLF within 107 bytes: connection closed");
 	// A complete line that is not a valid header, from a trusted peer: the client is unknown.
 	ok(raw_payload_is_closed("PROXY TCP4 not-an-ip 192.0.2.20 5555 6133\r\n"),
 		"trusted peer, source address that is not an IP address: connection closed");
@@ -401,6 +428,9 @@ int main(int argc, char** argv) {
 		Observed m = connect_via_relay("PROXY TCP4 not-an-ip 192.0.2.20 5555 6133\r\n", "disable");
 		ok(m.connected && m.addr == real_peer && !m.proxy_v1,
 			"untrusted peer: malformed header skipped, client_addr is the real peer (got %s)", m.addr.c_str());
+		Observed sp = connect_via_relay(TCP4_HEADER, "disable", true);
+		ok(sp.connected && sp.addr == real_peer && !sp.proxy_v1,
+			"untrusted peer: header delivered in three parts is skipped, client_addr is the real peer (got %s)", sp.addr.c_str());
 	}
 
 	// A subnet list that contains the peer (IPv4 only, as the runner reaches ProxySQL over IPv4).
