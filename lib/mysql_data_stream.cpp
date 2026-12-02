@@ -6,6 +6,9 @@ using json = nlohmann::json;
 #include "cpp.h"
 #include <zlib.h>
 #include <zstd.h>
+#include <algorithm>
+#include <utility>
+#include <vector>
 #ifndef UNIX_PATH_MAX
 #define UNIX_PATH_MAX    108
 #endif 
@@ -1792,46 +1795,41 @@ void MySQL_Data_Stream::generate_compressed_packet() {
 		memcpy((unsigned char *)queueOUT.pkt.ptr+7,dest,destLen);
 		free(dest);
 	} else {
-		// if we reach here, it means we have one single packet larger than MAX_COMPRESSED_PACKET_SIZE
+		// if we reach here, it means we have one single packet larger than MAX_COMPRESSED_PACKET_SIZE.
+		// A slab can hold several MySQL packets (e.g. a binary row larger than
+		// 16MB), so it can be of any size. Both lengths in a compressed packet
+		// header are 3 bytes: split the slab in chunks of at most
+		// MAX_COMPRESSED_PACKET_SIZE bytes, each sent as its own compressed packet.
 		PtrSize_t p2;
 		PSarrayOUT->remove_index(0,&p2);
 
-		unsigned int len1=MAX_COMPRESSED_PACKET_SIZE/2;
-		unsigned int len2=p2.size-len1;
-		size_t destLen1;
-		size_t destLen2;
-		Bytef *dest1;
-		Bytef *dest2;
+		std::vector<std::pair<Bytef *, size_t>> frames;
+		size_t frames_size=0;
+		for (size_t offset=0; offset<p2.size; ) {
+			const size_t len=std::min<size_t>(p2.size-offset, MAX_COMPRESSED_PACKET_SIZE);
+			size_t destLen=use_zstd_compression(myconn) ? ZSTD_compressBound(len) : len*120/100+12;
+			Bytef *dest=(Bytef *)malloc(destLen+7);
+			const bool compressed = compress_mysql_payload(myconn, dest+7, destLen, (const unsigned char *)p2.ptr+offset, len);
+			assert(compressed);
+			mysql_hdr hdr;
+			hdr.pkt_length=destLen;
+			hdr.pkt_id=++myconn->compression_pkt_id;
+			memcpy(dest,&hdr,sizeof(mysql_hdr));
+			hdr.pkt_length=len;
+			memcpy((char *)dest+sizeof(mysql_hdr),&hdr,3);
+			frames.emplace_back(dest, destLen+7);
+			frames_size+=destLen+7;
+			offset+=len;
+		}
 
-		mysql_hdr hdr;
-
-		destLen1=use_zstd_compression(myconn) ? ZSTD_compressBound(len1) : len1*120/100+12;
-		dest1=(Bytef *)malloc(destLen1+7);
-		destLen2=use_zstd_compression(myconn) ? ZSTD_compressBound(len2) : len2*120/100+12;
-		dest2=(Bytef *)malloc(destLen2+7);
-		const bool compressed1 = compress_mysql_payload(myconn, dest1+7, destLen1, (const unsigned char *)p2.ptr, len1);
-		assert(compressed1);
-		const bool compressed2 = compress_mysql_payload(myconn, dest2+7, destLen2, (const unsigned char *)p2.ptr+len1, len2);
-		assert(compressed2);
-
-		hdr.pkt_length=destLen1;
-		hdr.pkt_id=++myconn->compression_pkt_id;
-		memcpy(dest1,&hdr,sizeof(mysql_hdr));
-		hdr.pkt_length=len1;
-		memcpy((char *)dest1+sizeof(mysql_hdr),&hdr,3);
-
-		hdr.pkt_length=destLen2;
-		hdr.pkt_id=++myconn->compression_pkt_id;
-		memcpy(dest2,&hdr,sizeof(mysql_hdr));
-		hdr.pkt_length=len2;
-		memcpy((char *)dest2+sizeof(mysql_hdr),&hdr,3);
-
-		queueOUT.pkt.size=destLen1+destLen2+7+7;
+		queueOUT.pkt.size=frames_size;
 		queueOUT.pkt.ptr=l_alloc(queueOUT.pkt.size);
-		memcpy((char *)queueOUT.pkt.ptr,dest1,destLen1+7);
-		memcpy((char *)queueOUT.pkt.ptr+destLen1+7,dest2,destLen2+7);
-		free(dest1);
-		free(dest2);
+		size_t copied=0;
+		for (const auto& frame : frames) {
+			memcpy((char *)queueOUT.pkt.ptr+copied,frame.first,frame.second);
+			copied+=frame.second;
+			free(frame.first);
+		}
 		l_free(p2.size,p2.ptr);
 	}
 }

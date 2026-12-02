@@ -868,6 +868,172 @@ bool Query_Info::is_select_NOT_for_update() {
 	return true;
 }
 
+/**
+ * @brief Checks if a SQL text reads the session's autocommit variable.
+ * @details Matches '@@autocommit', '@@session.autocommit' and
+ *   '@@local.autocommit' in any case, with optional spaces and comments around
+ *   the '.', the name optionally backquoted, and not followed by an identifier
+ *   character. '@@global.autocommit' is not the session's value and does not
+ *   match. Skipped: string literals ('...', "..."), backquoted identifiers that
+ *   are not the variable's name, and comments ('/' '*' ... '*' '/', '#', and
+ *   '--' followed by a space or a control character).
+ * @param backslash_escapes Whether a backslash in a string literal escapes the
+ *   next byte, as it does unless the SQL mode includes NO_BACKSLASH_ESCAPES.
+ * @param executable_comments Whether the content of executable comments
+ *   ('/' '*' '!' ... '*' '/', and MariaDB's '/' '*' 'M' '!' ... '*' '/') is
+ *   scanned as SQL, or the comments are skipped. Whether the server executes
+ *   it depends on the server and its version.
+ */
+static bool reads_session_autocommit(const char* sql, size_t length, bool backslash_escapes,
+		bool executable_comments) {
+	const char* const end = sql + length;
+	const auto skip_ci = [end](const char* p, const char* word) -> size_t {
+		const size_t n = strlen(word);
+		return (static_cast<size_t>(end - p) >= n && strncasecmp(p, word, n) == 0) ? n : 0;
+	};
+	const auto identifier_char = [](char c) {
+		return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
+	};
+	// Whether the scan is inside the content of an executable comment.
+	bool in_executable = false;
+	// Skips the comment at 'p', or the delimiters of an executable comment
+	// (whose content is kept). Returns 'p' when there is none.
+	const auto skip_comment = [end, executable_comments, &in_executable](const char* p) {
+		if (end - p >= 2 && p[0] == '/' && p[1] == '*') {
+			const char* q = p + 2;
+			if (end - q >= 2 && q[0] == 'M' && q[1] == '!') q++; // MariaDB executable comment
+			if (executable_comments && !in_executable && q < end && *q == '!') {
+				q++;
+				while (q < end && isdigit(static_cast<unsigned char>(*q))) q++; // version
+				in_executable = true;
+				return q;
+			}
+			const char* close = static_cast<const char*>(memmem(p + 2, end - (p + 2), "*/", 2));
+			return close ? close + 2 : end;
+		}
+		if (in_executable && end - p >= 2 && p[0] == '*' && p[1] == '/') {
+			in_executable = false;
+			return p + 2; // end of an executable comment
+		}
+		if (p < end && (*p == '#' || (*p == '-' && end - p > 2 && p[1] == '-' &&
+				(isspace(static_cast<unsigned char>(p[2])) || iscntrl(static_cast<unsigned char>(p[2])))))) {
+			const char* newline = static_cast<const char*>(memchr(p, '\n', end - p));
+			return newline ? newline + 1 : end;
+		}
+		return p;
+	};
+	// Skips spaces and comments between two tokens.
+	const auto skip_gap = [end, &skip_comment](const char* p) {
+		for (;;) {
+			while (p < end && isspace(static_cast<unsigned char>(*p))) p++;
+			const char* next = skip_comment(p);
+			if (next == p) return p;
+			p = next;
+		}
+	};
+	// Skips a quoted literal or identifier starting at 'p' (on its quote).
+	const auto skip_quoted = [end, backslash_escapes](const char* p) {
+		const char quote = *p++;
+		while (p < end) {
+			if (*p == '\\' && backslash_escapes && quote != '`' && end - p > 1) {
+				p += 2;
+			} else if (*p == quote) {
+				p++;
+				if (p < end && *p == quote) {
+					p++; // doubled quote inside the literal or identifier
+				} else {
+					break;
+				}
+			} else {
+				p++;
+			}
+		}
+		return p;
+	};
+	for (const char* p = sql; p < end; ) {
+		if (*p == '\'' || *p == '"' || *p == '`') {
+			p = skip_quoted(p);
+			continue;
+		}
+		const char* after_comment = skip_comment(p);
+		if (after_comment != p) {
+			p = after_comment;
+			continue;
+		}
+		if (*p == '@' && end - p > 1 && p[1] == '@') {
+			const char* q = p + 2;
+			size_t n = skip_ci(q, "session");
+			if (n == 0) n = skip_ci(q, "local");
+			if (n && (q + n == end || !identifier_char(q[n]))) {
+				const char* dot = skip_gap(q + n);
+				if (dot < end && *dot == '.') {
+					q = skip_gap(dot + 1);
+				}
+			}
+			const bool backquoted = q < end && *q == '`';
+			if (backquoted) q++;
+			n = skip_ci(q, "autocommit");
+			if (n) {
+				q += n;
+				if (backquoted ? (q < end && *q == '`') : (q == end || !identifier_char(*q))) {
+					return true;
+				}
+			}
+			p += 2;
+			continue;
+		}
+		p++;
+	}
+	return false;
+}
+
+/**
+ * @brief Checks if the query can run on a backend connection in autocommit
+ *   mode while the client has autocommit=0.
+ * @details With 'mysql-enforce_autocommit_on_reads=false', a SELECT that is not
+ *   a locking read runs without first applying the client's autocommit=0, so
+ *   that it does not start a transaction on the backend. A query that reads
+ *   the session's autocommit variable must see the client's value: it returns
+ *   false, and the backend's autocommit is aligned first.
+ *
+ *   Not when 'mysql-autocommit_false_is_transaction' or
+ *   'mysql-autocommit_false_not_reusable' is enabled: there a backend
+ *   connection with autocommit=0 is an active transaction (kept by the
+ *   session, and by 'transaction_persistent' on the hostgroup the read was
+ *   routed to) or is not returned to the pool. Such reads keep running in
+ *   backend autocommit mode, as before.
+ * @return True if the query is a SELECT not FOR UPDATE that can run with the
+ *   backend in autocommit mode, false otherwise.
+ */
+bool Query_Info::can_run_with_backend_autocommit() {
+	if (is_select_NOT_for_update() == false) {
+		return false;
+	}
+	if (mysql_thread___autocommit_false_is_transaction || mysql_thread___autocommit_false_not_reusable) {
+		return true;
+	}
+	const char* sql = stmt_info ? stmt_info->query : reinterpret_cast<const char*>(QueryPointer);
+	const size_t length = stmt_info ? stmt_info->query_length : (QueryLength > 0 ? QueryLength : 0);
+	if (sql == NULL || memmem(sql, length, "@@", 2) == NULL) {
+		return true;
+	}
+	// The SQL mode of the session (NO_BACKSLASH_ESCAPES) decides where a string
+	// literal ends, and the server and its version whether the content of an
+	// executable comment runs. ProxySQL knows neither here (the SQL mode may come
+	// from the server's global setting): a query that reads the variable with
+	// any of the readings is treated as reading it. A query treated as a read
+	// that is not one runs as with mysql-enforce_autocommit_on_reads=true: with
+	// the client's autocommit=0, as on the server directly.
+	for (const bool backslash_escapes : {true, false}) {
+		for (const bool executable_comments : {true, false}) {
+			if (reads_session_autocommit(sql, length, backslash_escapes, executable_comments)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 
 void MySQL_Session::set_status(enum session_status e) {
 #ifdef PROXYSQL40
@@ -3381,7 +3547,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 		if (mysql_thread___enforce_autocommit_on_reads == false && autocommit == false) {
 			// enforce_autocommit_on_reads is disabled
 			// we need to check if it is a SELECT not FOR UPDATE
-			if (CurrentQuery.is_select_NOT_for_update()==false) {
+			if (CurrentQuery.can_run_with_backend_autocommit()==false) {
 				// Sets the previous status of the MySQL session according to the current status.
 				set_previous_status_mode3();
 				NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
@@ -3402,14 +3568,16 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 					// about autocommit=0 and SAVEPOINT
 					mybe->server_myds->myconn->AutocommitFalse_AndSavepoint() == false
 				) {
-					if (CurrentQuery.is_select_NOT_for_update()==true) {
+					if (CurrentQuery.can_run_with_backend_autocommit()==true) {
 						// client wants autocommit=0
 						// enforce_autocommit_on_reads=false
 						// there is no transaction
 						// this seems to be the first query, and a SELECT not FOR UPDATE
 						// we will switch back to autcommit=1
-						if (status == PROCESSING_QUERY) {
-							previous_status.push(PROCESSING_QUERY);
+						// (also for a prepared read, which would otherwise run with the
+						// backend's autocommit=0 left by an earlier statement)
+						if (status == PROCESSING_QUERY || status == PROCESSING_STMT_EXECUTE) {
+							previous_status.push(status);
 							NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
 						}
 					}
@@ -4793,7 +4961,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 		if (mysql_thread___enforce_autocommit_on_reads == false) {
 			if (mybe->server_myds->myconn->IsAutoCommit() == false) {
 				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
-					if (CurrentQuery.is_select_NOT_for_update()==true) {
+					if (CurrentQuery.can_run_with_backend_autocommit()==true) {
 						// client wants autocommit=0
 						// enforce_autocommit_on_reads=false
 						// there is no transaction
@@ -5061,6 +5229,9 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	CurrentQuery.stmt_cache_valid = false;
 #endif
 	CurrentQuery.stmt_meta = nullptr;
+	// Query_Info::begin() is not called for COM_STMT_EXECUTE: clear the flag a
+	// previous multi-result execute left set.
+	CurrentQuery.multi_result = false;
 	if (pkt.size < 14) {
 		l_free(pkt.size, pkt.ptr);
 		client_myds->setDSS_STATE_QUERY_SENT_NET();
@@ -6686,7 +6857,9 @@ bool MySQL_Session::handler_rc0_PROCESSING_STMT_PREPARE(enum session_status& st,
 void MySQL_Session::handler_rc0_PROCESSING_STMT_EXECUTE(MySQL_Data_Stream *myds) {
 	thread->status_variables.stvar[st_var_backend_stmt_execute]++;
 	PROXY_TRACE2();
-	if (CurrentQuery.mysql_stmt) {
+	// After several results the statement handle describes the last one, not
+	// the statement: do not use it to update the statement's metadata.
+	if (CurrentQuery.mysql_stmt && CurrentQuery.multi_result == false) {
 		// See issue #1574. Metadata needs to be updated in case of need also
 		// during STMT_EXECUTE, so a failure in the prepared statement
 		// metadata cache is only hit once. This way we ensure that the next
@@ -6765,7 +6938,8 @@ bool MySQL_Session::handler_minus1_ClientLibraryError(MySQL_Data_Stream *myds, i
 	detected_broken_connection(__FILE__ , __LINE__ , __func__ , "running query", myconn, myerr, mysql_error(myconn->mysql) , true);
 	if (myds->query_retries_on_failure > 0) {
 		myds->query_retries_on_failure--;
-		if ((myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
+		// A result of a multi-result request was already sent: never retry it.
+		if (CurrentQuery.multi_result==false && (myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
 			if (myds->myconn->MyRS && myds->myconn->MyRS->transfer_started) {
 			// transfer to frontend has started, we cannot retry
 			} else {
@@ -6838,7 +7012,8 @@ bool MySQL_Session::handler_minus1_HandleErrorCodes(MySQL_Data_Stream *myds, int
 			myconn->parent->connect_error(myerr);
 			if (myds->query_retries_on_failure > 0) {
 				myds->query_retries_on_failure--;
-				if ((myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
+				// A result of a multi-result request was already sent: never retry it.
+				if (CurrentQuery.multi_result==false && (myds->myconn->reusable==true) && myds->myconn->IsActiveTransaction()==false && myds->myconn->MultiplexDisabled()==false) {
 					retry_conn=true;
 					proxy_warning("Retrying query.\n");
 				}
@@ -7709,7 +7884,12 @@ handler_again:
 							// rc==2 : a multi-resultset (or multi statement) was detected, and the current statement is completed
 							case 2:
 								CurrentQuery.multi_result = true;
-								MySQL_Result_to_MySQL_wire(myconn->mysql, myconn->MyRS, myconn->warning_count, myconn->myds);
+								if (status == PROCESSING_STMT_EXECUTE) {
+									// a prepared CALL returning several results
+									MySQL_Stmt_Result_to_MySQL_wire(CurrentQuery.mysql_stmt, myconn);
+								} else {
+									MySQL_Result_to_MySQL_wire(myconn->mysql, myconn->MyRS, myconn->warning_count, myconn->myds);
+								}
 								  if (myconn->MyRS) { // we also need to clear MyRS, so that the next staement will recreate it if needed
 										if (myconn->MyRS_reuse) {
 											delete myconn->MyRS_reuse;
@@ -7718,7 +7898,7 @@ handler_again:
 										myconn->MyRS_reuse = myconn->MyRS;
 										myconn->MyRS=NULL;
 									}
-									NEXT_IMMEDIATE(PROCESSING_QUERY);
+									NEXT_IMMEDIATE(status); // PROCESSING_QUERY or PROCESSING_STMT_EXECUTE
 								break;
 							// rc==3 , a multi statement query is still running
 							// start sending to frontend if mysql_thread___threshold_resultset_size is reached

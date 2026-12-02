@@ -129,6 +129,7 @@ class Query_Info {
 	void end();
 	char *get_digest_text();
 	bool is_select_NOT_for_update();
+	bool can_run_with_backend_autocommit();
 	void set_end_time(unsigned long long time);
 };
 
