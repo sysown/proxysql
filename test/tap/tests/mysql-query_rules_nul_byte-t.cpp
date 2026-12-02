@@ -126,12 +126,16 @@ static bool save_variables(MYSQL* admin) {
  */
 static bool restore_variables(MYSQL* admin, MYSQL* proxy, const std::string& runtime_engine) {
 	bool runtime = admin_exec(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM nul_byte_runtime_vars");
-	runtime = admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && runtime;
+	bool loaded = false;
+	for (int attempt = 0; !loaded && attempt < 3; attempt++) {
+		loaded = admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+		if (!loaded) usleep(500 * 1000);
+	}
+	runtime = loaded && runtime;
 	runtime = wait_regex_engine(admin, proxy, runtime_engine) && runtime;
 	const bool memory = admin_exec(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM nul_byte_memory_vars");
 	if (!runtime || !memory) {
-		diag("Variables not fully restored (runtime: %d, memory: %d); the snapshots nul_byte_runtime_vars "
-			"and nul_byte_memory_vars are kept on this admin connection", runtime, memory);
+		diag("Variables not fully restored (runtime: %d, memory: %d)", runtime, memory);
 		return false;
 	}
 	bool dropped = admin_exec(admin, "DROP TABLE nul_byte_runtime_vars");

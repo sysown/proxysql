@@ -415,7 +415,7 @@ static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
 		// bytes of the column's own character set with character_set_results=NULL,
 		// and converted to the result character set otherwise (capped at
 		// 4294967295), even with the same collation. A conversion changes a length
-		// by a factor of at most 4 either way (utf32 to latin1: 65535 to 16383,
+		// by a factor of about 4 either way (utf32 to latin1: 65535 to 16383,
 		// slightly more than 4), while the four sizes differ by a factor of at
 		// least 64: two descriptors are of the same size when the larger length is
 		// at most 8 times the smaller one. A change of the column's character set

@@ -136,12 +136,16 @@ static bool save_variables(MYSQL* admin) {
  */
 static bool restore_variables(MYSQL* admin) {
 	bool runtime = exec_query(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM results_collation_runtime_vars");
-	runtime = exec_query(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && runtime;
+	bool loaded = false;
+	for (int attempt = 0; !loaded && attempt < 3; attempt++) {
+		loaded = exec_query(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+		if (!loaded) usleep(500 * 1000);
+	}
+	runtime = loaded && runtime;
 	const bool memory = exec_query(admin,
 		"INSERT OR REPLACE INTO global_variables SELECT * FROM results_collation_memory_vars");
 	if (!runtime || !memory) {
-		diag("Variables not fully restored (runtime: %d, memory: %d); the snapshots results_collation_runtime_vars "
-			"and results_collation_memory_vars are kept on this admin connection", runtime, memory);
+		diag("Variables not fully restored (runtime: %d, memory: %d)", runtime, memory);
 		return false;
 	}
 	bool dropped = exec_query(admin, "DROP TABLE results_collation_runtime_vars");
