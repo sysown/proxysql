@@ -196,11 +196,15 @@ static bool save_variables(MYSQL* admin) {
  */
 static bool restore_variables(MYSQL* admin) {
 	bool runtime = exec(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM autocommit_reads_runtime_vars");
-	runtime = exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && runtime;
+	bool loaded = false;
+	for (int attempt = 0; !loaded && attempt < 3; attempt++) {
+		loaded = exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+		if (!loaded) usleep(500 * 1000);
+	}
+	runtime = loaded && runtime;
 	const bool memory = exec(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM autocommit_reads_memory_vars");
 	if (!runtime || !memory) {
-		diag("Variables not fully restored (runtime: %d, memory: %d); the snapshots autocommit_reads_runtime_vars "
-			"and autocommit_reads_memory_vars are kept on this admin connection", runtime, memory);
+		diag("Variables not fully restored (runtime: %d, memory: %d)", runtime, memory);
 		return false;
 	}
 	bool dropped = exec(admin, "DROP TABLE autocommit_reads_runtime_vars");
@@ -264,6 +268,8 @@ int main(int, char**) {
 		"SELECT @@session . autocommit",
 		"SELECT @@session/* c */.autocommit",
 		"SELECT @@local./* c */autocommit",
+		"SELECT 1 /*M! ' */, @@autocommit", // a plain comment on MySQL: its quote does not hide the read
+		"SELECT 1*/*'*/@@autocommit", // '*/' that closes no executable comment
 		"SELECT 1 AS `client's value`, @@autocommit",
 		"SELECT /*!40101 @@autocommit */",
 	};
@@ -340,7 +346,8 @@ int main(int, char**) {
 		const Observed read = observe_fresh("SELECT @@autocommit", false);
 		ok(read.value == "0" && !read.in_transaction, "autocommit=0, 'SELECT @@autocommit' does not report a "
 			"transaction (value '%s')", read.value.c_str());
-		ok(read.holds >= 0 && read.holds == control.holds, "autocommit=0, 'SELECT @@autocommit' keeps the backend "
+		ok(control.value.rfind("ERROR: ", 0) != 0 && read.holds >= 0 && read.holds == control.holds,
+			"autocommit=0, 'SELECT @@autocommit' keeps the backend "
 			"connection as 'SELECT @@sql_mode' does (%d, %d)", read.holds, control.holds);
 	}
 	exec(proxy, "SET autocommit=0");
@@ -357,20 +364,21 @@ int main(int, char**) {
 	{
 		const std::string table = "test.autocommit_variable_reads_" + std::to_string(getpid());
 		exec(proxy, "CREATE DATABASE IF NOT EXISTS test");
+		exec(proxy, "SET autocommit=1");
 		const bool created = exec(proxy, "CREATE TABLE " + table + " (id INT PRIMARY KEY) ENGINE=InnoDB");
+		const bool filled = created && exec(proxy, "INSERT INTO " + table + " VALUES (1)");
 		exec(proxy, "SET autocommit=0");
 		// The read aligns the backend's autocommit to the client's 0 first.
 		const std::string probe = text_value(proxy, "SELECT @@autocommit");
-		MYSQL_STMT* stmt = mysql_stmt_init(proxy);
-		const std::string q = "SELECT id FROM " + table;
-		const bool executed = created && stmt && !mysql_stmt_prepare(stmt, q.c_str(), q.size()) &&
-			!mysql_stmt_execute(stmt) && !mysql_stmt_store_result(stmt);
-		ok(probe == "0" && executed && !in_transaction(proxy), "autocommit=0, a prepared read after 'SELECT "
-			"@@autocommit' (which returned '%s') does not report a transaction (status %u)", probe.c_str(),
-			proxy->server_status);
-		if (stmt) mysql_stmt_close(stmt);
+		// The prepared read reports the backend's own autocommit when it runs.
+		const std::string backend = filled ? prepared_value(proxy, ("SELECT id, " + backend_value + " FROM " + table).c_str())
+			: std::string("ERROR: setup");
+		const bool no_transaction = !in_transaction(proxy);
 		exec(proxy, "ROLLBACK");
-		if (created) exec(proxy, "DROP TABLE " + table);
+		const bool dropped = created && exec(proxy, "DROP TABLE " + table);
+		ok(probe == "0" && backend == "ON" && no_transaction && dropped, "autocommit=0, a prepared read after "
+			"'SELECT @@autocommit' (which returned '%s') runs with the backend in autocommit mode ('%s') and reports "
+			"no transaction (%d); its table is dropped (%d)", probe.c_str(), backend.c_str(), no_transaction, dropped);
 		exec(proxy, "SET autocommit=0");
 	}
 
@@ -388,7 +396,8 @@ int main(int, char**) {
 	{
 		const Observed control = observe_fresh("SELECT @@sql_mode", true);
 		const Observed read = observe_fresh("SELECT @@autocommit", true);
-		ok(read.value.find("ERROR") == std::string::npos && !read.in_transaction && read.holds >= 0 &&
+		ok(read.value.rfind("ERROR: ", 0) != 0 && control.value.rfind("ERROR: ", 0) != 0 &&
+			!read.in_transaction && read.holds >= 0 &&
 			read.holds == control.holds,
 			"autocommit_false_is_transaction=true: 'SELECT @@autocommit' reports no transaction and keeps the "
 			"backend connection as 'SELECT @@sql_mode' does (value '%s', %d, %d)", read.value.c_str(),

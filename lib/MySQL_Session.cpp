@@ -876,16 +876,16 @@ bool Query_Info::is_select_NOT_for_update() {
  *   character. '@@global.autocommit' is not the session's value and does not
  *   match. Skipped: string literals ('...', "..."), backquoted identifiers that
  *   are not the variable's name, and comments ('/' '*' ... '*' '/', '#', and
- *   '--' followed by a space or a control character). The content of
- *   executable comments ('/' '*' '!' ... '*' '/', and MariaDB's
- *   '/' '*' 'M' '!' ... '*' '/') is scanned, as the server may execute it. A
- *   query is treated as a read also when the server does not execute that
- *   content (a MariaDB comment on MySQL, a version above the server's): the
- *   read then runs as with mysql-enforce_autocommit_on_reads=true.
+ *   '--' followed by a space or a control character).
  * @param backslash_escapes Whether a backslash in a string literal escapes the
  *   next byte, as it does unless the SQL mode includes NO_BACKSLASH_ESCAPES.
+ * @param executable_comments Whether the content of executable comments
+ *   ('/' '*' '!' ... '*' '/', and MariaDB's '/' '*' 'M' '!' ... '*' '/') is
+ *   scanned as SQL, or the comments are skipped. Whether the server executes
+ *   it depends on the server and its version.
  */
-static bool reads_session_autocommit(const char* sql, size_t length, bool backslash_escapes) {
+static bool reads_session_autocommit(const char* sql, size_t length, bool backslash_escapes,
+		bool executable_comments) {
 	const char* const end = sql + length;
 	const auto skip_ci = [end](const char* p, const char* word) -> size_t {
 		const size_t n = strlen(word);
@@ -894,24 +894,28 @@ static bool reads_session_autocommit(const char* sql, size_t length, bool backsl
 	const auto identifier_char = [](char c) {
 		return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
 	};
+	// Whether the scan is inside the content of an executable comment.
+	bool in_executable = false;
 	// Skips the comment at 'p', or the delimiters of an executable comment
 	// (whose content is kept). Returns 'p' when there is none.
-	const auto skip_comment = [end](const char* p) {
-		if (p + 1 < end && p[0] == '/' && p[1] == '*') {
+	const auto skip_comment = [end, executable_comments, &in_executable](const char* p) {
+		if (end - p >= 2 && p[0] == '/' && p[1] == '*') {
 			const char* q = p + 2;
-			if (q + 1 < end && q[0] == 'M' && q[1] == '!') q++; // MariaDB executable comment
-			if (q < end && *q == '!') {
+			if (end - q >= 2 && q[0] == 'M' && q[1] == '!') q++; // MariaDB executable comment
+			if (executable_comments && !in_executable && q < end && *q == '!') {
 				q++;
 				while (q < end && isdigit(static_cast<unsigned char>(*q))) q++; // version
+				in_executable = true;
 				return q;
 			}
 			const char* close = static_cast<const char*>(memmem(p + 2, end - (p + 2), "*/", 2));
 			return close ? close + 2 : end;
 		}
-		if (p + 1 < end && p[0] == '*' && p[1] == '/') {
+		if (in_executable && end - p >= 2 && p[0] == '*' && p[1] == '/') {
+			in_executable = false;
 			return p + 2; // end of an executable comment
 		}
-		if (p < end && (*p == '#' || (*p == '-' && p + 2 < end && p[1] == '-' &&
+		if (p < end && (*p == '#' || (*p == '-' && end - p > 2 && p[1] == '-' &&
 				(isspace(static_cast<unsigned char>(p[2])) || iscntrl(static_cast<unsigned char>(p[2])))))) {
 			const char* newline = static_cast<const char*>(memchr(p, '\n', end - p));
 			return newline ? newline + 1 : end;
@@ -931,7 +935,7 @@ static bool reads_session_autocommit(const char* sql, size_t length, bool backsl
 	const auto skip_quoted = [end, backslash_escapes](const char* p) {
 		const char quote = *p++;
 		while (p < end) {
-			if (*p == '\\' && backslash_escapes && quote != '`' && p + 1 < end) {
+			if (*p == '\\' && backslash_escapes && quote != '`' && end - p > 1) {
 				p += 2;
 			} else if (*p == quote) {
 				p++;
@@ -956,7 +960,7 @@ static bool reads_session_autocommit(const char* sql, size_t length, bool backsl
 			p = after_comment;
 			continue;
 		}
-		if (*p == '@' && p + 1 < end && p[1] == '@') {
+		if (*p == '@' && end - p > 1 && p[1] == '@') {
 			const char* q = p + 2;
 			size_t n = skip_ci(q, "session");
 			if (n == 0) n = skip_ci(q, "local");
@@ -1014,13 +1018,20 @@ bool Query_Info::can_run_with_backend_autocommit() {
 		return true;
 	}
 	// The SQL mode of the session (NO_BACKSLASH_ESCAPES) decides where a string
-	// literal ends. It may come from the server's global setting, which ProxySQL
-	// does not track: a query that reads the variable with either reading is
-	// treated as reading it. A query treated as a read that is not one runs as
-	// with mysql-enforce_autocommit_on_reads=true: with the client's
-	// autocommit=0, as on the server directly.
-	return reads_session_autocommit(sql, length, true) == false &&
-		reads_session_autocommit(sql, length, false) == false;
+	// literal ends, and the server and its version whether the content of an
+	// executable comment runs. ProxySQL knows neither here (the SQL mode may come
+	// from the server's global setting): a query that reads the variable with
+	// any of the readings is treated as reading it. A query treated as a read
+	// that is not one runs as with mysql-enforce_autocommit_on_reads=true: with
+	// the client's autocommit=0, as on the server directly.
+	for (const bool backslash_escapes : {true, false}) {
+		for (const bool executable_comments : {true, false}) {
+			if (reads_session_autocommit(sql, length, backslash_escapes, executable_comments)) {
+				return false;
+			}
+		}
+	}
+	return true;
 }
 
 
