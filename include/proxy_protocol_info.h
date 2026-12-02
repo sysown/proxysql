@@ -6,6 +6,13 @@
 #include <string>
 #include <arpa/inet.h>
 
+/**
+ * The longest valid PROXY protocol v1 line, CRLF included:
+ * "PROXY TCP6 <39-char addr> <39-char addr> <5-digit port> <5-digit port>\r\n" is 107 bytes.
+ * A listener waits for the rest of a header while fewer bytes than this arrived without CRLF,
+ * and closes the connection once this many arrived without one.
+ */
+constexpr size_t PROXY_V1_MAX_HEADER_LEN = 107;
 
 class ProxyProtocolInfo {
 public:

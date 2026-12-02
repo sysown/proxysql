@@ -2,6 +2,7 @@
 #include "proxysql.h"
 #include "cpp.h"
 #include <zlib.h>
+#include <algorithm>
 #ifndef UNIX_PATH_MAX
 #define UNIX_PATH_MAX    108
 #endif 
@@ -641,21 +642,34 @@ int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
 			if (queueIN.partial == 0) {
 				// we are reading the very first packet
 				// to avoid issue with SSL, we will only read the header and eventually the first packet
-				r = recv(fd, queue_w_ptr(queueIN), 5, 0);
 #ifdef PROXYSQL31
-				// PROXY protocol v1 (pgsql-proxy_protocol_networks): a load balancer may send a text
-				// header before the startup packet. The 5 bytes read here cannot be a valid first
-				// packet ("ROXY" as a length is far above the queue capacity), so this does not change
-				// how any PostgreSQL client is read. The header is consumed, never committed to
-				// queueIN, and the startup packet is then read as the first packet, as usual.
-				if (r == 5 && myds_type == MYDS_FRONTEND && !proxy_header_checked && !first_byte_checked
-					&& memcmp(queue_w_ptr(queueIN), "PROXY", 5) == 0) {
-					proxy_header_checked = true;
-					if (!read_proxy_protocol_header((const unsigned char*)queue_w_ptr(queueIN))) {
+				// The rest of a PROXY header split by the network (see below).
+				if (proxy_header_len > 0) {
+					if (!read_proxy_protocol_header()) {
 						shut_soft();
 						return -1;
 					}
+					return 0; // the startup packet (or a direct TLS ClientHello) is read on the next POLLIN
+				}
+#endif // PROXYSQL31
+				r = recv(fd, queue_w_ptr(queueIN), 5, 0);
+#ifdef PROXYSQL31
+				// PROXY protocol v1 (pgsql-proxy_protocol_networks): a load balancer may send a text
+				// header before the startup packet. The bytes read here cannot start a valid first
+				// packet ('P' as the first byte of a length is far above the queue capacity), so this
+				// does not change how any PostgreSQL client is read. The header is consumed, never
+				// committed to queueIN, and the startup packet is then read as the first packet, as
+				// usual. A header split by the network, even within these 5 bytes, is completed on
+				// the next reads.
+				if (r > 0 && myds_type == MYDS_FRONTEND && !proxy_header_checked && !first_byte_checked
+					&& memcmp(queue_w_ptr(queueIN), "PROXY", std::min(r, 5)) == 0) {
+					memcpy(proxy_header_buf, queue_w_ptr(queueIN), r);
+					proxy_header_len = r;
 					bytes_info.bytes_recv += r;
+					if (!read_proxy_protocol_header()) {
+						shut_soft();
+						return -1;
+					}
 					return 0; // the startup packet (or a direct TLS ClientHello) is read on the next POLLIN
 				}
 				// v3.1+ only: on the Stable tier these bytes still read as a packet and close the connection, as before.
@@ -1910,39 +1924,70 @@ bool PgSQL_Data_Stream::start_client_tls() {
 	return true;
 }
 
-// HAProxy PROXY protocol v1: the longest valid line, "PROXY TCP6 <addr> <addr> <port> <port>\r\n", is 107 bytes.
-#define PROXY_V1_MAX_HEADER_LEN 107
-
-bool PgSQL_Data_Stream::read_proxy_protocol_header(const unsigned char* head) {
-	char hdr[PROXY_V1_MAX_HEADER_LEN + 1];
-	memcpy(hdr, head, 5);
+bool PgSQL_Data_Stream::read_proxy_protocol_header() {
+	// The start of the connection must be "PROXY", or a prefix of it while fewer bytes arrived.
+	if (memcmp(proxy_header_buf, "PROXY", std::min<size_t>(proxy_header_len, 5)) != 0) {
+		proxy_warning("Connection from client %s:%d starts like a PROXY header but is not one. Closing connection\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
 	// Peek rather than read: the bytes after CRLF are the startup packet (or a TLS ClientHello),
-	// which must be left in the socket for the first-packet read. The sender writes the header at
-	// once (as the spec requires), so it is complete here; a partial header closes the connection,
-	// which the spec allows and the MySQL listener does too.
-	const ssize_t n = recv(fd, hdr + 5, PROXY_V1_MAX_HEADER_LEN - 5, MSG_PEEK);
-	const size_t avail = (n > 0) ? 5 + (size_t)n : 0;
+	// which must be left in the socket for the first-packet read.
+	const size_t room = PROXY_V1_MAX_HEADER_LEN - proxy_header_len;
+	const ssize_t n = recv(fd, proxy_header_buf + proxy_header_len, room, MSG_PEEK);
+	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+		proxy_warning("Client %s:%d closed the connection before the end of its PROXY header\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
+	const size_t avail = proxy_header_len + (n > 0 ? (size_t)n : 0);
 	size_t len = 0; // header length including CRLF, 0 if no CRLF was found
-	for (size_t i = 5; i + 1 < avail; i++) {
-		if (hdr[i] == '\r' && hdr[i + 1] == '\n') {
+	for (size_t i = (proxy_header_len > 0 ? proxy_header_len - 1 : 0); i + 1 < avail; i++) {
+		if (proxy_header_buf[i] == '\r' && proxy_header_buf[i + 1] == '\n') {
 			len = i + 2;
 			break;
 		}
 	}
 	if (len == 0) {
-		proxy_warning("Incomplete or oversized PROXY header from client %s:%d. Closing connection\n",
-			addr.addr ? addr.addr : "", addr.port);
-		return false;
+		if (avail >= PROXY_V1_MAX_HEADER_LEN) {
+			proxy_warning("PROXY header from client %s:%d has no CRLF within %zu bytes. Closing connection\n",
+				addr.addr ? addr.addr : "", addr.port, PROXY_V1_MAX_HEADER_LEN);
+			return false;
+		}
+		// The network split the header: everything that arrived belongs to it. Consume it, so
+		// poll() does not report the same bytes again, and wait for the rest.
+		if (n > 0 && recv(fd, proxy_header_buf + proxy_header_len, (size_t)n, 0) != n) {
+			proxy_warning("Unable to read PROXY header from client %s:%d. Closing connection\n",
+				addr.addr ? addr.addr : "", addr.port);
+			return false;
+		}
+		if (n > 0) {
+			bytes_info.bytes_recv += n;
+			proxy_header_len += (size_t)n;
+		}
+		if (memcmp(proxy_header_buf, "PROXY", std::min<size_t>(proxy_header_len, 5)) != 0) {
+			proxy_warning("Connection from client %s:%d starts like a PROXY header but is not one. Closing connection\n",
+				addr.addr ? addr.addr : "", addr.port);
+			return false;
+		}
+		return true;
 	}
-	const size_t rest = len - 5;
-	if (recv(fd, hdr + 5, rest, 0) != (ssize_t)rest) {
+	const size_t rest = len - proxy_header_len;
+	if (recv(fd, proxy_header_buf + proxy_header_len, rest, 0) != (ssize_t)rest) {
 		proxy_warning("Unable to read PROXY header from client %s:%d. Closing connection\n",
 			addr.addr ? addr.addr : "", addr.port);
 		return false;
 	}
 	bytes_info.bytes_recv += rest;
-	hdr[len] = '\0';
-	return apply_proxy_protocol_header(hdr, len);
+	proxy_header_buf[len] = '\0';
+	proxy_header_len = 0;
+	proxy_header_checked = true;
+	if (len < 5 || memcmp(proxy_header_buf, "PROXY", 5) != 0) {
+		proxy_warning("Connection from client %s:%d starts like a PROXY header but is not one. Closing connection\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
+	return apply_proxy_protocol_header(proxy_header_buf, len);
 }
 
 bool PgSQL_Data_Stream::apply_proxy_protocol_header(const char* header, size_t len) {
