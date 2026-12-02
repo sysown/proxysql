@@ -58,8 +58,8 @@ pgsql_backend_unit_suite-t := \
 
 query_unit_suite-t := \
 	c_tokenizer_unit-t digest_memory_size_unit-t digest_stats_unit-t \
-	parsersql_command_type_unit-t parsersql_digest_fallback_unit-t parsersql_first_comment_unit-t \
-	parsersql_in_values_digest_unit-t parsersql_set_transaction_digest_unit-t parsersql_unit-t \
+	parsersql_command_type_unit-t parsersql_digest_alias_unit-t parsersql_digest_fallback_unit-t \
+	parsersql_first_comment_unit-t parsersql_in_values_digest_unit-t parsersql_set_transaction_digest_unit-t parsersql_unit-t \
 	query_cache_unit-t query_digest_parser_parity_unit-t query_processor_firewall_unit-t \
 	query_processor_regex_default_unit-t query_processor_unit-t rule_matching_missing_digest_unit-t \
 	rule_matching_unit-t
