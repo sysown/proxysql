@@ -74,7 +74,13 @@ bool skip_binary_value(uint8_t type, const unsigned char* buf, size_t len, size_
 			fixed = 8;
 			break;
 		case 0:   // MYSQL_TYPE_DECIMAL
-		case 7:   // MYSQL_TYPE_TIMESTAMP: one length byte, then the value
+		// DATE, TIME, DATETIME, TIMESTAMP and NEWDATE are a length byte plus the
+		// value. Every legal length (DATE 0/4, TIME 0/8/12, DATETIME/TIMESTAMP
+		// 0/4/7/11) is below 251, so that byte is the whole length. MySQL 8.4 still
+		// measures them with get_param_length(), the same length-encoded read as a
+		// string (parse_query_bind_params). A raw length byte would split a 0xfc
+		// prefix differently from the server, so they stay with the string types.
+		case 7:   // MYSQL_TYPE_TIMESTAMP
 		case 10:  // MYSQL_TYPE_DATE
 		case 11:  // MYSQL_TYPE_TIME
 		case 12:  // MYSQL_TYPE_DATETIME

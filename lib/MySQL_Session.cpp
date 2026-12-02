@@ -9150,11 +9150,16 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 
 	size_t command_size = pkt->size;
 #ifdef PROXYSQL31
-	// The attributes were split from the packet and go to the backend with the query (#6762):
+	// The attributes were split from a COM_QUERY and go to the backend with it (#6762):
 	// mysql-max_allowed_packet applies to the two together, as the client sent them.
-	command_size += query_attrs.size();
-	if (query_attrs.empty() && (client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
-		command_size += 2; // the parameter header of a query without attributes: count 0, set count 1
+	// This function also sizes COM_STMT_PREPARE and COM_STMT_EXECUTE. Those commands
+	// do not carry the two-byte parameter header, so counting it here rejected a
+	// prepared statement within two bytes of the limit.
+	if (command_type == _MYSQL_COM_QUERY) {
+		command_size += query_attrs.size();
+		if (query_attrs.empty() && (client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
+			command_size += 2; // parameter header of a query without attributes: count 0, set count 1
+		}
 	}
 #endif // PROXYSQL31
 	if (command_size > (unsigned int) mysql_thread___max_allowed_packet) {
