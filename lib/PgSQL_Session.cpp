@@ -10865,9 +10865,8 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 		case PgSQL_Multi_Stmt::TXN:
 			if (transaction_state_manager) {
 				const char* text = multi_query.text.c_str() + m.off;
-				// The tracker splits words on whitespace and reads quotes, so the statement as written reads as its
-				// digest does unless a comment sits between its words: only then is it digested.
-				if (strstr(text, "--") == nullptr && strstr(text, "/*") == nullptr) {
+				// Digested only when the tracker would read the written text differently (a comment or a literal).
+				if (PgSQL_TxnCmdParser::reads_as_digest(text)) {
 					transaction_state_manager->handle_transaction(text, text);
 				} else {
 					char* digest = pgsql_query_full_digest(text);

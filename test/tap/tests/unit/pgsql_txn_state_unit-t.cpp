@@ -20,6 +20,7 @@
 #include "PgSQL_Data_Stream.h"
 #include "PgSQL_Connection.h"
 #include "PgSQL_Backend.h"
+#include "c_tokenizer.h"
 #include "../deps/json/json.hpp"
 
 #include <cstring>
@@ -1178,8 +1179,52 @@ static void test_current_query_short_truncation_limits() {
 	destroy_test_session(sess);
 }
 
+// D8 (PgSQL_Session::apply_multi_stmts()) hands a transaction statement to the tracker as written, not as its
+// digest, when PgSQL_TxnCmdParser::reads_as_digest() says so. The parser must then read both alike: same command
+// type (the savepoint name is taken from the written text either way). Statements as pgsql_split_statements()
+// returns them: they start at their first word and carry no ';'.
+static const char* const raw_path_stmts[] = {
+	"BEGIN", "begin", "BEGIN WORK", "BEGIN\tTRANSACTION", "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY",
+	"START TRANSACTION ISOLATION LEVEL READ COMMITTED", "START\n  TRANSACTION",
+	"COMMIT", "END TRANSACTION", "COMMIT AND CHAIN", "COMMIT AND NO CHAIN", "commit\r\nand chain",
+	"ROLLBACK", "ABORT WORK", "ROLLBACK AND CHAIN", "ROLLBACK WORK AND NO CHAIN",
+	"SAVEPOINT a", "SAVEPOINT \"a b\"", "SAVEPOINT \"a\"\"b\"", "SAVEPOINT savepoint",
+	"ROLLBACK TO a", "ROLLBACK TO SAVEPOINT a", "ROLLBACK\tTO\nSAVEPOINT \"A\"",
+	"ROLLBACK TRANSACTION TO SAVEPOINT savepoint", "ROLLBACK TO savepoint",
+	"RELEASE a", "RELEASE SAVEPOINT \"a b\"", "RELEASE savepoint",
+	"PREPARE p AS SELECT 1", "PREPARE \"transaction\" AS SELECT 1",
+	"SAVEPOINT\"a\"", "ROLLBACK TO\"a b\"", "SAVEPOINT U&\"a\\0062\"", "SAVEPOINT \"a;b\"", "ROLLBACK TO \"a;b\"",
+	"BEGIN\vWORK", "COMMIT\fAND CHAIN",
+};
+// Read differently as written: a comment (the digest drops it) or a literal (parse() knows only '..' and the
+// digest's '?' after PREPARE TRANSACTION, not E'', $$ .. $$ or U&''). These take the digest.
+static const char* const digest_path_stmts[] = {
+	"ROLLBACK /* c */ TO a", "ROLLBACK -- c\nTO a", "SAVEPOINT \"a--b\"", "ROLLBACK TO \"a/*b\"",
+	"PREPARE TRANSACTION 'g1'", "PREPARE TRANSACTION E'x\\'y'", "PREPARE TRANSACTION 'it''s'",
+	"PREPARE TRANSACTION $$g$$", "PREPARE TRANSACTION U&'g\\0031'",
+	"COMMIT PREPARED 'g1'", "ROLLBACK PREPARED E'a\\'b'", "PREPARE p(int) AS SELECT $1", "SAVEPOINT a$b",
+};
+static constexpr size_t n_raw_path = sizeof(raw_path_stmts) / sizeof(raw_path_stmts[0]);
+static constexpr size_t n_digest_path = sizeof(digest_path_stmts) / sizeof(digest_path_stmts[0]);
+
+static void test_parser_raw_text_reads_as_digest() {
+	PgSQL_TxnCmdParser parser;
+	for (const char* raw : raw_path_stmts) {
+		char* digest = pgsql_query_full_digest(raw);
+		const TxnCmd::Type from_raw = parser.parse(raw).type;
+		const TxnCmd::Type from_digest = digest ? parser.parse(digest).type : TxnCmd::Type::UNKNOWN;
+		ok(PgSQL_TxnCmdParser::reads_as_digest(raw) && digest != nullptr && from_raw == from_digest,
+			"parser: written text reads as its digest: '%s' -> %d, digest '%s' -> %d",
+			raw, (int)from_raw, digest ? digest : "(null)", (int)from_digest);
+		free(digest);
+	}
+	for (const char* raw : digest_path_stmts) {
+		ok(PgSQL_TxnCmdParser::reads_as_digest(raw) == false, "parser: '%s' takes the digest", raw);
+	}
+}
+
 int main() {
-	plan(168);
+	plan(168 + n_raw_path + n_digest_path);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -1246,6 +1291,8 @@ int main() {
 	// --- Processlist query truncation (5 tests) ---
 	test_current_query_short_truncation_limits();   // 5
 	// Grand total: 54 + 109 + 5 = 168
+
+	test_parser_raw_text_reads_as_digest();         // n_raw_path + n_digest_path
 
 	test_cleanup_minimal();
 	return exit_status();

@@ -61,6 +61,11 @@ public:
 
     TxnCmd parse(std::string_view input) noexcept;
 
+    // Whether parse() reads `text` (one statement, NUL-terminated) as it reads its digest, so the digest can be
+    // skipped: no comment (the digest drops it) and no literal (the digest turns E'', $$ .. $$ or U&'' into the
+    // '?' parse() expects).
+    static bool reads_as_digest(const char* text) noexcept;
+
 private:
     std::vector<std::string_view> tokens;
 

@@ -140,6 +140,14 @@ static const std::vector<Case> CASES = {
     // A comment between the words of a transaction statement: the tracker reads its digest, not its text. Read as
     // a plain ROLLBACK it would restore BEGIN's Paris instead of the savepoint's Kolkata.
     { "q: comment inside ROLLBACK TO in the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SET TimeZone TO 'Asia/Kolkata'; SAVEPOINT a; SET TimeZone TO 'America/New_York'; ROLLBACK /* c */ TO a") }, SH, { C("COMMIT") }, SHOWS } },
+    { "q: line comment inside ROLLBACK TO in the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SET TimeZone TO 'Asia/Kolkata'; SAVEPOINT a; SET TimeZone TO 'America/New_York'; ROLLBACK -- c\nTO a") }, SH, { C("COMMIT") }, SHOWS } },
+    // No comment: the tracker reads the statement as written. Tabs, newlines and a quoted name with a space.
+    { "q: ROLLBACK TO a quoted savepoint across lines in the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SET TimeZone TO 'Asia/Kolkata'; SAVEPOINT \"a b\"; SET TimeZone TO 'America/New_York'; ROLLBACK\n\tTO SAVEPOINT \"a b\"") }, SH, { C("COMMIT") }, SHOWS } },
+    // "--" inside a quoted name sends the statement to the digest path; the name is still read from the text.
+    { "q: savepoint name holding -- in the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SET TimeZone TO 'Asia/Kolkata'; SAVEPOINT \"a--b\"; SET TimeZone TO 'America/New_York'; ROLLBACK TO \"a--b\"") }, SH, { C("COMMIT") }, SHOWS } },
+    // An escaped quote in an E'' literal of a transaction statement (prepared transactions are disabled: it fails
+    // and rolls the transaction back).
+    { "q: PREPARE TRANSACTION E'' with an escaped quote in the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SET TimeZone TO 'America/New_York'; PREPARE TRANSACTION E'g\\'1'") }, SHOWS } },
     { "asyncpg pool reset inside BEGIN, ROLLBACK", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { Q("SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL") }, { C("ROLLBACK") }, SHOWS } },
     { "q single: BEGIN / RESET / SAVEPOINT / SET / ROLLBACK TO / ROLLBACK", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN") }, { Q("RESET TimeZone") }, { Q("SAVEPOINT a") }, { Q("SET TimeZone TO 'America/New_York'") }, { Q("ROLLBACK TO a") }, { Q("SHOW TimeZone") }, { Q("ROLLBACK") }, SHOWS } },
     // D8 splits the query as PostgreSQL does (statement counts from PostgreSQL 16, psql -c).

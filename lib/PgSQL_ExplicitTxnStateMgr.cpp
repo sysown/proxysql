@@ -499,6 +499,10 @@ static std::string savepoint_name(std::string_view tok) {
 	return name;
 }
 
+bool PgSQL_TxnCmdParser::reads_as_digest(const char* text) noexcept {
+    return strstr(text, "--") == nullptr && strstr(text, "/*") == nullptr && strpbrk(text, "'$") == nullptr;
+}
+
 TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
     TxnCmd cmd;
 
