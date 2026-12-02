@@ -901,16 +901,11 @@ bool MySQL_Connection::match_ff_req_options(const MySQL_Connection *c) {
 bool MySQL_Connection::match_tracked_options(const MySQL_Connection *c) {
 	uint32_t cf1 = options.client_flag; // own client flags
 	uint32_t cf2 = c->options.client_flag; // other client flags
-	if ((cf1 & CLIENT_FOUND_ROWS) == (cf2 & CLIENT_FOUND_ROWS)) {
-		if ((cf1 & CLIENT_MULTI_STATEMENTS) == (cf2 & CLIENT_MULTI_STATEMENTS)) {
-			if ((cf1 & CLIENT_MULTI_RESULTS) == (cf2 & CLIENT_MULTI_RESULTS)) {
-				if ((cf1 & CLIENT_IGNORE_SPACE) == (cf2 & CLIENT_IGNORE_SPACE)) {
-					return true;
-				}
-			}
-		}
-	}
-	return false;
+	// CLIENT_PS_MULTI_RESULTS decides whether the server returns the OUT parameters of a
+	// prepared CALL: a client without it must not get a backend connection with it (#6758).
+	const uint32_t tracked = CLIENT_FOUND_ROWS | CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS |
+		CLIENT_PS_MULTI_RESULTS | CLIENT_IGNORE_SPACE;
+	return (cf1 & tracked) == (cf2 & tracked);
 }
 
 void MySQL_Connection::connect_start_SetAttributes() {
@@ -1017,6 +1012,10 @@ void MySQL_Connection::connect_start_SetClientFlag(unsigned long& client_flags) 
 					}
 					if (orig_client_flags & CLIENT_MULTI_RESULTS) {
 						client_flags |= CLIENT_MULTI_RESULTS;
+					}
+					// The OUT parameters of a prepared CALL are returned only with it (#6758)
+					if (orig_client_flags & CLIENT_PS_MULTI_RESULTS) {
+						client_flags |= CLIENT_PS_MULTI_RESULTS;
 					}
 					if (orig_client_flags & CLIENT_IGNORE_SPACE) {
 						client_flags |= CLIENT_IGNORE_SPACE;

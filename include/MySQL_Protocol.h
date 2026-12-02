@@ -54,6 +54,17 @@ class StmtLongDataHandler;
 class MySQL_ResultSet {
 	private:
 	bool deprecate_eof_active;
+	/**
+	 * @brief The result set of a prepared CALL holds the values of its OUT and INOUT
+	 *   parameters (the server flags it SERVER_PS_OUT_PARAMS, see init_with_stmt()).
+	 */
+	bool ps_out_params;
+	/**
+	 * @brief Index in PSarrayOUT of the EOF packet that ends the column definitions of a
+	 *   prepared statement result, or -1 if there is none.
+	 */
+	int stmt_metadata_eof_idx;
+	void set_stmt_metadata_eof_status(uint16_t status);
 	public:
 	bool transfer_started;
 	bool resultset_completed;

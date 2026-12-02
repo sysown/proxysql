@@ -49,6 +49,8 @@ static constexpr unsigned long long PS_RESULTSET_HEARTBEAT_BYTES = 32ULL * 1024 
 
 MySQL_ResultSet::MySQL_ResultSet() {
 	buffer = NULL;
+	ps_out_params = false;
+	stmt_metadata_eof_idx = -1;
 	//reset_pid = true;
 }
 
@@ -65,6 +67,8 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	PROXY_TRACE2();
 	transfer_started=false;
 	resultset_completed=false;
+	ps_out_params=false;
+	stmt_metadata_eof_idx=-1;
 	myprot=_myprot;
 	mysql=_my;
 	stmt=_stmt;
@@ -146,7 +150,43 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 		// if the backend server has CLIENT_DEPRECATE_EOF enabled, and the client does not support
 		// CLIENT_DEPRECATE_EOF, warning_count will be excluded from the intermediate EOF packet
 		add_eof(mysql->server_capabilities & CLIENT_DEPRECATE_EOF);
+		if (_stmt) {
+			// add_eof() queues the EOF as a packet of its own
+			stmt_metadata_eof_idx = PSarrayOUT.len - 1;
+		}
 	}
+	// Set after the EOF above, which takes the server status as it is: when the
+	// backend sent the EOF that ends the column definitions, SERVER_PS_OUT_PARAMS
+	// marks the OUT parameters of a prepared CALL.
+	if (_stmt && (mysql->server_status & SERVER_PS_OUT_PARAMS)) {
+		ps_out_params = true;
+	}
+}
+
+/**
+ * @brief Sets SERVER_MORE_RESULTS_EXIST and SERVER_PS_OUT_PARAMS in the EOF that ends the
+ *   column definitions of a prepared statement result, as in @p status.
+ * @details The server sets both flags in that EOF. A backend connection using
+ *   CLIENT_DEPRECATE_EOF does not receive it, so for a client without CLIENT_DEPRECATE_EOF
+ *   init() generated it from the status of the previous packet. The packet is still queued
+ *   unless the result set was already partially sent (transfer_started).
+ * @param status The flags to set.
+ */
+void MySQL_ResultSet::set_stmt_metadata_eof_status(uint16_t status) {
+	if (stmt_metadata_eof_idx < 0 || transfer_started || (unsigned int)stmt_metadata_eof_idx >= PSarrayOUT.len) {
+		return;
+	}
+	PtrSize_t* pkt = PSarrayOUT.index(stmt_metadata_eof_idx);
+	unsigned char* p = (unsigned char*)pkt->ptr;
+	// 4 bytes header, 0xFE, 2 bytes warnings, 2 bytes status
+	if (pkt->size != 9 || p[4] != 0xFE) {
+		return;
+	}
+	const uint16_t flags = SERVER_MORE_RESULTS_EXIST | SERVER_PS_OUT_PARAMS;
+	uint16_t eof_status = p[7] | (p[8] << 8);
+	eof_status = (eof_status & ~flags) | (status & flags);
+	p[7] = eof_status & 0xFF;
+	p[8] = eof_status >> 8;
 }
 
 
@@ -174,6 +214,16 @@ void MySQL_ResultSet::init_with_stmt(MySQL_Connection *myconn) {
 	assert(stmt);
 	MYSQL_STMT *_stmt = stmt;
 	MySQL_Data_Stream * c_myds = *(myprot->myds);
+	// The rows were read: with CLIENT_DEPRECATE_EOF on the backend connection the OK
+	// that ends them carries SERVER_PS_OUT_PARAMS for the OUT parameters of a CALL,
+	// and both flags the server set in the EOF the backend did not receive.
+	if (mysql->server_status & SERVER_PS_OUT_PARAMS) {
+		ps_out_params = true;
+	}
+	if (stmt_metadata_eof_idx >= 0 && (mysql->server_capabilities & CLIENT_DEPRECATE_EOF)
+		&& (mysql->server_status & (SERVER_MORE_RESULTS_EXIST | SERVER_PS_OUT_PARAMS))) {
+		set_stmt_metadata_eof_status(mysql->server_status | (ps_out_params ? SERVER_PS_OUT_PARAMS : 0));
+	}
 		buffer_to_PSarrayOut();
 		unsigned long long total_size=0;
 		MYSQL_ROWS *r=_stmt->result.data;
@@ -405,6 +455,21 @@ void MySQL_ResultSet::add_eof(bool suppress_warning_count) {
 		//PSarrayOUT->add(pkt.ptr,pkt.size);
 		//sid++;
 		//resultset_size+=pkt.size;
+		if (ps_out_params) {
+			// The end of the OUT parameters of a prepared CALL, flagged as the server
+			// flags it for this client, whichever form the backend connection received:
+			// the OK that replaces the EOF carries SERVER_PS_OUT_PARAMS and
+			// SERVER_MORE_RESULTS_EXIST; in the EOF, MySQL clears both (the client
+			// library keeps them from the EOF after the column definitions) and
+			// MariaDB keeps them.
+			if (deprecate_eof_active) {
+				setStatus |= SERVER_PS_OUT_PARAMS | SERVER_MORE_RESULTS_EXIST;
+			} else if (mysql->server_capabilities & CLIENT_MYSQL) {
+				setStatus &= ~(SERVER_PS_OUT_PARAMS | SERVER_MORE_RESULTS_EXIST);
+			} else {
+				setStatus |= SERVER_PS_OUT_PARAMS | SERVER_MORE_RESULTS_EXIST;
+			}
+		}
 		
 		// Note: warnings count will only be sent to the client if mysql-query_digests is enabled
 		const MySQL_Backend* _mybe = myds->sess->mybe;
