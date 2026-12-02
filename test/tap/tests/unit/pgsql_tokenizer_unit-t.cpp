@@ -1482,6 +1482,14 @@ static void test_split_statements() {
 	ok(count("CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO u VALUES (1); INSERT INTO u VALUES (2)); RESET ALL") == 2,
 		"split: a ';' inside parentheses (CREATE RULE with several actions)");
 	ok(count("SELECT 1 -- c\r; RESET ALL") == 2, "split: a line comment ends at a carriage return");
+	// pgsql-set_reset_scenarios-t's SJIS query: byte for byte (as a client-only encoding would be misread) the split
+	// finds PostgreSQL's count of 3, with SET TimeZone hidden inside the first statement.
+	{
+		const char* sj = "SELECT E'\x95\x5c'; SET TimeZone TO 'Asia/Tokyo' -- ' ; SELECT 2\n; SET search_path TO other";
+		const auto v = pgsql_split_statements(sj, strlen(sj));
+		ok(v.size() == 3 && v[1] == "SELECT 2" && v[2] == "SET search_path TO other",
+			"split: a misread SJIS backslash byte keeps the statement count and hides SET TimeZone (got %zu)", v.size());
+	}
 	// Ruling 34: a BEGIN ATOMIC body is reported, so the caller can lock instead of trusting the split.
 	auto atomic_seen = [](const char* q) {
 		bool seen = false;
@@ -1501,7 +1509,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 

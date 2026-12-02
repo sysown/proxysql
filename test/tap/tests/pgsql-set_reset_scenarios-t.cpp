@@ -23,7 +23,8 @@ static const char* MODE = "";
 
 // Assertions per backend mode.
 static const int B1_CHECKS = 3 * 2 * 2;
-static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 5 + 4;
+static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 5 + 4
+	+ 2;   // scenario_split_disagrees: SJIS after a switch from UTF8
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -324,18 +325,27 @@ static void scenario_untracked_set_locks(Env& env) {
 // with another count than PostgreSQL): pgsql_multi_stmt_guard_unit-t checks it.
 // - 0x95 0x5C is one SJIS character (U+8868) that ends in a backslash byte, so byte for byte E'<it>' does
 //   not end. PostgreSQL converts to UTF8 first and runs 3 statements. In a client-only encoding such text is
-//   not split at all.
+//   not split at all. The query is built so that a byte-for-byte split also finds 3 statements (the "--"
+//   comment, which it reads outside the comment, closes the literal and adds a ';'): the count guard cannot catch
+//   it, it would miss SET TimeZone, and only the encoding check locks.
 static void scenario_split_disagrees(Env& env) {
+	// PostgreSQL: SELECT E'<U+8868>' | SET TimeZone TO 'Asia/Tokyo' | SET search_path TO other.
+	// Byte for byte: SELECT E'..; SET TimeZone TO 'Asia/Tokyo' -- ' | SELECT 2 | SET search_path TO other.
+	static const char* const SJIS_SPLIT_Q =
+		"SELECT E'\x95\x5c'; SET TimeZone TO 'Asia/Tokyo' -- ' ; SELECT 2\n; SET search_path TO other";
 	std::string sjis_opts = LOGIN_OPTS;
 	sjis_opts.replace(sjis_opts.find("client_encoding=UTF8"), strlen("client_encoding=UTF8"), "client_encoding=SJIS");
-	const struct { const char* name; std::string opts; std::string q; std::vector<std::string> shows; } cases[] = {
+	const struct { const char* name; std::string opts; std::string q; std::vector<std::string> shows;
+		std::vector<std::string> pre = {}; } cases[] = {
 		{ "BEGIN ATOMIC bodies with columns labelled end and case", LOGIN_OPTS,
 		  "SET TimeZone TO 'Europe/Paris'; CREATE OR REPLACE FUNCTION public.srt_b() RETURNS int LANGUAGE sql "
 		  "BEGIN ATOMIC SELECT 1 AS end; SELECT 2 AS end; END; CREATE OR REPLACE FUNCTION public.srt_a() RETURNS int "
 		  "LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; RESET TimeZone; SELECT 1 AS end; SET search_path TO other",
 		  { "UTC", "other" } },
-		{ "SJIS text ending in a backslash byte", sjis_opts,
-		  "SET TimeZone TO 'Europe/Paris'; SELECT E'\x95\x5c'; SET search_path TO other", { "Europe/Paris", "other" } },
+		{ "SJIS text ending in a backslash byte", sjis_opts, SJIS_SPLIT_Q, { "Asia/Tokyo", "other" } },
+		// The client-only check is cached per client_encoding: a UTF8 multi-statement query first, then SJIS.
+		{ "SJIS text ending in a backslash byte, after a switch from UTF8", LOGIN_OPTS, SJIS_SPLIT_Q,
+		  { "Asia/Tokyo", "other" }, { "SET TimeZone TO 'UTC'; SELECT 1", "SET client_encoding TO 'SJIS'" } },
 	};
 	for (const auto& k : cases) {
 		int hg = -2;
@@ -344,7 +354,8 @@ static void scenario_split_disagrees(Env& env) {
 		try {
 			if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
 			auto p = connect_to(true, k.opts);
-			why = fmt(run_frame(*p, { Q(k.q) }, 1));
+			for (const std::string& s : k.pre) why += fmt(run_frame(*p, { Q(s) }, 1));
+			why += fmt(run_frame(*p, { Q(k.q) }, 1));
 			shown = shows_values(run_frame(*p, { Q("SHOW TimeZone"), Q("SHOW search_path") }, 2));
 			hg = locked_on_hostgroup(*p, why);
 			p.reset();
