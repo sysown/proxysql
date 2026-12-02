@@ -1,0 +1,88 @@
+diff -ru a/include/sql_parser/emitter.h b/include/sql_parser/emitter.h
+--- a/include/sql_parser/emitter.h
++++ b/include/sql_parser/emitter.h
+@@ -982,8 +982,19 @@
+     }
+ 
+     void emit_alias(const AstNode* node) {
+-        if (mode_ == EmitMode::DIGEST) return;  // skip aliases in digest mode
++        // DIGEST mode keeps aliases: an alias names a result column or is what
++        // qualified references (x.col) resolve to, so dropping it would give
++        // statements that differ only in their aliases the same digest.
+         sb_.append(" AS ");
++        if (mode_ == EmitMode::DIGEST) {
++            // An alias written as a string literal ('x', and "x" in MySQL) is
++            // digested as a literal, as by the token-level digest.
++            const StringRef src = node->source();
++            if (!src.empty() && (src.ptr[0] == '\'' || (D == Dialect::MySQL && src.ptr[0] == '"'))) {
++                sb_.append_char('?');
++                return;
++            }
++        }
+         emit_identifier(node);
+         if (node->first_child) {
+             sb_.append_char('('); emit_list(node, ", "); sb_.append_char(')');
+diff -ru a/tests/test_digest.cpp b/tests/test_digest.cpp
+--- a/tests/test_digest.cpp
++++ b/tests/test_digest.cpp
+@@ -214,6 +214,50 @@
+     EXPECT_EQ(d_ast.hash, d_tok.hash);
+ }
+ 
++// ========== Aliases ==========
++
++TEST_F(MySQLDigestTest, AliasesKept) {
++    EXPECT_EQ(normalized("SELECT @@autocommit AS a1"), "SELECT @@autocommit AS a1");
++    EXPECT_EQ(normalized("SELECT x.c AS c1 FROM t AS x WHERE x.id = 1"),
++              "SELECT x.c AS c1 FROM t AS x WHERE x.id = ?");
++    EXPECT_EQ(normalized("SELECT x.a FROM t1 x JOIN t2 y ON x.id = y.id"),
++              "SELECT x.a FROM t1 AS x JOIN t2 AS y ON x.id = y.id");
++    EXPECT_EQ(normalized("UPDATE t AS x SET x.a = 1 WHERE x.id = 2"),
++              "UPDATE t AS x SET x.a = ? WHERE x.id = ?");
++}
++
++TEST_F(MySQLDigestTest, StringLiteralAliasesNormalized) {
++    EXPECT_EQ(normalized("SELECT 1 AS 'x'"), "SELECT ? AS ?");
++    EXPECT_EQ(normalized("SELECT 1 AS \"x\""), "SELECT ? AS ?");
++    EXPECT_EQ(normalized("SELECT a 'it''s' FROM t"), "SELECT a AS ? FROM t");
++    EXPECT_EQ(normalized("SELECT 1 AS `x`"), "SELECT ? AS `x`");
++    EXPECT_EQ(digest_ast("SELECT 1 AS 'x'").hash, digest_ast("SELECT 1 AS 'y'").hash);
++    EXPECT_EQ(normalized("SELECT 1 AS 'x'"), normalized_token("SELECT 1 AS 'x'"));
++}
++
++TEST_F(MySQLDigestTest, AstAndTokenLevelConsistentForAliases) {
++    auto d_ast = digest_ast("SELECT x.c AS c1 FROM t AS x WHERE x.id = 42");
++    auto d_tok = digest_token("SELECT x.c AS c1 FROM t AS x WHERE x.id = 42");
++    EXPECT_EQ(d_ast.normalized, d_tok.normalized);
++    EXPECT_EQ(d_ast.hash, d_tok.hash);
++}
++
++TEST(PgSQLDigest, AliasesKept) {
++    Parser<Dialect::PostgreSQL> parser;
++    const char* sql = "SELECT a AS x FROM t AS y WHERE y.id = 1";
++    auto r = parser.parse(sql, strlen(sql));
++    ASSERT_NE(r.ast, nullptr);
++    Digest<Dialect::PostgreSQL> digest(parser.arena());
++    auto dr = digest.compute(r.ast);
++    EXPECT_EQ(std::string(dr.normalized.ptr, dr.normalized.len), "SELECT a AS x FROM t AS y WHERE y.id = ?");
++    // "x" is an identifier in PostgreSQL.
++    const char* quoted = "SELECT a AS \"X y\" FROM t";
++    r = parser.parse(quoted, strlen(quoted));
++    ASSERT_NE(r.ast, nullptr);
++    dr = digest.compute(r.ast);
++    EXPECT_EQ(std::string(dr.normalized.ptr, dr.normalized.len), "SELECT a AS \"X y\" FROM t");
++}
++
+ // ========== Bulk digest tests ==========
+ 
+ struct DigestTestCase {
+@@ -233,6 +277,9 @@
+     {"SELECT a FROM t WHERE id = 1", "SELECT b FROM t WHERE id = 1", false, "different columns"},
+     {"SELECT * FROM t WHERE a = 1", "SELECT * FROM t WHERE b = 1", false, "different where cols"},
+     {"SELECT * FROM t ORDER BY a", "SELECT * FROM t ORDER BY b", false, "different order"},
++    {"SELECT a AS x FROM t", "SELECT a AS y FROM t", false, "different column aliases"},
++    {"SELECT x.a FROM t1 AS x, t2 AS y WHERE x.id = y.id", "SELECT x.a FROM t1 AS y, t2 AS x WHERE x.id = y.id",
++     false, "aliases bound to other tables"},
+     // Keyword casing must not change the digest ...
+     {"SELECT 1 UNION SELECT 2", "SELECT 1 union SELECT 2", true, "union keyword casing"},
+     {"SELECT a FROM t WHERE a = 1 AND b = 2", "SELECT a FROM t WHERE a = 1 and b = 2", true, "AND keyword casing"},
