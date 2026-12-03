@@ -27,7 +27,7 @@ static const int B1_CHECKS = 3 * 2 * 2;
 static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 5 + 4
 	+ 2    // scenario_split_disagrees: SJIS after a switch from UTF8
 	+ 6    // scenario_reset_all_backend_death
-	+ 4;   // scenario_locked_reset_all
+	+ 4;   // scenario_locked_reset_all (scenario_set_config_after_abort: SET_CONFIG_CHECKS)
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -786,8 +786,109 @@ static void scenario_locked_reset_all(Env& env) {
 	}
 }
 
+// B5 with set_config(), tracked only with pgsql-set_parser_algorithm=3 (a TimeZone one always locks, so
+// search_path, DateStyle and IntervalStyle). After an aborted transaction, a set_config() that runs after the
+// frame's or the Query's COMMIT / ROLLBACK / ROLLBACK TO is tracked as a SET is; one inside the failed
+// transaction is refused by PostgreSQL and changes nothing. Each case runs against PostgreSQL (run_case()).
+static std::vector<Frame> sc_aborted_then(std::vector<Frame> tail, bool in_savepoint = false) {
+	std::vector<Frame> f = { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET search_path TO public") } };
+	if (in_savepoint) {
+		f.push_back({ C("SAVEPOINT a") });
+		f.push_back({ C("SET search_path TO sb") });
+	}
+	f.push_back({ C(EXT_ERROR) });
+	f.insert(f.end(), tail.begin(), tail.end());
+	return f;
+}
+
+static const std::vector<Case>& set_config_cases() {
+	static const std::vector<Case> v = {
+		{ "set_config: aborted, [ROLLBACK, set_config(search_path)]", Backend::OTHER, 0, 0,
+		  sc_aborted_then({ { C("ROLLBACK"), C("SELECT set_config('search_path', 'sc', false)") }, SHOWS }) },
+		{ "set_config: same-values backend: aborted, [ROLLBACK, set_config(search_path)]", Backend::SAME, 0, 0,
+		  sc_aborted_then({ { C("ROLLBACK"), C("SELECT set_config('search_path', 'sc', false)") }, SHOWS }) },
+		{ "set_config: aborted, [COMMIT, set_config(DateStyle)]", Backend::OTHER, 0, 0,
+		  sc_aborted_then({ { C("COMMIT"), C("SELECT set_config('DateStyle', 'German', false)") }, SHOWS }) },
+		{ "set_config: aborted, [ABORT, set_config(IntervalStyle)]", Backend::OTHER, 0, 0,
+		  sc_aborted_then({ { C("ABORT"), C("SELECT set_config('IntervalStyle', 'iso_8601', false)") }, SHOWS }) },
+		{ "set_config: aborted in savepoint, [ROLLBACK TO a, set_config(search_path)], COMMIT", Backend::OTHER, 0, 0,
+		  sc_aborted_then({ { C("ROLLBACK TO a"), C("SELECT set_config('search_path', 'sc', false)") }, { C("COMMIT") }, SHOWS }, true) },
+		{ "set_config: aborted, [COMMIT AND CHAIN, set_config(search_path)], ROLLBACK", Backend::OTHER, 0, 0,
+		  sc_aborted_then({ { C("COMMIT AND CHAIN"), C("SELECT set_config('search_path', 'sc', false)") }, { C("ROLLBACK") }, SHOWS }) },
+		{ "set_config: aborted, set_config refused, ROLLBACK", Backend::OTHER, 0, 0,
+		  sc_aborted_then({ { C("SELECT set_config('search_path', 'sc', false)") }, { C("ROLLBACK") }, SHOWS }) },
+		{ "set_config: aborted, [ROLLBACK, set_config(search_path, is_local)]", Backend::OTHER, 0, 0,
+		  sc_aborted_then({ { C("ROLLBACK"), C("SELECT set_config('search_path', 'sc', true)") }, SHOWS }) },
+		// Control: the same shape in a healthy session.
+		{ "set_config: healthy, [SELECT 1, set_config(search_path)]", Backend::OTHER, 0, 0,
+		  { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SELECT 1"), C("SELECT set_config('search_path', 'sc', false)") }, SHOWS } },
+	};
+	return v;
+}
+static const int SET_CONFIG_CHECKS = 9 * 2 * 2;   // cases x (extended, simple) x (frames, next client)
+
+// A simple Query of more than one statement holding set_config() locks the session, in a failed transaction as
+// in a healthy one: ParserSQL cannot follow it. The backend is then authoritative: replies and SHOW values are
+// PostgreSQL's. A locked session keeps no tracked copy and, in libpq backend mode, relays no ParameterStatus
+// (locked sessions are deferred, spec section 4), so neither is compared.
+static bool simple_set_config_multi(const Case& k) {
+	for (const auto& f : k.frames)
+		for (const auto& it : f)
+			if (it.k == K::Q && it.a.find("set_config") != std::string::npos && it.a.find(';') != std::string::npos) return true;
+	return false;
+}
+
+static void run_locked_case(Env& env, const Case& k) {
+	std::string why;
+	bool good = false;
+	int hg = -2;
+	try {
+		auto r = connect_to(false, LOGIN_OPTS);
+		std::vector<Reply> ref, px;
+		for (size_t i = 0; i < k.frames.size(); i++) ref.push_back(run_frame(*r, k.frames[i], (int)i + 1));
+		if (!env.open_backend_as(k.backend == Backend::OTHER ? OTHER_OPTS : LOGIN_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		for (size_t i = 0; i < k.frames.size(); i++) px.push_back(run_frame(*p, k.frames[i], (int)i + 1));
+		hg = locked_on_hostgroup(*p, why);
+		std::string d;
+		for (size_t i = 0; i < ref.size() && d.empty(); i++)
+			if (ref[i].msgs != px[i].msgs) d = "frame " + std::to_string(i + 1) + ": REF <" + fmt(ref[i]) + "> / PROXY <" + fmt(px[i]) + ">";
+		good = hg >= 0 && d.empty();
+		why += " " + d;
+	} catch (const std::exception& e) {
+		why += std::string(" exception: ") + e.what();
+	}
+	ok(good, "%s | %s | locks, replies as on PostgreSQL", MODE, k.name);
+	if (!good) diag("    locked_on_hostgroup %d:%s", hg, why.c_str());
+	const std::string lwhy = next_client_diff();
+	ok(lwhy.empty(), "%s | %s | next client", MODE, k.name);
+	if (!lwhy.empty()) diag("    %s", lwhy.c_str());
+}
+
+static void scenario_set_config_after_abort(Env& env) {
+	std::string saved = adminScalar(env.admin,
+		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
+	if (saved.empty()) saved = "2";
+	if (!execAdmin(env.admin, "SET pgsql-set_parser_algorithm=3") || !execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
+		skip(SET_CONFIG_CHECKS, "cannot turn set_config() tracking on");
+		return;
+	}
+	for (const Case& k : set_config_cases()) {
+		run_case(env, k, MODE);
+		Case v;
+		if (to_simple(k, v)) {
+			const std::string name = std::string("simple variant: ") + k.name;
+			v.name = name.c_str();
+			if (simple_set_config_multi(v)) run_locked_case(env, v);
+			else run_case(env, v, MODE);
+		}
+	}
+	execAdmin(env.admin, "SET pgsql-set_parser_algorithm=" + saved);
+	execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+}
+
 int main(int, char**) {
-	plan(CHECKS_PER_MODE * 2);
+	plan((CHECKS_PER_MODE + SET_CONFIG_CHECKS) * 2);
 	if (cl.getEnv()) return exit_status();
 
 	std::unique_ptr<PGconn, decltype(&PQfinish)> admin_owner(nullptr, &PQfinish);
@@ -828,7 +929,7 @@ int main(int, char**) {
 	for (int mode = 0; mode < 2; mode++) {
 		const bool native = (mode == 1);
 		if (native && !native_supported) {
-			skip(CHECKS_PER_MODE, "native backend protocol is unavailable");
+			skip(CHECKS_PER_MODE + SET_CONFIG_CHECKS, "native backend protocol is unavailable");
 			continue;
 		}
 		if (native_supported && !setNativeMode(admin, native)) { cleanup(); BAIL_OUT("cannot set the backend protocol"); }
@@ -850,6 +951,7 @@ int main(int, char**) {
 		scenario_flush_segment_then_sync(env);
 		scenario_reset_all_backend_death(env);
 		scenario_locked_reset_all(env);
+		scenario_set_config_after_abort(env);
 	}
 
 	backend_exec("DROP TABLE IF EXISTS srt_b1");

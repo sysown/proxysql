@@ -6002,12 +6002,15 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 
 // The transaction failed on the backend: its last ReadyForQuery said 'E'. PostgreSQL then refuses every
 // statement but the ones that end the transaction, so ProxySQL must not answer any itself.
+// A COMMIT, ROLLBACK or ROLLBACK TO earlier in the frame may have ended it since, with no ReadyForQuery
+// yet: the tracker left the aborted state when the backend ran it. Under a hostgroup lock the tracker is
+// not fed, and the ReadyForQuery alone decides.
 bool PgSQL_Session::txn_failed_on_backend() {
 	for (unsigned int i = 0; i < mybes->len; i++) {
 		const PgSQL_Backend* be = (PgSQL_Backend*)mybes->index(i);
 		PgSQL_Connection* c = (be && be->server_myds) ? be->server_myds->myconn : nullptr;
 		if (c && c->get_transaction_status_char() == 'E') {
-			return true;
+			return locked_on_hostgroup >= 0 || transaction_state_manager == nullptr || transaction_state_manager->is_aborted();
 		}
 	}
 	return false;
@@ -6474,6 +6477,24 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 	// that end it. Nothing below may answer one with a success and ReadyForQuery 'T': it goes to the
 	// backend, which refuses it.
 	if (txn_failed_on_backend()) {
+		// A simple Query can end that transaction itself and then change a setting ('ROLLBACK; SET ..'). It is
+		// still classified as in a healthy one, and neither step answers it: set_config() in a query of more
+		// than one statement locks (ParserSQL cannot parse it in full), and D8 applies the statements that ran.
+		const char* dig = CurrentQuery.QueryParserArgs.digest_text;
+		if (dig && extended_query_phase == EXTQ_PHASE_IDLE && locked_on_hostgroup == -1 && mirror == false &&
+			digest_holds_more_stmts(dig)) {
+			const PgSQL_Local_Reply sc = handle_set_config(dig, lock_hostgroup);
+			if (sc != PgSQL_Local_Reply::NONE) {   // not reached: such a query only ever locks
+				l_free(pkt->size, pkt->ptr);
+				return sc;
+			}
+			if (*lock_hostgroup == false && (CurrentQuery.scan_found & PGSQL_SCAN_SET_RESET)) {
+				if (const char* cause = classify_multi_stmts()) {
+					warn_multi_statement_lock(cause);
+					*lock_hostgroup = true;
+				}
+			}
+		}
 		goto __exit_set_destination_hostgroup;
 	}
 

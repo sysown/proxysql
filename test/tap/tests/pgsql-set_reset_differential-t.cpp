@@ -19,6 +19,22 @@ CommandLine cl;
 
 using namespace srt;
 
+// B5: Europe/Paris before BEGIN, America/New_York inside it, then an error: the transaction is aborted and
+// PostgreSQL has put Europe/Paris back. `tail` follows, one frame per entry.
+static std::vector<Frame> aborted_then(std::vector<Frame> tail) {
+    std::vector<Frame> f = { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C(EXT_ERROR) } };
+    f.insert(f.end(), tail.begin(), tail.end());
+    return f;
+}
+
+// As aborted_then(), with savepoint a (Asia/Tokyo inside it) before the error.
+static std::vector<Frame> aborted_in_savepoint_then(std::vector<Frame> tail) {
+    std::vector<Frame> f = { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") },
+        { C("SAVEPOINT a") }, { C("SET TimeZone TO 'Asia/Tokyo'") }, { C(EXT_ERROR) } };
+    f.insert(f.end(), tail.begin(), tail.end());
+    return f;
+}
+
 static const std::vector<Case> CASES = {
     // ================= Appendix A: simulator cases =================
     // ---- base ----
@@ -184,6 +200,74 @@ static const std::vector<Case> CASES = {
     { "B5 COMMIT after error, search_path", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET search_path TO public") }, { C("SELECT 1/(random()*0)::int") }, { C("COMMIT") }, SHOWS } },
     { "B5 END after error", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SELECT 1/(random()*0)::int") }, { C("END") }, SHOWS } },
     { "B5 COMMIT AND CHAIN after error", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SELECT 1/(random()*0)::int") }, { C("COMMIT AND CHAIN") }, SH, { C("COMMIT") }, SHOWS } },
+    // ---- B5: every spelling of a transaction end in an aborted transaction ----
+    // The COMMIT kind: PostgreSQL answers ROLLBACK (AND CHAIN opens the next transaction at the values of BEGIN).
+    { "B5 aborted: COMMIT WORK", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT WORK") }, SHOWS }) },
+    { "B5 aborted: COMMIT TRANSACTION", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT TRANSACTION") }, SHOWS }) },
+    { "B5 aborted: END WORK", Backend::OTHER, 0, 0, aborted_then({ { C("END WORK") }, SHOWS }) },
+    { "B5 aborted: END TRANSACTION", Backend::OTHER, 0, 0, aborted_then({ { C("END TRANSACTION") }, SHOWS }) },
+    { "B5 aborted: COMMIT AND NO CHAIN", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT AND NO CHAIN") }, SHOWS }) },
+    { "B5 aborted: END AND NO CHAIN", Backend::OTHER, 0, 0, aborted_then({ { C("END AND NO CHAIN") }, SHOWS }) },
+    { "B5 aborted: END AND CHAIN, then SET and ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("END AND CHAIN") }, SH, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK") }, SHOWS }) },
+    { "B5 aborted: COMMIT WORK AND CHAIN, then SET and COMMIT", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT WORK AND CHAIN") }, SH, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted: COMMIT AND CHAIN, then SET and ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT AND CHAIN") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK") }, SHOWS }) },
+    { "same-values backend: B5 aborted: COMMIT WORK", Backend::SAME, 0, 0, aborted_then({ { C("COMMIT WORK") }, SHOWS }) },
+    // The ROLLBACK kind.
+    { "B5 aborted: ABORT", Backend::OTHER, 0, 0, aborted_then({ { C("ABORT") }, SHOWS }) },
+    { "B5 aborted: ABORT WORK", Backend::OTHER, 0, 0, aborted_then({ { C("ABORT WORK") }, SHOWS }) },
+    { "B5 aborted: ROLLBACK WORK", Backend::OTHER, 0, 0, aborted_then({ { C("ROLLBACK WORK") }, SHOWS }) },
+    { "B5 aborted: ROLLBACK TRANSACTION", Backend::OTHER, 0, 0, aborted_then({ { C("ROLLBACK TRANSACTION") }, SHOWS }) },
+    { "B5 aborted: ROLLBACK AND NO CHAIN", Backend::OTHER, 0, 0, aborted_then({ { C("ROLLBACK AND NO CHAIN") }, SHOWS }) },
+    { "B5 aborted: ROLLBACK AND CHAIN, then SET and COMMIT", Backend::OTHER, 0, 0, aborted_then({ { C("ROLLBACK AND CHAIN") }, SH, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted: ABORT AND CHAIN, then SET and ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("ABORT AND CHAIN") }, SH, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK") }, SHOWS }) },
+    { "same-values backend: B5 aborted: ABORT AND CHAIN, then SET and ROLLBACK", Backend::SAME, 0, 0, aborted_then({ { C("ABORT AND CHAIN") }, SH, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK") }, SHOWS }) },
+    // Spellings: case, comments, semicolon.
+    { "B5 aborted: commit /* c */", Backend::OTHER, 0, 0, aborted_then({ { C("commit /* c */") }, SHOWS }) },
+    { "B5 aborted: /* lead */ End Transaction;", Backend::OTHER, 0, 0, aborted_then({ { C("/* lead */ End Transaction;") }, SHOWS }) },
+    { "B5 aborted: COMMIT -- c (line comment)", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT -- c\n") }, SHOWS }) },
+    { "B5 aborted: rollback/*c*/work", Backend::OTHER, 0, 0, aborted_then({ { C("rollback/*c*/work") }, SHOWS }) },
+    // Savepoints: the abort puts back the savepoint's values; a COMMIT still ends it all as ROLLBACK.
+    { "B5 aborted in savepoint: COMMIT gives the values of BEGIN", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted in savepoint: ROLLBACK gives the values of BEGIN", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("ROLLBACK") }, SHOWS }) },
+    { "B5 aborted in savepoint: ROLLBACK WORK TO SAVEPOINT, COMMIT", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("ROLLBACK WORK TO SAVEPOINT a") }, SH, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted in savepoint: ROLLBACK TRANSACTION TO a, COMMIT", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("ROLLBACK TRANSACTION TO a") }, SH, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted in nested savepoints: COMMIT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT a") }, { C("SET TimeZone TO 'Asia/Tokyo'") }, { C("SAVEPOINT b") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C(EXT_ERROR) }, { C("COMMIT") }, SHOWS } },
+    { "B5 aborted after RELEASE: COMMIT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT a") }, { C("SET TimeZone TO 'Asia/Tokyo'") }, { C("RELEASE a") }, { C(EXT_ERROR) }, { C("COMMIT") }, SHOWS } },
+    { "B5 aborted, ROLLBACK TO, aborted again: COMMIT", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("ROLLBACK TO a") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C(EXT_ERROR) }, { C("COMMIT") }, SHOWS }) },
+    // Statements PostgreSQL refuses in an aborted transaction (25P02 / 3B001): nothing changes, it stays aborted.
+    { "B5 aborted: RELEASE refused, ROLLBACK TO, COMMIT", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("RELEASE a") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted: SAVEPOINT refused, ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("SAVEPOINT b") }, { C("ROLLBACK TO b") }, { C("ROLLBACK") }, SHOWS }) },
+    { "B5 aborted: ROLLBACK TO unknown savepoint, COMMIT", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("ROLLBACK TO nosuch") }, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted: BEGIN refused, COMMIT", Backend::OTHER, 0, 0, aborted_then({ { C("BEGIN") }, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted: SET refused, COMMIT", Backend::OTHER, 0, 0, aborted_then({ { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted: COMMIT PREPARED refused, ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT PREPARED 'srt_nosuch'") }, { C("ROLLBACK") }, SHOWS }) },
+    // The end in the same frame as the error: PostgreSQL skips it, the transaction stays aborted.
+    { "B5 [SET, error, COMMIT] in one frame, then COMMIT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'"), C(EXT_ERROR), C("COMMIT") }, { C("COMMIT") }, SHOWS } },
+    { "B5 [error, ROLLBACK] in one frame, then ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C(EXT_ERROR), C("ROLLBACK") }, { C("ROLLBACK") }, SHOWS }) },
+    { "B5 [error] then [COMMIT, SET] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT"), C("SET TimeZone TO 'Asia/Kolkata'") }, SHOWS }) },
+    // A setting changed after the end, in the same frame or Query: it runs outside the failed transaction and stays.
+    { "B5 aborted: [ROLLBACK, SET] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("ROLLBACK"), C("SET TimeZone TO 'Asia/Kolkata'") }, SHOWS }) },
+    { "same-values backend: B5 aborted: [ROLLBACK, SET] in one frame", Backend::SAME, 0, 0, aborted_then({ { C("ROLLBACK"), C("SET TimeZone TO 'Asia/Kolkata'") }, SHOWS }) },
+    { "B5 aborted: [ABORT, SET search_path] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("ABORT"), C("SET search_path TO public") }, SHOWS }) },
+    { "B5 aborted: [COMMIT, RESET TimeZone] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT"), C("RESET TimeZone") }, SHOWS }) },
+    { "B5 aborted: [COMMIT, RESET ALL] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT"), C("RESET ALL") }, SHOWS }) },
+    { "B5 aborted: [COMMIT AND CHAIN, SET] in one frame, then ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT AND CHAIN"), C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK") }, SHOWS }) },
+    { "B5 aborted in savepoint: [ROLLBACK TO a, SET] in one frame, then COMMIT", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("ROLLBACK TO a"), C("SET TimeZone TO 'Asia/Kolkata'") }, { C("COMMIT") }, SHOWS }) },
+    // Several SETs after the end, in the same frame or Query.
+    { "B5 aborted: [ROLLBACK, SET, SET] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("ROLLBACK"), C("SET TimeZone TO 'Asia/Kolkata'"), C("SET search_path TO public") }, SHOWS }) },
+    { "same-values backend: B5 aborted: [ROLLBACK, SET, SET] in one frame", Backend::SAME, 0, 0, aborted_then({ { C("ROLLBACK"), C("SET TimeZone TO 'Asia/Kolkata'"), C("SET search_path TO public") }, SHOWS }) },
+    { "B5 aborted: [COMMIT, SET critical x2, SET non-critical] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT"), C("SET TimeZone TO 'Asia/Kolkata'"), C("SET DateStyle TO 'SQL, DMY'"), C("SET enable_seqscan TO off") }, SHOWS }) },
+    { "B5 aborted: [COMMIT, SET TimeZone twice] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT"), C("SET TimeZone TO 'Asia/Kolkata'"), C("SET TimeZone TO 'Asia/Tokyo'") }, SHOWS }) },
+    { "B5 aborted: [COMMIT, SET, RESET] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT"), C("SET search_path TO public"), C("RESET TimeZone") }, SHOWS }) },
+    { "B5 aborted: [COMMIT, SET, error, SET] in one frame", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT"), C("SET TimeZone TO 'Asia/Kolkata'"), C(EXT_ERROR), C("SET search_path TO public") }, SHOWS }) },
+    { "B5 aborted: [ROLLBACK, SET, BEGIN, SET] in one frame, then ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("ROLLBACK"), C("SET TimeZone TO 'Asia/Kolkata'"), C("BEGIN"), C("SET search_path TO public") }, { C("ROLLBACK") }, SHOWS }) },
+    { "B5 aborted: [COMMIT AND CHAIN, SET, SET] in one frame, then ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT AND CHAIN"), C("SET TimeZone TO 'Asia/Kolkata'"), C("SET search_path TO public") }, { C("ROLLBACK") }, SHOWS }) },
+    { "B5 aborted: [COMMIT AND CHAIN, SET, SET] in one frame, then COMMIT", Backend::OTHER, 0, 0, aborted_then({ { C("COMMIT AND CHAIN"), C("SET TimeZone TO 'Asia/Kolkata'"), C("SET search_path TO public") }, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted in savepoint: [ROLLBACK TO a, SET, SET] in one frame, then COMMIT", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("ROLLBACK TO a"), C("SET TimeZone TO 'Asia/Kolkata'"), C("SET search_path TO public") }, { C("COMMIT") }, SHOWS }) },
+    { "B5 aborted in savepoint: [ROLLBACK TO a, SET, SET] in one frame, then ROLLBACK", Backend::OTHER, 0, 0, aborted_in_savepoint_then({ { C("ROLLBACK TO a"), C("SET TimeZone TO 'Asia/Kolkata'"), C("SET search_path TO public") }, { C("ROLLBACK") }, SHOWS }) },
+    // Several SETs with no end first: PostgreSQL refuses the first and skips the rest.
+    { "B5 aborted: [SET, SET] refused, then ROLLBACK", Backend::OTHER, 0, 0, aborted_then({ { C("SET TimeZone TO 'Asia/Kolkata'"), C("SET search_path TO public") }, { C("ROLLBACK") }, SHOWS }) },
+    { "B5 aborted: [SET, SET] refused, then COMMIT", Backend::OTHER, 0, 0, aborted_then({ { C("SET TimeZone TO 'Asia/Kolkata'"), C("SET search_path TO public") }, { C("COMMIT") }, SHOWS }) },
     { "B6 [SET, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SELECT 1/(random()*0)::int") }, SHOWS } },
     { "B6 [BEGIN, SET, error] then COMMIT", Backend::OTHER, 0, 0, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), C("SELECT 1/(random()*0)::int") }, { C("COMMIT") }, SHOWS } },
     { "B6 [SET a, BEGIN, COMMIT, SET b, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("BEGIN"), C("COMMIT"), C("SET TimeZone TO 'America/New_York'"), C("SELECT 1/(random()*0)::int") }, SHOWS } },

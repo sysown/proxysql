@@ -135,6 +135,8 @@ public:
         if (aborted && this->aborted == false) restore_innermost();
         this->aborted = aborted;
     }
+    // Cleared as soon as the backend runs a COMMIT, ROLLBACK or ROLLBACK TO, also mid-frame.
+    bool is_aborted() const { return aborted; }
     void reset_state();
     // Make the tracker agree with the backend's own transaction status, read at a
     // cycle boundary: end the tracked transaction when it is idle, open one the keywords
