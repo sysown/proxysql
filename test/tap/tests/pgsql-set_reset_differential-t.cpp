@@ -272,6 +272,40 @@ static const std::vector<Case> CASES = {
     { "B6 [BEGIN, SET, error] then COMMIT", Backend::OTHER, 0, 0, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), C("SELECT 1/(random()*0)::int") }, { C("COMMIT") }, SHOWS } },
     { "B6 [SET a, BEGIN, COMMIT, SET b, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("BEGIN"), C("COMMIT"), C("SET TimeZone TO 'America/New_York'"), C("SELECT 1/(random()*0)::int") }, SHOWS } },
     { "B6 [RESET, error]", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SELECT 1/(random()*0)::int") }, SHOWS } },
+    // ---- B6: what the frame's implicit transaction undoes, and what it keeps ----
+    { "B6 [SET critical x3, SET non-critical, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public"), C("SET DateStyle TO 'German'"), C("SET enable_seqscan TO off"), C(EXT_ERROR) }, SHOWS } },
+    { "same-values backend: B6 [SET critical x3, SET non-critical, error]", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public"), C("SET DateStyle TO 'German'"), C("SET enable_seqscan TO off"), C(EXT_ERROR) }, SHOWS } },
+    { "B6 [SET a login option, error]", Backend::OTHER, 0, 0, { { C("SET extra_float_digits TO 1"), C(EXT_ERROR) }, SHOWS } },
+    { "B6 [SET client_encoding, error]", Backend::OTHER, 0, 0, { { C("SET client_encoding TO 'LATIN1'"), C(EXT_ERROR) }, SHOWS } },
+    { "B6 [SET TimeZone twice, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET TimeZone TO 'America/New_York'"), C(EXT_ERROR) }, SHOWS } },
+    { "B6 [SET a, error, SET b]: b is skipped", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C(EXT_ERROR), C("SET search_path TO public") }, SHOWS } },
+    { "B6 [error, SET]: the SET never runs", Backend::OTHER, 0, 0, { { C(EXT_ERROR), C("SET TimeZone TO 'Europe/Paris'") }, SHOWS } },
+    { "B6 [SET, ok] then [error]: the committed SET stays", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SELECT 1") }, { C(EXT_ERROR) }, SHOWS } },
+    // The snapshot must not outlive its frame: a later transaction starts from the frame's outcome.
+    { "B6 [SET, ok], then BEGIN, SET, ROLLBACK", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SELECT 1") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
+    { "B6 [SET, error], then BEGIN, SET, ROLLBACK", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C(EXT_ERROR) }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
+    // ROLLBACK or COMMIT with no BEGIN ends the frame's implicit transaction (PostgreSQL warns).
+    { "B6 [SET, ROLLBACK] with no BEGIN undoes the SET", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("ROLLBACK") }, SHOWS } },
+    { "B6 [SET, COMMIT] with no BEGIN keeps the SET", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("COMMIT") }, SHOWS } },
+    { "B6 [SET a, ROLLBACK, SET b, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("ROLLBACK"), C("SET search_path TO public"), C(EXT_ERROR) }, SHOWS } },
+    // A BEGIN after the SET makes the SET part of the explicit transaction.
+    { "B6 [SET, BEGIN] then [error] then ROLLBACK", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("BEGIN") }, { C(EXT_ERROR) }, { C("ROLLBACK") }, SHOWS } },
+    { "B6 [SET, BEGIN] then COMMIT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("BEGIN") }, { C("COMMIT") }, SHOWS } },
+    { "B6 [BEGIN, SET a, COMMIT, SET b, error]", Backend::OTHER, 0, 0, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), C("COMMIT"), C("SET TimeZone TO 'America/New_York'"), C(EXT_ERROR) }, SHOWS } },
+    // Where the frame fails: at Parse, at Bind, or at its implicit commit (a deferred constraint, at Sync).
+    { "B6 [SET, Parse error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SELEC 1") }, SHOWS } },
+    { "B6 [SET, Bind error] (named portal)", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'"), PARSE("s_b6", "SELECT $1::int"), BINDV("p_b6", "s_b6", "abc"), EXECP("p_b6", 0) }, SHOWS } },
+    { "B6 [SET, deferred constraint fails at the frame's commit]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("INSERT INTO srt_du VALUES (1), (1)") }, SHOWS } },
+    // A frame the client splits with Flush is still one implicit transaction.
+    { "B6 [SET, Flush, error]", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'"), FLUSH(), C(EXT_ERROR) }, SHOWS } },
+    { "B6 [SET, Flush, error, Flush]: the error ends a Flush segment, Sync comes after", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'"), FLUSH(), C(EXT_ERROR), FLUSH() }, SHOWS } },
+    { "same-values backend: B6 [SET, Flush, error, Flush]", Backend::SAME, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'"), FLUSH(), C(EXT_ERROR), FLUSH() }, SHOWS } },
+    // A named SET prepared earlier, executed in a failing frame, then alone.
+    { "B6 named SET in a failing frame, then alone", Backend::OTHER, 0, -1, { { PARSE("s_b6set", "SET TimeZone TO 'Europe/Paris'") }, { EXEC("s_b6set"), C(EXT_ERROR) }, SH, { EXEC("s_b6set") }, SHOWS } },
+    // A reset form undone by the frame's error (not refused where the start values are the client's).
+    { "same-values backend: B6 [RESET, error]", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C(EXT_ERROR) }, SHOWS } },
+    // A refused frame is rolled back on the backend: a SET earlier in it is undone on both copies.
+    { "B6 [SET, RESET, reader] refused: the SET before the reset is undone", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SET search_path TO public"), C("RESET TimeZone"), C("SELECT 1") }, SHOWS } },
     { "B8 bogus TimeZone", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Bogus/Zone'") }, SHOWS } },
     { "B9 ROLLBACK restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
     { "B9 ROLLBACK TO restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },

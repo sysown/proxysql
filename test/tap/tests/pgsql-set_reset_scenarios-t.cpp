@@ -5,7 +5,8 @@
  * Data loss on the backend (B1), one SET per extended SET (B8), prepared transactions (B11),
  * refusals and the poisoned transaction after one (D2), pipelined frames in one write, PG 18
  * search_path reporting, a long pool-reset query and the hostgroup lock (D8), an extended RESET ALL whose
- * backend dies or whose session is locked (B4). The comment above
+ * backend dies or whose session is locked (B4), a frame a query rule fails after its SET and
+ * an error read before the client's Sync (B6). The comment above
  * each scenario names the task of the SET/RESET tracking plan that makes it pass.
  *
  * Every scenario runs in libpq and native backend mode, on a pool pinned to one backend
@@ -27,7 +28,9 @@ static const int B1_CHECKS = 3 * 2 * 2;
 static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 5 + 4
 	+ 2    // scenario_split_disagrees: SJIS after a switch from UTF8
 	+ 6    // scenario_reset_all_backend_death
-	+ 4;   // scenario_locked_reset_all (scenario_set_config_after_abort: SET_CONFIG_CHECKS)
+	+ 4    // scenario_locked_reset_all (scenario_set_config_after_abort: SET_CONFIG_CHECKS)
+	+ 4    // scenario_rule_error_after_set
+	+ 4;   // scenario_error_in_flush_segment
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -822,10 +825,15 @@ static const std::vector<Case>& set_config_cases() {
 		// Control: the same shape in a healthy session.
 		{ "set_config: healthy, [SELECT 1, set_config(search_path)]", Backend::OTHER, 0, 0,
 		  { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SELECT 1"), C("SELECT set_config('search_path', 'sc', false)") }, SHOWS } },
+		// B6: the frame's error undoes a set_config() in it, as it undoes a SET.
+		{ "set_config: B6 [set_config(search_path), error]", Backend::OTHER, 0, 0,
+		  { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SELECT set_config('search_path', 'sc', false)"), C(EXT_ERROR) }, SHOWS } },
+		{ "set_config: B6 [SET TimeZone, set_config(DateStyle), error]", Backend::OTHER, 0, 0,
+		  { { C("SET TimeZone TO 'Europe/Paris'"), C("SELECT set_config('DateStyle', 'German', false)"), C(EXT_ERROR) }, SHOWS } },
 	};
 	return v;
 }
-static const int SET_CONFIG_CHECKS = 9 * 2 * 2;   // cases x (extended, simple) x (frames, next client)
+static const int SET_CONFIG_CHECKS = 11 * 2 * 2;   // cases x (extended, simple) x (frames, next client)
 
 // A simple Query of more than one statement holding set_config() locks the session, in a failed transaction as
 // in a healthy one: ParserSQL cannot follow it. The backend is then authoritative: replies and SHOW values are
@@ -885,6 +893,108 @@ static void scenario_set_config_after_abort(Env& env) {
 	}
 	execAdmin(env.admin, "SET pgsql-set_parser_algorithm=" + saved);
 	execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+}
+
+// B6 when ProxySQL fails the frame itself: a query rule's error_msg refuses a statement after a SET in the same
+// frame. PostgreSQL rolls a frame's implicit transaction back when one of its statements fails, and ProxySQL
+// drops the backend that ran the SET (reset_extended_query_frame()). The client must end up as after
+// [SET, SELECT 1/0] on PostgreSQL: the SET undone, no ParameterStatus for it, and no snapshot left behind for a
+// later transaction (BEGIN, SET, ROLLBACK must come back to the values before the frame).
+static void scenario_rule_error_after_set(Env& env) {
+	const std::string marker = "srt_b6_rule_blocked";
+	const std::string rule_id = "9661";
+	if (!execAdmin(env.admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +
+	        rule_id + ",1,'" + marker + "','blocked by rule',1)") ||
+	    !execAdmin(env.admin, "LOAD PGSQL QUERY RULES TO RUNTIME")) {
+		skip(4, "cannot add the query rule");
+		return;
+	}
+	const std::vector<Frame> tail = { { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS };
+	for (const bool same : { false, true }) {
+		const char* label = same ? "same-values backend" : "other start values";
+		std::string why;
+		bool good = false;
+		try {
+			auto r = connect_to(false, LOGIN_OPTS);
+			std::vector<Reply> ref;
+			ref.push_back(run_frame(*r, { C("SET TimeZone TO 'Europe/Paris'"), C(EXT_ERROR) }, 1));
+			for (size_t i = 0; i < tail.size(); i++) ref.push_back(run_frame(*r, tail[i], (int)i + 2));
+			if (!env.open_backend_as(same ? LOGIN_OPTS : OTHER_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			std::vector<Reply> px;
+			px.push_back(run_frame(*p, { C("SET TimeZone TO 'Europe/Paris'"), C("SELECT '" + marker + "'") }, 1));
+			for (size_t i = 0; i < tail.size(); i++) px.push_back(run_frame(*p, tail[i], (int)i + 2));
+			const Reply& blocked = px[0];
+			// 42501: the rule's error_msg (handler_WCD_SS_MCQ_qpo_error_msg()), not a backend error.
+			const bool blocked_ok = blocked.first_error == "42501" && blocked.status == 'I' && compared_params(blocked).empty();
+			const std::string d = diff(std::vector<Reply>(ref.begin() + 1, ref.end()), std::vector<Reply>(px.begin() + 1, px.end()));
+			good = blocked_ok && d.empty();
+			why = "blocked frame <" + fmt(blocked) + ">" + (d.empty() ? "" : ", then " + d);
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		ok(good, "%s | B6 a query rule fails the frame after its SET, %s: the SET is undone", MODE, label);
+		if (!good) diag("    %s", why.c_str());
+		const std::string lwhy = next_client_diff();
+		ok(lwhy.empty(), "%s | B6 a query rule fails the frame after its SET, %s: the next client sees its own values", MODE, label);
+		if (!lwhy.empty()) diag("    %s", lwhy.c_str());
+	}
+	execAdmin(env.admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + rule_id);
+	execAdmin(env.admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+}
+
+// B6 with the error in a Flush segment: the client sends [SET, error, Flush] and reads the error before it
+// sends Sync. PostgreSQL's frame is not over until the Sync, and the SET must still be undone. In libpq backend
+// mode the error is handled after the connection has left pipeline mode, and the tracker resolves the frame's
+// snapshot there. In native mode the error goes to reset_extended_query_frame(), and the snapshot is resolved
+// at the Sync's ReadyForQuery. Everything is compared with the same sequence sent straight to PostgreSQL: the
+// segment, the Sync's reply and the values after it.
+static void scenario_error_in_flush_segment(Env& env) {
+	auto run = [](PgConnection& c) {
+		std::vector<Reply> out;
+		c.beginBuffering();
+		c.prepareStatement("srt_b6f_set", "SET TimeZone TO 'Europe/Paris'", false);
+		c.bindStatement("srt_b6f_set", "", {});
+		c.executePortal("", 0, false);
+		c.prepareStatement("srt_b6f_err", EXT_ERROR, false);
+		c.bindStatement("srt_b6f_err", "", {});
+		c.executePortal("", 0, false);
+		c.sendFlush();
+		c.endBuffering();
+		Reply seg;
+		for (char type = 0; type != 'E';) {
+			std::vector<uint8_t> buf;
+			c.readMessage(type, buf);
+			add_message(seg, type, buf);
+			if (type == 'Z') throw PgException("ReadyForQuery before the error: <" + fmt(seg) + ">");
+		}
+		out.push_back(seg);
+		c.sendSync();
+		out.push_back(read_reply(c, 1));
+		out.push_back(run_frame(c, SHOWS, 3));
+		return out;
+	};
+	for (const bool same : { false, true }) {
+		const char* label = same ? "same-values backend" : "other start values";
+		std::string why;
+		bool good = false;
+		try {
+			auto r = connect_to(false, LOGIN_OPTS);
+			const std::vector<Reply> ref = run(*r);
+			if (!env.open_backend_as(same ? LOGIN_OPTS : OTHER_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			const std::vector<Reply> px = run(*p);
+			why = diff(ref, px);
+			good = why.empty();
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		ok(good, "%s | B6 [SET, error, Flush], Sync after the error is read, %s: as on PostgreSQL", MODE, label);
+		if (!good) diag("    %s", why.c_str());
+		const std::string lwhy = next_client_diff();
+		ok(lwhy.empty(), "%s | B6 [SET, error, Flush], Sync after the error is read, %s: the next client sees its own values", MODE, label);
+		if (!lwhy.empty()) diag("    %s", lwhy.c_str());
+	}
 }
 
 int main(int, char**) {
@@ -952,6 +1062,8 @@ int main(int, char**) {
 		scenario_reset_all_backend_death(env);
 		scenario_locked_reset_all(env);
 		scenario_set_config_after_abort(env);
+		scenario_rule_error_after_set(env);
+		scenario_error_in_flush_segment(env);
 	}
 
 	backend_exec("DROP TABLE IF EXISTS srt_b1");
