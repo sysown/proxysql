@@ -481,10 +481,13 @@ static size_t skip_comment(std::string_view s, size_t i) {
 }
 
 // A savepoint name as PostgreSQL resolves it: quoted is exact (a doubled quote is one), unquoted folds
-// to lowercase. Then names compare exactly.
-// shortcut: no U&"..." escapes and no NAMEDATALEN (63-byte) cut; both need PostgreSQL's own rules.
+// to lowercase, then both are cut to NAMEDATALEN-1 bytes. Then names compare exactly.
+// shortcut: U&"..." escapes are not decoded and the cut assumes UTF-8; decode them, and cut in the
+// database encoding, if a client is seen using such names.
 static std::string savepoint_name(std::string_view tok) {
 	std::string name;
+	// U&"..." without escapes is the quoted name.
+	if (tok.size() > 2 && (tok[0] | 0x20) == 'u' && tok[1] == '&' && tok[2] == '"') tok.remove_prefix(2);
 	if (tok.empty() == false && tok[0] == '"') {
 		tok.remove_prefix(1);
 		if (tok.empty() == false && tok.back() == '"') tok.remove_suffix(1);
@@ -495,6 +498,12 @@ static std::string savepoint_name(std::string_view tok) {
 	} else {
 		name.assign(tok);
 		for (char& c : name) if (c >= 'A' && c <= 'Z') c += 32;
+	}
+	// PostgreSQL's truncate_identifier(): 63 bytes, never inside a character.
+	if (name.size() > 63) {
+		size_t n = 63;
+		while (n > 0 && (static_cast<unsigned char>(name[n]) & 0xC0) == 0x80) n--;
+		name.resize(n);
 	}
 	return name;
 }
@@ -528,7 +537,8 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
 
         if (!in_quote && (c == '"' || c == '\'')) {
             // If we hit a quote at the start, this isn't a transaction command
-            return cmd;
+            if (end == start) return cmd;
+            break; // SAVEPOINT"a": the quote ends the word
         }
 
         if (fast_isspace(c) || c == ';') {
@@ -619,9 +629,14 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
 
         const char next = i + 1 < input.size() ? input[i + 1] : 0;
         if (c == '"' || c == '\'') {
+            // The quote ends the word before it (TO"a"), except U&, which belongs to the quoted name.
+            const bool u_amp = c == '"' && i - start == 2 && (input[start] | 0x20) == 'u' && input[start + 1] == '&';
+            if (u_amp == false) {
+                if (start < i) tokens.emplace_back(input.substr(start, i - start));
+                start = i;
+            }
             in_quote = true;
             quote_char = c;
-            start = i;
         }
         else if ((c == '/' && next == '*') || (c == '-' && next == '-')) {
             // The statement's own text can hold comments anywhere.

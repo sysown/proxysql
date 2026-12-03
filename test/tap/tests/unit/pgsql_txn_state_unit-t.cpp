@@ -876,6 +876,25 @@ static void test_parser_savepoint_name_forms() {
 		"parser: savepoint names: doubled quote, SAVEPOINT as the name, quoted keyword, statement end, comments");
 }
 
+// A quote with no space before it, U&"..." and names over 63 bytes, as PostgreSQL reads them.
+static void test_parser_savepoint_name_edges() {
+	PgSQL_TxnCmdParser parser;
+	const TxnCmd sp = parser.parse("SAVEPOINT\"A\"");
+	ok(sp.type == TxnCmd::Type::SAVEPOINT && sp.savepoint == "A", "parser: SAVEPOINT\"A\" is savepoint A");
+	const TxnCmd rt = parser.parse("ROLLBACK TO\"A\"");
+	ok(rt.type == TxnCmd::Type::ROLLBACK_TO && rt.savepoint == "A", "parser: ROLLBACK TO\"A\" is ROLLBACK TO A, not ROLLBACK");
+	const TxnCmd rl = parser.parse("RELEASE SAVEPOINT\"A\"");
+	ok(rl.type == TxnCmd::Type::RELEASE && rl.savepoint == "A", "parser: RELEASE SAVEPOINT\"A\" releases A");
+	ok(parser.parse("SAVEPOINT U&\"Ab\"").savepoint == "Ab" && parser.parse("ROLLBACK TO u&\"Ab\"").savepoint == "Ab",
+		"parser: U&\"Ab\" with no escape is the quoted name Ab");
+	const std::string l63(63, 'x');
+	ok(parser.parse("SAVEPOINT " + l63 + "1").savepoint == l63 && parser.parse("SAVEPOINT \"" + l63 + "2\"").savepoint == l63,
+		"parser: a name over 63 bytes is cut to 63, quoted or not");
+	// 62 ASCII bytes, then a 2-byte character across the cut: the whole character goes.
+	ok(parser.parse("SAVEPOINT " + std::string(62, 'x') + "\xC3\xA9z").savepoint == std::string(62, 'x'),
+		"parser: the 63-byte cut never splits a UTF-8 character");
+}
+
 // a at UTC, a again at New York: the newest a is used, and kept, until RELEASE drops it.
 static void test_savepoint_duplicate_names_newest_wins() {
 	PgSQL_Session* sess = create_test_session();
@@ -1224,7 +1243,7 @@ static void test_parser_raw_text_reads_as_digest() {
 }
 
 int main() {
-	plan(168 + n_raw_path + n_digest_path);
+	plan(174 + n_raw_path + n_digest_path);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -1279,6 +1298,7 @@ int main() {
 	test_second_abort_changes_nothing();            // 1
 	test_prepare_named_transaction_is_not_commit(); // 1
 	test_parser_savepoint_name_forms();             // 1
+	test_parser_savepoint_name_edges();             // 6
 	test_savepoint_duplicate_names_newest_wins();   // 3
 	test_savepoint_rollback_to_keeps_savepoint();   // 2
 	test_savepoint_release_drops_later();           // 2
@@ -1286,11 +1306,11 @@ int main() {
 	test_savepoint_unquoted_name_folds();           // 2
 	test_savepoint_names_from_raw_text();           // 2
 	test_abort_after_rollback_to_restores_savepoint(); // 4
-	// State manager subtotal: 109
+	// State manager subtotal: 115
 
 	// --- Processlist query truncation (5 tests) ---
 	test_current_query_short_truncation_limits();   // 5
-	// Grand total: 54 + 109 + 5 = 168
+	// Grand total: 54 + 115 + 5 = 174
 
 	test_parser_raw_text_reads_as_digest();         // n_raw_path + n_digest_path
 
