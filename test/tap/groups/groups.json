@@ -335,6 +335,7 @@
   "pgsql-verifier_pool_rotation-t" : [ "legacy-g4","mysql-auto_increment_delay_multiplex=0-g4","mysql-multiplexing=false-g4","mysql-query_digests=0-g4","mysql-query_digests_keep_comment=1-g4" ],
   "pgsql-watchdog_test-t" : [ "legacy-g4","mysql-auto_increment_delay_multiplex=0-g4","mysql-multiplexing=false-g4","mysql-query_digests=0-g4","mysql-query_digests_keep_comment=1-g4" ],
   "pgsql_backend_unit_suite-t" : [ "unit-tests-g1" ],
+  "pgsql-writev_direct-t" : [ "legacy-g1" ],
   "pgsql_digest_bounds_unit-t" : [ "unit-tests-g1" ],
   "pgsql_query_cache_allocation_unit-t" : [ "unit-tests-g1" ],
   "pgsql_query_logging_autodump-t" : [ "legacy-g6","mysql-auto_increment_delay_multiplex=0-g1","mysql-multiplexing=false-g1","mysql-query_digests=0-g1","mysql-query_digests_keep_comment=1-g1" ],
