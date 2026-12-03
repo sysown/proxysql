@@ -40,6 +40,11 @@ static const std::vector<Case> CASES = {
     { "savepoint: RESET rolled back to savepoint", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone") }, SH, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     { "savepoint: RESET kept after RELEASE", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone") }, { C("RELEASE a") }, { C("COMMIT") }, SHOWS } },
     { "aborted txn: RESET gets 25P02", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SELECT 1/(random()*0)::int") }, { C("RESET TimeZone") }, { C("ROLLBACK") }, SHOWS } },
+    // ---- B4: a RESET ALL the backend never runs (aborted txn, or skipped after an error) must change nothing ----
+    { "aborted txn: RESET ALL gets 25P02", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET enable_seqscan TO off") }, { C("BEGIN") }, { C(EXT_ERROR) }, { C("RESET ALL") }, { C("ROLLBACK") }, SHOWS } },
+    { "same-values backend: aborted txn: RESET ALL gets 25P02", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET enable_seqscan TO off") }, { C("BEGIN") }, { C(EXT_ERROR) }, { C("RESET ALL") }, { C("ROLLBACK") }, SHOWS } },
+    { "aborted txn: RESET ALL gets 25P02, ROLLBACK TO restores the savepoint's values", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C(EXT_ERROR) }, { C("RESET ALL") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
+    { "earlier statement fails, RESET ALL later in the frame is skipped", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET enable_seqscan TO off") }, { C(EXT_ERROR), C("RESET ALL") }, SHOWS } },
     { "named portal: Describe and re-Execute later in txn", Backend::OTHER, 0, 0, { { C("BEGIN") }, { CP("c1", "RESET TimeZone", 0) }, { DESCP("c1") }, { EXECP("c1", 0) }, { C("ROLLBACK") }, SHOWS } },
     { "named portal: Close and rebind later in txn", Backend::OTHER, 0, 0, { { C("BEGIN") }, { CP("c1", "RESET TimeZone", 0) }, { CLOSEP("c1"), CP("c1", "SELECT 1", 0) }, { C("COMMIT") }, SHOWS } },
     { "suspended unnamed portal + named RESET", Backend::OTHER, 2, 2, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), CP("", "SELECT g::text FROM generate_series(1,5) g", 2) }, { CP("c1", "RESET TimeZone", 0) }, { EXECP("", 2) }, { C("COMMIT") }, SHOWS } },
@@ -383,6 +388,11 @@ static const std::vector<Case> CASES = {
     { "unset loop: savepoint, ROLLBACK TO restores", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SAVEPOINT a") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SELECT 1") }, { C("ROLLBACK TO a") }, { C("SELECT 1") }, { C("COMMIT") }, SHOWS } },
     { "unset loop: RESET ALL with non-critical and critical changes", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off") }, { C("SET enable_hashjoin TO off") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET ALL") }, { C("SELECT 1") }, SHOWS } },
     { "unset loop: in txn, error, then ROLLBACK", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C(EXT_ERROR) }, { C("ROLLBACK") }, SHOWS } },
+    // ---- unset loop with RESET ALL: every non-critical setting the backend holds is unset, enable_hashjoin too ----
+    { "unset loop: RESET ALL with non-critical and critical changes, same-values backend", Backend::SAME, 0, 0, { { C("SET enable_seqscan TO off") }, { C("SET enable_hashjoin TO off") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET ALL") }, { C("SELECT 1") }, { C("SHOW enable_hashjoin") }, SHOWS } },
+    { "unset loop: SETs and RESET ALL in one frame", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off"), C("SET enable_hashjoin TO off"), C("RESET ALL") }, { C("SELECT 1") }, { C("SHOW enable_hashjoin") }, SHOWS } },
+    { "unset loop: RESET ALL in txn, ROLLBACK restores the earlier SETs", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off"), C("SET enable_hashjoin TO off"), C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET ALL") }, { C("SELECT 1") }, { C("ROLLBACK") }, { C("SELECT 1") }, { C("SHOW enable_hashjoin") }, SHOWS } },
+    { "unset loop: RESET ALL in txn, COMMIT keeps it", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off"), C("SET enable_hashjoin TO off"), C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET ALL") }, { C("SELECT 1") }, { C("COMMIT") }, { C("SELECT 1") }, { C("SHOW enable_hashjoin") }, SHOWS } },
 };
 
 // Extended DISCARD PLANS: ProxySQL answers with CommandComplete tag "DISCARD", PostgreSQL with

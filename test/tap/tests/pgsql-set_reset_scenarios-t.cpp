@@ -4,7 +4,8 @@
  *
  * Data loss on the backend (B1), one SET per extended SET (B8), prepared transactions (B11),
  * refusals and the poisoned transaction after one (D2), pipelined frames in one write, PG 18
- * search_path reporting, a long pool-reset query and the hostgroup lock (D8). The comment above
+ * search_path reporting, a long pool-reset query and the hostgroup lock (D8), an extended RESET ALL whose
+ * backend dies or whose session is locked (B4). The comment above
  * each scenario names the task of the SET/RESET tracking plan that makes it pass.
  *
  * Every scenario runs in libpq and native backend mode, on a pool pinned to one backend
@@ -24,7 +25,9 @@ static const char* MODE = "";
 // Assertions per backend mode.
 static const int B1_CHECKS = 3 * 2 * 2;
 static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1 + 2 + 4 + 5 + 4
-	+ 2;   // scenario_split_disagrees: SJIS after a switch from UTF8
+	+ 2    // scenario_split_disagrees: SJIS after a switch from UTF8
+	+ 6    // scenario_reset_all_backend_death
+	+ 4;   // scenario_locked_reset_all
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -582,6 +585,207 @@ static void scenario_npgsql_reset_no_lock(Env& env) {
 	if (hg != -1 || tz != "UTC") diag("    locked_on_hostgroup %d, TimeZone '%s': %s", hg, tz.c_str(), why.c_str());
 }
 
+// Leak check: the next client on the one pooled backend sees its own login values. "" when it does.
+static std::string next_client_diff() {
+	try {
+		auto p2 = connect_to(true, LOGIN_OPTS);
+		const Reply a = run_frame(*p2, SHOWS, 1);
+		auto r = connect_to(false, LOGIN_OPTS);
+		return diff({ run_frame(*r, SHOWS, 1) }, { a });
+	} catch (const std::exception& e) {
+		return std::string("next client: ") + e.what();
+	}
+}
+
+// Whether the client was told a start value of the OTHER backend.
+static bool reports_start_value(const Reply& r) {
+	for (const auto& prm : r.params)
+		if ((prm.first == "TimeZone" && prm.second == "Asia/Tokyo") || (prm.first == "search_path" && norm(prm.second) == "sa"))
+			return true;
+	return false;
+}
+
+// B4 (D2 + D5): the backend dies after the frame's RESET ALL ran. Outside a transaction ProxySQL ends the
+// client's session, as PostgreSQL's FATAL does: either when the error reaches a statement (no retry with
+// unsynced work held), or when the held backend breaks while the client is idle (PgSQL_Thread, "broken idle
+// connection"). Inside one, pgsql-preserve_client_on_broken_backend_in_tx (default on) keeps the client: the
+// transaction is poisoned, and its ROLLBACK must leave the values of BEGIN, as on PostgreSQL.
+// The client of the two self-terminating cases logs in without extra_float_digits: it is never a startup
+// option, so after RESET ALL the backend would hold the server default and the strict rule would refuse the
+// statement after it. Without it the copies stay equal on a backend opened with the client's values.
+static void scenario_reset_all_backend_death(Env& env) {
+	std::string opts = LOGIN_OPTS;
+	opts.erase(opts.find(" -c extra_float_digits=3"));
+	const Frame kill_after_reset = { C("RESET ALL"), C("SELECT pg_terminate_backend(pg_backend_pid())") };
+	auto report = [](bool good, const char* label, const std::string& why) {
+		ok(good, "%s | B4 backend dies (%s)", MODE, label);
+		if (!good) diag("    %s", why.c_str());
+		const std::string lwhy = next_client_diff();
+		ok(lwhy.empty(), "%s | B4 backend dies (%s): the next client sees its own values", MODE, label);
+		if (!lwhy.empty()) diag("    %s", lwhy.c_str());
+	};
+	{
+		const char* label = "in a transaction, by the statement after RESET ALL: poisoned, ROLLBACK gives the values of BEGIN";
+		std::string why, told = "(none)", tracked = "?";
+		bool good = false;
+		try {
+			if (!env.open_backend_as(opts)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, opts);
+			std::vector<Reply> rs;
+			rs.push_back(run_frame(*p, { C("SET TimeZone TO 'Europe/Paris'") }, 1));
+			rs.push_back(run_frame(*p, { C("BEGIN") }, 2));
+			p->beginBuffering();
+			emit_frame(*p, kill_after_reset, 3);
+			p->endBuffering();
+			rs.push_back(read_quiet(*p, 1500));
+			rs.push_back(run_frame(*p, { Q("ROLLBACK") }, 4));
+			const Reply sh = run_frame(*p, SH, 5);
+			const Reply& died = rs[2];
+			const Reply& rb = rs[3];
+			// The last TimeZone the client was told must be the one it has.
+			for (const auto& r : rs)
+				for (const auto& prm : r.params)
+					if (prm.first == "TimeZone") told = prm.second;
+			json j;
+			if (internal_session(*p, j, why) && j["client"]["conn"].contains("TimeZone")) tracked = j["client"]["conn"]["TimeZone"];
+			// 0A000 would be the strict rule: then the backend never died.
+			good = !died.first_error.empty() && died.first_error != "0A000" && died.status == 'E' && rb.status == 'I' &&
+				shows_values(sh) == std::vector<std::string>{ "Europe/Paris" } && told == "Europe/Paris" && tracked == "Europe/Paris";
+			why += "died <" + fmt(died) + ">, ROLLBACK <" + fmt(rb) + ">, SHOW <" + fmt(sh) + ">, last told TimeZone '" + told +
+				"', tracked '" + tracked + "'";
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		report(good, label, why);
+	}
+	{
+		const char* label = "outside a transaction, by the statement after RESET ALL: the client loses its connection";
+		std::string why;
+		bool closed = false;
+		try {
+			if (!env.open_backend_as(opts)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, opts);
+			const Reply set = run_frame(*p, { C("SET TimeZone TO 'Europe/Paris'") }, 1);
+			if (!set.first_error.empty()) throw PgException("SET: " + fmt(set));
+			try {
+				p->beginBuffering();
+				emit_frame(*p, kill_after_reset, 2);
+				p->endBuffering();
+				why = "frame <" + fmt(read_quiet(*p, 1500)) + ">";
+				why += ", then SHOW <" + fmt(run_frame(*p, SH, 3)) + ">";
+			} catch (const std::exception& e) {
+				closed = true;
+			}
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		report(closed, label, why);
+	}
+	{
+		const char* label = "between RESET ALL + Flush and Sync, killed from outside: the client loses its connection";
+		std::string why, before_kill = "?";
+		bool good = false;
+		try {
+			if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			const Reply set = run_frame(*p, { C("SET TimeZone TO 'Europe/Paris'") }, 1);
+			if (!set.first_error.empty()) throw PgException("SET: " + fmt(set));
+			// Schema-qualified: ProxySQL answers a query that starts with "SELECT pg_backend_pid()" itself.
+			const std::vector<std::string> pid = shows_values(run_frame(*p, { C("SELECT pg_catalog.pg_backend_pid()") }, 2));
+			if (pid.size() != 1) throw PgException("no backend pid");
+			p->beginBuffering();
+			p->prepareStatement("srt_bd", "RESET ALL", false);
+			p->bindStatement("srt_bd", "", {});
+			p->executePortal("", 0, false);
+			p->sendFlush();
+			p->endBuffering();
+			Reply seg;
+			for (char type = 0; type != 'C';) {
+				std::vector<uint8_t> buf;
+				p->readMessage(type, buf);
+				add_message(seg, type, buf);
+				if (type == 'E' || type == 'Z') throw PgException("RESET ALL segment: <" + fmt(seg) + ">");
+			}
+			// The frame must still be open there: the RESET ALL ran in its implicit transaction. The state is
+			// 'active', not 'idle in transaction': PostgreSQL goes idle only when it sends ReadyForQuery.
+			before_kill = backend_scalar("SELECT state || ', in a transaction: ' || (xact_start IS NOT NULL) "
+			                             "FROM pg_stat_activity WHERE pid = " + pid[0], "(gone)");
+			if (!backend_exec("SELECT pg_terminate_backend(" + pid[0] + ")")) throw PgException("cannot kill the backend");
+			for (int i = 0; i < 50 && backend_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = " + pid[0], "?") != "0"; i++)
+				usleep(100 * 1000);
+			Reply after;
+			bool closed = false;
+			try {
+				p->sendSync();
+				after = read_quiet(*p, 1500);
+				after = run_frame(*p, SH, 3);
+			} catch (const std::exception& e) {
+				closed = true;
+			}
+			// Before the connection went, the client must not have been told the backend's start values.
+			good = before_kill == "active, in a transaction: true" && closed && !reports_start_value(seg) && !reports_start_value(after);
+			why += "backend before the kill '" + before_kill + "', closed " + (closed ? "yes" : "no") + ", segment <" + fmt(seg) +
+				">, after the kill <" + fmt(after) + ">";
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		report(good, label, why);
+	}
+}
+
+// B4 in a locked session: SET work_mem locks the hostgroup, and nothing syncs the backend after that.
+// - other start values: an extended RESET ALL would leave the backend at them, so it is refused (0A000)
+//   and changes nothing.
+// - the client's own start values: it runs, and every reply has PostgreSQL's messages.
+// ParameterStatus is not compared: in libpq backend mode a locked session relays none (the SET is not tracked
+// there, so D7 has nothing to report). That predates this change; locked sessions are deferred (spec section 4).
+static void scenario_locked_reset_all(Env& env) {
+	auto msgs_diff = [](const std::vector<Reply>& ref, const std::vector<Reply>& px) -> std::string {
+		for (size_t i = 0; i < ref.size() || i < px.size(); i++)
+			if (i >= ref.size() || i >= px.size() || ref[i].msgs != px[i].msgs)
+				return "frame " + std::to_string(i + 1) + ": REF <" + (i < ref.size() ? fmt(ref[i]) : "(missing)") +
+				       "> / PROXY <" + (i < px.size() ? fmt(px[i]) : "(missing)") + ">";
+		return "";
+	};
+	const std::vector<Frame> frames = {
+		{ C("SET work_mem TO '1MB'") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET ALL") },
+		{ C("SHOW TimeZone"), C("SHOW work_mem") },
+	};
+	for (const bool same : { false, true }) {
+		const char* label = same ? "same-values backend: runs as on PostgreSQL" : "other start values: refused, nothing changes";
+		int hg = -2;
+		std::string why;
+		bool good = false;
+		try {
+			if (!env.open_backend_as(same ? LOGIN_OPTS : OTHER_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			std::vector<Reply> px, ref;
+			px.push_back(run_frame(*p, frames[0], 1));
+			hg = locked_on_hostgroup(*p, why);
+			for (size_t i = 1; i < frames.size(); i++) px.push_back(run_frame(*p, frames[i], (int)i + 1));
+			auto r = connect_to(false, LOGIN_OPTS);
+			for (size_t i = 0; i < frames.size(); i++) ref.push_back(run_frame(*r, frames[i], (int)i + 1));
+			if (same) {
+				const std::string d = msgs_diff(ref, px);
+				why += " " + d;
+				good = hg >= 0 && d.empty();
+			} else {
+				const std::string d = msgs_diff({ ref[0], ref[1] }, { px[0], px[1] });
+				good = hg >= 0 && d.empty() && px[2].first_error == "0A000" && px[2].status == 'I' &&
+					compared_params(px[2]).empty() && shows_values(px[3]) == std::vector<std::string>{ "Europe/Paris", "1MB" };
+				why += " " + d + " refused frame <" + fmt(px[2]) + ">, SHOW <" + fmt(px[3]) + ">";
+			}
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		ok(good, "%s | B4 locked session, extended RESET ALL, %s", MODE, label);
+		if (!good) diag("    locked_on_hostgroup %d:%s", hg, why.c_str());
+		const std::string lwhy = next_client_diff();
+		ok(lwhy.empty(), "%s | B4 locked session, extended RESET ALL, %s: the next client sees its own values", MODE, label);
+		if (!lwhy.empty()) diag("    %s", lwhy.c_str());
+	}
+}
+
 int main(int, char**) {
 	plan(CHECKS_PER_MODE * 2);
 	if (cl.getEnv()) return exit_status();
@@ -644,6 +848,8 @@ int main(int, char**) {
 		scenario_atomic_body(env);
 		scenario_npgsql_reset_no_lock(env);
 		scenario_flush_segment_then_sync(env);
+		scenario_reset_all_backend_death(env);
+		scenario_locked_reset_all(env);
 	}
 
 	backend_exec("DROP TABLE IF EXISTS srt_b1");
