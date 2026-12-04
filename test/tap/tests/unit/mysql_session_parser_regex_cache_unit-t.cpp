@@ -11,6 +11,7 @@
 // Count constructions while still calling the real RE2 constructor. This
 // catches recompilation without depending on benchmark timing.
 static thread_local unsigned int regex_constructions = 0;
+static constexpr unsigned int patterns_per_worker = 5; // Two for SET TRANSACTION and three for USE.
 
 #define RE2_OPTIONS_CTOR "_ZN3re23RE2C1ERKNS_11StringPieceERKNS0_7OptionsE"
 extern "C" void real_re2(re2::RE2*, const re2::StringPiece&, const re2::RE2::Options&)
@@ -69,7 +70,7 @@ int main() {
 			bool matched = parse_session_commands(false) && parse_session_commands(true);
 #ifdef __linux__
 			const unsigned int warmed = regex_constructions;
-			warms_own_cache[worker] = warmed > cold;
+			warms_own_cache[worker] = warmed - cold == patterns_per_worker;
 #endif
 			for (int i = 0; i < 100; ++i) {
 				matched = parse_session_commands((worker + i) % 2 != 0) && matched;
@@ -88,7 +89,7 @@ int main() {
 		"SET TRANSACTION and USE return the expected results across workers");
 #ifdef __linux__
 	ok(std::all_of(warms_own_cache.begin(), warms_own_cache.end(), [](bool warmed) { return warmed; }),
-		"Each worker initializes its own RE2 patterns");
+		"Each worker initializes all %u RE2 patterns", patterns_per_worker);
 	const auto count = std::accumulate(new_regexes.begin(), new_regexes.end(), 0U);
 	ok(count == 0, "Workers compile no RE2 patterns after warm-up (observed %u)", count);
 #else
