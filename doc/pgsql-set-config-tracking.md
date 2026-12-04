@@ -50,9 +50,13 @@ SELECT pg_catalog.set_config('search_path', 'app, public', 'off'); -- quoted boo
 
 Over the simple protocol ProxySQL answers the call itself: one text column (`set_config`, or
 the alias), whose value is the value ProxySQL recorded, then ParameterStatus when a reported
-setting changed. Over the extended protocol it records the value, sends the ParameterStatus,
-and forwards the statement; PostgreSQL builds the row. Inside a transaction the change is
-undone by `ROLLBACK` and `ROLLBACK TO SAVEPOINT`, as for `SET`.
+setting changed. Over the extended protocol it forwards the statement, and PostgreSQL builds
+the row. The value is recorded only when the backend accepts the call: a call the backend
+refuses changes nothing, and an error later in the same frame undoes it, as PostgreSQL does.
+The ParameterStatus is the backend's own in native backend mode; in libpq backend mode
+ProxySQL writes it before the frame's ReadyForQuery. Both work as for an extended `SET`
+(see `pgsql-set-reset-tracking.md`). Inside a transaction the change is undone by `ROLLBACK`
+and `ROLLBACK TO SAVEPOINT`, as for `SET`.
 
 ## What locks the session on its hostgroup
 
@@ -108,4 +112,4 @@ and a Boolean literal remain tracked; explicitly qualified `pg_catalog.set_confi
 
 Over the extended protocol a NULL value is not tracked and is refused with 0A000. Simple-protocol
 NULL records the client's connect-time value when one exists; otherwise it locks and forwards the call. `SET ... TO DEFAULT` and `RESET` over
-the extended protocol behave as before.
+the extended protocol are forwarded and tracked: see `pgsql-set-reset-tracking.md`.
