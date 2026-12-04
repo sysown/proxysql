@@ -29,10 +29,11 @@
  *   A legacy EOF client also checks the metadata status of two results larger
  *   than mysql-threshold_resultset_size before an OUT parameter result.
  *
- *   Connection reuse: with one backend connection allowed in the hostgroup, two
- *   clients with CLIENT_PS_MULTI_RESULTS execute the CALL in turns on the same
- *   backend connection (ConnOK does not grow), then a client without it is
- *   served without the OUT parameter result set, then the first clients again.
+ *   Connection reuse: for each backend EOF setting, with one backend connection
+ *   allowed in the hostgroup, two clients with CLIENT_PS_MULTI_RESULTS execute
+ *   the CALL in turns on the same backend connection (ConnOK does not grow).
+ *   Then a client without it is served without the OUT parameter result set,
+ *   followed by the first clients again.
  *
  *   Query cache: under a query rule with cache_ttl, three executes of a prepared
  *   CALL with an OUT parameter return three different values (the response of a
@@ -372,7 +373,8 @@ int main() {
 	}
 
 	const size_t matrix = backends.size() * 2 * client_modes.size() * calls.size();
-	const size_t reuse = backends.size() * 7;
+	const size_t reuse_checks = 7;
+	const size_t reuse = backends.size() * 2 * (1 + reuse_checks);
 #ifdef LIBMYSQL_HELPER8
 	const size_t streaming = 0;
 #else
@@ -442,90 +444,103 @@ int main() {
 			}
 		}
 
-		// Reuse: one backend connection for the hostgroup.
-		const int hg = HG_BASE + (int)(bi * 4) + 2;
-		run(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=" + std::to_string(hg));
-		run(admin, "INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, comment) VALUES (" +
-			std::to_string(hg) + ", '" + b.host + "', " + std::to_string(b.port) + ", 1, 'reg_test_6758')");
-		run(admin, "LOAD MYSQL SERVERS TO RUNTIME");
-		const std::string conn_ok_sql = "SELECT IFNULL(SUM(ConnOK),0) FROM stats_mysql_connection_pool WHERE hostgroup=" +
-			std::to_string(hg);
-		Call call = calls[0];
-		std::string sql = call.sql;
-		sql.insert(4, " /* ;hostgroup=" + std::to_string(hg) + " */");
-		call.sql = sql.c_str();
-		ClientMode with_ps = client_modes[0];
-		ClientMode without_ps = client_modes[0];
+		// Each mode starts with a fresh hostgroup limited to one backend connection.
+		for (const bool server_deprecate_eof : {true, false}) {
+			const int hg = HG_BASE + (int)(bi * 4) + (server_deprecate_eof ? 2 : 3);
+			const std::string backend_mode = b.version + (server_deprecate_eof ? " backend DEPRECATE_EOF" : " backend EOF");
+			const bool configured = run(admin, std::string("SET mysql-enable_server_deprecate_eof='") +
+				(server_deprecate_eof ? "true" : "false") + "'") &&
+				run(admin, "LOAD MYSQL VARIABLES TO RUNTIME") &&
+				run(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=" + std::to_string(hg)) &&
+				run(admin, "INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, comment) VALUES (" +
+					std::to_string(hg) + ", '" + b.host + "', " + std::to_string(b.port) + ", 1, 'reg_test_6758')") &&
+				run(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+			ok(configured, "%s reuse: configure hostgroup %d", backend_mode.c_str(), hg);
+			if (!configured) {
+				skip(reuse_checks, "reuse hostgroup setup failed");
+				continue;
+			}
+			// Let the worker threads pick up the new variable value.
+			usleep(500 * 1000);
+			const std::string conn_ok_sql = "SELECT IFNULL(SUM(ConnOK),0) FROM stats_mysql_connection_pool WHERE hostgroup=" +
+				std::to_string(hg);
+			Call call = calls[0];
+			std::string sql = call.sql;
+			sql.insert(4, " /* ;hostgroup=" + std::to_string(hg) + " */");
+			call.sql = sql.c_str();
+			ClientMode with_ps = client_modes[0];
+			ClientMode without_ps = client_modes[0];
 #ifndef LIBMYSQL_HELPER8
-		without_ps = client_modes[1];
+			without_ps = client_modes[1];
 #endif
-		MYSQL* direct_ps = connect_to(b.host.c_str(), b.port, cl.username, cl.password, with_ps);
-		MYSQL* direct_no_ps = connect_to(b.host.c_str(), b.port, cl.username, cl.password, without_ps);
-		const auto expected_ps = direct_ps ? describe_call(direct_ps, call) : std::vector<std::string> {"<no backend>"};
-		const auto expected_no_ps = direct_no_ps ? describe_call(direct_no_ps, call) : std::vector<std::string> {"<no backend>"};
-		if (direct_ps) mysql_close(direct_ps);
-		if (direct_no_ps) mysql_close(direct_no_ps);
-		MYSQL* a = connect_to(cl.host, cl.port, cl.username, cl.password, with_ps);
-		MYSQL* c = connect_to(cl.host, cl.port, cl.username, cl.password, with_ps);
-		bool same = true;
-		std::string last;
-		for (int i = 0; i < 6 && a && c; i++) {
-			const auto got = describe_call(i % 2 ? c : a, call);
-			same = same && got == expected_ps;
-			last = join(got);
-		}
-		const std::string conn_ok_1 = scalar(admin, conn_ok_sql);
-		ok(same && a && c, "%s reuse: two clients with CLIENT_PS_MULTI_RESULTS in turns: %s", b.version.c_str(), last.c_str());
-		ok(conn_ok_1 == "1", "%s reuse: one backend connection served them (ConnOK %s)", b.version.c_str(), conn_ok_1.c_str());
+			MYSQL* direct_ps = connect_to(b.host.c_str(), b.port, cl.username, cl.password, with_ps);
+			MYSQL* direct_no_ps = connect_to(b.host.c_str(), b.port, cl.username, cl.password, without_ps);
+			const auto expected_ps = direct_ps ? describe_call(direct_ps, call) : std::vector<std::string> {"<no backend>"};
+			const auto expected_no_ps = direct_no_ps ? describe_call(direct_no_ps, call) : std::vector<std::string> {"<no backend>"};
+			if (direct_ps) mysql_close(direct_ps);
+			if (direct_no_ps) mysql_close(direct_no_ps);
+			MYSQL* a = connect_to(cl.host, cl.port, cl.username, cl.password, with_ps);
+			MYSQL* c = connect_to(cl.host, cl.port, cl.username, cl.password, with_ps);
+			bool same = true;
+			std::string last;
+			for (int i = 0; i < 6 && a && c; i++) {
+				const auto got = describe_call(i % 2 ? c : a, call);
+				same = same && got == expected_ps;
+				last = join(got);
+			}
+			const std::string conn_ok_1 = scalar(admin, conn_ok_sql);
+			ok(same && a && c, "%s reuse: two clients with CLIENT_PS_MULTI_RESULTS in turns: %s", backend_mode.c_str(), last.c_str());
+			ok(conn_ok_1 == "1", "%s reuse: one backend connection served them (ConnOK %s)", backend_mode.c_str(), conn_ok_1.c_str());
 #ifndef LIBMYSQL_HELPER8
-		MYSQL* n = connect_to(cl.host, cl.port, cl.username, cl.password, without_ps);
-		const auto got_no_ps = n ? describe_call(n, call) : std::vector<std::string> {"<no proxy>"};
-		ok(got_no_ps == expected_no_ps, "%s reuse: a client without CLIENT_PS_MULTI_RESULTS gets no OUT parameter "
-			"result set: %s", b.version.c_str(), join(got_no_ps).c_str());
-		if (n) mysql_close(n);
+			MYSQL* n = connect_to(cl.host, cl.port, cl.username, cl.password, without_ps);
+			const auto got_no_ps = n ? describe_call(n, call) : std::vector<std::string> {"<no proxy>"};
+			ok(got_no_ps == expected_no_ps, "%s reuse: a client without CLIENT_PS_MULTI_RESULTS gets no OUT parameter "
+				"result set: %s", backend_mode.c_str(), join(got_no_ps).c_str());
+			if (n) mysql_close(n);
 #else
-		ok(expected_ps.size() == 2, "%s reuse: the backend returns the OUT parameter result set and the OK (%s)",
-			b.version.c_str(), join(expected_ps).c_str());
+			ok(expected_ps.size() == 2, "%s reuse: the backend returns the OUT parameter result set and the OK (%s)",
+				backend_mode.c_str(), join(expected_ps).c_str());
 #endif
-		same = true;
-		for (int i = 0; i < 4 && a && c; i++) {
-			const auto got = describe_call(i % 2 ? c : a, call);
-			same = same && got == expected_ps;
-			last = join(got);
-		}
-		ok(same && a && c, "%s reuse: the clients with CLIENT_PS_MULTI_RESULTS again: %s", b.version.c_str(), last.c_str());
-		const std::string text = a ? scalar(a, "SELECT /* ;hostgroup=" + std::to_string(hg) + " */ 6758") : "";
-		ok(text == "6758", "%s reuse: a text query follows on the same client ('%s')", b.version.c_str(), text.c_str());
+			same = true;
+			for (int i = 0; i < 4 && a && c; i++) {
+				const auto got = describe_call(i % 2 ? c : a, call);
+				same = same && got == expected_ps;
+				last = join(got);
+			}
+			ok(same && a && c, "%s reuse: the clients with CLIENT_PS_MULTI_RESULTS again: %s", backend_mode.c_str(), last.c_str());
+			const std::string text = a ? scalar(a, "SELECT /* ;hostgroup=" + std::to_string(hg) + " */ 6758") : "";
+			ok(text == "6758", "%s reuse: a text query follows on the same client ('%s')", backend_mode.c_str(), text.c_str());
 
-		// A query rule with cache_ttl matching the CALL: the result sets of a prepared
-		// CALL are never cached, so every execute returns the next counter value.
-		const bool rule_loaded = run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=67580") &&
-			run(admin, "INSERT INTO mysql_query_rules (rule_id, active, match_pattern, destination_hostgroup, cache_ttl, apply) "
-				"VALUES (67580, 1, 'reg_6758\\.out_counter', " + std::to_string(hg) + ", 60000, 1)") &&
+			// A query rule with cache_ttl matching the CALL: the result sets of a prepared
+			// CALL are never cached, so every execute returns the next counter value.
+			const bool rule_loaded = run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=67580") &&
+				run(admin, "INSERT INTO mysql_query_rules (rule_id, active, match_pattern, destination_hostgroup, cache_ttl, apply) "
+					"VALUES (67580, 1, 'reg_6758\\.out_counter', " + std::to_string(hg) + ", 60000, 1)") &&
+				run(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
+			ok(rule_loaded, "%s install the cache_ttl rule before executing the prepared CALL", backend_mode.c_str());
+			const Call counter = {"cached", "CALL reg_6758.out_counter(?)", nullptr};
+			std::vector<std::string> counted;
+			bool shaped = a != nullptr;
+			for (int i = 0; i < 3 && a && rule_loaded; i++) {
+				const auto got = describe_call(a, counter);
+				const std::string first = got.empty() ? "" : got[0];
+				const size_t pos = first.find("rows=[");
+				shaped = shaped && got.size() == 2 && pos != std::string::npos && got[1].compare(0, 3, "OK ") == 0;
+				counted.push_back(pos == std::string::npos ? join(got) : first.substr(pos));
+			}
+			run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=67580");
 			run(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
-		ok(rule_loaded, "%s install the cache_ttl rule before executing the prepared CALL", b.version.c_str());
-		const Call counter = {"cached", "CALL reg_6758.out_counter(?)", nullptr};
-		std::vector<std::string> counted;
-		bool shaped = a != nullptr;
-		for (int i = 0; i < 3 && a && rule_loaded; i++) {
-			const auto got = describe_call(a, counter);
-			const std::string first = got.empty() ? "" : got[0];
-			const size_t pos = first.find("rows=[");
-			shaped = shaped && got.size() == 2 && pos != std::string::npos && got[1].compare(0, 3, "OK ") == 0;
-			counted.push_back(pos == std::string::npos ? join(got) : first.substr(pos));
+			if (rule_loaded) {
+				ok(shaped && counted.size() == 3 && counted[0] != counted[1] && counted[1] != counted[2],
+					"%s a prepared CALL under a cache_ttl rule returns fresh OUT parameters: %s / %s / %s", backend_mode.c_str(),
+					counted.size() > 0 ? counted[0].c_str() : "", counted.size() > 1 ? counted[1].c_str() : "",
+					counted.size() > 2 ? counted[2].c_str() : "");
+			} else {
+				skip(1, "cache_ttl rule setup failed");
+			}
+			if (a) mysql_close(a);
+			if (c) mysql_close(c);
 		}
-		run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=67580");
-		run(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
-		if (rule_loaded) {
-			ok(shaped && counted.size() == 3 && counted[0] != counted[1] && counted[1] != counted[2],
-				"%s a prepared CALL under a cache_ttl rule returns fresh OUT parameters: %s / %s / %s", b.version.c_str(),
-				counted.size() > 0 ? counted[0].c_str() : "", counted.size() > 1 ? counted[1].c_str() : "",
-				counted.size() > 2 ? counted[2].c_str() : "");
-		} else {
-			skip(1, "cache_ttl rule setup failed");
-		}
-		if (a) mysql_close(a);
-		if (c) mysql_close(c);
 	}
 
 	run(admin, "SET mysql-enable_server_deprecate_eof='" + saved_deprecate_eof + "'");
