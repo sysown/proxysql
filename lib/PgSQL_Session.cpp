@@ -10932,7 +10932,6 @@ static int reported_setting_idx(const char* name) {
 void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 	const int idx = reported_setting_idx(name);
 	if (idx < 0 || value == nullptr) return;
-	reported_known[idx] = true;
 	reported_hash[idx] = SpookyHash::Hash32(value, strlen(value), 10);
 }
 
@@ -10969,7 +10968,7 @@ bool PgSQL_Session::relay_backend_parameter_status(const unsigned char* payload,
 	if (idx < 0) return true;
 	if (frame_reset_mask & (1ULL << idx)) return false;
 	const char* value = name + name_len + 1;
-	note_reported_setting(name, std::string(value, strnlen(value, len - name_len - 1)).c_str());
+	reported_hash[idx] = SpookyHash::Hash32(value, strnlen(value, len - name_len - 1), 10);
 	return true;
 }
 
@@ -11018,7 +11017,7 @@ std::vector<std::pair<std::string, std::string>> PgSQL_Session::changed_settings
 	std::vector<std::pair<std::string, std::string>> changed;
 	const PgSQL_Connection* c = client_myds->myconn;
 	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
-		if ((mask & (1ULL << idx)) == 0 || reported_known[idx] == false || c->var_hash[idx] == reported_hash[idx] ||
+		if ((mask & (1ULL << idx)) == 0 || reported_hash[idx] == 0 || c->var_hash[idx] == reported_hash[idx] ||
 			c->variables[idx].value == nullptr || !IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx])) continue;
 		const char* name = pgsql_tracked_variables[idx].set_variable_name;
 		if (backend && backend->get_pg_parameter_status(name) == nullptr) continue;

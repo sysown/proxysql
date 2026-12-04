@@ -768,9 +768,8 @@ public:
 	// After a reset that left the copies different, the rest of the frame may only carry another reset
 	// form, a Close, a Flush or its Sync: whether the message being sent is one (D2's strict rule).
 	bool extq_may_follow_reset();
-	// The last value the client was told for each reported setting, by a ParameterStatus ProxySQL
-	// forwarded or wrote, at login included: whether it was told one, and the value's hash (as var_hash is).
-	bool reported_known[PGSQL_NAME_LAST_LOW_WM] = {};
+	// The hash (as var_hash is) of the last value the client was told for each reported setting, by a
+	// ParameterStatus ProxySQL forwarded or wrote, at login included; 0 when it was told none.
 	uint32_t reported_hash[PGSQL_NAME_LAST_LOW_WM] = {};
 	// The settings a reset covered in the current frame: the backend's ParameterStatus for them carries
 	// its start value, so it is dropped and ProxySQL reports the client copy at the frame's ReadyForQuery.
