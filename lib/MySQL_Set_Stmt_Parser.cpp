@@ -659,7 +659,8 @@ std::map<std::string,std::vector<std::string>> MySQL_Set_Stmt_Parser::parse2() {
 #ifdef DEBUG
 	proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 4, "Parsing query %s\n", query.c_str());
 #endif // DEBUG
-	static const re2::RE2 set_prefix("^\\s*SET\\s+", case_insensitive_options);
+	// Keep RE2's matching caches local to each worker.
+	static thread_local const re2::RE2 set_prefix("^\\s*SET\\s+", case_insensitive_options);
 	re2::RE2::Replace(&query, set_prefix, "");
 
 	std::map<std::string,std::vector<std::string>> result;
@@ -672,9 +673,9 @@ std::map<std::string,std::vector<std::string>> MySQL_Set_Stmt_Parser::parse2() {
 	// characteristic; further characteristics follow after a comma and share
 	// the scope (MySQL: SET [scope] TRANSACTION characteristic [, characteristic]).
 #define SET_TRX_CHARACTERISTIC "(?:(?:(ISOLATION\\s+LEVEL)\\s+(REPEATABLE\\s+READ|READ\\s+COMMITTED|READ\\s+UNCOMMITTED|SERIALIZABLE))|(?:(READ)\\s+(WRITE|ONLY)))"
-	static const re2::RE2 transaction(
+	static thread_local const re2::RE2 transaction(
 		"(|SESSION|LOCAL)\\s*TRANSACTION\\s+" SET_TRX_CHARACTERISTIC, case_insensitive_options);
-	static const re2::RE2 next_characteristic(
+	static thread_local const re2::RE2 next_characteristic(
 		"\\s*,\\s*" SET_TRX_CHARACTERISTIC, case_insensitive_options);
 #undef SET_TRX_CHARACTERISTIC
 	// "READ\n COMMITTED" -> "READ COMMITTED"
@@ -757,9 +758,9 @@ std::string MySQL_Set_Stmt_Parser::parse_USE_query(std::string& errmsg) {
 	proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 4, "Parsing query %s\n", query.c_str());
 #endif // DEBUG
 
-	static const re2::RE2 leading_space("^\\s*", case_insensitive_options);
-	static const re2::RE2 use_prefix("^USE\\s*", case_insensitive_options);
-	static const re2::RE2 trailing_space("\\s*$", case_insensitive_options);
+	static thread_local const re2::RE2 leading_space("^\\s*", case_insensitive_options);
+	static thread_local const re2::RE2 use_prefix("^USE\\s*", case_insensitive_options);
+	static thread_local const re2::RE2 trailing_space("\\s*$", case_insensitive_options);
 
 	std::string dbname = remove_comments(query);
 	size_t pos = dbname.find_last_not_of(" ;");

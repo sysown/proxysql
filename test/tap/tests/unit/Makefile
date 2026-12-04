@@ -702,6 +702,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	parsersql_in_values_digest_unit-t \
 	query_digest_parser_parity_unit-t \
 	mysql_set_parser_jdbc_unit-t \
+	mysql_session_parser_regex_cache_unit-t \
 	mysql_client_packet_size_unit-t \
 	mysql_set_transaction_characteristics_unit-t \
 	pgsql_query_processor_unit-t pgsql_parser_command_type_unit-t \
@@ -877,6 +878,7 @@ endif
 
 ifeq ($(UNAME_S),Linux)
 restapi_tls_config_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=listen -Wl,--wrap=lstat -Wl,--wrap=fstatat
+mysql_session_parser_regex_cache_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=_ZN3re23RE2C1ESt17basic_string_viewIcSt11char_traitsIcEERKNS0_7OptionsE
 ifneq ($(PROXYSQL31),1)
 parsersql_v30_flow_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=mysql_query_digest_and_first_comment -Wl,--wrap=pgsql_query_digest_and_first_comment -Wl,--wrap=_Z28parsersql_command_type_mysqlPKci -Wl,--wrap=_Z28parsersql_command_type_pgsqlPKci
 endif
@@ -1520,7 +1522,7 @@ STATIC_LIBPROXYSQL_TESTS := genai_thread_unit-t pgsql_result_flush_allocation_un
 	gtid_local_cache_unit-t parsersql_v30_flow_unit-t \
 	aws_iam_connection_secret_unit-t aws_iam_session_state_unit-t \
 	aws_iam_pool_unit-t aws_iam_failure_unit-t aws_iam_kill_helper_unit-t
-STATIC_LIBPROXYSQL_TESTS += worker_scheduler_cost_unit-t restapi_tls_config_unit-t
+STATIC_LIBPROXYSQL_TESTS += worker_scheduler_cost_unit-t restapi_tls_config_unit-t mysql_session_parser_regex_cache_unit-t
 $(STATIC_LIBPROXYSQL_TESTS): WHOLE_LIBPROXYSQL := \
 	-Wl,--whole-archive $(LIBPROXYSQLAR_FULL) -Wl,--no-whole-archive
 
