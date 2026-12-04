@@ -10688,8 +10688,9 @@ static bool multi_stmt_word_in(std::string_view w, std::initializer_list<const c
 	return false;
 }
 
-// The first keyword of a statement that may be transaction control. SQL PREPARE is among them: the
-// tracker ignores it, and the single check refuses it after a reset like any other statement.
+// The first keyword of a statement that may be transaction control. PREPARE is among them: the tracker
+// reads PREPARE TRANSACTION as a COMMIT and ignores SQL PREPARE, and the single check refuses either
+// after a reset like any other statement.
 static bool multi_stmt_txn_keyword(std::string_view word) {
 	return multi_stmt_word_in(word, { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" });
 }

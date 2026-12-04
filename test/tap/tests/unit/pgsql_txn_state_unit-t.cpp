@@ -754,6 +754,37 @@ static void test_prepare_transaction_is_commit() {
 	destroy_test_session(sess);
 }
 
+// COMMIT PREPARED and ROLLBACK PREPARED finish a prepared transaction, not the session's: no setting changes.
+static void test_commit_rollback_prepared_ignored() {
+	PgSQL_TxnCmdParser parser;
+	ok(parser.parse("COMMIT PREPARED 'g1'").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("commit prepared ?").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("COMMIT PREPARED'g1'").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("ROLLBACK PREPARED 'g1'").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("rollback prepared ?").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("ROLLBACK PREPARED'g1'").type == TxnCmd::Type::UNKNOWN &&
+		parser.parse("COMMIT").type == TxnCmd::Type::COMMIT &&
+		parser.parse("COMMIT;").type == TxnCmd::Type::COMMIT &&
+		parser.parse("COMMIT AND CHAIN").type == TxnCmd::Type::COMMIT &&
+		parser.parse("END TRANSACTION").type == TxnCmd::Type::COMMIT &&
+		parser.parse("ROLLBACK").type == TxnCmd::Type::ROLLBACK &&
+		parser.parse("ROLLBACK WORK").type == TxnCmd::Type::ROLLBACK,
+		"parser: COMMIT PREPARED and ROLLBACK PREPARED are not a COMMIT or ROLLBACK");
+
+	// [SET TimeZone TO 'Europe/Paris', ROLLBACK PREPARED 'g1'] Sync where PostgreSQL runs it: the frame commits the SET.
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "UTC");
+	mgr->begin_implicit();
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	const bool rp = mgr->handle_transaction("ROLLBACK PREPARED ?");
+	const bool cp = mgr->handle_transaction("COMMIT PREPARED ?");
+	ok(rp == false && cp == false && mgr->has_implicit() && both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"),
+		"statemgr: ROLLBACK PREPARED and COMMIT PREPARED leave the snapshot and Europe/Paris");
+
+	destroy_test_session(sess);
+}
+
 // PostgreSQL leaves the aborted state at a successful ROLLBACK TO: a COMMIT after it commits.
 static void test_rollback_to_clears_aborted() {
 	PgSQL_Session* sess = create_test_session();
@@ -1246,7 +1277,7 @@ static void test_parser_raw_text_reads_as_digest() {
 }
 
 int main() {
-	plan(175 + n_raw_path + n_digest_path);
+	plan(177 + n_raw_path + n_digest_path);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -1294,6 +1325,7 @@ int main() {
 	test_aborted_commit_and_chain_restores();       // 1
 	test_prepare_transaction_is_commit();           // 2
 	test_prepare_transaction_aborted_restores();    // 1
+	test_commit_rollback_prepared_ignored();        // 2
 	test_rollback_to_clears_aborted();              // 1
 	test_abort_restores_begin();                    // 2
 	test_abort_restores_savepoint();                // 3

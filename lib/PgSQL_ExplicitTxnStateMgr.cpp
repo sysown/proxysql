@@ -509,6 +509,14 @@ static std::string savepoint_name(std::string_view tok) {
 	return name;
 }
 
+// The word after pos, past whitespace; pos moves to its end. A quote or ';' ends the word.
+static std::string_view next_word(std::string_view input, size_t& pos) {
+    while (pos < input.size() && fast_isspace(input[pos])) pos++;
+    const size_t s = pos;
+    while (pos < input.size() && fast_isspace(input[pos]) == false && input[pos] != ';' && input[pos] != '\'') pos++;
+    return input.substr(s, pos - s);
+}
+
 bool PgSQL_TxnCmdParser::reads_as_digest(const char* text) noexcept {
     return strstr(text, "--") == nullptr && strstr(text, "/*") == nullptr && strpbrk(text, "'$") == nullptr;
 }
@@ -572,11 +580,8 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
         } else if (iequals(first_word, "prepare")) {
             // PREPARE TRANSACTION keeps the session's SETs as COMMIT does (a rollback if aborted).
             // Plain PREPARE creates a statement: only the next word is read.
-            size_t s = end;
-            while (s < input.size() && fast_isspace(input[s])) s++;
-            size_t e = s;
-            while (e < input.size() && fast_isspace(input[e]) == false && input[e] != ';' && input[e] != '\'') e++;
-            if (iequals(input.substr(s, e - s), "transaction")) {
+            size_t e = end;
+            if (iequals(next_word(input, e), "transaction")) {
                 // Only with a literal (a digest's '?') after it: else it is a statement named "transaction".
                 while (e < input.size() && fast_isspace(input[e])) e++;
                 if (e < input.size() && (input[e] == '\'' || input[e] == '?')) cmd.type = TxnCmd::COMMIT;
@@ -587,7 +592,9 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
         // ABORT is a synonym for ROLLBACK (including ABORT AND CHAIN = ROLLBACK AND CHAIN)
         cmd_type = TxnCmd::ROLLBACK;
     } else if (iequals(first_word, "commit") || iequals(first_word, "end")) {
-        cmd.type = TxnCmd::COMMIT;
+        // COMMIT PREPARED finishes a prepared transaction, not the session's: it changes no setting.
+        size_t e = end;
+        if (iequals(next_word(input, e), "prepared") == false) cmd.type = TxnCmd::COMMIT;
         return cmd;
     }
 
@@ -675,6 +682,8 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
 }
 
 TxnCmd PgSQL_TxnCmdParser::parse_rollback(size_t& pos) noexcept {
+    // ROLLBACK PREPARED finishes a prepared transaction, not the session's: it changes no setting.
+    if (pos < tokens.size() && iequals(tokens[pos], "prepared")) return TxnCmd{ TxnCmd::UNKNOWN };
     TxnCmd cmd{ TxnCmd::ROLLBACK };
     while (pos < tokens.size() && contains({ "work", "transaction" }, tokens[pos])) pos++;
 
