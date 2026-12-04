@@ -350,6 +350,7 @@ UNIT_TESTS := smoke_test-t query_cache_unit-t query_processor_unit-t \
 	backend_sync_unit-t \
 	mysql_encode_unit-t \
 	mysql_resolution_unit-t \
+	mysql_session_parser_regex_cache_unit-t \
 	pgsql_variables_validator_unit-t \
 	proxysql_utils_unit-t \
 	gen_utils_unit-t \
@@ -444,6 +445,10 @@ debug: $(UNIT_TESTS)
 ALLOW_MULTI_DEF :=
 ifneq ($(UNAME_S),Darwin)
 	ALLOW_MULTI_DEF := -Wl,--allow-multiple-definition
+endif
+
+ifeq ($(UNAME_S),Linux)
+mysql_session_parser_regex_cache_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=_ZN3re23RE2C1ERKNS_11StringPieceERKNS0_7OptionsE
 endif
 
 # Standalone header-only tests: need tap.o + noise stubs, no libproxysql.a

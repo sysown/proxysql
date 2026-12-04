@@ -457,14 +457,15 @@ std::map<std::string,std::vector<std::string>> MySQL_Set_Stmt_Parser::parse2() {
 #ifdef DEBUG
 	proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 4, "Parsing query %s\n", query.c_str());
 #endif // DEBUG
-	static const re2::RE2 set_prefix("^\\s*SET\\s+", case_insensitive_options);
+	// Keep RE2's matching caches local to each worker.
+	static thread_local const re2::RE2 set_prefix("^\\s*SET\\s+", case_insensitive_options);
 	re2::RE2::Replace(&query, set_prefix, "");
 
 	std::map<std::string,std::vector<std::string>> result;
 
 	// Regex used:
 	// SET(?: +)(|SESSION +)TRANSACTION(?: +)(?:(?:(ISOLATION(?: +)LEVEL)(?: +)(REPEATABLE(?: +)READ|READ(?: +)COMMITTED|READ(?: +)UNCOMMITTED|SERIALIZABLE))|(?:(READ)(?: +)(WRITE|ONLY)))
-	static const re2::RE2 transaction(
+	static thread_local const re2::RE2 transaction(
 		"(|SESSION) *TRANSACTION(?: +)(?:(?:(ISOLATION(?: +)LEVEL)(?: +)(REPEATABLE(?: +)READ|READ(?: +)COMMITTED|READ(?: +)UNCOMMITTED|SERIALIZABLE))|(?:(READ)(?: +)(WRITE|ONLY)))",
 		case_insensitive_options);
 	std::string var;
@@ -523,9 +524,9 @@ std::string MySQL_Set_Stmt_Parser::parse_USE_query(std::string& errmsg) {
 	proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 4, "Parsing query %s\n", query.c_str());
 #endif // DEBUG
 
-	static const re2::RE2 leading_space("^\\s*", case_insensitive_options);
-	static const re2::RE2 use_prefix("^USE\\s*", case_insensitive_options);
-	static const re2::RE2 trailing_space("\\s*$", case_insensitive_options);
+	static thread_local const re2::RE2 leading_space("^\\s*", case_insensitive_options);
+	static thread_local const re2::RE2 use_prefix("^USE\\s*", case_insensitive_options);
+	static thread_local const re2::RE2 trailing_space("\\s*$", case_insensitive_options);
 
 	std::string dbname = remove_comments(query);
 	size_t pos = dbname.find_last_not_of(" ;");
