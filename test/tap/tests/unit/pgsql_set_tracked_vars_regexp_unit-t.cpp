@@ -131,7 +131,7 @@ static void test_classify_reset_form() {
 		bool all = false;
 		int idx = -1;
 		const bool r = pgsql_classify_reset_form(c.text, all, idx);
-		ok(r && all == c.all && (c.all || idx == c.idx),
+		ok(r && all == c.all && idx == c.idx,
 		   "reset form: '%s' (got %d, all=%d, idx=%d)", c.text, r, all, idx);
 	}
 	for (const char* t : not_reset_forms) {

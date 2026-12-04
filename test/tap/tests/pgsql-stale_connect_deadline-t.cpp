@@ -275,6 +275,9 @@ int main(int, char**) {
         cleanup_and_bail(guard, "cannot flush the backend pool");
 
     // ---- session A: poison exactly one pooled connection -------------------
+    // Its backend's PID, to see that session B gets this connection and not a new one. pg_catalog.: ProxySQL
+    // answers a plain SELECT pg_backend_pid() itself.
+    std::string a_pid;
     {
         auto a = openClient();
         if (!a || PQstatus(a.get()) != CONNECTION_OK)
@@ -288,6 +291,9 @@ int main(int, char**) {
                   + std::to_string(RESET_STATEMENT_TIMEOUT_MS) + "', false)");
         if (!poisoned)
             cleanup_and_bail(guard, "session A: could not poison the connection");
+        a_pid = scalar(a.get(), "SELECT pg_catalog.pg_backend_pid()");
+        if (a_pid.empty())
+            cleanup_and_bail(guard, "session A: could not read its backend PID");
         // The disconnect returns the connection to the pool still carrying the
         // variable, the temp table and the timeout.
     }
@@ -342,17 +348,32 @@ int main(int, char**) {
     auto b = openClient();
     if (!b || PQstatus(b.get()) != CONNECTION_OK)
         cleanup_and_bail(guard, "session B: client connection failed");
-    std::string b1_sqlstate, b1_msg;
-    const bool b1_ok = runClientQuery(b.get(), "SELECT 'B1'", b1_sqlstate, b1_msg);
-    const std::string b1_bytea = b1_ok ? scalar(b.get(), "SELECT current_setting('bytea_output')") : "";
-    diag("session B, first query: ok=%d sqlstate=%s error='%s' bytea_output='%s'",
-         (int)b1_ok, b1_sqlstate.c_str(), b1_msg.c_str(), b1_bytea.c_str());
+    // The pickup query reads what the pickup left itself: any other query before query 2 would clear a
+    // deadline left armed, and query 2 would then test nothing.
+    std::string b1_sqlstate, b1_msg, b1_bytea, b1_pid;
+    bool b1_ok = false;
+    {
+        PGresult* r = PQexec(b.get(), "SELECT current_setting('bytea_output'), pg_catalog.pg_backend_pid()");
+        b1_ok = PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1;
+        const char* st = PQresultErrorField(r, PG_DIAG_SQLSTATE);
+        b1_sqlstate = st ? st : "";
+        b1_msg = trimmed(PQresultErrorMessage(r));
+        if (b1_ok) {
+            b1_bytea = PQgetvalue(r, 0, 0);
+            b1_pid = PQgetvalue(r, 0, 1);
+        }
+        PQclear(r);
+    }
+    diag("session B, first query: ok=%d sqlstate=%s error='%s' bytea_output='%s' backend pid=%s (session A's %s)",
+         (int)b1_ok, b1_sqlstate.c_str(), b1_msg.c_str(), b1_bytea.c_str(), b1_pid.c_str(), a_pid.c_str());
     ok(b1_ok && b1_bytea == "hex",
        "session B's first query succeeds: bytea_output was unset with SET TO DEFAULT, not by a reset blocked on the catalog lock");
 
-    // Nothing failed, so the connection must be pooled again, not destroyed.
+    // Nothing failed, so session B ran on session A's connection, and it must be pooled again, not destroyed.
+    // A replacement would also show bytea_output 'hex' and one free connection: the PID tells them apart.
     const int pooled = poolFreeWithin(admin.get(), BACKEND_HG, 1, 10);
-    ok(pooled == 1, "the connection was kept and pooled after the unset (ConnFree=%d)", pooled);
+    ok(pooled == 1 && b1_pid == a_pid, "session A's connection was kept and pooled after the unset (ConnFree=%d, pid %s, session A's %s)",
+       pooled, b1_pid.c_str(), a_pid.c_str());
 
     // The lock has done its job; the backend is fully healthy from here on.
     execOk(helper.get(), "COMMIT");

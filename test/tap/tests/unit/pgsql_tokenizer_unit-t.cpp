@@ -36,6 +36,7 @@
 
 #include <cerrno>
 #include <chrono>
+#include <ctime>
 #include <csignal>
 #include <cstring>
 #include <cstdlib>
@@ -1404,10 +1405,11 @@ static void test_scan_later_linear() {
 			const bool done = run_time_limited([unit, whole]() {
 				std::string q = "SELECT 1";
 				while (q.size() < ((size_t)1 << 20)) q += unit;
-				const auto t0 = std::chrono::steady_clock::now();
+				// CPU time: a child the scheduler pauses is not slow. The alarm still stops a hung one.
+				const std::clock_t c0 = std::clock();
 				const bool flagged = whole ? later_set_reset(q.c_str()) : (pgsql_text_find_words(q.c_str()) & PGSQL_SCAN_SET_RESET) != 0;
-				const std::chrono::duration<double> s = std::chrono::steady_clock::now() - t0;
-				return std::to_string(s.count()) + " s" + (flagged ? ", flagged" : "");
+				const double s = double(std::clock() - c0) / CLOCKS_PER_SEC;
+				return std::to_string(s) + " s CPU" + (flagged ? ", flagged" : "");
 			}, out);
 			ok(done && strtod(out.c_str(), NULL) < 1.0 && (!whole || out.find("flagged") == std::string::npos),
 				"later SET/RESET: 1 MB of '%s' takes linear time in %s, no later statement (%s)", unit,

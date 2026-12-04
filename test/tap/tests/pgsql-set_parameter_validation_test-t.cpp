@@ -814,12 +814,17 @@ static void test_quoted_default_is_a_value() {
             shown = showValue(conn.get(), c.show);
             if (shown != c.expected) err = "SHOW " + c.show + " is '" + shown + "', expected '" + c.expected + "'";
         }
-        const bool refused = pipelined_reset && !before.empty() && tail_sqlstate == "0A000";
-        const bool by_design = refused && shown == before;
+        // A failed SHOW is no value: two of them must not compare equal.
+        const bool refused = pipelined_reset && !before.empty() && before != "<no result>" && tail_sqlstate == "0A000";
+        // A refused frame rolled back, its SET too: the value is the one before it, not c.expected, which a SET
+        // wrongly kept would also print.
+        const bool pass = refused ? shown == before : err.empty();
+        const bool by_design = refused && pass;
+        if (refused && !pass) err = "refused (0A000), but SHOW " + c.show + " is '" + shown + "', not the value before the frame '" + before + "'";
         // The refusal drops the backend connection, and the new one gets the setup's quoted search_path raw.
         const bool quoted_after_refusal = refused && c.show == "search_path" && shown == "'" + before + "'";
         if (quoted_search_path || quoted_after_refusal) todo_start("a new backend connection gets the quoted search_path raw");
-        ok(err.empty() || by_design, "[%s] quoted DEFAULT: [%s] %s%s%s %s", g_mode.c_str(), c.options.c_str(), c.setup.c_str(),
+        ok(pass, "[%s] quoted DEFAULT: [%s] %s%s%s %s", g_mode.c_str(), c.options.c_str(), c.setup.c_str(),
             c.setup.empty() ? "" : "; ", c.set.c_str(), by_design ? "diverges from PostgreSQL by design (D2)" : err.c_str());
         if (quoted_search_path || quoted_after_refusal) todo_end();
     }

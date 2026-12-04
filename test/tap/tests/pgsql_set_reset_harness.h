@@ -329,11 +329,13 @@ inline bool native_only(const Case& k) {
 
 // search_path is left out of the ParameterStatus comparison: PG 18 reports it and PG 16/17 do
 // not, and ProxySQL may write one with the client's own value (accepted by the spec). It is checked
-// on its own instead (run_case).
+// on its own instead (run_case). Sorted: the protocol sets no order for the ParameterStatus of one
+// reply, and a client reads each one alone (ProxySQL writes restored settings in its own order).
 inline std::vector<std::pair<std::string, std::string>> compared_params(const Reply& r) {
 	std::vector<std::pair<std::string, std::string>> v;
 	for (const auto& p : r.params)
 		if (p.first != "search_path") v.push_back(p);
+	std::sort(v.begin(), v.end());
 	return v;
 }
 
@@ -797,7 +799,9 @@ inline void run_case(Env& env, const Case& k, const char* mode_name, const char*
 			}
 			// The client must never be told a start value; on compared frames S(search_path) must
 			// be the value PostgreSQL holds for this client after that frame.
+			// On the refused frame (rolled back) it may only be the value from before that frame.
 			const size_t compared = N > 0 ? (size_t)(N - 1) : px.size();
+			const std::string before_refused = N > 1 && (size_t)(N - 2) < ref_sp.size() ? ref_sp[N - 2] : LOGIN_SHOWS[1];
 			for (size_t i = 0; i < px.size(); i++)
 				for (const auto& prm : px[i].params) {
 					if (prm.first != "search_path") continue;
@@ -805,6 +809,19 @@ inline void run_case(Env& env, const Case& k, const char* mode_name, const char*
 						fail("frame " + std::to_string(i + 1) + ": S(search_path=sa) is the backend's start value");
 					else if (i < compared && i < ref_sp.size() && norm(prm.second) != norm(ref_sp[i]))
 						fail("frame " + std::to_string(i + 1) + ": S(search_path=" + prm.second + "), PostgreSQL has " + ref_sp[i]);
+					else if (N > 0 && i == (size_t)(N - 1) && norm(prm.second) != norm(before_refused))
+						fail("frame " + std::to_string(i + 1) + ": the refused frame reports S(search_path=" + prm.second +
+							"), the value before it is " + before_refused);
+				}
+			// Where PostgreSQL reports search_path (PG 18), ProxySQL must report it too, with the same value.
+			for (size_t i = 0; i < compared && i < ref.size() && i < px.size(); i++)
+				for (const auto& prm : ref[i].params) {
+					if (prm.first != "search_path") continue;
+					const bool reported = std::any_of(px[i].params.begin(), px[i].params.end(), [&](const auto& q) {
+						return q.first == "search_path" && norm(q.second) == norm(prm.second);
+					});
+					if (!reported)
+						fail("frame " + std::to_string(i + 1) + ": PostgreSQL reports S(search_path=" + prm.second + "), PROXY <" + fmt(px[i]) + ">");
 				}
 			for (const auto& e : extra)
 				for (const auto& prm : e.params)

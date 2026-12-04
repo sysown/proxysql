@@ -102,26 +102,36 @@ static long pool_queries(Env& env) {
 }
 
 static void scenario_b8_one_set(Env& env) {
-	long unchanged = -1, changed = -1;
+	// Per window: the statements the first frame sends, then those the SELECT 1 after it sends.
+	std::pair<long, long> control = { -1, -1 }, unchanged = { -1, -1 }, changed = { -1, -1 };
 	std::string why;
 	try {
 		if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
 		auto p = connect_to(true, LOGIN_OPTS);
 		run_frame(*p, { C("SELECT 1") }, 1);   // opens the backend and prepares SELECT 1 on it
-		auto cost = [&](const std::string& set, int n) {
-			const long before = pool_queries(env);
-			why += "[" + fmt(run_frame(*p, { C(set) }, n)) + "] ";
+		auto cost = [&](const std::string& first, int n) {
+			const long q0 = pool_queries(env);
+			why += "[" + fmt(run_frame(*p, { C(first) }, n)) + "] ";
+			const long q1 = pool_queries(env);
 			run_frame(*p, { C("SELECT 1") }, n + 1);
-			return pool_queries(env) - before;
+			return std::make_pair(q1 - q0, pool_queries(env) - q1);
 		};
-		unchanged = cost("SET TimeZone TO 'UTC'", 2);   // the login value: nothing to sync either way
-		changed = cost("SET TimeZone TO 'Europe/Paris'", 4);
+		// No SET: what the SELECT 1 costs. A SET frame itself costs more in native mode (one message at a
+		// time), so it is compared only with the other SET frame.
+		control = cost("SELECT 2", 2);
+		unchanged = cost("SET TimeZone TO 'UTC'", 4);   // the login value: nothing to sync either way
+		changed = cost("SET TimeZone TO 'Europe/Paris'", 6);
 	} catch (const std::exception& e) {
 		why += std::string(" exception: ") + e.what();
 	}
-	ok(unchanged > 0 && changed == unchanged, "%s | B8 one SET reaches the backend per extended SET", MODE);
-	diag("    statements sent: SET to the same value + SELECT 1 = %ld, SET to a new value + SELECT 1 = %ld%s%s", unchanged, changed,
-		unchanged > 0 && changed == unchanged ? "" : ": ", unchanged > 0 && changed == unchanged ? "" : why.c_str());
+	// A sync SET deferred to the next statement raises the SELECT 1 after the SET above the control's, even when
+	// it is sent in both SET windows alike.
+	const bool good = control.second > 0 && unchanged.second == control.second && changed.second == control.second &&
+		unchanged.first > 0 && changed.first == unchanged.first;
+	ok(good, "%s | B8 one SET reaches the backend per extended SET", MODE);
+	diag("    statements sent (frame, then SELECT 1): SELECT 2 %ld+%ld, SET to the same value %ld+%ld, SET to a new value %ld+%ld%s%s",
+		control.first, control.second, unchanged.first, unchanged.second, changed.first, changed.second,
+		good ? "" : ": ", good ? "" : why.c_str());
 }
 
 // Task 5 (B11): only if max_prepared_transactions > 0 (skip otherwise); gid 'srt_b11'; ROLLBACK PREPARED at the end.
@@ -133,25 +143,33 @@ static void scenario_b11_enabled(Env& env) {
 	}
 	backend_exec("ROLLBACK PREPARED 'srt_b11'");  // a leftover from an earlier run, if any
 	std::string show_tz_after_prepare = "?", show_tz_after_commit_prepared = "?", trace;
+	Reply prepare, commit_prepared;
 	try {
 		if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
 		auto p = connect_to(true, LOGIN_OPTS);
 		const std::vector<Frame> frames = { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") },
 			{ C("SET TimeZone TO 'America/New_York'") }, { C("PREPARE TRANSACTION 'srt_b11'") } };
 		int n = 1;
-		for (const auto& f : frames) trace += "[" + fmt(run_frame(*p, f, n++)) + "] ";
+		for (const auto& f : frames) {
+			prepare = run_frame(*p, f, n++);   // the last frame's reply is the PREPARE TRANSACTION's
+			trace += "[" + fmt(prepare) + "] ";
+		}
 		auto v = shows_values(run_frame(*p, SH, n++));
 		if (v.size() == 1) show_tz_after_prepare = v[0];
-		trace += "[" + fmt(run_frame(*p, { C("COMMIT PREPARED 'srt_b11'") }, n++)) + "] ";
+		commit_prepared = run_frame(*p, { C("COMMIT PREPARED 'srt_b11'") }, n++);
+		trace += "[" + fmt(commit_prepared) + "] ";
 		v = shows_values(run_frame(*p, SH, n++));
 		if (v.size() == 1) show_tz_after_commit_prepared = v[0];
 	} catch (const std::exception& e) {
 		trace += std::string("exception: ") + e.what();
 	}
 	backend_exec("ROLLBACK PREPARED 'srt_b11'");
-	ok(show_tz_after_prepare == "America/New_York", "%s | B11 PREPARE TRANSACTION outside an aborted txn keeps the SET", MODE);
-	ok(show_tz_after_commit_prepared == "America/New_York", "%s | B11 COMMIT PREPARED changes no setting", MODE);
-	if (show_tz_after_prepare != "America/New_York" || show_tz_after_commit_prepared != "America/New_York")
+	// The SHOW after COMMIT PREPARED prints the same value whether it succeeded or not: its reply is checked too.
+	const bool prepared = prepare.first_error.empty() && tag_of(prepare) == "PREPARE TRANSACTION";
+	const bool committed = commit_prepared.first_error.empty() && tag_of(commit_prepared) == "COMMIT PREPARED";
+	ok(prepared && show_tz_after_prepare == "America/New_York", "%s | B11 PREPARE TRANSACTION outside an aborted txn keeps the SET", MODE);
+	ok(committed && show_tz_after_commit_prepared == "America/New_York", "%s | B11 COMMIT PREPARED changes no setting", MODE);
+	if (!prepared || !committed || show_tz_after_prepare != "America/New_York" || show_tz_after_commit_prepared != "America/New_York")
 		diag("    after PREPARE '%s', after COMMIT PREPARED '%s': %s", show_tz_after_prepare.c_str(),
 		     show_tz_after_commit_prepared.c_str(), trace.c_str());
 }
@@ -269,8 +287,13 @@ static void scenario_pg18_search_path(Env& env) {
 		for (const Frame& f : std::vector<Frame>{ { C("SET search_path TO public") }, { C("RESET search_path") }, SHOWS }) {
 			const Reply r = run_frame(*p, f, n++);
 			trace += "[" + fmt(r) + "] ";
+			// A failed SET or RESET reports nothing either: it would pass without testing anything.
+			if (!r.first_error.empty()) no_start_value_reported = false;
 			for (const auto& prm : r.params)
 				if (prm.first == "search_path" && norm(prm.second) == "sa") no_start_value_reported = false;
+			if (&f != &SHOWS) continue;
+			const auto v = shows_values(r);
+			if (v.size() != 8 || norm(v[1]) != norm(LOGIN_SHOWS[1])) no_start_value_reported = false;
 		}
 	} catch (const std::exception& e) {
 		no_start_value_reported = false;
@@ -601,20 +624,23 @@ static void scenario_flush_segment_then_sync(Env& env) {
 static void scenario_npgsql_reset_no_lock(Env& env) {
 	int hg = -2;
 	std::string tz = "?", why;
+	Reply batch;
 	try {
 		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
 		auto p = connect_to(true, LOGIN_OPTS);
 		run_frame(*p, { Q("SET TimeZone TO 'Europe/Paris'") }, 1);
-		why = fmt(run_frame(*p, { Q("SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;"
-		                            "SELECT pg_advisory_unlock_all();DISCARD SEQUENCES;DISCARD TEMP") }, 2));
+		batch = run_frame(*p, { Q("SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;"
+		                          "SELECT pg_advisory_unlock_all();DISCARD SEQUENCES;DISCARD TEMP") }, 2);
+		why = fmt(batch);
 		const auto v = shows_values(run_frame(*p, { Q("SHOW TimeZone") }, 3));
 		if (v.size() == 1) tz = v[0];
 		hg = locked_on_hostgroup(*p, why);
 	} catch (const std::exception& e) {
 		why += std::string(" exception: ") + e.what();
 	}
-	ok(hg == -1 && tz == "UTC", "%s | Npgsql reset (SET SESSION AUTHORIZATION DEFAULT;RESET ALL;...) does not lock", MODE);
-	if (hg != -1 || tz != "UTC") diag("    locked_on_hostgroup %d, TimeZone '%s': %s", hg, tz.c_str(), why.c_str());
+	const bool good = batch.first_error.empty() && batch.status == 'I' && hg == -1 && tz == "UTC";
+	ok(good, "%s | Npgsql reset (SET SESSION AUTHORIZATION DEFAULT;RESET ALL;...) does not lock", MODE);
+	if (!good) diag("    locked_on_hostgroup %d, TimeZone '%s': %s", hg, tz.c_str(), why.c_str());
 }
 
 // Leak check: the next client on the one pooled backend sees its own login values. "" when it does.

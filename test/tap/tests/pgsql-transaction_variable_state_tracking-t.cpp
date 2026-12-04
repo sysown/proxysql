@@ -2946,8 +2946,10 @@ int main(int argc, char** argv) {
                 if (status == PGRES_TUPLES_OK) {
                     select_ok++;
                     diag("SELECT 1 returned: %s", PQgetvalue(res, 0, 0));
-                } else if (status == PGRES_COMMAND_OK) {
+                } else if (status == PGRES_COMMAND_OK && strcmp(PQcmdStatus(res), "RESET") == 0) {
                     reset_ok++;
+                } else if (status == PGRES_COMMAND_OK) {
+                    diag("unexpected command tag: %s", PQcmdStatus(res));
                 } else if (status == PGRES_FATAL_ERROR) {
                     errors++;
                     const char* sqlstate = PQresultErrorField(res, PG_DIAG_SQLSTATE);

@@ -25,7 +25,8 @@
 // Friend of PgSQL_Session (include/PgSQL_Session.h).
 class PgSQL_Session_MultiStmtGuardTest {
 public:
-	struct Outcome { bool locked; bool all_set; bool no_multiplex; };
+	// The hostgroup the session is locked on (-1 for none): locked means locked on the session's own, 7.
+	struct Outcome { int hostgroup; bool all_set; bool no_multiplex; };
 	// A query split into `n` statements of a kind nothing is applied for (with a BEGIN ATOMIC body: the one
 	// placeholder classify_multi_stmts() leaves), `done` CommandCompletes, then an error or not.
 	static Outcome run(PgSQL_Thread* thread, size_t n, size_t done, bool error, bool atomic = false,
@@ -49,7 +50,7 @@ public:
 		if (error) backend->set_error("23505", "duplicate key value", false);
 
 		sess->apply_multi_stmts(backend);
-		const Outcome o = { sess->locked_on_hostgroup == 7, sess->locked_on_hostgroup_and_all_variables_set,
+		const Outcome o = { sess->locked_on_hostgroup, sess->locked_on_hostgroup_and_all_variables_set,
 			backend->get_status(STATUS_PGSQL_CONNECTION_NO_MULTIPLEX) };
 
 		delete backend;
@@ -84,8 +85,8 @@ int main(int, char**) {
 	for (const auto& k : cases) {
 		const PgSQL_Session_MultiStmtGuardTest::Outcome o = PgSQL_Session_MultiStmtGuardTest::run(thread, k.n, k.done, k.error,
 			k.atomic, k.text);
-		const bool good = k.locks ? (o.locked && o.all_set && o.no_multiplex) : (!o.locked && !o.all_set && !o.no_multiplex);
-		ok(good, "guard: %s (locked %d, all variables set %d, no multiplex %d)", k.what, o.locked, o.all_set, o.no_multiplex);
+		const bool good = k.locks ? (o.hostgroup == 7 && o.all_set && o.no_multiplex) : (o.hostgroup == -1 && !o.all_set && !o.no_multiplex);
+		ok(good, "guard: %s (locked on %d, all variables set %d, no multiplex %d)", k.what, o.hostgroup, o.all_set, o.no_multiplex);
 	}
 	test_cleanup_minimal();
 	return exit_status();
