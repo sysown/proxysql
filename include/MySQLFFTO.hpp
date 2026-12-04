@@ -71,6 +71,9 @@ private:
     State m_state;            ///< Current state of the protocol parser.
     MySQLResultsetFramer m_rs; ///< Resultset framer for COM_QUERY / EXECUTE / FETCH responses.
     std::vector<char> m_client_buffer; ///< Temporary buffer for client-side packet reassembly.
+#ifdef PROXYSQL31
+    std::vector<unsigned char> m_client_command; ///< Payload from client packets awaiting a final frame.
+#endif
     std::vector<char> m_server_buffer; ///< Temporary buffer for server-side packet reassembly.
     std::size_t m_client_offset {0};   ///< Current read offset in m_client_buffer.
     std::size_t m_server_offset {0};   ///< Current read offset in m_server_buffer.
@@ -90,9 +93,9 @@ private:
     std::unordered_map<uint32_t, PreparedStatement> m_statements;
 
     /**
-     * @brief Processes individual MySQL packets from the client.
-     * @param data Pointer to the packet payload.
-     * @param len Length of the packet payload.
+     * @brief Processes a MySQL packet payload or reassembled COM_QUERY.
+     * @param data Pointer to the payload.
+     * @param len Length of the payload.
      */
     void process_client_packet(const unsigned char* data, size_t len);
 
@@ -106,6 +109,9 @@ private:
     bool is_in_flight_query_state() const;
     void clear_active_query();
     bool client_deprecate_eof() const;
+#ifdef PROXYSQL31
+    bool client_query_attributes() const;
+#endif
     void finalize_in_flight_best_effort();
     void begin_tracked_query(const std::string& query, bool binary_protocol);
 

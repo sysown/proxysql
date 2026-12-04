@@ -872,6 +872,13 @@ bool MySQL_Connection::match_ff_req_options(const MySQL_Connection *c) {
 	if (frontend->myds && frontend->myds->sess->session_fast_forward) {
 		bool ret = (frontend->options.client_flag & CLIENT_DEPRECATE_EOF) ==
 				(backend->mysql->server_capabilities & CLIENT_DEPRECATE_EOF);
+#ifdef PROXYSQL31
+		// Packets are relayed as they are: COM_QUERY and COM_STMT_EXECUTE are laid out
+		// differently with CLIENT_QUERY_ATTRIBUTES, so client and backend must agree (#6762).
+		if (((frontend->options.client_flag & CLIENT_QUERY_ATTRIBUTES) != 0) != backend->query_attributes_negotiated()) {
+			ret = false;
+		}
+#endif // PROXYSQL31
 		if (ret == false) {
 			if (frontend->myds && frontend->myds->PSarrayIN) {
 				PtrSizeArray * PSarrayIN = frontend->myds->PSarrayIN;
@@ -897,6 +904,12 @@ bool MySQL_Connection::match_ff_req_options(const MySQL_Connection *c) {
 		return true;
 	}
 }
+
+#ifdef PROXYSQL31
+bool MySQL_Connection::query_attributes_negotiated() const {
+	return mysql != NULL && mariadb_query_attributes_negotiated(mysql);
+}
+#endif // PROXYSQL31
 
 bool MySQL_Connection::match_tracked_options(const MySQL_Connection *c) {
 	uint32_t cf1 = options.client_flag; // own client flags
@@ -1050,12 +1063,27 @@ void MySQL_Connection::connect_start_SetClientFlag(unsigned long& client_flags) 
 		client_flags |= CLIENT_DEPRECATE_EOF;
 	}
 
+#ifdef PROXYSQL31
+	// Query attributes (#6762): a request only. The connector keeps the flag if the backend
+	// advertises it; query_attributes_negotiated() reports the outcome for this connection.
+	if (mysql_thread___enable_server_query_attributes) {
+		client_flags |= CLIENT_QUERY_ATTRIBUTES;
+	}
+#endif // PROXYSQL31
+
 	if (myds != NULL) {
 		if (myds->sess != NULL) {
 			if (myds->sess->session_fast_forward) { // this is a fast_forward connection
 				assert(myds->sess->client_myds != NULL);
 				MySQL_Connection * c = myds->sess->client_myds->myconn;
 				assert(c != NULL);
+#ifdef PROXYSQL31
+				// Fast forward relays packets unchanged: follow what the client negotiated.
+				client_flags &= ~CLIENT_QUERY_ATTRIBUTES;
+				if (c->options.client_flag & CLIENT_QUERY_ATTRIBUTES) {
+					client_flags |= CLIENT_QUERY_ATTRIBUTES;
+				}
+#endif // PROXYSQL31
 				client_flags &= ~(CLIENT_DEPRECATE_EOF); // we disable it by default
 				// if both client_flag and server_capabilities (used for client) , set CLIENT_DEPRECATE_EOF
 				if (c->options.client_flag & CLIENT_DEPRECATE_EOF) {
@@ -1384,6 +1412,19 @@ void MySQL_Connection::apply_local_infile_policy() {
 void MySQL_Connection::real_query_start() {
 	PROXY_TRACE();
 	apply_local_infile_policy();
+#ifdef PROXYSQL31
+	// Query attributes (#6762). On a connection that negotiated CLIENT_QUERY_ATTRIBUTES the
+	// connector frames every COM_QUERY accordingly, with no attributes unless a block is
+	// attached here. Only the client's own query gets its attributes; the connector drops the
+	// block once this command is sent, so it cannot reach a later query on this connection.
+	if (myds != NULL && myds->sess != NULL) {
+		const char* attrs = NULL;
+		size_t attrs_len = 0;
+		if (myds->sess->query_attributes_for_backend(query.ptr, &attrs, &attrs_len)) {
+			mariadb_set_query_attributes(mysql, attrs, attrs_len);
+		}
+	}
+#endif // PROXYSQL31
 	async_exit_status = mysql_real_query_start(&interr , mysql, query.ptr, query.length);
 }
 
@@ -3850,6 +3891,10 @@ void MySQL_Connection::get_backend_conn_info_json(json& j) {
 	j["client_flag"]["client_found_rows"] = (options.client_flag & CLIENT_FOUND_ROWS ? 1 : 0);
 	j["client_flag"]["client_multi_statements"] = (options.client_flag & CLIENT_MULTI_STATEMENTS ? 1 : 0);
 	j["client_flag"]["client_deprecate_eof"] = (options.client_flag & CLIENT_DEPRECATE_EOF ? 1 : 0);
+#ifdef PROXYSQL31
+	// What this backend connection negotiated, not what was requested (#6762).
+	j["client_flag"]["client_query_attributes"] = (query_attributes_negotiated() ? 1 : 0);
+#endif
 	if (mysql && ret_mysql) {
 		json& jcm = j["mysql"];
 		get_mysql_info_json(jcm);

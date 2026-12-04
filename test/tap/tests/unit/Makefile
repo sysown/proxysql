@@ -727,6 +727,7 @@ UNIT_TESTS += \
 	pgsql_response_framer_unit-t pgsql_start_client_tls_unit-t
 UNIT_TESTS += caching_sha2_rsa_unit-t hostgroup_pool_stats_unit-t mysql_server_version_by_interface_unit-t
 UNIT_TESTS += digest_memory_size_unit-t
+UNIT_TESTS += mysql_query_attributes_unit-t
 endif
 
 ifeq ($(PROXYSQLED25519),1)

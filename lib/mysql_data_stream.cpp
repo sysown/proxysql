@@ -2336,6 +2336,9 @@ void MySQL_Data_Stream::get_client_myds_info_json(json& j) {
 		jc2["client_flag"]["client_multi_statements"] = (myconn->options.client_flag & CLIENT_MULTI_STATEMENTS ? 1 : 0);
 		jc2["client_flag"]["client_multi_results"] = (myconn->options.client_flag & CLIENT_MULTI_RESULTS ? 1 : 0);
 		jc2["client_flag"]["client_deprecate_eof"] = (myconn->options.client_flag & CLIENT_DEPRECATE_EOF ? 1 : 0);
+#ifdef PROXYSQL31
+		jc2["client_flag"]["client_query_attributes"] = (myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES ? 1 : 0);
+#endif
 		jc2["no_backslash_escapes"] = myconn->options.no_backslash_escapes;
 		jc2["status"]["compression"] = myconn->get_status(STATUS_MYSQL_CONNECTION_COMPRESSION);
 		std::map<uint32_t, uint64_t> client_stmt_to_global_ids;
