@@ -1363,6 +1363,14 @@ static void test_scan_later_set_reset() {
 	ok(later_set_reset("SELECT 1; COMMIT"), "later txn: a COMMIT after a SELECT is flagged");
 	ok(!later_set_reset("SELECT CASE WHEN x THEN 1 END"), "later txn: END inside a statement");
 	ok(!later_set_reset("SELECT 'x; COMMIT'"), "later txn: COMMIT inside a literal");
+	// keep_comment cuts a long comment, its "*/" too: the statement after the ';' cannot be read (fail-closed).
+	DigestOptions keep;
+	keep.keep_comment = true;
+	const std::string cut = "SELECT 1; /*" + std::string(FIRST_COMMENT_MAX_LENGTH + 76, 'x') + "*/ RESET ALL";
+	const std::string cut_digest = digest_query(cut.c_str(), keep);
+	ok(cut_digest.find("*/") == std::string::npos &&
+		(pgsql_query_scan(cut_digest.c_str(), cut.c_str(), PGSQL_SCAN_SET_RESET) & PGSQL_SCAN_SET_RESET) != 0,
+		"later SET/RESET: a RESET behind a kept comment cut short is flagged");
 	// Without a digest only the words a reset form or a savepoint end needs open the full digest.
 	ok((pgsql_query_scan(NULL, "SELECT 1; RESET ALL", PGSQL_SCAN_SET_RESET) & PGSQL_SCAN_SET_RESET) != 0,
 		"later SET/RESET, no digest: a trailing RESET is found");
@@ -1502,6 +1510,10 @@ static void test_split_statements() {
 	ok(!atomic_seen("BEGIN; RESET ALL; END") && !atomic_seen("CREATE FUNCTION begin() RETURNS int LANGUAGE sql RETURN 1; RESET ALL") &&
 		!atomic_seen("SELECT 'BEGIN ATOMIC'; RESET ALL") && !atomic_seen("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ BEGIN ATOMIC $$"),
 		"split: transaction control, a function named begin, BEGIN ATOMIC in a literal or a $$ body report no BEGIN ATOMIC body");
+	// The flag is written on every call, not only when a body is found: a reused one does not stay set.
+	bool reused = true;
+	pgsql_split_statements("SELECT 1", 8, false, &reused);
+	ok(reused == false, "split: atomic_body is cleared when the query has no BEGIN ATOMIC body");
 }
 
 // ============================================================================
@@ -1509,7 +1521,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -1633,9 +1645,9 @@ int main() {
 	test_digest_unterminated_dollar_quote(); // 14
 
 	// 21. D8: later SET / RESET / transaction control, and the statements of a query (18 tests)
-	test_scan_later_set_reset();         // 13
+	test_scan_later_set_reset();         // 14
 	test_scan_later_linear();            // 7
-	test_split_statements();             // 5
+	test_split_statements();             // 6
 
 	test_cleanup_minimal();
 	return exit_status();

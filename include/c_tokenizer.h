@@ -108,7 +108,8 @@ enum : uint32_t {
 // A U&"..." identifier cannot be compared, so it counts as every word target: it can over-match.
 // From the point the scan is lost at -- the opening of an unterminated comment or quote -- any
 // whole-word occurrence of any target counts, so a damaged digest errs toward a match. That
-// includes the text of a kept comment cut at FIRST_COMMENT_MAX_LENGTH.
+// includes the text of a kept comment cut at FIRST_COMMENT_MAX_LENGTH. A scan lost right after a
+// ';' also counts as PGSQL_SCAN_SET_RESET: the statement there cannot be read.
 uint32_t pgsql_digest_scan(const char* digest);
 
 // Every target standing as a whole word anywhere in `text`, statement keywords included, by the
@@ -116,7 +117,8 @@ uint32_t pgsql_digest_scan(const char* digest);
 // A U&"..." identifier counts as every word target, as in pgsql_digest_scan().
 // PGSQL_SCAN_SET_RESET counts when a ';' (any, also one inside a literal or comment) is followed,
 // past whitespace and comments, by a keyword PGSQL_SCAN_SET_RESET looks for, or by a comment that
-// holds a ';': every statement after the first follows a ';', and a single statement never matches.
+// holds a ';': every statement after the first follows a ';'. A ';' inside a literal can match too
+// (`SELECT 'a; RESET ALL'`), so a caller confirms the statements before relying on the bit.
 // Only the `targets` bits are reported; without PGSQL_SCAN_SET_RESET the ';' are not looked at.
 // Linear in the text. Reads at most `len` bytes and stops at a NUL, so a query buffer is read in place.
 uint32_t pgsql_text_find_words(const char* text, size_t len = SIZE_MAX,

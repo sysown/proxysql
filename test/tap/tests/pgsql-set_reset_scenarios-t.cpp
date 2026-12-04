@@ -30,7 +30,11 @@ static const int CHECKS_PER_MODE = B1_CHECKS + 1 + 2 + 4 + 3 + 1 + 1 + 1 + 1 + 1
 	+ 6    // scenario_reset_all_backend_death
 	+ 4    // scenario_locked_reset_all (scenario_set_config_after_abort: SET_CONFIG_CHECKS)
 	+ 4    // scenario_rule_error_after_set
-	+ 4;   // scenario_error_in_flush_segment
+	+ 4    // scenario_error_in_flush_segment
+	+ 1    // scenario_copy_switch_refused
+	+ 2    // scenario_reset_error_in_flush_segment
+	+ 1    // scenario_pid_then_reset
+	+ 3;   // scenario_comment_led_set_reset
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -504,6 +508,31 @@ static void scenario_d8_locks(Env& env) {
 		ok(good, "%s | D8 %s", MODE, k.name);
 		if (!good) diag("    locked_on_hostgroup %d, TimeZone '%s', rows '%s': %s", hg, tz.c_str(), rows.c_str(), why.c_str());
 	}
+}
+
+// A COPY that cannot switch to fast forward (the client's next query came in the same write) is refused before
+// it reaches the backend: the D8 batch it ends ran nothing, so it must not leave the session locked.
+static void scenario_copy_switch_refused(Env& env) {
+	int hg = -2;
+	std::string why;
+	Reply r;
+	try {
+		if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		p->beginBuffering();
+		p->sendQuery("CREATE OR REPLACE FUNCTION public.srt_c() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; "
+			"COPY srt_copy FROM STDIN");
+		p->sendQuery("SELECT 1");
+		p->endBuffering();
+		r = read_reply(*p, 2);
+		why = fmt(r);
+		hg = locked_on_hostgroup(*p, why);
+	} catch (const std::exception& e) {
+		why += std::string(" exception: ") + e.what();
+	}
+	const bool good = r.first_error == "08P01" && hg == -1;
+	ok(good, "%s | a COPY refused at the switch to fast forward leaves the session unlocked", MODE);
+	if (!good) diag("    locked_on_hostgroup %d: %s", hg, why.c_str());
 }
 
 // Task 7 fix round 1 (D2: no reset, nothing refused). A segment the client ends with Flush can leave the
@@ -997,6 +1026,119 @@ static void scenario_error_in_flush_segment(Env& env) {
 	}
 }
 
+// The reset of a Flush segment that then fails: PostgreSQL ignores the rest until the Sync, and ProxySQL answers
+// that Sync itself. The reset's filter on the backend's ParameterStatus ends with the group, so the frames after
+// it report their settings as PostgreSQL does. Same-values backend: on another one the strict rule refuses the
+// error statement after the reset. Compared with the same sequence sent straight to PostgreSQL.
+static void scenario_reset_error_in_flush_segment(Env& env) {
+	auto run = [](PgConnection& c) {
+		std::vector<Reply> out;
+		out.push_back(run_frame(c, { C("SET TimeZone TO 'Europe/Paris'") }, 1));
+		c.beginBuffering();
+		c.prepareStatement("srt_rf_reset", "RESET TimeZone", false);
+		c.bindStatement("srt_rf_reset", "", {});
+		c.executePortal("", 0, false);
+		c.prepareStatement("srt_rf_err", EXT_ERROR, false);
+		c.bindStatement("srt_rf_err", "", {});
+		c.executePortal("", 0, false);
+		c.sendFlush();
+		c.endBuffering();
+		Reply seg;
+		for (char type = 0; type != 'E';) {
+			std::vector<uint8_t> buf;
+			c.readMessage(type, buf);
+			add_message(seg, type, buf);
+			if (type == 'Z') throw PgException("ReadyForQuery before the error: <" + fmt(seg) + ">");
+		}
+		out.push_back(seg);
+		c.sendSync();
+		out.push_back(read_reply(c, 1));
+		out.push_back(run_frame(c, { C("SET TimeZone TO 'Asia/Tokyo'") }, 4));
+		out.push_back(run_frame(c, { Q("SET TimeZone TO 'Europe/Madrid'") }, 5));
+		out.push_back(run_frame(c, { C("RESET TimeZone") }, 6));
+		out.push_back(run_frame(c, SHOWS, 7));
+		return out;
+	};
+	std::string why;
+	bool good = false;
+	try {
+		auto r = connect_to(false, LOGIN_OPTS);
+		const std::vector<Reply> ref = run(*r);
+		if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		const std::vector<Reply> px = run(*p);
+		why = diff(ref, px);
+		good = why.empty();
+	} catch (const std::exception& e) {
+		why += std::string(" exception: ") + e.what();
+	}
+	ok(good, "%s | [RESET, error, Flush], Sync, then more frames: ParameterStatus as on PostgreSQL", MODE);
+	if (!good) diag("    %s", why.c_str());
+	const std::string lwhy = next_client_diff();
+	ok(lwhy.empty(), "%s | [RESET, error, Flush], Sync, then more frames: the next client sees its own values", MODE);
+	if (!lwhy.empty()) diag("    %s", lwhy.c_str());
+}
+
+// SELECT pg_backend_pid() is answered by ProxySQL, but only as a statement alone: a query with more statements
+// goes to the backend, and its RESET runs and is tracked.
+static void scenario_pid_then_reset(Env& env) {
+	std::string tz = "?", why;
+	Reply r;
+	try {
+		if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		run_frame(*p, { Q("SET TimeZone TO 'Europe/Paris'") }, 1);
+		r = run_frame(*p, { Q("SELECT pg_backend_pid(); RESET TimeZone") }, 2);
+		why = fmt(r);
+		const auto v = shows_values(run_frame(*p, { Q("SHOW TimeZone") }, 3));
+		if (v.size() == 1) tz = v[0];
+	} catch (const std::exception& e) {
+		why += std::string(" exception: ") + e.what();
+	}
+	const bool good = r.first_error.empty() && std::count(r.msgs.begin(), r.msgs.end(), "C(RESET)") == 1 && tz == "UTC";
+	ok(good, "%s | SELECT pg_backend_pid(); RESET TimeZone runs the RESET", MODE);
+	if (!good) diag("    TimeZone '%s': %s", tz.c_str(), why.c_str());
+}
+
+// pgsql-query_digests_keep_comment keeps a leading block comment in the digest: a SET or RESET behind one is
+// tracked as without it.
+static void scenario_comment_led_set_reset(Env& env) {
+	const std::string saved = adminScalar(env.admin,
+		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_keep_comment'");
+	execAdmin(env.admin, "SET pgsql-query_digests_keep_comment='true'");
+	execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	auto tracked_tz = [](PgConnection& c, std::string& why) {
+		nlohmann::json j;
+		if (!internal_session(c, j, why)) return std::string("?");
+		const nlohmann::json& cc = j["client"]["conn"];
+		return (cc.is_object() && cc.contains("TimeZone") && cc["TimeZone"].is_string()) ? cc["TimeZone"].get<std::string>() : std::string("(absent)");
+	};
+	std::string after_set = "?", after_reset = "?", after_long = "?", why;
+	try {
+		if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		why += fmt(run_frame(*p, { Q("/* c */ SET TimeZone TO 'Europe/Paris'") }, 1));
+		after_set = tracked_tz(*p, why);
+		why += " | " + fmt(run_frame(*p, { Q("SET TimeZone TO 'Asia/Tokyo'") }, 2));
+		why += " | " + fmt(run_frame(*p, { Q("/* c */ RESET TimeZone") }, 3));
+		after_reset = tracked_tz(*p, why);
+		// A comment over FIRST_COMMENT_MAX_LENGTH loses its "*/" in the digest: the RESET after it is still found.
+		why += " | " + fmt(run_frame(*p, { Q("SET TimeZone TO 'Asia/Tokyo'") }, 4));
+		why += " | " + fmt(run_frame(*p, { Q("SELECT 1; /*" + std::string(1100, 'x') + "*/ RESET TimeZone") }, 5));
+		after_long = tracked_tz(*p, why);
+	} catch (const std::exception& e) {
+		why += std::string(" exception: ") + e.what();
+	}
+	execAdmin(env.admin, "SET pgsql-query_digests_keep_comment='" + (saved.empty() ? std::string("false") : saved) + "'");
+	execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	ok(norm(after_set) == "europe/paris", "%s | keep_comment: /* c */ SET TimeZone is tracked", MODE);
+	ok(after_reset == "UTC", "%s | keep_comment: /* c */ RESET TimeZone is tracked", MODE);
+	ok(after_long == "UTC", "%s | keep_comment: SELECT 1; /* long comment */ RESET TimeZone is tracked", MODE);
+	if (norm(after_set) != "europe/paris" || after_reset != "UTC" || after_long != "UTC")
+		diag("    tracked after the SET '%s', after the RESET '%s', after the long-comment RESET '%s': %s",
+			after_set.c_str(), after_reset.c_str(), after_long.c_str(), why.c_str());
+}
+
 int main(int, char**) {
 	plan((CHECKS_PER_MODE + SET_CONFIG_CHECKS) * 2);
 	if (cl.getEnv()) return exit_status();
@@ -1056,6 +1198,7 @@ int main(int, char**) {
 		scenario_untracked_set_locks(env);
 		scenario_split_disagrees(env);
 		scenario_d8_locks(env);
+		scenario_copy_switch_refused(env);
 		scenario_atomic_body(env);
 		scenario_npgsql_reset_no_lock(env);
 		scenario_flush_segment_then_sync(env);
@@ -1064,6 +1207,9 @@ int main(int, char**) {
 		scenario_set_config_after_abort(env);
 		scenario_rule_error_after_set(env);
 		scenario_error_in_flush_segment(env);
+		scenario_reset_error_in_flush_segment(env);
+		scenario_pid_then_reset(env);
+		scenario_comment_led_set_reset(env);
 	}
 
 	backend_exec("DROP TABLE IF EXISTS srt_b1");

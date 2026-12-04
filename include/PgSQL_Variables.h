@@ -20,7 +20,9 @@ typedef bool (*pgsql_update_var)(PgSQL_Session* session, int idx, int &_rc);
  *        SET NAMES.
  *
  * The backend puts such a setting back to its own start value, which is not this client's login
- * value when another client opened the connection.
+ * value when another client opened the connection: the startup option the connection was opened
+ * with, or for a setting without one the server's default (which a configuration reload can
+ * change). This only reads the syntax; what the reset leaves is the caller's business.
  *
  * @param text A digest or a raw statement text: case-insensitive, comments and one trailing ';' allowed.
  * @param all Set for RESET ALL.

@@ -465,10 +465,11 @@ void PgSQL_ExplicitTxnStateMgr::sync_with_backend(bool backend_in_txn, char ende
 	}
 }
 
-// Index just past the comment at i: "--" to the end of the line, or "/*" nested as PostgreSQL reads it.
+// Index just past the comment at i: "--" to the end of the line (a CR or a LF, as PostgreSQL's scanner
+// reads it), or "/*" nested as PostgreSQL reads it.
 static size_t skip_comment(std::string_view s, size_t i) {
 	if (s[i] == '-') {
-		const size_t nl = s.find('\n', i);
+		const size_t nl = s.find_first_of("\r\n", i);
 		return nl == std::string_view::npos ? s.size() : nl;
 	}
 	int depth = 0;

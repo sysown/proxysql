@@ -4088,10 +4088,10 @@ handler_again:
 
 					// D8: in fast forward the ReadyForQuery is not read here and RequestEnd() drops multi_query, so
 					// nothing of the query can be applied (the matcher also takes `SELECT 1 AS copy FROM t AS stdin`):
-					// the backend is authoritative from now on.
-					if (multi_query.active && locked_on_hostgroup == -1) {
-						lock_multi_stmts(myconn, "a COPY .. FROM .. STDIN|STDOUT match (fast forward)");
-					}
+					// the backend is authoritative from now on. Locked only once the switch succeeds: a refused switch
+					// sends nothing. Warned here: the switch ends CurrentQuery, which the warning prints.
+					const bool lock_batch = multi_query.active && locked_on_hostgroup == -1;
+					if (lock_batch) warn_multi_statement_lock("a COPY .. FROM .. STDIN|STDOUT match (fast forward)");
 					if (!switch_normal_to_fast_forward_mode(pkt, std::string_view(matched.data(), matched.size()), SESSION_FORWARD_TYPE_COPY_FROM_STDIN_STDOUT)) {
 						// Failed to switch to fast forward mode due to pending packets
 						client_myds->setDSS_STATE_QUERY_SENT_NET();
@@ -4101,6 +4101,7 @@ handler_again:
 						finishQuery(myds, myconn, false);
 						goto __exit_DSS__STATE_NOT_INITIALIZED;
 					}
+					if (lock_batch) lock_multi_stmts(myconn, nullptr);
 					break;
 				}
 			}
@@ -6284,14 +6285,17 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		}
 		bool reset_all = false;
 		int reset_idx = PGSQL_NAME_LAST_HIGH_WM;
-		const bool is_set = strncasecmp(dig, "SET ", 4) == 0;
-		const bool is_reset = is_set == false && strncasecmp(dig, "RESET ", 6) == 0;
+		// pgsql-query_digests_keep_comment keeps a leading block comment in the digest: the statement starts after it.
+		const char* stmt = (dig[0] == '/' && dig[1] == '*') ? pgsql_stmt_skip_lead(dig, NULL) : dig;
+		if (stmt == nullptr) stmt = dig;
+		const bool is_set = strncasecmp(stmt, "SET ", 4) == 0;
+		const bool is_reset = is_set == false && strncasecmp(stmt, "RESET ", 6) == 0;
 		if ((is_set || is_reset) &&
 			pgsql_classify_reset_form((const char*)CurrentQuery.QueryPointer, reset_all, reset_idx) &&
 			(reset_all || reset_idx != PGSQL_NAME_LAST_HIGH_WM)) {
 			if (extended_query_phase == EXTQ_PHASE_IDLE) {
 				// Answered here as RESET is, SET NAMES and SET x TO DEFAULT included.
-				return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(dig, lock_hostgroup, reset_all, reset_idx);
+				return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(stmt, lock_hostgroup, reset_all, reset_idx);
 			}
 			// The sync before the next frame would drop the client's half-read unnamed portal (a simple
 			// Query does): a reset on a named portal that leaves the copies different is refused then.
@@ -6335,13 +6339,13 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 				*lock_hostgroup = true;
 				return PgSQL_Local_Reply::NONE;
 			}
-			return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command(dig, lock_hostgroup);
+			return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command(stmt, lock_hostgroup);
 		} else if (is_reset) {
 			if (is_multi_statement_command("RESET") == true) {
 				*lock_hostgroup = true;
 				return PgSQL_Local_Reply::NONE;
 			}
-			return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(dig, lock_hostgroup);
+			return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(stmt, lock_hostgroup);
 		}
 	} 
 	if (strncasecmp(dig, "DISCARD ", 8) == 0) {
@@ -6364,8 +6368,8 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		}
 	}
 
-	// intercept pg_backend_pid query
-	if (strncasecmp(dig, "SELECT pg_backend_pid()", 23) == 0) {
+	// intercept pg_backend_pid query, only as a statement alone: answering it would drop the statements after it
+	if (strncasecmp(dig, "SELECT pg_backend_pid()", 23) == 0 && digest_holds_more_stmts(dig) == false) {
 		// Handle SELECT pg_backend_pid() command internally
 		client_myds->DSS = STATE_QUERY_SENT_NET;
 
@@ -10851,7 +10855,7 @@ bool PgSQL_Session::multi_stmts_refused(PgSQL_Connection* backend) {
 }
 
 void PgSQL_Session::lock_multi_stmts(PgSQL_Connection* backend, const char* what) {
-	warn_multi_statement_lock(what);
+	if (what) warn_multi_statement_lock(what);
 	if (pgsql_thread___set_query_lock_on_hostgroup == 1) {
 		if (locked_on_hostgroup < 0) {
 			locked_on_hostgroup = current_hostgroup;

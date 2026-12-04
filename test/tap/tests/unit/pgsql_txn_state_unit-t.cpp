@@ -893,6 +893,9 @@ static void test_parser_savepoint_name_edges() {
 	// 62 ASCII bytes, then a 2-byte character across the cut: the whole character goes.
 	ok(parser.parse("SAVEPOINT " + std::string(62, 'x') + "\xC3\xA9z").savepoint == std::string(62, 'x'),
 		"parser: the 63-byte cut never splits a UTF-8 character");
+	// PostgreSQL ends a -- comment at a CR as well as at a LF.
+	ok(parser.parse("RELEASE --x\rsp1").savepoint == "sp1" && parser.parse("SAVEPOINT --x\r\nsp2").savepoint == "sp2",
+		"parser: a -- comment ends at a CR");
 }
 
 // a at UTC, a again at New York: the newest a is used, and kept, until RELEASE drops it.
@@ -1243,7 +1246,7 @@ static void test_parser_raw_text_reads_as_digest() {
 }
 
 int main() {
-	plan(174 + n_raw_path + n_digest_path);
+	plan(175 + n_raw_path + n_digest_path);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---

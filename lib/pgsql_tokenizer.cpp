@@ -3758,6 +3758,8 @@ uint32_t pgsql_digest_scan(const char* digest) {
 		const char c = *p;
 		if (c == ';') {
 			p = pgsql_stmt_skip_lead(p + 1, &lost);
+			// A kept comment cut short hides the start of the statement after the ';': it may be a SET or a reset.
+			if (lost != NULL) found |= PGSQL_SCAN_SET_RESET;
 			found |= pgsql_scan_stmt_start(p) | pgsql_scan_later_stmt(p);
 			continue;
 		}
@@ -3842,6 +3844,7 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes,
 	bool* atomic_body) {
 	std::vector<std::string_view> out;
+	if (atomic_body != NULL) *atomic_body = false;
 	if (query == NULL) return out;
 	out.reserve(8);   // one allocation for the usual query, not one per doubling
 	const char* const end = query + strnlen(query, len);
