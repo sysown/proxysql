@@ -9,6 +9,7 @@
 #include "MySQL_Authentication.hpp"
 #include "MySQL_LDAP_Authentication.hpp"
 #include "MySQL_Variables.h"
+#include "Query_Processor_ParserSQL.h"
 
 #include <sstream>
 
@@ -544,6 +545,27 @@ bool MySQL_ResultSet::get_COM_FIELD_LIST_response(PtrSizeArray *PSarrayFinal) {
 	return resultset_completed;
 }
 */
+
+/**
+ * @brief Queues a partial result when its column-definition EOF is ready.
+ * @param PSarrayFinal The frontend packet queue.
+ * @param stmt_info The prepared statement, or null for a text query.
+ */
+void MySQL_ResultSet::stream_resultset(PtrSizeArray *PSarrayFinal, const MySQL_STMT_Global_info *stmt_info) {
+	if (!transfer_started && stmt_metadata_eof_idx >= 0 && (mysql->server_capabilities & CLIENT_DEPRECATE_EOF) &&
+		(!stmt_info || !stmt_info->prepare_has_result_columns)) {
+		// CALL has no result columns in the prepare response. Partial prepared fetching
+		// adds rows only after seeing at least two, so this cannot be the single OUT row.
+		// Ordinary CALL result sets are always followed by another response. For other
+		// dynamic result sets, wait for the terminating packet that carries the flags.
+		if (num_rows == 0 || !stmt_info ||
+			parsersql_command_type_mysql(stmt_info->query, stmt_info->query_length) != MYSQL_COM_QUERY_CALL) {
+			return;
+		}
+		set_stmt_metadata_eof_status(SERVER_MORE_RESULTS_EXIST);
+	}
+	get_resultset(PSarrayFinal);
+}
 
 bool MySQL_ResultSet::get_resultset(PtrSizeArray *PSarrayFinal) {
 	transfer_started=true;

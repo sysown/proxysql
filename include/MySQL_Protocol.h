@@ -100,6 +100,7 @@ class MySQL_ResultSet {
 	void add_eof(bool suppress_warning_count=false);
 	void remove_last_eof();
 	void add_err(MySQL_Data_Stream *_myds);
+	void stream_resultset(PtrSizeArray *PSarrayFinal, const MySQL_STMT_Global_info *stmt_info);
 	bool get_resultset(PtrSizeArray *PSarrayFinal);
 	//bool generate_COM_FIELD_LIST_response(PtrSizeArray *PSarrayFinal);
 	unsigned char *buffer;

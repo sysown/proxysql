@@ -7874,11 +7874,12 @@ handler_again:
 						}
 					} else {
 						switch (rc) {
-							// rc==1 , query is still running
+							// rc==1 or rc==3, a result is still running
 							// start sending to frontend if mysql_thread___threshold_resultset_size is reached
 							case 1:
+							case 3:
 								if (myconn->MyRS && myconn->MyRS->result && myconn->MyRS->resultset_size > (unsigned int) mysql_thread___threshold_resultset_size) {
-									myconn->MyRS->get_resultset(client_myds->PSarrayOUT);
+									myconn->MyRS->stream_resultset(client_myds->PSarrayOUT, CurrentQuery.stmt_info);
 								}
 								break;
 							// rc==2 : a multi-resultset (or multi statement) was detected, and the current statement is completed
@@ -7899,13 +7900,6 @@ handler_again:
 										myconn->MyRS=NULL;
 									}
 									NEXT_IMMEDIATE(status); // PROCESSING_QUERY or PROCESSING_STMT_EXECUTE
-								break;
-							// rc==3 , a multi statement query is still running
-							// start sending to frontend if mysql_thread___threshold_resultset_size is reached
-							case 3:
-								if (myconn->MyRS && myconn->MyRS->result && myconn->MyRS->resultset_size > (unsigned int) mysql_thread___threshold_resultset_size) {
-									myconn->MyRS->get_resultset(client_myds->PSarrayOUT);
-								}
 								break;
 							default:
 								break;
