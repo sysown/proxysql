@@ -326,6 +326,22 @@ static const std::vector<Case> CASES = {
     // A refused frame is rolled back on the backend: a SET earlier in it is undone on both copies.
     { "B6 [SET, RESET, reader] refused: the SET before the reset is undone", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SET search_path TO public"), C("RESET TimeZone"), C("SELECT 1") }, SHOWS } },
     { "B8 bogus TimeZone", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Bogus/Zone'") }, SHOWS } },
+    // B8 edges. A DateStyle with only an order or only a format keeps the other part from the DateStyle the
+    // backend holds: after a reset in the same frame that is the backend's start value, not the client's.
+    // Extended mode refuses a value SET after such a reset (strict rule); the simple variant (one Query) runs it,
+    // and the next statement's sync gives the backend the client's value.
+    { "B8 edge: [RESET DateStyle, SET DateStyle TO 'YMD']", Backend::OTHER, 1, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 edge: [RESET DateStyle, SET DateStyle TO 'Postgres']", Backend::OTHER, 1, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'Postgres'") }, SHOWS } },
+    { "B8 edge: [SET DateStyle = 'DEFAULT', SET DateStyle TO 'YMD']", Backend::OTHER, 1, 0, { { C("SET DateStyle = 'DEFAULT'"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 edge: [RESET ALL, SET DateStyle TO 'YMD']", Backend::OTHER, 1, 0, { { C("RESET ALL"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 edge: [RESET DateStyle, SET DateStyle TO a whole value]", Backend::OTHER, 1, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'ISO, YMD'") }, SHOWS } },
+    { "B8 edge: [SET DateStyle TO 'SQL', RESET DateStyle, SET DateStyle TO 'YMD']", Backend::OTHER, 1, 0, { { C("SET DateStyle TO 'SQL'"), C("RESET DateStyle"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "same-values backend: B8 edge: [RESET DateStyle, SET DateStyle TO 'YMD']", Backend::SAME, 0, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    // Each SET reads the setting the one before it left (the simple variant is one Query).
+    { "B8 edge: [SET DateStyle TO 'SQL', SET DateStyle TO 'YMD']", Backend::OTHER, 0, 0, { { C("SET DateStyle TO 'SQL'"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 edge: [SET DateStyle TO 'SQL', SET DateStyle TO 'YMD', SET DateStyle TO 'Postgres']", Backend::OTHER, 0, 0, { { C("SET DateStyle TO 'SQL'"), C("SET DateStyle TO 'YMD'"), C("SET DateStyle TO 'Postgres'") }, SHOWS } },
+    { "B8 edge: [SET TimeZone, SET TimeZone back to the login value]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET TimeZone TO 'UTC'") }, SHOWS } },
+    { "B8 edge: IntervalStyle in upper case", Backend::OTHER, 0, 0, { { C("SET IntervalStyle TO 'ISO_8601'") }, SHOWS } },
     { "B9 ROLLBACK restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
     { "B9 ROLLBACK TO restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     { "B2 [SET, RESET, SHOW] non-critical", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off"), C("RESET enable_seqscan"), C("SHOW enable_seqscan") }, { C("SELECT 1") }, SHOWS } },

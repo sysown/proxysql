@@ -10638,11 +10638,17 @@ void PgSQL_Session::extq_apply_pending_var() {
 		pgsql_variables.server_reset_value(this, idx, true);
 	} else {
 		const std::string& value = extq_pending_var.value;
+		// A DateStyle with only a format or an order keeps the other part from the backend's DateStyle, which a reset
+		// earlier in the same query may have left at the backend's start value: then the backend's result is not known.
+		// (The value here is already whole, so a whole one is synced again too: one more SET, only in this case.)
+		const bool datestyle_merged = idx == PGSQL_DATESTYLE &&
+			pgsql_variables.client_get_hash(this, idx) != pgsql_variables.server_get_hash(this, idx);
 		if (pgsql_variables.client_set_value(this, idx, value, true)) {
 			// DEFAULT in a DateStyle list is the backend's start value there. Where that is not the client's login
 			// value the backend's DateStyle is not known: the strict rule covers the rest of the frame (the copies
 			// differ), and the next frame's sync sends the client's.
-			if (extq_pending_var.datestyle_default && reset_differs(mybe->server_myds->myconn, false, PGSQL_DATESTYLE)) {
+			if (datestyle_merged ||
+				(extq_pending_var.datestyle_default && reset_differs(mybe->server_myds->myconn, false, PGSQL_DATESTYLE))) {
 				pgsql_variables.server_reset_value(this, idx, true);
 			} else {
 				pgsql_variables.server_set_value(this, idx, value.c_str(), true);
@@ -10725,6 +10731,9 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	}
 	bool copy = false;      // a COPY statement
 	bool settings = false;  // a SET or reset form to apply
+	// A DateStyle with only a format or an order keeps the other part from the DateStyle the statements before it
+	// leave, so the check follows them; the session's own value is restored on return.
+	struct Restore { PgSQL_DateStyle_t& to; const PgSQL_DateStyle_t v; ~Restore() { to = v; } } restore { current_datestyle, current_datestyle };
 	m.stmts.reserve(parts.size());
 	for (const std::string_view& part : parts) {
 		PgSQL_Multi_Stmt st;
@@ -10753,6 +10762,13 @@ const char* PgSQL_Session::classify_multi_stmts() {
 			return cause;
 		}
 		settings |= st.kind == PgSQL_Multi_Stmt::SET || st.kind == PgSQL_Multi_Stmt::RESET;
+		if (st.kind == PgSQL_Multi_Stmt::SET && st.idx == PGSQL_DATESTYLE) {
+			current_datestyle = PgSQL_DateStyle_Util::parse_datestyle(st.value);
+		} else if (st.kind == PgSQL_Multi_Stmt::RESET && (st.all || st.idx == PGSQL_DATESTYLE)) {
+			// What extq_apply_pending_var() gives the client copy: its login value.
+			const auto [login, login_hash] = client_myds->myconn->get_startup_parameter_and_hash(PGSQL_DATESTYLE);
+			if (login_hash) current_datestyle = PgSQL_DateStyle_Util::parse_datestyle(login);
+		}
 		m.stmts.push_back(std::move(st));
 	}
 	// COPY can switch the session to fast forward, where nothing is applied after the ReadyForQuery. With no SET
