@@ -1041,6 +1041,7 @@ static const std::vector<Case> CASES = {
     { "RESET, then Bind/Execute of the RESET statement again (safe)", Backend::OTHER, 0, 0, { { PARSE("s_rr", "RESET TimeZone") }, { C("SET TimeZone TO 'Europe/Paris'") }, { EXEC("s_rr"), EXEC("s_rr") }, SHOWS } },
     { "RESET, then Close of another statement (safe)", Backend::OTHER, 0, 0, { { PARSE("s_x", "SELECT '2024-01-01 10:00+00'::timestamptz::text") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), CLOSES("s_x") }, SHOWS } },
     // ---- rollback ext ----
+    { "ROLLBACK after RESET", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("ROLLBACK") }, SHOWS } },
     { "ABORT after RESET", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("ABORT") }, SHOWS } },
     { "START TRANSACTION / ROLLBACK WORK", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("START TRANSACTION") }, { C("RESET ALL") }, { C("ROLLBACK WORK") }, SHOWS } },
     { "ROLLBACK TRANSACTION in the reset frame", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("ROLLBACK TRANSACTION") }, SHOWS } },
