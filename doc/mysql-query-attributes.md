@@ -64,9 +64,10 @@ ProxySQL advertises the capability before it knows which user connects, so a fas
 negotiates it like any other when `mysql-enable_client_query_attributes` is `true`; clients
 built on libmysqlclient 8.0.23+ always do. Such a session can only use a backend connection that
 negotiated it too, which a server without query attributes (MySQL before 8.0.23, MariaDB)
-cannot provide. ProxySQL retries the connection (`mysql-connect_retries_on_failure`) and then
-returns error `1815` ("Fast-forward connection attempt failed; server lacks the required
-capabilities"), as it does for a `CLIENT_DEPRECATE_EOF` mismatch. Keep
+cannot provide. ProxySQL follows `mysql-connect_retries_on_failure` and returns error `1815`
+("Fast-forward connection attempt failed; server lacks the required capabilities") once the
+configured retries are exhausted, or immediately when the setting is `0`. It follows the same
+policy for a `CLIENT_DEPRECATE_EOF` mismatch. Keep
 `mysql-enable_client_query_attributes` off while fast forward users reach such servers.
 Clients that do not negotiate the capability are not affected.
 
