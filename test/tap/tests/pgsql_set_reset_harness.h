@@ -714,6 +714,10 @@ inline void run_case(Env& env, const Case& k, const char* mode_name, const char*
 		for (int i = 0; i < nf; i++) {
 			ref.push_back(run_frame(*r, k.frames[i], i + 1));
 			sp = probe_search_path(*r, sp);
+			// PostgreSQL 18 reports search_path itself, also where SHOW cannot run: an error in a transaction
+			// undoes its SETs at once and reports the restored value, but the probe keeps the last one it read.
+			for (const auto& prm : ref.back().params)
+				if (prm.first == "search_path") sp = prm.second;
 			ref_sp.push_back(sp);
 		}
 	} catch (const std::exception& e) {
