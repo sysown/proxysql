@@ -1060,7 +1060,7 @@ private:
 	bool handle_literal_kill_query(PtrSize_t* pkt, PgSQL_Connection* mc);
 
 	friend class PgSQL_Session_PortalTeardownTest;  // test/tap/tests/unit/pgsql_named_portal_teardown_unit-t.cpp
-	friend class PgSQL_Session_MultiStmtGuardTest;  // test/tap/tests/unit/pgsql_multi_stmt_guard_unit-t.cpp
+	friend class PgSQL_Session_MultiStmtGuardTest;  // test/tap/tests/unit/pgsql_txn_state_unit-t.cpp
 
 #if defined(__clang__)
 	template<typename SESS, typename DS, typename BE, typename THD>

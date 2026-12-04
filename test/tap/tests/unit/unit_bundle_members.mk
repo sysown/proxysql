@@ -39,8 +39,7 @@ pgsql_unit_suite-t := \
 	pgsql_conninfo_credentials_unit-t pgsql_dns_cache_all_ips_unit-t pgsql_error_classifier_unit-t \
 	pgsql_error_helper_unit-t pgsql_extq_batch_unit-t pgsql_init_connect_unit-t \
 	pgsql_listen_pin_unit-t pgsql_local_error_txn_state_unit-t pgsql_login_refusal_shun_unit-t \
-	pgsql_midbatch_reset_refused_unit-t pgsql_monitor_unit-t pgsql_multi_stmt_guard_unit-t \
-	pgsql_named_portal_teardown_unit-t \
+	pgsql_midbatch_reset_refused_unit-t pgsql_monitor_unit-t pgsql_named_portal_teardown_unit-t \
 	pgsql_output_span_unit-t pgsql_parser_command_type_unit-t pgsql_poison_rollback_cancel_unit-t \
 	pgsql_query_processor_unit-t pgsql_reconcile_unit-t pgsql_response_framer_traffic_unit-t \
 	pgsql_response_framer_unit-t pgsql_sasl_initial_response_unit-t pgsql_scheduler_contract_unit-t \

@@ -355,7 +355,7 @@ static void scenario_untracked_set_locks(Env& env) {
 //   PostgreSQL 16's count of 6 while it hides the RESET TimeZone. Nothing is applied, and it locks after its
 //   ReadyForQuery: PostgreSQL completed 6 statements (Ruling 35).
 // The count guard after the ReadyForQuery has no input left that reaches it (none is known that the split reads
-// with another count than PostgreSQL): pgsql_multi_stmt_guard_unit-t checks it.
+// with another count than PostgreSQL): pgsql_txn_state_unit-t checks it.
 // - 0x95 0x5C is one SJIS character (U+8868) that ends in a backslash byte, so byte for byte E'<it>' does
 //   not end. PostgreSQL converts to UTF8 first and runs 3 statements. In a client-only encoding such text is
 //   not split at all. The query is built so that a byte-for-byte split also finds 3 statements (the "--"
