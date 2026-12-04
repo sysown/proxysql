@@ -26,6 +26,8 @@
  *   of several types (one of them NULL), result sets followed by OUT
  *   parameters, a CALL without OUT parameters, an error raised after an OUT
  *   parameter was set, and an OUT parameter bound to a user variable.
+ *   A legacy EOF client also checks the metadata status of two results larger
+ *   than mysql-threshold_resultset_size before an OUT parameter result.
  *
  *   Connection reuse: with one backend connection allowed in the hostgroup, two
  *   clients with CLIENT_PS_MULTI_RESULTS execute the CALL in turns on the same
@@ -102,6 +104,7 @@ struct Call {
 	const char* sql;
 	// Statements to run on the same connection after the CALL, as text queries.
 	const char* after;
+	bool count_rows = false;
 };
 
 const std::vector<Call> calls = {
@@ -114,6 +117,12 @@ const std::vector<Call> calls = {
 	{"OUT parameter bound to a user variable", "CALL reg_6758.out_one(?, @reg_6758_v)", "SELECT @reg_6758_v"},
 };
 
+#ifndef LIBMYSQL_HELPER8
+const Call large_call = {
+	"large results, then OUT parameters", "CALL reg_6758.out_after_large_results(?)", nullptr, true,
+};
+#endif
+
 const std::vector<const char*> setup_sql = {
 	"CREATE DATABASE IF NOT EXISTS reg_6758",
 	"DROP PROCEDURE IF EXISTS reg_6758.out_one",
@@ -123,6 +132,17 @@ const std::vector<const char*> setup_sql = {
 	"DROP PROCEDURE IF EXISTS reg_6758.no_out",
 	"DROP PROCEDURE IF EXISTS reg_6758.out_error",
 	"DROP PROCEDURE IF EXISTS reg_6758.out_counter",
+#ifndef LIBMYSQL_HELPER8
+	"DROP PROCEDURE IF EXISTS reg_6758.out_after_large_results",
+	"DROP TABLE IF EXISTS reg_6758.digits",
+	"CREATE TABLE reg_6758.digits (n INT)",
+	"INSERT INTO reg_6758.digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
+	// Each result is over the default 4 MiB streaming threshold.
+	"CREATE PROCEDURE reg_6758.out_after_large_results(OUT b INT) BEGIN "
+		"SELECT REPEAT('x', 1000) AS r1 FROM reg_6758.digits a, reg_6758.digits b, reg_6758.digits c, reg_6758.digits d; "
+		"SELECT REPEAT('y', 1000) AS r2 FROM reg_6758.digits a, reg_6758.digits b, reg_6758.digits c, reg_6758.digits d; "
+		"SET b = 42; END",
+#endif
 	"DROP TABLE IF EXISTS reg_6758.counter",
 	"CREATE TABLE reg_6758.counter (n INT)",
 	"INSERT INTO reg_6758.counter VALUES (0)",
@@ -261,13 +281,17 @@ std::vector<std::string> describe_call(MYSQL* mysql, const Call& call) {
 					break;
 				}
 				d += "] stored=" + hex(mysql->server_status & STATUS_MASK) + " rows=[";
-				int fetched = 0;
+				int fetched = MYSQL_NO_DATA;
 				int nrows = 0;
-				while ((fetched = mysql_stmt_fetch(stmt)) == 0 || fetched == MYSQL_DATA_TRUNCATED) {
-					d += nrows++ ? ";" : "";
-					for (unsigned int i = 0; i < columns; i++) {
-						const bool is_null = nul[i];
-						d += (i ? "," : "") + (is_null ? std::string("NULL") : std::string(buf[i].data(), std::min<size_t>(len[i], buf[i].size())));
+				if (call.count_rows && mysql_stmt_num_rows(stmt) > 1) {
+					d += std::to_string(mysql_stmt_num_rows(stmt)) + " rows";
+				} else {
+					while ((fetched = mysql_stmt_fetch(stmt)) == 0 || fetched == MYSQL_DATA_TRUNCATED) {
+						d += nrows++ ? ";" : "";
+						for (unsigned int i = 0; i < columns; i++) {
+							const bool is_null = nul[i];
+							d += (i ? "," : "") + (is_null ? std::string("NULL") : std::string(buf[i].data(), std::min<size_t>(len[i], buf[i].size())));
+						}
 					}
 				}
 				d += "]";
@@ -348,8 +372,13 @@ int main() {
 	}
 
 	const size_t matrix = backends.size() * 2 * client_modes.size() * calls.size();
-	const size_t reuse = backends.size() * 6;
-	plan(1 + matrix + reuse);
+	const size_t reuse = backends.size() * 7;
+#ifdef LIBMYSQL_HELPER8
+	const size_t streaming = 0;
+#else
+	const size_t streaming = backends.size();
+#endif
+	plan(1 + matrix + reuse + streaming);
 	ok(!backends.empty(), "at least one backend is reachable directly (%zu)", backends.size());
 	if (backends.empty()) return exit_status();
 
@@ -395,6 +424,19 @@ int main() {
 						mode.name, join(got).c_str());
 					if (expected != got) diag("Backend directly: %s", join(expected).c_str());
 				}
+#ifndef LIBMYSQL_HELPER8
+				if (server_deprecate_eof && !mode.deprecate_eof && mode.ps_multi_results) {
+					Call routed = large_call;
+					std::string sql = routed.sql;
+					sql.insert(4, " /* ;hostgroup=" + std::to_string(hg) + " */");
+					routed.sql = sql.c_str();
+					const auto expected = direct ? describe_call(direct, routed) : std::vector<std::string> {};
+					const auto got = proxy ? describe_call(proxy, routed) : std::vector<std::string> {};
+					ok(expected.size() == 4 && expected == got, "%s large prepared CALL results with legacy EOF: %s",
+						b.version.c_str(), join(got).c_str());
+					if (expected != got) diag("Backend directly: %s", join(expected).c_str());
+				}
+#endif
 				if (direct) mysql_close(direct);
 				if (proxy) mysql_close(proxy);
 			}
@@ -457,14 +499,15 @@ int main() {
 
 		// A query rule with cache_ttl matching the CALL: the result sets of a prepared
 		// CALL are never cached, so every execute returns the next counter value.
-		run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=67580");
-		run(admin, "INSERT INTO mysql_query_rules (rule_id, active, match_pattern, destination_hostgroup, cache_ttl, apply) "
-			"VALUES (67580, 1, 'reg_6758\\.out_counter', " + std::to_string(hg) + ", 60000, 1)");
-		run(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
+		const bool rule_loaded = run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=67580") &&
+			run(admin, "INSERT INTO mysql_query_rules (rule_id, active, match_pattern, destination_hostgroup, cache_ttl, apply) "
+				"VALUES (67580, 1, 'reg_6758\\.out_counter', " + std::to_string(hg) + ", 60000, 1)") &&
+			run(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
+		ok(rule_loaded, "%s install the cache_ttl rule before executing the prepared CALL", b.version.c_str());
 		const Call counter = {"cached", "CALL reg_6758.out_counter(?)", nullptr};
 		std::vector<std::string> counted;
 		bool shaped = a != nullptr;
-		for (int i = 0; i < 3 && a; i++) {
+		for (int i = 0; i < 3 && a && rule_loaded; i++) {
 			const auto got = describe_call(a, counter);
 			const std::string first = got.empty() ? "" : got[0];
 			const size_t pos = first.find("rows=[");
@@ -473,10 +516,14 @@ int main() {
 		}
 		run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=67580");
 		run(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
-		ok(shaped && counted.size() == 3 && counted[0] != counted[1] && counted[1] != counted[2],
-			"%s a prepared CALL under a cache_ttl rule returns fresh OUT parameters: %s / %s / %s", b.version.c_str(),
-			counted.size() > 0 ? counted[0].c_str() : "", counted.size() > 1 ? counted[1].c_str() : "",
-			counted.size() > 2 ? counted[2].c_str() : "");
+		if (rule_loaded) {
+			ok(shaped && counted.size() == 3 && counted[0] != counted[1] && counted[1] != counted[2],
+				"%s a prepared CALL under a cache_ttl rule returns fresh OUT parameters: %s / %s / %s", b.version.c_str(),
+				counted.size() > 0 ? counted[0].c_str() : "", counted.size() > 1 ? counted[1].c_str() : "",
+				counted.size() > 2 ? counted[2].c_str() : "");
+		} else {
+			skip(1, "cache_ttl rule setup failed");
+		}
 		if (a) mysql_close(a);
 		if (c) mysql_close(c);
 	}

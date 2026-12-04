@@ -267,7 +267,7 @@ int main() {
 		detailed[0], detailed[1], detailed[2], detailed[3], detailed[4],
 		{"two result sets with CURSOR_TYPE_READ_ONLY", "CALL reg_stmt_call.two_results()", true, nullptr},
 	};
-	plan(2 * (calls.size() * 3 + detailed.size() + 2) + 1 + reference.size() + 1);
+	plan(2 * (calls.size() * 3 + detailed.size() + 2) + 1 + reference.size() + 2);
 
 	// The procedures and tables, created through ProxySQL and, for the reference
 	// comparisons, on the backend queried directly: when several backends serve the
@@ -313,6 +313,7 @@ int main() {
 	if (!setup || !create_fixture(setup)) return exit_status();
 	mysql_close(setup);
 	MYSQL* direct_setup = connect_to(cl.mysql_host, cl.mysql_username, cl.mysql_password, cl.mysql_port, false);
+	const bool direct_fixture_created = direct_setup != nullptr;
 	if (direct_setup) {
 		if (!create_fixture(direct_setup)) return exit_status();
 		mysql_close(direct_setup);
@@ -413,10 +414,12 @@ int main() {
 	MYSQL* teardown = connect_to(cl.host, cl.username, cl.password, cl.port, false);
 	ok(teardown && run(teardown, "DROP DATABASE IF EXISTS reg_stmt_call"), "ProxySQL still serves clients; cleanup");
 	if (teardown) mysql_close(teardown);
-	MYSQL* direct_teardown = connect_to(cl.mysql_host, cl.mysql_username, cl.mysql_password, cl.mysql_port, false);
-	if (direct_teardown) {
-		run(direct_teardown, "DROP DATABASE IF EXISTS reg_stmt_call");
-		mysql_close(direct_teardown);
+	if (direct_fixture_created) {
+		MYSQL* direct_teardown = connect_to(cl.mysql_host, cl.mysql_username, cl.mysql_password, cl.mysql_port, false);
+		ok(direct_teardown && run(direct_teardown, "DROP DATABASE IF EXISTS reg_stmt_call"), "direct backend cleanup");
+		if (direct_teardown) mysql_close(direct_teardown);
+	} else {
+		skip(1, "no direct backend fixture to clean up");
 	}
 	return exit_status();
 }
