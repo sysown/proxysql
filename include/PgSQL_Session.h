@@ -769,10 +769,9 @@ public:
 	// form, a Close, a Flush or its Sync: whether the message being sent is one (D2's strict rule).
 	bool extq_may_follow_reset();
 	// The last value the client was told for each reported setting, by a ParameterStatus ProxySQL
-	// forwarded or wrote, at login included.
-	std::string reported_value[PGSQL_NAME_LAST_LOW_WM];
+	// forwarded or wrote, at login included: whether it was told one, and the value's hash (as var_hash is).
 	bool reported_known[PGSQL_NAME_LAST_LOW_WM] = {};
-	uint32_t reported_hash[PGSQL_NAME_LAST_LOW_WM] = {};   // of reported_value, as var_hash is
+	uint32_t reported_hash[PGSQL_NAME_LAST_LOW_WM] = {};
 	// The settings a reset covered in the current frame: the backend's ParameterStatus for them carries
 	// its start value, so it is dropped and ProxySQL reports the client copy at the frame's ReadyForQuery.
 	uint64_t frame_reset_mask = 0;

@@ -10932,7 +10932,6 @@ static int reported_setting_idx(const char* name) {
 void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 	const int idx = reported_setting_idx(name);
 	if (idx < 0 || value == nullptr) return;
-	reported_value[idx] = value;
 	reported_known[idx] = true;
 	reported_hash[idx] = SpookyHash::Hash32(value, strlen(value), 10);
 }
@@ -11024,7 +11023,6 @@ std::vector<std::pair<std::string, std::string>> PgSQL_Session::changed_settings
 		const char* name = pgsql_tracked_variables[idx].set_variable_name;
 		if (backend && backend->get_pg_parameter_status(name) == nullptr) continue;
 		changed.emplace_back(name, c->variables[idx].value);
-		reported_value[idx] = c->variables[idx].value;
 		reported_hash[idx] = c->var_hash[idx];
 	}
 	return changed;
