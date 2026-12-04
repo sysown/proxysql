@@ -48,7 +48,8 @@ Admin, SQLite3 Server and ClickHouse interfaces.
   backend connection, and never with any other query: not with the queries ProxySQL issues on the
   backend itself (`SET`, `init_connect`, ...), not with the next query of the same client, not
   with a query of another client that reuses the backend connection.
-- Mirrored queries run with the same attributes.
+- Mirrored queries run with the same attributes. ProxySQL skips a mirror copy that it cannot
+  forward with its attributes. The client receives the response to the original command.
 - Clients that do not negotiate the capability, and clients that negotiate it and send no
   attributes, work as before.
 - Prepared statements keep working on connections that negotiated the capability, on both
@@ -99,8 +100,10 @@ cached as usual.
 | `1153` (`ER_NET_PACKET_TOO_LARGE`) | The query and its attributes together exceed `mysql-max_allowed_packet`. |
 | `1815` | Fast forward: the client negotiated query attributes and the server does not support them. |
 
-ProxySQL never drops attributes silently. Error `9024` means the backend does not support
-query attributes, or `mysql-enable_server_query_attributes` is `false`.
+ProxySQL either preserves the client's attributes or returns an error. Error `9024` depends on
+the capability negotiated by the backend connection. For example, a connection may lack the
+capability because its server did not advertise it or because it was opened while
+`mysql-enable_server_query_attributes` was `false`.
 
 Right after `mysql-enable_server_query_attributes` is enabled, the connection pool still holds
 connections opened without the capability. When an attributed query is given one of them,
