@@ -43,15 +43,15 @@
  *
  * Shared admin state is left as it was found, also when the test aborts. The test adds its own
  * query rules, with rule ids below the configured ones so they are evaluated first, and its own
- * hostgroups, picked among the unused ones, and removes only those. Every mysql- variable (a
- * LOAD MYSQL VARIABLES TO RUNTIME loads them all) and the user's fast_forward flag are restored
- * in both scopes, runtime and memory, each to the value it had. Nothing is saved to disk.
+ * hostgroups, picked among the unused ones, and removes only those. It saves the complete
+ * configuration affected by its bulk loads and restores runtime and memory separately.
  */
 
 #include <unistd.h>
 
 #include <cstring>
 #include <deque>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -80,6 +80,7 @@ const char* const FF_USER = "qa_attrs_ff"; // a fast forward user of the test, f
 const char* const NULL_MARK = "<NULL>";
 const unsigned int ERR_BACKEND = 9024; // ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND
 const unsigned int ERR_STMT = 9025;    // ER_PROXYSQL_QUERY_ATTRIBUTES_STMT
+const unsigned int ERR_LOCAL = 9026;   // ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL
 
 int WHG = 0;     // the user's default hostgroup: the primary, where the component is installed
 long long RULE_ID_BASE = 0; // the test's rules use RULE_ID_BASE .. RULE_ID_BASE+3, below every configured rule
@@ -230,6 +231,92 @@ bool admin_exec(MYSQL* admin, const string& q) {
 
 string admin_value(MYSQL* admin, const string& q) { return run(admin, q).first(); }
 
+struct ConfigTable {
+	const char* name;
+	const char* runtime_sql = nullptr;
+
+	string runtime_rows() const {
+		return runtime_sql ? runtime_sql : string("SELECT * FROM runtime_") + name;
+	}
+	string backup(bool runtime) const {
+		return "temp.qa_attrs_" + std::to_string(getpid()) + (runtime ? "_rt_" : "_mem_") + name;
+	}
+};
+
+/** A bulk LOAD changes all tables in a group. Keep separate SQL snapshots for both scopes. */
+struct ConfigSnapshot {
+	const char* load;
+	vector<ConfigTable> tables;
+
+	bool capture(MYSQL* admin) const {
+		for (const ConfigTable& table : tables) {
+			if (!admin_exec(admin, "CREATE TEMP TABLE " + table.backup(false) + " AS SELECT * FROM " + table.name)
+				|| !admin_exec(admin, "CREATE TEMP TABLE " + table.backup(true) + " AS " + table.runtime_rows())) return false;
+		}
+		return true;
+	}
+
+	bool copy_to_memory(MYSQL* admin, bool runtime) const {
+		bool good = true;
+		for (const ConfigTable& table : tables) {
+			const bool copied = admin_exec(admin, string("DELETE FROM ") + table.name)
+				&& admin_exec(admin, string("INSERT INTO ") + table.name + " SELECT * FROM " + table.backup(runtime));
+			good = copied && good;
+		}
+		return good;
+	}
+
+	bool matches(MYSQL* admin, bool runtime) const {
+		bool good = true;
+		for (const ConfigTable& table : tables) {
+			const string live = runtime ? table.runtime_rows() : string("SELECT * FROM ") + table.name;
+			const string backup = "SELECT * FROM " + table.backup(runtime);
+			const string differ = "SELECT EXISTS(SELECT * FROM (" + live + ") EXCEPT " + backup
+				+ ") OR EXISTS(" + backup + " EXCEPT SELECT * FROM (" + live + "))";
+			good = (admin_value(admin, differ) == "0") && good;
+		}
+		return good;
+	}
+
+	bool restore_runtime(MYSQL* admin) const {
+		const bool unchanged = matches(admin, true);
+		return copy_to_memory(admin, true) && (unchanged || (admin_exec(admin, load) && matches(admin, true)));
+	}
+
+	bool restore(MYSQL* admin) const {
+		const bool runtime = restore_runtime(admin);
+		const bool memory = copy_to_memory(admin, false) && matches(admin, false);
+		return runtime && memory;
+	}
+
+	bool drop(MYSQL* admin) const {
+		bool good = true;
+		for (const ConfigTable& table : tables) {
+			good = admin_exec(admin, "DROP TABLE IF EXISTS " + table.backup(false)) && good;
+			good = admin_exec(admin, "DROP TABLE IF EXISTS " + table.backup(true)) && good;
+		}
+		return good;
+	}
+};
+
+ConfigSnapshot USER_CONFIG { "LOAD MYSQL USERS TO RUNTIME", { { "mysql_users" } } };
+const ConfigSnapshot RULE_CONFIG { "LOAD MYSQL QUERY RULES TO RUNTIME", {
+	{ "mysql_query_rules" }, { "mysql_query_rules_fast_routing" }
+} };
+const ConfigSnapshot SERVER_CONFIG { "LOAD MYSQL SERVERS TO RUNTIME", {
+	// Map run-time shunning to its configuration value as SAVE MYSQL SERVERS FROM RUNTIME does.
+	{ "mysql_servers", "SELECT hostgroup_id, hostname, port, gtid_port, "
+		"CASE WHEN status IN ('SHUNNED', 'SHUNNED_AWS_BGD') THEN 'ONLINE' ELSE status END, weight, "
+		"compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment FROM runtime_mysql_servers" },
+	{ "mysql_replication_hostgroups" }, { "mysql_group_replication_hostgroups" }, { "mysql_galera_hostgroups" },
+	{ "mysql_aws_aurora_hostgroups" },
+	// Auto-generated RDS rows and their runtime status cannot be set in the configuration table.
+	{ "mysql_aws_rds_bgd_hostgroups", "SELECT writer_hostgroup, reader_hostgroup, green_writer_hostgroup, "
+		"green_reader_hostgroup, active, writer_is_also_reader, check_interval_ms, check_timeout_ms, comment "
+		"FROM runtime_mysql_aws_rds_bgd_hostgroups WHERE auto_generated=0" },
+	{ "mysql_hostgroup_attributes" }, { "mysql_servers_ssl_params" }
+} };
+
 /**
  * What the test changes outside its own tables. Taken before the first change and put back by
  * restore_state(), at the end of the test and before it aborts.
@@ -238,59 +325,34 @@ struct SavedState {
 	MYSQL* admin = nullptr;
 	MYSQL* direct = nullptr;
 	mysql_vars::Snapshot vars; ///< every mysql- variable, in runtime and in memory
-	string ff_runtime;  ///< the user's fast_forward flag in runtime_mysql_users
-	string ff_memory;   ///< and in mysql_users
-	bool users_changed = false;
+	bool hostgroup_cleanup_ok = true;
 	bool component_installed = false;
 };
 SavedState saved;
-
-void remove_temp_hostgroups(MYSQL* admin);
-
-/** Runtime first, then the memory value: each scope gets the value it had. */
-bool restore_user_fast_forward(MYSQL* admin) {
-	if (saved.users_changed == false) return true;
-	const string where = string(" WHERE username='") + cl.username + "'";
-	const bool good = admin_exec(admin, "UPDATE mysql_users SET fast_forward=" + saved.ff_runtime + where)
-		&& admin_exec(admin, "LOAD MYSQL USERS TO RUNTIME")
-		&& admin_exec(admin, "UPDATE mysql_users SET fast_forward=" + saved.ff_memory + where);
-	const string now_runtime = admin_value(admin, "SELECT fast_forward FROM runtime_mysql_users" + where + " AND frontend=1 LIMIT 1");
-	const string now_memory = admin_value(admin, "SELECT fast_forward FROM mysql_users" + where + " ORDER BY frontend DESC LIMIT 1");
-	if (now_runtime != saved.ff_runtime || now_memory != saved.ff_memory) {
-		diag("fast_forward not restored: runtime %s (was %s), memory %s (was %s)", now_runtime.c_str(),
-			saved.ff_runtime.c_str(), now_memory.c_str(), saved.ff_memory.c_str());
-		return false;
-	}
-	saved.users_changed = !good;
-	return good;
-}
 
 /** Puts back everything in 'saved'. Safe to call at any point after the snapshots were taken. */
 bool restore_state() {
 	MYSQL* admin = saved.admin;
 	MYSQL* direct = saved.direct;
-	const bool rules_removed = admin_exec(admin, string("DELETE FROM mysql_query_rules WHERE comment='") + RULES_COMMENT + "'")
-		&& admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
-	remove_temp_hostgroups(admin);
-	const bool ff_user_removed = admin_exec(admin, string("DELETE FROM mysql_users WHERE username='") + FF_USER
-		+ "' AND comment='" + RULES_COMMENT + "'") && admin_exec(admin, "LOAD MYSQL USERS TO RUNTIME");
-	const bool users_restored = restore_user_fast_forward(admin) && ff_user_removed;
-	const bool vars_restored = mysql_vars::restore(admin, saved.vars);
-	run(direct, "DROP TABLE IF EXISTS test.qa_mirror");
-	run(direct, "DROP TABLE IF EXISTS test.qa_ps");
-	run(direct, "DROP TABLE IF EXISTS test.qa_ff");
-	run(direct, "DROP TABLE IF EXISTS test.qa_ro");
-	if (saved.component_installed) {
-		run(direct, "UNINSTALL COMPONENT 'file://component_query_attributes'");
-		saved.component_installed = false;
+	bool good = saved.hostgroup_cleanup_ok;
+	const ConfigSnapshot* configs[] = { &RULE_CONFIG, &SERVER_CONFIG, &USER_CONFIG };
+	for (const ConfigSnapshot* config : configs) {
+		good = (config->restore(admin) && config->drop(admin)) && good;
 	}
-	return rules_removed && users_restored && vars_restored;
+	const bool vars_restored = mysql_vars::restore(admin, saved.vars);
+	for (const char* table : { "qa_mirror", "qa_ps", "qa_ff", "qa_ro" }) {
+		good = run(direct, string("DROP TABLE IF EXISTS test.") + table).ok && good;
+	}
+	if (saved.component_installed) {
+		good = run(direct, "UNINSTALL COMPONENT 'file://component_query_attributes'").ok && good;
+	}
+	return good && vars_restored;
 }
 
 /** Aborts the test, after putting the shared state back. */
 void bail(const char* why) {
-	restore_state();
-	BAIL_OUT("%s", why);
+	const bool restored = restore_state();
+	BAIL_OUT("%s%s", why, restored ? "" : "; cleanup failed");
 }
 
 bool set_vars(MYSQL* admin, bool client_on, bool server_on) {
@@ -463,9 +525,16 @@ void test_no_leak(MYSQL* proxy) {
 void test_proxysql_generated_queries(MYSQL* direct) {
 	MYSQL* proxy = connect_proxy();
 	if (proxy == nullptr) {
-		for (int i = 0; i < 3; i++) ok(false, "cannot connect");
+		for (int i = 0; i < 4; i++) ok(false, "cannot connect");
 		return;
 	}
+	const Result autocommit_on = run(proxy, "SET autocommit=1");
+	const Result attributed = run(proxy, "SET autocommit=0", { attr_str("example_attr", "local command") });
+	const Result current = run(proxy, "SELECT @@autocommit");
+	ok(autocommit_on.ok && !attributed.ok && attributed.err == ERR_LOCAL && current.ok && current.first() == "1",
+		"attributed SET autocommit is rejected with error %u and leaves autocommit enabled (%s, %s)",
+		ERR_LOCAL, dump(attributed).c_str(), dump(current).c_str());
+
 	// ProxySQL applies the session time zone on the backend with a query of its own.
 	Result r = run(proxy, "SET time_zone='+03:00'");
 	const Result tz = run(proxy, "SELECT " + HINT + " mysql_query_attribute_string('example_attr'), @@time_zone",
@@ -499,23 +568,24 @@ void test_proxysql_generated_queries(MYSQL* direct) {
  * @return The hostgroup id, or -1.
  */
 int add_temp_hostgroup(MYSQL* admin) {
-	// A hostgroup nobody uses, in memory or in runtime: no server, no attributes, and no role in
+	// A hostgroup nobody uses, in disk, memory or runtime: no server, no attributes and no role in
 	// a replication, Group Replication, Galera or Aurora configuration, where the monitor could
 	// move the server the test adds. The test never touches servers it did not add.
 	int hg = -1;
 	for (int candidate = WHG + 7700; candidate < WHG + 7800 && hg < 0; candidate++) {
 		const string id = std::to_string(candidate);
 		string q = "SELECT 0";
-		for (const char* scope : { "", "runtime_" }) {
-			const string sc = scope;
-			q += " + (SELECT COUNT(*) FROM " + sc + "mysql_servers WHERE hostgroup_id=" + id + ")"
-				" + (SELECT COUNT(*) FROM " + sc + "mysql_hostgroup_attributes WHERE hostgroup_id=" + id + ")"
-				" + (SELECT COUNT(*) FROM " + sc + "mysql_replication_hostgroups WHERE " + id
+		for (const string& scope : { string(), string("runtime_"), string("disk."), ConfigTable { "" }.backup(false) }) {
+			q += " + (SELECT COUNT(*) FROM " + scope + "mysql_servers WHERE hostgroup_id=" + id + ")"
+				" + (SELECT COUNT(*) FROM " + scope + "mysql_hostgroup_attributes WHERE hostgroup_id=" + id + ")"
+				" + (SELECT COUNT(*) FROM " + scope + "mysql_replication_hostgroups WHERE " + id
 					+ " IN (writer_hostgroup, reader_hostgroup))"
-				" + (SELECT COUNT(*) FROM " + sc + "mysql_aws_aurora_hostgroups WHERE " + id
-					+ " IN (writer_hostgroup, reader_hostgroup))";
+				" + (SELECT COUNT(*) FROM " + scope + "mysql_aws_aurora_hostgroups WHERE " + id
+					+ " IN (writer_hostgroup, reader_hostgroup))"
+				" + (SELECT COUNT(*) FROM " + scope + "mysql_aws_rds_bgd_hostgroups WHERE " + id
+					+ " IN (writer_hostgroup, reader_hostgroup, green_writer_hostgroup, green_reader_hostgroup))";
 			for (const char* t : { "mysql_group_replication_hostgroups", "mysql_galera_hostgroups" }) {
-				q += " + (SELECT COUNT(*) FROM " + sc + t + " WHERE " + id
+				q += " + (SELECT COUNT(*) FROM " + scope + t + " WHERE " + id
 					+ " IN (writer_hostgroup, backup_writer_hostgroup, reader_hostgroup, offline_hostgroup))";
 			}
 		}
@@ -533,38 +603,71 @@ int add_temp_hostgroup(MYSQL* admin) {
 }
 
 void remove_temp_hostgroups(MYSQL* admin) {
-	admin_exec(admin, string("DELETE FROM mysql_servers WHERE comment='") + RULES_COMMENT + "'");
-	admin_exec(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+	const bool removed = admin_exec(admin, string("DELETE FROM mysql_servers WHERE comment='") + RULES_COMMENT + "'")
+		&& admin_exec(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+	saved.hostgroup_cleanup_ok = removed && saved.hostgroup_cleanup_ok;
 }
 
 /**
- * A query whose backend connection turns out to be dead is retried on a new connection, with
- * its attributes. The temporary hostgroup holds exactly one pooled connection, so the query is
- * known to pick the one that was killed, and no dead connection is left in the pools other
- * tests use.
+ * Kill the backend connection while a query is running and confirm that the retry keeps its
+ * attributes. The isolated hostgroup's query counter records both attempts.
  */
 void test_retry(MYSQL* admin, MYSQL* direct) {
 	const int retry_hg = add_temp_hostgroup(admin);
-	MYSQL* proxy = retry_hg >= 0 ? connect_proxy() : nullptr;
+	const string delay = mysql_vars::runtime_of(saved.vars, "mysql-connection_delay_multiplex_ms");
+	const string retries = mysql_vars::runtime_of(saved.vars, "mysql-query_retries_on_failure");
+	// Keep the victim attached and reusable so maintenance of the idle pool cannot discard it.
+	const bool configured = retry_hg >= 0 && !delay.empty() && !retries.empty()
+		&& admin_exec(admin, "SET mysql-connection_delay_multiplex_ms=60000")
+		&& admin_exec(admin, "SET mysql-query_retries_on_failure=1")
+		&& admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+	MYSQL* proxy = configured ? connect_proxy() : nullptr;
 	if (proxy == nullptr) {
 		for (int i = 0; i < 3; i++) ok(false, "cannot set up the retry test");
-		remove_temp_hostgroups(admin);
-		return;
+	} else {
+		const string hint = "/* hostgroup=" + std::to_string(retry_hg) + " */";
+		const string id_q = "SELECT " + hint + " mysql_query_attribute_string('example_attr'), CONNECTION_ID()";
+		const string count = "SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=" + std::to_string(retry_hg);
+		const Result first = run(proxy, id_q, { attr_str("example_attr", "before kill") });
+		const string victim = (first.ok && first.rows.size() == 1) ? first.rows[0][1] : "";
+		const string before = admin_value(admin, count);
+		const long long first_count = atoll(before.c_str());
+		bool killed = false;
+		Result second;
+		if (!victim.empty()) {
+			// Sleep only on the original connection so a successful retry returns promptly.
+			const string blocked_query = id_q + ", IF(CONNECTION_ID()=" + victim + ", SLEEP(10), 0)";
+			auto running = std::async(std::launch::async, [&] {
+				mysql_thread_init();
+				Result result = run(proxy, blocked_query, { attr_str("example_attr", "after retry") });
+				mysql_thread_end();
+				return result;
+			});
+			const string in_flight = "SELECT COUNT(*) FROM information_schema.processlist WHERE id=" + victim
+				+ " AND command='Query' AND state='User sleep'";
+			for (int i = 0; i < 100; ++i) {
+				if (run(direct, in_flight).first() == "1") {
+					killed = run(direct, "KILL " + victim).ok;
+					break;
+				}
+				usleep(20000);
+			}
+			second = running.get();
+		}
+		const string after = admin_value(admin, count);
+		const bool retried = first_count > 0 && atoll(after.c_str()) == first_count + 2;
+		ok(first.ok && first.first() == "before kill" && killed, "the connection of hostgroup %d was killed while running the query (id %s)",
+			retry_hg, victim.c_str());
+		ok(retried && second.ok && second.rows.size() == 1 && second.rows[0][0] == "after retry",
+			"two backend query attempts (%s -> %s), and the retry carries its attribute (%s)", before.c_str(), after.c_str(), dump(second).c_str());
+		ok(second.ok && second.rows.size() == 1 && second.rows[0][1] != victim, "it ran on another backend connection (%s, killed %s)",
+			second.ok && second.rows.size() == 1 ? second.rows[0][1].c_str() : "-", victim.c_str());
+		mysql_close(proxy);
 	}
-	const string hint = "/* hostgroup=" + std::to_string(retry_hg) + " */";
-	const string id_q = "SELECT " + hint + " mysql_query_attribute_string('example_attr'), CONNECTION_ID()";
-	const Result first = run(proxy, id_q, { attr_str("example_attr", "before kill") });
-	const string victim = (first.ok && first.rows.size() == 1) ? first.rows[0][1] : "";
-	const bool killed = !victim.empty() && run(direct, "KILL " + victim).ok;
-	usleep(200000);
-	const Result second = run(proxy, id_q, { attr_str("example_attr", "after retry") });
-	ok(first.ok && first.first() == "before kill" && killed, "the only pooled connection of hostgroup %d was used, then killed (id %s)",
-		retry_hg, victim.c_str());
-	ok(second.ok && second.rows.size() == 1 && second.rows[0][0] == "after retry",
-		"the query retried on a new connection still carries its attribute (%s)", dump(second).c_str());
-	ok(second.ok && second.rows.size() == 1 && second.rows[0][1] != victim, "it ran on another backend connection (%s, killed %s)",
-		second.ok && second.rows.size() == 1 ? second.rows[0][1].c_str() : "-", victim.c_str());
-	mysql_close(proxy);
+	if (retry_hg >= 0 && !delay.empty() && !retries.empty()
+		&& !(admin_exec(admin, "SET mysql-connection_delay_multiplex_ms=" + delay)
+			&& admin_exec(admin, "SET mysql-query_retries_on_failure=" + retries)
+			&& admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME"))) bail("cannot restore the retry test's variables");
 	remove_temp_hostgroups(admin);
 }
 
@@ -905,17 +1008,16 @@ void test_stale_pool_pending_trx(MYSQL* admin, MYSQL* direct) {
  * the relayed traffic, must still see the SQL text and not the parameter block.
  */
 void test_fast_forward(MYSQL* admin, MYSQL* direct) {
-	saved.users_changed = true;
 	const bool setup = run(direct, "CREATE DATABASE IF NOT EXISTS test").ok
 		&& run(direct, "DROP TABLE IF EXISTS test.qa_ff").ok
 		&& run(direct, "CREATE TABLE test.qa_ff (id INT PRIMARY KEY)").ok
-		&& admin_exec(admin, string("UPDATE mysql_users SET fast_forward=1 WHERE username='") + cl.username + "'")
+		&& admin_exec(admin, "UPDATE mysql_users SET fast_forward=1 WHERE frontend=1 AND username=" + mysql_vars::quoted(cl.username))
 		&& admin_exec(admin, "LOAD MYSQL USERS TO RUNTIME")
 		&& admin_exec(admin, "SET mysql-ffto_enabled='true'")
 		&& set_vars(admin, true, false); // the backend variable is off: fast forward follows the client
 	MYSQL* proxy = setup ? connect_proxy() : nullptr;
 	if (proxy == nullptr) {
-		for (int i = 0; i < 8; i++) ok(false, "cannot set up the fast forward test");
+		for (int i = 0; i < 5; i++) ok(false, "cannot set up the fast forward test");
 	} else {
 		// Not intercepted by ProxySQL in a fast forward session: MySQL rejects it.
 		const Result internal = run(proxy, "PROXYSQL INTERNAL SESSION");
@@ -974,7 +1076,7 @@ void test_fast_forward(MYSQL* admin, MYSQL* direct) {
 	}
 
 	// mysql-ffto_enabled is restored with the other variables, at the end of the test.
-	restore_user_fast_forward(admin);
+	if (!USER_CONFIG.restore_runtime(admin)) bail("cannot restore users after the fast forward test");
 	run(direct, "DROP TABLE IF EXISTS test.qa_ff");
 }
 
@@ -1088,10 +1190,12 @@ void test_rule_fast_forward(MYSQL* admin) {
 			dump(internal).c_str(), dump(none).c_str(), dump(r).c_str());
 
 		r = run(without_attr, "SELECT 'qa_rule_ff', 7");
+		const Result without_attr_internal = run(without_attr, "PROXYSQL INTERNAL SESSION");
 		const Result next = run(without_attr, "SELECT 8");
-		ok(r.ok && r.rows.size() == 1 && r.rows[0][1] == "7" && next.ok && next.first() == "8",
-			"a switching query without attributes gets the header for zero parameters (%s, then %s)",
-			dump(r).c_str(), dump(next).c_str());
+		ok(r.ok && r.rows.size() == 1 && r.rows[0][1] == "7" && !without_attr_internal.ok && without_attr_internal.err == 1064
+			&& next.ok && next.first() == "8",
+			"a query with zero attributes gets its header and switches to fast forward (%s, %s, %s)",
+			dump(r).c_str(), dump(without_attr_internal).c_str(), dump(next).c_str());
 	}
 	if (with_attr) mysql_close(with_attr);
 	if (without_attr) mysql_close(without_attr);
@@ -1102,9 +1206,12 @@ void test_rule_fast_forward(MYSQL* admin) {
 		ok(false, "cannot connect a legacy client for the query rule fast forward test");
 	} else {
 		const Result r = run(legacy, "SELECT 'qa_rule_ff', 5");
+		const Result internal = run(legacy, "PROXYSQL INTERNAL SESSION");
 		const Result next = run(legacy, "SELECT 6");
-		ok(r.ok && r.rows.size() == 1 && r.rows[0][1] == "5" && next.ok && next.first() == "6",
-			"legacy client: the switching query is relayed as it is (%s, then %s)", dump(r).c_str(), dump(next).c_str());
+		ok(r.ok && r.rows.size() == 1 && r.rows[0][1] == "5" && !internal.ok && internal.err == 1064
+			&& next.ok && next.first() == "6",
+			"legacy client: its query is relayed as it is and switches to fast forward (%s, %s, %s)",
+			dump(r).c_str(), dump(internal).c_str(), dump(next).c_str());
 		mysql_close(legacy);
 	}
 	admin_exec(admin, "DELETE FROM mysql_query_rules WHERE rule_id=" + rule_id + " AND comment='" + RULES_COMMENT + "'");
@@ -1119,7 +1226,7 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(3 + 9 + 3 + 7 + 2 + 3 + 3 + 1 + 9 + 4 + 4 * 6 + 4 + 1 + 4 + 4 + 8 + 2 + 1);
+	plan(3 + 9 + 3 + 7 + 2 + 4 + 3 + 1 + 9 + 4 + 4 * 6 + 4 + 1 + 4 + 4 + 8 + 2 + 1);
 
 	MYSQL* admin = connect_admin();
 	MYSQL* direct = connect_direct();
@@ -1134,22 +1241,32 @@ int main(int argc, char** argv) {
 	if (saved.vars.empty()) {
 		BAIL_OUT("cannot read the mysql- variables from ProxySQL Admin");
 	}
-	saved.ff_runtime = admin_value(admin, string("SELECT fast_forward FROM runtime_mysql_users WHERE username='")
-		+ cl.username + "' AND frontend=1 LIMIT 1");
-	saved.ff_memory = admin_value(admin, string("SELECT fast_forward FROM mysql_users WHERE username='")
-		+ cl.username + "' ORDER BY frontend DESC LIMIT 1");
-	if ((saved.ff_runtime != "0" && saved.ff_runtime != "1") || (saved.ff_memory != "0" && saved.ff_memory != "1")) {
-		BAIL_OUT("cannot read the fast_forward flag of user %s (runtime '%s', memory '%s')", cl.username,
-			saved.ff_runtime.c_str(), saved.ff_memory.c_str());
+	const Result hostgroup = run(admin, "SELECT default_hostgroup FROM runtime_mysql_users WHERE username="
+		+ mysql_vars::quoted(cl.username) + " AND frontend=1");
+	if (!hostgroup.ok || hostgroup.rows.empty()) BAIL_OUT("cannot read the test user's frontend configuration");
+	WHG = atoi(hostgroup.first().c_str());
+	HINT = "/* hostgroup=" + std::to_string(WHG) + " */";
+
+	const string ldap_mapping = admin_value(admin, "SELECT COUNT(*) FROM main.sqlite_master WHERE name='mysql_ldap_mapping'");
+	if (ldap_mapping == "1") USER_CONFIG.tables.push_back({ "mysql_ldap_mapping" });
+	else if (ldap_mapping != "0") BAIL_OUT("cannot identify MySQL user configuration tables");
+	const ConfigSnapshot* configs[] = { &RULE_CONFIG, &SERVER_CONFIG, &USER_CONFIG };
+	for (const ConfigSnapshot* config : configs) {
+		if (config->capture(admin)) continue;
+		for (const ConfigSnapshot* captured : configs) captured->drop(admin);
+		BAIL_OUT("cannot snapshot configuration for %s", config->load);
 	}
+	// Start the staged configuration from runtime; each LOAD should apply only the fixture changes.
+	for (const ConfigSnapshot* config : configs) {
+		if (!config->copy_to_memory(admin, true)) bail("cannot stage runtime configuration in memory");
+	}
+	if (!mysql_vars::restore_memory(admin, saved.vars, saved.vars, true)) bail("cannot stage runtime variables in memory");
+
 	const string orig_client = mysql_vars::runtime_of(saved.vars, "mysql-enable_client_query_attributes");
 	const string orig_server = mysql_vars::runtime_of(saved.vars, "mysql-enable_server_query_attributes");
 	ok(orig_client == "false" || orig_client == "true", "mysql-enable_client_query_attributes exists (value '%s')", orig_client.c_str());
 	ok(orig_server == "false" || orig_server == "true", "mysql-enable_server_query_attributes exists (value '%s')", orig_server.c_str());
 
-	WHG = atoi(admin_value(admin, string("SELECT default_hostgroup FROM runtime_mysql_users WHERE username='")
-		+ cl.username + "' LIMIT 1").c_str());
-	HINT = "/* hostgroup=" + std::to_string(WHG) + " */";
 	diag("primary hostgroup %d, direct MySQL %s:%d", WHG, cl.mysql_host, cl.mysql_port);
 
 	// The backend function that reads query attributes.
@@ -1179,7 +1296,7 @@ int main(int argc, char** argv) {
 	test_rewrite(admin, direct, proxy);       // 3
 	test_cache(admin, proxy);                 // 7
 	test_no_leak(proxy);                      // 2
-	test_proxysql_generated_queries(direct);  // 3
+	test_proxysql_generated_queries(direct);  // 4
 	test_retry(admin, direct);                // 3
 	test_mirror(admin, direct, proxy);        // 1
 	test_prepared_statements(direct, proxy);  // 9
@@ -1198,8 +1315,7 @@ int main(int argc, char** argv) {
 	test_fast_forward(admin, direct);         // 8
 	test_fast_forward_unsupported_backend(admin); // 2
 
-	ok(restore_state(), "the test's query rules and hostgroups are removed; variables and the user's"
-		" fast_forward flag are restored in runtime and in memory");
+	ok(restore_state(), "test fixtures removed and variables, users, servers and query rules restored in runtime and memory");
 
 	mysql_close(direct);
 	mysql_close(admin);

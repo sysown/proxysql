@@ -161,27 +161,35 @@ int main(int argc, char** argv) {
 	// Puts back what the test changes: used at the end, and before aborting once the variables
 	// were touched. Runtime first, then the memory values, which may have differed from it (no
 	// LOAD after them).
+	bool component_installed = false;
 	auto restore = [&]() -> bool {
 		const bool restored = mysql_vars::restore(admin, saved_vars);
-		exec(direct, "DROP TABLE IF EXISTS test.qa_malformed");
-		return restored;
+		const bool dropped = exec(direct, "DROP TABLE IF EXISTS test.qa_malformed");
+		const bool uninstalled = !component_installed || exec(direct, "UNINSTALL COMPONENT 'file://component_query_attributes'");
+		return restored && dropped && uninstalled;
 	};
-	const bool enabled = exec(admin, "SET mysql-enable_client_query_attributes='true'")
+	const bool enabled = mysql_vars::restore_memory(admin, saved_vars, saved_vars, true)
+		&& exec(admin, "SET mysql-enable_client_query_attributes='true'")
 		&& exec(admin, "SET mysql-enable_server_query_attributes='true'")
 		&& exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
 	const bool table = exec(direct, "CREATE DATABASE IF NOT EXISTS test")
 		&& exec(direct, "DROP TABLE IF EXISTS test.qa_malformed")
 		&& exec(direct, "CREATE TABLE test.qa_malformed (id INT PRIMARY KEY)");
-	if (!enabled || !table) {
-		restore();
-		BAIL_OUT("cannot prepare the test");
+	const string component_count = query_value(direct,
+		"SELECT COUNT(*) FROM mysql.component WHERE component_urn='file://component_query_attributes'");
+	if (component_count == "0") {
+		component_installed = exec(direct, "INSTALL COMPONENT 'file://component_query_attributes'");
+	}
+	if (!enabled || !table || (component_count != "1" && !component_installed)) {
+		const bool restored = restore();
+		BAIL_OUT("cannot prepare the test%s", restored ? "" : "; cleanup failed");
 	}
 
 	MYSQL* proxy = connect_to(cl.host, cl.port, cl.username, cl.password, CLIENT_QUERY_ATTRIBUTES);
 	MYSQL* legacy = connect_to(cl.host, cl.port, cl.username, cl.password, 0);
 	if (proxy == nullptr || legacy == nullptr) {
-		restore();
-		BAIL_OUT("cannot connect to ProxySQL");
+		const bool restored = restore();
+		BAIL_OUT("cannot connect to ProxySQL%s", restored ? "" : "; cleanup failed");
 	}
 	ok(mariadb_query_attributes_negotiated(proxy), "a client requesting CLIENT_QUERY_ATTRIBUTES negotiates it");
 	ok(!mariadb_query_attributes_negotiated(legacy), "a client not requesting it does not");
@@ -229,14 +237,18 @@ int main(int argc, char** argv) {
 	// from ProxySQL to the backend, which must accept the command.
 	{
 		const size_t big = 17 * 1024 * 1024;
-		string block = valid_block();
-		block.resize(block.size() - 2);
+		string block("\x02\x01\x00\x01", 4); // two attributes, one set, neither NULL, new types
+		block.append("\xfe\x00\x01" "a" "\xfe\x00\x01" "b", 8); // types and names
 		block += '\xfe';
 		for (int i = 0; i < 8; i++) block += static_cast<char>((static_cast<uint64_t>(big) >> (8 * i)) & 0xff);
-		block += string(big, 'v');
+		const string prefix = "17MB-attr";
+		block += prefix;
+		block.append(big - prefix.size(), 'v');
+		block += "\x06" "marker";
 		mariadb_set_query_attributes(proxy, block.data(), block.size());
-		const string v = query_value(proxy, "SELECT 44");
-		ok(v == "44", "a 17MB attribute value is forwarded and the SQL after it is executed (%s)", v.c_str());
+		const string v = query_value(proxy,
+			"SELECT CONCAT(LEFT(mysql_query_attribute_string('a'), 9), ':', mysql_query_attribute_string('b'))");
+		ok(v == prefix + ":marker", "MySQL sees the 17MB attribute's prefix and the attribute after it (%s)", v.c_str());
 		const string next = query_value(proxy, "SELECT 45");
 		ok(next == "45", "the connection is in sync after it (%s)", next.c_str());
 	}
@@ -270,7 +282,7 @@ int main(int argc, char** argv) {
 		ok(ids == "600,700,701,702,710", "the backend received exactly the accepted statements (%s)", ids.c_str());
 	}
 
-	ok(restore(), "variables restored in runtime and in memory");
+	ok(restore(), "table and installed component removed, and variables restored in runtime and memory");
 
 	mysql_close(proxy);
 	mysql_close(legacy);
