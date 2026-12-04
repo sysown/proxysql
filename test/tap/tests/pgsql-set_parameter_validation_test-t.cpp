@@ -593,6 +593,8 @@ static void test_untracked_set_does_not_leak() {
 enum class Proto { SIMPLE, EXTENDED, PIPELINE };
 static Proto g_proto = Proto::SIMPLE;
 static std::string g_mode = "native simple";
+// The SQLSTATE of the pipeline's SELECT 2 in the last execMode() (Proto::PIPELINE), "" when it succeeded.
+static std::string g_pipe_tail_sqlstate;
 
 // The statement's own result; the caller frees it.
 static PGresult* execMode(PGconn* c, const std::string& sql) {
@@ -603,8 +605,11 @@ static PGresult* execMode(PGconn* c, const std::string& sql) {
     for (const char* one : q) PQsendQueryParams(c, one, 0, nullptr, nullptr, nullptr, nullptr, 0);
     PQpipelineSync(c);
     PGresult* mine = nullptr;
+    g_pipe_tail_sqlstate.clear();
     for (int i = 0; i < 3; i++) {
         for (PGresult* r = PQgetResult(c); r != nullptr; r = PQgetResult(c)) {
+            const char* state = PQresultErrorField(r, PG_DIAG_SQLSTATE);
+            if (i == 2 && state) g_pipe_tail_sqlstate = state;
             if (i == 1 && mine == nullptr) mine = r; else PQclear(r);
         }
     }
@@ -754,8 +759,26 @@ static std::string resultField(const PGresult* res, int field) {
     return v ? v : "";
 }
 
+static std::string showValue(PGconn* conn, const std::string& name) {
+    PGresult* r = PQexec(conn, ("SHOW " + name).c_str());
+    const std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) ? PQgetvalue(r, 0, 0) : "<no result>";
+    PQclear(r);
+    return v;
+}
+
 static void test_quoted_default_is_a_value() {
     for (const auto& c : all_default_cases()) {
+        // Extended SET x TO DEFAULT matches PostgreSQL since D2 (spec 2026-11-23, B3), and DateStyle
+        // 'DEFAULT' since the final review (I4: the backend reads DEFAULT as its own start value, so the
+        // server copy is left unknown and the next statement's sync sends the client's): both are asserted.
+        // In the pipeline ([SELECT 1, SET, SELECT 2] Sync) on a backend opened with other start values,
+        // D2's strict rule refuses SELECT 2 (0A000) and the frame rolls back, the SET with it: that
+        // diverges from PostgreSQL by design (D2) and is asserted as such. A new backend connection still
+        // gets a quoted search_path with its quotes (the value is sent raw at connect time): todo.
+        const bool datestyle_default = c.sqlstate.empty() && c.show == "DateStyle" && c.set.find("'DEFAULT'") != std::string::npos;
+        const bool pipelined_reset = g_proto == Proto::PIPELINE && c.sqlstate.empty() && !c.show.empty() &&
+            (c.set.find(" TO DEFAULT") != std::string::npos || datestyle_default);
+        const bool quoted_search_path = c.show == "search_path" && c.set.find('\'') != std::string::npos;
         PGConnPtr conn = createNewConnection(ConnType::BACKEND, c.options);
         if (!conn) {
             ok(false, "[%s] quoted DEFAULT: %s (no connection)", g_mode.c_str(), c.set.c_str());
@@ -767,8 +790,12 @@ static void test_quoted_default_is_a_value() {
             if (PQresultStatus(r) != PGRES_COMMAND_OK) err = "setup failed: " + std::string(PQerrorMessage(conn.get()));
             PQclear(r);
         }
+        // What a refused frame leaves: the value before it.
+        const std::string before = (pipelined_reset && err.empty()) ? showValue(conn.get(), c.show) : "";
+        std::string tail_sqlstate;
         if (err.empty()) {
             PGresult* r = execMode(conn.get(), c.set);
+            tail_sqlstate = g_pipe_tail_sqlstate;
             const ExecStatusType st = PQresultStatus(r);
             if (c.sqlstate.empty()) {
                 if (st != PGRES_COMMAND_OK) err = "SET failed: " + std::string(PQerrorMessage(conn.get()));
@@ -782,24 +809,24 @@ static void test_quoted_default_is_a_value() {
             }
             PQclear(r);
         }
+        std::string shown;
         if (err.empty() && !c.show.empty()) {
-            PGresult* r = PQexec(conn.get(), ("SHOW " + c.show).c_str());
-            const std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) ? PQgetvalue(r, 0, 0) : "<no result>";
-            if (v != c.expected) err = "SHOW " + c.show + " is '" + v + "', expected '" + c.expected + "'";
-            PQclear(r);
+            shown = showValue(conn.get(), c.show);
+            if (shown != c.expected) err = "SHOW " + c.show + " is '" + shown + "', expected '" + c.expected + "'";
         }
-        // Rows that hit a bug not fixed yet run as todo: a reset over the extended protocol goes to
-        // the backend's own default, and a new backend connection gets a quoted search_path with
-        // its quotes (the value is sent raw at connect time).
-        const bool reset_by_backend = g_proto != Proto::SIMPLE && c.sqlstate.empty() &&
-            (c.set.find(" TO DEFAULT") != std::string::npos ||
-             (c.show == "DateStyle" && c.set.find("'DEFAULT'") != std::string::npos));
-        const bool quoted_search_path = c.show == "search_path" && c.set.find('\'') != std::string::npos;
-        if (reset_by_backend) todo_start("extended protocol: the backend resets to its own default");
-        else if (quoted_search_path) todo_start("a new backend connection gets the quoted search_path raw");
-        ok(err.empty(), "[%s] quoted DEFAULT: [%s] %s%s%s %s", g_mode.c_str(), c.options.c_str(), c.setup.c_str(),
-            c.setup.empty() ? "" : "; ", c.set.c_str(), err.c_str());
-        if (reset_by_backend || quoted_search_path) todo_end();
+        // A failed SHOW is no value: two of them must not compare equal.
+        const bool refused = pipelined_reset && !before.empty() && before != "<no result>" && tail_sqlstate == "0A000";
+        // A refused frame rolled back, its SET too: the value is the one before it, not c.expected, which a SET
+        // wrongly kept would also print.
+        const bool pass = refused ? shown == before : err.empty();
+        const bool by_design = refused && pass;
+        if (refused && !pass) err = "refused (0A000), but SHOW " + c.show + " is '" + shown + "', not the value before the frame '" + before + "'";
+        // The refusal drops the backend connection, and the new one gets the setup's quoted search_path raw.
+        const bool quoted_after_refusal = refused && c.show == "search_path" && shown == "'" + before + "'";
+        if (quoted_search_path || quoted_after_refusal) todo_start("a new backend connection gets the quoted search_path raw");
+        ok(pass, "[%s] quoted DEFAULT: [%s] %s%s%s %s", g_mode.c_str(), c.options.c_str(), c.setup.c_str(),
+            c.setup.empty() ? "" : "; ", c.set.c_str(), by_design ? "diverges from PostgreSQL by design (D2)" : err.c_str());
+        if (quoted_search_path || quoted_after_refusal) todo_end();
     }
 }
 

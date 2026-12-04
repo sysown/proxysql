@@ -521,7 +521,8 @@ public:
 	 *
 	 * @return The number of bytes appended to the query result.
 	 */
-	unsigned int add_native_backend_message(char type, const unsigned char* payload, uint32_t payload_len);
+	// local: one of ProxySQL's own replies, not the backend's.
+	unsigned int add_native_backend_message(char type, const unsigned char* payload, uint32_t payload_len, bool local = false);
 	// Validated contiguous DataRows including their original wire headers.
 	unsigned int add_native_data_rows(const unsigned char* wire, unsigned int size, unsigned int rows);
 
@@ -657,8 +658,11 @@ public:
 	inline unsigned long long get_num_rows() const { return num_rows; }
 	inline unsigned long long get_affected_rows() const { return affected_rows; }
 	inline unsigned int get_num_fields() const { return num_fields; }
-	// More than one CommandComplete/EmptyQueryResponse: a multi-statement query's replies.
-	inline bool has_multiple_results() const { return native_command_count > 1; }
+	// More than one CommandComplete/EmptyQueryResponse: a multi-statement query's replies. libpq hands
+	// each statement over as its own result, so only native mode can see more than one.
+	inline bool has_multiple_results() const { return command_count > 1; }
+	// The CommandComplete and EmptyQueryResponse messages in this result.
+	inline unsigned int get_command_count() const { return command_count; }
 	inline unsigned long long get_resultset_size() const { return resultset_size; }
 	inline uint8_t get_result_packet_type() const { return result_packet_type; }
 
@@ -731,7 +735,7 @@ private:
 	unsigned long long pkt_count;
 	unsigned long long affected_rows;
 	unsigned int num_fields;
-	unsigned int native_command_count = 0;
+	unsigned int command_count = 0;
 	unsigned int buffer_used;
 	unsigned char* buffer;
 	PgSQL_Protocol* proto;

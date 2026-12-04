@@ -7,12 +7,12 @@
  * that starts the batch, on a later Parse of a pipelined batch, and in native mode on the Execute of
  * a statement or portal prepared before the rule existed), a Parse over pgsql-max_allowed_packet, a
  * query routed away from the hostgroup the session is locked to, DEALLOCATE of an unknown statement,
- * SET with an invalid value and RESET ALL inside a transaction (native mode: the transaction must end
+ * SET with an invalid value inside a transaction (native mode: the transaction must end
  * up failed, not lost), and RESET on a locked session whose backend was started with other settings. A reply sent after the batch ended reaches libpq "while idle", which it
  * reports as a notice, so every notice on the probe connections is counted: the probe statements raise
  * none of their own.
  *
- * The refusals ProxySQL answers itself (an invalid SET value, RESET ALL, COPY, DISCARD ALL, a bad
+ * The refusals ProxySQL answers itself (an invalid SET value, COPY, DISCARD ALL, a bad
  * pg_terminate_backend() parameter, RESET on a locked session, a query rule's error_msg) and a backend's
  * own error are also sent with no Sync and followed by a simple Query: as in PostgreSQL the Query is ignored
  * until the client's Sync, which gets the one ReadyForQuery. With another statement and a Sync behind them,
@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
 	if (cl.getEnv())
 		return exit_status();
 
-	plan(75);
+	plan(72);
 
 	PGConnPtr admin = createNewConnection(ADMIN);
 	PGConnPtr setup = createNewConnection(BACKEND);
@@ -513,7 +513,9 @@ int main(int argc, char** argv) {
 		// savepoint taken before the error, as drivers with autosave do, recovers it. A lost transaction
 		// has no savepoint left, and the temp table created in it is gone.
 		if (native) {
-			for (const char* refused : { "SET DateStyle = 'extq_bogus_style'", "RESET ALL" }) {
+			// An extended RESET ALL is no refusal any more: it goes to the backend (B4 of the SET/RESET
+			// tracking design).
+			for (const char* refused : { "SET DateStyle = 'extq_bogus_style'" }) {
 				exec_ok(conn7.get(), "BEGIN");
 				exec_ok(conn7.get(), "CREATE TEMP TABLE extq_txn_probe (a int)");
 				exec_ok(conn7.get(), "SAVEPOINT extq_sp");
@@ -528,14 +530,13 @@ int main(int argc, char** argv) {
 				exec_ok(conn7.get(), "ROLLBACK");
 			}
 		} else {
-			skip(2, "libpq mode: an error ProxySQL gives itself inside a transaction still drops the transaction");
+			skip(1, "libpq mode: an error ProxySQL gives itself inside a transaction still drops the transaction");
 		}
 	}
 
 	{
 		const std::vector<std::pair<std::string, std::string>> refusals = {
 			{ "SET DateStyle = 'extq_bogus_style'", "invalid value for parameter" },
-			{ "RESET ALL", "RESET ALL is not supported in pipeline mode" },
 			{ "COPY extq_copy_probe FROM STDIN", "Feature not supported" },
 			{ "DISCARD ALL", "DISCARD ALL is not supported" },
 			{ "SELECT 1/0", "division by zero" },

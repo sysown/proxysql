@@ -101,6 +101,9 @@ public:
 	  */
 	static PgSQL_DateStyle_t parse_datestyle(std::string_view input, const PgSQL_DateStyle_t* reset_datestyle = nullptr);
 
+	// Whether the word DEFAULT is in the DateStyle list `input`: PostgreSQL reads it as the session's reset value.
+	static bool holds_default(std::string_view input);
+
 	/**
 	  * @brief Converts a PgSQL_DateStyle_t structure to a string representation.
 	  *
@@ -164,6 +167,43 @@ enum class PgSQL_Local_Reply : uint8_t { NONE, SENT, SENT_ERROR };
 // keeps the current one). LOCK: a TimeZone value starting with INTERVAL. ERROR_SENT: the validator
 // refused the value and the 22023 packet is queued. FAILED: client_set_value() failed.
 enum class PgSQL_Apply_Result : uint8_t { APPLIED, UNCHANGED, LOCK, ERROR_SENT, FAILED };
+
+// D8: one statement of a simple Query that holds a SET, a reset form or transaction control after its
+// first statement, or that starts with SET or RESET and holds more (classify_multi_stmts()). LOCK is
+// only ever returned by the classifier: the query then locks the hostgroup instead.
+struct PgSQL_Multi_Stmt {
+	enum Kind : uint8_t { OTHER, CLEANUP, TXN, SET, RESET, LOCK } kind = OTHER;
+	size_t off = 0;                   // its text, NUL-terminated: PgSQL_Multi_Query::text.c_str() + off. An offset,
+	                                  // not a pointer, so a copied or moved PgSQL_Multi_Query stays valid
+	int idx = -1;                     // SET, RESET: the setting (RESET ALL: unused)
+	bool all = false;                 // RESET ALL
+	bool datestyle_default = false;   // SET: DateStyle with DEFAULT in its list (PgSQL_Pending_Var)
+	std::string value;                // SET: the value to record
+};
+struct PgSQL_Multi_Query {
+	std::string text;                     // the query, with a NUL after each statement
+	std::vector<PgSQL_Multi_Stmt> stmts;  // empty: no such query in flight
+	unsigned int done = 0;                // statements the backend completed (one CommandComplete each)
+	// A BEGIN ATOMIC body: stmts holds one placeholder, nothing is applied, and apply_multi_stmts() decides from
+	// PostgreSQL's count alone (Ruling 35).
+	bool atomic_body = false;
+	// Must stay in step with stmts: true exactly when it is not empty. The one test every statement pays
+	// for D8. Set only by classify_multi_stmts(); cleared with the whole struct (multi_query = {}).
+	bool active = false;
+};
+
+// A tracked setting an extended SET/RESET changes once its Execute succeeds on the backend. Until
+// then both copies keep their value, so the variable sync sends nothing for it.
+struct PgSQL_Pending_Var {            // one per Execute; SET/RESET never take the batch path
+	int idx = -1;                     // -1: nothing pending
+	bool reset = false;               // a reset form (RESET, SET .. TO DEFAULT)
+	bool all = false;                 // RESET ALL
+	std::string value;                // SET value; empty with unset == true means "unset"
+	bool unset = false;
+	// SET DateStyle with DEFAULT in its list: value is the client's reading (DEFAULT is its login value), while
+	// the backend reads DEFAULT as its own start value. Where the two differ the server copy becomes unknown.
+	bool datestyle_default = false;
+};
 
 #define EXTQ_PHASE_PROCESSING_MASK \
     (EXTQ_PHASE_PROCESSING_PARSE | EXTQ_PHASE_PROCESSING_DESCRIBE | \
@@ -427,17 +467,47 @@ private:
 	void handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED__get_connection();
 
 	bool is_multi_statement_command(const char* cmd);
+	// "Unable to parse multi-statements command with <what>": the hostgroup locks.
+	void warn_multi_statement_lock(const char* what);
+	// D8: the simple Query in flight, when it holds a SET, a reset form or transaction control after its
+	// first statement. Classified when it arrives, checked when it is sent, applied after its
+	// ReadyForQuery; cleared at RequestEnd().
+	PgSQL_Multi_Query multi_query;
+	// classify_multi_stmts(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding.
+	uint32_t multi_enc_hash = 0;
+	bool multi_enc_client_only = false;
+	// Fills multi_query from CurrentQuery. Returns what locks the hostgroup instead (for
+	// warn_multi_statement_lock()), or nullptr.
+	const char* classify_multi_stmts();
+	PgSQL_Multi_Stmt::Kind classify_multi_set(const char* text, int& idx, std::string& value, bool& datestyle_default);
+	// Whether a reset form leaves the client's login value and `backend`'s start value different.
+	bool reset_differs(PgSQL_Connection* backend, bool all, int idx);
+	// The single check: after the first reset that differs on `backend`, only another reset form, a
+	// tracked SET or a pool-cleanup statement may follow. Transaction control before it is allowed.
+	bool multi_stmts_refused(PgSQL_Connection* backend);
+	// After the ReadyForQuery: the completed statements, in order, as an extended frame's (D3/D5). A count of
+	// completed statements the split cannot explain locks the hostgroup on `backend` instead.
+	void apply_multi_stmts(PgSQL_Connection* backend);
+	// The guard's lock: the session locks on its hostgroup with all variables set, and `backend` is kept out of
+	// the pool. `what` names the cause in the warning; nullptr when the caller already warned.
+	void lock_multi_stmts(PgSQL_Connection* backend, const char* what);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command(const char* dig, bool* lock_hostgroup);
 	// Records `value` (already unquoted or decoded) as the client's tracked variable `idx`, the way
 	// SET does: validator and transform, then the stored value when it changed, plus any
 	// ParameterStatus that is owed, appended to `param_status`. SET and set_config() both use it.
+	// pending: an extended SET, recorded with extq_record_pending_set() instead.
 	PgSQL_Apply_Result apply_tracked_variable(int idx, std::string value,
-		std::vector<std::pair<std::string, std::string>>& param_status);
+		std::vector<std::pair<std::string, std::string>>& param_status, bool pending = false);
+	// apply_tracked_variable()'s checks, with no reply: `value` after the validator's transform, or LOCK,
+	// UNCHANGED, FAILED (the validator refused it).
+	PgSQL_Apply_Result check_tracked_value(int idx, std::string& value);
 	// set_config(): records the calls ProxySQL can follow (answered locally in the simple
 	// protocol), locks the hostgroup for any other one, answers PostgreSQL's predictable errors.
 	// Reads the PGSQL_SCAN_* bits of the query, or at Execute of the statement being executed.
 	PgSQL_Local_Reply handle_set_config(const char* dig, bool* lock_hostgroup);
-	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(const char* dig, bool* lock_hostgroup);
+	// reset_all / reset_idx: what pgsql_classify_reset_form() found; neither: read from the text.
+	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(const char* dig, bool* lock_hostgroup,
+		bool reset_all = false, int reset_idx = PGSQL_NAME_LAST_HIGH_WM);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_DISCARD_command(const char* dig);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_DEALLOCATE_command(const char* dig);
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_special_commands(const char* dig, bool* lock_hostgroup);
@@ -474,6 +544,9 @@ private:
 	// Whether a backend connection held by this session still owes a ReadyForQuery: it carries
 	// extended-query work that no Sync has concluded yet.
 	bool extq_held_unsynced() const;
+	// A connection that holds such work has a tracked setting other than the client's: a reset in the
+	// frame left it at its start value.
+	bool extq_held_backend_stale() const;
 	// Whether a reply ProxySQL gives itself may end with a ReadyForQuery. Not while a held backend
 	// still has unsynced work: the client's ReadyForQuery must come from the Sync that concludes it.
 	bool local_reply_gets_ready() const;
@@ -684,6 +757,56 @@ public:
 	inline bool is_extq_flush_segment() const {
 		return extq_flush_segment;
 	}
+
+	// The change the extended SET being executed makes, applied only when the backend accepts it.
+	PgSQL_Pending_Var extq_pending_var;
+	void extq_record_pending_set(int idx, const char* value, bool datestyle_default = false);
+	// A reset form (pgsql_classify_reset_form()) goes to the backend as written. On success the client
+	// copy becomes the client's login value and the server copy this backend's start value; the next
+	// frame's sync fixes the backend when they differ.
+	void extq_record_pending_reset(bool all, int idx);
+	// After a reset that left the copies different, the rest of the frame may only carry another reset
+	// form, a Close, a Flush or its Sync: whether the message being sent is one (D2's strict rule).
+	bool extq_may_follow_reset();
+	// The hash (as var_hash is) of the last value the client was told for each reported setting, by a
+	// ParameterStatus ProxySQL forwarded or wrote, at login included; 0 when it was told none.
+	uint32_t reported_hash[PGSQL_NAME_LAST_LOW_WM] = {};
+	// The settings a reset covered in the current frame: the backend's ParameterStatus for them carries
+	// its start value, so it is dropped and ProxySQL reports the client copy at the frame's ReadyForQuery.
+	uint64_t frame_reset_mask = 0;
+	static_assert(PGSQL_NAME_LAST_HIGH_WM <= 64, "frame_reset_mask has one bit per tracked setting");
+	// A client copy may have changed since the last ReadyForQuery the client got: the only case in which
+	// report_settings_at_ready() does any work. Set where a client copy changes outside the simple-mode
+	// handlers that write their own ParameterStatus.
+	bool settings_report_pending = false;
+	// The text of the statement being run (simple Query or the Execute's prepared statement); empty when
+	// there is none. Read by the transaction tracker for savepoint names only.
+	std::string_view current_statement_text() const;
+	// The packet of client_myds->PSarrayOUT whose last bytes are the ReadyForQuery a backend result just
+	// queued for the client (PGSQL_QUERY_RESULT_READY), recorded by note_ready_queued(); nullptr when the
+	// result had none (a Flush-ended part, an error before the client's Sync), or was not recorded because
+	// nothing can be reported before it (ready_may_get_settings()).
+	const void* ready_queued_ptr = nullptr;
+	unsigned int ready_queued_size = 0;
+	void note_ready_queued(bool ready);
+	inline bool ready_may_get_settings(const PgSQL_Connection* backend) const;   // defined in PgSQL_Session.cpp, its only user
+	void note_reported_setting(const char* name, const char* value);
+	// The reported settings in `mask` whose client copy differs from what the client was last told, as
+	// (name, client copy), each noted as told. Only those `backend` reports (PostgreSQL 16 does not report
+	// search_path); with no backend, those the client was told of.
+	std::vector<std::pair<std::string, std::string>> changed_settings(PgSQL_Connection* backend, uint64_t mask);
+	// A ParameterStatus from the backend, in native mode: false when it must not reach the client.
+	bool relay_backend_parameter_status(const unsigned char* payload, uint32_t len);
+	// At the ReadyForQuery the client is owed, already queued: the ParameterStatus PostgreSQL would send
+	// before it. Ordinary statements stop at this test (no client copy changed since the last
+	// ReadyForQuery); inline, as the out-of-line body runs its prologue before any test.
+	void report_settings_at_ready(PgSQL_Connection* myconn) { if (settings_report_pending) report_pending_settings(myconn); }
+	// See the definition.
+	void report_pending_settings(PgSQL_Connection* myconn);
+	// On the Execute's success (rc 0), before handle_transaction_state(): both copies take the value.
+	void extq_apply_pending_var();
+	// The Execute failed, or the backend skipped it: nothing changes.
+	void extq_drop_pending_var();
 
 	bool handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, const char* var_name, const char* var_value, bool no_quote = false, bool set_transaction = false);
 	std::stack<enum session_status> previous_status;
@@ -937,6 +1060,7 @@ private:
 	bool handle_literal_kill_query(PtrSize_t* pkt, PgSQL_Connection* mc);
 
 	friend class PgSQL_Session_PortalTeardownTest;  // test/tap/tests/unit/pgsql_named_portal_teardown_unit-t.cpp
+	friend class PgSQL_Session_MultiStmtGuardTest;  // test/tap/tests/unit/pgsql_txn_state_unit-t.cpp
 
 #if defined(__clang__)
 	template<typename SESS, typename DS, typename BE, typename THD>

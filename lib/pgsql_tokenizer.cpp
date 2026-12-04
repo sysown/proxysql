@@ -3581,7 +3581,7 @@ const char* pgsql_stmt_skip_lead(const char* text, const char** lost) {
 			}
 			p = end;
 		} else if (p[0] == '-' && p[1] == '-') {
-			p = strchr(p, '\n');
+			p = strpbrk(p, "\n\r");   // as PostgreSQL's {comment} ends
 			if (p == NULL) return NULL;
 		} else {
 			return (*p != '\0') ? p : NULL;
@@ -3641,6 +3641,10 @@ static const struct { const char* word; uint32_t bit; } pgsql_scan_stmt_targets[
 	{ "LISTEN", PGSQL_SCAN_LISTEN },
 	{ "DO", PGSQL_SCAN_DO },
 };
+// Keywords that begin a statement after the first, for PGSQL_SCAN_SET_RESET.
+static const char* const pgsql_scan_later_keywords[] = {
+	"SET", "RESET", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE",
+};
 // Whole words anywhere outside comments and literals (a quoted identifier equal to one counts).
 // `next` is the letter after the word's first '_': most '_' of a digest are let go on it.
 // ponytail: a word target must contain '_' -- the digest walk only stops at '_' to look for
@@ -3670,6 +3674,16 @@ static uint32_t pgsql_scan_stmt_start(const char* s) {
 	return bits;
 }
 
+// PGSQL_SCAN_SET_RESET when the statement at `s`, not the first of its query, begins with one of
+// pgsql_scan_later_keywords.
+static uint32_t pgsql_scan_later_stmt(const char* s) {
+	if (s == NULL) return 0;
+	for (const char* k : pgsql_scan_later_keywords) {
+		if ((s[0] | 0x20) == (k[0] | 0x20) && pgsql_stmt_first_keyword_is(s, k)) return PGSQL_SCAN_SET_RESET;
+	}
+	return 0;
+}
+
 // U&"..." is a name written with escapes: U&"set\005fconfig" is set_config. Its letters cannot
 // be compared, so it stands for every word target. `q` points at the '"'.
 static uint32_t pgsql_scan_unicode_name(const char* text, const char* q) {
@@ -3679,12 +3693,49 @@ static uint32_t pgsql_scan_unicode_name(const char* text, const char* q) {
 	return bits;
 }
 
-uint32_t pgsql_text_find_words(const char* text, size_t len) {
+uint32_t pgsql_text_find_words(const char* text, size_t len, uint32_t targets) {
 	if (text == NULL) return 0;
 	uint32_t bits = 0;
 	// The offset is checked before the byte: nothing past `len` is read.
 	auto more = [&](const char* p) { return (size_t)(p - text) < len && *p != '\0'; };
+	// PGSQL_SCAN_SET_RESET: every statement after the first follows a ';'. One inside a literal or a comment
+	// counts as well, and the full digest then tells. later_at() looks past the whitespace and comments right
+	// after a ';', on a pointer of its own: the walk goes on right after the ';' and still reads every word there.
+	// A ';' inside those comments counts too, and ends the lookahead: no lookahead reads past the next ';', so
+	// the walk stays linear (";--;--.." or ";/*;/*.." made every ';' skip to the end).
+	auto later_at = [&](const char* x) {
+		while (more(x)) {
+			if (isspace((unsigned char)*x)) {
+				x++;
+			} else if (*x == '-' && more(x + 1) && x[1] == '-') {
+				for (; more(x) && *x != '\n' && *x != '\r'; x++) {
+					if (*x == ';') return true;
+				}
+			} else if (*x == '/' && more(x + 1) && x[1] == '*') {
+				for (int depth = 0; more(x);) {
+					if (*x == ';') return true;
+					if (*x == '/' && more(x + 1) && x[1] == '*') { depth++; x += 2; }
+					else if (*x == '*' && more(x + 1) && x[1] == '/') { x += 2; if (--depth == 0) break; }
+					else x++;
+				}
+			} else {
+				break;
+			}
+		}
+		const char* w = x;
+		while (more(x) && pgsql_ident_char(*x)) x++;
+		for (const char* k : pgsql_scan_later_keywords) {
+			if ((size_t)(x - w) == strlen(k) && strncasecmp(w, k, x - w) == 0) return true;
+		}
+		return false;
+	};
+	const bool later = (targets & PGSQL_SCAN_SET_RESET) != 0;
 	for (const char* p = text; more(p);) {
+		if (*p == ';') {
+			if (later && (bits & PGSQL_SCAN_SET_RESET) == 0 && later_at(p + 1)) bits |= PGSQL_SCAN_SET_RESET;
+			p++;
+			continue;
+		}
 		if (*p == '"') bits |= pgsql_scan_unicode_name(text, p);
 		if (!pgsql_ident_char(*p)) { p++; continue; }
 		const char* w = p;
@@ -3694,7 +3745,7 @@ uint32_t pgsql_text_find_words(const char* text, size_t len) {
 			if ((size_t)(p - w) == strlen(t.word) && strncasecmp(w, t.word, p - w) == 0) bits |= t.bit;
 		}
 	}
-	return bits;
+	return bits & targets;
 }
 
 uint32_t pgsql_digest_scan(const char* digest) {
@@ -3707,7 +3758,9 @@ uint32_t pgsql_digest_scan(const char* digest) {
 		const char c = *p;
 		if (c == ';') {
 			p = pgsql_stmt_skip_lead(p + 1, &lost);
-			found |= pgsql_scan_stmt_start(p);
+			// A kept comment cut short hides the start of the statement after the ';': it may be a SET or a reset.
+			if (lost != NULL) found |= PGSQL_SCAN_SET_RESET;
+			found |= pgsql_scan_stmt_start(p) | pgsql_scan_later_stmt(p);
 			continue;
 		}
 		if (c == '_') {
@@ -3774,7 +3827,7 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 	}
 	// No digest, or one that may miss trailing statements. Only a query holding a target word
 	// at all is digested in full, so the common case costs one scan of the text.
-	const uint32_t words = pgsql_text_find_words(query) & targets;
+	const uint32_t words = pgsql_text_find_words(query, SIZE_MAX, targets);
 	if (words == 0) return 0;
 	// The first statement is also read from the text itself, by pgsql_stmt_skip_lead(), so the
 	// gate does not rest on the digest tokenizer alone for it. Before the tokenizer read
@@ -3786,4 +3839,129 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 	found |= pgsql_digest_scan(full);
 	free(full);
 	return found & targets;
+}
+
+std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes,
+	bool* atomic_body) {
+	std::vector<std::string_view> out;
+	if (atomic_body != NULL) *atomic_body = false;
+	if (query == NULL) return out;
+	out.reserve(8);   // one allocation for the usual query, not one per doubling
+	const char* const end = query + strnlen(query, len);
+	// A byte of a name, as PostgreSQL's scanner reads one: every byte >= 0x80 is.
+	auto ident = [](char c) { return pgsql_ident_char(c) || (unsigned char)c >= 0x80; };
+	auto is = [](std::string_view w, const char* k) { return w.size() == strlen(k) && strncasecmp(w.data(), k, w.size()) == 0; };
+	// The statement being read: its first and one past its last byte that is no whitespace or comment.
+	const char* first = NULL;
+	const char* last = NULL;
+	// As psql reads it, a ';' ends a statement only outside parentheses (CREATE RULE .. DO (a; b)) and outside
+	// the BEGIN ATOMIC .. END body of CREATE [OR REPLACE] FUNCTION|PROCEDURE (`atomic`, which CASE .. END nests in).
+	// `head` follows the statement's first words to that CREATE: 1 after CREATE, 2 after OR, 3 after REPLACE,
+	// 4 for a routine, -1 for anything else.
+	int parens = 0, atomic = 0, head = 0;
+	bool after_begin = false;
+	// One past the last E'..' literal: a literal that continues it ('a'\n'b') is the same E'..' literal and keeps
+	// its escapes. PostgreSQL's {quotecontinue} (scan.l): between the two quotes only spaces and "--" comments,
+	// with at least one newline. PostgreSQL 17 counts \v as a space ([ \t\n\r\f\v]); 16 does not, and a \v
+	// there is a syntax error (nothing runs), so 17's rule serves both. A comment there ends at a newline (one
+	// that ran on to the quote would hold it). A continued plain literal stays plain: only E'..' needs this.
+	const char* e_closed = NULL;
+	auto continues_e = [&](const char* quote) {
+		if (e_closed == NULL) return false;
+		bool newline = false;
+		for (const char* x = e_closed; x < quote;) {
+			if (x[0] == '-' && x + 1 < quote && x[1] == '-') {
+				while (x < quote && *x != '\n' && *x != '\r') x++;
+			} else if (*x == ' ' || *x == '\t' || *x == '\n' || *x == '\r' || *x == '\f' || *x == '\v') {
+				newline |= *x == '\n' || *x == '\r';
+				x++;
+			} else {
+				return false;
+			}
+		}
+		return newline;
+	};
+	for (const char* p = query; p < end;) {
+		const char c = *p;
+		if (c == ';' && parens == 0 && atomic == 0) {
+			if (first != NULL) out.emplace_back(first, last - first);
+			first = last = NULL;
+			head = 0;
+			after_begin = false;
+			p++;
+			continue;
+		}
+		if (isspace((unsigned char)c)) { p++; continue; }
+		if (c == '-' && p + 1 < end && p[1] == '-') {
+			while (p < end && *p != '\n' && *p != '\r') p++;
+			continue;
+		}
+		if (c == '/' && p + 1 < end && p[1] == '*') {
+			// Nested, as PostgreSQL reads it.
+			for (int depth = 0; p < end;) {
+				if (p + 1 < end && p[0] == '/' && p[1] == '*') { depth++; p += 2; }
+				else if (p + 1 < end && p[0] == '*' && p[1] == '/') { p += 2; if (--depth == 0) break; }
+				else p++;
+			}
+			continue;
+		}
+		if (first == NULL) first = p;
+		const char* q = p + 1;
+		if (c == '\'' || c == '"') {
+			// A doubled quote stays inside. A backslash escapes in an E'..' literal, and in every literal while
+			// standard_conforming_strings is off.
+			const bool esc = c == '\'' && (backslash_escapes || continues_e(p) ||
+				(p > query && (p[-1] | 0x20) == 'e' && (p - 1 == query || !ident(p[-2]))));
+			while (q < end) {
+				if (esc && *q == '\\' && q + 1 < end) { q += 2; continue; }
+				if (*q == c) {
+					if (q + 1 < end && q[1] == c) { q += 2; continue; }
+					q++;
+					break;
+				}
+				q++;
+			}
+			if (c == '\'') e_closed = esc ? q : NULL;
+		} else if (c == '$' && (p == query || !ident(p[-1]))) {
+			// $tag$ ... $tag$, the tag a name that does not start with a digit ($1 is a parameter); an
+			// unterminated one runs to the end.
+			const char* t = q;
+			if (t < end && ident(*t) && *t != '$' && !isdigit((unsigned char)*t)) {
+				while (t < end && ident(*t) && *t != '$') t++;
+			}
+			if (t < end && *t == '$') {
+				const std::string_view tag(p, t + 1 - p);
+				const size_t close = std::string_view(t + 1, end - t - 1).find(tag);
+				q = (close == std::string_view::npos) ? end : t + 1 + close + tag.size();
+			}
+		} else if (ident(c)) {
+			while (q < end && ident(*q)) q++;
+			const std::string_view w(p, q - p);
+			if (head == 4) {
+				if (parens == 0) {
+					if (after_begin && is(w, "ATOMIC")) {
+						atomic++;
+						if (atomic_body != NULL) *atomic_body = true;
+					}
+					else if (atomic > 0 && is(w, "CASE")) atomic++;
+					else if (atomic > 0 && is(w, "END")) atomic--;
+					after_begin = is(w, "BEGIN");
+				}
+			} else if (head >= 0) {
+				const bool routine = is(w, "FUNCTION") || is(w, "PROCEDURE");
+				if (head == 0) head = is(w, "CREATE") ? 1 : -1;
+				else if (head == 1) head = routine ? 4 : is(w, "OR") ? 2 : -1;
+				else if (head == 2) head = is(w, "REPLACE") ? 3 : -1;
+				else head = routine ? 4 : -1;
+			}
+		} else if (c == '(') {
+			parens++;
+		} else if (c == ')' && parens > 0) {
+			parens--;
+		}
+		p = q;
+		last = p;
+	}
+	if (first != NULL) out.emplace_back(first, last - first);
+	return out;
 }
