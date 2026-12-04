@@ -4,6 +4,8 @@
 #include "test_globals.h"
 #include "test_init.h"
 #include "proxysql.h"
+#include "cpp.h"
+#include "MySQL_Data_Stream.h"
 #include "MySQLFFTO.hpp"
 #include "PgSQLFFTO.hpp"
 
@@ -61,6 +63,41 @@ static void test_mysql_ffto_com_query_packet() {
 	ffto.on_close();
 	ok(1, "MySQLFFTO: on_close after COM_QUERY doesn't crash");
 }
+
+#ifdef PROXYSQL31
+static void test_mysql_ffto_com_query_continuation() {
+	mysql_thread___ffto_max_buffer_size = 32 * 1024 * 1024;
+	MySQL_Session session;
+	session.connections_handler = true;
+	session.client_myds = new MySQL_Data_Stream();
+	session.client_myds->init(MYDS_FRONTEND, &session, -1);
+	session.client_myds->attach_connection(new MySQL_Connection());
+	session.client_myds->myconn->options.client_flag = CLIENT_QUERY_ATTRIBUTES;
+	MySQLFFTO ffto(&session);
+	constexpr size_t full_payload = 0xffffff;
+	std::vector<char> first_frame(4 + full_payload, ' ');
+	const unsigned char query_header[] = {0xff, 0xff, 0xff, 0x00, 0x03, 0x00, 0x01};
+	memcpy(first_frame.data(), query_header, sizeof(query_header));
+	ffto.on_client_data(first_frame.data(), first_frame.size());
+	ok(ffto.get_buffered_size() == full_payload,
+		"MySQLFFTO: a negotiated COM_QUERY waits for its continuation");
+
+	const char last_frame[] = {0x08, 0x00, 0x00, 0x01, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1'};
+	ffto.on_client_data(last_frame, sizeof(last_frame));
+	ok(ffto.get_buffered_size() == 0, "MySQLFFTO: a short frame completes the buffered command");
+
+	ffto.on_client_data(first_frame.data(), first_frame.size());
+	const char empty_frame[] = {0x00, 0x00, 0x00, 0x01};
+	ffto.on_client_data(empty_frame, sizeof(empty_frame));
+	ok(ffto.get_buffered_size() == 0, "MySQLFFTO: an empty frame completes an exact-size command");
+
+	mysql_thread___ffto_max_buffer_size = 17 * 1024 * 1024;
+	ffto.on_client_data(first_frame.data(), first_frame.size());
+	first_frame[3] = 0x01;
+	ffto.on_client_data(first_frame.data(), first_frame.size());
+	ok(session.ffto_bypassed, "MySQLFFTO: a continuation exceeding the buffer cap bypasses observation");
+}
+#endif
 
 static void test_pgsql_ffto_constructor_destructor() {
 	PgSQLFFTO* ffto = new PgSQLFFTO(nullptr);
@@ -142,7 +179,11 @@ static void test_pgsql_ffto_parse_message() {
 }
 
 int main() {
+#ifdef PROXYSQL31
+	plan(31);
+#else
 	plan(27);
+#endif
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -151,6 +192,9 @@ int main() {
 	test_mysql_ffto_on_close_idle();
 	test_mysql_ffto_incomplete_packet();
 	test_mysql_ffto_com_query_packet();
+#ifdef PROXYSQL31
+	test_mysql_ffto_com_query_continuation();
+#endif
 
 	test_pgsql_ffto_constructor_destructor();
 	test_pgsql_ffto_null_data();
