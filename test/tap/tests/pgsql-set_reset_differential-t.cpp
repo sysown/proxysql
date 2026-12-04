@@ -39,7 +39,7 @@ static const std::vector<Case> CASES = {
     // ================= Appendix A: simulator cases =================
     // ---- base ----
     { "jdbc style P B D E S, alone", Backend::OTHER, 0, 0, { { CD("RESET TimeZone") }, SHOWS } },
-    { "named stmt reused over frames", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { CP("p", "RESET TimeZone", 0) }, SH, { C("SET TimeZone TO 'Europe/Paris'") }, { CP("p", "RESET TimeZone", 0) }, SHOWS } },
+    { "named portal re-created over frames (a new Parse each frame)", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { CP("p", "RESET TimeZone", 0) }, SH, { C("SET TimeZone TO 'Europe/Paris'") }, { CP("p", "RESET TimeZone", 0) }, SHOWS } },
     { "RESET ALL alone", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public"), C("SET extra_float_digits TO 1"), C("SET enable_seqscan TO off") }, { CD("RESET ALL") }, SHOWS } },
     { "SET x TO DEFAULT alone", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SET TimeZone TO DEFAULT") }, SHOWS } },
     { "SET TIME ZONE LOCAL / RESET TIME ZONE", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SET TIME ZONE LOCAL") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TIME ZONE") }, SHOWS } },
@@ -157,7 +157,7 @@ static const std::vector<Case> CASES = {
     { "q: BEGIN; RESET (left open), ROLLBACK", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone") }, SH, { C("ROLLBACK") }, SHOWS } },
     { "q: BEGIN; RESET (left open), COMMIT", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone") }, { C("COMMIT") }, SHOWS } },
     { "q: ROLLBACK AND CHAIN in the query", Backend::OTHER, 3, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { Q("RESET TimeZone; ROLLBACK AND CHAIN") }, SH, { C("COMMIT") }, SHOWS } },
-    { "q: COMMIT in aborted txn inside the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SELECT 1/(random()*0)::int") }, { Q("ROLLBACK TO nosuch; RESET TimeZone") }, { C("ROLLBACK") }, SHOWS } },
+    { "q: ROLLBACK TO unknown savepoint in aborted txn inside the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SELECT 1/(random()*0)::int") }, { Q("ROLLBACK TO nosuch; RESET TimeZone") }, { C("ROLLBACK") }, SHOWS } },
     // A comment between the words of a transaction statement: the tracker reads its digest, not its text. Read as
     // a plain ROLLBACK it would restore BEGIN's Paris instead of the savepoint's Kolkata.
     { "q: comment inside ROLLBACK TO in the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SET TimeZone TO 'Asia/Kolkata'; SAVEPOINT a; SET TimeZone TO 'America/New_York'; ROLLBACK /* c */ TO a") }, SH, { C("COMMIT") }, SHOWS } },
