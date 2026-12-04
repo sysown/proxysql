@@ -344,6 +344,16 @@ static const std::vector<Case> CASES = {
     { "B8 edge: IntervalStyle in upper case", Backend::OTHER, 0, 0, { { C("SET IntervalStyle TO 'ISO_8601'") }, SHOWS } },
     { "B9 ROLLBACK restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
     { "B9 ROLLBACK TO restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
+    // One ROLLBACK undoes two settings, changed in either order. ParameterStatus is compared without its order:
+    // PostgreSQL reports in the order the settings changed, ProxySQL in a fixed one, and neither order is defined.
+    { "B9 ROLLBACK restores two settings (TimeZone, then DateStyle)", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SET DateStyle TO 'SQL, DMY'") }, { C("ROLLBACK") }, SHOWS } },
+    { "B9 ROLLBACK restores two settings (DateStyle, then TimeZone)", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET DateStyle TO 'SQL, DMY'") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
+    // pgJDBC reads standard_conforming_strings from ParameterStatus alone.
+    { "B9 ROLLBACK restores standard_conforming_strings", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET standard_conforming_strings TO off") }, { C("ROLLBACK") }, SHOWS } },
+    { "B9 ROLLBACK restores client_encoding", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET client_encoding TO 'LATIN2'") }, { C("ROLLBACK") }, SHOWS } },
+    // The value the client was last told is back in place: PostgreSQL reports nothing.
+    { "B9 ROLLBACK after a SET to the same value reports nothing", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("ROLLBACK") }, SHOWS } },
+    { "B9 ROLLBACK after a SET away and back reports nothing", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("ROLLBACK") }, SHOWS } },
     { "B2 [SET, RESET, SHOW] non-critical", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off"), C("RESET enable_seqscan"), C("SHOW enable_seqscan") }, { C("SELECT 1") }, SHOWS } },
     { "B2 inside BEGIN", Backend::OTHER, 0, 0, { { C("BEGIN"), C("SET enable_seqscan TO off"), C("RESET enable_seqscan"), C("SHOW enable_seqscan") }, { C("COMMIT") }, SHOWS } },
     // One statement per frame: the simple variant is then one Query per statement, not a multi-statement Query.
