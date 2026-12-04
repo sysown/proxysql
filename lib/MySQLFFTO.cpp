@@ -35,17 +35,37 @@ MySQLFFTO::~MySQLFFTO() {
 void MySQLFFTO::on_client_data(const char* buf, std::size_t len) {
     if (!buf || len == 0) return;
     m_client_buffer.insert(m_client_buffer.end(), buf, buf + len);
+#ifdef PROXYSQL31
+	constexpr uint32_t full_payload = 0xffffff;
+#endif
+	const auto buffer_limit = static_cast<size_t>(mysql_thread___ffto_max_buffer_size);
 	while (m_client_buffer.size() - m_client_offset >= sizeof(mysql_hdr)) {
 		const mysql_hdr* hdr = reinterpret_cast<const mysql_hdr*>(m_client_buffer.data() + m_client_offset);
 		uint32_t pkt_len = hdr->pkt_length;
-		if (pkt_len > (uint32_t)mysql_thread___ffto_max_buffer_size) {
-			m_session->ffto_bypassed = true;
+		if (pkt_len > buffer_limit
+#ifdef PROXYSQL31
+			|| m_client_command.size() > buffer_limit - pkt_len
+#endif
+		) {
+			if (m_session) m_session->ffto_bypassed = true;
 			on_close();
 			return;
 		}
 		if (m_client_buffer.size() - m_client_offset < sizeof(mysql_hdr) + pkt_len) break;
 		const unsigned char* payload = reinterpret_cast<const unsigned char*>(m_client_buffer.data()) + m_client_offset + sizeof(mysql_hdr);
-		process_client_packet(payload, pkt_len);
+#ifdef PROXYSQL31
+		if (!m_client_command.empty() ||
+			(pkt_len == full_payload && hdr->pkt_id == 0 && payload[0] == _MYSQL_COM_QUERY && client_query_attributes())) {
+			// The parameter block can extend into a later frame. Wait for the short
+			// final frame (which can be empty) before interpreting the command.
+			m_client_command.insert(m_client_command.end(), payload, payload + pkt_len);
+			if (pkt_len < full_payload) {
+				process_client_packet(m_client_command.data(), m_client_command.size());
+				std::vector<unsigned char>().swap(m_client_command);
+			}
+		} else
+#endif
+			process_client_packet(payload, pkt_len);
 		m_client_offset += sizeof(mysql_hdr) + pkt_len;
     }
     if (m_client_offset > 0) {
@@ -94,6 +114,9 @@ void MySQLFFTO::on_close() {
     m_state = IDLE;
     clear_active_query();
     m_pending_prepare_query.clear();
+#ifdef PROXYSQL31
+    std::vector<unsigned char>().swap(m_client_command);
+#endif
 }
 
 bool MySQLFFTO::is_in_flight_query_state() const {
@@ -114,6 +137,13 @@ bool MySQLFFTO::client_deprecate_eof() const {
         return (m_session->client_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF);
     return false;
 }
+
+#ifdef PROXYSQL31
+bool MySQLFFTO::client_query_attributes() const {
+    return m_session && m_session->client_myds && m_session->client_myds->myconn &&
+        (m_session->client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES);
+}
+#endif
 
 void MySQLFFTO::finalize_in_flight_best_effort() {
     if (m_state == AWAITING_RESPONSE && m_query_start_time != 0) {
@@ -145,8 +175,7 @@ void MySQLFFTO::process_client_packet(const unsigned char* data, size_t len) {
 #ifdef PROXYSQL31
         // A client that negotiated CLIENT_QUERY_ATTRIBUTES sends a parameter block before
         // the SQL text (#6762). Fast forward relays it untouched; only the SQL is observed.
-        if (m_session && m_session->client_myds && m_session->client_myds->myconn
-            && (m_session->client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
+        if (client_query_attributes()) {
             uint64_t attrs_count = 0;
             size_t attrs_len = 0;
             if (!mysql_query_attributes_parse(data + 1, len - 1, &attrs_count, &attrs_len)) {
@@ -360,5 +389,9 @@ void MySQLFFTO::report_error(const unsigned char* data, size_t len) {
 }
 
 std::size_t MySQLFFTO::get_buffered_size() const {
-	return m_client_buffer.size() + m_server_buffer.size();
+	auto buffered = m_client_buffer.size() + m_server_buffer.size();
+#ifdef PROXYSQL31
+	buffered += m_client_command.size();
+#endif
+	return buffered;
 }
