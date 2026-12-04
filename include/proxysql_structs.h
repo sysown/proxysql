@@ -791,6 +791,8 @@ enum PROXYSQL_MYSQL_ERR {
 	ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND              = 9024,
 	// COM_STMT_EXECUTE with query attributes: not supported
 	ER_PROXYSQL_QUERY_ATTRIBUTES_STMT                 = 9025,
+	// An attributed COM_QUERY would be handled locally by ProxySQL
+	ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL                = 9026,
 #endif
 };
 

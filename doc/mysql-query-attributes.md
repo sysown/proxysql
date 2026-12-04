@@ -77,8 +77,9 @@ Clients that do not negotiate the capability are not affected.
   the statement has, or with a named parameter. MySQL exposes a named parameter as a query
   attribute even when it fills a placeholder, and the name cannot be forwarded. The execution
   is refused with error `9025`; the statement and the connection stay usable.
-- **Queries ProxySQL answers itself.** For a query answered without a backend (for example
-  `SET` statements ProxySQL tracks, or `PROXYSQL INTERNAL SESSION`) the attributes have no effect.
+- **Queries ProxySQL handles locally** (for example tracked `SET` statements and
+  `PROXYSQL INTERNAL SESSION`) reject nonempty query attributes with error `9026` before
+  executing the command.
 
 ## Result cache
 
@@ -94,6 +95,7 @@ cached as usual.
 | `1835` (`ER_MALFORMED_PACKET`) | The parameter block of a `COM_QUERY` is truncated or malformed. Nothing is sent to a backend; the connection stays usable. |
 | `9024` | The query carries attributes and the backend connection did not negotiate the capability. |
 | `9025` | Query attributes on a prepared statement. |
+| `9026` | An attributed query would be handled locally by ProxySQL. |
 | `1153` (`ER_NET_PACKET_TOO_LARGE`) | The query and its attributes together exceed `mysql-max_allowed_packet`. |
 | `1815` | Fast forward: the client negotiated query attributes and the server does not support them. |
 

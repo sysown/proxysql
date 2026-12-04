@@ -53,9 +53,9 @@ using json = nlohmann::json;
 
 #define SELECT_VERSION_COMMENT "select @@version_comment limit 1"
 #define SELECT_VERSION_COMMENT_LEN 32
-//#define SELECT_DB_USER "select DATABASE(), USER() limit 1"
+#define SELECT_DB_USER "select DATABASE(), USER() limit 1"
 #define SELECT_DB_USER_LEN 33
-//#define SELECT_CHARSET_STATUS "select @@character_set_client, @@character_set_connection, @@character_set_server, @@character_set_database limit 1"
+#define SELECT_CHARSET_STATUS "select @@character_set_client, @@character_set_connection, @@character_set_server, @@character_set_database limit 1"
 #define SELECT_CHARSET_STATUS_LEN 115
 #define PROXYSQL_VERSION_COMMENT "\x01\x00\x00\x01\x01\x27\x00\x00\x02\x03\x64\x65\x66\x00\x00\x00\x11\x40\x40\x76\x65\x72\x73\x69\x6f\x6e\x5f\x63\x6f\x6d\x6d\x65\x6e\x74\x00\x0c\x21\x00\x18\x00\x00\x00\xfd\x00\x00\x1f\x00\x00\x05\x00\x00\x03\xfe\x00\x00\x02\x00\x0b\x00\x00\x04\x0a(ProxySQL)\x05\x00\x00\x05\xfe\x00\x00\x02\x00"
 #define PROXYSQL_VERSION_COMMENT_LEN 81
@@ -1635,6 +1635,9 @@ bool MySQL_Session::handler_CommitRollback(PtrSize_t *pkt) {
 		return false;
 	} else {
 		// there is no active transaction, we will just reply OK
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		client_myds->DSS=STATE_QUERY_SENT_NET;
 		uint16_t setStatus = 0;
 		if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
@@ -1758,6 +1761,12 @@ bool MySQL_Session::handler_SetAutocommit(PtrSize_t *pkt) {
 				}
 			}
 			if (fd >= 0) { // we can set autocommit
+#ifdef PROXYSQL31
+				if (reject_query_attributes_for_local_query(pkt)) {
+					free(_new_pkt.ptr);
+					return true;
+				}
+#endif
 				autocommit_handled=true;
 #ifdef DEBUG
 			proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 5, "Setting autocommit to = %d\n", fd);
@@ -1945,11 +1954,23 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 		||
 		(pkt->size == (SELECT_CHARSET_STATUS_LEN+5))
 	) {
+#ifdef PROXYSQL31
+		if (!query_attrs.empty()) {
+			const char* sql = static_cast<const char*>(pkt->ptr) + 5;
+			if ((pkt->size == SELECT_DB_USER_LEN + 5 && strncasecmp(sql, SELECT_DB_USER, SELECT_DB_USER_LEN) == 0) ||
+				(pkt->size == SELECT_CHARSET_STATUS_LEN + 5 && strncasecmp(sql, SELECT_CHARSET_STATUS, SELECT_CHARSET_STATUS_LEN) == 0)) {
+				return reject_query_attributes_for_local_query(pkt);
+			}
+		}
+#endif
 		if (handler_special_queries_STATUS(pkt) == true) {
 			return true;
 		}
 	}
 	if (pkt->size>(5+18) && strncasecmp((char *)"PROXYSQL INTERNAL ",(char *)pkt->ptr+5,18)==0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		return_proxysql_internal(pkt);
 		return true;
 	}
@@ -1964,6 +1985,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 
 	//handle 2564
 	if (pkt->size==SELECT_VERSION_COMMENT_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncmp((char *)SELECT_VERSION_COMMENT,(char *)pkt->ptr+5,pkt->size-5)==0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		// FIXME: this doesn't return AUTOCOMMIT or IN_TRANS
 		PtrSize_t pkt_2;
 		if (deprecate_eof_active) {
@@ -1985,6 +2009,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 		return true;
 	}
 	if (pkt->size==strlen((char *)"select USER()")+5 && strncmp((char *)"select USER()",(char *)pkt->ptr+5,pkt->size-5)==0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		// FIXME: this doesn't return AUTOCOMMIT or IN_TRANS
 		char *query1=(char *)"SELECT \"%s\" AS 'USER()'";
 		char *query2=(char *)malloc(strlen(query1)+strlen(client_myds->myconn->userinfo->username)+10);
@@ -2159,6 +2186,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 		}
 		free(unstripped);
 		if (c) {
+#ifdef PROXYSQL31
+			if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 			client_myds->DSS=STATE_QUERY_SENT_NET;
 			client_myds->myconn->set_charset(c->nr, NAMES);
 			unsigned int nTrx=NumActiveTransactions();
@@ -2180,6 +2210,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	// resulting in an empty response being sent to the client.
 	if ((pkt->size == 18) && (strncasecmp((char*)"SHOW WARNINGS", (char*)pkt->ptr + 5, 13) == 0) &&
 		CurrentQuery.QueryParserArgs.digest_text == nullptr) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		SQLite3_result* resultset = new SQLite3_result(3);
 		resultset->add_column_definition(SQLITE_TEXT, "Level");
 		resultset->add_column_definition(SQLITE_TEXT, "Code");
@@ -2199,6 +2232,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	// resulting in zero warning count sent to the client.
 	if ((pkt->size == 27) && (strncasecmp((char*)"SHOW COUNT(*) WARNINGS", (char*)pkt->ptr + 5, 22) == 0) &&
 		CurrentQuery.QueryParserArgs.digest_text == nullptr) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		SQLite3_result* resultset = new SQLite3_result(1);
 		resultset->add_column_definition(SQLITE_TEXT, "@@session.warning_count");
 		char* pta[1];
@@ -2217,6 +2253,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 
 	// Handle SHOW STATUS LIKE 'Ssl_version%'
 	if ((pkt->size >= SHOW_STATUS_LIKE_SSL_VERSION_LEN + 5) && (strncasecmp(SHOW_STATUS_LIKE_SSL_VERSION, (char*)pkt->ptr + 5, SHOW_STATUS_LIKE_SSL_VERSION_LEN) == 0)) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		SQLite3_result* resultset = new SQLite3_result(2);
 		resultset->add_column_definition(SQLITE_TEXT, "Variable_name");
 		resultset->add_column_definition(SQLITE_TEXT, "Value");
@@ -6372,6 +6411,12 @@ bool MySQL_Session::GPFC_QueryUSE(PtrSize_t& pkt, int& handler_ret) {
 		}
 
 		if (use_db_query) {
+#ifdef PROXYSQL31
+			if (reject_query_attributes_for_local_query(&pkt)) {
+				if (mirror) handler_ret = -1;
+				return true;
+			}
+#endif
 			handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_QUERY_USE_DB(&pkt);
 
 			if (mirror == false) {
@@ -9058,6 +9103,25 @@ void MySQL_Session::RequestEnd_and_free_pkt(PtrSize_t *pkt, const unsigned int m
 	}
 }
 
+#ifdef PROXYSQL31
+bool MySQL_Session::reject_query_attributes_for_local_query(PtrSize_t* pkt) {
+	if (query_attrs.empty()) return false;
+	if (mirror) {
+		query_attrs.clear();
+		client_myds->DSS = STATE_SLEEP;
+		status = WAITING_CLIENT_DATA;
+		l_free(pkt->size, pkt->ptr);
+		return true;
+	}
+	const char* message = "Query attributes are not supported for commands ProxySQL handles locally";
+	client_myds->setDSS_STATE_QUERY_SENT_NET();
+	client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, client_myds->pkt_sid + 1,
+		ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL, "HY000", message, true);
+	RequestEnd_and_free_pkt(pkt, ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL, message);
+	return true;
+}
+#endif // PROXYSQL31
+
 /**
  * @brief Handle the generation and sending of an OK message packet in response to a successful query execution.
  *
@@ -9169,6 +9233,12 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	}
 
 	if (qpo->OK_msg) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) {
+			reset_warning_hostgroup_flag_and_release_connection();
+			return true;
+		}
+#endif
 		handler_WCD_SS_MCQ_qpo_OK_msg(pkt);
 		reset_warning_hostgroup_flag_and_release_connection();
 		return true;
@@ -9198,6 +9268,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					current_hostgroup = warning_in_hg;
 					return false;
 				} else {
+#ifdef PROXYSQL31
+					if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "No warnings were detected in the previous query. Sending an empty response.\n");
 					std::unique_ptr<SQLite3_result> resultset(new SQLite3_result(3));
 					resultset->add_column_definition(SQLITE_TEXT, "Level");
@@ -9215,6 +9288,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			}
 
 			if ((dig_len == 22) && (strncasecmp(dig_text, "SHOW COUNT(*) WARNINGS", 22) == 0)) {
+#ifdef PROXYSQL31
+				if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Intercepted '%s'\n", dig_text);
 				std::string warning_count = "0";
 				if (warning_in_hg > -1) {
@@ -9331,6 +9407,7 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				if (mysql_user_variable_set_uses_qpo_epilogue(
 					analysis.status, apply_result)) {
 #ifdef PROXYSQL31
+					if (reject_query_attributes_for_local_query(pkt)) return true;
 					local_variable_set = std::move(analysis);
 #else
 					pending_user_variable_set = std::move(analysis);
@@ -9505,6 +9582,11 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				} else {
 					assert(0);
 				}
+#ifdef PROXYSQL31
+				// Tracked assignments are applied to the frontend, then replayed as needed.
+				// Reject before any of the setters below can change session state.
+				if (!set.empty() && reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 				// Flag to be set if any variable within the 'SET' statement fails to be tracked,
 				// due to being unknown or because it's an user defined variable.
 				bool failed_to_parse_var = false;
@@ -10028,6 +10110,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					string s1;
 					rc=RE2::FullMatch(nq1, re_issue_1373_sql_mode, &s1);
 					if (rc) {
+#ifdef PROXYSQL31
+						if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 						uint32_t sql_mode_int=SpookyHash::Hash32(s1.c_str(),s1.length(),10);
 						if (mysql_variables.client_get_hash(this, SQL_SQL_MODE) != sql_mode_int) {
 							if (!mysql_variables.client_set_value(this, SQL_SQL_MODE, s1.c_str()))
@@ -10083,6 +10168,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 
 				if (exit_after_SetParse) {
 					if (command_type == _MYSQL_COM_QUERY) {
+#ifdef PROXYSQL31
+						if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 						client_myds->DSS=STATE_QUERY_SENT_NET;
 						uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
 						if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
@@ -10102,6 +10190,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					return false;
 				}
 
+#ifdef PROXYSQL31
+				if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 				// Reject locally before changing either next-transaction characteristic (#6612).
 				if (set.begin()->first[0] == ':' && nTrx != 0 && command_type == _MYSQL_COM_QUERY &&
 					prepare_stmt_type == ps_type_not_set) {
@@ -10199,6 +10290,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					free(errmsg);
 					return true;
 				} else {
+#ifdef PROXYSQL31
+					if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 8, "Changing connection charset to %d\n", c->nr);
 					client_myds->myconn->set_charset(c->nr, CHARSET);
 				}
@@ -10228,6 +10322,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	// handle case #1797
 	// handle case #2564
        if (pkt->size==SELECT_CONNECTION_ID_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_CONNECTION_ID,(char *)pkt->ptr+5,pkt->size-5)==0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		char buf[32];
 		char buf2[32];
 		snprintf(buf, sizeof(buf), "%u", thread_session_id);
@@ -10306,6 +10403,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
                 ||
                 (pkt->size==SELECT_VARIABLE_IDENTITY_LIMIT1_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_VARIABLE_IDENTITY_LIMIT1,(char *)pkt->ptr+5,pkt->size-5)==0)
 			) {
+#ifdef PROXYSQL31
+				if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 				char buf[32];
 				snprintf(buf, sizeof(buf), "%llu", last_insert_id);
 				char buf2[32];
@@ -10405,6 +10505,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			version_to_return = internal_server_version;
 		}
 
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		// Generate response packet with version_to_return
 		char buf2[32];
 		int l0=0;
@@ -11774,6 +11877,9 @@ bool MySQL_Session::handle_command_query_kill(PtrSize_t *pkt) {
 								}
 							}
 							if (tki >= 0) {
+#ifdef PROXYSQL31
+								if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 								proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 2, "Killing %s %d\n", (tki == 0 ? "CONNECTION" : "QUERY") , id);
 								GloMTH->kill_connection_or_query( id, (tki == 0 ? false : true ),  mc->userinfo->username);
 								client_myds->DSS=STATE_QUERY_SENT_NET;
