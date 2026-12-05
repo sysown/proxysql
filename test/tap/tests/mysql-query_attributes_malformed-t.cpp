@@ -200,8 +200,10 @@ int main(int argc, char** argv) {
 		const string q = "INSERT INTO " + table_name + " (id) VALUES (" + std::to_string(id) + ")";
 		mariadb_set_query_attributes(proxy, c.block.data(), c.block.size());
 		const int rc = mysql_real_query(proxy, q.data(), q.size());
-		ok(rc != 0 && mysql_errno(proxy) == MALFORMED, "%s: error %u (got %u: %s)", c.what, MALFORMED,
-			mysql_errno(proxy), mysql_error(proxy));
+		// Connector/C records the received packet's sequence plus one in pkt_nr.
+		ok(rc != 0 && mysql_errno(proxy) == MALFORMED && proxy->net.pkt_nr == 2,
+			"%s: error %u at sequence 1 (error %u: %s, next sequence %u)", c.what, MALFORMED,
+			mysql_errno(proxy), mysql_error(proxy), proxy->net.pkt_nr);
 		const string next = query_value(proxy, "SELECT " + std::to_string(1000 + id));
 		ok(next == std::to_string(1000 + id), "%s: the connection is usable and in sync (%s)", c.what, next.c_str());
 	}
@@ -213,8 +215,9 @@ int main(int argc, char** argv) {
 		const string q = "INSERT INTO " + table_name + " (id) VALUES (500) /* " + string(17 * 1024 * 1024, 'x') + " */";
 		mariadb_set_query_attributes(proxy, block.data(), block.size());
 		const int rc = mysql_real_query(proxy, q.data(), q.size());
-		ok(rc != 0 && mysql_errno(proxy) == MALFORMED, "malformed 17MB command: error %u (got %u: %s)", MALFORMED,
-			mysql_errno(proxy), mysql_error(proxy));
+		ok(rc != 0 && mysql_errno(proxy) == MALFORMED && proxy->net.pkt_nr == 3,
+			"malformed 17MB command: error %u at sequence 2 (error %u: %s, next sequence %u)", MALFORMED,
+			mysql_errno(proxy), mysql_error(proxy), proxy->net.pkt_nr);
 		ok(query_value(proxy, "SELECT 1500") == "1500", "the connection is in sync after the 17MB command");
 		ok(query_value(direct, "SELECT COUNT(*) FROM " + table_name) == "0", "the 17MB command did not reach the backend");
 	}
