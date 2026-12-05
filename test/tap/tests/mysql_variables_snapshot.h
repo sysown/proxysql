@@ -91,7 +91,20 @@ inline bool write_memory(MYSQL* admin, const std::string& name, bool exists, con
 	return exec(admin, q, "write memory variable", name.c_str());
 }
 
+inline bool check_extra_variables(const Snapshot& before, const Snapshot& now) {
+	bool good = true;
+	for (const auto& entry : now) {
+		if (before.count(entry.first) != 0) continue;
+		diag("unexpected variable %s in %s", entry.first.c_str(),
+			entry.second.has_runtime ? (entry.second.has_memory ? "runtime and memory" : "runtime") : "memory");
+		good = false;
+	}
+	return good;
+}
+
 inline bool restore_memory(MYSQL* admin, const Snapshot& before, const Snapshot& now, bool stage_runtime) {
+	// An unrelated variable could be activated by the bulk LOAD after staging.
+	if (stage_runtime && !check_extra_variables(before, now)) return false;
 	bool good = true;
 	for (const auto& kv : before) {
 		const auto it = now.find(kv.first);
@@ -137,6 +150,7 @@ inline bool restore(MYSQL* admin, const Snapshot& before) {
 	good = restore_memory(admin, before, now, false) && good;
 	now = take(admin);
 	if (now.empty()) return false;
+	good = check_extra_variables(before, now) && good;
 	for (const auto& kv : before) {
 		const auto it = now.find(kv.first);
 		if (it == now.end() || it->second.has_runtime != kv.second.has_runtime || it->second.runtime != kv.second.runtime) {

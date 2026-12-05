@@ -26,6 +26,7 @@
 
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "mysql.h"
@@ -153,8 +154,9 @@ int main(int argc, char** argv) {
 	if (admin == nullptr || direct == nullptr) {
 		BAIL_OUT("cannot connect to ProxySQL admin or to MySQL");
 	}
-	if (query_value(direct, "SELECT mysql_query_attribute_string('infra_probe') IS NULL") != "1") {
-		BAIL_OUT("MySQL test infrastructure must provide the query_attributes component");
+	const string probe = query_value(direct, "SELECT mysql_query_attribute_string('infra_probe') IS NULL");
+	if (probe != "1") {
+		BAIL_OUT("MySQL test infrastructure must provide the query_attributes component: %s", probe.c_str());
 	}
 	const mysql_vars::Snapshot saved_vars = mysql_vars::take(admin);
 	const string orig_client = mysql_vars::runtime_of(saved_vars, "mysql-enable_client_query_attributes");
@@ -164,19 +166,19 @@ int main(int argc, char** argv) {
 	// Puts back what the test changes: used at the end, and before aborting once the variables
 	// were touched. Runtime first, then the memory values, which may have differed from it (no
 	// LOAD after them).
+	const string table_name = "test.qa_malformed_" + std::to_string(getpid()) + "_" + std::to_string(monotonic_time());
+	bool table_created = false;
 	auto restore = [&]() -> bool {
 		const bool restored = mysql_vars::restore(admin, saved_vars);
-		const bool dropped = exec(direct, "DROP TABLE IF EXISTS test.qa_malformed");
+		const bool dropped = !table_created || exec(direct, "DROP TABLE " + table_name);
 		return restored && dropped;
 	};
 	const bool enabled = mysql_vars::restore_memory(admin, saved_vars, saved_vars, true)
 		&& exec(admin, "SET mysql-enable_client_query_attributes='true'")
 		&& exec(admin, "SET mysql-enable_server_query_attributes='true'")
 		&& exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-	const bool table = exec(direct, "CREATE DATABASE IF NOT EXISTS test")
-		&& exec(direct, "DROP TABLE IF EXISTS test.qa_malformed")
-		&& exec(direct, "CREATE TABLE test.qa_malformed (id INT PRIMARY KEY)");
-	if (!enabled || !table) {
+	table_created = enabled && exec(direct, "CREATE TABLE " + table_name + " (id INT PRIMARY KEY)");
+	if (!table_created) {
 		const bool restored = restore();
 		BAIL_OUT("cannot prepare the test%s", restored ? "" : "; cleanup failed");
 	}
@@ -195,7 +197,7 @@ int main(int argc, char** argv) {
 	int id = 0;
 	for (const Malformed& c : cases) {
 		id++;
-		const string q = "INSERT INTO test.qa_malformed (id) VALUES (" + std::to_string(id) + ")";
+		const string q = "INSERT INTO " + table_name + " (id) VALUES (" + std::to_string(id) + ")";
 		mariadb_set_query_attributes(proxy, c.block.data(), c.block.size());
 		const int rc = mysql_real_query(proxy, q.data(), q.size());
 		ok(rc != 0 && mysql_errno(proxy) == MALFORMED, "%s: error %u (got %u: %s)", c.what, MALFORMED,
@@ -203,18 +205,18 @@ int main(int argc, char** argv) {
 		const string next = query_value(proxy, "SELECT " + std::to_string(1000 + id));
 		ok(next == std::to_string(1000 + id), "%s: the connection is usable and in sync (%s)", c.what, next.c_str());
 	}
-	ok(query_value(direct, "SELECT COUNT(*) FROM test.qa_malformed") == "0", "no malformed command reached the backend");
+	ok(query_value(direct, "SELECT COUNT(*) FROM " + table_name) == "0", "no malformed command reached the backend");
 
 	// A malformed command of 17MB: two protocol packets, reassembled before it is parsed.
 	{
 		const string block = string("\x00\x02", 2);
-		const string q = "INSERT INTO test.qa_malformed (id) VALUES (500) /* " + string(17 * 1024 * 1024, 'x') + " */";
+		const string q = "INSERT INTO " + table_name + " (id) VALUES (500) /* " + string(17 * 1024 * 1024, 'x') + " */";
 		mariadb_set_query_attributes(proxy, block.data(), block.size());
 		const int rc = mysql_real_query(proxy, q.data(), q.size());
 		ok(rc != 0 && mysql_errno(proxy) == MALFORMED, "malformed 17MB command: error %u (got %u: %s)", MALFORMED,
 			mysql_errno(proxy), mysql_error(proxy));
 		ok(query_value(proxy, "SELECT 1500") == "1500", "the connection is in sync after the 17MB command");
-		ok(query_value(direct, "SELECT COUNT(*) FROM test.qa_malformed") == "0", "the 17MB command did not reach the backend");
+		ok(query_value(direct, "SELECT COUNT(*) FROM " + table_name) == "0", "the 17MB command did not reach the backend");
 	}
 
 	// Well-formed blocks built the same way are accepted.
@@ -224,8 +226,8 @@ int main(int argc, char** argv) {
 		const string v = query_value(proxy, "SELECT 43");
 		ok(v == "43", "a well-formed block is accepted and the SQL after it is executed (%s)", v.c_str());
 		mariadb_set_query_attributes(proxy, block.data(), block.size());
-		const bool inserted = exec(proxy, "INSERT INTO test.qa_malformed (id) VALUES (600)");
-		ok(inserted && query_value(direct, "SELECT COUNT(*) FROM test.qa_malformed WHERE id=600") == "1",
+		const bool inserted = exec(proxy, "INSERT INTO " + table_name + " (id) VALUES (600)");
+		ok(inserted && query_value(direct, "SELECT COUNT(*) FROM " + table_name + " WHERE id=600") == "1",
 			"an INSERT with a well-formed block reaches the backend");
 	}
 
@@ -252,7 +254,7 @@ int main(int argc, char** argv) {
 	// Prepared statements in the CLIENT_QUERY_ATTRIBUTES layout, as the bundled connector sends them.
 	{
 		MYSQL_STMT* stmt = mysql_stmt_init(proxy);
-		const string q = "INSERT INTO test.qa_malformed (id) VALUES (?)";
+		const string q = "INSERT INTO " + table_name + " (id) VALUES (?)";
 		int value = 0;
 		MYSQL_BIND b[1];
 		memset(b, 0, sizeof(b));
@@ -268,13 +270,13 @@ int main(int argc, char** argv) {
 		if (stmt) mysql_stmt_close(stmt);
 
 		stmt = mysql_stmt_init(proxy);
-		const string q0 = "INSERT INTO test.qa_malformed (id) VALUES (710)";
+		const string q0 = "INSERT INTO " + table_name + " (id) VALUES (710)";
 		good = stmt && mysql_stmt_prepare(stmt, q0.data(), q0.size()) == 0 && mysql_stmt_execute(stmt) == 0;
 		if (!good && stmt) diag("prepared INSERT without placeholders: %s", mysql_stmt_error(stmt));
 		ok(good, "a prepared statement without placeholders executes on the negotiated connection");
 		if (stmt) mysql_stmt_close(stmt);
 
-		const string ids = query_value(direct, "SELECT GROUP_CONCAT(id ORDER BY id) FROM test.qa_malformed");
+		const string ids = query_value(direct, "SELECT GROUP_CONCAT(id ORDER BY id) FROM " + table_name);
 		ok(ids == "600,700,701,702,710", "the backend received exactly the accepted statements (%s)", ids.c_str());
 	}
 
