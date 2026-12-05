@@ -879,7 +879,7 @@ void test_multi_packet(MYSQL* direct_unused) {
 	MYSQL* proxy = connect_proxy(max_packet);
 	MYSQL* direct = connect_direct(max_packet);
 	if (proxy == nullptr || direct == nullptr) {
-		for (int i = 0; i < 4; i++) ok(false, "cannot connect for the multi-packet test");
+		for (int i = 0; i < 5; i++) ok(false, "cannot connect for the multi-packet test");
 		if (proxy) mysql_close(proxy);
 		if (direct) mysql_close(direct);
 		return;
@@ -908,6 +908,34 @@ void test_multi_packet(MYSQL* direct_unused) {
 	ok(d.ok && p.ok && d.rows == expected && p.rows == expected,
 		"4MB attribute: the 1023-byte prefix visible to MySQL and the following attribute match"
 		" (direct %s, proxied %s)", dump(d).c_str(), dump(p).c_str());
+
+	// Split a similar payload into values the MySQL component can read in full. Compare the
+	// digest of their concatenation against the digest of the same bytes in a SQL literal.
+	const size_t part_count = 4096;
+	const size_t part_size = 1023;
+	vector<QAttr> parts;
+	parts.reserve(part_count + 1);
+	string literal;
+	literal.reserve(part_count * part_size);
+	string parts_sql = "SELECT " + HINT + " SHA2(CONCAT(";
+	for (size_t i = 0; i < part_count; i++) {
+		const string name = "part_" + std::to_string(i);
+		string value = std::to_string(i) + ":";
+		value.resize(part_size, 'a' + i % 26);
+		literal += value;
+		parts.push_back(attr_str(name, value));
+		if (i) parts_sql += ",";
+		parts_sql += "mysql_query_attribute_string('" + name + "')";
+	}
+	parts.push_back(attr_str("tail", "end"));
+	parts_sql += "), 256), mysql_query_attribute_string('tail')";
+	const Result literal_digest = run(direct, "SELECT SHA2('" + literal + "', 256), 'end'");
+	const Result attributed_digest = run(proxy, parts_sql, parts);
+	ok(literal_digest.ok && literal_digest.first().size() == 64 && attributed_digest.ok
+		&& attributed_digest.rows == literal_digest.rows,
+		"all %zu parts of a %zu-byte attribute payload match the direct MySQL SHA-256, with the following attribute"
+		" (expected %s, proxied %s)", part_count, literal.size(), dump(literal_digest).c_str(), dump(attributed_digest).c_str());
+
 	r = run(proxy, attr_query(), { attr_str("example_attr", "still fine") });
 	ok(r.ok && r.first() == "still fine", "the connection is in sync after the large commands (%s)", dump(r).c_str());
 	mysql_close(proxy);
@@ -1291,7 +1319,7 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(3 + 9 + 3 + 7 + 2 + 5 + 3 + 1 + 9 + 4 + 4 * 6 + 5 + 1 + 4 + 4 + 8 + 2 + 1);
+	plan(3 + 9 + 3 + 7 + 2 + 5 + 3 + 1 + 9 + 5 + 4 * 6 + 5 + 1 + 4 + 4 + 8 + 2 + 1);
 
 	MYSQL* admin = connect_admin();
 	MYSQL* direct = connect_direct();
@@ -1365,7 +1393,7 @@ int main(int argc, char** argv) {
 	test_retry(admin, direct);                // 3
 	test_mirror(admin, direct, proxy);        // 1
 	test_prepared_statements(direct, proxy);  // 9
-	test_multi_packet(direct);                // 4
+	test_multi_packet(direct);                // 5
 	mysql_close(proxy);
 
 	for (int client_on = 1; client_on >= 0; client_on--) {
