@@ -125,17 +125,7 @@ const Call large_call = {
 #endif
 
 const std::vector<const char*> setup_sql = {
-	"CREATE DATABASE IF NOT EXISTS reg_6758",
-	"DROP PROCEDURE IF EXISTS reg_6758.out_one",
-	"DROP PROCEDURE IF EXISTS reg_6758.inout_one",
-	"DROP PROCEDURE IF EXISTS reg_6758.out_types",
-	"DROP PROCEDURE IF EXISTS reg_6758.out_after_results",
-	"DROP PROCEDURE IF EXISTS reg_6758.no_out",
-	"DROP PROCEDURE IF EXISTS reg_6758.out_error",
-	"DROP PROCEDURE IF EXISTS reg_6758.out_counter",
 #ifndef LIBMYSQL_HELPER8
-	"DROP PROCEDURE IF EXISTS reg_6758.out_after_large_results",
-	"DROP TABLE IF EXISTS reg_6758.digits",
 	"CREATE TABLE reg_6758.digits (n INT)",
 	"INSERT INTO reg_6758.digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
 	// Each result is over the default 4 MiB streaming threshold.
@@ -144,7 +134,6 @@ const std::vector<const char*> setup_sql = {
 		"SELECT REPEAT('y', 1000) AS r2 FROM reg_6758.digits a, reg_6758.digits b, reg_6758.digits c, reg_6758.digits d; "
 		"SET b = 42; END",
 #endif
-	"DROP TABLE IF EXISTS reg_6758.counter",
 	"CREATE TABLE reg_6758.counter (n INT)",
 	"INSERT INTO reg_6758.counter VALUES (0)",
 	"CREATE PROCEDURE reg_6758.out_counter(OUT b INT) BEGIN UPDATE reg_6758.counter SET n = n + 1; "
@@ -329,7 +318,20 @@ struct Backend {
 	std::string host;
 	int port;
 	std::string version;
+	bool schema_created = false;
+	bool ready = false;
 };
+
+bool configure_hostgroup(MYSQL* admin, const Backend& b, int hg, bool server_deprecate_eof, int max_connections) {
+	const std::string hostgroup = std::to_string(hg);
+	return run(admin, std::string("SET mysql-enable_server_deprecate_eof='") + (server_deprecate_eof ? "true" : "false") + "'") &&
+		run(admin, "LOAD MYSQL VARIABLES TO RUNTIME") &&
+		run(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=" + hostgroup) &&
+		run(admin, "INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, comment) VALUES (" +
+			hostgroup + ", '" + b.host + "', " + std::to_string(b.port) + ", " + std::to_string(max_connections) +
+			", 'reg_test_6758')") &&
+		run(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+}
 
 } // namespace
 
@@ -366,44 +368,52 @@ int main() {
 		MYSQL* direct = connect_to(b.host.c_str(), b.port, cl.username, cl.password, client_modes[0]);
 		if (!direct) continue;
 		b.version = scalar(direct, "SELECT VERSION()");
-		bool ready = true;
-		for (const char* sql : setup_sql) ready = ready && run(direct, sql);
+		// Only modify and clean up a schema created by this run.
+		b.schema_created = run(direct, "CREATE DATABASE reg_6758");
+		b.ready = b.schema_created;
+		for (const char* sql : setup_sql) b.ready = b.ready && run(direct, sql);
 		mysql_close(direct);
-		if (ready) backends.push_back(b);
+		backends.push_back(b);
 	}
 
-	const size_t matrix = backends.size() * 2 * client_modes.size() * calls.size();
+	const size_t ready_count = std::count_if(backends.begin(), backends.end(), [](const Backend& b) { return b.ready; });
+	const size_t cleanup_count = std::count_if(backends.begin(), backends.end(), [](const Backend& b) { return b.schema_created; });
+	const size_t matrix_checks = client_modes.size() * calls.size();
+	const size_t matrix = ready_count * 2 * (1 + matrix_checks);
 	const size_t reuse_checks = 7;
-	const size_t reuse = backends.size() * 2 * (1 + reuse_checks);
+	const size_t reuse = ready_count * 2 * (1 + reuse_checks);
 #ifdef LIBMYSQL_HELPER8
-	const size_t streaming = 0;
+	const size_t streaming_checks = 0;
 #else
-	const size_t streaming = backends.size();
+	const size_t streaming_checks = 1;
 #endif
-	plan(1 + matrix + reuse + streaming);
+	plan(1 + backends.size() + matrix + reuse + ready_count * streaming_checks + cleanup_count);
 	ok(!backends.empty(), "at least one backend is reachable directly (%zu)", backends.size());
-	if (backends.empty()) return exit_status();
+	for (const Backend& b : backends) {
+		ok(b.ready, "prepare the fixture on %s:%d (%s)", b.host.c_str(), b.port, b.version.c_str());
+	}
 
 	const std::string saved_deprecate_eof = scalar(admin,
 		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-enable_server_deprecate_eof'");
 
 	for (size_t bi = 0; bi < backends.size(); bi++) {
 		const Backend& b = backends[bi];
+		if (!b.ready) continue;
 		diag("Backend %s:%d, version %s", b.host.c_str(), b.port, b.version.c_str());
 		for (const bool server_deprecate_eof : {true, false}) {
 			// A hostgroup of its own for each backend and backend mode: its
 			// connections are created with the mysql-enable_server_deprecate_eof
 			// value set just before.
 			const int hg = HG_BASE + (int)(bi * 4) + (server_deprecate_eof ? 0 : 1);
-			run(admin, std::string("SET mysql-enable_server_deprecate_eof='") + (server_deprecate_eof ? "true" : "false") + "'");
-			run(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-			run(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=" + std::to_string(hg));
-			run(admin, "INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, comment) VALUES (" +
-				std::to_string(hg) + ", '" + b.host + "', " + std::to_string(b.port) + ", 10, 'reg_test_6758')");
-			run(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+			const std::string backend_mode = server_deprecate_eof ? "backend DEPRECATE_EOF" : "backend EOF";
+			const bool configured = configure_hostgroup(admin, b, hg, server_deprecate_eof, 10);
+			ok(configured, "%s %s: configure matrix hostgroup %d", b.version.c_str(), backend_mode.c_str(), hg);
+			if (!configured) {
+				skip(matrix_checks + (server_deprecate_eof ? streaming_checks : 0), "matrix hostgroup setup failed");
+				continue;
+			}
 			// Let the worker threads pick up the new variable value.
 			usleep(500 * 1000);
-			const std::string backend_mode = server_deprecate_eof ? "backend DEPRECATE_EOF" : "backend EOF";
 			for (const ClientMode& mode : client_modes) {
 				MYSQL* direct = connect_to(b.host.c_str(), b.port, cl.username, cl.password, mode);
 				MYSQL* proxy = connect_to(cl.host, cl.port, cl.username, cl.password, mode);
@@ -448,13 +458,7 @@ int main() {
 		for (const bool server_deprecate_eof : {true, false}) {
 			const int hg = HG_BASE + (int)(bi * 4) + (server_deprecate_eof ? 2 : 3);
 			const std::string backend_mode = b.version + (server_deprecate_eof ? " backend DEPRECATE_EOF" : " backend EOF");
-			const bool configured = run(admin, std::string("SET mysql-enable_server_deprecate_eof='") +
-				(server_deprecate_eof ? "true" : "false") + "'") &&
-				run(admin, "LOAD MYSQL VARIABLES TO RUNTIME") &&
-				run(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=" + std::to_string(hg)) &&
-				run(admin, "INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, comment) VALUES (" +
-					std::to_string(hg) + ", '" + b.host + "', " + std::to_string(b.port) + ", 1, 'reg_test_6758')") &&
-				run(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+			const bool configured = configure_hostgroup(admin, b, hg, server_deprecate_eof, 1);
 			ok(configured, "%s reuse: configure hostgroup %d", backend_mode.c_str(), hg);
 			if (!configured) {
 				skip(reuse_checks, "reuse hostgroup setup failed");
@@ -543,16 +547,17 @@ int main() {
 		}
 	}
 
-	run(admin, "SET mysql-enable_server_deprecate_eof='" + saved_deprecate_eof + "'");
-	run(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-	run(admin, "DELETE FROM mysql_servers WHERE comment='reg_test_6758'");
-	run(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+	if (ready_count != 0) {
+		run(admin, "SET mysql-enable_server_deprecate_eof='" + saved_deprecate_eof + "'");
+		run(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+		run(admin, "DELETE FROM mysql_servers WHERE comment='reg_test_6758'");
+		run(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+	}
 	for (const Backend& b : backends) {
+		if (!b.schema_created) continue;
 		MYSQL* direct = connect_to(b.host.c_str(), b.port, cl.username, cl.password, client_modes[0]);
-		if (direct) {
-			run(direct, "DROP DATABASE IF EXISTS reg_6758");
-			mysql_close(direct);
-		}
+		ok(direct && run(direct, "DROP DATABASE IF EXISTS reg_6758"), "clean up the fixture on %s:%d", b.host.c_str(), b.port);
+		if (direct) mysql_close(direct);
 	}
 	mysql_close(admin);
 	return exit_status();
