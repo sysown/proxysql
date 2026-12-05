@@ -6,7 +6,8 @@
  * The defect needed a connection reset (DISCARD ALL) that failed while the session survived. Since the
  * SET/RESET tracking fix (D1) no client action reaches that reset any more: a non-critical setting the
  * client lacks is unset with SET .. TO DEFAULT instead (session B's first query). So these assertions
- * can no longer catch a revert of a7d74332f; they check that the unset replaced the reset, and that a
+ * can no longer catch a revert of a7d74332f (pgsql_txn_state_unit-t guards it: RequestEnd() clears the
+ * deadline); they check that the unset replaced the reset, and that a
  * deadline armed while query 1 waited for its backend does not outlive it.
  */
 #include <chrono>

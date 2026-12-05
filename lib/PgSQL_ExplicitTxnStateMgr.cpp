@@ -103,7 +103,7 @@ void PgSQL_ExplicitTxnStateMgr::resolve_implicit(bool failed) {
 void PgSQL_ExplicitTxnStateMgr::commit() {
     if (aborted) {
         // PostgreSQL ends an aborted transaction with a rollback (tag ROLLBACK), AND CHAIN included:
-        // the next boundary at 'T' opens the chained transaction's snapshot.
+        // handle_transaction() then opens the chained transaction's snapshot.
         rollback(false);
         return;
     }
@@ -347,6 +347,13 @@ bool PgSQL_ExplicitTxnStateMgr::handle_transaction(std::string_view input) {
     case TxnCmd::COMMIT:
         commit();
         break;
+    case TxnCmd::COMMIT_AND_CHAIN: {
+        // PostgreSQL is in the next transaction at once: a SAVEPOINT after it in the same frame needs its snapshot.
+        const bool open = transaction_state.empty() == false;
+        commit();
+        if (open) start_transaction();
+        break;
+    }
     case TxnCmd::ROLLBACK:
         rollback(false);
         break;
@@ -633,8 +640,16 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
     size_t start = 0;
     size_t end = 0;
 
-    while (start < input.size() && fast_isspace(input[start])) {
-        start++;
+    // Past whitespace and comments: with query_digests_keep_comment the digest keeps a leading one.
+    while (start < input.size()) {
+        if (fast_isspace(input[start])) {
+            start++;
+        } else if (start + 1 < input.size() &&
+            ((input[start] == '/' && input[start + 1] == '*') || (input[start] == '-' && input[start + 1] == '-'))) {
+            start = skip_comment(input, start);
+        } else {
+            break;
+        }
     }
 
     if (start >= input.size()) return cmd;
@@ -653,7 +668,9 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
             break; // SAVEPOINT"a": the quote ends the word
         }
 
-        if (fast_isspace(c) || c == ';') {
+        // A comment ends the word too: SAVEPOINT/* c */a.
+        if (fast_isspace(c) || c == ';' ||
+            (end + 1 < input.size() && ((c == '/' && input[end + 1] == '*') || (c == '-' && input[end + 1] == '-')))) {
             break;
         }
 
@@ -697,7 +714,11 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
     } else if (iequals(first_word, "commit") || iequals(first_word, "end")) {
         // COMMIT PREPARED finishes a prepared transaction, not the session's: it changes no setting.
         size_t e = end;
-        if (iequals(next_word(input, e), "prepared") == false) cmd.type = TxnCmd::COMMIT;
+        std::string_view w = next_word(input, e);
+        if (iequals(w, "prepared")) return cmd;
+        if (iequals(w, "work") || iequals(w, "transaction")) w = next_word(input, e);
+        // AND CHAIN opens the next transaction at once; AND NO CHAIN does not.
+        cmd.type = iequals(w, "and") && iequals(next_word(input, e), "chain") ? TxnCmd::COMMIT_AND_CHAIN : TxnCmd::COMMIT;
         return cmd;
     }
 

@@ -1063,6 +1063,7 @@ private:
 
 	friend class PgSQL_Session_PortalTeardownTest;  // test/tap/tests/unit/pgsql_named_portal_teardown_unit-t.cpp
 	friend class PgSQL_Session_MultiStmtGuardTest;  // test/tap/tests/unit/pgsql_txn_state_unit-t.cpp
+	friend class PgSQL_Session_RequestEndTest;      // test/tap/tests/unit/pgsql_txn_state_unit-t.cpp
 
 #if defined(__clang__)
 	template<typename SESS, typename DS, typename BE, typename THD>

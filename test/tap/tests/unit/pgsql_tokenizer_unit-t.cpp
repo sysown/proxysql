@@ -1359,6 +1359,11 @@ static void test_scan_later_set_reset() {
 	ok(!later_set_reset("SELECT 1 -- ; RESET ALL"), "later SET/RESET: a ';' inside a line comment");
 	ok(!later_set_reset("SELECT $$; RESET ALL$$"), "later SET/RESET: a ';' inside a dollar-quoted string");
 	ok(!later_set_reset("UPDATE t SET a = 1"), "later SET/RESET: SET inside a statement");
+	// standard_conforming_strings (the default): 'C:\' ends at its quote. The digest reads \' as an escape.
+	ok(later_set_reset("SELECT 'C:\\'; RESET ALL") && later_set_reset("INSERT INTO t VALUES ('C:\\'); SET TimeZone TO 'UTC'"),
+		"later SET/RESET: a literal that ends in a backslash does not hide the statements after it");
+	ok(!later_set_reset("SELECT 'C:\\'") && !later_set_reset("SELECT E'a\\'b'"),
+		"later SET/RESET: a backslash with no later SET or reset flags nothing");
 	// Transaction control after the first statement (the tracker reads every statement).
 	ok(later_set_reset("BEGIN; SAVEPOINT a"), "later txn: a SAVEPOINT after BEGIN is flagged");
 	ok(later_set_reset("SELECT 1; COMMIT"), "later txn: a COMMIT after a SELECT is flagged");
@@ -1524,7 +1529,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1 + 2);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -1648,7 +1653,7 @@ int main() {
 	test_digest_unterminated_dollar_quote(); // 14
 
 	// 21. D8: later SET / RESET / transaction control, and the statements of a query (18 tests)
-	test_scan_later_set_reset();         // 14
+	test_scan_later_set_reset();         // 26
 	test_scan_later_linear();            // 7
 	test_split_statements();             // 6
 

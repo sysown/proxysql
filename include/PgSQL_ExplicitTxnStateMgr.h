@@ -42,7 +42,8 @@ struct TxnCmd {
         SAVEPOINT, 
         RELEASE, 
         ROLLBACK_TO,
-        ROLLBACK_AND_CHAIN
+        ROLLBACK_AND_CHAIN,
+        COMMIT_AND_CHAIN
     } type = Type::UNKNOWN;
     std::string savepoint; //< The name of the savepoint, if applicable.
 };

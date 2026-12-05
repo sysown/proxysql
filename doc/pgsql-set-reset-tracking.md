@@ -58,7 +58,7 @@ flowchart TD
 |---|---|---|
 | Critical | `client_encoding`, `DateStyle`, `IntervalStyle`, `standard_conforming_strings`, `TimeZone`, `search_path` | Always have a value. A client that does not send one at login gets the `pgsql-default_<setting>` value (for example `pgsql-default_timezone`). Sent to a new backend connection as startup options. All are reported to clients in ParameterStatus (PostgreSQL 16 and 17 do not report `search_path`; 18 does). |
 | Non-critical | `allow_in_place_tablespaces`, `bytea_output`, `client_min_messages`, `enable_bitmapscan`, `enable_hashjoin`, `enable_indexscan`, `enable_nestloop`, `enable_seqscan`, `enable_sort`, `escape_string_warning`, `extra_float_digits`, `maintenance_work_mem`, `synchronous_commit` | Have a value only when the client sent one at login or set one. Never sent as startup options. Not reported in ParameterStatus. |
-| Ignored | `application_name` | Accepted. Not tracked, no lock. Inside a multi-statement Query, a *reset* of it locks. |
+| Ignored | `application_name` | Accepted. Not tracked, no lock. Inside a multi-statement Query, a SET or reset of it locks. |
 | Untracked | anything else: `work_mem`, `statement_timeout`, `app.tenant`, ... | A SET or RESET of one locks the session. |
 
 ## How tracking works
@@ -191,6 +191,8 @@ session, because ProxySQL cannot apply it again on another connection.
 
 `SET [LOCAL | SESSION] TRANSACTION ...` is forwarded without tracking or a lock: it only changes the transaction
 already open. `SET application_name ...` is accepted and ignored (in simple query ProxySQL answers it itself).
+In a multi-statement Query it reaches the backend, and the session locks: the lock keeps that connection out of the
+pool, so the next client does not inherit the name.
 
 ## Simple query: one statement per Query
 
@@ -525,7 +527,7 @@ ProxySQL never trusts its split blindly: PostgreSQL's reply confirms it (see [Af
 | Tracked SET | a value SET of a tracked setting, with a value the validator accepts |
 | Pool cleanup | `CLOSE` (any), `UNLISTEN`, `DEALLOCATE`, `DISCARD PLANS`, `DISCARD SEQUENCES`, `DISCARD TEMP`/`TEMPORARY`, `SELECT pg_advisory_unlock_all()`, `SET SESSION AUTHORIZATION DEFAULT` |
 | Transaction control | statements starting with `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE` |
-| Other | everything else, including `SET [LOCAL | SESSION] TRANSACTION`, `SET application_name`, `DISCARD ALL` |
+| Other | everything else, including `SET [LOCAL | SESSION] TRANSACTION`, `DISCARD ALL` |
 
 `SET SESSION AUTHORIZATION DEFAULT` counts as cleanup because in a session that is not locked it changes nothing:
 any other `SET SESSION AUTHORIZATION` would have locked the session.
@@ -706,7 +708,7 @@ Names follow PostgreSQL's rules:
   too, and a UTF-16 surrogate pair is one character. Names are decoded and cut as UTF-8;
 - a name longer than 63 bytes is cut to 63 bytes, never inside a character (after the `U&` escapes are decoded);
 - no space is needed before a quoted name: `SAVEPOINT"a"`, `ROLLBACK TO"a"`;
-- comments may appear between the words.
+- comments may appear before and between the words.
 
 ProxySQL reads names from the statement's own text, not from its query digest, which can change them.
 
@@ -777,7 +779,7 @@ connection so it is not shared with other clients. The lock costs pooling for th
 **A multi-statement Query** locks the session when it holds:
 
 - a SET or RESET of an untracked setting, `SET LOCAL`, `SET ROLE`, `SET SESSION AUTHORIZATION <user>`; also a reset
-  form of `application_name` (`RESET application_name`), which alone is simply ignored;
+  form or a SET of `application_name`, which alone is simply ignored;
 - a value the validator refuses, a time zone given as an `INTERVAL`, or a SET ProxySQL cannot parse;
 - a DateStyle SET of only a format or only an order after a transaction statement (`BEGIN`, `COMMIT`, `ROLLBACK`,
   `SAVEPOINT`, ...) in the same Query: that statement may have undone the DateStyle the SET keeps its other part from;

@@ -3822,7 +3822,14 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 		// only the digest of a longer query can have been cut short.
 		if (query == NULL || strnlen(query, (size_t)pgsql_thread___query_digests_max_query_length + 1) <=
 			(size_t)pgsql_thread___query_digests_max_query_length) {
-			return pgsql_digest_scan(digest) & targets;
+			uint32_t found = pgsql_digest_scan(digest) & targets;
+			// The digest reads \' as an escaped quote in every string. With standard_conforming_strings (the
+			// default) 'C:\' ends at its quote, and the digest swallows the statements after it. The text is read
+			// then: a false match costs a classify_multi_stmts() that finds nothing.
+			if ((targets & PGSQL_SCAN_SET_RESET) && (found & PGSQL_SCAN_SET_RESET) == 0 && query != NULL &&
+				strchr(query, '\\') != NULL)
+				found |= pgsql_text_find_words(query, SIZE_MAX, PGSQL_SCAN_SET_RESET);
+			return found;
 		}
 	}
 	// No digest, or one that may miss trailing statements. Only a query holding a target word

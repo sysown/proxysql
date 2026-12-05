@@ -1341,6 +1341,9 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 	}
 	// if we reach here, the username is the same
 	if (myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn)) {
+		// The batch that only carries a Sync to a held connection sends no statement: an unset or a reset there
+		// would run inside the group's transaction. The next statement does it, as it does the critical sync.
+		if (status == PROCESSING_EXTQ_BATCH && extq_entries.empty()) return false;
 		// A non-critical setting the backend has and the client does not is unset with
 		// 'SET x TO DEFAULT' (update_server_variable()). That is exact: non-critical settings are
 		// never startup options, so DEFAULT is the value the client should have. Resetting the
@@ -10816,7 +10819,9 @@ PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& 
 	if (set.size() != 1 || set.begin()->second.empty()) return PgSQL_Multi_Stmt::LOCK;
 	const std::string& var = set.begin()->first;
 	const std::vector<std::string>& ignored = pgsql_variables.ignore_vars;
-	if (std::find(ignored.begin(), ignored.end(), var) != ignored.end()) return PgSQL_Multi_Stmt::OTHER;
+	// An ignored setting alone is answered by ProxySQL and never reaches a backend. Here it does, and would stay on
+	// that connection in the pool for the next client: the lock keeps the connection out of the pool.
+	if (std::find(ignored.begin(), ignored.end(), var) != ignored.end()) return PgSQL_Multi_Stmt::LOCK;
 	idx = PGSQL_NAME_LAST_HIGH_WM;
 	for (int i = 0; i < PGSQL_NAME_LAST_HIGH_WM && idx == PGSQL_NAME_LAST_HIGH_WM; i++) {
 		if (i != PGSQL_NAME_LAST_LOW_WM && variable_name_exists(pgsql_tracked_variables[i], var.c_str())) idx = i;
@@ -10831,7 +10836,8 @@ PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& 
 	datestyle_default = idx == PGSQL_DATESTYLE && PgSQL_DateStyle_Util::holds_default(value);
 	// A DateStyle with only a format or an order takes the other part from the DateStyle in effect. After a
 	// transaction statement that may be one it undid, which the check cannot know: the backend decides (locks).
-	if (idx == PGSQL_DATESTYLE && after_txn) {
+	// DEFAULT takes the missing part from the login value, which no transaction statement changes.
+	if (idx == PGSQL_DATESTYLE && after_txn && datestyle_default == false) {
 		const PgSQL_DateStyle_t ds = PgSQL_DateStyle_Util::parse_datestyle(value);
 		if (ds.format == DATESTYLE_FORMAT_NONE || ds.order == DATESTYLE_ORDER_NONE) return PgSQL_Multi_Stmt::LOCK;
 	}

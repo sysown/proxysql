@@ -1015,6 +1015,9 @@ static const std::vector<Case> CASES = {
     { "simple: RESET ALL then a statement that reads settings", Backend::OTHER, 2, 2, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("RESET ALL; SELECT now()::text") }, SHOWS } },
     // ---- pipeline ----
     { "flush: SET H RESET H Sync", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), FLUSH(), C("RESET TimeZone"), FLUSH() }, SHOWS } },
+    // The simple Query ends the open group; ProxySQL answers the RESET itself, and the batch that carries only the
+    // group's Sync must not unset enable_seqscan inside it (the next statement does).
+    { "flush: [SET enable_seqscan, Flush, Query RESET enable_seqscan]", Backend::OTHER, 0, -1, { { C("SET enable_seqscan TO off"), FLUSH(), Q("RESET enable_seqscan") }, SHOWS } },
     { "flush: RESET H SHOW Sync (must refuse)", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), FLUSH(), C("SHOW TimeZone") }, SHOWS } },
     { "BEGIN, RESET, COMMIT in one frame (psycopg 3 pipeline)", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("COMMIT") }, SHOWS } },
     { "BEGIN, RESET, ROLLBACK in one frame", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("ROLLBACK") }, SHOWS } },
@@ -1280,6 +1283,8 @@ static const std::vector<Case> CASES = {
     { "B8 txn: in a txn [SET DateStyle TO 'Postgres', ROLLBACK, SET DateStyle TO 'DMY']", Backend::OTHER, 0, -1, { { C("BEGIN") }, { C("SET DateStyle TO 'Postgres'"), C("ROLLBACK"), C("SET DateStyle TO 'DMY'") }, { C("SET DateStyle TO 'YMD'") }, SHOWS } },
     { "B8 txn: SET DateStyle in a txn, then [ROLLBACK, SET DateStyle TO 'DMY']", Backend::OTHER, 0, -1, { { C("BEGIN") }, { C("SET DateStyle TO 'Postgres'") }, { C("ROLLBACK"), C("SET DateStyle TO 'DMY'") }, { C("SET DateStyle TO 'YMD'") }, SHOWS } },
     { "B8 txn: [SAVEPOINT a, SET DateStyle TO 'Postgres', ROLLBACK TO a, SET DateStyle TO 'DMY']", Backend::OTHER, 0, -1, { { C("BEGIN") }, { C("SAVEPOINT a"), C("SET DateStyle TO 'Postgres'"), C("ROLLBACK TO a"), C("SET DateStyle TO 'DMY'") }, { C("COMMIT") }, { C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    // DEFAULT reads the login value, not the one the ROLLBACK undid: its simple variant is tracked, no lock.
+    { "B8 edge: in a txn [SET DateStyle TO 'Postgres', ROLLBACK, SET DateStyle TO 'DEFAULT']", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET DateStyle TO 'Postgres'"), C("ROLLBACK"), C("SET DateStyle TO 'DEFAULT'") }, { C("SET DateStyle TO 'YMD'") }, SHOWS } },
     { "B8 edge: IntervalStyle in upper case", Backend::OTHER, 0, 0, { { C("SET IntervalStyle TO 'ISO_8601'") }, SHOWS } },
     { "B9 ROLLBACK restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
     { "B9 ROLLBACK TO restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
@@ -1525,7 +1530,7 @@ static const int CHECKS_PER_MODE =
 	+ 1           // scenario_pg18_search_path
 	+ 1           // scenario_long_reset_query
 	+ 3 * 2       // scenario_split_disagrees
-	+ 7           // scenario_d8_locks
+	+ 9           // scenario_d8_locks
 	+ 1           // scenario_copy_switch_refused
 	+ 1 + 3       // scenario_atomic_body
 	+ 2           // scenario_flush_segment_then_sync
@@ -2008,6 +2013,10 @@ static void scenario_d8_locks(Env& env) {
 		{ "Npgsql reset (SET SESSION AUTHORIZATION DEFAULT;RESET ALL;...) does not lock",
 		  "SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;SELECT pg_advisory_unlock_all();DISCARD SEQUENCES;"
 		  "DISCARD TEMP", false, false, "UTC", "", true, "SET TimeZone TO 'Europe/Paris'" },
+		// ProxySQL answers an ignored setting alone and never sends it. In a query of more it reaches the backend: the
+		// lock keeps that connection from the pool, or the next client would carry this name.
+		{ "SET application_name ..; SELECT 1 locks (ignored setting)", "SET application_name TO 'srt_app'; SELECT 1", false, true, "UTC", "" },
+		{ "SELECT 1; SET application_name .. locks (ignored setting)", "SELECT 1; SET application_name TO 'srt_app'", false, true, "UTC", "" },
 	};
 	for (const auto& k : cases) {
 		int hg = -2;

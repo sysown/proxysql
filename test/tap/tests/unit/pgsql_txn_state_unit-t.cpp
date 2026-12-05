@@ -712,7 +712,7 @@ static void test_rollback_tracked_txn_state_restores_implicit() {
 
 // BEGIN at UTC; SET TimeZone 'Europe/Paris'; SAVEPOINT a; SET 'America/New_York'; an error (the
 // abort puts back the savepoint's Europe/Paris); then `end`. PostgreSQL answers it with ROLLBACK, so
-// both copies go back to UTC.
+// both copies go back to UTC. AND CHAIN then opens the next transaction at once.
 static void aborted_end_restores(const char* end) {
 	PgSQL_Session* sess = create_test_session();
 	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
@@ -724,9 +724,11 @@ static void aborted_end_restores(const char* end) {
 	set_both(sess, PGSQL_TIMEZONE, "America/New_York");
 	mgr->set_aborted(true);
 	mgr->handle_transaction(end);
-	ok(both_are(sess, PGSQL_TIMEZONE, "UTC") && mgr->is_in_transaction() == false,
+	const bool chain = strstr(end, "AND CHAIN") != nullptr;
+	ok(both_are(sess, PGSQL_TIMEZONE, "UTC") && mgr->is_in_transaction() == chain,
 		"statemgr: '%s' in an aborted transaction is a rollback (both copies back to UTC)", end);
 
+	mgr->reset_state();
 	destroy_test_session(sess);
 }
 
@@ -769,7 +771,7 @@ static void test_commit_rollback_prepared_ignored() {
 		parser.parse("ROLLBACK PREPARED'g1'").type == TxnCmd::Type::UNKNOWN &&
 		parser.parse("COMMIT").type == TxnCmd::Type::COMMIT &&
 		parser.parse("COMMIT;").type == TxnCmd::Type::COMMIT &&
-		parser.parse("COMMIT AND CHAIN").type == TxnCmd::Type::COMMIT &&
+		parser.parse("COMMIT AND CHAIN").type == TxnCmd::Type::COMMIT_AND_CHAIN &&
 		parser.parse("END TRANSACTION").type == TxnCmd::Type::COMMIT &&
 		parser.parse("ROLLBACK").type == TxnCmd::Type::ROLLBACK &&
 		parser.parse("ROLLBACK WORK").type == TxnCmd::Type::ROLLBACK,
@@ -950,6 +952,59 @@ static void test_parser_savepoint_name_unicode_escapes() {
 	ok(parser.parse("SAVEPOINT U&\"a\\\\b\"").savepoint == "a\\b", "parser: a doubled backslash in U&\"..\" is one backslash");
 	ok(parser.parse("SAVEPOINT U&\"" + std::string(62, 'x') + "\\0061\\0062\"").savepoint == std::string(62, 'x') + "a",
 		"parser: a U& name is decoded before the 63-byte cut");
+	// PostgreSQL refuses these: the name stays as written, and nothing is read past its end.
+	ok(parser.parse("SAVEPOINT U&\"a\\\"").savepoint == "a\\" &&
+		parser.parse("SAVEPOINT U&\"\\00\"").savepoint == "\\00" &&
+		parser.parse("SAVEPOINT U&\"\\+0000\"").savepoint == "\\+0000" &&
+		parser.parse("SAVEPOINT U&\"\\D83D\"").savepoint == "\\D83D" &&
+		parser.parse("SAVEPOINT U&\"\\D83Dx\"").savepoint == "\\D83Dx" &&
+		parser.parse("SAVEPOINT U&\"\\0000\"").savepoint == "\\0000",
+		"parser: a malformed U& escape leaves the name as written");
+}
+
+// With query_digests_keep_comment the digest keeps a leading comment: the command after it is still read.
+static void test_parser_leading_comment() {
+	PgSQL_TxnCmdParser parser;
+	ok(parser.parse("/* app */ SAVEPOINT a").type == TxnCmd::SAVEPOINT && parser.parse("/* app */ SAVEPOINT a").savepoint == "a" &&
+		parser.parse("-- app\nROLLBACK TO a").type == TxnCmd::ROLLBACK_TO &&
+		parser.parse("/* a */ /* b /* c */ */ COMMIT").type == TxnCmd::COMMIT &&
+		parser.parse("SAVEPOINT/* c */b").savepoint == "b" && parser.parse("BEGIN/* c */").type == TxnCmd::BEGIN,
+		"parser: comments before or glued to the command word are skipped");
+	ok(parser.parse("/* SAVEPOINT a */ SELECT 1").type == TxnCmd::UNKNOWN && parser.parse("/* open").type == TxnCmd::UNKNOWN &&
+		parser.parse("--\r").type == TxnCmd::UNKNOWN,
+		"parser: a command inside a comment, or only a comment, is no command");
+}
+
+// COMMIT AND CHAIN ends the transaction and opens the next one; AND NO CHAIN and PREPARED do not chain.
+static void test_parser_commit_and_chain() {
+	PgSQL_TxnCmdParser parser;
+	ok(parser.parse("COMMIT AND CHAIN").type == TxnCmd::COMMIT_AND_CHAIN &&
+		parser.parse("END TRANSACTION AND CHAIN").type == TxnCmd::COMMIT_AND_CHAIN &&
+		parser.parse("commit work and chain").type == TxnCmd::COMMIT_AND_CHAIN &&
+		parser.parse("COMMIT AND NO CHAIN").type == TxnCmd::COMMIT && parser.parse("COMMIT").type == TxnCmd::COMMIT &&
+		parser.parse("COMMIT PREPARED 'g'").type == TxnCmd::UNKNOWN,
+		"parser: COMMIT/END [WORK|TRANSACTION] AND CHAIN is its own command");
+}
+
+// PostgreSQL is in a transaction again right after COMMIT AND CHAIN: a SAVEPOINT after it in the same frame or
+// Query has a snapshot to push, and ROLLBACK TO it puts back the value at the SAVEPOINT.
+static void test_commit_and_chain_keeps_a_transaction() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_TIMEZONE, "Europe/Paris");
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("COMMIT AND CHAIN");
+	const bool chained = mgr->is_in_transaction();
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_TIMEZONE, "Asia/Tokyo");
+	mgr->handle_transaction("ROLLBACK TO a");
+	ok(chained && mgr->get_savepoint_count() == 1 && both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"),
+		"statemgr: after COMMIT AND CHAIN, SAVEPOINT and ROLLBACK TO restore as in any transaction");
+	mgr->handle_transaction("COMMIT");
+	ok(mgr->is_in_transaction() == false && both_are(sess, PGSQL_TIMEZONE, "Europe/Paris"),
+		"statemgr: the chained transaction ends at COMMIT");
+	mgr->reset_state();
+	destroy_test_session(sess);
 }
 
 // A partial DateStyle SET takes the part it lacks from current_datestyle: a ROLLBACK that puts DateStyle back must
@@ -1366,6 +1421,38 @@ static void test_parser_raw_text_reads_as_digest() {
 // CREATE and PostgreSQL completed at most 1 statement (one CREATE FUNCTION|PROCEDURE alone).
 
 // Friend of PgSQL_Session (include/PgSQL_Session.h).
+// a7d74332f: RequestEnd() clears the connect deadline of every backend, so one armed while a query waited for its
+// backend cannot refuse the session's next query. No client action reaches that path any more (see
+// pgsql-stale_connect_deadline-t.cpp): this is the guard against its revert.
+class PgSQL_Session_RequestEndTest {
+public:
+	static bool clears_connect_deadline() {
+		PgSQL_Session* sess = new PgSQL_Session();
+		sess->connections_handler = true;   // keeps the destructor away from PgHGM
+		// A fast-forward session goes straight to the cleanup, which clears the deadline for every request.
+		sess->session_fast_forward = SESSION_FORWARD_TYPE_PERMANENT;
+		PgSQL_Backend* be = new PgSQL_Backend();
+		be->server_myds = new PgSQL_Data_Stream();
+		be->server_myds->max_connect_time = 1;
+		sess->mybes->add(be);
+		sess->RequestEnd(nullptr, false);
+		const bool cleared = be->server_myds->max_connect_time == 0;
+		sess->mybes->remove_index_fast(0);
+		delete be->server_myds;
+		be->server_myds = nullptr;
+		delete be;
+		sess->session_fast_forward = SESSION_FORWARD_TYPE_NONE;
+		delete sess;
+		return cleared;
+	}
+};
+
+static void test_request_end_clears_connect_deadline() {
+	test_init_query_processor();   // RequestEnd() hands its query-processor output back to GloPgQPro
+	ok(PgSQL_Session_RequestEndTest::clears_connect_deadline(), "session: RequestEnd() clears a backend's connect deadline");
+	test_cleanup_query_processor();
+}
+
 class PgSQL_Session_MultiStmtGuardTest {
 public:
 	// The hostgroup the session is locked on (-1 for none): locked means locked on the session's own, 7.
@@ -1437,7 +1524,7 @@ static void test_multi_stmt_count_guard() {
 }
 
 int main() {
-	plan(184 + n_raw_path + n_digest_path + n_guard_cases);
+	plan(191 + n_raw_path + n_digest_path + n_guard_cases);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -1494,21 +1581,25 @@ int main() {
 	test_prepare_named_transaction_is_not_commit(); // 1
 	test_parser_savepoint_name_forms();             // 1
 	test_parser_savepoint_name_edges();             // 6
-	test_parser_savepoint_name_unicode_escapes();   // 5
+	test_parser_savepoint_name_unicode_escapes();   // 6
+	test_parser_leading_comment();                  // 2
+	test_parser_commit_and_chain();                 // 1
 	test_savepoint_duplicate_names_newest_wins();   // 3
 	test_statemgr_fill_internal_session_duplicate_names(); // 1
 	test_rollback_restores_current_datestyle();     // 1
+	test_commit_and_chain_keeps_a_transaction();    // 2
 	test_savepoint_rollback_to_keeps_savepoint();   // 2
 	test_savepoint_release_drops_later();           // 2
 	test_savepoint_quoted_name_exact();             // 2
 	test_savepoint_unquoted_name_folds();           // 2
 	test_savepoint_names_from_raw_text();           // 2
 	test_abort_after_rollback_to_restores_savepoint(); // 4
-	// State manager subtotal: 125
+	// State manager subtotal: 131
 
-	// --- Processlist query truncation (5 tests) ---
+	// --- Processlist query truncation (5 tests), RequestEnd (1) ---
 	test_current_query_short_truncation_limits();   // 5
-	// Grand total: 54 + 125 + 5 = 184
+	test_request_end_clears_connect_deadline();     // 1
+	// Grand total: 54 + 131 + 6 = 191
 
 	test_parser_raw_text_reads_as_digest();         // n_raw_path + n_digest_path
 
