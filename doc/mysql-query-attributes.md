@@ -93,15 +93,18 @@ cached as usual.
 
 | Code | When |
 |------|------|
-| `1835` (`ER_MALFORMED_PACKET`) | The parameter block of a `COM_QUERY` is truncated or malformed. Nothing is sent to a backend; the connection stays usable. |
+| `1835` (`ER_MALFORMED_PACKET`) | In a parsed session, ProxySQL rejects a truncated or malformed `COM_QUERY` parameter block before forwarding it. The client connection stays usable. |
 | `9024` | The query carries attributes and the backend connection did not negotiate the capability. |
 | `9025` | Query attributes on a prepared statement. |
 | `9026` | An attributed query would be handled locally by ProxySQL. |
 | `1153` (`ER_NET_PACKET_TOO_LARGE`) | The query and its attributes together exceed `mysql-max_allowed_packet`. |
 | `1815` | Fast forward: the client negotiated query attributes and the server does not support them. |
 
-ProxySQL either preserves the client's attributes or returns an error. Error `9024` depends on
-the capability negotiated by the backend connection. For example, a connection may lack the
+Once a session is in fast forward, ProxySQL relays packets unchanged and the backend handles
+any malformed parameter blocks. FFTO observes the traffic without changing the relay.
+
+In parsed sessions, ProxySQL either preserves the client's attributes or returns an error.
+Error `9024` depends on the capability negotiated by the backend connection. A connection may lack the
 capability because its server did not advertise it or because it was opened while
 `mysql-enable_server_query_attributes` was `false`.
 

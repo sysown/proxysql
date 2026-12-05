@@ -390,10 +390,11 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	 * @brief Splits the parameter block from a COM_QUERY received with CLIENT_QUERY_ATTRIBUTES (#6762).
 	 * @details On return @p pkt has the layout used without the capability (command byte, then SQL),
 	 *   and 'query_attrs' holds the block if it carries attributes.
+	 * @param last_packet_id Sequence ID of the command's final physical packet.
 	 * @return false if the block is malformed: an error was sent, @p pkt was freed, and the command
 	 *   must not be processed.
 	 */
-	bool GPFC_QueryAttributes(PtrSize_t& pkt);
+	bool GPFC_QueryAttributes(PtrSize_t& pkt, uint8_t last_packet_id);
 	/**
 	 * @brief Undoes GPFC_QueryAttributes(): puts the parameter block back in front of the SQL.
 	 * @details For a query that leaves the session as the client sent it (query-rule switch to

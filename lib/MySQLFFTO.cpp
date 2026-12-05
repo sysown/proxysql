@@ -179,7 +179,11 @@ void MySQLFFTO::process_client_packet(const unsigned char* data, size_t len) {
             uint64_t attrs_count = 0;
             size_t attrs_len = 0;
             if (!mysql_query_attributes_parse(data + 1, len - 1, &attrs_count, &attrs_len)) {
-                return; // malformed: the backend will reject it, there is no query to track
+                // Keep error observability for the relayed command without tracking its bytes as SQL.
+                if (is_in_flight_query_state()) finalize_in_flight_best_effort();
+                m_pending_prepare_query.clear();
+                m_state = AWAITING_UNPARSED_QUERY_RESPONSE;
+                return;
             }
             sql_offset += attrs_len;
         }
@@ -232,6 +236,16 @@ void MySQLFFTO::process_client_packet(const unsigned char* data, size_t len) {
 void MySQLFFTO::process_server_packet(const unsigned char* data, size_t len) {
     if (len == 0 || m_state == IDLE) return;
 
+#ifdef PROXYSQL31
+    if (m_state == AWAITING_UNPARSED_QUERY_RESPONSE) {
+        if (data[0] == 0xFF) {
+            // Preserve the backend error number without recording text that could include request data.
+            report_error(data, len, "Backend rejected a query whose attributes FFTO could not decode");
+        }
+        m_state = IDLE;
+        return;
+    }
+#endif
     if (m_state == AWAITING_PREPARE_OK) {
         uint8_t first_byte = data[0];
         if (first_byte == 0x00 && len >= 9) {
@@ -345,7 +359,7 @@ void MySQLFFTO::report_query_stats(const std::string& query, unsigned long long 
     if (fst_cmnt) free(fst_cmnt);
 }
 
-void MySQLFFTO::report_error(const unsigned char* data, size_t len) {
+void MySQLFFTO::report_error(const unsigned char* data, size_t len, const char* message_override) {
     if (!m_session || !MyHGM) return;
     if (!m_session->client_myds || !m_session->client_myds->myconn ||
         !m_session->client_myds->myconn->userinfo) return;
@@ -361,7 +375,7 @@ void MySQLFFTO::report_error(const unsigned char* data, size_t len) {
     char* schemaname = ui->schemaname ? ui->schemaname : (char*)"";
 
     // Build a null-terminated copy of the error message
-    std::string msg(errmsg ? errmsg : "", errmsg_len);
+    std::string msg = message_override ? std::string(message_override) : std::string(errmsg ? errmsg : "", errmsg_len);
 
     // Get backend server info if available
     char* hostname = (char*)"";

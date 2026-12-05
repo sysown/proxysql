@@ -2032,6 +2032,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	}
 	// MySQL client check command for dollars quote support, starting at version '8.1.0'. See #4300.
 	if ((pkt->size == strlen("SELECT $$") + 5) && strncasecmp("SELECT $$", (char*)pkt->ptr + 5, pkt->size - 5) == 0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		const char* server_version = mysql_thread___server_version;
 #ifdef PROXYSQL31
 		if (!client_myds->frontend_server_version().empty()) {
@@ -5954,7 +5957,7 @@ void MySQL_Session::GPFC_DetectedMultiPacket_SetDDS() {
 }
 
 #ifdef PROXYSQL31
-bool MySQL_Session::GPFC_QueryAttributes(PtrSize_t& pkt) {
+bool MySQL_Session::GPFC_QueryAttributes(PtrSize_t& pkt, uint8_t last_packet_id) {
 	unsigned char* payload = static_cast<unsigned char*>(pkt.ptr) + sizeof(mysql_hdr) + 1;
 	const size_t payload_len = pkt.size - sizeof(mysql_hdr) - 1;
 	uint64_t count = 0;
@@ -5966,8 +5969,8 @@ bool MySQL_Session::GPFC_QueryAttributes(PtrSize_t& pkt) {
 			(client_myds->addr.addr ? client_myds->addr.addr : "unknown"), client_myds->addr.port);
 		l_free(pkt.size, pkt.ptr);
 		client_myds->setDSS_STATE_QUERY_SENT_NET();
-		client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, 1, ER_MALFORMED_PACKET, (char *)"HY000",
-			(char *)"Malformed communication packet", true);
+		client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, last_packet_id + 1,
+			ER_MALFORMED_PACKET, "HY000", "Malformed communication packet", true);
 		client_myds->DSS = STATE_SLEEP;
 		status = WAITING_CLIENT_DATA;
 		return false;
@@ -6466,6 +6469,12 @@ __get_pkts_from_client:
 			client_myds->PSarrayIN->remove_index(0,&pkt);
 		}
 
+#ifdef PROXYSQL31
+		// Reassembly retains the first packet's header, and the stream may already
+		// have queued another command. Read the current physical packet's sequence.
+		const uint8_t last_packet_id = pkt.size >= sizeof(mysql_hdr)
+			? static_cast<const mysql_hdr*>(pkt.ptr)->pkt_id : 0;
+#endif
 		switch (status) {
 			case WAITING_CLIENT_DATA:
 				if (pkt.size==(0xFFFFFF+sizeof(mysql_hdr))) { // we are handling a multi-packet
@@ -6538,7 +6547,7 @@ __get_pkts_from_client:
 							query_attrs_fresh_conn_tried = false;
 							if (c == _MYSQL_COM_QUERY
 								&& (client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
-								if (GPFC_QueryAttributes(pkt) == false) {
+								if (GPFC_QueryAttributes(pkt, last_packet_id) == false) {
 									break; // malformed: the error was sent, the command is not processed
 								}
 							}

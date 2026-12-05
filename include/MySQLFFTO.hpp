@@ -64,6 +64,9 @@ private:
     enum State {
         IDLE,                 ///< No query is currently active.
         AWAITING_PREPARE_OK,  ///< A COM_STMT_PREPARE has been sent; waiting for the server's response.
+#ifdef PROXYSQL31
+        AWAITING_UNPARSED_QUERY_RESPONSE, ///< Waiting for a backend response to a query without decoded SQL.
+#endif
         AWAITING_RESPONSE     ///< A query has been sent; framer owns resultset sub-states.
     };
 
@@ -128,8 +131,9 @@ private:
      * @brief Records an error from a MySQL ERR packet into stats_mysql_errors.
      * @param data Pointer to the ERR packet payload (starting with 0xFF).
      * @param len Length of the payload.
+     * @param message_override Optional fixed message in place of server-supplied text.
      */
-    void report_error(const unsigned char* data, size_t len);
+    void report_error(const unsigned char* data, size_t len, const char* message_override = nullptr);
 };
 
 #endif // MYSQL_FFTO_HPP
