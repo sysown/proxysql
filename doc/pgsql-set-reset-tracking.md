@@ -408,7 +408,9 @@ refused, even on a connection it opened itself. The next frame is fine.
 
 **A simple Query inside an open extended group.** A client can send a `Query` message after extended messages and
 before their Sync. After a reset that leaves the values different, that Query is refused, even if it is a SET or a
-RESET.
+RESET. Otherwise a SET or reset form there is answered by ProxySQL and ends the group. The Sync ProxySQL then sends
+for the group goes alone: in `[SET enable_seqscan TO off, Flush]`, then `RESET enable_seqscan`, the setting is unset
+before the next statement, not inside the group.
 
 **A reset on a named portal while the unnamed portal is half read (native mode).** PostgreSQL drops the unnamed
 portal when a simple Query runs, and the sync before the next frame is a simple Query. If the client keeps a
@@ -490,7 +492,9 @@ ProxySQL reads every statement of a simple Query when either is true:
 
 The first test is part of the scan ProxySQL already makes of every query. For a Query longer than
 `pgsql-query_digests_max_query_length`, the keyword is looked for right after each raw `;`, in the same single linear
-pass. The rest of this section applies only to such Queries.
+pass. A Query holding a backslash is also read as text when its digest shows no such keyword: the digest reads `\'`
+as an escaped quote in every literal, so with `standard_conforming_strings` on it would hide the `RESET ALL` of
+`SELECT 'C:\'; RESET ALL`. The rest of this section applies only to Queries that pass this test.
 
 The pool-reset queries drivers send are of this kind:
 
@@ -633,7 +637,9 @@ ProxySQL keeps a stack of snapshots of the client values:
 - each `SAVEPOINT` pushes one more;
 - `ROLLBACK` puts back the first one and clears the stack;
 - `ROLLBACK TO name` puts back that savepoint's snapshot;
-- `COMMIT` clears the stack and keeps the current values.
+- `COMMIT` clears the stack and keeps the current values;
+- `COMMIT AND CHAIN` clears it and pushes a new first one at once: PostgreSQL is in the next transaction right away,
+  so a `SAVEPOINT` after it in the same frame or Query has a snapshot to push.
 
 A restore writes **both** values (client and backend), because PostgreSQL's own rollback puts the backend back too.
 ProxySQL learns of transaction statements from their text, and checks itself against the transaction status in each
@@ -782,7 +788,8 @@ connection so it is not shared with other clients. The lock costs pooling for th
   form or a SET of `application_name`, which alone is simply ignored;
 - a value the validator refuses, a time zone given as an `INTERVAL`, or a SET ProxySQL cannot parse;
 - a DateStyle SET of only a format or only an order after a transaction statement (`BEGIN`, `COMMIT`, `ROLLBACK`,
-  `SAVEPOINT`, ...) in the same Query: that statement may have undone the DateStyle the SET keeps its other part from;
+  `SAVEPOINT`, ...) in the same Query: that statement may have undone the DateStyle the SET keeps its other part from
+  (`'DEFAULT'` does not lock: it takes the missing part from the login value, which no transaction statement changes);
 - a `COPY` together with a SET or reset form (a `COPY` without one does not lock: `BEGIN; COPY t FROM STDIN; COMMIT`);
 - non-ASCII text while the client's `client_encoding` is a client-only encoding (`SJIS`, `BIG5`, `GBK`, `UHC`,
   `GB18030`, `JOHAB`, `SHIFT_JIS_2004`): a character there can contain a `\` or `;` byte, so the bytes cannot be split
@@ -885,6 +892,7 @@ tracker then misses the end of the transaction, so that frame comparison is skip
 - Error frames before and after a reset frame; an aborted transaction left with `ROLLBACK TO`, then a reset.
 - sqlx framing `Bind, Execute(RESET), Close(portal ""), Sync`; `executemany` of a reset; back-to-back frames in one
   write (node-postgres `pipeline: true`, tokio-postgres); five frames in a row; Flush-separated parts.
+- `[SET enable_seqscan TO off, Flush]`, then a simple `RESET enable_seqscan` before the Sync (the Query ends the group).
 - Describe and re-Execute, and Close then rebind, of a named reset portal in later frames.
 - pgJDBC `setSchema(null)`: `SET SESSION search_path TO DEFAULT`.
 - The `SET name TO DEFAULT` sync: two non-critical settings unset one after another; in a transaction then `ROLLBACK`
@@ -934,6 +942,7 @@ test client does: those are refused on any backend.
   `--` comment.
 - `SET DateStyle TO 'SQL'; SET DateStyle TO 'YMD'` gives `SQL, YMD`, as on PostgreSQL.
 - `RESET DateStyle; SET DateStyle TO 'YMD'` gives `ISO, YMD`.
+- In a transaction, `SET DateStyle TO 'Postgres'; ROLLBACK; SET DateStyle TO 'DEFAULT'`: tracked, no lock.
 
 ### Refused simple multi-statement patterns (OTHER backend)
 
