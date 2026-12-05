@@ -5,7 +5,7 @@
  * Built against libmysqlclient 8.4 (mysql_query_attributes_libmysql-t), so the attributes are
  * sent by a real MySQL client: mysql_bind_param() for COM_QUERY, mysql_stmt_bind_named_param()
  * for COM_STMT_EXECUTE. The backend reads them with the MySQL 'query_attributes' component
- * (mysql_query_attribute_string()), which the test installs on the primary if it is missing.
+ * (mysql_query_attribute_string()), which is provisioned by the MySQL test infrastructure.
  *
  * Every result obtained through ProxySQL is compared with the same statement and attributes
  * sent directly to MySQL.
@@ -326,7 +326,6 @@ struct SavedState {
 	MYSQL* direct = nullptr;
 	mysql_vars::Snapshot vars; ///< every mysql- variable, in runtime and in memory
 	bool hostgroup_cleanup_ok = true;
-	bool component_installed = false;
 };
 SavedState saved;
 
@@ -342,9 +341,6 @@ bool restore_state() {
 	const bool vars_restored = mysql_vars::restore(admin, saved.vars);
 	for (const char* table : { "qa_mirror", "qa_ps", "qa_ff", "qa_ro" }) {
 		good = run(direct, string("DROP TABLE IF EXISTS test.") + table).ok && good;
-	}
-	if (saved.component_installed) {
-		good = run(direct, "UNINSTALL COMPONENT 'file://component_query_attributes'").ok && good;
 	}
 	return good && vars_restored;
 }
@@ -1233,6 +1229,12 @@ int main(int argc, char** argv) {
 	if (admin == nullptr || direct == nullptr) {
 		BAIL_OUT("cannot connect to ProxySQL admin or to MySQL");
 	}
+	const Result probe = run(direct, "SELECT mysql_query_attribute_string('example_attr')", { attr_str("example_attr", "probe") });
+	ok(probe.ok && probe.first() == "probe", "direct MySQL returns the attribute through the query_attributes component (%s)",
+		dump(probe).c_str());
+	if (!probe.ok || probe.first() != "probe") {
+		BAIL_OUT("MySQL test infrastructure must provide the query_attributes component");
+	}
 
 	// Snapshots, before the first change.
 	saved.admin = admin;
@@ -1269,16 +1271,6 @@ int main(int argc, char** argv) {
 
 	diag("primary hostgroup %d, direct MySQL %s:%d", WHG, cl.mysql_host, cl.mysql_port);
 
-	// The backend function that reads query attributes.
-	if (run(direct, "SELECT COUNT(*) FROM mysql.component WHERE component_urn='file://component_query_attributes'").first() == "0") {
-		saved.component_installed = run(direct, "INSTALL COMPONENT 'file://component_query_attributes'").ok;
-	}
-	const Result probe = run(direct, "SELECT mysql_query_attribute_string('example_attr')", { attr_str("example_attr", "probe") });
-	ok(probe.ok && probe.first() == "probe", "direct MySQL returns the attribute through the query_attributes component (%s)",
-		dump(probe).c_str());
-	if (!probe.ok || probe.first() != "probe") {
-		bail("the query_attributes component is not usable on the backend");
-	}
 	// The test's own query rules get ids below every configured rule, so they are evaluated
 	// first; the configured rules are left alone. Rule ids may be negative.
 	admin_exec(admin, string("DELETE FROM mysql_query_rules WHERE comment='") + RULES_COMMENT + "'");

@@ -153,10 +153,8 @@ int main(int argc, char** argv) {
 	if (admin == nullptr || direct == nullptr) {
 		BAIL_OUT("cannot connect to ProxySQL admin or to MySQL");
 	}
-	const string writer_hostgroup = query_value(admin, "SELECT default_hostgroup FROM runtime_mysql_users WHERE username="
-		+ mysql_vars::quoted(cl.username) + " AND frontend=1");
-	if (writer_hostgroup.empty() || writer_hostgroup.find_first_not_of("0123456789") != string::npos) {
-		BAIL_OUT("cannot read the test user's writer hostgroup: %s", writer_hostgroup.c_str());
+	if (query_value(direct, "SELECT mysql_query_attribute_string('infra_probe') IS NULL") != "1") {
+		BAIL_OUT("MySQL test infrastructure must provide the query_attributes component");
 	}
 	const mysql_vars::Snapshot saved_vars = mysql_vars::take(admin);
 	const string orig_client = mysql_vars::runtime_of(saved_vars, "mysql-enable_client_query_attributes");
@@ -166,12 +164,10 @@ int main(int argc, char** argv) {
 	// Puts back what the test changes: used at the end, and before aborting once the variables
 	// were touched. Runtime first, then the memory values, which may have differed from it (no
 	// LOAD after them).
-	bool component_installed = false;
 	auto restore = [&]() -> bool {
 		const bool restored = mysql_vars::restore(admin, saved_vars);
 		const bool dropped = exec(direct, "DROP TABLE IF EXISTS test.qa_malformed");
-		const bool uninstalled = !component_installed || exec(direct, "UNINSTALL COMPONENT 'file://component_query_attributes'");
-		return restored && dropped && uninstalled;
+		return restored && dropped;
 	};
 	const bool enabled = mysql_vars::restore_memory(admin, saved_vars, saved_vars, true)
 		&& exec(admin, "SET mysql-enable_client_query_attributes='true'")
@@ -180,12 +176,7 @@ int main(int argc, char** argv) {
 	const bool table = exec(direct, "CREATE DATABASE IF NOT EXISTS test")
 		&& exec(direct, "DROP TABLE IF EXISTS test.qa_malformed")
 		&& exec(direct, "CREATE TABLE test.qa_malformed (id INT PRIMARY KEY)");
-	const string component_count = query_value(direct,
-		"SELECT COUNT(*) FROM mysql.component WHERE component_urn='file://component_query_attributes'");
-	if (component_count == "0") {
-		component_installed = exec(direct, "INSTALL COMPONENT 'file://component_query_attributes'");
-	}
-	if (!enabled || !table || (component_count != "1" && !component_installed)) {
+	if (!enabled || !table) {
 		const bool restored = restore();
 		BAIL_OUT("cannot prepare the test%s", restored ? "" : "; cleanup failed");
 	}
@@ -251,10 +242,8 @@ int main(int argc, char** argv) {
 		block.append(big - prefix.size(), 'v');
 		block += "\x06" "marker";
 		mariadb_set_query_attributes(proxy, block.data(), block.size());
-		// The query-attributes component is installed locally on the writer.
 		const string v = query_value(proxy,
-			"SELECT /* hostgroup=" + writer_hostgroup + " */ "
-			"CONCAT(LEFT(mysql_query_attribute_string('a'), 9), ':', mysql_query_attribute_string('b'))");
+			"SELECT CONCAT(LEFT(mysql_query_attribute_string('a'), 9), ':', mysql_query_attribute_string('b'))");
 		ok(v == prefix + ":marker", "MySQL sees the 17MB attribute's prefix and the attribute after it (%s)", v.c_str());
 		const string next = query_value(proxy, "SELECT 45");
 		ok(next == "45", "the connection is in sync after it (%s)", next.c_str());
@@ -289,7 +278,7 @@ int main(int argc, char** argv) {
 		ok(ids == "600,700,701,702,710", "the backend received exactly the accepted statements (%s)", ids.c_str());
 	}
 
-	ok(restore(), "table and installed component removed, and variables restored in runtime and memory");
+	ok(restore(), "test table removed and variables restored in runtime and memory");
 
 	mysql_close(proxy);
 	mysql_close(legacy);
