@@ -31,7 +31,8 @@
  *     placeholders, executed repeatedly with the bind metadata sent once; and the error for
  *     query attributes on a prepared statement, including a named parameter that fills a
  *     placeholder, which MySQL also exposes as an attribute;
- *   - a command spanning two protocol packets (17MB SQL text), and a 4MB attribute value;
+ *   - a command spanning two protocol packets (17MB SQL text), and the MySQL component's
+ *     visible prefix of a 4MB attribute followed by a second attribute;
  *   - mysql-max_allowed_packet applies to the query and its attributes together, and to the
  *     parameter header of a query without attributes;
  *   - fast forward sessions: the backend connection follows what the client negotiated, in
@@ -61,6 +62,7 @@
 #include "tap.h"
 #include "command_line.h"
 #include "utils.h"
+#include "modules_server_test.h"
 #include "mysql_variables_snapshot.h"
 
 using std::string;
@@ -325,9 +327,22 @@ struct SavedState {
 	MYSQL* admin = nullptr;
 	MYSQL* direct = nullptr;
 	mysql_vars::Snapshot vars; ///< every mysql- variable, in runtime and in memory
+	string table_suffix;
+	vector<string> backend_tables;
 	bool hostgroup_cleanup_ok = true;
 };
 SavedState saved;
+
+bool create_backend_table(MYSQL* direct, const string& table, const string& definition) {
+	const Result db = run(direct, "CREATE DATABASE IF NOT EXISTS test");
+	const Result created = db.ok ? run(direct, "CREATE TABLE " + table + " " + definition) : db;
+	if (!created.ok) {
+		diag("cannot create %s: %s", table.c_str(), dump(created).c_str());
+		return false;
+	}
+	saved.backend_tables.push_back(table);
+	return true;
+}
 
 /** Puts back everything in 'saved'. Safe to call at any point after the snapshots were taken. */
 bool restore_state() {
@@ -339,8 +354,10 @@ bool restore_state() {
 		good = (config->restore(admin) && config->drop(admin)) && good;
 	}
 	const bool vars_restored = mysql_vars::restore(admin, saved.vars);
-	for (const char* table : { "qa_mirror", "qa_ps", "qa_ff", "qa_ro" }) {
-		good = run(direct, string("DROP TABLE IF EXISTS test.") + table).ok && good;
+	for (const string& table : saved.backend_tables) {
+		const Result dropped = run(direct, "DROP TABLE IF EXISTS " + table);
+		if (!dropped.ok) diag("cannot drop %s: %s", table.c_str(), dump(dropped).c_str());
+		good = dropped.ok && good;
 	}
 	return good && vars_restored;
 }
@@ -352,24 +369,46 @@ void bail(const char* why) {
 }
 
 bool set_vars(MYSQL* admin, bool client_on, bool server_on) {
-	return admin_exec(admin, string("SET mysql-enable_client_query_attributes='") + (client_on ? "true" : "false") + "'")
-		&& admin_exec(admin, string("SET mysql-enable_server_query_attributes='") + (server_on ? "true" : "false") + "'")
-		&& admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+	const string client = client_on ? "'true'" : "'false'";
+	const string server = server_on ? "'true'" : "'false'";
+	if (!(admin_exec(admin, "SET mysql-enable_client_query_attributes=" + client)
+		&& admin_exec(admin, "SET mysql-enable_server_query_attributes=" + server)
+		&& admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME"))) return false;
+	const Result configured = run(admin, "SELECT COUNT(*) FROM runtime_global_variables WHERE"
+		" (variable_name='mysql-enable_client_query_attributes' AND variable_value=" + client + ") OR"
+		" (variable_name='mysql-enable_server_query_attributes' AND variable_value=" + server + ")");
+	if (configured.ok && configured.first() == "2") return true;
+	diag("runtime query-attributes variables did not match client=%s and server=%s: %s",
+		client.c_str(), server.c_str(), dump(configured).c_str());
+	return false;
 }
 
-/** Capability negotiated by the client connection, and by its first backend connection (-1: none). */
-void negotiated_flags(MYSQL* proxy, int& frontend, int& backend) {
-	frontend = -1;
-	backend = -1;
+struct SessionState {
+	int frontend = -1;
+	int backend = -1;
+	unsigned long backend_id = 0;
+	bool in_transaction = false;
+};
+
+/** Capabilities negotiated by the client and the first connected backend, plus its MySQL state. */
+SessionState session_state(MYSQL* proxy) {
+	SessionState state;
 	const Result r = run(proxy, "PROXYSQL INTERNAL SESSION");
-	if (!r.ok || r.rows.empty()) return;
+	if (!r.ok || r.rows.empty()) {
+		diag("cannot read PROXYSQL INTERNAL SESSION: %s", dump(r).c_str());
+		return state;
+	}
 	try {
 		const json j = json::parse(r.rows[0][0]);
-		frontend = j.at("conn").at("client_flag").at("client_query_attributes").get<int>();
+		state.frontend = j.at("conn").at("client_flag").at("client_query_attributes").get<int>();
 		if (j.contains("backends")) { // absent while no backend connection is attached
 			for (const auto& be : j["backends"]) {
-				if (be.contains("conn") && be["conn"].contains("client_flag")) {
-					backend = be["conn"]["client_flag"].at("client_query_attributes").get<int>();
+				if (be.contains("conn") && be["conn"].contains("mysql")) {
+					const auto& conn = be["conn"];
+					const auto& mysql = conn.at("mysql");
+					state.backend = conn.at("client_flag").at("client_query_attributes").get<int>();
+					state.backend_id = mysql.at("thread_id").get<unsigned long>();
+					state.in_transaction = (mysql.at("server_status").get<unsigned int>() & SERVER_STATUS_IN_TRANS) != 0;
 					break;
 				}
 			}
@@ -377,6 +416,7 @@ void negotiated_flags(MYSQL* proxy, int& frontend, int& backend) {
 	} catch (const std::exception& e) {
 		diag("cannot read PROXYSQL INTERNAL SESSION: %s", e.what());
 	}
+	return state;
 }
 
 const string ATTR_Q_TAIL = " mysql_query_attribute_string('example_attr')";
@@ -394,9 +434,8 @@ bool same_as_direct(MYSQL* direct, MYSQL* proxy, const string& sql, const vector
 // ---------------------------------------------------------------------------------------------
 
 void test_basic(MYSQL* direct, MYSQL* proxy) {
-	int fe = -1, be = -1;
-	negotiated_flags(proxy, fe, be);
-	ok(fe == 1, "client connection negotiated CLIENT_QUERY_ATTRIBUTES (flag %d)", fe);
+	const SessionState state = session_state(proxy);
+	ok(state.frontend == 1, "client connection negotiated CLIENT_QUERY_ATTRIBUTES (flag %d)", state.frontend);
 
 	Result r = run(proxy, attr_query(), { attr_str("example_attr", "first value") });
 	ok(r.ok && r.first() == "first value", "attribute value reaches the backend: %s", dump(r).c_str());
@@ -436,7 +475,8 @@ void test_basic(MYSQL* direct, MYSQL* proxy) {
 
 void test_rewrite(MYSQL* admin, MYSQL* direct, MYSQL* proxy) {
 	const string rule = string("INSERT INTO mysql_query_rules (rule_id,active,username,match_pattern,replace_pattern,")
-		+ "destination_hostgroup,apply,comment) VALUES (" + std::to_string(RULE_ID_BASE) + ",1,'" + cl.username + "','qa_rewrite_before','qa_rewrite_after',"
+		+ "destination_hostgroup,apply,comment) VALUES (" + std::to_string(RULE_ID_BASE) + ",1," + mysql_vars::quoted(cl.username)
+		+ ",'qa_rewrite_before','qa_rewrite_after',"
 		+ std::to_string(WHG) + ",1,'" + RULES_COMMENT + "')";
 	if (!admin_exec(admin, rule) || !admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME")) {
 		for (int i = 0; i < 3; i++) ok(false, "cannot install the rewrite rule");
@@ -452,7 +492,8 @@ void test_rewrite(MYSQL* admin, MYSQL* direct, MYSQL* proxy) {
 
 void test_cache(MYSQL* admin, MYSQL* proxy) {
 	const string rule = string("INSERT INTO mysql_query_rules (rule_id,active,username,match_digest,cache_ttl,")
-		+ "destination_hostgroup,apply,comment) VALUES (" + std::to_string(RULE_ID_BASE + 1) + ",1,'" + cl.username + "','qa_cache_',60000,"
+		+ "destination_hostgroup,apply,comment) VALUES (" + std::to_string(RULE_ID_BASE + 1) + ",1," + mysql_vars::quoted(cl.username)
+		+ ",'qa_cache_',60000,"
 		+ std::to_string(WHG) + ",1,'" + RULES_COMMENT + "')";
 	if (!admin_exec(admin, rule) || !admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME")) {
 		for (int i = 0; i < 7; i++) ok(false, "cannot install the cache rule");
@@ -521,7 +562,7 @@ void test_no_leak(MYSQL* proxy) {
 void test_proxysql_generated_queries(MYSQL* direct) {
 	MYSQL* proxy = connect_proxy();
 	if (proxy == nullptr) {
-		for (int i = 0; i < 4; i++) ok(false, "cannot connect");
+		for (int i = 0; i < 5; i++) ok(false, "cannot connect");
 		return;
 	}
 	const Result autocommit_on = run(proxy, "SET autocommit=1");
@@ -530,6 +571,9 @@ void test_proxysql_generated_queries(MYSQL* direct) {
 	ok(autocommit_on.ok && !attributed.ok && attributed.err == ERR_LOCAL && current.ok && current.first() == "1",
 		"attributed SET autocommit is rejected with error %u and leaves autocommit enabled (%s, %s)",
 		ERR_LOCAL, dump(attributed).c_str(), dump(current).c_str());
+	const Result probe = run(proxy, "SELECT $$", { attr_str("example_attr", "local probe") });
+	ok(!probe.ok && probe.err == ERR_LOCAL,
+		"the attributed dollar-quote capability probe is rejected with error %u (%s)", ERR_LOCAL, dump(probe).c_str());
 
 	// ProxySQL applies the session time zone on the backend with a query of its own.
 	Result r = run(proxy, "SET time_zone='+03:00'");
@@ -668,22 +712,23 @@ void test_retry(MYSQL* admin, MYSQL* direct) {
 }
 
 void test_mirror(MYSQL* admin, MYSQL* direct, MYSQL* proxy) {
+	const string name = "qa_mirror_" + saved.table_suffix;
+	const string table = "test." + name;
 	const string rule = string("INSERT INTO mysql_query_rules (rule_id,active,username,match_digest,destination_hostgroup,")
-		+ "mirror_hostgroup,apply,comment) VALUES (" + std::to_string(RULE_ID_BASE + 2) + ",1,'" + cl.username + "','qa_mirror'," + std::to_string(WHG) + ","
+		+ "mirror_hostgroup,apply,comment) VALUES (" + std::to_string(RULE_ID_BASE + 2) + ",1," + mysql_vars::quoted(cl.username)
+		+ "," + mysql_vars::quoted(name) + "," + std::to_string(WHG) + ","
 		+ std::to_string(WHG) + ",1,'" + RULES_COMMENT + "')";
-	const bool setup = run(direct, "CREATE DATABASE IF NOT EXISTS test").ok
-		&& run(direct, "DROP TABLE IF EXISTS test.qa_mirror").ok
-		&& run(direct, "CREATE TABLE test.qa_mirror (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(64))").ok
+	const bool setup = create_backend_table(direct, table, "(id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(64))")
 		&& admin_exec(admin, rule) && admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
 	if (!setup) {
 		ok(false, "cannot set up the mirror test");
 		return;
 	}
-	const Result ins = run(proxy, "INSERT INTO test.qa_mirror (v) SELECT mysql_query_attribute_string('example_attr')",
+	const Result ins = run(proxy, "INSERT INTO " + table + " (v) SELECT mysql_query_attribute_string('example_attr')",
 		{ attr_str("example_attr", "mirrored") });
 	Result rows;
 	for (int i = 0; i < 50; i++) { // the mirror runs asynchronously
-		rows = run(direct, "SELECT COUNT(*), COUNT(v), MIN(v), MAX(v) FROM test.qa_mirror");
+		rows = run(direct, "SELECT COUNT(*), COUNT(v), MIN(v), MAX(v) FROM " + table);
 		if (rows.ok && rows.rows[0][0] == "2") break;
 		usleep(100000);
 	}
@@ -693,18 +738,16 @@ void test_mirror(MYSQL* admin, MYSQL* direct, MYSQL* proxy) {
 }
 
 void test_prepared_statements(MYSQL* direct, MYSQL* proxy) {
-	const bool setup = run(direct, "CREATE DATABASE IF NOT EXISTS test").ok
-		&& run(direct, "DROP TABLE IF EXISTS test.qa_ps").ok
-		&& run(direct, "CREATE TABLE test.qa_ps (id INT PRIMARY KEY, v VARCHAR(64))").ok;
-	if (!setup) {
-		for (int i = 0; i < 9; i++) ok(false, "cannot create test.qa_ps");
+	const string table = "test.qa_ps_" + saved.table_suffix;
+	if (!create_backend_table(direct, table, "(id INT PRIMARY KEY, v VARCHAR(64))")) {
+		for (int i = 0; i < 9; i++) ok(false, "cannot create %s", table.c_str());
 		return;
 	}
 
 	// No placeholders.
 	{
 		MYSQL_STMT* stmt = mysql_stmt_init(proxy);
-		const string q = "INSERT INTO test.qa_ps (id, v) VALUES (100, 'no placeholders')";
+		const string q = "INSERT INTO " + table + " (id, v) VALUES (100, 'no placeholders')";
 		bool good = stmt && mysql_stmt_prepare(stmt, q.data(), q.size()) == 0 && mysql_stmt_execute(stmt) == 0;
 		if (!good && stmt) diag("stmt without placeholders: %s", mysql_stmt_error(stmt));
 		ok(good, "prepared statement without placeholders executes on a negotiated connection");
@@ -715,7 +758,7 @@ void test_prepared_statements(MYSQL* direct, MYSQL* proxy) {
 	// execution only, the next ones reuse them.
 	{
 		MYSQL_STMT* stmt = mysql_stmt_init(proxy);
-		const string q = "INSERT INTO test.qa_ps (id, v) VALUES (?, ?)";
+		const string q = "INSERT INTO " + table + " (id, v) VALUES (?, ?)";
 		bool good = stmt && mysql_stmt_prepare(stmt, q.data(), q.size()) == 0;
 		int id = 0;
 		char v[64] = { 0 };
@@ -769,7 +812,7 @@ void test_prepared_statements(MYSQL* direct, MYSQL* proxy) {
 	// A statement without placeholders, with one attribute.
 	{
 		MYSQL_STMT* stmt = mysql_stmt_init(proxy);
-		const string q = "INSERT INTO test.qa_ps (id, v) VALUES (200, 'attribute only')";
+		const string q = "INSERT INTO " + table + " (id, v) VALUES (200, 'attribute only')";
 		char attr_value[] = "attr";
 		unsigned long attr_len = 4;
 		MYSQL_BIND nb[1];
@@ -792,9 +835,9 @@ void test_prepared_statements(MYSQL* direct, MYSQL* proxy) {
 	// attribute as well; ProxySQL cannot forward the name, so it refuses the execution
 	// instead of running the statement without it.
 	{
-		auto exec_named = [](MYSQL* conn, int id, unsigned int* err) -> bool {
+		auto exec_named = [&table](MYSQL* conn, int id, unsigned int* err) -> bool {
 			MYSQL_STMT* stmt = mysql_stmt_init(conn);
-			const string q = "INSERT INTO test.qa_ps (id, v) VALUES (" + std::to_string(id)
+			const string q = "INSERT INTO " + table + " (id, v) VALUES (" + std::to_string(id)
 				+ ", CONCAT(?, '/', COALESCE(mysql_query_attribute_string('p1'), 'no attribute')))";
 			char value[] = "x";
 			unsigned long value_len = 1;
@@ -813,16 +856,16 @@ void test_prepared_statements(MYSQL* direct, MYSQL* proxy) {
 		};
 		unsigned int err = 0;
 		const bool direct_ok = exec_named(direct, 300, &err);
-		const Result seen = run(direct, "SELECT v FROM test.qa_ps WHERE id=300");
+		const Result seen = run(direct, "SELECT v FROM " + table + " WHERE id=300");
 		ok(direct_ok && seen.first() == "x/x",
 			"direct MySQL: a named statement parameter is also a query attribute (%s, error %u)", dump(seen).c_str(), err);
-		run(direct, "DELETE FROM test.qa_ps WHERE id=300");
+		run(direct, "DELETE FROM " + table + " WHERE id=300");
 		const bool proxy_ok = exec_named(proxy, 301, &err);
 		ok(!proxy_ok && err == ERR_STMT, "named statement parameter through ProxySQL: error %u, not run without its name (got %u)",
 			ERR_STMT, err);
 	}
 
-	const Result rows = run(direct, "SELECT GROUP_CONCAT(CONCAT(id, '=', v) ORDER BY id SEPARATOR ';') FROM test.qa_ps");
+	const Result rows = run(direct, "SELECT GROUP_CONCAT(CONCAT(id, '=', v) ORDER BY id SEPARATOR ';') FROM " + table);
 	ok(rows.ok && rows.first() == "1=value 1;2=value 2;3=value 3;4=value 4;100=no placeholders",
 		"exactly the accepted executions reached the backend: %s", dump(rows).c_str());
 
@@ -851,16 +894,20 @@ void test_multi_packet(MYSQL* direct_unused) {
 	r = run(proxy, attr_query());
 	ok(r.ok && r.first() == NULL_MARK, "the query after it has no attribute (%s)", dump(r).c_str());
 
-	// A 4MB attribute value. (libmysqlclient cannot send a parameter block larger than one
-	// protocol packet: MySQL itself answers "packets out of order". A block of 17MB is sent
-	// by mysql-query_attributes_malformed-t, which builds it by hand.)
-	const string len_q = "SELECT " + HINT + " LENGTH(mysql_query_attribute_string('example_attr')),"
-		" MD5(mysql_query_attribute_string('example_attr')), mysql_query_attribute_string('tail')";
-	const vector<QAttr> big_attrs = { attr_str("example_attr", string(4 * 1024 * 1024, 'v')), attr_str("tail", "end") };
-	const Result d = run(direct, len_q, big_attrs);
-	const Result p = run(proxy, len_q, big_attrs);
-	ok(d.ok && p.ok && d.rows == p.rows && p.rows.size() == 1 && p.rows[0][2] == "end",
-		"4MB attribute value: proxied result equals direct result (direct %s, proxied %s)", dump(d).c_str(), dump(p).c_str());
+	// The MySQL component returns up to 1023 bytes of an attribute. Verify that prefix
+	// and that a second attribute following the 4MB value is still readable.
+	const string big_attr_q = "SELECT " + HINT + " mysql_query_attribute_string('example_attr'),"
+		" mysql_query_attribute_string('tail')";
+	string big_value(4 * 1024 * 1024, 'v');
+	const string marker = "attribute start";
+	big_value.replace(0, marker.size(), marker);
+	const vector<QAttr> big_attrs = { attr_str("example_attr", big_value), attr_str("tail", "end") };
+	const Rows expected { { big_value.substr(0, 1023), "end" } };
+	const Result d = run(direct, big_attr_q, big_attrs);
+	const Result p = run(proxy, big_attr_q, big_attrs);
+	ok(d.ok && p.ok && d.rows == expected && p.rows == expected,
+		"4MB attribute: the 1023-byte prefix visible to MySQL and the following attribute match"
+		" (direct %s, proxied %s)", dump(d).c_str(), dump(p).c_str());
 	r = run(proxy, attr_query(), { attr_str("example_attr", "still fine") });
 	ok(r.ok && r.first() == "still fine", "the connection is in sync after the large commands (%s)", dump(r).c_str());
 	mysql_close(proxy);
@@ -883,8 +930,9 @@ void test_combination(MYSQL* admin, bool client_on, bool server_on) {
 		return;
 	}
 	const Result hold = run(proxy, "START /* hostgroup=" + std::to_string(WHG) + ";create_new_connection=1 */ TRANSACTION");
-	int fe = -1, be = -1;
-	negotiated_flags(proxy, fe, be);
+	const SessionState state = session_state(proxy);
+	const int fe = state.frontend;
+	const int be = state.backend;
 	ok(hold.ok && fe == (client_on ? 1 : 0), "%s: client connection flag is %d (expected %d)", tag.c_str(), fe, client_on ? 1 : 0);
 	ok(be == (server_on ? 1 : 0), "%s: backend connection flag is %d (expected %d)", tag.c_str(), be, server_on ? 1 : 0);
 
@@ -895,7 +943,8 @@ void test_combination(MYSQL* admin, bool client_on, bool server_on) {
 	if (client_on && server_on) {
 		ok(r.ok && r.first() == "combo", "%s: the attribute reaches the backend (%s)", tag.c_str(), dump(r).c_str());
 	} else if (client_on && !server_on) {
-		ok(!r.ok && r.err == ERR_BACKEND, "%s: attributed query refused with error %u (%s)", tag.c_str(), ERR_BACKEND, dump(r).c_str());
+		ok(hold.ok && fe == 1 && be == 0 && !r.ok && r.err == ERR_BACKEND,
+			"%s: attributed query refused with error %u (%s)", tag.c_str(), ERR_BACKEND, dump(r).c_str());
 	} else {
 		// The client was not offered the capability: libmysqlclient sends no attributes.
 		ok(r.ok && r.first() == NULL_MARK, "%s: legacy client, the query runs without attributes (%s)", tag.c_str(), dump(r).c_str());
@@ -907,13 +956,15 @@ void test_combination(MYSQL* admin, bool client_on, bool server_on) {
 
 	// The same, on a connection that is not bound to the session.
 	MYSQL* proxy2 = connect_proxy();
+	const SessionState unbound = proxy2 ? session_state(proxy2) : SessionState {};
 	r = proxy2 ? run(proxy2, "SELECT /* hostgroup=" + std::to_string(WHG) + ";create_new_connection=1 */"
 		+ ATTR_Q_TAIL, { attr_str("example_attr", "combo2") }) : Result {};
 	Result after = proxy2 ? run(proxy2, "SELECT " + HINT + " 2") : Result {};
 	if (client_on && server_on) {
 		ok(r.ok && r.first() == "combo2" && after.ok, "%s: new unbound connection, attribute delivered (%s)", tag.c_str(), dump(r).c_str());
 	} else if (client_on && !server_on) {
-		ok(!r.ok && r.err == ERR_BACKEND && after.ok && after.first() == "2",
+		ok(hold.ok && be == 0 && unbound.frontend == 1 && unbound.backend_id == 0
+			&& !r.ok && r.err == ERR_BACKEND && after.ok && after.first() == "2",
 			"%s: new unbound connection, refused with error %u and the client can go on (%s)", tag.c_str(), ERR_BACKEND, dump(r).c_str());
 	} else {
 		ok(r.ok && r.first() == NULL_MARK && after.ok, "%s: new unbound connection, no attributes (%s)", tag.c_str(), dump(r).c_str());
@@ -931,41 +982,59 @@ void test_combination(MYSQL* admin, bool client_on, bool server_on) {
 void test_stale_pool(MYSQL* admin) {
 	const int stale_hg = add_temp_hostgroup(admin);
 	const string hint = "/* hostgroup=" + std::to_string(stale_hg) + " */";
+	const string begin = "START /* hostgroup=" + std::to_string(stale_hg) + ";create_new_connection=1 */ TRANSACTION";
 	const string id_q = "SELECT " + hint + " mysql_query_attribute_string('example_attr'), CONNECTION_ID()";
 	MYSQL* proxy = (stale_hg >= 0 && set_vars(admin, true, false)) ? connect_proxy() : nullptr;
 	if (proxy == nullptr) {
-		for (int i = 0; i < 4; i++) ok(false, "cannot set up the stale pool test");
+		for (int i = 0; i < 5; i++) ok(false, "cannot set up the stale pool test");
 		remove_temp_hostgroups(admin);
 		return;
 	}
-	// The one pooled connection of the hostgroup, opened without the capability.
-	const Result stale = run(proxy, "SELECT " + hint + " CONNECTION_ID()");
-	const Result refused = run(proxy, id_q, { attr_str("example_attr", "too early") });
-	ok(stale.ok && !refused.ok && refused.err == ERR_BACKEND,
-		"backend variable off: the attributed query is refused with error %u (%s)", ERR_BACKEND, dump(refused).c_str());
+	// Hold the hostgroup's only connection long enough to inspect what it negotiated, then release it to the pool.
+	const Result hold = run(proxy, begin);
+	const SessionState stale = session_state(proxy);
+	const Result released = run(proxy, "ROLLBACK");
+	const bool pooled = hold.ok && stale.frontend == 1 && stale.backend == 0 && stale.backend_id != 0
+		&& stale.in_transaction && released.ok;
+	const Result refused = pooled ? run(proxy, id_q, { attr_str("example_attr", "too early") }) : Result {};
+	ok(pooled && !refused.ok && refused.err == ERR_BACKEND,
+		"backend variable off: backend %lu negotiated flag %d and the attributed query is refused with error %u (%s)",
+		stale.backend_id, stale.backend, ERR_BACKEND, dump(refused).c_str());
 
-	set_vars(admin, true, true);
-	const Result swapped = run(proxy, id_q, { attr_str("example_attr", "swapped") });
-	ok(swapped.ok && swapped.rows.size() == 1 && swapped.rows[0][0] == "swapped",
+	const Result swapped = set_vars(admin, true, true) && pooled
+		? run(proxy, id_q, { attr_str("example_attr", "swapped") }) : Result {};
+	const bool swapped_ok = swapped.ok && swapped.rows.size() == 1 && swapped.rows[0].size() == 2;
+	ok(swapped_ok && swapped.rows[0][0] == "swapped",
 		"backend variable on: the attributed query succeeds although the pool held an older connection (%s)", dump(swapped).c_str());
-	ok(swapped.ok && swapped.rows.size() == 1 && stale.ok && swapped.rows[0][1] != stale.first(),
-		"it ran on a new backend connection (%s), not on the pooled one (%s)",
-		swapped.ok && swapped.rows.size() == 1 ? swapped.rows[0][1].c_str() : "-", stale.first().c_str());
+	ok(swapped_ok && swapped.rows[0][1] != std::to_string(stale.backend_id),
+		"the query ran on a new backend connection (%s, pooled connection %lu)",
+		swapped_ok ? swapped.rows[0][1].c_str() : "-", stale.backend_id);
 	mysql_close(proxy);
 
 	// A connection bound to the session cannot be replaced: explicit error.
-	set_vars(admin, true, false);
-	MYSQL* bound = connect_proxy();
-	Result r;
+	MYSQL* bound = set_vars(admin, true, false) ? connect_proxy() : nullptr;
+	Result r, rollback;
+	SessionState before, after;
+	bool ready = false;
 	if (bound) {
-		run(bound, "START /* hostgroup=" + std::to_string(stale_hg) + ";create_new_connection=1 */ TRANSACTION");
-		set_vars(admin, true, true);
-		r = run(bound, id_q, { attr_str("example_attr", "bound") });
-		run(bound, "ROLLBACK");
+		const Result started = run(bound, begin);
+		before = session_state(bound);
+		ready = started.ok && before.frontend == 1 && before.backend == 0 && before.backend_id != 0
+			&& before.in_transaction && set_vars(admin, true, true);
+		if (ready) {
+			r = run(bound, id_q, { attr_str("example_attr", "bound") });
+			after = session_state(bound);
+		}
+		rollback = run(bound, "ROLLBACK");
+		mysql_close(bound);
 	}
-	ok(bound && !r.ok && r.err == ERR_BACKEND, "a session-bound connection without the capability is not swapped: error %u (%s)",
-		ERR_BACKEND, dump(r).c_str());
-	if (bound) mysql_close(bound);
+	ok(ready && !r.ok && r.err == ERR_BACKEND,
+		"backend variable on: query attributes are refused with error %u on the bound backend with flag %d (%s)",
+		ERR_BACKEND, before.backend, dump(r).c_str());
+	ok(ready && after.backend == 0 && after.backend_id == before.backend_id && after.in_transaction && rollback.ok,
+		"after the refusal the same backend still holds the transaction and can roll it back"
+		" (backend %lu -> %lu, in transaction %d -> %d, rollback %s)",
+		before.backend_id, after.backend_id, before.in_transaction, after.in_transaction, dump(rollback).c_str());
 	remove_temp_hostgroups(admin);
 }
 
@@ -976,20 +1045,19 @@ void test_stale_pool(MYSQL* admin) {
  * on the new connection without it.
  */
 void test_stale_pool_pending_trx(MYSQL* admin, MYSQL* direct) {
-	const bool table = run(direct, "CREATE DATABASE IF NOT EXISTS test").ok
-		&& run(direct, "DROP TABLE IF EXISTS test.qa_ro").ok
-		&& run(direct, "CREATE TABLE test.qa_ro (v VARCHAR(64))").ok;
-	const int stale_hg = table ? add_temp_hostgroup(admin) : -1;
+	const string table = "test.qa_ro_" + saved.table_suffix;
+	const int stale_hg = create_backend_table(direct, table, "(v VARCHAR(64))") ? add_temp_hostgroup(admin) : -1;
 	const string hint = "/* hostgroup=" + std::to_string(stale_hg) + " */";
 	MYSQL* proxy = (stale_hg >= 0 && set_vars(admin, true, false)) ? connect_proxy() : nullptr;
 	Result stale, set, ins, count;
 	if (proxy) {
 		stale = run(proxy, "SELECT " + hint + " CONNECTION_ID()"); // the one pooled connection, without the capability
-		set_vars(admin, true, true);
-		set = run(proxy, "SET TRANSACTION READ ONLY");
-		ins = run(proxy, "INSERT " + hint + " INTO test.qa_ro (v) VALUES (mysql_query_attribute_string('example_attr'))",
-			{ attr_str("example_attr", "read only") });
-		count = run(direct, "SELECT COUNT(*) FROM test.qa_ro");
+		if (stale.ok && set_vars(admin, true, true)) {
+			set = run(proxy, "SET TRANSACTION READ ONLY");
+			ins = run(proxy, "INSERT " + hint + " INTO " + table + " (v) VALUES (mysql_query_attribute_string('example_attr'))",
+				{ attr_str("example_attr", "read only") });
+			count = run(direct, "SELECT COUNT(*) FROM " + table);
+		}
 		mysql_close(proxy);
 	}
 	ok(stale.ok && set.ok && !ins.ok && ins.err == 1792 && count.first() == "0",
@@ -1004,9 +1072,8 @@ void test_stale_pool_pending_trx(MYSQL* admin, MYSQL* direct) {
  * the relayed traffic, must still see the SQL text and not the parameter block.
  */
 void test_fast_forward(MYSQL* admin, MYSQL* direct) {
-	const bool setup = run(direct, "CREATE DATABASE IF NOT EXISTS test").ok
-		&& run(direct, "DROP TABLE IF EXISTS test.qa_ff").ok
-		&& run(direct, "CREATE TABLE test.qa_ff (id INT PRIMARY KEY)").ok
+	const string table = "test.qa_ff_" + saved.table_suffix;
+	const bool setup = create_backend_table(direct, table, "(id INT PRIMARY KEY)")
 		&& admin_exec(admin, "UPDATE mysql_users SET fast_forward=1 WHERE frontend=1 AND username=" + mysql_vars::quoted(cl.username))
 		&& admin_exec(admin, "LOAD MYSQL USERS TO RUNTIME")
 		&& admin_exec(admin, "SET mysql-ffto_enabled='true'")
@@ -1026,7 +1093,7 @@ void test_fast_forward(MYSQL* admin, MYSQL* direct) {
 		ok(r.ok && r.first() == NULL_MARK, "fast forward: the next query has no attribute (%s)", dump(r).c_str());
 
 		MYSQL_STMT* stmt = mysql_stmt_init(proxy);
-		const string q = "INSERT INTO test.qa_ff (id) VALUES (?)";
+		const string q = "INSERT INTO " + table + " (id) VALUES (?)";
 		int id = 0;
 		MYSQL_BIND b[1];
 		memset(b, 0, sizeof(b));
@@ -1039,7 +1106,7 @@ void test_fast_forward(MYSQL* admin, MYSQL* direct) {
 		}
 		if (!good && stmt) diag("fast forward prepared statement: %s", mysql_stmt_error(stmt));
 		if (stmt) mysql_stmt_close(stmt);
-		const Result rows = run(direct, "SELECT GROUP_CONCAT(id ORDER BY id) FROM test.qa_ff");
+		const Result rows = run(direct, "SELECT GROUP_CONCAT(id ORDER BY id) FROM " + table);
 		ok(good && rows.ok && rows.first() == "1,2", "fast forward: prepared statement relayed in the negotiated layout (%s)", dump(rows).c_str());
 
 		// FFTO reports the query once its result has been relayed.
@@ -1066,14 +1133,13 @@ void test_fast_forward(MYSQL* admin, MYSQL* direct) {
 			"fast forward, legacy client, backend variable on: a query works (%s)", dump(r).c_str());
 		r = run(legacy, "SELECT" + ATTR_Q_TAIL, { attr_str("example_attr", "not sent") });
 		ok(r.ok && r.first() == NULL_MARK, "fast forward, legacy client: no attribute (%s)", dump(r).c_str());
-		r = run(legacy, "SELECT COUNT(*) FROM test.qa_ff");
+		r = run(legacy, "SELECT COUNT(*) FROM " + table);
 		ok(r.ok && r.first() == "2", "fast forward, legacy client: the connection stays in sync (%s)", dump(r).c_str());
 		mysql_close(legacy);
 	}
 
 	// mysql-ffto_enabled is restored with the other variables, at the end of the test.
 	if (!USER_CONFIG.restore_runtime(admin)) bail("cannot restore users after the fast forward test");
-	run(direct, "DROP TABLE IF EXISTS test.qa_ff");
 }
 
 /**
@@ -1084,10 +1150,13 @@ void test_fast_forward(MYSQL* admin, MYSQL* direct) {
  * did not negotiate it is served as before.
  */
 void test_fast_forward_unsupported_backend(MYSQL* admin) {
-	const int hg = add_temp_hostgroup(admin);
+	std::pair<string, int> sqlite_endpoint;
+	const bool has_endpoint = extract_module_host_port(admin, "sqliteserver-mysql_ifaces", sqlite_endpoint, true) == EXIT_SUCCESS;
+	const int hg = has_endpoint ? add_temp_hostgroup(admin) : -1;
 	const string user = FF_USER;
 	const bool setup = hg >= 0
-		&& admin_exec(admin, "UPDATE mysql_servers SET hostname='127.0.0.1', port=6030, use_ssl=0 WHERE hostgroup_id="
+		&& admin_exec(admin, "UPDATE mysql_servers SET hostname=" + mysql_vars::quoted(sqlite_endpoint.first)
+			+ ", port=" + std::to_string(sqlite_endpoint.second) + ", use_ssl=0 WHERE hostgroup_id="
 			+ std::to_string(hg) + " AND comment='" + RULES_COMMENT + "'")
 		&& admin_exec(admin, "LOAD MYSQL SERVERS TO RUNTIME")
 		&& admin_exec(admin, "DELETE FROM mysql_users WHERE username='" + user + "' AND comment='" + RULES_COMMENT + "'")
@@ -1164,7 +1233,7 @@ void test_packet_limit(MYSQL* admin) {
 void test_rule_fast_forward(MYSQL* admin) {
 	const string rule_id = std::to_string(RULE_ID_BASE + 3);
 	const string rule = string("INSERT INTO mysql_query_rules (rule_id,active,username,match_pattern,destination_hostgroup,")
-		+ "apply,attributes,comment) VALUES (" + rule_id + ",1,'" + cl.username + "','qa_rule_ff'," + std::to_string(WHG)
+		+ "apply,attributes,comment) VALUES (" + rule_id + ",1," + mysql_vars::quoted(cl.username) + ",'qa_rule_ff'," + std::to_string(WHG)
 		+ ",1,'{\"switch_to_fast_forward\":true}','" + RULES_COMMENT + "')";
 	// The backend variable is off: the fast forward connection follows the client anyway.
 	const bool setup = admin_exec(admin, rule) && admin_exec(admin, "LOAD MYSQL QUERY RULES TO RUNTIME")
@@ -1222,7 +1291,7 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(3 + 9 + 3 + 7 + 2 + 4 + 3 + 1 + 9 + 4 + 4 * 6 + 4 + 1 + 4 + 4 + 8 + 2 + 1);
+	plan(3 + 9 + 3 + 7 + 2 + 5 + 3 + 1 + 9 + 4 + 4 * 6 + 5 + 1 + 4 + 4 + 8 + 2 + 1);
 
 	MYSQL* admin = connect_admin();
 	MYSQL* direct = connect_direct();
@@ -1234,6 +1303,10 @@ int main(int argc, char** argv) {
 		dump(probe).c_str());
 	if (!probe.ok || probe.first() != "probe") {
 		BAIL_OUT("MySQL test infrastructure must provide the query_attributes component");
+	}
+	saved.table_suffix = run(direct, "SELECT REPLACE(UUID(), '-', '')").first();
+	if (saved.table_suffix.size() != 32 || saved.table_suffix.find_first_not_of("0123456789abcdefABCDEF") != string::npos) {
+		BAIL_OUT("cannot generate a unique suffix for the MySQL fixture tables");
 	}
 
 	// Snapshots, before the first change.
@@ -1288,7 +1361,7 @@ int main(int argc, char** argv) {
 	test_rewrite(admin, direct, proxy);       // 3
 	test_cache(admin, proxy);                 // 7
 	test_no_leak(proxy);                      // 2
-	test_proxysql_generated_queries(direct);  // 4
+	test_proxysql_generated_queries(direct);  // 5
 	test_retry(admin, direct);                // 3
 	test_mirror(admin, direct, proxy);        // 1
 	test_prepared_statements(direct, proxy);  // 9
@@ -1300,7 +1373,7 @@ int main(int argc, char** argv) {
 			test_combination(admin, client_on, server_on); // 6 each
 		}
 	}
-	test_stale_pool(admin);                   // 4
+	test_stale_pool(admin);                   // 5
 	test_stale_pool_pending_trx(admin, direct); // 1
 	test_packet_limit(admin);                 // 4
 	test_rule_fast_forward(admin);            // 4
