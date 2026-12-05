@@ -479,7 +479,9 @@ private:
 	// Fills multi_query from CurrentQuery. Returns what locks the hostgroup instead (for
 	// warn_multi_statement_lock()), or nullptr.
 	const char* classify_multi_stmts();
-	PgSQL_Multi_Stmt::Kind classify_multi_set(const char* text, int& idx, std::string& value, bool& datestyle_default);
+	// after_txn: a transaction statement came before it in the query, so the DateStyle it may have undone is unknown.
+	PgSQL_Multi_Stmt::Kind classify_multi_set(const char* text, int& idx, std::string& value, bool& datestyle_default,
+		bool after_txn);
 	// Whether a reset form leaves the client's login value and `backend`'s start value different.
 	bool reset_differs(PgSQL_Connection* backend, bool all, int idx);
 	// The single check: after the first reset that differs on `backend`, only another reset form, a

@@ -228,6 +228,14 @@ inline Reply read_reply(PgConnection& c, int n_ready) {
 	return r;
 }
 
+// Whether `e` is the frontend closing or breaking the connection, as pg_lite_client reports it. A read timeout is
+// not: a frontend that stays connected but stops replying must not pass for a closed one.
+inline bool connection_closed(const std::exception& e) {
+	const std::string m = e.what();
+	return m.find("closed by peer") != std::string::npos || m.find("Socket read failed") != std::string::npos ||
+		m.find("Write failed") != std::string::npos;
+}
+
 // Everything that arrives until the connection has been quiet for `quiet_ms`, for frames whose
 // number of ReadyForQuery messages through ProxySQL is not known in advance.
 inline Reply read_quiet(PgConnection& c, int quiet_ms) {
@@ -512,44 +520,36 @@ struct AuthMethodScope {
 	AuthMethodScope& operator=(const AuthMethodScope&) = delete;
 };
 
-// Re-inserting the server rows drops every pooled backend connection with them.
-struct ServerRow { std::string hostname, port, max_connections, comment; };
+// The hostgroup's pgsql_servers rows, whole, in two admin temp tables: the memory rows and the runtime rows. Only
+// max_connections changes while the test runs; everything else is put back as it was.
+struct ServerSnapshot {
+	std::string mem, rt;   // temp table names
+	int rows = 0;
+};
 
-inline std::vector<ServerRow> readServers(PGconn* admin, int hg) {
-	std::vector<ServerRow> rows;
-	std::stringstream q;
-	q << "SELECT hostname, port, max_connections, comment FROM pgsql_servers WHERE hostgroup_id=" << hg;
-	PGresult* res = PQexec(admin, q.str().c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-		for (int i = 0; i < PQntuples(res); i++) {
-			ServerRow r;
-			r.hostname = PQgetvalue(res, i, 0);
-			r.port = PQgetvalue(res, i, 1);
-			r.max_connections = PQgetvalue(res, i, 2);
-			r.comment = PQgetisnull(res, i, 3) ? "" : PQgetvalue(res, i, 3);
-			rows.push_back(std::move(r));
-		}
-	} else {
-		diag("readServers failed: %s", PQerrorMessage(admin));
+inline bool takeServerSnapshot(PGconn* admin, int hg, ServerSnapshot& s) {
+	const std::string base = "temp.srt_servers_" + std::to_string(getpid());
+	const std::string where = " WHERE hostgroup_id=" + std::to_string(hg);
+	s.mem = base + "_mem";
+	s.rt = base + "_rt";
+	execAdmin(admin, "DROP TABLE IF EXISTS " + s.mem);
+	execAdmin(admin, "DROP TABLE IF EXISTS " + s.rt);
+	if (!execAdmin(admin, "CREATE TEMP TABLE " + s.mem + " AS SELECT * FROM pgsql_servers" + where) ||
+	    !execAdmin(admin, "CREATE TEMP TABLE " + s.rt + " AS SELECT * FROM runtime_pgsql_servers" + where)) {
+		return false;
 	}
-	PQclear(res);
-	return rows;
+	s.rows = atoi(adminScalar(admin, "SELECT count(*) FROM " + s.mem).c_str());
+	return true;
 }
 
-inline bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>& saved) {
-	if (saved.empty()) return false;
-	std::stringstream del;
-	del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << hg;
-	if (!execAdmin(admin, del.str())) return false;
+// Reloads the hostgroup from the snapshot table `from`, with max_connections=1 when `pin`. Re-inserting the rows
+// drops every pooled backend connection with them.
+inline bool flushBackendPool(PGconn* admin, int hg, const std::string& from, bool pin) {
+	const std::string where = " WHERE hostgroup_id=" + std::to_string(hg);
+	if (!execAdmin(admin, "DELETE FROM pgsql_servers" + where)) return false;
 	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-	for (const auto& r : saved) {
-		std::stringstream ins;
-		ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) VALUES ("
-		    << hg << ",'" << r.hostname << "'," << r.port << ","
-		    << (r.max_connections.empty() ? std::string("1000") : r.max_connections)
-		    << ",'" << r.comment << "')";
-		if (!execAdmin(admin, ins.str())) return false;
-	}
+	if (!execAdmin(admin, "INSERT INTO pgsql_servers SELECT * FROM " + from)) return false;
+	if (pin && !execAdmin(admin, "UPDATE pgsql_servers SET max_connections=1" + where)) return false;
 	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
@@ -560,7 +560,7 @@ inline bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>
 struct Env {
 	PGconn* admin = nullptr;
 	int hg = -1;
-	std::vector<ServerRow> saved;
+	ServerSnapshot saved;
 	// With max_connections=1, the default free_connections_pct (10) leaves room for 0 idle
 	// connections, and the periodic idle sweep would close the pinned one between two clients.
 	std::string saved_free_pct;
@@ -571,24 +571,18 @@ struct Env {
 		                                         cl.pgsql_root_username + "' LIMIT 1");
 		if (h.empty()) { diag("no pgsql_users row for %s", cl.pgsql_root_username); return false; }
 		hg = atoi(h.c_str());
-		saved = readServers(admin, hg);
-		if (saved.empty()) { diag("no pgsql_servers rows for hostgroup %d", hg); return false; }
-		if (saved.size() != 1)
-			diag("hostgroup %d has %zu servers: max_connections=1 pins one connection per server, not one in all", hg, saved.size());
+		if (!takeServerSnapshot(admin, hg, saved)) { diag("cannot snapshot pgsql_servers"); return false; }
+		if (saved.rows == 0) { diag("no pgsql_servers rows for hostgroup %d", hg); return false; }
+		if (saved.rows != 1)
+			diag("hostgroup %d has %d servers: max_connections=1 pins one connection per server, not one in all", hg, saved.rows);
 		saved_free_pct = adminScalar(admin,
 			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-free_connections_pct'");
 		return execAdmin(admin, "SET pgsql-free_connections_pct=100") &&
 		       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 
-	std::vector<ServerRow> pinned() const {
-		std::vector<ServerRow> rows = saved;
-		for (auto& r : rows) r.max_connections = "1";
-		return rows;
-	}
-
 	// Flushes only: the case client opens the backend itself, with its own start values.
-	bool open_backend_fresh() { return flushBackendPool(admin, hg, pinned()); }
+	bool open_backend_fresh() { return flushBackendPool(admin, hg, saved.mem, true); }
 
 	// The backend is opened by another client with `opts` and left in the pool for the case client.
 	bool open_backend_as(const std::string& opts) {
@@ -604,9 +598,20 @@ struct Env {
 		return true;
 	}
 
+	// The runtime rows go back to runtime, then the memory rows to memory, without a LOAD: as they were.
 	void restore() {
 		if (!admin) return;
-		if (!saved.empty()) flushBackendPool(admin, hg, saved);
+		if (saved.rows > 0) {
+			if (!flushBackendPool(admin, hg, saved.rt, false)) diag("cannot restore the runtime pgsql_servers rows");
+			if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg)) ||
+			    !execAdmin(admin, "INSERT INTO pgsql_servers SELECT * FROM " + saved.mem)) {
+				diag("cannot restore the pgsql_servers rows in memory");
+			}
+		}
+		if (!saved.mem.empty()) {
+			execAdmin(admin, "DROP TABLE IF EXISTS " + saved.mem);
+			execAdmin(admin, "DROP TABLE IF EXISTS " + saved.rt);
+		}
 		if (!saved_free_pct.empty()) {
 			execAdmin(admin, "SET pgsql-free_connections_pct=" + saved_free_pct);
 			execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
@@ -940,7 +945,8 @@ inline void self_check(Env& env) {
 // With max_prepared_transactions > 0 these succeed on PostgreSQL and leave a prepared transaction behind.
 inline bool needs_prepared_txn_off(const char* name) {
 	const std::string n = name;
-	for (const std::string s : { "PREPARE TRANSACTION that fails (disabled)", "follower in txn: PREPARE TRANSACTION 'srt_g'" })
+	for (const std::string s : { "PREPARE TRANSACTION that fails (disabled)", "follower in txn: PREPARE TRANSACTION 'srt_g'",
+	                             "q: PREPARE TRANSACTION E'' with an escaped quote in the query" })
 		if (n.size() >= s.size() && n.compare(n.size() - s.size(), s.size(), s) == 0) return true;
 	return false;
 }
@@ -1134,6 +1140,8 @@ static const std::vector<Case> CASES = {
     { "B7 names past comments, SAVEPOINT as a name", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SAVEPOINT /* c */ savepoint") }, { C("SET TimeZone TO 'America/New_York'") }, { C("/* lead */ SAVEPOINT -- c\n b") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK /* x */ TO -- y\n b") }, SH, { C("ROLLBACK TO savepoint") }, SH, { C("RELEASE SAVEPOINT savepoint") }, { C("COMMIT") }, SHOWS } },
     { "B7 names with digits", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SAVEPOINT sp1") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT sp2") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK TO sp2") }, SH, { C("ROLLBACK TO sp1") }, SH, { C("COMMIT") }, SHOWS } },
     { "B7 no space before a quoted name", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SAVEPOINT\"a\"") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT\"b\"") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK TO\"b\"") }, SH, { C("RELEASE\"b\"") }, { C("COMMIT") }, SHOWS } },
+    { "B7 U&\"a\\0062\" is the name ab", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SAVEPOINT U&\"a\\0062\"") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO ab") }, SH, { C("COMMIT") }, SHOWS } },
+    { "B7 U&\"a!0062\" UESCAPE '!' is the name ab", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SAVEPOINT ab") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO U&\"a!0062\" UESCAPE '!'") }, SH, { C("COMMIT") }, SHOWS } },
     { "B7 U&\"c\" is the name c", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SAVEPOINT U&\"c\"") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT c") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK TO U&\"c\"") }, SH, { C("COMMIT") }, SHOWS } },
     // PostgreSQL cuts both names to the same 63 bytes, so the second is a reuse of the first.
     { "B7 names over 63 bytes are cut", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SAVEPOINT " + std::string(63, 'x') + "1") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT " + std::string(63, 'x') + "2") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK TO " + std::string(63, 'x') + "1") }, SH, { C("COMMIT") }, SHOWS } },
@@ -1266,6 +1274,12 @@ static const std::vector<Case> CASES = {
     { "B8 edge: [SET DateStyle TO 'SQL', SET DateStyle TO 'YMD']", Backend::OTHER, 0, 0, { { C("SET DateStyle TO 'SQL'"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
     { "B8 edge: [SET DateStyle TO 'SQL', SET DateStyle TO 'YMD', SET DateStyle TO 'Postgres']", Backend::OTHER, 0, 0, { { C("SET DateStyle TO 'SQL'"), C("SET DateStyle TO 'YMD'"), C("SET DateStyle TO 'Postgres'") }, SHOWS } },
     { "B8 edge: [SET TimeZone, SET TimeZone back to the login value]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET TimeZone TO 'UTC'") }, SHOWS } },
+    // A transaction statement can undo a DateStyle the statements before it set: a partial DateStyle after it is
+    // not filled from the value it undid. The single SET 'YMD' after it reads what ProxySQL recorded. Their simple
+    // variants lock (D8 cannot know the undone value): scenario_datestyle_after_txn_locks() runs them.
+    { "B8 txn: in a txn [SET DateStyle TO 'Postgres', ROLLBACK, SET DateStyle TO 'DMY']", Backend::OTHER, 0, -1, { { C("BEGIN") }, { C("SET DateStyle TO 'Postgres'"), C("ROLLBACK"), C("SET DateStyle TO 'DMY'") }, { C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 txn: SET DateStyle in a txn, then [ROLLBACK, SET DateStyle TO 'DMY']", Backend::OTHER, 0, -1, { { C("BEGIN") }, { C("SET DateStyle TO 'Postgres'") }, { C("ROLLBACK"), C("SET DateStyle TO 'DMY'") }, { C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 txn: [SAVEPOINT a, SET DateStyle TO 'Postgres', ROLLBACK TO a, SET DateStyle TO 'DMY']", Backend::OTHER, 0, -1, { { C("BEGIN") }, { C("SAVEPOINT a"), C("SET DateStyle TO 'Postgres'"), C("ROLLBACK TO a"), C("SET DateStyle TO 'DMY'") }, { C("COMMIT") }, { C("SET DateStyle TO 'YMD'") }, SHOWS } },
     { "B8 edge: IntervalStyle in upper case", Backend::OTHER, 0, 0, { { C("SET IntervalStyle TO 'ISO_8601'") }, SHOWS } },
     { "B9 ROLLBACK restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
     { "B9 ROLLBACK TO restores and reports", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
@@ -1521,8 +1535,9 @@ static const int CHECKS_PER_MODE =
 	+ 2 * 2       // scenario_rule_error_after_set
 	+ 2 * 2       // scenario_error_in_flush_segment
 	+ 2           // scenario_reset_error_in_flush_segment
-	+ 1           // scenario_pid_then_reset
-	+ 3;          // scenario_comment_led_set_reset
+	+ 2           // scenario_pid_then_reset
+	+ 3           // scenario_comment_led_set_reset
+	+ 3 * 2;      // scenario_datestyle_after_txn_locks: DATESTYLE_AFTER_TXN_CASES x (frames, next client)
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -1613,9 +1628,12 @@ static void scenario_b8_one_set(Env& env) {
 		why += std::string(" exception: ") + e.what();
 	}
 	// A sync SET deferred to the next statement raises the SELECT 1 after the SET above the control's, even when
-	// it is sent in both SET windows alike.
+	// it is sent in both SET windows alike. A frame that sends exactly one SET costs what the SELECT 2 frame costs
+	// in libpq mode, and one more in native mode (a SET goes one message at a time): an extra SET sent inside both
+	// SET frames shows there.
+	const long one_set = control.first + (strcmp(MODE, "native") == 0 ? 1 : 0);
 	const bool good = control.second > 0 && unchanged.second == control.second && changed.second == control.second &&
-		unchanged.first > 0 && changed.first == unchanged.first;
+		control.first > 0 && unchanged.first == one_set && changed.first == one_set;
 	ok(good, "%s | B8 one SET reaches the backend per extended SET", MODE);
 	diag("    statements sent (frame, then SELECT 1): SELECT 2 %ld+%ld, SET to the same value %ld+%ld, SET to a new value %ld+%ld%s%s",
 		control.first, control.second, unchanged.first, unchanged.second, changed.first, changed.second,
@@ -1771,15 +1789,16 @@ static void scenario_pg18_search_path(Env& env) {
 		if (!env.open_backend_as(OTHER_OPTS)) throw PgException("cannot open the backend");
 		auto p = connect_to(true, LOGIN_OPTS);
 		no_start_value_reported = true;
-		int n = 1;
-		for (const Frame& f : std::vector<Frame>{ { C("SET search_path TO public") }, { C("RESET search_path") }, SHOWS }) {
-			const Reply r = run_frame(*p, f, n++);
+		const std::vector<Frame> frames = { { C("SET search_path TO public") }, { C("RESET search_path") }, SHOWS };
+		for (size_t i = 0; i < frames.size(); i++) {
+			const Reply r = run_frame(*p, frames[i], (int)i + 1);
 			trace += "[" + fmt(r) + "] ";
 			// A failed SET or RESET reports nothing either: it would pass without testing anything.
 			if (!r.first_error.empty()) no_start_value_reported = false;
 			for (const auto& prm : r.params)
 				if (prm.first == "search_path" && norm(prm.second) == "sa") no_start_value_reported = false;
-			if (&f != &SHOWS) continue;
+			if (i + 1 < frames.size()) continue;
+			// The last frame is SHOWS: search_path must be the login value again.
 			const auto v = shows_values(r);
 			if (v.size() != 8 || norm(v[1]) != norm(LOGIN_SHOWS[1])) no_start_value_reported = false;
 		}
@@ -2179,7 +2198,8 @@ static void scenario_reset_all_backend_death(Env& env) {
 				why = "frame <" + fmt(read_quiet(*p, 1500)) + ">";
 				why += ", then SHOW <" + fmt(run_frame(*p, SH, 3)) + ">";
 			} catch (const std::exception& e) {
-				closed = true;
+				closed = connection_closed(e);
+				if (!closed) why += std::string(" not closed: ") + e.what();
 			}
 		} catch (const std::exception& e) {
 			why += std::string(" exception: ") + e.what();
@@ -2225,7 +2245,8 @@ static void scenario_reset_all_backend_death(Env& env) {
 				after = read_quiet(*p, 1500);
 				after = run_frame(*p, SH, 3);
 			} catch (const std::exception& e) {
-				closed = true;
+				closed = connection_closed(e);
+				if (!closed) why += std::string("not closed: ") + e.what() + ", ";
 			}
 			// Before the connection went, the client must not have been told the backend's start values.
 			good = before_kill == "active, in a transaction: true" && closed && !reports_start_value(seg) && !reports_start_value(after);
@@ -2375,11 +2396,32 @@ static void run_locked_case(Env& env, const Case& k) {
 	if (!lwhy.empty()) diag("    %s", lwhy.c_str());
 }
 
+// D8: in one Query, a partial DateStyle SET after a transaction statement locks (classify_multi_set()): that
+// statement may have undone the DateStyle it would be filled from. The simple variants of the "B8 txn:" cases.
+static const int DATESTYLE_AFTER_TXN_CASES = 3;
+
+static void scenario_datestyle_after_txn_locks(Env& env) {
+	int n = 0;
+	for (const Case& k : CASES) {
+		if (strncmp(k.name, "B8 txn: ", 8) != 0) continue;
+		Case in = k, v;
+		in.simple_refuse = 0;
+		to_simple(in, v);
+		const std::string name = std::string("simple variant: ") + k.name;
+		v.name = name.c_str();
+		run_locked_case(env, v);
+		n++;
+	}
+	if (n != DATESTYLE_AFTER_TXN_CASES) BAIL_OUT("%d \"B8 txn:\" cases, the plan counts %d", n, DATESTYLE_AFTER_TXN_CASES);
+}
+
 static void scenario_set_config_after_abort(Env& env) {
 	std::string saved = adminScalar(env.admin,
 		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
 	if (saved.empty()) saved = "2";
 	if (!execAdmin(env.admin, "SET pgsql-set_parser_algorithm=3") || !execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
+		// A SET that worked before a failed LOAD stays staged: the next mode would read it as the saved value.
+		execAdmin(env.admin, "SET pgsql-set_parser_algorithm=" + saved);
 		skip(SET_CONFIG_CHECKS, "cannot turn set_config() tracking on");
 		return;
 	}
@@ -2405,10 +2447,15 @@ static void scenario_set_config_after_abort(Env& env) {
 static void scenario_rule_error_after_set(Env& env) {
 	const std::string marker = "srt_b6_rule_blocked";
 	const std::string rule_id = "9661";
+	// A rule this test did not insert (the INSERT fails on its id) is never deleted.
 	if (!execAdmin(env.admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +
-	        rule_id + ",1,'" + marker + "','blocked by rule',1)") ||
-	    !execAdmin(env.admin, "LOAD PGSQL QUERY RULES TO RUNTIME")) {
+	        rule_id + ",1,'" + marker + "','blocked by rule',1)")) {
 		skip(4, "cannot add the query rule");
+		return;
+	}
+	if (!execAdmin(env.admin, "LOAD PGSQL QUERY RULES TO RUNTIME")) {
+		execAdmin(env.admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + rule_id);
+		skip(4, "cannot load the query rule");
 		return;
 	}
 	const std::vector<Frame> tail = { { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS };
@@ -2571,6 +2618,29 @@ static void scenario_pid_then_reset(Env& env) {
 	const bool good = r.first_error.empty() && std::count(r.msgs.begin(), r.msgs.end(), "C(RESET)") == 1 && tz == "UTC";
 	ok(good, "%s | SELECT pg_backend_pid(); RESET TimeZone runs the RESET", MODE);
 	if (!good) diag("    TimeZone '%s': %s", tz.c_str(), why.c_str());
+
+	// The same with the ';' past query_digests_max_query_length: the digest is cut before it, the query is not.
+	tz = "?", why.clear();
+	r = Reply{};
+	try {
+		const std::string len = adminScalar(env.admin,
+			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_max_query_length'");
+		const size_t max_len = len.empty() ? 65000 : (size_t)atol(len.c_str());
+		// A quoted alias stays in the digest. PostgreSQL cuts it to 63 bytes, with a NOTICE the reply drops.
+		const std::string q = "SELECT pg_backend_pid() AS \"" + std::string(max_len + 64, 'x') + "\"; RESET TimeZone";
+		if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+		auto p = connect_to(true, LOGIN_OPTS);
+		run_frame(*p, { Q("SET TimeZone TO 'Europe/Paris'") }, 1);
+		r = run_frame(*p, { Q(q) }, 2);
+		why = fmt(r);
+		const auto v = shows_values(run_frame(*p, { Q("SHOW TimeZone") }, 3));
+		if (v.size() == 1) tz = v[0];
+	} catch (const std::exception& e) {
+		why += std::string(" exception: ") + e.what();
+	}
+	const bool long_good = r.first_error.empty() && std::count(r.msgs.begin(), r.msgs.end(), "C(RESET)") == 1 && tz == "UTC";
+	ok(long_good, "%s | SELECT pg_backend_pid() AS <alias past the digest limit>; RESET TimeZone runs the RESET", MODE);
+	if (!long_good) diag("    TimeZone '%s': %s", tz.c_str(), why.substr(0, 400).c_str());
 }
 
 // pgsql-query_digests_keep_comment keeps a leading block comment in the digest: a SET or RESET behind one is
@@ -2578,8 +2648,9 @@ static void scenario_pid_then_reset(Env& env) {
 static void scenario_comment_led_set_reset(Env& env) {
 	const std::string saved = adminScalar(env.admin,
 		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_keep_comment'");
-	execAdmin(env.admin, "SET pgsql-query_digests_keep_comment='true'");
-	execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	// Without keep_comment on, the three checks below would pass without testing it.
+	const bool set_up = saved.empty() == false && execAdmin(env.admin, "SET pgsql-query_digests_keep_comment='true'") &&
+		execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	auto tracked_tz = [](PgConnection& c, std::string& why) {
 		nlohmann::json j;
 		if (!internal_session(c, j, why)) return std::string("?");
@@ -2588,6 +2659,7 @@ static void scenario_comment_led_set_reset(Env& env) {
 	};
 	std::string after_set = "?", after_reset = "?", after_long = "?", why;
 	try {
+		if (!set_up) throw PgException("cannot turn pgsql-query_digests_keep_comment on");
 		if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
 		auto p = connect_to(true, LOGIN_OPTS);
 		why += fmt(run_frame(*p, { Q("/* c */ SET TimeZone TO 'Europe/Paris'") }, 1));
@@ -2602,8 +2674,12 @@ static void scenario_comment_led_set_reset(Env& env) {
 	} catch (const std::exception& e) {
 		why += std::string(" exception: ") + e.what();
 	}
-	execAdmin(env.admin, "SET pgsql-query_digests_keep_comment='" + (saved.empty() ? std::string("false") : saved) + "'");
-	execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	if (!execAdmin(env.admin, "SET pgsql-query_digests_keep_comment='" + (saved.empty() ? std::string("false") : saved) + "'") ||
+	    !execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
+		// The later checks would run with keep_comment still on.
+		after_long = "?";
+		why += " | cannot restore pgsql-query_digests_keep_comment";
+	}
 	ok(norm(after_set) == "europe/paris", "%s | keep_comment: /* c */ SET TimeZone is tracked", MODE);
 	ok(after_reset == "UTC", "%s | keep_comment: /* c */ RESET TimeZone is tracked", MODE);
 	ok(after_long == "UTC", "%s | keep_comment: SELECT 1; /* long comment */ RESET TimeZone is tracked", MODE);
@@ -2665,6 +2741,8 @@ int main(int, char**) {
 	self_check(env);
 
 	static const char* MODE_NAME[2] = { "libpq", "native" };
+	// A case or scenario catches its own errors; anything that still escapes must not skip the cleanup.
+	try {
 	for (int mode = 0; mode < 2; mode++) {
 		const bool native = (mode == 1);
 		if (native && !native_supported) {
@@ -2734,18 +2812,20 @@ int main(int, char**) {
 		scenario_reset_error_in_flush_segment(env);
 		scenario_pid_then_reset(env);
 		scenario_comment_led_set_reset(env);
+		scenario_datestyle_after_txn_locks(env);
+	}
+	} catch (const std::exception& e) {
+		cleanup();
+		BAIL_OUT("unexpected exception: %s", e.what());
 	}
 
-	backend_exec("DROP TABLE IF EXISTS srt_du");
-	backend_exec("DROP TABLE IF EXISTS srt_b1");
-	backend_exec("DROP TABLE IF EXISTS srt_poison");
-	backend_exec("DROP TABLE IF EXISTS srt_copy");
-	backend_exec("DROP FUNCTION IF EXISTS public.srt_a()");
-	backend_exec("DROP FUNCTION IF EXISTS public.srt_b()");
-	backend_exec("DROP FUNCTION IF EXISTS public.srt_c()");
-	backend_exec("DROP FUNCTION IF EXISTS public.srt_atomic1()");
-	backend_exec("DROP FUNCTION IF EXISTS public.srt_atomic2()");
-	backend_exec("DROP FUNCTION IF EXISTS public.srt_rv_cp()");
+	// A fixture left behind stays on the shared PostgreSQL: say so.
+	for (const char* drop : { "DROP TABLE IF EXISTS srt_du", "DROP TABLE IF EXISTS srt_b1", "DROP TABLE IF EXISTS srt_poison",
+	                          "DROP TABLE IF EXISTS srt_copy", "DROP FUNCTION IF EXISTS public.srt_a()",
+	                          "DROP FUNCTION IF EXISTS public.srt_b()", "DROP FUNCTION IF EXISTS public.srt_c()",
+	                          "DROP FUNCTION IF EXISTS public.srt_atomic1()", "DROP FUNCTION IF EXISTS public.srt_atomic2()",
+	                          "DROP FUNCTION IF EXISTS public.srt_rv_cp()" })
+		if (!backend_exec(drop)) diag("cleanup failed: %s", drop);
 	cleanup();
 	return exit_status();
 }

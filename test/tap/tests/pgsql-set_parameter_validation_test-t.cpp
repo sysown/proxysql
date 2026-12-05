@@ -593,7 +593,8 @@ static void test_untracked_set_does_not_leak() {
 enum class Proto { SIMPLE, EXTENDED, PIPELINE };
 static Proto g_proto = Proto::SIMPLE;
 static std::string g_mode = "native simple";
-// The SQLSTATE of the pipeline's SELECT 2 in the last execMode() (Proto::PIPELINE), "" when it succeeded.
+// How the pipeline's SELECT 2 ended in the last execMode() (Proto::PIPELINE): "" when it returned its row, else its
+// SQLSTATE, or the result status when it has none (an aborted pipeline), or "<no result>".
 static std::string g_pipe_tail_sqlstate;
 
 // The statement's own result; the caller frees it.
@@ -605,11 +606,13 @@ static PGresult* execMode(PGconn* c, const std::string& sql) {
     for (const char* one : q) PQsendQueryParams(c, one, 0, nullptr, nullptr, nullptr, nullptr, 0);
     PQpipelineSync(c);
     PGresult* mine = nullptr;
-    g_pipe_tail_sqlstate.clear();
+    g_pipe_tail_sqlstate = "<no result>";
     for (int i = 0; i < 3; i++) {
         for (PGresult* r = PQgetResult(c); r != nullptr; r = PQgetResult(c)) {
             const char* state = PQresultErrorField(r, PG_DIAG_SQLSTATE);
-            if (i == 2 && state) g_pipe_tail_sqlstate = state;
+            if (i == 2) {
+                g_pipe_tail_sqlstate = PQresultStatus(r) == PGRES_TUPLES_OK ? "" : state ? state : PQresStatus(PQresultStatus(r));
+            }
             if (i == 1 && mine == nullptr) mine = r; else PQclear(r);
         }
     }
@@ -814,8 +817,14 @@ static void test_quoted_default_is_a_value() {
             shown = showValue(conn.get(), c.show);
             if (shown != c.expected) err = "SHOW " + c.show + " is '" + shown + "', expected '" + c.expected + "'";
         }
-        // A failed SHOW is no value: two of them must not compare equal.
-        const bool refused = pipelined_reset && !before.empty() && before != "<no result>" && tail_sqlstate == "0A000";
+        // A failed SHOW is no value: two of them must not compare equal. A refusal is chosen by the tail alone, so
+        // an unknown value before the frame fails it instead of falling back to c.expected.
+        const bool tail_refused = pipelined_reset && tail_sqlstate == "0A000";
+        const bool refused = tail_refused && !before.empty() && before != "<no result>";
+        if (tail_refused && !refused) err = "refused (0A000), but the value before the frame is unknown ('" + before + "')";
+        // Any other end of SELECT 2 is neither PostgreSQL's (success) nor D2's refusal.
+        if (pipelined_reset && !tail_refused && !tail_sqlstate.empty() && err.empty())
+            err = "the pipeline's SELECT 2 ended with " + tail_sqlstate;
         // A refused frame rolled back, its SET too: the value is the one before it, not c.expected, which a SET
         // wrongly kept would also print.
         const bool pass = refused ? shown == before : err.empty();

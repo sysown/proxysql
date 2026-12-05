@@ -2927,29 +2927,28 @@ int main(int argc, char** argv) {
         }
 
         // Step 6: Consume results with proper loop (like working tests)
-        int count = 0;
         int errors = 0;
         int refused = 0;
         int reset_ok = 0;
         int select_ok = 0;
+        int synced = 0;       // the Sync's PGRES_PIPELINE_SYNC: the pipeline is over only then
+        int unexpected = 0;   // any other result
         int sock = PQsocket(conn.get());
         PGresult* res;
 
-        while (count < 3) {
+        while (synced == 0) {
             if (PQconsumeInput(conn.get()) == 0) {
                 diag("PQconsumeInput failed: %s", PQerrorMessage(conn.get()));
                 PQexitPipelineMode(conn.get());
                 return false;
             }
-            while ((res = PQgetResult(conn.get())) != NULL) {
+            while (synced == 0 && (res = PQgetResult(conn.get())) != NULL) {
                 ExecStatusType status = PQresultStatus(res);
                 if (status == PGRES_TUPLES_OK) {
                     select_ok++;
                     diag("SELECT 1 returned: %s", PQgetvalue(res, 0, 0));
                 } else if (status == PGRES_COMMAND_OK && strcmp(PQcmdStatus(res), "RESET") == 0) {
                     reset_ok++;
-                } else if (status == PGRES_COMMAND_OK) {
-                    diag("unexpected command tag: %s", PQcmdStatus(res));
                 } else if (status == PGRES_FATAL_ERROR) {
                     errors++;
                     const char* sqlstate = PQresultErrorField(res, PG_DIAG_SQLSTATE);
@@ -2959,30 +2958,35 @@ int main(int argc, char** argv) {
                     }
                     diag("Command failed: %s", PQresultErrorMessage(res));
                 } else if (status == PGRES_PIPELINE_SYNC) {
-                    PQclear(res);
-                    count++;
-                    break;
+                    synced++;
+                } else {
+                    unexpected++;
+                    diag("unexpected result: %s %s", PQresStatus(status), PQcmdStatus(res));
                 }
                 PQclear(res);
-                count++;
             }
-            if (count >= 3) break;
+            if (synced) break;
             if (!PQisBusy(conn.get())) continue;
             fd_set input_mask;
             FD_ZERO(&input_mask);
             FD_SET(sock, &input_mask);
             struct timeval timeout = {5, 0};
-            select(sock + 1, &input_mask, NULL, NULL, &timeout);
+            if (select(sock + 1, &input_mask, NULL, NULL, &timeout) <= 0) {
+                diag("no PGRES_PIPELINE_SYNC within 5 seconds");
+                break;
+            }
         }
 
-        PQexitPipelineMode(conn.get());
+        const bool exited = PQexitPipelineMode(conn.get()) == 1;
+        if (!exited) diag("PQexitPipelineMode failed: %s", PQerrorMessage(conn.get()));
 
         // Cleanup
         executeQuery(conn.get(), "SET DateStyle = 'ISO, MDY'");
 
-        // RESET ALL succeeded, and the strict rule refused the SELECT.
-        diag("Results: reset_ok=%d, errors=%d, refused=%d, select_ok=%d", reset_ok, errors, refused, select_ok);
-        return reset_ok == 1 && errors == 1 && refused == 1 && select_ok == 0;
+        // RESET ALL succeeded, the strict rule refused the SELECT, the Sync ended the pipeline, and nothing else came.
+        diag("Results: reset_ok=%d, errors=%d, refused=%d, select_ok=%d, synced=%d, unexpected=%d", reset_ok, errors,
+             refused, select_ok, synced, unexpected);
+        return reset_ok == 1 && errors == 1 && refused == 1 && select_ok == 0 && synced == 1 && unexpected == 0 && exited;
     });
 
     // Test: RESET single variable in pipeline mode

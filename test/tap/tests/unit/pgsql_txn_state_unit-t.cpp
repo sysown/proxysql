@@ -933,6 +933,78 @@ static void test_parser_savepoint_name_edges() {
 		"parser: a -- comment ends at a CR");
 }
 
+// U&"..." escapes, decoded as PostgreSQL does before it compares or cuts the name (UTF-8 database).
+static void test_parser_savepoint_name_unicode_escapes() {
+	PgSQL_TxnCmdParser parser;
+	ok(parser.parse("SAVEPOINT U&\"a\\0062\"").savepoint == "ab" &&
+		parser.parse("ROLLBACK TO U&\"a\\+000062\"").savepoint == "ab" &&
+		parser.parse("RELEASE U&\"\\0041\"").savepoint == "A",
+		"parser: U&\"a\\0062\" and U&\"a\\+000062\" are the name ab, and case stays exact");
+	ok(parser.parse("SAVEPOINT U&\"a!0062\" UESCAPE '!'").savepoint == "ab" &&
+		parser.parse("ROLLBACK TO SAVEPOINT U&\"a!!\" UESCAPE '!'").savepoint == "a!",
+		"parser: UESCAPE 'x' sets the escape character, and a doubled one is itself");
+	ok(parser.parse("SAVEPOINT U&\"\\00e9\"").savepoint == "\xC3\xA9" &&
+		parser.parse("SAVEPOINT U&\"\\+01F600\"").savepoint == "\xF0\x9F\x98\x80" &&
+		parser.parse("SAVEPOINT U&\"\\D83D\\DE00\"").savepoint == "\xF0\x9F\x98\x80",
+		"parser: U& escapes become UTF-8, and a UTF-16 surrogate pair is one character");
+	ok(parser.parse("SAVEPOINT U&\"a\\\\b\"").savepoint == "a\\b", "parser: a doubled backslash in U&\"..\" is one backslash");
+	ok(parser.parse("SAVEPOINT U&\"" + std::string(62, 'x') + "\\0061\\0062\"").savepoint == std::string(62, 'x') + "a",
+		"parser: a U& name is decoded before the 63-byte cut");
+}
+
+// A partial DateStyle SET takes the part it lacks from current_datestyle: a ROLLBACK that puts DateStyle back must
+// put that back too, or `SET DateStyle TO 'DMY'` after it would be filled from the undone format.
+static void test_rollback_restores_current_datestyle() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+	set_both(sess, PGSQL_DATESTYLE, "ISO, MDY");
+	sess->current_datestyle = PgSQL_DateStyle_Util::parse_datestyle("ISO, MDY");
+
+	mgr->handle_transaction("BEGIN");
+	mgr->handle_transaction("SAVEPOINT a");
+	set_both(sess, PGSQL_DATESTYLE, "Postgres, DMY");
+	sess->current_datestyle = PgSQL_DateStyle_Util::parse_datestyle("Postgres, DMY");
+	mgr->handle_transaction("ROLLBACK TO a");
+	const bool after_rollback_to = sess->current_datestyle.format == DATESTYLE_FORMAT_ISO &&
+		sess->current_datestyle.order == DATESTYLE_ORDER_MDY;
+	set_both(sess, PGSQL_DATESTYLE, "SQL, YMD");
+	sess->current_datestyle = PgSQL_DateStyle_Util::parse_datestyle("SQL, YMD");
+	mgr->handle_transaction("ROLLBACK");
+	ok(after_rollback_to && sess->current_datestyle.format == DATESTYLE_FORMAT_ISO &&
+		sess->current_datestyle.order == DATESTYLE_ORDER_MDY,
+		"statemgr: ROLLBACK TO and ROLLBACK put current_datestyle back with DateStyle");
+
+	mgr->reset_state();
+	destroy_test_session(sess);
+}
+
+// Two live savepoints named a: its JSON entry is the newest snapshot alone, the one ROLLBACK TO a uses.
+static void test_statemgr_fill_internal_session_duplicate_names() {
+	PgSQL_Session* sess = create_test_session();
+	PgSQL_ExplicitTxnStateMgr* mgr = sess->transaction_state_manager;
+
+	mgr->handle_transaction("BEGIN");
+	set_both(sess, PGSQL_BYTEA_OUTPUT, "escape");
+	mgr->handle_transaction("SAVEPOINT a");
+	// Unset again: a setting the client never set has no record.
+	for (PgSQL_Connection* c : { sess->client_myds->myconn, sess->mybe->server_myds->myconn }) {
+		free(c->variables[PGSQL_BYTEA_OUTPUT].value);
+		c->variables[PGSQL_BYTEA_OUTPUT].value = nullptr;
+		c->var_hash[PGSQL_BYTEA_OUTPUT] = 0;
+	}
+	mgr->handle_transaction("SAVEPOINT a");
+
+	nlohmann::json j;
+	mgr->fill_internal_session(j);
+	const char* bytea = pgsql_tracked_variables[PGSQL_BYTEA_OUTPUT].set_variable_name;
+	ok(j.contains("savepoints") && j["savepoints"].contains("a") && j["savepoints"]["a"].contains("TimeZone") &&
+		j["savepoints"]["a"].contains(bytea) == false,
+		"statemgr: a duplicate savepoint name shows the newest snapshot, not a merge with the older one");
+
+	mgr->reset_state();
+	destroy_test_session(sess);
+}
+
 // a at UTC, a again at New York: the newest a is used, and kept, until RELEASE drops it.
 static void test_savepoint_duplicate_names_newest_wins() {
 	PgSQL_Session* sess = create_test_session();
@@ -1365,7 +1437,7 @@ static void test_multi_stmt_count_guard() {
 }
 
 int main() {
-	plan(177 + n_raw_path + n_digest_path + n_guard_cases);
+	plan(184 + n_raw_path + n_digest_path + n_guard_cases);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -1422,18 +1494,21 @@ int main() {
 	test_prepare_named_transaction_is_not_commit(); // 1
 	test_parser_savepoint_name_forms();             // 1
 	test_parser_savepoint_name_edges();             // 6
+	test_parser_savepoint_name_unicode_escapes();   // 5
 	test_savepoint_duplicate_names_newest_wins();   // 3
+	test_statemgr_fill_internal_session_duplicate_names(); // 1
+	test_rollback_restores_current_datestyle();     // 1
 	test_savepoint_rollback_to_keeps_savepoint();   // 2
 	test_savepoint_release_drops_later();           // 2
 	test_savepoint_quoted_name_exact();             // 2
 	test_savepoint_unquoted_name_folds();           // 2
 	test_savepoint_names_from_raw_text();           // 2
 	test_abort_after_rollback_to_restores_savepoint(); // 4
-	// State manager subtotal: 115
+	// State manager subtotal: 125
 
 	// --- Processlist query truncation (5 tests) ---
 	test_current_query_short_truncation_limits();   // 5
-	// Grand total: 54 + 115 + 5 = 174
+	// Grand total: 54 + 125 + 5 = 184
 
 	test_parser_raw_text_reads_as_digest();         // n_raw_path + n_digest_path
 

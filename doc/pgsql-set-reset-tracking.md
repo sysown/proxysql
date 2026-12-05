@@ -472,6 +472,9 @@ of only one part keeps the other part from the connection's current DateStyle.
   merges `YMD` with its own start format (`SQL, YMD`), while the client should get `ISO, YMD`. In an extended frame
   the rule refuses it. In a simple multi-statement Query ProxySQL records the client's result and marks the
   backend's DateStyle unknown, so the next statement's sync sends the right value.
+- **After a transaction statement.** `ROLLBACK` and `ROLLBACK TO` put DateStyle back, and the part a later partial SET
+  keeps comes from that restored value. Inside one multi-statement Query ProxySQL cannot know it before the reply:
+  `SET DateStyle TO 'Postgres'; ROLLBACK; SET DateStyle TO 'DMY'` in a transaction locks the session.
 
 ## Simple query: several statements in one Query
 
@@ -608,7 +611,13 @@ resets would never run.
 Two related details:
 
 - `SELECT pg_backend_pid()` is answered by ProxySQL only when it is alone. `SELECT pg_backend_pid(); RESET TimeZone`
-  goes to the backend, and its RESET is tracked.
+  goes to the backend, and its RESET is tracked. A query longer than `pgsql-query_digests_max_query_length` always
+  goes to the backend: its digest is cut and could hide the statements after it.
+  The two answers are different numbers. Alone, the client gets its ProxySQL session ID, the same one ProxySQL sent
+  as the process ID at login (BackendKeyData). Forwarded, it gets the process ID of the pooled backend connection
+  that ran the query, as `SELECT pg_catalog.pg_backend_pid()` always does. That backend can serve another client
+  next. Passed to `pg_terminate_backend()` or `pg_cancel_backend()` through ProxySQL, it is read as a ProxySQL
+  session ID: it usually matches none, and the call still answers `t`.
 - With `pgsql-query_digests_keep_comment=true`, a SET or RESET behind a leading block comment
   (`/* app */ SET TimeZone TO 'UTC'`) is tracked as without the comment.
 
@@ -693,8 +702,9 @@ Names follow PostgreSQL's rules:
 - an unquoted name folds to lower case: `SAVEPOINT Sp` and `ROLLBACK TO sp` match;
 - a quoted name is exact: `SAVEPOINT "Sp"` and `ROLLBACK TO sp` do not match (PostgreSQL fails the ROLLBACK TO);
 - `""` inside a quoted name is one `"`;
-- `U&"c"` (no escapes) is the name `c`;
-- a name longer than 63 bytes is cut to 63 bytes, never inside a character;
+- `U&"..."` has its escapes decoded: `U&"a\0062"` and `U&"a\+000062"` are the name `ab`, `U&"a!0062" UESCAPE '!'`
+  too, and a UTF-16 surrogate pair is one character. Names are decoded and cut as UTF-8;
+- a name longer than 63 bytes is cut to 63 bytes, never inside a character (after the `U&` escapes are decoded);
 - no space is needed before a quoted name: `SAVEPOINT"a"`, `ROLLBACK TO"a"`;
 - comments may appear between the words.
 
@@ -769,6 +779,8 @@ connection so it is not shared with other clients. The lock costs pooling for th
 - a SET or RESET of an untracked setting, `SET LOCAL`, `SET ROLE`, `SET SESSION AUTHORIZATION <user>`; also a reset
   form of `application_name` (`RESET application_name`), which alone is simply ignored;
 - a value the validator refuses, a time zone given as an `INTERVAL`, or a SET ProxySQL cannot parse;
+- a DateStyle SET of only a format or only an order after a transaction statement (`BEGIN`, `COMMIT`, `ROLLBACK`,
+  `SAVEPOINT`, ...) in the same Query: that statement may have undone the DateStyle the SET keeps its other part from;
 - a `COPY` together with a SET or reset form (a `COPY` without one does not lock: `BEGIN; COPY t FROM STDIN; COMMIT`);
 - non-ASCII text while the client's `client_encoding` is a client-only encoding (`SJIS`, `BIG5`, `GBK`, `UHC`,
   `GB18030`, `JOHAB`, `SHIFT_JIS_2004`): a character there can contain a `\` or `;` byte, so the bytes cannot be split
@@ -812,6 +824,7 @@ settings ProxySQL cannot follow can reach other clients.
 | `SET SESSION AUTHORIZATION DEFAULT` alone | runs | runs, and the session locks |
 | `SET TimeZone TO 'europe/paris'`, where ProxySQL writes the ParameterStatus (simple query in both backend modes; extended query in libpq mode) | `TimeZone=Europe/Paris` | `TimeZone=europe/paris` |
 | Simple `SET search_path TO x` on PostgreSQL 16 or 17 | no ParameterStatus | ParameterStatus `search_path` (a ROLLBACK there reports none, as on PostgreSQL) |
+| `SELECT pg_backend_pid()` alone, and the same with more statements after it or longer than `pgsql-query_digests_max_query_length` | the session's process ID both times | alone: the ProxySQL session ID; otherwise the pooled backend connection's process ID |
 
 ## Accepted and refused patterns
 

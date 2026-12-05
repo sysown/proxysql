@@ -135,6 +135,10 @@ void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& 
             uint32_t client_hash = pgsql_variables.client_get_hash(session, idx);
             uint32_t server_hash = pgsql_variables.server_get_hash(session, idx);
 
+            // A partial DateStyle SET takes the part it lacks from current_datestyle: it follows the client copy.
+            if (idx == PGSQL_DATESTYLE)
+                session->current_datestyle = PgSQL_DateStyle_Util::parse_datestyle(var_snapshot.var_value[idx]);
+
             // The two can differ here: a connection reset is put off while a transaction is
             // open. ROLLBACK puts the backend back to its value at BEGIN, which is the snapshot,
             // so both take it.
@@ -222,7 +226,7 @@ bool PgSQL_ExplicitTxnStateMgr::rollback_to_savepoint(std::string_view name) {
         return false;
     }
     
-    assert(session->client_myds && session->client_myds->myconn);
+    assert(session && session->client_myds && session->client_myds->myconn);
 
     const int tran_state_idx = find_savepoint(name);
 	if (tran_state_idx == -1) {
@@ -276,7 +280,7 @@ bool PgSQL_ExplicitTxnStateMgr::add_savepoint(std::string_view name) {
         return false;
     }
 
-    assert(session->client_myds && session->client_myds->myconn);
+    assert(session && session->client_myds && session->client_myds->myconn);
 
     // A name already in use is pushed again, as PostgreSQL does: the newest one is found first.
     PgSQL_Variable_Snapshot var_snapshot{};
@@ -310,7 +314,9 @@ void PgSQL_ExplicitTxnStateMgr::fill_internal_session(nlohmann::json& j) {
     if (savepoint.empty()) return;
 
     for (size_t idx = 0; idx < savepoint.size(); idx++) {
+        // A name used twice shows its newest snapshot alone, the one ROLLBACK TO uses: nothing of the older one.
         auto& savepoint_json = j["savepoints"][savepoint[idx]];
+        savepoint_json = nlohmann::json::object();
         int tran_state_idx = idx + 1;
         for (int idx2 = 0; idx2 < PGSQL_NAME_LAST_HIGH_WM; idx2++) {
             uint32_t hash = transaction_state[tran_state_idx].var_hash[idx2];
@@ -481,14 +487,96 @@ static size_t skip_comment(std::string_view s, size_t i) {
 	return s.size();
 }
 
-// A savepoint name as PostgreSQL resolves it: quoted is exact (a doubled quote is one), unquoted folds
-// to lowercase, then both are cut to NAMEDATALEN-1 bytes. Then names compare exactly.
-// shortcut: U&"..." escapes are not decoded and the cut assumes UTF-8; decode them, and cut in the
-// database encoding, if a client is seen using such names.
-static std::string savepoint_name(std::string_view tok) {
+static int hex_digit(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	c |= 0x20;
+	return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+// `n` hex digits at s[i], or -1.
+static long hex_at(std::string_view s, size_t i, int n) {
+	if (i + n > s.size()) return -1;
+	long v = 0;
+	for (int k = 0; k < n; k++) {
+		const int d = hex_digit(s[i + k]);
+		if (d < 0) return -1;
+		v = v * 16 + d;
+	}
+	return v;
+}
+
+static void append_utf8(std::string& out, uint32_t cp) {
+	if (cp < 0x80) {
+		out += (char)cp;
+	} else if (cp < 0x800) {
+		out += (char)(0xC0 | (cp >> 6));
+		out += (char)(0x80 | (cp & 0x3F));
+	} else if (cp < 0x10000) {
+		out += (char)(0xE0 | (cp >> 12));
+		out += (char)(0x80 | ((cp >> 6) & 0x3F));
+		out += (char)(0x80 | (cp & 0x3F));
+	} else {
+		out += (char)(0xF0 | (cp >> 18));
+		out += (char)(0x80 | ((cp >> 12) & 0x3F));
+		out += (char)(0x80 | ((cp >> 6) & 0x3F));
+		out += (char)(0x80 | (cp & 0x3F));
+	}
+}
+
+// The escapes of a U&"..." identifier, as PostgreSQL's str_udeescape(): esc + 4 hex digits, esc + '+' + 6 hex
+// digits, a doubled esc is esc itself, and a UTF-16 surrogate pair is one character. Written as UTF-8. False on a
+// malformed escape, which PostgreSQL refuses: the statement then fails and the name is never used.
+static bool decode_uescape(std::string_view in, char esc, std::string& out) {
+	out.clear();
+	long hi = -1;   // a high surrogate waiting for its low half
+	for (size_t i = 0; i < in.size(); i++) {
+		if (in[i] != esc) {
+			if (hi >= 0) return false;
+			out += in[i];
+			continue;
+		}
+		if (i + 1 < in.size() && in[i + 1] == esc) {
+			if (hi >= 0) return false;
+			out += esc;
+			i++;
+			continue;
+		}
+		long cp;
+		if (i + 1 < in.size() && in[i + 1] == '+') {
+			cp = hex_at(in, i + 2, 6);
+			i += 7;
+		} else {
+			cp = hex_at(in, i + 1, 4);
+			i += 4;
+		}
+		if (cp < 0) return false;
+		if (cp >= 0xD800 && cp <= 0xDBFF) {
+			if (hi >= 0) return false;
+			hi = cp;
+			continue;
+		}
+		if (cp >= 0xDC00 && cp <= 0xDFFF) {
+			if (hi < 0) return false;
+			cp = 0x10000 + ((hi - 0xD800) << 10) + (cp - 0xDC00);
+			hi = -1;
+		} else if (hi >= 0) {
+			return false;
+		}
+		if (cp == 0 || cp > 0x10FFFF) return false;
+		append_utf8(out, (uint32_t)cp);
+	}
+	return hi < 0;
+}
+
+// A savepoint name as PostgreSQL resolves it: quoted is exact (a doubled quote is one), U&"..." also has its
+// escapes decoded (`esc`, from a UESCAPE clause), unquoted folds to lowercase, then all are cut to NAMEDATALEN-1
+// bytes. Then names compare exactly.
+// shortcut: decoded and cut as UTF-8, the database encoding is not read; read it if a client is seen using
+// such names in a database with another encoding.
+static std::string savepoint_name(std::string_view tok, char esc = '\\') {
 	std::string name;
-	// U&"..." without escapes is the quoted name.
-	if (tok.size() > 2 && (tok[0] | 0x20) == 'u' && tok[1] == '&' && tok[2] == '"') tok.remove_prefix(2);
+	const bool u_amp = tok.size() > 2 && (tok[0] | 0x20) == 'u' && tok[1] == '&' && tok[2] == '"';
+	if (u_amp) tok.remove_prefix(2);
 	if (tok.empty() == false && tok[0] == '"') {
 		tok.remove_prefix(1);
 		if (tok.empty() == false && tok.back() == '"') tok.remove_suffix(1);
@@ -496,6 +584,8 @@ static std::string savepoint_name(std::string_view tok) {
 			name += tok[i];
 			if (tok[i] == '"' && i + 1 < tok.size() && tok[i + 1] == '"') i++;
 		}
+		std::string decoded;
+		if (u_amp && decode_uescape(name, esc, decoded)) name = std::move(decoded);
 	} else {
 		name.assign(tok);
 		for (char& c : name) if (c >= 'A' && c <= 'Z') c += 32;
@@ -507,6 +597,19 @@ static std::string savepoint_name(std::string_view tok) {
 		name.resize(n);
 	}
 	return name;
+}
+
+// The savepoint name at tokens[pos], with the UESCAPE 'x' clause that may follow a U&"..." name; pos moves past
+// both.
+static std::string savepoint_name_at(const std::vector<std::string_view>& tokens, size_t& pos) {
+	const std::string_view tok = tokens[pos++];
+	char esc = '\\';
+	if (pos + 1 < tokens.size() && tokens[pos].size() == 7 && strncasecmp(tokens[pos].data(), "uescape", 7) == 0 &&
+		tokens[pos + 1].size() == 3 && tokens[pos + 1][0] == '\'' && tokens[pos + 1][2] == '\'') {
+		esc = tokens[pos + 1][1];
+		pos += 2;
+	}
+	return savepoint_name(tok, esc);
 }
 
 // The word after pos, past whitespace; pos moves to its end. A quote or ';' ends the word.
@@ -692,7 +795,7 @@ TxnCmd PgSQL_TxnCmdParser::parse_rollback(size_t& pos) noexcept {
         pos++;
         // SAVEPOINT is a keyword only before a name: alone it is the name.
         if (pos + 1 < tokens.size() && iequals(tokens[pos], "savepoint")) pos++;
-        if (pos < tokens.size()) cmd.savepoint = savepoint_name(tokens[pos++]);
+        if (pos < tokens.size()) cmd.savepoint = savepoint_name_at(tokens, pos);
     } else if (pos < tokens.size() && iequals(tokens[pos], "and")) {
         if (++pos < tokens.size() && iequals(tokens[pos], "chain")) {
             cmd.type = TxnCmd::ROLLBACK_AND_CHAIN;
@@ -704,14 +807,14 @@ TxnCmd PgSQL_TxnCmdParser::parse_rollback(size_t& pos) noexcept {
 
 TxnCmd PgSQL_TxnCmdParser::parse_savepoint(size_t& pos) noexcept {
     TxnCmd cmd{ TxnCmd::SAVEPOINT };
-    if (pos < tokens.size()) cmd.savepoint = savepoint_name(tokens[pos++]);
+    if (pos < tokens.size()) cmd.savepoint = savepoint_name_at(tokens, pos);
     return cmd;
 }
 
 TxnCmd PgSQL_TxnCmdParser::parse_release(size_t& pos) noexcept {
     TxnCmd cmd{ TxnCmd::RELEASE };
     if (pos + 1 < tokens.size() && iequals(tokens[pos], "savepoint")) pos++;
-    if (pos < tokens.size()) cmd.savepoint = savepoint_name(tokens[pos++]);
+    if (pos < tokens.size()) cmd.savepoint = savepoint_name_at(tokens, pos);
     return cmd;
 }
 

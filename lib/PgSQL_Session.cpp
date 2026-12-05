@@ -6368,8 +6368,11 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		}
 	}
 
-	// intercept pg_backend_pid query, only as a statement alone: answering it would drop the statements after it
-	if (strncasecmp(dig, "SELECT pg_backend_pid()", 23) == 0 && digest_holds_more_stmts(dig) == false) {
+	// intercept pg_backend_pid query, only as a statement alone: answering it would drop the statements after it.
+	// The digest of a query longer than query_digests_max_query_length is cut and can hide them: that query goes
+	// to the backend. A forwarded query gets the backend connection's own PID, not this session's ID.
+	if (strncasecmp(dig, "SELECT pg_backend_pid()", 23) == 0 &&
+		CurrentQuery.QueryLength <= pgsql_thread___query_digests_max_query_length && digest_holds_more_stmts(dig) == false) {
 		// Handle SELECT pg_backend_pid() command internally
 		client_myds->DSS = STATE_QUERY_SENT_NET;
 
@@ -10739,6 +10742,7 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	// A DateStyle with only a format or an order keeps the other part from the DateStyle the statements before it
 	// leave, so the check follows them; the session's own value is restored on return.
 	struct Restore { PgSQL_DateStyle_t& to; const PgSQL_DateStyle_t v; ~Restore() { to = v; } } restore { current_datestyle, current_datestyle };
+	bool after_txn = false;  // a transaction statement can undo a DateStyle set before it, in or before the query
 	m.stmts.reserve(parts.size());
 	for (const std::string_view& part : parts) {
 		PgSQL_Multi_Stmt st;
@@ -10756,9 +10760,10 @@ const char* PgSQL_Session::classify_multi_stmts() {
 			pgsql_is_pool_cleanup(text)) {
 			st.kind = PgSQL_Multi_Stmt::CLEANUP;
 		} else if (set) {
-			st.kind = classify_multi_set(text, st.idx, st.value, st.datestyle_default);
+			st.kind = classify_multi_set(text, st.idx, st.value, st.datestyle_default, after_txn);
 		} else if (multi_stmt_txn_keyword(word)) {
 			st.kind = PgSQL_Multi_Stmt::TXN;
+			after_txn = true;
 		} else if (multi_stmt_word_is(word, "COPY")) {
 			copy = true;
 		}
@@ -10789,7 +10794,7 @@ const char* PgSQL_Session::classify_multi_stmts() {
 
 // Read the way handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command() reads a SET alone.
 PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& idx, std::string& value,
-	bool& datestyle_default) {
+	bool& datestyle_default, bool after_txn) {
 	// SET [LOCAL|SESSION] TRANSACTION only changes the transaction already open.
 	if (PgSQL_Variables::is_set_transaction_stmt(text)) return PgSQL_Multi_Stmt::OTHER;
 	char* dig = pgsql_query_full_digest(text);
@@ -10824,6 +10829,12 @@ PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& 
 		PgSQL_Set_Stmt_Parser::unquote_if_quoted(value);
 	}
 	datestyle_default = idx == PGSQL_DATESTYLE && PgSQL_DateStyle_Util::holds_default(value);
+	// A DateStyle with only a format or an order takes the other part from the DateStyle in effect. After a
+	// transaction statement that may be one it undid, which the check cannot know: the backend decides (locks).
+	if (idx == PGSQL_DATESTYLE && after_txn) {
+		const PgSQL_DateStyle_t ds = PgSQL_DateStyle_Util::parse_datestyle(value);
+		if (ds.format == DATESTYLE_FORMAT_NONE || ds.order == DATESTYLE_ORDER_NONE) return PgSQL_Multi_Stmt::LOCK;
+	}
 	switch (check_tracked_value(idx, value)) {
 	case PgSQL_Apply_Result::APPLIED:
 		return PgSQL_Multi_Stmt::SET;
