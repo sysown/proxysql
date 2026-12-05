@@ -413,7 +413,16 @@ endif
 # submake.  Keep that rebuild in the same DEBUG configuration detected above:
 # MySQL_Data_Stream embeds MySQL_Protocol, whose DEBUG-only members affect the
 # public class layout used by both the archive and these test translation units.
-LIB_OPTZ_ARG :=
+#
+# A release tree must be refreshed with the release flags too. Passing no OPTZ
+# changes lib/obj/.build_flags, so lib/ recompiled every object without any -O
+# level and the $(PROXYSQL_BINARY) rule relinked src/proxysql against that
+# archive: building the unit tests after `make` silently replaced the release
+# binary with an unoptimised one. The value must equal the top-level
+# build_lib_default / build_src_default OPTZ, "${O2} -ggdb" with
+# O2 := -O2 -fno-omit-frame-pointer, so the flag stamp matches and nothing is
+# rebuilt.
+LIB_OPTZ_ARG := OPTZ="-O2 -fno-omit-frame-pointer -ggdb"
 ifneq ($(PSQLDEBUG),)
 	LIB_OPTZ_ARG := OPTZ="-O0 -ggdb -DDEBUG"
 endif
@@ -727,6 +736,7 @@ UNIT_TESTS += \
 	pgsql_response_framer_unit-t pgsql_start_client_tls_unit-t
 UNIT_TESTS += caching_sha2_rsa_unit-t hostgroup_pool_stats_unit-t mysql_server_version_by_interface_unit-t
 UNIT_TESTS += digest_memory_size_unit-t
+UNIT_TESTS += mysql_query_attributes_unit-t
 endif
 
 ifeq ($(PROXYSQLED25519),1)

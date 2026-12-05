@@ -39,6 +39,7 @@ using json = nlohmann::json;
 #include "MySQL_Variables.h"
 #include "ProxySQL_Cluster.hpp"
 #include "MySQL_Query_Cache.h"
+#include "MySQL_Query_Attributes.h"
 #include "ProxySQL_PluginManager.h"
 #ifdef PROXYSQLFFTO
 #include "MySQLFFTO.hpp"
@@ -52,9 +53,9 @@ using json = nlohmann::json;
 
 #define SELECT_VERSION_COMMENT "select @@version_comment limit 1"
 #define SELECT_VERSION_COMMENT_LEN 32
-//#define SELECT_DB_USER "select DATABASE(), USER() limit 1"
+#define SELECT_DB_USER "select DATABASE(), USER() limit 1"
 #define SELECT_DB_USER_LEN 33
-//#define SELECT_CHARSET_STATUS "select @@character_set_client, @@character_set_connection, @@character_set_server, @@character_set_database limit 1"
+#define SELECT_CHARSET_STATUS "select @@character_set_client, @@character_set_connection, @@character_set_server, @@character_set_database limit 1"
 #define SELECT_CHARSET_STATUS_LEN 115
 #define PROXYSQL_VERSION_COMMENT "\x01\x00\x00\x01\x01\x27\x00\x00\x02\x03\x64\x65\x66\x00\x00\x00\x11\x40\x40\x76\x65\x72\x73\x69\x6f\x6e\x5f\x63\x6f\x6d\x6d\x65\x6e\x74\x00\x0c\x21\x00\x18\x00\x00\x00\xfd\x00\x00\x1f\x00\x00\x05\x00\x00\x03\xfe\x00\x00\x02\x00\x0b\x00\x00\x04\x0a(ProxySQL)\x05\x00\x00\x05\xfe\x00\x00\x02\x00"
 #define PROXYSQL_VERSION_COMMENT_LEN 81
@@ -1634,6 +1635,9 @@ bool MySQL_Session::handler_CommitRollback(PtrSize_t *pkt) {
 		return false;
 	} else {
 		// there is no active transaction, we will just reply OK
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		client_myds->DSS=STATE_QUERY_SENT_NET;
 		uint16_t setStatus = 0;
 		if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
@@ -1757,6 +1761,12 @@ bool MySQL_Session::handler_SetAutocommit(PtrSize_t *pkt) {
 				}
 			}
 			if (fd >= 0) { // we can set autocommit
+#ifdef PROXYSQL31
+				if (reject_query_attributes_for_local_query(pkt)) {
+					free(_new_pkt.ptr);
+					return true;
+				}
+#endif
 				autocommit_handled=true;
 #ifdef DEBUG
 			proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 5, "Setting autocommit to = %d\n", fd);
@@ -1944,11 +1954,23 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 		||
 		(pkt->size == (SELECT_CHARSET_STATUS_LEN+5))
 	) {
+#ifdef PROXYSQL31
+		if (!query_attrs.empty()) {
+			const char* sql = static_cast<const char*>(pkt->ptr) + 5;
+			if ((pkt->size == SELECT_DB_USER_LEN + 5 && strncasecmp(sql, SELECT_DB_USER, SELECT_DB_USER_LEN) == 0) ||
+				(pkt->size == SELECT_CHARSET_STATUS_LEN + 5 && strncasecmp(sql, SELECT_CHARSET_STATUS, SELECT_CHARSET_STATUS_LEN) == 0)) {
+				return reject_query_attributes_for_local_query(pkt);
+			}
+		}
+#endif
 		if (handler_special_queries_STATUS(pkt) == true) {
 			return true;
 		}
 	}
 	if (pkt->size>(5+18) && strncasecmp((char *)"PROXYSQL INTERNAL ",(char *)pkt->ptr+5,18)==0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		return_proxysql_internal(pkt);
 		return true;
 	}
@@ -1963,6 +1985,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 
 	//handle 2564
 	if (pkt->size==SELECT_VERSION_COMMENT_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncmp((char *)SELECT_VERSION_COMMENT,(char *)pkt->ptr+5,pkt->size-5)==0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		// FIXME: this doesn't return AUTOCOMMIT or IN_TRANS
 		PtrSize_t pkt_2;
 		if (deprecate_eof_active) {
@@ -1984,6 +2009,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 		return true;
 	}
 	if (pkt->size==strlen((char *)"select USER()")+5 && strncmp((char *)"select USER()",(char *)pkt->ptr+5,pkt->size-5)==0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		// FIXME: this doesn't return AUTOCOMMIT or IN_TRANS
 		char *query1=(char *)"SELECT \"%s\" AS 'USER()'";
 		char *query2=(char *)malloc(strlen(query1)+strlen(client_myds->myconn->userinfo->username)+10);
@@ -2004,6 +2032,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	}
 	// MySQL client check command for dollars quote support, starting at version '8.1.0'. See #4300.
 	if ((pkt->size == strlen("SELECT $$") + 5) && strncasecmp("SELECT $$", (char*)pkt->ptr + 5, pkt->size - 5) == 0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		const char* server_version = mysql_thread___server_version;
 #ifdef PROXYSQL31
 		if (!client_myds->frontend_server_version().empty()) {
@@ -2158,6 +2189,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 		}
 		free(unstripped);
 		if (c) {
+#ifdef PROXYSQL31
+			if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 			client_myds->DSS=STATE_QUERY_SENT_NET;
 			client_myds->myconn->set_charset(c->nr, NAMES);
 			unsigned int nTrx=NumActiveTransactions();
@@ -2179,6 +2213,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	// resulting in an empty response being sent to the client.
 	if ((pkt->size == 18) && (strncasecmp((char*)"SHOW WARNINGS", (char*)pkt->ptr + 5, 13) == 0) &&
 		CurrentQuery.QueryParserArgs.digest_text == nullptr) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		SQLite3_result* resultset = new SQLite3_result(3);
 		resultset->add_column_definition(SQLITE_TEXT, "Level");
 		resultset->add_column_definition(SQLITE_TEXT, "Code");
@@ -2198,6 +2235,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	// resulting in zero warning count sent to the client.
 	if ((pkt->size == 27) && (strncasecmp((char*)"SHOW COUNT(*) WARNINGS", (char*)pkt->ptr + 5, 22) == 0) &&
 		CurrentQuery.QueryParserArgs.digest_text == nullptr) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		SQLite3_result* resultset = new SQLite3_result(1);
 		resultset->add_column_definition(SQLITE_TEXT, "@@session.warning_count");
 		char* pta[1];
@@ -2216,6 +2256,9 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 
 	// Handle SHOW STATUS LIKE 'Ssl_version%'
 	if ((pkt->size >= SHOW_STATUS_LIKE_SSL_VERSION_LEN + 5) && (strncasecmp(SHOW_STATUS_LIKE_SSL_VERSION, (char*)pkt->ptr + 5, SHOW_STATUS_LIKE_SSL_VERSION_LEN) == 0)) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		SQLite3_result* resultset = new SQLite3_result(2);
 		resultset->add_column_definition(SQLITE_TEXT, "Variable_name");
 		resultset->add_column_definition(SQLITE_TEXT, "Value");
@@ -2327,6 +2370,9 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		newsess->mirrorPkt.size=pkt.size;
 		newsess->mirrorPkt.ptr=l_alloc(newsess->mirrorPkt.size);
 		memcpy(newsess->mirrorPkt.ptr,pkt.ptr,pkt.size);
+#ifdef PROXYSQL31
+		newsess->query_attrs = query_attrs; // the mirrored query runs with the same attributes (#6762)
+#endif
 
 		if (thread->mirror_queue_mysql_sessions->len==0) {
 			// there are no sessions in the queue, we try to execute immediately
@@ -5224,6 +5270,22 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 // enum_mysql_command = _MYSQL_COM_STMT_EXECUTE
 //
 // all break were replaced with a return
+#ifdef PROXYSQL31
+/**
+ * @brief Updates the MySQL header of a command packet that was shrunk in place.
+ * A command reassembled from several protocol packets keeps the 0xFFFFFF it started with.
+ */
+static void mysql_pkt_update_payload_length(PtrSize_t& pkt) {
+	const size_t payload = pkt.size - sizeof(mysql_hdr);
+	if (payload < 0xFFFFFF) {
+		mysql_hdr hdr;
+		memcpy(&hdr, pkt.ptr, sizeof(mysql_hdr));
+		hdr.pkt_length = payload;
+		memcpy(pkt.ptr, &hdr, sizeof(mysql_hdr));
+	}
+}
+#endif // PROXYSQL31
+
 void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_EXECUTE(PtrSize_t& pkt) {
 #ifdef PROXYSQL31
 	CurrentQuery.stmt_cache_valid = false;
@@ -5302,17 +5364,39 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				(begint.tv_sec*1000000000+begint.tv_nsec);
 		}
 		assert(qpo);	// GloMyQPro->process_mysql_query() should always return a qpo
-		auto reject_execute = [&](const char *message) {
+		auto reject_execute = [&](const char *message, unsigned int code = 1210) {
 			client_myds->setDSS_STATE_QUERY_SENT_NET();
-			client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, 1, 1210, (char *)"HY000", message, true);
+			client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, 1, code, (char *)"HY000", message, true);
 			status = PROCESSING_STMT_EXECUTE;
-			LogQuery(NULL, 1210, message);
-			RequestEnd(NULL, 1210, message);
+			LogQuery(NULL, code, message);
+			RequestEnd(NULL, code, message);
 			// No decoded metadata owns this packet yet. Keep it alive through
 			// logging, and consume LongData even for a rejected execution.
 			SLDH->reset(client_stmt_id);
 			l_free(pkt.size, pkt.ptr);
 		};
+#ifdef PROXYSQL31
+		// A client that negotiated CLIENT_QUERY_ATTRIBUTES sends a parameter count, and a name
+		// after each parameter type (#6762). The packet is rewritten in place to the layout used
+		// without the capability, so everything below is unchanged. Query attributes on a
+		// prepared statement (more parameters than the statement has) are not supported: they
+		// are refused rather than dropped.
+		if (client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES) {
+			size_t new_size = pkt.size;
+			const mysql_stmt_execute_attrs_rc qa_rc = mysql_stmt_execute_to_legacy_layout(
+				static_cast<unsigned char*>(pkt.ptr), &new_size, stmt_info->num_params);
+			if (qa_rc == mysql_stmt_execute_attrs_rc::HAS_ATTRIBUTES) {
+				reject_execute("ProxySQL Error: query attributes are not supported with prepared statements",
+					ER_PROXYSQL_QUERY_ATTRIBUTES_STMT);
+				return;
+			} else if (qa_rc == mysql_stmt_execute_attrs_rc::MALFORMED) {
+				reject_execute("Malformed COM_STMT_EXECUTE");
+				return;
+			}
+			pkt.size = new_size;
+			mysql_pkt_update_payload_length(pkt);
+		}
+#endif // PROXYSQL31
 		const unsigned char *execute_bytes = (const unsigned char *)pkt.ptr;
 		const unsigned char *effective_types = nullptr;
 		// Only locate the raw type block. NULL bits, lengths and parameter values
@@ -5872,6 +5956,75 @@ void MySQL_Session::GPFC_DetectedMultiPacket_SetDDS() {
 	}
 }
 
+#ifdef PROXYSQL31
+bool MySQL_Session::GPFC_QueryAttributes(PtrSize_t& pkt, uint8_t last_packet_id) {
+	unsigned char* payload = static_cast<unsigned char*>(pkt.ptr) + sizeof(mysql_hdr) + 1;
+	const size_t payload_len = pkt.size - sizeof(mysql_hdr) - 1;
+	uint64_t count = 0;
+	size_t block_len = 0;
+	if (mysql_query_attributes_parse(payload, payload_len, &count, &block_len) == false) {
+		// Same disposition as a malformed COM_STMT_EXECUTE: an error, and the connection stays
+		// usable. Nothing was sent to a backend. MySQL reports the same error.
+		proxy_warning("Malformed query attributes in a COM_QUERY from client %s:%d\n",
+			(client_myds->addr.addr ? client_myds->addr.addr : "unknown"), client_myds->addr.port);
+		l_free(pkt.size, pkt.ptr);
+		client_myds->setDSS_STATE_QUERY_SENT_NET();
+		client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, last_packet_id + 1,
+			ER_MALFORMED_PACKET, "HY000", "Malformed communication packet", true);
+		client_myds->DSS = STATE_SLEEP;
+		status = WAITING_CLIENT_DATA;
+		return false;
+	}
+	if (count > 0) {
+		// Kept byte for byte: order, names, types, NULLs and values reach the backend unchanged.
+		query_attrs.assign(reinterpret_cast<const char*>(payload), block_len);
+	}
+	// From here on the packet is an ordinary COM_QUERY: command byte, then the SQL text. Every
+	// reader of the SQL (special queries, query rules, digests, rewrites, logging) is unchanged.
+	memmove(payload, payload + block_len, payload_len - block_len);
+	pkt.size -= block_len;
+	mysql_pkt_update_payload_length(pkt);
+	return true;
+}
+
+bool MySQL_Session::GPFC_QueryAttributes_Restore(PtrSize_t& pkt) {
+	if ((client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES) == 0) {
+		return true; // nothing was removed
+	}
+	// The parameter header is mandatory once the capability is negotiated: a query without
+	// attributes carries a count of 0 and a parameter set count of 1.
+	static const char no_params[] = { 0x00, 0x01 };
+	const char* block = query_attrs.empty() ? no_params : query_attrs.data();
+	const size_t block_len = query_attrs.empty() ? sizeof(no_params) : query_attrs.size();
+	constexpr size_t cmd_end = sizeof(mysql_hdr) + 1;
+	if (pkt.size < cmd_end || block_len > std::numeric_limits<unsigned int>::max() - pkt.size) {
+		return false;
+	}
+	PtrSize_t restored {};
+	restored.size = pkt.size + block_len;
+	restored.ptr = l_alloc(restored.size);
+	unsigned char* out = static_cast<unsigned char*>(restored.ptr);
+	const unsigned char* in = static_cast<const unsigned char*>(pkt.ptr);
+	memcpy(out, in, cmd_end);
+	memcpy(out + cmd_end, block, block_len);
+	memcpy(out + cmd_end + block_len, in + cmd_end, pkt.size - cmd_end);
+	l_free(pkt.size, pkt.ptr);
+	pkt = restored;
+	mysql_pkt_update_payload_length(pkt);
+	query_attrs.clear();
+	return true;
+}
+
+bool MySQL_Session::query_attributes_for_backend(const char* query_ptr, const char** attrs, size_t* len) const {
+	if (query_attrs.empty() || status != PROCESSING_QUERY) return false;
+	if (mybe == NULL || mybe->server_myds == NULL) return false;
+	if (query_ptr == NULL || query_ptr != mybe->server_myds->mysql_real_query.QueryPtr) return false;
+	*attrs = query_attrs.data();
+	*len = query_attrs.size();
+	return true;
+}
+#endif // PROXYSQL31
+
 int MySQL_Session::GPFC_WaitingClientData_FastForwardSession(PtrSize_t& pkt) {
 	int handler_ret = 0;
 	// If this is a 'fast_forward' session that hasn't yet received a backend connection, we don't
@@ -6206,6 +6359,16 @@ int MySQL_Session::GPFC_QueryRule_SwitchToFastForward(PtrSize_t& pkt) {
 		return reject_transition(message);
 	}
 
+#ifdef PROXYSQL31
+	// Query attributes (#6762). From here on the session relays packets unchanged, to a backend
+	// connection that negotiates CLIENT_QUERY_ATTRIBUTES exactly as the client did. This query was
+	// split when it was received: it must reach that backend in the client's layout again, with
+	// its parameter header, like every query that follows it.
+	if (!GPFC_QueryAttributes_Restore(pkt)) {
+		char message[] = "Unable to reconstruct COM_QUERY for fast-forward";
+		return reject_transition(message);
+	}
+#endif // PROXYSQL31
 	PtrSize_t reconstructed {};
 	if (!reconstruct_fast_forward_query(pkt, reconstructed)) {
 		char message[] = "Unable to reconstruct COM_QUERY for fast-forward";
@@ -6251,6 +6414,12 @@ bool MySQL_Session::GPFC_QueryUSE(PtrSize_t& pkt, int& handler_ret) {
 		}
 
 		if (use_db_query) {
+#ifdef PROXYSQL31
+			if (reject_query_attributes_for_local_query(&pkt)) {
+				if (mirror) handler_ret = -1;
+				return true;
+			}
+#endif
 			handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_QUERY_USE_DB(&pkt);
 
 			if (mirror == false) {
@@ -6300,6 +6469,12 @@ __get_pkts_from_client:
 			client_myds->PSarrayIN->remove_index(0,&pkt);
 		}
 
+#ifdef PROXYSQL31
+		// Reassembly retains the first packet's header, and the stream may already
+		// have queued another command. Read the current physical packet's sequence.
+		const uint8_t last_packet_id = pkt.size >= sizeof(mysql_hdr)
+			? static_cast<const mysql_hdr*>(pkt.ptr)->pkt_id : 0;
+#endif
 		switch (status) {
 			case WAITING_CLIENT_DATA:
 				if (pkt.size==(0xFFFFFF+sizeof(mysql_hdr))) { // we are handling a multi-packet
@@ -6362,6 +6537,22 @@ __get_pkts_from_client:
 						}
 						c=*((unsigned char *)pkt.ptr+sizeof(mysql_hdr));
 
+#ifdef PROXYSQL31
+						// Query attributes (#6762). A mirror session got its copy from the session
+						// it mirrors, and receives a packet that was already split.
+						if (mirror == false) {
+							if (unlikely(query_attrs.empty() == false)) {
+								query_attrs.clear(); // they belong to the previous command
+							}
+							query_attrs_fresh_conn_tried = false;
+							if (c == _MYSQL_COM_QUERY
+								&& (client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
+								if (GPFC_QueryAttributes(pkt, last_packet_id) == false) {
+									break; // malformed: the error was sent, the command is not processed
+								}
+							}
+						}
+#endif // PROXYSQL31
 
 						/*if (client_myds != NULL && client_myds->is_postgres == true) {
 							if (session_type == PROXYSQL_SESSION_ADMIN || session_type == PROXYSQL_SESSION_STATS) {
@@ -6462,6 +6653,14 @@ __get_pkts_from_client:
 									// ProxySQL_Plugin.h "STATUS (chassis ABI 2 —
 									// initial baseline)".
 									assert(qpo);	// GloMyQPro->process_mysql_query() should always return a qpo
+#ifdef PROXYSQL31
+									// The result of a query can depend on its attributes, and the cache
+									// key is the SQL text only: such a query is neither served from the
+									// result cache nor stored in it (#6762).
+									if (unlikely(query_attrs.empty() == false)) {
+										qpo->cache_ttl = 0;
+									}
+#endif // PROXYSQL31
 
 									{
 										bool need_break = GPFC_QueryUSE(pkt, handler_ret);
@@ -7580,6 +7779,51 @@ handler_again:
 				if (myds->mypolls==NULL) {
 					thread->mypolls.add(POLLIN|POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 				}
+#ifdef PROXYSQL31
+				// Query attributes (#6762): the query can only be sent to a backend connection that
+				// negotiated CLIENT_QUERY_ATTRIBUTES. Otherwise it is refused: sending the SQL alone
+				// would run it with different semantics. Checked on the connection actually in use,
+				// for every send, so pooled connections and retries are covered. Checked before the
+				// connection is synchronized with the session: a connection given back to the pool
+				// must not carry state applied for this client, such as a pending SET TRANSACTION
+				// characteristic, which ProxySQL stops tracking once it is sent.
+				if (unlikely(query_attrs.empty() == false) && status == PROCESSING_QUERY
+					&& myconn->async_state_machine == ASYNC_IDLE
+					&& myconn->query_attributes_negotiated() == false) {
+					// The pool may still hold connections created while
+					// mysql-enable_server_query_attributes was off. If this one carries no session
+					// state, give it back and ask for a fresh connection, once: it negotiates the
+					// capability if the server supports it. A connection bound to this session
+					// (transaction, multiplexing disabled) cannot be swapped.
+					if (query_attrs_fresh_conn_tried == false && mysql_thread___enable_server_query_attributes
+						&& myconn->reusable == true && myconn->IsActiveTransaction() == false
+						&& myconn->MultiplexDisabled() == false) {
+						// Not qpo->create_new_conn: that also drops the GTID causal-read constraint
+						// of the query. get_connection() reads this flag instead.
+						query_attrs_fresh_conn_tried = true;
+						myds->DSS = STATE_NOT_INITIALIZED;
+						myds->return_MySQL_Connection_To_Pool();
+						goto handler_again;
+					}
+					char buf[160];
+					snprintf(buf, sizeof(buf),
+						"ProxySQL Error: the query carries query attributes, but the backend connection in"
+						" hostgroup %d does not support them", current_hostgroup);
+					proxy_warning("Query with query attributes refused: the backend connection to %s:%d (hostgroup %d)"
+						" did not negotiate CLIENT_QUERY_ATTRIBUTES. See mysql-enable_server_query_attributes\n",
+						myconn->parent->address, myconn->parent->port, current_hostgroup);
+					client_myds->setDSS_STATE_QUERY_SENT_NET();
+					client_myds->myprot.generate_pkt_ERR(true, NULL, NULL, client_myds->pkt_sid + 1,
+						ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, (char *)"HY000", buf, true);
+					MyHGM->add_mysql_errors(current_hostgroup, myconn->parent->address, myconn->parent->port,
+						client_myds->myconn->userinfo->username,
+						(client_myds->addr.addr ? client_myds->addr.addr : (char *)"unknown"),
+						client_myds->myconn->userinfo->schemaname, ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, buf);
+					RequestEnd(myds, ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND, buf);
+					finishQuery(myds, myconn, false);
+					break;
+				}
+#endif // PROXYSQL31
 				if (default_hostgroup>=0) {
 					if (handler_again___verify_backend_user_schema()) {
 						goto handler_again;
@@ -7874,11 +8118,12 @@ handler_again:
 						}
 					} else {
 						switch (rc) {
-							// rc==1 , query is still running
+							// rc==1 or rc==3, a result is still running
 							// start sending to frontend if mysql_thread___threshold_resultset_size is reached
 							case 1:
+							case 3:
 								if (myconn->MyRS && myconn->MyRS->result && myconn->MyRS->resultset_size > (unsigned int) mysql_thread___threshold_resultset_size) {
-									myconn->MyRS->get_resultset(client_myds->PSarrayOUT);
+									myconn->MyRS->stream_resultset(client_myds->PSarrayOUT, CurrentQuery.stmt_info);
 								}
 								break;
 							// rc==2 : a multi-resultset (or multi statement) was detected, and the current statement is completed
@@ -7899,13 +8144,6 @@ handler_again:
 										myconn->MyRS=NULL;
 									}
 									NEXT_IMMEDIATE(status); // PROCESSING_QUERY or PROCESSING_STMT_EXECUTE
-								break;
-							// rc==3 , a multi statement query is still running
-							// start sending to frontend if mysql_thread___threshold_resultset_size is reached
-							case 3:
-								if (myconn->MyRS && myconn->MyRS->result && myconn->MyRS->resultset_size > (unsigned int) mysql_thread___threshold_resultset_size) {
-									myconn->MyRS->get_resultset(client_myds->PSarrayOUT);
-								}
 								break;
 							default:
 								break;
@@ -8868,6 +9106,25 @@ void MySQL_Session::RequestEnd_and_free_pkt(PtrSize_t *pkt, const unsigned int m
 	}
 }
 
+#ifdef PROXYSQL31
+bool MySQL_Session::reject_query_attributes_for_local_query(PtrSize_t* pkt) {
+	if (query_attrs.empty()) return false;
+	if (mirror) {
+		query_attrs.clear();
+		client_myds->DSS = STATE_SLEEP;
+		status = WAITING_CLIENT_DATA;
+		l_free(pkt->size, pkt->ptr);
+		return true;
+	}
+	const char* message = "Query attributes are not supported for commands ProxySQL handles locally";
+	client_myds->setDSS_STATE_QUERY_SENT_NET();
+	client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, client_myds->pkt_sid + 1,
+		ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL, "HY000", message, true);
+	RequestEnd_and_free_pkt(pkt, ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL, message);
+	return true;
+}
+#endif // PROXYSQL31
+
 /**
  * @brief Handle the generation and sending of an OK message packet in response to a successful query execution.
  *
@@ -8958,13 +9215,33 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		handler_WCD_SS_MCQ_qpo_QueryRewrite(pkt);
 	}
 
-	if (pkt->size > (unsigned int) mysql_thread___max_allowed_packet) {
+	size_t command_size = pkt->size;
+#ifdef PROXYSQL31
+	// The attributes were split from a COM_QUERY and go to the backend with it (#6762):
+	// mysql-max_allowed_packet applies to the two together, as the client sent them.
+	// This function also sizes COM_STMT_PREPARE and COM_STMT_EXECUTE. Those commands
+	// do not carry the two-byte parameter header, so counting it here rejected a
+	// prepared statement within two bytes of the limit.
+	if (command_type == _MYSQL_COM_QUERY) {
+		command_size += query_attrs.size();
+		if (query_attrs.empty() && (client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
+			command_size += 2; // parameter header of a query without attributes: count 0, set count 1
+		}
+	}
+#endif // PROXYSQL31
+	if (command_size > (unsigned int) mysql_thread___max_allowed_packet) {
 		handler_WCD_SS_MCQ_qpo_LargePacket(pkt);
 		reset_warning_hostgroup_flag_and_release_connection();
 		return true;
 	}
 
 	if (qpo->OK_msg) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) {
+			reset_warning_hostgroup_flag_and_release_connection();
+			return true;
+		}
+#endif
 		handler_WCD_SS_MCQ_qpo_OK_msg(pkt);
 		reset_warning_hostgroup_flag_and_release_connection();
 		return true;
@@ -8994,6 +9271,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					current_hostgroup = warning_in_hg;
 					return false;
 				} else {
+#ifdef PROXYSQL31
+					if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "No warnings were detected in the previous query. Sending an empty response.\n");
 					std::unique_ptr<SQLite3_result> resultset(new SQLite3_result(3));
 					resultset->add_column_definition(SQLITE_TEXT, "Level");
@@ -9011,6 +9291,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			}
 
 			if ((dig_len == 22) && (strncasecmp(dig_text, "SHOW COUNT(*) WARNINGS", 22) == 0)) {
+#ifdef PROXYSQL31
+				if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Intercepted '%s'\n", dig_text);
 				std::string warning_count = "0";
 				if (warning_in_hg > -1) {
@@ -9127,6 +9410,7 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				if (mysql_user_variable_set_uses_qpo_epilogue(
 					analysis.status, apply_result)) {
 #ifdef PROXYSQL31
+					if (reject_query_attributes_for_local_query(pkt)) return true;
 					local_variable_set = std::move(analysis);
 #else
 					pending_user_variable_set = std::move(analysis);
@@ -9301,6 +9585,11 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				} else {
 					assert(0);
 				}
+#ifdef PROXYSQL31
+				// Tracked assignments are applied to the frontend, then replayed as needed.
+				// Reject before any of the setters below can change session state.
+				if (!set.empty() && reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 				// Flag to be set if any variable within the 'SET' statement fails to be tracked,
 				// due to being unknown or because it's an user defined variable.
 				bool failed_to_parse_var = false;
@@ -9824,6 +10113,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					string s1;
 					rc=RE2::FullMatch(nq1, re_issue_1373_sql_mode, &s1);
 					if (rc) {
+#ifdef PROXYSQL31
+						if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 						uint32_t sql_mode_int=SpookyHash::Hash32(s1.c_str(),s1.length(),10);
 						if (mysql_variables.client_get_hash(this, SQL_SQL_MODE) != sql_mode_int) {
 							if (!mysql_variables.client_set_value(this, SQL_SQL_MODE, s1.c_str()))
@@ -9879,6 +10171,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 
 				if (exit_after_SetParse) {
 					if (command_type == _MYSQL_COM_QUERY) {
+#ifdef PROXYSQL31
+						if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 						client_myds->DSS=STATE_QUERY_SENT_NET;
 						uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
 						if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
@@ -9898,6 +10193,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					return false;
 				}
 
+#ifdef PROXYSQL31
+				if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 				// Reject locally before changing either next-transaction characteristic (#6612).
 				if (set.begin()->first[0] == ':' && nTrx != 0 && command_type == _MYSQL_COM_QUERY &&
 					prepare_stmt_type == ps_type_not_set) {
@@ -9995,6 +10293,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					free(errmsg);
 					return true;
 				} else {
+#ifdef PROXYSQL31
+					if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 8, "Changing connection charset to %d\n", c->nr);
 					client_myds->myconn->set_charset(c->nr, CHARSET);
 				}
@@ -10024,6 +10325,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	// handle case #1797
 	// handle case #2564
        if (pkt->size==SELECT_CONNECTION_ID_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_CONNECTION_ID,(char *)pkt->ptr+5,pkt->size-5)==0) {
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		char buf[32];
 		char buf2[32];
 		snprintf(buf, sizeof(buf), "%u", thread_session_id);
@@ -10102,6 +10406,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
                 ||
                 (pkt->size==SELECT_VARIABLE_IDENTITY_LIMIT1_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_VARIABLE_IDENTITY_LIMIT1,(char *)pkt->ptr+5,pkt->size-5)==0)
 			) {
+#ifdef PROXYSQL31
+				if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 				char buf[32];
 				snprintf(buf, sizeof(buf), "%llu", last_insert_id);
 				char buf2[32];
@@ -10201,6 +10508,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			version_to_return = internal_server_version;
 		}
 
+#ifdef PROXYSQL31
+		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 		// Generate response packet with version_to_return
 		char buf2[32];
 		int l0=0;
@@ -10618,12 +10928,22 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
         // as an unconstrained established-connection checkout.
         if (acquire_mode == Pool_Acquire_Mode::EstablishedOnly &&
             (backend_auth_type != MySQLBackendAuthType::PASSWORD || force_fresh_iam_connection ||
-             session_fast_forward || qpo->create_new_conn || qpo->min_gtid ||
+             session_fast_forward || qpo->create_new_conn || query_attrs_fresh_conn_tried || qpo->min_gtid ||
              qpo->gtid_from_hostgroup >= 0 || qpo->max_lag_ms >= 0)) {
             established_checkout_unavailable = true;
             return;
         }
 #endif
+
+#ifdef PROXYSQL31
+		// Query attributes (#6762): the pooled connection given to this query had not negotiated
+		// CLIENT_QUERY_ATTRIBUTES, so a new one is wanted. Unlike a 'create_new_conn' rule, the
+		// routing constraints of the query (min_gtid, gtid_from_hostgroup, max_lag_ms) still
+		// select the server it is opened on.
+		const bool fresh_conn_for_query_attrs = query_attrs_fresh_conn_tried;
+#else
+		constexpr bool fresh_conn_for_query_attrs = false;
+#endif // PROXYSQL31
 
 		MySQL_Connection *mc=NULL;
 		MySQL_Backend * _gtid_from_backend = NULL;
@@ -10721,7 +11041,10 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				}
 			}
 
-			if (gtid_uuid != NULL) {
+			if (fresh_conn_for_query_attrs) {
+				// no connection from the thread's cache: the constraints computed above are
+				// applied by the hostgroup manager, which opens the new connection
+			} else if (gtid_uuid != NULL) {
 #ifndef STRESSTEST_POOL
 				mc=thread->get_MyConn_local(mybe->hostgroup_id, this, uuid, trxid, -1, backend_auth_type);
 #endif // STRESSTEST_POOL
@@ -10766,12 +11089,14 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				// IAM checkouts may require asynchronous token acquisition or a fresh
 				// connection, so retain their separate waiter FIFO classification.
 				last_pool_ff = (session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+					fresh_conn_for_query_attrs ||
 					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
 				last_pool_gtid = true;
 				last_pool_max_lag_ms = -1;
 #endif // PROXYSQL31
 				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
-					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection),
+					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+						fresh_conn_for_query_attrs),
 					uuid, trxid, -1, backend_auth_type
 #ifdef PROXYSQL31
                     , acquire_mode
@@ -10780,12 +11105,14 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 			} else {
 #ifdef PROXYSQL31
 				last_pool_ff = (session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+					fresh_conn_for_query_attrs ||
 					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
 				last_pool_gtid = false;
 				last_pool_max_lag_ms = gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms;
 #endif // PROXYSQL31
 				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
-					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection),
+					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+						fresh_conn_for_query_attrs),
 					NULL, 0, gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms, backend_auth_type
 #ifdef PROXYSQL31
                     , acquire_mode
@@ -11290,6 +11617,8 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 
 #ifdef PROXYSQL31
 	hostgroup_pool_wait.finish(thread ? thread->curtime : monotonic_time());
+	query_attrs.clear(); // query attributes belong to the command that just ended (#6762)
+	query_attrs_fresh_conn_tried = false;
 #endif
 	// check if multiplexing needs to be disabled
 	char *qdt = NULL;
@@ -11551,6 +11880,9 @@ bool MySQL_Session::handle_command_query_kill(PtrSize_t *pkt) {
 								}
 							}
 							if (tki >= 0) {
+#ifdef PROXYSQL31
+								if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
 								proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 2, "Killing %s %d\n", (tki == 0 ? "CONNECTION" : "QUERY") , id);
 								GloMTH->kill_connection_or_query( id, (tki == 0 ? false : true ),  mc->userinfo->username);
 								client_myds->DSS=STATE_QUERY_SENT_NET;

@@ -18,20 +18,18 @@
  *   - a result set larger than mysql-threshold_resultset_size between two small ones.
  *   It checks every result (column name and type, first value, row count), the
  *   final OK or the error, that the connection then serves text and prepared
- *   queries, and, when the backend is reachable directly, that the backend
+ *   queries, and, when a writable backend is reachable directly, that the backend
  *   returns the same, also for a CALL executed with CURSOR_TYPE_READ_ONLY.
  *
  *   It also checks that an execute following a multi-result execute on the same
  *   session updates the statement's metadata again (num_columns after an ALTER).
  *
- *   OUT parameters: backend connections do not request CLIENT_PS_MULTI_RESULTS,
- *   so the backend does not send the OUT parameter result set (flagged
- *   SERVER_PS_OUT_PARAMS) and the client receives only the final OK. This is
- *   unchanged here; the test checks that such a CALL completes and that the
- *   connection keeps working.
+ *   OUT parameters: the OUT parameter result set (flagged SERVER_PS_OUT_PARAMS)
+ *   is returned before the final OK, as by the backend directly (#6758, covered
+ *   in detail by reg_test_6758_stmt_call_out_params-t).
  *
- *   Creates the backend database reg_stmt_call (holding the procedures) and
- *   drops it at the end.
+ *   Creates separate databases for the ProxySQL and direct backend fixtures,
+ *   and drops each database created by the test at the end.
  */
 
 #include <algorithm>
@@ -67,9 +65,9 @@ MYSQL* connect_to(const char* host, const char* user, const char* password, int 
 	return mysql;
 }
 
-bool run(MYSQL* mysql, const char* sql) {
-	if (mysql_query(mysql, sql)) {
-		diag("Query failed: '%s': %s", sql, mysql_error(mysql));
+bool run(MYSQL* mysql, const std::string& sql) {
+	if (mysql_query(mysql, sql.c_str())) {
+		diag("Query failed: '%s': %s", sql.c_str(), mysql_error(mysql));
 		return false;
 	}
 	do {
@@ -180,9 +178,10 @@ struct Detailed {
 	std::function<bool(const std::vector<std::string>&)> check;
 };
 
-std::vector<std::string> run_detailed(MYSQL* mysql, const Detailed& d) {
+std::vector<std::string> run_detailed(MYSQL* mysql, const Detailed& d, const char* schema = "reg_stmt_call") {
+	const std::string sql = replace_str(d.sql, "reg_stmt_call", schema);
 	MYSQL_STMT* stmt = mysql_stmt_init(mysql);
-	if (!stmt || mysql_stmt_prepare(stmt, d.sql, strlen(d.sql))) {
+	if (!stmt || mysql_stmt_prepare(stmt, sql.c_str(), sql.size())) {
 		std::vector<std::string> err = {std::string("PREPARE: ") + (stmt ? mysql_stmt_error(stmt) : mysql_error(mysql))};
 		if (stmt) mysql_stmt_close(stmt);
 		return err;
@@ -238,12 +237,11 @@ int main() {
 		{"no result set", "CALL reg_stmt_call.no_result()", {"<ok>"}},
 	};
 	const std::vector<Detailed> detailed = {
-		// See the note on OUT parameters above: only the final OK is returned. A
-		// forwarded OUT parameter result set (flagged SERVER_PS_OUT_PARAMS, with
-		// b = 2 * 21) before it is the protocol's other valid answer.
+		// The OUT parameter result set (b = 2 * 21), then the final OK. With
+		// CLIENT_DEPRECATE_EOF, SERVER_PS_OUT_PARAMS is reported only once the
+		// rows were read, so the "OUT " prefix is not checked here.
 		{"OUT parameters", "CALL reg_stmt_call.out_params(?, ?)", false, [](const std::vector<std::string>& r) {
-			return (r.size() == 1 && r[0] == "<ok>") ||
-				(r.size() == 2 && r[0].compare(0, 6, "OUT b:") == 0 && ends_with(r[0], ":42#1") && r[1] == "<ok>");
+			return r.size() == 2 && name_of(r[0]) == "b" && ends_with(r[0], ":42#1") && r[1] == "<ok>";
 		}},
 		{"error after a result set", "CALL reg_stmt_call.error_after_result()", false, [](const std::vector<std::string>& r) {
 			return r.size() == 2 && ends_with(r[0], ":7101#1") && r[1] == "ERROR: error_after_result";
@@ -267,48 +265,65 @@ int main() {
 	// Compared with the backend only, each on a fresh connection: the client
 	// library reports an error for a CALL with a cursor, as the backend directly.
 	const std::vector<Detailed> reference = {
-		detailed[1], detailed[2], detailed[3], detailed[4],
+		detailed[0], detailed[1], detailed[2], detailed[3], detailed[4],
 		{"two result sets with CURSOR_TYPE_READ_ONLY", "CALL reg_stmt_call.two_results()", true, nullptr},
 	};
-	plan(2 * (calls.size() * 3 + detailed.size() + 2) + 1 + reference.size() + 1);
+	plan(2 * (calls.size() * 3 + detailed.size() + 2) + 1 + reference.size() + 3);
 
+	// Use separate schemas even when both connections reach the same server.
+	const auto create_fixture = [](MYSQL* conn, const char* schema) {
+		for (const char* sql : {
+			"CREATE PROCEDURE reg_stmt_call.empty_result() BEGIN SELECT 7201 AS a; "
+				"SELECT 1 AS b FROM DUAL WHERE 1 = 0; SELECT 7202 AS c; END",
+			"CREATE TABLE reg_stmt_call.columns (id INT PRIMARY KEY)",
+			"INSERT INTO reg_stmt_call.columns VALUES (1)",
+			"CREATE PROCEDURE reg_stmt_call.two_results() BEGIN "
+				"SELECT REPEAT('x',3000) AS c1, 1 AS c2; SELECT 7001 AS c3; END",
+			"CREATE PROCEDURE reg_stmt_call.one_result() BEGIN SELECT 7002 AS c1; END",
+			"CREATE PROCEDURE reg_stmt_call.no_result() BEGIN DO 1; END",
+			"CREATE PROCEDURE reg_stmt_call.out_params(IN a INT, OUT b INT) BEGIN SET b = a * 2; END",
+			"CREATE PROCEDURE reg_stmt_call.error_after_result() BEGIN SELECT 7101 AS a; "
+				"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'error_after_result'; END",
+			"CREATE PROCEDURE reg_stmt_call.two_shapes() BEGIN SELECT 1 AS a; SELECT 'x' AS b; END",
+			// 8192 rows of 1000 bytes: more than the default 4 MB mysql-threshold_resultset_size.
+			"CREATE TABLE reg_stmt_call.numbers (id INT AUTO_INCREMENT PRIMARY KEY, n INT)",
+			"INSERT INTO reg_stmt_call.numbers (n) VALUES (1)",
+			"CREATE PROCEDURE reg_stmt_call.large_result() BEGIN SELECT 1 AS a; "
+				"SELECT REPEAT('y',1000) AS c FROM reg_stmt_call.numbers; SELECT 2 AS z; END"}) {
+			if (!run(conn, replace_str(sql, "reg_stmt_call", schema))) return false;
+		}
+		const std::string insert = replace_str("INSERT INTO reg_stmt_call.numbers (n) SELECT n FROM reg_stmt_call.numbers",
+			"reg_stmt_call", schema);
+		for (int i = 0; i < 13; i++) {
+			if (!run(conn, insert)) return false;
+		}
+		return true;
+	};
 	MYSQL* setup = connect_to(cl.host, cl.username, cl.password, cl.port, false);
-	if (!setup) return exit_status();
-	for (const char* sql : {
-		"CREATE DATABASE IF NOT EXISTS reg_stmt_call",
-		"DROP PROCEDURE IF EXISTS reg_stmt_call.two_results",
-		"DROP PROCEDURE IF EXISTS reg_stmt_call.one_result",
-		"DROP PROCEDURE IF EXISTS reg_stmt_call.no_result",
-		"DROP PROCEDURE IF EXISTS reg_stmt_call.out_params",
-		"DROP PROCEDURE IF EXISTS reg_stmt_call.error_after_result",
-		"DROP PROCEDURE IF EXISTS reg_stmt_call.two_shapes",
-		"DROP PROCEDURE IF EXISTS reg_stmt_call.large_result",
-		"DROP TABLE IF EXISTS reg_stmt_call.numbers",
-		"DROP PROCEDURE IF EXISTS reg_stmt_call.empty_result",
-		"CREATE PROCEDURE reg_stmt_call.empty_result() BEGIN SELECT 7201 AS a; "
-			"SELECT 1 AS b FROM DUAL WHERE 1 = 0; SELECT 7202 AS c; END",
-		"DROP TABLE IF EXISTS reg_stmt_call.columns",
-		"CREATE TABLE reg_stmt_call.columns (id INT PRIMARY KEY)",
-		"INSERT INTO reg_stmt_call.columns VALUES (1)",
-		"CREATE PROCEDURE reg_stmt_call.two_results() BEGIN "
-			"SELECT REPEAT('x',3000) AS c1, 1 AS c2; SELECT 7001 AS c3; END",
-		"CREATE PROCEDURE reg_stmt_call.one_result() BEGIN SELECT 7002 AS c1; END",
-		"CREATE PROCEDURE reg_stmt_call.no_result() BEGIN DO 1; END",
-		"CREATE PROCEDURE reg_stmt_call.out_params(IN a INT, OUT b INT) BEGIN SET b = a * 2; END",
-		"CREATE PROCEDURE reg_stmt_call.error_after_result() BEGIN SELECT 7101 AS a; "
-			"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'error_after_result'; END",
-		"CREATE PROCEDURE reg_stmt_call.two_shapes() BEGIN SELECT 1 AS a; SELECT 'x' AS b; END",
-		// 8192 rows of 1000 bytes: more than the default 4 MB mysql-threshold_resultset_size.
-		"CREATE TABLE reg_stmt_call.numbers (id INT AUTO_INCREMENT PRIMARY KEY, n INT)",
-		"INSERT INTO reg_stmt_call.numbers (n) VALUES (1)",
-		"CREATE PROCEDURE reg_stmt_call.large_result() BEGIN SELECT 1 AS a; "
-			"SELECT REPEAT('y',1000) AS c FROM reg_stmt_call.numbers; SELECT 2 AS z; END"}) {
-		if (!run(setup, sql)) return exit_status();
+	if (!setup || !run(setup, "CREATE DATABASE reg_stmt_call")) {
+		if (setup) mysql_close(setup);
+		BAIL_OUT("cannot create the ProxySQL fixture database");
 	}
-	for (int i = 0; i < 13; i++) {
-		if (!run(setup, "INSERT INTO reg_stmt_call.numbers (n) SELECT n FROM reg_stmt_call.numbers")) return exit_status();
+	if (!create_fixture(setup, "reg_stmt_call")) {
+		const bool cleaned = run(setup, "DROP DATABASE IF EXISTS reg_stmt_call");
+		mysql_close(setup);
+		BAIL_OUT("cannot prepare the ProxySQL fixture%s", cleaned ? "" : "; cleanup failed");
 	}
 	mysql_close(setup);
+
+	MYSQL* direct_setup = connect_to(cl.mysql_host, cl.mysql_username, cl.mysql_password, cl.mysql_port, false);
+	bool direct_schema_created = false;
+	bool direct_fixture_ready = false;
+	if (!direct_setup) {
+		skip(1, "direct backend is not reachable");
+	} else if (text_scalar(direct_setup, "SELECT @@global.read_only") == "1") {
+		skip(1, "direct backend is read-only");
+	} else {
+		direct_schema_created = run(direct_setup, "CREATE DATABASE reg_stmt_call_direct");
+		direct_fixture_ready = direct_schema_created && create_fixture(direct_setup, "reg_stmt_call_direct");
+		ok(direct_fixture_ready, "prepare the direct backend fixture");
+	}
+	if (direct_setup) mysql_close(direct_setup);
 
 	for (const bool deprecate_eof : {false, true}) {
 		const char* mode = deprecate_eof ? "CLIENT_DEPRECATE_EOF" : "EOF";
@@ -385,15 +400,19 @@ int main() {
 
 	// Reference: the backend itself returns the same results.
 	for (const Detailed& d : reference) {
+		if (!direct_fixture_ready) {
+			skip(1, "%s: no direct backend fixture", d.label);
+			continue;
+		}
 		MYSQL* direct = connect_to(cl.mysql_host, cl.mysql_username, cl.mysql_password, cl.mysql_port, true);
 		MYSQL* proxy = connect_to(cl.host, cl.username, cl.password, cl.port, true);
 		if (!proxy) {
 			BAIL_OUT("Cannot connect to ProxySQL");
 		}
 		if (!direct) {
-			skip(1, "%s: the backend is not reachable directly", d.label);
+			ok(false, "reference, %s: cannot reconnect to the direct backend", d.label);
 		} else {
-			const auto backend = run_detailed(direct, d);
+			const auto backend = run_detailed(direct, d, "reg_stmt_call_direct");
 			const auto through_proxy = run_detailed(proxy, d);
 			ok(backend == through_proxy, "reference, %s: the backend returns %s, ProxySQL %s", d.label,
 				describe(backend).c_str(), describe(through_proxy).c_str());
@@ -405,5 +424,12 @@ int main() {
 	MYSQL* teardown = connect_to(cl.host, cl.username, cl.password, cl.port, false);
 	ok(teardown && run(teardown, "DROP DATABASE IF EXISTS reg_stmt_call"), "ProxySQL still serves clients; cleanup");
 	if (teardown) mysql_close(teardown);
+	if (direct_schema_created) {
+		MYSQL* direct_teardown = connect_to(cl.mysql_host, cl.mysql_username, cl.mysql_password, cl.mysql_port, false);
+		ok(direct_teardown && run(direct_teardown, "DROP DATABASE IF EXISTS reg_stmt_call_direct"), "direct backend cleanup");
+		if (direct_teardown) mysql_close(direct_teardown);
+	} else {
+		skip(1, "no direct backend fixture to clean up");
+	}
 	return exit_status();
 }
