@@ -153,6 +153,11 @@ int main(int argc, char** argv) {
 	if (admin == nullptr || direct == nullptr) {
 		BAIL_OUT("cannot connect to ProxySQL admin or to MySQL");
 	}
+	const string writer_hostgroup = query_value(admin, "SELECT default_hostgroup FROM runtime_mysql_users WHERE username="
+		+ mysql_vars::quoted(cl.username) + " AND frontend=1");
+	if (writer_hostgroup.empty() || writer_hostgroup.find_first_not_of("0123456789") != string::npos) {
+		BAIL_OUT("cannot read the test user's writer hostgroup: %s", writer_hostgroup.c_str());
+	}
 	const mysql_vars::Snapshot saved_vars = mysql_vars::take(admin);
 	const string orig_client = mysql_vars::runtime_of(saved_vars, "mysql-enable_client_query_attributes");
 	if (orig_client != "true" && orig_client != "false") {
@@ -246,8 +251,10 @@ int main(int argc, char** argv) {
 		block.append(big - prefix.size(), 'v');
 		block += "\x06" "marker";
 		mariadb_set_query_attributes(proxy, block.data(), block.size());
+		// The query-attributes component is installed locally on the writer.
 		const string v = query_value(proxy,
-			"SELECT CONCAT(LEFT(mysql_query_attribute_string('a'), 9), ':', mysql_query_attribute_string('b'))");
+			"SELECT /* hostgroup=" + writer_hostgroup + " */ "
+			"CONCAT(LEFT(mysql_query_attribute_string('a'), 9), ':', mysql_query_attribute_string('b'))");
 		ok(v == prefix + ":marker", "MySQL sees the 17MB attribute's prefix and the attribute after it (%s)", v.c_str());
 		const string next = query_value(proxy, "SELECT 45");
 		ok(next == "45", "the connection is in sync after it (%s)", next.c_str());
