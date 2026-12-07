@@ -406,6 +406,8 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	bool GPFC_QueryAttributes_Restore(PtrSize_t& pkt);
 	// Reply with an error and finish the command if local handling would discard its attributes.
 	bool reject_query_attributes_for_local_query(PtrSize_t* pkt);
+	// Captured at dequeue and used for local replies while query_attrs is nonempty.
+	uint8_t query_attrs_last_packet_id { 0 };
 #endif // PROXYSQL31
 
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_RESET(PtrSize_t&);
