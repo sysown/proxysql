@@ -44,6 +44,48 @@ static void test_conninfo_rendering() {
 	ok(e.db == s && e.ssl == "require", "std::string setters store the value");
 }
 
+static void test_conninfo_quoting() {
+	ok(
+		pg_conninfo(pg_opts("h", 1, "u", "")) == "host=h port=1 user=u password=''",
+		"conninfo: an empty password is quoted, so the next keyword is not swallowed"
+	);
+	ok(
+		pg_conninfo(pg_opts("h", 1, "u", "a b'c\\d")) == "host=h port=1 user=u password='a b\\'c\\\\d'",
+		"conninfo: whitespace, quote and backslash are quoted and escaped"
+	);
+	ok(
+		pg_conninfo(pg_opts("h", 1, "u", "p").options("-c DateStyle=ISO,\\\\ DMY"))
+			== "host=h port=1 user=u password=p options='-c DateStyle=ISO,\\\\ DMY'",
+		"conninfo: options are emitted verbatim (caller pre-escapes), not escaped again"
+	);
+	ok(
+		pg_conninfo(pg_opts("h", 1, "u", "p").options("-ca=b")) == "host=h port=1 user=u password=p options='-ca=b'",
+		"conninfo: options are wrapped in single quotes"
+	);
+
+	// Round-trip through libpq's own parser: every value must come back exactly as given.
+	const string pw = "a b'c\\d", opt = "-c DateStyle=ISO,\\\\ DMY";
+	const string ci = pg_conninfo(pg_opts("h", 1, "u", pw).dbname("").options(opt).sslmode("disable"));
+	char* perr = nullptr;
+	PQconninfoOption* parsed = PQconninfoParse(ci.c_str(), &perr);
+	string got_pw {}, got_opt {}, got_ssl {};
+	for (PQconninfoOption* p = parsed; p && p->keyword; p++) {
+		const string k = p->keyword;
+		if (p->val == nullptr) continue;
+		if (k == "password") got_pw = p->val;
+		if (k == "options") got_opt = p->val;
+		if (k == "sslmode") got_ssl = p->val;
+	}
+	// libpq unescapes "\\\\ " to "\\ " inside the quoted options value; the backend then reads it
+	// as an escaped space within a single -c argument.
+	ok(
+		parsed && got_pw == pw && got_opt == "-c DateStyle=ISO,\\ DMY" && got_ssl == "disable",
+		"conninfo: libpq parses quoted values back unchanged (err=%s)", perr ? perr : "none"
+	);
+	if (perr) PQfreemem(perr);
+	PQconninfoFree(parsed);
+}
+
 static void test_failed_connect() {
 	// Port 1 on loopback: nothing listens there, so the connect fails fast and deterministically.
 	const pg_conn_opts_t dead = pg_opts("127.0.0.1", 1, "nouser", "nopass").sslmode("disable").connect_timeout(2);
@@ -66,9 +108,10 @@ static void test_null_connection_helpers() {
 }
 
 int main() {
-	plan(12);
+	plan(17);
 
 	test_conninfo_rendering();
+	test_conninfo_quoting();
 	test_failed_connect();
 	test_null_connection_helpers();
 

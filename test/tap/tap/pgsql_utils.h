@@ -49,7 +49,8 @@ struct pg_conn_opts_t {
 	std::string ssl {};
 	/// `connect_timeout` in seconds; omitted when 0.
 	int timeout = 0;
-	/// Startup `options`, rendered as `options='<value>'`; omitted when empty.
+	/// Startup `options`, rendered verbatim as `options='<value>'` (NOT escaped: pass the value
+	/// already escaped for libpq, e.g. `"-c DateStyle=ISO,\\ DMY"`); omitted when empty.
 	std::string opts {};
 	/// Raw conninfo fragment appended verbatim (e.g. `"application_name=foo"`).
 	std::string raw {};
@@ -83,7 +84,9 @@ pg_conn_opts_t pg_server_opts(const CommandLine& cl);
 /// Parameters for the endpoint and credentials selected by @p type.
 pg_conn_opts_t pg_opts_for(const CommandLine& cl, ConnType type);
 
-/// Renders @p o as a libpq conninfo string.
+/// Renders @p o as a libpq conninfo string. host/user/password/dbname/sslmode values that are
+/// empty or contain whitespace, `'` or `\` are single-quoted and escaped; plain values are emitted
+/// verbatim. `options` and `extra` are always emitted verbatim (see their field docs).
 std::string pg_conninfo(const pg_conn_opts_t& o);
 
 /**

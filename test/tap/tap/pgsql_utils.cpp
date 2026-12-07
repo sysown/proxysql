@@ -44,12 +44,34 @@ pg_conn_opts_t pg_opts_for(const CommandLine& cl, ConnType type) {
 	}
 }
 
+/**
+ * @brief Renders a conninfo value, quoting it only when libpq would otherwise misparse it.
+ * @details Plain values (no whitespace, quote or backslash, not empty) are emitted as-is, so the
+ *   conninfo of ordinary credentials is unchanged. Others are single-quoted with `'` and `\`
+ *   backslash-escaped, as libpq's conninfo grammar requires.
+ */
+static string conninfo_value(const string& v) {
+	const bool plain = !v.empty() && v.find_first_of(" \t\n\r\f\v'\\") == string::npos;
+	if (plain) {
+		return v;
+	}
+	string q = "'";
+	for (const char c : v) {
+		if (c == '\'' || c == '\\') { q += '\\'; }
+		q += c;
+	}
+	return q + "'";
+}
+
 string pg_conninfo(const pg_conn_opts_t& o) {
 	std::stringstream ss;
-	ss << "host=" << o.host << " port=" << o.port << " user=" << o.user << " password=" << o.password;
-	if (!o.db.empty()) { ss << " dbname=" << o.db; }
-	if (!o.ssl.empty()) { ss << " sslmode=" << o.ssl; }
+	ss << "host=" << conninfo_value(o.host) << " port=" << o.port
+		<< " user=" << conninfo_value(o.user) << " password=" << conninfo_value(o.password);
+	if (!o.db.empty()) { ss << " dbname=" << conninfo_value(o.db); }
+	if (!o.ssl.empty()) { ss << " sslmode=" << conninfo_value(o.ssl); }
 	if (o.timeout > 0) { ss << " connect_timeout=" << o.timeout; }
+	// Verbatim inside single quotes, NOT escaped: tests write options already escaped for this
+	// form (e.g. "-c DateStyle=ISO,\\ DMY" for an escaped space inside one -c argument).
 	if (!o.opts.empty()) { ss << " options='" << o.opts << "'"; }
 	if (!o.raw.empty()) { ss << " " << o.raw; }
 	return ss.str();
@@ -104,11 +126,17 @@ bool pg_result_ok(const PGresult* res) {
 	return st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK;
 }
 
-/// Error text for a failed statement: the result's message, or the connection's if there is none.
+/**
+ * @brief Error text for a failed statement.
+ * @details Prefers PQerrorMessage(conn), as the per-test helpers this replaces did: libpq
+ *   accumulates it over the whole PQexec() call, so an ErrorResponse followed by a disconnect
+ *   reports both, while the last PGresult only carries the final error. Falls back to the
+ *   result's own message when the connection has none. Trailing newlines are trimmed.
+ */
 static string pg_error_of(PGconn* conn, const PGresult* res) {
-	const char* msg = res ? PQresultErrorMessage(res) : nullptr;
-	if (msg == nullptr || *msg == '\0') {
-		msg = PQerrorMessage(conn);
+	const char* msg = PQerrorMessage(conn);
+	if ((msg == nullptr || *msg == '\0') && res) {
+		msg = PQresultErrorMessage(res);
 	}
 	string s = msg ? msg : "";
 	while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) { s.pop_back(); }
