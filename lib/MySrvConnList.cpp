@@ -67,6 +67,12 @@ unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conn
 	return 0;
 }
 
+unsigned int calculate_free_connections_target(int free_connections_pct, unsigned int max_connections) {
+	if (free_connections_pct <= 0 || max_connections == 0) return 0;
+	unsigned long long target = ((unsigned long long)free_connections_pct * max_connections + 99) / 100;
+	return (unsigned int)target;
+}
+
 bool should_throttle_connection_creation(unsigned int new_connections_now, unsigned int throttle_connections_per_sec) {
 	return new_connections_now > throttle_connections_per_sec;
 }
@@ -84,7 +90,7 @@ ConnectionPoolDecision evaluate_pool_state(
 	// Check connection warming threshold first
 	if (connection_warming) {
 		unsigned int total = conns_free + conns_used;
-		unsigned int expected_warm = (unsigned int)(free_connections_pct) * max_connections / 100;
+		unsigned int expected_warm = calculate_free_connections_target(free_connections_pct, max_connections);
 		if (total < expected_warm) {
 			decision.needs_warming = true;
 			decision.create_new_connection = true;
@@ -212,7 +218,7 @@ MySQL_Connection * MySrvConnList::get_random_MyConn(
 	bool needs_warming = false;
 	if (connection_warming == true) {
 		unsigned int total_connections = conns_free + conns_used;
-		unsigned int expected_warm_connections = (unsigned int)free_connections_pct * mysrvc->max_connections / 100;
+		unsigned int expected_warm_connections = calculate_free_connections_target(free_connections_pct, mysrvc->max_connections);
 		if (total_connections < expected_warm_connections) {
 			needs_warming = true;
 		}
