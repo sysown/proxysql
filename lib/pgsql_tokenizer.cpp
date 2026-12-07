@@ -227,6 +227,8 @@ typedef struct pgsql_shared_st {
 	char prev_char;
 	/* @brief Preserve currently imposed 'prev_char' in **on current** char processing instead of replacing it. */
 	bool keep_prev_char;
+	/* @brief A backslash escapes in '..' (client standard_conforming_strings off). Always in E'..'. */
+	bool backslash_escapes;
 	/* @brief Decides whether or not the next char should be copy during 'stage_1'. */
 	bool copy_next_char;
 } pgsql_shared_st;
@@ -272,6 +274,7 @@ typedef struct pgsql_literal_string_st {
 	char delim_char;
 	const char* q_start_pos;
 	bool is_unicode;  /* set only for U&'...' */
+	bool is_escape;   /* set only for E'...' */
 } pgsql_literal_string_st;
 
 /**
@@ -1013,8 +1016,10 @@ static inline void try_consume_uescape(pgsql_shared_st* s) {
 	while (rem && is_space_char(*p)) { p++; rem--; }
 
 	/* optional E prefix */
+	bool esc = s->backslash_escapes;
 	if (rem && (p[0] == 'e' || p[0] == 'E')) {
 		p++; rem--;
+		esc = true;
 	}
 
 	if (!rem || *p != '\'') return;
@@ -1022,7 +1027,7 @@ static inline void try_consume_uescape(pgsql_shared_st* s) {
 	/* consume quoted escape literal */
 	p++; rem--;
 	while (rem) {
-		if (*p == '\\' && rem > 1) {
+		if (esc && *p == '\\' && rem > 1) {
 			p += 2; rem -= 2;
 			continue;
 		}
@@ -1084,9 +1089,11 @@ enum pgsql_p_st process_literal_string(pgsql_shared_st* pgsql_shared_st, pgsql_l
 	// need to be ignored case
 	if(pgsql_shared_st->q > str_st->q_start_pos + SIZECHAR)
 	{
+		// As PostgreSQL reads it: a backslash escapes only in E'..', or with standard_conforming_strings off.
+		const bool esc = str_st->is_escape || pgsql_shared_st->backslash_escapes;
 		if(
-			(pgsql_shared_st->prev_char == '\\' && *pgsql_shared_st->q == '\\') || // to process '\\\\', '\\'
-			(pgsql_shared_st->prev_char == '\\' && *pgsql_shared_st->q == str_st->delim_char) || // to process '\''
+			(esc && pgsql_shared_st->prev_char == '\\' && *pgsql_shared_st->q == '\\') || // to process '\\\\', '\\'
+			(esc && pgsql_shared_st->prev_char == '\\' && *pgsql_shared_st->q == str_st->delim_char) || // to process '\''
 			(pgsql_shared_st->prev_char == str_st->delim_char && *pgsql_shared_st->q == str_st->delim_char) // to process ''''
 		)
 		{
@@ -1122,6 +1129,7 @@ enum pgsql_p_st process_literal_string(pgsql_shared_st* pgsql_shared_st, pgsql_l
 		str_st->delim_char = 0;
 		str_st->delim_num = 0;
 		str_st->q_start_pos = 0;
+		str_st->is_escape = 0;
 
 		// update the shared state
 		pgsql_shared_st->prev_char = str_st->delim_char;
@@ -1703,6 +1711,8 @@ enum pgsql_p_st process_array_literal(pgsql_shared_st* pgsql_shared_st, pgsql_ar
 	// If we encounter quotes inside the array, skip over the quoted literal so ']' inside quotes is ignored.
 	if (c == '\'' || c == '"') {
 		char quote_char = c;
+		// A backslash escapes only in '..' with standard_conforming_strings off, or in E'..'; never in "..".
+		const bool esc = c == '\'' && (pgsql_shared_st->backslash_escapes || (pgsql_shared_st->q[-1] | 0x20) == 'e');
 
 		// consume opening quote
 		pgsql_shared_st->q++;
@@ -1712,7 +1722,7 @@ enum pgsql_p_st process_array_literal(pgsql_shared_st* pgsql_shared_st, pgsql_ar
 			char cc = *pgsql_shared_st->q;
 
 			// backslash escape
-			if (cc == '\\' && pgsql_shared_st->q_cur_pos + 1 < pgsql_shared_st->q_len) {
+			if (esc && cc == '\\' && pgsql_shared_st->q_cur_pos + 1 < pgsql_shared_st->q_len) {
 				pgsql_shared_st->q += 2;
 				pgsql_shared_st->q_cur_pos += 2;
 				continue;
@@ -1858,6 +1868,7 @@ enum pgsql_p_st process_literal_prefix_type(pgsql_shared_st* s, pgsql_literal_st
 		if (lower_prefix == 'e' ||
 			lower_prefix == 'b' ||
 			lower_prefix == 'x') {
+			str_st->is_escape = lower_prefix == 'e';
 			s->q++;
 			s->q_cur_pos++;
 			next_state = st_literal_prefix_type;
@@ -2035,6 +2046,7 @@ void end_compression_stage_it(pgsql_shared_st* pgsql_shared_st, char* digest_end
  */
 static __attribute__((always_inline)) inline
 void stage_1_parsing(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_stage_1_st, const options* opts, char** fst_cmnt) {
+	pgsql_shared_st->backslash_escapes = opts->backslash_escapes;
 	// state required between different iterations of special parsing states
 	pgsql_cmnt_type_1_st* const pgsql_cmnt_type_1_st = &pgsql_stage_1_st->pgsql_cmnt_type_1_st;
 	pgsql_literal_string_st* const literal_str_st = &pgsql_stage_1_st->literal_str_st;
@@ -3801,7 +3813,7 @@ uint32_t pgsql_digest_scan(const char* digest) {
 	return found | pgsql_text_find_words(lost);
 }
 
-char* pgsql_query_full_digest(const char* query) {
+char* pgsql_query_full_digest(const char* query, bool backslash_escapes) {
 	if (query == NULL) return NULL;
 	const size_t len = strlen(query);
 	if (len > INT_MAX) return NULL;
@@ -3810,26 +3822,20 @@ char* pgsql_query_full_digest(const char* query) {
 	// As long as the query: nothing is cut. Comments are not needed to find statements.
 	opts.max_query_length = (int)len;
 	opts.keep_comment = false;
+	opts.backslash_escapes = backslash_escapes;
 	char* fst_cmnt = NULL;
 	char* digest = pgsql_query_digest_and_first_comment(query, (int)len, &fst_cmnt, NULL, &opts);
 	free(fst_cmnt);
 	return digest;
 }
 
-uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets) {
+uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets, bool backslash_escapes) {
 	if (digest != NULL && *digest != '\0') {
 		// The digest buffer is as long as the query up to query_digests_max_query_length, so
 		// only the digest of a longer query can have been cut short.
 		if (query == NULL || strnlen(query, (size_t)pgsql_thread___query_digests_max_query_length + 1) <=
 			(size_t)pgsql_thread___query_digests_max_query_length) {
-			uint32_t found = pgsql_digest_scan(digest) & targets;
-			// The digest reads \' as an escaped quote in every string. With standard_conforming_strings (the
-			// default) 'C:\' ends at its quote, and the digest swallows the statements after it. The text is read
-			// then: a false match costs a classify_multi_stmts() that finds nothing.
-			if ((targets & PGSQL_SCAN_SET_RESET) && (found & PGSQL_SCAN_SET_RESET) == 0 && query != NULL &&
-				strchr(query, '\\') != NULL)
-				found |= pgsql_text_find_words(query, SIZE_MAX, PGSQL_SCAN_SET_RESET);
-			return found;
+			return pgsql_digest_scan(digest) & targets;
 		}
 	}
 	// No digest, or one that may miss trailing statements. Only a query holding a target word
@@ -3841,7 +3847,7 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 	// nested comments the way PostgreSQL does, "/*/*n*/*/LISTEN ch" digested to nothing.
 	uint32_t found = pgsql_scan_stmt_start(pgsql_stmt_skip_lead(query, NULL)) & words;
 	if (found == words) return found;
-	char* full = pgsql_query_full_digest(query);
+	char* full = pgsql_query_full_digest(query, backslash_escapes);
 	if (full == NULL) return words; // cannot be told apart: fail closed
 	found |= pgsql_digest_scan(full);
 	free(full);

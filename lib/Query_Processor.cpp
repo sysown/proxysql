@@ -3465,7 +3465,11 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 		if (qp) {
 			if (ret->new_query) {
 				query_parser_free(qp);
-				query_parser_init(qp, ret->new_query->c_str(), ret->new_query->length(), 0);
+				int flags = 0;
+				if constexpr (std::is_same_v<QP_DERIVED, PgSQL_Query_Processor>) {
+					flags = sess->backslash_escapes() ? QP_PARSER_BACKSLASH_ESCAPES : 0;
+				}
+				query_parser_init(qp, ret->new_query->c_str(), ret->new_query->length(), flags);
 			}
 			// Process first comment after query rules if configured (values 2 or 3)
 			if (qp->first_comment && (first_comment_parsing == 2 || first_comment_parsing == 3)) {
@@ -3628,7 +3632,7 @@ static void qp_digest_parsersql(SQP_par_t* qp, const char* query, int query_leng
 }
 
 template <typename QP_DERIVED>
-static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length) {
+static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length, int flags) {
 	options opts;
 	opts.lowercase = GET_THREAD_VARIABLE(query_digests_lowercase);
 	opts.replace_null = GET_THREAD_VARIABLE(query_digests_replace_null);
@@ -3642,6 +3646,7 @@ static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length)
 		qp->digest_text = mysql_query_digest_and_first_comment(query, query_length, &qp->first_comment,
 			((query_length < QUERY_DIGEST_BUF) ? qp->buf : NULL), &opts);
 	} else if constexpr (std::is_same_v<QP_DERIVED, PgSQL_Query_Processor>) {
+		opts.backslash_escapes = (flags & QP_PARSER_BACKSLASH_ESCAPES) != 0;
 		// With query_digests_keep_comment the digest can be longer than the query, so the
 		// fixed 'qp->buf' can only be used when it is known to be large enough.
 		char* buffer = (pgsql_query_digest_buffer_size(query_length, &opts) <= (int)QUERY_DIGEST_BUF) ?
@@ -3680,9 +3685,11 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 		// v3.0 keeps the experimental ParserSQL digest path; newer tiers retain
 		// the legacy-digest integration while its redesign is tracked in #6508.
 		if (GET_THREAD_VARIABLE(query_processor_parser) == 1) {
+			// shortcut: reads '..' as standard_conforming_strings on, the PostgreSQL default; pass `flags` if a
+			// client with it off uses this experimental path.
 			qp_digest_parsersql<QP_DERIVED>(qp, query, query_length);
 		} else {
-			qp_digest_legacy<QP_DERIVED>(qp, query, query_length);
+			qp_digest_legacy<QP_DERIVED>(qp, query, query_length, flags);
 		}
 	} else {
 		if (GET_THREAD_VARIABLE(commands_stats)) {

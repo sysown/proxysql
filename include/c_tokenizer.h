@@ -37,6 +37,8 @@ typedef struct _options {
 	int grouping_limit;
 	int groups_grouping_limit;
 	int max_query_length;
+	// PostgreSQL: a backslash escapes in '..' (the client's standard_conforming_strings is off). In E'..' it always does.
+	bool backslash_escapes = false;
 } options;
 
 
@@ -128,7 +130,8 @@ uint32_t pgsql_text_find_words(const char* text, size_t len = SIZE_MAX,
 // except that nothing is cut at query_digests_max_query_length and comments are dropped.
 // For the rare checks that must see every statement where the session has no digest, or one
 // that may be cut. The caller frees the result; NULL for a NULL or oversized query.
-char* pgsql_query_full_digest(const char* query);
+// `backslash_escapes`: the client's standard_conforming_strings is off (see options).
+char* pgsql_query_full_digest(const char* query, bool backslash_escapes = false);
 
 // The targets of a query, the way pgsql_digest_scan() reports them. `digest` is the session's
 // digest of `query` and is used as is unless it is NULL (pgsql-query_digests off), empty, or
@@ -136,8 +139,10 @@ char* pgsql_query_full_digest(const char* query);
 // trailing statement. In those cases a present-but-empty digest is not trusted either: the
 // raw query is read instead, its first statement directly and then all of it digested in
 // full; only when it holds a target as a word at all, so other queries pay one scan of
-// their text. Only the bits in `targets` are looked for and reported.
-uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets = PGSQL_SCAN_ALL);
+// their text. Only the bits in `targets` are looked for and reported. `backslash_escapes` as for
+// pgsql_query_full_digest(); `digest` must have been made the same way.
+uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets = PGSQL_SCAN_ALL,
+	bool backslash_escapes = false);
 
 // For TAP Test
 char* mysql_query_digest_first_stage(const char* const q, int q_len, char** const fst_cmnt, char* const buf);

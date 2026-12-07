@@ -166,7 +166,7 @@ public:
      *
      * @param query The statement's own text (NUL-terminated), or NULL.
      */
-    static bool commit_in_query(const char* query);
+    static bool commit_in_query(const char* query, bool backslash_escapes);
     void fill_internal_session(nlohmann::json& j);
 
 private:

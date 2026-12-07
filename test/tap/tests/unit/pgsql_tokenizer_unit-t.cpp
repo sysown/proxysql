@@ -88,6 +88,7 @@ struct DigestOptions {
 	int groups_grouping_limit = 0;
 	bool keep_comment = false;
 	int max_query_length = 2048;
+	bool backslash_escapes = false;
 };
 
 static std::string digest_query(const char* query, const DigestOptions& digest_options = DigestOptions{}) {
@@ -103,6 +104,7 @@ static std::string digest_query(const char* query, const DigestOptions& digest_o
 	opts.groups_grouping_limit = digest_options.groups_grouping_limit;
 	opts.keep_comment = digest_options.keep_comment;
 	opts.max_query_length = digest_options.max_query_length;
+	opts.backslash_escapes = digest_options.backslash_escapes;
 
 	int q_len = (int)strlen(query);
 	char* result = pgsql_query_digest_and_first_comment(query, q_len, &first_comment, buf, &opts);
@@ -1359,7 +1361,7 @@ static void test_scan_later_set_reset() {
 	ok(!later_set_reset("SELECT 1 -- ; RESET ALL"), "later SET/RESET: a ';' inside a line comment");
 	ok(!later_set_reset("SELECT $$; RESET ALL$$"), "later SET/RESET: a ';' inside a dollar-quoted string");
 	ok(!later_set_reset("UPDATE t SET a = 1"), "later SET/RESET: SET inside a statement");
-	// standard_conforming_strings (the default): 'C:\' ends at its quote. The digest reads \' as an escape.
+	// standard_conforming_strings (the default): 'C:\' ends at its quote.
 	ok(later_set_reset("SELECT 'C:\\'; RESET ALL") && later_set_reset("INSERT INTO t VALUES ('C:\\'); SET TimeZone TO 'UTC'"),
 		"later SET/RESET: a literal that ends in a backslash does not hide the statements after it");
 	ok(!later_set_reset("SELECT 'C:\\'") && !later_set_reset("SELECT E'a\\'b'"),
@@ -1528,8 +1530,49 @@ static void test_split_statements() {
 // Main
 // ============================================================================
 
+// ============================================================================
+// 22. standard_conforming_strings: a backslash escapes in '..' only when it is off; in E'..' always.
+// ============================================================================
+
+static void test_digest_standard_conforming_strings() {
+	DigestOptions esc;
+	esc.backslash_escapes = true;
+	const std::string two = digest_query("SELECT 'x'; SELECT 1");
+	ok(digest_query("SELECT 'C:\\'; SELECT 1") == two, "scs on: 'C:\\' ends at its quote");
+	ok(digest_query("SELECT ARRAY['C:\\']; SELECT 1") == digest_query("SELECT ARRAY['x']; SELECT 1"),
+		"scs on: 'C:\\' inside ARRAY[] ends at its quote");
+	ok(digest_query("SELECT 'x\\''; SELECT 1; '") == digest_query("SELECT 'x'"),
+		"scs on: 'x\\'' goes on past the doubled quote: one statement");
+	ok(digest_query("SELECT E'it\\'s'; SELECT 1") == two && digest_query("SELECT e'it\\'s'; SELECT 1") == two,
+		"scs on: \\' still escapes in E'..'");
+	ok(digest_query("SELECT ARRAY[E'it\\'s']; SELECT 1") == digest_query("SELECT ARRAY['x']; SELECT 1"),
+		"scs on: \\' still escapes in E'..' inside ARRAY[]");
+	ok(digest_query("SELECT 'it\\'s'; SELECT 1", esc) == two, "scs off: \\' escapes in '..'");
+	ok(digest_query("SELECT 'C:\\'; SELECT 1", esc).find(';') == std::string::npos, "scs off: 'C:\\' does not end");
+	ok(digest_query("SELECT 'a\\\\'; SELECT 1") == two && digest_query("SELECT 'a\\\\'; SELECT 1", esc) == two,
+		"scs on and off: 'a\\\\' ends at its quote");
+	char* full_esc = pgsql_query_full_digest("SELECT 'C:\\'; SELECT 1", true);
+	ok(full_digest_str("SELECT 'C:\\'; SELECT 1").find(';') != std::string::npos && full_esc && strchr(full_esc, ';') == NULL,
+		"full digest: reads '..' as the flag says");
+	free(full_esc);
+	ok(!later_set_reset("SET application_name TO 'a\\b; RESET ALL'"),
+		"scan: a '; RESET' inside a literal holding a backslash is not flagged");
+	const std::string long_query = "SELECT '" + std::string(2100, 'x') + "', 'C:\\'; RESET ALL";
+	ok(later_set_reset(long_query.c_str()), "scan, long query: a RESET after 'C:\\' is flagged");
+	const char* sc = "SELECT 'C:\\', set_config('search_path', 'x', false)";
+	const char* d = "SELECT 'C:\\'; DO $$BEGIN PERFORM 1; END$$";
+	ok((pgsql_query_scan(digest_query(sc).c_str(), sc) & PGSQL_SCAN_SET_CONFIG) &&
+		(pgsql_query_scan(digest_query(d).c_str(), d) & PGSQL_SCAN_DO),
+		"scan: set_config() and DO after 'C:\\' are found");
+	// SJIS: the second byte of a character can be 0x5C (\), as in 0x83 0x5C.
+	ok(digest_query("SELECT '\x83\x5c'; SELECT 1") == two, "scs on: a literal ending in an SJIS 0x5C byte ends at its quote");
+	const char* in_escaped = "SELECT 'it\\'s; RESET ALL'";
+	ok((pgsql_query_scan(digest_query(in_escaped, esc).c_str(), in_escaped, PGSQL_SCAN_SET_RESET, true) &
+		PGSQL_SCAN_SET_RESET) == 0, "scan, scs off: a '; RESET' inside an escaped literal is not flagged");
+}
+
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1 + 2);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1 + 2 + 14);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -1656,6 +1699,9 @@ int main() {
 	test_scan_later_set_reset();         // 26
 	test_scan_later_linear();            // 7
 	test_split_statements();             // 6
+
+	// 22. standard_conforming_strings (14 tests)
+	test_digest_standard_conforming_strings(); // 14
 
 	test_cleanup_minimal();
 	return exit_status();

@@ -5811,11 +5811,11 @@ void PgSQL_Connection::update_listen_status(const char* query_digest_text) {
 // ran still pins, from its CommandComplete tag (native_fetch_result_cont()), but nothing would
 // release it. The tag of UNLISTEN does not say whether it was UNLISTEN *, so the query is read:
 // only one holding the word UNLISTEN, on a pinned connection, is digested in full for it.
-void PgSQL_Connection::update_listen_status_from_query(const char* query) {
+void PgSQL_Connection::update_listen_status_from_query(const char* query, bool backslash_escapes) {
 	if (get_status(STATUS_PGSQL_CONNECTION_LISTEN) == false || pgsql_text_has_word(query, "UNLISTEN") == false) {
 		return;
 	}
-	char* digest = pgsql_query_full_digest(query);
+	char* digest = pgsql_query_full_digest(query, backslash_escapes);
 	if (digest != NULL) {
 		update_listen_status(digest);
 		free(digest);

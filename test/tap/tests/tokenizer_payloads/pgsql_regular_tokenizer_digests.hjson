@@ -57,9 +57,10 @@
 		"q": [
 			"select '1+ 1, 1 -1, 1 * 1 , 1/1 , 100 % 3'",
 			"select ''''''''",
-			"select '\\''",
+			// \' escapes only in E'..' (or with standard_conforming_strings off)
+			"select E'\\''",
 			"select '\\\\'",
-			"select '''\\\\''\\''''"
+			"select E'''\\\\''\\''''"
 		],
 		"s1": "select ?",
 		"s2": "select ?",
@@ -69,12 +70,23 @@
 	{
 		"description": "Basic string literals - single quotes only 3",
 		"q": [
-			"select '', '\\'', 'foo''bar\\'', '\\\\str_\\'foo'''"
+			"select '', E'\\'', E'foo''bar\\'', E'\\\\str_\\'foo'''"
 		],
 		"s1": "select ?, ?, ?, ?",
 		"s2": "select ?,?,?,?",
 		"s3": "select ?,?,?,?",
 		"s4": "select ?,?,?,?"
+	},
+	{
+		"description": "Basic string literals - a backslash in '..' is a character (standard_conforming_strings on)",
+		"q": [
+			"select 'C:\\', 'a\\b'",
+			"select 'x\\'';', 'y'"
+		],
+		"s1": "select ?, ?",
+		"s2": "select ?,?",
+		"s3": "select ?,?",
+		"s4": "select ?,?"
 	},
 	{
 		"description": "Dollar-quoted strings (PostgreSQL-specific)",

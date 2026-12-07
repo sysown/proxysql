@@ -84,7 +84,7 @@ static bool set_config_search_path_ambiguous(PgSQL_Session* session) {
 
 static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, const char* query,
 	uint32_t targets = PGSQL_SCAN_ALL) {
-	const uint32_t found = pgsql_query_scan(digest, query, targets);
+	const uint32_t found = pgsql_query_scan(digest, query, targets, session->backslash_escapes());
 	return found | ((found & PGSQL_SCAN_SET_CONFIG) && set_config_search_path_ambiguous(session) ?
 		PGSQL_SCAN_SET_CONFIG_SHADOWABLE : 0);
 }
@@ -289,6 +289,8 @@ void PgSQL_Query_Info::begin(unsigned char *_p, int len, bool header, const PgSQ
 	start_time=sess->thread->curtime;
 	init(_p, len, header);
 	// A statement cached while commands_stats was off has no command type: parse in full then.
+	// shortcut: the cached digest was made under the first client's standard_conforming_strings; a text with \'
+	// inside '..' digests differently under the other one. Key the cache on it if such texts are seen shared.
 	if (cached && pgsql_thread___query_digests && cached->digest_text &&
 		(pgsql_thread___commands_stats == false || cached->PgQueryCmd != PGSQL_QUERY__UNINITIALIZED)) {
 		// Same text as a cached statement: copy what parsing it would produce. A short digest goes in
@@ -375,7 +377,14 @@ void PgSQL_Query_Info::init(unsigned char *_p, int len, bool header) {
 }
 
 void PgSQL_Query_Info::query_parser_init() {
-	GloPgQPro->query_parser_init(&QueryParserArgs,(char *)QueryPointer,QueryLength,0);
+	GloPgQPro->query_parser_init(&QueryParserArgs, (char *)QueryPointer, QueryLength,
+		sess->backslash_escapes() ? QP_PARSER_BACKSLASH_ESCAPES : 0);
+}
+
+bool PgSQL_Session::backslash_escapes() {
+	// Stored as exactly "off".
+	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
+	return scs != nullptr && strcmp(scs, "off") == 0;
 }
 
 enum PGSQL_QUERY_command PgSQL_Query_Info::query_parser_command_type() {
@@ -3169,17 +3178,17 @@ bool PgSQL_Session::handler_minus1_PoisonTransaction(PgSQL_Data_Stream* myds) {
 bool PgSQL_Session::commit_unanswered() {
 	switch (status) {
 	case PROCESSING_QUERY:
-		return PgSQL_ExplicitTxnStateMgr::commit_in_query((const char*)CurrentQuery.QueryPointer);
+		return PgSQL_ExplicitTxnStateMgr::commit_in_query((const char*)CurrentQuery.QueryPointer, backslash_escapes());
 	case PROCESSING_STMT_EXECUTE:
 		return CurrentQuery.extended_query_info.stmt_info &&
-			PgSQL_ExplicitTxnStateMgr::commit_in_query(CurrentQuery.extended_query_info.stmt_info->query);
+			PgSQL_ExplicitTxnStateMgr::commit_in_query(CurrentQuery.extended_query_info.stmt_info->query, backslash_escapes());
 	case PROCESSING_EXTQ_BATCH:
 		// Every Execute of the batch, answered or not: the batch's replies are held here until it
 		// ends, so a COMMIT the backend confirmed has not reached the client, and the poison would
 		// drop that reply and answer the COMMIT with 25P02.
 		for (const PgSQL_Extq_Entry& e : extq_entries) {
 			if (e.type == 'E' && e.stmt &&
-				PgSQL_ExplicitTxnStateMgr::commit_in_query(e.stmt->query)) {
+				PgSQL_ExplicitTxnStateMgr::commit_in_query(e.stmt->query, backslash_escapes())) {
 				return true;
 			}
 		}
@@ -6034,10 +6043,9 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 	const uint32_t targets = PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS;
 
 	// With standard_conforming_strings off PostgreSQL reads '\' in plain strings as an escape,
-	// and neither the digest nor ParserSQL does. That is the setting's only effect, so only a
-	// query holding a '\' is read from its text: any mention locks. Stored as exactly "off".
-	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
-	if (scs != nullptr && strcmp(scs, "off") == 0 && memchr(query, '\\', query_len) != nullptr) {
+	// and ParserSQL does not. That is the setting's only effect, so only a query holding a '\'
+	// is read from its text: any mention locks.
+	if (backslash_escapes() && memchr(query, '\\', query_len) != nullptr) {
 		if (pgsql_text_find_words(query, query_len, targets) || (scan_found & (targets | PGSQL_SCAN_DO))) {
 			unable_to_parse_set_statement(lock_hostgroup, true);
 		}
@@ -7145,14 +7153,14 @@ void PgSQL_Session::handle_transaction_state() {
 				if (!digest_text && CurrentQuery.extended_query_info.stmt_info->query) {
 					query_holder.assign(CurrentQuery.extended_query_info.stmt_info->query,
 						CurrentQuery.extended_query_info.stmt_info->query_length);
-					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str()));
+					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str(), backslash_escapes()));
 					digest_text = aux_digest.get();
 				}
 			} else {
 				digest_text = CurrentQuery.get_digest_text();
 				if (!digest_text && CurrentQuery.QueryPointer && CurrentQuery.QueryLength > 0) {
 					query_holder.assign((const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
-					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str()));
+					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str(), backslash_escapes()));
 					digest_text = aux_digest.get();
 				}
 			}
@@ -7220,7 +7228,7 @@ void PgSQL_Session::RequestEnd(PgSQL_Data_Stream* myds, bool called_on_failure) 
 			}
 			if (raw) {
 				const std::string query(raw, strnlen(raw, raw_len));
-				myds->myconn->update_listen_status_from_query(query.c_str());
+				myds->myconn->update_listen_status_from_query(query.c_str(), backslash_escapes());
 			}
 		}
 	}
@@ -7989,7 +7997,7 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 				digest = CurrentQuery.get_digest_text();
 				if (!digest && CurrentQuery.QueryPointer && CurrentQuery.QueryLength > 0) {
 					query_holder.assign((const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
-					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str()));
+					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str(), backslash_escapes()));
 					digest = aux_digest.get();
 				}
 			} else if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.extended_query_info.stmt_info) {
@@ -7997,7 +8005,7 @@ void PgSQL_Session::sync_txn_tracker_with_backend(PgSQL_Connection* myconn, bool
 				if (!digest && CurrentQuery.extended_query_info.stmt_info->query) {
 					query_holder.assign(CurrentQuery.extended_query_info.stmt_info->query,
 						CurrentQuery.extended_query_info.stmt_info->query_length);
-					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str()));
+					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str(), backslash_escapes()));
 					digest = aux_digest.get();
 				}
 			}
@@ -8130,7 +8138,7 @@ bool PgSQL_Session::poisoned_flush() {
 						client_myds->myconn->userinfo->dbname, (const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength,
 						Parse_Param_Types(), CurrentQuery.QueryParserArgs.first_comment, CurrentQuery.QueryParserArgs.digest_text,
 						CurrentQuery.QueryParserArgs.digest, CurrentQuery.PgQueryCmd,
-						pgsql_query_scan(CurrentQuery.get_digest_text(), d.query_string));
+						pgsql_query_scan(CurrentQuery.get_digest_text(), d.query_string, PGSQL_SCAN_ALL, backslash_escapes()));
 				}
 				// The unnamed statement may already exist: it is replaced, its count moved to the new one.
 				auto it = local_stmts->stmt_name_to_global_info.find(d.stmt_name);
@@ -10721,9 +10729,8 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	}
 	// PostgreSQL reads the whole query with the standard_conforming_strings the sync gives the backend: the
 	// client's.
-	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
 	bool atomic_body = false;
-	const std::vector<std::string_view> parts = pgsql_split_statements(query, len, scs && strcmp(scs, "off") == 0, &atomic_body);
+	const std::vector<std::string_view> parts = pgsql_split_statements(query, len, backslash_escapes(), &atomic_body);
 	m.text.assign(query, len);
 	// The split ends a BEGIN ATOMIC body by counting CASE and END words, which a body can also use as labels
 	// (`SELECT 1 AS end`), so none of its statements is trusted or applied, and the count guard cannot catch
@@ -10800,7 +10807,7 @@ PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& 
 	bool& datestyle_default, bool after_txn) {
 	// SET [LOCAL|SESSION] TRANSACTION only changes the transaction already open.
 	if (PgSQL_Variables::is_set_transaction_stmt(text)) return PgSQL_Multi_Stmt::OTHER;
-	char* dig = pgsql_query_full_digest(text);
+	char* dig = pgsql_query_full_digest(text, backslash_escapes());
 	const bool tracked = dig && match_regexes && match_regexes[1]->match(dig);
 	free(dig);
 	std::string nq(text);
@@ -10928,7 +10935,7 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 				if (PgSQL_TxnCmdParser::reads_as_digest(text)) {
 					transaction_state_manager->handle_transaction(text, text);
 				} else {
-					char* digest = pgsql_query_full_digest(text);
+					char* digest = pgsql_query_full_digest(text, backslash_escapes());
 					if (digest) transaction_state_manager->handle_transaction(digest, text);
 					free(digest);
 				}

@@ -435,12 +435,12 @@ bool PgSQL_ExplicitTxnStateMgr::commit_in_digest(const char* digest) {
 	return lost != NULL;
 }
 
-bool PgSQL_ExplicitTxnStateMgr::commit_in_query(const char* query) {
+bool PgSQL_ExplicitTxnStateMgr::commit_in_query(const char* query, bool backslash_escapes) {
 	// A stored digest can be cut without showing it: a prepared statement's was built under the
 	// query_digests_max_query_length of the moment it was parsed. This runs only after a backend
 	// failed, so the query is digested again in full rather than trusting one.
 	if (query == NULL) return true; // nothing to read: fail closed
-	char* full = pgsql_query_full_digest(query);
+	char* full = pgsql_query_full_digest(query, backslash_escapes);
 	if (full == NULL) return true; // cannot be told apart: fail closed
 	const bool found = commit_in_digest(full);
 	free(full);

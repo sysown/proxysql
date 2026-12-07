@@ -1045,6 +1045,8 @@ public:
 	// Call it before anything that discards the backend connection.
 	char txn_state_for_local_error(bool backend_lost = false);
 	bool txn_failed_on_backend();
+	// PostgreSQL reads a backslash in '..' as an escape for this client: its standard_conforming_strings is off.
+	bool backslash_escapes();
 	// Put the tracked SET variables back to their values at BEGIN (as ROLLBACK does)
 	// for a transaction ProxySQL ends itself; drops the snapshot if no backend is attached.
 	void rollback_tracked_txn_state();

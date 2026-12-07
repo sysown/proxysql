@@ -25,6 +25,9 @@ KHASH_MAP_INIT_STR(khStrInt, int)
 #include "proxysql_typedefs.h"
 #include "gen_utils.h"
 
+// query_parser_init() flag. PostgreSQL: the client reads '..' with backslash escapes (standard_conforming_strings off).
+#define QP_PARSER_BACKSLASH_ESCAPES 0x1
+
 #define WUS_NOT_FOUND   0	// couldn't find any filter
 #define WUS_OFF         1	// allow the query
 #define WUS_DETECTING   2	// allow the query but log it
