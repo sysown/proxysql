@@ -1363,7 +1363,7 @@ int main(int argc, char** argv) {
 	for (const ConfigSnapshot* config : configs) {
 		if (!config->copy_to_memory(admin, true)) bail("cannot stage runtime configuration in memory");
 	}
-	if (!mysql_vars::restore_memory(admin, saved.vars, saved.vars, true)) bail("cannot stage runtime variables in memory");
+	if (!mysql_vars::stage_runtime(admin, saved.vars)) bail("cannot stage runtime variables in memory");
 
 	const string orig_client = mysql_vars::runtime_of(saved.vars, "mysql-enable_client_query_attributes");
 	const string orig_server = mysql_vars::runtime_of(saved.vars, "mysql-enable_server_query_attributes");

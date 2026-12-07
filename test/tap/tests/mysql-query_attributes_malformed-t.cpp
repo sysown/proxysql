@@ -173,7 +173,7 @@ int main(int argc, char** argv) {
 		const bool dropped = !table_created || exec(direct, "DROP TABLE " + table_name);
 		return restored && dropped;
 	};
-	const bool enabled = mysql_vars::restore_memory(admin, saved_vars, saved_vars, true)
+	const bool enabled = mysql_vars::stage_runtime(admin, saved_vars)
 		&& exec(admin, "SET mysql-enable_client_query_attributes='true'")
 		&& exec(admin, "SET mysql-enable_server_query_attributes='true'")
 		&& exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");

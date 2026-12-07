@@ -118,6 +118,12 @@ inline bool restore_memory(MYSQL* admin, const Snapshot& before, const Snapshot&
 	return good;
 }
 
+/** Stages saved runtime values in memory after checking the current variables. */
+inline bool stage_runtime(MYSQL* admin, const Snapshot& before) {
+	const Snapshot now = take(admin);
+	return !now.empty() && restore_memory(admin, before, now, true);
+}
+
 /**
  * @brief Puts every mysql- variable back to @p before, in runtime and in memory.
  *
