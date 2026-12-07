@@ -46,6 +46,11 @@ ${MYSQL_CMD} -e "UPDATE mysql_users SET default_hostgroup = 0 WHERE default_host
 ${MYSQL_CMD} -e "UPDATE mysql_query_rules SET destination_hostgroup = 0 WHERE destination_hostgroup = ${WRITER_HG};"
 ${MYSQL_CMD} -e "UPDATE mysql_query_rules SET destination_hostgroup = 1 WHERE destination_hostgroup = ${READER_HG};"
 
+# Reserve one writer pool for change_user_test, separate from benchmark traffic.
+${MYSQL_CMD} -e "INSERT INTO mysql_servers (hostgroup_id, hostname, port, compression, max_connections, use_ssl, comment)
+SELECT ${BASICTESTS_CHANGE_USER_HOSTGROUP}, hostname, port, compression, max_connections, use_ssl, 'basictests-change-user'
+FROM mysql_servers WHERE hostgroup_id = 0 AND status = 'ONLINE' ORDER BY hostname, port LIMIT 1;"
+
 # Load all to runtime
 ${MYSQL_CMD} -e "LOAD MYSQL SERVERS TO RUNTIME;"
 ${MYSQL_CMD} -e "LOAD MYSQL USERS TO RUNTIME;"
