@@ -28,8 +28,8 @@
  *   is returned before the final OK, as by the backend directly (#6758, covered
  *   in detail by reg_test_6758_stmt_call_out_params-t).
  *
- *   Creates separate databases for the ProxySQL and direct backend fixtures,
- *   and drops each database created by the test at the end.
+ *   Creates separate per-run databases for the ProxySQL and direct backend
+ *   fixtures and drops each database created by the test at the end.
  */
 
 #include <algorithm>
@@ -39,6 +39,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "mysql.h"
@@ -178,7 +179,7 @@ struct Detailed {
 	std::function<bool(const std::vector<std::string>&)> check;
 };
 
-std::vector<std::string> run_detailed(MYSQL* mysql, const Detailed& d, const char* schema = "reg_stmt_call") {
+std::vector<std::string> run_detailed(MYSQL* mysql, const Detailed& d, const std::string& schema) {
 	const std::string sql = replace_str(d.sql, "reg_stmt_call", schema);
 	MYSQL_STMT* stmt = mysql_stmt_init(mysql);
 	if (!stmt || mysql_stmt_prepare(stmt, sql.c_str(), sql.size())) {
@@ -230,6 +231,9 @@ int main() {
 	CommandLine cl;
 	if (cl.getEnv()) return EXIT_FAILURE;
 
+	const std::string run_id = std::to_string(getpid()) + "_" + std::to_string(monotonic_time());
+	const std::string proxy_schema = "reg_stmt_call_" + run_id;
+	const std::string direct_schema = proxy_schema + "_direct";
 	const std::string wide(3000, 'x');
 	const std::vector<Call> calls = {
 		{"two result sets", "CALL reg_stmt_call.two_results()", {wide, "7001", "<ok>"}},
@@ -271,7 +275,7 @@ int main() {
 	plan(2 * (calls.size() * 3 + detailed.size() + 2) + 1 + reference.size() + 3);
 
 	// Use separate schemas even when both connections reach the same server.
-	const auto create_fixture = [](MYSQL* conn, const char* schema) {
+	const auto create_fixture = [](MYSQL* conn, const std::string& schema) {
 		for (const char* sql : {
 			"CREATE PROCEDURE reg_stmt_call.empty_result() BEGIN SELECT 7201 AS a; "
 				"SELECT 1 AS b FROM DUAL WHERE 1 = 0; SELECT 7202 AS c; END",
@@ -300,12 +304,12 @@ int main() {
 		return true;
 	};
 	MYSQL* setup = connect_to(cl.host, cl.username, cl.password, cl.port, false);
-	if (!setup || !run(setup, "CREATE DATABASE reg_stmt_call")) {
+	if (!setup || !run(setup, "CREATE DATABASE " + proxy_schema)) {
 		if (setup) mysql_close(setup);
 		BAIL_OUT("cannot create the ProxySQL fixture database");
 	}
-	if (!create_fixture(setup, "reg_stmt_call")) {
-		const bool cleaned = run(setup, "DROP DATABASE IF EXISTS reg_stmt_call");
+	if (!create_fixture(setup, proxy_schema)) {
+		const bool cleaned = run(setup, "DROP DATABASE IF EXISTS " + proxy_schema);
 		mysql_close(setup);
 		BAIL_OUT("cannot prepare the ProxySQL fixture%s", cleaned ? "" : "; cleanup failed");
 	}
@@ -319,8 +323,8 @@ int main() {
 	} else if (text_scalar(direct_setup, "SELECT @@global.read_only") == "1") {
 		skip(1, "direct backend is read-only");
 	} else {
-		direct_schema_created = run(direct_setup, "CREATE DATABASE reg_stmt_call_direct");
-		direct_fixture_ready = direct_schema_created && create_fixture(direct_setup, "reg_stmt_call_direct");
+		direct_schema_created = run(direct_setup, "CREATE DATABASE " + direct_schema);
+		direct_fixture_ready = direct_schema_created && create_fixture(direct_setup, direct_schema);
 		ok(direct_fixture_ready, "prepare the direct backend fixture");
 	}
 	if (direct_setup) mysql_close(direct_setup);
@@ -332,8 +336,9 @@ int main() {
 			BAIL_OUT("%s: cannot connect to ProxySQL", mode);
 		}
 		for (const Call& call : calls) {
+			const std::string sql = replace_str(call.sql, "reg_stmt_call", proxy_schema);
 			MYSQL_STMT* stmt = mysql_stmt_init(mysql);
-			if (!stmt || mysql_stmt_prepare(stmt, call.sql, strlen(call.sql))) {
+			if (!stmt || mysql_stmt_prepare(stmt, sql.c_str(), sql.size())) {
 				diag("Prepare failed: %s", stmt ? mysql_stmt_error(stmt) : mysql_error(mysql));
 				for (int i = 0; i < 3; i++) ok(false, "%s %s: cannot prepare", mode, call.label);
 				if (stmt) mysql_stmt_close(stmt);
@@ -350,7 +355,7 @@ int main() {
 			mysql_stmt_close(stmt);
 		}
 		for (const Detailed& d : detailed) {
-			const auto got = run_detailed(mysql, d);
+			const auto got = run_detailed(mysql, d, proxy_schema);
 			ok(d.check(got), "%s, %s: %s", mode, d.label, describe(got).c_str());
 		}
 		// The connection still serves both protocols after the prepared CALLs.
@@ -379,14 +384,14 @@ int main() {
 				nullptr, cl.admin_port, nullptr, 0)) {
 			BAIL_OUT("Cannot connect to ProxySQL");
 		}
-		const std::string select = "SELECT /* ;hostgroup=0,multi_result_reset */ * FROM reg_stmt_call.columns";
+		const std::string select = "SELECT /* ;hostgroup=0,multi_result_reset */ * FROM " + proxy_schema + ".columns";
 		MYSQL_STMT* call = mysql_stmt_init(mysql);
 		MYSQL_STMT* stmt = mysql_stmt_init(mysql);
-		const char two[] = "CALL reg_stmt_call.two_results()";
-		const bool done = call && stmt && !mysql_stmt_prepare(call, two, strlen(two)) &&
+		const std::string two = "CALL " + proxy_schema + ".two_results()";
+		const bool done = call && stmt && !mysql_stmt_prepare(call, two.c_str(), two.size()) &&
 			!mysql_stmt_prepare(stmt, select.c_str(), select.size()) && execute(stmt).size() == 1 &&
 			execute(call).size() == 3 &&
-			run(other, "ALTER TABLE reg_stmt_call.columns ADD COLUMN c2 INT") && execute(stmt).size() == 1;
+			run(other, "ALTER TABLE " + proxy_schema + ".columns ADD COLUMN c2 INT") && execute(stmt).size() == 1;
 		const std::string columns = text_scalar(admin, ("SELECT num_columns FROM stats_mysql_prepared_statements_info "
 			"WHERE query='" + select + "'").c_str());
 		ok(done && columns == "2", "an execute after a multi-result execute updates the statement metadata "
@@ -412,8 +417,8 @@ int main() {
 		if (!direct) {
 			ok(false, "reference, %s: cannot reconnect to the direct backend", d.label);
 		} else {
-			const auto backend = run_detailed(direct, d, "reg_stmt_call_direct");
-			const auto through_proxy = run_detailed(proxy, d);
+			const auto backend = run_detailed(direct, d, direct_schema);
+			const auto through_proxy = run_detailed(proxy, d, proxy_schema);
 			ok(backend == through_proxy, "reference, %s: the backend returns %s, ProxySQL %s", d.label,
 				describe(backend).c_str(), describe(through_proxy).c_str());
 		}
@@ -422,11 +427,11 @@ int main() {
 	}
 
 	MYSQL* teardown = connect_to(cl.host, cl.username, cl.password, cl.port, false);
-	ok(teardown && run(teardown, "DROP DATABASE IF EXISTS reg_stmt_call"), "ProxySQL still serves clients; cleanup");
+	ok(teardown && run(teardown, "DROP DATABASE IF EXISTS " + proxy_schema), "ProxySQL still serves clients; cleanup");
 	if (teardown) mysql_close(teardown);
 	if (direct_schema_created) {
 		MYSQL* direct_teardown = connect_to(cl.mysql_host, cl.mysql_username, cl.mysql_password, cl.mysql_port, false);
-		ok(direct_teardown && run(direct_teardown, "DROP DATABASE IF EXISTS reg_stmt_call_direct"), "direct backend cleanup");
+		ok(direct_teardown && run(direct_teardown, "DROP DATABASE IF EXISTS " + direct_schema), "direct backend cleanup");
 		if (direct_teardown) mysql_close(direct_teardown);
 	} else {
 		skip(1, "no direct backend fixture to clean up");
