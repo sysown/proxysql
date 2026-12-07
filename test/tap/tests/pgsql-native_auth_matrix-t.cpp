@@ -117,8 +117,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 // A hostgroup of our own, so flushing the pool between cells cannot disturb the
@@ -126,43 +126,6 @@ CommandLine cl;
 static const int AUTH_HG = 91;
 
 // ---------------------------------------------------------------- connections
-
-static PGConnPtr openConn(const char* host, int port, const char* user,
-                          const char* pass, const char* db, const char* sslmode) {
-    std::stringstream ss;
-    ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=" << sslmode << " connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr adminConn() {
-    return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-                    cl.admin_username, cl.admin_password, nullptr, "disable");
-}
-
-static PGConnPtr directBackendConn() {
-    return openConn(cl.pgsql_server_host, cl.pgsql_server_port,
-                    cl.pgsql_server_username, cl.pgsql_server_password, "postgres", "disable");
-}
-
-static bool execAdmin(PGconn* a, const std::string& q) {
-    PGresult* r = PQexec(a, q.c_str());
-    const ExecStatusType st = PQresultStatus(r);
-    const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(a));
-    PQclear(r);
-    return good;
-}
-
-static std::string scalar(PGconn* c, const std::string& q) {
-    PGresult* r = PQexec(c, q.c_str());
-    std::string v;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-        v = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return v;
-}
 
 // Collapse a libpq error blob to a single line so TAP output stays readable.
 static std::string oneLine(std::string s) {
@@ -286,8 +249,7 @@ static const char* PID_QUERY   = "SELECT pid FROM pg_stat_activity WHERE pid = p
 // time, with PQconnectdb having already returned CONNECTION_OK.
 static Probe probeThroughProxy(const Cell& c, bool frontend_tls) {
     Probe p;
-    PGConnPtr conn = openConn(cl.pgsql_host, cl.pgsql_port, c.role, c.password,
-                              c.db ? c.db : c.role, frontend_tls ? "require" : "disable");
+    PGConnPtr conn = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, c.role, c.password).dbname(c.db ? c.db : c.role).sslmode(frontend_tls ? "require" : "disable").connect_timeout(10));
     if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
         p.err = oneLine(conn ? PQerrorMessage(conn.get()) : "null connection");
         return p;
@@ -329,7 +291,7 @@ static int poolCount(PGconn* admin, const char* role) {
     q << "SELECT count(*) FROM stats_pgsql_free_connections WHERE hostgroup=" << AUTH_HG
       << " AND user='" << role << "'";
     usleep(500000);   // allow any return-to-pool to land before we look
-    const std::string v = scalar(admin, q.str());
+    const std::string v = pg_scalar(admin, q.str());
     return v.empty() ? -1 : atoi(v.c_str());
 }
 
@@ -376,7 +338,7 @@ static bool waitPoolDrained(PGconn* admin) {
     std::stringstream q;
     q << "SELECT count(*) FROM stats_pgsql_free_connections WHERE hostgroup=" << AUTH_HG;
     for (int waited = 0; waited <= 5000; waited += 100) {
-        if (scalar(admin, q.str()) == "0") return true;
+        if (pg_scalar(admin, q.str()) == "0") return true;
         usleep(100000);
     }
     return false;
@@ -413,14 +375,14 @@ int main(int, char**) {
 
     if (cl.getEnv()) return exit_status();
 
-    PGConnPtr adminOwner = adminConn();
+    PGConnPtr adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
     if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
 
     // ---- save every piece of runtime state we are about to change ----------
     auto getVar = [&](const char* n) {
-        return scalar(admin, std::string("SELECT variable_value FROM global_variables "
+        return pg_scalar(admin, std::string("SELECT variable_value FROM global_variables "
                                          "WHERE variable_name='") + n + "'");
     };
     const std::string saved_native  = getVar("pgsql-use_native_backend_protocol");
@@ -457,8 +419,8 @@ int main(int, char**) {
     }
 
     auto setVar = [&](const char* n, const std::string& v) {
-        return execAdmin(admin, std::string("SET ") + n + "='" + v + "'") &&
-               execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+        return pg_exec_ok(admin, std::string("SET ") + n + "='" + v + "'") &&
+               pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
     };
 
     auto restore = [&]() {
@@ -469,7 +431,7 @@ int main(int, char**) {
             d << "DELETE FROM pgsql_users WHERE username IN (";
             for (size_t i = 0; i < NBASE; i++) d << (i ? "," : "") << "'" << BASE[i].role << "'";
             d << ")";
-            execAdmin(admin, d.str());
+            pg_exec_ok(admin, d.str());
         }
         for (const SavedUser& u : saved_users) {
             std::stringstream q;
@@ -477,14 +439,14 @@ int main(int, char**) {
                  " (username,password,active,default_hostgroup,frontend,backend) VALUES ('"
               << u.username << "','" << u.password << "'," << u.active << "," << u.hg
               << "," << u.frontend << "," << u.backend << ")";
-            execAdmin(admin, q.str());
+            pg_exec_ok(admin, q.str());
         }
-        execAdmin(admin, "LOAD PGSQL USERS TO RUNTIME");
+        pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
 
         std::stringstream d;
         d << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << AUTH_HG;
-        execAdmin(admin, d.str());
-        execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, d.str());
+        pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
         if (!saved_native.empty())  setVar("pgsql-use_native_backend_protocol", saved_native);
         if (!saved_floor.empty())   setVar("pgsql-authentication_method", saved_floor);
@@ -507,8 +469,8 @@ int main(int, char**) {
         d << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << AUTH_HG;
         i << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,use_ssl) VALUES ("
           << AUTH_HG << ",'" << cl.pgsql_server_host << "'," << cl.pgsql_server_port << ",0)";
-        if (!execAdmin(admin, d.str()) || !execAdmin(admin, i.str()) ||
-            !execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
+        if (!pg_exec_ok(admin, d.str()) || !pg_exec_ok(admin, i.str()) ||
+            !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
             restore();
             BAIL_OUT("could not create the dedicated auth hostgroup %d", AUTH_HG);
         }
@@ -535,11 +497,11 @@ int main(int, char**) {
         i << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,use_ssl) VALUES ("
           << AUTH_HG << ",'" << cl.pgsql_server_host << "'," << cl.pgsql_server_port
           << "," << use_ssl << ")";
-        execAdmin(admin, d.str());
-        execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, d.str());
+        pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         usleep(200000);
-        execAdmin(admin, i.str());
-        execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, i.str());
+        pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         // Confirm the hostgroup's free list is actually empty before the cell
         // probes it. A fixed sleep is not safe on a loaded CI runner, and a
         // leftover connection would be read as this cell's result.
@@ -562,13 +524,12 @@ int main(int, char**) {
             // leg could never succeed no matter how pass-through is implemented (that mismatch
             // is what pgsql-verifier_passthrough-t asserts as its negative case). Pass-through
             // requires the two to be byte-identical, so read the backend's own row.
-            PGConnPtr be = directBackendConn();
+            PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(10));
             if (!be || PQstatus(be.get()) != CONNECTION_OK) {
                 diag("cannot read rolpassword for '%s': no direct backend connection", c.role);
                 return false;
             }
-            secret = scalar(be.get(),
-                std::string("SELECT rolpassword FROM pg_authid WHERE rolname='") + c.role + "'");
+            secret = pg_scalar(be.get(), std::string("SELECT rolpassword FROM pg_authid WHERE rolname='") + c.role + "'");
             if (secret.rfind("SCRAM-SHA-256$", 0) != 0) {
                 diag("backend role '%s' has no SCRAM verifier (rolpassword='%s')",
                      c.role, secret.c_str());
@@ -589,8 +550,8 @@ int main(int, char**) {
         d << "DELETE FROM pgsql_users WHERE username='" << c.role << "'";
         i << "INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('"
           << c.role << "','" << secret << "',1," << AUTH_HG << ")";
-        return execAdmin(admin, d.str()) && execAdmin(admin, i.str()) &&
-               execAdmin(admin, "LOAD PGSQL USERS TO RUNTIME");
+        return pg_exec_ok(admin, d.str()) && pg_exec_ok(admin, i.str()) &&
+               pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
     };
 
     // ---- run the matrix ----------------------------------------------------
@@ -620,10 +581,9 @@ int main(int, char**) {
             if (nat.backend_pid.empty()) {
                 ssl_detail = "backend pid not captured";
             } else {
-                PGConnPtr direct = directBackendConn();
+                PGConnPtr direct = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(10));
                 if (direct && PQstatus(direct.get()) == CONNECTION_OK) {
-                    const std::string v = scalar(direct.get(),
-                        "SELECT ssl::text FROM pg_stat_ssl WHERE pid=" + nat.backend_pid);
+                    const std::string v = pg_scalar(direct.get(), "SELECT ssl::text FROM pg_stat_ssl WHERE pid=" + nat.backend_pid);
                     if (v.empty()) ssl_detail = "pid " + nat.backend_pid + " absent from pg_stat_ssl";
                     else { ssl_confirmed = (v == "t" || v == "true");
                            ssl_detail = "pg_stat_ssl.ssl=" + v + " for pid " + nat.backend_pid; }
@@ -712,7 +672,7 @@ int main(int, char**) {
         // Stop the moment the proxy dies. Without this the remaining cells emit a
         // cascade of "no connection to the server" noise that buries the one fact
         // that matters: WHICH cell killed it.
-        if (scalar(admin, "SELECT 1") != "1") {
+        if (pg_scalar(admin, "SELECT 1") != "1") {
             BAIL_OUT("ProxySQL died during cell '%s' -- expect the assert at "
                      "lib/PgSQL_Connection.cpp:1075 (async_state_machine==ASYNC_IDLE) "
                      "in proxysql.log. That signature means a connection left behind "
@@ -726,9 +686,9 @@ int main(int, char**) {
     // that answers an Authentication request with ErrorResponse. A crash there
     // would take the process down mid-run, so prove it is still answering.
     {
-        PGConnPtr a2 = adminConn();
+        PGConnPtr a2 = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
         const bool alive = a2 && PQstatus(a2.get()) == CONNECTION_OK &&
-                           scalar(a2.get(), "SELECT 1") == "1";
+                           pg_scalar(a2.get(), "SELECT 1") == "1";
         ok(alive, "ProxySQL still alive and answering admin queries after the full auth matrix");
     }
 

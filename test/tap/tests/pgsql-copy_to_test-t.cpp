@@ -17,38 +17,10 @@
 #include "noise_utils.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
     auto fnResultType = [](const char* query) -> int {
@@ -901,7 +873,7 @@ static std::string series_sql(int n) {
 }
 
 static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) {
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!c || !executeQueries(c.get(), { "DROP TABLE IF EXISTS " + SRC,
             "CREATE TABLE " + SRC + " AS SELECT g, md5(g::text) AS h FROM generate_series(1, " + std::to_string(SRC_ROWS) + ") g" })) {
         BAIL_OUT("could not create %s", SRC.c_str());
@@ -933,7 +905,7 @@ static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) 
     std::vector<std::thread> threads;
     for (int t = 0; t < PAR_SESSIONS; t++) {
         threads.emplace_back([&, t]() {
-            PGConnPtr p = createNewConnection(ConnType::BACKEND, t % 2 == 1);
+            PGConnPtr p = pg_create_connection(cl, ConnType::BACKEND, "", t % 2 == 1);
             if (!p) { results[t] = "no connection"; return; }
             results[t] = copy_out(p.get(), t % 4 < 2 ? series_sql(PAR_ROWS) : table_sql);
             after[t] = scalar(p.get(), "SELECT 1");
@@ -955,7 +927,7 @@ static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) 
         std::string ff;
         bool good = true;
         for (bool client_tls : { false, true }) {
-            PGConnPtr f = createNewConnection(ConnType::BACKEND, client_tls);
+            PGConnPtr f = pg_create_connection(cl, ConnType::BACKEND, "", client_tls);
             const std::string a = f ? copy_out(f.get(), table_sql) : "no connection";
             const std::string b = f ? copy_out(f.get(), series_sql(PAR_ROWS)) : "no connection";
             const std::string v = f ? scalar(f.get(), "SELECT 1") : "";
@@ -973,7 +945,7 @@ static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) 
 
 void execute_tests(bool with_ssl, bool diff_conn) {
 
-    PGConnPtr admin_conn_1 = createNewConnection(ConnType::ADMIN, with_ssl);
+    PGConnPtr admin_conn_1 = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
 
     if (!executeQueries(admin_conn_1.get(), {
        "DELETE FROM pgsql_query_rules",
@@ -982,8 +954,8 @@ void execute_tests(bool with_ssl, bool diff_conn) {
         return;
 
     if (diff_conn == false) {
-        PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-        PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+        PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+        PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
         if (!admin_conn || !backend_conn) {
             BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -1002,8 +974,8 @@ void execute_tests(bool with_ssl, bool diff_conn) {
         for (const auto& test : tests) {
             diag(">>>> Running %s - Shared Connection: %s <<<<", test.first.c_str(), diff_conn ? "False" : "True");
 
-            PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-            PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+            PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+            PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
             if (!admin_conn || !backend_conn) {
                 BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -1025,7 +997,7 @@ int main(int argc, char** argv) {
 	spawn_internal_noise(cl, internal_noise_prometheus_poller);
 	spawn_internal_noise(cl, internal_noise_rest_prometheus_poller, {{"enable_rest_api", "true"}});
 
-	PGConnPtr admin = createNewConnection(ConnType::ADMIN, false);
+	PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN, "", false);
 	if (!admin) { BAIL_OUT("Error: failed to connect to admin in file %s, line %d\n", __FILE__, __LINE__); return exit_status(); }
 	const bool native_supported = pgsql_native_supported(admin.get());
 	const std::vector<std::string> protocols = native_supported

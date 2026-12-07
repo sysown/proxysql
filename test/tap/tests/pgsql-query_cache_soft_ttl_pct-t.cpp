@@ -18,6 +18,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 #define NUM_QUERIES	3
 #define NUM_THREADS 8
@@ -40,12 +41,6 @@ public:
 
 private:
     std::chrono::time_point<std::chrono::high_resolution_clock> lastTime;
-};
-
-
-enum ConnType {
-    ADMIN,
-    BACKEND
 };
 
 PGconn* createNewConnection(ConnType conn_type, bool with_ssl) {

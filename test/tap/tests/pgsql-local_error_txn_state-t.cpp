@@ -55,9 +55,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int PG_TIMEOUT_MS = 15000;
@@ -69,38 +69,6 @@ static const std::string RULE_QUERY = "SELECT 'local_error_6424'";
 
 // ------------------------------------------------------------------ admin
 
-static PGConnPtr createAdminConn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-       << " user=" << cl.admin_username << " password=" << cl.admin_password
-       << " sslmode=disable";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-    PGresult* r = PQexec(admin, q.c_str());
-    ExecStatusType st = PQresultStatus(r);
-    bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-    PQclear(r);
-    return good;
-}
-
-static std::string adminScalar(PGconn* admin, const std::string& q) {
-    PGresult* r = PQexec(admin, q.c_str());
-    std::string v;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-        v = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return v;
-}
-
-static bool setNativeMode(PGconn* admin, bool on) {
-    return execAdmin(admin, std::string("SET pgsql-use_native_backend_protocol='") +
-                            (on ? "true" : "false") + "'") &&
-           execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
-
 // RAII: force frontend cleartext so pg_lite_client can drive the proxy leg.
 // BAIL_OUT() is exit(255) and skips destructors, so every exit path after
 // construction must call restore() explicitly. restore() is idempotent.
@@ -109,18 +77,17 @@ struct AuthMethodScope {
     std::string saved;
     bool ok = false, restored = false;
     explicit AuthMethodScope(PGconn* a) : admin(a) {
-        saved = adminScalar(admin,
-            "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
+        saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
         if (saved.empty()) { diag("cannot read pgsql-authentication_method"); return; }
-        ok = execAdmin(admin, "SET pgsql-authentication_method=1") &&
-             execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+        ok = pg_exec_ok(admin, "SET pgsql-authentication_method=1") &&
+             pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
     }
     void restore() {
         if (restored) return;
         restored = true;
         if (saved.empty()) return;
-        execAdmin(admin, "SET pgsql-authentication_method=" + saved);
-        execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+        pg_exec_ok(admin, "SET pgsql-authentication_method=" + saved);
+        pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
     }
     ~AuthMethodScope() { restore(); }
     AuthMethodScope(const AuthMethodScope&) = delete;
@@ -162,12 +129,12 @@ static bool flushBackendPool(PGconn* admin, int hg, const std::vector<std::strin
     if (saved.empty()) return false;
     std::stringstream del;
     del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << hg;
-    if (!execAdmin(admin, del.str())) return false;
-    if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, del.str())) return false;
+    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     for (const auto& ins : saved) {
-        if (!execAdmin(admin, ins)) return false;
+        if (!pg_exec_ok(admin, ins)) return false;
     }
-    if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     usleep(200000);
     return true;
 }
@@ -175,14 +142,14 @@ static bool flushBackendPool(PGconn* admin, int hg, const std::vector<std::strin
 static bool setRule(PGconn* admin, bool on) {
     std::stringstream del;
     del << "DELETE FROM pgsql_query_rules WHERE rule_id=" << RULE_ID;
-    if (!execAdmin(admin, del.str())) return false;
+    if (!pg_exec_ok(admin, del.str())) return false;
     if (on) {
         std::stringstream ins;
         ins << "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES ("
             << RULE_ID << ", 1, '^SELECT ''local_error_6424''', 'refused by rule " << RULE_ID << "', 1)";
-        if (!execAdmin(admin, ins.str())) return false;
+        if (!pg_exec_ok(admin, ins.str())) return false;
     }
-    return execAdmin(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+    return pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 }
 
 // ------------------------------------------------------- raw-wire legs
@@ -199,16 +166,6 @@ static std::unique_ptr<PgConnection> connectProxy() {
     c->connect(cl.pgsql_host, cl.pgsql_port, "postgres",
                cl.pgsql_root_username, cl.pgsql_root_password);
     return c;
-}
-
-// A plain libpq connection straight to the backend, for checking what actually
-// landed in the table. Deliberately not through the proxy.
-static PGConnPtr backendLibpq() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port
-       << " user=" << cl.pgsql_root_username << " password=" << cl.pgsql_root_password
-       << " dbname=postgres sslmode=disable";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
 }
 
 // --------------------------------------------------- capture + compare
@@ -563,7 +520,7 @@ static const int DURABILITY_ASSERTS = 4;
 static void checkDurability(const char* what, void (*raise_local_error)(PgConnection&), const char* mode) {
     bool reported_aborted = false, stayed_aborted = false, not_committed = false, usable = false;
     try {
-        PGConnPtr be = backendLibpq();
+        PGConnPtr be = pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_root_username, cl.pgsql_root_password).dbname("postgres").sslmode("disable"));
         if (!be || PQstatus(be.get()) != CONNECTION_OK || !truncateFixture(be.get()))
             throw std::runtime_error("cannot initialize durability fixture");
         auto c = connectProxy();
@@ -616,7 +573,7 @@ static const int EXT_END_ASSERTS = 3;
 static void checkExtendedEnd(const char* verb, const char* mode) {
     bool ended = false, not_kept = false, usable = false;
     try {
-        PGConnPtr be = backendLibpq();
+        PGConnPtr be = pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_root_username, cl.pgsql_root_password).dbname("postgres").sslmode("disable"));
         if (!be || PQstatus(be.get()) != CONNECTION_OK || !truncateFixture(be.get()))
             throw std::runtime_error("cannot initialize durability fixture");
         auto c = connectProxy();
@@ -666,7 +623,7 @@ static void checkRuleErrorDiscardsFrame(const char* mode) {
         c.executePortal("", 0, true);
     };
     try {
-        PGConnPtr be = backendLibpq();
+        PGConnPtr be = pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_root_username, cl.pgsql_root_password).dbname("postgres").sslmode("disable"));
         if (!be || PQstatus(be.get()) != CONNECTION_OK || !truncateFixture(be.get()))
             throw std::runtime_error("cannot initialize durability fixture");
         {
@@ -720,21 +677,20 @@ int main(int, char**) {
 
     if (cl.getEnv()) return exit_status();
 
-    auto adminOwner = createAdminConn();
+    auto adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable"));
     if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
     const bool native_supported = pgsql_native_supported(admin);
 
-    const std::string saved_native = adminScalar(admin,
-        "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+    const std::string saved_native = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
     const std::vector<std::string> saved_servers = readServers(admin, BACKEND_HG);
 
     AuthMethodScope auth(admin);
     auto cleanup = [&]() {
         setRule(admin, false);
         if (!saved_native.empty())
-            setNativeMode(admin, saved_native == "true" || saved_native == "1");
+            pg_set_native_mode(admin, saved_native == "true" || saved_native == "1");
         flushBackendPool(admin, BACKEND_HG, saved_servers);
         auth.restore();
     };
@@ -743,7 +699,7 @@ int main(int, char**) {
     if (!setRule(admin, true)) { cleanup(); BAIL_OUT("cannot install the error_msg query rule"); }
 
     {
-        PGConnPtr be = backendLibpq();
+        PGConnPtr be = pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_root_username, cl.pgsql_root_password).dbname("postgres").sslmode("disable"));
         if (!be || PQstatus(be.get()) != CONNECTION_OK) {
             cleanup();
             BAIL_OUT("cannot reach the backend directly to build the fixture");
@@ -762,7 +718,7 @@ int main(int, char**) {
             continue;
         }
         diag("================ %s ================", MODE_NAME[mode]);
-        if (native_supported && !setNativeMode(admin, native)) { cleanup(); BAIL_OUT("cannot set the backend protocol"); }
+        if (native_supported && !pg_set_native_mode(admin, native)) { cleanup(); BAIL_OUT("cannot set the backend protocol"); }
         if (!flushBackendPool(admin, BACKEND_HG, saved_servers)) {
             cleanup();
             BAIL_OUT("cannot flush the backend pool between protocol phases");
@@ -807,7 +763,7 @@ int main(int, char**) {
     }
 
     {
-        PGConnPtr be = backendLibpq();
+        PGConnPtr be = pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_root_username, cl.pgsql_root_password).dbname("postgres").sslmode("disable"));
         if (be && PQstatus(be.get()) == CONNECTION_OK)
             PQclear(PQexec(be.get(), ("DROP TABLE IF EXISTS " + FIXTURE).c_str()));
     }

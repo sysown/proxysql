@@ -70,47 +70,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql-native_tracking.h"
 #include "pgsql-native_transport.h"
 #include "json.hpp"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-// ---------------------------------------------------------------------------
-// Admin helpers (mode + pool control), mirrored from pgsql-native_prepared-t.
-// ---------------------------------------------------------------------------
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
-
-static std::string adminScalar(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	std::string v;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		v = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return v;
-}
-
-static bool setNativeMode(PGconn* admin, bool on) {
-	std::string v = on ? "true" : "false";
-	return execAdmin(admin, "SET pgsql-use_native_backend_protocol='" + v + "'") &&
-	       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };
 
@@ -139,16 +105,16 @@ static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
 // pgsql-native_prepared-t::flushBackendPool.
 static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>& saved) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		std::string ins = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
 			+ std::to_string(hg) + ",'" + r.hostname + "'," + r.port + ","
 			+ (r.max_connections.empty() ? std::string("1000") : r.max_connections)
 			+ "," + std::to_string(native_backend_use_ssl()) + ",'" + r.comment + "')";
-		if (!execAdmin(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
@@ -165,23 +131,22 @@ struct AuthMethodScope {
 	bool ok = false;
 	bool restored = false;
 	explicit AuthMethodScope(PGconn* a) : admin(a) {
-		saved = adminScalar(admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
+		saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
 		if (saved.empty()) {
 			// Cannot read the current value -> do NOT change it (we could never
 			// restore); the caller bails out with restore() a no-op.
 			diag("AuthMethodScope: cannot read pgsql-authentication_method");
 			return;
 		}
-		ok = execAdmin(admin, "SET pgsql-authentication_method=1") &&
-		     execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		ok = pg_exec_ok(admin, "SET pgsql-authentication_method=1") &&
+		     pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	void restore() {
 		if (restored) return;
 		restored = true;
 		if (saved.empty()) return;  // never changed
-		execAdmin(admin, "SET pgsql-authentication_method=" + saved);
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin, "SET pgsql-authentication_method=" + saved);
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	~AuthMethodScope() { restore(); }
 	AuthMethodScope(const AuthMethodScope&) = delete;
@@ -468,9 +433,8 @@ static OpRecord runDifferential(const std::string& label, const std::string& kin
 // from the statement being executed: read from the last Parse, it went to the backend untracked,
 // which kept a DateStyle ProxySQL did not know about (P2-93).
 static bool set_config_portal_executed_later(PGconn* admin, std::string& got) {
-	const std::string saved = adminScalar(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
-	if (!execAdmin(admin, "SET pgsql-set_parser_algorithm=3") || !execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
+	const std::string saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
+	if (!pg_exec_ok(admin, "SET pgsql-set_parser_algorithm=3") || !pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
 		got = "cannot enable pgsql-set_parser_algorithm=3";
 	} else try {
 		auto c = connectProxy();
@@ -494,15 +458,15 @@ static bool set_config_portal_executed_later(PGconn* admin, std::string& got) {
 	} catch (const std::exception& e) {
 		got = e.what();
 	}
-	execAdmin(admin, "SET pgsql-set_parser_algorithm=" + saved);
-	execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin, "SET pgsql-set_parser_algorithm=" + saved);
+	pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	return got == "SQL, DMY";
 }
 
 // A portal bound while tracking is disabled retains its resolved function after search_path changes.
 static bool set_config_portal_shadowed(PGconn* admin, std::string& got) {
-	const std::string saved_algo = adminScalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
-	const std::string saved_parser = adminScalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_processor_parser'");
+	const std::string saved_algo = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
+	const std::string saved_parser = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_processor_parser'");
 	static unsigned int schema_seq = 0;
 	const std::string schema = "zz_sc_portal_" + std::to_string(getpid()) + "_" + std::to_string(++schema_seq);
 	std::stringstream cs;
@@ -512,9 +476,9 @@ static bool set_config_portal_shadowed(PGconn* admin, std::string& got) {
 	bool schema_created = false;
 	bool good = false;
 	try {
-		execAdmin(admin, "SET pgsql-set_parser_algorithm=2");
-		execAdmin(admin, "SET pgsql-query_processor_parser=0");
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin, "SET pgsql-set_parser_algorithm=2");
+		pg_exec_ok(admin, "SET pgsql-query_processor_parser=0");
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 		PGresult* create = PQexec(setup.get(), ("CREATE SCHEMA " + schema).c_str());
 		schema_created = PQresultStatus(create) == PGRES_COMMAND_OK;
 		PQclear(create);
@@ -534,8 +498,8 @@ static bool set_config_portal_shadowed(PGconn* admin, std::string& got) {
 		c->bindStatement("zz_shadow_s", "zz_shadow_p", {}, {}, false);
 		c->sendSync(); collectUntilReady(*c);
 		c->execute("SET search_path = " + schema); collectUntilReady(*c);
-		execAdmin(admin, "SET pgsql-set_parser_algorithm=3");
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin, "SET pgsql-set_parser_algorithm=3");
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 		c->describePortal("zz_shadow_p", false);
 		c->executePortal("zz_shadow_p", 0, false); c->sendSync();
 		auto r = c->readResult();
@@ -553,9 +517,9 @@ static bool set_config_portal_shadowed(PGconn* admin, std::string& got) {
 		if (PQresultStatus(drop) != PGRES_COMMAND_OK) { got += " schema cleanup failed"; good = false; }
 		PQclear(drop);
 	}
-	const bool r_algo = execAdmin(admin, "SET pgsql-set_parser_algorithm=" + saved_algo);
-	const bool r_parser = execAdmin(admin, "SET pgsql-query_processor_parser=" + saved_parser);
-	const bool r_load = execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	const bool r_algo = pg_exec_ok(admin, "SET pgsql-set_parser_algorithm=" + saved_algo);
+	const bool r_parser = pg_exec_ok(admin, "SET pgsql-query_processor_parser=" + saved_parser);
+	const bool r_load = pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	if (!r_algo || !r_parser || !r_load) good = false;
 	return good;
 }
@@ -566,7 +530,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		 NATIVE_TRANSPORT_CHECKS));
 	if (cl.getEnv()) return exit_status();
 
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connect failed");
 		return exit_status();
@@ -615,7 +579,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		native_transport_select(transport);
 		// The check uses a libpq client in sslmode=disable, like the raw client below.
 		ok_native_transport(admin.get(), BACKEND_HG,
-			[&] { return setNativeMode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved); },
+			[&] { return pg_set_native_mode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved); },
 			[] {
 				std::stringstream ss;
 				ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port << " user=" << cl.pgsql_root_username
@@ -624,7 +588,7 @@ int main(int /*argc*/, char** /*argv*/) {
 			}, /*check_client*/ false);
 
 		// ---- Native mode + fresh native-only pool for the differential corpus ----
-		if (!setNativeMode(admin.get(), true) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+		if (!pg_set_native_mode(admin.get(), true) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 			auth_scope.restore();  // BAIL_OUT is exit(255): destructor never runs
 			BAIL_OUT("failed to enable native mode / flush pool");
 			return exit_status();
@@ -676,21 +640,21 @@ int main(int /*argc*/, char** /*argv*/) {
 				"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-eventslog_format'";
 			const std::string q_uptime =
 				"SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='ProxySQL_Uptime'";
-			std::string ev_log = adminScalar(admin.get(), q_ev_log);
-			std::string ev_fmt = adminScalar(admin.get(), q_ev_fmt);
+			std::string ev_log = pg_scalar(admin.get(), q_ev_log);
+			std::string ev_fmt = pg_scalar(admin.get(), q_ev_fmt);
 			bool ev_forced = false;
 			if (ev_log != "1" || ev_fmt != "2") {
-				ev_forced = execAdmin(admin.get(), "SET pgsql-eventslog_default_log=1") &&
-				            execAdmin(admin.get(), "SET pgsql-eventslog_format=2") &&
-				            execAdmin(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+				ev_forced = pg_exec_ok(admin.get(), "SET pgsql-eventslog_default_log=1") &&
+				            pg_exec_ok(admin.get(), "SET pgsql-eventslog_format=2") &&
+				            pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 			}
 			diag("PORTAL_STMT_LAST_OWNER: eventslog default_log=%s format=%s%s",
 			     ev_log.c_str(), ev_fmt.c_str(), ev_forced ? " (forced on for this case)" : "");
-			long uptime_before = atol(adminScalar(admin.get(), q_uptime).c_str());
+			long uptime_before = atol(pg_scalar(admin.get(), q_uptime).c_str());
 			OpRecord rec = runDifferential(
 				"PORTAL_STMT_LAST_OWNER: Close('S') with portal open, Execute, Sync teardown (eventslog on)",
 				"PORTAL_STMT_LAST_OWNER", script_stmt_last_owner);
-			long uptime_after = atol(adminScalar(admin.get(), q_uptime).c_str());
+			long uptime_after = atol(pg_scalar(admin.get(), q_uptime).c_str());
 			// A crash would restart proxysql (angel) and reset the uptime counter.
 			bool no_restart = (uptime_before > 0 && uptime_after >= uptime_before);
 			if (!no_restart) {
@@ -702,9 +666,9 @@ int main(int /*argc*/, char** /*argv*/) {
 					std::to_string(uptime_after);
 			}
 			if (ev_forced) {  // restore only what we changed
-				execAdmin(admin.get(), "SET pgsql-eventslog_default_log=" + (ev_log.empty() ? "0" : ev_log));
-				execAdmin(admin.get(), "SET pgsql-eventslog_format=" + (ev_fmt.empty() ? "1" : ev_fmt));
-				execAdmin(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+				pg_exec_ok(admin.get(), "SET pgsql-eventslog_default_log=" + (ev_log.empty() ? "0" : ev_log));
+				pg_exec_ok(admin.get(), "SET pgsql-eventslog_format=" + (ev_fmt.empty() ? "1" : ev_fmt));
+				pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 			}
 			cov.record(rec);
 		}
@@ -727,8 +691,7 @@ int main(int /*argc*/, char** /*argv*/) {
 			bool released = false;
 			std::string err;
 			auto pollConnUsed = [&](void) -> int {
-				std::string v = adminScalar(admin.get(),
-					"SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool WHERE hostgroup="
+				std::string v = pg_scalar(admin.get(), "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool WHERE hostgroup="
 					+ std::to_string(BACKEND_HG));
 				return v.empty() ? -1 : atoi(v.c_str());
 			};
@@ -762,7 +725,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		{
 			bool reject_ok = false;
 			std::string detail;
-			if (setNativeMode(admin.get(), false) && flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+			if (pg_set_native_mode(admin.get(), false) && flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 				try {
 					auto c = connectProxy();
 					c->prepareStatement("s1", "SELECT $1::int", false);
@@ -803,14 +766,14 @@ int main(int /*argc*/, char** /*argv*/) {
 			bool eq = false;
 			bool fell_back = true;  // pessimistic until the native phase is log-verified
 			try {
-				if (setNativeMode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+				if (pg_set_native_mode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 					drainLogToNow();  // scope the fallback scan to the native phase
 					auto c = connectProxy();
 					native_seq = script_unnamed(*c);
 					c->disconnect();
 					fell_back = nativeFallbackObserved();
 				}
-				if (setNativeMode(admin.get(), false) && flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+				if (pg_set_native_mode(admin.get(), false) && flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 					auto c = connectProxy();
 					libpq_seq = script_unnamed(*c);
 					c->disconnect();
@@ -828,7 +791,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
 	// Restore defaults.
 	native_transport_select(0);
-	setNativeMode(admin.get(), false);
+	pg_set_native_mode(admin.get(), false);
 	flushBackendPool(admin.get(), BACKEND_HG, saved);
 
 	return exit_status();

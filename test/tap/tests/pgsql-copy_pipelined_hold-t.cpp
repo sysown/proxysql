@@ -38,11 +38,11 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using Clock = std::chrono::steady_clock;
 // A protocol message: its type and body. Type '!' with body "EOF" or "TIMEOUT" ends a read early.
 using Msg = std::pair<char, std::string>;
@@ -68,47 +68,13 @@ static const long long VANISH_BYTES = 32LL << 20;
 // terminate 2, held_vanish 1.
 static const int CHECKS_PER_ROUND = 11 * 4 + 2 + 2 + 2 + 2 + 1;
 
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execSQL(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(res);
-	return good;
-}
-
-static std::string queryOneValue(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	std::string out;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		out = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return out;
-}
-
 // Dropping the servers drops their pooled connections, so the next ones use the protocol set here. The
 // harness loads the config from disk before every test, so the disk copy is the one to put back.
 static bool use_protocol(PGconn* admin, const std::string& native) {
-	const bool good = execSQL(admin, "SET pgsql-use_native_backend_protocol='" + native + "'")
-		&& execSQL(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && execSQL(admin, "DELETE FROM pgsql_servers")
-		&& execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME") && execSQL(admin, "LOAD PGSQL SERVERS FROM DISK")
-		&& execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	const bool good = pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + native + "'")
+		&& pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && pg_exec_ok(admin, "DELETE FROM pgsql_servers")
+		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && pg_exec_ok(admin, "LOAD PGSQL SERVERS FROM DISK")
+		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(300000);
 	return good;
 }
@@ -214,7 +180,7 @@ static std::string show(const Group& g) {
 
 // A client session whose socket is written raw. The libpq connection only logs in, and closes it.
 struct RawSession {
-	PGConnPtr conn { open_client_conn() };
+	PGConnPtr conn { pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable")) };
 	int fd = PQstatus(conn.get()) == CONNECTION_OK ? PQsocket(conn.get()) : -1;
 	std::string buf;
 
@@ -229,8 +195,8 @@ struct RawSession {
 
 // SELECT '<value>' on a new session: true when it gets its own answer and the session is idle.
 static bool new_session_ok(const std::string& value) {
-	auto c = open_client_conn();
-	const bool good = PQstatus(c.get()) == CONNECTION_OK && queryOneValue(c.get(), "SELECT '" + value + "'") == value
+	auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	const bool good = PQstatus(c.get()) == CONNECTION_OK && pg_scalar(c.get(), "SELECT '" + value + "'") == value
 		&& PQtransactionStatus(c.get()) == PQTRANS_IDLE;
 	if (!good) diag("new session: %s", PQerrorMessage(c.get()));
 	return good;
@@ -303,8 +269,8 @@ static void set_leak_case(const std::string& what, int round) {
 			"%s round %d: SET after CopyDone runs after the COPY [%s | %s]", what.c_str(), round,
 			show(copy).c_str(), show(set).c_str());
 	}
-	auto c = open_client_conn();
-	const std::string v = queryOneValue(c.get(), "SHOW maintenance_work_mem");
+	auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	const std::string v = pg_scalar(c.get(), "SHOW maintenance_work_mem");
 	ok(!v.empty() && v != "7777kB", "%s round %d: a new session does not get that setting (maintenance_work_mem=%s)",
 		what.c_str(), round, v.c_str());
 }
@@ -377,19 +343,19 @@ static void held_vanish_case(PGconn* probe, const std::string& what, int round) 
 	}
 	const std::string active = "FROM pg_stat_activity WHERE query LIKE 'COPY " + TBL + " FROM STDIN%' AND state = 'active'";
 	std::string left;
-	for (int i = 0; i < 50 && (left = queryOneValue(probe, "SELECT count(*) " + active)) != "0"; i++) usleep(100000);
+	for (int i = 0; i < 50 && (left = pg_scalar(probe, "SELECT count(*) " + active)) != "0"; i++) usleep(100000);
 	ok(sent >= VANISH_BYTES && left == "0", "%s round %d: the client leaves while a held Sync stalls its COPY: the "
 		"backend is released (sent %lld of %lld MB; COPYs left: '%s')", what.c_str(), round, sent >> 20,
 		VANISH_BYTES >> 20, left.c_str());
 	// Free a backend left in the COPY, or the rest of the test waits on its lock.
-	if (left != "0") queryOneValue(probe, "SELECT count(pg_terminate_backend(pid)) " + active);
+	if (left != "0") pg_scalar(probe, "SELECT count(pg_terminate_backend(pid)) " + active);
 }
 
 int main(int argc, char** argv) {
 	if (cl.getEnv())
 		return exit_status();
 
-	auto admin = open_admin_conn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
 		plan(1);
 		ok(false, "ADMIN connection created: %s", PQerrorMessage(admin.get()));
@@ -399,19 +365,18 @@ int main(int argc, char** argv) {
 	const std::vector<std::string> protocols = native_supported
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	plan(1 + (int)protocols.size() * ROUNDS * CHECKS_PER_ROUND);
-	const std::string saved_native = queryOneValue(admin.get(),
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	const std::string saved_native = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 
 	// Only a query run in normal mode goes through the query rules.
 	const std::string drop_rule = "DELETE FROM pgsql_query_rules WHERE match_pattern='" + MARK_IN + "'";
-	auto setup = open_client_conn();
+	auto setup = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	const bool setup_ok = PQstatus(setup.get()) == CONNECTION_OK
-		&& execSQL(setup.get(), "DROP TABLE IF EXISTS " + TBL) && execSQL(setup.get(), "CREATE TABLE " + TBL + " (a text)")
-		&& execSQL(admin.get(), drop_rule)
-		&& execSQL(admin.get(), "INSERT INTO pgsql_query_rules (active, match_pattern, replace_pattern, apply) VALUES (1, '"
+		&& pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL) && pg_exec_ok(setup.get(), "CREATE TABLE " + TBL + " (a text)")
+		&& pg_exec_ok(admin.get(), drop_rule)
+		&& pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (active, match_pattern, replace_pattern, apply) VALUES (1, '"
 			+ MARK_IN + "', '" + MARK_OUT + "', 1)")
-		&& execSQL(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
-	const std::string rewritten = setup_ok ? queryOneValue(setup.get(), "SELECT '" + MARK_IN + "'") : "";
+		&& pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+	const std::string rewritten = setup_ok ? pg_scalar(setup.get(), "SELECT '" + MARK_IN + "'") : "";
 	ok(setup_ok && rewritten == MARK_OUT, "Setup: table created, and the query rule rewrites the marker (got '%s')",
 		rewritten.c_str());
 	if (!setup_ok || rewritten != MARK_OUT) BAIL_OUT("setup failed");
@@ -462,9 +427,9 @@ int main(int argc, char** argv) {
 	}
 
 	if (native_supported && !saved_native.empty()) use_protocol(admin.get(), saved_native);
-	execSQL(admin.get(), drop_rule);
-	execSQL(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
-	execSQL(setup.get(), "DROP TABLE IF EXISTS " + TBL);
+	pg_exec_ok(admin.get(), drop_rule);
+	pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL);
 
 	return exit_status();
 }

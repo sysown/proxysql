@@ -80,26 +80,17 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql-native_tracking.h"
 #include "pgsql-native_transport.h"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
 static std::fstream f_proxysql_log{};
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 static std::string make_table_name() {
 	return "pgsql_native_prep_" + std::string(native_transport_name()) + "_" +
 	       std::to_string(getpid()) + "_" + std::to_string(time(nullptr));
-}
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host
-	   << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
 }
 
 static PGConnPtr open_client_conn(const std::string& extra_opts = "") {
@@ -112,21 +103,6 @@ static PGConnPtr open_client_conn(const std::string& extra_opts = "") {
 	   << " sslmode=" << native_client_sslmode();
 	if (!extra_opts.empty()) ss << " " << extra_opts;
 	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
-
-static bool setNativeMode(PGconn* admin, bool on) {
-	std::string v = on ? "true" : "false";
-	return execAdmin(admin, "SET pgsql-use_native_backend_protocol='" + v + "'") &&
-	       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };
@@ -152,16 +128,16 @@ static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
 
 static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>& saved) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		std::string ins = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
 			+ std::to_string(hg) + ",'" + r.hostname + "'," + r.port + ","
 			+ (r.max_connections.empty() ? std::string("1000") : r.max_connections)
 			+ "," + std::to_string(native_backend_use_ssl()) + ",'" + r.comment + "')";
-		if (!execAdmin(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
@@ -341,7 +317,7 @@ static SqlCaseRunResult run_sql(PGconn* admin, const SqlCase& tc,
 	std::string setup_nt = substitute_table(tc.setup, tbl_n);
 
 	// ---- libpq control ----
-	if (!setNativeMode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set libpq mode failed"};
 	}
 	PGConnPtr lp = open_client_conn();
@@ -350,7 +326,7 @@ static SqlCaseRunResult run_sql(PGconn* admin, const SqlCase& tc,
 	SqlCaseResult lp_r = run_sql_case(lp.get(), qs_lp);
 
 	// ---- native candidate ----
-	if (!setNativeMode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set native mode failed"};
 	}
 	drainLogToNow();
@@ -366,7 +342,7 @@ static SqlCaseRunResult run_sql(PGconn* admin, const SqlCase& tc,
 	if (!result_match) {
 		det << " (mismatch; sqlstate lp='" << lp_r.err_sqlstate << "' nt='" << nt_r.err_sqlstate << "')";
 	}
-	setNativeMode(admin, false);
+	pg_set_native_mode(admin, false);
 	flushBackendPool(admin, BACKEND_HG, saved);
 	return {result_match, fell_back, det.str()};
 }
@@ -515,7 +491,7 @@ struct ExtQCaseRunResult { bool result_match; bool fell_back; std::string detail
 static ExtQCaseRunResult run_extq(PGconn* admin, const ExtQCase& tc,
                                   const std::vector<ServerRow>& saved) {
 	// ---- libpq control ----
-	if (!setNativeMode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set libpq mode failed"};
 	}
 	PGConnPtr lp = open_client_conn();
@@ -523,7 +499,7 @@ static ExtQCaseRunResult run_extq(PGconn* admin, const ExtQCase& tc,
 	std::string lp_out = run_extq_cycle(lp.get(), tc);
 
 	// ---- native candidate ----
-	if (!setNativeMode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set native mode failed"};
 	}
 	drainLogToNow();
@@ -542,7 +518,7 @@ static ExtQCaseRunResult run_extq(PGconn* admin, const ExtQCase& tc,
 		// Truncate the diff for readability.
 		det << " (mismatch; lp_out_size=" << lp_out.size() << " nt_out_size=" << nt_out.size() << ")";
 	}
-	setNativeMode(admin, false);
+	pg_set_native_mode(admin, false);
 	flushBackendPool(admin, BACKEND_HG, saved);
 	return {result_match, fell_back, det.str()};
 }
@@ -560,7 +536,7 @@ static ExtQCaseRunResult run_extq_sequence(PGconn* admin, const std::vector<ExtQ
                                            bool same_connection,
                                            const std::vector<ServerRow>& saved) {
 	// ---- libpq control ----
-	if (!setNativeMode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set libpq mode failed"};
 	}
 	std::string lp_out;
@@ -577,7 +553,7 @@ static ExtQCaseRunResult run_extq_sequence(PGconn* admin, const std::vector<ExtQ
 	}
 
 	// ---- native candidate ----
-	if (!setNativeMode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set native mode failed"};
 	}
 	drainLogToNow();
@@ -601,7 +577,7 @@ static ExtQCaseRunResult run_extq_sequence(PGconn* admin, const std::vector<ExtQ
 	if (!result_match) {
 		det << " (mismatch; lp_out_size=" << lp_out.size() << " nt_out_size=" << nt_out.size() << ")";
 	}
-	setNativeMode(admin, false);
+	pg_set_native_mode(admin, false);
 	flushBackendPool(admin, BACKEND_HG, saved);
 	return {result_match, fell_back, det.str()};
 }
@@ -648,7 +624,7 @@ static std::string run_midframe_err_case(PGconn* c, const std::string& bad_sql) 
 static ExtQCaseRunResult run_midframe_err(PGconn* admin, const std::string& bad_sql, const std::string& conn_opts,
                                           const std::vector<ServerRow>& saved) {
 	// ---- libpq control ----
-	if (!setNativeMode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set libpq mode failed"};
 	}
 	PGConnPtr lp = open_client_conn(conn_opts);
@@ -662,7 +638,7 @@ static ExtQCaseRunResult run_midframe_err(PGconn* admin, const std::string& bad_
 	// warning (PgSQL_Connection::native_stmt_resync_logged) cannot have been
 	// consumed by an earlier case, and the positive log assertion below is
 	// guaranteed to see the line if (and only if) the branch runs.
-	if (!setNativeMode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set native mode failed"};
 	}
 	drainLogToNow();
@@ -691,7 +667,7 @@ static ExtQCaseRunResult run_midframe_err(PGconn* admin, const std::string& bad_
 	if (lp_out != nt_out) {
 		det << " (mismatch; lp_out='" << lp_out << "' nt_out='" << nt_out << "')";
 	}
-	setNativeMode(admin, false);
+	pg_set_native_mode(admin, false);
 	flushBackendPool(admin, BACKEND_HG, saved);
 	return {result_match, fell_back, det.str()};
 }
@@ -752,13 +728,13 @@ static ExtQCaseRunResult run_describe_after_ddl(PGconn* admin, bool native,
 		// Both helpers can throw; an exception leaving a destructor calls std::terminate.
 		~ModeRestore() {
 			try {
-				setNativeMode(admin, false);
+				pg_set_native_mode(admin, false);
 				flushBackendPool(admin, BACKEND_HG, saved);
 			} catch (...) {}
 		}
 	} mode_restore{admin, saved};
 
-	if (!setNativeMode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set mode failed"};
 	}
 	const std::string tbl = make_table_name() + "_" + name_suffix;
@@ -806,7 +782,7 @@ static ExtQCaseRunResult run_describe_after_ddl(PGconn* admin, bool native,
 	// conn A's statement and the backend rejects the Describe for its own reasons. The global
 	// statement -- and any metadata cached on it -- survives this flush untouched, so what is
 	// under test here is unaffected.
-	if (!setNativeMode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: flush between connections failed"};
 	}
 
@@ -890,7 +866,7 @@ static const int N_DEALLOC_REG_PER_MODE = 10;
 static void run_dealloc_regression(PGconn* admin, bool native,
                                    const std::vector<ServerRow>& saved) {
 	const char* m = native ? "native" : "libpq";
-	if (!setNativeMode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		for (int i = 0; i < N_DEALLOC_REG_PER_MODE; i++)
 			ok(false, "[%s] dealloc-regression: admin setup failed", m);
 		return;
@@ -991,7 +967,7 @@ static const int N_DEALLOC_XPROTO_PER_MODE = 5;
 static void run_dealloc_xproto_regression(PGconn* admin, bool native,
                                           const std::vector<ServerRow>& saved) {
 	const char* m = native ? "native" : "libpq";
-	if (!setNativeMode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		for (int i = 0; i < N_DEALLOC_XPROTO_PER_MODE; i++)
 			ok(false, "[%s] xproto-dealloc: admin setup failed", m);
 		return;
@@ -1054,12 +1030,6 @@ static void run_dealloc_xproto_regression(PGconn* admin, bool native,
 // ===========================================================================
 static const int N_DALLALL_MATRIX = 36;
 
-static bool exec_ok(PGconn* c, const char* q) {
-	PGresult* r = PQexec(c, q);
-	bool good = PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK;
-	PQclear(r);
-	return good;
-}
 static bool val_is(PGresult* r, const char* v) {
 	return PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1
 	       && std::string(PQgetvalue(r, 0, 0)) == v;
@@ -1071,7 +1041,7 @@ static void run_dealloc_all_matrix(PGconn* admin, bool native,
 	auto fail = [&](int n, const char* why) {
 		for (int i = 0; i < n; i++) ok(false, "[%s] dealloc-all matrix: %s", m, why);
 	};
-	if (!setNativeMode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, native) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		fail(N_DALLALL_MATRIX, "admin setup failed");
 		return;
 	}
@@ -1085,7 +1055,7 @@ static void run_dealloc_all_matrix(PGconn* admin, bool native,
 			PGresult* r;
 			r = PQexec(cc, "PREPARE s1 AS SELECT 1"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S1 PREPARE s1", m); PQclear(r);
 			r = PQexec(cc, "PREPARE s2 AS SELECT 2"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S1 PREPARE s2", m); PQclear(r);
-			(void)exec_ok(cc, "DEALLOCATE ALL");
+			(void)pg_exec_ok(cc, "DEALLOCATE ALL");
 			r = PQexec(cc, "EXECUTE s1"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "[%s] S1 EXECUTE s1 freed -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(cc, "EXECUTE s2"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "[%s] S1 EXECUTE s2 freed -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(cc, "PREPARE s1 AS SELECT 1"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S1 re-PREPARE s1 (backend cleared) -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
@@ -1101,7 +1071,7 @@ static void run_dealloc_all_matrix(PGconn* admin, bool native,
 			PGresult* r;
 			r = PQprepare(cc, "b1", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S2 binary prepare b1", m); PQclear(r);
 			r = PQexecPrepared(cc, "b1", 0, nullptr, nullptr, nullptr, 0); ok(val_is(r, "88"), "[%s] S2 EXECUTE b1 = 88", m); PQclear(r);
-			(void)exec_ok(cc, "DEALLOCATE ALL");
+			(void)pg_exec_ok(cc, "DEALLOCATE ALL");
 			r = PQexecPrepared(cc, "b1", 0, nullptr, nullptr, nullptr, 0); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "[%s] S2 EXECUTE b1 after DEALLOCATE ALL fails -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQprepare(cc, "b2", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S2 re-prepare same-hash b2 (no desync)", m); PQclear(r);
 			r = PQexecPrepared(cc, "b2", 0, nullptr, nullptr, nullptr, 0); ok(val_is(r, "88"), "[%s] S2 EXECUTE b2 = 88", m); PQclear(r);
@@ -1120,7 +1090,7 @@ static void run_dealloc_all_matrix(PGconn* admin, bool native,
 			r = PQexec(cc, "PREPARE sp AS SELECT 5"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S3 SQL PREPARE sp", m); PQclear(r);
 			r = PQprepare(cc, "bp", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S3 binary prepare bp", m); PQclear(r);
 			r = PQexecPrepared(cc, "bp", 0, nullptr, nullptr, nullptr, 0); ok(val_is(r, "88"), "[%s] S3 EXECUTE bp = 88", m); PQclear(r);
-			(void)exec_ok(cc, "DEALLOCATE ALL");
+			(void)pg_exec_ok(cc, "DEALLOCATE ALL");
 			r = PQexec(cc, "EXECUTE sp"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "[%s] S3 EXECUTE sp freed -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(cc, "PREPARE sp AS SELECT 5"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S3 re-PREPARE sp (backend cleared) -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQprepare(cc, "bp2", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S3 re-prepare same-hash bp2 (no desync after backend_close_all)", m); PQclear(r);
@@ -1134,7 +1104,7 @@ static void run_dealloc_all_matrix(PGconn* admin, bool native,
 		PGConnPtr c = open_client_conn(); PGconn* cc = c.get();
 		if (!c || PQstatus(cc) != CONNECTION_OK) { fail(2, "S4 conn failed"); }
 		else {
-			ok(exec_ok(cc, "DEALLOCATE ALL"), "[%s] S4 DEALLOCATE ALL on fresh connection ok", m);
+			ok(pg_exec_ok(cc, "DEALLOCATE ALL"), "[%s] S4 DEALLOCATE ALL on fresh connection ok", m);
 			PGresult* r = PQexec(cc, "SELECT 1"); ok(val_is(r, "1"), "[%s] S4 session usable after DEALLOCATE ALL", m); PQclear(r);
 		}
 	}
@@ -1153,7 +1123,7 @@ static void run_dealloc_all_matrix(PGconn* admin, bool native,
 			r = PQexecPrepared(a, "X", 0, nullptr, nullptr, nullptr, 0); ok(val_is(r, "42"), "[%s] S5 connA EXECUTE X = 42", m); PQclear(r);
 			r = PQexec(b, "PREPARE spB AS SELECT 1"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S5 connB SQL PREPARE spB (pins)", m); PQclear(r);
 			r = PQprepare(b, "X", "SELECT 42", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S5 connB prepare X (same hash)", m); PQclear(r);
-			(void)exec_ok(b, "DEALLOCATE ALL"); // connB forwards + backend_close_all
+			(void)pg_exec_ok(b, "DEALLOCATE ALL"); // connB forwards + backend_close_all
 			r = PQexecPrepared(a, "X", 0, nullptr, nullptr, nullptr, 0); ok(val_is(r, "42"), "[%s] S5 connA EXECUTE X still = 42 (no corruption) -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 		}
 	}
@@ -1168,7 +1138,7 @@ static void run_dealloc_all_matrix(PGconn* admin, bool native,
 				PGresult* r = PQexec(cc, "PREPARE cyc AS SELECT 1");
 				ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S6 cycle %d PREPARE cyc -> %s", m, i, PQresStatus(PQresultStatus(r)));
 				PQclear(r);
-				(void)exec_ok(cc, "DEALLOCATE ALL");
+				(void)pg_exec_ok(cc, "DEALLOCATE ALL");
 			}
 			PGresult* r = PQexec(cc, "EXECUTE cyc"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "[%s] S6 EXECUTE cyc after last DEALLOCATE ALL fails -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 		}
@@ -1187,10 +1157,10 @@ static void run_dealloc_all_matrix(PGconn* admin, bool native,
 			r = PQexec(cc, "PREPARE sp AS SELECT 5"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S7 SQL PREPARE sp (pins)", m); PQclear(r);
 			r = PQprepare(cc, "bp", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "[%s] S7 binary prepare bp", m); PQclear(r);
 			r = PQexecPrepared(cc, "bp", 0, nullptr, nullptr, nullptr, 0); ok(val_is(r, "88"), "[%s] S7 EXECUTE bp = 88", m); PQclear(r);
-			(void)exec_ok(cc, "BEGIN");
+			(void)pg_exec_ok(cc, "BEGIN");
 			r = PQexec(cc, "SELECT 1/0"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "[%s] S7 SELECT 1/0 aborts txn -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(cc, "DEALLOCATE ALL"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "[%s] S7 DEALLOCATE ALL rejected in aborted txn -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
-			(void)exec_ok(cc, "ROLLBACK");
+			(void)pg_exec_ok(cc, "ROLLBACK");
 			r = PQexec(cc, "EXECUTE sp"); ok(val_is(r, "5"), "[%s] S7 SQL sp survives (guard kept tracking) -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexecPrepared(cc, "bp", 0, nullptr, nullptr, nullptr, 0); ok(val_is(r, "88"), "[%s] S7 binary bp survives (guard kept tracking) -> %s", m, PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(cc, "SELECT 99"); ok(val_is(r, "99"), "[%s] S7 session usable after aborted-txn DEALLOCATE ALL", m); PQclear(r);
@@ -1282,7 +1252,7 @@ static void run_varsync_reuse_regression(PGconn* admin, const std::vector<Server
 	auto fail = [&](int n, const char* why) {
 		for (int i = 0; i < n; i++) ok(false, "[native] varsync-reuse: %s", why);
 	};
-	if (!setNativeMode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		fail(N_VARSYNC_REUSE, "admin setup failed");
 		return;
 	}
@@ -1344,7 +1314,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		BAIL_OUT("Cannot open ProxySQL log at %s", log_path.c_str());
 		return exit_status();
 	}
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connect failed");
 		return exit_status();
@@ -1361,7 +1331,7 @@ int main(int /*argc*/, char** /*argv*/) {
 	for (size_t transport = 0; transport < NATIVE_TRANSPORT_COUNT; transport++) {
 		native_transport_select(transport);
 		ok_native_transport(admin.get(), BACKEND_HG,
-			[&] { return setNativeMode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved); },
+			[&] { return pg_set_native_mode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved); },
 			[] { return open_client_conn(); }, /*check_client*/ true);
 
 		CoverageRecorder cov;
@@ -1467,7 +1437,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
 	native_transport_select(0);
 	flushBackendPool(admin.get(), BACKEND_HG, saved);
-	setNativeMode(admin.get(), false); // leave the proxy in the default mode
+	pg_set_native_mode(admin.get(), false); // leave the proxy in the default mode
 
 	return exit_status();
 }

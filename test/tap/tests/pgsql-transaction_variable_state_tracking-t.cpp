@@ -15,42 +15,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-using PGResultPtr = std::unique_ptr<PGresult, decltype(&PQclear)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 struct TestCase {
     std::string name;
@@ -108,7 +75,7 @@ void run_tests() {
 
 // Common test scenarios
 bool test_transaction_rollback(const TestVariable& var) {
-    auto conn = createNewConnection(ConnType::BACKEND, "", false);
+    auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     const auto original = getVariable(conn.get(), var.name);
 
     bool success = true;
@@ -127,7 +94,7 @@ bool test_transaction_rollback(const TestVariable& var) {
 }
 
 bool test_transaction_abort(const TestVariable& var) {
-    auto conn = createNewConnection(ConnType::BACKEND, "", false);
+    auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     const auto original = getVariable(conn.get(), var.name);
 
     bool success = true;
@@ -145,7 +112,7 @@ bool test_transaction_abort(const TestVariable& var) {
 }
 
 bool test_savepoint_rollback(const TestVariable& var) {
-    auto conn = createNewConnection(ConnType::BACKEND, "", false);
+    auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     const auto original = getVariable(conn.get(), var.name);
 
     bool success = true;
@@ -165,7 +132,7 @@ bool test_savepoint_rollback(const TestVariable& var) {
 }
 
 bool test_transaction_commit(const TestVariable& var, const std::map<std::string, std::string>& original_values) {
-    auto conn = createNewConnection(ConnType::BACKEND, "", false);
+    auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     
     bool success = true;
     
@@ -183,7 +150,7 @@ bool test_transaction_commit(const TestVariable& var, const std::map<std::string
 }
 
 bool test_savepoint_commit(const TestVariable& var, const std::map<std::string, std::string>& original_values) {
-    auto conn = createNewConnection(ConnType::BACKEND, "", false);
+    auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     bool success = true;
 
     for (const auto& val : var.test_values) {
@@ -202,7 +169,7 @@ bool test_savepoint_commit(const TestVariable& var, const std::map<std::string, 
 }
 
 bool test_savepoint_release_commit(const TestVariable& var, const std::map<std::string, std::string>& original_values) {
-    auto conn = createNewConnection(ConnType::BACKEND, "", false);
+    auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     const auto original = getVariable(conn.get(), var.name);
     executeQuery(conn.get(), "BEGIN");
     executeQuery(conn.get(), "SET " + var.name + " = " + var.test_values[0]);
@@ -223,7 +190,7 @@ void notice_processor(void* arg, const char* message) {
 }
 
 bool test_transaction_rollback_and_chain(const TestVariable& var) {
-    auto conn = createNewConnection(ConnType::BACKEND, "", false);
+    auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     PQsetNoticeProcessor(conn.get(), notice_processor, NULL);
 
     const auto original = getVariable(conn.get(), var.name);
@@ -292,8 +259,7 @@ int main(int argc, char** argv) {
         {"client_min_messages", {"client_min_messages", {"notice", "warning"}}}
     };
 
-
-    PGConnPtr conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return exit_status();
@@ -307,7 +273,7 @@ int main(int argc, char** argv) {
 
     // Add generic tests
     add_test("Commit without transaction should fail", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         PGresult* res = PQexec(conn.get(), "COMMIT");
         const bool failed = PQresultStatus(res) != PGRES_COMMAND_OK;
         PQclear(res);
@@ -350,7 +316,7 @@ int main(int argc, char** argv) {
 
     // Add complex scenario tests
     add_test("Nested BEGIN with rollback", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         const auto original_tz = getVariable(conn.get(), "timezone");
 
         executeQuery(conn.get(), "BEGIN");
@@ -364,7 +330,7 @@ int main(int argc, char** argv) {
         });
 
     add_test("Mixed variables in transaction", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         bool success = true;
 
         executeQuery(conn.get(), "BEGIN");
@@ -380,7 +346,7 @@ int main(int argc, char** argv) {
         });
 
     add_test("Mixed variables in transaction (ROLLBACK AND CHAIN)", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         bool success = true;
 
         executeQuery(conn.get(), "BEGIN");
@@ -397,7 +363,7 @@ int main(int argc, char** argv) {
 
     // Test: ROLLBACK AND CHAIN with savepoints - verifies savepoint snapshots are cleaned
     add_test("ROLLBACK AND CHAIN with savepoints", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
 
         const auto original = getVariable(conn.get(), "DateStyle");
 
@@ -439,7 +405,7 @@ int main(int argc, char** argv) {
     });
 
     add_test("Prepared ROLLBACK statement", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
 
         executeQuery(conn.get(), "SET client_encoding = 'LATIN1'");
         const auto original = getVariable(conn.get(), "client_encoding");
@@ -482,7 +448,7 @@ int main(int argc, char** argv) {
 	});
 
     add_test("Prepared ROLLBACK statement 2", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
 
         executeQuery(conn.get(), "SET standard_conforming_strings = off");
         const auto original = getVariable(conn.get(), "standard_conforming_strings");
@@ -525,7 +491,7 @@ int main(int argc, char** argv) {
         });
 
     add_test("Prepared ROLLBACK TO SAVEPOINT statement", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         const auto original = getVariable(conn.get(), "client_encoding");
 
         executeQuery(conn.get(), "BEGIN");
@@ -568,7 +534,7 @@ int main(int argc, char** argv) {
         });
     
     add_test("Prepared ROLLBACK TO SAVEPOINT statement 2", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         const auto original = getVariable(conn.get(), "standard_conforming_strings");
 
         executeQuery(conn.get(), "BEGIN");
@@ -618,7 +584,7 @@ int main(int argc, char** argv) {
     // This test confirms that when SET is executed in simple query mode,
     // the variable is properly synced to the backend
     add_test("Variable sync: SET in simple query mode", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Get original value
@@ -673,7 +639,7 @@ int main(int argc, char** argv) {
     // This test confirms that when SET is executed in pipeline mode,
     // the variable is properly synced to the backend via extended query protocol
     add_test("Variable sync: SET in pipeline mode", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Get original value
@@ -789,7 +755,7 @@ int main(int argc, char** argv) {
 
     // Test: BEGIN + SET + COMMIT in pipeline mode
     add_test("BEGIN + SET + COMMIT in pipeline mode", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Get original value and choose DIFFERENT value
@@ -862,7 +828,7 @@ int main(int argc, char** argv) {
 
     // Test: BEGIN + SET + ROLLBACK in pipeline mode
     add_test("BEGIN + SET + ROLLBACK in pipeline mode", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Get original value and choose DIFFERENT value
@@ -930,7 +896,7 @@ int main(int argc, char** argv) {
 
     // Test: Multiple variables in transaction in pipeline mode
     add_test("Multiple variables in transaction in pipeline", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Get original values and choose DIFFERENT values
@@ -1028,7 +994,7 @@ int main(int argc, char** argv) {
 
     // Test: SAVEPOINT with SET in pipeline mode
     add_test("SAVEPOINT with SET in pipeline mode", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Get original and choose DIFFERENT values for testing
@@ -1115,7 +1081,7 @@ int main(int argc, char** argv) {
 
     // Test: SET failure with invalid value in pipeline - verify error handling
     add_test("SET failure - invalid value in pipeline", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Get original value
@@ -1182,7 +1148,7 @@ int main(int argc, char** argv) {
 
     // Test: SET failure - multiple SETs with one invalid, verify state consistency
     add_test("SET failure - state consistency after partial failure", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Get original values and choose DIFFERENT valid values
@@ -1279,7 +1245,7 @@ int main(int argc, char** argv) {
 
     // Test: Simple query BEGIN -> Pipeline SET -> Simple query ROLLBACK
     add_test("Mixed mode: Simple BEGIN -> Pipeline SET -> Simple ROLLBACK", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "timezone");
@@ -1383,7 +1349,7 @@ int main(int argc, char** argv) {
 
     // Test: Pipeline BEGIN -> Simple query SET -> Pipeline COMMIT
     add_test("Mixed mode: Pipeline BEGIN -> Simple SET -> Pipeline COMMIT", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "datestyle");
@@ -1476,7 +1442,7 @@ int main(int argc, char** argv) {
 
     // Test: Simple query transaction -> enter pipeline -> continue transaction
     add_test("Mixed mode: Simple transaction -> Pipeline continuation", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "timezone");
@@ -1591,7 +1557,7 @@ int main(int argc, char** argv) {
 
     // Test: Pipeline transaction -> exit pipeline -> simple query ROLLBACK
     add_test("Mixed mode: Pipeline start -> Simple ROLLBACK", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "datestyle");
@@ -1694,7 +1660,7 @@ int main(int argc, char** argv) {
 
     // Test: Multiple pipeline sync points within transaction
     add_test("Pipeline: Multiple sync points in transaction", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "timezone");
@@ -1834,7 +1800,7 @@ int main(int argc, char** argv) {
 
     // Test: Pipeline error recovery with transaction
     add_test("Pipeline: Error recovery with ROLLBACK", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "datestyle");
@@ -1936,7 +1902,7 @@ int main(int argc, char** argv) {
 
         // Step 1: Get original value and seed pool with marked connections
         {
-            auto conn = createNewConnection(ConnType::BACKEND, "", false);
+            auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
             if (!conn) {
                 diag("Failed to create initial connection");
                 return false;
@@ -1947,7 +1913,7 @@ int main(int argc, char** argv) {
 
         diag("Seeding pool with %d connections having marker value '3'", SEED_COUNT);
         for (int i = 0; i < SEED_COUNT; i++) {
-            auto conn = createNewConnection(ConnType::BACKEND, "", false);
+            auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
             if (!conn) continue;
 
             // Set marker value 3 (high value, different from default -15 to 3 range)
@@ -1973,7 +1939,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < CHECK_COUNT; i++) {
             // Create connection with startup parameter -15
             // Using options='-c extra_float_digits=-15' to set at connection startup
-            auto conn = createNewConnection(ConnType::BACKEND, "-c extra_float_digits=-15", false);
+            auto conn = pg_create_connection(cl, ConnType::BACKEND, "-c extra_float_digits=-15", false);
             if (!conn) {
                 diag("Connection %d: Failed to create", i);
                 continue;
@@ -2018,7 +1984,7 @@ int main(int argc, char** argv) {
 
         // Cleanup: restore original value
         {
-            auto conn = createNewConnection(ConnType::BACKEND, "", false);
+            auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
             if (conn) {
                 PGresult* cleanup_res = PQexec(conn.get(),
                     ("SET extra_float_digits = " + original_val).c_str());
@@ -2036,7 +2002,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < CYCLES; i++) {
             // Create connection, start transaction, close without commit
             {
-                auto conn = createNewConnection(ConnType::BACKEND, "", false);
+                auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
                 if (!conn) return false;
 
                 PGresult* begin_res = PQexec(conn.get(), "BEGIN");
@@ -2051,7 +2017,7 @@ int main(int argc, char** argv) {
 
             // New connection should NOT be in transaction
             {
-                auto conn = createNewConnection(ConnType::BACKEND, "", false);
+                auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
                 if (!conn) return false;
 
                 // Use PQtransactionStatus() instead of pg_current_xact_id_if_assigned()
@@ -2075,7 +2041,7 @@ int main(int argc, char** argv) {
 
     // Test: Verify SET value visible immediately, persists after COMMIT
     add_test("Value verification: SET visible immediately and persists after COMMIT", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "datestyle");
@@ -2114,7 +2080,7 @@ int main(int argc, char** argv) {
 
     // Test: Verify ROLLBACK reverts to original value
     add_test("Value verification: ROLLBACK reverts to original", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "timezone");
@@ -2146,7 +2112,7 @@ int main(int argc, char** argv) {
 
     // Test: Verify multiple SETs then ROLLBACK reverts to original (not intermediate)
     add_test("Value verification: Multiple SETs then ROLLBACK reverts to original", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "extra_float_digits");
@@ -2182,7 +2148,7 @@ int main(int argc, char** argv) {
 
     // Test: Error in middle of transaction then ROLLBACK
     add_test("Value verification: Error in transaction then ROLLBACK", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "datestyle");
@@ -2233,7 +2199,7 @@ int main(int argc, char** argv) {
 
     // Test: Pipeline mode detailed value verification
     add_test("Value verification: Pipeline mode SET then ROLLBACK", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "timezone");
@@ -2298,7 +2264,7 @@ int main(int argc, char** argv) {
 
     // Test: Pipeline SHOW value after SET (without exiting pipeline)
     add_test("Pipeline: SHOW value after SET within pipeline", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "timezone");
@@ -2404,7 +2370,7 @@ int main(int argc, char** argv) {
 
     // Test: Pipeline transaction SHOW value after SET, before COMMIT
     add_test("Pipeline: SHOW value before COMMIT within pipeline", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "datestyle");
@@ -2525,7 +2491,7 @@ int main(int argc, char** argv) {
 
     // Test: Pipeline SHOW value after ROLLBACK within pipeline
     add_test("Pipeline: SHOW value after ROLLBACK within pipeline", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "timezone");
@@ -2628,7 +2594,7 @@ int main(int argc, char** argv) {
 
     // Test: Pipeline SAVEPOINT SHOW values within pipeline
     add_test("Pipeline: SHOW values at SAVEPOINT within pipeline", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "extra_float_digits");
@@ -2749,7 +2715,7 @@ int main(int argc, char** argv) {
 
     // Test: Compare simple query vs pipeline SHOW values
     add_test("Pipeline: Compare simple vs pipeline SHOW values", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         const auto original = getVariable(conn.get(), "bytea_output");
@@ -2888,7 +2854,7 @@ int main(int argc, char** argv) {
     // This tests the fix for: When RESET is rejected, reset_extended_query_frame()
     // must be called to prevent subsequent messages from being processed incorrectly
     add_test("Pipeline: RESET ALL rejected with proper pipeline reset", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Step 1: Set a variable to create marker state
@@ -2975,7 +2941,7 @@ int main(int argc, char** argv) {
 
     // Test: RESET single variable in pipeline mode
     add_test("Pipeline: RESET single variable with pipeline reset", [&]() {
-        auto conn = createNewConnection(ConnType::BACKEND, "", false);
+        auto conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) return false;
 
         // Step 1: Set a marker value

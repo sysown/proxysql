@@ -38,62 +38,40 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
-static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool execOk(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return okk;
-}
-static std::string execScalar(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	return v;
-}
 // Store ONLY the md5 hash (no plaintext) in pgsql_users. DELETE-then-INSERT so a pre-existing
 // runtime entry for the user cannot cause a UNIQUE conflict.
 // BAIL_OUT rather than ignore failures: if the INSERT or LOAD silently fails the user is absent
 // from ProxySQL, every later connect fails at the FRONTEND, and the negative assertions below pass
 // for the wrong reason -- a green run that proves nothing.
 static void storeUser(PGconn* admin, const char* user, const std::string& secret) {
-	execOk(admin, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	if (!execOk(admin, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) "
+	pg_exec_ok(admin, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
+	if (!pg_exec_ok(admin, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) "
 	                               "VALUES ('") + user + "','" + secret + "',1,0)") ||
-	    !execOk(admin, "LOAD PGSQL USERS TO RUNTIME"))
+	    !pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME"))
 		BAIL_OUT("could not store pgsql_users['%s'] in ProxySQL", user);
 }
 // Open a FRESH ProxySQL frontend connection as user/pass and return true iff `SELECT 1` returns 1 --
 // which requires the BACKEND leg to authenticate (md5_secret pass-through), the property under test.
 static bool select_reaches_backend(const char* user, const char* pass) {
-	auto c = openConn(cl.pgsql_host, cl.pgsql_port, user, pass, "postgres");
+	auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, user, pass).dbname("postgres").sslmode("disable"));
 	if (!c || PQstatus(c.get()) != CONNECTION_OK) {
 		diag("frontend connect failed for '%s': %s", user, c ? PQerrorMessage(c.get()) : "(null)");
 		return false;
 	}
-	return execScalar(c.get(), "SELECT 1") == "1";
+	return pg_scalar(c.get(), "SELECT 1") == "1";
 }
 
 int main(int, char**) {
 	plan(4);
 	if (cl.getEnv()) return exit_status();
 
-	auto admin = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
-	auto be = openConn(cl.pgsql_server_host, cl.pgsql_server_port,
-	                   cl.pgsql_server_username, cl.pgsql_server_password, "postgres");
+	auto be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no backend connection");
 
 	// The infra-provisioned md5 user: plaintext == username ('md5user'), stored md5 in the backend.
@@ -101,14 +79,13 @@ int main(int, char**) {
 	const char* P = "md5user";
 
 	// Read the backend's stored md5 hash (what ProxySQL will store and inject as md5_secret).
-	std::string M = execScalar(be.get(),
-		std::string("SELECT rolpassword FROM pg_authid WHERE rolname='") + U + "'");
+	std::string M = pg_scalar(be.get(), std::string("SELECT rolpassword FROM pg_authid WHERE rolname='") + U + "'");
 
 	// Gate: can we auth DIRECTLY to the backend with md5? If the role is missing or its rolpassword
 	// isn't an md5 hash, or pg_hba forbids md5 (older infra without the #5865 additions), skip cleanly.
 	bool md5_backend_ok = false;
 	if (M.rfind("md5", 0) == 0) {
-		auto probe = openConn(cl.pgsql_server_host, cl.pgsql_server_port, U, P, "postgres");
+		auto probe = pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, U, P).dbname("postgres").sslmode("disable"));
 		md5_backend_ok = probe && PQstatus(probe.get()) == CONNECTION_OK;
 	}
 	if (!md5_backend_ok) {
@@ -122,13 +99,12 @@ int main(int, char**) {
 	// rejected before any backend leg). Snapshot the original FIRST and require it non-empty BEFORE any
 	// mutation: if we can't read it we must not touch the floor, else a silently-skipped restore would
 	// leave the global floor at MD5 and weaken auth for every subsequent legacy-g4 pgsql test.
-	std::string orig_floor = execScalar(admin.get(),
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-authentication_method'");
+	std::string orig_floor = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-authentication_method'");
 	if (orig_floor.empty())
 		BAIL_OUT("could not read original pgsql-authentication_method -- refusing to mutate the floor");
 	diag("original pgsql-authentication_method = '%s'", orig_floor.c_str());
-	execOk(admin.get(), "SET pgsql-authentication_method='2'"); // 2 = MD5
-	execOk(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin.get(), "SET pgsql-authentication_method='2'"); // 2 = MD5
+	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 
 	// Store ONLY the md5 hash (no plaintext); a query must reach the backend via md5_secret pass-through.
 	storeUser(admin.get(), U, M);
@@ -137,7 +113,7 @@ int main(int, char**) {
 
 	// Wrong password: the FRONTEND md5 handshake must fail, so the connection is rejected.
 	{
-		auto c = openConn(cl.pgsql_host, cl.pgsql_port, U, "wrong-pw", "postgres");
+		auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, U, "wrong-pw").dbname("postgres").sslmode("disable"));
 		ok(!c || PQstatus(c.get()) != CONNECTION_OK,
 		   "md5-only stored user '%s': wrong password rejected at the frontend", U);
 	}
@@ -162,15 +138,13 @@ int main(int, char**) {
 	// the one that goes red on the unfixed build: after a SIGSEGV there is no admin port to talk to.
 	const char* PWU = "cleartextuser";
 	const char* PWP = "cleartextuser";
-	std::string MPW = execScalar(be.get(),
-		std::string("SELECT rolpassword FROM pg_authid WHERE rolname='") + PWU + "'");
+	std::string MPW = pg_scalar(be.get(), std::string("SELECT rolpassword FROM pg_authid WHERE rolname='") + PWU + "'");
 	// The stored secret alone is not enough: if the pg_hba rule for this role were absent or
 	// changed, the role would fall through to the scram-sha-256 catch-all, ProxySQL could not
 	// satisfy SCRAM with an md5 hash, the connect would fail anyway, and BOTH assertions below
 	// would pass without ever reaching AuthenticationCleartextPassword. Ask the server which
 	// method it will actually use.
-	const std::string ct_method = execScalar(be.get(),
-		std::string("SELECT auth_method FROM pg_hba_file_rules WHERE '") + PWU +
+	const std::string ct_method = pg_scalar(be.get(), std::string("SELECT auth_method FROM pg_hba_file_rules WHERE '") + PWU +
 		"'=ANY(user_name) ORDER BY line_number LIMIT 1");
 	if (MPW.rfind("md5", 0) != 0 || ct_method != "password") {
 		skip(2, "infra cannot exercise a CLEARTEXT backend challenge for '%s' "
@@ -181,9 +155,9 @@ int main(int, char**) {
 	} else {
 		storeUser(admin.get(), PWU, MPW);
 		{
-			auto c = openConn(cl.pgsql_host, cl.pgsql_port, PWU, PWP, "postgres");
+			auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, PWU, PWP).dbname("postgres").sslmode("disable"));
 			const bool connected = c && PQstatus(c.get()) == CONNECTION_OK;
-			const std::string got = connected ? execScalar(c.get(), "SELECT 1") : std::string("");
+			const std::string got = connected ? pg_scalar(c.get(), "SELECT 1") : std::string("");
 			diag("cleartext-backend attempt: connected=%s result='%s' err='%s'",
 			     connected ? "yes" : "no", got.c_str(),
 			     c ? PQerrorMessage(c.get()) : "(null)");
@@ -194,10 +168,9 @@ int main(int, char**) {
 		// Crash detector: a FRESH admin connection. If libpq segfaulted in the worker thread the
 		// whole process is gone and this cannot connect.
 		{
-			auto probe = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-			                      cl.admin_username, cl.admin_password, nullptr);
+			auto probe = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 			const bool alive = probe && PQstatus(probe.get()) == CONNECTION_OK
-			                   && execScalar(probe.get(), "SELECT 1") == "1";
+			                   && pg_scalar(probe.get(), "SELECT 1") == "1";
 			if (!alive)
 				diag("admin port unreachable after the cleartext challenge: %s",
 				     probe ? PQerrorMessage(probe.get()) : "(no conn)");
@@ -205,16 +178,16 @@ int main(int, char**) {
 			   "ProxySQL SURVIVED md5_secret + AuthenticationCleartextPassword "
 			   "(dead admin port == the strlen(NULL) crash in pg_password_sendauth)");
 		}
-		execOk(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + PWU + "'");
-		execOk(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+		pg_exec_ok(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + PWU + "'");
+		pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	}
 
 	// --- restore runtime (user + floor); leave the infra-owned backend role intact ---
-	execOk(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + U + "'");
-	execOk(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+	pg_exec_ok(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + U + "'");
+	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	if (!orig_floor.empty()) {
-		execOk(admin.get(), std::string("SET pgsql-authentication_method='") + orig_floor + "'");
-		execOk(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin.get(), std::string("SET pgsql-authentication_method='") + orig_floor + "'");
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	return exit_status();
 }

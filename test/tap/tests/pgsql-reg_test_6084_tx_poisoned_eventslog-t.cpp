@@ -56,6 +56,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 using nlohmann::json;
 using std::string;
@@ -87,17 +88,6 @@ static PGconn* open_proxy() {
 static PGconn* open_direct_superuser() {
 	return open_conn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
 	                 cl.pgsql_server_password, "PG-direct (superuser)");
-}
-
-static bool exec_command(PGconn* conn, const string& query) {
-	PGresult* r = PQexec(conn, query.c_str());
-	ExecStatusType st = PQresultStatus(r);
-	bool ok_status = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!ok_status) {
-		diag("Query '%s' failed: %s", query.c_str(), PQresultErrorMessage(r));
-	}
-	PQclear(r);
-	return ok_status;
 }
 
 static string sql_quote(const string& value) {
@@ -151,9 +141,9 @@ static bool apply_variables(const std::map<string, string>& values) {
 	for (const auto& kv : values) {
 		string q = "UPDATE global_variables SET variable_value=" + sql_quote(kv.second)
 			+ " WHERE variable_name=" + sql_quote(kv.first);
-		ok_all = exec_command(admin, q) && ok_all;
+		ok_all = pg_exec_ok(admin, q) && ok_all;
 	}
-	ok_all = exec_command(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && ok_all;
+	ok_all = pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && ok_all;
 	PQfinish(admin);
 
 	for (int i = 0; i < 8; ++i) {
@@ -171,7 +161,7 @@ static bool apply_variables(const std::map<string, string>& values) {
 static bool flush_logs() {
 	PGconn* admin = open_admin();
 	if (!admin) return false;
-	bool ok_flush = exec_command(admin, "PROXYSQL FLUSH LOGS");
+	bool ok_flush = pg_exec_ok(admin, "PROXYSQL FLUSH LOGS");
 	PQfinish(admin);
 	return ok_flush;
 }
@@ -328,7 +318,7 @@ static void run_recovery_case(RecoveryCase& rc, const string& nonce) {
 	rc.thread_id = proxysql_session_id(cli);
 	diag("%s: ProxySQL session id %lld", rc.label, rc.thread_id);
 
-	bool poisoned = exec_command(cli, "BEGIN")
+	bool poisoned = pg_exec_ok(cli, "BEGIN")
 		&& poison_transaction(cli, string("reg_test_6084_") + rc.label + "_" + nonce);
 	ok(poisoned, "%s: backend termination inside BEGIN poisons the transaction (25P02)", rc.label);
 	if (!poisoned) {
@@ -343,7 +333,7 @@ static void run_recovery_case(RecoveryCase& rc, const string& nonce) {
 		&& PQtransactionStatus(cli) == PQTRANS_IDLE && PQstatus(cli) == CONNECTION_OK;
 	const int txn_status = (int)PQtransactionStatus(cli);
 	// The session must remain usable after the logged recovery.
-	const bool usable = tx_recovered && exec_command(cli, "SELECT 1");
+	const bool usable = tx_recovered && pg_exec_ok(cli, "SELECT 1");
 	rc.recovered = tx_recovered && usable;
 	ok(rc.recovered, "%s: '%s' recovers the session and it stays usable (status=%s tag=%s txn=%d usable=%d)",
 	   rc.label, rc.query.c_str(), PQresStatus(PQresultStatus(r)), tag ? tag : "(null)",

@@ -20,72 +20,50 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "str_ends_with.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int HG = 0;
 static std::string tag;   // per run, so statement texts are new to the global statement cache
 
-static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool exec(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	const bool good = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return good;
-}
-static std::string execScalar(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	return v;
-}
 static long execLong(PGconn* c, const std::string& q) {
-	const std::string v = execScalar(c, q);
+	const std::string v = pg_scalar(c, q);
 	return v.empty() ? -1 : atol(v.c_str());
 }
 
 // Tables are made over the direct backend connection, as the server's superuser in Docker, and used
 // through the proxy as the test user: without the grant every statement on them fails with 42501.
 static void createTable(PGconn* be, const std::string& tbl) {
-	exec(be, "CREATE TABLE " + tbl + " (a int)");
-	exec(be, "GRANT ALL ON " + tbl + " TO " + std::string(cl.pgsql_username));
+	pg_exec_ok(be, "CREATE TABLE " + tbl + " (a int)");
+	pg_exec_ok(be, "GRANT ALL ON " + tbl + " TO " + std::string(cl.pgsql_username));
 }
 
 // Taking the servers down and back drops every pooled connection: a pooled one keeps the protocol it
 // was opened with, so without this a scenario could run on the other mode's connection.
 static void resetPool(PGconn* admin) {
 	const std::string hg = std::to_string(HG);
-	if (!exec(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not take hostgroup %s down", hg.c_str());
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	while (std::chrono::steady_clock::now() < deadline) {
 		if (execLong(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg) == 0) break;
 		usleep(100000);
 	}
-	if (!exec(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
 	usleep(200000);
 }
 
 static void setNativeMode(PGconn* admin, bool on, bool reset_pool = true) {
 	const std::string want = on ? "true" : "false";
-	if (!exec(admin, "SET pgsql-use_native_backend_protocol='" + want + "'")
-	    || !exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME"))
+	if (!pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + want + "'")
+	    || !pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME"))
 		BAIL_OUT("could not set pgsql-use_native_backend_protocol");
-	const std::string got = execScalar(admin,
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	const std::string got = pg_scalar(admin, "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 	if (got != want)
 		BAIL_OUT("pgsql-use_native_backend_protocol did not take: wanted '%s', runtime says '%s'", want.c_str(), got.c_str());
 	if (reset_pool) resetPool(admin);
@@ -202,13 +180,13 @@ static long settledHits(PGconn* admin, int rule_id, long before) {
 static bool addRule(PGconn* admin, int id, const std::string& digest, const std::string& column = "", const std::string& value = "") {
 	const std::string extra_col = column.empty() ? "" : ", " + column;
 	const std::string extra_val = column.empty() ? "" : ", " + value;
-	return exec(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, apply" + extra_col + ") VALUES ("
+	return pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, apply" + extra_col + ") VALUES ("
 			+ std::to_string(id) + ", 1, '" + digest + "', 1" + extra_val + ")")
-		&& exec(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		&& pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 }
 static void dropRules(PGconn* admin) {
-	exec(admin, "DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN 7700 AND 7799");
-	exec(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN 7700 AND 7799");
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 }
 
 struct PgsqlVariableSnapshots {
@@ -220,10 +198,10 @@ struct PgsqlVariableSnapshots {
 	bool state_restored = false;
 
 	bool capture() {
-		memory_created = exec(admin, "CREATE TEMP TABLE temp." + memory +
+		memory_created = pg_exec_ok(admin, "CREATE TEMP TABLE temp." + memory +
 			" AS SELECT * FROM global_variables WHERE variable_name LIKE 'pgsql-%'");
 		if (!memory_created) return false;
-		runtime_created = exec(admin, "CREATE TEMP TABLE temp." + runtime +
+		runtime_created = pg_exec_ok(admin, "CREATE TEMP TABLE temp." + runtime +
 			" AS SELECT * FROM runtime_global_variables WHERE variable_name LIKE 'pgsql-%'");
 		return runtime_created;
 	}
@@ -231,11 +209,11 @@ struct PgsqlVariableSnapshots {
 	bool drop_owned() {
 		bool cleaned = true;
 		if (memory_created) {
-			if (exec(admin, "DROP TABLE IF EXISTS temp." + memory)) memory_created = false;
+			if (pg_exec_ok(admin, "DROP TABLE IF EXISTS temp." + memory)) memory_created = false;
 			else cleaned = false;
 		}
 		if (runtime_created) {
-			if (exec(admin, "DROP TABLE IF EXISTS temp." + runtime)) runtime_created = false;
+			if (pg_exec_ok(admin, "DROP TABLE IF EXISTS temp." + runtime)) runtime_created = false;
 			else cleaned = false;
 		}
 		return cleaned;
@@ -244,10 +222,10 @@ struct PgsqlVariableSnapshots {
 	bool restore() {
 		if (!state_restored) {
 			if (!memory_created || !runtime_created) return false;
-			const bool staged = exec(admin, "UPDATE global_variables SET variable_value=(SELECT variable_value FROM temp." + runtime +
+			const bool staged = pg_exec_ok(admin, "UPDATE global_variables SET variable_value=(SELECT variable_value FROM temp." + runtime +
 				" WHERE variable_name=global_variables.variable_name) WHERE variable_name LIKE 'pgsql-%'");
-			const bool loaded = staged && exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-			const bool memory_restored = exec(admin, "UPDATE global_variables SET variable_value=(SELECT variable_value FROM temp." + memory +
+			const bool loaded = staged && pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+			const bool memory_restored = pg_exec_ok(admin, "UPDATE global_variables SET variable_value=(SELECT variable_value FROM temp." + memory +
 				" WHERE variable_name=global_variables.variable_name) WHERE variable_name LIKE 'pgsql-%'");
 			if (!staged || !loaded || !memory_restored) return false;
 			state_restored = true;
@@ -264,8 +242,8 @@ int main(int, char**) {
 	plan(64);
 	tag = std::to_string(getpid()) + "_" + std::to_string(time(nullptr) % 100000);
 
-	PGConnPtr admin = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
-	PGConnPtr be = openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username, cl.pgsql_server_password, cl.pgsql_username);
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
+	PGConnPtr be = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK || PQstatus(be.get()) != CONNECTION_OK)
 		BAIL_OUT("cannot reach the admin interface or the backend");
 	PgsqlVariableSnapshots snapshots {admin.get(), "batch_pg_memory_" + tag, "batch_pg_runtime_" + tag};
@@ -472,7 +450,7 @@ int main(int, char**) {
 			});
 			dropRules(admin.get());
 			rows[m] = execLong(be.get(), "SELECT count(*) FROM " + tbl);
-			exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+			pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 		}
 		ok(r[1] == "600 E(57014) Z(I)" && rows[1] == 0,
 			"timeout rule in a unit over several batches: cancelled, none of the unit kept [%s, %.1f s, rows %ld]",
@@ -501,7 +479,7 @@ int main(int, char**) {
 			});
 			dropRules(admin.get());
 			rows[m] = execLong(be.get(), "SELECT count(*) FROM " + tbl);
-			exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+			pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 		}
 		ok(r[1] == "1 2 C 1 2 C 1 2 E(57014) Z(E) | C Z(I)" && tmo_secs[1] < 2.0 && rows[1] == 0,
 			"timeout rule inside a transaction: cancelled, the transaction fails, COMMIT keeps nothing [%s, %.1f s, rows %ld]",
@@ -526,10 +504,10 @@ int main(int, char**) {
 				pbe(*c, "", "SELECT 1 AS " + mark + "_b");
 				c->sendSync();
 				usleep(600000);
-				const std::string pid = execScalar(be.get(), "SELECT pid FROM pg_stat_activity WHERE query LIKE '%" + mark
+				const std::string pid = pg_scalar(be.get(), "SELECT pid FROM pg_stat_activity WHERE query LIKE '%" + mark
 					+ "%' AND pid <> pg_backend_pid()");
 				command = pid.empty() ? "no backend found" :
-					execScalar(admin.get(), "SELECT command FROM stats_pgsql_processlist WHERE backend_pid=" + pid);
+					pg_scalar(admin.get(), "SELECT command FROM stats_pgsql_processlist WHERE backend_pid=" + pid);
 				return replies(*c);
 			});
 			dropRules(admin.get());
@@ -542,18 +520,15 @@ int main(int, char**) {
 	// tracking is on (pgsql-set_parser_algorithm=3): with it off nothing records the call.
 	{
 		setNativeMode(admin.get(), true);
-		const std::string saved = execScalar(admin.get(),
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
-		const std::string saved_parser = execScalar(admin.get(),
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_processor_parser'");
-		const std::string saved_parser_runtime = execScalar(admin.get(),
-			"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-query_processor_parser'");
-		exec(admin.get(), "SET pgsql-query_processor_parser=0");
-		exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		const std::string saved = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
+		const std::string saved_parser = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_processor_parser'");
+		const std::string saved_parser_runtime = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-query_processor_parser'");
+		pg_exec_ok(admin.get(), "SET pgsql-query_processor_parser=0");
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 		const char* algo[2] = { "2", "3" };
 		for (int k = 0; k < 2; k++) {
-			exec(admin.get(), std::string("SET pgsql-set_parser_algorithm=") + algo[k]);
-			exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+			pg_exec_ok(admin.get(), std::string("SET pgsql-set_parser_algorithm=") + algo[k]);
+			pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 			const std::string mark = "scbatch_" + tag + "_" + algo[k];
 			std::string command;
 			run([&]() {
@@ -562,10 +537,10 @@ int main(int, char**) {
 				pbe(*c, "", "SELECT 1 AS " + mark + "_b");
 				c->sendSync();
 				usleep(600000);
-				const std::string pid = execScalar(be.get(), "SELECT pid FROM pg_stat_activity WHERE query LIKE '%" + mark
+				const std::string pid = pg_scalar(be.get(), "SELECT pid FROM pg_stat_activity WHERE query LIKE '%" + mark
 					+ "%' AND pid <> pg_backend_pid()");
 				command = pid.empty() ? "no backend found" :
-					execScalar(admin.get(), "SELECT command FROM stats_pgsql_processlist WHERE backend_pid=" + pid);
+					pg_scalar(admin.get(), "SELECT command FROM stats_pgsql_processlist WHERE backend_pid=" + pid);
 				return replies(*c);
 			});
 			if (k == 0) {
@@ -575,10 +550,10 @@ int main(int, char**) {
 					"set_config tracking on: a set_config() statement runs on its own [%s]", command.c_str());
 			}
 		}
-		exec(admin.get(), "SET pgsql-set_parser_algorithm=" + saved);
-		exec(admin.get(), "SET pgsql-query_processor_parser=" + saved_parser_runtime);
-		exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
-		exec(admin.get(), "SET pgsql-query_processor_parser=" + saved_parser);
+		pg_exec_ok(admin.get(), "SET pgsql-set_parser_algorithm=" + saved);
+		pg_exec_ok(admin.get(), "SET pgsql-query_processor_parser=" + saved_parser_runtime);
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin.get(), "SET pgsql-query_processor_parser=" + saved_parser);
 	}
 
 	// --- A multiplex=0 rule pins the connection to the session after a batched unit.
@@ -697,7 +672,7 @@ int main(int, char**) {
 			cut ? ", cut short by SET" : "", r[1].c_str());
 		ok(execLong(be.get(), "SELECT count(*) FROM " + tbl) == 0, "own error after a BEGIN in the unit%s: nothing committed",
 			cut ? ", cut short by SET" : "");
-		exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+		pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 	}
 
 	// --- No transaction, a SET cuts the unit short, then ProxySQL's own error: the INSERT before it is
@@ -723,7 +698,7 @@ int main(int, char**) {
 		ok(r[1] == "1 2 C 1 2 C E(26000) Z(I) | T D=9 C Z(I)" && rows == 0 && opened == 1,
 			"own error after a SET cut, no transaction: the INSERT is rolled back and the connection kept [%s, rows %ld, opened %ld]",
 			r[1].c_str(), rows, opened);
-		exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+		pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 	}
 
 	// --- BEGIN, INSERT, SAVEPOINT, INSERT and then ProxySQL's own error, all in one unit, the way pgjdbc
@@ -749,19 +724,18 @@ int main(int, char**) {
 			c->sendQuery("COMMIT");
 			return out + " | " + replies(*c);
 		});
-		const std::string kept = execScalar(be.get(), "SELECT string_agg(a::text, ',' ORDER BY a) FROM " + tbl);
+		const std::string kept = pg_scalar(be.get(), "SELECT string_agg(a::text, ',' ORDER BY a) FROM " + tbl);
 		ok(r[1] == "1 2 C 1 2 C 1 2 C 1 2 C E(26000) Z(E) | C Z(T) | C Z(T) | C Z(I)" && kept == "1,3",
 			"own error after a SAVEPOINT in the unit: ROLLBACK TO SAVEPOINT keeps the work before it [%s, rows %s]",
 			r[1].c_str(), kept.c_str());
-		exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+		pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 	}
 
 	// --- A SET ProxySQL cannot parse pins the session to its hostgroup, and from then on ProxySQL does not
 	// track BEGIN and COMMIT itself. Its own error inside the transaction must still fail it.
 	{
 		setNativeMode(admin.get(), true);
-		const std::string lock_on = execScalar(admin.get(),
-			"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-set_query_lock_on_hostgroup'");
+		const std::string lock_on = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-set_query_lock_on_hostgroup'");
 		const std::string tbl = "extq_lock_" + tag;
 		createTable(be.get(), tbl);
 		r[1] = run([&]() {
@@ -785,7 +759,7 @@ int main(int, char**) {
 		ok(lock_on == "1" && r[1] == "C Z(I) | C Z(T) | C Z(T) | E(26000) Z(E) | E(25P02) Z(E) | C Z(I)" && rows == 0,
 			"own error in a transaction on a hostgroup-locked session: the transaction fails, nothing committed [lock=%s, %s, rows %ld]",
 			lock_on.c_str(), r[1].c_str(), rows);
-		exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+		pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 	}
 
 	// --- ProxySQL's own error after buffered work inside a transaction block: the work is rolled
@@ -814,7 +788,7 @@ int main(int, char**) {
 		ok(r[1].find(" | E(25P02) Z(E) | ") != std::string::npos && ends_with(r[1], " C Z(I)"),
 			"local error in a transaction: the next statement is refused until ROLLBACK, which ends it [%s]", r[1].c_str());
 		ok(execLong(be.get(), "SELECT count(*) FROM " + tbl) == 0, "local error in a transaction: the buffered INSERT was rolled back");
-		exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+		pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 	}
 
 	// --- A unit ProxySQL answers entirely by itself takes no connection.
@@ -862,7 +836,7 @@ int main(int, char**) {
 			c->executePortal("", 0, false);
 			c->sendSync();
 			std::string out = replies(*c);
-			exec(be.get(), "DROP TABLE " + tbl);
+			pg_exec_ok(be.get(), "DROP TABLE " + tbl);
 			resetPool(admin.get());   // the next connection lacks the statement
 			c->bindStatement("s_gone", "", {}, {}, false);
 			c->executePortal("", 0, false);
@@ -944,7 +918,7 @@ int main(int, char**) {
 		ok(r[1] == "1000 Z(I)", "large unit: every Execute answered [%s]", r[1].c_str());
 		ok(execLong(be.get(), "SELECT count(*) FROM " + tbl) == 1000 && execLong(be.get(), "SELECT sum(a) FROM " + tbl) == 499500,
 			"large unit: every row written");
-		exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+		pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 	}
 
 	// --- A unit several batches long fails in its third: the batches before it end in a Flush, not a
@@ -953,7 +927,7 @@ int main(int, char**) {
 		setNativeMode(admin.get(), true);
 		const std::string tbl = "extq_chunkerr_" + tag;
 		createTable(be.get(), tbl);
-		exec(be.get(), "ALTER TABLE " + tbl + " ADD CHECK (a <> 1500)");
+		pg_exec_ok(be.get(), "ALTER TABLE " + tbl + " ADD CHECK (a <> 1500)");
 		r[1] = run([&]() {
 			auto c = client();
 			c->prepareStatement("s_chunk", "INSERT INTO " + tbl + " VALUES ($1::int)", false);
@@ -974,7 +948,7 @@ int main(int, char**) {
 		ok(r[1] == "1500 E(23514) Z(I) | T D=9 C Z(I)" && rows == 0,
 			"unit over several batches, error in the third: nothing after it answered, none of it kept [%s, rows %ld]",
 			r[1].c_str(), rows);
-		exec(be.get(), "DROP TABLE IF EXISTS " + tbl);
+		pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + tbl);
 	}
 
 	// --- A large result inside a unit is passed on as it arrives, and the unit after it is unaffected.
@@ -1011,11 +985,11 @@ int main(int, char**) {
 	// --- A Describe of the unnamed portal logs the statement it described, though a later Bind in the
 	// unit replaces that portal before the Describe's reply arrives.
 	{
-		const std::string def_log = execScalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-eventslog_default_log'");
-		const std::string buf_size = execScalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-eventslog_buffer_history_size'");
-		exec(admin.get(), "SET pgsql-eventslog_default_log=1");
-		exec(admin.get(), "SET pgsql-eventslog_buffer_history_size=100000");
-		exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		const std::string def_log = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-eventslog_default_log'");
+		const std::string buf_size = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-eventslog_buffer_history_size'");
+		pg_exec_ok(admin.get(), "SET pgsql-eventslog_default_log=1");
+		pg_exec_ok(admin.get(), "SET pgsql-eventslog_buffer_history_size=100000");
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 		setNativeMode(admin.get(), true);
 		const std::string sql = "SELECT 21 AS dsc_a_" + tag;
 		r[1] = run([&]() {
@@ -1029,13 +1003,13 @@ int main(int, char**) {
 			c->sendSync();
 			return replies(*c);
 		});
-		exec(admin.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO MEMORY");
+		pg_exec_ok(admin.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO MEMORY");
 		// The Parse and the Describe of the first statement, both under its name.
-		r[1] += " | " + execScalar(admin.get(), "SELECT group_concat(client_stmt_name, ' ') FROM (SELECT client_stmt_name "
+		r[1] += " | " + pg_scalar(admin.get(), "SELECT group_concat(client_stmt_name, ' ') FROM (SELECT client_stmt_name "
 			"FROM stats_pgsql_query_events WHERE query = '" + sql + "' ORDER BY event_type)");
-		exec(admin.get(), "SET pgsql-eventslog_default_log=" + (def_log.empty() ? "0" : def_log));
-		exec(admin.get(), "SET pgsql-eventslog_buffer_history_size=" + (buf_size.empty() ? "0" : buf_size));
-		exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin.get(), "SET pgsql-eventslog_default_log=" + (def_log.empty() ? "0" : def_log));
+		pg_exec_ok(admin.get(), "SET pgsql-eventslog_buffer_history_size=" + (buf_size.empty() ? "0" : buf_size));
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	ok(r[1] == "1 1 2 T 2 D=22 C Z(I) | s_dsc_a s_dsc_a", "unnamed-portal Describe: logged under its own statement [%s]", r[1].c_str());
 
@@ -1045,15 +1019,15 @@ int main(int, char**) {
 	// behind (freed by then). Command stats are off: with them on, that leftover is cleared first.
 	{
 		const auto var = [&](const char* n) {
-			return execScalar(admin.get(), std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + n + "'");
+			return pg_scalar(admin.get(), std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + n + "'");
 		};
 		const std::string def_log = var("pgsql-eventslog_default_log");
 		const std::string buf_size = var("pgsql-eventslog_buffer_history_size");
 		const std::string cmd_stats = var("pgsql-commands_stats");
-		exec(admin.get(), "SET pgsql-eventslog_default_log=1");
-		exec(admin.get(), "SET pgsql-eventslog_buffer_history_size=100000");
-		exec(admin.get(), "SET pgsql-commands_stats='false'");
-		exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin.get(), "SET pgsql-eventslog_default_log=1");
+		pg_exec_ok(admin.get(), "SET pgsql-eventslog_buffer_history_size=100000");
+		pg_exec_ok(admin.get(), "SET pgsql-commands_stats='false'");
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 		setNativeMode(admin.get(), true);
 		const std::string known = "SELECT 4 AS failed_bind_" + tag;
 		const std::string name = "s_fb_" + tag;
@@ -1070,18 +1044,18 @@ int main(int, char**) {
 			c->bindStatement(name, "p_fb", {}, {}, false);
 			c->sendSync();
 			usleep(1000000);
-			exec(be.get(), "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%fb_sleep_" + tag
+			pg_exec_ok(be.get(), "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%fb_sleep_" + tag
 				+ "%' AND pid <> pg_backend_pid()");
 			return out + " | " + replies(*c);
 		});
-		exec(admin.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO MEMORY");
+		pg_exec_ok(admin.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO MEMORY");
 		const std::string failed = "FROM stats_pgsql_query_events WHERE client_stmt_name='" + name + "' AND event_type=0";
 		const long records = execLong(admin.get(), "SELECT count(*) " + failed);
 		const long with_text = execLong(admin.get(), "SELECT count(*) " + failed + " AND instr(query, 'failed_bind_" + tag + "') > 0");
-		exec(admin.get(), "SET pgsql-eventslog_default_log=" + (def_log.empty() ? "0" : def_log));
-		exec(admin.get(), "SET pgsql-eventslog_buffer_history_size=" + (buf_size.empty() ? "0" : buf_size));
-		exec(admin.get(), "SET pgsql-commands_stats='" + (cmd_stats.empty() ? std::string("true") : cmd_stats) + "'");
-		exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin.get(), "SET pgsql-eventslog_default_log=" + (def_log.empty() ? "0" : def_log));
+		pg_exec_ok(admin.get(), "SET pgsql-eventslog_buffer_history_size=" + (buf_size.empty() ? "0" : buf_size));
+		pg_exec_ok(admin.get(), "SET pgsql-commands_stats='" + (cmd_stats.empty() ? std::string("true") : cmd_stats) + "'");
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 		ok(r[1] == "C Z(T) | E(25P02) Z(E)" && records == 1 && with_text == 1,
 			"backend dies mid-batch: the unanswered Bind is logged with its statement's text [%s, records %ld, with text %ld]",
 			r[1].c_str(), records, with_text);

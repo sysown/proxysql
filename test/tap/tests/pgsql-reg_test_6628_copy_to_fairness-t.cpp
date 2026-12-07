@@ -38,11 +38,11 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using Clock = std::chrono::steady_clock;
 
 static const long long ROWS = 1000000;
@@ -55,61 +55,29 @@ static const long MAX_FIRST_DATA_MS = 2000;
 static const long MAX_PROBE_MS = 1000;
 static const int PROBES = 8;
 
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static std::string queryOneValue(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	std::string out;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		out = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return out;
-}
-
 static long ms_since(Clock::time_point t) {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count();
-}
-
-static bool execSQL(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	const bool good = (PQresultStatus(res) == PGRES_COMMAND_OK || PQresultStatus(res) == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(res);
-	return good;
 }
 
 // Dropping the servers drops their pooled connections, so the next ones use the protocol set here. The
 // harness loads the config from disk before every test, so the disk copy is the one to put back.
 static bool use_protocol(PGconn* admin, const std::string& native) {
-	const bool good = execSQL(admin, "SET pgsql-use_native_backend_protocol='" + native + "'")
-		&& execSQL(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && execSQL(admin, "DELETE FROM pgsql_servers")
-		&& execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME") && execSQL(admin, "LOAD PGSQL SERVERS FROM DISK")
-		&& execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	const bool good = pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + native + "'")
+		&& pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && pg_exec_ok(admin, "DELETE FROM pgsql_servers")
+		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && pg_exec_ok(admin, "LOAD PGSQL SERVERS FROM DISK")
+		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(300000);
 	return good;
 }
 
 // Streams one COPY TO while probe sessions time SELECT 1. 6 checks.
 static void stream_case(const std::string& what, const std::string& sql, long long rows_expected) {
-	auto streamer = open_client_conn();
+	auto streamer = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (PQstatus(streamer.get()) != CONNECTION_OK)
 		BAIL_OUT("client connection failed: %s", PQerrorMessage(streamer.get()));
 	std::vector<PGConnPtr> probes;
 	for (int i = 0; i < PROBES; i++) {
-		probes.push_back(open_client_conn());
+		probes.push_back(pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable")));
 		if (PQstatus(probes.back().get()) != CONNECTION_OK)
 			BAIL_OUT("probe connection failed: %s", PQerrorMessage(probes.back().get()));
 	}
@@ -153,7 +121,7 @@ static void stream_case(const std::string& what, const std::string& sql, long lo
 	while (streaming) {
 		for (auto& p : probes) {
 			const auto t0 = Clock::now();
-			if (queryOneValue(p.get(), "SELECT 1") != "1") probe_failures++;
+			if (pg_scalar(p.get(), "SELECT 1") != "1") probe_failures++;
 			max_probe_ms = std::max(max_probe_ms, ms_since(t0));
 			probe_queries++;
 		}
@@ -172,14 +140,14 @@ static void stream_case(const std::string& what, const std::string& sql, long lo
 		what.c_str(), probe_queries, probe_failures);
 	ok(max_probe_ms < MAX_PROBE_MS, "%s: no probe query waited %ld ms or more during the stream (slowest %ld ms)",
 		what.c_str(), MAX_PROBE_MS, max_probe_ms);
-	ok(queryOneValue(streamer.get(), "SELECT 42") == "42", "%s: the streaming session still works after the COPY", what.c_str());
+	ok(pg_scalar(streamer.get(), "SELECT 42") == "42", "%s: the streaming session still works after the COPY", what.c_str());
 }
 
 int main(int argc, char** argv) {
 	if (cl.getEnv())
 		return exit_status();
 
-	auto admin = open_admin_conn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
 		plan(1);
 		ok(false, "ADMIN connection created: %s", PQerrorMessage(admin.get()));
@@ -190,12 +158,11 @@ int main(int argc, char** argv) {
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	// 1 + per protocol: 1 + 6 per COPY form (two for native)
 	plan(1 + (int)protocols.size() * 7 + (native_supported ? 6 : 0));
-	const std::string saved_native = queryOneValue(admin.get(),
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	const std::string saved_native = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 
-	auto setup = open_client_conn();
-	ok(PQstatus(setup.get()) == CONNECTION_OK && execSQL(setup.get(), "DROP TABLE IF EXISTS " + TBL)
-		&& execSQL(setup.get(), "CREATE UNLOGGED TABLE " + TBL + " AS SELECT g, repeat('x', " + std::to_string(ROW_WIDTH)
+	auto setup = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	ok(PQstatus(setup.get()) == CONNECTION_OK && pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL)
+		&& pg_exec_ok(setup.get(), "CREATE UNLOGGED TABLE " + TBL + " AS SELECT g, repeat('x', " + std::to_string(ROW_WIDTH)
 			+ ") AS b FROM generate_series(1, " + std::to_string(TABLE_ROWS) + ") g"),
 		"source table of %lld rows created", TABLE_ROWS);
 
@@ -204,9 +171,8 @@ int main(int argc, char** argv) {
 			BAIL_OUT("could not switch the backend protocol to %s", protocol.c_str());
 		// The loop under test is the one for an unencrypted backend. The backend reports its own
 		// view: the marker appears in this very query, so the row it matches is its own.
-		auto c = open_client_conn();
-		const std::string backend_ssl = queryOneValue(c.get(),
-			"SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
+		auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+		const std::string backend_ssl = pg_scalar(c.get(), "SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
 			" WHERE a.state = 'active' AND a.query LIKE '%copyto_fair_marker%' LIMIT 1");
 		ok(backend_ssl == "f", "%s: the backend leg is not encrypted (pg_stat_ssl.ssl=%s)", protocol.c_str(), backend_ssl.c_str());
 		stream_case(protocol + ", COPY (SELECT ...) TO", "COPY (SELECT g, repeat('x', " + std::to_string(ROW_WIDTH)
@@ -219,7 +185,7 @@ int main(int argc, char** argv) {
 	}
 
 	if (native_supported && !saved_native.empty()) use_protocol(admin.get(), saved_native);
-	execSQL(setup.get(), "DROP TABLE IF EXISTS " + TBL);
+	pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL);
 
 	return exit_status();
 }

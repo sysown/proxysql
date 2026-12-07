@@ -20,15 +20,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
 
 /**
  * @brief Create a new PostgreSQL connection.
@@ -167,28 +161,6 @@ int get_hostgroup_query_count(PGconn* admin, const int hostgroup_id) {
 
     PQclear(res);
     return query_count;
-}
-
-/**
- * @brief Simple function that performs a text protocol query and discards the result.
- *
- * @param conn A already opened PGconn connection to ProxySQL.
- * @param query The query to be executed.
- *
- * @return true if the query succeeded, false otherwise.
- */
-bool perform_text_protocol_query(PGconn* conn, const std::string& query) {
-    PGresult* res = PQexec(conn, query.c_str());
-    ExecStatusType status = PQresultStatus(res);
-
-    bool success = (status == PGRES_TUPLES_OK || status == PGRES_COMMAND_OK);
-
-    if (!success) {
-        diag("Query '%s' failed: %s", query.c_str(), PQerrorMessage(conn));
-    }
-
-    PQclear(res);
-    return success;
 }
 
 /**
@@ -405,7 +377,7 @@ int main(int argc, char** argv) {
             // Test text protocol
             int cur_hid_queries = get_hostgroup_query_count(admin.get(), expected_hg);
 
-            if (!perform_text_protocol_query(backend_text.get(), query)) {
+            if (!pg_exec_ok(backend_text.get(), query)) {
                 diag("Text protocol query failed: %s", query.c_str());
             }
 

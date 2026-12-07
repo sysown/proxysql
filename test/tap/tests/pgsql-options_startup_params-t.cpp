@@ -18,12 +18,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "json.hpp"
 
 using nlohmann::json;
 
 CommandLine cl;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 struct TestCase {
     std::string name;

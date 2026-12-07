@@ -76,68 +76,41 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int HG = 0;
-
-static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static PGConnPtr adminConn() {
-	return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
-}
-static bool exec(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	const bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return okk;
-}
-static std::string execScalar(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	return v;
-}
 
 // Backend connections are pooled, and a pooled one is NOT converted between the two paths when the
 // mode changes. Without this the second scenario would quietly reuse the first one's connection and
 // both would measure the same path. Taking the servers down and back drops what is pooled.
 static void resetPool(PGconn* admin) {
 	const std::string hg = std::to_string(HG);
-	if (!exec(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not take hostgroup %s down", hg.c_str());
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	while (std::chrono::steady_clock::now() < deadline) {
-		const std::string n = execScalar(admin,
-			"SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
+		const std::string n = pg_scalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
 		if (!n.empty() && atoi(n.c_str()) == 0) break;
 		usleep(100000);
 	}
-	if (!exec(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
 	usleep(200000);
 }
 
 static void setNativeMode(PGconn* admin, bool on) {
 	const std::string want = on ? "true" : "false";
-	if (!exec(admin, "SET pgsql-use_native_backend_protocol='" + want + "'")
-	    || !exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME"))
+	if (!pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + want + "'")
+	    || !pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME"))
 		BAIL_OUT("could not set pgsql-use_native_backend_protocol");
 	// Read it back off RUNTIME rather than trusting the SET. A flip that silently does not take is
 	// the one failure this whole file cannot survive: every "native" scenario would quietly run on
 	// libpq, agree with its libpq twin, and report both paths green while testing one.
-	const std::string got = execScalar(admin,
-		"SELECT variable_value FROM runtime_global_variables "
+	const std::string got = pg_scalar(admin, "SELECT variable_value FROM runtime_global_variables "
 		"WHERE variable_name='pgsql-use_native_backend_protocol'");
 	if (got != want)
 		BAIL_OUT("pgsql-use_native_backend_protocol did not take: wanted '%s', runtime says '%s'",
@@ -160,7 +133,7 @@ static std::string strandedBackendPid(PGconn* be, const std::string& marker) {
 		+ marker + "%' AND query NOT LIKE '%pg_stat_activity%' LIMIT 1";
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
 	for (;;) {
-		const std::string pid = execScalar(be, q);
+		const std::string pid = pg_scalar(be, q);
 		if (pid.empty()) return "";
 		if (std::chrono::steady_clock::now() >= deadline) return pid;
 		usleep(100000);
@@ -255,22 +228,21 @@ static Probe runOrphanedSyncFrame(PGconn* be, const std::string& marker) {
 // 'postgres'. Put it in the wrong one and the Parse fails with "relation does not exist", the frame
 // dies at the Parse, and the Execute never runs, which proves nothing at all.
 static bool insertVisible(PGconn* be_db, const std::string& marker) {
-	return execScalar(be_db, "SELECT count(*) FROM orphsync_t WHERE v LIKE '" + marker + "%'") == "1";
+	return pg_scalar(be_db, "SELECT count(*) FROM orphsync_t WHERE v LIKE '" + marker + "%'") == "1";
 }
 
 // A sequence is not rolled back, so one that MOVED across a scenario proves that scenario's Execute
 // really ran on the backend. Without it, "no row" cannot be told apart from "the write never got
 // there". Read as a value, not is_called: that is one-shot and cannot tell two scenarios apart.
 static std::string seqValue(PGconn* be_db, const char* seq = "orphsync_seq") {
-	return execScalar(be_db, std::string("SELECT last_value::text FROM ") + seq);
+	return pg_scalar(be_db, std::string("SELECT last_value::text FROM ") + seq);
 }
 
 // How many times the commit trigger has killed a backend. Counted off is_called as well as
 // last_value, because a sequence's last_value does not move on the FIRST nextval -- reading it
 // alone misses the first firing entirely.
 static long killCount(PGconn* be_db) {
-	const std::string n = execScalar(be_db,
-		"SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM orphsync_kill_seq");
+	const std::string n = pg_scalar(be_db, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM orphsync_kill_seq");
 	return n.empty() ? -1 : atol(n.c_str());
 }
 
@@ -327,7 +299,7 @@ static bool runAbandonedWriteFrame(const std::string& marker, std::string& detai
 static void clearStranded(PGconn* be, const std::string& pid) {
 	if (pid.empty()) return;
 	diag("terminating stranded backend pid %s before the next scenario", pid.c_str());
-	exec(be, "SELECT pg_terminate_backend(" + pid + ")");
+	pg_exec_ok(be, "SELECT pg_terminate_backend(" + pid + ")");
 	usleep(300000);
 }
 
@@ -473,8 +445,7 @@ static bool explicitTxnNotSilentlyLost(PGconn* be_db, const std::string& marker,
 		} catch (const PgException& re) {
 			post += std::string("; rollback refused: ") + re.what();
 		}
-		const bool durable = (execScalar(be_db,
-			"SELECT count(*) FROM orphsync_t WHERE v = '" + marker + "'") == "1");
+		const bool durable = (pg_scalar(be_db, "SELECT count(*) FROM orphsync_t WHERE v = '" + marker + "'") == "1");
 		detail = post + "; row durable after ROLLBACK=" + (durable ? "YES" : "no");
 		return !durable;
 	} catch (const PgException& e) {
@@ -513,7 +484,7 @@ static bool bystanderUnaffected(PGconn* be_db, const std::string& marker, std::s
 		b.execute("INSERT INTO orphsync_t (v) VALUES ('" + marker + "')");
 		b.waitForReady();
 		const bool visible =
-			(execScalar(be_db, "SELECT count(*) FROM orphsync_t WHERE v = '" + marker + "'") == "1");
+			(pg_scalar(be_db, "SELECT count(*) FROM orphsync_t WHERE v = '" + marker + "'") == "1");
 		detail = std::string("bystander write visible immediately=") + (visible ? "yes" : "NO");
 		return visible;
 	} catch (const PgException& e) {
@@ -680,8 +651,7 @@ static HealthyProbe runBackendErrorFrame(PGconn* be_db, const std::string& marke
 // ProxySQL's count of backend connections that are up. A gauge, so once every connection a scenario
 // made has gone, it has to read what it read before. Same source as pgsql-backend_death_query_retry-t.
 static long connectedGauge(PGconn* admin) {
-	const std::string n = execScalar(admin,
-		"SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='Server_Connections_connected'");
+	const std::string n = pg_scalar(admin, "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='Server_Connections_connected'");
 	return n.empty() ? -1 : atol(n.c_str());
 }
 
@@ -689,8 +659,7 @@ static long connectedGauge(PGconn* admin) {
 // this -- a connection torn down by a failed resync has already been subtracted from that counter
 // while the object itself is still sitting in ConnFree, waiting to be handed to the next client.
 static long pooledConns(PGconn* admin) {
-	const std::string n = execScalar(admin,
-		"SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup="
+	const std::string n = pg_scalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup="
 		+ std::to_string(HG));
 	return n.empty() ? -1 : atol(n.c_str());
 }
@@ -798,11 +767,10 @@ static LockedResetProbe runLockedResetScenario(PGconn* admin, PGconn* be_db,
 	setNativeMode(admin, native);          // also drains the pool
 
 	const std::string hg = std::to_string(HG);
-	const std::string saved_max = execScalar(admin,
-		"SELECT max_connections FROM pgsql_servers WHERE hostgroup_id=" + hg + " LIMIT 1");
+	const std::string saved_max = pg_scalar(admin, "SELECT max_connections FROM pgsql_servers WHERE hostgroup_id=" + hg + " LIMIT 1");
 	if (saved_max.empty()) { r.detail = "could not read max_connections"; return r; }
-	if (!exec(admin, "UPDATE pgsql_servers SET max_connections=1 WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET max_connections=1 WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
 		r.detail = "could not pin the pool to one backend connection";
 		return r;
 	}
@@ -810,8 +778,8 @@ static LockedResetProbe runLockedResetScenario(PGconn* admin, PGconn* be_db,
 	struct Restore {
 		PGconn* a; std::string hg, mx;
 		~Restore() {
-			exec(a, "UPDATE pgsql_servers SET max_connections=" + mx + " WHERE hostgroup_id=" + hg);
-			exec(a, "LOAD PGSQL SERVERS TO RUNTIME");
+			pg_exec_ok(a, "UPDATE pgsql_servers SET max_connections=" + mx + " WHERE hostgroup_id=" + hg);
+			pg_exec_ok(a, "LOAD PGSQL SERVERS TO RUNTIME");
 		}
 	} restore{admin, hg, saved_max};
 
@@ -822,7 +790,7 @@ static LockedResetProbe runLockedResetScenario(PGconn* admin, PGconn* be_db,
 		   << " dbname=" << cl.pgsql_username
 		   << " sslmode=disable options='-c DateStyle=SQL,DMY'";
 		PGConnPtr stale(PQconnectdb(ss.str().c_str()), &PQfinish);
-		if (PQstatus(stale.get()) != CONNECTION_OK || execScalar(stale.get(), "SELECT 1") != "1") {
+		if (PQstatus(stale.get()) != CONNECTION_OK || pg_scalar(stale.get(), "SELECT 1") != "1") {
 			r.detail = "could not create the stale backend connection";
 			return r;
 		}
@@ -967,7 +935,7 @@ static ResyncProbe runLocallyClosedSyncFrame(PGconn* admin, PGconn* be_db, const
 	r.stranded = !strandedBackendPid(be_db, marker).empty();
 	// A second, unrelated admin query: before the fix this scenario aborts the whole process,
 	// so nothing here would even run.
-	r.proxy_alive = exec(admin, "SELECT 1");
+	r.proxy_alive = pg_exec_ok(admin, "SELECT 1");
 	if (r.detail == "not run") {
 		r.detail = std::string("completed=") + (r.completed ? "yes" : "no")
 			+ ", row visible=" + (r.row_visible ? "yes" : "no")
@@ -1136,7 +1104,7 @@ static DeferredFkProbe runDeferredFkCommitFrame(PGconn* be_db, const std::string
 	} catch (const PgException& e) {
 		p.replies += std::string(" CLOSED:") + e.what();
 	}
-	const std::string n = execScalar(be_db, "SELECT count(*) FROM orphsync_fk_child WHERE v = '" + marker + "'");
+	const std::string n = pg_scalar(be_db, "SELECT count(*) FROM orphsync_fk_child WHERE v = '" + marker + "'");
 	p.rows = n.empty() ? -1 : atol(n.c_str());
 	return p;
 }
@@ -1145,10 +1113,9 @@ int main(int, char**) {
 	plan(102);
 	if (cl.getEnv()) return exit_status();
 
-	auto admin = adminConn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
-	auto be = openConn(cl.pgsql_server_host, cl.pgsql_server_port,
-	                   cl.pgsql_server_username, cl.pgsql_server_password, "postgres");
+	auto be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no direct backend connection");
 
 	const std::string base = "orphsync_probe_" + std::to_string((long)getpid());
@@ -1156,17 +1123,16 @@ int main(int, char**) {
 
 	// The write probe lives in the database the CLIENT connects to, which is named after the user.
 	// Created up front because the read frames use its sequence too, to show whether their Execute ran.
-	auto be_db = openConn(cl.pgsql_server_host, cl.pgsql_server_port,
-	                      cl.pgsql_server_username, cl.pgsql_server_password, cl.pgsql_username);
+	auto be_db = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!be_db || PQstatus(be_db.get()) != CONNECTION_OK)
 		BAIL_OUT("no direct connection to the client's own database");
 
-	exec(be_db.get(), "DROP TABLE IF EXISTS orphsync_t");
-	exec(be_db.get(), "DROP SEQUENCE IF EXISTS orphsync_seq");
-	exec(be_db.get(), "DROP SEQUENCE IF EXISTS orphsync_kill_seq");
-	if (!exec(be_db.get(), "CREATE TABLE orphsync_t (v text)")
-	    || !exec(be_db.get(), "CREATE SEQUENCE orphsync_seq")
-	    || !exec(be_db.get(), "CREATE SEQUENCE orphsync_kill_seq"))
+	pg_exec_ok(be_db.get(), "DROP TABLE IF EXISTS orphsync_t");
+	pg_exec_ok(be_db.get(), "DROP SEQUENCE IF EXISTS orphsync_seq");
+	pg_exec_ok(be_db.get(), "DROP SEQUENCE IF EXISTS orphsync_kill_seq");
+	if (!pg_exec_ok(be_db.get(), "CREATE TABLE orphsync_t (v text)")
+	    || !pg_exec_ok(be_db.get(), "CREATE SEQUENCE orphsync_seq")
+	    || !pg_exec_ok(be_db.get(), "CREATE SEQUENCE orphsync_kill_seq"))
 		BAIL_OUT("could not create the write probe");
 
 	// The resync-failure scenario needs the backend to die at one exact moment: while ProxySQL is
@@ -1177,25 +1143,23 @@ int main(int, char**) {
 	// trigger ran after the aborted transaction has taken everything else with it. SECURITY
 	// DEFINER so the frontend user needs no rights of its own. The WHEN clause keeps every other
 	// scenario's writes out of it.
-	if (!exec(be_db.get(),
-		"CREATE OR REPLACE FUNCTION orphsync_selfkill() RETURNS trigger AS $$ BEGIN "
+	if (!pg_exec_ok(be_db.get(), "CREATE OR REPLACE FUNCTION orphsync_selfkill() RETURNS trigger AS $$ BEGIN "
 		"PERFORM nextval('orphsync_kill_seq'); "
 		"PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$ "
 		"LANGUAGE plpgsql SECURITY DEFINER")
-	    || !exec(be_db.get(),
-		"CREATE CONSTRAINT TRIGGER orphsync_selfkill_trg AFTER INSERT ON orphsync_t "
+	    || !pg_exec_ok(be_db.get(), "CREATE CONSTRAINT TRIGGER orphsync_selfkill_trg AFTER INSERT ON orphsync_t "
 		"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.v LIKE '%_resyncfail_%') "
 		"EXECUTE FUNCTION orphsync_selfkill()"))
 		BAIL_OUT("could not create the resync-failure trigger");
-	exec(be_db.get(), std::string("GRANT ALL ON orphsync_t TO ") + cl.pgsql_username);
-	exec(be_db.get(), "DROP TABLE IF EXISTS orphsync_fk_child");
-	exec(be_db.get(), "DROP TABLE IF EXISTS orphsync_fk_parent");
-	if (!exec(be_db.get(), "CREATE TABLE orphsync_fk_parent (id int PRIMARY KEY)")
-	    || !exec(be_db.get(), "CREATE TABLE orphsync_fk_child (pid int REFERENCES orphsync_fk_parent(id) "
+	pg_exec_ok(be_db.get(), std::string("GRANT ALL ON orphsync_t TO ") + cl.pgsql_username);
+	pg_exec_ok(be_db.get(), "DROP TABLE IF EXISTS orphsync_fk_child");
+	pg_exec_ok(be_db.get(), "DROP TABLE IF EXISTS orphsync_fk_parent");
+	if (!pg_exec_ok(be_db.get(), "CREATE TABLE orphsync_fk_parent (id int PRIMARY KEY)")
+	    || !pg_exec_ok(be_db.get(), "CREATE TABLE orphsync_fk_child (pid int REFERENCES orphsync_fk_parent(id) "
 		"DEFERRABLE INITIALLY DEFERRED, v text)"))
 		BAIL_OUT("could not create the deferred foreign key probe");
-	exec(be_db.get(), std::string("GRANT ALL ON orphsync_fk_parent, orphsync_fk_child TO ") + cl.pgsql_username);
-	exec(be_db.get(), std::string("GRANT USAGE ON SEQUENCE orphsync_seq TO ") + cl.pgsql_username);
+	pg_exec_ok(be_db.get(), std::string("GRANT ALL ON orphsync_fk_parent, orphsync_fk_child TO ") + cl.pgsql_username);
+	pg_exec_ok(be_db.get(), std::string("GRANT USAGE ON SEQUENCE orphsync_seq TO ") + cl.pgsql_username);
 
 	// --- libpq path: the control. --------------------------------------------------------------
 	// Establishes that the frame is well-formed and that failing the Describe locally is the
@@ -1216,9 +1180,9 @@ int main(int, char**) {
 	// --- native path: the case under test. -----------------------------------------------------
 	const std::string marker_native = base + "_native";
 	setNativeMode(admin.get(), true);
-	const std::string seq_before_native = execScalar(be_db.get(), "SELECT last_value::text FROM orphsync_seq");
+	const std::string seq_before_native = pg_scalar(be_db.get(), "SELECT last_value::text FROM orphsync_seq");
 	const Probe p_native = runOrphanedSyncFrame(be.get(), marker_native);
-	const std::string seq_after_native = execScalar(be_db.get(), "SELECT last_value::text FROM orphsync_seq");
+	const std::string seq_after_native = pg_scalar(be_db.get(), "SELECT last_value::text FROM orphsync_seq");
 	diag("native read frame: sequence %s -> %s (moved = its Execute ran on the backend)",
 	     seq_before_native.c_str(), seq_after_native.c_str());
 	if (!p_native.stranded_pid.empty()) stranded.push_back(p_native.stranded_pid);
@@ -1540,17 +1504,17 @@ int main(int, char**) {
 		ok(p.rows == 0, "%s: and the row is not there [rows=%ld]", label, p.rows);
 	}
 
-	exec(be_db.get(), "DROP TABLE IF EXISTS orphsync_fk_child");
-	exec(be_db.get(), "DROP TABLE IF EXISTS orphsync_fk_parent");
-	exec(be_db.get(), "DROP TABLE IF EXISTS orphsync_t");
-	exec(be_db.get(), "DROP SEQUENCE IF EXISTS orphsync_seq");
-	exec(be_db.get(), "DROP SEQUENCE IF EXISTS orphsync_kill_seq");
+	pg_exec_ok(be_db.get(), "DROP TABLE IF EXISTS orphsync_fk_child");
+	pg_exec_ok(be_db.get(), "DROP TABLE IF EXISTS orphsync_fk_parent");
+	pg_exec_ok(be_db.get(), "DROP TABLE IF EXISTS orphsync_t");
+	pg_exec_ok(be_db.get(), "DROP SEQUENCE IF EXISTS orphsync_seq");
+	pg_exec_ok(be_db.get(), "DROP SEQUENCE IF EXISTS orphsync_kill_seq");
 
 	// A stranded session holds its locks until something closes it, so it would block whatever runs
 	// next. Terminate it here rather than leaving that for the following test to trip over.
 	for (const std::string& pid : stranded) {
 		diag("terminating stranded backend pid %s", pid.c_str());
-		exec(be.get(), "SELECT pg_terminate_backend(" + pid + ")");
+		pg_exec_ok(be.get(), "SELECT pg_terminate_backend(" + pid + ")");
 	}
 	setNativeMode(admin.get(), false);
 	return exit_status();

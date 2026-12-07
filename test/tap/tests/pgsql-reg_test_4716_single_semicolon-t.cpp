@@ -12,13 +12,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
 
 PGconn* createNewConnection(ConnType conn_type, bool with_ssl) {
     std::stringstream ss;

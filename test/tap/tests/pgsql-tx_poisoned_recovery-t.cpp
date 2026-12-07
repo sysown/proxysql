@@ -95,6 +95,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
@@ -750,14 +751,6 @@ static PGconn* open_proxy() {
 	                 g_client_tls ? "require" : "disable");
 }
 
-static bool exec_ok(PGconn* c, const std::string& sql) {
-	PGresult* r = PQexec(c, sql.c_str());
-	const bool ok_ = PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK;
-	if (!ok_) diag("'%s' failed: %s", sql.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return ok_;
-}
-
 static bool is_sqlstate(const PGresult* r, const char* code) {
 	const char* s = r ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : nullptr;
 	return s && strcmp(s, code) == 0;
@@ -798,12 +791,12 @@ static std::vector<std::string> read_servers(PGconn* admin, int hg = BACKEND_HG,
 
 static bool flush_backend_pool(PGconn* admin, const std::vector<std::string>& saved) {
 	if (saved.empty()) return false;
-	if (!exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG))) return false;
-	if (!exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& ins : saved) {
-		if (!exec_ok(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
@@ -814,13 +807,13 @@ static bool create_commit_fixtures() {
 	PGconn* c = open_proxy();
 	if (!c) return false;
 	const bool made =
-		exec_ok(c, "DROP TABLE IF EXISTS txp_commit_slow") &&
-		exec_ok(c, "DROP TABLE IF EXISTS txp_commit_plain") &&
-		exec_ok(c, "CREATE TABLE txp_commit_slow (id text)") &&
-		exec_ok(c, "CREATE TABLE txp_commit_plain (id text)") &&
-		exec_ok(c, "CREATE OR REPLACE FUNCTION txp_commit_slow_trg() RETURNS trigger LANGUAGE plpgsql "
+		pg_exec_ok(c, "DROP TABLE IF EXISTS txp_commit_slow") &&
+		pg_exec_ok(c, "DROP TABLE IF EXISTS txp_commit_plain") &&
+		pg_exec_ok(c, "CREATE TABLE txp_commit_slow (id text)") &&
+		pg_exec_ok(c, "CREATE TABLE txp_commit_plain (id text)") &&
+		pg_exec_ok(c, "CREATE OR REPLACE FUNCTION txp_commit_slow_trg() RETURNS trigger LANGUAGE plpgsql "
 		           "AS $$ BEGIN PERFORM pg_sleep(5); RETURN NULL; END $$") &&
-		exec_ok(c, "CREATE CONSTRAINT TRIGGER txp_commit_slow_t AFTER INSERT ON txp_commit_slow "
+		pg_exec_ok(c, "CREATE CONSTRAINT TRIGGER txp_commit_slow_t AFTER INSERT ON txp_commit_slow "
 		           "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION txp_commit_slow_trg()");
 	PQfinish(c);
 	return made;
@@ -829,9 +822,9 @@ static bool create_commit_fixtures() {
 static void drop_commit_fixtures() {
 	PGconn* c = open_proxy();
 	if (!c) return;
-	exec_ok(c, "DROP TABLE IF EXISTS txp_commit_slow");
-	exec_ok(c, "DROP TABLE IF EXISTS txp_commit_plain");
-	exec_ok(c, "DROP FUNCTION IF EXISTS txp_commit_slow_trg()");
+	pg_exec_ok(c, "DROP TABLE IF EXISTS txp_commit_slow");
+	pg_exec_ok(c, "DROP TABLE IF EXISTS txp_commit_plain");
+	pg_exec_ok(c, "DROP FUNCTION IF EXISTS txp_commit_slow_trg()");
 	PQfinish(c);
 	// A server with prepared transactions enabled keeps one if a kill missed it.
 	PGconn* direct = open_conn(cl.pgsql_server_host, cl.pgsql_server_port,
@@ -840,7 +833,7 @@ static void drop_commit_fixtures() {
 	PGresult* r = PQexec(direct, "SELECT 1 FROM pg_prepared_xacts WHERE gid = 'txp_commit_gid'");
 	const bool left = PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1;
 	PQclear(r);
-	if (left) exec_ok(direct, "ROLLBACK PREPARED 'txp_commit_gid'");
+	if (left) pg_exec_ok(direct, "ROLLBACK PREPARED 'txp_commit_gid'");
 	PQfinish(direct);
 }
 
@@ -890,8 +883,8 @@ static std::vector<PipeResult> run_pipeline(PGconn* cli, const std::vector<std::
 static PGconn* begin_slow_commit_txn(const char* row) {
 	PGconn* cli = open_proxy();
 	if (!cli) return nullptr;
-	if (!exec_ok(cli, "BEGIN") ||
-	    !exec_ok(cli, std::string("INSERT INTO txp_commit_slow VALUES ('") + row + "')")) {
+	if (!pg_exec_ok(cli, "BEGIN") ||
+	    !pg_exec_ok(cli, std::string("INSERT INTO txp_commit_slow VALUES ('") + row + "')")) {
 		PQfinish(cli);
 		return nullptr;
 	}
@@ -947,8 +940,8 @@ static void case_E_unanswered_commit(const char* mode) {
 		const std::string confirmed = std::string("confirmed_") + mode;
 		const std::string lost = std::string("lost_") + mode;
 		PGconn* cli = open_proxy();
-		const bool setup = cli && exec_ok(cli, "BEGIN") &&
-			exec_ok(cli, "INSERT INTO txp_commit_plain VALUES ('" + confirmed + "')");
+		const bool setup = cli && pg_exec_ok(cli, "BEGIN") &&
+			pg_exec_ok(cli, "INSERT INTO txp_commit_plain VALUES ('" + confirmed + "')");
 		if (!setup) {
 			ok(0, "case E [%s] confirmed COMMIT then killed statement: setup failed", mode);
 			emit_fail_fill(1, "case E confirmed COMMIT setup failed");
@@ -981,7 +974,7 @@ static void case_E_unanswered_commit(const char* mode) {
 		PGconn* cli = open_proxy();
 		bool poisoned = false;
 		bool killed = false;
-		if (cli && exec_ok(cli, "BEGIN")) {
+		if (cli && pg_exec_ok(cli, "BEGIN")) {
 			const std::string marker = new_marker();
 			std::vector<PipeResult> res;
 			KillResult kr = run_with_kill(marker, [&]() {
@@ -992,7 +985,7 @@ static void case_E_unanswered_commit(const char* mode) {
 			killed = kr.kill_delivered;
 			for (const auto& r : res) poisoned = poisoned || r.sqlstate == "25P02";
 			poisoned = poisoned && PQstatus(cli) == CONNECTION_OK;
-			if (PQstatus(cli) == CONNECTION_OK) exec_ok(cli, "ROLLBACK");
+			if (PQstatus(cli) == CONNECTION_OK) pg_exec_ok(cli, "ROLLBACK");
 		}
 		ok(killed && poisoned, "case E [%s] pipeline without a COMMIT: still poisoned (25P02, connection kept)", mode);
 		if (cli) PQfinish(cli);
@@ -1001,12 +994,12 @@ static void case_E_unanswered_commit(const char* mode) {
 		PGconn* cli = open_proxy();
 		bool poisoned = false;
 		bool killed = false;
-		if (cli && exec_ok(cli, "BEGIN")) {
+		if (cli && pg_exec_ok(cli, "BEGIN")) {
 			KillResult kr = run_poisoning_query(cli, "SELECT pg_sleep(5); PREPARE txp_commit_stmt AS SELECT 1");
 			killed = kr.kill_delivered;
 			poisoned = is_sqlstate(kr.pgresult, "25P02") && PQstatus(cli) == CONNECTION_OK;
 			PQclear(kr.pgresult);
-			if (PQstatus(cli) == CONNECTION_OK) exec_ok(cli, "ROLLBACK");
+			if (PQstatus(cli) == CONNECTION_OK) pg_exec_ok(cli, "ROLLBACK");
 		}
 		ok(killed && poisoned, "case E [%s] SQL PREPARE in flight: still poisoned (25P02, connection kept)", mode);
 		if (cli) PQfinish(cli);
@@ -1028,9 +1021,9 @@ typedef std::function<bool(PGconn*)> Prepare;
 static Prepare sql_steps(std::vector<std::string> before_begin, std::vector<std::string> in_txn = {}) {
 	return [before_begin, in_txn](PGconn* c) {
 		bool ready = true;
-		for (const auto& s : before_begin) ready = ready && exec_ok(c, s);
-		ready = ready && exec_ok(c, "BEGIN");
-		for (const auto& s : in_txn) ready = ready && exec_ok(c, s);
+		for (const auto& s : before_begin) ready = ready && pg_exec_ok(c, s);
+		ready = ready && pg_exec_ok(c, "BEGIN");
+		for (const auto& s : in_txn) ready = ready && pg_exec_ok(c, s);
 		return ready;
 	};
 }
@@ -1052,7 +1045,7 @@ static void check_kill_in_txn(const char* mode, const char* label, bool expect_d
 	   "case F [%s] %s, backend killed in a transaction: client %s (kill=%d, connection=%s, sqlstate=%s)",
 	   mode, label, expect_disconnect ? "disconnected, not told 25P02" : "poisoned, connection kept",
 	   kr.kill_delivered, alive ? "OK" : "lost", answer.empty() ? "(none)" : answer.c_str());
-	if (alive) exec_ok(cli, "ROLLBACK");
+	if (alive) pg_exec_ok(cli, "ROLLBACK");
 	PQfinish(cli);
 }
 
@@ -1092,7 +1085,7 @@ static void case_F_session_state(const char* mode, bool native) {
 	dies("advisory lock taken in an earlier committed transaction",
 		{ "BEGIN", "SELECT pg_advisory_lock(72513)", "COMMIT" });
 	check_kill_in_txn(mode, "advisory lock taken over the extended protocol", true,
-		[](PGconn* c) { return exec_params_ok(c, "SELECT pg_advisory_lock($1::bigint)", "72515") && exec_ok(c, "BEGIN"); });
+		[](PGconn* c) { return exec_params_ok(c, "SELECT pg_advisory_lock($1::bigint)", "72515") && pg_exec_ok(c, "BEGIN"); });
 
 	// A SET the proxy cannot replay on a new backend is lost too; one it tracks is not, so the
 	// client is still poisoned and not disconnected for it.
@@ -1153,11 +1146,11 @@ static void check_lock_survives(const char* mode, const char* label, long key, b
                                 const std::function<bool(PGconn*)>& after = nullptr) {
 	PGconn* cli = open_proxy();
 	const std::string k = std::to_string(key);
-	bool ready = cli && exec_ok(cli, "CREATE TABLE IF NOT EXISTS txp_g_rows (x int)") &&
-	             exec_ok(cli, "DELETE FROM txp_g_rows");
+	bool ready = cli && pg_exec_ok(cli, "CREATE TABLE IF NOT EXISTS txp_g_rows (x int)") &&
+	             pg_exec_ok(cli, "DELETE FROM txp_g_rows");
 	ready = ready && (try_lock ? scalar(cli, "SELECT pg_try_advisory_lock(" + k + ")") == "t"
-	                           : exec_ok(cli, "SELECT pg_advisory_lock(" + k + ")"));
-	ready = ready && exec_ok(cli, "BEGIN") && exec_ok(cli, "INSERT INTO txp_g_rows VALUES (1)");
+	                           : pg_exec_ok(cli, "SELECT pg_advisory_lock(" + k + ")"));
+	ready = ready && pg_exec_ok(cli, "BEGIN") && pg_exec_ok(cli, "INSERT INTO txp_g_rows VALUES (1)");
 	if (!ready) {
 		ok(0, "case G [%s] %s: setup failed", mode, label);
 		if (cli) PQfinish(cli);
@@ -1171,7 +1164,7 @@ static void check_lock_survives(const char* mode, const char* label, long key, b
 	ok(provoked && ended && alive && kept_lock && rolled_back,
 	   "case G [%s] %s: session kept its advisory lock and the work was rolled back (error=%d, ended=%d, alive=%d, lock=%d, rows_gone=%d)",
 	   mode, label, provoked, ended, alive, kept_lock, rolled_back);
-	if (alive) exec_ok(cli, "DROP TABLE IF EXISTS txp_g_rows");
+	if (alive) pg_exec_ok(cli, "DROP TABLE IF EXISTS txp_g_rows");
 	if (cli) PQfinish(cli);
 }
 
@@ -1183,15 +1176,15 @@ static void check_pipelined_behind_rollback(const char* mode) {
 	const char* label = "statements pipelined behind the ROLLBACK run after the rollback";
 	const int rounds = 6;
 	PGconn* cli = open_proxy();
-	if (!cli || !exec_ok(cli, "CREATE TABLE IF NOT EXISTS txp_g_rows (x int)")) {
+	if (!cli || !pg_exec_ok(cli, "CREATE TABLE IF NOT EXISTS txp_g_rows (x int)")) {
 		ok(0, "case G [%s] %s: setup failed", mode, label);
 		if (cli) PQfinish(cli);
 		return;
 	}
 	int good = 0;
 	for (int round = 0; round < rounds; round++) {
-		bool ready = exec_ok(cli, "DELETE FROM txp_g_rows") && exec_ok(cli, "SELECT pg_advisory_lock(72608)") &&
-		             exec_ok(cli, "BEGIN") && exec_ok(cli, "INSERT INTO txp_g_rows VALUES (1)");
+		bool ready = pg_exec_ok(cli, "DELETE FROM txp_g_rows") && pg_exec_ok(cli, "SELECT pg_advisory_lock(72608)") &&
+		             pg_exec_ok(cli, "BEGIN") && pg_exec_ok(cli, "INSERT INTO txp_g_rows VALUES (1)");
 		if (!ready || !fails(cli, kRuleError)) break;
 		const char* stmts[] = { "ROLLBACK", "INSERT INTO txp_g_rows VALUES (2)", "COMMIT", "SELECT pg_advisory_unlock(72608)" };
 		bool sent = PQenterPipelineMode(cli) == 1;
@@ -1220,7 +1213,7 @@ static void check_pipelined_behind_rollback(const char* mode) {
 		if (sent && unlocked == "t" && scalar(cli, "SELECT coalesce(string_agg(x::text, ',' ORDER BY x), 'none') FROM txp_g_rows") == "2") good++;
 	}
 	ok(good == rounds, "case G [%s] %s (%d of %d rounds right)", mode, label, good, rounds);
-	if (PQstatus(cli) == CONNECTION_OK) exec_ok(cli, "DROP TABLE IF EXISTS txp_g_rows");
+	if (PQstatus(cli) == CONNECTION_OK) pg_exec_ok(cli, "DROP TABLE IF EXISTS txp_g_rows");
 	PQfinish(cli);
 }
 
@@ -1287,15 +1280,15 @@ static void check_simple_pipelined_behind_rollback(const char* mode) {
 	const char* label = "simple queries pipelined behind the ROLLBACK run after the rollback";
 	const int rounds = 6;
 	PGconn* cli = open_proxy();
-	if (!cli || !exec_ok(cli, "CREATE TABLE IF NOT EXISTS txp_g_rows (x int)")) {
+	if (!cli || !pg_exec_ok(cli, "CREATE TABLE IF NOT EXISTS txp_g_rows (x int)")) {
 		ok(0, "case G [%s] %s: setup failed", mode, label);
 		if (cli) PQfinish(cli);
 		return;
 	}
 	int good = 0;
 	for (int round = 0; round < rounds; round++) {
-		bool ready = exec_ok(cli, "DELETE FROM txp_g_rows") && exec_ok(cli, "SELECT pg_advisory_lock(72609)") &&
-		             exec_ok(cli, "BEGIN") && exec_ok(cli, "INSERT INTO txp_g_rows VALUES (1)");
+		bool ready = pg_exec_ok(cli, "DELETE FROM txp_g_rows") && pg_exec_ok(cli, "SELECT pg_advisory_lock(72609)") &&
+		             pg_exec_ok(cli, "BEGIN") && pg_exec_ok(cli, "INSERT INTO txp_g_rows VALUES (1)");
 		if (!ready || !fails(cli, kRuleError)) break;
 		const std::string wire = simple_query_msg("ROLLBACK") + simple_query_msg("INSERT INTO txp_g_rows VALUES (2)") +
 		                         simple_query_msg("COMMIT") + simple_query_msg("SELECT pg_advisory_unlock(72609)");
@@ -1305,7 +1298,7 @@ static void check_simple_pipelined_behind_rollback(const char* mode) {
 		if (unlocked == "t" && scalar(cli, "SELECT coalesce(string_agg(x::text, ',' ORDER BY x), 'none') FROM txp_g_rows") == "2") good++;
 	}
 	ok(good == rounds, "case G [%s] %s (%d of %d rounds right)", mode, label, good, rounds);
-	if (PQstatus(cli) == CONNECTION_OK) exec_ok(cli, "DROP TABLE IF EXISTS txp_g_rows");
+	if (PQstatus(cli) == CONNECTION_OK) pg_exec_ok(cli, "DROP TABLE IF EXISTS txp_g_rows");
 	PQfinish(cli);
 }
 
@@ -1314,17 +1307,17 @@ static void check_set_values_after_rollback(const char* mode) {
 	const char* label = "SET values changed in the transaction are back after the rollback";
 	PGconn* cli = open_proxy();
 	std::string sp0, wm0;
-	bool ready = cli && exec_ok(cli, "SET search_path TO public") && exec_ok(cli, "SELECT pg_advisory_lock(72606)");
+	bool ready = cli && pg_exec_ok(cli, "SET search_path TO public") && pg_exec_ok(cli, "SELECT pg_advisory_lock(72606)");
 	if (ready) { sp0 = scalar(cli, "SHOW search_path"); wm0 = scalar(cli, "SHOW work_mem"); }
-	ready = ready && !sp0.empty() && !wm0.empty() && exec_ok(cli, "BEGIN") &&
-	        exec_ok(cli, "SET search_path TO pg_catalog") && exec_ok(cli, "SET work_mem = '9MB'");
+	ready = ready && !sp0.empty() && !wm0.empty() && pg_exec_ok(cli, "BEGIN") &&
+	        pg_exec_ok(cli, "SET search_path TO pg_catalog") && pg_exec_ok(cli, "SET work_mem = '9MB'");
 	if (!ready) {
 		ok(0, "case G [%s] %s: setup failed", mode, label);
 		if (cli) PQfinish(cli);
 		return;
 	}
 	const bool provoked = fails(cli, kRuleError);
-	const bool ended = exec_ok(cli, "ROLLBACK");
+	const bool ended = pg_exec_ok(cli, "ROLLBACK");
 	const std::string sp1 = scalar(cli, "SHOW search_path"), wm1 = scalar(cli, "SHOW work_mem");
 	const bool kept_lock = scalar(cli, "SELECT pg_advisory_unlock(72606)") == "t";
 	ok(provoked && ended && sp1 == sp0 && wm1 == wm0 && kept_lock,
@@ -1334,7 +1327,7 @@ static void check_set_values_after_rollback(const char* mode) {
 }
 
 static void case_G_local_error_keeps_session_state(const char* mode, PGconn* admin) {
-	auto simple = [](const char* sql) { return [sql](PGconn* c) { return exec_ok(c, sql); }; };
+	auto simple = [](const char* sql) { return [sql](PGconn* c) { return pg_exec_ok(c, sql); }; };
 	auto extended = [](const char* sql) {
 		return [sql](PGconn* c) {
 			PGresult* r = PQexecParams(c, sql, 0, nullptr, nullptr, nullptr, nullptr, 0);
@@ -1361,27 +1354,27 @@ static void case_G_local_error_keeps_session_state(const char* mode, PGconn* adm
 	const std::vector<std::string> hg_saved = read_servers(admin, HG_G, &snap_failed);
 	if (snap_failed) diag("case G [%s]: cannot read hostgroup %d; it is left alone", mode, HG_G);
 	const bool hg_ok = !snap_failed &&
-		exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id = " + std::to_string(HG_G)) &&
-		exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT " + std::to_string(HG_G) +
+		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id = " + std::to_string(HG_G)) &&
+		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT " + std::to_string(HG_G) +
 			", hostname, port, use_ssl FROM pgsql_servers WHERE hostgroup_id = " + std::to_string(BACKEND_HG) + " LIMIT 1") &&
-		exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
-		exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_HG_ID)) &&
-		exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES (" +
+		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
+		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_HG_ID)) &&
+		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES (" +
 			std::to_string(RULE_G_HG_ID) + ", 1, 'txp_g_hg', " + std::to_string(HG_G) + ", 1)") &&
-		exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	if (hg_ok) {
 		check_lock_survives(mode, "next statement on another hostgroup, then a stray COMMIT", 72607, false,
 		                    kRuleError, simple("ROLLBACK"),
-		                    [](PGconn* c) { return exec_ok(c, "SELECT 1 AS txp_g_hg") && exec_ok(c, "COMMIT"); });
+		                    [](PGconn* c) { return pg_exec_ok(c, "SELECT 1 AS txp_g_hg") && pg_exec_ok(c, "COMMIT"); });
 	} else {
 		ok(0, "case G [%s] another hostgroup: cannot set up the second hostgroup", mode);
 	}
-	exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_HG_ID));
-	exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_HG_ID));
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	if (!snap_failed) {
-		exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id = " + std::to_string(HG_G));
-		for (const auto& ins : hg_saved) exec_ok(admin, ins);
-		exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id = " + std::to_string(HG_G));
+		for (const auto& ins : hg_saved) pg_exec_ok(admin, ins);
+		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	}
 }
 
@@ -1426,12 +1419,12 @@ static void case_H_digest_unusable(const char* mode) {
 		PGconn* cli = open_proxy();
 		bool poisoned = false;
 		bool killed = false;
-		if (cli && exec_ok(cli, "BEGIN")) {
+		if (cli && pg_exec_ok(cli, "BEGIN")) {
 			KillResult kr = run_poisoning_query(cli, ("SELECT pg_sleep(5) /* " + pad + " */").c_str());
 			killed = kr.kill_delivered;
 			poisoned = is_sqlstate(kr.pgresult, "25P02") && PQstatus(cli) == CONNECTION_OK;
 			PQclear(kr.pgresult);
-			if (PQstatus(cli) == CONNECTION_OK) exec_ok(cli, "ROLLBACK");
+			if (PQstatus(cli) == CONNECTION_OK) pg_exec_ok(cli, "ROLLBACK");
 		}
 		ok(killed && poisoned, "case H [%s] long query without a COMMIT: still poisoned (25P02, connection kept)", cut.c_str());
 		if (cli) PQfinish(cli);
@@ -1480,9 +1473,9 @@ static const int PER_MODE_CHECKS = CASE_E_CHECKS + CASE_H_CHECKS + 4 * VARIANT_C
 // keeps the TLS setting it was opened with.
 static bool set_backend_tls(PGconn* admin, const std::vector<std::string>& servers, bool tls) {
 	return flush_backend_pool(admin, servers) &&
-	       exec_ok(admin, std::string("UPDATE pgsql_servers SET use_ssl = ") + (tls ? "1" : "0") +
+	       pg_exec_ok(admin, std::string("UPDATE pgsql_servers SET use_ssl = ") + (tls ? "1" : "0") +
 	                      " WHERE hostgroup_id = " + std::to_string(BACKEND_HG)) &&
-	       exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	       pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
 static void cases_E_F_G_all_modes() {
@@ -1500,13 +1493,13 @@ static void cases_E_F_G_all_modes() {
 	PQclear(r);
 	const std::vector<std::string> servers = read_servers(admin);
 	// Case G's query rule: an error of ProxySQL's, with the backend alive. Case F's: multiplex=0.
-	const bool rule_ok = exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_ID)) &&
-		exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +
+	const bool rule_ok = pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_ID)) &&
+		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +
 			std::to_string(RULE_G_ID) + ", 1, 'txp_g_blocked', 'blocked by a query rule', 1)") &&
-		exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_F_MUX_ID)) &&
-		exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, multiplex, apply) VALUES (" +
+		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_F_MUX_ID)) &&
+		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, multiplex, apply) VALUES (" +
 			std::to_string(RULE_F_MUX_ID) + ", 1, 'txp_f_mux_off', 0, 1)") &&
-		exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 
 	for (const bool native : { false, true }) {
 		const char* mode = native ? "native" : "libpq";
@@ -1549,9 +1542,9 @@ static void cases_E_F_G_all_modes() {
 		set_admin_bool("use_native_backend_protocol", orig_native == "true");
 	}
 	flush_backend_pool(admin, servers);
-	exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(RULE_G_ID) + ", " +
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(RULE_G_ID) + ", " +
 	               std::to_string(RULE_F_MUX_ID) + ", " + std::to_string(RULE_G_HG_ID) + ")");
-	exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	drop_commit_fixtures();
 	PQfinish(admin);
 }

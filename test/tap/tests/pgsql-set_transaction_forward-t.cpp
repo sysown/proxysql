@@ -29,13 +29,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "json.hpp"
 
 using nlohmann::json;
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 static const char* WARN_REGEX = ".*\\[WARNING\\] Unable to parse unknown SET query.*";
 
@@ -54,15 +53,6 @@ static PGConnPtr connectBackend() {
 		return PGConnPtr(nullptr, &PQfinish);
 	}
 	return PGConnPtr(conn, &PQfinish);
-}
-
-static bool exec_ok(PGconn* conn, const std::string& q) {
-	PGresult* res = PQexec(conn, q.c_str());
-	const ExecStatusType st = PQresultStatus(res);
-	const bool ok_ = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!ok_) diag("'%s' failed: %s", q.c_str(), PQerrorMessage(conn));
-	PQclear(res);
-	return ok_;
 }
 
 static std::string scalar(PGconn* conn, const std::string& q) {
@@ -285,19 +275,19 @@ static void run_routing(RouteSetup setup) {
 	}
 	{
 		PGConnPtr conn = connectBackend();
-		const bool r = conn && exec_ok(conn.get(), "BEGIN") && exec_ok(conn.get(), "SET TRANSACTION READ ONLY") &&
-			exec_ok(conn.get(), "COMMIT") && exec_ok(conn.get(), ROUTED_QUERY);
+		const bool r = conn && pg_exec_ok(conn.get(), "BEGIN") && pg_exec_ok(conn.get(), "SET TRANSACTION READ ONLY") &&
+			pg_exec_ok(conn.get(), "COMMIT") && pg_exec_ok(conn.get(), ROUTED_QUERY);
 		ok(r, "after BEGIN; SET TRANSACTION READ ONLY; COMMIT a query routed to hostgroup %d succeeds", route_hg);
 	}
 	{
 		PGConnPtr conn = connectBackend();
-		const bool r = conn && exec_ok(conn.get(), "SET SESSION TRANSACTION READ ONLY") && exec_ok(conn.get(), ROUTED_QUERY);
+		const bool r = conn && pg_exec_ok(conn.get(), "SET SESSION TRANSACTION READ ONLY") && pg_exec_ok(conn.get(), ROUTED_QUERY);
 		ok(r, "after an out-of-transaction SET SESSION TRANSACTION READ ONLY a query routed to hostgroup %d succeeds", route_hg);
 	}
 	{
 		PGConnPtr conn = connectBackend();
 		bool rejected = false;
-		if (conn && exec_ok(conn.get(), "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")) {
+		if (conn && pg_exec_ok(conn.get(), "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")) {
 			PGresult* res = PQexec(conn.get(), ROUTED_QUERY);
 			rejected = PQresultStatus(res) == PGRES_FATAL_ERROR;
 			diag("control: %s", rejected ? PQerrorMessage(conn.get()) : "query was not rejected");
@@ -315,10 +305,10 @@ static void run_in_txn(const InTxnCase& c) {
 	}
 	PGconn* pc = conn.get();
 	log_mark();
-	ok(exec_ok(pc, "BEGIN") && exec_ok(pc, c.set), "inside BEGIN: '%s' succeeds", c.set);
+	ok(pg_exec_ok(pc, "BEGIN") && pg_exec_ok(pc, c.set), "inside BEGIN: '%s' succeeds", c.set);
 	const std::string v = scalar(pc, c.show);
 	ok(v == c.expected, "inside BEGIN: '%s' took effect: %s = '%s' (expected '%s')", c.set, c.show, v.c_str(), c.expected);
-	ok(exec_ok(pc, "COMMIT"), "COMMIT after '%s' succeeds", c.set);
+	ok(pg_exec_ok(pc, "COMMIT"), "COMMIT after '%s' succeeds", c.set);
 	const int hg = lockedOnHostgroup(pc);
 	ok(hg == -1, "after COMMIT the session is not locked on a hostgroup (locked_on_hostgroup=%d)", hg);
 	ok(!log_has_warning(), "no 'Unable to parse unknown SET query' for '%s'", c.set);
@@ -336,7 +326,7 @@ static void run_out_of_txn(const char* set) {
 	}
 	PGconn* pc = conn.get();
 	log_mark();
-	ok(exec_ok(pc, set), "outside a transaction: '%s' succeeds (PostgreSQL only warns)", set);
+	ok(pg_exec_ok(pc, set), "outside a transaction: '%s' succeeds (PostgreSQL only warns)", set);
 	const int hg = lockedOnHostgroup(pc);
 	ok(hg == -1, "outside a transaction: '%s' does not lock (locked_on_hostgroup=%d)", set, hg);
 	ok(!log_has_warning(), "no 'Unable to parse unknown SET query' for '%s'", set);
@@ -350,15 +340,15 @@ static void run_snapshot() {
 		return;
 	}
 	std::string snap = "<error>";
-	if (exec_ok(exporter.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ")) {
+	if (pg_exec_ok(exporter.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ")) {
 		snap = scalar(exporter.get(), "SELECT pg_catalog.pg_export_snapshot()");
 	}
 	log_mark();
 	const std::string set = "SET TRANSACTION SNAPSHOT '" + snap + "'";
-	ok(exec_ok(importer.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ") && exec_ok(importer.get(), set),
+	ok(pg_exec_ok(importer.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ") && pg_exec_ok(importer.get(), set),
 		"inside BEGIN: '%s' succeeds", set.c_str());
-	ok(exec_ok(importer.get(), "COMMIT"), "COMMIT after SET TRANSACTION SNAPSHOT succeeds");
-	exec_ok(exporter.get(), "COMMIT");
+	ok(pg_exec_ok(importer.get(), "COMMIT"), "COMMIT after SET TRANSACTION SNAPSHOT succeeds");
+	pg_exec_ok(exporter.get(), "COMMIT");
 	const int hg = lockedOnHostgroup(importer.get());
 	ok(hg == -1, "after SET TRANSACTION SNAPSHOT the session is not locked (locked_on_hostgroup=%d)", hg);
 	ok(!log_has_warning(), "no 'Unable to parse unknown SET query' for SET TRANSACTION SNAPSHOT");
@@ -371,7 +361,7 @@ static void run_locking(const char* set) {
 		return;
 	}
 	PGconn* pc = conn.get();
-	ok(exec_ok(pc, set), "'%s' succeeds", set);
+	ok(pg_exec_ok(pc, set), "'%s' succeeds", set);
 	const int hg = lockedOnHostgroup(pc);
 	ok(hg >= 0, "'%s' still locks the session on a hostgroup (locked_on_hostgroup=%d)", set, hg);
 }

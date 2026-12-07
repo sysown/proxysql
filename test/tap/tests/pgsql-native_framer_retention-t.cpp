@@ -38,8 +38,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int BACKEND_HG = 0;
@@ -54,45 +54,13 @@ static const int PAYLOAD = 2038;
 // path the assert guards. Change by reviewed edit, not env var.
 static const int ROWS = 30000;       // ~58.3 MiB streamed
 
-static PGConnPtr openConn(const char* host, int port, const char* user,
-                          const char* pass, const char* db) {
-    std::stringstream ss;
-    ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=disable connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static PGConnPtr createAdminConn() {
-    return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-                    cl.admin_username, cl.admin_password, nullptr);
-}
-static PGConnPtr createClientConn() {
-    return openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username,
-                    cl.pgsql_password, cl.pgsql_username);
-}
-static bool execAdmin(PGconn* a, const std::string& q) {
-    PGresult* r = PQexec(a, q.c_str());
-    ExecStatusType st = PQresultStatus(r);
-    bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(a));
-    PQclear(r);
-    return good;
-}
-static std::string adminScalar(PGconn* a, const std::string& q) {
-    PGresult* r = PQexec(a, q.c_str());
-    std::string v;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-        v = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return v;
-}
 // ConnOK counts backend connections successfully created. Used to prove the
 // stream really got a FRESH connection -- which, with native mode on at the
 // time, is a connection that latched the native path.
 static long long connOK(PGconn* a, int hg) {
     std::stringstream q;
     q << "SELECT IFNULL(SUM(ConnOK),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" << hg;
-    const std::string v = adminScalar(a, q.str());
+    const std::string v = pg_scalar(a, q.str());
     return v.empty() ? -1 : atoll(v.c_str());
 }
 
@@ -101,7 +69,7 @@ static long long connOK(PGconn* a, int hg) {
 // putting variables back is the harness's job, not the test's.
 // Caller issues a single LOAD PGSQL VARIABLES TO RUNTIME afterwards.
 static bool forceVar(PGconn* a, const std::string& name, const std::string& value) {
-    return execAdmin(a, "SET " + name + "='" + value + "'");
+    return pg_exec_ok(a, "SET " + name + "='" + value + "'");
 }
 
 // native_mode is latched per backend connection on its first handler() call
@@ -131,17 +99,17 @@ static bool flushBackendPool(PGconn* a, int hg, const std::vector<ServerRow>& sa
     if (saved.empty()) return false;
     std::stringstream del;
     del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << hg;
-    if (!execAdmin(a, del.str())) return false;
-    if (!execAdmin(a, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(a, del.str())) return false;
+    if (!pg_exec_ok(a, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     for (const auto& s : saved) {
         std::stringstream ins;
         ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
             << "VALUES (" << hg << ",'" << s.hostname << "'," << s.port << ","
             << (s.max_connections.empty() ? std::string("1000") : s.max_connections)
             << ",'" << s.comment << "')";
-        if (!execAdmin(a, ins.str())) return false;
+        if (!pg_exec_ok(a, ins.str())) return false;
     }
-    if (!execAdmin(a, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(a, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     usleep(300000);
     return true;
 }
@@ -179,7 +147,7 @@ int main(int, char**) {
 
     if (cl.getEnv()) return exit_status();
 
-    auto adminOwner = createAdminConn();
+    auto adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
     if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
@@ -208,7 +176,7 @@ int main(int, char**) {
         forceVar(admin, "pgsql-use_native_backend_protocol", "true") &&
         forceVar(admin, "pgsql-query_digests", "true") &&
         forceVar(admin, "pgsql-query_processor_first_comment_parsing", "3") &&
-        execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+        pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
     if (!prereq) { recyclePool(); BAIL_OUT("cannot set the native-path preconditions"); }
 
     // No pool recycle here on purpose: create_new_connection=1 on the streaming
@@ -216,7 +184,7 @@ int main(int, char**) {
     // where pgsql_servers is empty for this hostgroup -- a crash inside it
     // strands every later test with no backend. recyclePool() still recycles.
 
-    auto c = createClientConn();
+    auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
     if (!c || PQstatus(c.get()) != CONNECTION_OK) {
         recyclePool();
         BAIL_OUT("client connection failed: %s", c ? PQerrorMessage(c.get()) : "null");
@@ -232,9 +200,9 @@ int main(int, char**) {
     // here IS the signal -- not an infrastructure problem. Reporting it
     // first matters: the crash also makes the two checks below fail, and without
     // this line those read like a broken query rather than a memory defect.
-    auto probe = createClientConn();
+    auto probe = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
     const bool alive = probe && PQstatus(probe.get()) == CONNECTION_OK &&
-                       adminScalar(probe.get(), "SELECT 1") == "1";
+                       pg_scalar(probe.get(), "SELECT 1") == "1";
     probe.reset();
 
     const long long want_bytes = (long long)ROWS * PAYLOAD;

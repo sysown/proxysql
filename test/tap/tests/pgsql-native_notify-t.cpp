@@ -47,55 +47,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_mock_backend.h"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
 static std::fstream f_proxysql_log{};
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host
-	   << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host
-	   << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username
-	   << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execSQL(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(res);
-	return good;
-}
-
-static std::string scalar(PGconn* c, const std::string& q) {
-	std::string out;
-	PGresult* res = PQexec(c, q.c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		out = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return out;
-}
-
-static bool setVar(PGconn* admin, const std::string& name, const std::string& value) {
-	return execSQL(admin, "SET " + name + "='" + value + "'") &&
-	       execSQL(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
 
 struct ServerRow { std::string hostname, port, max_connections, use_ssl, comment; };
 
@@ -128,8 +85,8 @@ static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>
                              const std::string& max_conns_override = "",
                              const std::string& use_ssl_override = "") {
 	if (saved.empty()) return false;
-	if (!execSQL(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		std::string mc = max_conns_override.empty()
 			? (r.max_connections.empty() ? std::string("1000") : r.max_connections)
@@ -138,9 +95,9 @@ static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>
 		std::string ins = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
 			+ std::to_string(hg) + ",'" + r.hostname + "'," + r.port + "," + mc + "," + ssl
 			+ ",'" + r.comment + "')";
-		if (!execSQL(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(300000);
 	return true;
 }
@@ -162,20 +119,10 @@ static uint64_t now_ms() {
 	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
 }
 
-// Straight to PostgreSQL: the only trustworthy source for whether a backend still exists
-// and whether a link is really encrypted.
-static PGConnPtr open_backend_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port
-	   << " user=" << cl.pgsql_server_username << " password=" << cl.pgsql_server_password
-	   << " dbname=postgres";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 // Connections held by sessions right now, over every hostgroup. This is the pin, seen
 // from outside.
 static long connUsed(PGconn* admin) {
-	const std::string v = scalar(admin, "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool");
+	const std::string v = pg_scalar(admin, "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool");
 	return v.empty() ? -1 : atol(v.c_str());
 }
 
@@ -228,8 +175,7 @@ static const char* qres_name(QRes r) {
 // pg_backend_pid() through the proxy is intercepted and answered locally, so the backend
 // is identified by the statement text PostgreSQL remembers for it instead.
 static int backendPidForChannel(PGconn* be, const std::string& channel) {
-	const std::string v = scalar(be,
-	    "SELECT pid FROM pg_stat_activity WHERE backend_type='client backend'"
+	const std::string v = pg_scalar(be, "SELECT pid FROM pg_stat_activity WHERE backend_type='client backend'"
 	    " AND pid <> pg_backend_pid() AND query LIKE '%" + channel + "%' LIMIT 1");
 	return v.empty() ? -1 : atoi(v.c_str());
 }
@@ -273,19 +219,6 @@ static std::string uniqueChannel(const char* tag, bool native) {
 	return std::string("nn_") + tag + (native ? "_nat_" : "_pq_") + std::to_string(getpid());
 }
 
-// Registers a listener on whatever backend connection this session is using, in the one
-// form ProxySQL cannot see: run inside a DO block, the LISTEN leaves no keyword in the
-// digest and no LISTEN CommandComplete tag, so no status flag is taken on either protocol.
-// "SELECT 1; LISTEN" used to serve here, until issue #6438 made it refused or pinned.
-static bool subscribe(PGconn* c, const std::string& channel) {
-	std::string q = "DO $$BEGIN EXECUTE 'LISTEN " + channel + "'; END$$";
-	PGresult* r = PQexec(c, q.c_str());
-	bool ok_ = (PQresultStatus(r) == PGRES_TUPLES_OK || PQresultStatus(r) == PGRES_COMMAND_OK);
-	if (!ok_) diag("subscribe failed: %s", PQerrorMessage(c));
-	PQclear(r);
-	return ok_;
-}
-
 static bool notifyChannel(PGconn* c, const std::string& channel, const std::string& payload) {
 	std::string q = "NOTIFY " + channel + ", '" + payload + "'";
 	PGresult* r = PQexec(c, q.c_str());
@@ -305,8 +238,8 @@ static bool notifyChannel(PGconn* c, const std::string& channel, const std::stri
 static void scenario_pinned_session(PGconn* admin, bool native,
                                     const std::vector<ServerRow>& saved) {
 	const std::string mode = native ? "native" : "libpq";
-	if (!setVar(admin, "pgsql-multiplexing", "false") ||
-	    !setVar(admin, "pgsql-use_native_backend_protocol", native ? "true" : "false") ||
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "false") ||
+	    !pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", native ? "true" : "false") ||
 	    !flushBackendPool(admin, BACKEND_HG, saved, "10")) {
 		ok(false, "[%s] scenario A setup failed", mode.c_str());
 		ok(false, "[%s] scenario A setup failed", mode.c_str());
@@ -314,8 +247,8 @@ static void scenario_pinned_session(PGconn* admin, bool native,
 	}
 	const std::string channel = uniqueChannel("pin", native);
 
-	PGConnPtr listener = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
 	    !notifier || PQstatus(notifier.get()) != CONNECTION_OK) {
 		ok(false, "[%s] scenario A could not open client connections", mode.c_str());
@@ -330,7 +263,7 @@ static void scenario_pinned_session(PGconn* admin, bool native,
 		subscribed = (PQresultStatus(r) == PGRES_COMMAND_OK);
 		PQclear(r);
 	} else {
-		subscribed = subscribe(listener.get(), channel);   // DO block, no flag
+		subscribed = pg_exec_ok(listener.get(), channel);   // DO block, no flag
 	}
 	if (!subscribed) {
 		ok(false, "[%s] scenario A could not register a listener", mode.c_str());
@@ -376,8 +309,8 @@ static void scenario_pooled_conn_leaks_nothing(PGconn* admin, bool native,
                                                bool with_cache) {
 	const std::string mode = native ? "native" : "libpq";
 	const char* what = with_cache ? "cached" : "uncached";
-	if (!setVar(admin, "pgsql-multiplexing", "true") ||
-	    !setVar(admin, "pgsql-use_native_backend_protocol", native ? "true" : "false") ||
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") ||
+	    !pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", native ? "true" : "false") ||
 	    !flushBackendPool(admin, BACKEND_HG, saved, "1")) {
 		ok(false, "[%s/%s] scenario B setup failed", mode.c_str(), what);
 		return;
@@ -388,31 +321,31 @@ static void scenario_pooled_conn_leaks_nothing(PGconn* admin, bool native,
 	if (with_cache) {
 		// match_digest sees the normalized digest, so the literal is already a '?';
 		// matching on the alias is what actually fires.
-		execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
-		execSQL(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl,apply)"
+		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
+		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl,apply)"
 		                 " VALUES (8801,1,'AS nn_probe',10000,1)");
-		execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-		execSQL(admin, "PROXYSQL FLUSH QUERY CACHE");
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "PROXYSQL FLUSH QUERY CACHE");
 	}
 	const long hits_before = with_cache
-		? atol(scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
+		? atol(pg_scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
 		                          " WHERE variable_name='Query_Cache_count_GET_OK'").c_str())
 		: 0;
 
 	{
-		PGConnPtr listener = open_client_conn();
+		PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
-		    !subscribe(listener.get(), channel)) {
+		    !pg_exec_ok(listener.get(), channel)) {
 			ok(false, "[%s/%s] scenario B could not register a listener", mode.c_str(), what);
-			if (with_cache) execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
+			if (with_cache) pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
 			return;
 		}
 	}   // listener disconnects; the subscribed connection goes back to the pool
 
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!notifier || PQstatus(notifier.get()) != CONNECTION_OK) {
 		ok(false, "[%s/%s] scenario B could not open the notifier", mode.c_str(), what);
-		if (with_cache) execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
+		if (with_cache) pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
 		return;
 	}
 	notifyChannel(notifier.get(), channel, "SHOULD-NOT-LEAK");
@@ -423,7 +356,7 @@ static void scenario_pooled_conn_leaks_nothing(PGconn* admin, bool native,
 	size_t leaked = 0;
 	int probes_ok = 0;
 	for (int i = 0; i < 3; i++) {
-		PGConnPtr v = open_client_conn();
+		PGConnPtr v = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!v || PQstatus(v.get()) != CONNECTION_OK) continue;
 		for (int j = 0; j < 2; j++) {
 			PGresult* r = PQexec(v.get(), probe.c_str());
@@ -439,15 +372,15 @@ static void scenario_pooled_conn_leaks_nothing(PGconn* admin, bool native,
 	   mode.c_str(), what, leaked, probes_ok);
 
 	if (with_cache) {
-		const long hits_after = atol(scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
+		const long hits_after = atol(pg_scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
 		                                                " WHERE variable_name='Query_Cache_count_GET_OK'").c_str());
 		// Without a hit, "no notification" would prove nothing -- the cache would simply
 		// not have been in the picture.
 		ok(hits_after > hits_before,
 		   "[%s/cached] the query cache actually served the probe (hits +%ld)",
 		   mode.c_str(), hits_after - hits_before);
-		execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
-		execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	}
 }
 
@@ -464,46 +397,46 @@ static void scenario_pooled_conn_leaks_nothing(PGconn* admin, bool native,
 // channels are not tracked, so unpinning while a subscription remains would hand the
 // next notification to whichever client picks the connection up.
 static void scenario_pin_lifecycle(PGconn* admin, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		for (int i = 0; i < 6; i++) ok(false, "pin lifecycle setup failed");
 		return;
 	}
-	PGConnPtr c = open_client_conn();
+	PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!c || PQstatus(c.get()) != CONNECTION_OK) {
 		for (int i = 0; i < 6; i++) ok(false, "pin lifecycle could not connect");
 		return;
 	}
 
-	execSQL(c.get(), "SELECT 1");
+	pg_exec_ok(c.get(), "SELECT 1");
 	long v = waitConnUsed(admin, 0, 5000);
 	ok(v == 0, "an unsubscribed session hands its backend connection back when it goes idle (ConnUsed=%ld)", v);
 
 	const std::string a = chan("pinA"), b = chan("pinB");
-	execSQL(c.get(), "LISTEN " + a);
+	pg_exec_ok(c.get(), "LISTEN " + a);
 	v = waitConnUsed(admin, 1, 5000);
 	ok(v == 1, "LISTEN keeps the connection with the session that subscribed (ConnUsed=%ld)", v);
 
-	execSQL(c.get(), "UNLISTEN " + a);
+	pg_exec_ok(c.get(), "UNLISTEN " + a);
 	v = waitConnUsed(admin, 1, 2000);
 	ok(v == 1, "UNLISTEN <channel> deliberately does not release the pin, since ProxySQL does not"
 	           " track channels (ConnUsed=%ld)", v);
 
-	execSQL(c.get(), "UNLISTEN *");
+	pg_exec_ok(c.get(), "UNLISTEN *");
 	v = waitConnUsed(admin, 0, 5000);
 	ok(v == 0, "UNLISTEN * releases the pin (ConnUsed=%ld)", v);
 
-	execSQL(c.get(), "LISTEN " + b);
+	pg_exec_ok(c.get(), "LISTEN " + b);
 	waitConnUsed(admin, 1, 5000);
-	execSQL(c.get(), "DISCARD ALL");
+	pg_exec_ok(c.get(), "DISCARD ALL");
 	v = waitConnUsed(admin, 0, 5000);
 	ok(v == 0, "DISCARD ALL releases the pin (ConnUsed=%ld)", v);
 
 	// The star may abut the keyword, and the digest keeps it joined, so a release that
 	// expects a space leaves the connection pinned for the rest of the client's life.
 	const std::string d = chan("pinC");
-	execSQL(c.get(), "LISTEN " + d);
+	pg_exec_ok(c.get(), "LISTEN " + d);
 	waitConnUsed(admin, 1, 5000);
-	execSQL(c.get(), "UNLISTEN*");
+	pg_exec_ok(c.get(), "UNLISTEN*");
 	v = waitConnUsed(admin, 0, 5000);
 	ok(v == 0, "UNLISTEN* with no space releases the pin too (ConnUsed=%ld)", v);
 }
@@ -512,13 +445,13 @@ static void scenario_pin_lifecycle(PGconn* admin, const std::vector<ServerRow>& 
 // next query starts. Clearing them there truncates the message and the client waits
 // forever for an answer parsed out of step. Large payloads arrive split across reads.
 static void scenario_buffered_between_queries(PGconn* admin, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		ok(false, "buffered-notification setup failed");
 		ok(false, "buffered-notification setup failed");
 		return;
 	}
-	PGConnPtr listener = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
 	    !notifier || PQstatus(notifier.get()) != CONNECTION_OK) {
 		ok(false, "buffered-notification could not connect");
@@ -526,7 +459,7 @@ static void scenario_buffered_between_queries(PGconn* admin, const std::vector<S
 		return;
 	}
 	const std::string ch = chan("buf");
-	execSQL(listener.get(), "LISTEN " + ch);
+	pg_exec_ok(listener.get(), "LISTEN " + ch);
 
 	// Separate statements, and distinct payloads: PostgreSQL folds identical
 	// notifications raised inside one transaction into a single delivery.
@@ -560,16 +493,16 @@ static void scenario_buffered_between_queries(PGconn* admin, const std::vector<S
 // brand new connection would also report no channels. max_connections stays uncapped --
 // capping it to 1 makes the next client race the reset and get a fresh backend.
 static void scenario_client_disconnect(PGconn* admin, PGconn* be, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		for (int i = 0; i < 4; i++) ok(false, "disconnect setup failed");
 		return;
 	}
 	const std::string ch = chan("disc");
 	int pid_before = -1;
 	{
-		PGConnPtr listener = open_client_conn();
+		PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
-		    !execSQL(listener.get(), "LISTEN " + ch)) {
+		    !pg_exec_ok(listener.get(), "LISTEN " + ch)) {
 			for (int i = 0; i < 4; i++) ok(false, "disconnect scenario could not subscribe");
 			return;
 		}
@@ -581,26 +514,25 @@ static void scenario_client_disconnect(PGconn* admin, PGconn* be, const std::vec
 	// next client finds it there instead of opening its own.
 	waitConnUsed(admin, 0, 5000);
 	const uint64_t deadline = now_ms() + 5000;
-	std::string freed = scalar(admin, "SELECT SUM(ConnFree) FROM stats_pgsql_connection_pool");
+	std::string freed = pg_scalar(admin, "SELECT SUM(ConnFree) FROM stats_pgsql_connection_pool");
 	while ((freed.empty() || atol(freed.c_str()) < 1) && now_ms() < deadline) {
 		usleep(100000);
-		freed = scalar(admin, "SELECT SUM(ConnFree) FROM stats_pgsql_connection_pool");
+		freed = pg_scalar(admin, "SELECT SUM(ConnFree) FROM stats_pgsql_connection_pool");
 	}
 
-	PGConnPtr next = open_client_conn();
+	PGConnPtr next = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!next || PQstatus(next.get()) != CONNECTION_OK) {
 		for (int i = 0; i < 4; i++) ok(false, "disconnect scenario could not open the next client");
 		return;
 	}
 	const std::string marker = "ll_reuse_" + std::to_string(getpid());
-	execSQL(next.get(), "SELECT 1 AS " + marker);
+	pg_exec_ok(next.get(), "SELECT 1 AS " + marker);
 	const int pid_after = backendPidForChannel(be, marker);
 	ok(pid_before > 0 && pid_after == pid_before,
 	   "the next client is handed the very same backend connection (pid %d -> %d, %s free in the pool)",
 	   pid_before, pid_after, freed.empty() ? "0" : freed.c_str());
 
-	const std::string channels = scalar(next.get(),
-	    "SELECT coalesce(string_agg(c,','),'(none)') FROM pg_listening_channels() c");
+	const std::string channels = pg_scalar(next.get(), "SELECT coalesce(string_agg(c,','),'(none)') FROM pg_listening_channels() c");
 	ok(channels == "(none)",
 	   "and that recycled connection carries no subscription into it (channels=%s)", channels.c_str());
 
@@ -609,8 +541,8 @@ static void scenario_client_disconnect(PGconn* admin, PGconn* be, const std::vec
 	const long v = waitConnUsed(admin, 0, 5000);
 	ok(v == 0, "and it is no longer pinned to the client that inherited it (ConnUsed=%ld)", v);
 
-	PGConnPtr notifier = open_client_conn();
-	PGConnPtr probe = open_client_conn();
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr probe = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!notifier || PQstatus(notifier.get()) != CONNECTION_OK ||
 	    !probe || PQstatus(probe.get()) != CONNECTION_OK) {
 		ok(false, "disconnect scenario could not open follow-up connections");
@@ -631,15 +563,15 @@ static void scenario_client_disconnect(PGconn* admin, PGconn* be, const std::vec
 // PostgreSQL speaking first with an error instead of a notification. The proxy has to
 // end that session and stay up, not hang it.
 static void scenario_backend_killed(PGconn* admin, PGconn* be, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		ok(false, "backend-kill setup failed");
 		ok(false, "backend-kill setup failed");
 		return;
 	}
 	const std::string ch = chan("kill");
-	PGConnPtr listener = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
-	    !execSQL(listener.get(), "LISTEN " + ch)) {
+	    !pg_exec_ok(listener.get(), "LISTEN " + ch)) {
 		ok(false, "backend-kill scenario could not subscribe");
 		ok(false, "backend-kill scenario could not subscribe");
 		return;
@@ -647,7 +579,7 @@ static void scenario_backend_killed(PGconn* admin, PGconn* be, const std::vector
 	waitConnUsed(admin, 1, 5000);
 
 	const int pid = backendPidForChannel(be, ch);
-	const bool killed = (pid > 0) && !scalar(be, "SELECT pg_terminate_backend(" + std::to_string(pid) + ")").empty();
+	const bool killed = (pid > 0) && !pg_scalar(be, "SELECT pg_terminate_backend(" + std::to_string(pid) + ")").empty();
 	diag("victim backend pid=%d killed=%s", pid, killed ? "yes" : "no");
 	usleep(1000000);
 
@@ -659,7 +591,7 @@ static void scenario_backend_killed(PGconn* admin, PGconn* be, const std::vector
 	   "a session whose pinned backend was terminated is not left hanging (kill=%s, query %s)",
 	   killed ? "yes" : "no", qres_name(rc));
 
-	PGConnPtr fresh = open_client_conn();
+	PGConnPtr fresh = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	std::string v2;
 	const QRes rc2 = (fresh && PQstatus(fresh.get()) == CONNECTION_OK)
 		? query_with_deadline(fresh.get(), "SELECT 42", 5000, &v2) : Q_FAILED;
@@ -669,17 +601,17 @@ static void scenario_backend_killed(PGconn* admin, PGconn* be, const std::vector
 
 // The same delivery over an encrypted backend link.
 static void scenario_tls_backend(PGconn* admin, PGconn* be, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved, "", "1")) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved, "", "1")) {
 		ok(false, "TLS setup failed");
 		ok(false, "TLS setup failed");
 		return;
 	}
 	const std::string ch = chan("tls");
-	PGConnPtr listener = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	const bool up = listener && PQstatus(listener.get()) == CONNECTION_OK &&
 	                notifier && PQstatus(notifier.get()) == CONNECTION_OK &&
-	                execSQL(listener.get(), "LISTEN " + ch);
+	                pg_exec_ok(listener.get(), "LISTEN " + ch);
 	if (!up) {
 		ok(false, "TLS scenario could not subscribe");
 		ok(false, "TLS scenario could not subscribe");
@@ -692,7 +624,7 @@ static void scenario_tls_backend(PGconn* admin, PGconn* be, const std::vector<Se
 	// nothing about TLS. PostgreSQL is asked, not ProxySQL.
 	const int pid = backendPidForChannel(be, ch);
 	const std::string ssl = (pid > 0)
-		? scalar(be, "SELECT ssl::text FROM pg_stat_ssl WHERE pid=" + std::to_string(pid)) : "";
+		? pg_scalar(be, "SELECT ssl::text FROM pg_stat_ssl WHERE pid=" + std::to_string(pid)) : "";
 	ok(ssl == "true" || ssl == "t",
 	   "the pinned backend connection is really encrypted (pid=%d, pg_stat_ssl.ssl='%s')", pid, ssl.c_str());
 
@@ -709,7 +641,7 @@ static void scenario_tls_backend(PGconn* admin, PGconn* be, const std::vector<Se
 // Eight subscribers at once: each pins its own connection, and each notification must
 // reach its own subscriber and no other.
 static void scenario_many_listeners(PGconn* admin, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		ok(false, "many-listeners setup failed");
 		ok(false, "many-listeners setup failed");
 		return;
@@ -718,9 +650,9 @@ static void scenario_many_listeners(PGconn* admin, const std::vector<ServerRow>&
 	std::vector<PGConnPtr> listeners;
 	std::vector<std::string> channels;
 	for (int i = 0; i < N_SUB; i++) {
-		PGConnPtr c = open_client_conn();
+		PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		const std::string ch = chan(("m" + std::to_string(i)).c_str());
-		if (!c || PQstatus(c.get()) != CONNECTION_OK || !execSQL(c.get(), "LISTEN " + ch)) {
+		if (!c || PQstatus(c.get()) != CONNECTION_OK || !pg_exec_ok(c.get(), "LISTEN " + ch)) {
 			ok(false, "many-listeners could not subscribe listener %d", i);
 			ok(false, "many-listeners could not subscribe listener %d", i);
 			return;
@@ -730,7 +662,7 @@ static void scenario_many_listeners(PGconn* admin, const std::vector<ServerRow>&
 	}
 	const long used = waitConnUsed(admin, N_SUB, 5000);
 
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!notifier || PQstatus(notifier.get()) != CONNECTION_OK) {
 		ok(false, "many-listeners could not open the notifier");
 		ok(false, "many-listeners could not open the notifier");
@@ -761,16 +693,16 @@ static void scenario_many_listeners(PGconn* admin, const std::vector<ServerRow>&
 // COPY takes the connection over for its own message flow; the subscription has to
 // survive it.
 static void scenario_copy_on_pinned(PGconn* admin, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		ok(false, "COPY setup failed");
 		return;
 	}
 	const std::string ch = chan("copy");
-	PGConnPtr listener = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
 	    !notifier || PQstatus(notifier.get()) != CONNECTION_OK ||
-	    !execSQL(listener.get(), "LISTEN " + ch)) {
+	    !pg_exec_ok(listener.get(), "LISTEN " + ch)) {
 		ok(false, "COPY scenario could not subscribe");
 		return;
 	}
@@ -803,20 +735,20 @@ static void scenario_copy_on_pinned(PGconn* admin, const std::vector<ServerRow>&
 // is asserted as well, so closing it has to come back here.
 static void scenario_multi_statement_listen(PGconn* admin, const std::vector<ServerRow>& saved) {
 	const int N = 5;
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		for (int i = 0; i < N; i++) ok(false, "multi-statement LISTEN setup failed");
 		return;
 	}
 	{
 		const std::string ch = chan("multi");
-		PGConnPtr listener = open_client_conn();
-		PGConnPtr notifier = open_client_conn();
+		PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+		PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
 		    !notifier || PQstatus(notifier.get()) != CONNECTION_OK) {
 			for (int i = 0; i < N; i++) ok(false, "multi-statement LISTEN could not connect");
 			return;
 		}
-		const bool subscribed = execSQL(listener.get(), "SELECT 1; LISTEN " + ch);
+		const bool subscribed = pg_exec_ok(listener.get(), "SELECT 1; LISTEN " + ch);
 		const long v = waitConnUsed(admin, 1, 5000);
 		ok(subscribed && v == 1,
 		   "a LISTEN written behind another statement pins the connection (ConnUsed=%ld)", v);
@@ -828,18 +760,18 @@ static void scenario_multi_statement_listen(PGconn* admin, const std::vector<Ser
 	waitConnUsed(admin, 0, 5000);   // the subscriber left; its connection is reset
 
 	{
-		PGConnPtr c = open_client_conn();
+		PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!c || PQstatus(c.get()) != CONNECTION_OK) {
 			ok(false, "multi-statement UNLISTEN could not connect");
 			ok(false, "multi-statement UNLISTEN could not connect");
 		} else {
 			// The statement's own result counts too: a refused one would pass on ConnUsed alone.
-			const bool unlistened_last = execSQL(c.get(), "LISTEN " + chan("mua") + "; UNLISTEN *");
+			const bool unlistened_last = pg_exec_ok(c.get(), "LISTEN " + chan("mua") + "; UNLISTEN *");
 			long v = waitConnUsed(admin, 0, 5000);
 			ok(unlistened_last && v == 0, "LISTEN a; UNLISTEN * in one message leaves nothing to pin (ConnUsed=%ld)", v);
-			execSQL(c.get(), "LISTEN " + chan("mub"));
+			pg_exec_ok(c.get(), "LISTEN " + chan("mub"));
 			waitConnUsed(admin, 1, 5000);
-			const bool listened_last = execSQL(c.get(), "UNLISTEN *; LISTEN " + chan("muc"));
+			const bool listened_last = pg_exec_ok(c.get(), "UNLISTEN *; LISTEN " + chan("muc"));
 			v = waitConnUsed(admin, 1, 2000);
 			ok(listened_last && v == 1, "UNLISTEN *; LISTEN c in one message keeps the pin (ConnUsed=%ld)", v);
 		}
@@ -849,12 +781,12 @@ static void scenario_multi_statement_listen(PGconn* admin, const std::vector<Ser
 	// Held by a temp table instead, the untracked DO-block subscription still receives
 	// notifications, and ProxySQL treats bytes on a held connection it does not know is
 	// subscribed as a dead backend: the first notification ends the session.
-	PGConnPtr held = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr held = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	const std::string sch = chan("stray");
 	const bool ready = held && PQstatus(held.get()) == CONNECTION_OK &&
 	                   notifier && PQstatus(notifier.get()) == CONNECTION_OK &&
-	                   execSQL(held.get(), "CREATE TEMP TABLE stray_t(i int)") && subscribe(held.get(), sch);
+	                   pg_exec_ok(held.get(), "CREATE TEMP TABLE stray_t(i int)") && pg_exec_ok(held.get(), sch);
 	if (ready) {
 		drainLogToNow();
 		notifyChannel(notifier.get(), sch, "stray");
@@ -872,38 +804,37 @@ static void scenario_multi_statement_listen(PGconn* admin, const std::vector<Ser
 // text, as UNLISTEN <channel> has the same tag. It used to stay pinned for good.
 static void scenario_unlisten_without_digests(PGconn* admin, const std::vector<ServerRow>& saved) {
 	const int N = 4;
-	const std::string prev = scalar(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests'");
-	if (prev.empty() || !setVar(admin, "pgsql-multiplexing", "true") ||
-	    !setVar(admin, "pgsql-query_digests", "false") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	const std::string prev = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests'");
+	if (prev.empty() || !pg_set_admin_var(admin, "pgsql-multiplexing", "true") ||
+	    !pg_set_admin_var(admin, "pgsql-query_digests", "false") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		for (int i = 0; i < N - 1; i++) ok(false, "no-digest UNLISTEN setup failed");
 	} else {
-		PGConnPtr c = open_client_conn();
+		PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		// The session's thread has the variable once a fresh identifier is not digested.
 		bool off = false;
 		for (int i = 0; c && i < 50 && !off; i++) {
 			const std::string marker = "nn_nd_probe_" + std::to_string(getpid()) + "_" + std::to_string(i);
-			execSQL(c.get(), "SELECT 1 AS " + marker);
-			off = scalar(admin, "SELECT COUNT(*) FROM stats_pgsql_query_digest WHERE digest_text LIKE '%" +
+			pg_exec_ok(c.get(), "SELECT 1 AS " + marker);
+			off = pg_scalar(admin, "SELECT COUNT(*) FROM stats_pgsql_query_digest WHERE digest_text LIKE '%" +
 				marker + "%'") == "0";
 			if (!off) usleep(100000);
 		}
 		if (!c || PQstatus(c.get()) != CONNECTION_OK || !off) {
 			for (int i = 0; i < N - 1; i++) ok(false, "no-digest UNLISTEN: digests could not be turned off");
 		} else {
-			const bool listened = execSQL(c.get(), "LISTEN " + chan("nd"));
+			const bool listened = pg_exec_ok(c.get(), "LISTEN " + chan("nd"));
 			long v = waitConnUsed(admin, 1, 5000);
 			ok(listened && v == 1, "no digest: LISTEN pins the connection (ConnUsed=%ld)", v);
-			const bool unlistened_ch = execSQL(c.get(), "UNLISTEN " + chan("nd"));
+			const bool unlistened_ch = pg_exec_ok(c.get(), "UNLISTEN " + chan("nd"));
 			v = waitConnUsed(admin, 1, 2000);
 			ok(unlistened_ch && v == 1, "no digest: UNLISTEN <channel> keeps the pin (ConnUsed=%ld)", v);
-			const bool unlistened_all = execSQL(c.get(), "SELECT 1; UNLISTEN *");
+			const bool unlistened_all = pg_exec_ok(c.get(), "SELECT 1; UNLISTEN *");
 			v = waitConnUsed(admin, 0, 5000);
 			ok(unlistened_all && v == 0, "no digest: UNLISTEN * releases the pin (ConnUsed=%ld)", v);
 		}
 	}
 	waitConnUsed(admin, 0, 5000);
-	ok(prev.empty() || setVar(admin, "pgsql-query_digests", prev), "pgsql-query_digests restored to '%s'", prev.c_str());
+	ok(prev.empty() || pg_set_admin_var(admin, "pgsql-query_digests", prev), "pgsql-query_digests restored to '%s'", prev.c_str());
 }
 
 // PostgreSQL cannot splice a notification into a result it is already sending, so it
@@ -912,34 +843,34 @@ static void scenario_unlisten_without_digests(PGconn* admin, const std::vector<S
 // notification to every later client for the whole TTL. The control run is what stops
 // "not cached" from merely meaning the rule never matched.
 static void scenario_notification_during_query(PGconn* admin, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		ok(false, "in-flight notification setup failed");
 		ok(false, "in-flight notification setup failed");
 		return;
 	}
-	execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8841");
-	execSQL(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl,apply)"
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8841");
+	pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl,apply)"
 	               " VALUES (8841,1,'AS ndq_probe',10000,1)");
-	execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 
 	const std::string ch = chan("inflight");
 	const char* slow_query = "SELECT pg_sleep(2) AS ndq_probe";
-	PGConnPtr listener = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
 	    !notifier || PQstatus(notifier.get()) != CONNECTION_OK ||
-	    !execSQL(listener.get(), "LISTEN " + ch)) {
+	    !pg_exec_ok(listener.get(), "LISTEN " + ch)) {
 		ok(false, "in-flight scenario could not subscribe");
 		ok(false, "in-flight scenario could not subscribe");
-		execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8841");
-		execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8841");
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 		return;
 	}
 	waitConnUsed(admin, 1, 5000);
 
 	// Subject first, on an empty cache, so the query really reaches the backend.
-	execSQL(admin, "PROXYSQL FLUSH QUERY CACHE");
-	const long sets_before = atol(scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
+	pg_exec_ok(admin, "PROXYSQL FLUSH QUERY CACHE");
+	const long sets_before = atol(pg_scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
 	                                            " WHERE variable_name='Query_Cache_count_SET'").c_str());
 	// Sent without blocking, so the NOTIFY below lands while this query is still running.
 	const bool sent = (PQsendQuery(listener.get(), slow_query) == 1);
@@ -972,14 +903,14 @@ static void scenario_notification_during_query(PGconn* admin, const std::vector<
 	   "a notification raised during a query on that connection is delivered with the result"
 	   " (query %s, notifications=%zu)", qres_name(rc), got.size());
 
-	const long sets_subject = atol(scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
+	const long sets_subject = atol(pg_scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
 	                                             " WHERE variable_name='Query_Cache_count_SET'").c_str());
 	// Control: the identical query with no notification attached must be cached, otherwise
 	// the assertion above it proves nothing about the guard.
-	execSQL(admin, "PROXYSQL FLUSH QUERY CACHE");
-	PGConnPtr plain = open_client_conn();
-	if (plain && PQstatus(plain.get()) == CONNECTION_OK) execSQL(plain.get(), slow_query);
-	const long sets_control = atol(scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
+	pg_exec_ok(admin, "PROXYSQL FLUSH QUERY CACHE");
+	PGConnPtr plain = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	if (plain && PQstatus(plain.get()) == CONNECTION_OK) pg_exec_ok(plain.get(), slow_query);
+	const long sets_control = atol(pg_scalar(admin, "SELECT variable_value FROM stats_pgsql_global"
 	                                             " WHERE variable_name='Query_Cache_count_SET'").c_str());
 	ok(sets_subject == sets_before && sets_control > sets_subject,
 	   "and that result is kept out of the query cache (carrying a notification +%ld,"
@@ -988,9 +919,9 @@ static void scenario_notification_during_query(PGconn* admin, const std::vector<
 	listener.reset();
 	notifier.reset();
 	plain.reset();
-	execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8841");
-	execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-	execSQL(admin, "PROXYSQL FLUSH QUERY CACHE");
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8841");
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "PROXYSQL FLUSH QUERY CACHE");
 }
 
 // LISTEN sent as Parse/Bind/Describe/Execute/Sync rather than as a simple query. The gate
@@ -998,14 +929,14 @@ static void scenario_notification_during_query(PGconn* admin, const std::vector<
 // control run is what gives it meaning: extended-protocol statements must not pin by
 // themselves, or "pinned" below would say nothing about LISTEN.
 static void scenario_extended_protocol_listen(PGconn* admin, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		ok(false, "extended-protocol LISTEN setup failed");
 		ok(false, "extended-protocol LISTEN setup failed");
 		return;
 	}
 	long ctrl_held = -1;
 	{	// zero parameters still uses the extended protocol
-		PGConnPtr ctrl = open_client_conn();
+		PGConnPtr ctrl = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (ctrl && PQstatus(ctrl.get()) == CONNECTION_OK) {
 			PGresult* r = PQexecParams(ctrl.get(), "SELECT 1 AS ext_ctrl", 0, NULL, NULL, NULL, NULL, 0);
 			PQclear(r);
@@ -1014,8 +945,8 @@ static void scenario_extended_protocol_listen(PGconn* admin, const std::vector<S
 	}
 
 	const std::string ch = chan("ext");
-	PGConnPtr listener = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
 	    !notifier || PQstatus(notifier.get()) != CONNECTION_OK) {
 		ok(false, "extended-protocol LISTEN could not connect");
@@ -1040,14 +971,14 @@ static void scenario_extended_protocol_listen(PGconn* admin, const std::vector<S
 // LISTEN in a pipeline, between two other statements before one Sync: the native backend
 // batches such a unit, and the LISTEN has to leave the batch for the gate to see it and pin.
 static void scenario_pipelined_listen(PGconn* admin, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		ok(false, "pipelined LISTEN setup failed");
 		ok(false, "pipelined LISTEN setup failed");
 		return;
 	}
 	const std::string ch = chan("pipe");
-	PGConnPtr listener = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
 	    !notifier || PQstatus(notifier.get()) != CONNECTION_OK) {
 		ok(false, "pipelined LISTEN could not connect");
@@ -1088,27 +1019,27 @@ static void scenario_pipelined_listen(PGconn* admin, const std::vector<ServerRow
 // still usable, not merely that the LISTEN was refused.
 static void listen_on_pooled_libpq_conn(PGconn* admin, const std::vector<ServerRow>& saved) {
 	// One connection only, so the LISTEN below cannot be handed a fresh native one.
-	if (!setVar(admin, "pgsql-multiplexing", "true") ||
-	    !setVar(admin, "pgsql-use_native_backend_protocol", "false") ||
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") ||
+	    !pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "false") ||
 	    !flushBackendPool(admin, BACKEND_HG, saved, "1")) {
 		ok(false, "pooled-libpq setup failed");
 		ok(false, "pooled-libpq setup failed");
-		setVar(admin, "pgsql-use_native_backend_protocol", "true");
+		pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "true");
 		return;
 	}
 	{	// leave a libpq connection behind in the pool
-		PGConnPtr warm = open_client_conn();
-		if (warm && PQstatus(warm.get()) == CONNECTION_OK) execSQL(warm.get(), "SELECT 1");
+		PGConnPtr warm = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+		if (warm && PQstatus(warm.get()) == CONNECTION_OK) pg_exec_ok(warm.get(), "SELECT 1");
 	}
 	waitConnUsed(admin, 0, 5000);
 	// Native from here on, but a pooled connection keeps the protocol it was opened with.
-	if (!setVar(admin, "pgsql-use_native_backend_protocol", "true")) {
+	if (!pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "true")) {
 		ok(false, "pooled-libpq could not switch protocol");
 		ok(false, "pooled-libpq could not switch protocol");
 		return;
 	}
 
-	PGConnPtr c = open_client_conn();
+	PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!c || PQstatus(c.get()) != CONNECTION_OK) {
 		ok(false, "pooled-libpq could not connect");
 		ok(false, "pooled-libpq could not connect");
@@ -1138,11 +1069,11 @@ static void listen_on_pooled_libpq_conn(PGconn* admin, const std::vector<ServerR
 // the LISTEN handed the LISTEN a fresh native connection, accepted and pinned. Allowing all
 // free connections for the scenario takes that pass out of the picture.
 static void scenario_listen_on_pooled_libpq_conn(PGconn* admin, const std::vector<ServerRow>& saved) {
-	const std::string pct = scalar(admin, "SELECT variable_value FROM global_variables"
+	const std::string pct = pg_scalar(admin, "SELECT variable_value FROM global_variables"
 	                                      " WHERE variable_name='pgsql-free_connections_pct'");
-	setVar(admin, "pgsql-free_connections_pct", "100");
+	pg_set_admin_var(admin, "pgsql-free_connections_pct", "100");
 	listen_on_pooled_libpq_conn(admin, saved);
-	setVar(admin, "pgsql-free_connections_pct", pct.empty() ? "10" : pct);
+	pg_set_admin_var(admin, "pgsql-free_connections_pct", pct.empty() ? "10" : pct);
 }
 
 // A routing rule sends the pinned session's next query to another hostgroup, so it ends
@@ -1154,9 +1085,9 @@ static void scenario_listen_on_pooled_libpq_conn(PGconn* admin, const std::vecto
 static void scenario_second_hostgroup(PGconn* admin, PGconn* be, const std::vector<ServerRow>& saved) {
 	const int OTHER_HG = 1;
 	const std::vector<ServerRow> saved_other = readServers(admin, OTHER_HG);
-	const std::string other_host = scalar(be, "SELECT host(inet_server_addr())");
+	const std::string other_host = pg_scalar(be, "SELECT host(inet_server_addr())");
 	const std::string other_port = saved_other.empty() ? saved[0].port : saved_other[0].port;
-	if (!setVar(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved) ||
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") || !flushBackendPool(admin, BACKEND_HG, saved) ||
 	    other_host.empty() || other_host == saved[0].hostname) {
 		for (int i = 0; i < 3; i++)
 			ok(false, "second-hostgroup setup failed (other server address '%s')", other_host.c_str());
@@ -1165,28 +1096,28 @@ static void scenario_second_hostgroup(PGconn* admin, PGconn* be, const std::vect
 
 	// A server row of its own, so hostgroup 1 is not just another name for the same
 	// entry: different address, different pool, different backend connection.
-	execSQL(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(OTHER_HG));
-	execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	execSQL(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
+	pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(OTHER_HG));
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
 	               " VALUES (" + std::to_string(OTHER_HG) + ",'" + other_host + "'," + other_port +
 	               ",10,0,'listen cross-hostgroup probe')");
-	execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	const std::string marker = "ll_hg1_probe_" + std::to_string(getpid());
-	execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8821");
-	execSQL(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,destination_hostgroup,apply)"
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8821");
+	pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,destination_hostgroup,apply)"
 	               " VALUES (8821," + std::to_string(1) + ",'AS " + marker + "'," + std::to_string(OTHER_HG) + ",1)");
-	execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 
 	const std::string ch = chan("hg");
-	PGConnPtr listener = open_client_conn();
-	PGConnPtr notifier = open_client_conn();
+	PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	PGConnPtr notifier = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
 	    !notifier || PQstatus(notifier.get()) != CONNECTION_OK ||
-	    !execSQL(listener.get(), "LISTEN " + ch)) {
+	    !pg_exec_ok(listener.get(), "LISTEN " + ch)) {
 		for (int i = 0; i < 3; i++) ok(false, "second-hostgroup scenario could not subscribe");
-		execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8821");
-		execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8821");
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 		flushBackendPool(admin, OTHER_HG, saved_other);
 		return;
 	}
@@ -1194,10 +1125,8 @@ static void scenario_second_hostgroup(PGconn* admin, PGconn* be, const std::vect
 
 	std::string probe_val;
 	const QRes probe_rc = query_with_deadline(listener.get(), ("SELECT 42 AS " + marker).c_str(), 5000, &probe_val);
-	const std::string probe_hg = scalar(admin,
-	    "SELECT hostgroup FROM stats_pgsql_query_digest WHERE digest_text LIKE '%" + marker + "%' LIMIT 1");
-	const std::string other_queries = scalar(admin,
-	    "SELECT Queries FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(OTHER_HG) +
+	const std::string probe_hg = pg_scalar(admin, "SELECT hostgroup FROM stats_pgsql_query_digest WHERE digest_text LIKE '%" + marker + "%' LIMIT 1");
+	const std::string other_queries = pg_scalar(admin, "SELECT Queries FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(OTHER_HG) +
 	    " AND srv_host='" + other_host + "'");
 	ok(probe_rc == Q_OK && probe_val == "42" && probe_hg == std::to_string(OTHER_HG) &&
 	   !other_queries.empty() && atol(other_queries.c_str()) > 0,
@@ -1217,8 +1146,7 @@ static void scenario_second_hostgroup(PGconn* admin, PGconn* be, const std::vect
 	// Only the subscribed connection may stay out of the pool. The other server's
 	// connection has no subscription, so it has to be multiplexed back.
 	const long total = waitConnUsed(admin, 1, 5000);
-	const std::string other_used = scalar(admin,
-	    "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(OTHER_HG));
+	const std::string other_used = pg_scalar(admin, "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(OTHER_HG));
 	ok(total == 1 && (other_used.empty() || atol(other_used.c_str()) == 0),
 	   "only the subscribed connection stays pinned, the other server's goes back to its pool"
 	   " (held in total=%ld, held on hostgroup %d=%s)",
@@ -1226,8 +1154,8 @@ static void scenario_second_hostgroup(PGconn* admin, PGconn* be, const std::vect
 
 	listener.reset();
 	notifier.reset();
-	execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8821");
-	execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8821");
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	flushBackendPool(admin, OTHER_HG, saved_other);
 }
 
@@ -1268,12 +1196,12 @@ static PGConnPtr open_mock_client() {
 // Re-registering the row drops any pooled connection to the mock, so the next client gets a
 // fresh one and with it the script just set.
 static bool resetMockServer(PGconn* admin, const std::string& ip, unsigned port) {
-	return execSQL(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG)) &&
-	       execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
-	       execSQL(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
+	return pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG)) &&
+	       pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
+	       pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
 	                      " VALUES (" + std::to_string(MOCK_HG) + ",'" + ip + "'," + std::to_string(port) +
 	                      ",4,0,'notify mock backend')") &&
-	       execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	       pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
 // Every case holds its connection with LISTEN: that is the only held connection whose idle
@@ -1283,11 +1211,11 @@ static void scenario_idle_messages_mock(PGconn* admin) {
 	// other mock-backed test in this group turns it off for the same reason.
 	PgSQL_Mock_Backend mock;
 	const std::string ip = pgmb_local_ip_towards(cl.pgsql_host, cl.pgsql_port);
-	if (!setVar(admin, "pgsql-monitor_enabled", "false") || !mock.start() || ip.empty() ||
+	if (!pg_set_admin_var(admin, "pgsql-monitor_enabled", "false") || !mock.start() || ip.empty() ||
 	    !resetMockServer(admin, ip, mock.port()) ||
-	    !execSQL(admin, std::string("INSERT OR REPLACE INTO pgsql_users (username,password,active,default_hostgroup)"
+	    !pg_exec_ok(admin, std::string("INSERT OR REPLACE INTO pgsql_users (username,password,active,default_hostgroup)"
 	                                " VALUES ('") + MOCK_USER + "','" + MOCK_PASS + "',1," + std::to_string(MOCK_HG) + ")") ||
-	    !execSQL(admin, "LOAD PGSQL USERS TO RUNTIME")) {
+	    !pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME")) {
 		for (int i = 0; i < 3; i++) ok(false, "mock backend setup failed");
 		return;
 	}
@@ -1304,7 +1232,7 @@ static void scenario_idle_messages_mock(PGconn* admin) {
 		                  step_sleep(500), step_send(junk), step_sleep(300), step_close() });
 		PGConnPtr c = open_mock_client();
 		bool ready = false;
-		if (c && PQstatus(c.get()) == CONNECTION_OK) { drainLogToNow(); ready = execSQL(c.get(), "LISTEN mockchan"); }
+		if (c && PQstatus(c.get()) == CONNECTION_OK) { drainLogToNow(); ready = pg_exec_ok(c.get(), "LISTEN mockchan"); }
 		ok(ready && wait_for_log_match(f_proxysql_log, ".*unexpected message type '0x71' on idle backend.*", 3000, 100) &&
 		   sawBrokenIdleWarning(),
 		   "an unknown message on an idle LISTEN connection ends it");
@@ -1319,7 +1247,7 @@ static void scenario_idle_messages_mock(PGconn* admin) {
 		                  step_sleep(500), step_send(bad), step_sleep(300), step_close() });
 		PGConnPtr c = open_mock_client();
 		bool ready = false;
-		if (c && PQstatus(c.get()) == CONNECTION_OK) { drainLogToNow(); ready = execSQL(c.get(), "LISTEN mockchan"); }
+		if (c && PQstatus(c.get()) == CONNECTION_OK) { drainLogToNow(); ready = pg_exec_ok(c.get(), "LISTEN mockchan"); }
 		ok(ready && wait_for_log_match(f_proxysql_log, ".*malformed message on idle backend.*", 3000, 100) &&
 		   sawBrokenIdleWarning(),
 		   "garbage on an idle LISTEN connection ends it");
@@ -1338,7 +1266,7 @@ static void scenario_idle_messages_mock(PGconn* admin) {
 		PGConnPtr c = open_mock_client();
 		std::string v;
 		QRes rc = Q_FAILED;
-		if (c && PQstatus(c.get()) == CONNECTION_OK && execSQL(c.get(), "LISTEN mockchan")) {
+		if (c && PQstatus(c.get()) == CONNECTION_OK && pg_exec_ok(c.get(), "LISTEN mockchan")) {
 			usleep(800000);   // let the update and the notice arrive while the session is idle
 			rc = query_with_deadline(c.get(), "SELECT 1 AS alive", 5000, &v);
 		}
@@ -1347,10 +1275,10 @@ static void scenario_idle_messages_mock(PGconn* admin) {
 	}
 
 	mock.stop();
-	execSQL(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG));
-	execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	execSQL(admin, std::string("DELETE FROM pgsql_users WHERE username='") + MOCK_USER + "'");
-	execSQL(admin, "LOAD PGSQL USERS TO RUNTIME");
+	pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG));
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, std::string("DELETE FROM pgsql_users WHERE username='") + MOCK_USER + "'");
+	pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
 }
 
 int main(int, char**) {
@@ -1372,12 +1300,12 @@ int main(int, char**) {
 		BAIL_OUT("Cannot open ProxySQL log at %s", log_path.c_str());
 		return exit_status();
 	}
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connect failed");
 		return exit_status();
 	}
-	PGConnPtr be = open_backend_conn();
+	PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) {
 		BAIL_OUT("direct backend connect failed: %s", PQerrorMessage(be.get()));
 		return exit_status();
@@ -1401,7 +1329,7 @@ int main(int, char**) {
 	}
 
 	// The lifecycle half is native only: LISTEN is refused on the libpq path.
-	if (setVar(admin.get(), "pgsql-use_native_backend_protocol", "true")) {
+	if (pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", "true")) {
 		scenario_pin_lifecycle(admin.get(), saved);
 		scenario_buffered_between_queries(admin.get(), saved);
 		scenario_client_disconnect(admin.get(), be.get(), saved);
@@ -1423,8 +1351,8 @@ int main(int, char**) {
 	}
 
 	// Leave the proxy the way the group expects to find it.
-	setVar(admin.get(), "pgsql-multiplexing", "true");
-	setVar(admin.get(), "pgsql-use_native_backend_protocol", "false");
+	pg_set_admin_var(admin.get(), "pgsql-multiplexing", "true");
+	pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", "false");
 	flushBackendPool(admin.get(), BACKEND_HG, saved);
 	return exit_status();
 }

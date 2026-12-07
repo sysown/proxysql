@@ -31,8 +31,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int HG = 0;
@@ -60,20 +60,6 @@ static PGConnPtr openConn(const char* host, int port, const char* user, const ch
 }
 static PGConnPtr proxyConn() {
 	return openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, nullptr);
-}
-static bool exec(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	const bool good = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return good;
-}
-static std::string execScalar(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	return v;
 }
 
 // "cols=<n>" for rows, or "ERROR <sqlstate>".
@@ -148,12 +134,12 @@ static std::string join(const std::vector<std::string>& v) {
 }
 // Statements the one backend connection holds, ProxySQL's included.
 static int backend_stmts(PGconn* c) {
-	const std::string v = execScalar(c, "SELECT count(*) FROM pg_prepared_statements");
+	const std::string v = pg_scalar(c, "SELECT count(*) FROM pg_prepared_statements");
 	return v.empty() ? -1 : std::stoi(v);
 }
 static PGConnPtr proxyConnWithPath(const char* path) {
 	PGConnPtr c = proxyConn();
-	exec(c.get(), std::string("SET search_path = ") + path);
+	pg_exec_ok(c.get(), std::string("SET search_path = ") + path);
 	return c;
 }
 
@@ -161,19 +147,19 @@ static PGConnPtr proxyConnWithPath(const char* path) {
 // connection, which keeps the protocol it was opened with.
 static bool one_backend(PGconn* admin, const std::string& native, const std::string& max_conn) {
 	const std::string hg = std::to_string(HG);
-	if (!exec(admin, "SET pgsql-use_native_backend_protocol='" + native + "'") ||
-		!exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME") ||
-		!exec(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg) ||
-		!exec(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
+	if (!pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + native + "'") ||
+		!pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") ||
+		!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg) ||
+		!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
 		return false;
 	}
 	for (int i = 0; i < 100; i++) {
-		if (execScalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool "
+		if (pg_scalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool "
 			"WHERE hostgroup=" + hg) == "0") break;
 		usleep(100000);
 	}
-	const bool loaded = exec(admin, "UPDATE pgsql_servers SET status='ONLINE', max_connections=" + max_conn +
-		" WHERE hostgroup_id=" + hg) && exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	const bool loaded = pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE', max_connections=" + max_conn +
+		" WHERE hostgroup_id=" + hg) && pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(200000);
 	return loaded;
 }
@@ -185,7 +171,7 @@ static void search_path_cases(const char* mode) {
 	const char* paths[] = { "sr_a", "sr_b", "sr_b", "sr_a", "sr_b" };
 	for (const char* p : paths) {
 		PGConnPtr c = proxyConn();
-		exec(c.get(), std::string("SET search_path = ") + p);
+		pg_exec_ok(c.get(), std::string("SET search_path = ") + p);
 		const std::string r = unnamed(c.get(), q);
 		const int want = (p[3] == 'a') ? 1 : 2;
 		ok(r == cols(want), "%s: new client with search_path %s gets its own table: '%s', expected '%s'",
@@ -194,7 +180,7 @@ static void search_path_cases(const char* mode) {
 	PGConnPtr c = proxyConn();
 	const char* same[] = { "sr_a", "sr_b", "sr_a" };
 	for (const char* p : same) {
-		exec(c.get(), std::string("SET search_path = ") + p);
+		pg_exec_ok(c.get(), std::string("SET search_path = ") + p);
 		const std::string r = unnamed(c.get(), q);
 		const int want = (p[3] == 'a') ? 1 : 2;
 		ok(r == cols(want), "%s: one client switching to search_path %s gets its own table: '%s', expected '%s'",
@@ -206,14 +192,14 @@ static void search_path_cases(const char* mode) {
 // schema changes come from there, as a migration would.
 static void schema_change_cases(const char* mode, PGconn* be) {
 	int n = 1;
-	if (!exec(be, "DROP TABLE IF EXISTS " + TBL) || !exec(be, "CREATE TABLE " + TBL + " (c1 int)") ||
-		!exec(be, "INSERT INTO " + TBL + " VALUES (1)") ||
-		!exec(be, "GRANT ALL ON " + TBL + " TO " + std::string(cl.pgsql_username))) {
+	if (!pg_exec_ok(be, "DROP TABLE IF EXISTS " + TBL) || !pg_exec_ok(be, "CREATE TABLE " + TBL + " (c1 int)") ||
+		!pg_exec_ok(be, "INSERT INTO " + TBL + " VALUES (1)") ||
+		!pg_exec_ok(be, "GRANT ALL ON " + TBL + " TO " + std::string(cl.pgsql_username))) {
 		BAIL_OUT("could not create the table");
 	}
 	auto add_column = [&]() {
 		n++;
-		exec(be, "ALTER TABLE " + TBL + " ADD COLUMN c" + std::to_string(n) + " int");
+		pg_exec_ok(be, "ALTER TABLE " + TBL + " ADD COLUMN c" + std::to_string(n) + " int");
 	};
 
 	PGConnPtr c = proxyConn();
@@ -230,7 +216,7 @@ static void schema_change_cases(const char* mode, PGconn* be) {
 	const std::string second = unnamed(c.get());
 	ok((first == cols(n) || first == "ERROR 0A000") && second == cols(n),
 		"%s: after ADD COLUMN at most one error, then the new column: '%s', then '%s'", mode, first.c_str(), second.c_str());
-	ok(stray_replies == 0 && execScalar(c.get(), "SELECT 1") == "1",
+	ok(stray_replies == 0 && pg_scalar(c.get(), "SELECT 1") == "1",
 		"%s: nothing stray after it, and the next query works (%d stray replies)", mode, stray_replies);
 	// The first client leaves first: with multiplexing off it would keep the one backend.
 	c.reset();
@@ -245,11 +231,11 @@ static void schema_change_cases(const char* mode, PGconn* be) {
 	// statement is prepared again for the next use.
 	unnamed(c.get());   // the backend holds the statement again, whatever happened above
 	add_column();
-	exec(c.get(), "BEGIN");
+	pg_exec_ok(c.get(), "BEGIN");
 	r = unnamed(c.get());
 	ok(r == "ERROR 0A000" && PQtransactionStatus(c.get()) == PQTRANS_INERROR,
 		"%s: inside a transaction the changed query fails it: '%s'", mode, r.c_str());
-	exec(c.get(), "ROLLBACK");
+	pg_exec_ok(c.get(), "ROLLBACK");
 	r = unnamed(c.get());
 	ok(r == cols(n), "%s: after the ROLLBACK it works: '%s'", mode, r.c_str());
 
@@ -262,7 +248,7 @@ static void schema_change_cases(const char* mode, PGconn* be) {
 	add_column();
 	r = named(c.get(), "s1");
 	ok(r == "ERROR 0A000", "%s: named statement after ADD COLUMN gets PostgreSQL's error: '%s'", mode, r.c_str());
-	exec(c.get(), "DEALLOCATE s1");
+	pg_exec_ok(c.get(), "DEALLOCATE s1");
 	p = PQprepare(c.get(), "s1", Q.c_str(), 0, nullptr);
 	PQclear(p);
 	r = named(c.get(), "s1");
@@ -275,11 +261,11 @@ static void path_edge_cases(const char* mode) {
 	const std::string q = "SELECT * FROM t";
 	{
 		PGConnPtr c = proxyConn();
-		exec(c.get(), "SET search_path = \"sr_b\"");
+		pg_exec_ok(c.get(), "SET search_path = \"sr_b\"");
 		std::string r1 = unnamed(c.get(), q);
-		exec(c.get(), "SET search_path =   sr_b ,  public");
+		pg_exec_ok(c.get(), "SET search_path =   sr_b ,  public");
 		std::string r2 = unnamed(c.get(), q);
-		exec(c.get(), "SET search_path TO sr_a, sr_b");
+		pg_exec_ok(c.get(), "SET search_path TO sr_a, sr_b");
 		std::string r3 = unnamed(c.get(), q);
 		ok(r1 == cols(2) && r2 == cols(2) && r3 == cols(1),
 			"%s: other spellings of a search_path find the right table: '%s', '%s', '%s'", mode, r1.c_str(), r2.c_str(), r3.c_str());
@@ -309,10 +295,10 @@ static void path_edge_cases(const char* mode) {
 		// ProxySQL does not parse SET LOCAL: it pins the session and keeps keying by the session's
 		// search_path, so inside the transaction the kept sr_a statement can be refused.
 		PGConnPtr c = proxyConnWithPath("sr_a");
-		exec(c.get(), "BEGIN");
-		exec(c.get(), "SET LOCAL search_path = sr_b");
+		pg_exec_ok(c.get(), "BEGIN");
+		pg_exec_ok(c.get(), "SET LOCAL search_path = sr_b");
 		const std::string in = unnamed(c.get(), q);
-		exec(c.get(), "COMMIT");
+		pg_exec_ok(c.get(), "COMMIT");
 		const std::string out = unnamed(c.get(), q);
 		c.reset();   // pinned: it holds the one backend connection
 		PGConnPtr c2 = proxyConnWithPath("sr_a");
@@ -323,10 +309,10 @@ static void path_edge_cases(const char* mode) {
 	}
 	{
 		PGConnPtr c = proxyConnWithPath("sr_a");
-		exec(c.get(), "BEGIN");
-		exec(c.get(), "SET search_path = sr_b");
+		pg_exec_ok(c.get(), "BEGIN");
+		pg_exec_ok(c.get(), "SET search_path = sr_b");
 		const std::string in = unnamed(c.get(), q);
-		exec(c.get(), "ROLLBACK");
+		pg_exec_ok(c.get(), "ROLLBACK");
 		const std::string out = unnamed(c.get(), q);
 		PGConnPtr c2 = proxyConnWithPath("sr_a");
 		const std::string other = unnamed(c2.get(), q);
@@ -352,7 +338,7 @@ static void same_shape_cases(const char* mode) {
 	PGConnPtr c = proxyConnWithPath("sr_a");
 	PQclear(PQprepare(c.get(), "u1", q.c_str(), 0, nullptr));
 	const std::string r1 = first_value(PQexecPrepared(c.get(), "u1", 0, nullptr, nullptr, nullptr, 0));
-	exec(c.get(), "SET search_path = sr_b");
+	pg_exec_ok(c.get(), "SET search_path = sr_b");
 	const std::string r2 = first_value(PQexecPrepared(c.get(), "u1", 0, nullptr, nullptr, nullptr, 0));
 	ok(r1 == "v=10" && r2 == "v=20", "%s: same shaped tables, a named statement run under sr_a then sr_b: '%s', '%s'",
 		mode, r1.c_str(), r2.c_str());
@@ -366,7 +352,7 @@ static void named_switch_cases(const char* mode, const std::function<void()>& ne
 	PGConnPtr c = proxyConnWithPath("sr_a");
 	PQclear(PQprepare(c.get(), "sw", q.c_str(), 0, nullptr));
 	const std::string r0 = named(c.get(), "sw");
-	exec(c.get(), "SET search_path = sr_b");
+	pg_exec_ok(c.get(), "SET search_path = sr_b");
 	const std::string r1 = named(c.get(), "sw");
 	const std::string r2 = named(c.get(), "sw");
 	ok(r0 == cols(1) && r1 == "ERROR 0A000" && r2 == "ERROR 0A000",
@@ -395,8 +381,8 @@ static void named_switch_cases(const char* mode, const std::function<void()>& ne
 }
 
 static void make_table(PGconn* be, const std::string& t, const std::string& def) {
-	if (!exec(be, "DROP TABLE IF EXISTS " + t) || !exec(be, "CREATE TABLE " + t + " " + def) ||
-		!exec(be, "GRANT ALL ON " + t + " TO " + std::string(cl.pgsql_username))) {
+	if (!pg_exec_ok(be, "DROP TABLE IF EXISTS " + t) || !pg_exec_ok(be, "CREATE TABLE " + t + " " + def) ||
+		!pg_exec_ok(be, "GRANT ALL ON " + t + " TO " + std::string(cl.pgsql_username))) {
 		BAIL_OUT("could not create %s", t.c_str());
 	}
 }
@@ -407,9 +393,9 @@ static void schema_edge_cases(const char* mode, PGconn* be) {
 	{
 		const std::string t = "src_drop_t", q = "SELECT * FROM " + t;
 		make_table(be, t, "(c1 int)");
-		exec(be, "INSERT INTO " + t + " VALUES (1)");
+		pg_exec_ok(be, "INSERT INTO " + t + " VALUES (1)");
 		const std::string r0 = unnamed(c.get(), q);
-		exec(be, "DROP TABLE " + t);
+		pg_exec_ok(be, "DROP TABLE " + t);
 		const std::string r1 = unnamed(c.get(), q);
 		make_table(be, t, "(x int, y int, z int)");
 		const std::string r2 = unnamed(c.get(), q);
@@ -420,9 +406,9 @@ static void schema_edge_cases(const char* mode, PGconn* be) {
 	{
 		const std::string t = "src_type_t", q = "SELECT c1 FROM " + t;
 		make_table(be, t, "(c1 int)");
-		exec(be, "INSERT INTO " + t + " VALUES (1)");
+		pg_exec_ok(be, "INSERT INTO " + t + " VALUES (1)");
 		const std::string r0 = unnamed(c.get(), q);
-		exec(be, "ALTER TABLE " + t + " ALTER COLUMN c1 TYPE text");
+		pg_exec_ok(be, "ALTER TABLE " + t + " ALTER COLUMN c1 TYPE text");
 		const std::string r1 = unnamed(c.get(), q);
 		PGresult* r = PQexecParams(c.get(), q.c_str(), 0, nullptr, nullptr, nullptr, nullptr, 0);
 		const Oid type = PQresultStatus(r) == PGRES_TUPLES_OK ? PQftype(r, 0) : 0;
@@ -438,12 +424,12 @@ static void schema_edge_cases(const char* mode, PGconn* be) {
 		PGresult* r = PQdescribePrepared(c.get(), "d1");
 		const int before = PQresultStatus(r) == PGRES_COMMAND_OK ? PQnfields(r) : -1;
 		PQclear(r);
-		exec(be, "ALTER TABLE " + t + " ADD COLUMN c2 int");
+		pg_exec_ok(be, "ALTER TABLE " + t + " ADD COLUMN c2 int");
 		r = PQdescribePrepared(c.get(), "d1");
 		const char* st = PQresultErrorField(r, PG_DIAG_SQLSTATE);
 		const std::string after = PQresultStatus(r) == PGRES_COMMAND_OK ? cols(PQnfields(r)) : std::string("ERROR ") + (st ? st : "?");
 		PQclear(r);
-		exec(c.get(), "DEALLOCATE d1");
+		pg_exec_ok(c.get(), "DEALLOCATE d1");
 		PQclear(PQprepare(c.get(), "d1", q.c_str(), 0, nullptr));
 		r = PQdescribePrepared(c.get(), "d1");
 		const int again = PQresultStatus(r) == PGRES_COMMAND_OK ? PQnfields(r) : -1;
@@ -472,7 +458,7 @@ static void schema_edge_cases(const char* mode, PGconn* be) {
 		const std::string t = "src_pipe_t", q = "SELECT * FROM " + t;
 		make_table(be, t, "(c1 int)");
 		const std::string r0 = unnamed(c.get(), q);
-		exec(be, "ALTER TABLE " + t + " ADD COLUMN c2 int");
+		pg_exec_ok(be, "ALTER TABLE " + t + " ADD COLUMN c2 int");
 		const std::vector<std::string> p1 = pipeline(c.get(), { "SELECT 1", q, "SELECT 2" });
 		const std::vector<std::string> p2 = pipeline(c.get(), { "SELECT 1", q, "SELECT 2" });
 		const bool first_ok = join(p1) == "cols=1, ERROR 0A000, aborted" || join(p1) == "cols=1, cols=2, cols=1";
@@ -488,7 +474,7 @@ static void many_paths_cases(const char* mode) {
 	PGConnPtr c = proxyConn();
 	int wrong = 0;
 	for (int i = 1; i <= 25; i++) {
-		exec(c.get(), "SET search_path = sr_a, x" + std::to_string(i));
+		pg_exec_ok(c.get(), "SET search_path = sr_a, x" + std::to_string(i));
 		const std::string r = unnamed(c.get(), q);
 		if (r != cols(1)) { wrong++; diag("path %d got '%s'", i, r.c_str()); }
 	}
@@ -529,17 +515,17 @@ static void interleave_cases(const char* mode) {
 static void leftover_cases(const char* mode, PGconn* admin, PGconn* be, const std::string& max_stmts) {
 	const std::string t = "src_left_t", q = "SELECT * FROM " + t;
 	make_table(be, t, "(c1 int)");
-	exec(admin, "SET pgsql-max_stmts_per_connection=1");
-	exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin, "SET pgsql-max_stmts_per_connection=1");
+	pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	PGConnPtr c = proxyConn();
 	const std::string r0 = unnamed(c.get(), q);
 	const int n0 = backend_stmts(c.get());
-	exec(be, "ALTER TABLE " + t + " ADD COLUMN c2 int");
+	pg_exec_ok(be, "ALTER TABLE " + t + " ADD COLUMN c2 int");
 	const std::string r1 = unnamed(c.get(), q);
 	const std::string r2 = unnamed(c.get(), q);
 	const int n1 = backend_stmts(c.get());
-	exec(admin, "SET pgsql-max_stmts_per_connection=" + max_stmts);
-	exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin, "SET pgsql-max_stmts_per_connection=" + max_stmts);
+	pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	ok(r0 == cols(1) && n0 == 1 && (r1 == "ERROR 0A000" || r1 == cols(2)) && r2 == cols(2) && n1 == 0,
 		"%s: a refused statement left on the backend counts toward max_stmts_per_connection: '%s', backend "
 		"statements %d; after ADD COLUMN '%s', '%s', backend statements %d (want 0: reset)", mode,
@@ -558,22 +544,20 @@ int main(int argc, char** argv) {
 	if (PQstatus(admin.get()) != CONNECTION_OK || PQstatus(be.get()) != CONNECTION_OK) {
 		BAIL_OUT("could not connect to the admin interface or the backend");
 	}
-	const std::string max_conn = execScalar(admin.get(), "SELECT max_connections FROM pgsql_servers WHERE hostgroup_id=" +
+	const std::string max_conn = pg_scalar(admin.get(), "SELECT max_connections FROM pgsql_servers WHERE hostgroup_id=" +
 		std::to_string(HG) + " LIMIT 1");
-	const std::string native = execScalar(admin.get(),
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	const std::string max_stmts = execScalar(admin.get(),
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-max_stmts_per_connection'");
+	const std::string native = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	const std::string max_stmts = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-max_stmts_per_connection'");
 	const std::string user(cl.pgsql_username);
-	if (!exec(be.get(), "DROP SCHEMA IF EXISTS sr_a CASCADE") || !exec(be.get(), "DROP SCHEMA IF EXISTS sr_b CASCADE") ||
-		!exec(be.get(), "CREATE SCHEMA sr_a") || !exec(be.get(), "CREATE SCHEMA sr_b") ||
-		!exec(be.get(), "CREATE TABLE sr_a.t (a int)") || !exec(be.get(), "INSERT INTO sr_a.t VALUES (1)") ||
-		!exec(be.get(), "CREATE TABLE sr_b.t (a int, b int)") || !exec(be.get(), "INSERT INTO sr_b.t VALUES (1, 2)") ||
-		!exec(be.get(), "GRANT USAGE ON SCHEMA sr_a, sr_b TO " + user) ||
-		!exec(be.get(), "CREATE TABLE sr_a.u (a int)") || !exec(be.get(), "INSERT INTO sr_a.u VALUES (10)") ||
-		!exec(be.get(), "CREATE TABLE sr_b.u (a int)") || !exec(be.get(), "INSERT INTO sr_b.u VALUES (20)") ||
-		!exec(be.get(), "GRANT SELECT ON sr_a.t, sr_b.t, sr_a.u, sr_b.u TO " + user) ||
-		!exec(be.get(), "CREATE OR REPLACE FUNCTION src_raise_0a000(int) RETURNS int LANGUAGE plpgsql AS "
+	if (!pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_a CASCADE") || !pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_b CASCADE") ||
+		!pg_exec_ok(be.get(), "CREATE SCHEMA sr_a") || !pg_exec_ok(be.get(), "CREATE SCHEMA sr_b") ||
+		!pg_exec_ok(be.get(), "CREATE TABLE sr_a.t (a int)") || !pg_exec_ok(be.get(), "INSERT INTO sr_a.t VALUES (1)") ||
+		!pg_exec_ok(be.get(), "CREATE TABLE sr_b.t (a int, b int)") || !pg_exec_ok(be.get(), "INSERT INTO sr_b.t VALUES (1, 2)") ||
+		!pg_exec_ok(be.get(), "GRANT USAGE ON SCHEMA sr_a, sr_b TO " + user) ||
+		!pg_exec_ok(be.get(), "CREATE TABLE sr_a.u (a int)") || !pg_exec_ok(be.get(), "INSERT INTO sr_a.u VALUES (10)") ||
+		!pg_exec_ok(be.get(), "CREATE TABLE sr_b.u (a int)") || !pg_exec_ok(be.get(), "INSERT INTO sr_b.u VALUES (20)") ||
+		!pg_exec_ok(be.get(), "GRANT SELECT ON sr_a.t, sr_b.t, sr_a.u, sr_b.u TO " + user) ||
+		!pg_exec_ok(be.get(), "CREATE OR REPLACE FUNCTION src_raise_0a000(int) RETURNS int LANGUAGE plpgsql AS "
 			"$$ BEGIN IF $1 = 1 THEN RAISE EXCEPTION 'not this one' USING ERRCODE = 'feature_not_supported'; END IF; "
 			"RETURN $1; END $$")) {
 		BAIL_OUT("could not create the schemas");
@@ -596,18 +580,18 @@ int main(int argc, char** argv) {
 		leftover_cases(m[1], admin.get(), be.get(), max_stmts.empty() ? "20" : max_stmts);
 	}
 
-	exec(be.get(), "DROP TABLE IF EXISTS " + TBL);
+	pg_exec_ok(be.get(), "DROP TABLE IF EXISTS " + TBL);
 	for (const char* t : { "src_drop_t", "src_type_t", "src_desc_t", "src_pipe_t", "src_left_t" }) {
-		exec(be.get(), std::string("DROP TABLE IF EXISTS ") + t);
+		pg_exec_ok(be.get(), std::string("DROP TABLE IF EXISTS ") + t);
 	}
-	exec(be.get(), "DROP FUNCTION IF EXISTS src_raise_0a000(int)");
-	exec(be.get(), "DROP SCHEMA IF EXISTS sr_a CASCADE");
-	exec(be.get(), "DROP SCHEMA IF EXISTS sr_b CASCADE");
+	pg_exec_ok(be.get(), "DROP FUNCTION IF EXISTS src_raise_0a000(int)");
+	pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_a CASCADE");
+	pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_b CASCADE");
 	if (native.empty() == false) {
-		exec(admin.get(), "SET pgsql-use_native_backend_protocol='" + native + "'");
-		exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin.get(), "SET pgsql-use_native_backend_protocol='" + native + "'");
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
-	exec(admin.get(), "UPDATE pgsql_servers SET max_connections=" + max_conn + " WHERE hostgroup_id=" + std::to_string(HG));
-	exec(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "UPDATE pgsql_servers SET max_connections=" + max_conn + " WHERE hostgroup_id=" + std::to_string(HG));
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	return exit_status();
 }

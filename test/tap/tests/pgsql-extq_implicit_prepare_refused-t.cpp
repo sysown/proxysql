@@ -24,8 +24,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int HG = 0;
@@ -34,20 +34,6 @@ static PGconn* admin = nullptr;
 static PGconn* be = nullptr;   // straight to PostgreSQL, as its superuser
 static bool through_proxy = false;
 
-static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool exec(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	const bool good = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return good;
-}
 static long execLong(PGconn* c, const std::string& q) {
 	PGresult* r = PQexec(c, q.c_str());
 	long v = -1;
@@ -58,15 +44,15 @@ static long execLong(PGconn* c, const std::string& q) {
 
 // Tables are made as the superuser: in Docker the test user cannot create them.
 static void createTable(const std::string& t) {
-	exec(be, "CREATE TABLE " + t + " (a int)");
-	exec(be, "GRANT ALL ON " + t + " TO " + std::string(cl.pgsql_username));
+	pg_exec_ok(be, "CREATE TABLE " + t + " (a int)");
+	pg_exec_ok(be, "GRANT ALL ON " + t + " TO " + std::string(cl.pgsql_username));
 }
 
 // Closes every backend connection of the hostgroup, so the next statement runs on a new one.
 static void emptyPool() {
 	const std::string hg = std::to_string(HG);
-	if (!exec(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not take hostgroup %s offline", hg.c_str());
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	long left = -1;
@@ -76,16 +62,16 @@ static void emptyPool() {
 		usleep(100000);
 	}
 	if (left != 0) BAIL_OUT("the pool did not drain (%ld connections left)", left);
-	if (!exec(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
 	usleep(200000);
 }
 
 // A pooled connection keeps the protocol it was opened with, so the pool is emptied too.
 static void setMode(bool native) {
-	if (!exec(admin, std::string("SET pgsql-use_native_backend_protocol='") + (native ? "true" : "false") + "'")
-	    || !exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME"))
+	if (!pg_exec_ok(admin, std::string("SET pgsql-use_native_backend_protocol='") + (native ? "true" : "false") + "'")
+	    || !pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME"))
 		BAIL_OUT("could not switch the backend protocol");
 	emptyPool();
 }
@@ -182,7 +168,7 @@ static std::string prepareThenForget(PgConnection& c, const std::string& name, c
 // until they are gone. ProxySQL still holds them in its pool.
 static void killBackends() {
 	const std::string who = "usename='" + std::string(cl.pgsql_username) + "' AND backend_type='client backend' AND pid <> pg_backend_pid()";
-	exec(be, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE " + who);
+	pg_exec_ok(be, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE " + who);
 	for (int i = 0; i < 50 && execLong(be, "SELECT count(*) FROM pg_stat_activity WHERE " + who) != 0; i++) usleep(100000);
 }
 
@@ -203,11 +189,10 @@ int main(int, char**) {
 
 	plan(17 + 24);
 
-	PGConnPtr admin_conn = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
+	PGConnPtr admin_conn = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin_conn.get()) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
 	admin = admin_conn.get();
-	PGConnPtr be_conn = openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
-		cl.pgsql_server_password, cl.pgsql_username);
+	PGConnPtr be_conn = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (PQstatus(be_conn.get()) != CONNECTION_OK) BAIL_OUT("cannot reach PostgreSQL");
 	be = be_conn.get();
 
@@ -230,9 +215,9 @@ int main(int, char**) {
 			"1 Z(I) | E(42P01) Z(I) | E(42P01) Z(I) | 1 Z(I) | 2 D=2 C Z(I) | 2 D=1 C Z(I)", [&](PgConnection& c) {
 			const std::string t = "p53_" + sfx;
 			createTable(t);
-			exec(be, "INSERT INTO " + t + " VALUES (1)");
+			pg_exec_ok(be, "INSERT INTO " + t + " VALUES (1)");
 			std::string out = prepareThenForget(c, "s1", "SELECT a FROM " + t + " WHERE a > $1", { 23 });
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			out += " | " + execStmt(c, "s1", { zero });
 			out += " | " + execStmt(c, "s1", { zero });
 			c.prepareStatement("s2", "SELECT 2 AS p53n_" + sfx, false);
@@ -240,9 +225,9 @@ int main(int, char**) {
 			out += " | " + replies(c);
 			out += " | " + execStmt(c, "s2");
 			createTable(t);
-			exec(be, "INSERT INTO " + t + " VALUES (1)");
+			pg_exec_ok(be, "INSERT INTO " + t + " VALUES (1)");
 			out += " | " + execStmt(c, "s1", { zero });
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			return out;
 		});
 
@@ -283,7 +268,7 @@ int main(int, char**) {
 			const std::string t = "p53t_" + sfx;
 			createTable(t);
 			std::string out = prepareThenForget(c, "s1", "SELECT a FROM " + t);
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			out += " | " + simple(c, "BEGIN");
 			out += " | " + execStmt(c, "s1");
 			out += " | " + simple(c, "SELECT 1");
@@ -296,17 +281,17 @@ int main(int, char**) {
 		check(mode, "Execute after a column was dropped, then another client on the same backend",
 			"1 Z(I) | E(42703) Z(I) | T D=1 C Z(I) | 1 2 D=2 C Z(I) | T D=1 C Z(I)", [&](PgConnection& c) {
 			const std::string t = "p53c_" + sfx;
-			exec(be, "CREATE TABLE " + t + " (a int, b int)");
-			exec(be, "GRANT ALL ON " + t + " TO " + user);
+			pg_exec_ok(be, "CREATE TABLE " + t + " (a int, b int)");
+			pg_exec_ok(be, "GRANT ALL ON " + t + " TO " + user);
 			std::string out = prepareThenForget(c, "s1", "SELECT b FROM " + t);
-			exec(be, "ALTER TABLE " + t + " DROP COLUMN b");
+			pg_exec_ok(be, "ALTER TABLE " + t + " DROP COLUMN b");
 			out += " | " + execStmt(c, "s1");
 			PgConnection other(5000);
 			connectTo(other, through_proxy);
 			out += " | " + simple(other, "SELECT 1");
 			other.prepareStatement("", "SELECT 2", false);
 			out += " | " + execStmt(other, "");
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			return out + " | " + simple(c, "SELECT 1");
 		});
 
@@ -314,16 +299,16 @@ int main(int, char**) {
 		check(mode, "Bind, Describe portal, Execute after a column was dropped",
 			"1 Z(I) | E(42703) Z(I) | T D=1 C Z(I)", [&](PgConnection& c) {
 			const std::string t = "p53d_" + sfx;
-			exec(be, "CREATE TABLE " + t + " (a int, b int)");
-			exec(be, "GRANT ALL ON " + t + " TO " + user);
+			pg_exec_ok(be, "CREATE TABLE " + t + " (a int, b int)");
+			pg_exec_ok(be, "GRANT ALL ON " + t + " TO " + user);
 			std::string out = prepareThenForget(c, "s1", "SELECT b FROM " + t);
-			exec(be, "ALTER TABLE " + t + " DROP COLUMN b");
+			pg_exec_ok(be, "ALTER TABLE " + t + " DROP COLUMN b");
 			c.bindStatement("s1", "", {}, {}, false);
 			c.describePortal("", false);
 			c.executePortal("", 0, false);
 			c.sendSync();
 			out += " | " + replies(c);
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			return out + " | " + simple(c, "SELECT 1");
 		});
 
@@ -331,13 +316,13 @@ int main(int, char**) {
 			"1 Z(I) | E(42P01) Z(I) | 2 D=1 C Z(I)", [&](PgConnection& c) {
 			const std::string t = "p53r_" + sfx;
 			createTable(t);
-			exec(be, "INSERT INTO " + t + " VALUES (1)");
+			pg_exec_ok(be, "INSERT INTO " + t + " VALUES (1)");
 			std::string out = prepareThenForget(c, "s1", "SELECT a FROM " + t);
-			exec(be, "ALTER TABLE " + t + " RENAME TO " + t + "_x");
+			pg_exec_ok(be, "ALTER TABLE " + t + " RENAME TO " + t + "_x");
 			out += " | " + execStmt(c, "s1");
-			exec(be, "ALTER TABLE " + t + "_x RENAME TO " + t);
+			pg_exec_ok(be, "ALTER TABLE " + t + "_x RENAME TO " + t);
 			out += " | " + execStmt(c, "s1");
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			return out;
 		});
 
@@ -347,13 +332,13 @@ int main(int, char**) {
 			"1 Z(I) | E(42883) Z(I) | 2 D=1 C Z(I)", [&](PgConnection& c) {
 			const std::string t = "p53y_" + sfx;
 			createTable(t);
-			exec(be, "INSERT INTO " + t + " VALUES (1)");
+			pg_exec_ok(be, "INSERT INTO " + t + " VALUES (1)");
 			std::string out = prepareThenForget(c, "s1", "SELECT a FROM " + t + " WHERE a > $1", { 23 });
-			exec(be, "ALTER TABLE " + t + " ALTER COLUMN a TYPE text");
+			pg_exec_ok(be, "ALTER TABLE " + t + " ALTER COLUMN a TYPE text");
 			out += " | " + execStmt(c, "s1", { zero });
-			exec(be, "ALTER TABLE " + t + " ALTER COLUMN a TYPE int USING a::int");
+			pg_exec_ok(be, "ALTER TABLE " + t + " ALTER COLUMN a TYPE int USING a::int");
 			out += " | " + execStmt(c, "s1", { zero });
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			return out;
 		});
 
@@ -361,13 +346,13 @@ int main(int, char**) {
 			"1 Z(I) | E(42883) Z(I) | 2 D=7 C Z(I)", [&](PgConnection& c) {
 			const std::string fn = "p53fn_" + sfx;
 			const std::string create = "CREATE FUNCTION " + fn + "() RETURNS int LANGUAGE sql AS 'SELECT 7'";
-			exec(be, create);
+			pg_exec_ok(be, create);
 			std::string out = prepareThenForget(c, "s1", "SELECT " + fn + "()");
-			exec(be, "DROP FUNCTION " + fn + "()");
+			pg_exec_ok(be, "DROP FUNCTION " + fn + "()");
 			out += " | " + execStmt(c, "s1");
-			exec(be, create);
+			pg_exec_ok(be, create);
 			out += " | " + execStmt(c, "s1");
-			exec(be, "DROP FUNCTION " + fn + "()");
+			pg_exec_ok(be, "DROP FUNCTION " + fn + "()");
 			return out;
 		});
 
@@ -379,13 +364,13 @@ int main(int, char**) {
 			const std::string create = "CREATE TYPE " + ty + " AS ENUM ('x')";
 			const std::string expected = "1 Z(I) | E(42704) Z(I) | 2 D=x C Z(I)";
 			const Frame f = [&](PgConnection& c) {
-				exec(be, create);
+				pg_exec_ok(be, create);
 				std::string out = prepareThenForget(c, "s1", "SELECT 'x'::" + ty + "::text");
-				exec(be, "DROP TYPE " + ty);
+				pg_exec_ok(be, "DROP TYPE " + ty);
 				out += " | " + execStmt(c, "s1");
-				exec(be, create);
+				pg_exec_ok(be, create);
 				out += " | " + execStmt(c, "s1");
-				exec(be, "DROP TYPE " + ty);
+				pg_exec_ok(be, "DROP TYPE " + ty);
 				return out;
 			};
 			std::string proxy = run(f, true);
@@ -402,19 +387,19 @@ int main(int, char**) {
 			const std::string sa = "p53sa_" + sfx;
 			const std::string sb = "p53sb_" + sfx;
 			for (const std::string& sch : { sa, sb }) {
-				exec(be, "CREATE SCHEMA " + sch);
-				exec(be, "GRANT USAGE ON SCHEMA " + sch + " TO " + user);
+				pg_exec_ok(be, "CREATE SCHEMA " + sch);
+				pg_exec_ok(be, "GRANT USAGE ON SCHEMA " + sch + " TO " + user);
 			}
 			createTable(sa + ".t");
-			exec(be, "INSERT INTO " + sa + ".t VALUES (1)");
+			pg_exec_ok(be, "INSERT INTO " + sa + ".t VALUES (1)");
 			std::string out = simple(c, "SET search_path TO " + sa);
 			out += " | " + prepareThenForget(c, "s1", "SELECT a FROM t");
 			out += " | " + simple(c, "SET search_path TO " + sb);
 			out += " | " + execStmt(c, "s1");
 			out += " | " + simple(c, "SET search_path TO " + sa);
 			out += " | " + execStmt(c, "s1");
-			exec(be, "DROP SCHEMA " + sa + " CASCADE");
-			exec(be, "DROP SCHEMA " + sb);
+			pg_exec_ok(be, "DROP SCHEMA " + sa + " CASCADE");
+			pg_exec_ok(be, "DROP SCHEMA " + sb);
 			return out;
 		});
 
@@ -426,16 +411,16 @@ int main(int, char**) {
 			check(mode, "Execute after USAGE on the schema was revoked, then granted again",
 				"1 Z(I) | E(42501) Z(I) | 2 D=1 C Z(I)", [&](PgConnection& c) {
 				const std::string sch = "p53sp_" + sfx;
-				exec(be, "CREATE SCHEMA " + sch);
-				exec(be, "GRANT USAGE ON SCHEMA " + sch + " TO " + user);
+				pg_exec_ok(be, "CREATE SCHEMA " + sch);
+				pg_exec_ok(be, "GRANT USAGE ON SCHEMA " + sch + " TO " + user);
 				createTable(sch + ".t");
-				exec(be, "INSERT INTO " + sch + ".t VALUES (1)");
+				pg_exec_ok(be, "INSERT INTO " + sch + ".t VALUES (1)");
 				std::string out = prepareThenForget(c, "s1", "SELECT a FROM " + sch + ".t");
-				exec(be, "REVOKE USAGE ON SCHEMA " + sch + " FROM " + user);
+				pg_exec_ok(be, "REVOKE USAGE ON SCHEMA " + sch + " FROM " + user);
 				out += " | " + execStmt(c, "s1");
-				exec(be, "GRANT USAGE ON SCHEMA " + sch + " TO " + user);
+				pg_exec_ok(be, "GRANT USAGE ON SCHEMA " + sch + " TO " + user);
 				out += " | " + execStmt(c, "s1");
-				exec(be, "DROP SCHEMA " + sch + " CASCADE");
+				pg_exec_ok(be, "DROP SCHEMA " + sch + " CASCADE");
 				return out;
 			});
 			direct_as_test_user = false;
@@ -450,7 +435,7 @@ int main(int, char**) {
 			const Frame f = [&](PgConnection& c) {
 				createTable(t);
 				std::string out = prepareThenForget(c, "s1", "SELECT a FROM " + t);
-				exec(be, "DROP TABLE " + t);
+				pg_exec_ok(be, "DROP TABLE " + t);
 				c.describeStatement("s1", false);
 				c.sendSync();
 				out += " | " + replies(c);
@@ -458,7 +443,7 @@ int main(int, char**) {
 				c.describeStatement("s1", false);
 				c.sendSync();
 				out += " | " + replies(c);
-				exec(be, "DROP TABLE " + t);
+				pg_exec_ok(be, "DROP TABLE " + t);
 				return out;
 			};
 			const std::string proxy = run(f, true);
@@ -537,7 +522,7 @@ int main(int, char**) {
 			createTable(t);
 			createTable(l);
 			std::string out = prepareThenForget(c, "s1", "SELECT a FROM " + t);
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			c.bindStatement("s1", "", {}, {}, false);
 			c.executePortal("", 0, false);
 			c.prepareStatement("", "INSERT INTO " + l + " VALUES (1)", false);
@@ -546,7 +531,7 @@ int main(int, char**) {
 			c.sendSync();
 			out += " | " + replies(c);
 			out += " | " + simple(c, "SELECT count(*) FROM " + l);
-			exec(be, "DROP TABLE " + l);
+			pg_exec_ok(be, "DROP TABLE " + l);
 			return out;
 		});
 
@@ -555,14 +540,14 @@ int main(int, char**) {
 			"1 Z(I) | E(42P01) Z(I) | 2 D=1 C Z(I)", [&](PgConnection& c) {
 			const std::string t = "p53u_" + sfx;
 			createTable(t);
-			exec(be, "INSERT INTO " + t + " VALUES (1)");
+			pg_exec_ok(be, "INSERT INTO " + t + " VALUES (1)");
 			std::string out = prepareThenForget(c, "", "SELECT a FROM " + t);
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			out += " | " + execStmt(c, "");
 			createTable(t);
-			exec(be, "INSERT INTO " + t + " VALUES (1)");
+			pg_exec_ok(be, "INSERT INTO " + t + " VALUES (1)");
 			out += " | " + execStmt(c, "");
-			exec(be, "DROP TABLE " + t);
+			pg_exec_ok(be, "DROP TABLE " + t);
 			return out;
 		});
 
@@ -588,7 +573,7 @@ int main(int, char**) {
 				const std::string t = "p53p_" + sfx;
 				createTable(t);
 				std::string out = prepareThenForget(c, "s1", "SELECT a FROM " + t);
-				exec(be, "DROP TABLE " + t);
+				pg_exec_ok(be, "DROP TABLE " + t);
 				c.bindStatement("s1", "p53", {}, {}, false);
 				c.sendSync();
 				out += " | " + replies(c);
@@ -608,7 +593,7 @@ int main(int, char**) {
 			const std::string proxy = run([&](PgConnection& c) {
 				createTable(t);
 				prepareThenForget(c, "s1", "SELECT a FROM " + t);
-				exec(be, "DROP TABLE " + t);
+				pg_exec_ok(be, "DROP TABLE " + t);
 				c.prepareStatement("s2", "SELECT a FROM " + t, false);
 				c.bindStatement("s2", "", {}, {}, false);
 				c.executePortal("", 0, false);
@@ -622,7 +607,7 @@ int main(int, char**) {
 		}
 	}
 
-	exec(admin, "LOAD PGSQL VARIABLES FROM DISK");
-	exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL VARIABLES FROM DISK");
+	pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	return exit_status();
 }

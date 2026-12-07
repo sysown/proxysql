@@ -23,14 +23,11 @@
 #include <vector>
 #include "libpq-fe.h"
 #include "command_line.h"
+#include "pgsql_utils.h"
 #include "tap.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType { ADMIN, BACKEND };
 
 static PGConnPtr createNewConnection(ConnType t, const std::string& extra = "") {
 	const char* host = (t == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;

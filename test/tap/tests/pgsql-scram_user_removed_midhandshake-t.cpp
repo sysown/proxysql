@@ -63,41 +63,27 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const char* USER = "vanish_user";
 static const char* PASS = "vanish_pw";
 static const char* GHOST = "user_that_never_existed_xyz";
 
-static PGConnPtr adminConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool execAdmin(PGconn* a, const std::string& q) {
-	PGresult* r = PQexec(a, q.c_str());
-	bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("admin query failed: %s -- %s", q.c_str(), PQerrorMessage(a));
-	PQclear(r);
-	return okk;
-}
 // DELETE-then-INSERT so a row left by an aborted run cannot make the INSERT fail on the username PK
 // and silently leave a stale verifier behind. BAIL_OUT on failure: a swallowed setup error would make
 // a later assertion fail for the wrong reason.
 static void setVerifier(PGconn* a, const char* user, const std::string& verifier) {
-	execAdmin(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	if (!execAdmin(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
+	pg_exec_ok(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
+	if (!pg_exec_ok(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
 	               + user + "','" + verifier + "',1,0)") ||
-	    !execAdmin(a, "LOAD PGSQL USERS TO RUNTIME"))
+	    !pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME"))
 		BAIL_OUT("could not seed pgsql_users['%s']", user);
 }
 static void dropUser(PGconn* a, const char* user) {
-	execAdmin(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	execAdmin(a, "LOAD PGSQL USERS TO RUNTIME");
+	pg_exec_ok(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
+	pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME");
 }
 
 // The client-visible denial echoes the username the client supplied, which legitimately differs
@@ -159,7 +145,7 @@ int main(int, char**) {
 	plan(8);
 	if (cl.getEnv()) return exit_status();
 
-	auto admin = adminConn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
 
 	char* verifier = PQencryptPasswordConn(admin.get(), PASS, USER, "scram-sha-256");
@@ -169,8 +155,8 @@ int main(int, char**) {
 	// An UNKNOWN user is challenged with the configured floor, so the anti-enumeration comparison in
 	// assertion 4 only holds when that floor is SCRAM. Pin it. No restore: the harness reloads every
 	// config table FROM DISK before each test, so this cannot leak into the next one.
-	execAdmin(admin.get(), "SET pgsql-authentication_method='3'");
-	execAdmin(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin.get(), "SET pgsql-authentication_method='3'");
+	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 
 	// --- (2) POSITIVE CONTROL: nothing mutated, the stepwise login must still work. ---------------
 	setVerifier(admin.get(), USER, verifier);
@@ -228,7 +214,7 @@ int main(int, char**) {
 	// --- (8) The assertion that actually catches the crash: is ProxySQL still there? ---------------
 	bool alive_after = false;
 	{
-		auto admin2 = adminConn();
+		auto admin2 = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 		if (!admin2 || PQstatus(admin2.get()) != CONNECTION_OK) {
 			diag("post-episode admin connection FAILED -- ProxySQL is not answering: %s",
 			     admin2 ? PQerrorMessage(admin2.get()) : "(null)");

@@ -6,9 +6,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // Runs a cursor-lifecycle command and verifies it actually succeeded, always
 // clearing the PGresult. Previously these were fire-and-forget PQexec() calls:
@@ -25,13 +25,6 @@ static bool exec_expect(PGconn* c, const char* sql, ExecStatusType expected) {
     }
     PQclear(r);
     return good;
-}
-
-static PGConnPtr admin_conn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-       << " user=" << cl.admin_username << " password=" << cl.admin_password << " sslmode=disable";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
 }
 
 // Switches the backend protocol and empties the hostgroup's pool: a pooled connection keeps the
@@ -153,7 +146,7 @@ int main(int argc, char** argv) {
     // The native backend protocol sends the row limit and returns PortalSuspended, as PostgreSQL
     // does (issue #5900). The libpq protocol cannot pass a row limit at all: there every row comes
     // back, by design, so that run stays a todo.
-    PGConnPtr admin = admin_conn();
+    PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
     PGresult* nr = PQexec(admin.get(), "SELECT variable_value FROM runtime_global_variables "
                                        "WHERE variable_name='pgsql-use_native_backend_protocol'");
     const std::string native_before = (PQresultStatus(nr) == PGRES_TUPLES_OK && PQntuples(nr) == 1) ? PQgetvalue(nr, 0, 0) : "false";

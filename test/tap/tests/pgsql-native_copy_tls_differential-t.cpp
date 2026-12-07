@@ -20,22 +20,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 static const int BACKEND_HG = 0;
 static const std::string APP_NAME = "copytls_" + std::to_string(getpid());
 static const std::string TBL = "pgsql_copy_tls_" + std::to_string(getpid());
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
 
 static PGConnPtr open_client_conn() {
 	std::stringstream ss;
@@ -45,24 +36,6 @@ static PGConnPtr open_client_conn() {
 	   << " application_name=" << APP_NAME
 	   << " sslmode=disable";
 	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execSQL(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(res);
-	return good;
-}
-
-static std::string queryOneValue(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	std::string out;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		out = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return out;
 }
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };
@@ -86,23 +59,18 @@ static std::vector<ServerRow> readServers(PGconn* admin) {
 // Without this the phase would keep reusing connections made under the old one.
 static bool reloadServers(PGconn* admin, const std::vector<ServerRow>& rows, int use_ssl) {
 	if (rows.empty()) return false;
-	if (!execSQL(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG))) return false;
-	if (!execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : rows) {
 		std::string ins = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
 			" VALUES (" + std::to_string(BACKEND_HG) + ",'" + r.hostname + "'," + r.port + ","
 			+ (r.max_connections.empty() ? std::string("1000") : r.max_connections) + ","
 			+ std::to_string(use_ssl) + ",'" + r.comment + "')";
-		if (!execSQL(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(300000);
 	return true;
-}
-
-static bool setNativeMode(PGconn* admin, bool on) {
-	return execSQL(admin, std::string("SET pgsql-use_native_backend_protocol='") + (on ? "true" : "false") + "'")
-	    && execSQL(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 // Asks the backend itself whether the connection carrying this session is
@@ -110,8 +78,7 @@ static bool setNativeMode(PGconn* admin, bool on) {
 // made-up pid, so the backend session is found by the text of this very query:
 // the marker below appears in the query, so the row it matches is its own.
 static bool backendLegIsEncrypted(PGconn* client) {
-	const std::string v = queryOneValue(client,
-		"SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
+	const std::string v = pg_scalar(client, "SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
 		" WHERE a.state = 'active' AND a.query LIKE '%copytls_self_marker%' LIMIT 1");
 	diag("backend reports ssl=%s for the connection running this query", v.empty() ? "(none)" : v.c_str());
 	return v == "t";
@@ -180,20 +147,19 @@ int main(int argc, char** argv) {
 	if (cl.getEnv())
 		return exit_status();
 
-	auto admin = open_admin_conn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	ok(PQstatus(admin.get()) == CONNECTION_OK, "ADMIN connection created");
 	if (PQstatus(admin.get()) != CONNECTION_OK) return exit_status();
 
 	const std::vector<ServerRow> saved = readServers(admin.get());
 	if (saved.empty()) BAIL_OUT("no servers in hostgroup 0 to work with");
 
-	const std::string saved_native = queryOneValue(admin.get(),
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	const std::string saved_native = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 	diag("saved: %lu server rows, native=%s", saved.size(), saved_native.c_str());
 
 	// ---------------- Phase 1: libpq, backend TLS on ----------------
 	diag("---- Phase 1: libpq path, use_ssl=1 ----");
-	setNativeMode(admin.get(), false);
+	pg_set_native_mode(admin.get(), false);
 	ok(reloadServers(admin.get(), saved, 1), "backend servers set to use_ssl=1 and pool flushed");
 
 	std::string libpq_out;
@@ -202,8 +168,8 @@ int main(int argc, char** argv) {
 		auto client = open_client_conn();
 		if (PQstatus(client.get()) != CONNECTION_OK)
 			BAIL_OUT("client connection failed: %s", PQerrorMessage(client.get()));
-		execSQL(client.get(), "DROP TABLE IF EXISTS " + TBL);
-		execSQL(client.get(), "CREATE TABLE " + TBL + " (id int, name text)");
+		pg_exec_ok(client.get(), "DROP TABLE IF EXISTS " + TBL);
+		pg_exec_ok(client.get(), "CREATE TABLE " + TBL + " (id int, name text)");
 		libpq_tls = backendLegIsEncrypted(client.get());
 		libpq_out = copyOut(client.get(), COPY_OUT_SQL, &libpq_copy_out_ok);
 		libpq_copy_in_ok = copyIn(client.get(), TBL, COPY_IN_PAYLOAD);
@@ -214,7 +180,7 @@ int main(int argc, char** argv) {
 
 	// ---------------- Phase 2: native, backend TLS on ----------------
 	diag("---- Phase 2: native path, use_ssl=1 ----");
-	setNativeMode(admin.get(), true);
+	pg_set_native_mode(admin.get(), true);
 	reloadServers(admin.get(), saved, 1);
 
 	std::string native_out;
@@ -223,13 +189,13 @@ int main(int argc, char** argv) {
 		auto client = open_client_conn();
 		if (PQstatus(client.get()) != CONNECTION_OK)
 			BAIL_OUT("client connection failed in native phase: %s", PQerrorMessage(client.get()));
-		execSQL(client.get(), "TRUNCATE " + TBL);
+		pg_exec_ok(client.get(), "TRUNCATE " + TBL);
 		native_tls = backendLegIsEncrypted(client.get());
 		native_out = copyOut(client.get(), COPY_OUT_SQL, &native_copy_out_ok);
 		native_copy_in_ok = copyIn(client.get(), TBL, COPY_IN_PAYLOAD);
 		// The connection is handed back to the pool after the COPY; a plain
 		// query has to still work on it.
-		still_usable = (queryOneValue(client.get(), "SELECT 42") == "42");
+		still_usable = (pg_scalar(client.get(), "SELECT 42") == "42");
 	}
 	ok(native_tls, "native phase really ran over an encrypted backend connection");
 	ok(native_copy_out_ok && !native_out.empty(), "native: COPY TO STDOUT completed (%zu bytes)", native_out.size());
@@ -247,7 +213,7 @@ int main(int argc, char** argv) {
 	{
 		auto client = open_client_conn();
 		if (PQstatus(client.get()) == CONNECTION_OK)
-			native_loader_pool_ok = (queryOneValue(client.get(), "SELECT 7") == "7");
+			native_loader_pool_ok = (pg_scalar(client.get(), "SELECT 7") == "7");
 	}
 	ok(native_loader_pool_ok, "native: a later session works on the connection a COPY-and-disconnect left pooled");
 
@@ -258,7 +224,7 @@ int main(int argc, char** argv) {
 		if (PQstatus(client.get()) == CONNECTION_OK) {
 			bool a = copyIn(client.get(), TBL, COPY_IN_PAYLOAD);
 			bool b = copyIn(client.get(), TBL, COPY_IN_PAYLOAD);
-			native_second_copy_ok = a && b && (queryOneValue(client.get(), "SELECT 5") == "5");
+			native_second_copy_ok = a && b && (pg_scalar(client.get(), "SELECT 5") == "5");
 		}
 	}
 	ok(native_second_copy_ok, "native: two COPYs on one session, then a query, all succeed");
@@ -274,7 +240,7 @@ int main(int argc, char** argv) {
 		auto client = open_client_conn();
 		const std::string copy_freeze = "COPY " + TBL + " FROM STDIN FREEZE";
 		for (int i = 0; i < copy_error_rounds && PQstatus(client.get()) == CONNECTION_OK; i++) {
-			if (!execSQL(client.get(), "BEGIN")) break;
+			if (!pg_exec_ok(client.get(), "BEGIN")) break;
 			PGresult* res = PQexec(client.get(), copy_freeze.c_str());
 			if (PQresultStatus(res) == PGRES_COPY_IN) {
 				PQputCopyData(client.get(), "1\tone\n", 6);
@@ -286,7 +252,7 @@ int main(int argc, char** argv) {
 			if (!copy_failed) diag("round %d: COPY FREEZE did not fail: %s", i, PQresStatus(PQresultStatus(res)));
 			PQclear(res);
 			while ((res = PQgetResult(client.get())) != nullptr) PQclear(res);
-			if (!copy_failed || !execSQL(client.get(), "ROLLBACK")) break;
+			if (!copy_failed || !pg_exec_ok(client.get(), "ROLLBACK")) break;
 			copy_error_done++;
 		}
 	}
@@ -305,7 +271,7 @@ int main(int argc, char** argv) {
 		auto client = open_client_conn();
 		if (PQstatus(client.get()) == CONNECTION_OK) {
 			bool a = copyIn(client.get(), TBL, big);
-			native_bulk_ok = a && (queryOneValue(client.get(), "SELECT 9") == "9");
+			native_bulk_ok = a && (pg_scalar(client.get(), "SELECT 9") == "9");
 		}
 	}
 	ok(native_bulk_ok, "native: a half-megabyte COPY over TLS completes and leaves the session usable");
@@ -314,21 +280,21 @@ int main(int argc, char** argv) {
 	// borrowed: attach_connection() for a pooled connection joining a session that
 	// is already forwarding, and the connect path when one is opened for it.
 	bool native_ff_own = false, native_ff_pooled = false;
-	if (execSQL(admin.get(), "UPDATE pgsql_users SET fast_forward=1")
-		&& execSQL(admin.get(), "LOAD PGSQL USERS TO RUNTIME")) {
+	if (pg_exec_ok(admin.get(), "UPDATE pgsql_users SET fast_forward=1")
+		&& pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME")) {
 		reloadServers(admin.get(), saved, 1);   // drop the pool: the first session must connect
 		{
 			auto client = open_client_conn();
 			if (PQstatus(client.get()) == CONNECTION_OK)
-				native_ff_own = (queryOneValue(client.get(), "SELECT 13") == "13");
+				native_ff_own = (pg_scalar(client.get(), "SELECT 13") == "13");
 		}
 		{
 			auto client = open_client_conn();
 			if (PQstatus(client.get()) == CONNECTION_OK)
-				native_ff_pooled = (queryOneValue(client.get(), "SELECT 17") == "17");
+				native_ff_pooled = (pg_scalar(client.get(), "SELECT 17") == "17");
 		}
-		execSQL(admin.get(), "UPDATE pgsql_users SET fast_forward=0");
-		execSQL(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+		pg_exec_ok(admin.get(), "UPDATE pgsql_users SET fast_forward=0");
+		pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	}
 	ok(native_ff_own, "native: a forwarded session works on a TLS backend connection it opened itself");
 	ok(native_ff_pooled, "native: a forwarded session works on a TLS backend connection taken from the pool");
@@ -337,9 +303,9 @@ int main(int argc, char** argv) {
 	{
 		auto client = open_client_conn();
 		if (PQstatus(client.get()) == CONNECTION_OK)
-			execSQL(client.get(), "DROP TABLE IF EXISTS " + TBL);
+			pg_exec_ok(client.get(), "DROP TABLE IF EXISTS " + TBL);
 	}
-	setNativeMode(admin.get(), saved_native == "true");
+	pg_set_native_mode(admin.get(), saved_native == "true");
 	reloadServers(admin.get(), saved, 0);
 
 	return exit_status();

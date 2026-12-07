@@ -17,13 +17,12 @@
 #include "noise_utils.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
 #define NUM_THREADS 3
 #define PGSLEEP_QUERY "SELECT PG_SLEEP(1)"
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 class TestMetrics {
 public:
@@ -62,11 +61,6 @@ public:
 
 private:
     std::chrono::time_point<std::chrono::high_resolution_clock> lastTime;
-};
-
-enum ConnType {
-    ADMIN,
-    BACKEND
 };
 
 // 'extra' is appended to the conninfo, e.g. "options='-c TimeZone=UTC'".

@@ -42,18 +42,10 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-static PGConnPtr mk() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
 
 static std::string sqlstate_of(PGresult* r) {
 	const char* s = PQresultErrorField(r, PG_DIAG_SQLSTATE);
@@ -63,7 +55,7 @@ static std::string sqlstate_of(PGresult* r) {
 // A rejected statement can leave the connection unusable; reconnect if so, so one
 // failure does not cascade into every later assertion.
 static void ensure_usable(PGConnPtr& c) {
-	if (!c || PQstatus(c.get()) != CONNECTION_OK) c = mk();
+	if (!c || PQstatus(c.get()) != CONNECTION_OK) c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 }
 
 // PQexec sends a Query message; PQexecParams with zero parameters sends
@@ -215,7 +207,7 @@ int main(int, char**) {
 		diag("could not reach admin to pin the backend protocol");
 	}
 
-	PGConnPtr c = mk();
+	PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	ok(c && PQstatus(c.get()) == CONNECTION_OK, "connected for listen/notify contract");
 	if (!c || PQstatus(c.get()) != CONNECTION_OK) return exit_status();
 
@@ -366,7 +358,7 @@ int main(int, char**) {
 
 	// NOTIFY is a plain statement and stays supported; only delivery is not.
 	{
-		PGConnPtr c2 = mk();
+		PGConnPtr c2 = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		PGresult* rn = PQexec(c2.get(), "NOTIFY lnc_plain, 'hello'");
 		bool notify_ok = (PQresultStatus(rn) == PGRES_COMMAND_OK);
 		PQclear(rn);

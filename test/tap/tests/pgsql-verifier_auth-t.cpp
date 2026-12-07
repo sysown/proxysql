@@ -15,17 +15,10 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
-static PGConnPtr adminConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
 static PGConnPtr frontendConn(const char* user, const char* pass) {
 	std::stringstream ss;
 	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
@@ -33,31 +26,24 @@ static PGConnPtr frontendConn(const char* user, const char* pass) {
 	   << " sslmode=disable";
 	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
 }
-static bool execAdmin(PGconn* a, const std::string& q) {
-	PGresult* r = PQexec(a, q.c_str());
-	bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("admin query failed: %s -- %s", q.c_str(), PQerrorMessage(a));
-	PQclear(r);
-	return okk;
-}
 static bool addUser(PGconn* a, const char* user, const char* secret) {
 	std::stringstream q;
 	q << "INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('"
 	  << user << "','" << secret << "',1,0)";
 	// BAIL_OUT on setup failure: a swallowed INSERT/LOAD would make a later auth assertion fail for the
 	// wrong reason and stop the test being diagnostic.
-	if (!execAdmin(a, q.str()) || !execAdmin(a, "LOAD PGSQL USERS TO RUNTIME"))
+	if (!pg_exec_ok(a, q.str()) || !pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME"))
 		BAIL_OUT("addUser('%s') failed", user);
 	return true;
 }
 static void delUser(PGconn* a, const char* user) {
 	std::stringstream q; q << "DELETE FROM pgsql_users WHERE username='" << user << "'";
-	if (!execAdmin(a, q.str()) || !execAdmin(a, "LOAD PGSQL USERS TO RUNTIME"))
+	if (!pg_exec_ok(a, q.str()) || !pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME"))
 		BAIL_OUT("delUser('%s') failed", user);
 }
 static void setFloor(PGconn* a, const char* v) { // 1=cleartext,2=md5,3=scram
 	std::stringstream q; q << "SET pgsql-authentication_method='" << v << "'";
-	if (!execAdmin(a, q.str()) || !execAdmin(a, "LOAD PGSQL VARIABLES TO RUNTIME"))
+	if (!pg_exec_ok(a, q.str()) || !pg_exec_ok(a, "LOAD PGSQL VARIABLES TO RUNTIME"))
 		BAIL_OUT("setFloor('%s') failed", v);
 }
 // Mask the echoed username in a denial error so only the invariant template remains. The
@@ -78,7 +64,7 @@ int main(int, char**) {
 	plan(11);
 	if (cl.getEnv()) return exit_status();
 
-	auto admin = adminConn();
+	auto admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
 
 	// Suite isolation: remember the floor we started with and restore exactly that at the end
@@ -211,9 +197,8 @@ int main(int, char**) {
 		PQclear(r);
 		ok(cnt == "0", "malformed SCRAM verifier rejected at load (runtime count=%s, want 0)", cnt.c_str());
 	}
-	execAdmin(admin.get(), "DELETE FROM pgsql_users WHERE username='bad_verifier_user'");
-	execAdmin(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
-
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_users WHERE username='bad_verifier_user'");
+	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 
 	// Unconditional final restore: guarantee the suite-wide floor is left exactly as found,
 	// regardless of the scenario sequence above.

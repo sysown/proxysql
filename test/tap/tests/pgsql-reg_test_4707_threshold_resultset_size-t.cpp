@@ -11,37 +11,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl) {
-
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
     for (const auto& query : queries) {
@@ -68,7 +40,7 @@ int main(int argc, char** argv) {
         return exit_status();
 
     // Connnect to ProxySQL Admin
-    PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, false);
+    PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
 
     if (!admin_conn) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -76,7 +48,7 @@ int main(int argc, char** argv) {
     }
 
     // Connnect to ProxySQL Backend
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
 
     if (!backend_conn) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);

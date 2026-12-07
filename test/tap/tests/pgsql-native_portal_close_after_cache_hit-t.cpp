@@ -74,13 +74,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
 static const int RULE_ID = 60001;
 static const char* MARKER_QUERY = "SELECT 'proxysql_qc_named_portal_marker' AS v";
 static const char* PORTAL_QUERY = "SELECT g FROM generate_series(1,5) g";
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // ---------------------------------------------------------------------------
 // Admin helpers (copied from pgsql-native_portals-t).
@@ -93,27 +93,8 @@ static PGConnPtr open_admin_conn() {
 	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
 }
 
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
-
-static std::string adminScalar(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	std::string v;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		v = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return v;
-}
-
 static long long statVal(PGconn* admin, const char* name) {
-	std::string v = adminScalar(admin,
-		std::string("SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='") + name + "'");
+	std::string v = pg_scalar(admin, std::string("SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='") + name + "'");
 	return v.empty() ? -1 : atoll(v.c_str());
 }
 
@@ -149,20 +130,20 @@ static std::vector<std::string> readServers(PGconn* admin, int hg) {
 // (native) mode. Same trick as pgsql-native_portals-t::flushBackendPool.
 static bool flushBackendPool(PGconn* admin, int hg, const std::vector<std::string>& saved) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& ins : saved) {
-		if (!execAdmin(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
 
 static bool setTxnPersistent(PGconn* admin, int v) {
-	return execAdmin(admin, "UPDATE pgsql_users SET transaction_persistent=" + std::to_string(v) +
+	return pg_exec_ok(admin, "UPDATE pgsql_users SET transaction_persistent=" + std::to_string(v) +
 		" WHERE username='" + std::string(cl.pgsql_root_username) + "'") &&
-		execAdmin(admin, "LOAD PGSQL USERS TO RUNTIME");
+		pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
 }
 
 // ---------------------------------------------------------------------------
@@ -189,20 +170,20 @@ static void restoreAll() {
 	}
 	PGconn* a = admin.get();
 	if (g_saved.added_rule) {
-		execAdmin(a, "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(RULE_ID));
-		execAdmin(a, "LOAD PGSQL QUERY RULES TO RUNTIME");
-		execAdmin(a, "PROXYSQL FLUSH PGSQL QUERY CACHE");
+		pg_exec_ok(a, "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(RULE_ID));
+		pg_exec_ok(a, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(a, "PROXYSQL FLUSH PGSQL QUERY CACHE");
 	}
 	if (g_saved.changed_users && !g_saved.txn_persistent.empty()) {
 		setTxnPersistent(a, atoi(g_saved.txn_persistent.c_str()));
 	}
 	if (g_saved.changed_auth && !g_saved.auth_method.empty()) {
-		execAdmin(a, "SET pgsql-authentication_method=" + g_saved.auth_method);
+		pg_exec_ok(a, "SET pgsql-authentication_method=" + g_saved.auth_method);
 	}
 	if (g_saved.changed_native && !g_saved.native_mode.empty()) {
-		execAdmin(a, "SET pgsql-use_native_backend_protocol='" + g_saved.native_mode + "'");
+		pg_exec_ok(a, "SET pgsql-use_native_backend_protocol='" + g_saved.native_mode + "'");
 	}
-	execAdmin(a, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(a, "LOAD PGSQL VARIABLES TO RUNTIME");
 	if (g_saved.changed_native) flushBackendPool(a, BACKEND_HG, g_saved.servers);
 }
 
@@ -270,7 +251,7 @@ static void drainLogToNow() { get_matching_lines(f_proxysql_log, "__no_such_mark
 // no assertion line in the proxysql log. 3 ok() calls.
 static void livenessChecks(const char* tag, long long uptime_before) {
 	PGConnPtr a = open_admin_conn();
-	bool admin_ok = a && PQstatus(a.get()) == CONNECTION_OK && adminScalar(a.get(), "SELECT 1") == "1";
+	bool admin_ok = a && PQstatus(a.get()) == CONNECTION_OK && pg_scalar(a.get(), "SELECT 1") == "1";
 	ok(admin_ok, "[%s] liveness: fresh admin connection runs SELECT 1%s%s", tag,
 	   admin_ok ? "" : " -- ", admin_ok ? "" : (a ? PQerrorMessage(a.get()) : "null conn"));
 	long long up_after = admin_ok ? uptime(a.get()) : -1;
@@ -441,8 +422,7 @@ int main(int /*argc*/, char** /*argv*/) {
 	// and Close('P', named) is rejected with 0A000 before the assert. The group
 	// entry carries @proxysql_min_version:3.1.0, so this is a defensive path only.
 	{
-		std::string ver = adminScalar(admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='admin-version'");
+		std::string ver = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='admin-version'");
 		int major = 0, minor = 0;
 		sscanf(ver.c_str(), "%d.%d", &major, &minor);
 		if (major < 3 || (major == 3 && minor < 1)) {
@@ -465,12 +445,9 @@ int main(int /*argc*/, char** /*argv*/) {
 		return exit_status();
 	}
 
-	g_saved.auth_method = adminScalar(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
-	g_saved.native_mode = adminScalar(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	g_saved.txn_persistent = adminScalar(admin,
-		"SELECT transaction_persistent FROM pgsql_users WHERE username='" +
+	g_saved.auth_method = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
+	g_saved.native_mode = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	g_saved.txn_persistent = pg_scalar(admin, "SELECT transaction_persistent FROM pgsql_users WHERE username='" +
 		std::string(cl.pgsql_root_username) + "' LIMIT 1");
 	diag("saved: authentication_method=%s use_native_backend_protocol=%s transaction_persistent=%s",
 	     g_saved.auth_method.c_str(), g_saved.native_mode.c_str(), g_saved.txn_persistent.c_str());
@@ -485,11 +462,11 @@ int main(int /*argc*/, char** /*argv*/) {
 	g_saved.changed_auth = true;
 	g_saved.changed_native = true;
 	bool setup_ok =
-		execAdmin(admin, "SET pgsql-authentication_method=1") &&
-		execAdmin(admin, "SET pgsql-use_native_backend_protocol='true'") &&
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME") &&
+		pg_exec_ok(admin, "SET pgsql-authentication_method=1") &&
+		pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='true'") &&
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") &&
 		flushBackendPool(admin, BACKEND_HG, g_saved.servers);
-	if (setup_ok && adminScalar(admin, "SELECT COUNT(*) FROM pgsql_query_rules WHERE rule_id=" +
+	if (setup_ok && pg_scalar(admin, "SELECT COUNT(*) FROM pgsql_query_rules WHERE rule_id=" +
 		std::to_string(RULE_ID)) != "0") {
 		// The rule id is dedicated to this test; do not delete someone else's rule.
 		restoreAll();
@@ -499,11 +476,11 @@ int main(int /*argc*/, char** /*argv*/) {
 	if (setup_ok) {
 		g_saved.added_rule = true;
 		setup_ok =
-			execAdmin(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(RULE_ID)) &&
-			execAdmin(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,cache_ttl,apply) VALUES (" +
+			pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(RULE_ID)) &&
+			pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,cache_ttl,apply) VALUES (" +
 				std::to_string(RULE_ID) + ",1,'proxysql_qc_named_portal_marker',60000,1)") &&
-			execAdmin(admin, "LOAD PGSQL QUERY RULES TO RUNTIME") &&
-			execAdmin(admin, "PROXYSQL FLUSH PGSQL QUERY CACHE");
+			pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME") &&
+			pg_exec_ok(admin, "PROXYSQL FLUSH PGSQL QUERY CACHE");
 	}
 	if (!setup_ok) {
 		restoreAll();

@@ -74,8 +74,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int BACKEND_HG   = 0;
@@ -86,68 +86,22 @@ static const char* CTAB       = "native_concurrency_tab";
 
 // ------------------------------------------------------------------ helpers
 
-static PGConnPtr openConn(const char* host, int port, const char* user,
-                          const char* pass, const char* db) {
-    std::stringstream ss;
-    ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=disable connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static PGConnPtr createAdminConn() {
-    return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-                    cl.admin_username, cl.admin_password, nullptr);
-}
-static PGConnPtr createClientConn() {
-    return openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username,
-                    cl.pgsql_password, cl.pgsql_username);
-}
 static PGConnPtr createBackendConn() {
     // Must be the SAME database the workers reach through ProxySQL
     // (createClientConn uses dbname=cl.pgsql_username): the fixture table is
     // created on this connection, and a table in `postgres` is invisible to them.
-    return openConn(cl.pgsql_server_host, cl.pgsql_server_port,
-                    cl.pgsql_root_username, cl.pgsql_root_password, cl.pgsql_username);
-}
-static bool execAdmin(PGconn* a, const std::string& q) {
-    PGresult* r = PQexec(a, q.c_str());
-    ExecStatusType st = PQresultStatus(r);
-    bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(a));
-    PQclear(r);
-    return good;
-}
-static std::string adminScalar(PGconn* a, const std::string& q) {
-    PGresult* r = PQexec(a, q.c_str());
-    std::string v;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-        v = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return v;
-}
-static std::string scalar(PGconn* c, const std::string& q) {
-    PGresult* r = PQexec(c, q.c_str());
-    std::string v;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-        v = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return v;
-}
-static bool setNativeMode(PGconn* a, bool on) {
-    return execAdmin(a, std::string("SET pgsql-use_native_backend_protocol='") +
-                        (on ? "true" : "false") + "'") &&
-           execAdmin(a, "LOAD PGSQL VARIABLES TO RUNTIME");
+    return pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_root_username, cl.pgsql_root_password).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
 }
 static int poolConns(PGconn* a) {
     std::stringstream q;
     q << "SELECT IFNULL(SUM(ConnUsed + ConnFree),0) FROM stats_pgsql_connection_pool "
       << "WHERE hostgroup=" << BACKEND_HG;
-    const std::string v = adminScalar(a, q.str());
+    const std::string v = pg_scalar(a, q.str());
     return v.empty() ? 0 : atoi(v.c_str());
 }
 static bool proxyAlive() {
-    auto a = createAdminConn();
-    return a && PQstatus(a.get()) == CONNECTION_OK && adminScalar(a.get(), "SELECT 1") == "1";
+    auto a = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
+    return a && PQstatus(a.get()) == CONNECTION_OK && pg_scalar(a.get(), "SELECT 1") == "1";
 }
 
 // Shared failure accounting across worker threads.
@@ -170,12 +124,12 @@ struct Tally {
 // P1: each worker writes a token only it uses, then reads it back.
 static void worker_tokens(int id, Tally& t) {
     for (int i = 0; i < ITERATIONS; i++) {
-        auto c = createClientConn();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         if (!c || PQstatus(c.get()) != CONNECTION_OK) { t.conn_fail.fetch_add(1); continue; }
         std::stringstream tok;
         tok << "w" << id << "_i" << i;
         const std::string q = "SELECT '" + tok.str() + "'::text";
-        const std::string got = scalar(c.get(), q);
+        const std::string got = pg_scalar(c.get(), q);
         if (got.empty()) { t.query_fail.fetch_add(1); continue; }
         if (got != tok.str()) { t.wrong("expected " + tok.str() + " got " + got); continue; }
         t.ok.fetch_add(1);
@@ -185,7 +139,7 @@ static void worker_tokens(int id, Tally& t) {
 // P2: transactions that commit or roll back, each row tagged by worker.
 static void worker_txn(int id, Tally& t) {
     for (int i = 0; i < ITERATIONS; i++) {
-        auto c = createClientConn();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         if (!c || PQstatus(c.get()) != CONNECTION_OK) { t.conn_fail.fetch_add(1); continue; }
         const bool commit = (i % 2) == 0;
         const int key = id * 100000 + i;
@@ -203,7 +157,7 @@ static void worker_txn(int id, Tally& t) {
         // OUR id; anything else means the session landed on foreign state.
         std::stringstream sel;
         sel << "SELECT owner FROM " << CTAB << " WHERE id=" << key;
-        const std::string owner = scalar(c.get(), sel.str());
+        const std::string owner = pg_scalar(c.get(), sel.str());
         if (owner != std::to_string(id)) {
             t.wrong("txn row owner expected " + std::to_string(id) + " got '" + owner + "'");
         }
@@ -215,7 +169,7 @@ static void worker_txn(int id, Tally& t) {
 // P3: disconnect while a transaction is still open, without COMMIT or ROLLBACK.
 static void worker_abandon_txn(int id, Tally& t) {
     for (int i = 0; i < ITERATIONS; i++) {
-        auto c = createClientConn();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         if (!c || PQstatus(c.get()) != CONNECTION_OK) { t.conn_fail.fetch_add(1); continue; }
         PQclear(PQexec(c.get(), "BEGIN"));
         std::stringstream ins;
@@ -240,7 +194,7 @@ static void worker_abandon_txn(int id, Tally& t) {
 static void worker_vars(int id, Tally& t) {
     static const char* vals[] = { "hex", "escape" };
     for (int i = 0; i < ITERATIONS; i++) {
-        auto c = createClientConn();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         if (!c || PQstatus(c.get()) != CONNECTION_OK) { t.conn_fail.fetch_add(1); continue; }
         const char* want = vals[(id + i) % 2];
         std::stringstream st;
@@ -249,7 +203,7 @@ static void worker_vars(int id, Tally& t) {
         const bool good = (PQresultStatus(r) == PGRES_COMMAND_OK);
         PQclear(r);
         if (!good) { t.query_fail.fetch_add(1); continue; }
-        const std::string got = scalar(c.get(), "SELECT current_setting('bytea_output')");
+        const std::string got = pg_scalar(c.get(), "SELECT current_setting('bytea_output')");
         if (got != want) {
             t.wrong(std::string("bytea_output expected ") + want + " got '" + got + "'");
             continue;
@@ -261,7 +215,7 @@ static void worker_vars(int id, Tally& t) {
 // P5: start a large result, then vanish without reading it (the F1 mirror).
 static void worker_abort_midresult(int id, Tally& t) {
     for (int i = 0; i < ITERATIONS; i++) {
-        auto c = createClientConn();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         if (!c || PQstatus(c.get()) != CONNECTION_OK) { t.conn_fail.fetch_add(1); continue; }
         // Ask for a big result and deliberately do NOT drain it.
         if (PQsendQuery(c.get(),
@@ -292,18 +246,17 @@ int main(int, char**) {
 
     if (cl.getEnv()) return exit_status();
 
-    auto adminOwner = createAdminConn();
+    auto adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
     if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
 
-    const std::string saved_native = adminScalar(admin,
-        "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+    const std::string saved_native = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
     std::string saved_maxconn;
     {
         std::stringstream q;
         q << "SELECT max_connections FROM pgsql_servers WHERE hostgroup_id=" << BACKEND_HG << " LIMIT 1";
-        saved_maxconn = adminScalar(admin, q.str());
+        saved_maxconn = pg_scalar(admin, q.str());
     }
 
     auto restore = [&]() {
@@ -311,11 +264,11 @@ int main(int, char**) {
             std::stringstream u;
             u << "UPDATE pgsql_servers SET max_connections=" << saved_maxconn
               << ", status='ONLINE' WHERE hostgroup_id=" << BACKEND_HG;
-            execAdmin(admin, u.str());
-            execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+            pg_exec_ok(admin, u.str());
+            pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         }
         if (!saved_native.empty())
-            setNativeMode(admin, saved_native == "true" || saved_native == "1");
+            pg_set_native_mode(admin, saved_native == "true" || saved_native == "1");
     };
 
     // fixture
@@ -328,14 +281,14 @@ int main(int, char**) {
         PQclear(PQexec(be.get(), (std::string("GRANT ALL ON ") + CTAB + " TO PUBLIC").c_str()));
     }
 
-    if (!setNativeMode(admin, true)) { restore(); BAIL_OUT("cannot enable the native backend protocol"); }
+    if (!pg_set_native_mode(admin, true)) { restore(); BAIL_OUT("cannot enable the native backend protocol"); }
 
     // Squeeze the pool so sessions must share and reuse connections.
     {
         std::stringstream u;
         u << "UPDATE pgsql_servers SET max_connections=" << POOL_SIZE
           << " WHERE hostgroup_id=" << BACKEND_HG;
-        if (!execAdmin(admin, u.str()) || !execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
+        if (!pg_exec_ok(admin, u.str()) || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
             restore(); BAIL_OUT("could not shrink the pool");
         }
     }
@@ -374,7 +327,7 @@ int main(int, char**) {
         for (int i = 0; i < 4; i++) {
             th.emplace_back([&]() {
                 while (!stop.load()) {
-                    auto c = createClientConn();
+                    auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
                     if (!c || PQstatus(c.get()) != CONNECTION_OK) { failed.fetch_add(1); continue; }
                     PGresult* r = PQexec(c.get(),
                         "SELECT count(*) FROM generate_series(1,50000)");
@@ -387,13 +340,13 @@ int main(int, char**) {
         usleep(400000);
         std::stringstream off;
         off << "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" << BACKEND_HG;
-        execAdmin(admin, off.str());
-        execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, off.str());
+        pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         usleep(600000);
         std::stringstream on;
         on << "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" << BACKEND_HG;
-        execAdmin(admin, on.str());
-        execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, on.str());
+        pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         usleep(400000);
         stop.store(true);
         for (auto& x : th) x.join();
@@ -404,7 +357,7 @@ int main(int, char**) {
     // Settle, then check the pool is not left holding connections it cannot use.
     usleep(2000000);
     {
-        auto a2 = createAdminConn();
+        auto a2 = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
         const bool alive = a2 && PQstatus(a2.get()) == CONNECTION_OK;
         const int left = alive ? poolConns(a2.get()) : -1;
         ok(alive && left <= POOL_SIZE,
@@ -414,9 +367,9 @@ int main(int, char**) {
 
     // And normal traffic still works.
     {
-        auto c = createClientConn();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         const bool served = c && PQstatus(c.get()) == CONNECTION_OK &&
-                            scalar(c.get(), "SELECT 1") == "1";
+                            pg_scalar(c.get(), "SELECT 1") == "1";
         ok(served, "normal traffic still served after all concurrency phases");
     }
 

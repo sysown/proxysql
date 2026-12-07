@@ -42,35 +42,15 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
 static std::fstream f_proxysql_log{};
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // A distinctive marker embedded in the long query so the DIRECT backend check
 // can find (and exclude its own detection query from) pg_stat_activity.
 static const char* SLEEP_MARK = "natcancel_sleep";
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host
-	   << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host
-	   << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username
-	   << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
 
 // Direct (bypass-ProxySQL) connection to a backend host:port, used to observe
 // pg_stat_activity and confirm the cancelled query really left the backend.
@@ -83,21 +63,6 @@ static PGConnPtr open_direct_backend_conn(const std::string& host, const std::st
 	   << " dbname=" << cl.pgsql_username
 	   << " sslmode=disable";
 	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
-
-static bool setNativeMode(PGconn* admin, bool on) {
-	std::string v = on ? "true" : "false";
-	return execAdmin(admin, "SET pgsql-use_native_backend_protocol='" + v + "'") &&
-	       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };
@@ -127,16 +92,16 @@ static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
 // the native phase and mask the native cancel path entirely.
 static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>& saved) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		std::string ins = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) VALUES ("
 			+ std::to_string(hg) + ",'" + r.hostname + "'," + r.port + ","
 			+ (r.max_connections.empty() ? std::string("1000") : r.max_connections)
 			+ ",'" + r.comment + "')";
-		if (!execAdmin(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(300000);
 	return true;
 }
@@ -238,11 +203,11 @@ static PhaseResult runPhase(PGconn* admin, bool native,
                             const std::vector<ServerRow>& saved) {
 	PhaseResult pr;
 
-	setNativeMode(admin, native);
+	pg_set_native_mode(admin, native);
 	flushBackendPool(admin, BACKEND_HG, saved);
 	drainLogToNow(); // so scanNativePhaseLog() only sees this phase
 
-	PGConnPtr conn = open_client_conn();
+	PGConnPtr conn = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
 		diag("client connect failed (%s phase): %s", native ? "native" : "libpq",
 		     conn ? PQerrorMessage(conn.get()) : "null");
@@ -318,7 +283,7 @@ int main(int, char**) {
 		return exit_status();
 	}
 
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connect failed");
 		return exit_status();
@@ -376,7 +341,7 @@ int main(int, char**) {
 	   nat.sqlstate.c_str());
 
 	// Restore native mode off for a clean shared runtime.
-	setNativeMode(admin.get(), false);
+	pg_set_native_mode(admin.get(), false);
 
 	return exit_status();
 }

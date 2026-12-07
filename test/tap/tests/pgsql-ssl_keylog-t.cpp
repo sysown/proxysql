@@ -40,10 +40,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // The keylog file has to live in a path that is visible to BOTH the
 // ProxySQL process (which writes it) AND the test-runner process (which
@@ -78,20 +77,6 @@ static PGConnPtr open_admin() {
 }
 
 // ============================================================
-// Helper: run admin SQL, return true on success
-// ============================================================
-static bool admin_exec(PGconn* admin, const char* sql) {
-    PGresult* res = PQexec(admin, sql);
-    ExecStatusType st = PQresultStatus(res);
-    bool ok = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!ok) {
-        diag("Admin query failed: '%s' err='%s'", sql, PQerrorMessage(admin));
-    }
-    PQclear(res);
-    return ok;
-}
-
-// ============================================================
 // Helper: run admin SQL and return first column of first row
 // ============================================================
 static std::string admin_query_value(PGconn* admin, const char* sql) {
@@ -114,8 +99,8 @@ static bool set_keylog_file(PGconn* admin, const char* path) {
     std::string sql = "SET admin-ssl_keylog_file='";
     if (path) sql += path;
     sql += "'";
-    if (!admin_exec(admin, sql.c_str())) return false;
-    return admin_exec(admin, "LOAD ADMIN VARIABLES TO RUNTIME");
+    if (!pg_exec_ok(admin, sql.c_str())) return false;
+    return pg_exec_ok(admin, "LOAD ADMIN VARIABLES TO RUNTIME");
 }
 
 // ============================================================
@@ -187,8 +172,8 @@ static bool file_has_regex_match(const char* path, const std::regex& re) {
 // ============================================================
 static bool set_pgsql_use_ssl(PGconn* admin, int value) {
     std::string sql = "UPDATE pgsql_servers SET use_ssl=" + std::to_string(value);
-    if (!admin_exec(admin, sql.c_str())) return false;
-    return admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+    if (!pg_exec_ok(admin, sql.c_str())) return false;
+    return pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
 // ============================================================
@@ -364,7 +349,7 @@ int main(int argc, char** argv) {
     long lines_pre_flush = count_file_lines(KEYLOG_PATH);
     diag("Lines before PROXYSQL FLUSH LOGS: %ld", lines_pre_flush);
 
-    bool flush_ok = admin_exec(admin, "PROXYSQL FLUSH LOGS");
+    bool flush_ok = pg_exec_ok(admin, "PROXYSQL FLUSH LOGS");
     diag("PROXYSQL FLUSH LOGS result=%s", flush_ok ? "ok" : "FAIL");
 
     {
@@ -435,8 +420,8 @@ int main(int argc, char** argv) {
     // ================================================================
     diag("---- Test 8: Non-SSL connection produces no keylog entries ----");
 
-    admin_exec(admin, "SET pgsql-monitor_enabled='false'");
-    admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+    pg_exec_ok(admin, "SET pgsql-monitor_enabled='false'");
+    pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
     usleep(500000);
 
     ::remove(KEYLOG_PATH);
@@ -461,8 +446,8 @@ int main(int argc, char** argv) {
         "Test 8: Non-SSL PgSQL connections do not add keylog entries "
         "(before=%ld after=%ld)", lines_nossl_before, lines_nossl_after);
 
-    admin_exec(admin, "SET pgsql-monitor_enabled='true'");
-    admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+    pg_exec_ok(admin, "SET pgsql-monitor_enabled='true'");
+    pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 
     // ================================================================
     // Test 9: Invalid keylog path — graceful handling

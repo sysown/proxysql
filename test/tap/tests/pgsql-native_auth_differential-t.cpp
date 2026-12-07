@@ -132,6 +132,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
@@ -144,8 +145,6 @@ static const bool MD5_SCENARIO_ENABLED = false;
 // Open log stream positioned at end-of-file; used by wait_for_log_match /
 // get_matching_lines below to scan only lines produced after this point.
 static std::fstream f_proxysql_log{};
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // ---------------------------------------------------------------------------
 // A captured, comparable snapshot of a query's client-visible result.
@@ -244,36 +243,6 @@ static std::vector<QueryResult> run_query_set(const char* user, const char* pass
 	return out;
 }
 
-// ---------------------------------------------------------------------------
-// Admin helpers
-// ---------------------------------------------------------------------------
-static PGConnPtr createAdminConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host
-	   << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& query) {
-	PGresult* res = PQexec(admin, query.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) {
-		diag("Admin query failed: %s -- %s", query.c_str(), PQerrorMessage(admin));
-	}
-	PQclear(res);
-	return good;
-}
-
-static bool setNativeMode(PGconn* admin, bool enabled) {
-	std::string v = enabled ? "true" : "false";
-	bool a = execAdmin(admin, "SET pgsql-use_native_backend_protocol='" + v + "'");
-	bool b = execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-	return a && b;
-}
-
 // Capture the current rows of the target hostgroup so we can re-insert them
 // after a pool-flushing DELETE. We restore only the columns the seed config
 // sets, which is sufficient for the test backend.
@@ -316,17 +285,17 @@ static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>
 	}
 	std::stringstream del;
 	del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << hg;
-	if (!execAdmin(admin, del.str())) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false; // drops free conns
+	if (!pg_exec_ok(admin, del.str())) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false; // drops free conns
 	for (const auto& r : saved) {
 		std::stringstream ins;
 		ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
 		    << "VALUES (" << hg << ",'" << r.hostname << "'," << r.port << ","
 		    << (r.max_connections.empty() ? std::string("1000") : r.max_connections)
 		    << ",'" << r.comment << "')";
-		if (!execAdmin(admin, ins.str())) return false;
+		if (!pg_exec_ok(admin, ins.str())) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	// brief settle so the OFFLINE_HARD->ONLINE transition is fully applied
 	usleep(200000);
 	return true;
@@ -366,7 +335,7 @@ static void run_scenario(PGconn* admin, const char* scenario,
 	diag("=== Scenario '%s' (user=%s ssl=%d) ===", scenario, user, with_ssl ? 1 : 0);
 
 	// -- Phase 1: libpq oracle --------------------------------------------
-	if (!setNativeMode(admin, false)) {
+	if (!pg_set_native_mode(admin, false)) {
 		ok(false, "auth %s: failed to set libpq mode (admin error)", scenario);
 		ok(false, "auth %s: used native path (skipped: prior admin failure)", scenario);
 		return;
@@ -380,7 +349,7 @@ static void run_scenario(PGconn* admin, const char* scenario,
 	std::vector<QueryResult> libpq_res = run_query_set(user, pass, with_ssl, libpq_conn_ok);
 
 	// -- Phase 2: native path ---------------------------------------------
-	if (!setNativeMode(admin, true)) {
+	if (!pg_set_native_mode(admin, true)) {
 		ok(false, "auth %s: failed to set native mode (admin error)", scenario);
 		ok(false, "auth %s: used native path (skipped: prior admin failure)", scenario);
 		return;
@@ -423,7 +392,7 @@ static void run_scenario(PGconn* admin, const char* scenario,
 	}
 
 	// Leave the variable in the default (false) state for the next scenario.
-	setNativeMode(admin, false);
+	pg_set_native_mode(admin, false);
 	flushBackendPool(admin, BACKEND_HG, saved);
 }
 
@@ -453,7 +422,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		return exit_status();
 	}
 
-	auto admin = createAdminConn();
+	auto admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("Cannot proceed without admin connection: %s",
 		         admin ? PQerrorMessage(admin.get()) : "null conn");

@@ -35,11 +35,10 @@
 #include "libpq-fe.h"
 
 #include "command_line.h"
+#include "pgsql_utils.h"
 #include "tap.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 static PGConnPtr admin_connect() {
 	std::stringstream ss;

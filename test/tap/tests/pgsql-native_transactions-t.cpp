@@ -52,6 +52,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql-native_tracking.h"
 #include "pgsql-native_transport.h"
 
@@ -62,47 +63,10 @@ static const int BACKEND_HG = 0;
 // Live ProxySQL log stream; opened in main(). See auth test for rationale.
 static std::fstream f_proxysql_log{};
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
 // Unique-per-run table name suffix.
 static std::string make_table_name() {
 	return "pgsql_native_txn_" + std::string(native_transport_name()) + "_" +
 	       std::to_string(getpid()) + "_" + std::to_string(time(nullptr));
-}
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host
-	   << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host
-	   << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username
-	   << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=" << native_client_sslmode();
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
-
-static bool setNativeMode(PGconn* admin, bool on) {
-	std::string v = on ? "true" : "false";
-	return execAdmin(admin, "SET pgsql-use_native_backend_protocol='" + v + "'") &&
-	       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };
@@ -128,16 +92,16 @@ static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
 
 static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>& saved) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		std::string ins = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
 			+ std::to_string(hg) + ",'" + r.hostname + "'," + r.port + ","
 			+ (r.max_connections.empty() ? std::string("1000") : r.max_connections)
 			+ "," + std::to_string(native_backend_use_ssl()) + ",'" + r.comment + "')";
-		if (!execAdmin(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
@@ -317,10 +281,10 @@ static CaseResult run_case(PGconn* admin, const TxnCase& tc,
 	nt_tc.verify = substitute_table(tc.verify, tbl_n);
 
 	// ---- libpq oracle ----
-	if (!setNativeMode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, false) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set libpq mode failed"};
 	}
-	PGConnPtr lp = open_client_conn();
+	PGConnPtr lp = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode()));
 	if (!lp || PQstatus(lp.get()) != CONNECTION_OK) {
 		return {false, false, "libpq client conn failed"};
 	}
@@ -332,11 +296,11 @@ static CaseResult run_case(PGconn* admin, const TxnCase& tc,
 	int lp_count = lp_tc.verify.empty() ? 0 : run_count_query(lp.get(), lp_tc.verify);
 
 	// ---- native candidate ----
-	if (!setNativeMode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
+	if (!pg_set_native_mode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved)) {
 		return {false, false, "admin: set native mode failed"};
 	}
 	drainLogToNow();
-	PGConnPtr nt = open_client_conn();
+	PGConnPtr nt = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode()));
 	if (!nt || PQstatus(nt.get()) != CONNECTION_OK) {
 		return {false, false, "native client conn failed"};
 	}
@@ -388,7 +352,7 @@ static CaseResult run_case(PGconn* admin, const TxnCase& tc,
 		detail = ss.str();
 	}
 	// Restore to libpq for the next case.
-	setNativeMode(admin, false);
+	pg_set_native_mode(admin, false);
 	flushBackendPool(admin, BACKEND_HG, saved);
 	return {result_match, fell_back, detail};
 }
@@ -542,7 +506,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		return exit_status();
 	}
 
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connect failed: %s",
 		         admin ? PQerrorMessage(admin.get()) : "null conn");
@@ -560,8 +524,8 @@ int main(int /*argc*/, char** /*argv*/) {
 	for (size_t transport = 0; transport < NATIVE_TRANSPORT_COUNT; transport++) {
 		native_transport_select(transport);
 		ok_native_transport(admin.get(), BACKEND_HG,
-			[&] { return setNativeMode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved); },
-			[] { return open_client_conn(); }, /*check_client*/ true);
+			[&] { return pg_set_native_mode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved); },
+			[] { return pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode())); }, /*check_client*/ true);
 
 		CoverageRecorder cov;
 		for (const auto& raw : cases) {
@@ -580,7 +544,7 @@ int main(int /*argc*/, char** /*argv*/) {
 	}
 
 	native_transport_select(0);
-	setNativeMode(admin.get(), false);
+	pg_set_native_mode(admin.get(), false);
 	flushBackendPool(admin.get(), BACKEND_HG, saved);
 	return exit_status();
 }

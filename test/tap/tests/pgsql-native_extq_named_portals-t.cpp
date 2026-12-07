@@ -27,27 +27,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int HG = 0;
 static std::string tag;   // per run, so every run starts from statement texts no backend has seen
 
-static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool exec(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	const bool good = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return good;
-}
 static long execLong(PGconn* c, const std::string& q) {
 	PGresult* r = PQexec(c, q.c_str());
 	long v = -1;
@@ -60,16 +46,16 @@ static long execLong(PGconn* c, const std::string& q) {
 // connection that holds none of the statements prepared so far.
 static void resetPool(PGconn* admin) {
 	const std::string hg = std::to_string(HG);
-	if (!exec(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not take hostgroup %s down", hg.c_str());
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	while (std::chrono::steady_clock::now() < deadline) {
 		if (execLong(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg) == 0) break;
 		usleep(100000);
 	}
-	if (!exec(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
 	usleep(200000);
 }
@@ -157,9 +143,9 @@ int main(int, char**) {
 	plan(54);
 	tag = std::to_string(getpid()) + "_" + std::to_string(time(nullptr) % 100000);
 
-	PGConnPtr admin = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
-	if (!exec(admin.get(), "SET pgsql-use_native_backend_protocol='true'") || !exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"))
+	if (!pg_exec_ok(admin.get(), "SET pgsql-use_native_backend_protocol='true'") || !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"))
 		BAIL_OUT("could not turn the native protocol on");
 	resetPool(admin.get());   // pooled libpq connections would not take named portals
 
@@ -361,9 +347,9 @@ int main(int, char**) {
 	// it and the error reach the client; the connection holding the unfinished unit is dropped, and
 	// the portal with it. ProxySQL only: PostgreSQL has no rules.
 	{
-		exec(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, error_msg, apply) VALUES "
+		pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, error_msg, apply) VALUES "
 			"(7801, 1, 'refused_" + tag + "', 'refused by rule', 1)");
-		exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 		const std::string got = run([&](PgConnection& c) {
 			c.prepareStatement("s", "SELECT 7 AS n16_" + tag, false);
 			c.bindStatement("s", "p1", {}, {}, false);
@@ -374,8 +360,8 @@ int main(int, char**) {
 			c.sendSync();
 			return out + " | " + replies(c);
 		}, true);
-		exec(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=7801");
-		exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=7801");
+		pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 		ok(got == "1 2 E(42501) Z(I) | E(34000) Z(I)",
 		   "N16 a rule refuses a statement after a named Bind: error, then the portal is gone [%s]", got.c_str());
 	}

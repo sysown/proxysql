@@ -48,36 +48,22 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
-static PGConnPtr adminConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool execAdmin(PGconn* a, const std::string& q) {
-	PGresult* r = PQexec(a, q.c_str());
-	bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("admin query failed: %s -- %s", q.c_str(), PQerrorMessage(a));
-	PQclear(r);
-	return okk;
-}
 static void setVerifier(PGconn* a, const char* user, const std::string& verifier) {
-	execAdmin(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	execAdmin(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
+	pg_exec_ok(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
+	pg_exec_ok(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
 	           + user + "','" + verifier + "',1,0)");
-	execAdmin(a, "LOAD PGSQL USERS TO RUNTIME");
+	pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME");
 }
 
 int main(int, char**) {
 	plan(3);
 	if (cl.getEnv()) return exit_status();
 
-	auto admin = adminConn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
 
 	const char* USER = "reload_user";
@@ -204,8 +190,8 @@ int main(int, char**) {
 	   "after the mid-handshake episode ProxySQL is healthy: a fresh login with the current verifier B succeeds");
 
 	// --- restore ---
-	execAdmin(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + USER + "'");
-	execAdmin(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+	pg_exec_ok(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + USER + "'");
+	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	PQfreemem(vA);
 	PQfreemem(vB);
 	return exit_status();

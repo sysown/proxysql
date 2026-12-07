@@ -26,13 +26,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "json.hpp"
 
 using nlohmann::json;
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // Connect to the ProxySQL PgSQL frontend, optionally passing client `options`.
 static PGConnPtr connect_backend(const std::string& options) {
@@ -50,17 +49,6 @@ static PGConnPtr connect_backend(const std::string& options) {
 		return PGConnPtr(nullptr, &PQfinish);
 	}
 	return PGConnPtr(conn, &PQfinish);
-}
-
-static bool exec_ok(PGconn* conn, const char* q) {
-	PGresult* res = PQexec(conn, q);
-	ExecStatusType st = PQresultStatus(res);
-	bool ok_st = (st == PGRES_TUPLES_OK || st == PGRES_COMMAND_OK);
-	if (!ok_st) {
-		diag("Query '%s' failed: %s", q, PQerrorMessage(conn));
-	}
-	PQclear(res);
-	return ok_st;
 }
 
 // Run PROXYSQL INTERNAL SESSION and parse the JSON it returns into `out`.
@@ -150,8 +138,8 @@ int main(int, char**) {
 		// pooled connection whose options another session populated.
 		// PROXYSQL INTERNAL SESSION reports backends attached to this session
 		// (PgSQL_Session::mybes), not the global connection pool.
-		if (!exec_ok(conn.get(), "BEGIN") ||
-			!exec_ok(conn.get(), "/* create_new_connection=1 */ SELECT 1")) {
+		if (!pg_exec_ok(conn.get(), "BEGIN") ||
+			!pg_exec_ok(conn.get(), "/* create_new_connection=1 */ SELECT 1")) {
 			BAIL_OUT("tracked-only: setup queries failed in file %s, line %d", __FILE__, __LINE__);
 			return exit_status();
 		}
@@ -165,7 +153,7 @@ int main(int, char**) {
 		check_well_formed(opts, "tracked-only");
 		ok(opts.find("-c DateStyle=") != std::string::npos,
 			"tracked-only: a tracked variable (DateStyle) is forwarded");
-		exec_ok(conn.get(), "COMMIT");
+		pg_exec_ok(conn.get(), "COMMIT");
 	}
 
 	// ---------------------------------------------------------------
@@ -183,7 +171,7 @@ int main(int, char**) {
 		// Untracked options set lock_hostgroup + create_new_conn, so ProxySQL
 		// builds a dedicated backend connection (fresh connect_start) and keeps
 		// it attached to this session — exactly the connection we want to read.
-		if (!exec_ok(conn.get(), "SELECT 1")) {
+		if (!pg_exec_ok(conn.get(), "SELECT 1")) {
 			BAIL_OUT("untracked: setup query failed in file %s, line %d", __FILE__, __LINE__);
 			return exit_status();
 		}

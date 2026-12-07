@@ -13,8 +13,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using std::string;
 
 /**
@@ -32,25 +32,6 @@ PGConnPtr create_connection(const std::string& conn_info) {
 		return PGConnPtr(nullptr, &PQfinish);
 	}
 	return PGConnPtr(conn, &PQfinish);
-}
-
-/**
- * @brief Executes a query and expects command-ok or tuples-ok.
- */
-bool exec_ok(PGconn* conn, const std::string& query) {
-	PGresult* res = PQexec(conn, query.c_str());
-	if (res == nullptr) {
-		diag("Query failed (null result): %s", query.c_str());
-		return false;
-	}
-	ExecStatusType status = PQresultStatus(res);
-	bool ok_status = (status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK);
-	if (!ok_status) {
-		diag("Query failed: %s", query.c_str());
-		diag("Error: %s", PQresultErrorMessage(res));
-	}
-	PQclear(res);
-	return ok_status;
 }
 
 /**
@@ -123,13 +104,13 @@ int main() {
 	}
 
 	bool setup_ok = true;
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=1000000");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=1");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "SET admin-stats_pgsql_eventslog_sync_buffer_to_disk=1");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "LOAD ADMIN VARIABLES TO RUNTIME");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO DISK");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "DELETE FROM history_pgsql_query_events");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=1000000");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=1");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "SET admin-stats_pgsql_eventslog_sync_buffer_to_disk=1");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "LOAD ADMIN VARIABLES TO RUNTIME");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO DISK");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "DELETE FROM history_pgsql_query_events");
 	ok(setup_ok, "Configured PGSQL eventslog buffer and auto-dump scheduler");
 	if (!setup_ok) {
 		return exit_status();
@@ -183,11 +164,11 @@ int main() {
 	ok(success_rows_ok && success_rows >= num_queries, "History table includes expected successful rows");
 
 	bool cleanup_ok = true;
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "SET admin-stats_pgsql_eventslog_sync_buffer_to_disk=0");
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=0");
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=0");
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "LOAD ADMIN VARIABLES TO RUNTIME");
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "SET admin-stats_pgsql_eventslog_sync_buffer_to_disk=0");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=0");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=0");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "LOAD ADMIN VARIABLES TO RUNTIME");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	ok(cleanup_ok, "Cleanup completed and auto-dump scheduler disabled");
 
 	return exit_status();

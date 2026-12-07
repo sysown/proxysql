@@ -40,6 +40,7 @@
 #include "tap.h"
 #include "command_line.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "mcp_client.h"
 
 using json = nlohmann::json;
@@ -85,7 +86,6 @@ static constexpr int k_min_cap_churn_interval_ms = 50;
 static constexpr int k_default_cap_churn_interval_ms = 700;
 
 using MYSQLConnPtr = std::unique_ptr<MYSQL, decltype(&mysql_close)>;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 /**
  * @brief Aggregated counters for a protocol workload generator.

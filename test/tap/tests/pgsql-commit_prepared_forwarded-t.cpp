@@ -44,8 +44,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const char* SQLSTATE_UNDEFINED_OBJECT = "42704";
@@ -102,15 +102,6 @@ static void expect_command_ok(PGconn* conn, const char* query) {
 	PQclear(res);
 }
 
-static bool exec_ok(PGconn* conn, const char* query) {
-	PGresult* res = PQexec(conn, query);
-	const ExecStatusType st = PQresultStatus(res);
-	const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("'%s' failed: %s", query, PQresultErrorMessage(res));
-	PQclear(res);
-	return good;
-}
-
 static std::string scalar(PGconn* conn, const char* query) {
 	PGresult* res = PQexec(conn, query);
 	std::string v;
@@ -138,16 +129,16 @@ static void test_two_phase_commit_round_trip(PGconn* conn) {
 	PGresult* res = PQexec(conn, q);
 	PQclear(res);
 
-	bool setup = exec_ok(conn, "DROP TABLE IF EXISTS commit_prepared_forwarded_tbl") &&
-		exec_ok(conn, "CREATE TABLE commit_prepared_forwarded_tbl (id int)") &&
-		exec_ok(conn, "BEGIN") &&
-		exec_ok(conn, "INSERT INTO commit_prepared_forwarded_tbl VALUES (1)");
+	bool setup = pg_exec_ok(conn, "DROP TABLE IF EXISTS commit_prepared_forwarded_tbl") &&
+		pg_exec_ok(conn, "CREATE TABLE commit_prepared_forwarded_tbl (id int)") &&
+		pg_exec_ok(conn, "BEGIN") &&
+		pg_exec_ok(conn, "INSERT INTO commit_prepared_forwarded_tbl VALUES (1)");
 	snprintf(q, sizeof(q), "PREPARE TRANSACTION '%s'", gid);
-	setup = setup && exec_ok(conn, q);
+	setup = setup && pg_exec_ok(conn, q);
 	ok(setup, "two-phase commit: table created and transaction prepared");
 	if (!setup) {
 		skip(2, "two-phase commit setup failed");
-		exec_ok(conn, "ROLLBACK");
+		pg_exec_ok(conn, "ROLLBACK");
 		return;
 	}
 
@@ -168,7 +159,7 @@ static void test_two_phase_commit_round_trip(PGconn* conn) {
 		"two-phase commit applied on the server: rows/prepared = '%s' (expected '1/0')",
 		counts.c_str());
 
-	exec_ok(conn, "DROP TABLE IF EXISTS commit_prepared_forwarded_tbl");
+	pg_exec_ok(conn, "DROP TABLE IF EXISTS commit_prepared_forwarded_tbl");
 }
 
 int main(int argc, char** argv) {

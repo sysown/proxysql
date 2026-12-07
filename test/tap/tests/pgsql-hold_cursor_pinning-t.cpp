@@ -29,17 +29,10 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
 
 static PGConnPtr open_client_conn() {
 	std::stringstream ss;
@@ -49,24 +42,6 @@ static PGConnPtr open_client_conn() {
 	PGConnPtr c(PQconnectdb(ss.str().c_str()), &PQfinish);
 	if (PQstatus(c.get()) != CONNECTION_OK) diag("client connect failed: %s", PQerrorMessage(c.get()));
 	return c;
-}
-
-static bool execSQL(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(res);
-	return good;
-}
-
-static std::string scalar(PGconn* c, const std::string& q) {
-	std::string out;
-	PGresult* res = PQexec(c, q.c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		out = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return out;
 }
 
 // First column of every row, comma separated; "<error>" when the statement fails.
@@ -91,11 +66,6 @@ static bool execParams(PGconn* c, const char* sql, const char* param) {
 	if (!good) diag("failed: %s -- %s", sql, PQerrorMessage(c));
 	PQclear(res);
 	return good;
-}
-
-static bool setVar(PGconn* admin, const std::string& name, const std::string& value) {
-	return execSQL(admin, "SET " + name + "='" + value + "'") &&
-	       execSQL(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 struct ServerRow { std::string hostname, port, max_connections, use_ssl, comment; };
@@ -127,7 +97,7 @@ static uint64_t now_ms() {
 }
 
 static long poolSum(PGconn* admin, const char* col) {
-	const std::string v = scalar(admin, std::string("SELECT SUM(") + col + ") FROM stats_pgsql_connection_pool");
+	const std::string v = pg_scalar(admin, std::string("SELECT SUM(") + col + ") FROM stats_pgsql_connection_pool");
 	return v.empty() ? -1 : atol(v.c_str());
 }
 
@@ -155,15 +125,15 @@ static bool flushBackendPool(PGconn* admin, const std::vector<ServerRow>& saved)
 		diag("pool flush: %ld connections still in use", held);
 		return false;
 	}
-	if (!execSQL(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG))) return false;
-	if (!execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		const std::string mc = r.max_connections.empty() ? std::string("1000") : r.max_connections;
-		if (!execSQL(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
+		if (!pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
 			+ std::to_string(BACKEND_HG) + ",'" + r.hostname + "'," + r.port + "," + mc + "," + r.use_ssl
 			+ ",'" + r.comment + "')")) return false;
 	}
-	if (!execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(300000);
 	const long left = poolSum(admin, "ConnUsed") + poolSum(admin, "ConnFree");
 	if (left != 0) diag("pool flush: %ld connections left in the pool", left);
@@ -171,7 +141,7 @@ static bool flushBackendPool(PGconn* admin, const std::vector<ServerRow>& saved)
 }
 
 static int backendPid(PGconn* c) {
-	const std::string v = scalar(c, "SELECT pid FROM pg_stat_activity WHERE pid = pg_backend_pid()");
+	const std::string v = pg_scalar(c, "SELECT pid FROM pg_stat_activity WHERE pid = pg_backend_pid()");
 	return v.empty() ? -1 : atoi(v.c_str());
 }
 
@@ -186,21 +156,19 @@ static const char* SERIES = "SELECT g FROM generate_series(1,6) g";
 // waited for: a marker comment shows up in the digest once it digests with comments kept.
 static bool withKeptComments(PGconn* c, const std::function<bool()>& fn) {
 	const char* var = "pgsql-query_digests_keep_comment";
-	const std::string prev = scalar(g_admin,
-		std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + var + "'");
+	const std::string prev = pg_scalar(g_admin, std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + var + "'");
 	const std::string marker = "hold_kc_" + g_mode + "_" + std::to_string(getpid());
-	const bool set = setVar(g_admin, var, "true");
+	const bool set = pg_set_admin_var(g_admin, var, "true");
 	bool kept = false;
 	for (int i = 0; set && kept == false && i < 50; i++) {
-		scalar(c, "SELECT /*" + marker + "*/ 1");
-		const std::string n = scalar(g_admin,
-			"SELECT COUNT(*) FROM stats_pgsql_query_digest WHERE digest_text LIKE '%" + marker + "%'");
+		pg_scalar(c, "SELECT /*" + marker + "*/ 1");
+		const std::string n = pg_scalar(g_admin, "SELECT COUNT(*) FROM stats_pgsql_query_digest WHERE digest_text LIKE '%" + marker + "%'");
 		kept = !n.empty() && n != "0";
 		if (!kept) usleep(100000);
 	}
 	if (!kept) diag("digests never kept the marker comment");
 	const bool good = kept && fn();
-	setVar(g_admin, var, prev.empty() ? "false" : prev);
+	pg_set_admin_var(g_admin, var, prev.empty() ? "false" : prev);
 	return good;
 }
 
@@ -214,41 +182,41 @@ static const std::vector<Spelling> spellings() {
 	const std::string series = SERIES;
 	return {
 		{ "BEGIN / DECLARE / COMMIT", [=](PGconn* c) {
-			return execSQL(c, "BEGIN") && execSQL(c, "DECLARE c1 CURSOR WITH HOLD FOR " + series) && execSQL(c, "COMMIT");
+			return pg_exec_ok(c, "BEGIN") && pg_exec_ok(c, "DECLARE c1 CURSOR WITH HOLD FOR " + series) && pg_exec_ok(c, "COMMIT");
 		}, "FETCH 2 FROM c1" },
 		{ "one multi-statement query", [=](PGconn* c) {
-			return execSQL(c, "BEGIN; DECLARE c2 CURSOR WITH HOLD FOR " + series + "; COMMIT");
+			return pg_exec_ok(c, "BEGIN; DECLARE c2 CURSOR WITH HOLD FOR " + series + "; COMMIT");
 		}, "FETCH 2 FROM c2" },
 		{ "lowercase, newlines and tabs", [=](PGconn* c) {
-			return execSQL(c, "begin") &&
-			       execSQL(c, "declare c3\n  cursor\n\twith   hold   for select g from generate_series(1,6) g") &&
-			       execSQL(c, "commit");
+			return pg_exec_ok(c, "begin") &&
+			       pg_exec_ok(c, "declare c3\n  cursor\n\twith   hold   for select g from generate_series(1,6) g") &&
+			       pg_exec_ok(c, "commit");
 		}, "FETCH 2 FROM c3" },
 		{ "comment before DECLARE", [=](PGconn* c) {
-			return execSQL(c, "BEGIN") && execSQL(c, "/* app */ DECLARE c4 CURSOR WITH HOLD FOR " + series) && execSQL(c, "COMMIT");
+			return pg_exec_ok(c, "BEGIN") && pg_exec_ok(c, "/* app */ DECLARE c4 CURSOR WITH HOLD FOR " + series) && pg_exec_ok(c, "COMMIT");
 		}, "FETCH 2 FROM c4" },
 		{ "comment before DECLARE, kept in the digest", [=](PGconn* c) {
 			return withKeptComments(c, [&]() {
-				return execSQL(c, "BEGIN") && execSQL(c, "/* app */ DECLARE c11 CURSOR WITH HOLD FOR " + series) &&
-				       execSQL(c, "COMMIT");
+				return pg_exec_ok(c, "BEGIN") && pg_exec_ok(c, "/* app */ DECLARE c11 CURSOR WITH HOLD FOR " + series) &&
+				       pg_exec_ok(c, "COMMIT");
 			});
 		}, "FETCH 2 FROM c11" },
 		{ "INSENSITIVE SCROLL options", [=](PGconn* c) {
-			return execSQL(c, "BEGIN") && execSQL(c, "DECLARE c5 INSENSITIVE SCROLL CURSOR WITH HOLD FOR " + series) && execSQL(c, "COMMIT");
+			return pg_exec_ok(c, "BEGIN") && pg_exec_ok(c, "DECLARE c5 INSENSITIVE SCROLL CURSOR WITH HOLD FOR " + series) && pg_exec_ok(c, "COMMIT");
 		}, "FETCH 2 FROM c5" },
 		{ "quoted cursor name", [=](PGconn* c) {
-			return execSQL(c, "BEGIN") && execSQL(c, "DECLARE \"Hold Cursor\" CURSOR WITH HOLD FOR " + series) && execSQL(c, "COMMIT");
+			return pg_exec_ok(c, "BEGIN") && pg_exec_ok(c, "DECLARE \"Hold Cursor\" CURSOR WITH HOLD FOR " + series) && pg_exec_ok(c, "COMMIT");
 		}, "FETCH 2 FROM \"Hold Cursor\"" },
 		{ "outside any transaction", [=](PGconn* c) {
-			return execSQL(c, "DECLARE c7 CURSOR WITH HOLD FOR " + series);
+			return pg_exec_ok(c, "DECLARE c7 CURSOR WITH HOLD FOR " + series);
 		}, "FETCH 2 FROM c7" },
 		{ "extended protocol, inside BEGIN", [=](PGconn* c) {
-			return execSQL(c, "BEGIN") &&
+			return pg_exec_ok(c, "BEGIN") &&
 			       execParams(c, "DECLARE c8 CURSOR WITH HOLD FOR SELECT g FROM generate_series(1,$1::int) g", "6") &&
-			       execSQL(c, "COMMIT");
+			       pg_exec_ok(c, "COMMIT");
 		}, "FETCH 2 FROM c8" },
 		{ "extended protocol, named statement", [=](PGconn* c) {
-			if (!execSQL(c, "BEGIN")) return false;
+			if (!pg_exec_ok(c, "BEGIN")) return false;
 			PGresult* res = PQprepare(c, "dh", "DECLARE c9 CURSOR WITH HOLD FOR SELECT g FROM generate_series(1,$1::int) g", 1, nullptr);
 			bool good = PQresultStatus(res) == PGRES_COMMAND_OK;
 			PQclear(res);
@@ -257,7 +225,7 @@ static const std::vector<Spelling> spellings() {
 			good = good && PQresultStatus(res) == PGRES_COMMAND_OK;
 			if (!good) diag("prepared DECLARE failed: %s", PQerrorMessage(c));
 			PQclear(res);
-			return good && execSQL(c, "COMMIT");
+			return good && pg_exec_ok(c, "COMMIT");
 		}, "FETCH 2 FROM c9" },
 		{ "extended protocol, outside any transaction", [=](PGconn* c) {
 			return execParams(c, "DECLARE c10 CURSOR WITH HOLD FOR SELECT g FROM generate_series(1,$1::int) g", "6");
@@ -326,9 +294,9 @@ static void scenario_released_by(const char* stmt) {
 		return;
 	}
 	PGConnPtr c = open_client_conn();
-	const bool good = execSQL(c.get(), "BEGIN") &&
-		execSQL(c.get(), std::string("DECLARE r1 CURSOR WITH HOLD FOR ") + SERIES) &&
-		execSQL(c.get(), "COMMIT") && execSQL(c.get(), stmt);
+	const bool good = pg_exec_ok(c.get(), "BEGIN") &&
+		pg_exec_ok(c.get(), std::string("DECLARE r1 CURSOR WITH HOLD FOR ") + SERIES) &&
+		pg_exec_ok(c.get(), "COMMIT") && pg_exec_ok(c.get(), stmt);
 	const long used = waitConnUsed(g_admin, 0, 3000);
 	ok(good && used == 0, "%s: releases the connection (ConnUsed=%ld)", tag.c_str(), used);
 }
@@ -342,10 +310,10 @@ static void scenario_close_one_of_two() {
 		return;
 	}
 	PGConnPtr owner = open_client_conn();
-	const bool good = execSQL(owner.get(), "BEGIN") &&
-		execSQL(owner.get(), std::string("DECLARE k1 CURSOR WITH HOLD FOR ") + SERIES) &&
-		execSQL(owner.get(), std::string("DECLARE k2 CURSOR WITH HOLD FOR ") + SERIES) &&
-		execSQL(owner.get(), "COMMIT") && execSQL(owner.get(), "CLOSE k1");
+	const bool good = pg_exec_ok(owner.get(), "BEGIN") &&
+		pg_exec_ok(owner.get(), std::string("DECLARE k1 CURSOR WITH HOLD FOR ") + SERIES) &&
+		pg_exec_ok(owner.get(), std::string("DECLARE k2 CURSOR WITH HOLD FOR ") + SERIES) &&
+		pg_exec_ok(owner.get(), "COMMIT") && pg_exec_ok(owner.get(), "CLOSE k1");
 	long used = waitConnUsed(g_admin, 0, 500);
 	ok(good && used == 1, "%s: the connection stays held while k2 is open (ConnUsed=%ld)", tag.c_str(), used);
 
@@ -354,7 +322,7 @@ static void scenario_close_one_of_two() {
 	ok(stolen == "<error>", "%s: another client cannot FETCH from k2 (got '%s')", tag.c_str(), stolen.c_str());
 	other.reset();
 
-	execSQL(owner.get(), "CLOSE ALL");
+	pg_exec_ok(owner.get(), "CLOSE ALL");
 	used = waitConnUsed(g_admin, 0, 3000);
 	ok(used == 0, "%s: CLOSE ALL then releases it (ConnUsed=%ld)", tag.c_str(), used);
 }
@@ -370,9 +338,9 @@ static void scenario_owner_disconnects() {
 	int owner_pid = -1;
 	{
 		PGConnPtr owner = open_client_conn();
-		execSQL(owner.get(), "BEGIN");
-		execSQL(owner.get(), std::string("DECLARE d1 CURSOR WITH HOLD FOR ") + SERIES);
-		execSQL(owner.get(), "COMMIT");
+		pg_exec_ok(owner.get(), "BEGIN");
+		pg_exec_ok(owner.get(), std::string("DECLARE d1 CURSOR WITH HOLD FOR ") + SERIES);
+		pg_exec_ok(owner.get(), "COMMIT");
 		owner_pid = backendPid(owner.get());
 	}
 	waitConnUsed(g_admin, 0, 5000);
@@ -385,9 +353,9 @@ static void scenario_owner_disconnects() {
 	   "%s: the next client is handed the same backend (pid %d -> %d)", tag.c_str(), owner_pid, next_pid);
 	const std::string stolen = rows_csv(next.get(), "FETCH 2 FROM d1");
 	ok(stolen == "<error>", "%s: and cannot FETCH from the owner's cursor (got '%s')", tag.c_str(), stolen.c_str());
-	const bool redeclared = execSQL(next.get(), "BEGIN") &&
-		execSQL(next.get(), std::string("DECLARE d1 CURSOR WITH HOLD FOR ") + SERIES) &&
-		execSQL(next.get(), "COMMIT") && execSQL(next.get(), "CLOSE ALL");
+	const bool redeclared = pg_exec_ok(next.get(), "BEGIN") &&
+		pg_exec_ok(next.get(), std::string("DECLARE d1 CURSOR WITH HOLD FOR ") + SERIES) &&
+		pg_exec_ok(next.get(), "COMMIT") && pg_exec_ok(next.get(), "CLOSE ALL");
 	ok(redeclared, "%s: and can declare a cursor of the same name", tag.c_str());
 }
 
@@ -400,12 +368,12 @@ static void scenario_same_name() {
 	}
 	PGConnPtr a = open_client_conn();
 	PGConnPtr b = open_client_conn();
-	execSQL(a.get(), "BEGIN");
-	execSQL(a.get(), "DECLARE s CURSOR WITH HOLD FOR SELECT 'a-' || g FROM generate_series(1,6) g");
-	execSQL(a.get(), "COMMIT");
-	const bool b_declared = execSQL(b.get(), "BEGIN") &&
-		execSQL(b.get(), "DECLARE s CURSOR WITH HOLD FOR SELECT 'b-' || g FROM generate_series(1,6) g") &&
-		execSQL(b.get(), "COMMIT");
+	pg_exec_ok(a.get(), "BEGIN");
+	pg_exec_ok(a.get(), "DECLARE s CURSOR WITH HOLD FOR SELECT 'a-' || g FROM generate_series(1,6) g");
+	pg_exec_ok(a.get(), "COMMIT");
+	const bool b_declared = pg_exec_ok(b.get(), "BEGIN") &&
+		pg_exec_ok(b.get(), "DECLARE s CURSOR WITH HOLD FOR SELECT 'b-' || g FROM generate_series(1,6) g") &&
+		pg_exec_ok(b.get(), "COMMIT");
 	ok(b_declared, "%s: the second client declares its cursor without a name clash", tag.c_str());
 	const std::string ra = rows_csv(a.get(), "FETCH 2 FROM s");
 	const std::string rb = rows_csv(b.get(), "FETCH 2 FROM s");
@@ -420,22 +388,20 @@ int main(int argc, char** argv) {
 	const size_t n_spellings = spellings().size();
 	plan(2 * (4 * n_spellings + 3 + 3 + 3 + 3 + 3));
 
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connect failed: %s", PQerrorMessage(admin.get()));
 		return exit_status();
 	}
 	g_admin = admin.get();
 	g_servers = readServers(g_admin, BACKEND_HG);
-	const std::string orig_native = scalar(g_admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	const std::string orig_multiplexing = scalar(g_admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-multiplexing'");
-	setVar(g_admin, "pgsql-multiplexing", "true");
+	const std::string orig_native = pg_scalar(g_admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	const std::string orig_multiplexing = pg_scalar(g_admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-multiplexing'");
+	pg_set_admin_var(g_admin, "pgsql-multiplexing", "true");
 
 	for (const char* native : { "true", "false" }) {
 		g_mode = std::string(native) == "true" ? "native" : "libpq";
-		setVar(g_admin, "pgsql-use_native_backend_protocol", native);
+		pg_set_admin_var(g_admin, "pgsql-use_native_backend_protocol", native);
 
 		for (const auto& s : spellings()) scenario_spelling(s);
 
@@ -453,8 +419,8 @@ int main(int argc, char** argv) {
 		scenario_same_name();
 	}
 
-	if (!orig_native.empty()) setVar(g_admin, "pgsql-use_native_backend_protocol", orig_native);
-	if (!orig_multiplexing.empty()) setVar(g_admin, "pgsql-multiplexing", orig_multiplexing);
+	if (!orig_native.empty()) pg_set_admin_var(g_admin, "pgsql-use_native_backend_protocol", orig_native);
+	if (!orig_multiplexing.empty()) pg_set_admin_var(g_admin, "pgsql-multiplexing", orig_multiplexing);
 	flushBackendPool(g_admin, g_servers);
 	return exit_status();
 }

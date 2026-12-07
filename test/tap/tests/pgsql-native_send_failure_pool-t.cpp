@@ -48,10 +48,10 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 #include "pgsql_mock_backend.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int   MOCK_HG   = 49;
@@ -59,36 +59,12 @@ static const char* MOCK_USER = "sendfailpool";
 static const char* MOCK_PASS = "sendfailpool";
 static const size_t BIG_LEN  = 8 * 1024 * 1024;
 
-static void silenceNotices(void*, const char*) {}
-
-static PGConnPtr openConn(const char* h, int p, const char* u, const char* pw, const char* db) {
-    std::stringstream ss;
-    ss << "host=" << h << " port=" << p << " user=" << u << " password=" << pw;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=disable connect_timeout=10";
-    PGConnPtr c(PQconnectdb(ss.str().c_str()), &PQfinish);
-    if (c) PQsetNoticeProcessor(c.get(), &silenceNotices, nullptr);
-    return c;
-}
-
-static PGConnPtr openClient()     { return openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, cl.pgsql_username); }
-static PGConnPtr openMockClient() { return openConn(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS, MOCK_USER); }
-static PGConnPtr openAdmin()      { return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, ""); }
-static PGConnPtr openBackend()    { return openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username, cl.pgsql_server_password, cl.pgsql_username); }
-
 static bool connected(const PGConnPtr& c) { return c && PQstatus(c.get()) == CONNECTION_OK; }
 
 static std::string sqlQuote(const char* s) {
     std::string out = "'";
     for (const char* p = s; p && *p; p++) { if (*p == '\'') out += '\''; out += *p; }
     return out + "'";
-}
-
-static bool execOk(PGconn* c, const std::string& q) {
-    PGresult* r = PQexec(c, q.c_str());
-    const ExecStatusType st = PQresultStatus(r);
-    PQclear(r);
-    return st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK;
 }
 
 static std::string trimmed(std::string s) {
@@ -109,11 +85,6 @@ static std::string takeScalar(PGresult* r, std::string* err) {
 
 static std::string scalar(PGconn* c, const std::string& q, std::string* err = nullptr) {
     return takeScalar(PQexec(c, q.c_str()), err);
-}
-
-static bool setVar(PGconn* admin, const char* name, const char* value) {
-    return execOk(admin, std::string("SET ") + name + "='" + value + "'")
-        && execOk(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 static int poolStat(PGconn* admin, int hg, const char* expr) {
@@ -138,14 +109,14 @@ static bool flushPool(PGconn* admin, int hg) {
     const std::string h = std::to_string(hg);
     std::string prev = scalar(admin, "SELECT status FROM pgsql_servers WHERE hostgroup_id=" + h + " LIMIT 1");
     if (prev.empty()) prev = "ONLINE";
-    if (!execOk(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + h)
-        || !execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + h)
+        || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (poolStat(admin, hg, "ConnUsed+ConnFree") != 0 && std::chrono::steady_clock::now() < deadline)
         usleep(100000);
     const bool emptied = poolStat(admin, hg, "ConnUsed+ConnFree") == 0;
-    if (!execOk(admin, "UPDATE pgsql_servers SET status='" + prev + "' WHERE hostgroup_id=" + h)
-        || !execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='" + prev + "' WHERE hostgroup_id=" + h)
+        || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     usleep(200000);
     return emptied;
 }
@@ -175,12 +146,12 @@ static void phase1_rst_while_pooled(PGconn* admin) {
     std::string monitor_enabled = scalar(admin,
         "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-monitor_enabled'");
     if (monitor_enabled.empty()) monitor_enabled = "true";
-    if (!setVar(admin, "pgsql-monitor_enabled", "false"))
+    if (!pg_set_admin_var(admin, "pgsql-monitor_enabled", "false"))
         BAIL_OUT("cannot disable the monitor for the mock phase");
     std::string free_pct = scalar(admin,
         "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-free_connections_pct'");
     if (free_pct.empty()) free_pct = "10";
-    if (!setVar(admin, "pgsql-free_connections_pct", "100"))
+    if (!pg_set_admin_var(admin, "pgsql-free_connections_pct", "100"))
         BAIL_OUT("cannot raise pgsql-free_connections_pct for the mock phase");
 
     PgSQL_Mock_Backend mock;
@@ -193,15 +164,13 @@ static void phase1_rst_while_pooled(PGconn* admin) {
     // max_connections=1: once the dead connection is in the pool, every later query
     // either gets it or waits for it. Nothing else can hide a dead pooled connection.
     const bool registered =
-        execOk(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg)
-        && execOk(admin,
-            "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
+        pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg)
+        && pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
             + hg + ",'" + myip + "'," + std::to_string(mock.port()) + ",1,0,'send failure mock')")
-        && execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME")
-        && execOk(admin,
-            "INSERT OR REPLACE INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('"
+        && pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")
+        && pg_exec_ok(admin, "INSERT OR REPLACE INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('"
             + std::string(MOCK_USER) + "','" + MOCK_PASS + "',1," + hg + ")")
-        && execOk(admin, "LOAD PGSQL USERS TO RUNTIME");
+        && pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
     if (!registered) BAIL_OUT("could not register the mock backend and its user");
     flushPool(admin, MOCK_HG);
 
@@ -219,7 +188,7 @@ static void phase1_rst_while_pooled(PGconn* admin) {
     std::string err;
     std::string got;
     {
-        auto c = openMockClient();
+        auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable").connect_timeout(10).no_notices());
         if (connected(c)) got = scalar(c.get(), "SELECT 1", &err);
         else if (c) err = trimmed(PQerrorMessage(c.get()));
     }
@@ -249,7 +218,7 @@ static void phase1_rst_while_pooled(PGconn* admin) {
     int succeeded = 0;
     std::string first_err;
     {
-        auto c = openMockClient();
+        auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable").connect_timeout(10).no_notices());
         if (!connected(c)) BAIL_OUT("mock client connection failed: %s", c ? PQerrorMessage(c.get()) : "null");
         err.clear();
         got = scalar(c.get(), "SELECT 1", &err);
@@ -265,7 +234,7 @@ static void phase1_rst_while_pooled(PGconn* admin) {
     }
     {
         // A fresh session too: the dead connection must not be waiting for it either.
-        auto c = openMockClient();
+        auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable").connect_timeout(10).no_notices());
         err.clear();
         if (connected(c) && scalar(c.get(), "SELECT 1", &err) == "1") succeeded++;
         else diag("phase 1: query from a new session failed: %s", err.c_str());
@@ -276,13 +245,13 @@ static void phase1_rst_while_pooled(PGconn* admin) {
        "phase 1: exactly one replacement connection was opened -- the reset one was destroyed, not pooled (connections=%d, expected 2)",
        conns);
 
-    execOk(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg);
-    execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-    execOk(admin, std::string("DELETE FROM pgsql_users WHERE username='") + MOCK_USER + "'");
-    execOk(admin, "LOAD PGSQL USERS TO RUNTIME");
+    pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg);
+    pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+    pg_exec_ok(admin, std::string("DELETE FROM pgsql_users WHERE username='") + MOCK_USER + "'");
+    pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
     // Later tests sharing this ProxySQL rely on PgSQL monitoring: a failed restore fails here.
-    const bool pct_restored = setVar(admin, "pgsql-free_connections_pct", free_pct.c_str());
-    const bool monitor_restored = setVar(admin, "pgsql-monitor_enabled", monitor_enabled.c_str());
+    const bool pct_restored = pg_set_admin_var(admin, "pgsql-free_connections_pct", free_pct.c_str());
+    const bool monitor_restored = pg_set_admin_var(admin, "pgsql-monitor_enabled", monitor_enabled.c_str());
     ok(pct_restored && monitor_restored,
        "phase 1: pgsql-monitor_enabled='%s' (%s) and pgsql-free_connections_pct='%s' (%s) restored",
        monitor_enabled.c_str(), monitor_restored ? "ok" : "FAILED", free_pct.c_str(), pct_restored ? "ok" : "FAILED");
@@ -300,7 +269,7 @@ static bool poolOneThenKill(PGconn* admin, PGconn* backend, const char* label,
     if (!flushPool(admin, 0)) { diag("%s: could not empty hostgroup 0", label); return false; }
     bool warmed = false;
     {
-        auto c = openClient();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
         if (connected(c)) warmed = warmup(c.get());
     }
     const int parked = poolFreeWithin(admin, 0, 1, 10);
@@ -337,22 +306,22 @@ int main(int, char**) {
     plan(14);
     if (cl.getEnv()) return exit_status();
 
-    auto admin = openAdmin();
+    auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10).no_notices());
     ok(connected(admin), "ADMIN connection created");
     if (!connected(admin)) return exit_status();
     if (!pgsql_native_supported(admin.get())) {
         skip(13, "native backend protocol is unavailable in this tier");
         return exit_status();
     }
-    if (!setVar(admin.get(), "pgsql-use_native_backend_protocol", "true"))
+    if (!pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", "true"))
         BAIL_OUT("cannot enable the native backend protocol");
 
     phase1_rst_while_pooled(admin.get());   // 6
 
-    auto backend = openBackend();
+    auto backend = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
     ok(connected(backend), "direct backend connection created (kills sessions without going through the proxy)");
     if (!connected(backend)) return exit_status();
-    if (!setVar(admin.get(), "pgsql-threshold_query_length", std::to_string(64 * 1024 * 1024).c_str()))
+    if (!pg_set_admin_var(admin.get(), "pgsql-threshold_query_length", std::to_string(64 * 1024 * 1024).c_str()))
         BAIL_OUT("cannot raise pgsql-threshold_query_length");
 
     const std::string big(BIG_LEN, 'x');
@@ -362,7 +331,7 @@ int main(int, char**) {
     const bool p2_ready = poolOneThenKill(admin.get(), backend.get(), "phase 2", warmSimple);
     ok(p2_ready, "phase 2: one native connection pooled and its backend terminated");
     {
-        auto c = openClient();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
         std::string err, got, after;
         if (connected(c)) {
             got = scalar(c.get(), "SELECT length('" + big + "')", &err);
@@ -379,7 +348,7 @@ int main(int, char**) {
     const bool p3_ready = poolOneThenKill(admin.get(), backend.get(), "phase 3", warmPrepared);
     ok(p3_ready, "phase 3: one native connection holding the prepared statement pooled and its backend terminated");
     {
-        auto c = openClient();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
         std::string err, got, after;
         if (connected(c) && prepareStmt(c.get())) {
             got = execStmt(c.get(), big, &err);

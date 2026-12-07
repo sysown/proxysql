@@ -67,9 +67,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_mock_backend.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 // Its own hostgroup and user: a mock that refuses every connection must not be
@@ -78,46 +78,18 @@ static const int MOCK_HG = 48;
 static const char* MOCK_USER = "scram_mech_user";
 static const char* MOCK_PASS = "scram_mech_pw";
 
-static PGConnPtr openConn(const char* host, int port, const char* user,
-                          const char* pass, const char* db, const char* sslmode) {
-    std::stringstream ss;
-    ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=" << sslmode << " connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr createAdminConn() {
-    return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-                    cl.admin_username, cl.admin_password, nullptr, "disable");
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-    PGresult* r = PQexec(admin, q.c_str());
-    const ExecStatusType st = PQresultStatus(r);
-    const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-    PQclear(r);
-    return good;
-}
-
-static bool setVar(PGconn* admin, const std::string& name, const std::string& val) {
-    return execAdmin(admin, "SET " + name + "='" + val + "'") &&
-           execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
-
 // Re-registering the server row drops every pooled connection for the hostgroup.
 // Without it a case could be served from the previous case's connection, so its
 // script would never run and its verdict would describe the wrong exchange.
 static bool resetMockPool(PGconn* admin, const std::string& ip, uint16_t port, int use_ssl) {
     std::stringstream del, ins;
     del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << MOCK_HG;
-    if (!execAdmin(admin, del.str()) || !execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+    if (!pg_exec_ok(admin, del.str()) || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
         return false;
     ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) "
         << "VALUES (" << MOCK_HG << ",'" << ip << "'," << port << ",4," << use_ssl
         << ",'scram mechanism mock')";
-    if (!execAdmin(admin, ins.str()) || !execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+    if (!pg_exec_ok(admin, ins.str()) || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
         return false;
     usleep(150000);
     return true;
@@ -161,7 +133,7 @@ static std::vector<Step> refusalScriptFor(const std::vector<std::string>& mechs)
 }
 
 static bool queryThroughProxy(std::string& err, std::string& answer) {
-    auto c = openConn(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS, "postgres", "disable");
+    auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname("postgres").sslmode("disable").connect_timeout(10));
     if (!c || PQstatus(c.get()) != CONNECTION_OK) {
         err = c ? PQerrorMessage(c.get()) : "null conn";
         return false;
@@ -184,17 +156,17 @@ int main(int, char**) {
 
     if (cl.getEnv()) return exit_status();
 
-    auto adminOwner = createAdminConn();
+    auto adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
     if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
 
     // A mock that refuses connections would otherwise be shunned before the
     // refusal rows run, and they would fail as "no backend" instead.
-    if (!setVar(admin, "pgsql-monitor_enabled", "false")) BAIL_OUT("cannot disable the monitor");
-    if (!setVar(admin, "pgsql-shun_on_failures", "10000")) BAIL_OUT("cannot raise shun_on_failures");
-    setVar(admin, "pgsql-connect_timeout_server_max", "5000");
-    if (!setVar(admin, "pgsql-use_native_backend_protocol", "true"))
+    if (!pg_set_admin_var(admin, "pgsql-monitor_enabled", "false")) BAIL_OUT("cannot disable the monitor");
+    if (!pg_set_admin_var(admin, "pgsql-shun_on_failures", "10000")) BAIL_OUT("cannot raise shun_on_failures");
+    pg_set_admin_var(admin, "pgsql-connect_timeout_server_max", "5000");
+    if (!pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "true"))
         BAIL_OUT("cannot enable the native backend protocol");
 
     PgSQL_Mock_Backend mock;
@@ -209,7 +181,7 @@ int main(int, char**) {
         std::stringstream u;
         u << "INSERT OR REPLACE INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('"
           << MOCK_USER << "','" << MOCK_PASS << "',1," << MOCK_HG << ")";
-        if (!execAdmin(admin, u.str()) || !execAdmin(admin, "LOAD PGSQL USERS TO RUNTIME"))
+        if (!pg_exec_ok(admin, u.str()) || !pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME"))
             BAIL_OUT("could not register the mock user");
     }
 
@@ -220,7 +192,7 @@ int main(int, char**) {
     {
         mock.set_script(scriptFor({ "SCRAM-SHA-256" }, false));
         mock.reset_stats();
-        auto c = openConn(myip.c_str(), mock.port(), MOCK_USER, MOCK_PASS, "postgres", "disable");
+        auto c = pg_connect(pg_opts(myip.c_str(), mock.port(), MOCK_USER, MOCK_PASS).dbname("postgres").sslmode("disable").connect_timeout(10));
         const bool connected = (c && PQstatus(c.get()) == CONNECTION_OK);
         ok(connected, "harness: libpq completes plain SCRAM-SHA-256 against the mock (chose '%s')%s%s",
            mock.selected_mechanism().c_str(),
@@ -232,7 +204,7 @@ int main(int, char**) {
         // would be ambiguous between ProxySQL and the fixture.
         mock.set_script(scriptFor({ "SCRAM-SHA-256-PLUS" }, true));
         mock.reset_stats();
-        auto c = openConn(myip.c_str(), mock.port(), MOCK_USER, MOCK_PASS, "postgres", "require");
+        auto c = pg_connect(pg_opts(myip.c_str(), mock.port(), MOCK_USER, MOCK_PASS).dbname("postgres").sslmode("require").connect_timeout(10));
         const bool connected = (c && PQstatus(c.get()) == CONNECTION_OK);
         ok(connected && mock.selected_mechanism() == "SCRAM-SHA-256-PLUS",
            "harness: libpq completes SCRAM-SHA-256-PLUS over TLS against the mock (chose '%s')%s%s",
@@ -296,11 +268,11 @@ int main(int, char**) {
     {
         std::stringstream del;
         del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << MOCK_HG;
-        execAdmin(admin, del.str());
-        execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-        execAdmin(admin, std::string("DELETE FROM pgsql_users WHERE username='") + MOCK_USER + "'");
-        execAdmin(admin, "LOAD PGSQL USERS TO RUNTIME");
-        setVar(admin, "pgsql-monitor_enabled", "true");
+        pg_exec_ok(admin, del.str());
+        pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, std::string("DELETE FROM pgsql_users WHERE username='") + MOCK_USER + "'");
+        pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
+        pg_set_admin_var(admin, "pgsql-monitor_enabled", "true");
     }
     mock.stop();
     return exit_status();

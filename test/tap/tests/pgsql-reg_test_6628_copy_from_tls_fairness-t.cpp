@@ -44,11 +44,11 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using Clock = std::chrono::steady_clock;
 
 static const std::string TBL = "copy_tls_fair_" + std::to_string(getpid());
@@ -72,40 +72,6 @@ static const int PROBE_WAIT_S = STREAM_SECONDS + 5;
 // A session whose client vanished is gone within this.
 static const int GONE_S = 5;
 static const double MAX_IDLE_CPU = 30;
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr open_client_conn(const char* sslmode) {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=" << sslmode;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execSQL(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(res);
-	return good;
-}
-
-static std::string queryOneValue(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	std::string out;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		out = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return out;
-}
 
 // SELECT 1 on a probe, waiting at most PROBE_WAIT_S: PQexec() would wait for as long as ProxySQL does not
 // answer. A probe that timed out still has its query pending, so every later call on it fails at once.
@@ -133,10 +99,10 @@ static long ms_since(Clock::time_point t) {
 // Dropping the servers drops their pooled connections, so the next ones use the protocol set here. The
 // harness loads the config from disk before every test, so the disk copy is the one to put back.
 static bool use_protocol(PGconn* admin, const std::string& native) {
-	const bool good = execSQL(admin, "SET pgsql-use_native_backend_protocol='" + native + "'")
-		&& execSQL(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && execSQL(admin, "DELETE FROM pgsql_servers")
-		&& execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME") && execSQL(admin, "LOAD PGSQL SERVERS FROM DISK")
-		&& execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	const bool good = pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + native + "'")
+		&& pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && pg_exec_ok(admin, "DELETE FROM pgsql_servers")
+		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && pg_exec_ok(admin, "LOAD PGSQL SERVERS FROM DISK")
+		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(300000);
 	return good;
 }
@@ -155,34 +121,34 @@ static std::string sessions_of(PGconn* admin, int fd) {
 	sockaddr_in a {};
 	socklen_t len = sizeof(a);
 	if (getsockname(fd, (sockaddr*)&a, &len) != 0) return "unknown port";
-	return queryOneValue(admin, "SELECT count(*) FROM stats_pgsql_processlist WHERE cli_port=" + std::to_string(ntohs(a.sin_port)));
+	return pg_scalar(admin, "SELECT count(*) FROM stats_pgsql_processlist WHERE cli_port=" + std::to_string(ntohs(a.sin_port)));
 }
 
 // Drops the socket under a TLS client after a complete record, with no close_notify. 3 checks.
 static void vanish_case(const std::string& what, PGconn* admin, PGconn* setup) {
 	// In the middle of a COPY: the backend must be let go of too.
 	std::string pid = "not found";
-	auto c = open_client_conn("require");
+	auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("require"));
 	PGresult* res = PQexec(c.get(), ("COPY " + TBL + " FROM STDIN").c_str());
 	if (PQresultStatus(res) == PGRES_COPY_IN) {
 		for (int i = 0; i < ROWS_PER_FLUSH; i++) PQputCopyData(c.get(), ROW, (int)sizeof(ROW) - 1);
 		PQflush(c.get());
 		usleep(300000);
-		pid = queryOneValue(setup, "SELECT pid FROM pg_stat_activity WHERE query LIKE 'COPY " + TBL + "%' AND state='active' LIMIT 1");
+		pid = pg_scalar(setup, "SELECT pid FROM pg_stat_activity WHERE query LIKE 'COPY " + TBL + "%' AND state='active' LIMIT 1");
 		shutdown(PQsocket(c.get()), SHUT_RDWR);
 	} else {
 		diag("%s: COPY did not start: %s", what.c_str(), PQerrorMessage(c.get()));
 	}
 	PQclear(res);
 	const bool copy_gone = !pid.empty() && pid != "not found" && wait_for([&]() {
-		return queryOneValue(setup, "SELECT count(*) FROM pg_stat_activity WHERE pid=" + pid) == "0"; }, GONE_S);
+		return pg_scalar(setup, "SELECT count(*) FROM pg_stat_activity WHERE pid=" + pid) == "0"; }, GONE_S);
 	c.reset();
 	ok(copy_gone, "%s: a TLS client that vanishes in the middle of a COPY: its backend is let go within %d s"
 		" (backend pid %s)", what.c_str(), GONE_S, pid.c_str());
 
 	// Idle, right after a query.
-	auto i = open_client_conn("require");
-	const bool answered = queryOneValue(i.get(), "SELECT 1") == "1";
+	auto i = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("require"));
+	const bool answered = pg_scalar(i.get(), "SELECT 1") == "1";
 	const int fd = PQsocket(i.get());
 	const std::string before = sessions_of(admin, fd);
 	shutdown(fd, SHUT_RDWR);
@@ -200,15 +166,15 @@ static void vanish_case(const std::string& what, PGconn* admin, PGconn* setup) {
 
 // Streams a COPY over TLS while probe sessions time SELECT 1. 6 checks.
 static void stream_case(const std::string& what, PGconn* setup) {
-	execSQL(setup, "SELECT setval('" + SEQ + "', 1, false)");
-	auto streamer = open_client_conn("require");
+	pg_exec_ok(setup, "SELECT setval('" + SEQ + "', 1, false)");
+	auto streamer = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("require"));
 	if (PQstatus(streamer.get()) != CONNECTION_OK)
 		BAIL_OUT("TLS client connection failed: %s", PQerrorMessage(streamer.get()));
 	ok(PQsslInUse(streamer.get()) == 1, "%s: the streaming connection uses TLS towards ProxySQL", what.c_str());
 
 	std::vector<PGConnPtr> probes;
 	for (int i = 0; i < PROBES; i++) {
-		probes.push_back(open_client_conn("disable"));
+		probes.push_back(pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable")));
 		if (PQstatus(probes.back().get()) != CONNECTION_OK)
 			BAIL_OUT("probe connection failed: %s", PQerrorMessage(probes.back().get()));
 	}
@@ -271,15 +237,14 @@ static void stream_case(const std::string& what, PGconn* setup) {
 		rows_sent, STREAM_SECONDS, end_to_result_ms, probe_queries, max_probe_ms);
 
 	ok(copy_ok, "%s: COPY FROM STDIN over TLS completed", what.c_str());
-	const std::string counted = queryOneValue(setup,
-		"SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM " + SEQ);
+	const std::string counted = pg_scalar(setup, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM " + SEQ);
 	ok(counted == std::to_string(rows_sent), "%s: the backend received every row: sent %lld, counted %s",
 		what.c_str(), rows_sent, counted.c_str());
 	ok(probe_queries > 0 && probe_failures == 0, "%s: probe sessions got an answer to all %d queries (%d failed)",
 		what.c_str(), probe_queries, probe_failures);
 	ok(max_probe_ms < MAX_PROBE_MS, "%s: no probe query waited %ld ms or more during the stream (slowest %ld ms)",
 		what.c_str(), MAX_PROBE_MS, max_probe_ms);
-	ok(queryOneValue(streamer.get(), "SELECT 42") == "42", "%s: the streaming session still works after the COPY", what.c_str());
+	ok(pg_scalar(streamer.get(), "SELECT 42") == "42", "%s: the streaming session still works after the COPY", what.c_str());
 
 }
 
@@ -287,7 +252,7 @@ int main(int argc, char** argv) {
 	if (cl.getEnv())
 		return exit_status();
 
-	auto admin = open_admin_conn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
 		plan(1);
 		ok(false, "ADMIN connection created: %s", PQerrorMessage(admin.get()));
@@ -298,20 +263,19 @@ int main(int argc, char** argv) {
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	// 1 + per protocol: 6 (stream) + 3 (vanish)
 	plan(1 + (int)protocols.size() * 9);
-	const std::string saved_native = queryOneValue(admin.get(),
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	const std::string saved_native = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 
 	// The sink keeps nothing: a trigger counts each row in a sequence and drops it.
-	auto setup = open_client_conn("disable");
+	auto setup = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (PQstatus(setup.get()) != CONNECTION_OK)
 		BAIL_OUT("setup connection failed: %s", PQerrorMessage(setup.get()));
-	const bool setup_ok = execSQL(setup.get(), "DROP TABLE IF EXISTS " + TBL)
-		&& execSQL(setup.get(), "DROP SEQUENCE IF EXISTS " + SEQ)
-		&& execSQL(setup.get(), "CREATE TABLE " + TBL + " (a text, b text, c text)")
-		&& execSQL(setup.get(), "CREATE SEQUENCE " + SEQ)
-		&& execSQL(setup.get(), "CREATE OR REPLACE FUNCTION " + FN + "() RETURNS trigger LANGUAGE plpgsql"
+	const bool setup_ok = pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL)
+		&& pg_exec_ok(setup.get(), "DROP SEQUENCE IF EXISTS " + SEQ)
+		&& pg_exec_ok(setup.get(), "CREATE TABLE " + TBL + " (a text, b text, c text)")
+		&& pg_exec_ok(setup.get(), "CREATE SEQUENCE " + SEQ)
+		&& pg_exec_ok(setup.get(), "CREATE OR REPLACE FUNCTION " + FN + "() RETURNS trigger LANGUAGE plpgsql"
 			" AS 'BEGIN PERFORM nextval(''" + SEQ + "''); RETURN NULL; END'")
-		&& execSQL(setup.get(), "CREATE TRIGGER " + FN + " BEFORE INSERT ON " + TBL
+		&& pg_exec_ok(setup.get(), "CREATE TRIGGER " + FN + " BEFORE INSERT ON " + TBL
 			+ " FOR EACH ROW EXECUTE FUNCTION " + FN + "()");
 	ok(setup_ok, "COPY sink created");
 	if (!setup_ok) BAIL_OUT("could not create the COPY sink");
@@ -324,9 +288,9 @@ int main(int argc, char** argv) {
 	}
 
 	if (native_supported && !saved_native.empty()) use_protocol(admin.get(), saved_native);
-	execSQL(setup.get(), "DROP TABLE IF EXISTS " + TBL);
-	execSQL(setup.get(), "DROP FUNCTION IF EXISTS " + FN + "()");
-	execSQL(setup.get(), "DROP SEQUENCE IF EXISTS " + SEQ);
+	pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL);
+	pg_exec_ok(setup.get(), "DROP FUNCTION IF EXISTS " + FN + "()");
+	pg_exec_ok(setup.get(), "DROP SEQUENCE IF EXISTS " + SEQ);
 
 	return exit_status();
 }

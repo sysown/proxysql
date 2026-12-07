@@ -19,45 +19,12 @@
 #include "noise_utils.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
 
 int test_count = 1;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-using PGResultPtr = std::unique_ptr<PGresult, decltype(&PQclear)>;
-
-enum ConnType {
-	ADMIN,
-	BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-	
-	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-	const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-	std::stringstream ss;
-
-	ss << "host=" << host << " port=" << port;
-	ss << " user=" << username << " password=" << password;
-	ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-	if (options.empty() == false) {
-		ss << " options='" << options << "'";
-	}
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
 	auto fnResultType = [](const char* query) -> int {
@@ -5154,12 +5121,6 @@ void test_empty_query_without_describe_portal() {
 // ===========================================================================
 static const int N_DALLALL_MATRIX_LIBPQ = 36;
 
-static bool eq_ok(PGconn* c, const char* q) {
-	PGresult* r = PQexec(c, q);
-	bool good = PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK;
-	PQclear(r);
-	return good;
-}
 static bool eq_val(PGresult* r, const char* v) {
 	return PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1
 	       && std::string(PQgetvalue(r, 0, 0)) == v;
@@ -5171,13 +5132,13 @@ void test_dealloc_all_matrix() {
 
 	// S1: SQL-only (pinned -> forward, statements actually freed).
 	{
-		auto cp = createNewConnection(ConnType::BACKEND); PGconn* c = cp.get();
+		auto cp = pg_create_connection(cl, ConnType::BACKEND); PGconn* c = cp.get();
 		if (!cp || PQstatus(c) != CONNECTION_OK) { fail(5, "S1 conn"); }
 		else {
 			PGresult* r;
 			r = PQexec(c, "PREPARE lq_s1 AS SELECT 1"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S1 PREPARE lq_s1"); PQclear(r);
 			r = PQexec(c, "PREPARE lq_s2 AS SELECT 2"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S1 PREPARE lq_s2"); PQclear(r);
-			(void)eq_ok(c, "DEALLOCATE ALL");
+			(void)pg_exec_ok(c, "DEALLOCATE ALL");
 			r = PQexec(c, "EXECUTE lq_s1"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "S1 EXECUTE lq_s1 freed -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(c, "EXECUTE lq_s2"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "S1 EXECUTE lq_s2 freed -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(c, "PREPARE lq_s1 AS SELECT 1"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S1 re-PREPARE lq_s1 (backend cleared) -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
@@ -5185,13 +5146,13 @@ void test_dealloc_all_matrix() {
 	}
 	// S2: binary-only (not pinned -> local; cached statement reusable, no desync).
 	{
-		auto cp = createNewConnection(ConnType::BACKEND); PGconn* c = cp.get();
+		auto cp = pg_create_connection(cl, ConnType::BACKEND); PGconn* c = cp.get();
 		if (!cp || PQstatus(c) != CONNECTION_OK) { fail(5, "S2 conn"); }
 		else {
 			PGresult* r;
 			r = PQprepare(c, "lq_b1", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S2 binary prepare lq_b1"); PQclear(r);
 			r = PQexecPrepared(c, "lq_b1", 0, nullptr, nullptr, nullptr, 0); ok(eq_val(r, "88"), "S2 EXECUTE lq_b1 = 88"); PQclear(r);
-			(void)eq_ok(c, "DEALLOCATE ALL");
+			(void)pg_exec_ok(c, "DEALLOCATE ALL");
 			r = PQexecPrepared(c, "lq_b1", 0, nullptr, nullptr, nullptr, 0); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "S2 EXECUTE lq_b1 after DEALLOCATE ALL fails -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQprepare(c, "lq_b2", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S2 re-prepare same-hash lq_b2 (no desync)"); PQclear(r);
 			r = PQexecPrepared(c, "lq_b2", 0, nullptr, nullptr, nullptr, 0); ok(eq_val(r, "88"), "S2 EXECUTE lq_b2 = 88"); PQclear(r);
@@ -5199,14 +5160,14 @@ void test_dealloc_all_matrix() {
 	}
 	// S3: mixed (SQL pins; binary lands on it) -> forward + backend_close_all.
 	{
-		auto cp = createNewConnection(ConnType::BACKEND); PGconn* c = cp.get();
+		auto cp = pg_create_connection(cl, ConnType::BACKEND); PGconn* c = cp.get();
 		if (!cp || PQstatus(c) != CONNECTION_OK) { fail(7, "S3 conn"); }
 		else {
 			PGresult* r;
 			r = PQexec(c, "PREPARE lq_sp AS SELECT 5"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S3 SQL PREPARE lq_sp"); PQclear(r);
 			r = PQprepare(c, "lq_bp", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S3 binary prepare lq_bp"); PQclear(r);
 			r = PQexecPrepared(c, "lq_bp", 0, nullptr, nullptr, nullptr, 0); ok(eq_val(r, "88"), "S3 EXECUTE lq_bp = 88"); PQclear(r);
-			(void)eq_ok(c, "DEALLOCATE ALL");
+			(void)pg_exec_ok(c, "DEALLOCATE ALL");
 			r = PQexec(c, "EXECUTE lq_sp"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "S3 EXECUTE lq_sp freed -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(c, "PREPARE lq_sp AS SELECT 5"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S3 re-PREPARE lq_sp (backend cleared) -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQprepare(c, "lq_bp2", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S3 re-prepare same-hash lq_bp2 (no desync after backend_close_all)"); PQclear(r);
@@ -5215,17 +5176,17 @@ void test_dealloc_all_matrix() {
 	}
 	// S4: nothing prepared -> harmless, session usable.
 	{
-		auto cp = createNewConnection(ConnType::BACKEND); PGconn* c = cp.get();
+		auto cp = pg_create_connection(cl, ConnType::BACKEND); PGconn* c = cp.get();
 		if (!cp || PQstatus(c) != CONNECTION_OK) { fail(2, "S4 conn"); }
 		else {
-			ok(eq_ok(c, "DEALLOCATE ALL"), "S4 DEALLOCATE ALL on fresh connection ok");
+			ok(pg_exec_ok(c, "DEALLOCATE ALL"), "S4 DEALLOCATE ALL on fresh connection ok");
 			PGresult* r = PQexec(c, "SELECT 1"); ok(eq_val(r, "1"), "S4 session usable after DEALLOCATE ALL"); PQclear(r);
 		}
 	}
 	// S5: cross-connection isolation -- connB DEALLOCATE ALL must not corrupt connA's X.
 	{
-		auto ap = createNewConnection(ConnType::BACKEND); PGconn* a = ap.get();
-		auto bp = createNewConnection(ConnType::BACKEND); PGconn* b = bp.get();
+		auto ap = pg_create_connection(cl, ConnType::BACKEND); PGconn* a = ap.get();
+		auto bp = pg_create_connection(cl, ConnType::BACKEND); PGconn* b = bp.get();
 		if (!ap || PQstatus(a) != CONNECTION_OK || !bp || PQstatus(b) != CONNECTION_OK) { fail(5, "S5 conn"); }
 		else {
 			PGresult* r;
@@ -5233,20 +5194,20 @@ void test_dealloc_all_matrix() {
 			r = PQexecPrepared(a, "lq_X", 0, nullptr, nullptr, nullptr, 0); ok(eq_val(r, "42"), "S5 connA EXECUTE lq_X = 42"); PQclear(r);
 			r = PQexec(b, "PREPARE lq_spB AS SELECT 1"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S5 connB SQL PREPARE lq_spB (pins)"); PQclear(r);
 			r = PQprepare(b, "lq_X", "SELECT 42", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S5 connB prepare lq_X (same hash)"); PQclear(r);
-			(void)eq_ok(b, "DEALLOCATE ALL");
+			(void)pg_exec_ok(b, "DEALLOCATE ALL");
 			r = PQexecPrepared(a, "lq_X", 0, nullptr, nullptr, nullptr, 0); ok(eq_val(r, "42"), "S5 connA EXECUTE lq_X still = 42 (no corruption) -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 		}
 	}
 	// S6: repeated PREPARE + DEALLOCATE ALL cycles -- clean each time, refcounts stable.
 	{
-		auto cp = createNewConnection(ConnType::BACKEND); PGconn* c = cp.get();
+		auto cp = pg_create_connection(cl, ConnType::BACKEND); PGconn* c = cp.get();
 		if (!cp || PQstatus(c) != CONNECTION_OK) { fail(4, "S6 conn"); }
 		else {
 			for (int i = 1; i <= 3; i++) {
 				PGresult* r = PQexec(c, "PREPARE lq_cyc AS SELECT 1");
 				ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S6 cycle %d PREPARE lq_cyc -> %s", i, PQresStatus(PQresultStatus(r)));
 				PQclear(r);
-				(void)eq_ok(c, "DEALLOCATE ALL");
+				(void)pg_exec_ok(c, "DEALLOCATE ALL");
 			}
 			PGresult* r = PQexec(c, "EXECUTE lq_cyc"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "S6 EXECUTE lq_cyc after last DEALLOCATE ALL fails -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 		}
@@ -5256,17 +5217,17 @@ void test_dealloc_all_matrix() {
 	//     SQL PREPARE and the binary prepare still work after ROLLBACK -- matching
 	//     real PostgreSQL exactly.
 	{
-		auto cp = createNewConnection(ConnType::BACKEND); PGconn* c = cp.get();
+		auto cp = pg_create_connection(cl, ConnType::BACKEND); PGconn* c = cp.get();
 		if (!cp || PQstatus(c) != CONNECTION_OK) { fail(8, "S7 conn"); }
 		else {
 			PGresult* r;
 			r = PQexec(c, "PREPARE lq_sp7 AS SELECT 5"); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S7 SQL PREPARE lq_sp7 (pins)"); PQclear(r);
 			r = PQprepare(c, "lq_bp7", "SELECT 88", 0, nullptr); ok(PQresultStatus(r) == PGRES_COMMAND_OK, "S7 binary prepare lq_bp7"); PQclear(r);
 			r = PQexecPrepared(c, "lq_bp7", 0, nullptr, nullptr, nullptr, 0); ok(eq_val(r, "88"), "S7 EXECUTE lq_bp7 = 88"); PQclear(r);
-			(void)eq_ok(c, "BEGIN");
+			(void)pg_exec_ok(c, "BEGIN");
 			r = PQexec(c, "SELECT 1/0"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "S7 SELECT 1/0 aborts txn -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(c, "DEALLOCATE ALL"); ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "S7 DEALLOCATE ALL rejected in aborted txn -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
-			(void)eq_ok(c, "ROLLBACK");
+			(void)pg_exec_ok(c, "ROLLBACK");
 			r = PQexec(c, "EXECUTE lq_sp7"); ok(eq_val(r, "5"), "S7 SQL lq_sp7 survives (guard kept tracking) -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexecPrepared(c, "lq_bp7", 0, nullptr, nullptr, nullptr, 0); ok(eq_val(r, "88"), "S7 binary lq_bp7 survives (guard kept tracking) -> %s", PQresStatus(PQresultStatus(r))); PQclear(r);
 			r = PQexec(c, "SELECT 99"); ok(eq_val(r, "99"), "S7 session usable after aborted-txn DEALLOCATE ALL"); PQclear(r);
@@ -5294,7 +5255,7 @@ int main(int argc, char** argv) {
 		return exit_status();
 	}
 
-	auto admin_conn = createNewConnection(ConnType::ADMIN, "", false);
+	auto admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
 
 	if (!admin_conn || PQstatus(admin_conn.get()) != CONNECTION_OK) {
 		BAIL_OUT("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);

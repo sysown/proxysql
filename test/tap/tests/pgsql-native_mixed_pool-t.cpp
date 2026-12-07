@@ -32,59 +32,11 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
 static const int OTHER_HG = 1;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-// Straight to PostgreSQL: which backend ran a statement is not something to ask the
-// component under test.
-static PGConnPtr open_backend_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port
-	   << " user=" << cl.pgsql_server_username << " password=" << cl.pgsql_server_password
-	   << " dbname=postgres";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execSQL(PGconn* c, const std::string& q) {
-	PGresult* res = PQexec(c, q.c_str());
-	const ExecStatusType st = PQresultStatus(res);
-	const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(res);
-	return good;
-}
-
-static std::string scalar(PGconn* c, const std::string& q) {
-	std::string out;
-	PGresult* res = PQexec(c, q.c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		out = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return out;
-}
-
-static bool setVar(PGconn* admin, const std::string& name, const std::string& value) {
-	return execSQL(admin, "SET " + name + "='" + value + "'") &&
-	       execSQL(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
 
 struct ServerRow { std::string hostname, port, max_connections, use_ssl, comment; };
 
@@ -113,23 +65,23 @@ static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
 static bool freshPool(PGconn* admin, int hg, const std::vector<ServerRow>& saved,
                       const std::string& max_conns_override = "") {
 	if (saved.empty()) return false;
-	if (!execSQL(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		const std::string mc = max_conns_override.empty()
 			? (r.max_connections.empty() ? std::string("50") : r.max_connections)
 			: max_conns_override;
-		if (!execSQL(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
+		if (!pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
 		                    " VALUES (" + std::to_string(hg) + ",'" + r.hostname + "'," + r.port + ","
 		                    + mc + "," + r.use_ssl + ",'" + r.comment + "')")) return false;
 	}
-	if (!execSQL(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(300000);
 	return true;
 }
 
 static long connUsed(PGconn* admin) {
-	const std::string v = scalar(admin, "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool");
+	const std::string v = pg_scalar(admin, "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool");
 	return v.empty() ? -1 : atol(v.c_str());
 }
 
@@ -142,8 +94,7 @@ static long waitConnUsed(PGconn* admin, long expected, int timeout_ms) {
 
 // The backend that last ran a statement carrying `marker`, straight from PostgreSQL.
 static int backendPidForMarker(PGconn* be, const std::string& marker) {
-	const std::string v = scalar(be,
-	    "SELECT pid FROM pg_stat_activity WHERE backend_type='client backend'"
+	const std::string v = pg_scalar(be, "SELECT pid FROM pg_stat_activity WHERE backend_type='client backend'"
 	    " AND pid <> pg_backend_pid() AND query LIKE '%" + marker + "%' LIMIT 1");
 	return v.empty() ? -1 : atoi(v.c_str());
 }
@@ -164,8 +115,8 @@ static int runAndIdentify(PGconn* be, PGconn* c, const std::string& marker, bool
 // Fill the pool in libpq mode, switch to native without flushing, then work through it.
 // ---------------------------------------------------------------------------
 static void scenario_mixed_pool(PGconn* admin, PGconn* be, const std::vector<ServerRow>& saved) {
-	if (!setVar(admin, "pgsql-multiplexing", "true") ||
-	    !setVar(admin, "pgsql-use_native_backend_protocol", "false") ||
+	if (!pg_set_admin_var(admin, "pgsql-multiplexing", "true") ||
+	    !pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "false") ||
 	    !freshPool(admin, BACKEND_HG, saved, "6")) {
 		for (int i = 0; i < 4; i++) ok(false, "mixed pool setup failed");
 		return;
@@ -176,20 +127,20 @@ static void scenario_mixed_pool(PGconn* admin, PGconn* be, const std::vector<Ser
 	// one connection -- a pool of one, and nothing to mix later.
 	std::set<int> libpq_pids;
 	{
-		PGConnPtr a = open_client_conn();
-		PGConnPtr b = open_client_conn();
+		PGConnPtr a = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+		PGConnPtr b = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		bool oka = false, okb = false;
 		if (a && PQstatus(a.get()) == CONNECTION_OK && b && PQstatus(b.get()) == CONNECTION_OK) {
-			execSQL(a.get(), "BEGIN");
+			pg_exec_ok(a.get(), "BEGIN");
 			const int pa = runAndIdentify(be, a.get(), mark("warm1"), oka);
 			const int pb = runAndIdentify(be, b.get(), mark("warm2"), okb);
-			execSQL(a.get(), "COMMIT");
+			pg_exec_ok(a.get(), "COMMIT");
 			if (pa > 0) libpq_pids.insert(pa);
 			if (pb > 0) libpq_pids.insert(pb);
 		}
 		if (!oka || !okb || libpq_pids.size() != 2) {
 			for (int i = 0; i < 4; i++) ok(false, "could not warm two libpq connections (got %zu pids)", libpq_pids.size());
-			setVar(admin, "pgsql-use_native_backend_protocol", "false");
+			pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "false");
 			return;
 		}
 	}
@@ -197,7 +148,7 @@ static void scenario_mixed_pool(PGconn* admin, PGconn* be, const std::vector<Ser
 	diag("libpq connections parked in the pool: %d and %d", *libpq_pids.begin(), *libpq_pids.rbegin());
 
 	// From here every NEW connection is native, while the two above stay libpq.
-	if (!setVar(admin, "pgsql-use_native_backend_protocol", "true")) {
+	if (!pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "true")) {
 		for (int i = 0; i < 4; i++) ok(false, "could not switch protocol");
 		return;
 	}
@@ -208,18 +159,18 @@ static void scenario_mixed_pool(PGconn* admin, PGconn* be, const std::vector<Ser
 	std::set<int> seen_pids;
 	int good = 0;
 	for (int i = 0; i < 3; i++) {
-		PGConnPtr c = open_client_conn();
+		PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!c || PQstatus(c.get()) != CONNECTION_OK) continue;
 		// Each holds its connection for the duration, so all three are in use together:
 		// two of them find the pooled libpq connections, the third has to open a native one.
-		execSQL(c.get(), "BEGIN");
+		pg_exec_ok(c.get(), "BEGIN");
 		bool q_ok = false;
 		const int pid = runAndIdentify(be, c.get(), mark(("m" + std::to_string(i)).c_str()), q_ok);
 		if (q_ok) good++;
 		if (pid > 0) seen_pids.insert(pid);
 		clients.push_back(std::move(c));
 	}
-	for (auto& c : clients) execSQL(c.get(), "COMMIT");
+	for (auto& c : clients) pg_exec_ok(c.get(), "COMMIT");
 	int reused = 0, fresh = 0;
 	for (int p : seen_pids) (libpq_pids.count(p) ? reused : fresh)++;
 
@@ -230,7 +181,7 @@ static void scenario_mixed_pool(PGconn* admin, PGconn* be, const std::vector<Ser
 
 	// One session, several statements, landing on whichever connection is free: the
 	// results must not depend on which protocol served them.
-	PGConnPtr roamer = open_client_conn();
+	PGConnPtr roamer = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	std::set<int> roamer_pids;
 	int roamer_ok = 0;
 	if (roamer && PQstatus(roamer.get()) == CONNECTION_OK) {
@@ -246,12 +197,12 @@ static void scenario_mixed_pool(PGconn* admin, PGconn* be, const std::vector<Ser
 	// State that lives on a connection must survive being carried across a mixed pool.
 	bool txn_ok = false, stmt_ok = false, err_ok = false;
 	if (roamer && PQstatus(roamer.get()) == CONNECTION_OK) {
-		txn_ok = execSQL(roamer.get(), "BEGIN") &&
-		         execSQL(roamer.get(), "CREATE TEMP TABLE mix_t(i int)") &&
-		         execSQL(roamer.get(), "INSERT INTO mix_t VALUES (7)") &&
-		         (scalar(roamer.get(), "SELECT sum(i) FROM mix_t") == "7") &&
-		         execSQL(roamer.get(), "COMMIT") &&
-		         (scalar(roamer.get(), "SELECT sum(i) FROM mix_t") == "7");
+		txn_ok = pg_exec_ok(roamer.get(), "BEGIN") &&
+		         pg_exec_ok(roamer.get(), "CREATE TEMP TABLE mix_t(i int)") &&
+		         pg_exec_ok(roamer.get(), "INSERT INTO mix_t VALUES (7)") &&
+		         (pg_scalar(roamer.get(), "SELECT sum(i) FROM mix_t") == "7") &&
+		         pg_exec_ok(roamer.get(), "COMMIT") &&
+		         (pg_scalar(roamer.get(), "SELECT sum(i) FROM mix_t") == "7");
 
 		PGresult* pr = PQprepare(roamer.get(), "mix_ps", "SELECT $1::int + 1", 1, NULL);
 		const bool prepared = (PQresultStatus(pr) == PGRES_COMMAND_OK);
@@ -266,7 +217,7 @@ static void scenario_mixed_pool(PGconn* admin, PGconn* be, const std::vector<Ser
 		const char* ss = PQresultErrorField(bad, PG_DIAG_SQLSTATE);
 		err_ok = (PQresultStatus(bad) == PGRES_FATAL_ERROR) && ss && (std::string(ss) == "42P01");
 		PQclear(bad);
-		err_ok = err_ok && (scalar(roamer.get(), "SELECT 1") == "1");
+		err_ok = err_ok && (pg_scalar(roamer.get(), "SELECT 1") == "1");
 	}
 	ok(txn_ok && stmt_ok && err_ok,
 	   "transactions, prepared statements and errors behave across a mixed pool"
@@ -280,8 +231,8 @@ static void scenario_mixed_pool(PGconn* admin, PGconn* be, const std::vector<Ser
 static void scenario_one_of_each_at_once(PGconn* admin, PGconn* be, const std::vector<ServerRow>& saved) {
 	const std::vector<ServerRow> saved_other = readServers(admin, OTHER_HG);
 	if (saved_other.empty() ||
-	    !setVar(admin, "pgsql-multiplexing", "true") ||
-	    !setVar(admin, "pgsql-use_native_backend_protocol", "false") ||
+	    !pg_set_admin_var(admin, "pgsql-multiplexing", "true") ||
+	    !pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "false") ||
 	    !freshPool(admin, BACKEND_HG, saved, "6") ||
 	    !freshPool(admin, OTHER_HG, saved_other, "6")) {
 		ok(false, "one-of-each setup failed");
@@ -292,7 +243,7 @@ static void scenario_one_of_each_at_once(PGconn* admin, PGconn* be, const std::v
 	// hostgroup 0 gets a libpq connection...
 	int libpq_pid = -1;
 	{
-		PGConnPtr warm = open_client_conn();
+		PGConnPtr warm = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		bool q_ok = false;
 		if (warm && PQstatus(warm.get()) == CONNECTION_OK)
 			libpq_pid = runAndIdentify(be, warm.get(), mark("hg0warm"), q_ok);
@@ -300,14 +251,14 @@ static void scenario_one_of_each_at_once(PGconn* admin, PGconn* be, const std::v
 	waitConnUsed(admin, 0, 5000);
 
 	// ...and hostgroup 1 will get native ones, because the switch happens before it is used.
-	setVar(admin, "pgsql-use_native_backend_protocol", "true");
+	pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "true");
 	const std::string marker = mark("hg1");
-	execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8851");
-	execSQL(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,destination_hostgroup,apply)"
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8851");
+	pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,destination_hostgroup,apply)"
 	               " VALUES (8851,1,'AS " + marker + "'," + std::to_string(OTHER_HG) + ",1)");
-	execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 
-	PGConnPtr c = open_client_conn();
+	PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	bool hg0_ok = false, hg1_ok = false;
 	int hg0_pid = -1, hg1_pid = -1;
 	if (c && PQstatus(c.get()) == CONNECTION_OK) {
@@ -317,8 +268,7 @@ static void scenario_one_of_each_at_once(PGconn* admin, PGconn* be, const std::v
 		PQclear(r);
 		hg1_pid = backendPidForMarker(be, marker);
 	}
-	const std::string hg1_used = scalar(admin,
-	    "SELECT SUM(Queries) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(OTHER_HG));
+	const std::string hg1_used = pg_scalar(admin, "SELECT SUM(Queries) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(OTHER_HG));
 	ok(hg0_ok && hg1_ok && hg0_pid > 0 && hg1_pid > 0 && hg0_pid != hg1_pid,
 	   "one session is served by two different backends, one per hostgroup (pids %d and %d)",
 	   hg0_pid, hg1_pid);
@@ -329,8 +279,8 @@ static void scenario_one_of_each_at_once(PGconn* admin, PGconn* be, const std::v
 	   hg1_used.empty() ? "0" : hg1_used.c_str());
 
 	c.reset();
-	execSQL(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8851");
-	execSQL(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8851");
+	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	freshPool(admin, OTHER_HG, saved_other);
 }
 
@@ -338,12 +288,12 @@ int main(int, char**) {
 	plan(4 + 2);
 	if (cl.getEnv()) return exit_status();
 
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connect failed");
 		return exit_status();
 	}
-	PGConnPtr be = open_backend_conn();
+	PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) {
 		BAIL_OUT("direct backend connect failed: %s", PQerrorMessage(be.get()));
 		return exit_status();
@@ -355,7 +305,7 @@ int main(int, char**) {
 	}
 	// The scenarios cap the server at 6 connections. At the default 10%, a worker's idle round
 	// may keep no free connection, and closes the libpq connections parked for the switch.
-	if (!setVar(admin.get(), "pgsql-free_connections_pct", "100")) {
+	if (!pg_set_admin_var(admin.get(), "pgsql-free_connections_pct", "100")) {
 		BAIL_OUT("Could not set pgsql-free_connections_pct");
 		return exit_status();
 	}
@@ -364,8 +314,8 @@ int main(int, char**) {
 	scenario_one_of_each_at_once(admin.get(), be.get(), saved);
 
 	// Leave the proxy the way the group expects to find it.
-	setVar(admin.get(), "pgsql-use_native_backend_protocol", "false");
-	setVar(admin.get(), "pgsql-multiplexing", "true");
+	pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", "false");
+	pg_set_admin_var(admin.get(), "pgsql-multiplexing", "true");
 	freshPool(admin.get(), BACKEND_HG, saved);
 	return exit_status();
 }

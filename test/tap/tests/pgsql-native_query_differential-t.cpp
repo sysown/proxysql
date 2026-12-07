@@ -53,6 +53,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "json.hpp"
 #include "pgsql-native_transport.h"
 
@@ -67,8 +68,6 @@ static std::string make_table_name() {
     return "pgsql_native_qdiff_" + std::string(native_transport_name()) + "_" +
         std::to_string(getpid()) + "_" + std::to_string(time(nullptr));
 }
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 struct QueryResult {
     bool ok = false;
@@ -130,37 +129,6 @@ static QueryResult run_one_query(PGconn* conn, const std::string& q) {
     return r;
 }
 
-// Admin helpers (same pattern as the auth test, copied to keep this file
-// self-contained — the alternative of factoring a shared header would force
-// every legacy-g* test to depend on it, which is a heavier change than this
-// test warrants).
-static PGConnPtr createAdminConn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_admin_host
-       << " port=" << cl.pgsql_admin_port
-       << " user=" << cl.admin_username
-       << " password=" << cl.admin_password;
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& query) {
-    PGresult* res = PQexec(admin, query.c_str());
-    ExecStatusType st = PQresultStatus(res);
-    bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) {
-        diag("Admin query failed: %s -- %s", query.c_str(), PQerrorMessage(admin));
-    }
-    PQclear(res);
-    return good;
-}
-
-static bool setNativeMode(PGconn* admin, bool enabled) {
-    std::string v = enabled ? "true" : "false";
-    bool a = execAdmin(admin, "SET pgsql-use_native_backend_protocol='" + v + "'");
-    bool b = execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-    return a && b;
-}
-
 struct ServerRow {
     std::string hostname;
     std::string port;
@@ -197,17 +165,17 @@ static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>
     }
     std::stringstream del;
     del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << hg;
-    if (!execAdmin(admin, del.str())) return false;
-    if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, del.str())) return false;
+    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     for (const auto& r : saved) {
         std::stringstream ins;
         ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) "
             << "VALUES (" << hg << ",'" << r.hostname << "'," << r.port << ","
             << (r.max_connections.empty() ? std::string("1000") : r.max_connections)
             << "," << native_backend_use_ssl() << ",'" << r.comment << "')";
-        if (!execAdmin(admin, ins.str())) return false;
+        if (!pg_exec_ok(admin, ins.str())) return false;
     }
-    if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     usleep(200000);
     return true;
 }
@@ -475,7 +443,7 @@ int main(int /*argc*/, char** /*argv*/) {
         return exit_status();
     }
 
-    auto admin = createAdminConn();
+    auto admin = pg_connect(pg_admin_opts(cl));
     if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
         BAIL_OUT("Cannot proceed without admin connection: %s",
                  admin ? PQerrorMessage(admin.get()) : "null conn");
@@ -494,7 +462,7 @@ int main(int /*argc*/, char** /*argv*/) {
     for (size_t transport = 0; transport < NATIVE_TRANSPORT_COUNT; transport++) {
         native_transport_select(transport);
         ok_native_transport(admin.get(), BACKEND_HG,
-            [&] { return setNativeMode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved); },
+            [&] { return pg_set_native_mode(admin.get(), true) && flushBackendPool(admin.get(), BACKEND_HG, saved); },
             createClientConn, /*check_client*/ true);
 
         // Build the query corpus. All queries are deterministic; no use of
@@ -536,7 +504,7 @@ int main(int /*argc*/, char** /*argv*/) {
         };
 
         // Phase 1: libpq oracle.
-        if (!setNativeMode(admin.get(), false)) {
+        if (!pg_set_native_mode(admin.get(), false)) {
             BAIL_OUT("Failed to set libpq mode");
             return exit_status();
         }
@@ -555,7 +523,7 @@ int main(int /*argc*/, char** /*argv*/) {
         }
 
         // Phase 2: native path.
-        if (!setNativeMode(admin.get(), true)) {
+        if (!pg_set_native_mode(admin.get(), true)) {
             BAIL_OUT("Failed to set native mode");
             return exit_status();
         }
@@ -620,7 +588,7 @@ int main(int /*argc*/, char** /*argv*/) {
         // run then reads as "libpq is broken too" -- the wrong diagnosis.
         {
             InternalSession oracle;
-            if (setNativeMode(admin.get(), false) &&
+            if (pg_set_native_mode(admin.get(), false) &&
                 flushBackendPool(admin.get(), BACKEND_HG, saved)) {
                 oracle = probe_internal_session();
             } else {
@@ -628,7 +596,7 @@ int main(int /*argc*/, char** /*argv*/) {
             }
 
             InternalSession candidate;
-            if (setNativeMode(admin.get(), true) &&
+            if (pg_set_native_mode(admin.get(), true) &&
                 flushBackendPool(admin.get(), BACKEND_HG, saved)) {
                 candidate = probe_internal_session();
             } else {
@@ -686,7 +654,7 @@ int main(int /*argc*/, char** /*argv*/) {
             ok_pgsql_field_matches(opg, npg, "server_version");
 
             {
-                auto a2 = createAdminConn();
+                auto a2 = pg_connect(pg_admin_opts(cl));
                 bool alive = false;
                 if (a2 && PQstatus(a2.get()) == CONNECTION_OK) {
                     PGresult* r = PQexec(a2.get(), "SELECT 1");
@@ -749,11 +717,11 @@ int main(int /*argc*/, char** /*argv*/) {
                  "ISO, DMY"},
             };
             for (const auto& oc : cases) {
-                setNativeMode(admin.get(), false);
+                pg_set_native_mode(admin.get(), false);
                 flushBackendPool(admin.get(), BACKEND_HG, saved);
                 const std::string lp = options_outcome(oc.options, oc.probe);
 
-                setNativeMode(admin.get(), true);
+                pg_set_native_mode(admin.get(), true);
                 flushBackendPool(admin.get(), BACKEND_HG, saved);
                 const std::string nt = options_outcome(oc.options, oc.probe);
 
@@ -806,7 +774,7 @@ int main(int /*argc*/, char** /*argv*/) {
             for (const auto& vc : cases) {
                 std::string outcome[2];
                 for (int native = 0; native <= 1; native++) {
-                    setNativeMode(admin.get(), native != 0);
+                    pg_set_native_mode(admin.get(), native != 0);
                     flushBackendPool(admin.get(), BACKEND_HG, saved);
 
                     PGConnPtr c = createClientConn();
@@ -855,7 +823,7 @@ int main(int /*argc*/, char** /*argv*/) {
     native_transport_select(0);
 
     // Restore native mode to default (off) and flush the pool.
-    setNativeMode(admin.get(), false);
+    pg_set_native_mode(admin.get(), false);
     flushBackendPool(admin.get(), BACKEND_HG, saved);
 
     return exit_status();

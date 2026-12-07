@@ -30,14 +30,11 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
 int test_count = 1;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType { ADMIN, BACKEND };
 
 // The query returns two columns: a text-preferred column first (mirroring the
 // real-world trigger where a text/varchar column precedes the bytea), and a
@@ -48,26 +45,6 @@ static const char* TEST_QUERY = "SELECT 'header'::text, convert_to('null', 'UTF8
 static const std::vector<uint8_t> NULL_BYTES = { 'n', 'u', 'l', 'l' };
 // Its text/hex representation with the default bytea_output=hex.
 static const std::string NULL_HEX_TEXT = "\\x6e756c6c";
-
-PGConnPtr createNewConnection(ConnType conn_type) {
-	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-	const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port;
-	ss << " user=" << username << " password=" << password;
-	ss << " sslmode=disable";
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
 	for (const auto& query : queries) {
@@ -214,7 +191,7 @@ int main() {
 	if (cl.getEnv())
 		return exit_status();
 
-	auto admin_conn = createNewConnection(ConnType::ADMIN);
+	auto admin_conn = pg_create_connection(cl, ConnType::ADMIN);
 	if (!admin_conn || PQstatus(admin_conn.get()) != CONNECTION_OK) {
 		BAIL_OUT("Error: failed to connect to ProxySQL admin in file %s, line %d", __FILE__, __LINE__);
 		return exit_status();

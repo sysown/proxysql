@@ -114,8 +114,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int HG = 92;                 // dedicated: never disturb other tests' pools
@@ -177,43 +177,18 @@ static std::string jsonField(const std::string& blob, const std::string& key) {
 static const char* PID_QUERY =
     "SELECT pid FROM pg_stat_activity WHERE pid = pg_backend_pid()";
 
-static PGConnPtr openConn(const char* h, int p, const char* u, const char* pw,
-                          const char* db, const char* sslmode) {
-    std::stringstream ss;
-    ss << "host=" << h << " port=" << p << " user=" << u << " password=" << pw;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=" << sslmode << " connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
 // libpq errors arrive multi-line; TAP assertion text is one line per assertion.
 static std::string oneline(std::string e) {
     for (char& ch : e) if (ch == '\n' || ch == '\r') ch = ' ';
     while (!e.empty() && e.back() == ' ') e.pop_back();
     return e;
 }
-static bool execAdmin(PGconn* a, const std::string& q) {
-    PGresult* r = PQexec(a, q.c_str());
-    const ExecStatusType st = PQresultStatus(r);
-    const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(a));
-    PQclear(r);
-    return good;
-}
-static std::string scalar(PGconn* c, const std::string& q) {
-    PGresult* r = PQexec(c, q.c_str());
-    std::string v;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-        v = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return v;
-}
 
 int main(int, char**) {
     plan((int)(NCOMBOS * PLAN_A_PER) + PLAN_B + PLAN_D + PLAN_FINAL);
     if (cl.getEnv()) return exit_status();
 
-    PGConnPtr adminOwner = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-                                    cl.admin_username, cl.admin_password, nullptr, "disable");
+    PGConnPtr adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
     if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
@@ -232,8 +207,8 @@ int main(int, char**) {
     // would defeat the harness for every test that follows.
 
     auto setVar = [&](const char* n, const std::string& v) {
-        return execAdmin(admin, std::string("SET ") + n + "='" + v + "'") &&
-               execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+        return pg_exec_ok(admin, std::string("SET ") + n + "='" + v + "'") &&
+               pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
     };
     // Poll a condition instead of sleeping. Returns false if it never became true
     // within the budget, so the caller can report it rather than silently continue.
@@ -256,27 +231,27 @@ int main(int, char**) {
     auto poolCountHG = [&]() {
         std::stringstream q;
         q << "SELECT count(*) FROM stats_pgsql_free_connections WHERE hostgroup=" << HG;
-        const std::string v = scalar(admin, q.str());
+        const std::string v = pg_scalar(admin, q.str());
         return v.empty() ? -1 : atoi(v.c_str());
     };
     auto hgServerCount = [&]() {
         std::stringstream q;
         q << "SELECT count(*) FROM runtime_pgsql_servers WHERE hostgroup_id=" << HG;
-        const std::string v = scalar(admin, q.str());
+        const std::string v = pg_scalar(admin, q.str());
         return v.empty() ? -1 : atoi(v.c_str());
     };
     auto srvPresent = [&](const std::string& host, int port) {
         std::stringstream q;
         q << "SELECT count(*) FROM runtime_pgsql_servers WHERE hostgroup_id=" << HG
           << " AND hostname='" << host << "' AND port=" << port;
-        const std::string v = scalar(admin, q.str());
+        const std::string v = pg_scalar(admin, q.str());
         return v.empty() ? -1 : atoi(v.c_str());
     };
     auto runtimeUseSslFor = [&](const std::string& host, int port) {
         std::stringstream q;
         q << "SELECT use_ssl FROM runtime_pgsql_servers WHERE hostgroup_id=" << HG
           << " AND hostname='" << host << "' AND port=" << port;
-        const std::string v = scalar(admin, q.str());
+        const std::string v = pg_scalar(admin, q.str());
         return v.empty() ? -1 : atoi(v.c_str());
     };
     // EVERY pooled connection in the hostgroup, as (backend_pid, using_ssl).
@@ -320,7 +295,7 @@ int main(int, char**) {
         // Both waits POLL for the condition rather than sleeping a fixed span: a
         // constant that is comfortable here is not necessarily comfortable on a
         // loaded CI runner, and guessing high just makes every cell slower.
-        execAdmin(admin, d.str()); execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, d.str()); pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         int seen = -1;
         if (!waitUntil([&]{ seen = poolCountHG(); return seen == 0; })) {
             // -1 means the admin query itself failed -- a different problem from
@@ -330,7 +305,7 @@ int main(int, char**) {
                       "may be served by a stale connection", HG, seen);
         }
 
-        execAdmin(admin, i.str()); execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, i.str()); pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         seen = -1;
         if (!waitUntil([&]{ seen = srvPresent(cl.pgsql_server_host, cl.pgsql_server_port); return seen == 1; })) {
             if (seen < 0) diag("could not read runtime_pgsql_servers (admin query failed)");
@@ -356,13 +331,13 @@ int main(int, char**) {
     {
         std::stringstream u;
         u << "UPDATE pgsql_users SET default_hostgroup=" << HG << " WHERE username='" << cl.pgsql_username << "'";
-        if (!execAdmin(admin, u.str()) || !execAdmin(admin, "LOAD PGSQL USERS TO RUNTIME")) {
+        if (!pg_exec_ok(admin, u.str()) || !pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME")) {
             BAIL_OUT("cannot point %s at hostgroup %d", cl.pgsql_username, HG);
         }
     }
 
     auto probeSsl = [&](std::string& pid, const char* client_sslmode) {
-        PGConnPtr c = openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, cl.pgsql_username, client_sslmode);
+        PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(client_sslmode).connect_timeout(10));
         if (!c || PQstatus(c.get()) != CONNECTION_OK) {
             // Report the actual reason. Collapsing every connect failure to a
             // fixed string hides exactly what a failing run needs: auth rejected,
@@ -429,8 +404,7 @@ int main(int, char**) {
             diag("refusing to query pg_stat_ssl with a non-numeric backend pid '%s'", pid.c_str());
             return std::string("");
         }
-        PGConnPtr d = openConn(host.c_str(), port,
-                               cl.pgsql_server_username, cl.pgsql_server_password, "postgres", "disable");
+        PGConnPtr d = pg_connect(pg_opts(host.c_str(), port, cl.pgsql_server_username, cl.pgsql_server_password).dbname("postgres").sslmode("disable").connect_timeout(10));
         if (!d || PQstatus(d.get()) != CONNECTION_OK) {
             // SAY SO when the ORACLE is what failed. This returns "" for the same
             // reason "pid absent from pg_stat_ssl" does, and the callers turn both
@@ -445,7 +419,7 @@ int main(int, char**) {
                  d ? oneline(PQerrorMessage(d.get())).c_str() : "null connection");
             return std::string("");
         }
-        return scalar(d.get(), "SELECT ssl::text FROM pg_stat_ssl WHERE pid=" + pid);
+        return pg_scalar(d.get(), "SELECT ssl::text FROM pg_stat_ssl WHERE pid=" + pid);
     };
     // Scenarios A, B and D read a pid returned by a query they just ran through a
     // hostgroup freshServer() has verified holds exactly ONE server, and that
@@ -623,8 +597,8 @@ int main(int, char**) {
         std::stringstream u;
         u << "UPDATE pgsql_servers SET use_ssl=0 WHERE hostgroup_id=" << HG
           << " AND hostname='" << cl.pgsql_server_host << "' AND port=" << cl.pgsql_server_port;
-        execAdmin(admin, u.str());
-        execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        pg_exec_ok(admin, u.str());
+        pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
         // Wait for the new setting to actually be visible in the runtime table,
         // rather than sleeping a fixed span and hoping. Note this deliberately
@@ -680,8 +654,7 @@ int main(int, char**) {
         int connected = 0;
         std::string connect_err;
         for (int i = 0; i < CHURN_CLIENTS; i++) {
-            PGConnPtr c = openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username,
-                                   cl.pgsql_password, cl.pgsql_username, "require");
+            PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("require").connect_timeout(10));
             if (c && PQstatus(c.get()) == CONNECTION_OK) connected++;
             else if (connect_err.empty())
                 connect_err = oneline(c ? PQerrorMessage(c.get()) : "null connection");
@@ -778,9 +751,8 @@ int main(int, char**) {
     }
 
     {
-        PGConnPtr a2 = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-                                cl.admin_username, cl.admin_password, nullptr, "disable");
-        ok(a2 && PQstatus(a2.get()) == CONNECTION_OK && scalar(a2.get(), "SELECT 1") == "1",
+        PGConnPtr a2 = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
+        ok(a2 && PQstatus(a2.get()) == CONNECTION_OK && pg_scalar(a2.get(), "SELECT 1") == "1",
            "ProxySQL still alive afterwards");
     }
 

@@ -29,11 +29,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-using PGResultPtr = std::unique_ptr<PGresult, decltype(&PQclear)>;
 
 // ============================================================================
 // Helper Functions

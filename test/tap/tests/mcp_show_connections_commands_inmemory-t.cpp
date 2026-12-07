@@ -30,6 +30,7 @@
 #include "tap.h"
 #include "command_line.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "mcp_client.h"
 
 using json = nlohmann::json;
@@ -37,7 +38,6 @@ using json = nlohmann::json;
 namespace {
 
 using MYSQLConnPtr = std::unique_ptr<MYSQL, decltype(&mysql_close)>;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 /** Total TAP assertions in this test. */
 static constexpr int k_test_plan = 98;

@@ -10,10 +10,10 @@
 
 #include "libpq-fe.h"
 #include "command_line.h"
+#include "pgsql_utils.h"
 #include "tap.h"
 #include "pgsql_native_tier.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int BACKEND_HG = 0;
@@ -27,51 +27,6 @@ static const int CONNECT_TIMEOUT_MAX_MS = 1000;
 // scheduler jitter room while still returning promptly.
 static const int RESET_STATEMENT_TIMEOUT_MS = 100;
 
-static void silenceNotices(void*, const char*) {}
-
-static PGConnPtr openConn(const char* h, int p, const char* u, const char* pw, const char* db) {
-    std::stringstream ss;
-    ss << "host=" << h << " port=" << p << " user=" << u << " password=" << pw;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=disable connect_timeout=10";
-    PGConnPtr c(PQconnectdb(ss.str().c_str()), &PQfinish);
-    if (c) PQsetNoticeProcessor(c.get(), &silenceNotices, nullptr);
-    return c;
-}
-
-static PGConnPtr openClient() {
-    return openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, cl.pgsql_username);
-}
-
-static PGConnPtr openAdmin() {
-    return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, "");
-}
-
-// The helper locks a per-database catalog, so it must land in the database the
-// proxied sessions use, not in the privileged role's default one.
-static PGConnPtr openHelper() {
-    return openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
-                    cl.pgsql_server_password, cl.pgsql_username);
-}
-
-static bool execOk(PGconn* c, const std::string& q) {
-    PGresult* r = PQexec(c, q.c_str());
-    const ExecStatusType st = PQresultStatus(r);
-    const bool ok = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!ok) diag("%s failed: %s", q.c_str(), PQerrorMessage(c));
-    PQclear(r);
-    return ok;
-}
-
-static std::string scalar(PGconn* c, const std::string& q) {
-    PGresult* r = PQexec(c, q.c_str());
-    std::string out;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-        out = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return out;
-}
-
 static std::string trimmed(std::string s) {
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
     return s;
@@ -80,8 +35,7 @@ static std::string trimmed(std::string s) {
 // ProxySQL's view of how many connections sit unused in a hostgroup's pool.
 // SUM, not a single row: the hostgroup may contain more than one server.
 static int poolFree(PGconn* admin, int hg) {
-    const std::string n = scalar(admin,
-        "SELECT COALESCE(SUM(ConnFree),0) FROM stats.stats_pgsql_connection_pool WHERE hostgroup="
+    const std::string n = pg_scalar(admin, "SELECT COALESCE(SUM(ConnFree),0) FROM stats.stats_pgsql_connection_pool WHERE hostgroup="
         + std::to_string(hg));
     return n.empty() ? -1 : atoi(n.c_str());
 }
@@ -131,7 +85,7 @@ struct StateGuard {
             { &rt_vars, "SELECT * FROM runtime_global_variables WHERE variable_name LIKE 'pgsql-%'" },
         };
         for (const auto& c : copies) {
-            if (!execOk(admin, "CREATE TEMP TABLE " + *c.name + " AS " + c.query)) {
+            if (!pg_exec_ok(admin, "CREATE TEMP TABLE " + *c.name + " AS " + c.query)) {
                 diag("snapshot capture incomplete before any mutation");
                 return false;
             }
@@ -144,7 +98,7 @@ struct StateGuard {
     bool drop_owned() {
         bool all_ok = true;
         for (auto it = owned.begin(); it != owned.end();) {
-            if (execOk(admin, "DROP TABLE IF EXISTS " + *it)) {
+            if (pg_exec_ok(admin, "DROP TABLE IF EXISTS " + *it)) {
                 it = owned.erase(it);
             } else {
                 diag("snapshot cleanup failed; retaining %s", it->c_str());
@@ -160,19 +114,19 @@ struct StateGuard {
         if (dirty) {
             // Stage the original runtime configuration into memory first.
             bool staged = true;
-            staged = execOk(admin, "DELETE FROM pgsql_servers") && staged;
-            staged = execOk(admin, "INSERT INTO pgsql_servers SELECT * FROM " + rt_servers) && staged;
-            staged = execOk(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM " + rt_vars) && staged;
+            staged = pg_exec_ok(admin, "DELETE FROM pgsql_servers") && staged;
+            staged = pg_exec_ok(admin, "INSERT INTO pgsql_servers SELECT * FROM " + rt_servers) && staged;
+            staged = pg_exec_ok(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM " + rt_vars) && staged;
             bool runtime_ok = staged;
             if (staged) {
-                runtime_ok = execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME") && runtime_ok;
-                runtime_ok = execOk(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && runtime_ok;
+                runtime_ok = pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && runtime_ok;
+                runtime_ok = pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && runtime_ok;
             }
             // Restore memory last, without a LOAD, even if runtime failed.
             bool memory_ok = true;
-            memory_ok = execOk(admin, "DELETE FROM pgsql_servers") && memory_ok;
-            memory_ok = execOk(admin, "INSERT INTO pgsql_servers SELECT * FROM " + mem_servers) && memory_ok;
-            memory_ok = execOk(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM " + mem_vars) && memory_ok;
+            memory_ok = pg_exec_ok(admin, "DELETE FROM pgsql_servers") && memory_ok;
+            memory_ok = pg_exec_ok(admin, "INSERT INTO pgsql_servers SELECT * FROM " + mem_servers) && memory_ok;
+            memory_ok = pg_exec_ok(admin, "INSERT OR REPLACE INTO global_variables SELECT * FROM " + mem_vars) && memory_ok;
             if (!runtime_ok || !memory_ok) {
                 diag("state restore incomplete; keeping snapshots for retry (runtime=%d memory=%d)",
                      (int)runtime_ok, (int)memory_ok);
@@ -198,14 +152,14 @@ struct StateGuard {
 static bool flushPool(PGconn* admin, const StateGuard& guard) {
     const std::string hg = std::to_string(BACKEND_HG);
     // Take the whole hostgroup offline so every pooled connection is dropped.
-    if (!execOk(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)) return false;
-    if (!execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)) return false;
+    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     const int emptied = poolFreeWithin(admin, BACKEND_HG, 0, 10);
     // Restore every original per-row memory setting, not one LIMIT 1 status.
-    if (!execOk(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg)) return false;
-    if (!execOk(admin, "INSERT INTO pgsql_servers SELECT * FROM " + guard.servers_snapshot()
+    if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg)) return false;
+    if (!pg_exec_ok(admin, "INSERT INTO pgsql_servers SELECT * FROM " + guard.servers_snapshot()
             + " WHERE hostgroup_id=" + hg)) return false;
-    if (!execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
     return emptied == 0;
 }
 
@@ -230,7 +184,7 @@ int main(int, char**) {
     plan(10);
     if (cl.getEnv()) return exit_status();
 
-    auto admin = openAdmin();
+    auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10).no_notices());
     ok(admin && PQstatus(admin.get()) == CONNECTION_OK, "ADMIN connection created%s",
        admin ? "" : " (null)");
     if (!admin || PQstatus(admin.get()) != CONNECTION_OK) return exit_status();
@@ -243,15 +197,15 @@ int main(int, char**) {
         cleanup_and_bail(guard, "cannot snapshot the pgsql configuration");
 
     // The reset scenario requires an untracked timeout on a pooled connection.
-    if (!execOk(admin.get(), "SET pgsql-connect_timeout_server_max=" + std::to_string(CONNECT_TIMEOUT_MAX_MS))
-        || !execOk(admin.get(), "SET pgsql-set_parser_algorithm=2")
-        || !execOk(admin.get(), "SET pgsql-query_processor_parser=0")
-        || !execOk(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
+    if (!pg_exec_ok(admin.get(), "SET pgsql-connect_timeout_server_max=" + std::to_string(CONNECT_TIMEOUT_MAX_MS))
+        || !pg_exec_ok(admin.get(), "SET pgsql-set_parser_algorithm=2")
+        || !pg_exec_ok(admin.get(), "SET pgsql-query_processor_parser=0")
+        || !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
         cleanup_and_bail(guard, "cannot configure the legacy parser and connection timeout");
     }
     if (native_supported
-        && (!execOk(admin.get(), "SET pgsql-use_native_backend_protocol='false'")
-            || !execOk(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"))) {
+        && (!pg_exec_ok(admin.get(), "SET pgsql-use_native_backend_protocol='false'")
+            || !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"))) {
         cleanup_and_bail(guard, "cannot select the libpq backend protocol");
     }
 
@@ -265,15 +219,13 @@ int main(int, char**) {
 
     // ---- session A: poison exactly one pooled connection -------------------
     {
-        auto a = openClient();
+        auto a = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
         if (!a || PQstatus(a.get()) != CONNECTION_OK)
             cleanup_and_bail(guard, "session A: client connection failed");
         const bool poisoned =
-            execOk(a.get(), "SET bytea_output = 'escape'")
-            && execOk(a.get(),
-                  "DO $$ BEGIN EXECUTE format('CREATE TEMP TABLE stale_deadline_t_pad_%s AS SELECT 1', 1); END $$")
-            && execOk(a.get(),
-                  "SELECT set_config('statement_timeout', '"
+            pg_exec_ok(a.get(), "SET bytea_output = 'escape'")
+            && pg_exec_ok(a.get(), "DO $$ BEGIN EXECUTE format('CREATE TEMP TABLE stale_deadline_t_pad_%s AS SELECT 1', 1); END $$")
+            && pg_exec_ok(a.get(), "SELECT set_config('statement_timeout', '"
                   + std::to_string(RESET_STATEMENT_TIMEOUT_MS) + "', false)");
         if (!poisoned)
             cleanup_and_bail(guard, "session A: could not poison the connection");
@@ -290,16 +242,15 @@ int main(int, char**) {
     // Needs a role allowed to LOCK a system catalog; the harness's direct
     // backend role is that. lock_timeout bounds the wait so an unexpected
     // conflicting holder fails this setup loudly instead of hanging the test.
-    auto helper = openHelper();
+    auto helper = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
     bool helper_locked = false;
     std::string lock_state;
     if (helper && PQstatus(helper.get()) == CONNECTION_OK) {
-        helper_locked = execOk(helper.get(), "BEGIN")
-            && execOk(helper.get(), "SET LOCAL lock_timeout = '5s'")
-            && execOk(helper.get(), "LOCK TABLE pg_depend IN SHARE MODE");
+        helper_locked = pg_exec_ok(helper.get(), "BEGIN")
+            && pg_exec_ok(helper.get(), "SET LOCAL lock_timeout = '5s'")
+            && pg_exec_ok(helper.get(), "LOCK TABLE pg_depend IN SHARE MODE");
         if (helper_locked)
-            lock_state = scalar(helper.get(),
-                "SELECT mode || ' granted=' || granted FROM pg_locks"
+            lock_state = pg_scalar(helper.get(), "SELECT mode || ' granted=' || granted FROM pg_locks"
                 " WHERE locktype = 'relation' AND relation = 'pg_depend'::regclass AND pid = pg_backend_pid()");
     }
     ok(helper_locked && lock_state.find("ShareLock") != std::string::npos
@@ -318,7 +269,7 @@ int main(int, char**) {
     // client seeing that 57014 IS the leak branch: the alternative branch
     // (backend connection unusable) retries on a fresh connection and the
     // client would see a result instead of the cancellation.
-    auto b = openClient();
+    auto b = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
     if (!b || PQstatus(b.get()) != CONNECTION_OK)
         cleanup_and_bail(guard, "session B: client connection failed");
     std::string b1_sqlstate, b1_msg;
@@ -334,7 +285,7 @@ int main(int, char**) {
     ok(drained == 0, "the poisoned connection was destroyed, not reset and pooled (ConnFree=%d)", drained);
 
     // The lock has done its job; the backend is fully healthy from here on.
-    execOk(helper.get(), "COMMIT");
+    pg_exec_ok(helper.get(), "COMMIT");
 
     // ---- session B, query 2: past the deadline window ----------------------
     // The deadline was armed when query 1's reset started, so sleeping past
@@ -361,7 +312,7 @@ int main(int, char**) {
 
     // ---- control: the backend and hostgroup were healthy all along -----------
     {
-        auto c = openClient();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
         std::string c_sqlstate, c_msg;
         const bool c_ok = c && PQstatus(c.get()) == CONNECTION_OK
             && runClientQuery(c.get(), "SELECT 'control'", c_sqlstate, c_msg);

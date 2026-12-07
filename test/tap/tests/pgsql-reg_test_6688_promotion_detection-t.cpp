@@ -25,6 +25,7 @@
  * that fails slowly, which the shared infra cannot provide deterministically.
  */
 #include "command_line.h"
+#include "pgsql_utils.h"
 #include "libpq-fe.h"
 #include "tap.h"
 #include <cstdlib>
@@ -88,16 +89,6 @@ static std::string quote_literal(PGconn *conn, const std::string &s) {
 	return r;
 }
 
-/** Runs a statement without bailing out; used on the cleanup path. Logs failures. */
-static bool exec_quiet(PGconn *conn, const std::string &sql) {
-	PGresult *res = PQexec(conn, sql.c_str());
-	const bool ok_res = PQresultStatus(res) == PGRES_TUPLES_OK || PQresultStatus(res) == PGRES_COMMAND_OK;
-	if (!ok_res)
-		diag("cleanup statement failed: '%s': %s", sql.c_str(), PQresultErrorMessage(res));
-	PQclear(res);
-	return ok_res;
-}
-
 /** Closes the monitor's backend sessions so its pool reconnects and picks up the role's search_path. */
 static void kill_monitor_sessions(PGconn *backend, const std::string &mon_user) {
 	query(backend, "SELECT COUNT(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename=" +
@@ -119,11 +110,11 @@ static std::string role_search_path(PGconn *backend, const std::string &mon_user
 static void drop_override(PGconn *backend, const std::string &mon_user) {
 	const std::string role = quote_ident(backend, mon_user);
 	if (g_saved_search_path.empty())
-		exec_quiet(backend, "ALTER ROLE " + role + " RESET search_path");
+		pg_exec_ok(backend, "ALTER ROLE " + role + " RESET search_path");
 	else
-		exec_quiet(backend, "ALTER ROLE " + role + " SET search_path TO " + g_saved_search_path);
-	exec_quiet(backend, std::string("DROP SCHEMA IF EXISTS ") + SCHEMA + " CASCADE");
-	exec_quiet(backend, "SELECT COUNT(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename=" +
+		pg_exec_ok(backend, "ALTER ROLE " + role + " SET search_path TO " + g_saved_search_path);
+	pg_exec_ok(backend, std::string("DROP SCHEMA IF EXISTS ") + SCHEMA + " CASCADE");
+	pg_exec_ok(backend, "SELECT COUNT(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename=" +
 							quote_literal(backend, mon_user) + " AND application_name='ProxySQL-Monitor'");
 }
 
@@ -152,13 +143,13 @@ static void cleanup() {
 								cl.admin_password, "admin", "disable", "5", nullptr};
 		PGconn *admin = PQconnectdbParams(keys, values, 0);
 		if (PQstatus(admin) == CONNECTION_OK) {
-			exec_quiet(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id IN (" + hgs + ")");
-			exec_quiet(admin, "DELETE FROM pgsql_replication_hostgroups WHERE writer_hostgroup=" +
+			pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id IN (" + hgs + ")");
+			pg_exec_ok(admin, "DELETE FROM pgsql_replication_hostgroups WHERE writer_hostgroup=" +
 								  std::to_string(WRITER_HG));
-			exec_quiet(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+			pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 			for (const auto &v : g_saved_vars)
-				exec_quiet(admin, "SET " + v.first + "='" + v.second + "'");
-			exec_quiet(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+				pg_exec_ok(admin, "SET " + v.first + "='" + v.second + "'");
+			pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 			g_admin_dirty = false;
 		} else {
 			diag("cleanup: admin connect failed: %s", PQerrorMessage(admin));

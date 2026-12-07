@@ -48,38 +48,17 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
-static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool execOk(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return okk;
-}
-static std::string execScalar(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	return v;
-}
 static void storeUser(PGconn* a, const char* user, const std::string& secret) {
 	// BAIL_OUT on setup failure: a stale row from an aborted prior run makes the INSERT fail on the
 	// (username,backend) primary key, and the LOAD would then activate the stale verifier — the whole
 	// rotation scenario would run against the wrong material while still reporting pass.
-	if (!execOk(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
+	if (!pg_exec_ok(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
 	              + user + "','" + secret + "',1,0)") ||
-	    !execOk(a, "LOAD PGSQL USERS TO RUNTIME"))
+	    !pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME"))
 		BAIL_OUT("storeUser('%s') failed", user);
 }
 
@@ -87,7 +66,7 @@ static void storeUser(PGconn* a, const char* user, const std::string& secret) {
 // per-connection constant, so (pid,backend_start) uniquely names a physical session even across PID
 // recycling -- exactly what we need to tell "the A connection reused for B" from "a fresh connection".
 static std::string capture_backend_identity(PGconn* obs, const char* user, const char* marker) {
-	return execScalar(obs, std::string(
+	return pg_scalar(obs, std::string(
 		"SELECT pid || '|' || backend_start FROM pg_stat_activity WHERE usename='") + user +
 		"' AND query LIKE '%" + marker + "%' AND pid<>pg_backend_pid() ORDER BY backend_start DESC LIMIT 1");
 }
@@ -104,12 +83,12 @@ static bool identity_present(PGconn* obs, const std::string& identity) {
 	if (bar == std::string::npos) return false;
 	std::string pid = identity.substr(0, bar);
 	std::string start = identity.substr(bar + 1);
-	return execScalar(obs, std::string(
+	return pg_scalar(obs, std::string(
 		"SELECT count(*) FROM pg_stat_activity WHERE pid=") + pid +
 		" AND backend_start='" + start + "'") != "0";
 }
 static void reap(PGconn* obs, const char* user) {
-	execScalar(obs, std::string(
+	pg_scalar(obs, std::string(
 		"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename='") + user +
 		"' AND pid<>pg_backend_pid()");
 }
@@ -120,8 +99,8 @@ static void reap(PGconn* obs, const char* user) {
 // This is connection-establishment hygiene only -- it does not touch the rotation/isolation assertions.
 static PGConnPtr acquire_frontend(const char* user, const char* pass, int attempts) {
 	for (int i = 0; i < attempts; ++i) {
-		auto c = openConn(cl.pgsql_host, cl.pgsql_port, user, pass, "postgres");
-		if (c && PQstatus(c.get()) == CONNECTION_OK && execScalar(c.get(), "SELECT 1") == "1")
+		auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, user, pass).dbname("postgres").sslmode("disable"));
+		if (c && PQstatus(c.get()) == CONNECTION_OK && pg_scalar(c.get(), "SELECT 1") == "1")
 			return c;
 		if (i == 0) diag("frontend for '%s' not ready yet (attempt %d): %s", user, i + 1,
 		                 c ? PQerrorMessage(c.get()) : "(null)");
@@ -151,18 +130,17 @@ int main(int, char**) {
 	plan(4);
 	if (cl.getEnv()) return exit_status();
 
-	auto admin = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
-	auto be = openConn(cl.pgsql_server_host, cl.pgsql_server_port,
-	                   cl.pgsql_server_username, cl.pgsql_server_password, "postgres");
+	auto be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no backend connection");
 
 	const char* PA = "rot_pw_A";
 	const char* PB = "rot_pw_B";
-	execOk(be.get(), "SET password_encryption TO 'scram-sha-256'");
-	execOk(be.get(), "DROP ROLE IF EXISTS rot_user");
-	execOk(be.get(), std::string("CREATE ROLE rot_user LOGIN PASSWORD '") + PA + "'");
-	std::string VA = execScalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='rot_user'");
+	pg_exec_ok(be.get(), "SET password_encryption TO 'scram-sha-256'");
+	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS rot_user");
+	pg_exec_ok(be.get(), std::string("CREATE ROLE rot_user LOGIN PASSWORD '") + PA + "'");
+	std::string VA = pg_scalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='rot_user'");
 	if (VA.rfind("SCRAM-SHA-256$", 0) != 0) BAIL_OUT("backend role rot_user is not stored as a SCRAM verifier: '%s'", VA.c_str());
 	storeUser(admin.get(), "rot_user", VA);
 
@@ -194,14 +172,14 @@ int main(int, char**) {
 	// (2) Rotate: new backend password AND new ProxySQL stored verifier B. After this, only PB
 	//     authenticates at the ProxySQL frontend; the old password PA must be rejected -- proving the
 	//     rotation actually took effect (a necessary isolation proof independent of PID observation).
-	execOk(be.get(), std::string("ALTER ROLE rot_user PASSWORD '") + PB + "'");
-	std::string VB = execScalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='rot_user'");
+	pg_exec_ok(be.get(), std::string("ALTER ROLE rot_user PASSWORD '") + PB + "'");
+	std::string VB = pg_scalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='rot_user'");
 	if (VB.rfind("SCRAM-SHA-256$", 0) != 0 || VB == VA) BAIL_OUT("verifier B not a fresh SCRAM verifier: '%s'", VB.c_str());
 	// Rotate the STORED verifier in place (UPDATE, not INSERT: rot_user already exists), then reload.
-	execOk(admin.get(), std::string("UPDATE pgsql_users SET password='") + VB + "' WHERE username='rot_user'");
-	execOk(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+	pg_exec_ok(admin.get(), std::string("UPDATE pgsql_users SET password='") + VB + "' WHERE username='rot_user'");
+	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	{
-		auto c = openConn(cl.pgsql_host, cl.pgsql_port, "rot_user", PA, "postgres");
+		auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, "rot_user", PA).dbname("postgres").sslmode("disable"));
 		ok(c && PQstatus(c.get()) != CONNECTION_OK,
 		   "post-rotation: OLD password A is rejected at the ProxySQL frontend (rotation took effect)");
 	}
@@ -244,8 +222,8 @@ int main(int, char**) {
 
 	// cleanup: reap any lingering rot_user backends, drop the ProxySQL user and the backend role.
 	reap(be.get(), "rot_user");
-	execOk(admin.get(), "DELETE FROM pgsql_users WHERE username='rot_user'");
-	execOk(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
-	execOk(be.get(), "DROP ROLE IF EXISTS rot_user");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_users WHERE username='rot_user'");
+	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS rot_user");
 	return exit_status();
 }

@@ -56,6 +56,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql-native_transport.h"
 
 CommandLine cl;
@@ -63,8 +64,6 @@ CommandLine cl;
 static const int BACKEND_HG = 0;
 // Default pgsql-threshold_resultset_size; the fetch pauses past 8x this.
 static const char* DEFAULT_THRESHOLD = "4194304";
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 static PGConnPtr createAdminConn() {
 	std::stringstream ss;
@@ -83,34 +82,16 @@ static PGConnPtr createClientConn() {
 	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
 }
 
-static bool execAdmin(PGconn* admin, const std::string& query) {
-	PGresult* res = PQexec(admin, query.c_str());
-	const ExecStatusType st = PQresultStatus(res);
-	const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("Admin failed: %s -- %s", query.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
-
-static std::string scalar(PGconn* conn, const std::string& query) {
-	PGresult* res = PQexec(conn, query.c_str());
-	std::string out;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		out = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return out;
-}
-
 static std::string adminVariable(PGconn* admin, const std::string& name) {
-	return scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='" + name + "'");
+	return pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='" + name + "'");
 }
 
 // Sets pgsql-<name>=<value> for each pair and loads them in one go.
 static bool setPgsqlVariables(PGconn* admin, const std::vector<std::pair<std::string, std::string>>& vars) {
 	for (const auto& v : vars) {
-		if (!execAdmin(admin, "SET pgsql-" + v.first + "='" + v.second + "'")) return false;
+		if (!pg_exec_ok(admin, "SET pgsql-" + v.first + "='" + v.second + "'")) return false;
 	}
-	return execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	return pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 struct ServerRow {
@@ -141,17 +122,17 @@ static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
 // created. use_ssl < 0 restores each row's saved value.
 static bool recreateServers(PGconn* admin, int hg, const std::vector<ServerRow>& saved, int use_ssl) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		std::stringstream ins;
 		ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) "
 		    << "VALUES (" << hg << ",'" << r.hostname << "'," << r.port << ","
 		    << (r.max_connections.empty() ? std::string("1000") : r.max_connections) << ","
 		    << (use_ssl < 0 ? r.use_ssl : std::to_string(use_ssl)) << ",'" << r.comment << "')";
-		if (!execAdmin(admin, ins.str())) return false;
+		if (!pg_exec_ok(admin, ins.str())) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
@@ -259,8 +240,7 @@ static MultiOutcome run_multi(PGconn* c, const std::string& q, int timeout_ms) {
 }
 
 static int free_connections(PGconn* admin, int hg) {
-	const std::string v = scalar(admin,
-		"SELECT COALESCE(SUM(ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
+	const std::string v = pg_scalar(admin, "SELECT COALESCE(SUM(ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
 	return v.empty() ? 0 : atoi(v.c_str());
 }
 

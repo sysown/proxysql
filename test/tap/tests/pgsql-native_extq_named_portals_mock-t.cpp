@@ -25,42 +25,24 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int MOCK_HG = 49;
 static const char* MOCK_USER = "extq_portals_mock_user";
 static const char* MOCK_PASS = "extq_portals_mock_pw";
 
-static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable connect_timeout=10";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool exec(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	const bool good = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return good;
-}
-static bool setVar(PGconn* admin, const std::string& name, const std::string& val) {
-	return exec(admin, "SET " + name + "='" + val + "'") && exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
-
 // Removing and re-adding the server drops its pooled connections, so each case gets a new one
 // and runs its own script.
 static bool resetMockPool(PGconn* admin, const std::string& ip, uint16_t port) {
-	if (!exec(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG))
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG))
+	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		return false;
 	std::stringstream ins;
 	ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) "
 	    << "VALUES (" << MOCK_HG << ",'" << ip << "'," << port << ",4,0,'extq named portals mock')";
-	if (!exec(admin, ins.str()) || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, ins.str()) || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(150000);
 	return true;
 }
@@ -179,12 +161,12 @@ int main(int, char**) {
 	// client's own Parses to reach the backend (a Parse of a known text is answered by ProxySQL).
 	const std::string tag = std::to_string(getpid()) + "_" + std::to_string(time(nullptr) % 100000);
 
-	PGConnPtr adminOwner = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
+	PGConnPtr adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
 	PGconn* admin = adminOwner.get();
 	if (PQstatus(admin) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
-	if (!setVar(admin, "pgsql-monitor_enabled", "false")) BAIL_OUT("cannot disable the monitor");
-	if (!setVar(admin, "pgsql-shun_on_failures", "10000")) BAIL_OUT("cannot raise shun_on_failures");
-	if (!setVar(admin, "pgsql-use_native_backend_protocol", "true")) BAIL_OUT("cannot enable the native protocol");
+	if (!pg_set_admin_var(admin, "pgsql-monitor_enabled", "false")) BAIL_OUT("cannot disable the monitor");
+	if (!pg_set_admin_var(admin, "pgsql-shun_on_failures", "10000")) BAIL_OUT("cannot raise shun_on_failures");
+	if (!pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", "true")) BAIL_OUT("cannot enable the native protocol");
 
 	PgSQL_Mock_Backend mock;
 	if (!mock.start()) BAIL_OUT("mock backend failed to listen");
@@ -195,7 +177,7 @@ int main(int, char**) {
 		std::stringstream u;
 		u << "INSERT OR REPLACE INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('"
 		  << MOCK_USER << "','" << MOCK_PASS << "',1," << MOCK_HG << ")";
-		if (!exec(admin, u.str()) || !exec(admin, "LOAD PGSQL USERS TO RUNTIME"))
+		if (!pg_exec_ok(admin, u.str()) || !pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME"))
 			BAIL_OUT("could not register the mock user");
 	}
 

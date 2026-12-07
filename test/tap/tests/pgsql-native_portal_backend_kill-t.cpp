@@ -33,40 +33,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
 static const int PG_TIMEOUT_MS = 8000;
 static const char* MARKER = "portal_kill_marker";
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-// --------------------------------------------------------------------------
-// admin plumbing (mirrors pgsql-native_portals-t)
-// --------------------------------------------------------------------------
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
-
-static std::string adminScalar(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	std::string v;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-		v = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return v;
-}
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };
 
@@ -93,16 +65,16 @@ static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
 // would make the named Bind hit the libpq rejection and test nothing.
 static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>& saved) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		std::string ins = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) VALUES ("
 			+ std::to_string(hg) + ",'" + r.hostname + "'," + r.port + ","
 			+ (r.max_connections.empty() ? std::string("1000") : r.max_connections)
 			+ ",'" + r.comment + "')";
-		if (!execAdmin(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
@@ -114,18 +86,17 @@ struct AuthMethodScope {
 	std::string saved;
 	bool restored = false;
 	explicit AuthMethodScope(PGconn* a) : admin(a) {
-		saved = adminScalar(admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
+		saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
 		if (saved.empty()) { diag("cannot read pgsql-authentication_method"); return; }
-		execAdmin(admin, "SET pgsql-authentication_method=1");
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin, "SET pgsql-authentication_method=1");
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	void restore() {
 		if (restored) return;
 		restored = true;
 		if (saved.empty()) return;
-		execAdmin(admin, "SET pgsql-authentication_method=" + saved);
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin, "SET pgsql-authentication_method=" + saved);
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	~AuthMethodScope() { restore(); }
 };
@@ -135,17 +106,16 @@ struct NativeModeScope {
 	std::string saved;
 	bool restored = false;
 	explicit NativeModeScope(PGconn* a) : admin(a) {
-		saved = adminScalar(admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-		execAdmin(admin, "SET pgsql-use_native_backend_protocol='true'");
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+		pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='true'");
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	void restore() {
 		if (restored) return;
 		restored = true;
 		if (saved.empty()) return;
-		execAdmin(admin, "SET pgsql-use_native_backend_protocol='" + saved + "'");
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + saved + "'");
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	~NativeModeScope() { restore(); }
 };
@@ -259,7 +229,7 @@ int main(int argc, char** argv) {
 	signal(SIGPIPE, SIG_IGN);
 	plan(9);
 
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("admin connection failed");
 
 	std::vector<ServerRow> saved = readServers(admin.get(), BACKEND_HG);

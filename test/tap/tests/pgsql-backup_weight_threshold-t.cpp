@@ -39,6 +39,7 @@
 #include "tap.h"
 #include "command_line.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -52,7 +53,6 @@
 using std::map;
 using std::string;
 using std::vector;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 static constexpr int TEST_HG = 9001;
 static constexpr int RULE_ID = 5000101;
@@ -100,17 +100,6 @@ static PGConnPtr connect_backend(CommandLine& cl) {
 		diag("ProxySQL frontend connect failed: %s", PQerrorMessage(c));
 	}
 	return PGConnPtr(c, &PQfinish);
-}
-
-static bool admin_exec(PGconn* admin, const char* sql) {
-	PGresult* r = PQexec(admin, sql);
-	const ExecStatusType st = PQresultStatus(r);
-	const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) {
-		diag("admin query failed: '%s' : %s", sql, PQerrorMessage(admin));
-	}
-	PQclear(r);
-	return good;
 }
 
 static int admin_query_one_int(PGconn* admin, const char* sql, int& out) {
@@ -295,7 +284,7 @@ struct StateRestorer {
 		};
 		bool all_ok = true;
 		for (const string& sql : statements) {
-			if (!admin_exec(admin, sql.c_str())) {
+			if (!pg_exec_ok(admin, sql.c_str())) {
 				diag("restore statement failed: %s", sql.c_str());
 				failures++;
 				all_ok = false;
@@ -308,7 +297,7 @@ struct StateRestorer {
 				"DROP TABLE IF EXISTS " + string(SNAP_RULES)
 			};
 			for (const string& sql : drops) {
-				if (!admin_exec(admin, sql.c_str())) {
+				if (!pg_exec_ok(admin, sql.c_str())) {
 					diag("snapshot cleanup failed: %s", sql.c_str());
 					failures++;
 					all_ok = false;
@@ -352,7 +341,7 @@ static bool snapshot_state(PGconn* admin, StateRestorer& st) {
 		string("CREATE TEMPORARY TABLE ") + SNAP_RULES + " AS SELECT * FROM pgsql_query_rules WHERE rule_id=" + std::to_string(RULE_ID)
 	};
 	for (const string& sql : snapshots) {
-		if (!admin_exec(admin, sql.c_str())) {
+		if (!pg_exec_ok(admin, sql.c_str())) {
 			diag("snapshot failed, nothing was mutated: %s", sql.c_str());
 			return false;
 		}
@@ -452,7 +441,7 @@ int main(int, char**) {
 		BAIL_OUT("cannot snapshot the existing state of hostgroup %d / rule %d", TEST_HG, RULE_ID);
 	}
 
-	if (!admin_exec(admin, (string("DELETE FROM pgsql_servers WHERE hostgroup_id=") + std::to_string(TEST_HG)).c_str())) {
+	if (!pg_exec_ok(admin, (string("DELETE FROM pgsql_servers WHERE hostgroup_id=") + std::to_string(TEST_HG)).c_str())) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot clear pgsql_servers for the fixture");
 	}
 	{
@@ -462,12 +451,12 @@ int main(int, char**) {
 			+ ", 'ONLINE', 100, 1000), ("
 			+ std::to_string(TEST_HG) + ", " + sql_quote(admin, host1.c_str()) + ", " + std::to_string(port1)
 			+ ", 'ONLINE', 1, 1000)";
-		if (!admin_exec(admin, ins.c_str())) {
+		if (!pg_exec_ok(admin, ins.c_str())) {
 			bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot insert the two fixture servers");
 		}
 	}
 
-	if (!admin_exec(admin, (string("DELETE FROM pgsql_hostgroup_attributes WHERE hostgroup_id=") + std::to_string(TEST_HG)).c_str())) {
+	if (!pg_exec_ok(admin, (string("DELETE FROM pgsql_hostgroup_attributes WHERE hostgroup_id=") + std::to_string(TEST_HG)).c_str())) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot clear pgsql_hostgroup_attributes for the fixture");
 	}
 	{
@@ -476,30 +465,30 @@ int main(int, char**) {
 			string("INSERT INTO pgsql_hostgroup_attributes (hostgroup_id, multiplex, hostgroup_settings) VALUES (")
 			+ std::to_string(TEST_HG)
 			+ ", 0, '{\"backup_weight_threshold\":10,\"backup_availability\":\"selectable\"}')";
-		if (!admin_exec(admin, ins_attrs.c_str())) {
+		if (!pg_exec_ok(admin, ins_attrs.c_str())) {
 			bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot insert the fixture hostgroup attributes");
 		}
 	}
 
-	if (!admin_exec(admin, (string("DELETE FROM pgsql_query_rules WHERE rule_id=") + std::to_string(RULE_ID)).c_str())) {
+	if (!pg_exec_ok(admin, (string("DELETE FROM pgsql_query_rules WHERE rule_id=") + std::to_string(RULE_ID)).c_str())) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot clear the fixture query rule");
 	}
 	{
 		const string ins_rule =
 			string("INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES (")
 			+ std::to_string(RULE_ID) + ", 1, '" + MATCH_PAT + "', " + std::to_string(TEST_HG) + ", 1)";
-		if (!admin_exec(admin, ins_rule.c_str())) {
+		if (!pg_exec_ok(admin, ins_rule.c_str())) {
 			bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot insert the fixture query rule");
 		}
 	}
 
-	if (!admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "LOAD PGSQL SERVERS TO RUNTIME failed for the fixture");
 	}
-	if (!admin_exec(admin, "LOAD PGSQL QUERY RULES TO RUNTIME")) {
+	if (!pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME")) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "LOAD PGSQL QUERY RULES TO RUNTIME failed for the fixture");
 	}
-	if (!admin_exec(admin, "SELECT * FROM stats.stats_pgsql_connection_pool_reset")) {
+	if (!pg_exec_ok(admin, "SELECT * FROM stats.stats_pgsql_connection_pool_reset")) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot reset stats_pgsql_connection_pool");
 	}
 
@@ -528,15 +517,14 @@ int main(int, char**) {
 		ok(false, "phase 1: backup_server_selected_total unchanged (before=%g)", metric_before_p1);
 	}
 
-	if (!admin_exec(admin,
-			(string("UPDATE pgsql_servers SET status='OFFLINE_SOFT' WHERE hostgroup_id=")
+	if (!pg_exec_ok(admin, (string("UPDATE pgsql_servers SET status='OFFLINE_SOFT' WHERE hostgroup_id=")
 				+ std::to_string(TEST_HG) + " AND weight=100").c_str())) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot set the primary OFFLINE_SOFT");
 	}
-	if (!admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "LOAD PGSQL SERVERS TO RUNTIME failed after OFFLINE_SOFT");
 	}
-	if (!admin_exec(admin, "SELECT * FROM stats.stats_pgsql_connection_pool_reset")) {
+	if (!pg_exec_ok(admin, "SELECT * FROM stats.stats_pgsql_connection_pool_reset")) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot reset stats_pgsql_connection_pool before phase 2");
 	}
 
@@ -575,15 +563,14 @@ int main(int, char**) {
 		}
 	}
 
-	if (!admin_exec(admin,
-			(string("UPDATE pgsql_servers SET status='ONLINE', max_connections=1000 WHERE hostgroup_id=")
+	if (!pg_exec_ok(admin, (string("UPDATE pgsql_servers SET status='ONLINE', max_connections=1000 WHERE hostgroup_id=")
 				+ std::to_string(TEST_HG) + " AND weight=100").c_str())) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot set the primary ONLINE again");
 	}
-	if (!admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "LOAD PGSQL SERVERS TO RUNTIME failed after the primary came back");
 	}
-	if (!admin_exec(admin, "SELECT * FROM stats.stats_pgsql_connection_pool_reset")) {
+	if (!pg_exec_ok(admin, "SELECT * FROM stats.stats_pgsql_connection_pool_reset")) {
 		bail_with_cleanup(restorer, admin_holder, admin_mysql, "cannot reset stats_pgsql_connection_pool before phase 3");
 	}
 	ok(run_n_queries(cl, NQUERIES), "phase 3: %d queries succeeded", NQUERIES);

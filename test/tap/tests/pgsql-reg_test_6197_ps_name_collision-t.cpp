@@ -57,6 +57,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
@@ -77,17 +78,6 @@ static PGconn* open_conn(const char* host, int port, const char* user, const cha
 		return nullptr;
 	}
 	return c;
-}
-
-static bool exec_ok(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	ExecStatusType st = PQresultStatus(r);
-	bool ok_ = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!ok_) {
-		diag("Query failed: '%s' : %s", q.c_str(), PQresultErrorMessage(r));
-	}
-	PQclear(r);
-	return ok_;
 }
 
 static std::string query_value(PGconn* c, const std::string& q) {
@@ -117,9 +107,9 @@ static std::string resolve_ipv4(const std::string& host) {
 }
 
 static bool set_s1_status(PGconn* admin, const std::string& s1, const char* status) {
-	return exec_ok(admin, std::string("UPDATE pgsql_servers SET status='") + status + "' WHERE hostgroup_id=" +
+	return pg_exec_ok(admin, std::string("UPDATE pgsql_servers SET status='") + status + "' WHERE hostgroup_id=" +
 			std::to_string(TEST_HG) + " AND hostname='" + s1 + "'") &&
-		exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
 // 'expr' is a column expression of stats_pgsql_connection_pool, e.g. "Queries".
@@ -187,10 +177,10 @@ static PrepareOutcome read_prepare_result(PGconn* c, const std::string& offline_
 }
 
 static bool cleanup(PGconn* admin) {
-	return exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(TEST_RULE_ID)) &&
-		exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(TEST_HG)) &&
-		exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
-		exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	return pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(TEST_RULE_ID)) &&
+		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(TEST_HG)) &&
+		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 }
 
 int main(int, char**) {
@@ -229,14 +219,14 @@ int main(int, char**) {
 
 	// S1 starts OFFLINE_HARD so that the warm-up connection X is created on S2.
 	bool configured = cleanup(admin) &&
-		exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
+		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
 			hg + ",'" + s1 + "'," + port + ",'OFFLINE_HARD',10000000,100)") &&
-		exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
+		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
 			hg + ",'" + s2 + "'," + port + ",'ONLINE',1,100)") &&
-		exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,destination_hostgroup,apply) VALUES (" +
+		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,destination_hostgroup,apply) VALUES (" +
 			std::to_string(TEST_RULE_ID) + ",1,'" + MARKER + "'," + hg + ",1)") &&
-		exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
-		exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	ok(configured, "Configured hostgroup %d with S1 (hostname) and S2 (IP) for the same backend", TEST_HG);
 
 	// Warm-up: connection X on S2 gets proxysql_ps_1.
@@ -328,11 +318,11 @@ int main(int, char**) {
 	const std::string orig_multiplexing = query_value(admin,
 		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-multiplexing'");
 	bool sc2_ready = !orig_multiplexing.empty() &&
-		exec_ok(admin, "SET pgsql-multiplexing='false'") &&
-		exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") &&
-		exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg + " AND hostname='" + s2 + "'") &&
+		pg_exec_ok(admin, "SET pgsql-multiplexing='false'") &&
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") &&
+		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg + " AND hostname='" + s2 + "'") &&
 		set_s1_status(admin, s1, "OFFLINE_HARD") &&
-		exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
+		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
 			hg + ",'" + s2 + "'," + port + ",'ONLINE',1,100)") &&
 		set_s1_status(admin, s1, "ONLINE");
 	std::string sc2_err;
@@ -378,8 +368,8 @@ int main(int, char**) {
 	ok(sc2_ok && sc2_err.find("proxysql_ps_") == std::string::npos,
 		"Sticky connection scenario: no backend prepared statement name collision (error: '%s')", sc2_err.c_str());
 	const bool mux_restored = !orig_multiplexing.empty() &&
-		exec_ok(admin, "SET pgsql-multiplexing='" + orig_multiplexing + "'") &&
-		exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin, "SET pgsql-multiplexing='" + orig_multiplexing + "'") &&
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	ok(mux_restored, "Restored pgsql-multiplexing='%s'", orig_multiplexing.c_str());
 
 	ok(cleanup(admin), "Removed hostgroup %d and routing rule", TEST_HG);

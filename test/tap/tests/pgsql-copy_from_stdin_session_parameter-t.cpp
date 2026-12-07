@@ -12,40 +12,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
 constexpr unsigned int MAX_ITERATION = 10;
 std::string g_proxysql_log_path {};
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-    
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
     auto fnResultType = [](const char* query) -> int {
@@ -224,7 +196,7 @@ void copy_stdin_test(PGconn* conn, const std::string& set_val, std::fstream& f_p
 void execute_test(bool with_ssl, bool diff_conn, std::fstream& f_proxysql_log) {
 
     if (diff_conn == false) {
-        PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+        PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 		if (!backend_conn) {
 			BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
 			return;
@@ -247,7 +219,7 @@ void execute_test(bool with_ssl, bool diff_conn, std::fstream& f_proxysql_log) {
     } else {
         for (int i = 0; i < MAX_ITERATION; i++) {
             diag(">>>> Running Test:%d - Different Connection <<<<", i+1);
-            PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+            PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
             if (!backend_conn) {
                 BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -286,7 +258,7 @@ int main(int argc, char** argv) {
         return exit_status();
     }
 
-    PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, false);
+    PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
 
     if (!executeQueries(admin_conn.get(), {
            "DELETE FROM pgsql_query_rules",

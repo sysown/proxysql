@@ -46,9 +46,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int BACKEND_HG = 0;
@@ -56,46 +56,6 @@ static const int BACKEND_HG = 0;
 static const int RESULT_TIMEOUT_MS = 5000;
 static const int N_CASES = 3;
 static const int ASSERTS_PER_CASE = 3;
-
-static PGConnPtr createAdminConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr createClientConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* r = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(r);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(r);
-	return good;
-}
-
-static std::string adminScalar(PGconn* admin, const std::string& q) {
-	PGresult* r = PQexec(admin, q.c_str());
-	std::string v;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		v = PQgetvalue(r, 0, 0);
-	PQclear(r);
-	return v;
-}
-
-static bool setNativeMode(PGconn* admin, bool on) {
-	return execAdmin(admin, std::string("SET pgsql-use_native_backend_protocol='") +
-	                        (on ? "true" : "false") + "'") &&
-	       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
 
 // A pooled backend connection keeps the protocol it was opened with. Re-inserting the
 // server rows drops the pool, so the cases below run on native connections. The rows
@@ -126,12 +86,12 @@ static std::vector<std::string> readServers(PGconn* admin, int hg) {
 
 static bool flushBackendPool(PGconn* admin, int hg, const std::vector<std::string>& saved) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& ins : saved) {
-		if (!execAdmin(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
@@ -207,7 +167,7 @@ static const char* shapeName(Shape s) {
 
 static void runCase(Shape shape, const std::string& copy_sql) {
 	const char* name = shapeName(shape);
-	PGConnPtr conn = createClientConn();
+	PGConnPtr conn = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
 		diag("[%s] client connect failed: %s", name, conn ? PQerrorMessage(conn.get()) : "null");
 		for (int i = 0; i < ASSERTS_PER_CASE; i++) ok(false, "[%s] client connection", name);
@@ -270,7 +230,7 @@ int main(int, char**) {
 	plan(N_CASES * ASSERTS_PER_CASE + 1);
 	if (cl.getEnv()) return exit_status();
 
-	PGConnPtr adminOwner = createAdminConn();
+	PGConnPtr adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
 		BAIL_OUT("cannot proceed without an admin connection");
 	PGconn* admin = adminOwner.get();
@@ -285,15 +245,14 @@ int main(int, char**) {
 	if (open_file_and_seek_end(log_path, f_log) != EXIT_SUCCESS)
 		BAIL_OUT("cannot open the ProxySQL log at %s", log_path.c_str());
 
-	const std::string saved_native = adminScalar(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	const std::string saved_native = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 	const std::vector<std::string> saved_servers = readServers(admin, BACKEND_HG);
 	auto cleanup = [&]() {
-		if (!saved_native.empty()) setNativeMode(admin, saved_native == "true" || saved_native == "1");
+		if (!saved_native.empty()) pg_set_native_mode(admin, saved_native == "true" || saved_native == "1");
 		flushBackendPool(admin, BACKEND_HG, saved_servers);
 	};
 	if (saved_servers.empty()) BAIL_OUT("no pgsql_servers rows for hostgroup %d", BACKEND_HG);
-	if (!setNativeMode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved_servers)) {
+	if (!pg_set_native_mode(admin, true) || !flushBackendPool(admin, BACKEND_HG, saved_servers)) {
 		cleanup();
 		BAIL_OUT("cannot switch to the native backend protocol");
 	}
@@ -304,7 +263,7 @@ int main(int, char**) {
 	const std::string table = "\"copy_in_sync;" + std::to_string(getpid()) + "\"";
 	const std::string copy_sql = "COPY " + table + " FROM STDIN";
 	{
-		PGConnPtr c = createClientConn();
+		PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!c || PQstatus(c.get()) != CONNECTION_OK) { cleanup(); BAIL_OUT("client connect failed"); }
 		Outcome mk = simple(c.get(), "CREATE TABLE " + table + " (id int4)");
 		if (mk.timed_out || mk.status != PGRES_COMMAND_OK) {
@@ -321,7 +280,7 @@ int main(int, char**) {
 	   "the COPY reached the native backend drive (not fast_forward)");
 
 	{
-		PGConnPtr c = createClientConn();
+		PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (c && PQstatus(c.get()) == CONNECTION_OK) simple(c.get(), "DROP TABLE IF EXISTS " + table);
 	}
 	cleanup();

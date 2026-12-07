@@ -29,6 +29,7 @@
 #include "tap.h"
 #include "command_line.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 #include <unistd.h>
 #include <initializer_list>
@@ -38,7 +39,6 @@
 
 using std::string;
 using nlohmann::json;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // High base picked to avoid collision with any infra-baseline rule_id.
 static constexpr int RULE_ID_BASE = 5000001;
@@ -96,23 +96,12 @@ static PGConnPtr connect_backend() {
 	return PGConnPtr(c, &PQfinish);
 }
 
-static bool admin_exec(PGconn* admin, const string& sql) {
-	PGresult* r = PQexec(admin, sql.c_str());
-	const ExecStatusType st = PQresultStatus(r);
-	const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) {
-		diag("admin %s: %s", sql.c_str(), PQerrorMessage(admin));
-	}
-	PQclear(r);
-	return good;
-}
-
 // Run a batch of admin SQL statements; stop on the first failure. Collapses
 // per-statement error handling at call sites so the test's main() doesn't
 // accumulate cognitive complexity from chained guards.
 static bool admin_exec_all(PGconn* admin, std::initializer_list<string> sql) {
 	for (const auto& s : sql) {
-		if (!admin_exec(admin, s)) return false;
+		if (!pg_exec_ok(admin, s)) return false;
 	}
 	return true;
 }
@@ -363,28 +352,28 @@ int main(int, char**) {
 cleanup:
 	// --- Restore. Always runs; reached either by falling through after Case 5
 	// completes or via `goto cleanup;` from any admin_exec failure above. ----
-	admin_exec(admin.get(), string(
+	pg_exec_ok(admin.get(), string(
 		"DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN ")
 		+ std::to_string(RULE_ID_BASE) + " AND " + std::to_string(RULE_ID_BASE + 3));
-	admin_exec(admin.get(), string(
+	pg_exec_ok(admin.get(), string(
 		"DELETE FROM pgsql_hostgroup_attributes WHERE hostgroup_id = ")
 		+ std::to_string(hg_override));
 	if (had_hg_row) {
 		char* escaped = PQescapeLiteral(admin.get(),
 			saved_hg_settings.c_str(), saved_hg_settings.size());
 		if (escaped) {
-			admin_exec(admin.get(), string(
+			pg_exec_ok(admin.get(), string(
 				"INSERT INTO pgsql_hostgroup_attributes(hostgroup_id, hostgroup_settings) VALUES (")
 				+ std::to_string(hg_override) + ", " + escaped + ")");
 			PQfreemem(escaped);
 		}
 	}
-	admin_exec(admin.get(), string(
+	pg_exec_ok(admin.get(), string(
 		"UPDATE global_variables SET variable_value = '") + saved_global_timeout
 		+ "' WHERE variable_name = 'pgsql-default_query_timeout'");
-	admin_exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
-	admin_exec(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
-	admin_exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 
 	return rc == EXIT_SUCCESS ? exit_status() : rc;
 }

@@ -40,6 +40,7 @@
 #include "tap.h"
 #include "command_line.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "mcp_client.h"
 
 using json = nlohmann::json;
@@ -85,8 +86,6 @@ static constexpr uint64_t k_min_total_queries = 500;
  * Minimum successful poll count expected from each MCP poller thread.
  */
 static constexpr uint64_t k_min_successful_polls = 10;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 /**
  * @brief Aggregated counters for the PgSQL workload generator.

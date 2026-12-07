@@ -32,51 +32,16 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql-native_tracking.h"
 
 CommandLine cl;
 static const int BACKEND_HG = 0;
 static std::fstream f_proxysql_log{};
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 static std::string make_table_name() {
 	return "pgsql_native_stress_" + std::to_string(getpid()) + "_" +
 	       std::to_string(time(nullptr));
-}
-
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host
-	   << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host
-	   << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username
-	   << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(res);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
-
-static bool setNativeMode(PGconn* admin, bool on) {
-	std::string v = on ? "true" : "false";
-	return execAdmin(admin, "SET pgsql-use_native_backend_protocol='" + v + "'") &&
-	       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };
@@ -102,16 +67,16 @@ static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
 
 static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>& saved) {
 	if (saved.empty()) return false;
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	for (const auto& r : saved) {
 		std::string ins = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) VALUES ("
 			+ std::to_string(hg) + ",'" + r.hostname + "'," + r.port + ","
 			+ (r.max_connections.empty() ? std::string("1000") : r.max_connections)
 			+ ",'" + r.comment + "')";
-		if (!execAdmin(admin, ins)) return false;
+		if (!pg_exec_ok(admin, ins)) return false;
 	}
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
 	usleep(200000);
 	return true;
 }
@@ -160,7 +125,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		BAIL_OUT("Cannot open ProxySQL log at %s", log_path.c_str());
 		return exit_status();
 	}
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connect failed");
 		return exit_status();
@@ -178,11 +143,11 @@ int main(int /*argc*/, char** /*argv*/) {
 	// S0: 200 PREPARE/EXECUTE/DEALLOCATE cycles.
 	{
 		std::string lp_dig, nt_dig;
-		if (!setNativeMode(admin.get(), false) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+		if (!pg_set_native_mode(admin.get(), false) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 			cov.record({"S0: 200x PREPARE/EXECUTE/DEALLOCATE",
 			            "STRESS_PREPARED", false, false, "admin: set libpq mode failed"});
 		} else {
-			PGConnPtr lp = open_client_conn();
+			PGConnPtr lp = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 			if (!lp) {
 				cov.record({"S0: 200x PREPARE/EXECUTE/DEALLOCATE",
 				            "STRESS_PREPARED", false, false, "libpq conn failed"});
@@ -197,12 +162,12 @@ int main(int /*argc*/, char** /*argv*/) {
 				}
 			}
 		}
-		if (!setNativeMode(admin.get(), true) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+		if (!pg_set_native_mode(admin.get(), true) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 			cov.record({"S0: 200x PREPARE/EXECUTE/DEALLOCATE",
 			            "STRESS_PREPARED", false, false, "admin: set native mode failed"});
 		} else {
 			drainLogToNow();
-			PGConnPtr nt = open_client_conn();
+			PGConnPtr nt = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 			if (!nt) {
 				cov.record({"S0: 200x PREPARE/EXECUTE/DEALLOCATE",
 				            "STRESS_PREPARED", false, false, "native conn failed"});
@@ -223,7 +188,7 @@ int main(int /*argc*/, char** /*argv*/) {
 			            std::string("result_match=") + (result_match ? "true" : "false") +
 			            " iters=200"});
 		}
-		setNativeMode(admin.get(), false);
+		pg_set_native_mode(admin.get(), false);
 		flushBackendPool(admin.get(), BACKEND_HG, saved);
 	}
 
@@ -235,11 +200,11 @@ int main(int /*argc*/, char** /*argv*/) {
 		                    "; CREATE TABLE " + tbl + " (id int, v text); "
 		                    "INSERT INTO " + tbl + " SELECT g, 'r' || g FROM generate_series(1,100) g";
 
-		if (!setNativeMode(admin.get(), false) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+		if (!pg_set_native_mode(admin.get(), false) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 			cov.record({"S1: 200x SELECT (100 rows each)",
 			            "STRESS_SELECT", false, false, "admin: set libpq mode failed"});
 		} else {
-			PGConnPtr lp = open_client_conn();
+			PGConnPtr lp = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 			if (lp) {
 				PGresult* r = PQexec(lp.get(), setup.c_str()); PQclear(r);
 				for (int i = 0; i < 200; i++) {
@@ -249,12 +214,12 @@ int main(int /*argc*/, char** /*argv*/) {
 				}
 			}
 		}
-		if (!setNativeMode(admin.get(), true) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+		if (!pg_set_native_mode(admin.get(), true) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 			cov.record({"S1: 200x SELECT (100 rows each)",
 			            "STRESS_SELECT", false, false, "admin: set native mode failed"});
 		} else {
 			drainLogToNow();
-			PGConnPtr nt = open_client_conn();
+			PGConnPtr nt = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 			if (nt) {
 				std::string tbl2 = tbl + "_n";
 				std::string setup2 = "DROP TABLE IF EXISTS " + tbl2 +
@@ -274,7 +239,7 @@ int main(int /*argc*/, char** /*argv*/) {
 			            std::string("result_match=") + (result_match ? "true" : "false") +
 			            " iters=200"});
 		}
-		setNativeMode(admin.get(), false);
+		pg_set_native_mode(admin.get(), false);
 		flushBackendPool(admin.get(), BACKEND_HG, saved);
 	}
 
@@ -285,11 +250,11 @@ int main(int /*argc*/, char** /*argv*/) {
 		std::string setup = "DROP TABLE IF EXISTS " + tbl +
 		                    "; CREATE TABLE " + tbl + " (id int, v text)";
 
-		if (!setNativeMode(admin.get(), false) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+		if (!pg_set_native_mode(admin.get(), false) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 			cov.record({"S2: 100x BEGIN/INSERT/COMMIT",
 			            "STRESS_TXN", false, false, "admin: set libpq mode failed"});
 		} else {
-			PGConnPtr lp = open_client_conn();
+			PGConnPtr lp = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 			if (lp) {
 				PGresult* r = PQexec(lp.get(), setup.c_str()); PQclear(r);
 				for (int i = 0; i < 100; i++) {
@@ -303,12 +268,12 @@ int main(int /*argc*/, char** /*argv*/) {
 				PQclear(r);
 			}
 		}
-		if (!setNativeMode(admin.get(), true) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
+		if (!pg_set_native_mode(admin.get(), true) || !flushBackendPool(admin.get(), BACKEND_HG, saved)) {
 			cov.record({"S2: 100x BEGIN/INSERT/COMMIT",
 			            "STRESS_TXN", false, false, "admin: set native mode failed"});
 		} else {
 			drainLogToNow();
-			PGConnPtr nt = open_client_conn();
+			PGConnPtr nt = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 			if (nt) {
 				std::string tbl2 = tbl + "_n";
 				std::string setup2 = "DROP TABLE IF EXISTS " + tbl2 +
@@ -330,7 +295,7 @@ int main(int /*argc*/, char** /*argv*/) {
 			            std::string("result_match=") + (result_match ? "true" : "false") +
 			            " iters=100"});
 		}
-		setNativeMode(admin.get(), false);
+		pg_set_native_mode(admin.get(), false);
 		flushBackendPool(admin.get(), BACKEND_HG, saved);
 	}
 

@@ -80,72 +80,24 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int BACKEND_HG = 0;
-
-static PGConnPtr openConn(const char* host, int port, const char* user,
-                          const char* pass, const char* db, const char* sslmode) {
-    std::stringstream ss;
-    ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=" << sslmode << " connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr createAdminConn() {
-    return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-                    cl.admin_username, cl.admin_password, nullptr, "disable");
-}
-// The CLIENT leg stays plaintext throughout: only the BACKEND leg is under test.
-static PGConnPtr createClientConn() {
-    return openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username,
-                    cl.pgsql_password, cl.pgsql_username, "disable");
-}
-static PGConnPtr createDirectBackendConn() {
-    return openConn(cl.pgsql_server_host, cl.pgsql_server_port,
-                    cl.pgsql_server_username, cl.pgsql_server_password, "postgres", "disable");
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-    PGresult* r = PQexec(admin, q.c_str());
-    ExecStatusType st = PQresultStatus(r);
-    bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-    PQclear(r);
-    return good;
-}
-
-static std::string scalar(PGconn* c, const std::string& q) {
-    PGresult* r = PQexec(c, q.c_str());
-    std::string v;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-        v = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return v;
-}
 
 // The backend pid as PostgreSQL sees it. pg_backend_pid() asked through ProxySQL never
 // reaches a backend -- the proxy answers it with a number of its own -- so the connection
 // is named by a marker left in the query text and read from a direct connection.
 // pg_stat_activity keeps an idle backend's last query, so the marker outlives the client.
 static std::string backendPidForMarker(PGconn* direct, const std::string& marker) {
-    return scalar(direct,
-        "SELECT pid::text FROM pg_stat_activity WHERE query LIKE '%" + marker +
+    return pg_scalar(direct, "SELECT pid::text FROM pg_stat_activity WHERE query LIKE '%" + marker +
         "%' AND pid <> pg_backend_pid() ORDER BY state_change DESC LIMIT 1");
 }
 
 static std::string sslInUseForPid(PGconn* direct, const std::string& pid) {
     if (pid.empty()) return "";
-    return scalar(direct, "SELECT ssl::text FROM pg_stat_ssl WHERE pid=" + pid);
-}
-
-static bool setNativeMode(PGconn* admin, bool enabled) {
-    return execAdmin(admin, std::string("SET pgsql-use_native_backend_protocol='") +
-                            (enabled ? "true" : "false") + "'") &&
-           execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+    return pg_scalar(direct, "SELECT ssl::text FROM pg_stat_ssl WHERE pid=" + pid);
 }
 
 // A structural fingerprint of a result: enough to catch truncated rows, byte
@@ -267,19 +219,18 @@ int main(int, char**) {
 
     if (cl.getEnv()) return exit_status();
 
-    auto adminOwner = createAdminConn();
+    auto adminOwner = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
     if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
 
     // ---- save runtime state ------------------------------------------------
-    std::string saved_native = scalar(admin,
-        "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+    std::string saved_native = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
     std::string saved_use_ssl;
     {
         std::stringstream q;
         q << "SELECT use_ssl FROM pgsql_servers WHERE hostgroup_id=" << BACKEND_HG << " LIMIT 1";
-        saved_use_ssl = scalar(admin, q.str());
+        saved_use_ssl = pg_scalar(admin, q.str());
     }
 
     // Drop every pooled backend connection for the hostgroup.
@@ -300,10 +251,10 @@ int main(int, char**) {
         on  << "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" << BACKEND_HG;
         left_q << "SELECT COALESCE(SUM(ConnUsed + ConnFree), 0) FROM stats_pgsql_connection_pool "
                   "WHERE hostgroup=" << BACKEND_HG;
-        bool good = execAdmin(admin, off.str()) && execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        bool good = pg_exec_ok(admin, off.str()) && pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         std::string left;
         for (int waited = 0; good && waited <= 15000; waited += 100) {
-            left = scalar(admin, left_q.str());
+            left = pg_scalar(admin, left_q.str());
             if (left == "0") break;
             usleep(100000);
         }
@@ -312,7 +263,7 @@ int main(int, char**) {
                  BACKEND_HG, left.empty() ? "?" : left.c_str());
             good = false;
         }
-        good = good && execAdmin(admin, on.str()) && execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+        good = good && pg_exec_ok(admin, on.str()) && pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
         usleep(300000);
         return good;
     };
@@ -320,14 +271,14 @@ int main(int, char**) {
     auto setUseSsl = [&](int v) {
         std::stringstream u;
         u << "UPDATE pgsql_servers SET use_ssl=" << v << " WHERE hostgroup_id=" << BACKEND_HG;
-        if (!execAdmin(admin, u.str()) || !execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+        if (!pg_exec_ok(admin, u.str()) || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
             return false;
         return flushPool();
     };
     auto restore = [&]() {
         if (!saved_use_ssl.empty()) setUseSsl(atoi(saved_use_ssl.c_str()));
         if (!saved_native.empty())
-            setNativeMode(admin, saved_native == "true" || saved_native == "1");
+            pg_set_native_mode(admin, saved_native == "true" || saved_native == "1");
     };
 
     // ---- turn on backend TLS ----------------------------------------------
@@ -335,12 +286,12 @@ int main(int, char**) {
     usleep(500000);   // let existing plaintext pooled connections be replaced
 
     // ================= phase 1: libpq oracle, over TLS =======================
-    if (!setNativeMode(admin, false)) { restore(); BAIL_OUT("cannot select libpq mode"); }
+    if (!pg_set_native_mode(admin, false)) { restore(); BAIL_OUT("cannot select libpq mode"); }
     usleep(300000);
 
     std::vector<Fingerprint> oracle;
     {
-        auto c = createClientConn();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         if (!c || PQstatus(c.get()) != CONNECTION_OK) {
             restore();
             BAIL_OUT("libpq phase: client connection failed: %s",
@@ -350,7 +301,7 @@ int main(int, char**) {
     }
 
     // ================= phase 2: native candidate, over TLS ===================
-    if (!setNativeMode(admin, true)) { restore(); BAIL_OUT("cannot select native mode"); }
+    if (!pg_set_native_mode(admin, true)) { restore(); BAIL_OUT("cannot select native mode"); }
     // Evict the libpq-phase connections so the native phase must establish its
     // own TLS connection rather than inheriting one built by libpq.
     flushPool();
@@ -358,7 +309,7 @@ int main(int, char**) {
     std::vector<Fingerprint> candidate;
     std::string native_backend_pid;
     {
-        auto c = createClientConn();
+        auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         if (!c || PQstatus(c.get()) != CONNECTION_OK) {
             restore();
             BAIL_OUT("native phase: client connection failed (native TLS connect broken?): %s",
@@ -367,7 +318,7 @@ int main(int, char**) {
         for (const auto& q : C) candidate.push_back(fingerprint(c.get(), q.second));
         // Last, on the same connection: pg_stat_activity keeps only the most recent
         // query, so a marker sent first would be overwritten by the corpus.
-        scalar(c.get(), "SELECT '" + std::string(MARKER_CORPUS) + "' AS marker");
+        pg_scalar(c.get(), "SELECT '" + std::string(MARKER_CORPUS) + "' AS marker");
     }
 
     // ---- per-query differential -------------------------------------------
@@ -391,7 +342,7 @@ int main(int, char**) {
     {
         bool encrypted = false;
         std::string detail;
-        auto direct = createDirectBackendConn();
+        auto direct = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(10));
         if (direct && PQstatus(direct.get()) == CONNECTION_OK) {
             native_backend_pid = backendPidForMarker(direct.get(), MARKER_CORPUS);
             if (native_backend_pid.empty()) {
@@ -422,12 +373,12 @@ int main(int, char**) {
     // way -- the session destroyed while the socket stayed pooled.
     {
         std::string pid_first, pid_second, ssl_second;
-        auto direct = createDirectBackendConn();
+        auto direct = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(10));
 
         {   // first client: leave a marker, then let go so it returns to the pool
-            auto c = createClientConn();
+            auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
             if (c && PQstatus(c.get()) == CONNECTION_OK)
-                scalar(c.get(), "SELECT '" + std::string(MARKER_POOL_1) + "' AS marker");
+                pg_scalar(c.get(), "SELECT '" + std::string(MARKER_POOL_1) + "' AS marker");
         }
         // Resolved before the second client runs: if the same backend is handed over,
         // its last-query text is about to be overwritten.
@@ -437,11 +388,11 @@ int main(int, char**) {
         bool second_served = false;
         {   // the SET makes ProxySQL talk on the pooled connection before the query,
             // which is where a dead TLS transport would surface
-            auto c = createClientConn();
+            auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
             if (c && PQstatus(c.get()) == CONNECTION_OK) {
-                execAdmin(c.get(), "SET application_name='pooled_tls_reuse'");
+                pg_exec_ok(c.get(), "SET application_name='pooled_tls_reuse'");
                 second_served =
-                    (scalar(c.get(), "SELECT '" + std::string(MARKER_POOL_2) + "' AS marker")
+                    (pg_scalar(c.get(), "SELECT '" + std::string(MARKER_POOL_2) + "' AS marker")
                         == std::string(MARKER_POOL_2));
             }
         }
@@ -481,8 +432,8 @@ int main(int, char**) {
     {
         const size_t LARGE = C.size() - 1;   // "large-10k": many TLS records per result
 
-        execAdmin(admin, "UPDATE pgsql_users SET fast_forward=1");
-        execAdmin(admin, "LOAD PGSQL USERS TO RUNTIME");
+        pg_exec_ok(admin, "UPDATE pgsql_users SET fast_forward=1");
+        pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
         // The handover happens while the backend connection is being established, so the
         // session has to build a new one to reach it; a pooled connection takes a
         // different route and would leave this untested.
@@ -493,18 +444,18 @@ int main(int, char**) {
         bool encrypted = false;
         std::string detail;
         {
-            auto c = createClientConn();
+            auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
             if (c && PQstatus(c.get()) == CONNECTION_OK) {
-                ff_answer = scalar(c.get(), "SELECT 7");
+                ff_answer = pg_scalar(c.get(), "SELECT 7");
                 ff_large  = fingerprint(c.get(), C[LARGE].second);
                 // Last query on this connection: pg_stat_activity keeps only the most
                 // recent one, so an earlier marker would be overwritten by the corpus.
-                scalar(c.get(), "SELECT '" + std::string(MARKER_FF) + "' AS marker");
+                pg_scalar(c.get(), "SELECT '" + std::string(MARKER_FF) + "' AS marker");
 
                 // Probed while the client is still connected. A fast_forward backend
                 // connection is not pooled -- it closes with the client -- so once this
                 // scope ends the row is gone from pg_stat_activity within milliseconds.
-                auto direct = createDirectBackendConn();
+                auto direct = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(10));
                 if (direct && PQstatus(direct.get()) == CONNECTION_OK) {
                     const std::string pid = backendPidForMarker(direct.get(), MARKER_FF);
                     if (pid.empty()) {
@@ -546,17 +497,17 @@ int main(int, char**) {
            "fast_forward over a TLS backend relays over a genuinely encrypted connection (%s)",
            detail.c_str());
 
-        execAdmin(admin, "UPDATE pgsql_users SET fast_forward=0");
-        execAdmin(admin, "LOAD PGSQL USERS TO RUNTIME");
+        pg_exec_ok(admin, "UPDATE pgsql_users SET fast_forward=0");
+        pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
 
         // A handover that freed buffers the connection still points at surfaces on the
         // NEXT session rather than in the one that did it.
-        const bool alive = (scalar(admin, "SELECT 1") == "1");
+        const bool alive = (pg_scalar(admin, "SELECT 1") == "1");
         bool still_serving = false;
         {
-            auto c = createClientConn();
+            auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
             if (c && PQstatus(c.get()) == CONNECTION_OK)
-                still_serving = (scalar(c.get(), "SELECT 7") == "7");
+                still_serving = (pg_scalar(c.get(), "SELECT 7") == "7");
         }
         ok(alive && still_serving,
            "the proxy still serves after a fast_forward TLS session "
