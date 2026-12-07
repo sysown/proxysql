@@ -219,6 +219,14 @@ static std::string uniqueChannel(const char* tag, bool native) {
 	return std::string("nn_") + tag + (native ? "_nat_" : "_pq_") + std::to_string(getpid());
 }
 
+// Registers a listener on whatever backend connection this session is using, in the one
+// form ProxySQL cannot see: run inside a DO block, the LISTEN leaves no keyword in the
+// digest and no LISTEN CommandComplete tag, so no status flag is taken on either protocol.
+// "SELECT 1; LISTEN" used to serve here, until issue #6438 made it refused or pinned.
+static bool subscribe(PGconn* c, const std::string& channel) {
+	return pg_exec_ok(c, "DO $$BEGIN EXECUTE 'LISTEN " + channel + "'; END$$");
+}
+
 static bool notifyChannel(PGconn* c, const std::string& channel, const std::string& payload) {
 	return pg_exec_expect(c, "NOTIFY " + channel + ", '" + payload + "'", PGRES_COMMAND_OK);
 }
@@ -257,7 +265,7 @@ static void scenario_pinned_session(PGconn* admin, bool native,
 		// Supported now, and this is what sets the status flag that pins the connection.
 		subscribed = pg_exec_expect(listener.get(), "LISTEN " + channel, PGRES_COMMAND_OK);
 	} else {
-		subscribed = pg_exec_ok(listener.get(), channel);   // DO block, no flag
+		subscribed = subscribe(listener.get(), channel);   // DO block, no flag
 	}
 	if (!subscribed) {
 		ok(false, "[%s] scenario A could not register a listener", mode.c_str());
@@ -329,7 +337,7 @@ static void scenario_pooled_conn_leaks_nothing(PGconn* admin, bool native,
 	{
 		PGConnPtr listener = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!listener || PQstatus(listener.get()) != CONNECTION_OK ||
-		    !pg_exec_ok(listener.get(), channel)) {
+		    !subscribe(listener.get(), channel)) {
 			ok(false, "[%s/%s] scenario B could not register a listener", mode.c_str(), what);
 			if (with_cache) pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=8801");
 			return;
@@ -780,7 +788,7 @@ static void scenario_multi_statement_listen(PGconn* admin, const std::vector<Ser
 	const std::string sch = chan("stray");
 	const bool ready = held && PQstatus(held.get()) == CONNECTION_OK &&
 	                   notifier && PQstatus(notifier.get()) == CONNECTION_OK &&
-	                   pg_exec_ok(held.get(), "CREATE TEMP TABLE stray_t(i int)") && pg_exec_ok(held.get(), sch);
+	                   pg_exec_ok(held.get(), "CREATE TEMP TABLE stray_t(i int)") && subscribe(held.get(), sch);
 	if (ready) {
 		drainLogToNow();
 		notifyChannel(notifier.get(), sch, "stray");
