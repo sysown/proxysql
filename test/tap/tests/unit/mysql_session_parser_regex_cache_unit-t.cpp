@@ -13,12 +13,10 @@
 static thread_local unsigned int regex_constructions = 0;
 static constexpr unsigned int patterns_per_worker = 6; // Three for SET TRANSACTION and three for USE.
 
-#define RE2_OPTIONS_CTOR "_ZN3re23RE2C1ESt17basic_string_viewIcSt11char_traitsIcEERKNS0_7OptionsE"
 extern "C" void real_re2(re2::RE2*, absl::string_view, const re2::RE2::Options&)
-	asm("__real_" RE2_OPTIONS_CTOR);
+	asm("__real__ZN3re23RE2C1ESt17basic_string_viewIcSt11char_traitsIcEERKNS0_7OptionsE");
 extern "C" void wrap_re2(re2::RE2*, absl::string_view, const re2::RE2::Options&)
-	asm("__wrap_" RE2_OPTIONS_CTOR);
-#undef RE2_OPTIONS_CTOR
+	asm("__wrap__ZN3re23RE2C1ESt17basic_string_viewIcSt11char_traitsIcEERKNS0_7OptionsE");
 
 extern "C" void wrap_re2(re2::RE2* regex, absl::string_view pattern, const re2::RE2::Options& options) {
 	++regex_constructions;
@@ -62,7 +60,11 @@ int main() {
 #endif
 	std::array<std::thread, 4> workers;
 	for (size_t worker = 0; worker < workers.size(); ++worker) {
-		workers[worker] = std::thread([&, worker] {
+		workers[worker] = std::thread([worker, &matches
+#ifdef __linux__
+			, &warms_own_cache, &new_regexes
+#endif
+		] {
 			// Warm both paths on the worker before measuring repeated calls.
 #ifdef __linux__
 			const unsigned int cold = regex_constructions;
