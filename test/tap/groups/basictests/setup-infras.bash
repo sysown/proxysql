@@ -47,9 +47,13 @@ ${MYSQL_CMD} -e "UPDATE mysql_query_rules SET destination_hostgroup = 0 WHERE de
 ${MYSQL_CMD} -e "UPDATE mysql_query_rules SET destination_hostgroup = 1 WHERE destination_hostgroup = ${READER_HG};"
 
 # Reserve one writer pool for change_user_test, separate from benchmark traffic.
-${MYSQL_CMD} -e "INSERT INTO mysql_servers (hostgroup_id, hostname, port, compression, max_connections, use_ssl, comment)
-SELECT ${BASICTESTS_CHANGE_USER_HOSTGROUP}, hostname, port, compression, max_connections, use_ssl, 'basictests-change-user'
+${MYSQL_CMD} -e "INSERT INTO mysql_servers (hostgroup_id, hostname, port, gtid_port, status, weight, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment)
+SELECT ${BASICTESTS_CHANGE_USER_HOSTGROUP}, hostname, port, gtid_port, status, weight, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, 'basictests-change-user'
 FROM mysql_servers WHERE hostgroup_id = 0 AND status = 'ONLINE' ORDER BY hostname, port LIMIT 1;"
+if [ "$(${MYSQL_CMD} -e "SELECT COUNT(*) FROM mysql_servers WHERE hostgroup_id = ${BASICTESTS_CHANGE_USER_HOSTGROUP};")" != "1" ]; then
+    echo "ERROR: Could not configure a single writer in change-user hostgroup ${BASICTESTS_CHANGE_USER_HOSTGROUP}." >&2
+    exit 1
+fi
 
 # Load all to runtime
 ${MYSQL_CMD} -e "LOAD MYSQL SERVERS TO RUNTIME;"
