@@ -34,6 +34,16 @@ struct ConnectionPoolDecision {
 unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conns_used, unsigned int max_connections);
 
 /**
+ * @brief Number of free connections to keep per server for free_connections_pct.
+ *
+ * Used both by the idle-connection sweep and by connection warming, so the
+ * two agree on one target. The result is rounded up, and a non-zero
+ * percentage keeps at least one connection, so small pools are not trimmed
+ * to zero (#6729). A percentage of 0, or max_connections of 0, keeps none.
+ */
+unsigned int calculate_free_connections_target(int free_connections_pct, unsigned int max_connections);
+
+/**
  * @brief Decide whether new-connection creation should be throttled.
  */
 bool should_throttle_connection_creation(unsigned int new_connections_now, unsigned int throttle_connections_per_sec);

@@ -116,6 +116,16 @@ static void test_pool_warming() {
 	ok(d2.needs_warming == false, "warming: above threshold");
 }
 
+static void test_free_connections_target() {
+	ok(calculate_free_connections_target(10, 8) == 1, "free target: pct=10, max=8 keeps 1");
+	ok(calculate_free_connections_target(10, 1) == 1, "free target: pct=10, max=1 keeps 1");
+	ok(calculate_free_connections_target(10, 15) == 2, "free target: pct=10, max=15 rounds up to 2");
+	ok(calculate_free_connections_target(10, 20) == 2, "free target: pct=10, max=20 keeps 2");
+	ok(calculate_free_connections_target(100, 8) == 8, "free target: pct=100, max=8 keeps 8");
+	ok(calculate_free_connections_target(0, 8) == 0, "free target: pct=0 keeps none");
+	ok(calculate_free_connections_target(10, 0) == 0, "free target: max=0 keeps none");
+}
+
 static void test_pool_empty() {
 	auto d = evaluate_pool_state(0, 0, 100, 0, false, 0);
 	ok(d.create_new_connection == true, "empty pool: creates");
@@ -126,7 +136,7 @@ static void test_pool_empty() {
 // ============================================================================
 
 int main() {
-	plan(24);
+	plan(31);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -144,6 +154,7 @@ int main() {
 	test_pool_quality_2_3();           // 2
 	test_pool_warming();               // 3
 	test_pool_empty();                 // 1
+	test_free_connections_target();     // 7
 
 	test_cleanup_minimal();
 	return exit_status();
