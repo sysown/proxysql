@@ -47,13 +47,6 @@ CommandLine cl;
 
 static const char* ACTIVE_MARKER = "bstate_6434_active";
 
-static ExecStatusType execClient(PGconn* c, const char* q) {
-	PGresult* r = PQexec(c, q);
-	const ExecStatusType st = PQresultStatus(r);
-	PQclear(r);
-	return st;
-}
-
 template <typename Predicate>
 static bool waitUntil(Predicate predicate, int timeout_ms) {
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -231,7 +224,7 @@ static void runPhase(PGconn* admin, int hg, const std::vector<std::string>& serv
 	// Client A: an open transaction pins the backend to the session.
 	auto A = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
 	std::string a_pid;
-	if (PQstatus(A.get()) == CONNECTION_OK && execClient(A.get(), "BEGIN") == PGRES_COMMAND_OK) {
+	if (PQstatus(A.get()) == CONNECTION_OK && pg_exec_expect(A.get(), "BEGIN", PGRES_COMMAND_OK)) {
 		a_pid = backendPid(A.get());
 	}
 	ok(!a_pid.empty() && atoi(a_pid.c_str()) > 0, "%s: client A in a transaction on backend pid '%s'",
@@ -244,7 +237,7 @@ static void runPhase(PGconn* admin, int hg, const std::vector<std::string>& serv
 	checkStates(admin, phase, "A", a_pid, "idle in transaction");
 
 	// A failed statement leaves the transaction aborted on the same backend.
-	if (execClient(A.get(), "SELECT 1/0") != PGRES_FATAL_ERROR)
+	if (!pg_exec_expect(A.get(), "SELECT 1/0", PGRES_FATAL_ERROR))
 		diag("%s: SELECT 1/0 did not fail as expected", phase);
 	checkStates(admin, phase, "A", a_pid, "idle in transaction (aborted)");
 
@@ -275,7 +268,7 @@ static void runPhase(PGconn* admin, int hg, const std::vector<std::string>& serv
 	ok(b_done, "%s: client B's pg_sleep completed", phase);
 
 	// A's connection back in the pool: it must be the mode under test.
-	execClient(A.get(), "ROLLBACK");
+	pg_exec_ok(A.get(), "ROLLBACK");
 	json info;
 	waitUntil([&]() { info = pooledInfo(admin, a_pid); return !info.is_null(); }, 3000);
 	const bool is_native = info.is_object() && info.contains("native_mode") && info["native_mode"] == true;

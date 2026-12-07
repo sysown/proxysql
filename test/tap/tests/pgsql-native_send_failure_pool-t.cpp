@@ -83,12 +83,8 @@ static std::string takeScalar(PGresult* r, std::string* err) {
     return out;
 }
 
-static std::string scalar(PGconn* c, const std::string& q, std::string* err = nullptr) {
-    return takeScalar(PQexec(c, q.c_str()), err);
-}
-
 static int poolStat(PGconn* admin, int hg, const char* expr) {
-    const std::string n = scalar(admin, std::string("SELECT COALESCE(SUM(") + expr +
+    const std::string n = pg_scalar(admin, std::string("SELECT COALESCE(SUM(") + expr +
         "),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
     return n.empty() ? -1 : atoi(n.c_str());
 }
@@ -107,7 +103,7 @@ static int poolFreeWithin(PGconn* admin, int hg, int want, int seconds) {
 // same rows leaves pooled connections in place.
 static bool flushPool(PGconn* admin, int hg) {
     const std::string h = std::to_string(hg);
-    std::string prev = scalar(admin, "SELECT status FROM pgsql_servers WHERE hostgroup_id=" + h + " LIMIT 1");
+    std::string prev = pg_scalar(admin, "SELECT status FROM pgsql_servers WHERE hostgroup_id=" + h + " LIMIT 1");
     if (prev.empty()) prev = "ONLINE";
     if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + h)
         || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
@@ -124,13 +120,13 @@ static bool flushPool(PGconn* admin, int hg) {
 // Kill every backend session of the proxied role, over a direct connection as a
 // different role, and wait for them to be gone. Returns how many were killed.
 static int killProxiedBackends(PGconn* backend, int* left) {
-    const std::string n = scalar(backend,
+    const std::string n = pg_scalar(backend,
         "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
         " WHERE usename = " + sqlQuote(cl.pgsql_username) + ") x");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     int alive = -1;
     while (true) {
-        const std::string a = scalar(backend,
+        const std::string a = pg_scalar(backend,
             "SELECT count(*) FROM pg_stat_activity WHERE usename = " + sqlQuote(cl.pgsql_username));
         alive = a.empty() ? -1 : atoi(a.c_str());
         if (alive == 0 || std::chrono::steady_clock::now() >= deadline) break;
@@ -143,12 +139,12 @@ static int killProxiedBackends(PGconn* backend, int* left) {
 // ------------------------------------------------------------------ phase 1
 
 static void phase1_rst_while_pooled(PGconn* admin) {
-    std::string monitor_enabled = scalar(admin,
+    std::string monitor_enabled = pg_scalar(admin,
         "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-monitor_enabled'");
     if (monitor_enabled.empty()) monitor_enabled = "true";
     if (!pg_set_admin_var(admin, "pgsql-monitor_enabled", "false"))
         BAIL_OUT("cannot disable the monitor for the mock phase");
-    std::string free_pct = scalar(admin,
+    std::string free_pct = pg_scalar(admin,
         "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-free_connections_pct'");
     if (free_pct.empty()) free_pct = "10";
     if (!pg_set_admin_var(admin, "pgsql-free_connections_pct", "100"))
@@ -189,7 +185,7 @@ static void phase1_rst_while_pooled(PGconn* admin) {
     std::string got;
     {
         auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable").connect_timeout(10).no_notices());
-        if (connected(c)) got = scalar(c.get(), "SELECT 1", &err);
+        if (connected(c)) got = pg_scalar(c.get(), "SELECT 1", &err);
         else if (c) err = trimmed(PQerrorMessage(c.get()));
     }
     // Every later connection serves queries for as long as the test needs.
@@ -221,14 +217,14 @@ static void phase1_rst_while_pooled(PGconn* admin) {
         auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable").connect_timeout(10).no_notices());
         if (!connected(c)) BAIL_OUT("mock client connection failed: %s", c ? PQerrorMessage(c.get()) : "null");
         err.clear();
-        got = scalar(c.get(), "SELECT 1", &err);
+        got = pg_scalar(c.get(), "SELECT 1", &err);
         first_err = err;
         ok(got == "1",
            "phase 1: the query that drew the reset connection was retried and succeeded (got '%s')%s%s",
            got.c_str(), first_err.empty() ? "" : ", error: ", first_err.c_str());
         for (int i = 0; i < 5; i++) {
             err.clear();
-            if (scalar(c.get(), "SELECT 1", &err) == "1") succeeded++;
+            if (pg_scalar(c.get(), "SELECT 1", &err) == "1") succeeded++;
             else diag("phase 1: follow-up query %d failed: %s", i + 1, err.c_str());
         }
     }
@@ -236,7 +232,7 @@ static void phase1_rst_while_pooled(PGconn* admin) {
         // A fresh session too: the dead connection must not be waiting for it either.
         auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable").connect_timeout(10).no_notices());
         err.clear();
-        if (connected(c) && scalar(c.get(), "SELECT 1", &err) == "1") succeeded++;
+        if (connected(c) && pg_scalar(c.get(), "SELECT 1", &err) == "1") succeeded++;
         else diag("phase 1: query from a new session failed: %s", err.c_str());
     }
     ok(succeeded == 6, "phase 1: every later query succeeds, from the same session and from a new one (%d/6)", succeeded);
@@ -278,7 +274,7 @@ static bool poolOneThenKill(PGconn* admin, PGconn* backend, const char* label,
     return warmed && parked == 1 && killed == 1 && left == 0;
 }
 
-static bool warmSimple(PGconn* c) { return scalar(c, "SELECT 'send_failure_victim'") == "send_failure_victim"; }
+static bool warmSimple(PGconn* c) { return pg_scalar(c, "SELECT 'send_failure_victim'") == "send_failure_victim"; }
 
 static const char* STMT_NAME = "send_failure_len";
 static const char* STMT_SQL  = "SELECT length($1::text)";
@@ -334,9 +330,9 @@ int main(int, char**) {
         auto c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
         std::string err, got, after;
         if (connected(c)) {
-            got = scalar(c.get(), "SELECT length('" + big + "')", &err);
+            got = pg_scalar(c.get(), "SELECT length('" + big + "')", &err);
             std::string err2;
-            after = scalar(c.get(), "SELECT 42", &err2);
+            after = pg_scalar(c.get(), "SELECT 42", &err2);
             if (err.empty()) err = err2;
         }
         ok(got == want, "phase 2: the 8 MiB query that drew the dead connection was retried (got '%s', want %s)%s%s",
@@ -353,7 +349,7 @@ int main(int, char**) {
         if (connected(c) && prepareStmt(c.get())) {
             got = execStmt(c.get(), big, &err);
             std::string err2;
-            after = scalar(c.get(), "SELECT 42", &err2);
+            after = pg_scalar(c.get(), "SELECT 42", &err2);
             if (err.empty()) err = err2;
         } else if (c) {
             err = trimmed(PQerrorMessage(c.get()));

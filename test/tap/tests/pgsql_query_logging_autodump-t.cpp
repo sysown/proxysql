@@ -18,23 +18,6 @@
 using std::string;
 
 /**
- * @brief Creates a PostgreSQL connection from a libpq connection string.
- */
-PGConnPtr create_connection(const std::string& conn_info) {
-	PGconn* conn = PQconnectdb(conn_info.c_str());
-	if (conn == nullptr || PQstatus(conn) != CONNECTION_OK) {
-		if (conn) {
-			diag("Connection failed: %s", PQerrorMessage(conn));
-			PQfinish(conn);
-		} else {
-			diag("Connection failed: PQconnectdb returned nullptr");
-		}
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
-/**
  * @brief Executes scalar query returning one integer result.
  */
 bool query_one_int(PGconn* conn, const std::string& query, long long& value) {
@@ -80,24 +63,13 @@ int main() {
 
 	plan(8);
 
-	std::stringstream admin_ss;
-	admin_ss << "host=" << cl.pgsql_admin_host
-	         << " port=" << cl.pgsql_admin_port
-	         << " user=" << cl.admin_username
-	         << " password=" << cl.admin_password
-	         << " dbname=postgres";
-	PGConnPtr admin_conn = create_connection(admin_ss.str());
+	PGConnPtr admin_conn = pg_connect_checked(pg_admin_opts(cl).dbname("postgres"), "Admin");
 	ok(admin_conn != nullptr, "Connected to PostgreSQL admin interface");
 	if (!admin_conn) {
 		return exit_status();
 	}
 
-	std::stringstream backend_ss;
-	backend_ss << "host=" << cl.pgsql_host
-	           << " port=" << cl.pgsql_port
-	           << " user=" << cl.pgsql_username
-	           << " password=" << cl.pgsql_password;
-	PGConnPtr backend_conn = create_connection(backend_ss.str());
+	PGConnPtr backend_conn = pg_connect_checked(pg_client_opts(cl), "Backend");
 	ok(backend_conn != nullptr, "Connected to PostgreSQL frontend interface");
 	if (!backend_conn) {
 		return exit_status();

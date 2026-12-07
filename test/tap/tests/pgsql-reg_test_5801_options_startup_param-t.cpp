@@ -33,24 +33,6 @@ using nlohmann::json;
 
 CommandLine cl;
 
-// Connect to the ProxySQL PgSQL frontend, optionally passing client `options`.
-static PGConnPtr connect_backend(const std::string& options) {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-	ss << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-	ss << " sslmode=disable";
-	if (!options.empty()) {
-		ss << " options='" << options << "'";
-	}
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection failed: %s", PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
 // Run PROXYSQL INTERNAL SESSION and parse the JSON it returns into `out`.
 // Returns false (and leaves `out` untouched) on query or parse failure.
 static bool fetch_internal_session(PGconn* conn, json& out) {
@@ -127,7 +109,7 @@ int main(int, char**) {
 	// the pure tracked-variable path — the core #5801 scenario.
 	// ---------------------------------------------------------------
 	{
-		PGConnPtr conn = connect_backend("");
+		PGConnPtr conn = pg_create_connection(cl, BACKEND, "");
 		if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
 			BAIL_OUT("Failed to connect to the ProxySQL PgSQL frontend in file %s, line %d", __FILE__, __LINE__);
 			return exit_status();
@@ -163,7 +145,7 @@ int main(int, char**) {
 	// geqo and join_collapse_limit are standard, non-tracked GUCs.
 	// ---------------------------------------------------------------
 	{
-		PGConnPtr conn = connect_backend("-c geqo=off -c join_collapse_limit=8");
+		PGConnPtr conn = pg_create_connection(cl, BACKEND, "-c geqo=off -c join_collapse_limit=8");
 		if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
 			BAIL_OUT("Failed to connect with untracked options in file %s, line %d", __FILE__, __LINE__);
 			return exit_status();

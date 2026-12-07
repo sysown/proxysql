@@ -65,21 +65,8 @@ static const int BACKEND_HG = 0;
 // Default pgsql-threshold_resultset_size; the fetch pauses past 8x this.
 static const char* DEFAULT_THRESHOLD = "4194304";
 
-static PGConnPtr createAdminConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " connect_timeout=10";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 static PGConnPtr createClientConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=" << native_client_sslmode()
-	   << " connect_timeout=10";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
+	return pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode()).connect_timeout(10));
 }
 
 static std::string adminVariable(PGconn* admin, const std::string& name) {
@@ -189,7 +176,7 @@ static bool select1_ok(PGconn* c) {
 // client. The admin check opens its own connection too, because an admin connection
 // kept open across a crash would only report the crash, not that the proxy is back.
 static void ok_proxy_alive(const std::string& tag) {
-	auto admin = createAdminConn();
+	auto admin = pg_connect(pg_admin_opts(cl).connect_timeout(10));
 	const bool admin_ok = admin && PQstatus(admin.get()) == CONNECTION_OK && select1_ok(admin.get());
 	auto client = createClientConn();
 	const bool client_ok = client && PQstatus(client.get()) == CONNECTION_OK && select1_ok(client.get());
@@ -378,7 +365,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		return exit_status();
 	}
 
-	auto admin = createAdminConn();
+	auto admin = pg_connect(pg_admin_opts(cl).connect_timeout(10));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("Cannot proceed without admin connection: %s", admin ? PQerrorMessage(admin.get()) : "null");
 		return exit_status();

@@ -223,12 +223,8 @@ static QueryResult run_one_query(PGconn* conn, const std::string& q) {
 // connection itself was established.
 static std::vector<QueryResult> run_query_set(const char* user, const char* pass,
                                               bool with_ssl, bool& conn_ok) {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << user << " password=" << pass
-	   << " dbname=" << user
-	   << (with_ssl ? " sslmode=require" : " sslmode=disable");
-	PGConnPtr conn(PQconnectdb(ss.str().c_str()), &PQfinish);
+	PGConnPtr conn = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, user, pass).dbname(user)
+		.sslmode(with_ssl ? "require" : "disable"));
 	std::vector<QueryResult> out;
 	if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
 		conn_ok = false;

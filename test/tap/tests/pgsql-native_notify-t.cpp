@@ -220,11 +220,7 @@ static std::string uniqueChannel(const char* tag, bool native) {
 }
 
 static bool notifyChannel(PGconn* c, const std::string& channel, const std::string& payload) {
-	std::string q = "NOTIFY " + channel + ", '" + payload + "'";
-	PGresult* r = PQexec(c, q.c_str());
-	bool ok_ = (PQresultStatus(r) == PGRES_COMMAND_OK);
-	PQclear(r);
-	return ok_;
+	return pg_exec_expect(c, "NOTIFY " + channel + ", '" + payload + "'", PGRES_COMMAND_OK);
 }
 
 // ---------------------------------------------------------------------------
@@ -259,9 +255,7 @@ static void scenario_pinned_session(PGconn* admin, bool native,
 	bool subscribed;
 	if (native) {
 		// Supported now, and this is what sets the status flag that pins the connection.
-		PGresult* r = PQexec(listener.get(), ("LISTEN " + channel).c_str());
-		subscribed = (PQresultStatus(r) == PGRES_COMMAND_OK);
-		PQclear(r);
+		subscribed = pg_exec_expect(listener.get(), "LISTEN " + channel, PGRES_COMMAND_OK);
 	} else {
 		subscribed = pg_exec_ok(listener.get(), channel);   // DO block, no flag
 	}
@@ -1185,14 +1179,6 @@ static std::string mockNotice(const std::string& text) {
 	return out;
 }
 
-static PGConnPtr open_mock_client() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << MOCK_USER << " password=" << MOCK_PASS
-	   << " dbname=" << MOCK_USER << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 // Re-registering the row drops any pooled connection to the mock, so the next client gets a
 // fresh one and with it the script just set.
 static bool resetMockServer(PGconn* admin, const std::string& ip, unsigned port) {
@@ -1230,7 +1216,7 @@ static void scenario_idle_messages_mock(PGconn* admin) {
 		mock.set_script({ step_expect_startup(), step_send(mockHandshake()),
 		                  step_expect_query(), step_send(listen_ok),
 		                  step_sleep(500), step_send(junk), step_sleep(300), step_close() });
-		PGConnPtr c = open_mock_client();
+		PGConnPtr c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable"));
 		bool ready = false;
 		if (c && PQstatus(c.get()) == CONNECTION_OK) { drainLogToNow(); ready = pg_exec_ok(c.get(), "LISTEN mockchan"); }
 		ok(ready && wait_for_log_match(f_proxysql_log, ".*unexpected message type '0x71' on idle backend.*", 3000, 100) &&
@@ -1245,7 +1231,7 @@ static void scenario_idle_messages_mock(PGconn* admin) {
 		mock.set_script({ step_expect_startup(), step_send(mockHandshake()),
 		                  step_expect_query(), step_send(listen_ok),
 		                  step_sleep(500), step_send(bad), step_sleep(300), step_close() });
-		PGConnPtr c = open_mock_client();
+		PGConnPtr c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable"));
 		bool ready = false;
 		if (c && PQstatus(c.get()) == CONNECTION_OK) { drainLogToNow(); ready = pg_exec_ok(c.get(), "LISTEN mockchan"); }
 		ok(ready && wait_for_log_match(f_proxysql_log, ".*malformed message on idle backend.*", 3000, 100) &&
@@ -1263,7 +1249,7 @@ static void scenario_idle_messages_mock(PGconn* admin) {
 		                            mockNotice("hello from an idle backend")),
 		                  step_expect_query(), step_send(pgmb_simple_result("alive", "1", 1)),
 		                  step_sleep(3000), step_close() });
-		PGConnPtr c = open_mock_client();
+		PGConnPtr c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname(MOCK_USER).sslmode("disable"));
 		std::string v;
 		QRes rc = Q_FAILED;
 		if (c && PQstatus(c.get()) == CONNECTION_OK && pg_exec_ok(c.get(), "LISTEN mockchan")) {

@@ -32,17 +32,6 @@ static const char* PASS_1 = "pass1_old";
 static const char* PASS_2 = "pass2_new";
 static const int CONNECT_LOOPS = 10;
 
-PGConnPtr createDataConn(const char* username, const char* password, bool with_ssl) {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host
-       << " port=" << cl.pgsql_port
-       << " user=" << username
-       << " password=" << password
-       << " dbname=" << cl.pgsql_username
-       << (with_ssl ? " sslmode=require" : " sslmode=disable");
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 int main(int argc, char** argv) {
     plan(6);
 
@@ -82,7 +71,7 @@ int main(int argc, char** argv) {
     {
         bool all_ok = true;
         for (int i = 0; i < CONNECT_LOOPS; i++) {
-            auto conn = createDataConn(TEST_USER, PASS_1, true);
+            auto conn = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, TEST_USER, PASS_1).dbname(cl.pgsql_username).sslmode("require"));
             if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
                 all_ok = false;
                 diag("pass1 connect failed at iteration %d: %s",
@@ -108,7 +97,7 @@ int main(int argc, char** argv) {
     {
         bool all_ok = true;
         for (int i = 0; i < CONNECT_LOOPS; i++) {
-            auto conn = createDataConn(TEST_USER, PASS_2, true);
+            auto conn = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, TEST_USER, PASS_2).dbname(cl.pgsql_username).sslmode("require"));
             if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
                 all_ok = false;
                 diag("pass2 connect failed at iteration %d: %s",
@@ -121,7 +110,7 @@ int main(int argc, char** argv) {
 
     // Test 6: Connect with old password pass1 — must fail
     {
-        auto conn = createDataConn(TEST_USER, PASS_1, true);
+        auto conn = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, TEST_USER, PASS_1).dbname(cl.pgsql_username).sslmode("require"));
         bool failed = (conn && PQstatus(conn.get()) != CONNECTION_OK);
         if (failed) {
             ok(true, "pass1 correctly rejected after password change");

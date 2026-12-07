@@ -25,41 +25,6 @@
 CommandLine cl;
 
 /**
- * @brief Create a new PostgreSQL connection.
- *
- * @param conn_type ADMIN for admin interface, BACKEND for proxy connection.
- * @param options Optional connection options string.
- * @param with_ssl Whether to use SSL.
- * @return PGConnPtr A smart pointer to PGconn.
- */
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-        ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        diag("Connection failed to '%s': %s",
-             (conn_type == BACKEND ? "Backend" : "Admin"),
-             PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
-/**
  * @brief For now a query rules test for destination hostgroup is going
  *   to consist into:
  *
@@ -319,15 +284,15 @@ int main(int argc, char** argv) {
     plan(dst_hostgroup_tests.size());
 
     // Create admin connection
-    PGConnPtr admin = createNewConnection(ADMIN);
+    PGConnPtr admin = pg_create_connection(cl, ADMIN);
     if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
         BAIL_OUT("Failed to connect to admin interface");
         return exit_status();
     }
 
     // Create backend connections for text and extended query protocol
-    PGConnPtr backend_text = createNewConnection(BACKEND);
-    PGConnPtr backend_extended = createNewConnection(BACKEND);
+    PGConnPtr backend_text = pg_create_connection(cl, BACKEND);
+    PGConnPtr backend_extended = pg_create_connection(cl, BACKEND);
 
     if (!backend_text || PQstatus(backend_text.get()) != CONNECTION_OK) {
         BAIL_OUT("Failed to connect to backend (text protocol)");

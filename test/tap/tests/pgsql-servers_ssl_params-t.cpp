@@ -28,27 +28,6 @@ CommandLine cl;
 // Helpers
 // ============================================================================
 
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl = false) {
-	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = (conn_type == BACKEND) ? cl.pgsql_root_username : cl.admin_username;
-	const char* password = (conn_type == BACKEND) ? cl.pgsql_root_password : cl.admin_password;
-
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port;
-	ss << " user=" << username << " password=" << password;
-	ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		fprintf(stderr, "Connection failed to '%s': %s\n",
-			(conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
 int exec_count(PGconn* conn, const char* query) {
 	PGresult* res = PQexec(conn, query);
 	if (PQresultStatus(res) != PGRES_TUPLES_OK) {
@@ -60,26 +39,8 @@ int exec_count(PGconn* conn, const char* query) {
 	return count;
 }
 
-std::string exec_scalar(PGconn* conn, const char* query) {
-	PGresult* res = PQexec(conn, query);
-	if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) == 0) {
-		PQclear(res);
-		return "";
-	}
-	std::string val = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return val;
-}
-
-bool exec_queries(PGconn* conn, const std::vector<const char*>& queries) {
-	for (const auto& q : queries) {
-		if (!pg_exec_ok(conn, q)) return false;
-	}
-	return true;
-}
-
 void cleanup_ssl_params(PGconn* admin) {
-	exec_queries(admin, {
+	pg_exec_all(admin, {
 		"DELETE FROM pgsql_servers_ssl_params",
 		"LOAD PGSQL SERVERS TO RUNTIME",
 		"SAVE PGSQL SERVERS TO DISK"
@@ -168,11 +129,11 @@ static void test_insert_and_select(PGconn* admin) {
 	int count = exec_count(admin, "SELECT * FROM pgsql_servers_ssl_params");
 	ok(count == 1, "SELECT returns 1 row after INSERT");
 
-	std::string val = exec_scalar(admin,
+	std::string val = pg_scalar(admin,
 		"SELECT ssl_ca FROM pgsql_servers_ssl_params WHERE hostname='testhost'");
 	ok(val == "/ca.crt", "ssl_ca column round-trips correctly");
 
-	val = exec_scalar(admin,
+	val = pg_scalar(admin,
 		"SELECT ssl_protocol_version_range FROM pgsql_servers_ssl_params WHERE hostname='testhost'");
 	ok(val == "TLSv1.2-TLSv1.3", "ssl_protocol_version_range round-trips correctly");
 }
@@ -194,7 +155,7 @@ static void test_load_to_runtime(PGconn* admin) {
 	int count = exec_count(admin, "SELECT * FROM runtime_pgsql_servers_ssl_params");
 	ok(count == 1, "runtime table has 1 row after LOAD TO RUNTIME");
 
-	std::string val = exec_scalar(admin,
+	std::string val = pg_scalar(admin,
 		"SELECT ssl_ca FROM runtime_pgsql_servers_ssl_params WHERE hostname='testhost'");
 	ok(val == "/ca.crt", "runtime ssl_ca matches admin table");
 }
@@ -242,7 +203,7 @@ static void test_update_and_reload(PGconn* admin) {
 	pg_exec_ok(admin, "UPDATE pgsql_servers_ssl_params SET ssl_ca='/new_ca.crt' WHERE hostname='updatehost'");
 	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
-	std::string val = exec_scalar(admin,
+	std::string val = pg_scalar(admin,
 		"SELECT ssl_ca FROM runtime_pgsql_servers_ssl_params WHERE hostname='updatehost'");
 	ok(val == "/new_ca.crt", "UPDATE reflected in runtime after LOAD");
 }
@@ -253,7 +214,7 @@ static void test_default_port(PGconn* admin) {
 	pg_exec_ok(admin, "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, username, ssl_ca) VALUES ('defaultport', '', '/ca.crt')");
 
-	std::string val = exec_scalar(admin,
+	std::string val = pg_scalar(admin,
 		"SELECT port FROM pgsql_servers_ssl_params WHERE hostname='defaultport'");
 	ok(val == "5432", "Default port is 5432");
 }
@@ -282,7 +243,7 @@ static void test_backend_ssl_baseline(PGconn* admin) {
 	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(500000);
 
-	auto backend = createNewConnection(BACKEND);
+	auto backend = pg_create_connection(cl, BACKEND_ROOT);
 	ok(backend != nullptr, "Baseline: backend connection through ProxySQL succeeds with use_ssl=1");
 
 	if (backend) {
@@ -356,7 +317,7 @@ static void test_tls_version_pin_causes_failure(PGconn* admin) {
 
 	// Use create_new_connection=1 annotation to force a new backend connection
 	// that will use the per-server SSL params with TLSv1 restriction
-	auto backend = createNewConnection(BACKEND);
+	auto backend = pg_create_connection(cl, BACKEND_ROOT);
 	ok(backend != nullptr, "TLS pin: client connection to ProxySQL established");
 
 	bool query_failed = true;
@@ -393,7 +354,7 @@ static void test_per_server_overrides_global(PGconn* admin) {
 	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(500000);
 
-	auto backend = createNewConnection(BACKEND);
+	auto backend = pg_create_connection(cl, BACKEND_ROOT);
 	bool query_failed = true;
 	if (backend) {
 		PGresult* res = PQexec(backend.get(), "/* create_new_connection=1 */ SELECT 1");
@@ -412,7 +373,7 @@ static void test_remove_per_server_fallback_to_global(PGconn* admin) {
 	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(500000);
 
-	auto backend = createNewConnection(BACKEND);
+	auto backend = pg_create_connection(cl, BACKEND_ROOT);
 	ok(backend != nullptr,
 		"Fallback to global: after removing per-server params, connection succeeds");
 
@@ -606,7 +567,7 @@ int main(int argc, char** argv) {
 		return exit_status();
 	}
 
-	auto admin = createNewConnection(ADMIN);
+	auto admin = pg_create_connection(cl, ADMIN);
 	ok(admin != nullptr, "Admin connection created");
 
 	if (!admin) {
@@ -653,7 +614,7 @@ int main(int argc, char** argv) {
 	// already uses successfully.
 	long original_connect_interval = getConnectInterval(a);
 	// Read current monitor username for diagnostic logging only.
-	std::string monitor_username = exec_scalar(a,
+	std::string monitor_username = pg_scalar(a,
 		"SELECT Variable_Value FROM global_variables WHERE Variable_Name='pgsql-monitor_username'");
 	diag("Current monitor: user=%s interval=%ld ms",
 		monitor_username.c_str(), original_connect_interval);

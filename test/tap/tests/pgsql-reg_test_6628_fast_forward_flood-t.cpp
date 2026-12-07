@@ -94,14 +94,6 @@ static const double ERROR_MAX_S = 5.0;
 static const int RESULT_TIMEOUT_S = 60;
 static const int QUERY_TIMEOUT_S = 10;
 
-static PGConnPtr open_direct_backend() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port
-	   << " user=" << cl.pgsql_server_username << " password=" << cl.pgsql_server_password
-	   << " dbname=postgres sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 static bool setFastForward(PGconn* admin, bool on) {
 	return pg_exec_ok(admin, std::string("UPDATE pgsql_users SET fast_forward=") + (on ? "1" : "0")
 			+ " WHERE username='" + cl.pgsql_username + "'")
@@ -546,7 +538,7 @@ int main(int argc, char** argv) {
 	const std::string threshold = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-threshold_resultset_size'");
 	const long long limit = 4 * std::atoll(threshold.c_str());
 	const long long small_limit = 4 * std::atoll(SMALL_THRESHOLD);
-	auto be = open_direct_backend();
+	auto be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
 	if (PQstatus(be.get()) != CONNECTION_OK)
 		BAIL_OUT("direct backend connection failed: %s", PQerrorMessage(be.get()));
 	const std::string role_log = std::string("ALTER ROLE ") + cl.pgsql_username;

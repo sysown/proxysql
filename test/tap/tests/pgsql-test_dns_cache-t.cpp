@@ -40,63 +40,13 @@
 
 CommandLine cl;
 
-static PGConnPtr admin_connect() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host
-		<< " port=" << cl.pgsql_admin_port
-		<< " user=" << cl.admin_username
-		<< " password=" << cl.admin_password
-		<< " sslmode=disable";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("ADMIN connect failed: %s", PQerrorMessage(c));
-		PQfinish(c);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(c, &PQfinish);
-}
-
-static PGConnPtr backend_connect() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host
-		<< " port=" << cl.pgsql_port
-		<< " user=" << cl.pgsql_username
-		<< " password=" << cl.pgsql_password
-		<< " sslmode=disable";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	// Don't fail the test on connection error; the test exercises the DNS
-	// cache via connection attempts that may legitimately fail (bad host,
-	// bad port).  Caller checks PQstatus.
-	return PGConnPtr(c, &PQfinish);
-}
-
-// Run a one-off statement on the admin connection.  Returns true on success.
-// Statements where we don't care about the row count use this.
-static bool admin_exec(PGConnPtr& a, const std::string& sql) {
-	PGresult* r = PQexec(a.get(), sql.c_str());
-	const ExecStatusType st = PQresultStatus(r);
-	bool ok = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!ok) {
-		diag("admin_exec('%s') failed: %s", sql.c_str(), PQerrorMessage(a.get()));
-	}
-	PQclear(r);
-	return ok;
-}
-
 // Read a single counter from stats_pgsql_global (or stats_mysql_global).
 // Returns -1 on failure.
 static long admin_counter(PGConnPtr& a, const char* table, const char* name) {
 	std::stringstream q;
 	q << "SELECT Variable_Value FROM " << table
 		<< " WHERE Variable_Name='" << name << "'";
-	PGresult* r = PQexec(a.get(), q.str().c_str());
-	if (PQresultStatus(r) != PGRES_TUPLES_OK || PQntuples(r) == 0) {
-		PQclear(r);
-		return -1;
-	}
-	long v = atol(PQgetvalue(r, 0, 0));
-	PQclear(r);
-	return v;
+	return pg_scalar_ll(a.get(), q.str());
 }
 
 struct DnsCounters {
@@ -121,7 +71,10 @@ static DnsCounters read_pg_counters(PGConnPtr& a) {
 static int hammer_proxy(int n) {
 	int ok_count = 0;
 	for (int i = 0; i < n; i++) {
-		PGConnPtr c = backend_connect();
+		// Don't fail the test on connection error; the test exercises the DNS
+		// cache via connection attempts that may legitimately fail (bad host,
+		// bad port).
+		PGConnPtr c = pg_connect(pg_client_opts(cl).sslmode("disable"));
 		if (PQstatus(c.get()) == CONNECTION_OK) {
 			PGresult* r = PQexec(c.get(), "SELECT 1");
 			if (PQresultStatus(r) == PGRES_TUPLES_OK) ok_count++;
@@ -157,7 +110,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
 	plan(16);
 
-	PGConnPtr admin = admin_connect();
+	PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ADMIN");
 	if (!admin) {
 		BAIL_OUT("Could not connect to ProxySQL Admin via libpq");
 		return exit_status();
@@ -170,12 +123,12 @@ int main(int /*argc*/, char** /*argv*/) {
 	const long orig_ttl = admin_counter(admin, "global_variables", "pgsql-monitor_local_dns_cache_ttl");
 	const long orig_qsize = admin_counter(admin, "global_variables", "pgsql-monitor_local_dns_resolver_queue_maxsize");
 
-	if (!admin_exec(admin, "SET pgsql-monitor_local_dns_cache_refresh_interval=500")) {
+	if (!pg_exec_ok(admin.get(), "SET pgsql-monitor_local_dns_cache_refresh_interval=500")) {
 		BAIL_OUT("Could not set pgsql-monitor_local_dns_cache_refresh_interval");
 		return exit_status();
 	}
-	if (!admin_exec(admin, "SET pgsql-monitor_local_dns_cache_ttl=5000") ||
-	    !admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
+	if (!pg_exec_ok(admin.get(), "SET pgsql-monitor_local_dns_cache_ttl=5000") ||
+	    !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
 		BAIL_OUT("Could not apply pgsql DNS cache runtime settings");
 		return exit_status();
 	}
@@ -190,8 +143,8 @@ int main(int /*argc*/, char** /*argv*/) {
 
 	// Wipe the pgsql_servers table down to a known state.  Tests below add
 	// servers in a high hostgroup that real test infra doesn't use.
-	admin_exec(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 
 	// Install a routing rule so client queries hitting the proxy land on
 	// hostgroup 999 (the test's own hostgroup) instead of whatever the
@@ -204,19 +157,19 @@ int main(int /*argc*/, char** /*argv*/) {
 	// then assert on counters bumped by the resolver loop alone, masking
 	// a broken connect-path.  Rule id 99999 is well outside ranges used
 	// by the test infra; we delete it on the way out.
-	admin_exec(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=99999");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=99999");
 	{
 		// Use the runtime test username so the rule actually matches the
-		// connections from backend_connect() / hammer_proxy(); a hardcoded
+		// connections from hammer_proxy(); a hardcoded
 		// 'testuser' would silently bypass hostgroup 999 whenever the infra
 		// uses a different user.
 		std::stringstream q;
 		q << "INSERT INTO pgsql_query_rules "
 		  << "(rule_id,active,username,destination_hostgroup,apply) "
 		  << "VALUES (99999,1,'" << cl.pgsql_username << "',999,1)";
-		admin_exec(admin, q.str());
+		pg_exec_ok(admin.get(), q.str());
 	}
-	admin_exec(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 	// Give the resolver loop time to drop any orphaned bookkeeping entry.
 	sleep_seconds(2);
 
@@ -225,10 +178,10 @@ int main(int /*argc*/, char** /*argv*/) {
 	// =====================================================================
 	diag("---- Step 1: IP-literal server should not populate the cache");
 	DnsCounters before = read_pg_counters(admin);
-	admin_exec(admin,
+	pg_exec_ok(admin.get(),
 		"INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
 		"VALUES (999,'0.0.0.0',7861,10,'pgsql-dns-test ip-literal')");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	sleep_seconds(2);
 	DnsCounters after = read_pg_counters(admin);
 	ok(after.record_updated == before.record_updated,
@@ -246,10 +199,10 @@ int main(int /*argc*/, char** /*argv*/) {
 	// noisy on purpose so we notice.
 	diag("---- Step 2: Resolvable hostname populates the cache");
 	before = read_pg_counters(admin);
-	admin_exec(admin,
+	pg_exec_ok(admin.get(),
 		"INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
 		"VALUES (999,'example.com',7861,10,'pgsql-dns-test resolvable')");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	// trigger_dns_cache_update fires on LOAD so refresh shouldn't take a
 	// full interval, but give it a generous window.
 	bool grew = wait_for_record_growth(admin, before.record_updated, 10);
@@ -279,10 +232,10 @@ int main(int /*argc*/, char** /*argv*/) {
 	// =====================================================================
 	diag("---- Step 4: Hostname whitespace is trimmed");
 	before = read_pg_counters(admin);
-	admin_exec(admin,
+	pg_exec_ok(admin.get(),
 		"INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
 		"VALUES (999,' example.org ',7861,10,'pgsql-dns-test whitespace')");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	grew = wait_for_record_growth(admin, before.record_updated, 10);
 	ok(grew, "trimmed hostname ' example.org ' was resolved (record_updated %ld -> %ld)",
 		before.record_updated, admin_counter(admin, "stats_pgsql_global", "PgSQL_Monitor_dns_cache_record_updated"));
@@ -293,14 +246,14 @@ int main(int /*argc*/, char** /*argv*/) {
 	diag("---- Step 5: Unresolvable hostname");
 	// Drop everything except an unresolvable host so the cache has a clean
 	// shape; then drive a lookup attempt.
-	admin_exec(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	sleep_seconds(2);
 	before = read_pg_counters(admin);
-	admin_exec(admin,
+	pg_exec_ok(admin.get(),
 		"INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
 		"VALUES (999,'this-host-should-not-resolve.invalid',7861,10,'pgsql-dns-test nxdomain')");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	sleep_seconds(3);
 	after = read_pg_counters(admin);
 	ok(after.record_updated == before.record_updated,
@@ -327,21 +280,21 @@ int main(int /*argc*/, char** /*argv*/) {
 	// Add a resolvable host, wait for the cache to populate, then drop and
 	// confirm record_updated grew (the bookkeeper signals a remove via the
 	// same counter).
-	admin_exec(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	sleep_seconds(2);
 	before = read_pg_counters(admin);
-	admin_exec(admin,
+	pg_exec_ok(admin.get(),
 		"INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
 		"VALUES (999,'example.net',7861,10,'pgsql-dns-test orphan-cleanup')");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	bool added = wait_for_record_growth(admin, before.record_updated, 10);
 	long after_add = admin_counter(admin, "stats_pgsql_global", "PgSQL_Monitor_dns_cache_record_updated");
 	ok(added, "added example.net (record_updated %ld -> %ld)", before.record_updated, after_add);
 
 	// Now drop the row and wait for the orphan-cleanup pass.
-	admin_exec(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	bool removed = wait_for_record_growth(admin, after_add, 10);
 	ok(removed,
 		"orphan removal bumped record_updated (was %ld, now %ld)",
@@ -351,20 +304,20 @@ int main(int /*argc*/, char** /*argv*/) {
 	// Step 7: Disabled cache (refresh_interval=0) flatlines counters
 	// =====================================================================
 	diag("---- Step 7: Cache disabled by refresh_interval=0");
-	admin_exec(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	sleep_seconds(1);
-	admin_exec(admin, "SET pgsql-monitor_local_dns_cache_refresh_interval=0");
-	admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin.get(), "SET pgsql-monitor_local_dns_cache_refresh_interval=0");
+	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	// Use a resolvable hostname so the assertion exercises the actual cache
 	// path — if disabling the cache regressed (resolver still ran, or the
 	// connect path still called into the cache), record_updated and queried
 	// would move and the test would fail.  An IP literal would bypass DNS
 	// regardless of refresh_interval and miss that regression.
-	admin_exec(admin,
+	pg_exec_ok(admin.get(),
 		"INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
 		"VALUES (999,'example.com',7861,10,'pgsql-dns-test cache-off')");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	sleep_seconds(3);
 	before = read_pg_counters(admin);
 	hammer_proxy(3);
@@ -403,14 +356,14 @@ int main(int /*argc*/, char** /*argv*/) {
 	// without telling us anything new about isolation. record_updated
 	// staying flat is sufficient: it proves no cache mutation came from
 	// PgSQL.
-	admin_exec(admin, "SET pgsql-monitor_local_dns_cache_refresh_interval=500");
-	admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin.get(), "SET pgsql-monitor_local_dns_cache_refresh_interval=500");
+	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	const long my_before_u = admin_counter(admin, "stats_mysql_global", "MySQL_Monitor_dns_cache_record_updated");
-	admin_exec(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
-	admin_exec(admin,
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
+	pg_exec_ok(admin.get(),
 		"INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,comment) "
 		"VALUES (999,'example.com',7861,10,'pgsql-dns-test independence')");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	sleep_seconds(3);
 	hammer_proxy(2);
 	sleep_seconds(1);
@@ -422,26 +375,26 @@ int main(int /*argc*/, char** /*argv*/) {
 	// =====================================================================
 	// Cleanup
 	// =====================================================================
-	admin_exec(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
-	admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	admin_exec(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=99999");
-	admin_exec(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=999");
+	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=99999");
+	pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 	{
 		std::stringstream q;
 		q << "SET pgsql-monitor_local_dns_cache_refresh_interval=" << (orig_refresh > 0 ? orig_refresh : 60000);
-		admin_exec(admin, q.str());
+		pg_exec_ok(admin.get(), q.str());
 	}
 	{
 		std::stringstream q;
 		q << "SET pgsql-monitor_local_dns_cache_ttl=" << (orig_ttl > 0 ? orig_ttl : 300000);
-		admin_exec(admin, q.str());
+		pg_exec_ok(admin.get(), q.str());
 	}
 	{
 		std::stringstream q;
 		q << "SET pgsql-monitor_local_dns_resolver_queue_maxsize=" << (orig_qsize > 0 ? orig_qsize : 128);
-		admin_exec(admin, q.str());
+		pg_exec_ok(admin.get(), q.str());
 	}
-	admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 
 	return exit_status();
 }

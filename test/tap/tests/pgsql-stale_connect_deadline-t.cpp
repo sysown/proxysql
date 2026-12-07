@@ -203,9 +203,7 @@ int main(int, char**) {
         || !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
         cleanup_and_bail(guard, "cannot configure the legacy parser and connection timeout");
     }
-    if (native_supported
-        && (!pg_exec_ok(admin.get(), "SET pgsql-use_native_backend_protocol='false'")
-            || !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"))) {
+    if (native_supported && !pg_set_native_mode(admin.get(), false)) {
         cleanup_and_bail(guard, "cannot select the libpq backend protocol");
     }
 

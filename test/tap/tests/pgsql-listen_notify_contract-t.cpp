@@ -194,14 +194,10 @@ int main(int, char**) {
 	     1 + (int)NODIGEST_MULTI_REFUSED.size() + (int)NODIGEST_NOT_REFUSED.size() + 1 + 1);
 
 	// Pin the backend protocol: the refusals below are the libpq contract.
-	std::stringstream as;
-	as << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password;
-	PGConnPtr admin(PQconnectdb(as.str().c_str()), &PQfinish);
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (admin && PQstatus(admin.get()) == CONNECTION_OK) {
 		if (pgsql_native_supported(admin.get())) {
-			PQclear(PQexec(admin.get(), "SET pgsql-use_native_backend_protocol='false'"));
-			PQclear(PQexec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"));
+			pg_set_native_mode(admin.get(), false);
 		}
 	} else {
 		diag("could not reach admin to pin the backend protocol");
@@ -260,8 +256,7 @@ int main(int, char**) {
 	{
 		const std::string prev = admin_scalar(admin.get(),
 			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_keep_comment'");
-		PQclear(PQexec(admin.get(), "SET pgsql-query_digests_keep_comment='true'"));
-		PQclear(PQexec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"));
+		pg_set_admin_var(admin.get(), "pgsql-query_digests_keep_comment", "true");
 		const std::string marker = "lnc_kc_probe_" + std::to_string(getpid());
 		const std::string probe = "SELECT /*" + marker + "*/ 1";
 		const std::string seen = "SELECT COUNT(*) FROM stats_pgsql_query_digest WHERE digest_text LIKE '%" + marker + "%'";
@@ -313,8 +308,7 @@ int main(int, char**) {
 	{
 		const std::string prev = admin_scalar(admin.get(),
 			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests'");
-		PQclear(PQexec(admin.get(), "SET pgsql-query_digests='false'"));
-		PQclear(PQexec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"));
+		pg_set_admin_var(admin.get(), "pgsql-query_digests", "false");
 		bool off = false;
 		for (int i = 0; i < 50 && !off; i++) {
 			const std::string marker = "lnc_nd_probe_" + std::to_string(getpid()) + "_" + std::to_string(i);

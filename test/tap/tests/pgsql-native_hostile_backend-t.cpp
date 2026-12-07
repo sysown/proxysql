@@ -95,8 +95,7 @@ static int mockPoolConnsNow(PGconn* admin) {
     std::stringstream q;
     q << "SELECT IFNULL(SUM(ConnUsed + ConnFree),0) FROM stats_pgsql_connection_pool "
       << "WHERE hostgroup=" << MOCK_HG;
-    const std::string v = pg_scalar(admin, q.str());
-    return v.empty() ? 0 : atoi(v.c_str());
+    return pg_scalar_ll(admin, q.str(), 0);
 }
 
 // Settle before judging. ProxySQL retries a failing backend many times (10-20
@@ -134,12 +133,7 @@ static bool queryThroughProxy(std::string& err, const char* query = "SELECT 1") 
         err = c ? PQerrorMessage(c.get()) : "null conn";
         return false;
     }
-    PGresult* r = PQexec(c.get(), query);
-    const ExecStatusType st = PQresultStatus(r);
-    const bool good = (st == PGRES_TUPLES_OK || st == PGRES_COMMAND_OK);
-    if (!good) err = PQerrorMessage(c.get());
-    PQclear(r);
-    return good;
+    return pg_exec_ok(c.get(), query, &err);
 }
 
 // Same idea as queryThroughProxy(), but it GIVES UP after `timeout_ms` instead
@@ -390,10 +384,7 @@ static std::string acceptedHandshake() {
 // surface before the results that depend on it, not in a separate test that may
 // run later or not at all.
 static PGconn* selftestConnect(uint16_t port, const char* pw) {
-    std::stringstream ss;
-    ss << "host=127.0.0.1 port=" << port << " user=mockuser password=" << pw
-       << " dbname=postgres sslmode=disable connect_timeout=5";
-    return PQconnectdb(ss.str().c_str());
+    return pg_connect(pg_opts("127.0.0.1", port, "mockuser", pw).dbname("postgres").sslmode("disable").connect_timeout(5)).release();
 }
 
 static void harness_selftest() {

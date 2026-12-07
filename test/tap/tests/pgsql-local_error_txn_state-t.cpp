@@ -496,20 +496,11 @@ static std::vector<Msg> runLeg(bool via_proxy, void (*fn)(PgConnection&), int n_
 // ------------------------------------------------------------ durability
 
 static long long fixtureRowCount(PGconn* be) {
-    const std::string q = "SELECT count(*) FROM " + FIXTURE;
-    PGresult* r = PQexec(be, q.c_str());
-    long long n = -1;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) n = atoll(PQgetvalue(r, 0, 0));
-    PQclear(r);
-    return n;
+    return pg_scalar_ll(be, "SELECT count(*) FROM " + FIXTURE);
 }
 
 static bool truncateFixture(PGconn* be) {
-    const std::string q = "TRUNCATE " + FIXTURE;
-    PGresult* r = PQexec(be, q.c_str());
-    bool good = (PQresultStatus(r) == PGRES_COMMAND_OK);
-    PQclear(r);
-    return good;
+    return pg_exec_expect(be, "TRUNCATE " + FIXTURE, PGRES_COMMAND_OK);
 }
 
 // BEGIN; INSERT; <a local error>; then the client sees what state it is in, keeps
@@ -705,10 +696,7 @@ int main(int, char**) {
             BAIL_OUT("cannot reach the backend directly to build the fixture");
         }
         PQclear(PQexec(be.get(), ("DROP TABLE IF EXISTS " + FIXTURE).c_str()));
-        PGresult* r = PQexec(be.get(), ("CREATE TABLE " + FIXTURE + " (id int4)").c_str());
-        const bool made = (PQresultStatus(r) == PGRES_COMMAND_OK);
-        PQclear(r);
-        if (!made) { cleanup(); BAIL_OUT("could not create the fixture table"); }
+        if (!pg_exec_expect(be.get(), "CREATE TABLE " + FIXTURE + " (id int4)", PGRES_COMMAND_OK)) { cleanup(); BAIL_OUT("could not create the fixture table"); }
     }
 
     for (int mode = 0; mode < 2; mode++) {

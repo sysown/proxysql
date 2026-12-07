@@ -16,6 +16,7 @@
 #include "pgsql_mock_backend.h"
 #include "pgsql_native_tier.h"
 #include "tap.h"
+#include "pgsql_utils.h"
 #include <arpa/inet.h>
 #include <cstdlib>
 #include <netdb.h>
@@ -24,9 +25,7 @@
 
 static CommandLine cl;
 static PGconn *connect(const char *host, int port, const char *user, const char *pass) {
-	std::string s = "host=" + std::string(host) + " port=" + std::to_string(port) + " user=" + user +
-					" password=" + pass + " sslmode=disable connect_timeout=5";
-	PGconn *c = PQconnectdb(s.c_str());
+	PGconn *c = pg_connect(pg_opts(host, port, user, pass).sslmode("disable").connect_timeout(5)).release();
 	if (PQstatus(c) != CONNECTION_OK)
 		BAIL_OUT("connect: %s", PQerrorMessage(c));
 	return c;

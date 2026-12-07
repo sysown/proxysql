@@ -1409,13 +1409,6 @@ static std::string copy_pid(PGconn* be) {
     return pg_scalar(be, "SELECT pid FROM pg_stat_activity WHERE query LIKE 'COPY " + TBL + "%' AND state='active' LIMIT 1");
 }
 
-static PGConnPtr open_direct_backend() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port << " user=" << cl.pgsql_server_username
-       << " password=" << cl.pgsql_server_password << " dbname=postgres sslmode=disable";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 // The rows the trigger has counted since the last reset.
 static std::string counted(PGconn* setup) {
     return query(setup, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM " + SEQ);
@@ -1547,7 +1540,7 @@ static void run(PGconn* admin, bool native_supported, bool ffto) {
     const std::vector<TlsSrvRow> saved = tlsReadServers(admin);
     if (saved.empty()) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
     const std::string saved_native = pg_scalar(admin, "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-    PGConnPtr be = open_direct_backend();
+    PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
     if (PQstatus(be.get()) != CONNECTION_OK) { BAIL_OUT("direct backend connection failed: %s", PQerrorMessage(be.get())); return; }
 
     // The sink keeps nothing: a trigger counts each row in a sequence and drops it. Row 'S' waits for the

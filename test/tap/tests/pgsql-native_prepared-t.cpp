@@ -94,15 +94,7 @@ static std::string make_table_name() {
 }
 
 static PGConnPtr open_client_conn(const std::string& extra_opts = "") {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host
-	   << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username
-	   << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=" << native_client_sslmode();
-	if (!extra_opts.empty()) ss << " " << extra_opts;
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
+	return pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode()).extra(extra_opts));
 }
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };

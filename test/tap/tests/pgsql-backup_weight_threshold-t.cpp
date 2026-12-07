@@ -64,18 +64,6 @@ static constexpr const char* SNAP_SERVERS = "bwt_snap_servers_9001";
 static constexpr const char* SNAP_ATTRS = "bwt_snap_attrs_9001";
 static constexpr const char* SNAP_RULES = "bwt_snap_rules_5000101";
 
-static PGConnPtr connect_admin(CommandLine& cl) {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("admin connect failed: %s", PQerrorMessage(c));
-	}
-	return PGConnPtr(c, &PQfinish);
-}
-
 static PGConnPtr connect_backend(CommandLine& cl) {
 	// NOTE: this is the *ProxySQL frontend* endpoint, not a backend server.
 	// The isolated harness points TAP_PGSQLROOT_HOST/PORT at proxysql:6133
@@ -91,28 +79,11 @@ static PGConnPtr connect_backend(CommandLine& cl) {
 	// have the 'postgres' role, which is registered in pgsql_users by the
 	// infrastructure; the fixture query rule routes the query to hostgroup
 	// 9001 anyway.
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_root_host << " port=" << cl.pgsql_root_port
-	   << " user=" << cl.pgsql_root_username << " password=" << cl.pgsql_root_password
-	   << " sslmode=disable";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("ProxySQL frontend connect failed: %s", PQerrorMessage(c));
-	}
-	return PGConnPtr(c, &PQfinish);
-}
-
-static int admin_query_one_int(PGconn* admin, const char* sql, int& out) {
-	PGresult* r = PQexec(admin, sql);
-	int rc = -1;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) >= 1 && !PQgetisnull(r, 0, 0)) {
-		out = atoi(PQgetvalue(r, 0, 0));
-		rc = 0;
-	} else {
-		diag("no scalar for '%s': %s", sql, PQerrorMessage(admin));
-	}
-	PQclear(r);
-	return rc;
+	return pg_connect_checked(
+		pg_opts(cl.pgsql_root_host, cl.pgsql_root_port, cl.pgsql_root_username, cl.pgsql_root_password)
+			.sslmode("disable"),
+		"ProxySQL frontend"
+	);
 }
 
 /**
@@ -178,11 +149,11 @@ static int pool_queries(PGconn* admin, const string& host, int port) {
 		string("SELECT COALESCE(SUM(Queries),0) FROM stats_pgsql_connection_pool WHERE hostgroup=")
 		+ std::to_string(TEST_HG) + " AND srv_host=" + sql_quote(admin, host.c_str())
 		+ " AND srv_port=" + std::to_string(port);
-	int out = 0;
-	if (admin_query_one_int(admin, q.c_str(), out) != 0) {
-		return -1;
+	const long long out = pg_scalar_ll(admin, q, -1);
+	if (out < 0) {
+		diag("no scalar for '%s': %s", q.c_str(), PQerrorMessage(admin));
 	}
-	return out;
+	return static_cast<int>(out);
 }
 
 static void dump_pool(PGconn* admin) {
@@ -227,14 +198,8 @@ static bool run_n_queries(CommandLine& cl, int n) {
 		if (PQstatus(proxy.get()) != CONNECTION_OK) {
 			return false;
 		}
-		PGresult* r = PQexec(proxy.get(), QUERY);
-		const ExecStatusType st = PQresultStatus(r);
-		const bool ok_one = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-		if (!ok_one) {
-			diag("query %d failed: %s", i, PQerrorMessage(proxy.get()));
-		}
-		PQclear(r);
-		if (!ok_one) {
+		if (!pg_exec_ok(proxy.get(), QUERY)) {
+			diag("query %d failed", i);
 			return false;
 		}
 	}
@@ -387,7 +352,7 @@ int main(int, char**) {
 		return exit_status();
 	}
 
-	PGConnPtr admin_holder = connect_admin(cl);
+	PGConnPtr admin_holder = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "admin");
 	PGconn* admin = admin_holder.get();
 	if (PQstatus(admin) != CONNECTION_OK) {
 		return EXIT_FAILURE;

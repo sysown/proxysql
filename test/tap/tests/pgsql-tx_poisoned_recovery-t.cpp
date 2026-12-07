@@ -103,23 +103,6 @@ CommandLine cl;
 // Whether the clients opened by open_proxy() use TLS: the TLS variants of cases F and G turn it on.
 static bool g_client_tls = false;
 
-static PGconn* open_conn(const char* host, int port,
-                         const char* user, const char* password,
-                         const char* label, const char* sslmode = "disable") {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port;
-	ss << " user=" << user << " password=" << password;
-	ss << " sslmode=" << sslmode;
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("Connection to %s (%s:%d user=%s) failed: %s",
-		     label, host, port, user, PQerrorMessage(c));
-		PQfinish(c);
-		return nullptr;
-	}
-	return c;
-}
-
 // Drive the admin interface (PgSQL-protocol admin port, 6132 by default) to
 // toggle the preserve_client_on_broken_backend_in_tx boolean.
 static bool set_admin_var(const char* var, const char* value);
@@ -130,8 +113,7 @@ static bool set_admin_bool(const char* var, bool value) {
 
 // The value of a PgSQL admin variable ("" if it cannot be read).
 static std::string get_admin_var(const char* var) {
-	PGconn* admin = open_conn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-	                          cl.admin_username, cl.admin_password, "ProxySQL admin (PgSQL protocol)");
+	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)").release();
 	if (!admin) return "";
 	const std::string q = std::string("SELECT variable_value FROM global_variables WHERE variable_name='pgsql-") + var + "'";
 	PGresult* r = PQexec(admin, q.c_str());
@@ -142,9 +124,7 @@ static std::string get_admin_var(const char* var) {
 }
 
 static bool set_admin_var(const char* var, const char* value) {
-	PGconn* admin = open_conn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-	                          cl.admin_username, cl.admin_password,
-	                          "ProxySQL admin (PgSQL protocol)");
+	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)").release();
 	if (!admin) return false;
 	// Admin stores PgSQL admin vars with the 'pgsql-' prefix in the
 	// variable_name column. Using just the short name would make the UPDATE
@@ -153,12 +133,8 @@ static bool set_admin_var(const char* var, const char* value) {
 	snprintf(q, sizeof(q),
 	         "UPDATE global_variables SET variable_value='%s' WHERE variable_name='pgsql-%s'",
 	         value, var);
-	PGresult* r = PQexec(admin, q);
-	bool ok1 = (PQresultStatus(r) == PGRES_COMMAND_OK);
-	PQclear(r);
-	r = PQexec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-	bool ok2 = (PQresultStatus(r) == PGRES_COMMAND_OK);
-	PQclear(r);
+	bool ok1 = pg_exec_expect(admin, q, PGRES_COMMAND_OK);
+	bool ok2 = pg_exec_expect(admin, "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK);
 	PQfinish(admin);
 	// The admin-var variables are per-PgSQL-thread __thread copies, refreshed
 	// on each thread's next poll() iteration after LOAD PGSQL VARIABLES TO
@@ -175,16 +151,11 @@ static bool set_admin_var(const char* var, const char* value) {
 	// ~3×num_threads times with tiny delays makes it statistically certain
 	// every worker has had at least one activity-wake since the LOAD.
 	for (int i = 0; i < 8; ++i) {
-		PGconn* warm = PQconnectdb((std::string("host=") + cl.pgsql_host
-			+ " port=" + std::to_string(cl.pgsql_port)
-			+ " user=" + cl.pgsql_username
-			+ " password=" + cl.pgsql_password
-			+ " sslmode=disable connect_timeout=2").c_str());
-		if (PQstatus(warm) == CONNECTION_OK) {
-			PGresult* ping = PQexec(warm, "SELECT 1");
-			PQclear(ping);
+		PGConnPtr warm = pg_connect(pg_client_opts(cl).sslmode("disable").connect_timeout(2));
+		if (PQstatus(warm.get()) == CONNECTION_OK) {
+			pg_exec(warm.get(), "SELECT 1");
 		}
-		PQfinish(warm);
+		warm.reset();
 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
 	}
 	return ok1 && ok2;
@@ -200,9 +171,7 @@ struct RestorePreserveClientAdminVar {
 };
 
 static long long read_admin_counter(const char* var_name) {
-	PGconn* admin = open_conn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-	                          cl.admin_username, cl.admin_password,
-	                          "ProxySQL admin (PgSQL protocol)");
+	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)").release();
 	if (!admin) return -1;
 	std::string q = "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name = '";
 	q += var_name;
@@ -286,9 +255,7 @@ static void notice_receiver_cb(void* arg, const PGresult* res) {
 // ticks. Returns the PID (>0) on success, -1 if the backend was not found in
 // time.
 static int poll_for_marked_backend_pid(const char* marker, int timeout_ms) {
-	PGconn* direct = open_conn(cl.pgsql_server_host, cl.pgsql_server_port,
-	                           cl.pgsql_server_username, cl.pgsql_server_password,
-	                           "PG-direct (superuser)");
+	PGconn* direct = pg_connect_checked(pg_server_opts(cl).sslmode("disable"), "PG-direct (superuser)").release();
 	if (!direct) return -1;
 	const char* find =
 		"SELECT pid FROM pg_stat_activity "
@@ -312,9 +279,7 @@ static int poll_for_marked_backend_pid(const char* marker, int timeout_ms) {
 // Terminate the backend with the given pid via a direct superuser connection.
 // Returns true iff pg_terminate_backend returned 't'.
 static bool terminate_backend(int pid) {
-	PGconn* direct = open_conn(cl.pgsql_server_host, cl.pgsql_server_port,
-	                           cl.pgsql_server_username, cl.pgsql_server_password,
-	                           "PG-direct (superuser)");
+	PGconn* direct = pg_connect_checked(pg_server_opts(cl).sslmode("disable"), "PG-direct (superuser)").release();
 	if (!direct) return false;
 	char q[96];
 	snprintf(q, sizeof(q), "SELECT pg_terminate_backend(%d)", pid);
@@ -426,8 +391,7 @@ static void emit_fail_fill(int n, const char* reason) {
 static void case_A_rollback_recovery() {
 	Counters before = read_counters();
 
-	PGconn* cli = open_conn(cl.pgsql_host, cl.pgsql_port,
-	                        cl.pgsql_username, cl.pgsql_password, "ProxySQL");
+	PGconn* cli = pg_connect_checked(pg_client_opts(cl).sslmode("disable"), "ProxySQL").release();
 	if (!cli) {
 		ok(0, "case A: connect to ProxySQL");
 		emit_fail_fill(10, "case A: aborted on connect");
@@ -539,9 +503,7 @@ static void case_A_rollback_recovery() {
 	// set. That's a sufficient condition: the old pid is dead, a new backend
 	// was acquired.
 	{
-		PGconn* direct = open_conn(cl.pgsql_server_host, cl.pgsql_server_port,
-		                           cl.pgsql_server_username, cl.pgsql_server_password,
-		                           "PG-direct (check post-recovery backend)");
+		PGconn* direct = pg_connect_checked(pg_server_opts(cl).sslmode("disable"), "PG-direct (check post-recovery backend)").release();
 		bool victim_gone = true;
 		if (direct) {
 			char q[128];
@@ -581,8 +543,7 @@ static void case_A_rollback_recovery() {
 static void case_B_commit_recovery() {
 	Counters before = read_counters();
 
-	PGconn* cli = open_conn(cl.pgsql_host, cl.pgsql_port,
-	                        cl.pgsql_username, cl.pgsql_password, "ProxySQL");
+	PGconn* cli = pg_connect_checked(pg_client_opts(cl).sslmode("disable"), "ProxySQL").release();
 	if (!cli) { ok(0, "case B: connect"); emit_fail_fill(2, "case B aborted on connect"); return; }
 	NoticeBag bag;
 	PQsetNoticeReceiver(cli, notice_receiver_cb, &bag);
@@ -644,8 +605,7 @@ static void case_B_commit_recovery() {
 static void case_C_autocommit_no_poison() {
 	Counters before = read_counters();
 
-	PGconn* cli = open_conn(cl.pgsql_host, cl.pgsql_port,
-	                        cl.pgsql_username, cl.pgsql_password, "ProxySQL");
+	PGconn* cli = pg_connect_checked(pg_client_opts(cl).sslmode("disable"), "ProxySQL").release();
 	if (!cli) { ok(0, "case C: connect"); return; }
 
 	// No BEGIN. Autocommit SELECT pg_sleep(), killed mid-flight.
@@ -687,8 +647,7 @@ static void case_D_admin_off() {
 
 	Counters before = read_counters();
 
-	PGconn* cli = open_conn(cl.pgsql_host, cl.pgsql_port,
-	                        cl.pgsql_username, cl.pgsql_password, "ProxySQL");
+	PGconn* cli = pg_connect_checked(pg_client_opts(cl).sslmode("disable"), "ProxySQL").release();
 	if (!cli) {
 		ok(0, "case D: connect");
 		emit_fail_fill(1, "case D aborted on connect");
@@ -742,13 +701,11 @@ static const int BACKEND_HG = 0;
 static const int CASE_E_CHECKS = 9;
 
 static PGconn* open_admin() {
-	return open_conn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-	                 cl.admin_username, cl.admin_password, "ProxySQL admin (PgSQL protocol)");
+	return pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)").release();
 }
 
 static PGconn* open_proxy() {
-	return open_conn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, "ProxySQL",
-	                 g_client_tls ? "require" : "disable");
+	return pg_connect_checked(pg_client_opts(cl).sslmode(g_client_tls ? "require" : "disable"), "ProxySQL").release();
 }
 
 static bool is_sqlstate(const PGresult* r, const char* code) {
@@ -827,8 +784,7 @@ static void drop_commit_fixtures() {
 	pg_exec_ok(c, "DROP FUNCTION IF EXISTS txp_commit_slow_trg()");
 	PQfinish(c);
 	// A server with prepared transactions enabled keeps one if a kill missed it.
-	PGconn* direct = open_conn(cl.pgsql_server_host, cl.pgsql_server_port,
-	                           cl.pgsql_server_username, cl.pgsql_server_password, "PG-direct (superuser)");
+	PGconn* direct = pg_connect_checked(pg_server_opts(cl).sslmode("disable"), "PG-direct (superuser)").release();
 	if (!direct) return;
 	PGresult* r = PQexec(direct, "SELECT 1 FROM pg_prepared_xacts WHERE gid = 'txp_commit_gid'");
 	const bool left = PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1;
@@ -1442,8 +1398,7 @@ static std::string backend_leg_tls() {
 	const std::string marker = new_marker();
 	std::string seen;
 	std::thread watcher([&seen, &marker]() {
-		PGconn* direct = open_conn(cl.pgsql_server_host, cl.pgsql_server_port,
-		                           cl.pgsql_server_username, cl.pgsql_server_password, "PG-direct (superuser)");
+		PGconn* direct = pg_connect_checked(pg_server_opts(cl).sslmode("disable"), "PG-direct (superuser)").release();
 		if (!direct) return;
 		const char* params[1] = { marker.c_str() };
 		for (int i = 0; i < 40 && seen.empty(); i++) {

@@ -34,11 +34,11 @@ std::vector<TestCase> tests;
 
 PGResultPtr executeQuery(PGconn* conn, const std::string& query) {
     diag("Executing: %s", query.c_str());
-    PGresult* res = PQexec(conn, query.c_str());
-    if (PQresultStatus(res) != PGRES_COMMAND_OK && PQresultStatus(res) != PGRES_TUPLES_OK) {
+    PGResultPtr res = pg_exec(conn, query);
+    if (!pg_result_ok(res.get())) {
         diag("Query failed: %s", PQerrorMessage(conn));
     }
-    return PGResultPtr(res, &PQclear);
+    return res;
 }
 
 std::string getVariable(PGconn* conn, const std::string& var) {

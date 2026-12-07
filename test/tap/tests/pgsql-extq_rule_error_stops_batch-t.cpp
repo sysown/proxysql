@@ -51,27 +51,6 @@ static void count_stray(void*, const char* message) {
 	diag("libpq notice: %s", message);
 }
 
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "") {
-	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-	const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << username << " password=" << password << " sslmode=disable";
-	if (options.empty() == false) {
-		ss << " options='" << options << "'";
-	}
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
 static std::string single_value(PGresult* res) {
 	std::string out;
 	if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1) {
@@ -96,7 +75,7 @@ static std::string run_prepared(PGconn* conn, const std::string& name) {
 }
 
 static PGConnPtr probe_connection(const std::string& options = "") {
-	PGConnPtr conn = createNewConnection(BACKEND, options);
+	PGConnPtr conn = pg_create_connection(cl, BACKEND, options);
 	if (conn) PQsetNoticeProcessor(conn.get(), count_stray, nullptr);
 	return conn;
 }
@@ -314,8 +293,8 @@ int main(int argc, char** argv) {
 
 	plan(75);
 
-	PGConnPtr admin = createNewConnection(ADMIN);
-	PGConnPtr setup = createNewConnection(BACKEND);
+	PGConnPtr admin = pg_create_connection(cl, ADMIN);
+	PGConnPtr setup = pg_create_connection(cl, BACKEND);
 	if (!admin || !setup) {
 		BAIL_OUT("Failed to connect");
 		return exit_status();
@@ -746,7 +725,7 @@ int main(int argc, char** argv) {
 			pool = current_value(admin.get(), "SELECT GROUP_CONCAT(status || ' used=' || ConnUsed || "
 				"' free=' || ConnFree, '; ') FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
 			{
-				PGConnPtr stale = createNewConnection(BACKEND, "-c DateStyle=SQL,\\\\ DMY");
+				PGConnPtr stale = pg_create_connection(cl, BACKEND, "-c DateStyle=SQL,\\\\ DMY");
 				if (stale) {
 					PGresult* res = PQexec(stale.get(), "SHOW DateStyle");
 					stale_datestyle = PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 ?
@@ -785,7 +764,7 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	setup = createNewConnection(BACKEND);
+	setup = pg_create_connection(cl, BACKEND);
 	if (setup) pg_exec_ok(setup.get(), "DROP SEQUENCE IF EXISTS " + seq);
 	return exit_status();
 }

@@ -77,15 +77,13 @@ struct AuthMethodScope {
     explicit AuthMethodScope(PGconn* a) : admin(a) {
         saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
         if (saved.empty()) { diag("cannot read pgsql-authentication_method"); return; }
-        ok = pg_exec_ok(admin, "SET pgsql-authentication_method=1") &&
-             pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+        ok = pg_set_admin_var(admin, "pgsql-authentication_method", "1");
     }
     void restore() {
         if (restored) return;
         restored = true;
         if (saved.empty()) return;
-        pg_exec_ok(admin, "SET pgsql-authentication_method=" + saved);
-        pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+        pg_set_admin_var(admin, "pgsql-authentication_method", saved);
     }
     ~AuthMethodScope() { restore(); }
     AuthMethodScope(const AuthMethodScope&) = delete;
@@ -548,20 +546,11 @@ static std::vector<Msg> runLeg(bool via_proxy, void (*fn)(PgConnection&), int n_
 // ------------------------------------------------------------ durability
 
 static long long fixtureRowCount(PGconn* be) {
-    const std::string q = "SELECT count(*) FROM " + FIXTURE;
-    PGresult* r = PQexec(be, q.c_str());
-    long long n = -1;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) n = atoll(PQgetvalue(r, 0, 0));
-    PQclear(r);
-    return n;
+    return pg_scalar_ll(be, "SELECT count(*) FROM " + FIXTURE);
 }
 
 static bool truncateFixture(PGconn* be) {
-    const std::string q = "TRUNCATE " + FIXTURE;
-    PGresult* r = PQexec(be, q.c_str());
-    bool good = (PQresultStatus(r) == PGRES_COMMAND_OK);
-    PQclear(r);
-    return good;
+    return pg_exec_expect(be, "TRUNCATE " + FIXTURE, PGRES_COMMAND_OK);
 }
 
 // INSERT and DISCARD ALL sharing one Sync. PostgreSQL refuses the DISCARD ALL and
@@ -648,8 +637,7 @@ static void checkAbortedRecovery(bool extended_discard, const char* recovery, co
 // ------------------------------------------------- #6417 non-parity checks
 
 static long long txPoisonedTotal(PGconn* admin) {
-    const std::string v = pg_scalar(admin, "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='pgsql_tx_poisoned_total'");
-    return v.empty() ? -1 : atoll(v.c_str());
+    return pg_scalar_ll(admin, "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='pgsql_tx_poisoned_total'");
 }
 
 static bool hasCommandTag(const std::vector<Msg>& msgs, const char* tag) {

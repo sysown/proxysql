@@ -19,10 +19,9 @@
 #include "mysql.h"
 #include "command_line.h"
 #include "tap.h"
+#include "pgsql_utils.h"
 
 using MySQLConn = std::unique_ptr<MYSQL, decltype(&mysql_close)>;
-using PGConn = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-using PGResult = std::unique_ptr<PGresult, decltype(&PQclear)>;
 
 static bool execute(MYSQL* conn, const std::string& sql) {
 	if (mysql_query(conn, sql.c_str())) {
@@ -113,7 +112,7 @@ static unsigned long long queries(MYSQL* admin, int hg) {
 }
 
 static bool returns_value(PGresult* raw, const char* expected) {
-	PGResult res(raw, &PQclear);
+	PGResultPtr res(raw, &PQclear);
 	if (!res || PQresultStatus(res.get()) != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
 		diag("Unexpected result: %s", res ? PQresultErrorMessage(res.get()) : "NULL");
 		return false;
@@ -121,20 +120,8 @@ static bool returns_value(PGresult* raw, const char* expected) {
 	return std::strcmp(PQgetvalue(res.get(), 0, 0), expected) == 0;
 }
 
-static PGConn connect_proxy(const CommandLine& cl) {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port << " user=" << cl.pgsql_username
-		<< " password=" << cl.pgsql_password << " sslmode=disable";
-	PGConn conn(PQconnectdb(ss.str().c_str()), &PQfinish);
-	if (PQstatus(conn.get()) != CONNECTION_OK) {
-		diag("Proxy connection failed: %s", PQerrorMessage(conn.get()));
-		conn.reset();
-	}
-	return conn;
-}
-
 static bool run_checks(const CommandLine& cl, MYSQL* admin, int target, int parser, int parsing) {
-	PGConn client = connect_proxy(cl);
+	PGConnPtr client = pg_connect_checked(pg_client_opts(cl).sslmode("disable"), "proxy");
 	if (!client) return false;
 	const std::string version = scalar(admin, "SELECT @@version");
 	if (version.empty()) return false;
@@ -161,7 +148,7 @@ static bool run_checks(const CommandLine& cl, MYSQL* admin, int target, int pars
 		"parser=%d first_comment_parsing=%d: annotated unnamed extended query reaches hostgroup %d", parser, parsing, target);
 
 	const std::string name = "s6419" + suffix;
-	PGResult prepared(PQprepare(client.get(), name.c_str(), (annotation + "SELECT $1::int AS a6419_named" + suffix).c_str(),
+	PGResultPtr prepared(PQprepare(client.get(), name.c_str(), (annotation + "SELECT $1::int AS a6419_named" + suffix).c_str(),
 		1, nullptr), &PQclear);
 	if (!prepared || PQresultStatus(prepared.get()) != PGRES_COMMAND_OK) {
 		diag("Prepare failed: %s", PQerrorMessage(client.get()));

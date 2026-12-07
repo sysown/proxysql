@@ -41,20 +41,6 @@ static const char* WARN_REGEX = ".*\\[WARNING\\] Unable to parse unknown SET que
 static std::fstream f_proxysql_log {};
 static MYSQL* admin = nullptr;
 
-static PGConnPtr connectBackend() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_root_username << " password=" << cl.pgsql_root_password
-	   << " sslmode=disable";
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection failed: %s", PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
 static std::string scalar(PGconn* conn, const std::string& q) {
 	PGresult* res = PQexec(conn, q.c_str());
 	std::string v = "<error>";
@@ -274,18 +260,18 @@ static void run_routing(RouteSetup setup) {
 		return;
 	}
 	{
-		PGConnPtr conn = connectBackend();
+		PGConnPtr conn = pg_connect_checked(pg_root_opts(cl).sslmode("disable"), "backend");
 		const bool r = conn && pg_exec_ok(conn.get(), "BEGIN") && pg_exec_ok(conn.get(), "SET TRANSACTION READ ONLY") &&
 			pg_exec_ok(conn.get(), "COMMIT") && pg_exec_ok(conn.get(), ROUTED_QUERY);
 		ok(r, "after BEGIN; SET TRANSACTION READ ONLY; COMMIT a query routed to hostgroup %d succeeds", route_hg);
 	}
 	{
-		PGConnPtr conn = connectBackend();
+		PGConnPtr conn = pg_connect_checked(pg_root_opts(cl).sslmode("disable"), "backend");
 		const bool r = conn && pg_exec_ok(conn.get(), "SET SESSION TRANSACTION READ ONLY") && pg_exec_ok(conn.get(), ROUTED_QUERY);
 		ok(r, "after an out-of-transaction SET SESSION TRANSACTION READ ONLY a query routed to hostgroup %d succeeds", route_hg);
 	}
 	{
-		PGConnPtr conn = connectBackend();
+		PGConnPtr conn = pg_connect_checked(pg_root_opts(cl).sslmode("disable"), "backend");
 		bool rejected = false;
 		if (conn && pg_exec_ok(conn.get(), "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")) {
 			PGresult* res = PQexec(conn.get(), ROUTED_QUERY);
@@ -298,7 +284,7 @@ static void run_routing(RouteSetup setup) {
 }
 
 static void run_in_txn(const InTxnCase& c) {
-	PGConnPtr conn = connectBackend();
+	PGConnPtr conn = pg_connect_checked(pg_root_opts(cl).sslmode("disable"), "backend");
 	if (!conn) {
 		skip(IN_TXN_TESTS, "no connection");
 		return;
@@ -319,7 +305,7 @@ static void run_in_txn(const InTxnCase& c) {
 }
 
 static void run_out_of_txn(const char* set) {
-	PGConnPtr conn = connectBackend();
+	PGConnPtr conn = pg_connect_checked(pg_root_opts(cl).sslmode("disable"), "backend");
 	if (!conn) {
 		skip(OUT_OF_TXN_TESTS, "no connection");
 		return;
@@ -333,8 +319,8 @@ static void run_out_of_txn(const char* set) {
 }
 
 static void run_snapshot() {
-	PGConnPtr exporter = connectBackend();
-	PGConnPtr importer = connectBackend();
+	PGConnPtr exporter = pg_connect_checked(pg_root_opts(cl).sslmode("disable"), "backend");
+	PGConnPtr importer = pg_connect_checked(pg_root_opts(cl).sslmode("disable"), "backend");
 	if (!exporter || !importer) {
 		skip(SNAPSHOT_TESTS, "no connection");
 		return;
@@ -355,7 +341,7 @@ static void run_snapshot() {
 }
 
 static void run_locking(const char* set) {
-	PGConnPtr conn = connectBackend();
+	PGConnPtr conn = pg_connect_checked(pg_root_opts(cl).sslmode("disable"), "backend");
 	if (!conn) {
 		skip(LOCKING_TESTS, "no connection");
 		return;

@@ -13,6 +13,7 @@
 #include "command_line.h"
 #include "libpq-fe.h"
 #include "tap.h"
+#include "pgsql_utils.h"
 #include <cstdlib>
 #include <string>
 #include <unistd.h>
@@ -95,11 +96,7 @@ int main() {
 	CommandLine cl;
 	if (cl.getEnv())
 		return EXIT_FAILURE;
-	const std::string port = std::to_string(cl.pgsql_admin_port);
-	const char *keys[] = {"host", "port", "user", "password", "sslmode", "connect_timeout", nullptr};
-	const char *values[] = {cl.pgsql_admin_host, port.c_str(), cl.admin_username,
-							cl.admin_password, "disable", "5", nullptr};
-	PGconn *admin = PQconnectdbParams(keys, values, 0);
+	PGconn *admin = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(5)).release();
 	if (PQstatus(admin) != CONNECTION_OK)
 		BAIL_OUT("admin connect: %s", PQerrorMessage(admin));
 

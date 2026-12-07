@@ -26,40 +26,16 @@
 CommandLine cl;
 
 PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_root_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_root_password : cl.admin_password;
+    // BACKEND connects as the root user; every other type goes to the admin interface.
+    pg_conn_opts_t opts = (conn_type == BACKEND) ? pg_root_opts(cl) : pg_admin_opts(cl);
+    opts.sslmode(with_ssl ? "require" : "disable").options(options);
 
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    std::string conninfo = ss.str();
     // Mask password for logging
-    std::string conninfo_display = conninfo;
-    size_t pwd_pos = conninfo_display.find("password=");
-    if (pwd_pos != std::string::npos) {
-        size_t pwd_end = conninfo_display.find(" ", pwd_pos);
-        if (pwd_end == std::string::npos) pwd_end = conninfo_display.length();
-        conninfo_display.replace(pwd_pos + 9, pwd_end - (pwd_pos + 9), "***");
-    }
-    diag("Connection string: %s", conninfo_display.c_str());
+    pg_conn_opts_t shown = opts;
+    shown.password = "***";
+    diag("Connection string: %s", pg_conninfo(shown).c_str());
 
-    PGconn* conn = PQconnectdb(conninfo.c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
+    return pg_connect_checked(opts, (conn_type == BACKEND ? "Backend" : "Admin"));
 }
 
 struct TestCase {
@@ -291,12 +267,9 @@ bool run_set_statement(const std::string& stmt, ConnType type = BACKEND) {
     PGConnPtr conn = createNewConnection(type);
     if (!conn) return false;
 
-    PGresult* res = PQexec(conn.get(), stmt.c_str());
-    if (PQresultStatus(res) != PGRES_COMMAND_OK) {
-        PQclear(res);
+    if (!pg_exec_expect(conn.get(), stmt, PGRES_COMMAND_OK)) {
         return false;
     }
-    PQclear(res);
 
     // Not locked: neither the warning for a SET ProxySQL cannot parse, nor the info line for one it
     // forwards on purpose (an INTERVAL time zone), which locks the hostgroup all the same.
@@ -309,10 +282,7 @@ bool run_command(const std::string& stmt, ConnType type = BACKEND) {
     PGConnPtr conn = createNewConnection(type);
     if (!conn) return false;
 
-    PGresult* res = PQexec(conn.get(), stmt.c_str());
-    bool ok = (PQresultStatus(res) == PGRES_COMMAND_OK);
-    PQclear(res);
-    return ok;
+    return pg_exec_expect(conn.get(), stmt, PGRES_COMMAND_OK);
 }
 
 // Structure to hold variable test data
@@ -324,25 +294,12 @@ struct PipelineTestVariable {
 
 // Helper function to get variable value via simple query
 std::string get_variable_simple(PGconn* conn, const std::string& var_name) {
-    std::string query = "SHOW " + var_name;
-    PGresult* res = PQexec(conn, query.c_str());
-    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
-        PQclear(res);
-        return "";
-    }
-    char* val = PQgetvalue(res, 0, 0);
-    std::string result = val ? val : "";
-    PQclear(res);
-    return result;
+    return pg_scalar(conn, "SHOW " + var_name);
 }
 
 // Helper function to set variable via simple query (no verification)
 bool set_variable_simple(PGconn* conn, const std::string& var_name, const std::string& value) {
-    std::string query = "SET " + var_name + " = '" + value + "'";
-    PGresult* res = PQexec(conn, query.c_str());
-    bool ok = (res && PQresultStatus(res) == PGRES_COMMAND_OK);
-    PQclear(res);
-    return ok;
+    return pg_exec_expect(conn, "SET " + var_name + " = '" + value + "'", PGRES_COMMAND_OK);
 }
 
 // Test: SET variables in simple query, verify in pipeline mode

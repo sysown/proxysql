@@ -34,32 +34,6 @@
 
 CommandLine cl;
 
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& parameters = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-	if (parameters.empty() == false) {
-		ss << " " << parameters;
-	}
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s\n", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
 	bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
 	    auto fnResultType = [](const char* query) -> int {
 	        const size_t qtlen = strcspn(query, " \t\r\n");
@@ -890,7 +864,7 @@ constexpr int MAX_REG_ITERATION_PER_THREAD = 5;
 constexpr int MAX_REG_THREAD = 2;
 
 void test_invalid_param_reg_4919_thread() {
-    auto admin_conn = createNewConnection(ConnType::ADMIN, "", false);
+    auto admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
 
     if (!admin_conn || PQstatus(admin_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
@@ -913,7 +887,7 @@ void test_invalid_param_reg_4919_thread() {
 bool test_search_path_reported_and_applied() {
     diag("=== Test: search_path is filled in, reported, and delivered to the backend ===");
 
-    PGConnPtr conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
         diag("failed to connect");
         return false;
@@ -960,7 +934,7 @@ bool test_search_path_reported_and_applied() {
 bool test_default_search_path_admin_variable() {
     diag("=== Test: pgsql-default_search_path ===");
 
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN, "", false);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN, "", false);
     if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
         diag("failed to connect to admin");
         return false;
@@ -975,7 +949,7 @@ bool test_default_search_path_admin_variable() {
     }
 
     {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, "", false);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
             diag("failed to connect after changing the default");
         } else {
@@ -1001,7 +975,7 @@ bool test_default_search_path_admin_variable() {
                                       "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
         diag("could not set the invalid pgsql-default_search_path");
     } else {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, "", false);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
             diag("failed to connect after attempting the invalid default");
         } else {
@@ -1095,7 +1069,7 @@ int main(int argc, char** argv) {
     if (cl.getEnv())
         return exit_status();
 
-    auto admin_conn = createNewConnection(ConnType::ADMIN, "", false);
+    auto admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
 
     if (!admin_conn || PQstatus(admin_conn.get()) != CONNECTION_OK) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);

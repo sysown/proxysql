@@ -72,40 +72,6 @@ static constexpr int RULE_TIMEOUT_MS   = 1500;
 
 CommandLine cl;
 
-static PGConnPtr connect_admin() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("admin connect failed: %s", PQerrorMessage(c));
-	}
-	return PGConnPtr(c, &PQfinish);
-}
-
-static PGConnPtr connect_backend() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " sslmode=disable";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("backend connect failed: %s", PQerrorMessage(c));
-	}
-	return PGConnPtr(c, &PQfinish);
-}
-
-// Run a batch of admin SQL statements; stop on the first failure. Collapses
-// per-statement error handling at call sites so the test's main() doesn't
-// accumulate cognitive complexity from chained guards.
-static bool admin_exec_all(PGconn* admin, std::initializer_list<string> sql) {
-	for (const auto& s : sql) {
-		if (!pg_exec_ok(admin, s)) return false;
-	}
-	return true;
-}
-
 static int admin_query_one_int(PGconn* admin, const string& sql, int& out) {
 	PGresult* r = PQexec(admin, sql.c_str());
 	int rc = -1;
@@ -155,7 +121,7 @@ static void run_success_case(
 	unsigned long long expected_ms,
 	const char* label
 ) {
-	PGConnPtr proxy = connect_backend();
+	PGConnPtr proxy = pg_create_connection(cl, BACKEND);
 	if (PQstatus(proxy.get()) != CONNECTION_OK) {
 		ok(0, "%s: backend connect", label);
 		ok(0, "%s: completed near %llums (skipped)", label, expected_ms);
@@ -204,7 +170,7 @@ static void run_kill_case(
 	unsigned long long slop_hi_ms,
 	const char* label
 ) {
-	PGConnPtr proxy = connect_backend();
+	PGConnPtr proxy = pg_create_connection(cl, BACKEND);
 	if (PQstatus(proxy.get()) != CONNECTION_OK) {
 		ok(0, "%s: backend connect", label);
 		ok(0, "%s: elapsed near %llums (skipped)", label, expected_ms);
@@ -237,7 +203,7 @@ int main(int, char**) {
 		return exit_status();
 	}
 
-	PGConnPtr admin = connect_admin();
+	PGConnPtr admin = pg_create_connection(cl, ADMIN);
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
 		return EXIT_FAILURE;
 	}
@@ -280,7 +246,7 @@ int main(int, char**) {
 	int rc = EXIT_SUCCESS;
 
 	// --- Configure: global ceiling, per-HG override, routing rules. -------
-	if (!admin_exec_all(admin.get(), {
+	if (!pg_exec_all(admin.get(), {
 			string("UPDATE global_variables SET variable_value = ") + std::to_string(GLOBAL_TIMEOUT_MS)
 				+ " WHERE variable_name = 'pgsql-default_query_timeout'",
 			"LOAD PGSQL VARIABLES TO RUNTIME",
@@ -325,7 +291,7 @@ int main(int, char**) {
 	// --- Case 4: invalid hostgroup setting is rejected; override unset ----
 	// Below-floor value (0) fails the parser's [1000, …] range check;
 	// attribute is set to -1, resolver falls back to the global ceiling.
-	if (!admin_exec_all(admin.get(), {
+	if (!pg_exec_all(admin.get(), {
 			string("DELETE FROM pgsql_hostgroup_attributes WHERE hostgroup_id = ")
 				+ std::to_string(hg_override),
 			string("INSERT INTO pgsql_hostgroup_attributes(hostgroup_id, hostgroup_settings) VALUES (")
@@ -339,7 +305,7 @@ int main(int, char**) {
 		"Case 4");
 
 	// --- Case 5: runtime view reflects the JSON-parsed value --------------
-	if (!admin_exec_all(admin.get(), {
+	if (!pg_exec_all(admin.get(), {
 			string("DELETE FROM pgsql_hostgroup_attributes WHERE hostgroup_id = ")
 				+ std::to_string(hg_override),
 			string("INSERT INTO pgsql_hostgroup_attributes(hostgroup_id, hostgroup_settings) VALUES (")

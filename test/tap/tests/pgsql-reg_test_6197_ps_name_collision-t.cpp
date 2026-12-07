@@ -67,28 +67,12 @@ static const char* MARKER = "issue6197_ps_name_collision";
 static const int MAX_ITERATIONS = 200;
 static const int TARGET_RETRIES = 20;
 
-static PGconn* open_conn(const char* host, int port, const char* user, const char* pass, const char* label) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass
-	   << " sslmode=disable connect_timeout=10";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("Connection to %s (%s:%d) failed: %s", label, host, port, PQerrorMessage(c));
-		PQfinish(c);
-		return nullptr;
-	}
-	return c;
-}
-
 static std::string query_value(PGconn* c, const std::string& q) {
-	std::string ret;
-	PGresult* r = PQexec(c, q.c_str());
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0)) {
-		ret = PQgetvalue(r, 0, 0);
-	} else {
-		diag("Query returned no value: '%s' : %s", q.c_str(), PQresultErrorMessage(r));
+	std::string err;
+	const std::string ret = pg_scalar(c, q, &err);
+	if (ret.empty()) {
+		diag("Query returned no value: '%s' : %s", q.c_str(), err.c_str());
 	}
-	PQclear(r);
 	return ret;
 }
 
@@ -190,7 +174,7 @@ int main(int, char**) {
 		return exit_status();
 	}
 
-	PGconn* admin = open_conn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, "admin");
+	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable").connect_timeout(10), "admin").release();
 	if (!admin) return exit_status();
 
 	const std::string hg = std::to_string(TEST_HG);
@@ -231,7 +215,7 @@ int main(int, char**) {
 
 	// Warm-up: connection X on S2 gets proxysql_ps_1.
 	bool warm = false;
-	if (PGconn* w = open_conn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, "warm-up")) {
+	if (PGconn* w = pg_connect_checked(pg_client_opts(cl).sslmode("disable").connect_timeout(10), "warm-up").release()) {
 		const std::string q = std::string("SELECT 1 /* ") + MARKER + " warmup */";
 		PGresult* r = PQprepare(w, "warm", q.c_str(), 0, nullptr);
 		warm = PQresultStatus(r) == PGRES_COMMAND_OK;
@@ -255,7 +239,7 @@ int main(int, char**) {
 
 	for (int i = 0; i < MAX_ITERATIONS && retries < TARGET_RETRIES; i++) {
 		if (!set_s1_status(admin, s1, "ONLINE")) break;
-		PGconn* c = open_conn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, "client");
+		PGconn* c = pg_connect_checked(pg_client_opts(cl).sslmode("disable").connect_timeout(10), "client").release();
 		if (!c) break;
 		iterations++;
 		const long s1_conns_before = pool_stat(admin, s1, "ConnOK+ConnERR");
@@ -318,8 +302,7 @@ int main(int, char**) {
 	const std::string orig_multiplexing = query_value(admin,
 		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-multiplexing'");
 	bool sc2_ready = !orig_multiplexing.empty() &&
-		pg_exec_ok(admin, "SET pgsql-multiplexing='false'") &&
-		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") &&
+		pg_set_admin_var(admin, "pgsql-multiplexing", "false") &&
 		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg + " AND hostname='" + s2 + "'") &&
 		set_s1_status(admin, s1, "OFFLINE_HARD") &&
 		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
@@ -329,7 +312,7 @@ int main(int, char**) {
 	bool sc2_ok = false;
 	bool sc2_ran_on_s1 = false;
 	bool sc2_ran_on_s2 = false;
-	PGconn* c = sc2_ready ? open_conn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, "sticky client") : nullptr;
+	PGconn* c = sc2_ready ? pg_connect_checked(pg_client_opts(cl).sslmode("disable").connect_timeout(10), "sticky client").release() : nullptr;
 	if (c) {
 		auto prep_exec = [&](const char* name, const std::string& q, bool prepare) -> bool {
 			PGresult* r = nullptr;
@@ -368,8 +351,7 @@ int main(int, char**) {
 	ok(sc2_ok && sc2_err.find("proxysql_ps_") == std::string::npos,
 		"Sticky connection scenario: no backend prepared statement name collision (error: '%s')", sc2_err.c_str());
 	const bool mux_restored = !orig_multiplexing.empty() &&
-		pg_exec_ok(admin, "SET pgsql-multiplexing='" + orig_multiplexing + "'") &&
-		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_set_admin_var(admin, "pgsql-multiplexing", orig_multiplexing);
 	ok(mux_restored, "Restored pgsql-multiplexing='%s'", orig_multiplexing.c_str());
 
 	ok(cleanup(admin), "Removed hostgroup %d and routing rule", TEST_HG);

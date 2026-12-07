@@ -101,17 +101,6 @@ static uint16_t g_mock_port = 0;
 
 // ------------------------------------------------------------------ helpers
 
-// The mock-backend user is a third identity that ConnType has no slot for: it
-// authenticates against ProxySQL like any client, but its default_hostgroup routes
-// it to the mock rather than to the real PostgreSQL backend.
-static PGConnPtr createMockUserConnection() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-       << " user=" << MOCK_USER << " password=" << MOCK_PASS
-       << " dbname=postgres sslmode=disable connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 static std::string savedVar(PGconn* admin, const char* name) {
     return pg_scalar(admin, std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + name + "'");
 }
@@ -479,7 +468,7 @@ int main(int, char**) {
     // ================================================================ PART 1
     // The protocol violation: both consequences must happen.
 
-    auto client = createMockUserConnection();
+    auto client = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname("postgres").sslmode("disable").connect_timeout(10));
     if (!client || PQstatus(client.get()) != CONNECTION_OK) {
         mock.stop(); restore();
         BAIL_OUT("could not connect the mock-hostgroup client to ProxySQL");

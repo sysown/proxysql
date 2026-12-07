@@ -13,23 +13,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
 
 PGconn* create_new_connection(bool with_ssl) {
-    std::stringstream ss;
-
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-    ss << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-
-    if (with_ssl) {
-        ss << " sslmode=require";
-    } else {
-        ss << " sslmode=disable";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
+    PGconn* conn = pg_connect(pg_client_opts(cl).sslmode(with_ssl ? "require" : "disable")).release();
     const bool res = (conn && PQstatus(conn) == CONNECTION_OK);
     ok(res, "Connection created successfully. %s", PQerrorMessage(conn));
 
@@ -127,11 +117,7 @@ void check_copy_stdin_via_extended_query(PGconn* conn) {
 }
 
 bool prepare_backend_protocol() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-       << " user=" << cl.admin_username << " password=" << cl.admin_password
-       << " dbname=postgres sslmode=disable";
-    PGconn* admin = PQconnectdb(ss.str().c_str());
+    PGconn* admin = pg_connect(pg_admin_opts(cl).dbname("postgres").sslmode("disable")).release();
     if (PQstatus(admin) != CONNECTION_OK)
         BAIL_OUT("Cannot connect to admin: %s", PQerrorMessage(admin));
     const bool native = pgsql_native_active(admin);

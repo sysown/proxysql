@@ -37,27 +37,18 @@ CommandLine cl;
 static const int HG = 0;
 static std::string tag;
 
-static long execLong(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	long v = -1;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0)) v = atol(PQgetvalue(r, 0, 0));
-	PQclear(r);
-	return v;
-}
-
 // Switches the backend protocol and empties the pool: a pooled connection keeps the protocol it
 // was opened with.
 static void setMode(PGconn* admin, bool native) {
 	const std::string hg = std::to_string(HG);
-	if (!pg_exec_ok(admin, std::string("SET pgsql-use_native_backend_protocol='") + (native ? "true" : "false") + "'")
-	    || !pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME")
+	if (!pg_set_native_mode(admin, native)
 	    || !pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
 	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
 		BAIL_OUT("could not switch the backend protocol");
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	long left = -1;
 	while (std::chrono::steady_clock::now() < deadline) {
-		left = execLong(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
+		left = pg_scalar_ll(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
 		if (left == 0) break;
 		usleep(100000);
 	}
@@ -194,7 +185,7 @@ static bool backendAlive(const std::string& pid) {
 	if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos) return false;
 	PGConnPtr pg = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	for (int i = 0; i < 10; i++) {
-		if (execLong(pg.get(), "SELECT count(*) FROM pg_stat_activity WHERE pid=" + pid) != 1) return false;
+		if (pg_scalar_ll(pg.get(), "SELECT count(*) FROM pg_stat_activity WHERE pid=" + pid) != 1) return false;
 		usleep(100000);
 	}
 	return true;
@@ -554,7 +545,7 @@ int main(int, char**) {
 		// The statement ProxySQL sends to fail on purpose is not a backend error to report.
 		{
 			const std::string q = "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_errors WHERE sqlstate='42601'";
-			const long before = execLong(admin.get(), q);
+			const long before = pg_scalar_ll(admin.get(), q);
 			const std::string got = run([&](PgConnection& c) {
 				return inTxn(c, "lc_" + tag, [&](PgConnection& c) {
 					c.bindStatement("none_" + tag, "", {}, {}, false);
@@ -562,7 +553,7 @@ int main(int, char**) {
 					c.sendSync();
 				});
 			}, true);
-			const long after = execLong(admin.get(), q);
+			const long after = pg_scalar_ll(admin.get(), q);
 			ok(got.find("E(26000) Z(E)") != std::string::npos && before == after,
 			   "%s: the failing statement is not counted as a backend error [42601 count %ld -> %ld] [%s]",
 			   mode, before, after, got.c_str());

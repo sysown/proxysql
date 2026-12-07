@@ -213,11 +213,7 @@ static bool flushBackendPool(PGconn* admin, int hg, const std::vector<ServerRow>
     return true;
 }
 static PGConnPtr createClientConn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-       << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-       << " dbname=" << cl.pgsql_username << " sslmode=" << native_client_sslmode();
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
+    return pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode()));
 }
 static std::fstream f_proxysql_log{};
 static bool nativeFallbackObserved() {
@@ -228,11 +224,6 @@ static bool nativeFallbackObserved() {
 }
 static void drainLogToNow() {
     get_matching_lines(f_proxysql_log, "__no_such_marker_line__");
-}
-
-static bool setThresholdResultsetSize(PGconn* admin, const std::string& value) {
-    return pg_exec_ok(admin, "SET pgsql-threshold_resultset_size=" + value) &&
-           pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 // Assertions emitted by run_scenario().
@@ -365,12 +356,12 @@ int main(int /*argc*/, char** /*argv*/) {
 
         // 1024 is the variable's minimum. The flush threshold is 8x the setting,
         // so the ~300KB result is handed to the client in many chunks.
-        if (!setThresholdResultsetSize(admin.get(), "1024")) {
+        if (!pg_set_admin_var(admin.get(), "pgsql-threshold_resultset_size", "1024")) {
             BAIL_OUT("Cannot lower pgsql-threshold_resultset_size");
             return exit_status();
         }
         run_scenario(admin.get(), saved, STREAM_Q, "threshold_resultset_size=1024");
-        setThresholdResultsetSize(admin.get(), saved_threshold);
+        pg_set_admin_var(admin.get(), "pgsql-threshold_resultset_size", saved_threshold);
     }
 
     native_transport_select(0);

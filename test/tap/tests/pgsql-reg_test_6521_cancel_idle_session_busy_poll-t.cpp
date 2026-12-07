@@ -34,14 +34,10 @@ static const double MAX_SECS = 3.0;
 static CommandLine cl;
 
 static PGconn *connect(const char *host, int port, const char *user, const char *pass, const char *db = nullptr) {
-	std::string s = "host=" + std::string(host) + " port=" + std::to_string(port) + " user=" + user +
-					" password=" + pass + " sslmode=disable connect_timeout=5";
-	if (db)
-		s += " dbname=" + std::string(db);
-	PGconn *c = PQconnectdb(s.c_str());
-	if (PQstatus(c) != CONNECTION_OK)
-		BAIL_OUT("connect: %s", PQerrorMessage(c));
-	return c;
+	PGConnPtr c = pg_connect(pg_opts(host, port, user, pass).sslmode("disable").connect_timeout(5).dbname(db));
+	if (PQstatus(c.get()) != CONNECTION_OK)
+		BAIL_OUT("connect: %s", PQerrorMessage(c.get()));
+	return c.release();
 }
 
 static std::string value(PGconn *c, const std::string &q) {
@@ -149,20 +145,6 @@ static std::string unit_then_simple_query(const char* sql) {
 		out += std::string(" threw: ") + e.what();
 	}
 	return out;
-}
-
-// Straight to the backend, as its superuser: the test user may not be allowed to create tables.
-static PGConnPtr backend_direct() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port << " user=" << cl.pgsql_server_username
-	   << " password=" << cl.pgsql_server_password << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Error: backend connection failed: %s", PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
 }
 
 // Keeps the wait hostgroup's only connection busy for 'secs'.
@@ -432,7 +414,7 @@ static void test_cancel_while_waiting_for_connection(PGconn* a) {
 		std::to_string(WAIT_RULE_ID + 1) + ", 1, 'conn_dead', " + std::to_string(dead_hgs[0]) + ", 1)");
 	pg_exec_ok(a, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	{
-		auto be = backend_direct();
+		auto be = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"), "backend");
 		if (be) {
 			pg_exec_ok(be.get(), "CREATE TABLE IF NOT EXISTS conn_wait_t (i int)");
 			pg_exec_ok(be.get(), "GRANT ALL ON conn_wait_t TO " + user);
@@ -445,7 +427,7 @@ static void test_cancel_while_waiting_for_connection(PGconn* a) {
 	cancel_while_waiting_checks(a, true, hgs[1], dead_hgs[1]);
 
 	{
-		auto be = backend_direct();
+		auto be = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"), "backend");
 		if (be) {
 			pg_exec_ok(be.get(), "DROP TABLE IF EXISTS conn_wait_t");
 			pg_exec_ok(be.get(), "DROP TABLE IF EXISTS cancel_txn_t");

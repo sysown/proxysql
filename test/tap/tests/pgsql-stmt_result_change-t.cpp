@@ -46,17 +46,13 @@ static void count_stray(void*, const char* message) {
 }
 
 static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("connection to %s:%d failed: %s", host, port, PQerrorMessage(c));
+	PGConnPtr c = pg_connect(pg_opts(host, port, user, pass).dbname(db).sslmode("disable"));
+	if (PQstatus(c.get()) != CONNECTION_OK) {
+		diag("connection to %s:%d failed: %s", host, port, PQerrorMessage(c.get()));
 	} else {
-		PQsetNoticeProcessor(c, count_stray, nullptr);
+		PQsetNoticeProcessor(c.get(), count_stray, nullptr);
 	}
-	return PGConnPtr(c, &PQfinish);
+	return c;
 }
 static PGConnPtr proxyConn() {
 	return openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, nullptr);
@@ -134,8 +130,7 @@ static std::string join(const std::vector<std::string>& v) {
 }
 // Statements the one backend connection holds, ProxySQL's included.
 static int backend_stmts(PGconn* c) {
-	const std::string v = pg_scalar(c, "SELECT count(*) FROM pg_prepared_statements");
-	return v.empty() ? -1 : std::stoi(v);
+	return pg_scalar_ll(c, "SELECT count(*) FROM pg_prepared_statements");
 }
 static PGConnPtr proxyConnWithPath(const char* path) {
 	PGConnPtr c = proxyConn();
@@ -147,8 +142,7 @@ static PGConnPtr proxyConnWithPath(const char* path) {
 // connection, which keeps the protocol it was opened with.
 static bool one_backend(PGconn* admin, const std::string& native, const std::string& max_conn) {
 	const std::string hg = std::to_string(HG);
-	if (!pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + native + "'") ||
-		!pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") ||
+	if (!pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", native) ||
 		!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg) ||
 		!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
 		return false;
@@ -271,10 +265,7 @@ static void path_edge_cases(const char* mode) {
 			"%s: other spellings of a search_path find the right table: '%s', '%s', '%s'", mode, r1.c_str(), r2.c_str(), r3.c_str());
 	}
 	{
-		std::stringstream ss;
-		ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port << " user=" << cl.pgsql_username
-			<< " password=" << cl.pgsql_password << " sslmode=disable options='-c search_path=sr_b'";
-		PGConnPtr c(PQconnectdb(ss.str().c_str()), &PQfinish);
+		PGConnPtr c = pg_connect(pg_client_opts(cl).sslmode("disable").options("-c search_path=sr_b"));
 		const std::string r = unnamed(c.get(), q);
 		PGConnPtr c2 = proxyConnWithPath("sr_a");
 		const std::string r2 = unnamed(c2.get(), q);

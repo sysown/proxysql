@@ -36,38 +36,14 @@ struct TestCase {
 // Helper to create connection
 PGConnPtr createConnection(const std::string& options, std::string& error_msg,
                            const std::string& application_name = "") {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-    ss << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-    ss << " sslmode=disable";
-    if (!application_name.empty()) {
-        ss << " application_name=" << application_name;
-    }
-    if (!options.empty()) {
-        ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        error_msg = PQerrorMessage(conn);
-        PQfinish(conn);
+    PGConnPtr conn = pg_connect(pg_client_opts(cl).sslmode("disable").options(options)
+        .extra(application_name.empty() ? "" : "application_name=" + application_name));
+    if (PQstatus(conn.get()) != CONNECTION_OK) {
+        error_msg = PQerrorMessage(conn.get());
         return PGConnPtr(nullptr, &PQfinish);
     }
     error_msg.clear();
-    return PGConnPtr(conn, &PQfinish);
-}
-
-// Helper to get variable value
-std::string getVar(PGconn* conn, const char* name) {
-    PGresult* res = PQexec(conn, (std::string("SHOW ") + name).c_str());
-    if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
-        PQclear(res);
-        return "";
-    }
-    char* val = PQgetvalue(res, 0, 0);
-    std::string result = val ? val : "";
-    PQclear(res);
-    return result;
+    return conn;
 }
 
 // Helper to get the hostgroup the session is locked on (-1 when not locked).
@@ -400,7 +376,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c DateStyle=SQL,\\\\ DMY", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "DateStyle");
+            std::string val = pg_scalar(conn.get(), "SHOW DateStyle");
             bool correct = (val.find("SQL") != std::string::npos && val.find("DMY") != std::string::npos);
             diag("Expected: SQL, DMY");
             diag("Got: %s", val.c_str());
@@ -417,7 +393,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c DateStyle=MDY", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "DateStyle");
+            std::string val = pg_scalar(conn.get(), "SHOW DateStyle");
             // Should be completed to "ISO, MDY" (format from default, order from param)
             bool has_order = (val.find("MDY") != std::string::npos);
             diag("Got: %s (should contain MDY)", val.c_str());
@@ -434,7 +410,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c DateStyle=SQL,\\\\ DMY", error);
         if (conn) {
-            std::string startup_val = getVar(conn.get(), "DateStyle");
+            std::string startup_val = pg_scalar(conn.get(), "SHOW DateStyle");
             diag("Startup value: %s", startup_val.c_str());
 
             // SET to different value
@@ -444,7 +420,7 @@ int main(int argc, char** argv) {
                 diag("SET failed: %s", set_res ? PQresultErrorMessage(set_res) : "null result");
             }
             PQclear(set_res);
-            std::string set_val = getVar(conn.get(), "DateStyle");
+            std::string set_val = pg_scalar(conn.get(), "SHOW DateStyle");
             diag("After SET: %s", set_val.c_str());
 
             // Verify SET actually changed the value
@@ -460,7 +436,7 @@ int main(int argc, char** argv) {
                 diag("RESET failed: %s", reset_res ? PQresultErrorMessage(reset_res) : "null result");
             }
             PQclear(reset_res);
-            std::string reset_val = getVar(conn.get(), "DateStyle");
+            std::string reset_val = pg_scalar(conn.get(), "SHOW DateStyle");
             diag("After RESET: %s", reset_val.c_str());
 
             // Verify all conditions: SET worked, RESET worked, and value reverted
@@ -478,7 +454,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c search_path=public,\\\\ private", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "search_path");
+            std::string val = pg_scalar(conn.get(), "SHOW search_path");
             // search_path should contain both schemas
             bool has_public = (val.find("public") != std::string::npos);
             bool has_private = (val.find("private") != std::string::npos);
@@ -507,7 +483,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c myapp.tag=a\\'b", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "myapp.tag");
+            std::string val = pg_scalar(conn.get(), "SHOW myapp.tag");
             diag("Expected: a'b");
             diag("Got: %s", val.c_str());
             ok(val == "a'b", "apostrophe in an option value reaches the backend intact");
@@ -528,7 +504,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c myapp.tag=x\\'\\\\ host=\\'127.0.0.99", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "myapp.tag");
+            std::string val = pg_scalar(conn.get(), "SHOW myapp.tag");
             diag("Expected: x' host='127.0.0.99");
             diag("Got: %s", val.c_str());
             ok(val == "x' host='127.0.0.99",

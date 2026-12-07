@@ -94,9 +94,8 @@ static long waitConnUsed(PGconn* admin, long expected, int timeout_ms) {
 
 // The backend that last ran a statement carrying `marker`, straight from PostgreSQL.
 static int backendPidForMarker(PGconn* be, const std::string& marker) {
-	const std::string v = pg_scalar(be, "SELECT pid FROM pg_stat_activity WHERE backend_type='client backend'"
+	return pg_scalar_ll(be, "SELECT pid FROM pg_stat_activity WHERE backend_type='client backend'"
 	    " AND pid <> pg_backend_pid() AND query LIKE '%" + marker + "%' LIMIT 1");
-	return v.empty() ? -1 : atoi(v.c_str());
 }
 
 static std::string mark(const char* tag) {

@@ -52,19 +52,6 @@ static std::fstream f_proxysql_log{};
 // can find (and exclude its own detection query from) pg_stat_activity.
 static const char* SLEEP_MARK = "natcancel_sleep";
 
-// Direct (bypass-ProxySQL) connection to a backend host:port, used to observe
-// pg_stat_activity and confirm the cancelled query really left the backend.
-static PGConnPtr open_direct_backend_conn(const std::string& host, const std::string& port) {
-	std::stringstream ss;
-	ss << "host=" << host
-	   << " port=" << port
-	   << " user=" << cl.pgsql_username
-	   << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 struct ServerRow { std::string hostname, port, max_connections, comment; };
 
 static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
@@ -258,7 +245,8 @@ static PhaseResult runPhase(PGconn* admin, bool native,
 	// hostgroup 0 and 1 both point at the same host:port — so checking
 	// saved[0] covers the only backend the query could have landed on. If the
 	// infra ever grows additional distinct backends, loop over `saved` here.
-	PGConnPtr direct = open_direct_backend_conn(saved[0].hostname, saved[0].port);
+	PGConnPtr direct = pg_connect(pg_opts(saved[0].hostname, std::stoi(saved[0].port), cl.pgsql_username, cl.pgsql_password)
+		.dbname(cl.pgsql_username).sslmode("disable"));
 	int active = -1;
 	for (int i = 0; i < 20; i++) { // up to ~2s
 		active = countActiveSleep(direct.get());

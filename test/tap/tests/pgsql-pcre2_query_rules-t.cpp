@@ -11,24 +11,11 @@
 CommandLine cl;
 
 static PGConnPtr create_new_connection(ConnType conn_type) {
-	const char* host = conn_type == BACKEND ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = conn_type == BACKEND ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = conn_type == BACKEND ? cl.pgsql_username : cl.admin_username;
-	const char* password = conn_type == BACKEND ? cl.pgsql_password : cl.admin_password;
-	if (port <= 0) {
-		port = conn_type == BACKEND ? 6133 : 6132;
+	pg_conn_opts_t opts = (conn_type == BACKEND ? pg_client_opts(cl) : pg_admin_opts(cl)).sslmode("disable");
+	if (opts.port <= 0) {
+		opts.port = conn_type == BACKEND ? 6133 : 6132;
 	}
-
-	std::stringstream options;
-	options << "host=" << host << " port=" << port << " user=" << username << " password=" << password
-		<< " sslmode=disable";
-	PGconn* conn = PQconnectdb(options.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection failed: %s", PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
+	return pg_connect_checked(opts, conn_type == BACKEND ? "proxy" : "admin");
 }
 
 static bool get_single_value(PGconn* conn, const char* sql, std::string& value) {

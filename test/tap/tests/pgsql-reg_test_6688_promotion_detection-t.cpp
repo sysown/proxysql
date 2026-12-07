@@ -136,12 +136,7 @@ static void create_override(PGconn *backend, const std::string &mon_user) {
 static void cleanup() {
 	const std::string hgs = std::to_string(WRITER_HG) + "," + std::to_string(READER_HG);
 	if (g_admin_dirty) {
-		const std::string port_s = std::to_string(cl.pgsql_admin_port);
-		const char *keys[] = {"host", "port", "user", "password", "dbname", "sslmode", "connect_timeout",
-							  nullptr};
-		const char *values[] = {cl.pgsql_admin_host, port_s.c_str(), cl.admin_username,
-								cl.admin_password, "admin", "disable", "5", nullptr};
-		PGconn *admin = PQconnectdbParams(keys, values, 0);
+		PGconn *admin = pg_connect(pg_admin_opts(cl).dbname("admin").sslmode("disable").connect_timeout(5)).release();
 		if (PQstatus(admin) == CONNECTION_OK) {
 			pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id IN (" + hgs + ")");
 			pg_exec_ok(admin, "DELETE FROM pgsql_replication_hostgroups WHERE writer_hostgroup=" +
@@ -157,12 +152,7 @@ static void cleanup() {
 		PQfinish(admin);
 	}
 	if (g_backend_dirty) {
-		const std::string port_s = std::to_string(cl.pgsql_server_port);
-		const char *keys[] = {"host", "port", "user", "password", "dbname", "sslmode", "connect_timeout",
-							  nullptr};
-		const char *values[] = {cl.pgsql_server_host, port_s.c_str(), cl.pgsql_server_username,
-								cl.pgsql_server_password, "postgres", "disable", "5", nullptr};
-		PGconn *backend = PQconnectdbParams(keys, values, 0);
+		PGconn *backend = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(5)).release();
 		if (PQstatus(backend) == CONNECTION_OK) {
 			drop_override(backend, g_mon_user);
 			g_backend_dirty = false;

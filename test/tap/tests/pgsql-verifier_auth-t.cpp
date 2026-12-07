@@ -20,11 +20,7 @@
 CommandLine cl;
 
 static PGConnPtr frontendConn(const char* user, const char* pass) {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << user << " password=" << pass << " dbname=" << cl.pgsql_username
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
+	return pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, user, pass).dbname(cl.pgsql_username).sslmode("disable"));
 }
 static bool addUser(PGconn* a, const char* user, const char* secret) {
 	std::stringstream q;
@@ -42,8 +38,7 @@ static void delUser(PGconn* a, const char* user) {
 		BAIL_OUT("delUser('%s') failed", user);
 }
 static void setFloor(PGconn* a, const char* v) { // 1=cleartext,2=md5,3=scram
-	std::stringstream q; q << "SET pgsql-authentication_method='" << v << "'";
-	if (!pg_exec_ok(a, q.str()) || !pg_exec_ok(a, "LOAD PGSQL VARIABLES TO RUNTIME"))
+	if (!pg_set_admin_var(a, "pgsql-authentication_method", v))
 		BAIL_OUT("setFloor('%s') failed", v);
 }
 // Mask the echoed username in a denial error so only the invariant template remains. The
@@ -70,12 +65,8 @@ int main(int, char**) {
 	// Suite isolation: remember the floor we started with and restore exactly that at the end
 	// (the suite default is not guaranteed to be 3).
 	std::string orig_floor;
-	{
-		PGresult* r = PQexec(admin.get(),
-			"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-authentication_method'");
-		if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) orig_floor = PQgetvalue(r, 0, 0);
-		PQclear(r);
-	}
+	orig_floor = pg_scalar(admin.get(),
+		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-authentication_method'");
 	if (orig_floor.empty()) BAIL_OUT("could not read original pgsql-authentication_method (empty)");
 
 	const char* P = "verifierpass123";

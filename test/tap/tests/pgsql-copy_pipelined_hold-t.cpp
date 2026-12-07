@@ -71,8 +71,8 @@ static const int CHECKS_PER_ROUND = 11 * 4 + 2 + 2 + 2 + 2 + 1;
 // Dropping the servers drops their pooled connections, so the next ones use the protocol set here. The
 // harness loads the config from disk before every test, so the disk copy is the one to put back.
 static bool use_protocol(PGconn* admin, const std::string& native) {
-	const bool good = pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + native + "'")
-		&& pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && pg_exec_ok(admin, "DELETE FROM pgsql_servers")
+	const bool good = pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", native)
+		&& pg_exec_ok(admin, "DELETE FROM pgsql_servers")
 		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && pg_exec_ok(admin, "LOAD PGSQL SERVERS FROM DISK")
 		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(300000);

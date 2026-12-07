@@ -54,29 +54,6 @@ CommandLine cl;
  * tests, force the frontend to cleartext over the admin interface before
  * connecting, and restore the original runtime value at the end.
  */
-static PGConnPtr admin_connection() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	PGconn* c = PQconnectdb(ss.str().c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("Admin connection failed: %s", PQerrorMessage(c));
-		PQfinish(c);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(c, &PQfinish);
-}
-
-static bool admin_exec(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	ExecStatusType st = r ? PQresultStatus(r) : PGRES_FATAL_ERROR;
-	bool ok = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!ok) diag("admin query failed '%s': %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return ok;
-}
-
 static std::string admin_get_auth_method(PGconn* c) {
 	PGresult* r = PQexec(c, "SELECT variable_value FROM global_variables"
 		" WHERE variable_name='pgsql-authentication_method'");
@@ -341,14 +318,13 @@ int main(int argc, char** argv) {
 
 	// Force cleartext frontend auth (the pg_lite client only does cleartext),
 	// remembering the original runtime value so it can be restored on exit.
-	PGConnPtr admin = admin_connection();
+	PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "Admin");
 	if (!admin) {
 		diag("Could not open admin connection to configure authentication method");
 		return exit_status();
 	}
 	std::string saved_auth_method = admin_get_auth_method(admin.get());
-	if (!admin_exec(admin.get(), "SET pgsql-authentication_method=1")
-		|| !admin_exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
+	if (!pg_set_admin_var(admin.get(), "pgsql-authentication_method", "1")) {
 		diag("Failed to set pgsql-authentication_method=1");
 		return exit_status();
 	}
@@ -378,8 +354,7 @@ int main(int argc, char** argv) {
 	// Restore the original runtime authentication method (in-memory only, no
 	// SAVE TO DISK), leaving shared ProxySQL state as we found it.
 	if (!saved_auth_method.empty()) {
-		admin_exec(admin.get(), "SET pgsql-authentication_method=" + saved_auth_method);
-		admin_exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_set_admin_var(admin.get(), "pgsql-authentication_method", saved_auth_method);
 	}
 
 	return exit_status();

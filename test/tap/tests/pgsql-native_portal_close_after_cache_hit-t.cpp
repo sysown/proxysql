@@ -85,17 +85,8 @@ static const char* PORTAL_QUERY = "SELECT g FROM generate_series(1,5) g";
 // ---------------------------------------------------------------------------
 // Admin helpers (copied from pgsql-native_portals-t).
 // ---------------------------------------------------------------------------
-static PGConnPtr open_admin_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " connect_timeout=5";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 static long long statVal(PGconn* admin, const char* name) {
-	std::string v = pg_scalar(admin, std::string("SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='") + name + "'");
-	return v.empty() ? -1 : atoll(v.c_str());
+	return pg_scalar_ll(admin, std::string("SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='") + name + "'");
 }
 
 static long long cacheHits(PGconn* admin) { return statVal(admin, "Query_Cache_count_GET_OK"); }
@@ -163,7 +154,7 @@ static SavedState g_saved;
 static void restoreAll() {
 	if (g_saved.restored) return;
 	g_saved.restored = true;
-	PGConnPtr admin = open_admin_conn();
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl).connect_timeout(5));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
 		diag("restoreAll: admin unreachable (proxysql down?) -- cannot restore settings");
 		return;
@@ -250,7 +241,7 @@ static void drainLogToNow() { get_matching_lines(f_proxysql_log, "__no_such_mark
 // Liveness after a (potential) crash: fresh admin SELECT 1, uptime monotonic,
 // no assertion line in the proxysql log. 3 ok() calls.
 static void livenessChecks(const char* tag, long long uptime_before) {
-	PGConnPtr a = open_admin_conn();
+	PGConnPtr a = pg_connect(pg_admin_opts(cl).connect_timeout(5));
 	bool admin_ok = a && PQstatus(a.get()) == CONNECTION_OK && pg_scalar(a.get(), "SELECT 1") == "1";
 	ok(admin_ok, "[%s] liveness: fresh admin connection runs SELECT 1%s%s", tag,
 	   admin_ok ? "" : " -- ", admin_ok ? "" : (a ? PQerrorMessage(a.get()) : "null conn"));
@@ -410,7 +401,7 @@ int main(int /*argc*/, char** /*argv*/) {
 	// PgException (recorded as a failed check), not kill the test with SIGPIPE.
 	signal(SIGPIPE, SIG_IGN);
 
-	PGConnPtr admin_p = open_admin_conn();
+	PGConnPtr admin_p = pg_connect(pg_admin_opts(cl).connect_timeout(5));
 	if (!admin_p || PQstatus(admin_p.get()) != CONNECTION_OK) {
 		plan(1);
 		BAIL_OUT("admin connect failed");
@@ -499,7 +490,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
 	// ---- Crash cases LAST (they abort ProxySQL while the bug is present) ----
 	caseC(admin);
-	admin_p = open_admin_conn();  // re-open: case C may have killed the old one
+	admin_p = pg_connect(pg_admin_opts(cl).connect_timeout(5));  // re-open: case C may have killed the old one
 	caseD(admin_p.get());
 
 	restoreAll();

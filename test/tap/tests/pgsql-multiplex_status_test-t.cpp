@@ -33,9 +33,9 @@ void check_result(PGresult* res, PGconn* conn) {
 
 void executeQuery(PGconn* conn, const std::string& query) {
     diag("Executing: %s", query.c_str());
-    PGresult* res = PQexec(conn, query.c_str());
-	check_result(res, conn);
-    PQclear(res);
+    if (!pg_exec_ok(conn, query)) {
+		throw std::runtime_error("Query execution failed");
+    }
 }
 
 // Forward declaration for the new has_lock signature

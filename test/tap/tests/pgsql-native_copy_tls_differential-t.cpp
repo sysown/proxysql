@@ -29,13 +29,7 @@ static const std::string APP_NAME = "copytls_" + std::to_string(getpid());
 static const std::string TBL = "pgsql_copy_tls_" + std::to_string(getpid());
 
 static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " application_name=" << APP_NAME
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
+	return pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").extra("application_name=" + APP_NAME));
 }
 
 struct ServerRow { std::string hostname, port, max_connections, comment; };

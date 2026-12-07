@@ -197,22 +197,7 @@ static std::vector<QueryResult> run_query_set(PGconn* conn,
 }
 
 static PGConnPtr createClientConn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-       << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-       << " dbname=" << cl.pgsql_username << " sslmode=" << native_client_sslmode();
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-// Same as createClientConn(), plus the client-supplied `options` a real client passes
-// as PGOPTIONS / options= in its conninfo.
-static PGConnPtr createClientConnWithOptions(const std::string& options) {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-       << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-       << " dbname=" << cl.pgsql_username << " sslmode=" << native_client_sslmode();
-    if (!options.empty()) ss << " options='" << options << "'";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
+    return pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode()));
 }
 
 // Connects with `options` and reports what the BACKEND session ended up with, as one
@@ -220,7 +205,7 @@ static PGConnPtr createClientConnWithOptions(const std::string& options) {
 // bailing, because failing to connect on one path and not the other is exactly the
 // divergence this phase is here to catch.
 static std::string options_outcome(const std::string& options, const std::string& probe) {
-    PGConnPtr c = createClientConnWithOptions(options);
+    PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode()).options(options));
     if (!c || PQstatus(c.get()) != CONNECTION_OK) {
         std::string e = c ? PQerrorMessage(c.get()) : "PQconnectdb returned null";
         for (char& ch : e) if (ch == '\n') ch = ' ';

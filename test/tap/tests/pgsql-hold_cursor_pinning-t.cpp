@@ -35,11 +35,7 @@ CommandLine cl;
 static const int BACKEND_HG = 0;
 
 static PGConnPtr open_client_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	PGConnPtr c(PQconnectdb(ss.str().c_str()), &PQfinish);
+	PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (PQstatus(c.get()) != CONNECTION_OK) diag("client connect failed: %s", PQerrorMessage(c.get()));
 	return c;
 }

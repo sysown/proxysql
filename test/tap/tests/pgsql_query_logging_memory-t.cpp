@@ -19,23 +19,6 @@
 using std::string;
 
 /**
- * @brief Opens a PostgreSQL connection using the supplied connection parameters.
- */
-PGConnPtr create_connection(const std::string& conn_info) {
-	PGconn* conn = PQconnectdb(conn_info.c_str());
-	if (!conn || PQstatus(conn) != CONNECTION_OK) {
-		if (conn) {
-			diag("Connection failed: %s", PQerrorMessage(conn));
-			PQfinish(conn);
-		} else {
-			diag("Connection failed: PQconnectdb returned nullptr");
-		}
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
-/**
  * @brief Executes a scalar query returning one integer value.
  */
 bool query_one_int(PGconn* conn, const std::string& query, long long& value) {
@@ -145,13 +128,7 @@ int main() {
 	p += 10;                         // row accounting + SQLSTATE checks
 	plan(p);
 
-	std::stringstream admin_ss;
-	admin_ss << "host=" << cl.pgsql_admin_host
-	         << " port=" << cl.pgsql_admin_port
-	         << " user=" << cl.admin_username
-	         << " password=" << cl.admin_password
-	         << " dbname=postgres";
-	PGConnPtr admin_conn = create_connection(admin_ss.str());
+	PGConnPtr admin_conn = pg_connect_checked(pg_admin_opts(cl).dbname("postgres"), "Admin");
 	if (!admin_conn) {
 		return -1;
 	}
@@ -172,12 +149,7 @@ int main() {
 	if (!pg_exec_ok(admin_conn.get(), "DELETE FROM stats_pgsql_query_events")) return EXIT_FAILURE;
 	if (!pg_exec_ok(admin_conn.get(), "DELETE FROM history_pgsql_query_events")) return EXIT_FAILURE;
 
-	std::stringstream proxy_ss;
-	proxy_ss << "host=" << cl.pgsql_host
-	         << " port=" << cl.pgsql_port
-	         << " user=" << cl.pgsql_username
-	         << " password=" << cl.pgsql_password;
-	PGConnPtr proxy_conn = create_connection(proxy_ss.str());
+	PGConnPtr proxy_conn = pg_connect_checked(pg_client_opts(cl), "ProxySQL");
 	if (!proxy_conn) {
 		return -1;
 	}

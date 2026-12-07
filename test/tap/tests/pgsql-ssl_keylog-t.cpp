@@ -58,25 +58,6 @@ CommandLine cl;
 static const char* KEYLOG_PATH = "/var/lib/proxysql/pgsql_ssl_keylog_test.log";
 
 // ============================================================
-// Helper: open PgSQL admin connection
-// ============================================================
-static PGConnPtr open_admin() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_admin_host
-       << " port=" << cl.pgsql_admin_port
-       << " user=" << cl.admin_username
-       << " password=" << cl.admin_password
-       << " sslmode=disable";
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Admin connection failed: %s", PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
-// ============================================================
 // Helper: run admin SQL and return first column of first row
 // ============================================================
 static std::string admin_query_value(PGconn* admin, const char* sql) {
@@ -101,34 +82,6 @@ static bool set_keylog_file(PGconn* admin, const char* path) {
     sql += "'";
     if (!pg_exec_ok(admin, sql.c_str())) return false;
     return pg_exec_ok(admin, "LOAD ADMIN VARIABLES TO RUNTIME");
-}
-
-// ============================================================
-// Helper: make a PgSQL backend connection with SSL
-// ============================================================
-static PGConnPtr make_pgsql_ssl_conn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host
-       << " port=" << cl.pgsql_port
-       << " user=" << cl.pgsql_root_username
-       << " password=" << cl.pgsql_root_password
-       << " sslmode=require";
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    return PGConnPtr(conn, &PQfinish);
-}
-
-// ============================================================
-// Helper: make a PgSQL backend connection without SSL
-// ============================================================
-static PGConnPtr make_pgsql_nossl_conn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host
-       << " port=" << cl.pgsql_port
-       << " user=" << cl.pgsql_root_username
-       << " password=" << cl.pgsql_root_password
-       << " sslmode=disable";
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    return PGConnPtr(conn, &PQfinish);
 }
 
 // ============================================================
@@ -198,7 +151,7 @@ int main(int argc, char** argv) {
     ::remove(KEYLOG_PATH);
 
     // Open PgSQL admin connection
-    auto admin_conn = open_admin();
+    auto admin_conn = pg_create_connection(cl, ADMIN);
     if (!admin_conn) {
         BAIL_OUT("Admin connection failed — cannot continue");
         return exit_status();
@@ -221,7 +174,7 @@ int main(int argc, char** argv) {
     diag("Set admin-ssl_keylog_file='%s' result=%s", KEYLOG_PATH, set_ok ? "ok" : "FAIL");
 
     if (set_ok) {
-        auto conn1 = make_pgsql_ssl_conn();
+        auto conn1 = pg_connect(pg_root_opts(cl).sslmode("require"));
         if (PQstatus(conn1.get()) != CONNECTION_OK) {
             diag("PgSQL SSL connection failed: %s", PQerrorMessage(conn1.get()));
         }
@@ -281,7 +234,7 @@ int main(int argc, char** argv) {
 
     for (int i = 0; i < NUM_THREADS; ++i) {
         threads.emplace_back([&conn_ok_count]() {
-            auto c = make_pgsql_ssl_conn();
+            auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
             if (PQstatus(c.get()) == CONNECTION_OK) {
                 ++conn_ok_count;
             }
@@ -321,7 +274,7 @@ int main(int argc, char** argv) {
     diag("Lines before disable connection: %ld", lines_disabled);
 
     for (int i = 0; i < 3; ++i) {
-        auto c = make_pgsql_ssl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
         (void)c;
     }
     usleep(200000);
@@ -341,7 +294,7 @@ int main(int argc, char** argv) {
     usleep(50000);
 
     {
-        auto c = make_pgsql_ssl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
         (void)c;
     }
     usleep(100000);
@@ -353,7 +306,7 @@ int main(int argc, char** argv) {
     diag("PROXYSQL FLUSH LOGS result=%s", flush_ok ? "ok" : "FAIL");
 
     {
-        auto c = make_pgsql_ssl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
         (void)c;
     }
     usleep(100000);
@@ -432,7 +385,7 @@ int main(int argc, char** argv) {
     diag("Lines before non-SSL connections: %ld", lines_nossl_before);
 
     for (int i = 0; i < 3; ++i) {
-        auto c = make_pgsql_nossl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("disable"));
         if (PQstatus(c.get()) != CONNECTION_OK) {
             diag("Non-SSL PgSQL connection failed (may be expected): %s",
                  PQerrorMessage(c.get()));
@@ -458,7 +411,7 @@ int main(int argc, char** argv) {
     set_keylog_file(admin, bad_path);
 
     {
-        auto c = make_pgsql_ssl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
         (void)c;
     }
     usleep(100000);

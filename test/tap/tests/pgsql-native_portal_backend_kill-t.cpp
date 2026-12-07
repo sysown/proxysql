@@ -203,11 +203,8 @@ static Cycle readCycle(PgConnection& c) {
 // pg_backend_pid() through the proxy is intercepted and fabricated, so the pid
 // is found by the marker left in the statement text instead.
 static bool killBackendRunningMarker(std::string& why) {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port
-	   << " user=" << cl.pgsql_root_username << " password=" << cl.pgsql_root_password
-	   << " dbname=postgres";
-	PGConnPtr be(PQconnectdb(ss.str().c_str()), &PQfinish);
+	PGConnPtr be = pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_root_username,
+		cl.pgsql_root_password).dbname("postgres"));
 	if (PQstatus(be.get()) != CONNECTION_OK) {
 		why = std::string("direct backend connect failed: ") + PQerrorMessage(be.get());
 		return false;

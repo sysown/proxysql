@@ -161,17 +161,6 @@ static uint16_t g_mock_port = 0;
 
 // ------------------------------------------------------------------ helpers
 
-// The mock-backend user is a third identity that ConnType has no slot for: it
-// authenticates against ProxySQL like any client, but its default_hostgroup routes
-// it to the mock rather than to the real PostgreSQL backend.
-static PGConnPtr createMockUserConnection() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-       << " user=" << MOCK_USER << " password=" << MOCK_PASS
-       << " dbname=postgres sslmode=disable connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
 static std::string savedVar(PGconn* admin, const char* name) {
     return pg_scalar(admin, std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + name + "'");
 }
@@ -202,8 +191,7 @@ static int mockPoolConnsNow(PGconn* admin) {
     std::stringstream q;
     q << "SELECT IFNULL(SUM(ConnUsed + ConnFree),0) FROM stats_pgsql_connection_pool "
       << "WHERE hostgroup=" << MOCK_HG;
-    const std::string v = pg_scalar(admin, q.str());
-    return v.empty() ? 0 : atoi(v.c_str());
+    return static_cast<int>(pg_scalar_ll(admin, q.str(), 0));
 }
 
 // Settle before judging. ProxySQL retries a failing backend several times, and
@@ -281,7 +269,8 @@ static Outcome driveQuery(std::string& err, std::vector<std::string>* values,
     err.clear();
     if (values) values->clear();
 
-    auto c = createMockUserConnection();
+    auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS)
+        .dbname("postgres").sslmode("disable").connect_timeout(10));
     if (!c || PQstatus(c.get()) != CONNECTION_OK) {
         err = c ? PQerrorMessage(c.get()) : "null conn";
         return Outcome::CONNECT_FAILED;
@@ -351,10 +340,7 @@ static std::string checkInvariants(PGconn*& adminRef, PGConnPtr& adminOwner) {
     auto c = pg_create_connection(cl, ConnType::BACKEND);
     if (!c || PQstatus(c.get()) != CONNECTION_OK)
         return "real-backend traffic broken after the mid-result disconnect";
-    PGresult* r = PQexec(c.get(), "SELECT 1");
-    const bool good = (PQresultStatus(r) == PGRES_TUPLES_OK);
-    PQclear(r);
-    if (!good) return "real-backend query failed after the mid-result disconnect";
+    if (!pg_exec_expect(c.get(), "SELECT 1", PGRES_TUPLES_OK)) return "real-backend query failed after the mid-result disconnect";
     return "";
 }
 

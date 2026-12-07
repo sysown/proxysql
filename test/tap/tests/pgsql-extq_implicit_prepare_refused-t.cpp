@@ -34,14 +34,6 @@ static PGconn* admin = nullptr;
 static PGconn* be = nullptr;   // straight to PostgreSQL, as its superuser
 static bool through_proxy = false;
 
-static long execLong(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	long v = -1;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0)) v = atol(PQgetvalue(r, 0, 0));
-	PQclear(r);
-	return v;
-}
-
 // Tables are made as the superuser: in Docker the test user cannot create them.
 static void createTable(const std::string& t) {
 	pg_exec_ok(be, "CREATE TABLE " + t + " (a int)");
@@ -57,7 +49,7 @@ static void emptyPool() {
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	long left = -1;
 	while (std::chrono::steady_clock::now() < deadline) {
-		left = execLong(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
+		left = pg_scalar_ll(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
 		if (left == 0) break;
 		usleep(100000);
 	}
@@ -70,8 +62,7 @@ static void emptyPool() {
 
 // A pooled connection keeps the protocol it was opened with, so the pool is emptied too.
 static void setMode(bool native) {
-	if (!pg_exec_ok(admin, std::string("SET pgsql-use_native_backend_protocol='") + (native ? "true" : "false") + "'")
-	    || !pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME"))
+	if (!pg_set_native_mode(admin, native))
 		BAIL_OUT("could not switch the backend protocol");
 	emptyPool();
 }
@@ -169,7 +160,7 @@ static std::string prepareThenForget(PgConnection& c, const std::string& name, c
 static void killBackends() {
 	const std::string who = "usename='" + std::string(cl.pgsql_username) + "' AND backend_type='client backend' AND pid <> pg_backend_pid()";
 	pg_exec_ok(be, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE " + who);
-	for (int i = 0; i < 50 && execLong(be, "SELECT count(*) FROM pg_stat_activity WHERE " + who) != 0; i++) usleep(100000);
+	for (int i = 0; i < 50 && pg_scalar_ll(be, "SELECT count(*) FROM pg_stat_activity WHERE " + who) != 0; i++) usleep(100000);
 }
 
 // Bind and Execute of statement 'name' on the unnamed portal, then Sync.
@@ -198,7 +189,7 @@ int main(int, char**) {
 
 	const std::string FAILED = "1 Z(I) | C Z(T) | E(22012) Z(E) | E(25P02) Z(E) | C Z(I) | ";
 	const std::string user = cl.pgsql_username;
-	const bool superuser = execLong(be, "SELECT rolsuper::int FROM pg_roles WHERE rolname='" + user + "'") == 1;
+	const bool superuser = pg_scalar_ll(be, "SELECT rolsuper::int FROM pg_roles WHERE rolname='" + user + "'") == 1;
 	const PgConnection::Param zero{ std::string("0"), 0 };
 
 	for (int m = 0; m < 2; m++) {

@@ -55,15 +55,10 @@ static const std::vector<Sweep> SWEEPS = {
 };
 
 static PGConnPtr open_tls_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=require connect_timeout=10";
-	PGConnPtr conn(PQconnectdb(ss.str().c_str()), &PQfinish);
-	if (PQstatus(conn.get()) != CONNECTION_OK) {
-		diag("TLS connection to ProxySQL failed: %s", PQerrorMessage(conn.get()));
-		return PGConnPtr(nullptr, &PQfinish);
+	PGConnPtr conn = pg_connect_checked(
+		pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("require").connect_timeout(10), "TLS ProxySQL");
+	if (!conn) {
+		return conn;
 	}
 	if (PQsetnonblocking(conn.get(), 1) != 0) {
 		diag("PQsetnonblocking failed: %s", PQerrorMessage(conn.get()));

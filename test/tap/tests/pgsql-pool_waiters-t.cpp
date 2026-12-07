@@ -51,17 +51,13 @@ static void pg_error(PGconn* c, const char* phase, int client, const char* opera
 }
 
 static PGConnPtr mk(const char* phase, int client) {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=disable connect_timeout=5";
+	const std::string conninfo = pg_conninfo(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(5));
 	std::unique_lock<std::mutex> lock(connect_mutex);
 	connect_cv.wait(lock, [] { return connecting < max_connecting; });
 	++connecting;
 	lock.unlock();
 	const auto start = std::chrono::steady_clock::now();
-	PGConnPtr c(PQconnectdb(ss.str().c_str()), &PQfinish);
+	PGConnPtr c = pg_connect(conninfo);
 	const double elapsed_ms = std::chrono::duration<double, std::milli>(
 		std::chrono::steady_clock::now() - start).count();
 	lock.lock();
