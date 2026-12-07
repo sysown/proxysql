@@ -38,6 +38,13 @@ static void remove_quotes(string& v) {
 
 namespace {
 
+const re2::RE2::Options case_insensitive_options = [] {
+	re2::RE2::Options options(RE2::Quiet);
+	options.set_case_sensitive(false);
+	options.set_longest_match(false);
+	return options;
+}();
+
 /**
  * @brief Returns the narrow recogniser for the Connector/J tracking expression.
  *
@@ -60,12 +67,6 @@ namespace {
  * @return Compiled case-insensitive RE2 recogniser.
  */
 static re2::RE2& session_track_expression_re() {
-	static re2::RE2::Options options = [] {
-		re2::RE2::Options opt(RE2::Quiet);
-		opt.set_case_sensitive(false);
-		opt.set_longest_match(false);
-		return opt;
-	}();
 	static re2::RE2 re(
 		" *"
 		"(?:(?:SESSION|LOCAL) +|@@session\\.|@@local\\.|@@)?"
@@ -84,7 +85,7 @@ static re2::RE2& session_track_expression_re() {
 		// swallow the following NAMES assignment.
 		"((?:(?: *, *)(?:(?:SESSION|LOCAL) +|@@session\\.|@@local\\.|@@)?"
 			"(?:`session_track_schema`|session_track_schema) *(?::=|=) *1))?",
-		options);
+		case_insensitive_options);
 	return re;
 }
 
@@ -658,12 +659,9 @@ std::map<std::string,std::vector<std::string>> MySQL_Set_Stmt_Parser::parse2() {
 #ifdef DEBUG
 	proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 4, "Parsing query %s\n", query.c_str());
 #endif // DEBUG
-	re2::RE2::Options *opt2=new re2::RE2::Options(RE2::Quiet);
-	opt2->set_case_sensitive(false);
-	opt2->set_longest_match(false);
-
-	re2::RE2 re0("^\\s*SET\\s+", *opt2);
-	re2::RE2::Replace(&query, re0, "");
+	// Keep RE2's matching caches local to each worker.
+	static thread_local const re2::RE2 set_prefix("^\\s*SET\\s+", case_insensitive_options);
+	re2::RE2::Replace(&query, set_prefix, "");
 
 	std::map<std::string,std::vector<std::string>> result;
 
@@ -675,11 +673,11 @@ std::map<std::string,std::vector<std::string>> MySQL_Set_Stmt_Parser::parse2() {
 	// characteristic; further characteristics follow after a comma and share
 	// the scope (MySQL: SET [scope] TRANSACTION characteristic [, characteristic]).
 #define SET_TRX_CHARACTERISTIC "(?:(?:(ISOLATION\\s+LEVEL)\\s+(REPEATABLE\\s+READ|READ\\s+COMMITTED|READ\\s+UNCOMMITTED|SERIALIZABLE))|(?:(READ)\\s+(WRITE|ONLY)))"
-	const std::string pattern="(|SESSION|LOCAL)\\s*TRANSACTION\\s+" SET_TRX_CHARACTERISTIC;
-	const std::string next_pattern="\\s*,\\s*" SET_TRX_CHARACTERISTIC;
+	static thread_local const re2::RE2 transaction(
+		"(|SESSION|LOCAL)\\s*TRANSACTION\\s+" SET_TRX_CHARACTERISTIC, case_insensitive_options);
+	static thread_local const re2::RE2 next_characteristic(
+		"\\s*,\\s*" SET_TRX_CHARACTERISTIC, case_insensitive_options);
 #undef SET_TRX_CHARACTERISTIC
-	re2::RE2 re(pattern, *opt2);
-	re2::RE2 next_re(next_pattern, *opt2);
 	// "READ\n COMMITTED" -> "READ COMMITTED"
 	auto collapse_spaces = [](std::string& value) {
 		std::string out;
@@ -718,9 +716,9 @@ std::map<std::string,std::vector<std::string>> MySQL_Set_Stmt_Parser::parse2() {
 		if (key.compare(0, 6, "local:") == 0) key.replace(0, 5, "session");
 		return result.emplace(key, op).second;
 	};
-	bool parsed = re2::RE2::Consume(&input, re, &scope, &value2, &value3, &value4, &value5)
+	bool parsed = re2::RE2::Consume(&input, transaction, &scope, &value2, &value3, &value4, &value5)
 		&& add_characteristic();
-	while (parsed && re2::RE2::Consume(&input, next_re, &value2, &value3, &value4, &value5)) {
+	while (parsed && re2::RE2::Consume(&input, next_characteristic, &value2, &value3, &value4, &value5)) {
 		parsed = add_characteristic();
 	}
 	// Anything left (e.g. trailing tokens or a malformed characteristic) was not
@@ -728,7 +726,6 @@ std::map<std::string,std::vector<std::string>> MySQL_Set_Stmt_Parser::parse2() {
 	while (!input.empty() && isspace(static_cast<unsigned char>(input[0]))) input.remove_prefix(1);
 	if (!parsed || !input.empty()) result.clear();
 
-	delete opt2;
 	return result;
 }
 
@@ -761,27 +758,24 @@ std::string MySQL_Set_Stmt_Parser::parse_USE_query(std::string& errmsg) {
 	proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 4, "Parsing query %s\n", query.c_str());
 #endif // DEBUG
 
-	re2::RE2::Options opt2(RE2::Quiet);
-	opt2.set_case_sensitive(false);
-	opt2.set_longest_match(false);
+	static thread_local const re2::RE2 leading_space("^\\s*", case_insensitive_options);
+	static thread_local const re2::RE2 use_prefix("^USE\\s*", case_insensitive_options);
+	static thread_local const re2::RE2 trailing_space("\\s*$", case_insensitive_options);
 
 	std::string dbname = remove_comments(query);
 	size_t pos = dbname.find_last_not_of(" ;");
 	if (pos != dbname.npos) {
 		dbname.erase(pos + 1); // remove trailing spaces and semicolumns
 	}
-	re2::RE2 re0("^\\s*", opt2);
-	re2::RE2::Replace(&dbname, re0, "");
+	re2::RE2::Replace(&dbname, leading_space, "");
 	if (dbname.size() >= 4) {
 		if (
 			strncasecmp(dbname.c_str(), "USE ",4) == 0
 			||
 			strncasecmp(dbname.c_str(), "USE`",4) == 0
 		) {
-			re2::RE2 re1("^USE\\s*", opt2);
-			re2::RE2::Replace(&dbname, re1, "");
-			re2::RE2 re2("\\s*$", opt2);
-			re2::RE2::Replace(&dbname, re2, "");
+			re2::RE2::Replace(&dbname, use_prefix, "");
+			re2::RE2::Replace(&dbname, trailing_space, "");
 			if (dbname[0] == '`') {
 				if (dbname.length() > 2) {
 					if (dbname[dbname.length()-1] == '`') {
