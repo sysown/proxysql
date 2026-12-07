@@ -15,10 +15,16 @@
 #include "test_globals.h"
 #include "test_init.h"
 #include "proxysql.h"
+#define private public
+#include "cpp.h"
+#undef private
+#include "MySQL_Data_Stream.h"
+#include "MySQLProtocolUtils.h"
 #include "MySQL_Query_Attributes.h"
 
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using std::string;
@@ -322,14 +328,78 @@ void test_stmt_execute() {
 		"300 parameters: multi-byte count");
 }
 
+void test_local_rejection_sequence() {
+	MySQL_Thread thread;
+	thread.curtime = monotonic_time();
+	MySQL_Session session;
+	session.thread = &thread;
+	session.connections_handler = true;
+	session.set_status(WAITING_CLIENT_DATA);
+	session.client_myds = new MySQL_Data_Stream();
+	MySQL_Data_Stream& stream = *session.client_myds;
+	stream.init(MYDS_FRONTEND, &session, -1);
+	stream.DSS = STATE_SLEEP;
+	stream.attach_connection(new MySQL_Connection());
+	stream.myconn->options.client_flag = CLIENT_QUERY_ATTRIBUTES;
+	stream.myprot.init(&session.client_myds, stream.myconn->userinfo, &session);
+
+	auto enqueue = [&](std::string_view payload, uint8_t sequence) {
+		mysql_hdr header {};
+		header.pkt_length = payload.size();
+		header.pkt_id = sequence;
+		const auto size = sizeof(header) + payload.size();
+		auto* packet = static_cast<unsigned char*>(l_alloc(size));
+		memcpy(packet, &header, sizeof(header));
+		memcpy(packet + sizeof(header), payload.data(), payload.size());
+		stream.PSarrayIN->add(packet, size);
+		stream.pkt_sid = sequence;
+	};
+	constexpr size_t full_payload = 0xffffff;
+	const string query = string(1, _MYSQL_COM_QUERY) +
+		com_query_block({{MYSQL_TYPE_VAR_STRING, "example", false, lenenc_str(string(full_payload, 'v'))}}) +
+		"SET autocommit=0";
+	const std::string_view payload(query);
+	enqueue(payload.substr(0, full_payload), 0);
+	enqueue(payload.substr(full_payload), 1);
+	// The PING already arrived while the two query frames were queued for processing.
+	enqueue(string(1, _MYSQL_COM_PING), 0);
+	bool wrong_pass = false;
+	PtrSize_t pkt {};
+	const int rc = session.get_pkts_from_client(wrong_pass, pkt);
+
+	const PtrSize_t* error = stream.PSarrayOUT->len > 0 ? stream.PSarrayOUT->index(0) : nullptr;
+	const auto* error_header = error && error->size >= sizeof(mysql_hdr)
+		? static_cast<const mysql_hdr*>(error->ptr) : nullptr;
+	uint16_t error_code = 0;
+	const char* error_text = nullptr;
+	size_t error_text_length = 0;
+	const bool parsed = error && error->size > sizeof(mysql_hdr) &&
+		mysql_parse_err_packet(static_cast<const unsigned char*>(error->ptr) + sizeof(mysql_hdr),
+			error->size - sizeof(mysql_hdr), &error_code, &error_text, &error_text_length);
+	ok(parsed && error_code == ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL && error_header->pkt_id == 2,
+		"Attributed local SET returns 9026 with the sequence after its final frame (got %d, sequence %d)",
+		error_code, error_header ? static_cast<int>(error_header->pkt_id) : -1);
+	const PtrSize_t* ping = stream.PSarrayOUT->len > 1 ? stream.PSarrayOUT->index(1) : nullptr;
+	ok(rc == 0 && ping && ping->size > sizeof(mysql_hdr) &&
+		static_cast<const mysql_hdr*>(ping->ptr)->pkt_id == 1 &&
+		static_cast<const unsigned char*>(ping->ptr)[sizeof(mysql_hdr)] == 0x00 && session.autocommit,
+		"Queued PING succeeds and the rejected SET leaves autocommit enabled");
+}
+
 } // namespace
 
 int main() {
-	plan(18 + 7 + 16);
-	test_init_minimal();
+	plan(18 + 7 + 16 + 2);
+	if (test_init_minimal() || test_init_query_processor() || test_init_hostgroups()) {
+		BAIL_OUT("failed to initialize test globals");
+	}
 
 	test_com_query();     // 18 + 7 (one per rejected type)
 	test_stmt_execute();  // 16
+	test_local_rejection_sequence(); // 2
 
+	test_cleanup_hostgroups();
+	test_cleanup_query_processor();
+	test_cleanup_minimal();
 	return exit_status();
 }
