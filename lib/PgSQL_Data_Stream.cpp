@@ -287,6 +287,12 @@ enum pgsql_sslstatus PgSQL_Data_Stream::do_ssl_handshake() {
 	}
 #ifdef PROXYSQL31
 	else if (status == PGSQL_SSLSTATUS_FAIL && myds_type == MYDS_FRONTEND) {
+		// A certificate refused by pgsql_client_verify_cb: only the client gets the alert, so log it.
+		// The verify result is kept on the SSL, get_sslstatus() clearing the error queue does not lose it.
+		const long rc = SSL_get_verify_result(ssl);
+		if (rc != X509_V_OK) {
+			proxy_error("Disconnecting %s:%d: X509 client SSL certificate verify error: (%ld:%s)\n", addr.addr, addr.port, rc, X509_verify_cert_error_string(rc));
+		}
 		flush_tls_output_on_failure();
 	}
 #endif
@@ -1892,6 +1898,12 @@ int PgSQL_Data_Stream::buffer2array() {
 }
 
 #ifdef PROXYSQL31
+// As PostgreSQL: a client certificate that fails verification ends the handshake.
+// The shared context's callback accepts any certificate, so each PgSQL client SSL gets this one.
+static int pgsql_client_verify_cb(int ok, X509_STORE_CTX*) {
+	return ok;
+}
+
 bool PgSQL_Data_Stream::start_client_tls() {
 	rbio_ssl = BIO_new(BIO_s_mem());
 	wbio_ssl = BIO_new(BIO_s_mem());
@@ -1911,6 +1923,8 @@ bool PgSQL_Data_Stream::start_client_tls() {
 	}
 	// Keep records within libpq's guaranteed read window. See PGSQL_TLS_MAX_SEND_FRAGMENT.
 	SSL_set_max_send_fragment(ssl, PGSQL_TLS_MAX_SEND_FRAGMENT);
+	// A NULL callback would keep the shared context's one: SSL_set_verify() replaces it only when given.
+	SSL_set_verify(ssl, SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE, pgsql_client_verify_cb);
 	DSS = STATE_SSL_INIT;
 #ifdef PROXYSQL31
 	tls13_handshake_complete = false;
