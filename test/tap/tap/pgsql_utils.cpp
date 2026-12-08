@@ -1,5 +1,6 @@
 #include "pgsql_utils.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <sstream>
@@ -292,16 +293,33 @@ static bool set_hostgroup_status(PGconn* admin, int hg, const char* status) {
 	) && pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
-long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms) {
+/// Connections of hostgroup @p hg beyond @p keep_in_use in use: every idle one, plus the in-use
+/// ones above @p keep_in_use. -1 if the stats cannot be read.
+static long long pool_excess(PGconn* admin, int hg, int keep_in_use) {
+	const long long free_conns = pg_pool_sum(admin, hg, "ConnFree");
+	const long long used_conns = pg_pool_sum(admin, hg, "ConnUsed");
+	if (free_conns < 0 || used_conns < 0) { return -1; }
+	return free_conns + std::max(0LL, used_conns - keep_in_use);
+}
+
+long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms, int keep_in_use) {
 	if (!set_hostgroup_status(admin, hg, "OFFLINE_SOFT")) {
 		// The UPDATE may have applied without the LOAD: do not leave the servers OFFLINE_SOFT.
 		set_hostgroup_status(admin, hg, "ONLINE");
 		return -1;
 	}
 
-	const long long left = pg_pool_wait(admin, hg, "ConnUsed+ConnFree", 0, timeout_ms);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	long long left = pool_excess(admin, hg, keep_in_use);
+	while (left != 0 && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		left = pool_excess(admin, hg, keep_in_use);
+	}
 	if (left != 0) {
-		diag("Hostgroup %d did not drain in %d ms: %lld connections left", hg, timeout_ms, left);
+		diag(
+			"Hostgroup %d did not drain in %d ms: %lld connections left beyond the %d kept in use",
+			hg, timeout_ms, left, keep_in_use
+		);
 	}
 
 	if (!set_hostgroup_status(admin, hg, "ONLINE")) {
@@ -311,4 +329,12 @@ long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms) {
 	}
 
 	return left;
+}
+
+pg_pool_cleanup_t::~pg_pool_cleanup_t() {
+	for (const int hg : hostgroups_) {
+		if (admin_ && pg_pool_drain(admin_, hg) != 0) {
+			diag("Final pool cleanup: hostgroup %d not drained", hg);
+		}
+	}
 }

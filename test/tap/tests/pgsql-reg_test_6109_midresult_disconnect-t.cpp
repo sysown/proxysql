@@ -620,9 +620,10 @@ int main(int, char**) {
     waitMonitorQuiesced(admin);
     if (!pg_set_admin_var(admin, "pgsql-connect_timeout_server_max", "5000"))
         BAIL_OUT("cannot set connect_timeout_server_max");
-    // Every scenario drains the mock hostgroup; idle connections are closed by the idle
-    // pass, which runs every ping interval (10 s by default).
-    pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000");
+    // pgsql-ping_interval_server_msec stays at its default although every scenario drains the mock
+    // hostgroup: invariant 3 (no connection stranded in the pool) must see a dead connection that was
+    // wrongly put back in the free pool, and a 1 s idle-connection pass would ping it and destroy it
+    // before the check runs.
 
     // ---- start the mock and point ProxySQL at it ---------------------------
     // No set_scram_password(): the harness answers the startup packet with a

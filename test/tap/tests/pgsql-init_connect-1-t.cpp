@@ -246,6 +246,7 @@ int main(int, char**) {
 	PGConnPtr admin_conn = ic_connect_admin(cl);
 	PGconn* admin = admin_conn.get();
 	if (PQstatus(admin) != CONNECTION_OK) return exit_status();
+	pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
 
 	const bool v31 = ic_is_v31(admin);
 	plan(2 * kPerMode + kStableCases);

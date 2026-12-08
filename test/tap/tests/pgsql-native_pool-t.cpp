@@ -1969,6 +1969,7 @@ int main(int, char**) {
 	PGConnPtr admin_conn = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
 	if (!client_ok(admin_conn)) BAIL_OUT("cannot proceed without an admin connection");
 	PGconn* admin = admin_conn.get();
+	pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
 
 	// Only the cancel scenario reads the log, so a missing log fails that one assertion only.
 	const std::string log_path = get_env("REGULAR_INFRA_DATADIR") + "/proxysql.log";

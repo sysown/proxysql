@@ -982,11 +982,12 @@ static std::string tlsQueryWithin(PGconn* c, const std::string& q, int timeout_s
 // Sets use_ssl on the servers of hostgroup 0 and drains its pool, so the next query
 // opens a fresh connection under the use_ssl setting we want. Updating the row
 // without draining does not: the pooled connection survives and every assertion
-// below would run over plaintext.
-static bool tlsSetBackendSsl(PGconn* admin, int use_ssl) {
+// below would run over plaintext. kept_in_use: connections held for their whole life
+// by sessions the caller keeps open (see pg_pool_drain()).
+static bool tlsSetBackendSsl(PGconn* admin, int use_ssl, int kept_in_use = 0) {
     return executeQueries(admin, { "UPDATE pgsql_servers SET use_ssl=" + std::to_string(use_ssl) + " WHERE hostgroup_id=0",
             "LOAD PGSQL SERVERS TO RUNTIME" })
-        && pg_pool_drain(admin, 0) == 0;
+        && pg_pool_drain(admin, 0, 30000, kept_in_use) == 0;
 }
 
 // True if hostgroup 0 has at least one server to work with.
@@ -1534,7 +1535,9 @@ static void run(PGconn* admin, bool native_supported, bool ffto) {
         for (int use_ssl : { 0, 1 }) {
             const std::string phase = protocol + (use_ssl ? ", backend TLS" : ", backend plain") + (ffto ? ", FFTO on" : "");
             diag("---- %s ----", phase.c_str());
-            ok(tlsSetBackendSsl(admin, use_ssl), "%s: servers set to use_ssl=%d and the pool flushed", phase.c_str(), use_ssl);
+            // `setup` stays open for the whole run and its CREATE SEQUENCE pins its backend connection:
+            // that one is not handed to other sessions, so the drain leaves it to `setup`.
+            ok(tlsSetBackendSsl(admin, use_ssl, 1), "%s: servers set to use_ssl=%d and the pool flushed", phase.c_str(), use_ssl);
             // pg_backend_pid() is answered by ProxySQL itself: find this backend by the text of the query.
             PGConnPtr probe = pg_create_connection(cl, ConnType::BACKEND, "", false);
             const std::string leg = probe ? pg_scalar(probe.get(), "SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
@@ -1753,6 +1756,7 @@ int main(int argc, char** argv) {
 
 	PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN, "", false);
 	if (!admin) { BAIL_OUT("Error: failed to connect to admin in file %s, line %d\n", __FILE__, __LINE__); return exit_status(); }
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	const bool native_supported = pgsql_native_supported(admin.get());
 	const std::vector<std::string> protocols = native_supported
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };

@@ -101,12 +101,14 @@ static bool setFastForward(PGconn* admin, bool on) {
 }
 
 // Sets use_ssl on the servers of BACKEND_HG and drains its pool, so the next query opens a fresh
-// connection under the use_ssl and backend protocol set now.
+// connection under the use_ssl and backend protocol set now. Only called while main()'s `setup`
+// session is open: its CREATE SEQUENCE pins its backend connection, which is not handed to other
+// sessions, so the drain leaves that one connection to it.
 static bool set_backend_ssl(PGconn* admin, int use_ssl) {
 	return pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=" + std::to_string(use_ssl)
 			+ " WHERE hostgroup_id=" + std::to_string(BACKEND_HG))
 		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")
-		&& pg_pool_drain(admin, BACKEND_HG) == 0;
+		&& pg_pool_drain(admin, BACKEND_HG, 30000, 1) == 0;
 }
 
 static void wait_socket(int fd, bool for_write, int ms) {
@@ -496,6 +498,7 @@ int main(int argc, char** argv) {
 		ok(false, "ADMIN connection created: %s", PQerrorMessage(admin.get()));
 		return exit_status();
 	}
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	const bool native_supported = pgsql_native_supported(admin.get());
 	const std::vector<std::string> protocols = native_supported
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };

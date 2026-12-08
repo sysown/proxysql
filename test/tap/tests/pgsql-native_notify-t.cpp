@@ -1208,6 +1208,7 @@ int main(int, char**) {
 		BAIL_OUT("admin connect failed");
 		return exit_status();
 	}
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) {
 		BAIL_OUT("direct backend connect failed: %s", PQerrorMessage(be.get()));

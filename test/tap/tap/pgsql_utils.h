@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "libpq-fe.h"
@@ -213,21 +214,50 @@ long long pg_pool_wait(
 );
 
 /**
- * @brief Closes every backend connection of hostgroup @p hg, so the next query opens a new one.
+ * @brief Closes the pooled backend connections of hostgroup @p hg, so the next session that needs one
+ *   opens a new one.
  * @details Sets the hostgroup's servers to OFFLINE_SOFT and loads the servers to runtime: no new
  *   connection is handed out, a connection in use is closed when its session returns it, and the
  *   idle ones are closed by the next idle-connection pass, which runs every
  *   `pgsql-ping_interval_server_msec` (10 s by default; a test that drains often can lower it,
- *   down to 1000). Waits up to @p timeout_ms for `ConnUsed+ConnFree` of the hostgroup to reach 0,
- *   then sets the servers back to ONLINE and loads them to runtime.
+ *   down to 1000). Waits up to @p timeout_ms until the hostgroup has no idle connection and at most
+ *   @p keep_in_use connections in use, then sets the servers back to ONLINE and loads them to
+ *   runtime.
  *
  *   Use it whenever a test needs fresh backend connections: after changing
  *   `pgsql-use_native_backend_protocol` (pooled connections keep the protocol they were opened
  *   with) or a server's `use_ssl` / `max_connections`.
- * @return The connections left when the wait ended (0 = drained), or -1 if an admin statement
- *   failed. Both are reported with diag(). The servers are set back to ONLINE whenever they were
- *   set to OFFLINE_SOFT.
+ * @param keep_in_use Connections that sessions the caller deliberately keeps open hold for their
+ *   whole life (e.g. a setup session whose CREATE SEQUENCE or advisory lock pins its backend
+ *   connection). Those connections are not handed to other sessions while held, so they need not
+ *   be closed; with the default 0 the drain waits for every connection to go.
+ * @return The connections beyond @p keep_in_use left when the wait ended (0 = drained), or -1 if an
+ *   admin statement failed. Both are reported with diag(). The servers are set back to ONLINE
+ *   whenever they were set to OFFLINE_SOFT.
  */
-long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms = 30000);
+long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms = 30000, int keep_in_use = 0);
+
+/**
+ * @brief The final pool cleanup of a test: drains the given hostgroups when it goes out of scope.
+ * @details The harness reloads the configuration before every test, but reloading identical server
+ *   rows does not close pooled connections: a connection opened under a protocol or TLS setting
+ *   the test changed (`pgsql-use_native_backend_protocol`, `use_ssl`) would be handed to the next
+ *   test, which would then run on it while the setting says otherwise. A test that changes such a
+ *   setting on a hostgroup of the configuration on disk declares one, right after its admin
+ *   connection and before any client session: locals are destroyed in reverse order, so every
+ *   session declared after it is closed (and gives its connection back) before the drain runs, on
+ *   every return path. `BAIL_OUT()` exits without running destructors, so a bailed test does not
+ *   clean up.
+ */
+class pg_pool_cleanup_t {
+public:
+	pg_pool_cleanup_t(PGconn* admin, std::vector<int> hostgroups) : admin_(admin), hostgroups_(std::move(hostgroups)) {}
+	~pg_pool_cleanup_t();
+	pg_pool_cleanup_t(const pg_pool_cleanup_t&) = delete;
+	pg_pool_cleanup_t& operator=(const pg_pool_cleanup_t&) = delete;
+private:
+	PGconn* admin_;
+	std::vector<int> hostgroups_;
+};
 
 #endif // __TAP_PGSQL_UTILS_H

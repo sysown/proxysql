@@ -1151,6 +1151,7 @@ int main(int argc, char** argv) {
     ok(test_reset_single_var_pipeline(), "RESET single variable works in pipeline mode");
     ok(test_multiple_vars_out_of_sync_pipeline(), "Multiple variables out of sync in pipeline mode");
     ok(test_pipeline_with_locked_hostgroup(), "SET/RESET/DISCARD with locked hostgroup in pipeline mode");
+    ok(test_reset_all_locked_hostgroup_pipeline(), "RESET ALL with locked hostgroup in pipeline mode");
     ok(test_discard_all_locked_hostgroup_pipeline(), "DISCARD ALL refused inside a pipelined batch's transaction block");
     ok(test_set_param_status_extended(),
        "SET of a reported GUC over the extended protocol reaches the client via ParameterStatus");
@@ -1166,9 +1167,6 @@ int main(int argc, char** argv) {
        "changing search_path reports the new value to the client via ParameterStatus");
     ok(test_reset_search_path(),
        "RESET search_path returns to the default");
-
-    // Last: it leaves max_connections=1 and pgsql-free_connections_pct=0 behind.
-    ok(test_reset_all_locked_hostgroup_pipeline(), "RESET ALL with locked hostgroup in pipeline mode");
 
     return exit_status();
 }
@@ -2107,11 +2105,33 @@ bool test_reset_all_locked_hostgroup_pipeline() {
     // startup options. Build that stale-backend state explicitly: it is the
     // pool state that made this test fail in CI.
     //
-    // It changes max_connections and pgsql-free_connections_pct and does not put
-    // them back (the harness reloads the configuration before every test), so it
-    // runs as the last case of this file.
+    // It changes max_connections and pgsql-free_connections_pct, and leaves a backend
+    // started with DateStyle 'SQL, DMY' in the pool. The cases after it need neither:
+    // a later RESET DateStyle would come back to that backend's 'SQL, DMY' and report no
+    // change. So, on every way out, the free connections are dropped first, then both
+    // settings go back to the values found here.
     PGConnPtr admin = pg_create_connection(cl, ADMIN);
     if (!admin) return false;
+    struct PoolStateRestore {
+        PGconn* admin;
+        std::string free_pct;
+        std::vector<std::pair<std::string, std::string>> max_conns;   // "hostgroup_id=.. AND hostname=.. AND port=..", value
+        ~PoolStateRestore() {
+            pg_set_admin_var(admin, "pgsql-free_connections_pct", "0");
+            if (pg_pool_wait(admin, -1, "ConnFree", 0, 15000) != 0)
+                diag("Timed out dropping the free PostgreSQL backend connections");
+            for (const auto& row : max_conns)
+                pg_exec_ok(admin, "UPDATE pgsql_servers SET max_connections=" + row.second + " WHERE " + row.first);
+            pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+            if (!free_pct.empty()) pg_set_admin_var(admin, "pgsql-free_connections_pct", free_pct);
+        }
+    } restore { admin.get(), pg_global_var(admin.get(), "pgsql-free_connections_pct"), {} };
+    {
+        PGResultPtr rows = pg_exec(admin.get(), "SELECT 'hostgroup_id=' || hostgroup_id || ' AND hostname=' || "
+            "quote(hostname) || ' AND port=' || port, max_connections FROM pgsql_servers");
+        for (int i = 0; pg_result_ok(rows.get()) && i < PQntuples(rows.get()); i++)
+            restore.max_conns.emplace_back(PQgetvalue(rows.get(), i, 0), PQgetvalue(rows.get(), i, 1));
+    }
     if (!pg_exec_ok(admin.get(), "UPDATE pgsql_servers SET max_connections=1") ||
         !pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME") ||
         !pg_set_admin_var(admin.get(), "pgsql-free_connections_pct", "0")) {

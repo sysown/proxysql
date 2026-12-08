@@ -728,6 +728,7 @@ int main(int, char**) {
     if (!adminOwner || PQstatus(adminOwner.get()) != CONNECTION_OK)
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
+    pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
     const bool native_supported = pgsql_native_supported(admin);
 
     // Force frontend cleartext so pg_lite_client can drive the proxy leg.

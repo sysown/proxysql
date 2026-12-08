@@ -50,7 +50,7 @@
  * Only the runtime configuration in memory is changed (LOAD ... TO RUNTIME), never the
  * configuration on disk, and no server row is ever removed: the harness reloads the configuration
  * before every test. A pool is emptied with pg_pool_drain() (OFFLINE_SOFT, wait, back ONLINE), and
- * native_enable_fast_drain() makes that take about a second. Settings a scenario changes that a
+ * native_enable_fast_drain() makes that take about a second (not during the hostile cases: see main()). Settings a scenario changes that a
  * LATER scenario of this file would trip over are put back by that scenario (see each one).
  *
  * The mock needs two preconditions, set once for the whole file. A backend that breaks handshakes
@@ -203,7 +203,8 @@ static bool wait_until(const std::function<bool()>& cond, int timeout_ms = 5000,
  * The send-failure scenarios need the opposite: a dead connection that sits in the free pool
  * UNNOTICED until a client's query is written to it. With a 1 s pass, a ping finds it first and
  * destroys it, and the query is then served by a new connection -- passing while the send failure
- * under test never happens. So they run their critical window with the configured interval.
+ * under test never happens. So they run their critical window with the configured interval. The
+ * hostile cases need it too, for their whole run: see main().
  */
 static bool set_idle_pass(bool fast) {
 	return fast ? native_enable_fast_drain(admin())
@@ -2541,6 +2542,7 @@ int main(int, char**) {
 
 	g_admin = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
 	if (!is_connected(g_admin)) BAIL_OUT("cannot proceed without an admin connection");
+	pg_pool_cleanup_t pool_cleanup(g_admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	if (!pgsql_native_supported(admin())) {
 		skip(PLAN_TOTAL, "native backend protocol is unavailable in this tier");
 		return exit_status();
@@ -2577,6 +2579,12 @@ int main(int, char**) {
 	run_scenario("send failure, RST while pooled (mock)", PLAN_SENDFAIL_MOCK, Needs::MOCK_READY, scenario_sendfail_mock);
 	run_scenario("TLS pool reuse", PLAN_SSL_REUSE, Needs::NOTHING, scenario_ssl_reuse);
 	run_scenario("send failure, FIN while pooled (PostgreSQL)", PLAN_SENDFAIL_REAL, Needs::NOTHING, scenario_sendfail_real);
+	// From here on the idle-connection pass runs at the configured interval: every hostile case ends
+	// with mock_pool_leftover(), a 10 s window in which a dead connection wrongly put back in the free
+	// pool must still be there to be counted. A 1 s pass would ping it and destroy it within that
+	// window, hiding the leak. It costs nothing when the cases pass: each one leaves the mock's
+	// hostgroup empty, so the drain in the next case's mock_reset() has nothing to wait for.
+	if (!set_idle_pass(false)) diag("could not put pgsql-ping_interval_server_msec back for the hostile cases");
 	run_scenario("hostile: connect phase (TLS)", PLAN_HOSTILE_CONNECT, Needs::MOCK_READY, scenario_hostile_connect);
 	run_scenario("hostile: encrypted transport", PLAN_HOSTILE_TLS, Needs::MOCK_READY, scenario_hostile_tls);
 	run_scenario("hostile: auth phase", PLAN_HOSTILE_AUTH, Needs::MOCK_READY, scenario_hostile_auth);

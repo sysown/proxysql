@@ -338,6 +338,7 @@ int main() {
 	value(db, "DROP TABLE issue6375_lock");
 	value(db, "DROP TABLE issue6375_effects");
 	PQfinish(db);
+	{ pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 }); }  // final pool cleanup, before admin is closed
 	PQfinish(admin);
 	return exit_status();
 }

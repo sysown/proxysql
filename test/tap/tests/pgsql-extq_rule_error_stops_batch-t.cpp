@@ -251,6 +251,7 @@ int main(int argc, char** argv) {
 	plan(75);
 
 	PGConnPtr admin = pg_create_connection(cl, ADMIN);
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	PGConnPtr setup = pg_create_connection(cl, BACKEND);
 	if (!admin || !setup) {
 		BAIL_OUT("Failed to connect");
@@ -612,7 +613,9 @@ int main(int argc, char** argv) {
 		// so the pool is emptied first.
 		if (native) {
 			if (n_servers > 0) {
-				pg_pool_drain(admin.get(), hg_id);
+				// `setup` is still open and its CREATE SEQUENCE pins its backend connection, which no other
+				// session is handed: the drain leaves that one to it.
+				pg_pool_drain(admin.get(), hg_id, 30000, 1);
 				std::this_thread::sleep_for(std::chrono::milliseconds(300));
 			}
 			// get_matching_lines() goes back to where it started when nothing matches, so the log

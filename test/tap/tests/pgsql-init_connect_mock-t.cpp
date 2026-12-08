@@ -132,6 +132,7 @@ int main(int, char**) {
 	PGConnPtr admin_conn = ic_connect_admin(cl);
 	PGconn* admin = admin_conn.get();
 	if (PQstatus(admin) != CONNECTION_OK) return exit_status();
+	pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
 	plan(22);
 	if (!ic_is_v31(admin)) {
 		skip(22, "init_connect needs ProxySQL v3.1+");
@@ -148,8 +149,10 @@ int main(int, char**) {
 		BAIL_OUT("hostgroup or query rule 6700 is already configured (%s rows); this test would overwrite it", in_use.c_str());
 
 	pg_set_admin_var(admin, "pgsql-monitor_enabled", "false");
-	// Every scenario drains the pool: close idle connections every second, not every 10 s.
-	pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000");
+	// pgsql-ping_interval_server_msec stays at its default although every case drains the pool: with
+	// a 1 s idle-connection pass, ProxySQL opened extra connections to the mock inside a case's
+	// counting window, and "backend error ... is not retried (N connections)" counted them (seen with
+	// 08P01 and ZX001 in libpq mode; with the default interval the cases pass).
 	ic_admin(admin, "INSERT OR REPLACE INTO pgsql_hostgroup_attributes(hostgroup_id, init_connect) VALUES(" +
 		std::to_string(kHg) + ", 'SET ic.marker TO ''mock''')");
 	ic_admin(admin, "INSERT OR REPLACE INTO pgsql_query_rules(rule_id,active,match_pattern,destination_hostgroup,apply) "

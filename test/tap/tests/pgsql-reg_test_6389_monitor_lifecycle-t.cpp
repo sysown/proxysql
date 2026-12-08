@@ -136,14 +136,16 @@ int main() {
 	query(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	// Keep disabled long enough for the scheduler to observe the transition.
 	ok(wait_stopped(admin), "monitor becomes idle after disabling the stalled backend");
-	// Take the stalling backend out of the picture: the server row stays (OFFLINE_SOFT), and the
-	// mock stops listening, so it can no longer hold the single worker.
-	query(admin, "UPDATE pgsql_servers SET status='OFFLINE_SOFT' WHERE hostgroup_id=6389");
+	// The mock server is removed from the scratch hostgroup while the mock keeps running, so the
+	// worker that is stalled in libpq on it stays stalled while the monitor is re-enabled: that is
+	// the case under test. Removing the server is deliberate here; an OFFLINE_SOFT server would
+	// still be monitored, and stopping the mock first would release the stalled worker.
+	query(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=6389");
 	query(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	mock.stop();
 	query(admin, "SET pgsql-monitor_enabled=true");
 	query(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	ok(wait_active(admin), "monitor resumes even when a previous worker was stalled in libpq");
+	mock.stop();
 
 	// Go back to the configured worker count through a new enabled period too.
 	query(admin, "SET pgsql-monitor_enabled=false");

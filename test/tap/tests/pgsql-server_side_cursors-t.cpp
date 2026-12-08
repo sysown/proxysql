@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
     // does (issue #5900). The libpq protocol cannot pass a row limit at all: there every row comes
     // back, by design, so that run stays a todo.
     PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
+    pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
     // The pool is drained twice below; idle connections are closed by the idle pass, which runs
     // every ping interval (10 s by default).
     pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");

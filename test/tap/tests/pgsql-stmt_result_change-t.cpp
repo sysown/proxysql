@@ -523,6 +523,7 @@ int main(int argc, char** argv) {
 	if (PQstatus(admin.get()) != CONNECTION_OK || PQstatus(be.get()) != CONNECTION_OK) {
 		BAIL_OUT("could not connect to the admin interface or the backend");
 	}
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	// leftover_cases() lowers it for its own check, then sets it back for the next mode.
 	const std::string max_stmts = pg_global_var(admin.get(), "pgsql-max_stmts_per_connection");
 	// The pool is drained three times per mode; idle connections are closed by the idle pass, which

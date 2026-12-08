@@ -483,6 +483,7 @@ int main() {
 
 	test_cancel_while_waiting_for_connection(admin);
 
+	{ pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 }); }  // final pool cleanup, before admin is closed
 	PQfinish(admin);
 	return exit_status();
 }

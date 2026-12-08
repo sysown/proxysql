@@ -208,6 +208,7 @@ int main(int, char**) {
     ok(admin && PQstatus(admin.get()) == CONNECTION_OK, "ADMIN connection created%s",
        admin ? "" : " (null)");
     if (!admin || PQstatus(admin.get()) != CONNECTION_OK) return exit_status();
+    pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
     if (pgsql_native_supported(admin.get()) &&
         !pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", "false"))

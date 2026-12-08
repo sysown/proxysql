@@ -1445,6 +1445,9 @@ int main(int /*argc*/, char** /*argv*/) {
 		diag("Failed to get the required environmental variables.");
 		return EXIT_FAILURE;
 	}
+	// The cases open their own admin connections; this one only runs the final pool cleanup.
+	PGConnPtr cleanup_admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
+	pg_pool_cleanup_t pool_cleanup(cleanup_admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
 	if (!set_admin_bool("preserve_client_on_broken_backend_in_tx", true)) {
 		diag("Failed to prime admin variable to true; aborting test.");

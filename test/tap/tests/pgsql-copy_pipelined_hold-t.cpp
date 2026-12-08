@@ -350,6 +350,7 @@ int main(int argc, char** argv) {
 		ok(false, "ADMIN connection created: %s", PQerrorMessage(admin.get()));
 		return exit_status();
 	}
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	const bool native_supported = pgsql_native_supported(admin.get());
 	const std::vector<std::string> protocols = native_supported
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };

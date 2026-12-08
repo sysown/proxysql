@@ -244,6 +244,7 @@ int main(int, char**) {
 
 	PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	// The pool is drained once per mode: close idle connections every second, not every 10 s.
 	if (!pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000"))
 		BAIL_OUT("could not lower pgsql-ping_interval_server_msec");

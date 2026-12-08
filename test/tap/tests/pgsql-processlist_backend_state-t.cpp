@@ -214,6 +214,7 @@ int main(int argc, char** argv) {
 		BAIL_OUT("admin connection failed: %s", PQerrorMessage(admin.get()));
 		return exit_status();
 	}
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
 	const std::string hg_s = pg_scalar(admin.get(), std::string("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=") +
 		sql_literal(cl.pgsql_username) + " LIMIT 1");

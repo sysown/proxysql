@@ -4323,6 +4323,7 @@ int main(int /*argc*/, char** /*argv*/) {
 		return exit_status();
 	}
 	PGconn* admin = admin_conn.get();
+	pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
 
 	// Every phase drains the pool; with the default 10 s idle-connection pass a drain takes up to
 	// 10 s, at the minimum about 1 s.

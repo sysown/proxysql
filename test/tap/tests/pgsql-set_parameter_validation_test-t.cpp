@@ -1759,6 +1759,7 @@ int main(int argc, char** argv) {
     // the default free_connections_pct (10) keeps no free connection: an idle round closes it,
     // and the next client gets a new backend instead of the one it must reuse.
     PGConnPtr pct_admin = pg_create_connection(cl, ConnType::ADMIN);
+    pg_pool_cleanup_t pool_cleanup(pct_admin.get(), { 0, 1 });  // final pool cleanup when main() returns
     if (pct_admin) pg_set_admin_var(pct_admin.get(), "pgsql-free_connections_pct", "100");
     // The pools are drained many times below; idle connections are closed by the idle pass, which
     // runs every ping interval (10 s by default).
