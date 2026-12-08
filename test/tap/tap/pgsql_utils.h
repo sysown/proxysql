@@ -51,7 +51,8 @@ struct pg_conn_opts_t {
 	/// `connect_timeout` in seconds; omitted when 0.
 	int timeout = 0;
 	/// Startup `options`, rendered verbatim as `options='<value>'` (NOT escaped: pass the value
-	/// already escaped for libpq, e.g. `"-c DateStyle=ISO,\\ DMY"`); omitted when empty.
+	/// already escaped for libpq: the C literal `"-c DateStyle=ISO,\\\\ DMY"`, for an escaped space
+	/// inside one `-c` argument); omitted when empty.
 	std::string opts {};
 	/// Raw conninfo fragment appended verbatim (e.g. `"application_name=foo"`).
 	std::string raw {};
@@ -146,7 +147,7 @@ bool pg_exec_all(PGconn* conn, const std::vector<std::string>& queries);
  * @return The value, or an empty string when the query fails, returns no rows, or the value is
  *   NULL. Use @p err to tell a failure apart from an empty value.
  * @param err When not null, receives the error message if the query fails, and is cleared
- *   otherwise.
+ *   otherwise. When null, a failure is logged with diag().
  */
 std::string pg_scalar(PGconn* conn, const std::string& q, std::string* err = nullptr);
 

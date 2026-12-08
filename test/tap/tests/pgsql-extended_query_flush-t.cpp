@@ -843,7 +843,7 @@ static void case_release_other_hostgroup(Mode mode, bool) {
 	pg_exec_ok(g_admin, "INSERT OR IGNORE INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT 9177, hostname, port, use_ssl "
 		"FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG) + " LIMIT 1");
 	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	pg_pool_drain(g_admin, 9177);
+	if (pg_pool_drain(g_admin, 9177) != 0) BAIL_OUT("hostgroup 9177 pool did not drain");
 	pg_exec_ok(g_admin, "DELETE FROM pgsql_query_rules WHERE rule_id=9177");
 	pg_exec_ok(g_admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES "
 		"(9177, 1, 'flush_other_hg', 9177, 1)");
@@ -1405,7 +1405,7 @@ static void case_group_lock_route(Mode m, bool) {
 	pg_exec_ok(g_admin, "INSERT OR IGNORE INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT 9164, hostname, port, use_ssl "
 		"FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG) + " LIMIT 1");
 	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	pg_pool_drain(g_admin, 9164);
+	if (pg_pool_drain(g_admin, 9164) != 0) BAIL_OUT("hostgroup 9164 pool did not drain");
 	pg_exec_ok(g_admin, "DELETE FROM pgsql_query_rules WHERE rule_id=9164");
 	pg_exec_ok(g_admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES "
 		"(9164, 1, 'flush_lock_route', 9164, 1)");

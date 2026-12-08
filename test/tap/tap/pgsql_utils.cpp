@@ -198,6 +198,8 @@ string pg_scalar(PGconn* conn, const string& q, string* err) {
 		if (err) { err->clear(); }
 	} else if (err) {
 		*err = pg_error_of(conn, res.get());
+	} else {
+		diag("Query failed: '%s' -- %s", q.c_str(), pg_error_of(conn, res.get()).c_str());
 	}
 
 	return v;
@@ -303,6 +305,8 @@ long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms) {
 	}
 
 	if (!set_hostgroup_status(admin, hg, "ONLINE")) {
+		// As above: retry once, so a transient failure does not leave the servers OFFLINE_SOFT.
+		set_hostgroup_status(admin, hg, "ONLINE");
 		return -1;
 	}
 
