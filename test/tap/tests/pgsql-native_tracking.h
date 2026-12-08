@@ -55,11 +55,14 @@ public:
 		}
 
 		// Summary: per-kind native coverage.
-		std::map<std::string, std::pair<int, int>> per_kind;  // kind -> (native, total)
+		struct Count { int native = 0, total = 0, exempt = 0, missing = 0; };
+		std::map<std::string, Count> per_kind;
 		for (const auto& r : records) {
 			auto& p = per_kind[r.kind];
-			p.second++;
-			if (r.native_path_used) p.first++;
+			p.total++;
+			if (r.native_path_used) p.native++;
+			else if (!r.native_exempt.empty()) p.exempt++;
+			else p.missing++;
 		}
 		std::stringstream ss;
 		ss << "coverage: ";
@@ -69,11 +72,11 @@ public:
 			const auto& p = kv.second;
 			if (!first) ss << ", ";
 			first = false;
-			if (p.first == p.second) {
-				ss << kind << " " << p.first << "/" << p.second << " native";
-			} else {
-				ss << kind << " " << p.first << "/" << p.second << " native ("
-				   << (p.second - p.first) << " exempt)";
+			ss << kind << " " << p.native << "/" << p.total << " native";
+			if (p.exempt || p.missing) {
+				ss << " (" << p.exempt << " exempt";
+				if (p.missing) ss << ", " << p.missing << " MISSING required native evidence";
+				ss << ")";
 			}
 		}
 		// The summary is informational - it always passes (the per-record

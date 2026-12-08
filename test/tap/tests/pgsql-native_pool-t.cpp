@@ -1312,7 +1312,7 @@ static void worker_txn(int id, Tally& t) {
 		if (owner != std::to_string(id)) {
 			t.wrong("txn row owner expected " + std::to_string(id) + " got '" + owner + "'");
 		}
-		pg_exec(c.get(), commit ? "COMMIT" : "ROLLBACK");
+		if (!pg_exec_ok(c.get(), commit ? "COMMIT" : "ROLLBACK")) { t.query_fail.fetch_add(1); continue; }
 		t.ok.fetch_add(1);
 	}
 }
@@ -1322,7 +1322,8 @@ static void worker_abandon_txn(int id, Tally& t) {
 	for (int i = 0; i < ITERATIONS; i++) {
 		PGConnPtr c = native_client_conn(10);
 		if (!client_ok(c)) { t.conn_fail.fetch_add(1); continue; }
-		pg_exec(c.get(), "BEGIN");
+		// Without BEGIN the INSERT would commit on its own and nothing would be abandoned.
+		if (!pg_exec_ok(c.get(), "BEGIN")) { t.query_fail.fetch_add(1); continue; }
 		// F2 needs a LIVE transaction abandoned, not an already-aborted one. Without this check a
 		// failing INSERT still counted as ok and the phase silently tested nothing.
 		if (!pg_exec_ok(c.get(), "INSERT INTO " + g_ctab + " (id, owner) VALUES ("
