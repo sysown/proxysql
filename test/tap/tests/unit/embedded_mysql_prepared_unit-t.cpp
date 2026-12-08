@@ -660,6 +660,44 @@ int main() {
         embedded::unregister_mysql_prepared(*v); delete vs->myconn; vs->myconn = nullptr; delete v;
     }
 
+    {
+        MySQL_Data_Stream* ns = nullptr; MySQL_Protocol* np = nullptr;
+        MySQL_Session* n = make_session(ns, np);
+        embedded::register_mysql_prepared(*n, adapter, policy, status_cb);
+        auto prepare = [&]() {
+            PtrSize_t prep = make_packet({0x16,'S','E','L','E','C','T',' ','?'});
+            embedded::handle_mysql_prepared(*n, prep);
+            uint32_t id = 0; memcpy(&id, static_cast<unsigned char*>(ns->PSarrayOUT->index(0)->ptr)+5, 4);
+            clear_ps(ns->PSarrayOUT);
+            return id;
+        };
+        auto execute = [&](uint32_t id, std::vector<unsigned char> tail) {
+            std::vector<unsigned char> body{0x17,0,0,0,0,0,1,0,0,0};
+            memcpy(body.data() + 1, &id, 4);
+            body.insert(body.end(), tail.begin(), tail.end());
+            PtrSize_t packet = make_packet(body); embedded::handle_mysql_prepared(*n, packet);
+        };
+        auto is_error = [&](uint16_t code) {
+            const auto* bytes = ns->PSarrayOUT->len ? static_cast<unsigned char*>(ns->PSarrayOUT->index(0)->ptr) : nullptr;
+            return bytes && ns->PSarrayOUT->index(0)->size >= 7 && bytes[4] == 0xff &&
+                bytes[5] == (code & 255) && bytes[6] == (code >> 8);
+        };
+        uint32_t id = prepare();
+        execute(id, {1,0});
+        const auto* null_row = ns->PSarrayOUT->len >= 4 ? ns->PSarrayOUT->index(3) : nullptr;
+        ok(null_row && null_row->size == 6 && static_cast<unsigned char*>(null_row->ptr)[4] == 0 &&
+           (static_cast<unsigned char*>(null_row->ptr)[5] & 4),
+           "first execute with omitted types and every parameter NULL returns a NULL row");
+        clear_ps(ns->PSarrayOUT);
+        execute(id, {0,0,1,'z'});
+        ok(is_error(1210), "NULL-only first execute retains no types for a later non-NULL execute");
+        clear_ps(ns->PSarrayOUT);
+        execute(prepare(), {0,0,1,'z'});
+        ok(is_error(1210), "first execute with omitted types and a non-NULL parameter is rejected");
+        clear_ps(ns->PSarrayOUT);
+        embedded::unregister_mysql_prepared(*n); delete ns->myconn; ns->myconn = nullptr; delete n;
+    }
+
     // A tiny response limit must not leak a partial prepare response.
     {
         MySQL_Data_Stream* other_stream = nullptr; MySQL_Protocol* other_proto = nullptr;

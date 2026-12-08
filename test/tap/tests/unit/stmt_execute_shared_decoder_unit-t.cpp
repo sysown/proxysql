@@ -71,6 +71,34 @@ int main() {
     p = packet({1,1,MYSQL_TYPE_STRING,0});
     meta = MySQL_Protocol::decode_stmt_execute(p, 1, nullptr, &meta);
     ok(meta && *meta->binds[0].is_null, "NULL bitmap remains distinct from empty long data");
-    if (meta) { release_packet(meta); delete meta; } else free(p.ptr);
+    if (meta) { release_packet(meta); delete meta; meta = nullptr; } else free(p.ptr);
+    std::vector<unsigned char> null_types;
+    p = packet({0x03,0});
+    ok(MySQL_Protocol::stmt_execute_all_null_types(p, 2, null_types) &&
+       null_types == std::vector<unsigned char>{MYSQL_TYPE_NULL,0,MYSQL_TYPE_NULL,0},
+       "omitted types with every parameter NULL yield NULL types");
+    meta = MySQL_Protocol::decode_stmt_execute(p, 2, nullptr, &meta, null_types.data());
+    ok(meta && *meta->binds[0].is_null && *meta->binds[1].is_null &&
+       meta->binds[0].buffer_type == MYSQL_TYPE_NULL && meta->binds[1].buffer_type == MYSQL_TYPE_NULL,
+       "first execution with every parameter NULL decodes without packet types");
+    if (meta) { release_packet(meta); delete meta; meta = nullptr; } else free(p.ptr);
+    p = packet({0xff,0x01,0});
+    ok(MySQL_Protocol::stmt_execute_all_null_types(p, 9, null_types) && null_types.size() == 18,
+       "all-NULL detection spans a multi-byte NULL bitmap");
+    free(p.ptr);
+    null_types.clear();
+    p = packet({0xff,0x00,0});
+    ok(!MySQL_Protocol::stmt_execute_all_null_types(p, 9, null_types) && null_types.empty(),
+       "a non-NULL parameter in the last bitmap byte still requires types");
+    free(p.ptr);
+    p = packet({0x01,0,1,0,0,0});
+    ok(!MySQL_Protocol::stmt_execute_all_null_types(p, 2, null_types), "a non-NULL parameter still requires types");
+    free(p.ptr);
+    p = packet({0x01,1,MYSQL_TYPE_STRING,0});
+    ok(!MySQL_Protocol::stmt_execute_all_null_types(p, 1, null_types), "packets that send types are not rewritten");
+    free(p.ptr);
+    p = packet({0x01});
+    ok(!MySQL_Protocol::stmt_execute_all_null_types(p, 1, null_types), "packet without new_params_bound_flag rejected");
+    free(p.ptr);
     test_cleanup_minimal(); return exit_status();
 }
