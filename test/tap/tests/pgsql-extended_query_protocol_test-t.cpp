@@ -3866,7 +3866,7 @@ void test_deallocate_non_existent_stmt() {
 // fabricated "prepared statement does not exist" and never forwarded it. It must
 // instead be forwarded to the backend and succeed. The tracked (binary-prepare)
 // side is covered by test_deallocate_having_stmt_name_via_simple_query above; the
-// native-path variants live in pgsql-native_prepared-t.
+// native-path variants live in pgsql-native_differential-t (prepared).
 void test_deallocate_sql_prepared_via_simple_query() {
 	diag("Test %d: Simple Query - DEALLOCATE a SQL-level PREPARE is forwarded", test_count++);
 	auto conn = create_connection(); if (!conn) return;
@@ -5112,7 +5112,7 @@ void test_empty_query_without_describe_portal() {
 
 // ===========================================================================
 // DEALLOCATE ALL matrix (libpq backend path). Mirrors the native-path matrix in
-// pgsql-native_prepared-t: DEALLOCATE ALL forwards to the pinned backend and
+// pgsql-native_differential-t (prepared): DEALLOCATE ALL forwards to the pinned backend and
 // releases ProxySQL's backend-side bookkeeping (backend_close_all) so SQL-level
 // PREPARE statements are actually freed while binary statements and the shared
 // statement cache stay consistent. Runs in the default (libpq) backend mode.
