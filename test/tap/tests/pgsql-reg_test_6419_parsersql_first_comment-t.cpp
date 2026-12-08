@@ -11,7 +11,6 @@
  */
 #include <cstdio>
 #include <cstring>
-#include <exception>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -46,58 +45,12 @@ static std::string scalar(MYSQL* conn, const std::string& sql) {
 	return value;
 }
 
-// Restore rules, the dedicated hostgroup and variables even after an early return.
-struct Fixture {
-	MYSQL* admin;
-	int target;
-	bool saved = false;
-	Fixture(MYSQL* conn, int target_hg) : admin(conn), target(target_hg) {}
-	Fixture(const Fixture&) = delete;
-	Fixture& operator=(const Fixture&) = delete;
-	Fixture(Fixture&&) = delete;
-	Fixture& operator=(Fixture&&) = delete;
-	bool restore() {
-		if (!saved) return true;
-		bool good = true;
-		for (const auto& sql : {
-			std::string("DELETE FROM pgsql_query_rules"),
-			std::string("INSERT INTO pgsql_query_rules SELECT * FROM pgfc6419_rules"),
-			std::string("LOAD PGSQL QUERY RULES TO RUNTIME"),
-			"DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(target),
-			std::string("LOAD PGSQL SERVERS TO RUNTIME"),
-			std::string("UPDATE global_variables SET variable_value=(SELECT variable_value FROM pgfc6419_vars v WHERE v.variable_name=global_variables.variable_name) WHERE variable_name IN (SELECT variable_name FROM pgfc6419_vars)"),
-			std::string("LOAD PGSQL VARIABLES TO RUNTIME")
-		}) good = execute(admin, sql) && good;
-		saved = !good;
-		if (good) {
-			good = execute(admin, "DROP TABLE temp.pgfc6419_rules") && good;
-			good = execute(admin, "DROP TABLE temp.pgfc6419_vars") && good;
-		}
-		return good;
-	}
-	~Fixture() noexcept {
-		try {
-			if (!restore()) std::fputs("first comment fixture cleanup failed\n", stderr);
-		} catch (const std::exception& e) {
-			std::fprintf(stderr, "first comment fixture cleanup failed: %s\n", e.what());
-		} catch (...) {
-			std::fputs("first comment fixture cleanup threw an unknown exception\n", stderr);
-		}
-	}
-};
-
-static bool configure(Fixture& fixture) {
-	MYSQL* admin = fixture.admin;
-	// Admin temporary tables live in the single shared admin SQLite handle and outlive client
-	// disconnects; drop leftovers of an interrupted run (temp.-qualified: never touches main).
-	if (!execute(admin, "DROP TABLE IF EXISTS temp.pgfc6419_rules") ||
-		!execute(admin, "DROP TABLE IF EXISTS temp.pgfc6419_vars")) return false;
-	if (!execute(admin, "CREATE TEMPORARY TABLE pgfc6419_rules AS SELECT * FROM pgsql_query_rules") ||
-		!execute(admin, "CREATE TEMPORARY TABLE pgfc6419_vars AS SELECT * FROM global_variables WHERE variable_name IN "
-			"('pgsql-query_processor_parser','pgsql-query_processor_first_comment_parsing','pgsql-query_digests')")) return false;
-	fixture.saved = true;
+// Adds a copy of an ONLINE server in the dedicated hostgroup @p target, removes every query rule
+// (so only the annotation routes) and enables digests. Runtime only: the harness reloads the
+// configuration before the next test, so nothing is put back here.
+static bool configure(MYSQL* admin, int target) {
 	return execute(admin, "INSERT INTO pgsql_servers(hostgroup_id,hostname,port,use_ssl) SELECT " +
-			std::to_string(fixture.target) + ",hostname,port,use_ssl FROM pgsql_servers WHERE status='ONLINE' "
+			std::to_string(target) + ",hostname,port,use_ssl FROM pgsql_servers WHERE status='ONLINE' "
 			"ORDER BY hostgroup_id LIMIT 1") &&
 		execute(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
 		execute(admin, "DELETE FROM pgsql_query_rules") &&
@@ -168,18 +121,17 @@ int main() {
 		nullptr, cl.admin_port, nullptr, 0)) return EXIT_FAILURE;
 	const auto max_hg = scalar(admin.get(), "SELECT COALESCE(MAX(hostgroup_id),0) FROM pgsql_servers");
 	if (max_hg.empty()) return EXIT_FAILURE;
-	Fixture fixture(admin.get(), std::stoi(max_hg) + 1);
-	if (!configure(fixture)) return EXIT_FAILURE;
+	const int target = std::stoi(max_hg) + 1;
+	if (!configure(admin.get(), target)) return EXIT_FAILURE;
 
-	plan(2 * 2 * 4 + 1);
+	plan(2 * 2 * 4);
 	for (int parser : {0, 1}) {
 		for (int parsing : {1, 2}) {
 			if (!execute(admin.get(), "SET pgsql-query_processor_parser=" + std::to_string(parser)) ||
 				!execute(admin.get(), "SET pgsql-query_processor_first_comment_parsing=" + std::to_string(parsing)) ||
 				!execute(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) return EXIT_FAILURE;
-			if (!run_checks(cl, admin.get(), fixture.target, parser, parsing)) return EXIT_FAILURE;
+			if (!run_checks(cl, admin.get(), target, parser, parsing)) return EXIT_FAILURE;
 		}
 	}
-	ok(fixture.restore(), "first comment fixture restored");
 	return exit_status();
 }

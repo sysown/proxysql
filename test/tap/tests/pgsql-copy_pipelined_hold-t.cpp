@@ -68,17 +68,6 @@ static const long long VANISH_BYTES = 32LL << 20;
 // terminate 2, held_vanish 1.
 static const int CHECKS_PER_ROUND = 11 * 4 + 2 + 2 + 2 + 2 + 1;
 
-// Dropping the servers drops their pooled connections, so the next ones use the protocol set here. The
-// harness loads the config from disk before every test, so the disk copy is the one to put back.
-static bool use_protocol(PGconn* admin, const std::string& native) {
-	const bool good = pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", native)
-		&& pg_exec_ok(admin, "DELETE FROM pgsql_servers")
-		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && pg_exec_ok(admin, "LOAD PGSQL SERVERS FROM DISK")
-		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	usleep(300000);
-	return good;
-}
-
 static std::string msg(char type, const std::string& body = "") {
 	const uint32_t len = htonl((uint32_t)body.size() + 4);
 	std::string m(1, type);
@@ -365,7 +354,9 @@ int main(int argc, char** argv) {
 	const std::vector<std::string> protocols = native_supported
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	plan(1 + (int)protocols.size() * ROUNDS * CHECKS_PER_ROUND);
-	const std::string saved_native = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	// The pool is drained once per protocol; idle connections are closed by the idle pass, which runs
+	// every ping interval (10 s by default).
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
 	// Only a query run in normal mode goes through the query rules.
 	const std::string drop_rule = "DELETE FROM pgsql_query_rules WHERE match_pattern='" + MARK_IN + "'";
@@ -384,7 +375,9 @@ int main(int argc, char** argv) {
 	const std::string marker = query("SELECT '" + MARK_IN + "'");
 	const std::string copy_in = "COPY " + TBL + " FROM STDIN";
 	for (const std::string& protocol : protocols) {
-		if (native_supported && !use_protocol(admin.get(), protocol == "native" ? "true" : "false"))
+		// Pooled connections keep the protocol they were opened with: draining hostgroup 0 makes the
+		// next ones use the protocol set here.
+		if (native_supported && !(pg_set_native_mode(admin.get(), protocol == "native") && pg_pool_drain(admin.get(), 0) == 0))
 			BAIL_OUT("could not switch the backend protocol to %s", protocol.c_str());
 		for (int r = 0; r < ROUNDS; r++) {
 			query_case(protocol + " CopyDone+Query", r, copy_in, 'G', COPY_ROW + COPY_DONE + marker, false,
@@ -426,9 +419,6 @@ int main(int argc, char** argv) {
 		}
 	}
 
-	if (native_supported && !saved_native.empty()) use_protocol(admin.get(), saved_native);
-	pg_exec_ok(admin.get(), drop_rule);
-	pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 	pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL);
 
 	return exit_status();

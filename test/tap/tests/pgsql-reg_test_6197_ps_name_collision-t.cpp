@@ -33,6 +33,12 @@
  * If the delay instead reaches an in-flight libpq pipeline, replay is refused with
  * ProxySQL's FATAL 57P01. Only that explicit refusal, with no work on S2, is expected.
  *
+ * Flipping S1 to OFFLINE_HARD mid-query is the behaviour under test (IsServerOffline() and the retry),
+ * so it is kept. The rest of the setup only changes the runtime configuration in memory: the rows
+ * of the dedicated hostgroup are inserted once and never removed, pools are emptied with
+ * pg_pool_drain(), and nothing is put back at the end (the harness reloads the configuration from
+ * disk before every test).
+ *
  * Evidence that a statement moved from S1 to S2 comes from stats_pgsql_connection_pool:
  *   - scenario 1: an iteration counts as a retry only if it both opened a connection to
  *     S1 (ConnOK+ConnERR grew) and ran a query on S2 (Queries grew). A statement routed to
@@ -160,15 +166,8 @@ static PrepareOutcome read_prepare_result(PGconn* c, const std::string& offline_
 	return outcome;
 }
 
-static bool cleanup(PGconn* admin) {
-	return pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(TEST_RULE_ID)) &&
-		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(TEST_HG)) &&
-		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
-		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-}
-
 int main(int, char**) {
-	plan(9);
+	plan(7);
 	if (cl.getEnv()) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
@@ -201,10 +200,11 @@ int main(int, char**) {
 	}
 	diag("S1 (new connections) = %s:%s , S2 (retry target) = %s:%s", s1.c_str(), port.c_str(), s2.c_str(), port.c_str());
 
-	// S1 starts OFFLINE_HARD so that the warm-up connection X is created on S2.
-	bool configured = cleanup(admin) &&
+	// S1 starts OFFLINE_SOFT (no new connection is opened to it) so that the warm-up connection X is
+	// created on S2.
+	bool configured =
 		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
-			hg + ",'" + s1 + "'," + port + ",'OFFLINE_HARD',10000000,100)") &&
+			hg + ",'" + s1 + "'," + port + ",'OFFLINE_SOFT',10000000,100)") &&
 		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
 			hg + ",'" + s2 + "'," + port + ",'ONLINE',1,100)") &&
 		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,destination_hostgroup,apply) VALUES (" +
@@ -299,15 +299,11 @@ int main(int, char**) {
 	//   c. C executes s1 again: offline -> retried on a brand-new S2 connection B.
 	//      Bug: B receives 'Parse proxysql_ps_1' (stale id from A) but B's counter stays 0.
 	//   d. C prepares s2: B generates id 1 again -> 42P05 "proxysql_ps_1" already exists.
-	const std::string orig_multiplexing = query_value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-multiplexing'");
-	bool sc2_ready = !orig_multiplexing.empty() &&
+	// Draining the hostgroup closes X (and any S1 connection), so B is a brand-new S2 connection;
+	// pg_pool_drain() leaves both S1 and S2 ONLINE.
+	bool sc2_ready =
 		pg_set_admin_var(admin, "pgsql-multiplexing", "false") &&
-		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg + " AND hostname='" + s2 + "'") &&
-		set_s1_status(admin, s1, "OFFLINE_HARD") &&
-		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,max_connections) VALUES (" +
-			hg + ",'" + s2 + "'," + port + ",'ONLINE',1,100)") &&
-		set_s1_status(admin, s1, "ONLINE");
+		pg_pool_drain(admin, TEST_HG) == 0;
 	std::string sc2_err;
 	bool sc2_ok = false;
 	bool sc2_ran_on_s1 = false;
@@ -350,11 +346,7 @@ int main(int, char**) {
 		sc2_ran_on_s1, sc2_ran_on_s2);
 	ok(sc2_ok && sc2_err.find("proxysql_ps_") == std::string::npos,
 		"Sticky connection scenario: no backend prepared statement name collision (error: '%s')", sc2_err.c_str());
-	const bool mux_restored = !orig_multiplexing.empty() &&
-		pg_set_admin_var(admin, "pgsql-multiplexing", orig_multiplexing);
-	ok(mux_restored, "Restored pgsql-multiplexing='%s'", orig_multiplexing.c_str());
 
-	ok(cleanup(admin), "Removed hostgroup %d and routing rule", TEST_HG);
 	PQfinish(admin);
 
 	return exit_status();

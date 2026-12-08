@@ -138,24 +138,12 @@ static PGConnPtr proxyConnWithPath(const char* path) {
 	return c;
 }
 
-// One backend connection, in the given mode. Taking the servers down first closes every pooled
-// connection, which keeps the protocol it was opened with.
-static bool one_backend(PGconn* admin, const std::string& native, const std::string& max_conn) {
-	const std::string hg = std::to_string(HG);
-	if (!pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", native) ||
-		!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg) ||
-		!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
-		return false;
-	}
-	for (int i = 0; i < 100; i++) {
-		if (pg_scalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool "
-			"WHERE hostgroup=" + hg) == "0") break;
-		usleep(100000);
-	}
-	const bool loaded = pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE', max_connections=" + max_conn +
-		" WHERE hostgroup_id=" + hg) && pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	usleep(200000);
-	return loaded;
+// One backend connection, in the given mode: max_connections=1, then the pool is drained, as a pooled
+// connection keeps the protocol it was opened with. False only if an admin statement failed.
+static bool one_backend(PGconn* admin, bool native) {
+	return pg_set_native_mode(admin, native) &&
+		pg_exec_ok(admin, "UPDATE pgsql_servers SET max_connections=1 WHERE hostgroup_id=" + std::to_string(HG)) &&
+		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && pg_pool_drain(admin, HG) >= 0;
 }
 
 // Schemas sr_a and sr_b each hold a table t, of 1 and 2 columns. The same text finds a different
@@ -535,10 +523,11 @@ int main(int argc, char** argv) {
 	if (PQstatus(admin.get()) != CONNECTION_OK || PQstatus(be.get()) != CONNECTION_OK) {
 		BAIL_OUT("could not connect to the admin interface or the backend");
 	}
-	const std::string max_conn = pg_scalar(admin.get(), "SELECT max_connections FROM pgsql_servers WHERE hostgroup_id=" +
-		std::to_string(HG) + " LIMIT 1");
-	const std::string native = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	const std::string max_stmts = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-max_stmts_per_connection'");
+	// leftover_cases() lowers it for its own check, then sets it back for the next mode.
+	const std::string max_stmts = pg_global_var(admin.get(), "pgsql-max_stmts_per_connection");
+	// The pool is drained three times per mode; idle connections are closed by the idle pass, which
+	// runs every ping interval (10 s by default).
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 	const std::string user(cl.pgsql_username);
 	if (!pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_a CASCADE") || !pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_b CASCADE") ||
 		!pg_exec_ok(be.get(), "CREATE SCHEMA sr_a") || !pg_exec_ok(be.get(), "CREATE SCHEMA sr_b") ||
@@ -556,18 +545,19 @@ int main(int argc, char** argv) {
 
 	const char* modes[][2] = { { "false", "libpq" }, { "true", "native" } };
 	for (const auto& m : modes) {
-		if (max_conn.empty() || !one_backend(admin.get(), m[0], "1")) {
+		const bool native = std::string(m[0]) == "true";
+		if (!one_backend(admin.get(), native)) {
 			BAIL_OUT("could not set up one %s backend connection", m[1]);
 		}
 		search_path_cases(m[1]);
 		schema_change_cases(m[1], be.get());
 		path_edge_cases(m[1]);
 		same_shape_cases(m[1]);
-		named_switch_cases(m[1], [&]() { one_backend(admin.get(), m[0], "1"); });
+		named_switch_cases(m[1], [&]() { one_backend(admin.get(), native); });
 		schema_edge_cases(m[1], be.get());
 		many_paths_cases(m[1]);
 		interleave_cases(m[1]);
-		one_backend(admin.get(), m[0], "1");
+		one_backend(admin.get(), native);
 		leftover_cases(m[1], admin.get(), be.get(), max_stmts.empty() ? "20" : max_stmts);
 	}
 
@@ -578,11 +568,5 @@ int main(int argc, char** argv) {
 	pg_exec_ok(be.get(), "DROP FUNCTION IF EXISTS src_raise_0a000(int)");
 	pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_a CASCADE");
 	pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_b CASCADE");
-	if (native.empty() == false) {
-		pg_exec_ok(admin.get(), "SET pgsql-use_native_backend_protocol='" + native + "'");
-		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
-	}
-	pg_exec_ok(admin.get(), "UPDATE pgsql_servers SET max_connections=" + max_conn + " WHERE hostgroup_id=" + std::to_string(HG));
-	pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	return exit_status();
 }

@@ -100,40 +100,13 @@ static bool setFastForward(PGconn* admin, bool on) {
 		&& pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
 }
 
-// A hostgroup no server is in, used to move the servers out of BACKEND_HG for a moment.
-static const int SPARE_HG = 9628;
-
-struct ServerRow { std::string hostname, port, use_ssl; };
-
-static std::vector<ServerRow> readServers(PGconn* admin) {
-	std::vector<ServerRow> rows;
-	PGresult* res = PQexec(admin,
-		("SELECT hostname, port, use_ssl FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG)).c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-		for (int i = 0; i < PQntuples(res); i++)
-			rows.push_back(ServerRow { PQgetvalue(res,i,0), PQgetvalue(res,i,1), PQgetvalue(res,i,2) });
-	}
-	PQclear(res);
-	return rows;
-}
-
-// Taking the servers out of the hostgroup drops every pooled connection to them, so the next query opens a
-// fresh one under the use_ssl and backend protocol set now. use_ssl < 0 puts back each row's own value.
-// Moving the rows keeps every other column as it was.
-static bool reloadServers(PGconn* admin, const std::vector<ServerRow>& rows, int use_ssl) {
-	if (rows.empty()) return false;
-	const std::string hg = std::to_string(BACKEND_HG), spare = std::to_string(SPARE_HG);
-	bool good = true;
-	for (const auto& r : rows)
-		good = pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=" + (use_ssl < 0 ? r.use_ssl : std::to_string(use_ssl))
-			+ " WHERE hostgroup_id=" + hg + " AND hostname='" + r.hostname + "' AND port=" + r.port) && good;
-	good = pg_exec_ok(admin, "UPDATE pgsql_servers SET hostgroup_id=" + spare + " WHERE hostgroup_id=" + hg)
-		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && good;
-	// Moved back even if a step above failed, so the hostgroup is not left empty.
-	good = pg_exec_ok(admin, "UPDATE pgsql_servers SET hostgroup_id=" + hg + " WHERE hostgroup_id=" + spare)
-		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && good;
-	usleep(300000);
-	return good;
+// Sets use_ssl on the servers of BACKEND_HG and drains its pool, so the next query opens a fresh
+// connection under the use_ssl and backend protocol set now.
+static bool set_backend_ssl(PGconn* admin, int use_ssl) {
+	return pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=" + std::to_string(use_ssl)
+			+ " WHERE hostgroup_id=" + std::to_string(BACKEND_HG))
+		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")
+		&& pg_pool_drain(admin, BACKEND_HG) == 0;
 }
 
 static void wait_socket(int fd, bool for_write, int ms) {
@@ -532,10 +505,13 @@ int main(int argc, char** argv) {
 	// With FFTO, per protocol and client sslmode: 2 (COPY) + 3 + 2 + 2 + 2 (fast_forward user)
 	plan(1 + (int)protocols.size() * 2 * (1 + 2 * 21) + (ffto_supported ? (int)protocols.size() * 2 * 11 : 0));
 
-	const std::vector<ServerRow> saved = readServers(admin.get());
-	if (saved.empty()) BAIL_OUT("no servers in hostgroup %d to work with", BACKEND_HG);
-	const std::string saved_native = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	const std::string threshold = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-threshold_resultset_size'");
+	if (pg_scalar_ll(admin.get(), "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG), 0) <= 0)
+		BAIL_OUT("no servers in hostgroup %d to work with", BACKEND_HG);
+	// The pool is drained once per phase; idle connections are closed by the idle pass, which runs
+	// every ping interval (10 s by default).
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
+	// Read once: the cases with messages larger than the limit lower it, then set it back to this.
+	const std::string threshold = pg_runtime_global_var(admin.get(), "pgsql-threshold_resultset_size");
 	const long long limit = 4 * std::atoll(threshold.c_str());
 	const long long small_limit = 4 * std::atoll(SMALL_THRESHOLD);
 	auto be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
@@ -566,11 +542,11 @@ int main(int argc, char** argv) {
 	ok(setup_ok && limit > 0, "COPY sink and NOTICE function created; ProxySQL limit %lld MB", limit >> 20);
 
 	for (const std::string& protocol : protocols) {
-		if (native_supported) pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", protocol == "native" ? "true" : "false");
+		if (native_supported) pg_set_native_mode(admin.get(), protocol == "native");
 		for (int use_ssl : { 0, 1 }) {
 			const std::string phase = protocol + (use_ssl ? ", backend TLS" : ", backend plain");
 			diag("---- %s ----", phase.c_str());
-			bool reloaded = reloadServers(admin.get(), saved, use_ssl);
+			bool reloaded = set_backend_ssl(admin.get(), use_ssl);
 			// pg_backend_pid() is answered by ProxySQL itself: find this backend by the text of the query.
 			std::string leg;
 			{
@@ -606,11 +582,10 @@ int main(int argc, char** argv) {
 	}
 
 	if (ffto_supported) {
-		const std::string saved_ffto = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-ffto_enabled'");
 		pg_set_admin_var(admin.get(), "pgsql-ffto_enabled", "true");
 		for (const std::string& protocol : protocols) {
-			if (native_supported) pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", protocol == "native" ? "true" : "false");
-			reloadServers(admin.get(), saved, 0);
+			if (native_supported) pg_set_native_mode(admin.get(), protocol == "native");
+			set_backend_ssl(admin.get(), 0);
 			const std::string phase = protocol + ", backend plain, FFTO on";
 			diag("---- %s ----", phase.c_str());
 			for (const char* sslmode : { "disable", "require" }) {
@@ -627,11 +602,8 @@ int main(int argc, char** argv) {
 			}
 			setFastForward(admin.get(), false);
 		}
-		pg_set_admin_var(admin.get(), "pgsql-ffto_enabled", saved_ffto.empty() ? "false" : saved_ffto);
 	}
 
-	if (native_supported && !saved_native.empty()) pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native);
-	reloadServers(admin.get(), saved, -1);
 	query(setup.get(), "DROP TABLE IF EXISTS " + TBL);
 	query(setup.get(), "DROP FUNCTION IF EXISTS " + FN + "()");
 	query(setup.get(), "DROP FUNCTION IF EXISTS " + NOTICE_FN + "(text)");

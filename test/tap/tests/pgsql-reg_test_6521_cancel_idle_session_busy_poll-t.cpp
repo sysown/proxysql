@@ -190,8 +190,7 @@ static std::string cancel_while_waiting(PGconn* victim, WaitStmt what, bool by_p
 
 static void cancel_while_waiting_checks(PGconn* admin, bool native, int hg, int dead_hg) {
 	const char* mode = native ? "native" : "libpq";
-	pg_exec_ok(admin, std::string("SET pgsql-use_native_backend_protocol='") + (native ? "true" : "false") + "'");
-	pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_set_native_mode(admin, native);
 	pg_exec_ok(admin, "UPDATE pgsql_query_rules SET destination_hostgroup=" + std::to_string(hg) + " WHERE rule_id=" + std::to_string(WAIT_RULE_ID));
 	pg_exec_ok(admin, "UPDATE pgsql_query_rules SET destination_hostgroup=" + std::to_string(dead_hg) + " WHERE rule_id=" + std::to_string(WAIT_RULE_ID + 1));
 	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
@@ -269,9 +268,9 @@ static void cancel_while_waiting_checks(PGconn* admin, bool native, int hg, int 
 	{
 		// A wait that ends on pgsql-connect_timeout_server_max must not leave the rest of the
 		// extended unit queued: the session's next statement would run behind it and fail.
-		const std::string saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-connect_timeout_server_max'");
-		pg_exec_ok(admin, "SET pgsql-connect_timeout_server_max=1000");
-		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		// The cases after this one need the configured timeout back: read it before lowering it.
+		const std::string saved = pg_global_var(admin, "pgsql-connect_timeout_server_max");
+		pg_set_admin_var(admin, "pgsql-connect_timeout_server_max", "1000");
 		auto victim = backend();
 		auto holder = hold_connection(4);
 		PGresult* res = PQexecParams(victim.get(), "SELECT 1 AS conn_wait", 0, NULL, NULL, NULL, NULL, 0);
@@ -283,8 +282,7 @@ static void cancel_while_waiting_checks(PGconn* admin, bool native, int hg, int 
 		const std::string got = unit_then_simple_query("SELECT 1 AS conn_wait");
 		ok(got == "EZ", "[%s] timeout, then a simple Query and Sync: the Query ignored, one ReadyForQuery, the Sync's: '%s'", mode, got.c_str());
 		drain(holder.get());
-		pg_exec_ok(admin, "SET pgsql-connect_timeout_server_max=" + saved);
-		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_set_admin_var(admin, "pgsql-connect_timeout_server_max", saved);
 	}
 	{
 		// A backend that refuses connections ends the wait on the connect-failure exit, which must
@@ -306,9 +304,8 @@ static void cancel_while_waiting_checks(PGconn* admin, bool native, int hg, int 
 		// out while it waits, or refused by a backend that does not accept connections. Like any error
 		// in a transaction, that must fail it: the next statement is refused and COMMIT rolls back.
 		const std::string user = cl.pgsql_username;
-		std::string persistent = pg_scalar(admin, "SELECT transaction_persistent FROM pgsql_users WHERE username='" + user + "' LIMIT 1");
-		if (persistent.empty()) persistent = "1";
-		const std::string saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-connect_timeout_server_max'");
+		// The connect-failure case needs the configured timeout back: read it before lowering it.
+		const std::string saved = pg_global_var(admin, "pgsql-connect_timeout_server_max");
 		// a transaction keeps its statements on its own hostgroup unless transaction_persistent is off
 		pg_exec_ok(admin, "UPDATE pgsql_users SET transaction_persistent=0 WHERE username='" + user + "'");
 		pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
@@ -317,12 +314,10 @@ static void cancel_while_waiting_checks(PGconn* admin, bool native, int hg, int 
 		int next_dead_hg = dead_hg + 2;   // the cases above already used dead_hg and dead_hg + 1
 		for (End how : { End::CANCEL, End::TIMEOUT, End::CONNECT_FAILURE }) {
 			if (how == End::TIMEOUT) {
-				pg_exec_ok(admin, "SET pgsql-connect_timeout_server_max=1000");
-				pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+				pg_set_admin_var(admin, "pgsql-connect_timeout_server_max", "1000");
 			} else if (how == End::CONNECT_FAILURE) {
 				// the connect retries must run out before the connect timeout does
-				pg_exec_ok(admin, "SET pgsql-connect_timeout_server_max=" + saved);
-				pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+				pg_set_admin_var(admin, "pgsql-connect_timeout_server_max", saved);
 				drain(holder.get());
 			}
 			const char* what = how == End::CANCEL ? "cancelled" : how == End::TIMEOUT ? "timed out" : "refused a connection";
@@ -365,16 +360,9 @@ static void cancel_while_waiting_checks(PGconn* admin, bool native, int hg, int 
 					"[%s] %s, %s: COMMIT rolls back and the INSERT is not saved: '%s'", mode, proto, what, tag.c_str());
 			}
 		}
-		pg_exec_ok(admin, "UPDATE pgsql_users SET transaction_persistent=" + persistent + " WHERE username='" + user + "'");
-		pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
 	}
-	std::string used;
-	for (int i = 0; i < 20; i++) {
-		used = pg_scalar(admin, "SELECT ConnUsed FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
-		if (used == "0") break;
-		usleep(100 * 1000);
-	}
-	ok(used == "0", "[%s] no connection of the wait hostgroup is left in use: ConnUsed='%s'", mode, used.c_str());
+	const long long used = pg_pool_wait(admin, hg, "ConnUsed", 0, 2000, 100);
+	ok(used == 0, "[%s] no connection of the wait hostgroup is left in use: ConnUsed='%lld'", mode, used);
 }
 
 static void test_cancel_while_waiting_for_connection(PGconn* a) {
@@ -390,7 +378,6 @@ static void test_cancel_while_waiting_for_connection(PGconn* a) {
 	}
 	const std::string host = PQgetvalue(srv, 0, 0), port = PQgetvalue(srv, 0, 1), ssl = PQgetvalue(srv, 0, 2);
 	PQclear(srv);
-	const std::string native_saved = pg_scalar(a, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 
 	// one hostgroup per backend mode, so neither reuses a connection made in the other mode
 	const int hgs[2] = { WAIT_RULE_ID, WAIT_RULE_ID + 1 };
@@ -433,12 +420,6 @@ static void test_cancel_while_waiting_for_connection(PGconn* a) {
 			pg_exec_ok(be.get(), "DROP TABLE IF EXISTS cancel_txn_t");
 		}
 	}
-	pg_exec_ok(a, "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(WAIT_RULE_ID) + ", " + std::to_string(WAIT_RULE_ID + 1) + ")");
-	pg_exec_ok(a, "LOAD PGSQL QUERY RULES TO RUNTIME");
-	pg_exec_ok(a, "DELETE FROM pgsql_servers WHERE hostgroup_id BETWEEN " + std::to_string(WAIT_RULE_ID) + " AND " + std::to_string(WAIT_RULE_ID + 9));
-	pg_exec_ok(a, "LOAD PGSQL SERVERS TO RUNTIME");
-	pg_exec_ok(a, "SET pgsql-use_native_backend_protocol='" + native_saved + "'");
-	pg_exec_ok(a, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 int main() {
@@ -492,6 +473,7 @@ int main() {
 	}
 	ok(value(f, "SELECT 1") == "1", "fast forward: the session still runs a query");
 	PQfinish(f);
+	// The connection-wait cases below route through query rules, which fast-forward sessions skip.
 	value(admin, "UPDATE pgsql_users SET fast_forward=0 WHERE username='" + user + "'");
 	value(admin, "LOAD PGSQL USERS TO RUNTIME");
 

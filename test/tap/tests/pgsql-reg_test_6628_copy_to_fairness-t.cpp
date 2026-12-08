@@ -59,17 +59,6 @@ static long ms_since(Clock::time_point t) {
 	return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t).count();
 }
 
-// Dropping the servers drops their pooled connections, so the next ones use the protocol set here. The
-// harness loads the config from disk before every test, so the disk copy is the one to put back.
-static bool use_protocol(PGconn* admin, const std::string& native) {
-	const bool good = pg_exec_ok(admin, "SET pgsql-use_native_backend_protocol='" + native + "'")
-		&& pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && pg_exec_ok(admin, "DELETE FROM pgsql_servers")
-		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && pg_exec_ok(admin, "LOAD PGSQL SERVERS FROM DISK")
-		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	usleep(300000);
-	return good;
-}
-
 // Streams one COPY TO while probe sessions time SELECT 1. 6 checks.
 static void stream_case(const std::string& what, const std::string& sql, long long rows_expected) {
 	auto streamer = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
@@ -158,7 +147,9 @@ int main(int argc, char** argv) {
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	// 1 + per protocol: 1 + 6 per COPY form (two for native)
 	plan(1 + (int)protocols.size() * 7 + (native_supported ? 6 : 0));
-	const std::string saved_native = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+	// The pool is drained once per protocol; idle connections are closed by the idle pass, which runs
+	// every ping interval (10 s by default).
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
 	auto setup = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	ok(PQstatus(setup.get()) == CONNECTION_OK && pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL)
@@ -167,7 +158,9 @@ int main(int argc, char** argv) {
 		"source table of %lld rows created", TABLE_ROWS);
 
 	for (const std::string& protocol : protocols) {
-		if (native_supported && !use_protocol(admin.get(), protocol == "native" ? "true" : "false"))
+		// Pooled connections keep the protocol they were opened with: draining hostgroup 0 makes the
+		// next ones use the protocol set here.
+		if (native_supported && !(pg_set_native_mode(admin.get(), protocol == "native") && pg_pool_drain(admin.get(), 0) == 0))
 			BAIL_OUT("could not switch the backend protocol to %s", protocol.c_str());
 		// The loop under test is the one for an unencrypted backend. The backend reports its own
 		// view: the marker appears in this very query, so the row it matches is its own.
@@ -184,7 +177,6 @@ int main(int argc, char** argv) {
 			stream_case(protocol + ", COPY table TO", "COPY " + TBL + " TO STDOUT", TABLE_ROWS);
 	}
 
-	if (native_supported && !saved_native.empty()) use_protocol(admin.get(), saved_native);
 	pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL);
 
 	return exit_status();

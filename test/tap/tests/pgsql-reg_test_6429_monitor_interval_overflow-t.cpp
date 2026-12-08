@@ -17,7 +17,6 @@
 #include <cstdlib>
 #include <string>
 #include <unistd.h>
-#include <utility>
 #include <vector>
 
 // Test hostgroups used to make read_only and replication_lag checks run.
@@ -107,14 +106,6 @@ int main() {
 	};
 	plan(1 + TYPES.size() * wrapping.size());
 
-	std::vector<std::pair<std::string, std::string>> saved;
-	saved.emplace_back("monitor_enabled", "");
-	for (const auto &t : TYPES)
-		saved.emplace_back(std::string("monitor_") + t.var, "");
-	for (auto &s : saved)
-		s.second = query(admin, "SELECT variable_value FROM global_variables WHERE "
-								"variable_name='pgsql-" + s.first + "'");
-
 	// Put an existing backend in a replication hostgroup pair with
 	// max_replication_lag > 0, so read_only and replication_lag checks run too.
 	const std::string host = query(admin,
@@ -123,8 +114,8 @@ int main() {
 		"SELECT port FROM runtime_pgsql_servers ORDER BY hostgroup_id LIMIT 1");
 	if (host.empty())
 		BAIL_OUT("no pgsql backend configured");
-	// The test hostgroups are dedicated to it: refuse to run rather than delete
-	// configuration someone else put there (cleanup removes them unconditionally).
+	// The test hostgroups are dedicated to it: refuse to run rather than mix the
+	// fixture with configuration someone else put there.
 	const std::string hgs = std::to_string(WRITER_HG) + "," + std::to_string(READER_HG);
 	if (query(admin, "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id IN (" + hgs + ")") != "0" ||
 		query(admin, "SELECT COUNT(*) FROM pgsql_replication_hostgroups WHERE writer_hostgroup IN (" + hgs +
@@ -169,14 +160,6 @@ int main() {
 		}
 	}
 
-	query(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id IN (" + std::to_string(WRITER_HG) +
-					 "," + std::to_string(READER_HG) + ")");
-	query(admin, "DELETE FROM pgsql_replication_hostgroups WHERE writer_hostgroup=" +
-					 std::to_string(WRITER_HG));
-	query(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	for (const auto &s : saved)
-		query(admin, "SET pgsql-" + s.first + "='" + s.second + "'");
-	query(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	PQfinish(admin);
 	return exit_status();
 }

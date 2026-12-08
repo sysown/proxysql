@@ -23,9 +23,10 @@
  * Connections are matched by backend pid. A bare "SELECT pg_backend_pid()" is
  * answered by ProxySQL itself, so the pid is read through pg_stat_activity.
  *
- * Pool flush: the hostgroup's servers are deleted, loaded, and put back unchanged
- * (OFFLINE_HARD keeps the pool). Runtime state is restored at the end, never
- * saved to disk.
+ * Pool flush: pg_pool_drain() sets the hostgroup's servers OFFLINE_SOFT, waits
+ * for its connections to close and sets them back ONLINE. Only the runtime
+ * configuration is changed, and it is not put back: the harness reloads the
+ * configuration before every test.
  */
 #include <chrono>
 #include <cstdlib>
@@ -54,83 +55,6 @@ static bool waitUntil(Predicate predicate, int timeout_ms) {
 		if (predicate()) return true;
 		usleep(50 * 1000);
 	} while (std::chrono::steady_clock::now() < deadline);
-	return false;
-}
-
-static const char* SERVER_COLS =
-	"hostgroup_id,hostname,port,status,weight,compression,max_connections,"
-	"max_replication_lag,use_ssl,max_latency_ms,comment";
-
-static std::string sqlQuote(const std::string& v) {
-	std::string out = "'";
-	for (char c : v) { if (c == '\'') out += "''"; else out += c; }
-	return out + "'";
-}
-
-// The hostgroup's servers as the INSERTs that recreate them, every column included.
-static std::vector<std::string> snapshotServers(PGconn* admin, int hg) {
-	std::vector<std::string> inserts;
-	std::stringstream sel;
-	sel << "SELECT " << SERVER_COLS << " FROM pgsql_servers WHERE hostgroup_id=" << hg;
-	PGresult* res = PQexec(admin, sel.str().c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-		const int rows = PQntuples(res), cols = PQnfields(res);
-		for (int r = 0; r < rows; r++) {
-			std::stringstream ins;
-			ins << "INSERT INTO pgsql_servers (" << SERVER_COLS << ") VALUES (";
-			for (int c = 0; c < cols; c++) {
-				if (c) ins << ",";
-				if (PQgetisnull(res, r, c)) ins << "NULL";
-				else ins << sqlQuote(PQgetvalue(res, r, c));
-			}
-			ins << ")";
-			inserts.push_back(ins.str());
-		}
-	} else {
-		diag("snapshotServers: %s", PQerrorMessage(admin));
-	}
-	PQclear(res);
-	return inserts;
-}
-
-static bool restoreServers(PGconn* admin, int hg, const std::vector<std::string>& inserts) {
-	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	for (const auto& q : inserts) {
-		if (!pg_exec_ok(admin, q)) return false;
-	}
-	return pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-}
-
-static int poolCount(PGconn* admin, int hg, const char* col) {
-	const std::string v = pg_scalar(admin, std::string("SELECT COALESCE(SUM(") + col +
-		"),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
-	return v.empty() ? -1 : atoi(v.c_str());
-}
-
-// Removing the servers closes their free connections; OFFLINE_HARD does not.
-// Connections still in use survive the removal: the server object is revived
-// when it is put back, and they return to the pool afterwards -- still built in
-// whatever mode a previous test left behind. So wait for the hostgroup to have
-// none in use first, and check the pool really is empty afterwards.
-static bool flushBackendPool(PGconn* admin, int hg, const std::vector<std::string>& inserts) {
-	if (inserts.empty()) return false;
-	diag("flushBackendPool: hostgroup %d before flush ConnUsed=%d ConnFree=%d", hg,
-	     poolCount(admin, hg, "ConnUsed"), poolCount(admin, hg, "ConnFree"));
-	for (int attempt = 0; attempt < 3; attempt++) {
-		// Those would survive the flush anyway, so do not remove the servers under the
-		// clients still using them.
-		if (!waitUntil([&]() { return poolCount(admin, hg, "ConnUsed") == 0; }, 10000)) {
-			diag("flushBackendPool: hostgroup %d still has connections in use", hg);
-			return false;
-		}
-		if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-		if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-		if (!restoreServers(admin, hg, inserts)) return false;
-		usleep(200000);
-		const int used = poolCount(admin, hg, "ConnUsed"), free_ = poolCount(admin, hg, "ConnFree");
-		if (used == 0 && free_ == 0) return true;
-		diag("flushBackendPool: attempt %d left ConnUsed=%d ConnFree=%d", attempt, used, free_);
-	}
 	return false;
 }
 
@@ -215,9 +139,10 @@ static json pooledInfo(PGconn* admin, const std::string& pid) {
 
 static const int TESTS_PER_PHASE = 16;
 
-static void runPhase(PGconn* admin, int hg, const std::vector<std::string>& servers, bool native) {
+static void runPhase(PGconn* admin, int hg, bool native) {
 	const char* phase = native ? "native" : "libpq";
-	const bool ready = pg_set_native_mode(admin, native) && flushBackendPool(admin, hg, servers);
+	// A backend connection is built as libpq or native once and never converts.
+	const bool ready = pg_set_native_mode(admin, native) && pg_pool_drain(admin, hg) == 0;
 	ok(ready, "%s: backend mode selected and pool of hostgroup %d emptied", phase, hg);
 	if (!ready) { skip(TESTS_PER_PHASE - 1, "%s: could not prepare the phase", phase); return; }
 
@@ -291,26 +216,19 @@ int main(int argc, char** argv) {
 	}
 
 	const std::string hg_s = pg_scalar(admin.get(), std::string("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=") +
-		sqlQuote(cl.pgsql_username) + " LIMIT 1");
-	const std::string orig_native = pg_scalar(admin.get(), "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	if (hg_s.empty() || orig_native.empty()) {
-		BAIL_OUT("cannot read default hostgroup ('%s') or pgsql-use_native_backend_protocol ('%s')",
-		         hg_s.c_str(), orig_native.c_str());
+		sql_literal(cl.pgsql_username) + " LIMIT 1");
+	if (hg_s.empty()) {
+		BAIL_OUT("cannot read default hostgroup ('%s')", hg_s.c_str());
 		return exit_status();
 	}
 	const int hg = atoi(hg_s.c_str());
-	const std::vector<std::string> servers = snapshotServers(admin.get(), hg);
-	diag("hostgroup %d, %zu server(s), pgsql-use_native_backend_protocol originally '%s'",
-	     hg, servers.size(), orig_native.c_str());
+	diag("hostgroup %d", hg);
+	// The pool is drained once per phase; idle connections are closed by the idle pass, which
+	// runs every ping interval (10 s by default).
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
-	runPhase(admin.get(), hg, servers, false);
-	runPhase(admin.get(), hg, servers, true);
-
-	// Restore the original mode with a pool built under it.
-	pg_exec_ok(admin.get(), "SET pgsql-use_native_backend_protocol='" + orig_native + "'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
-	if (!servers.empty() && !flushBackendPool(admin.get(), hg, servers))
-		restoreServers(admin.get(), hg, servers);
+	runPhase(admin.get(), hg, false);
+	runPhase(admin.get(), hg, true);
 
 	return exit_status();
 }

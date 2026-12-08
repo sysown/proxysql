@@ -36,8 +36,9 @@
  * policy is ever tightened so a credential change partitions the pool, this assertion starts passing
  * inside the todo (still RC:0) and the wrapper can be removed.
  *
- * Only LOAD ... TO RUNTIME is used (never SAVE ... TO DISK); runtime state is restored and the backend
- * role is dropped at the end. Guarded by cl.getEnv().
+ * Only LOAD ... TO RUNTIME is used (never SAVE ... to disk). The harness reloads the ProxySQL
+ * configuration before every test, so the ProxySQL user is not removed; the backend role is dropped at
+ * the end. Guarded by cl.getEnv().
  */
 #include <string>
 #include <sstream>
@@ -51,16 +52,6 @@
 #include "pgsql_utils.h"
 
 CommandLine cl;
-
-static void storeUser(PGconn* a, const char* user, const std::string& secret) {
-	// BAIL_OUT on setup failure: a stale row from an aborted prior run makes the INSERT fail on the
-	// (username,backend) primary key, and the LOAD would then activate the stale verifier — the whole
-	// rotation scenario would run against the wrong material while still reporting pass.
-	if (!pg_exec_ok(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
-	              + user + "','" + secret + "',1,0)") ||
-	    !pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME"))
-		BAIL_OUT("storeUser('%s') failed", user);
-}
 
 // Identity of a backend connection as seen by postgres: pid + backend_start. backend_start is a
 // per-connection constant, so (pid,backend_start) uniquely names a physical session even across PID
@@ -142,7 +133,10 @@ int main(int, char**) {
 	pg_exec_ok(be.get(), std::string("CREATE ROLE rot_user LOGIN PASSWORD '") + PA + "'");
 	std::string VA = pg_scalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='rot_user'");
 	if (VA.rfind("SCRAM-SHA-256$", 0) != 0) BAIL_OUT("backend role rot_user is not stored as a SCRAM verifier: '%s'", VA.c_str());
-	storeUser(admin.get(), "rot_user", VA);
+	// BAIL_OUT on setup failure: the whole rotation scenario would otherwise run against the wrong
+	// material while still reporting pass.
+	if (!pg_store_user(admin.get(), "rot_user", VA, 0))
+		BAIL_OUT("storeUser('%s') failed", "rot_user");
 
 	// clean slate: no stale rot_user backends in the pool from a prior run
 	reap(be.get(), "rot_user");
@@ -175,9 +169,8 @@ int main(int, char**) {
 	pg_exec_ok(be.get(), std::string("ALTER ROLE rot_user PASSWORD '") + PB + "'");
 	std::string VB = pg_scalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='rot_user'");
 	if (VB.rfind("SCRAM-SHA-256$", 0) != 0 || VB == VA) BAIL_OUT("verifier B not a fresh SCRAM verifier: '%s'", VB.c_str());
-	// Rotate the STORED verifier in place (UPDATE, not INSERT: rot_user already exists), then reload.
-	pg_exec_ok(admin.get(), std::string("UPDATE pgsql_users SET password='") + VB + "' WHERE username='rot_user'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+	// Rotate the STORED verifier, then reload.
+	pg_store_user(admin.get(), "rot_user", VB, 0);
 	{
 		auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, "rot_user", PA).dbname("postgres").sslmode("disable"));
 		ok(c && PQstatus(c.get()) != CONNECTION_OK,
@@ -220,10 +213,8 @@ int main(int, char**) {
 	   idA.empty() ? "(none)" : idA.c_str(), idB.empty() ? "(none)" : idB.c_str());
 	todo_end();
 
-	// cleanup: reap any lingering rot_user backends, drop the ProxySQL user and the backend role.
+	// cleanup: reap any lingering rot_user backends and drop the backend role.
 	reap(be.get(), "rot_user");
-	pg_exec_ok(admin.get(), "DELETE FROM pgsql_users WHERE username='rot_user'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS rot_user");
 	return exit_status();
 }

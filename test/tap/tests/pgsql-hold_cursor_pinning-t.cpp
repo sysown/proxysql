@@ -7,13 +7,16 @@
  * handed it could FETCH the first client's rows, move its position, or fail to declare a
  * cursor of the same name.
  *
- * Every scenario flushes the pool first, so the client that declares the cursor holds the only
+ * Every scenario drains the pool first (pg_pool_drain()), so the client that declares the cursor holds the only
  * backend connection. That is what makes "another client lands on a different backend" mean
  * the connection was kept, and "the next client lands on the same backend" mean the cursor was
  * really closed, instead of the pool happening to offer another connection. Backend pids come
  * from pg_stat_activity: a bare pg_backend_pid() is answered by ProxySQL itself.
  *
  * Every scenario runs on the native backend protocol and on libpq.
+ *
+ * Only the runtime configuration is changed, and it is not put back: the harness reloads the
+ * configuration before every test.
  *
  * INFRA: legacy-g1.
  */
@@ -64,76 +67,10 @@ static bool execParams(PGconn* c, const char* sql, const char* param) {
 	return good;
 }
 
-struct ServerRow { std::string hostname, port, max_connections, use_ssl, comment; };
-
-static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
-	std::vector<ServerRow> rows;
-	PGresult* res = PQexec(admin,
-	    ("SELECT hostname, port, max_connections, use_ssl, comment FROM pgsql_servers "
-	     "WHERE hostgroup_id=" + std::to_string(hg)).c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-		for (int i = 0; i < PQntuples(res); i++) {
-			ServerRow r;
-			r.hostname = PQgetvalue(res, i, 0);
-			r.port = PQgetvalue(res, i, 1);
-			r.max_connections = PQgetvalue(res, i, 2);
-			r.use_ssl = PQgetvalue(res, i, 3);
-			r.comment = PQgetisnull(res, i, 4) ? "" : PQgetvalue(res, i, 4);
-			rows.push_back(std::move(r));
-		}
-	}
-	PQclear(res);
-	return rows;
-}
-
 static uint64_t now_ms() {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
-}
-
-static long poolSum(PGconn* admin, const char* col) {
-	const std::string v = pg_scalar(admin, std::string("SELECT SUM(") + col + ") FROM stats_pgsql_connection_pool");
-	return v.empty() ? -1 : atol(v.c_str());
-}
-
-// Waits up to timeout_ms for ConnUsed to reach 'expected' and returns the last value seen.
-// Asserting that a connection stays held means waiting for it to be released and seeing it
-// was not.
-static long waitConnUsed(PGconn* admin, long expected, int timeout_ms) {
-	const uint64_t deadline = now_ms() + timeout_ms;
-	long v = poolSum(admin, "ConnUsed");
-	while (v != expected && now_ms() < deadline) {
-		usleep(50000);
-		v = poolSum(admin, "ConnUsed");
-	}
-	return v;
-}
-
-// Drops every pooled connection: deleting the servers sends them OFFLINE_HARD, which closes the
-// free ones at once. A connection still held by a client that has just gone would come back into
-// the pool once the servers are re-added, so that wait comes first, and the pool must end empty.
-// New connections also pick up the current pgsql-use_native_backend_protocol, which pooled ones never do.
-static bool flushBackendPool(PGconn* admin, const std::vector<ServerRow>& saved) {
-	if (saved.empty()) return false;
-	const long held = waitConnUsed(admin, 0, 5000);
-	if (held != 0) {
-		diag("pool flush: %ld connections still in use", held);
-		return false;
-	}
-	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG))) return false;
-	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-	for (const auto& r : saved) {
-		const std::string mc = r.max_connections.empty() ? std::string("1000") : r.max_connections;
-		if (!pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
-			+ std::to_string(BACKEND_HG) + ",'" + r.hostname + "'," + r.port + "," + mc + "," + r.use_ssl
-			+ ",'" + r.comment + "')")) return false;
-	}
-	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-	usleep(300000);
-	const long left = poolSum(admin, "ConnUsed") + poolSum(admin, "ConnFree");
-	if (left != 0) diag("pool flush: %ld connections left in the pool", left);
-	return left == 0;
 }
 
 static int backendPid(PGconn* c) {
@@ -142,7 +79,6 @@ static int backendPid(PGconn* c) {
 }
 
 static PGconn* g_admin = nullptr;
-static std::vector<ServerRow> g_servers;
 static std::string g_mode;
 
 static const char* SERIES = "SELECT g FROM generate_series(1,6) g";
@@ -152,7 +88,7 @@ static const char* SERIES = "SELECT g FROM generate_series(1,6) g";
 // waited for: a marker comment shows up in the digest once it digests with comments kept.
 static bool withKeptComments(PGconn* c, const std::function<bool()>& fn) {
 	const char* var = "pgsql-query_digests_keep_comment";
-	const std::string prev = pg_scalar(g_admin, std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + var + "'");
+	const std::string prev = pg_global_var(g_admin, var);
 	const std::string marker = "hold_kc_" + g_mode + "_" + std::to_string(getpid());
 	const bool set = pg_set_admin_var(g_admin, var, "true");
 	bool kept = false;
@@ -234,7 +170,7 @@ static const std::vector<Spelling> spellings() {
 static void scenario_spelling(const Spelling& s) {
 	const std::string tag = g_mode + " / " + s.name;
 	const std::string cursor = std::string(s.fetch).substr(sizeof("FETCH 2 FROM ") - 1);
-	if (!flushBackendPool(g_admin, g_servers)) {
+	if (pg_pool_drain(g_admin, BACKEND_HG) != 0) {
 		for (int i = 0; i < 4; i++) ok(false, "%s: pool flush failed", tag.c_str());
 		return;
 	}
@@ -243,7 +179,7 @@ static void scenario_spelling(const Spelling& s) {
 		for (int i = 0; i < 4; i++) ok(false, "%s: declaring the cursor failed", tag.c_str());
 		return;
 	}
-	const long used = waitConnUsed(g_admin, 0, 500);
+	const long used = pg_pool_wait(g_admin, -1, "ConnUsed", 0, 500, 50);
 	ok(used == 1, "%s: the connection stays with the owner after the cursor is declared (ConnUsed=%ld)", tag.c_str(), used);
 
 	const std::string first = rows_csv(owner.get(), s.fetch);
@@ -265,7 +201,7 @@ static void scenario_spelling(const Spelling& s) {
 // 1 assertion each: cursors that end with their transaction do not hold the connection.
 static void scenario_not_pinned(const char* name, const std::vector<std::string>& stmts, bool expect_failure) {
 	const std::string tag = g_mode + " / " + name;
-	if (!flushBackendPool(g_admin, g_servers)) {
+	if (pg_pool_drain(g_admin, BACKEND_HG) != 0) {
 		ok(false, "%s: pool flush failed", tag.c_str());
 		return;
 	}
@@ -278,14 +214,14 @@ static void scenario_not_pinned(const char* name, const std::vector<std::string>
 		PQclear(res);
 		if (failed && !(expect_failure && q.rfind("DECLARE", 0) == 0)) good = false;
 	}
-	const long used = waitConnUsed(g_admin, 0, 3000);
+	const long used = pg_pool_wait(g_admin, -1, "ConnUsed", 0, 3000, 50);
 	ok(good && used == 0, "%s: the connection goes back to the pool (ConnUsed=%ld)", tag.c_str(), used);
 }
 
 // 1 assertion: the statement that drops every cursor lets the connection go.
 static void scenario_released_by(const char* stmt) {
 	const std::string tag = g_mode + " / " + stmt;
-	if (!flushBackendPool(g_admin, g_servers)) {
+	if (pg_pool_drain(g_admin, BACKEND_HG) != 0) {
 		ok(false, "%s: pool flush failed", tag.c_str());
 		return;
 	}
@@ -293,7 +229,7 @@ static void scenario_released_by(const char* stmt) {
 	const bool good = pg_exec_ok(c.get(), "BEGIN") &&
 		pg_exec_ok(c.get(), std::string("DECLARE r1 CURSOR WITH HOLD FOR ") + SERIES) &&
 		pg_exec_ok(c.get(), "COMMIT") && pg_exec_ok(c.get(), stmt);
-	const long used = waitConnUsed(g_admin, 0, 3000);
+	const long used = pg_pool_wait(g_admin, -1, "ConnUsed", 0, 3000, 50);
 	ok(good && used == 0, "%s: releases the connection (ConnUsed=%ld)", tag.c_str(), used);
 }
 
@@ -301,7 +237,7 @@ static void scenario_released_by(const char* stmt) {
 // held: individual cursors are not tracked.
 static void scenario_close_one_of_two() {
 	const std::string tag = g_mode + " / CLOSE one of two cursors";
-	if (!flushBackendPool(g_admin, g_servers)) {
+	if (pg_pool_drain(g_admin, BACKEND_HG) != 0) {
 		for (int i = 0; i < 3; i++) ok(false, "%s: pool flush failed", tag.c_str());
 		return;
 	}
@@ -310,7 +246,7 @@ static void scenario_close_one_of_two() {
 		pg_exec_ok(owner.get(), std::string("DECLARE k1 CURSOR WITH HOLD FOR ") + SERIES) &&
 		pg_exec_ok(owner.get(), std::string("DECLARE k2 CURSOR WITH HOLD FOR ") + SERIES) &&
 		pg_exec_ok(owner.get(), "COMMIT") && pg_exec_ok(owner.get(), "CLOSE k1");
-	long used = waitConnUsed(g_admin, 0, 500);
+	long used = pg_pool_wait(g_admin, -1, "ConnUsed", 0, 500, 50);
 	ok(good && used == 1, "%s: the connection stays held while k2 is open (ConnUsed=%ld)", tag.c_str(), used);
 
 	PGConnPtr other = open_client_conn();
@@ -319,7 +255,7 @@ static void scenario_close_one_of_two() {
 	other.reset();
 
 	pg_exec_ok(owner.get(), "CLOSE ALL");
-	used = waitConnUsed(g_admin, 0, 3000);
+	used = pg_pool_wait(g_admin, -1, "ConnUsed", 0, 3000, 50);
 	ok(used == 0, "%s: CLOSE ALL then releases it (ConnUsed=%ld)", tag.c_str(), used);
 }
 
@@ -327,7 +263,7 @@ static void scenario_close_one_of_two() {
 // the next client, handed that very backend, finds no cursor.
 static void scenario_owner_disconnects() {
 	const std::string tag = g_mode + " / owner disconnects";
-	if (!flushBackendPool(g_admin, g_servers)) {
+	if (pg_pool_drain(g_admin, BACKEND_HG) != 0) {
 		for (int i = 0; i < 3; i++) ok(false, "%s: pool flush failed", tag.c_str());
 		return;
 	}
@@ -339,9 +275,9 @@ static void scenario_owner_disconnects() {
 		pg_exec_ok(owner.get(), "COMMIT");
 		owner_pid = backendPid(owner.get());
 	}
-	waitConnUsed(g_admin, 0, 5000);
+	pg_pool_wait(g_admin, -1, "ConnUsed", 0, 5000, 50);
 	const uint64_t deadline = now_ms() + 5000;
-	while (poolSum(g_admin, "ConnFree") < 1 && now_ms() < deadline) usleep(50000);
+	while (pg_pool_sum(g_admin, -1, "ConnFree") < 1 && now_ms() < deadline) usleep(50000);
 
 	PGConnPtr next = open_client_conn();
 	const int next_pid = backendPid(next.get());
@@ -358,7 +294,7 @@ static void scenario_owner_disconnects() {
 // 3 assertions. Two clients use the same cursor name at once, each reading its own rows.
 static void scenario_same_name() {
 	const std::string tag = g_mode + " / same cursor name in two clients";
-	if (!flushBackendPool(g_admin, g_servers)) {
+	if (pg_pool_drain(g_admin, BACKEND_HG) != 0) {
 		for (int i = 0; i < 3; i++) ok(false, "%s: pool flush failed", tag.c_str());
 		return;
 	}
@@ -390,9 +326,9 @@ int main(int argc, char** argv) {
 		return exit_status();
 	}
 	g_admin = admin.get();
-	g_servers = readServers(g_admin, BACKEND_HG);
-	const std::string orig_native = pg_scalar(g_admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	const std::string orig_multiplexing = pg_scalar(g_admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-multiplexing'");
+	// Every scenario drains the pool; idle connections are closed by the idle pass, which runs every
+	// ping interval (10 s by default).
+	pg_set_admin_var(g_admin, "pgsql-ping_interval_server_msec", "1000");
 	pg_set_admin_var(g_admin, "pgsql-multiplexing", "true");
 
 	for (const char* native : { "true", "false" }) {
@@ -415,8 +351,5 @@ int main(int argc, char** argv) {
 		scenario_same_name();
 	}
 
-	if (!orig_native.empty()) pg_set_admin_var(g_admin, "pgsql-use_native_backend_protocol", orig_native);
-	if (!orig_multiplexing.empty()) pg_set_admin_var(g_admin, "pgsql-multiplexing", orig_multiplexing);
-	flushBackendPool(g_admin, g_servers);
 	return exit_status();
 }

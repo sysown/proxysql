@@ -39,16 +39,6 @@ CommandLine cl;
 // Runtime admin variable that gates the auxiliary kill/terminate connection.
 static const char* KILL_VAR = "pgsql-kill_backend_connection_when_disconnect";
 
-static void storeUser(PGconn* a, const char* user, const std::string& secret) {
-	// BAIL_OUT on setup failure: a stale row from an aborted prior run makes the INSERT fail on the
-	// (username,backend) primary key, and the LOAD would then activate the stale verifier — the kill
-	// scenario would run against the wrong material while still reporting pass.
-	if (!pg_exec_ok(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
-	              + user + "','" + secret + "',1,0)") ||
-	    !pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME"))
-		BAIL_OUT("storeUser('%s') failed", user);
-}
-
 // The backend PID running our `SELECT pg_sleep(60)` for `user`, observed from a DIRECT backend
 // connection. Found via pg_stat_activity rather than pg_backend_pid() through the proxy: with
 // multiplexing on, the pid a proxied SELECT pg_backend_pid() reports need not be the connection the
@@ -106,11 +96,6 @@ int main(int, char**) {
 	auto be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no backend connection");
 
-	// Capture the ORIGINAL runtime value so we restore exactly that (the suite default is `true`,
-	// not `false`; the same isolation discipline the maintainer flagged for ask #6).
-	std::string orig_kill = pg_scalar(admin.get(), std::string("SELECT variable_value FROM runtime_global_variables WHERE variable_name='") + KILL_VAR + "'");
-	diag("original %s = '%s'", KILL_VAR, orig_kill.c_str());
-
 	const char* P = "killpass_1";
 	pg_exec_ok(be.get(), "SET password_encryption TO 'scram-sha-256'");
 
@@ -119,11 +104,13 @@ int main(int, char**) {
 	pg_exec_ok(be.get(), std::string("CREATE ROLE kill_scram LOGIN PASSWORD '") + P + "'");
 	std::string V = pg_scalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='kill_scram'");
 	ok(V.rfind("SCRAM-SHA-256$", 0) == 0, "backend role kill_scram is stored as a SCRAM verifier");
-	storeUser(admin.get(), "kill_scram", V);
+	// BAIL_OUT on setup failure: the kill scenario would otherwise run against the wrong (or no)
+	// stored secret while still reporting pass.
+	if (!pg_store_user(admin.get(), "kill_scram", V))
+		BAIL_OUT("pg_store_user('kill_scram') failed");
 
 	// (2) kill=true : the PID must disappear (the aux termination conn authenticated via pass-through).
-	pg_exec_ok(admin.get(), std::string("SET ") + KILL_VAR + "='true'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_set_admin_var(admin.get(), KILL_VAR, "true");
 	{
 		std::string pid = start_query_and_drop_frontend(be.get(), "kill_scram", P);
 		bool terminated = false;
@@ -140,8 +127,7 @@ int main(int, char**) {
 	}
 
 	// (3) Negative control kill=false : the SAME user's PID must SURVIVE the disconnect.
-	pg_exec_ok(admin.get(), std::string("SET ") + KILL_VAR + "='false'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_set_admin_var(admin.get(), KILL_VAR, "false");
 	{
 		std::string pid = start_query_and_drop_frontend(be.get(), "kill_scram", P);
 		bool survived = false;
@@ -156,8 +142,7 @@ int main(int, char**) {
 	}
 
 	// --- md5 user: only if the backend's pg_hba permits md5 (legacy-g4 is scram-only -> skip cleanly) ---
-	pg_exec_ok(admin.get(), std::string("SET ") + KILL_VAR + "='true'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_set_admin_var(admin.get(), KILL_VAR, "true");
 	pg_exec_ok(be.get(), "SET password_encryption TO 'md5'");
 	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS kill_md5");
 	pg_exec_ok(be.get(), std::string("CREATE ROLE kill_md5 LOGIN PASSWORD '") + P + "'");
@@ -168,7 +153,8 @@ int main(int, char**) {
 		md5_backend_ok = probe && PQstatus(probe.get()) == CONNECTION_OK;
 	}
 	if (M.rfind("md5", 0) == 0 && md5_backend_ok) {
-		storeUser(admin.get(), "kill_md5", M);
+		if (!pg_store_user(admin.get(), "kill_md5", M))
+			BAIL_OUT("pg_store_user('kill_md5') failed");
 		std::string pid = start_query_and_drop_frontend(be.get(), "kill_md5", P);
 		bool terminated = false;
 		if (!pid.empty()) {
@@ -185,15 +171,9 @@ int main(int, char**) {
 		skip(1, "backend pg_hba does not permit md5 auth (legacy-g4 is scram-only) -- md5 kill path not exercised here");
 	}
 
-	// --- restore runtime + drop roles (runs on all paths) ---
+	// --- clean up the backend: lingering sleepers and the test roles (runs on all paths) ---
 	reap_sleepers(be.get(), "kill_scram");
 	reap_sleepers(be.get(), "kill_md5");
-	pg_exec_ok(admin.get(), "DELETE FROM pgsql_users WHERE username IN ('kill_scram','kill_md5')");
-	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
-	if (!orig_kill.empty()) {
-		pg_exec_ok(admin.get(), std::string("SET ") + KILL_VAR + "='" + orig_kill + "'");
-		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
-	}
 	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS kill_scram");
 	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS kill_md5");
 	return exit_status();

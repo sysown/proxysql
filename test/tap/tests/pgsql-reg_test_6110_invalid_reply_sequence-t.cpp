@@ -64,8 +64,10 @@
  * PRECONDITIONS
  * -------------
  * The Monitor shuns non-responsive servers and probes with libpq, so it is
- * disabled for the duration, along with a raised pgsql-shun_on_failures. Both are
- * restored at the end, IN MEMORY ONLY - never SAVE ... TO DISK, per project rule.
+ * disabled for the duration, along with a raised pgsql-shun_on_failures. Only the
+ * runtime configuration is changed, and it is not put back: the harness reloads the
+ * configuration from disk before every test. The mock is stopped at the end, so a
+ * monitor re-enabled by that reload cannot reach it.
  */
 #include <chrono>
 #include <cstdlib>
@@ -101,10 +103,6 @@ static uint16_t g_mock_port = 0;
 
 // ------------------------------------------------------------------ helpers
 
-static std::string savedVar(PGconn* admin, const char* name) {
-    return pg_scalar(admin, std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + name + "'");
-}
-
 // Wait out one monitor ping interval after disabling the monitor, so an iteration
 // already dispatched has finished before the mock is registered. The monitor's ping
 // is an EMPTY query and this mock answers every query with a canned resultset;
@@ -112,7 +110,7 @@ static std::string savedVar(PGconn* admin, const char* name) {
 // with rows and asserts (PgSQL_Monitor.cpp:710), taking the whole process down.
 // Disabling the monitor stops new iterations, not one already in flight.
 static void waitMonitorQuiesced(PGconn* admin) {
-    const std::string v = savedVar(admin, "pgsql-monitor_ping_interval");
+    const std::string v = pg_global_var(admin, "pgsql-monitor_ping_interval");
     if (v.empty()) {
         BAIL_OUT("cannot read pgsql-monitor_ping_interval -- without it the settle "
                  "wait would be a guess, and a guess is not a guarantee");
@@ -124,13 +122,6 @@ static void waitMonitorQuiesced(PGconn* admin) {
         sleep((unsigned int)(ms / 1000));
         usleep((useconds_t)(ms % 1000) * 1000);
     }
-}
-
-// A counter from stats_pgsql_global. Returns -1 when absent so a renamed metric
-// shows up as a failed assertion rather than a silently-zero comparison.
-static long long globalStat(PGconn* admin, const char* name) {
-    const std::string v = pg_scalar(admin, std::string("SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='") + name + "'");
-    return v.empty() ? -1 : atoll(v.c_str());
 }
 
 // Backend connections held for every hostgroup EXCEPT the mock's, i.e. the real
@@ -147,16 +138,18 @@ static int realPoolConns(PGconn* admin) {
 // expires. Connection teardown is asynchronous, so a fixed sleep is a guess about
 // how fast the machine is; this waits for the event instead and returns the last
 // value seen either way.
+// Counters are read with pg_stat_global(..., -1): -1 when absent, so a renamed metric
+// shows up as a failed assertion rather than a silently-zero comparison.
 // Wait until a process-wide counter has been still for `quiet_ms`. The counters are
 // global, so a push or reset left in flight by an earlier connection in this test can
 // land inside a later sampling window and satisfy an assertion the connection under
 // test should have had to satisfy itself. Settling first removes that overlap.
 static long long waitStatQuiet(PGconn* admin, const char* name, int quiet_ms, int timeout_ms) {
-    long long v = globalStat(admin, name);
+    long long v = pg_stat_global(admin, name, -1);
     int still = 0;
     for (int waited = 0; waited < timeout_ms && still < quiet_ms; waited += 200) {
         usleep(200000);
-        const long long now = globalStat(admin, name);
+        const long long now = pg_stat_global(admin, name, -1);
         still = (now == v) ? still + 200 : 0;
         v = now;
     }
@@ -164,10 +157,10 @@ static long long waitStatQuiet(PGconn* admin, const char* name, int quiet_ms, in
 }
 
 static long long waitStatAbove(PGconn* admin, const char* name, long long floor, int timeout_ms) {
-    long long v = globalStat(admin, name);
+    long long v = pg_stat_global(admin, name, -1);
     for (int waited = 0; waited < timeout_ms && v >= 0 && v <= floor; waited += 200) {
         usleep(200000);
-        v = globalStat(admin, name);
+        v = pg_stat_global(admin, name, -1);
     }
     return v;
 }
@@ -182,47 +175,6 @@ static bool waitPeerClosed(PGconn* c, int timeout_ms) {
         usleep(100000);
     }
     return false;
-}
-
-// Backend connections currently held for the mock's hostgroup.
-static int mockPoolConnsNow(PGconn* admin) {
-    std::stringstream q;
-    q << "SELECT IFNULL(SUM(ConnUsed + ConnFree),0) FROM stats_pgsql_connection_pool "
-      << "WHERE hostgroup=" << MOCK_HG;
-    const std::string v = pg_scalar(admin, q.str());
-    return v.empty() ? 0 : atoi(v.c_str());
-}
-
-// Settle before judging. ProxySQL retries a failing backend several times, and
-// teardown of the last attempt can still be in flight when the client's error
-// surfaces; sampling immediately reports connections on their way out as leaks.
-// Poll toward zero for a bounded window and report the last value seen.
-static int mockPoolConns(PGconn* admin, int timeout_ms = 10000) {
-    int last = mockPoolConnsNow(admin);
-    for (int waited = 0; waited < timeout_ms && last != 0; waited += 100) {
-        usleep(100000);
-        last = mockPoolConnsNow(admin);
-    }
-    return last;
-}
-
-// Drop every pooled backend connection for the mock hostgroup by removing and
-// re-adding the server row. Without this, scenarios are not independent: one that
-// leaves a live connection means the next is served from the pool and its script
-// never runs, so its verdict describes the previous scenario.
-static bool resetMockPool(PGconn* admin) {
-    std::stringstream del;
-    del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << MOCK_HG;
-    if (!pg_exec_ok(admin, del.str()) || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-        return false;
-    std::stringstream ins;
-    ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) "
-        << "VALUES (" << MOCK_HG << ",'" << g_mock_ip << "'," << g_mock_port
-        << ",4,0,'mid-result disconnect mock')";
-    if (!pg_exec_ok(admin, ins.str()) || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-        return false;
-    usleep(150000);
-    return true;
 }
 
 // ------------------------------------------------------- client-side driving
@@ -382,40 +334,6 @@ int main(int, char**) {
         BAIL_OUT("cannot proceed without an admin connection");
     PGconn* admin = adminOwner.get();
 
-    const std::string saved_monitor = savedVar(admin, "pgsql-monitor_enabled");
-    const std::string saved_shun    = savedVar(admin, "pgsql-shun_on_failures");
-    const std::string saved_conn_to = savedVar(admin, "pgsql-connect_timeout_server_max");
-
-    auto restore = [&]() {
-        if (pg_scalar(admin, "SELECT 1") != "1") {
-            adminOwner = pg_create_connection(cl, ConnType::ADMIN);
-            if (adminOwner && PQstatus(adminOwner.get()) == CONNECTION_OK) {
-                admin = adminOwner.get();
-            } else {
-                diag("restore: ProxySQL admin unreachable -- runtime state not restored. "
-                     "All of it is in-memory only, so restarting the proxy clears it.");
-                return;
-            }
-        }
-        // The mock is unregistered BEFORE the monitor is re-enabled. The monitor's
-        // ping is an EMPTY query, and this mock answers any query with a canned
-        // resultset; PgSQL_Monitor's handle_async_check_cont() has no case for a ping
-        // that comes back with rows and asserts (PgSQL_Monitor.cpp:710), taking the
-        // process down. Leaving the mock in pgsql_servers while the monitor runs is
-        // therefore never safe, not even for the few statements this used to take.
-        std::stringstream ds;
-        ds << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << MOCK_HG;
-        pg_exec_ok(admin, ds.str());
-        pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-
-        pg_exec_ok(admin, std::string("DELETE FROM pgsql_users WHERE username='") + MOCK_USER + "'");
-        pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
-
-        if (!saved_monitor.empty()) pg_set_admin_var(admin, "pgsql-monitor_enabled", saved_monitor);
-        if (!saved_shun.empty())    pg_set_admin_var(admin, "pgsql-shun_on_failures", saved_shun);
-        if (!saved_conn_to.empty()) pg_set_admin_var(admin, "pgsql-connect_timeout_server_max", saved_conn_to);
-    };
-
     if (!pg_set_admin_var(admin, "pgsql-monitor_enabled", "false"))
         BAIL_OUT("cannot disable the monitor");
     if (!pg_set_admin_var(admin, "pgsql-shun_on_failures", "10000"))
@@ -424,32 +342,26 @@ int main(int, char**) {
     pg_set_admin_var(admin, "pgsql-connect_timeout_server_max", "5000");
 
     PgSQL_Mock_Backend mock;
-    if (!mock.start()) { restore(); BAIL_OUT("mock backend failed to listen"); }
+    if (!mock.start()) { BAIL_OUT("mock backend failed to listen"); }
 
     g_mock_ip = pgmb_local_ip_towards(cl.pgsql_host, cl.pgsql_port);
     if (g_mock_ip.empty()) {
-        mock.stop(); restore();
+        mock.stop();
         BAIL_OUT("could not discover this container's IP toward ProxySQL");
     }
     g_mock_port = mock.port();
     diag("mock backend listening on %s:%u (hostgroup %d)", g_mock_ip.c_str(), g_mock_port, MOCK_HG);
 
     {
-        std::stringstream d;
-        d << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << MOCK_HG;
-        pg_exec_ok(admin, d.str());
         std::stringstream ins;
         ins << "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) "
             << "VALUES (" << MOCK_HG << ",'" << g_mock_ip << "'," << g_mock_port
             << ",4,0,'invalid reply sequence mock')";
         if (!pg_exec_ok(admin, ins.str()) || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
-            mock.stop(); restore(); BAIL_OUT("could not register the mock backend");
+            mock.stop(); BAIL_OUT("could not register the mock backend");
         }
-        std::stringstream u;
-        u << "INSERT OR REPLACE INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('"
-          << MOCK_USER << "','" << MOCK_PASS << "',1," << MOCK_HG << ")";
-        if (!pg_exec_ok(admin, u.str()) || !pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME")) {
-            mock.stop(); restore(); BAIL_OUT("could not register the mock user");
+        if (!pg_store_user(admin, MOCK_USER, MOCK_PASS, MOCK_HG)) {
+            mock.stop(); BAIL_OUT("could not register the mock user");
         }
     }
     usleep(300000);
@@ -457,9 +369,10 @@ int main(int, char**) {
     // Fixture failure is fatal, not silent: if the pool reset does not take, the query
     // below never reaches the mock, yet the client still sees an error and the mock
     // hostgroup still holds no connections -- every Part 1 assertion would pass
-    // without the scripted reply ever being sent.
-    if (!resetMockPool(admin)) {
-        mock.stop(); restore();
+    // without the scripted reply ever being sent. A scenario served from a pooled
+    // connection would never run its script, so the hostgroup is drained first.
+    if (pg_pool_drain(admin, MOCK_HG) != 0) {
+        mock.stop();
         BAIL_OUT("could not reset the mock hostgroup's pool");
     }
     mock.set_script(scriptBareReadyForQuery());
@@ -470,7 +383,7 @@ int main(int, char**) {
 
     auto client = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, MOCK_PASS).dbname("postgres").sslmode("disable").connect_timeout(10));
     if (!client || PQstatus(client.get()) != CONNECTION_OK) {
-        mock.stop(); restore();
+        mock.stop();
         BAIL_OUT("could not connect the mock-hostgroup client to ProxySQL");
     }
 
@@ -505,10 +418,13 @@ int main(int, char**) {
     // backend connection would die of plain EOF and this assertion would pass for
     // that reason instead. Order is load-bearing, not cosmetic.
     if (broke.empty()) {
-        const int stranded = mockPoolConns(admin);
+        // Settle before judging: ProxySQL retries a failing backend several times, and
+        // teardown of the last attempt can still be in flight when the client's error
+        // surfaces. Poll toward zero for a bounded window and report the last value seen.
+        const long long stranded = pg_pool_wait(admin, MOCK_HG, "ConnUsed+ConnFree", 0, 10000, 100);
         ok(stranded == 0,
            "[4] the backend connection was destroyed, not pooled or reset, while its "
-           "socket was still open (found %d)",
+           "socket was still open (found %lld)",
            stranded);
     } else {
         ok(false, "[4] pool state not assertable -- ProxySQL is down");
@@ -594,6 +510,5 @@ int main(int, char**) {
     }
 
     mock.stop();
-    restore();
     return exit_status();
 }

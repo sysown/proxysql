@@ -29,8 +29,9 @@
  * text assertions are a secondary check; the ASAN fan-out is the primary
  * detector.
  *
- * Global variables changed by the test are restored on every exit path, and the
- * log files it created are removed.
+ * The log files the test created are removed on every exit path. The global
+ * variables it changes are not put back: the harness reloads the configuration
+ * before every test.
  */
 
 #include <dirent.h>
@@ -63,44 +64,9 @@ using std::string;
 
 CommandLine cl;
 
-static string sql_quote(const string& value) {
-	string out = "'";
-	for (char c : value) {
-		if (c == '\'') out += '\'';
-		out += c;
-	}
-	return out + "'";
-}
-
 // --------------------------------------------------------------------------
 // Global variable handling
 // --------------------------------------------------------------------------
-
-static const char* const MANAGED_VARIABLES[] = {
-	"pgsql-preserve_client_on_broken_backend_in_tx",
-	"pgsql-eventslog_filename",
-	"pgsql-eventslog_format",
-	"pgsql-eventslog_default_log",
-	"pgsql-eventslog_flush_timeout",
-};
-
-static bool read_variables(std::map<string, string>& values) {
-	PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)");
-	if (!admin) return false;
-	bool all_found = true;
-	for (const char* name : MANAGED_VARIABLES) {
-		string q = string("SELECT variable_value FROM global_variables WHERE variable_name=") + sql_quote(name);
-		PGresult* r = PQexec(admin.get(), q.c_str());
-		if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) {
-			values[name] = PQgetvalue(r, 0, 0);
-		} else {
-			diag("Unable to read global variable %s: %s", name, PQresultErrorMessage(r));
-			all_found = false;
-		}
-		PQclear(r);
-	}
-	return all_found;
-}
 
 // Writes the supplied variables and loads them to runtime. PgSQL worker threads
 // refresh their copies when they next wake from poll(), so a burst of short
@@ -111,8 +77,8 @@ static bool apply_variables(const std::map<string, string>& values) {
 	if (!admin) return false;
 	bool ok_all = true;
 	for (const auto& kv : values) {
-		string q = "UPDATE global_variables SET variable_value=" + sql_quote(kv.second)
-			+ " WHERE variable_name=" + sql_quote(kv.first);
+		string q = "UPDATE global_variables SET variable_value=" + sql_literal(kv.second)
+			+ " WHERE variable_name=" + sql_literal(kv.first);
 		ok_all = pg_exec_ok(admin.get(), q) && ok_all;
 	}
 	ok_all = pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME") && ok_all;
@@ -157,28 +123,25 @@ static std::vector<string> list_log_files(const string& datadir, const string& b
 	return files;
 }
 
-struct RestoreState {
-	std::map<string, string> original;
+// Removes the events log files of this run on every exit path.
+struct LogFilesCleanup {
 	string datadir;
 	string base_filename;
 
-	RestoreState() = default;
-	RestoreState(const RestoreState&) = delete;
-	RestoreState& operator=(const RestoreState&) = delete;
+	LogFilesCleanup() = default;
+	LogFilesCleanup(const LogFilesCleanup&) = delete;
+	LogFilesCleanup& operator=(const LogFilesCleanup&) = delete;
 
 	// Best-effort cleanup: nothing may escape a destructor.
-	~RestoreState() noexcept {
+	~LogFilesCleanup() noexcept {
 		try {
-			if (!original.empty() && !apply_variables(original)) {
-				diag("WARNING: failed to restore the original PgSQL global variables");
-			}
 			if (!datadir.empty() && !base_filename.empty()) {
 				for (const string& path : list_log_files(datadir, base_filename)) {
 					unlink(path.c_str());
 				}
 			}
 		} catch (...) {
-			diag("WARNING: exception while restoring the test environment");
+			diag("WARNING: exception while removing the events log files");
 		}
 	}
 };
@@ -372,17 +335,13 @@ int main() {
 	const string nonce = std::to_string((long)time(nullptr)) + "_" + std::to_string(getpid())
 		+ "_" + std::to_string(rd());
 
-	RestoreState restore;
-	if (!read_variables(restore.original)) {
-		restore.original.clear();
-		return EXIT_FAILURE;
-	}
-	restore.datadir = datadir;
-	restore.base_filename = "reg_test_6084_events_" + nonce + ".log";
+	LogFilesCleanup logs;
+	logs.datadir = datadir;
+	logs.base_filename = "reg_test_6084_events_" + nonce + ".log";
 
 	const std::map<string, string> test_values {
 		{ "pgsql-preserve_client_on_broken_backend_in_tx", "true" },
-		{ "pgsql-eventslog_filename", restore.base_filename },
+		{ "pgsql-eventslog_filename", logs.base_filename },
 		{ "pgsql-eventslog_format", "2" },
 		{ "pgsql-eventslog_default_log", "1" },
 		{ "pgsql-eventslog_flush_timeout", "0" },
@@ -398,8 +357,8 @@ int main() {
 
 	std::vector<json> events;
 	if (flush_logs()) {
-		std::vector<string> files = list_log_files(restore.datadir, restore.base_filename);
-		diag("Found %zu events log file(s) for base name %s", files.size(), restore.base_filename.c_str());
+		std::vector<string> files = list_log_files(logs.datadir, logs.base_filename);
+		diag("Found %zu events log file(s) for base name %s", files.size(), logs.base_filename.c_str());
 		events = read_events(files);
 		diag("Read %zu JSON events", events.size());
 	}

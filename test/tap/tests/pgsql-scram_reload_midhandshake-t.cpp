@@ -52,13 +52,6 @@
 
 CommandLine cl;
 
-static void setVerifier(PGconn* a, const char* user, const std::string& verifier) {
-	pg_exec_ok(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	pg_exec_ok(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
-	           + user + "','" + verifier + "',1,0)");
-	pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME");
-}
-
 int main(int, char**) {
 	plan(3);
 	if (cl.getEnv()) return exit_status();
@@ -75,7 +68,7 @@ int main(int, char**) {
 	diag("verifier A = %s", vA);
 	diag("verifier B = %s", vB);
 
-	setVerifier(admin.get(), USER, vA);
+	pg_store_user(admin.get(), USER, vA, 0);
 
 	// --- Drive a raw SCRAM handshake, pausing between server-first and client-final. ---
 	bool contract_held = false;   // assertion 2: (A) bound+in-sync OR (B) fail-closed; NOT a 3rd outcome
@@ -99,7 +92,7 @@ int main(int, char**) {
 		stage = STAGE_SERVER_FIRST;
 
 		// --- MUTATE runtime creds mid-handshake: rotate the stored verifier A -> B. ---
-		setVerifier(admin.get(), USER, vB);
+		pg_store_user(admin.get(), USER, vB, 0);
 		diag("rotated pgsql_users['%s'] to verifier B + LOAD PGSQL USERS TO RUNTIME (mid-handshake)", USER);
 
 		// --- Send client-final computed for the ORIGINAL verifier A. ---
@@ -189,9 +182,6 @@ int main(int, char**) {
 	ok(healthy_after,
 	   "after the mid-handshake episode ProxySQL is healthy: a fresh login with the current verifier B succeeds");
 
-	// --- restore ---
-	pg_exec_ok(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + USER + "'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	PQfreemem(vA);
 	PQfreemem(vB);
 	return exit_status();

@@ -13,14 +13,17 @@
  *   - NATIVE: on, so a group goes to the backend in batches;
  *   - NATIVE_UNBATCHED: on, but the client sets an untracked startup option, which keeps the
  *     session's first group one message at a time.
- * Pooled connections keep the mode they were opened in, so the pool is emptied after every switch,
+ * Pooled connections keep the mode they were opened in, so the pool is drained after every switch,
  * and each mode must land on a backend pid the previous mode did not use.
  *
  * Expected reply sequences were taken from PostgreSQL 17 directly
  * (docs/superpowers/specs/2026-10-26-pgsql-client-flush-design.md, section 2).
  * Flush probes read until the socket stays quiet; known positive protocol cycles wait for ReadyForQuery.
  * A closed socket fails the case.
- * Configuration is only loaded to runtime, never saved to disk.
+ * Configuration is only loaded to runtime, never saved to disk. A case that changes a setting the
+ * later cases depend on sets it back when it ends; nothing is put back at the end of the test (the
+ * harness reloads the configuration from disk before every test). Servers of scratch hostgroups are
+ * inserted once and never removed.
  */
 #include <chrono>
 #include <csignal>
@@ -53,37 +56,16 @@ static const char* mode_name(Mode m) {
 	}
 }
 
-// Empties the pool: pooled connections keep the protocol they were opened with, so after a mode
-// switch they must go, or the next mode quietly reuses them.
-static void reset_pool(PGconn* admin) {
-	const std::string hg = std::to_string(HG);
-	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-		|| !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-		BAIL_OUT("could not take hostgroup %s down", hg.c_str());
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-	std::string n;
-	while (std::chrono::steady_clock::now() < deadline) {
-		n = pg_scalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
-		if (!n.empty() && atoi(n.c_str()) == 0) break;
-		usleep(100000);
-	}
-	// A connection left in the pool keeps the previous mode, and the cases that count on an empty
-	// pool would run on it.
-	if (n.empty() || atoi(n.c_str()) != 0)
-		BAIL_OUT("hostgroup %s pool did not empty in 10s (%s connections left)", hg.c_str(), n.c_str());
-	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-		|| !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
-	usleep(200000);
-}
-
 static bool set_mode(PGconn* admin, Mode m) {
 	const std::string want = (m == Mode::LIBPQ) ? "false" : "true";
 	if (!pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", want))
 		return false;
-	const std::string got = pg_scalar(admin, "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-use_native_backend_protocol'");
-	reset_pool(admin);
+	const std::string got = pg_runtime_global_var(admin, "pgsql-use_native_backend_protocol");
+	// Pooled connections keep the protocol they were opened with, so after a mode switch they must go,
+	// or the next mode quietly reuses them. A connection left in the pool keeps the previous mode, and
+	// the cases that count on an empty pool would run on it.
+	const long long left = pg_pool_drain(admin, HG);
+	if (left != 0) BAIL_OUT("hostgroup %d pool did not drain (%lld connections left, -1 = admin error)", HG, left);
 	return got == want;
 }
 
@@ -478,8 +460,7 @@ static void case_row12(Mode m, bool) {
 // The connection holding a Flush-ended group stays with it, also when connection_delay_multiplex_ms
 // would otherwise hand an idle connection back to the pool after the delay.
 static void case_pin_delay_multiplex(Mode m, bool) {
-	const std::string before = pg_scalar(g_admin, "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-connection_delay_multiplex_ms'");
+	const std::string before = pg_runtime_global_var(g_admin, "pgsql-connection_delay_multiplex_ms");
 	pg_set_admin_var(g_admin, "pgsql-connection_delay_multiplex_ms", "100");
 	auto c = client(m);
 	const std::string tag = tag_for("pin", m, false);
@@ -553,10 +534,10 @@ static void case_mode_flip_mid_group(Mode m, bool) {
 	check(run(*c, [&] { c->prepareStatement("", uniq() + "INSERT INTO flush_t VALUES ('" + tag + "', 1)", false);
 			c->bindStatement("", "", {}, {}, false); c->executePortal("", 0, false); c->sendFlush(); }),
 		"1 2 C(INSERT 0 1)", "mode flip: P B E(INSERT) H on libpq", m, false);
-	pg_set_admin_var(g_admin, "pgsql-use_native_backend_protocol", "true");
+	pg_set_native_mode(g_admin, true);
 	check(run_until_ready(*c, [&] { c->sendSync(); }), "Z(I)", "mode flip: S after native mode was switched on", m, false);
 	ok(rows(tag) == 1, "mode flip [libpq]: the group finished on its own connection (rows=%ld)", rows(tag));
-	pg_set_admin_var(g_admin, "pgsql-use_native_backend_protocol", "false");
+	pg_set_native_mode(g_admin, false);
 }
 
 // Review focus: a long cursor, one row per Execute + Flush (native only).
@@ -707,15 +688,16 @@ static void case_row7_rules(Mode m, bool txn) {
 // Row 8: no connection for the group's first message. The error at once, one ReadyForQuery at the
 // Sync, and the next query is clean. The unbatched client's startup option would lock the session on
 // the dead hostgroup, so that mode uses a plain client: the path under test runs before any batching.
+// Each mode gets its own dead hostgroup (9108, 9109, 9110), so each failure meets a fresh, unshunned
+// server: the rows are inserted once and never removed.
 static void case_row8_connect(Mode m, bool) {
-	const std::string timeout_before = pg_scalar(g_admin, "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-connect_timeout_server_max'");
-	pg_exec_ok(g_admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=9108");
-	pg_exec_ok(g_admin, "INSERT INTO pgsql_servers (hostgroup_id, hostname, port) VALUES (9108, '127.0.0.1', 1)");
+	const std::string dead_hg = std::to_string(9108 + (int)m);
+	const std::string timeout_before = pg_runtime_global_var(g_admin, "pgsql-connect_timeout_server_max");
+	pg_exec_ok(g_admin, "INSERT INTO pgsql_servers (hostgroup_id, hostname, port) VALUES (" + dead_hg + ", '127.0.0.1', 1)");
 	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	pg_exec_ok(g_admin, "DELETE FROM pgsql_query_rules WHERE rule_id=9108");
 	pg_exec_ok(g_admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) "
-		"VALUES (9108, 1, 'flush_dead_hg', 9108, 1)");
+		"VALUES (9108, 1, 'flush_dead_hg', " + dead_hg + ", 1)");
 	pg_exec_ok(g_admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	pg_set_admin_var(g_admin, "pgsql-connect_timeout_server_max", "1500");
 	auto c = client(m == Mode::NATIVE_UNBATCHED ? Mode::NATIVE : m);
@@ -727,8 +709,6 @@ static void case_row8_connect(Mode m, bool) {
 	check(run(*c, [&] { c->sendQuery("SELECT 1"); }), "T D C(SELECT 1) Z(I)", "row 8: the next query", m, false);
 	pg_exec_ok(g_admin, "DELETE FROM pgsql_query_rules WHERE rule_id=9108");
 	pg_exec_ok(g_admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-	pg_exec_ok(g_admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=9108");
-	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	pg_set_admin_var(g_admin, "pgsql-connect_timeout_server_max", timeout_before.empty() ? "10000" : timeout_before);
 }
 
@@ -791,7 +771,7 @@ static void case_release_pool_pressure(Mode mode, bool) {
 		std::to_string(HG) + " LIMIT 1");
 	pg_exec_ok(g_admin, "UPDATE pgsql_servers SET max_connections=1 WHERE hostgroup_id=" + std::to_string(HG));
 	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	reset_pool(g_admin);
+	if (pg_pool_drain(g_admin, HG) != 0) BAIL_OUT("hostgroup %d pool did not drain", HG);
 	{
 		auto a = client(m);
 		auto b = client(m);
@@ -809,7 +789,7 @@ static void case_release_pool_pressure(Mode mode, bool) {
 	pg_exec_ok(g_admin, "UPDATE pgsql_servers SET max_connections=" + (max_before.empty() ? std::string("1000") : max_before) +
 		" WHERE hostgroup_id=" + std::to_string(HG));
 	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	reset_pool(g_admin);
+	if (pg_pool_drain(g_admin, HG) != 0) BAIL_OUT("hostgroup %d pool did not drain", HG);
 }
 
 // A released part gives its connection back: another client can take it and keep it in a transaction,
@@ -817,7 +797,7 @@ static void case_release_pool_pressure(Mode mode, bool) {
 // client takes exactly the released one. Plain native clients here, as for pool pressure.
 static void case_release_other_conn(Mode mode, bool) {
 	const Mode m = (mode == Mode::NATIVE_UNBATCHED) ? Mode::NATIVE : mode;
-	reset_pool(g_admin);
+	if (pg_pool_drain(g_admin, HG) != 0) BAIL_OUT("hostgroup %d pool did not drain", HG);
 	auto a = client(m);
 	auto b = client(m);
 	check(run(*a, [&] { a->prepareStatement("", uniq() + "SELECT 1", false); a->describeStatement("", false); a->sendFlush(); }),
@@ -834,10 +814,9 @@ static void case_release_other_conn(Mode mode, bool) {
 // the next part runs on another one.
 static void case_release_delayed(Mode mode, bool) {
 	const Mode m = (mode == Mode::NATIVE_UNBATCHED) ? Mode::NATIVE : mode;
-	const std::string before = pg_scalar(g_admin, "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-connection_delay_multiplex_ms'");
+	const std::string before = pg_runtime_global_var(g_admin, "pgsql-connection_delay_multiplex_ms");
 	pg_set_admin_var(g_admin, "pgsql-connection_delay_multiplex_ms", "3000");
-	reset_pool(g_admin);
+	if (pg_pool_drain(g_admin, HG) != 0) BAIL_OUT("hostgroup %d pool did not drain", HG);
 	{
 		auto a = client(m);
 		auto b = client(m);
@@ -856,13 +835,15 @@ static void case_release_delayed(Mode mode, bool) {
 }
 
 // The same while A keeps a connection in another hostgroup: a temporary table disables multiplexing on
-// its hostgroup-0 connection, and a rule runs the group in hostgroup 9177.
+// its hostgroup-0 connection, and a rule runs the group in hostgroup 9177. The 9177 row is inserted
+// by the first mode and kept; its pool is drained so this mode does not reuse the previous mode's
+// connection.
 static void case_release_other_hostgroup(Mode mode, bool) {
 	const Mode m = (mode == Mode::NATIVE_UNBATCHED) ? Mode::NATIVE : mode;
-	pg_exec_ok(g_admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=9177");
-	pg_exec_ok(g_admin, "INSERT INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT 9177, hostname, port, use_ssl "
+	pg_exec_ok(g_admin, "INSERT OR IGNORE INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT 9177, hostname, port, use_ssl "
 		"FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG) + " LIMIT 1");
 	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_pool_drain(g_admin, 9177);
 	pg_exec_ok(g_admin, "DELETE FROM pgsql_query_rules WHERE rule_id=9177");
 	pg_exec_ok(g_admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES "
 		"(9177, 1, 'flush_other_hg', 9177, 1)");
@@ -882,8 +863,6 @@ static void case_release_other_hostgroup(Mode mode, bool) {
 	}
 	pg_exec_ok(g_admin, "DELETE FROM pgsql_query_rules WHERE rule_id=9177");
 	pg_exec_ok(g_admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-	pg_exec_ok(g_admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=9177");
-	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
 // A part that only parses or describes is still held when the group already holds something.
@@ -1050,8 +1029,7 @@ static void case_disconnect_mid_segment(Mode mode, bool) {
 // A group that holds nothing on a backend does not. The limit is checked once per pgsql-poll_timeout
 // (5 s by default), so the client is gone at most that long after the 2 s limit.
 static void case_row14_idle(Mode m, bool) {
-	const std::string before = pg_scalar(g_admin, "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-max_transaction_idle_time'");
+	const std::string before = pg_runtime_global_var(g_admin, "pgsql-max_transaction_idle_time");
 	pg_set_admin_var(g_admin, "pgsql-max_transaction_idle_time", "2000");
 	const std::string tag = tag_for("idle", m, false);
 	{
@@ -1075,17 +1053,13 @@ static void case_row14_idle(Mode m, bool) {
 	pg_set_admin_var(g_admin, "pgsql-max_transaction_idle_time", before.empty() ? "14400000" : before);
 }
 
-static long long global_stat(const char* name) {
-	return pg_scalar_ll(g_admin, std::string("SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='") + name + "'", 0);
-}
-
 // Row 15: a group with a Flush in it is neither answered from nor stored in the extended query cache
 // (a v3.1 feature). A session with an untracked startup option is never cached, so the unbatched mode
 // uses a plain native client here.
 static void case_row15_cache(Mode mode, bool) {
 	const Mode m = (mode == Mode::NATIVE_UNBATCHED) ? Mode::NATIVE : mode;
 	int major = 0, minor = 0;
-	sscanf(pg_scalar(g_admin, "SELECT variable_value FROM global_variables WHERE variable_name='admin-version'").c_str(), "%d.%d", &major, &minor);
+	sscanf(pg_global_var(g_admin, "admin-version").c_str(), "%d.%d", &major, &minor);
 	if (major < 3 || (major == 3 && minor < 1)) {
 		skip(6, "row 15: no extended query cache before v3.1");
 		return;
@@ -1096,16 +1070,16 @@ static void case_row15_cache(Mode mode, bool) {
 	pg_exec_ok(g_admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	auto c = client(m);
 	run(*c, [&] { c->prepareStatement("flush_cs", sql, false); c->sendSync(); });
-	const long long get0 = global_stat("Query_Cache_count_GET"), set0 = global_stat("Query_Cache_count_SET");
+	const long long get0 = pg_stat_global(g_admin, "Query_Cache_count_GET", 0), set0 = pg_stat_global(g_admin, "Query_Cache_count_SET", 0);
 	for (int i = 0; i < 2; i++) {
 		run(*c, [&] { c->bindStatement("flush_cs", "", { { std::string("v"), 0 } }, {}, false); c->executePortal("", 0, false); c->sendFlush(); });
 		run(*c, [&] { c->sendSync(); });
 	}
-	const long long get1 = global_stat("Query_Cache_count_GET"), set1 = global_stat("Query_Cache_count_SET");
+	const long long get1 = pg_stat_global(g_admin, "Query_Cache_count_GET", 0), set1 = pg_stat_global(g_admin, "Query_Cache_count_SET", 0);
 	ok(get1 == get0 && set1 == set0, "row 15 [%s]: B E H, then S, twice: cache not read or written (GET %lld->%lld, SET %lld->%lld)",
 		mode_name(m), get0, get1, set0, set1);
 	run(*c, [&] { c->bindStatement("flush_cs", "", { { std::string("v"), 0 } }, {}, false); c->executePortal("", 0, false); c->sendSync(); });
-	const long long set2 = global_stat("Query_Cache_count_SET");
+	const long long set2 = pg_stat_global(g_admin, "Query_Cache_count_SET", 0);
 	ok(set2 > set1, "row 15 [%s]: control, B E S stores the result (SET %lld->%lld)", mode_name(m), set1, set2);
 	// A group a simple Query ends instead of a Sync must not keep the next group out of the cache: after a
 	// client Flush with work held, then with nothing held, after a Query sent right behind the extended
@@ -1131,9 +1105,9 @@ static void case_row15_cache(Mode mode, bool) {
 		} else {
 			q = run(*c, [&] { c->sendQuery("SELECT 1"); });
 		}
-		const long long get3 = global_stat("Query_Cache_count_GET"), hit3 = global_stat("Query_Cache_count_GET_OK");
+		const long long get3 = pg_stat_global(g_admin, "Query_Cache_count_GET", 0), hit3 = pg_stat_global(g_admin, "Query_Cache_count_GET_OK", 0);
 		run(*c, [&] { c->bindStatement("flush_cs", "", { { std::string("v"), 0 } }, {}, false); c->executePortal("", 0, false); c->sendSync(); });
-		const long long get4 = global_stat("Query_Cache_count_GET"), hit4 = global_stat("Query_Cache_count_GET_OK");
+		const long long get4 = pg_stat_global(g_admin, "Query_Cache_count_GET", 0), hit4 = pg_stat_global(g_admin, "Query_Cache_count_GET_OK", 0);
 		ok(q == want && get4 == get3 + 1 && (s == 3 || hit4 == hit3 + 1),
 			"row 15 [%s]: %s, then B E S %s (Q '%s', GET %lld->%lld, GET_OK %lld->%lld)", mode_name(m), SHAPES[s],
 			s == 3 ? "looks in the cache" : "is answered from the cache", q.c_str(), get3, get4, hit3, hit4);
@@ -1252,8 +1226,7 @@ static void case_row11_var(Mode m, bool) {
 // ever considered. Retries are switched on, or none would happen either way. The reply is read until
 // 8 s of quiet, longer than a retried 5 s sleep, so a retry's success cannot be missed.
 static void case_retry_refused(Mode m, bool) {
-	const std::string retries_before = pg_scalar(g_admin, "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-query_retries_on_failure'");
+	const std::string retries_before = pg_runtime_global_var(g_admin, "pgsql-query_retries_on_failure");
 	pg_set_admin_var(g_admin, "pgsql-query_retries_on_failure", "1");
 	auto c = client(m);
 	const std::string tag = tag_for("retry", m, false);
@@ -1290,8 +1263,7 @@ static std::unique_ptr<PgConnection> poison_client(Mode m) {
 	return client(m == Mode::NATIVE_UNBATCHED ? Mode::NATIVE : m);
 }
 static void poison(PgConnection& c, Mode m) {
-	const std::string before = pg_scalar(g_admin, "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-preserve_client_on_broken_backend_in_tx'");
+	const std::string before = pg_runtime_global_var(g_admin, "pgsql-preserve_client_on_broken_backend_in_tx");
 	pg_set_admin_var(g_admin, "pgsql-preserve_client_on_broken_backend_in_tx", "true");
 	const std::string mk = uniq();
 	run(c, [&] { c.sendQuery("BEGIN"); });
@@ -1427,12 +1399,13 @@ static void case_group_tracked_set(Mode m, bool) {
 // another hostgroup. It belongs to the group's transaction, so it runs on the held connection and the
 // rule's hostgroup does not apply. It used to be dropped, the INSERT committed by ProxySQL's own Sync;
 // in a session already locked (the unbatched client's startup option locks it) it was refused, the
-// INSERT rolled back.
+// INSERT rolled back. The 9164 row is inserted by the first mode and kept; its pool is drained so this
+// mode does not reuse the previous mode's connection.
 static void case_group_lock_route(Mode m, bool) {
-	pg_exec_ok(g_admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=9164");
-	pg_exec_ok(g_admin, "INSERT INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT 9164, hostname, port, use_ssl "
+	pg_exec_ok(g_admin, "INSERT OR IGNORE INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT 9164, hostname, port, use_ssl "
 		"FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG) + " LIMIT 1");
 	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_pool_drain(g_admin, 9164);
 	pg_exec_ok(g_admin, "DELETE FROM pgsql_query_rules WHERE rule_id=9164");
 	pg_exec_ok(g_admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES "
 		"(9164, 1, 'flush_lock_route', 9164, 1)");
@@ -1445,8 +1418,6 @@ static void case_group_lock_route(Mode m, bool) {
 	ok(rows(tag) == 1, "group lock route [%s]: the INSERT is committed with the Query (rows=%ld)", mode_name(m), rows(tag));
 	pg_exec_ok(g_admin, "DELETE FROM pgsql_query_rules WHERE rule_id=9164");
 	pg_exec_ok(g_admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-	pg_exec_ok(g_admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=9164");
-	pg_exec_ok(g_admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
 // COPY FROM STDIN as the Query. Then, inside BEGIN, a statement ProxySQL answers itself must still
@@ -1587,8 +1558,9 @@ int main(int, char**) {
 
 	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
-	const std::string native_before = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-use_native_backend_protocol'");
+	// The pool is drained after every mode switch and by several cases; idle connections are closed by
+	// the idle pass, which runs every ping interval (10 s by default).
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
 	auto be = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no direct backend connection");
@@ -1623,7 +1595,5 @@ int main(int, char**) {
 	}
 
 	pg_exec_ok(g_be, "DROP TABLE IF EXISTS flush_t");
-	pg_exec_ok(admin.get(), "SET pgsql-use_native_backend_protocol='" + (native_before.empty() ? std::string("false") : native_before) + "'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	return exit_status();
 }

@@ -17,10 +17,10 @@
  *   * Post-recovery, both PQexecParams and PQprepare+PQexecPrepared execute
  *     cleanly and return rows.
  *
- * Flake-resistance and admin-var hygiene match the sibling test: poll
- * pg_stat_activity for the marker backend (no fixed 500ms sleep), surface
- * kill-delivery failures as clear diag, restore the admin variable on scope
- * exit via RAII.
+ * Flake-resistance matches the sibling test: poll pg_stat_activity for the
+ * marker backend (no fixed 500ms sleep), surface kill-delivery failures as
+ * clear diag. The admin variable is not put back: the harness reloads the
+ * configuration before every test.
  */
 
 #include <unistd.h>
@@ -46,14 +46,8 @@ static bool set_admin_bool(const char* var, bool value) {
 	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"),
 	                                    "ProxySQL admin (PgSQL protocol)").release();
 	if (!admin) return false;
-	// Admin stores PgSQL admin vars with the 'pgsql-' prefix in
-	// variable_name. Without the prefix, UPDATE affects 0 rows silently.
-	char q[256];
-	snprintf(q, sizeof(q),
-	         "UPDATE global_variables SET variable_value='%s' WHERE variable_name='pgsql-%s'",
-	         value ? "true" : "false", var);
-	bool ok1 = pg_exec_expect(admin, q, PGRES_COMMAND_OK);
-	bool ok2 = pg_exec_expect(admin, "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK);
+	// Admin stores PgSQL admin vars with the 'pgsql-' prefix in variable_name.
+	const bool set_ok = pg_set_admin_var(admin, std::string("pgsql-") + var, value ? "true" : "false");
 	PQfinish(admin);
 	// Warm all PgSQL workers so the __thread admin-var refresh has definitely
 	// landed everywhere before the caller proceeds. See the detailed comment
@@ -67,30 +61,7 @@ static bool set_admin_bool(const char* var, bool value) {
 		PQfinish(warm);
 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
 	}
-	return ok1 && ok2;
-}
-
-struct RestorePreserveClientAdminVar {
-	~RestorePreserveClientAdminVar() {
-		set_admin_bool("preserve_client_on_broken_backend_in_tx", true);
-	}
-};
-
-static long long read_admin_counter(const char* var_name) {
-	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"),
-	                                    "ProxySQL admin (PgSQL protocol)").release();
-	if (!admin) return -1;
-	std::string q = "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name = '";
-	q += var_name;
-	q += "'";
-	PGresult* r = PQexec(admin, q.c_str());
-	long long v = -1;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) {
-		v = atoll(PQgetvalue(r, 0, 0));
-	}
-	PQclear(r);
-	PQfinish(admin);
-	return v;
+	return set_ok;
 }
 
 static int poll_for_marked_backend_pid(const char* marker, int timeout_ms) {
@@ -201,7 +172,9 @@ int main(int /*argc*/, char** /*argv*/) {
 		return EXIT_FAILURE;
 	}
 
-	RestorePreserveClientAdminVar admin_guard;
+	// Reads stats_pgsql_global; a missing admin connection reads every counter as -1.
+	PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"),
+	                                     "ProxySQL admin (PgSQL protocol)");
 
 	ok(set_admin_bool("preserve_client_on_broken_backend_in_tx", true),
 	   "Set pgsql-preserve_client_on_broken_backend_in_tx=true");
@@ -217,7 +190,7 @@ int main(int /*argc*/, char** /*argv*/) {
 	   "BEGIN (simple query) succeeded (%s)", PQresStatus(PQresultStatus(r)));
 	PQclear(r);
 
-	long long c_rej_before = read_admin_counter("pgsql_tx_poisoned_rejected_statements_total");
+	long long c_rej_before = pg_stat_global(admin.get(), "pgsql_tx_poisoned_rejected_statements_total", -1);
 
 	KillResult kr = poison_via_kill(cli);
 	if (!kr.kill_delivered) {
@@ -259,7 +232,7 @@ int main(int /*argc*/, char** /*argv*/) {
 	PQclear(r);
 
 	// EXACT counter delta: one increment per logical ext-query call.
-	long long c_rej_mid = read_admin_counter("pgsql_tx_poisoned_rejected_statements_total");
+	long long c_rej_mid = pg_stat_global(admin.get(), "pgsql_tx_poisoned_rejected_statements_total", -1);
 	diag("counters: rejected %lld -> %lld (expecting EXACTLY +3 for 3 ext-query calls)",
 	     c_rej_before, c_rej_mid);
 	ok(c_rej_mid == c_rej_before + 3,

@@ -79,15 +79,6 @@ static const int   MOCK_HG   = 48;
 static const char* MOCK_USER = "retryboundary";
 static const char* MOCK_PASS = "retryboundary";
 
-// Single-quote a literal for SQL. The role name comes from the harness, so this is
-// about a clear failure rather than an attack: an unescaped apostrophe would fail as
-// a syntax error two helpers away from the cause.
-static std::string sqlQuote(const char* s) {
-    std::string out = "'";
-    for (const char* p = s; p && *p; p++) { if (*p == '\'') out += '\''; out += *p; }
-    return out + "'";
-}
-
 // A query with a deadline. The failure this test guards is a client left waiting on
 // a connection that will never answer, and a plain blocking query would sit there
 // until the harness killed the test rather than reporting it.
@@ -130,15 +121,10 @@ static int lockedOnHostgroup(PGconn* c) {
 // connection as a different role, so it can never match itself.
 static int killProxiedBackends(PGconn* backend) {
     const std::string q = "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
-                          " WHERE usename = " + sqlQuote(cl.pgsql_username) + ") x";
+                          " WHERE usename = " + sql_literal(cl.pgsql_username) + ") x";
     const std::string n = pg_scalar(backend, q);
     return n.empty() ? -1 : atoi(n.c_str());
 }
-
-// The pool drains asynchronously: a LOAD that drops connections, and a killed
-// backend, both land some milliseconds after the statement returns. Sampling once
-// reads whatever the worker threads happen not to have finished yet.
-static int poolFreeWithin(PGconn* admin, int hg, int want, int seconds);
 
 // Kill ONLY the backend serving the session that just ran `marker`. Killing every
 // session of the role leaves other dead connections pooled, and the retry then lands
@@ -147,7 +133,7 @@ static int poolFreeWithin(PGconn* admin, int hg, int want, int seconds);
 static int killBackendRunningMarker(PGconn* backend, const std::string& marker) {
     const std::string q =
         "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
-        " WHERE usename = " + sqlQuote(cl.pgsql_username) +
+        " WHERE usename = " + sql_literal(cl.pgsql_username) +
         " AND query LIKE '%" + marker + "%' AND query NOT LIKE '%pg_stat_activity%') x";
     const std::string n = pg_scalar(backend, q);
     return n.empty() ? -1 : atoi(n.c_str());
@@ -159,86 +145,28 @@ static int proxiedSessionsWithin(PGconn* backend, int want, int seconds) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     int last = -1;
     while (true) {
-        const std::string n = pg_scalar(backend, "SELECT count(*) FROM pg_stat_activity WHERE usename = " + sqlQuote(cl.pgsql_username));
+        const std::string n = pg_scalar(backend, "SELECT count(*) FROM pg_stat_activity WHERE usename = " + sql_literal(cl.pgsql_username));
         last = n.empty() ? -1 : atoi(n.c_str());
         if (last == want || std::chrono::steady_clock::now() >= deadline) return last;
         usleep(100000);
     }
 }
 
-// ProxySQL's count of backend connections that are up. A gauge, so once every
-// connection this test made is gone it has to read what it read before.
-static long connectedGauge(PGconn* admin) {
-    const std::string n = pg_scalar(admin, "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='Server_Connections_connected'");
-    return n.empty() ? -1 : atol(n.c_str());
-}
-
-// A destroyed connection subtracts itself a moment after it leaves the pool, so read
-// until the number settles rather than once.
+// ProxySQL's count of backend connections that are up (Server_Connections_connected, -1 if
+// it cannot be read). A gauge, so once every connection this test made is gone it has to read
+// what it read before. A destroyed connection subtracts itself a moment after it leaves the
+// pool, so read until the number settles rather than once.
 static long connectedGaugeWithin(PGconn* admin, long want, int seconds) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     long last = -1;
     while (true) {
-        last = connectedGauge(admin);
+        last = pg_stat_global(admin, "Server_Connections_connected", -1);
         if (last == want || std::chrono::steady_clock::now() >= deadline) return last;
         usleep(100000);
     }
-}
-
-static int poolFree(PGconn* admin, int hg) {
-    const std::string n = pg_scalar(admin, "SELECT ConnFree FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
-    return n.empty() ? -1 : atoi(n.c_str());
-}
-
-static int poolFreeWithin(PGconn* admin, int hg, int want, int seconds) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-    int last = -1;
-    while (true) {
-        last = poolFree(admin, hg);
-        if (last == want || std::chrono::steady_clock::now() >= deadline) return last;
-        usleep(100000);
-    }
-}
-
-// Emptying the pool needs the server taken OFFLINE_HARD and put back: deleting and
-// re-inserting identical rows leaves every pooled connection in place (measured), so
-// a test that relied on that would run against whatever the previous test left behind.
-static bool flushPool(PGconn* admin) {
-    // Put back the status the row actually had. Assuming ONLINE would quietly promote
-    // a server the harness left in another state, and the next test would inherit it.
-    std::string prev = pg_scalar(admin, "SELECT status FROM pgsql_servers WHERE hostgroup_id=0 LIMIT 1");
-    if (prev.empty()) prev = "ONLINE";
-    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=0")) return false;
-    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-    const int emptied = poolFreeWithin(admin, 0, 0, 10);
-    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='" + prev + "' WHERE hostgroup_id=0")) return false;
-    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-    return emptied == 0;
 }
 
 // ------------------------------------------------------------------ phase 2
-
-static int mockPoolConns(PGconn* admin) {
-    const std::string n = pg_scalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup="
-        + std::to_string(MOCK_HG));
-    return n.empty() ? -1 : atoi(n.c_str());
-}
-
-// Each case must start from a fresh backend connection. A connection left over
-// from the previous case fails first and spends the single retry budget, and the
-// case under test then reports "no retry" for a reason that has nothing to do with
-// the code -- so wait for the drain rather than sleeping a guess.
-static bool resetMockPool(PGconn* admin) {
-    const std::string hg = std::to_string(MOCK_HG);
-    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-        || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (mockPoolConns(admin) != 0 && std::chrono::steady_clock::now() < deadline) usleep(100000);
-    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-        || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-    usleep(200000);
-    return true;
-}
 
 // Run statements through ProxySQL as the mock's user. Reports whether every one
 // succeeded; the client error, if any, comes back in `err`.
@@ -294,9 +222,9 @@ int main(int, char**) {
     // only a client picking them up would notice. Start from an empty pool so the
     // probe below can only be served by the connection this test kills.
     killProxiedBackends(backend.get());
-    const bool flushed = flushPool(admin.get());
-    ok(flushed, "hostgroup 0 starts with no pooled connection (ConnFree=%d)", poolFree(admin.get(), 0));
-    const long gauge_baseline = connectedGauge(admin.get());
+    const bool flushed = pg_pool_drain(admin.get(), 0) == 0;
+    ok(flushed, "hostgroup 0 starts with no pooled connection (ConnFree=%lld)", pg_pool_sum(admin.get(), 0, "ConnFree"));
+    const long gauge_baseline = pg_stat_global(admin.get(), "Server_Connections_connected", -1);
 
     // ---- the connection that will be killed while ProxySQL holds it ----
     {
@@ -305,7 +233,9 @@ int main(int, char**) {
         const std::string got = pg_scalar(victim.get(), "SELECT '" + std::string(VICTIM_MARKER) + "'");
         ok(got == VICTIM_MARKER, "a first session ran a query over a backend connection (got '%s')", got.c_str());
     }
-    const int free_after_victim = poolFreeWithin(admin.get(), 0, 1, 10);
+    // The pool fills asynchronously: sampling once reads whatever the worker threads happen not
+    // to have finished yet.
+    const int free_after_victim = pg_pool_wait(admin.get(), 0, "ConnFree", 1, 10000);
     ok(free_after_victim == 1, "the first session left exactly one connection in the pool (ConnFree=%d)", free_after_victim);
 
     const int killed = killProxiedBackends(backend.get());
@@ -406,7 +336,7 @@ int main(int, char**) {
     // healthy when destroyed, which a killed one never is. This flush doubles as
     // phase 1's cleanup; phases 2 and 3 set up their own.
     killProxiedBackends(backend.get());
-    const bool reflushed = flushPool(admin.get());
+    const bool reflushed = pg_pool_drain(admin.get(), 0) == 0;
     const long gauge_end = connectedGaugeWithin(admin.get(), gauge_baseline, 10);
     // gauge_baseline >= 0 is not decoration: both reads return -1 if the admin query
     // fails, and -1 == -1 would pass this without ever having read the counter.
@@ -440,13 +370,10 @@ int main(int, char**) {
     {
         const std::string hg = std::to_string(MOCK_HG);
         const bool registered =
-            pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg)
-            && pg_exec_ok(admin.get(), "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
+            pg_exec_ok(admin.get(), "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
                 + hg + ",'" + myip + "'," + std::to_string(mock.port()) + ",4,0,'retry boundary mock')")
             && pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME")
-            && pg_exec_ok(admin.get(), "INSERT OR REPLACE INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('"
-                + std::string(MOCK_USER) + "','" + MOCK_PASS + "',1," + hg + ")")
-            && pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+            && pg_store_user(admin.get(), MOCK_USER, MOCK_PASS, MOCK_HG);
         if (!registered) BAIL_OUT("could not register the mock backend and its user");
     }
     usleep(300000);
@@ -458,7 +385,11 @@ int main(int, char**) {
         script.push_back(step_expect_query());
         script.push_back(step_send(pgmb_simple_result("c", "served", 1)));
         mock.set_script(script);
-        resetMockPool(admin.get());
+        // Each case must start from a fresh backend connection. A connection left over
+        // from the previous case fails first and spends the single retry budget, and the
+        // case under test then reports "no retry" for a reason that has nothing to do
+        // with the code.
+        pg_pool_drain(admin.get(), MOCK_HG);
         mock.reset_stats();
 
         std::string err;
@@ -477,7 +408,7 @@ int main(int, char**) {
         script.push_back(step_expect_query());
         script.push_back(step_send(goingAway('I')));
         mock.set_script(script);
-        resetMockPool(admin.get());
+        pg_pool_drain(admin.get(), MOCK_HG);
         mock.reset_stats();
 
         std::string err;
@@ -503,7 +434,7 @@ int main(int, char**) {
         script.push_back(step_expect_query());
         script.push_back(step_send(goingAway('E')));
         mock.set_script(script);
-        resetMockPool(admin.get());
+        pg_pool_drain(admin.get(), MOCK_HG);
         mock.reset_stats();
 
         std::string err;
@@ -515,12 +446,6 @@ int main(int, char**) {
     ok(c2_conns == 1, "shutdown announced in a transaction: the statement was NOT replayed on another connection (connections=%d, expected 1)", c2_conns);
     ok(c2_client_saw_error, "shutdown announced in a transaction: the error reached the client instead of being replayed away");
 
-    // Take the mock's rows back out so anything sharing this container is not left
-    // pointing at a listener that is about to stop.
-    pg_exec_ok(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG));
-    pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
-    pg_exec_ok(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + MOCK_USER + "'");
-    pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
     mock.stop();
 
     // ======================================================================
@@ -545,10 +470,10 @@ int main(int, char**) {
     if (!pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", "true"))
         BAIL_OUT("cannot enable the native backend protocol");
     killProxiedBackends(backend.get());
-    flushPool(admin.get());
-    const long native_gauge_baseline = connectedGauge(admin.get());
-    const std::string native_flag = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-    const int native_pool = poolFreeWithin(admin.get(), 0, 0, 10);
+    pg_pool_drain(admin.get(), 0);
+    const long native_gauge_baseline = pg_stat_global(admin.get(), "Server_Connections_connected", -1);
+    const std::string native_flag = pg_runtime_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    const int native_pool = pg_pool_wait(admin.get(), 0, "ConnFree", 0, 10000);
     const int native_sessions = proxiedSessionsWithin(backend.get(), 0, 10);
     ok(native_flag == "true" && native_pool == 0 && native_sessions == 0,
        "native mode is on and nothing is left to reuse, so every connection below is native "
@@ -570,7 +495,7 @@ int main(int, char**) {
         if (victim && PQstatus(victim.get()) == CONNECTION_OK)
             pg_scalar(victim.get(), "SELECT '" + std::string(VICTIM_MARKER) + "'");
     }
-    poolFreeWithin(admin.get(), 0, 1, 10);
+    pg_pool_wait(admin.get(), 0, "ConnFree", 1, 10000);
     killProxiedBackends(backend.get());
     proxiedSessionsWithin(backend.get(), 0, 10);
     {
@@ -618,7 +543,7 @@ int main(int, char**) {
     // Native subtracts from the gauge in native_teardown() rather than in the
     // destructor, and nothing asserted that until here. Same shape as phase 1.
     killProxiedBackends(backend.get());
-    const bool native_reflushed = flushPool(admin.get());
+    const bool native_reflushed = pg_pool_drain(admin.get(), 0) == 0;
     const long native_gauge_end = connectedGaugeWithin(admin.get(), native_gauge_baseline, 10);
     ok(native_reflushed && native_gauge_baseline >= 0 && native_gauge_end == native_gauge_baseline,
        "native: Server_Connections_connected returns to its starting value after killed backends are reaped"

@@ -32,12 +32,13 @@
  * An error_msg query rule that refuses a Parse in the middle of a frame must also throw
  * the rest of that frame away: nothing queued behind the error may run.
  *
- * Both backend protocols are exercised; the backend pool is flushed between the two
+ * Both backend protocols are exercised; the backend pool is drained between the two
  * phases because pooled connections keep the protocol they were opened with. Named
  * portals exist only with the native backend protocol; with libpq they are refused with
  * 0A000, and only the transaction-state bytes are compared there.
  *
- * INFRA: legacy-g1. Runtime state restored in memory only -- never SAVE ... TO DISK.
+ * INFRA: legacy-g1. Only the runtime configuration is changed, and it is not put back: the
+ * harness reloads the configuration from disk before every test.
  */
 #include <cstdint>
 #include <cstdio>
@@ -69,87 +70,12 @@ static const std::string RULE_QUERY = "SELECT 'local_error_6424'";
 
 // ------------------------------------------------------------------ admin
 
-// RAII: force frontend cleartext so pg_lite_client can drive the proxy leg.
-// BAIL_OUT() is exit(255) and skips destructors, so every exit path after
-// construction must call restore() explicitly. restore() is idempotent.
-struct AuthMethodScope {
-    PGconn* admin;
-    std::string saved;
-    bool ok = false, restored = false;
-    explicit AuthMethodScope(PGconn* a) : admin(a) {
-        saved = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
-        if (saved.empty()) { diag("cannot read pgsql-authentication_method"); return; }
-        ok = pg_exec_ok(admin, "SET pgsql-authentication_method=1") &&
-             pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-    }
-    void restore() {
-        if (restored) return;
-        restored = true;
-        if (saved.empty()) return;
-        pg_exec_ok(admin, "SET pgsql-authentication_method=" + saved);
-        pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-    }
-    ~AuthMethodScope() { restore(); }
-    AuthMethodScope(const AuthMethodScope&) = delete;
-    AuthMethodScope& operator=(const AuthMethodScope&) = delete;
-};
-
-// Re-inserting the server rows drops every pooled backend connection with them.
-// Needed between protocol phases: a pooled connection keeps the protocol it was
-// opened with, so reusing one makes the second phase repeat the first.
-// The rows are kept as INSERTs recreating every column, quotes doubled, so the restore
-// keeps status, weight, use_ssl and the rest instead of resetting them to defaults.
-static std::vector<std::string> readServers(PGconn* admin, int hg) {
-    std::vector<std::string> rows;
-    std::stringstream q;
-    q << "SELECT * FROM pgsql_servers WHERE hostgroup_id=" << hg;
-    PGresult* res = PQexec(admin, q.str().c_str());
-    if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-        std::string cols;
-        for (int c = 0; c < PQnfields(res); c++) cols += std::string(c ? "," : "") + PQfname(res, c);
-        for (int i = 0; i < PQntuples(res); i++) {
-            std::string ins = "INSERT INTO pgsql_servers (" + cols + ") VALUES (";
-            for (int c = 0; c < PQnfields(res); c++) {
-                if (c) ins += ",";
-                if (PQgetisnull(res, i, c)) { ins += "NULL"; continue; }
-                ins += "'";
-                for (const char* v = PQgetvalue(res, i, c); *v; v++) ins += (*v == '\'') ? "''" : std::string(1, *v);
-                ins += "'";
-            }
-            rows.push_back(ins + ")");
-        }
-    } else {
-        diag("readServers failed: %s", PQerrorMessage(admin));
-    }
-    PQclear(res);
-    return rows;
-}
-
-static bool flushBackendPool(PGconn* admin, int hg, const std::vector<std::string>& saved) {
-    if (saved.empty()) return false;
-    std::stringstream del;
-    del << "DELETE FROM pgsql_servers WHERE hostgroup_id=" << hg;
-    if (!pg_exec_ok(admin, del.str())) return false;
-    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-    for (const auto& ins : saved) {
-        if (!pg_exec_ok(admin, ins)) return false;
-    }
-    if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-    usleep(200000);
-    return true;
-}
-
-static bool setRule(PGconn* admin, bool on) {
-    std::stringstream del;
-    del << "DELETE FROM pgsql_query_rules WHERE rule_id=" << RULE_ID;
-    if (!pg_exec_ok(admin, del.str())) return false;
-    if (on) {
-        std::stringstream ins;
-        ins << "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES ("
-            << RULE_ID << ", 1, '^SELECT ''local_error_6424''', 'refused by rule " << RULE_ID << "', 1)";
-        if (!pg_exec_ok(admin, ins.str())) return false;
-    }
-    return pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+// Installs the query rule that refuses RULE_QUERY with error_msg.
+static bool installRule(PGconn* admin) {
+    std::stringstream ins;
+    ins << "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES ("
+        << RULE_ID << ", 1, '^SELECT ''local_error_6424''', 'refused by rule " << RULE_ID << "', 1)";
+    return pg_exec_ok(admin, ins.str()) && pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 }
 
 // ------------------------------------------------------- raw-wire legs
@@ -674,29 +600,23 @@ int main(int, char**) {
     PGconn* admin = adminOwner.get();
     const bool native_supported = pgsql_native_supported(admin);
 
-    const std::string saved_native = pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-    const std::vector<std::string> saved_servers = readServers(admin, BACKEND_HG);
+    // The pool is drained once per protocol phase; idle connections are closed by the idle pass,
+    // which runs every ping interval (10 s by default).
+    pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000");
 
-    AuthMethodScope auth(admin);
-    auto cleanup = [&]() {
-        setRule(admin, false);
-        if (!saved_native.empty())
-            pg_set_native_mode(admin, saved_native == "true" || saved_native == "1");
-        flushBackendPool(admin, BACKEND_HG, saved_servers);
-        auth.restore();
-    };
-    if (!auth.ok) { cleanup(); BAIL_OUT("failed to force frontend cleartext auth"); }
-    if (saved_servers.empty()) { cleanup(); BAIL_OUT("no pgsql_servers rows for hostgroup %d", BACKEND_HG); }
-    if (!setRule(admin, true)) { cleanup(); BAIL_OUT("cannot install the error_msg query rule"); }
+    // Force frontend cleartext so pg_lite_client can drive the proxy leg.
+    if (!pg_set_admin_var(admin, "pgsql-authentication_method", "1")) BAIL_OUT("failed to force frontend cleartext auth");
+    if (pg_scalar_ll(admin, "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG), 0) <= 0)
+        BAIL_OUT("no pgsql_servers rows for hostgroup %d", BACKEND_HG);
+    if (!installRule(admin)) BAIL_OUT("cannot install the error_msg query rule");
 
     {
         PGConnPtr be = pg_connect(pg_opts(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_root_username, cl.pgsql_root_password).dbname("postgres").sslmode("disable"));
         if (!be || PQstatus(be.get()) != CONNECTION_OK) {
-            cleanup();
             BAIL_OUT("cannot reach the backend directly to build the fixture");
         }
         PQclear(PQexec(be.get(), ("DROP TABLE IF EXISTS " + FIXTURE).c_str()));
-        if (!pg_exec_expect(be.get(), "CREATE TABLE " + FIXTURE + " (id int4)", PGRES_COMMAND_OK)) { cleanup(); BAIL_OUT("could not create the fixture table"); }
+        if (!pg_exec_expect(be.get(), "CREATE TABLE " + FIXTURE + " (id int4)", PGRES_COMMAND_OK)) BAIL_OUT("could not create the fixture table");
     }
 
     for (int mode = 0; mode < 2; mode++) {
@@ -706,9 +626,9 @@ int main(int, char**) {
             continue;
         }
         diag("================ %s ================", MODE_NAME[mode]);
-        if (native_supported && !pg_set_native_mode(admin, native)) { cleanup(); BAIL_OUT("cannot set the backend protocol"); }
-        if (!flushBackendPool(admin, BACKEND_HG, saved_servers)) {
-            cleanup();
+        if (native_supported && !pg_set_native_mode(admin, native)) BAIL_OUT("cannot set the backend protocol");
+        // Pooled connections keep the protocol they were opened with.
+        if (pg_pool_drain(admin, BACKEND_HG) != 0) {
             BAIL_OUT("cannot flush the backend pool between protocol phases");
         }
 
@@ -755,6 +675,5 @@ int main(int, char**) {
         if (be && PQstatus(be.get()) == CONNECTION_OK)
             PQclear(PQexec(be.get(), ("DROP TABLE IF EXISTS " + FIXTURE).c_str()));
     }
-    cleanup();
     return exit_status();
 }

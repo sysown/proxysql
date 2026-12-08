@@ -10,7 +10,6 @@
  * query that shows the connection still works.
  */
 
-#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -42,21 +41,9 @@ static void createTable(const std::string& t) {
 
 // Closes every backend connection of the hostgroup, so the next statement runs on a new one.
 static void emptyPool() {
-	const std::string hg = std::to_string(HG);
-	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-		BAIL_OUT("could not take hostgroup %s offline", hg.c_str());
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-	long left = -1;
-	while (std::chrono::steady_clock::now() < deadline) {
-		left = pg_scalar_ll(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
-		if (left == 0) break;
-		usleep(100000);
-	}
-	if (left != 0) BAIL_OUT("the pool did not drain (%ld connections left)", left);
-	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
+	const long long left = pg_pool_drain(admin, HG, 10000);
+	if (left < 0) BAIL_OUT("could not drain hostgroup %d", HG);
+	if (left != 0) BAIL_OUT("the pool did not drain (%lld connections left)", left);
 	usleep(200000);
 }
 
@@ -183,6 +170,9 @@ int main(int, char**) {
 	PGConnPtr admin_conn = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin_conn.get()) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
 	admin = admin_conn.get();
+	// Every case drains the pool: close idle connections every second, not every 10 s.
+	if (!pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000"))
+		BAIL_OUT("could not lower pgsql-ping_interval_server_msec");
 	PGConnPtr be_conn = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (PQstatus(be_conn.get()) != CONNECTION_OK) BAIL_OUT("cannot reach PostgreSQL");
 	be = be_conn.get();
@@ -598,7 +588,5 @@ int main(int, char**) {
 		}
 	}
 
-	pg_exec_ok(admin, "LOAD PGSQL VARIABLES FROM DISK");
-	pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	return exit_status();
 }

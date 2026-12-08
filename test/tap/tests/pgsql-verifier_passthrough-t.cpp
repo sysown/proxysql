@@ -16,8 +16,8 @@
  * connections, so an md5-rolpassword role cannot authenticate to it at all. Testing md5 backend
  * pass-through needs a backend whose pg_hba allows md5 (out of scope for the legacy-g4 infra).
  *
- * Per project rule: only LOAD ... TO RUNTIME is used (never SAVE ... TO DISK); runtime state is
- * restored at the end and backend roles dropped.
+ * Only the runtime configuration is changed (never the configuration on disk) and it is not put
+ * back: the harness reloads the configuration before every test. The backend roles are dropped.
  */
 #include <string>
 #include <sstream>
@@ -30,15 +30,6 @@
 
 CommandLine cl;
 
-static void storeUser(PGconn* admin, const char* user, const std::string& secret) {
-	// BAIL_OUT on setup failure: a stale row from an aborted prior run makes the INSERT fail on the
-	// (username,backend) primary key, and the LOAD would then activate the stale verifier — the
-	// pass-through scenario would run against the wrong material while still reporting pass.
-	if (!pg_exec_ok(admin, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) "
-	                               "VALUES ('") + user + "','" + secret + "',1,0)") ||
-	    !pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME"))
-		BAIL_OUT("storeUser('%s') failed", user);
-}
 // Open a FRESH ProxySQL frontend connection as user/pass and return true iff `SELECT 1` returns 1
 // (which requires the BACKEND leg to authenticate — that is the pass-through under test).
 static bool select1ThroughProxySQL(const char* user, const char* pass) {
@@ -80,7 +71,9 @@ int main(int, char**) {
 	ok(V.rfind("SCRAM-SHA-256$", 0) == 0, "backend role pt_scram has a SCRAM verifier: %s", V.c_str());
 
 	// (2) The core proof: store that exact verifier, then a query reaches the backend.
-	storeUser(admin.get(), "pt_scram", V);
+	// BAIL_OUT on setup failure: the pass-through scenario would otherwise run against the wrong
+	// (stale) verifier while still reporting pass.
+	if (!pg_store_user(admin.get(), "pt_scram", V, 0)) BAIL_OUT("pg_store_user('pt_scram') failed");
 	ok(select1ThroughProxySQL("pt_scram", P),
 	   "SCRAM verifier pass-through: SELECT 1 reaches the backend (no plaintext, no PBKDF2)");
 
@@ -96,14 +89,12 @@ int main(int, char**) {
 	// the salt-mismatch backend path.
 	if (!mismatch || std::string(mismatch).rfind("SCRAM-SHA-256$", 0) != 0)
 		BAIL_OUT("failed to generate mismatched SCRAM verifier");
-	storeUser(admin.get(), "pt_bad", mismatch);
+	if (!pg_store_user(admin.get(), "pt_bad", mismatch, 0)) BAIL_OUT("pg_store_user('pt_bad') failed");
 	ok(frontendOkButSelect1Fails("pt_bad", P),
 	   "salt-mismatch verifier: frontend SCRAM ok but backend rejects the wrong ClientKey (pass-through needs the exact verifier)");
 	PQfreemem(mismatch);
 
-	// --- restore runtime + drop backend roles ---
-	pg_exec_ok(admin.get(), "DELETE FROM pgsql_users WHERE username IN ('pt_scram','pt_bad')");
-	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+	// --- drop backend roles ---
 	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS pt_scram");
 	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS pt_bad");
 	return exit_status();

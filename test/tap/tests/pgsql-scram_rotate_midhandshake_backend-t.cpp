@@ -44,8 +44,8 @@
  * failure could not be attributed, and the eviction raced ProxySQL's pool so the verdict flipped
  * between an isolated run and a full-group run.
  *
- * Only LOAD ... TO RUNTIME is used (never SAVE ... TO DISK). The harness reloads every config table
- * FROM DISK before each test, so no runtime restore is needed; the backend ROLE is dropped explicitly
+ * Only LOAD ... TO RUNTIME is used (never SAVE ... to disk). The harness reloads every config table
+ * from disk before each test, so no runtime restore is needed; the backend ROLE is dropped explicitly
  * because it lives in PostgreSQL, which the harness does not reset.
  */
 #include <chrono>
@@ -80,17 +80,8 @@ static std::string backendVerifier(PGconn* be, const char* user) {
 	return pg_scalar(be, std::string("SELECT rolpassword FROM pg_authid WHERE rolname='") + user + "'");
 }
 static void setVerifier(PGconn* a, const char* user, const std::string& secret) {
-	pg_exec_ok(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	if (!pg_exec_ok(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
-	          + user + "','" + secret + "',1," + std::to_string(HG) + ")") ||
-	    !pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME"))
+	if (!pg_store_user(a, user, secret, HG))
 		BAIL_OUT("could not seed pgsql_users['%s']", user);
-}
-
-static int poolConns(PGconn* admin) {
-	const std::string n = pg_scalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup="
-		+ std::to_string(HG));
-	return n.empty() ? -1 : atoi(n.c_str());
 }
 
 // Every scenario needs the hostgroup in a known state, for two reasons.
@@ -105,18 +96,11 @@ static int poolConns(PGconn* admin) {
 // last one would leave the shun behind for whatever test runs next in the group. Waiting does not
 // help: the shun is lifted by the next connection request, not by the clock.
 //
-// Taking the servers OFFLINE_HARD drops the pooled connections, and bringing them back rebuilds the
-// runtime entry from pgsql_servers, which clears any shun.
+// Draining the hostgroup (OFFLINE_SOFT until the pooled connections are gone, then ONLINE again)
+// drops the pooled connections, and the status change to ONLINE clears any shun.
 static void resetHostgroup(PGconn* admin) {
-	const std::string hg = std::to_string(HG);
-	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-		BAIL_OUT("could not take hostgroup %s down", hg.c_str());
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-	while (poolConns(admin) != 0 && std::chrono::steady_clock::now() < deadline) usleep(100000);
-	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
+	if (pg_pool_drain(admin, HG) < 0)
+		BAIL_OUT("could not drain hostgroup %d", HG);
 	usleep(200000);
 }
 
@@ -203,6 +187,9 @@ int main(int, char**) {
 	auto be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no backend connection");
 
+	// Every scenario drains the hostgroup: close idle connections every second, not every 10 s.
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
+
 	pg_exec_ok(be.get(), "SET password_encryption TO 'scram-sha-256'");
 	for (const char* u : { USER, USER2, USER3 }) {
 		pg_exec_ok(be.get(), std::string("DROP ROLE IF EXISTS ") + u);
@@ -258,9 +245,6 @@ int main(int, char**) {
 	// The harness resets ProxySQL config from disk, but not PostgreSQL: drop the roles explicitly.
 	// The hostgroup reset goes last as well, so a scenario that failed does not leave the server
 	// shunned for whatever test runs next in the group.
-	pg_exec_ok(admin.get(), std::string("DELETE FROM pgsql_users WHERE username IN ('")
-	     + USER + "','" + USER2 + "','" + USER3 + "')");
-	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	for (const char* u : { USER, USER2, USER3 })
 		pg_exec_ok(be.get(), std::string("DROP ROLE IF EXISTS ") + u);
 	resetHostgroup(admin.get());

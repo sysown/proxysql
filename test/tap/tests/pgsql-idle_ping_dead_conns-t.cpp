@@ -42,8 +42,10 @@
  *
  * The test uses roles and a hostgroup of its own, so killing by role, giving a role a
  * 4 s idle timeout or registering the mock cannot touch any other test. The monitor is
- * off for the run, so its own probes cannot reach the mock. Variables are changed at
- * runtime only.
+ * off for the run, so its own probes cannot reach the mock. Only the runtime
+ * configuration is changed, and it is not put back: the harness reloads the
+ * configuration before every test. The pools are emptied with pg_pool_drain(); the only
+ * server removed is the mock's, in E9, where the removal is what is tested.
  */
 #include <chrono>
 #include <cstdlib>
@@ -87,91 +89,6 @@ static std::vector<std::string> column(PGconn* c, const std::string& q) {
 	return out;
 }
 
-static std::string runtimeVar(PGconn* admin, const char* name) {
-	return pg_scalar(admin, std::string("SELECT variable_value FROM runtime_global_variables WHERE variable_name='") + name + "'");
-}
-
-static int poolFree(PGconn* admin, int hg = HG) {
-	const std::string n = pg_scalar(admin, "SELECT COALESCE(SUM(ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
-	return n.empty() ? -1 : atoi(n.c_str());
-}
-
-// Free plus in use. A connection being pinged sits in the used list for the round trip,
-// so with no client connected this is the number of connections the pool still holds.
-static int poolConns(PGconn* admin, int hg = HG) {
-	const std::string n = pg_scalar(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
-	return n.empty() ? -1 : atoi(n.c_str());
-}
-
-static int poolConnsWithin(PGconn* admin, int want, int seconds, int hg = HG) {
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-	int last = -1;
-	while (true) {
-		last = poolConns(admin, hg);
-		if (last == want || std::chrono::steady_clock::now() >= deadline) return last;
-		usleep(100000);
-	}
-}
-
-static int poolFreeWithin(PGconn* admin, int want, int seconds) {
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-	int last = -1;
-	while (true) {
-		last = poolFree(admin);
-		if (last == want || std::chrono::steady_clock::now() >= deadline) return last;
-		usleep(100000);
-	}
-}
-
-// A single-quoted SQL literal, with any quote in the value doubled.
-static std::string sqlLiteral(const std::string& v) {
-	std::string out = "'";
-	for (const char c : v) { if (c == '\'') out += '\''; out += c; }
-	return out + "'";
-}
-
-// One pgsql_servers row of a hostgroup, as it was before the test touched it.
-struct ServerRow { std::string hostname, port, status, use_ssl; };
-
-static std::vector<ServerRow> readServers(PGconn* admin, int hg) {
-	std::vector<ServerRow> rows;
-	PGresult* r = PQexec(admin, ("SELECT hostname, port, status, use_ssl FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg)).c_str());
-	if (PQresultStatus(r) == PGRES_TUPLES_OK)
-		for (int i = 0; i < PQntuples(r); i++)
-			rows.push_back({ PQgetvalue(r, i, 0), PQgetvalue(r, i, 1), PQgetvalue(r, i, 2), PQgetvalue(r, i, 3) });
-	PQclear(r);
-	return rows;
-}
-
-// Put back each row's own status and use_ssl: a hostgroup can mix them, so one value
-// for all rows would change the configuration the test was given.
-static bool restoreServers(PGconn* admin, int hg, const std::vector<ServerRow>& rows) {
-	for (const auto& row : rows) {
-		if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status=" + sqlLiteral(row.status) + ", use_ssl=" + row.use_ssl
-				+ " WHERE hostgroup_id=" + std::to_string(hg) + " AND hostname=" + sqlLiteral(row.hostname) + " AND port=" + row.port)) return false;
-	}
-	return pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-}
-
-// OFFLINE_HARD and back empties the pool; re-inserting identical rows would not. Also the
-// only way to make a flipped native mode or use_ssl apply: pooled connections keep theirs.
-static bool flushPool(PGconn* admin, int hg = HG) {
-	const std::vector<ServerRow> rows = readServers(admin, hg);
-	// Without the rows there is nothing to put back, and the hostgroup would stay offline.
-	if (rows.empty()) return false;
-	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-	std::string left;
-	while (std::chrono::steady_clock::now() < deadline) {
-		left = std::to_string(poolConns(admin, hg));
-		if (left == "0") break;
-		usleep(100000);
-	}
-	if (!restoreServers(admin, hg, rows)) return false;
-	return left == "0";
-}
-
 // N clients each hold a transaction at the same time, so each needs a backend of its own;
 // committing and disconnecting then leaves N connections idle in the pool.
 static bool fillPool(PGconn* admin, const char* user) {
@@ -186,10 +103,8 @@ static bool fillPool(PGconn* admin, const char* user) {
 	}
 	for (auto& c : cs) if (!pg_exec_ok(c.get(), "COMMIT")) return false;
 	cs.clear();
-	return poolFreeWithin(admin, N, 10) == N;
+	return pg_pool_wait(admin, HG, "ConnFree", N, 10000) == N;
 }
-
-static std::string q(const char* s) { return sqlLiteral(s); }
 
 // The backend protocol of every free connection in `hg`, as ProxySQL records it:
 // "native", "libpq", or the counts when it is mixed or empty.
@@ -210,7 +125,7 @@ static std::string poolMode(PGconn* admin, int hg = HG) {
 }
 
 static std::vector<std::string> backendPids(PGconn* be, const char* user) {
-	return column(be, "SELECT pid FROM pg_stat_activity WHERE usename=" + q(user) + " ORDER BY pid");
+	return column(be, "SELECT pid FROM pg_stat_activity WHERE usename=" + sql_literal(user) + " ORDER BY pid");
 }
 
 static int countAlive(PGconn* be, const std::vector<std::string>& pids) {
@@ -240,46 +155,39 @@ static std::vector<std::string> logLinesSince(const std::string& re) {
 	return out;
 }
 
-static void cleanupUsers(PGconn* admin, PGconn* be) {
-	pg_exec_ok(admin, std::string("DELETE FROM pgsql_users WHERE username IN (") + q(USER) + "," + q(KA_USER) + "," + q(MOCK_USER) + ")");
-	pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
-	pg_scalar(be, std::string("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename IN (") + q(USER) + "," + q(KA_USER) + ")");
+// The test's roles on PostgreSQL, and their sessions.
+static void cleanupRoles(PGconn* be) {
+	pg_scalar(be, std::string("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename IN (") + sql_literal(USER) + "," + sql_literal(KA_USER) + ")");
 	pg_exec_ok(be, std::string("DROP ROLE IF EXISTS ") + USER);
 	pg_exec_ok(be, std::string("DROP ROLE IF EXISTS ") + KA_USER);
 }
 
-static bool addProxyUser(PGconn* admin, const char* user, int hg) {
-	return pg_exec_ok(admin, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES (")
-		+ q(user) + "," + q(PASS) + ",1," + std::to_string(hg) + ")")
-		&& pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
-}
-
 static bool createUser(PGconn* admin, PGconn* be, const char* user, const char* role_setting) {
-	if (!pg_exec_ok(be, std::string("CREATE ROLE ") + user + " LOGIN PASSWORD " + q(PASS))) return false;
+	if (!pg_exec_ok(be, std::string("CREATE ROLE ") + user + " LOGIN PASSWORD " + sql_literal(PASS))) return false;
 	if (role_setting && !pg_exec_ok(be, std::string("ALTER ROLE ") + user + " SET " + role_setting)) return false;
-	return addProxyUser(admin, user, HG);
+	return pg_store_user(admin, user, PASS, HG);
 }
 
 // A: idle pooled backends see the pings and stay pooled.
 static void phasePingsReachServer(PGconn* admin, PGconn* be, const std::string& tag, bool tls, const char* mode) {
-	const bool filled = flushPool(admin) && fillPool(admin, USER);
+	const bool filled = pg_pool_drain(admin, HG) == 0 && fillPool(admin, USER);
 	const std::vector<std::string> pids = backendPids(be, USER);
 	const std::string got_mode = poolMode(admin);
 	ok(filled && got_mode == mode, "%s: the pooled connections really are %s (%s)", tag.c_str(), mode, got_mode.c_str());
 	if (tls) {
 		const std::string n = pg_scalar(be, "SELECT count(*) FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid)"
-			" WHERE a.usename=" + q(USER) + " AND s.ssl");
+			" WHERE a.usename=" + sql_literal(USER) + " AND s.ssl");
 		ok(filled && n == std::to_string(N), "%s: the %d pooled backends use TLS (%s)", tag.c_str(), N, n.c_str());
 	}
 	markLog();
-	const std::string sc_q = "SELECT string_agg(state_change::text, ',' ORDER BY pid) FROM pg_stat_activity WHERE usename=" + q(USER);
+	const std::string sc_q = "SELECT string_agg(state_change::text, ',' ORDER BY pid) FROM pg_stat_activity WHERE usename=" + sql_literal(USER);
 	const std::string before = pg_scalar(be, sc_q);
 	sleep(4);  // ping interval is 1 s: several rounds
-	const std::string after_changes = pg_scalar(be, "SELECT count(*) FROM pg_stat_activity a WHERE usename=" + q(USER)
+	const std::string after_changes = pg_scalar(be, "SELECT count(*) FROM pg_stat_activity a WHERE usename=" + sql_literal(USER)
 		+ " AND state_change > now() - interval '3 seconds'");
 	const std::string after = pg_scalar(be, sc_q);
 	const int alive = countAlive(be, pids);
-	const int pooled = poolConns(admin);
+	const int pooled = pg_pool_sum(admin, HG, "ConnUsed+ConnFree");
 	const auto broken = logLinesSince(".*(Detected a broken connection|Ping timeout).*");
 	ok(filled && (int)pids.size() == N && alive == N && pooled == N && before != after
 		&& after_changes == std::to_string(N) && broken.empty(),
@@ -289,11 +197,11 @@ static void phasePingsReachServer(PGconn* admin, PGconn* be, const std::string& 
 
 // B: backends killed while pooled are dropped by the ping, one log line each.
 static void phaseKilledWhileIdle(PGconn* admin, PGconn* be, const std::string& tag) {
-	const bool filled = flushPool(admin) && fillPool(admin, USER);
+	const bool filled = pg_pool_drain(admin, HG) == 0 && fillPool(admin, USER);
 	const std::vector<std::string> pids = backendPids(be, USER);
 	markLog();
-	const std::string killed = pg_scalar(be, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename=" + q(USER));
-	const int left = poolConnsWithin(admin, 0, 10);
+	const std::string killed = pg_scalar(be, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename=" + sql_literal(USER));
+	const int left = pg_pool_wait(admin, HG, "ConnUsed+ConnFree", 0, 10000);
 	ok(filled && (int)pids.size() == N && killed == std::to_string(N) && left == 0,
 		"%s: the pool drops all %d killed backends with no client involved (killed=%s pooled=%d)",
 		tag.c_str(), N, killed.c_str(), left);
@@ -326,12 +234,12 @@ static void phaseKilledWhileIdle(PGconn* admin, PGconn* be, const std::string& t
 
 // C: the ping restarts the server's idle_session_timeout.
 static void phaseKeptAlive(PGconn* admin, PGconn* be, const std::string& tag) {
-	const bool filled = flushPool(admin) && fillPool(admin, KA_USER);
+	const bool filled = pg_pool_drain(admin, HG) == 0 && fillPool(admin, KA_USER);
 	const std::vector<std::string> pids = backendPids(be, KA_USER);
 	markLog();
 	sleep(10);  // 2.5x the role's idle_session_timeout
 	const int alive = countAlive(be, pids);
-	const int pooled = poolConns(admin);
+	const int pooled = pg_pool_sum(admin, HG, "ConnUsed+ConnFree");
 	const auto broken = logLinesSince(".*(Detected a broken connection|Ping timeout).*");
 	ok(filled && (int)pids.size() == N && alive == N && pooled == N && broken.empty(),
 		"%s: backends with idle_session_timeout=4s are still alive after 10s idle (alive=%d pooled=%d logged=%zu)",
@@ -356,18 +264,19 @@ static std::string notice(const std::string& msg) {
 	return r;
 }
 
-static bool registerMock(PGconn* admin, const std::string& mock_host, uint16_t port, bool on) {
-	const std::string hg = std::to_string(MOCK_HG);
-	return pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg)
-		&& (!on || pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
-			+ hg + ",'" + mock_host + "'," + std::to_string(port) + ",4,0,'idle ping mock')"))
+// The mock's server row, one listener for the whole run. It is inserted once and never
+// removed, except by E9, whose subject is a server removed mid-ping: the next mode's first
+// phase then inserts it again. Between phases its pool is emptied with pg_pool_drain().
+static bool registerMock(PGconn* admin, const std::string& mock_host, uint16_t port) {
+	return pg_exec_ok(admin, "INSERT OR IGNORE INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment) VALUES ("
+			+ std::to_string(MOCK_HG) + ",'" + mock_host + "'," + std::to_string(port) + ",4,0,'idle ping mock')")
 		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
 // D: a backend that stops answering is dropped when the ping gets no reply in time.
 //
 // The mock answers the client's query with EmptyQueryResponse, a valid reply to any
-// query, and is only registered for the seconds a phase needs it.
+// query.
 static void phaseSilentBackend(PGconn* admin, PgSQL_Mock_Backend& mock, const std::string& mock_host, const std::string& tag, const char* mode) {
 	std::vector<Step> script = pgmb_script_accept_trust();
 	script.push_back(step_expect_query());
@@ -375,7 +284,7 @@ static void phaseSilentBackend(PGconn* admin, PgSQL_Mock_Backend& mock, const st
 	script.push_back(step_sleep(6000));  // reads nothing more, so the ping's query is never answered
 	script.push_back(step_close());
 	mock.set_script(script);
-	const bool registered = registerMock(admin, mock_host, mock.port(), true);
+	const bool registered = registerMock(admin, mock_host, mock.port());
 	bool served = false;
 	{
 		PGConnPtr c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, PASS).dbname("postgres").sslmode("disable").connect_timeout(10).no_notices());
@@ -389,15 +298,15 @@ static void phaseSilentBackend(PGconn* admin, PgSQL_Mock_Backend& mock, const st
 		}
 	}
 	// The ping can only start once the connection has sat idle for the 1 s interval.
-	const int pooled = poolConnsWithin(admin, 1, 5, MOCK_HG);
+	const int pooled = pg_pool_wait(admin, MOCK_HG, "ConnUsed+ConnFree", 1, 5000);
 	const std::string got_mode = poolMode(admin, MOCK_HG);  // read before the ping can start, 1 s from now
 	markLog();
-	const int left = poolConnsWithin(admin, 0, 5, MOCK_HG);
+	const int left = pg_pool_wait(admin, MOCK_HG, "ConnUsed+ConnFree", 0, 5000);
 	usleep(500000);  // the log is written asynchronously
 	const auto timeouts = logLinesSince(".*Ping timeout during ping on " + mock_host + ":" + std::to_string(mock.port()) + " .*");
 	const auto broken = logLinesSince(".*Detected a broken connection.*");
 	for (const auto& l : timeouts) diag("%s", l.c_str());
-	const bool unregistered = registerMock(admin, mock_host, mock.port(), false);
+	const bool unregistered = pg_pool_drain(admin, MOCK_HG, 5000) >= 0;
 	ok(registered && served && pooled == 1 && got_mode == mode && left == 0 && timeouts.size() == 1 && broken.empty() && unregistered,
 		"%s: a backend that stops answering is dropped by the ping timeout (served=%d pooled=%d mode=%s left=%d"
 		" timeout_lines=%zu broken_lines=%zu)",
@@ -423,7 +332,7 @@ static bool startCase(MockCase& f, const std::vector<Step>& ping_steps) {
 	script.push_back(step_expect_message());  // hold the socket until the proxy lets go of it
 	f.mock.set_script(script);
 	f.mock.reset_stats();
-	if (!registerMock(f.admin, f.host, f.mock.port(), true)) return false;
+	if (!registerMock(f.admin, f.host, f.mock.port())) return false;
 	bool served = false;
 	{
 		PGConnPtr c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, MOCK_USER, PASS).dbname("postgres").sslmode("disable").connect_timeout(10).no_notices());
@@ -436,7 +345,7 @@ static bool startCase(MockCase& f, const std::vector<Step>& ping_steps) {
 		}
 	}
 	markLog();
-	if (!served || poolConnsWithin(f.admin, 1, 5, MOCK_HG) != 1) return false;
+	if (!served || pg_pool_wait(f.admin, MOCK_HG, "ConnUsed+ConnFree", 1, 5000) != 1) return false;
 	const std::string got_mode = poolMode(f.admin, MOCK_HG);  // before the first ping, 1 s from now
 	if (got_mode != f.mode) {
 		diag("the pooled connection is %s, not %s", got_mode.c_str(), f.mode);
@@ -453,8 +362,7 @@ static bool waitQueries(MockCase& f, int n, int seconds) {
 }
 
 static void endCase(MockCase& f) {
-	registerMock(f.admin, f.host, f.mock.port(), false);
-	poolConnsWithin(f.admin, 0, 5, MOCK_HG);
+	pg_pool_drain(f.admin, MOCK_HG, 5000);
 }
 
 static const char* PING_LINES = ".*(Detected a broken connection|Ping timeout).*";
@@ -464,7 +372,7 @@ static const char* PING_LINES = ".*(Detected a broken connection|Ping timeout).*
 static void expectKept(MockCase& f, const std::string& tag, const char* what, int reply_ms) {
 	const bool pinged = waitQueries(f, 2, 5);
 	usleep((reply_ms + 400) * 1000);
-	const int pooled = poolConns(f.admin, MOCK_HG);
+	const int pooled = pg_pool_sum(f.admin, MOCK_HG, "ConnUsed+ConnFree");
 	const auto lines = logLinesSince(PING_LINES);
 	for (const auto& l : lines) diag("%s", l.c_str());
 	ok(pinged && pooled == 1 && lines.empty(), "%s: %s keeps the connection (pinged=%d pooled=%d logged=%zu)",
@@ -474,7 +382,7 @@ static void expectKept(MockCase& f, const std::string& tag, const char* what, in
 // The ping drops the connection, with exactly one log line and that one matching `line_re`.
 static void expectDropped(MockCase& f, const std::string& tag, const char* what, const std::string& line_re) {
 	const bool pinged = waitQueries(f, 2, 5);
-	const int left = poolConnsWithin(f.admin, 0, 5, MOCK_HG);
+	const int left = pg_pool_wait(f.admin, MOCK_HG, "ConnUsed+ConnFree", 0, 5000);
 	usleep(500000);  // the log is written asynchronously
 	const auto lines = logLinesSince(PING_LINES);
 	const auto matching = logLinesSince(line_re);
@@ -531,7 +439,7 @@ static void phaseEdgeCases(MockCase& f, const std::string& tag) {
 	// E7: a pooled connection the backend says is inside a transaction must not be reused.
 	if (startCase(f, { step_expect_query(), step_send(reply_ok('T')) })) {
 		const bool pinged = waitQueries(f, 2, 5);
-		const int left = poolConnsWithin(f.admin, 0, 5, MOCK_HG);
+		const int left = pg_pool_wait(f.admin, MOCK_HG, "ConnUsed+ConnFree", 0, 5000);
 		const auto lines = logLinesSince(PING_LINES);
 		ok(pinged && left == 0 && lines.empty(),
 			"%s: a reply saying a transaction is open keeps the connection out of the pool (pinged=%d left=%d logged=%zu)",
@@ -557,7 +465,7 @@ static void phaseEdgeCases(MockCase& f, const std::string& tag) {
 		good = good && pg_set_admin_var(f.admin, "pgsql-ping_interval_server_msec", "1000");
 		sleep(3);
 		const int resumed = f.mock.queries_observed();
-		const int pooled = poolConns(f.admin, MOCK_HG);
+		const int pooled = pg_pool_sum(f.admin, MOCK_HG, "ConnUsed+ConnFree");
 		ok(good && at_1s >= 1 && frozen_to == frozen_from && resumed > frozen_to && pooled == 1,
 			"%s: pings follow the interval as it changes (1 s: %d pings; 60 s: %d -> %d; back to 1 s: %d; pooled=%d)",
 			tag.c_str(), at_1s, frozen_from, frozen_to, resumed, pooled);
@@ -567,8 +475,10 @@ static void phaseEdgeCases(MockCase& f, const std::string& tag) {
 	// E9: the server leaves the configuration while its connection is out being pinged.
 	if (startCase(f, { step_expect_query(), step_sleep(800), step_send(reply_ok()) })) {
 		const bool pinged = waitQueries(f, 2, 5);
-		const bool removed = registerMock(f.admin, f.host, f.mock.port(), false);
-		const int left = poolConnsWithin(f.admin, 0, 5, MOCK_HG);
+		// Removing the server is the behaviour under test here.
+		const bool removed = pg_exec_ok(f.admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG))
+			&& pg_exec_ok(f.admin, "LOAD PGSQL SERVERS TO RUNTIME");
+		const int left = pg_pool_wait(f.admin, MOCK_HG, "ConnUsed+ConnFree", 0, 5000);
 		const bool alive = pg_scalar(f.admin, "SELECT 1") == "1";
 		const auto lines = logLinesSince(PING_LINES);
 		for (const auto& l : lines) diag("%s", l.c_str());
@@ -601,25 +511,6 @@ static void runMode(PGconn* admin, PGconn* be, PgSQL_Mock_Backend& mock, const s
 	}
 }
 
-// Every variable the test changes; each is put back to the value it had before.
-static const char* TOUCHED_VARS[] = {
-	"pgsql-ping_interval_server_msec", "pgsql-free_connections_pct", "pgsql-poll_timeout",
-	"pgsql-ping_timeout_server", "pgsql-monitor_enabled", "pgsql-use_native_backend_protocol",
-};
-
-// Undo everything the test changed: the mock's server row, the test's roles and users,
-// hostgroup 0's rows and every touched variable. Also the exit path of a setup step that
-// fails after something was already changed.
-static void restoreAll(PGconn* admin, PGconn* be, const std::vector<ServerRow>& servers, const std::vector<std::string>& vars) {
-	flushPool(admin);
-	pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG));
-	cleanupUsers(admin, be);
-	restoreServers(admin, HG, servers);
-	for (size_t i = 0; i < vars.size(); i++)
-		if (!vars[i].empty()) pg_set_admin_var(admin, TOUCHED_VARS[i], vars[i]);
-	flushPool(admin);
-}
-
 int main(int, char**) {
 	if (cl.getEnv()) return exit_status();
 
@@ -639,12 +530,12 @@ int main(int, char**) {
 		return exit_status();
 	}
 
-	// A variable this build does not have reads back empty and is left alone.
-	std::vector<std::string> saved_vars;
-	for (const char* v : TOUCHED_VARS) saved_vars.push_back(runtimeVar(admin.get(), v));
-	const std::vector<ServerRow> saved_servers = readServers(admin.get(), HG);
-	if (saved_servers.empty()) { BAIL_OUT("cannot read the pgsql_servers rows of hostgroup %d", HG); return exit_status(); }
-	// The mock's hostgroup is deleted and refilled as the test goes, so it must hold
+	const std::string hg_servers = pg_scalar(admin.get(), "SELECT count(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG));
+	if (hg_servers.empty() || hg_servers == "0") {
+		BAIL_OUT("cannot read the pgsql_servers rows of hostgroup %d", HG);
+		return exit_status();
+	}
+	// The mock's hostgroup is drained, and emptied by E9, as the test goes, so it must hold
 	// nothing of anyone else's.
 	if (pg_scalar(admin.get(), "SELECT count(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(MOCK_HG)) != "0") {
 		BAIL_OUT("hostgroup %d is not empty; the test registers its mock backend there", MOCK_HG);
@@ -654,10 +545,10 @@ int main(int, char**) {
 	// idle_session_timeout exists from PostgreSQL 14 on; phase C is skipped below that.
 	const bool has_idle_timeout = atoi(pg_scalar(be.get(), "SHOW server_version_num").c_str()) >= 140000;
 
-	cleanupUsers(admin.get(), be.get());  // rows or roles left by an aborted run
+	cleanupRoles(be.get());  // roles left by an aborted run
 	if (!createUser(admin.get(), be.get(), USER, nullptr)
 		|| (has_idle_timeout && !createUser(admin.get(), be.get(), KA_USER, "idle_session_timeout = '4s'"))) {
-		restoreAll(admin.get(), be.get(), saved_servers, saved_vars);
+		cleanupRoles(be.get());
 		BAIL_OUT("could not create the test roles");
 		return exit_status();
 	}
@@ -665,12 +556,12 @@ int main(int, char**) {
 	PgSQL_Mock_Backend mock;
 	const std::string mock_host = mock.start() ? pgmb_local_ip_towards(cl.pgsql_host, cl.pgsql_port) : "";
 	if (mock_host.empty()) {
-		restoreAll(admin.get(), be.get(), saved_servers, saved_vars);
+		cleanupRoles(be.get());
 		BAIL_OUT("mock backend failed to listen, or this container's IP toward ProxySQL is unknown");
 		return exit_status();
 	}
-	if (!addProxyUser(admin.get(), MOCK_USER, MOCK_HG)) {
-		restoreAll(admin.get(), be.get(), saved_servers, saved_vars);
+	if (!pg_store_user(admin.get(), MOCK_USER, PASS, MOCK_HG)) {
+		cleanupRoles(be.get());
 		BAIL_OUT("could not add the mock's proxy user");
 		return exit_status();
 	}
@@ -679,18 +570,21 @@ int main(int, char**) {
 	if (!pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000") || !pg_set_admin_var(admin.get(), "pgsql-free_connections_pct", "100")
 		|| !pg_set_admin_var(admin.get(), "pgsql-poll_timeout", "500") || !pg_set_admin_var(admin.get(), "pgsql-monitor_enabled", "false")
 		|| !pg_set_admin_var(admin.get(), "pgsql-ping_timeout_server", PING_TIMEOUT_MS)) {
-		restoreAll(admin.get(), be.get(), saved_servers, saved_vars);
+		cleanupRoles(be.get());
 		BAIL_OUT("could not set the ping variables");
 		return exit_status();
 	}
 
 	for (int m = 0; m < modes; m++) {
 		const bool native = (m == 1);
-		if (native_supported) pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+		if (native_supported) pg_set_native_mode(admin.get(), native);
 		runMode(admin.get(), be.get(), mock, mock_host, native ? "native" : "libpq", has_idle_timeout);
 	}
 
-	restoreAll(admin.get(), be.get(), saved_servers, saved_vars);
+	// Close the pooled connections of the test's roles before the roles go, so nothing is
+	// left for a later ping to find dead.
+	pg_pool_drain(admin.get(), HG);
+	cleanupRoles(be.get());
 
 	return exit_status();
 }

@@ -10,31 +10,6 @@
 
 CommandLine cl;
 
-// Switches the backend protocol and empties the hostgroup's pool: a pooled connection keeps the
-// protocol it was opened with, so without this the next run would reuse it. Fails if the pool did not
-// empty, as the next run would then use the other protocol.
-static bool set_native(PGconn* admin, bool on) {
-    const std::string v = on ? "true" : "false";
-    if (!pg_exec_expect(admin, ("SET pgsql-use_native_backend_protocol='" + v + "'").c_str(), PGRES_COMMAND_OK) ||
-        !pg_exec_expect(admin, "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK))
-        return false;
-    const bool offline = pg_exec_expect(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=0", PGRES_COMMAND_OK) &&
-        pg_exec_expect(admin, "LOAD PGSQL SERVERS TO RUNTIME", PGRES_COMMAND_OK);
-    bool empty = false;
-    for (int i = 0; offline && i < 100; i++) {
-        PGresult* r = PQexec(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=0");
-        empty = PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1 && atoi(PQgetvalue(r, 0, 0)) == 0;
-        PQclear(r);
-        if (empty) break;
-        usleep(100000);
-    }
-    // Back online whatever happened above, or the hostgroup is left with no server.
-    const bool back = pg_exec_expect(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=0", PGRES_COMMAND_OK) &&
-        pg_exec_expect(admin, "LOAD PGSQL SERVERS TO RUNTIME", PGRES_COMMAND_OK);
-    usleep(200000);
-    return empty && back;
-}
-
 // Extended-protocol portal suspension: Execute with maxRows=2 over a 5-row result.
 //
 // NOTE: the statement bound here has 0 parameters. A naive
@@ -121,22 +96,23 @@ int main(int argc, char** argv) {
     // does (issue #5900). The libpq protocol cannot pass a row limit at all: there every row comes
     // back, by design, so that run stays a todo.
     PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
-    PGresult* nr = PQexec(admin.get(), "SELECT variable_value FROM runtime_global_variables "
-                                       "WHERE variable_name='pgsql-use_native_backend_protocol'");
-    const std::string native_before = (PQresultStatus(nr) == PGRES_TUPLES_OK && PQntuples(nr) == 1) ? PQgetvalue(nr, 0, 0) : "false";
-    PQclear(nr);
+    // The pool is drained twice below; idle connections are closed by the idle pass, which runs
+    // every ping interval (10 s by default).
+    pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
-    ok(set_native(admin.get(), true) && portal_suspends_at_2(), "native: extended-protocol portal suspends at maxRows=2");
+    // Each run switches the backend protocol and drains the hostgroup's pool: a pooled connection
+    // keeps the protocol it was opened with, so without this the next run would reuse it. It fails
+    // if the pool did not empty, as the next run would then use the other protocol.
+    ok(pg_set_native_mode(admin.get(), true) && pg_pool_drain(admin.get(), 0) == 0 && portal_suspends_at_2(),
+       "native: extended-protocol portal suspends at maxRows=2");
 
     // Outside the todo: if the pool kept a native connection, the libpq run below would use it and
     // pass, as if the libpq gap were fixed.
-    ok(set_native(admin.get(), false), "switched to the libpq protocol with an empty pool");
+    ok(pg_set_native_mode(admin.get(), false) && pg_pool_drain(admin.get(), 0) == 0,
+       "switched to the libpq protocol with an empty pool");
     todo_start("libpq backend protocol: a row limit cannot be passed through libpq, every row is returned (by design)");
     ok(portal_suspends_at_2(), "libpq: extended-protocol portal suspends at maxRows=2");
     todo_end();
-
-    if (!set_native(admin.get(), native_before == "true"))
-        diag("could not restore pgsql-use_native_backend_protocol='%s'", native_before.c_str());
 
     return exit_status();
 }

@@ -14,7 +14,7 @@
  * rule above the scram-sha-256 catch-all (added for this test). The frontend leg also needs the
  * auth-method floor lowered to md5 (pgsql-authentication_method=2): an md5 secret cannot satisfy a
  * SCRAM floor (see pgsql_reconcile_auth_method in PgSQL_Protocol.cpp), so under the default floor=3
- * an md5-stored user is rejected on the FRONTEND before any backend leg. The floor is restored.
+ * an md5-stored user is rejected on the FRONTEND before any backend leg.
  *
  * Assertions 3-4 cover the inverse mismatch: an md5-only stored secret against a backend that
  * demands a CLEARTEXT password (infra role 'cleartextuser', pg_hba method 'password'). ProxySQL sends
@@ -27,9 +27,9 @@
  * pg_hba/role additions), the whole test skips cleanly rather than failing the suite; the
  * cleartext-password pair skips independently if 'cleartextuser' is absent.
  *
- * Per project rule: only LOAD ... TO RUNTIME (never SAVE ... TO DISK); runtime state (the injected
- * pgsql_user and the auth-method floor) is restored at the end. The infra-owned 'md5user' backend
- * role is left intact.
+ * Only the runtime configuration is changed (users and the auth-method floor); the harness reloads
+ * the configuration from disk before every test, so it is not put back. The infra-owned 'md5user'
+ * backend role is left intact.
  */
 #include <string>
 #include <sstream>
@@ -42,18 +42,6 @@
 
 CommandLine cl;
 
-// Store ONLY the md5 hash (no plaintext) in pgsql_users. DELETE-then-INSERT so a pre-existing
-// runtime entry for the user cannot cause a UNIQUE conflict.
-// BAIL_OUT rather than ignore failures: if the INSERT or LOAD silently fails the user is absent
-// from ProxySQL, every later connect fails at the FRONTEND, and the negative assertions below pass
-// for the wrong reason -- a green run that proves nothing.
-static void storeUser(PGconn* admin, const char* user, const std::string& secret) {
-	pg_exec_ok(admin, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	if (!pg_exec_ok(admin, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) "
-	                               "VALUES ('") + user + "','" + secret + "',1,0)") ||
-	    !pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME"))
-		BAIL_OUT("could not store pgsql_users['%s'] in ProxySQL", user);
-}
 // Open a FRESH ProxySQL frontend connection as user/pass and return true iff `SELECT 1` returns 1 --
 // which requires the BACKEND leg to authenticate (md5_secret pass-through), the property under test.
 static bool select_reaches_backend(const char* user, const char* pass) {
@@ -96,18 +84,14 @@ int main(int, char**) {
 	}
 
 	// Lower the FRONTEND auth-method floor to md5 (an md5 secret is below a SCRAM floor and would be
-	// rejected before any backend leg). Snapshot the original FIRST and require it non-empty BEFORE any
-	// mutation: if we can't read it we must not touch the floor, else a silently-skipped restore would
-	// leave the global floor at MD5 and weaken auth for every subsequent legacy-g4 pgsql test.
-	std::string orig_floor = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-authentication_method'");
-	if (orig_floor.empty())
-		BAIL_OUT("could not read original pgsql-authentication_method -- refusing to mutate the floor");
-	diag("original pgsql-authentication_method = '%s'", orig_floor.c_str());
-	pg_exec_ok(admin.get(), "SET pgsql-authentication_method='2'"); // 2 = MD5
-	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	// rejected before any backend leg).
+	pg_set_admin_var(admin.get(), "pgsql-authentication_method", "2"); // 2 = MD5
 
 	// Store ONLY the md5 hash (no plaintext); a query must reach the backend via md5_secret pass-through.
-	storeUser(admin.get(), U, M);
+	// BAIL_OUT rather than ignore failures: if the user is absent from ProxySQL, every later connect
+	// fails at the FRONTEND, and the negative assertions below pass for the wrong reason.
+	if (!pg_store_user(admin.get(), U, M))
+		BAIL_OUT("could not store pgsql_users['%s'] in ProxySQL", U);
 	ok(select_reaches_backend(U, P),
 	   "md5-only stored user '%s': SELECT 1 reaches the backend via md5_secret pass-through (no plaintext)", U);
 
@@ -153,7 +137,8 @@ int main(int, char**) {
 		     PWU, MPW.empty() ? "(none)" : MPW.c_str(),
 		     ct_method.empty() ? "(no rule)" : ct_method.c_str(), PWU);
 	} else {
-		storeUser(admin.get(), PWU, MPW);
+		if (!pg_store_user(admin.get(), PWU, MPW))
+			BAIL_OUT("could not store pgsql_users['%s'] in ProxySQL", PWU);
 		{
 			auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, PWU, PWP).dbname("postgres").sslmode("disable"));
 			const bool connected = c && PQstatus(c.get()) == CONNECTION_OK;
@@ -178,16 +163,7 @@ int main(int, char**) {
 			   "ProxySQL SURVIVED md5_secret + AuthenticationCleartextPassword "
 			   "(dead admin port == the strlen(NULL) crash in pg_password_sendauth)");
 		}
-		pg_exec_ok(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + PWU + "'");
-		pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 	}
 
-	// --- restore runtime (user + floor); leave the infra-owned backend role intact ---
-	pg_exec_ok(admin.get(), std::string("DELETE FROM pgsql_users WHERE username='") + U + "'");
-	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
-	if (!orig_floor.empty()) {
-		pg_exec_ok(admin.get(), std::string("SET pgsql-authentication_method='") + orig_floor + "'");
-		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
-	}
 	return exit_status();
 }

@@ -16,7 +16,6 @@
  * transaction.
  */
 
-#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -40,22 +39,11 @@ static std::string tag;
 // Switches the backend protocol and empties the pool: a pooled connection keeps the protocol it
 // was opened with.
 static void setMode(PGconn* admin, bool native) {
-	const std::string hg = std::to_string(HG);
-	if (!pg_set_native_mode(admin, native)
-	    || !pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_set_native_mode(admin, native))
 		BAIL_OUT("could not switch the backend protocol");
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-	long left = -1;
-	while (std::chrono::steady_clock::now() < deadline) {
-		left = pg_scalar_ll(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
-		if (left == 0) break;
-		usleep(100000);
-	}
-	if (left != 0) BAIL_OUT("the pool did not drain (%ld connections left)", left);
-	if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-	    || !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
+	const long long left = pg_pool_drain(admin, HG, 10000);
+	if (left < 0) BAIL_OUT("could not drain hostgroup %d", HG);
+	if (left != 0) BAIL_OUT("the pool did not drain (%lld connections left)", left);
 	usleep(200000);
 }
 
@@ -256,6 +244,9 @@ int main(int, char**) {
 
 	PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
+	// The pool is drained once per mode: close idle connections every second, not every 10 s.
+	if (!pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000"))
+		BAIL_OUT("could not lower pgsql-ping_interval_server_msec");
 
 	for (int m = 0; m < 2; m++) {
 		const bool native = (m == 1);
@@ -688,7 +679,5 @@ int main(int, char**) {
 		}
 	}
 
-	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES FROM DISK");
-	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	return exit_status();
 }

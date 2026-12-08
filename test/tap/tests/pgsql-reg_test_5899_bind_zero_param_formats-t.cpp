@@ -47,22 +47,6 @@
 
 CommandLine cl;
 
-/*
- * The pg_lite_client used below speaks the wire protocol directly and only
- * implements cleartext frontend authentication, whereas ProxySQL's compiled
- * default (pgsql-authentication_method) is SCRAM. Like the sibling pg_lite
- * tests, force the frontend to cleartext over the admin interface before
- * connecting, and restore the original runtime value at the end.
- */
-static std::string admin_get_auth_method(PGconn* c) {
-	PGresult* r = PQexec(c, "SELECT variable_value FROM global_variables"
-		" WHERE variable_name='pgsql-authentication_method'");
-	std::string v;
-	if (r && PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) v = PQgetvalue(r, 0, 0);
-	PQclear(r);
-	return v;
-}
-
 /* Outcome of one extended-protocol round trip. */
 struct BindOutcome {
 	bool completed = false;         // reached ReadyForQuery without transport failure
@@ -316,14 +300,13 @@ int main(int argc, char** argv) {
 	diag("Testing against ProxySQL at %s:%d as user '%s'",
 		cl.pgsql_host, cl.pgsql_port, cl.pgsql_username);
 
-	// Force cleartext frontend auth (the pg_lite client only does cleartext),
-	// remembering the original runtime value so it can be restored on exit.
+	// Force cleartext frontend auth (the pg_lite client only does cleartext). Runtime only: the
+	// harness reloads the configuration before the next test.
 	PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "Admin");
 	if (!admin) {
 		diag("Could not open admin connection to configure authentication method");
 		return exit_status();
 	}
-	std::string saved_auth_method = admin_get_auth_method(admin.get());
 	if (!pg_set_admin_var(admin.get(), "pgsql-authentication_method", "1")) {
 		diag("Failed to set pgsql-authentication_method=1");
 		return exit_status();
@@ -349,12 +332,6 @@ int main(int argc, char** argv) {
 		test_session_usable_after_rejected_bind();
 	} catch (const PgException& e) {
 		diag("Unexpected protocol/transport failure: %s", e.what());
-	}
-
-	// Restore the original runtime authentication method (in-memory only, no
-	// SAVE TO DISK), leaving shared ProxySQL state as we found it.
-	if (!saved_auth_method.empty()) {
-		pg_set_admin_var(admin.get(), "pgsql-authentication_method", saved_auth_method);
 	}
 
 	return exit_status();

@@ -66,8 +66,10 @@
  *     the marker it embedded in the victim query, and reports whether the
  *     kill was delivered. The test fails with a clear diag if the kill didn't
  *     fire, rather than silently cascading into misleading assertion failures.
- *   * The admin variable is restored on every exit path (including failure
- *     paths) via a scope-guard destructor.
+ *
+ * Only the runtime configuration is changed, and it is not put back at the end:
+ * the harness reloads the configuration before every test. Backend pools are
+ * emptied with pg_pool_drain().
  *
  * Backend-pid discovery does NOT use pg_backend_pid() — ProxySQL intercepts
  * that and returns its own thread_session_id. We scan pg_stat_activity from
@@ -111,30 +113,12 @@ static bool set_admin_bool(const char* var, bool value) {
 	return set_admin_var(var, value ? "true" : "false");
 }
 
-// The value of a PgSQL admin variable ("" if it cannot be read).
-static std::string get_admin_var(const char* var) {
-	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)").release();
-	if (!admin) return "";
-	const std::string q = std::string("SELECT variable_value FROM global_variables WHERE variable_name='pgsql-") + var + "'";
-	PGresult* r = PQexec(admin, q.c_str());
-	std::string out = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) ? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	PQfinish(admin);
-	return out;
-}
-
 static bool set_admin_var(const char* var, const char* value) {
 	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)").release();
 	if (!admin) return false;
 	// Admin stores PgSQL admin vars with the 'pgsql-' prefix in the
-	// variable_name column. Using just the short name would make the UPDATE
-	// match 0 rows and silently leave the runtime value unchanged.
-	char q[256];
-	snprintf(q, sizeof(q),
-	         "UPDATE global_variables SET variable_value='%s' WHERE variable_name='pgsql-%s'",
-	         value, var);
-	bool ok1 = pg_exec_expect(admin, q, PGRES_COMMAND_OK);
-	bool ok2 = pg_exec_expect(admin, "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK);
+	// variable_name column.
+	const bool set = pg_set_admin_var(admin, std::string("pgsql-") + var, value);
 	PQfinish(admin);
 	// The admin-var variables are per-PgSQL-thread __thread copies, refreshed
 	// on each thread's next poll() iteration after LOAD PGSQL VARIABLES TO
@@ -158,32 +142,7 @@ static bool set_admin_var(const char* var, const char* value) {
 		warm.reset();
 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
 	}
-	return ok1 && ok2;
-}
-
-// Restore the admin variable to `true` on scope exit, even if the test aborts
-// early. Without this, a mid-test crash between "set false" and "set true
-// again" would leak admin=false into subsequent tests in the group.
-struct RestorePreserveClientAdminVar {
-	~RestorePreserveClientAdminVar() {
-		set_admin_bool("preserve_client_on_broken_backend_in_tx", true);
-	}
-};
-
-static long long read_admin_counter(const char* var_name) {
-	PGconn* admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)").release();
-	if (!admin) return -1;
-	std::string q = "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name = '";
-	q += var_name;
-	q += "'";
-	PGresult* r = PQexec(admin, q.c_str());
-	long long v = -1;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) {
-		v = atoll(PQgetvalue(r, 0, 0));
-	}
-	PQclear(r);
-	PQfinish(admin);
-	return v;
+	return set;
 }
 
 struct Counters {
@@ -192,11 +151,14 @@ struct Counters {
 	long long rejected = 0;
 };
 
+// The three counters, each -1 if it cannot be read.
 static Counters read_counters() {
+	PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)");
+	if (!admin) return { -1, -1, -1 };
 	return {
-		read_admin_counter("pgsql_tx_poisoned_total"),
-		read_admin_counter("pgsql_tx_poisoned_recovered_total"),
-		read_admin_counter("pgsql_tx_poisoned_rejected_statements_total")
+		pg_stat_global(admin.get(), "pgsql_tx_poisoned_total", -1),
+		pg_stat_global(admin.get(), "pgsql_tx_poisoned_recovered_total", -1),
+		pg_stat_global(admin.get(), "pgsql_tx_poisoned_rejected_statements_total", -1)
 	};
 }
 
@@ -651,7 +613,7 @@ static void case_D_admin_off() {
 	if (!cli) {
 		ok(0, "case D: connect");
 		emit_fail_fill(1, "case D aborted on connect");
-		return; // RAII guard restores admin var on scope exit
+		return;
 	}
 
 	PGresult* r = PQexec(cli, "BEGIN");
@@ -721,45 +683,6 @@ static std::string answer_sqlstate(PGresult* r) {
 	return out;
 }
 
-// The backend server rows as INSERTs recreating every column, so re-inserting them drops every
-// pooled backend connection: a pooled one keeps the protocol it was opened with.
-static std::vector<std::string> read_servers(PGconn* admin, int hg = BACKEND_HG, bool* failed = nullptr) {
-	std::vector<std::string> rows;
-	PGresult* res = PQexec(admin, ("SELECT * FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg)).c_str());
-	if (failed) *failed = PQresultStatus(res) != PGRES_TUPLES_OK;
-	if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-		std::string cols;
-		for (int c = 0; c < PQnfields(res); c++) cols += std::string(c ? "," : "") + PQfname(res, c);
-		for (int i = 0; i < PQntuples(res); i++) {
-			std::string ins = "INSERT INTO pgsql_servers (" + cols + ") VALUES (";
-			for (int c = 0; c < PQnfields(res); c++) {
-				if (c) ins += ",";
-				if (PQgetisnull(res, i, c)) { ins += "NULL"; continue; }
-				ins += "'";
-				for (const char* v = PQgetvalue(res, i, c); *v; v++) ins += (*v == '\'') ? "''" : std::string(1, *v);
-				ins += "'";
-			}
-			rows.push_back(ins + ")");
-		}
-	}
-	PQclear(res);
-	return rows;
-}
-
-static bool flush_backend_pool(PGconn* admin, const std::vector<std::string>& saved) {
-	if (saved.empty()) return false;
-	if (!pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG))) return false;
-	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-	for (const auto& ins : saved) {
-		if (!pg_exec_ok(admin, ins)) return false;
-	}
-	if (!pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-	usleep(200000);
-	return true;
-}
-
-// A table whose rows hold COMMIT (and PREPARE TRANSACTION) in a deferred trigger that sleeps,
-// and a plain one. Made through ProxySQL so the test user owns them.
 static bool create_commit_fixtures() {
 	PGconn* c = open_proxy();
 	if (!c) return false;
@@ -1305,15 +1228,17 @@ static void case_G_local_error_keeps_session_state(const char* mode, PGconn* adm
 
 	// The next statement goes to another hostgroup: the rollback must not wait for it, or a COMMIT would
 	// find the abandoned transaction still open on the first hostgroup and commit its work.
-	// The TAP seed config has servers in this hostgroup: they are put back afterwards.
-	bool snap_failed = false;
-	const std::vector<std::string> hg_saved = read_servers(admin, HG_G, &snap_failed);
-	if (snap_failed) diag("case G [%s]: cannot read hostgroup %d; it is left alone", mode, HG_G);
-	const bool hg_ok = !snap_failed &&
-		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id = " + std::to_string(HG_G)) &&
-		pg_exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT " + std::to_string(HG_G) +
-			", hostname, port, use_ssl FROM pgsql_servers WHERE hostgroup_id = " + std::to_string(BACKEND_HG) + " LIMIT 1") &&
+	// That hostgroup gets the first backend server, unless it already has it (the TAP seed config does),
+	// with the backend TLS of the variant; its pool is drained, so its connections are opened in the
+	// mode and with the TLS under test.
+	const std::string hg_g = std::to_string(HG_G), hg_0 = std::to_string(BACKEND_HG);
+	const bool hg_ok =
+		pg_exec_ok(admin, "INSERT OR IGNORE INTO pgsql_servers (hostgroup_id, hostname, port, use_ssl) SELECT " + hg_g +
+			", hostname, port, use_ssl FROM pgsql_servers WHERE hostgroup_id = " + hg_0 + " LIMIT 1") &&
+		pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl = (SELECT use_ssl FROM pgsql_servers WHERE hostgroup_id = " + hg_0 +
+			" LIMIT 1) WHERE hostgroup_id = " + hg_g) &&
 		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
+		pg_pool_drain(admin, HG_G) == 0 &&
 		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_HG_ID)) &&
 		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) VALUES (" +
 			std::to_string(RULE_G_HG_ID) + ", 1, 'txp_g_hg', " + std::to_string(HG_G) + ", 1)") &&
@@ -1324,13 +1249,6 @@ static void case_G_local_error_keeps_session_state(const char* mode, PGconn* adm
 		                    [](PGconn* c) { return pg_exec_ok(c, "SELECT 1 AS txp_g_hg") && pg_exec_ok(c, "COMMIT"); });
 	} else {
 		ok(0, "case G [%s] another hostgroup: cannot set up the second hostgroup", mode);
-	}
-	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_HG_ID));
-	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-	if (!snap_failed) {
-		pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id = " + std::to_string(HG_G));
-		for (const auto& ins : hg_saved) pg_exec_ok(admin, ins);
-		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	}
 }
 
@@ -1343,9 +1261,16 @@ static void case_G_local_error_keeps_session_state(const char* mode, PGconn* adm
 static const int CASE_H_CHECKS = 5;
 
 static void case_H_digest_unusable(const char* mode) {
-	const std::string digests0 = get_admin_var("query_digests");
-	const std::string stats0 = get_admin_var("commands_stats");
-	const std::string cap0 = get_admin_var("query_digests_max_query_length");
+	// The digest settings are changed for this case only: the cases after it need them as they were.
+	std::string digests0, stats0, cap0;
+	{
+		PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)");
+		if (admin) {
+			digests0 = pg_global_var(admin.get(), "pgsql-query_digests");
+			stats0 = pg_global_var(admin.get(), "pgsql-commands_stats");
+			cap0 = pg_global_var(admin.get(), "pgsql-query_digests_max_query_length");
+		}
+	}
 
 	const std::string off = std::string(mode) + ", no digest";
 	if (set_admin_var("query_digests", "false") && set_admin_var("commands_stats", "false")) {
@@ -1424,13 +1349,13 @@ static std::string backend_leg_tls() {
 static const int VARIANT_CHECKS = 1 + CASE_F_CHECKS + CASE_G_CHECKS;
 static const int PER_MODE_CHECKS = CASE_E_CHECKS + CASE_H_CHECKS + 4 * VARIANT_CHECKS;
 
-// Re-creates the backend rows with use_ssl set as asked. The pool is emptied first: a pooled connection
-// keeps the TLS setting it was opened with.
-static bool set_backend_tls(PGconn* admin, const std::vector<std::string>& servers, bool tls) {
-	return flush_backend_pool(admin, servers) &&
-	       pg_exec_ok(admin, std::string("UPDATE pgsql_servers SET use_ssl = ") + (tls ? "1" : "0") +
+// Sets use_ssl of the backend rows as asked, then drains the pool: a pooled connection keeps the TLS
+// setting it was opened with.
+static bool set_backend_tls(PGconn* admin, bool tls) {
+	return pg_exec_ok(admin, std::string("UPDATE pgsql_servers SET use_ssl = ") + (tls ? "1" : "0") +
 	                      " WHERE hostgroup_id = " + std::to_string(BACKEND_HG)) &&
-	       pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	       pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
+	       pg_pool_drain(admin, BACKEND_HG) == 0;
 }
 
 static void cases_E_F_G_all_modes() {
@@ -1442,11 +1367,9 @@ static void cases_E_F_G_all_modes() {
 		return;
 	}
 	const bool native_supported = pgsql_native_supported(admin);
-	PGresult* r = PQexec(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	const std::string orig_native = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) ? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	const std::vector<std::string> servers = read_servers(admin);
+	// The pools are drained for every mode and variant; idle connections are closed by the idle pass,
+	// which runs every ping interval (10 s by default).
+	pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000");
 	// Case G's query rule: an error of ProxySQL's, with the backend alive. Case F's: multiplex=0.
 	const bool rule_ok = pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_ID)) &&
 		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +
@@ -1462,8 +1385,9 @@ static void cases_E_F_G_all_modes() {
 			skip(PER_MODE_CHECKS, "native backend protocol is unavailable on this tier");
 			continue;
 		}
+		// A pooled connection keeps the protocol it was opened with.
 		if ((native_supported && !set_admin_bool("use_native_backend_protocol", native)) ||
-		    !flush_backend_pool(admin, servers)) {
+		    pg_pool_drain(admin, BACKEND_HG) != 0) {
 			emit_fail_fill(PER_MODE_CHECKS, "case E/F/G: cannot switch the backend protocol");
 			continue;
 		}
@@ -1473,7 +1397,7 @@ static void cases_E_F_G_all_modes() {
 			for (const bool backend_tls : { true, false }) {
 				const std::string variant = std::string(mode) + (client_tls ? ", client TLS" : ", client plain") +
 				                            (backend_tls ? ", backend TLS" : ", backend plain");
-				if (!set_backend_tls(admin, servers, backend_tls)) {
+				if (!set_backend_tls(admin, backend_tls)) {
 					emit_fail_fill(VARIANT_CHECKS, ("case F/G [" + variant + "]: cannot set the backend TLS").c_str());
 					continue;
 				}
@@ -1493,13 +1417,6 @@ static void cases_E_F_G_all_modes() {
 		}
 	}
 
-	if (native_supported && !orig_native.empty()) {
-		set_admin_bool("use_native_backend_protocol", orig_native == "true");
-	}
-	flush_backend_pool(admin, servers);
-	pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(RULE_G_ID) + ", " +
-	               std::to_string(RULE_F_MUX_ID) + ", " + std::to_string(RULE_G_HG_ID) + ")");
-	pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	drop_commit_fixtures();
 	PQfinish(admin);
 }
@@ -1528,11 +1445,6 @@ int main(int /*argc*/, char** /*argv*/) {
 		diag("Failed to get the required environmental variables.");
 		return EXIT_FAILURE;
 	}
-
-	// Scope-guard the admin variable: restored to default=true even if the
-	// test aborts early. Without this, case_D leaving admin=false would
-	// contaminate subsequent tests on the same ProxySQL instance.
-	RestorePreserveClientAdminVar admin_guard;
 
 	if (!set_admin_bool("preserve_client_on_broken_backend_in_tx", true)) {
 		diag("Failed to prime admin variable to true; aborting test.");

@@ -10,6 +10,10 @@
  * libpq's existing stricter in-flight pipeline guard is intentionally unchanged.
  * A buffered CommandComplete must prevent replay in either driver, including
  * disconnects before ReadyForQuery and backend shutdown errors.
+ *
+ * S1 is set OFFLINE_HARD while the operation is in flight: that offline event is the behaviour under
+ * test. Only the runtime configuration is changed, and it is not put back: the harness reloads the
+ * configuration before every test.
  */
 #include "command_line.h"
 #include "libpq-fe.h"
@@ -60,9 +64,6 @@ int main() {
 		PQfinish(admin);
 		return exit_status();
 	}
-	const std::string oldretries = value(
-		admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_retries_on_failure'");
 	value(admin, "SET pgsql-query_retries_on_failure='1'");
 	const std::string host = value(admin, "SELECT hostname FROM pgsql_servers ORDER BY hostgroup_id LIMIT 1");
 	const int port =
@@ -89,24 +90,22 @@ int main() {
 	PGconn *db = connect(host.c_str(), port, cl.pgsql_username, cl.pgsql_password);
 	value(db, "CREATE TABLE IF NOT EXISTS issue6375_lock (id integer)");
 	value(db, "CREATE TABLE IF NOT EXISTS issue6375_effects (marker text)");
-	const std::string oldmode = value(admin, "SELECT variable_value FROM global_variables WHERE "
-											 "variable_name='pgsql-use_native_backend_protocol'");
-	value(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=6375");
+	// S1 (host) and S2 (alias) are the same backend under two pool keys. Each scenario starts with
+	// S2 OFFLINE_SOFT, so the operation lands on S1.
 	value(admin, "INSERT INTO pgsql_servers(hostgroup_id,hostname,port,status) VALUES(6375,'" + host + "'," +
 					 std::to_string(port) + ",'ONLINE'),(6375,'" + alias + "'," + std::to_string(port) +
-					 ",'OFFLINE_HARD')");
+					 ",'OFFLINE_SOFT')");
 	value(
 		admin,
 		"INSERT OR REPLACE INTO pgsql_query_rules(rule_id,active,match_pattern,destination_hostgroup,apply) "
 		"VALUES(6375,1,'issue6375',6375,1)");
 	value(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	for (bool native : {true, false}) {
-		value(admin,
-			  std::string("SET pgsql-use_native_backend_protocol='") + (native ? "true" : "false") + "'");
-		value(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		if (!pg_set_native_mode(admin, native))
+			BAIL_OUT("cannot set pgsql-use_native_backend_protocol");
 		for (int scenario = 0; scenario < 6; scenario++) {
 			value(admin, "UPDATE pgsql_servers SET status=CASE WHEN hostname='" + host +
-							 "' THEN 'ONLINE' ELSE 'OFFLINE_HARD' END WHERE hostgroup_id=6375");
+							 "' THEN 'ONLINE' ELSE 'OFFLINE_SOFT' END WHERE hostgroup_id=6375");
 			value(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 			PGconn *c = connect(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password);
 			const std::string marker = "issue6375_pid" + std::to_string(getpid()) + "_mode" +
@@ -177,6 +176,7 @@ int main() {
 								  "hostgroup=6375 AND srv_host='" +
 									  alias + "'")
 						 .c_str());
+			// The offline event under test: S1 goes OFFLINE_HARD while the operation waits on it.
 			value(admin, "UPDATE pgsql_servers SET status=CASE WHEN hostname='" + host +
 							 "' THEN 'OFFLINE_HARD' ELSE 'ONLINE' END WHERE hostgroup_id=6375");
 			value(admin, "LOAD PGSQL SERVERS TO RUNTIME");
@@ -268,13 +268,11 @@ int main() {
 	// small response remains buffered and ReadyForQuery has not arrived. The
 	// scriptable peer makes the completion/disconnect ordering deterministic;
 	// PostgreSQL itself cannot be asked to omit its ReadyForQuery on demand.
-	const std::string oldmonitor = value(admin, "SELECT variable_value FROM global_variables WHERE "
-											 "variable_name='pgsql-monitor_enabled'");
+	const std::string oldmonitor = pg_global_var(admin, "pgsql-monitor_enabled");
 	value(admin, "SET pgsql-monitor_enabled='false'");
 	for (bool native : {true, false}) {
-		value(admin,
-			  std::string("SET pgsql-use_native_backend_protocol='") + (native ? "true" : "false") + "'");
-		value(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		if (!pg_set_native_mode(admin, native))
+			BAIL_OUT("cannot set pgsql-use_native_backend_protocol");
 		for (int scenario = 0; scenario < 3; ++scenario) {
 			PgSQL_Mock_Backend mock;
 			if (!mock.start())
@@ -297,9 +295,12 @@ int main() {
 			const std::string mockhost = pgmb_local_ip_towards(cl.pgsql_host, cl.pgsql_port);
 			if (mockhost.empty())
 				BAIL_OUT("cannot discover mock address");
-			value(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=6375");
-			value(admin, "INSERT INTO pgsql_servers(hostgroup_id,hostname,port) VALUES(6375,'" +
-						 mockhost + "'," + std::to_string(mock.port()) + ")");
+			// Each scenario has its own listener, hence its own server row: no pooled connection
+			// reaches it. The rows used before are set OFFLINE_SOFT, so the mock is the only ONLINE
+			// server of the hostgroup.
+			value(admin, "UPDATE pgsql_servers SET status='OFFLINE_SOFT' WHERE hostgroup_id=6375");
+			value(admin, "INSERT OR REPLACE INTO pgsql_servers(hostgroup_id,hostname,port,status) VALUES(6375,'" +
+						 mockhost + "'," + std::to_string(mock.port()) + ",'ONLINE')");
 			value(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 			PGconn *c = connect(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password);
 			PGresult *r = PQexec(c, "INSERT INTO issue6375_effects VALUES ('completion_boundary')");
@@ -314,34 +315,23 @@ int main() {
 			mock.stop();
 		}
 	}
-	const std::string old_ping_interval = value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-monitor_ping_interval'");
-	const std::string ping_counter_query =
-		"SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='PgSQL_Monitor_ping_check_OK'";
-	const long pings_before_restore = std::stol(value(admin, ping_counter_query));
-	// Bound the restoration check independently of the suite's normal interval.
+	// #6389: enabling the monitor again resumes its checks.
+	const long long pings_before_restore = pg_stat_global(admin, "PgSQL_Monitor_ping_check_OK", -1);
+	// Bound the check independently of the suite's normal interval.
 	if (oldmonitor == "true")
 		value(admin, "SET pgsql-monitor_ping_interval=100");
 	value(admin, "SET pgsql-monitor_enabled='" + oldmonitor + "'");
-	value(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=6375");
-	value(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=6375");
-	value(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	value(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-	value(admin, "SET pgsql-use_native_backend_protocol='" + oldmode + "'");
-	value(admin, "SET pgsql-query_retries_on_failure='" + oldretries + "'");
 	value(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	if (oldmonitor == "true") {
 		bool resumed = false;
 		for (int i = 0; i < 100; ++i) {
-			if (std::stol(value(admin, ping_counter_query)) > pings_before_restore) {
+			if (pg_stat_global(admin, "PgSQL_Monitor_ping_check_OK", -1) > pings_before_restore) {
 				resumed = true;
 				break;
 			}
 			usleep(100000);
 		}
 		ok(resumed, "restoring monitor_enabled resumes successful monitoring checks (#6389)");
-		value(admin, "SET pgsql-monitor_ping_interval='" + old_ping_interval + "'");
-		value(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	} else {
 		skip(1, "monitoring was disabled before this test");
 	}

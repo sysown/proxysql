@@ -458,7 +458,8 @@ std::vector<std::pair<std::string, void (*)(PGconn*, PGconn*)>> tests = {
  * - It runs for libpq and for native mode (when the build has it).
  * - It uses a role of its own, named after the run, so the backend lookups see only this test and no
  *   connection pooled by an earlier run can be handed to it.
- * - Variables are changed at runtime only and restored.
+ * - Only the runtime configuration is changed, and it is not put back: the harness reloads the
+ *   configuration before every test.
  */
 namespace teardown {
 
@@ -484,10 +485,6 @@ struct CopyKind {
 
 // Exit codes of the client process.
 static const int CHILD_COPY_ERROR = 3, CHILD_COPY_DONE = 4, CHILD_NO_COPY = 5;
-
-static std::string runtimeVar(PGconn* admin, const std::string& name) {
-	return pg_scalar(admin, "SELECT variable_value FROM runtime_global_variables WHERE variable_name='" + name + "'");
-}
 
 static bool waitFor(const std::function<bool()>& cond, int seconds) {
 	const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
@@ -617,27 +614,8 @@ static std::string startCopy(PGconn* admin, PGconn* be, const CopyKind& k, pid_t
 	return pid;
 }
 
-// A hostgroup no server is in, used to move the servers out of HG for a moment.
-static const int SPARE_HG = 9628;
-
-// Drops the hostgroup's free connections, so the next ones are opened in the backend mode now set.
-// A server taken out of the hostgroup has them dropped at once. OFFLINE_HARD would leave them to a
-// later maintenance pass, which skips the server once its status is back to ONLINE. Moving the rows
-// keeps every column as it was.
-static bool flushPool(PGconn* admin) {
-	const std::string hg = std::to_string(HG), spare = std::to_string(SPARE_HG);
-	const bool out = pg_exec_ok(admin, "UPDATE pgsql_servers SET hostgroup_id=" + spare + " WHERE hostgroup_id=" + hg)
-		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	// Moved back even if the step above failed, so the hostgroup is not left empty.
-	const bool back = pg_exec_ok(admin, "UPDATE pgsql_servers SET hostgroup_id=" + hg + " WHERE hostgroup_id=" + spare)
-		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	usleep(300000);
-	return out && back;
-}
-
-static void cleanupRole(PGconn* admin, PGconn* be) {
-	pg_exec_ok(admin, std::string("DELETE FROM pgsql_users WHERE username='") + USER + "'");
-	pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
+// The test's role, tables and function on PostgreSQL.
+static void cleanupRole(PGconn* be) {
 	pg_scalar(be, std::string("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename='") + USER + "'");
 	pg_exec_ok(be, "DROP TABLE IF EXISTS " + SINK + ", " + SRC);
 	pg_exec_ok(be, "DROP FUNCTION IF EXISTS " + SINK + "_drop()");
@@ -645,9 +623,7 @@ static void cleanupRole(PGconn* admin, PGconn* be) {
 }
 
 // Roles of earlier runs that did not get to clean up, found by their name.
-static void cleanupLeftovers(PGconn* admin, PGconn* be) {
-	pg_exec_ok(admin, "DELETE FROM pgsql_users WHERE username LIKE 'copy\\_teardown\\_%' ESCAPE '\\'");
-	pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
+static void cleanupLeftovers(PGconn* be) {
 	pg_scalar(be, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename LIKE 'copy\\_teardown\\_%'");
 	pg_exec_ok(be, "DO $$DECLARE r text; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE tablename LIKE 'copy\\_teardown\\_%' LOOP"
 		" EXECUTE format('DROP TABLE %I', r); END LOOP; END$$");
@@ -734,16 +710,12 @@ static void run(PGconn* admin, bool native_supported) {
 	if (PQstatus(be.get()) != CONNECTION_OK) { BAIL_OUT("direct backend connect failed: %s", PQerrorMessage(be.get())); return; }
 
 	const std::vector<std::string> modes = native_supported ? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
-	const std::string saved_retries = runtimeVar(admin, "pgsql-query_retries_on_failure");
-	const std::string saved_native = runtimeVar(admin, "pgsql-use_native_backend_protocol");
 	const std::string servers = pg_scalar(admin, "SELECT count(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG));
 	if (servers.empty() || servers == "0") { BAIL_OUT("no pgsql_servers rows in hostgroup %d", HG); return; }
 
-	cleanupLeftovers(admin, be.get());  // roles left by aborted runs
+	cleanupLeftovers(be.get());  // roles left by aborted runs
 	const bool role_ok = pg_exec_ok(be.get(), std::string("CREATE ROLE ") + USER + " LOGIN PASSWORD '" + PASS + "'")
-		&& pg_exec_ok(admin, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
-			+ USER + "','" + PASS + "',1," + std::to_string(HG) + ")")
-		&& pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME")
+		&& pg_store_user(admin, USER, PASS, HG)
 		&& pg_set_admin_var(admin, "pgsql-query_retries_on_failure", "0")
 		&& pg_exec_ok(be.get(), "CREATE UNLOGGED TABLE " + SINK + " (a int, b text)")
 		// The sink keeps nothing.
@@ -757,16 +729,15 @@ static void run(PGconn* admin, bool native_supported) {
 
 	if (role_ok) {
 		for (const auto& mode : modes) {
-			if (native_supported) pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", mode == "native" ? "true" : "false");
-			flushPool(admin);
+			if (native_supported) pg_set_native_mode(admin, mode == "native");
+			// Pooled connections keep their backend mode: the next ones are opened in the mode now set.
+			pg_pool_drain(admin, HG);
 			runMode(admin, be.get(), mode);
 		}
 	}
 
-	if (!saved_retries.empty()) pg_set_admin_var(admin, "pgsql-query_retries_on_failure", saved_retries);
-	if (native_supported && !saved_native.empty()) pg_set_admin_var(admin, "pgsql-use_native_backend_protocol", saved_native);
-	flushPool(admin);  // nothing of this test's role stays pooled
-	cleanupRole(admin, be.get());
+	pg_pool_drain(admin, HG);  // nothing of this test's role stays pooled
+	cleanupRole(be.get());
 	diag(">>>> Done <<<<");
 }
 
@@ -964,24 +935,21 @@ int main(int argc, char** argv) {
 		plan((int)protocols.size() * per_protocol + teardown_tests);
 	}
 
-	const std::string saved_native = teardown::runtimeVar(admin.get(), "pgsql-use_native_backend_protocol");
+	// The pool of hostgroup 0 is drained once per protocol here and in teardown::run(); idle connections
+	// are closed by the idle pass, which runs every ping interval (10 s by default).
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 	for (const std::string& protocol : protocols) {
 		diag("==== backend protocol: %s ====", protocol.c_str());
-		// Dropping the servers drops their pooled connections, so the next ones use the protocol set here. The
-		// harness loads the config from disk before every test, so the disk copy is the one to put back.
-		if (native_supported && !executeQueries(admin.get(), {
-				"SET pgsql-use_native_backend_protocol='" + std::string(protocol == "native" ? "true" : "false") + "'",
-				"LOAD PGSQL VARIABLES TO RUNTIME", "DELETE FROM pgsql_servers", "LOAD PGSQL SERVERS TO RUNTIME",
-				"LOAD PGSQL SERVERS FROM DISK", "LOAD PGSQL SERVERS TO RUNTIME" }))
+		// Draining the pool drops the pooled connections, so the next ones use the protocol set here.
+		if (native_supported && !(pg_set_native_mode(admin.get(), protocol == "native")
+				&& pg_pool_drain(admin.get(), teardown::HG) == 0))
 			BAIL_OUT("could not switch the backend protocol to %s", protocol.c_str());
-		usleep(300000);
 		execute_tests(true, false);
 		execute_tests(false, false);
 		more_to::run_protocol(admin.get(), protocol, ffto_supported);
 	}
-	if (native_supported && !saved_native.empty()) pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native);
 
-    // Runs last: it changes query retries, the backend protocol and the server statuses, and restores them.
+    // Runs last: it changes query retries and the backend protocol, and drains the pool.
     teardown::run(admin.get(), native_supported);
 
     return exit_status();

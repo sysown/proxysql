@@ -31,7 +31,6 @@
 #include <cstdlib>
 #include <string>
 #include <unistd.h>
-#include <utility>
 #include <vector>
 
 static const int WRITER_HG = 66880;
@@ -43,12 +42,11 @@ static const int ROLE_CHANGE_TIMEOUT_S = 20;
 
 static CommandLine cl;
 
-// State needed to undo the test's changes, also from the atexit() handler
-// (BAIL_OUT() exits): a leftover override would fake pg_is_in_recovery() for the
-// monitor in every later test of the group.
+// State needed to undo the test's changes on the PostgreSQL backend, also from the
+// atexit() handler (BAIL_OUT() exits): a leftover override would fake
+// pg_is_in_recovery() for the monitor in every later test of the group. The
+// ProxySQL configuration is not put back: the harness reloads it before every test.
 static std::string g_mon_user;
-static std::vector<std::pair<std::string, std::string>> g_saved_vars;
-static bool g_admin_dirty = false;
 static bool g_backend_dirty = false;
 // The monitor role's own search_path setting before the test ("" if it had none),
 // restored instead of a plain RESET so a site-specific value survives the test.
@@ -132,25 +130,8 @@ static void create_override(PGconn *backend, const std::string &mon_user) {
 	kill_monitor_sessions(backend, mon_user);
 }
 
-/** Undoes every change the test made, on fresh connections. Idempotent; never bails out. */
+/** Undoes the test's changes on the PostgreSQL backend, on a fresh connection. Idempotent; never bails out. */
 static void cleanup() {
-	const std::string hgs = std::to_string(WRITER_HG) + "," + std::to_string(READER_HG);
-	if (g_admin_dirty) {
-		PGconn *admin = pg_connect(pg_admin_opts(cl).dbname("admin").sslmode("disable").connect_timeout(5)).release();
-		if (PQstatus(admin) == CONNECTION_OK) {
-			pg_exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id IN (" + hgs + ")");
-			pg_exec_ok(admin, "DELETE FROM pgsql_replication_hostgroups WHERE writer_hostgroup=" +
-								  std::to_string(WRITER_HG));
-			pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-			for (const auto &v : g_saved_vars)
-				pg_exec_ok(admin, "SET " + v.first + "='" + v.second + "'");
-			pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-			g_admin_dirty = false;
-		} else {
-			diag("cleanup: admin connect failed: %s", PQerrorMessage(admin));
-		}
-		PQfinish(admin);
-	}
 	if (g_backend_dirty) {
 		PGconn *backend = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(5)).release();
 		if (PQstatus(backend) == CONNECTION_OK) {
@@ -206,10 +187,8 @@ int main() {
 	PGconn *backend = connect_to(cl.pgsql_server_host, cl.pgsql_server_port,
 								 cl.pgsql_server_username, cl.pgsql_server_password, "postgres");
 
-	const std::string mon_user = query(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-monitor_username'");
-	const std::string mon_pass = query(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-monitor_password'");
+	const std::string mon_user = pg_global_var(admin, "pgsql-monitor_username");
+	const std::string mon_pass = pg_global_var(admin, "pgsql-monitor_password");
 	if (mon_user.empty())
 		BAIL_OUT("pgsql-monitor_username is empty");
 	// The override goes on the monitor role; on a superuser it would also change
@@ -229,18 +208,6 @@ int main() {
 		BAIL_OUT("no pgsql backend configured");
 
 	const std::string hgs = std::to_string(WRITER_HG) + "," + std::to_string(READER_HG);
-	// Rows left by a run killed before its cleanup carry this test's comment:
-	// remove them, so only someone else's configuration makes the test refuse.
-	if (query(admin, "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id IN (" + hgs +
-					 ") AND comment='reg_test_6688'") != "0" ||
-		query(admin, "SELECT COUNT(*) FROM pgsql_replication_hostgroups WHERE writer_hostgroup=" +
-					 std::to_string(WRITER_HG) + " AND comment='reg_test_6688'") != "0") {
-		diag("removing leftovers of an interrupted run");
-		query(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id IN (" + hgs + ") AND comment='reg_test_6688'");
-		query(admin, "DELETE FROM pgsql_replication_hostgroups WHERE writer_hostgroup=" +
-					 std::to_string(WRITER_HG) + " AND comment='reg_test_6688'");
-		query(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	}
 	if (query(admin, "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id IN (" + hgs + ")") != "0" ||
 		query(admin, "SELECT COUNT(*) FROM pgsql_replication_hostgroups WHERE writer_hostgroup IN (" +
 						 hgs + ") OR reader_hostgroup IN (" + hgs + ")") != "0")
@@ -252,10 +219,6 @@ int main() {
 	g_saved_search_path = role_search_path(backend, mon_user);
 	if (!g_saved_search_path.empty())
 		diag("monitor role has search_path '%s'; it is restored at the end", g_saved_search_path.c_str());
-	g_saved_vars = {{"pgsql-monitor_enabled", ""}, {"pgsql-monitor_read_only_interval", ""}};
-	for (auto &v : g_saved_vars)
-		v.second = query(admin, "SELECT variable_value FROM global_variables WHERE variable_name='" +
-									v.first + "'");
 	atexit(cleanup);
 
 	// Leftovers of a run killed before its cleanup (e.g. by the alarm) would
@@ -280,7 +243,6 @@ int main() {
 		   before.c_str(), after.c_str());
 	}
 
-	g_admin_dirty = true;
 	query(admin, "SET pgsql-monitor_enabled=true");
 	query(admin, "SET pgsql-monitor_read_only_interval=1000");
 	query(admin, "LOAD PGSQL VARIABLES TO RUNTIME");

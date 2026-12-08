@@ -947,21 +947,6 @@ std::vector<std::pair<std::string, void (*)(PGconn*, PGconn*, std::fstream& f_pr
  */
 static const int TLS_BACKEND_TESTS = 11;
 
-struct TlsSrvRow { std::string hostname, port, max_connections, comment; };
-
-// Admin takes no bound parameters, so quote by doubling. A hostname or comment
-// holding an apostrophe would otherwise build a broken INSERT and leave
-// hostgroup 0 empty after the DELETE.
-static std::string tlsQuote(const std::string& v) {
-    std::string out("'");
-    for (char c : v) {
-        if (c == '\'') out += '\'';
-        out += c;
-    }
-    out += '\'';
-    return out;
-}
-
 // Gives up after timeout_s. The defect under test strands the query, so a plain
 // PQexec would block until the harness kills the whole test.
 static std::string tlsQueryWithin(PGconn* c, const std::string& q, int timeout_s) {
@@ -994,37 +979,19 @@ static std::string tlsQueryWithin(PGconn* c, const std::string& q, int timeout_s
     return out;
 }
 
-static std::vector<TlsSrvRow> tlsReadServers(PGconn* admin) {
-    std::vector<TlsSrvRow> rows;
-    PGresult* res = PQexec(admin,
-        "SELECT hostname, port, max_connections, COALESCE(comment,'') FROM pgsql_servers WHERE hostgroup_id=0");
-    if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-        for (int i = 0; i < PQntuples(res); i++)
-            rows.push_back(TlsSrvRow { PQgetvalue(res,i,0), PQgetvalue(res,i,1),
-                                       PQgetvalue(res,i,2), PQgetvalue(res,i,3) });
-    }
-    PQclear(res);
-    return rows;
+// Sets use_ssl on the servers of hostgroup 0 and drains its pool, so the next query
+// opens a fresh connection under the use_ssl setting we want. Updating the row
+// without draining does not: the pooled connection survives and every assertion
+// below would run over plaintext.
+static bool tlsSetBackendSsl(PGconn* admin, int use_ssl) {
+    return executeQueries(admin, { "UPDATE pgsql_servers SET use_ssl=" + std::to_string(use_ssl) + " WHERE hostgroup_id=0",
+            "LOAD PGSQL SERVERS TO RUNTIME" })
+        && pg_pool_drain(admin, 0) == 0;
 }
 
-// Deleting the servers drops the pool, so the next query opens a fresh
-// connection under the use_ssl setting we want. Updating the row in place does
-// not: the pooled connection survives and every assertion below would run over
-// plaintext. Only the columns this test needs are carried across; the harness
-// reloads the whole config from disk before every test, so the rest cannot leak.
-static bool tlsReloadServers(PGconn* admin, const std::vector<TlsSrvRow>& rows, int use_ssl) {
-    if (rows.empty()) return false;
-    std::vector<std::string> q { "DELETE FROM pgsql_servers WHERE hostgroup_id=0", "LOAD PGSQL SERVERS TO RUNTIME" };
-    for (const auto& r : rows) {
-        q.push_back("INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
-            " VALUES (0," + tlsQuote(r.hostname) + "," + r.port + ","
-            + (r.max_connections.empty() ? std::string("1000") : r.max_connections) + ","
-            + std::to_string(use_ssl) + "," + tlsQuote(r.comment) + ")");
-    }
-    q.push_back("LOAD PGSQL SERVERS TO RUNTIME");
-    if (!executeQueries(admin, q)) return false;
-    usleep(300000);
-    return true;
+// True if hostgroup 0 has at least one server to work with.
+static bool tlsHasServers(PGconn* admin) {
+    return pg_scalar_ll(admin, "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id=0", 0) > 0;
 }
 
 // Asks the backend whether this session's connection is encrypted.
@@ -1100,10 +1067,9 @@ void testCopyOverTlsBackend() {
     if (!executeQueries(admin.get(), { "UPDATE pgsql_users SET fast_forward=0", "LOAD PGSQL USERS TO RUNTIME" }))
         return;
 
-    const std::vector<TlsSrvRow> saved = tlsReadServers(admin.get());
-    if (saved.empty()) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
+    if (!tlsHasServers(admin.get())) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
 
-    ok(tlsReloadServers(admin.get(), saved, 1), "backend servers set to use_ssl=1 and pool flushed");
+    ok(tlsSetBackendSsl(admin.get(), 1), "backend servers set to use_ssl=1 and pool flushed");
     const bool tls_ready = tlsWaitForEncryptedBackend();
 
     std::string out;
@@ -1185,9 +1151,9 @@ void testCopyOverTlsBackend() {
     // The COPY cases above only ever exercise the switch into fast forward.
     bool perm_ff_ok = false, perm_ff_pool_ok = false;
     if (executeQueries(admin.get(), { "UPDATE pgsql_users SET fast_forward=1", "LOAD PGSQL USERS TO RUNTIME" })) {
-        // Drop the pool so the first session has to open a connection while the
+        // Drain the pool so the first session has to open a connection while the
         // session is already in fast forward.
-        tlsReloadServers(admin.get(), saved, 1);
+        tlsSetBackendSsl(admin.get(), 1);
         {
             PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
             if (conn) perm_ff_ok = (tlsQueryWithin(conn.get(), "SELECT 13", 20) == "13");
@@ -1206,10 +1172,10 @@ void testCopyOverTlsBackend() {
         PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (conn) executeQueries(conn.get(), { "DROP TABLE IF EXISTS " + tbl });
     }
-    // Only to leave the pool usable for anything after this; the harness reloads
-    // the config from disk before the next test, so exact fidelity is not needed.
-    if (!tlsReloadServers(admin.get(), saved, 0)) {
-        diag("WARNING: could not restore the original pgsql_servers rows for hostgroup 0");
+    // The tests that follow in this run (the next backend protocol's) expect a plain
+    // backend connection again.
+    if (!tlsSetBackendSsl(admin.get(), 0)) {
+        diag("WARNING: could not set use_ssl=0 on hostgroup 0");
     }
     diag(">>>> Done <<<<");
 }
@@ -1537,9 +1503,7 @@ static void notice_case(const std::string& phase, bool client_tls, PGconn* setup
 static void run(PGconn* admin, bool native_supported, bool ffto) {
     diag(">>>> Running a backend answer during COPY FROM STDIN%s <<<<", ffto ? ", FFTO on" : "");
     if (ffto && !executeQueries(admin, { "SET pgsql-ffto_enabled='true'", "LOAD PGSQL VARIABLES TO RUNTIME" })) return;
-    const std::vector<TlsSrvRow> saved = tlsReadServers(admin);
-    if (saved.empty()) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
-    const std::string saved_native = pg_scalar(admin, "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
+    if (!tlsHasServers(admin)) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
     PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
     if (PQstatus(be.get()) != CONNECTION_OK) { BAIL_OUT("direct backend connection failed: %s", PQerrorMessage(be.get())); return; }
 
@@ -1566,12 +1530,11 @@ static void run(PGconn* admin, bool native_supported, bool ffto) {
         ? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
     for (const std::string& protocol : protocols) {
         if (native_supported)
-            executeQueries(admin, { "SET pgsql-use_native_backend_protocol='" + std::string(protocol == "native" ? "true" : "false") + "'",
-                "LOAD PGSQL VARIABLES TO RUNTIME" });
+            pg_set_native_mode(admin, protocol == "native");
         for (int use_ssl : { 0, 1 }) {
             const std::string phase = protocol + (use_ssl ? ", backend TLS" : ", backend plain") + (ffto ? ", FFTO on" : "");
             diag("---- %s ----", phase.c_str());
-            ok(tlsReloadServers(admin, saved, use_ssl), "%s: servers set to use_ssl=%d and the pool flushed", phase.c_str(), use_ssl);
+            ok(tlsSetBackendSsl(admin, use_ssl), "%s: servers set to use_ssl=%d and the pool flushed", phase.c_str(), use_ssl);
             // pg_backend_pid() is answered by ProxySQL itself: find this backend by the text of the query.
             PGConnPtr probe = pg_create_connection(cl, ConnType::BACKEND, "", false);
             const std::string leg = probe ? pg_scalar(probe.get(), "SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
@@ -1603,12 +1566,6 @@ static void run(PGconn* admin, bool native_supported, bool ffto) {
         }
     }
 
-    if (native_supported && !saved_native.empty())
-        executeQueries(admin, { "SET pgsql-use_native_backend_protocol='" + saved_native + "'", "LOAD PGSQL VARIABLES TO RUNTIME" });
-    if (ffto) executeQueries(admin, { "SET pgsql-ffto_enabled='false'", "LOAD PGSQL VARIABLES TO RUNTIME" });
-    // As in testCopyOverTlsBackend(): the harness reloads the config from disk before the next test.
-    if (!tlsReloadServers(admin, saved, 0))
-        diag("WARNING: could not restore the original pgsql_servers rows for hostgroup 0");
     query(setup.get(), "DROP TABLE IF EXISTS " + TBL);
     query(setup.get(), "DROP FUNCTION IF EXISTS " + FN + "()");
     query(setup.get(), "DROP SEQUENCE IF EXISTS " + SEQ);
@@ -1810,14 +1767,13 @@ int main(int argc, char** argv) {
 		plan((int)protocols.size() * per_protocol + early_end_tests);
 	}
 
-	const std::string saved_native = pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	const std::vector<TlsSrvRow> servers = tlsReadServers(admin.get());
+	// The pool is drained after every protocol switch and by the TLS backend cases; idle connections are
+	// closed by the idle pass, which runs every ping interval (10 s by default).
+	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 	for (const std::string& protocol : protocols) {
 		diag("==== backend protocol: %s ====", protocol.c_str());
-		// Reloading the servers drops the pooled connections, so the next ones use the protocol set here.
-		if (native_supported && !(executeQueries(admin.get(), { "SET pgsql-use_native_backend_protocol='"
-				+ std::string(protocol == "native" ? "true" : "false") + "'", "LOAD PGSQL VARIABLES TO RUNTIME" })
-				&& tlsReloadServers(admin.get(), servers, 0)))
+		// Draining the pool drops the pooled connections, so the next ones use the protocol set here.
+		if (native_supported && !(pg_set_native_mode(admin.get(), protocol == "native") && tlsSetBackendSsl(admin.get(), 0)))
 			BAIL_OUT("could not switch the backend protocol to %s", protocol.c_str());
 
 		// query_digests ON: strncasecmp fast-reject path active
@@ -1827,14 +1783,12 @@ int main(int argc, char** argv) {
 		execute_tests(true, false, false);
 		execute_tests(false, false, false);
 
-		// It changes pgsql_servers.use_ssl and restores it.
+		// It changes pgsql_servers.use_ssl, and sets it back to 0 when it ends.
 		testCopyOverTlsBackend();
 		more::run_protocol(admin.get(), protocol);
 	}
-	if (native_supported && !saved_native.empty())
-		executeQueries(admin.get(), { "SET pgsql-use_native_backend_protocol='" + saved_native + "'", "LOAD PGSQL VARIABLES TO RUNTIME" });
 
-	// Runs last: it changes pgsql_servers.use_ssl and the backend protocol, and restores them.
+	// Runs last: it changes pgsql_servers.use_ssl and the backend protocol.
     early_end::run(admin.get(), native_supported, false);
     if (ffto_supported) early_end::run(admin.get(), native_supported, true);
 

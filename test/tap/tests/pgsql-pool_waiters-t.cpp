@@ -168,15 +168,6 @@ static std::vector<std::pair<std::string, std::string>> admin_rows2(MYSQL* a, co
 	return out;
 }
 
-static std::string sql_quote(const char* value) {
-	std::string out = "'";
-	for (const char* p = value; *p; ++p) {
-		out += *p;
-		if (*p == '\'') out += '\'';
-	}
-	return out + "'";
-}
-
 static void dump_pool_state(MYSQL* admin) {
 	for (const char* query : {
 		"SELECT Variable_Name,Variable_Value FROM stats_pgsql_global "
@@ -218,25 +209,9 @@ static bool wait_scalar(MYSQL* admin, const std::string& query, const std::strin
 	return true;
 }
 
-static bool restore_config(MYSQL* admin,
-                          const std::vector<std::pair<std::string, std::string>>& orig,
-                          const std::string& orig_maxfe) {
-	bool restored = true;
-	for (const auto& row : orig) {
-		std::string q = "UPDATE pgsql_servers SET max_connections=" + row.second +
-		                " WHERE " + row.first;
-		// Execute every restoration step, including both LOADs, after any error.
-		if (!admin_exec(admin, q.c_str())) restored = false;
-	}
-	if (!admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME")) restored = false;
-	if (!admin_exec(admin, ("SET pgsql-max_connections=" + orig_maxfe).c_str())) restored = false;
-	if (!admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME")) restored = false;
-	return restored;
-}
-
 int main(int argc, char** argv) {
 	if (cl.getEnv()) return exit_status();
-	plan(15);
+	plan(14);
 
 	MYSQL* admin = admin_connect();
 	ok(admin != nullptr, "admin connected");
@@ -244,36 +219,28 @@ int main(int argc, char** argv) {
 		return exit_status();
 	}
 
-	auto orig_maxconn = admin_rows2(admin,
-		"SELECT 'hostgroup_id=' || hostgroup_id || ' AND hostname=' || quote(hostname) || ' AND port=' || port, "
-		"max_connections FROM pgsql_servers ORDER BY hostgroup_id, hostname, port");
-	std::string orig_maxfe = admin_scalar(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-max_connections'");
 	const std::string hostgroup = admin_scalar(admin,
 		("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=" +
-		 sql_quote(cl.pgsql_username) + " AND frontend=1 AND active=1 LIMIT 1").c_str());
-	if (orig_maxconn.empty() || orig_maxfe.empty() || hostgroup.empty()) {
+		 sql_literal(cl.pgsql_username) + " AND frontend=1 AND active=1 LIMIT 1").c_str());
+	if (hostgroup.empty()) {
 		mysql_close(admin);
-		BAIL_OUT("cannot snapshot connection limits before changing test configuration");
+		BAIL_OUT("cannot find the default hostgroup of '%s'", cl.pgsql_username);
 	}
 	const bool configured = admin_exec(admin, "SET pgsql-max_connections=20000") &&
 		admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME") &&
 		admin_exec(admin, "UPDATE pgsql_servers SET max_connections=20") &&
 		admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	if (!configured) {
-		const bool restored = restore_config(admin, orig_maxconn, orig_maxfe);
 		mysql_close(admin);
-		BAIL_OUT("test configuration failed; restoration %s", restored ? "succeeded" : "failed");
+		BAIL_OUT("test configuration failed");
 	}
 	const std::string capacity = admin_scalar(admin,
 		("SELECT COALESCE(SUM(max_connections),0) FROM runtime_pgsql_servers WHERE hostgroup_id=" +
 		 hostgroup + " AND status='ONLINE'").c_str());
 	const int holder_count = std::atoi(capacity.c_str());
 	if (holder_count <= 0 || holder_count > 400) {
-		const bool restored = restore_config(admin, orig_maxconn, orig_maxfe);
 		mysql_close(admin);
-		BAIL_OUT("expected 1..400 backend slots in test hostgroup; restoration %s",
-			restored ? "succeeded" : "failed");
+		BAIL_OUT("expected 1..400 backend slots in test hostgroup");
 	}
 
 	{
@@ -410,7 +377,7 @@ int main(int argc, char** argv) {
 		// With every backend held, Connect sessions are waiting for a pool connection.
 		const std::string waiters_query =
 			"SELECT COUNT(*) FROM stats_pgsql_processlist WHERE hostgroup=" + hostgroup +
-			" AND user=" + sql_quote(cl.pgsql_username) + " AND command='Connect'";
+			" AND user=" + sql_literal(cl.pgsql_username) + " AND command='Connect'";
 		const bool initially_drained = wait_scalar(admin, waiters_query, "0");
 		std::vector<std::thread> holders;
 		for (int i = 0; i < holder_count; i++) {
@@ -476,7 +443,7 @@ int main(int argc, char** argv) {
 	}
 
 	bool drained = false;
-	std::string q = "SELECT COUNT(*) FROM stats_pgsql_processlist WHERE user=" + sql_quote(cl.pgsql_username);
+	std::string q = "SELECT COUNT(*) FROM stats_pgsql_processlist WHERE user=" + sql_literal(cl.pgsql_username);
 	for (int i = 0; i < 100; i++) {
 		std::string n = admin_scalar(admin, q.c_str());
 		if (n == "0") {
@@ -487,7 +454,6 @@ int main(int argc, char** argv) {
 	}
 	ok(drained, "frontend processlist drained after clients closed");
 
-	ok(restore_config(admin, orig_maxconn, orig_maxfe), "all original connection limits restored");
 	mysql_close(admin);
 	return exit_status();
 }

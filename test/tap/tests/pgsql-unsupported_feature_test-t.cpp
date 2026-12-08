@@ -121,43 +121,11 @@ bool prepare_backend_protocol() {
     if (PQstatus(admin) != CONNECTION_OK)
         BAIL_OUT("Cannot connect to admin: %s", PQerrorMessage(admin));
     const bool native = pgsql_native_active(admin);
-    auto command = [admin](const char* sql) {
-        PGresult* result = PQexec(admin, sql);
-        const bool success = PQresultStatus(result) == PGRES_COMMAND_OK;
-        if (!success) diag("Admin command failed: %s: %s", sql, PQerrorMessage(admin));
-        PQclear(result);
-        return success;
-    };
     // LOAD VARIABLES changes how new backends are created, not existing pooled
-    // backends. Preserve all configured statuses while discarding the old pool.
-    if (!command("CREATE TEMP TABLE listen_saved_servers AS SELECT hostgroup_id,hostname,port,status FROM pgsql_servers")) {
+    // backends: drain the pool of the sessions' hostgroup (0) so they open new ones.
+    if (pg_pool_drain(admin, 0) != 0) {
         PQfinish(admin);
-        BAIL_OUT("Cannot save backend statuses before clearing the pool");
-    }
-    bool cleared = command("UPDATE pgsql_servers SET status='OFFLINE_HARD'") &&
-        command("LOAD PGSQL SERVERS TO RUNTIME");
-    if (cleared) {
-        PGresult* result = PQexec(admin,
-            "SELECT COALESCE(SUM(ConnFree),0) FROM stats_pgsql_connection_pool");
-        cleared = PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 1 &&
-            strcmp(PQgetvalue(result, 0, 0), "0") == 0;
-        PQclear(result);
-    }
-    // Restore even if clearing failed, but never load an unrestored configuration.
-    auto restore = [&command]() {
-        return command("UPDATE pgsql_servers SET status=(SELECT status FROM listen_saved_servers s "
-            "WHERE s.hostgroup_id=pgsql_servers.hostgroup_id AND s.hostname=pgsql_servers.hostname AND s.port=pgsql_servers.port)") &&
-            command("LOAD PGSQL SERVERS TO RUNTIME");
-    };
-    bool restored = restore();
-    if (!restored) {
-        diag("Retrying restoration of PostgreSQL server statuses");
-        restored = restore();
-    }
-    if (restored) command("DROP TABLE listen_saved_servers");
-    if (!cleared || !restored) {
-        PQfinish(admin);
-        BAIL_OUT("Cannot clear old backend connections and restore server statuses");
+        BAIL_OUT("Cannot clear old backend connections");
     }
     PQfinish(admin);
     return native;
