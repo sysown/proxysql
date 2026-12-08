@@ -3467,7 +3467,7 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 				query_parser_free(qp);
 				int flags = 0;
 				if constexpr (std::is_same_v<QP_DERIVED, PgSQL_Query_Processor>) {
-					flags = sess->backslash_escapes() ? QP_PARSER_BACKSLASH_ESCAPES : 0;
+					flags = sess->digest_flags();
 				}
 				query_parser_init(qp, ret->new_query->c_str(), ret->new_query->length(), flags);
 			}
@@ -3646,7 +3646,7 @@ static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length,
 		qp->digest_text = mysql_query_digest_and_first_comment(query, query_length, &qp->first_comment,
 			((query_length < QUERY_DIGEST_BUF) ? qp->buf : NULL), &opts);
 	} else if constexpr (std::is_same_v<QP_DERIVED, PgSQL_Query_Processor>) {
-		opts.backslash_escapes = (flags & QP_PARSER_BACKSLASH_ESCAPES) != 0;
+		pgsql_apply_read_flags(&opts, flags);
 		// With query_digests_keep_comment the digest can be longer than the query, so the
 		// fixed 'qp->buf' can only be used when it is known to be large enough.
 		char* buffer = (pgsql_query_digest_buffer_size(query_length, &opts) <= (int)QUERY_DIGEST_BUF) ?

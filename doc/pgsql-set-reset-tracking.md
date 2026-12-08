@@ -494,10 +494,9 @@ The first test is part of the scan ProxySQL already makes of every query. For a 
 `pgsql-query_digests_max_query_length`, the keyword is looked for right after each raw `;`, in the same single linear
 pass. The digest reads literals as PostgreSQL does: a backslash escapes only inside `E'...'`, or in every literal
 when the client's `standard_conforming_strings` is `off`. So the `RESET ALL` of `SELECT 'C:\'; RESET ALL` shows in
-the digest. In a client-only `client_encoding` a character can end in a `0x5C` byte, which the digest still reads
-as a backslash inside `E'...'`: there a Query holding that byte is also read as text, and such a Query locks (see
-[What locks the session](#what-locks-the-session-on-its-hostgroup)). The rest of this section applies only to
-Queries that pass this test.
+the digest. In a client-only `client_encoding` (`SJIS`, `BIG5`, `GBK`, ...) a character can end in a `0x5C` byte;
+PostgreSQL converts the Query before it reads it, so that byte is no backslash, and the digest reads each such
+character whole as well. The rest of this section applies only to Queries that pass this test.
 
 The pool-reset queries drivers send are of this kind:
 

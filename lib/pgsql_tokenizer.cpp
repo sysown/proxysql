@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include "c_tokenizer.h"
+#include "libpq-fe.h"
 
 extern __thread int  pgsql_thread___query_digests_max_query_length;
 extern __thread bool pgsql_thread___query_digests_lowercase;
@@ -229,6 +230,8 @@ typedef struct pgsql_shared_st {
 	bool keep_prev_char;
 	/* @brief A backslash escapes in '..' (client standard_conforming_strings off). Always in E'..'. */
 	bool backslash_escapes;
+	/* @brief The client's client-only encoding, whose characters can hold a 0x5C byte, or -1. */
+	int mb_encoding;
 	/* @brief Decides whether or not the next char should be copy during 'stage_1'. */
 	bool copy_next_char;
 } pgsql_shared_st;
@@ -275,6 +278,7 @@ typedef struct pgsql_literal_string_st {
 	const char* q_start_pos;
 	bool is_unicode;  /* set only for U&'...' */
 	bool is_escape;   /* set only for E'...' */
+	int mb_trail;     /* bytes of the current character still to pass (mb_encoding) */
 } pgsql_literal_string_st;
 
 /**
@@ -1086,11 +1090,24 @@ enum pgsql_p_st process_literal_string(pgsql_shared_st* pgsql_shared_st, pgsql_l
 		return next_state;
 	}
 
+	// As PostgreSQL reads it: a backslash escapes only in E'..', or with standard_conforming_strings off.
+	const bool esc = str_st->is_escape || pgsql_shared_st->backslash_escapes;
+	// PostgreSQL converts a client-only encoding first: a 0x5C byte inside a character is no backslash.
+	if (str_st->mb_trail > 0) {
+		str_st->mb_trail--;
+		pgsql_shared_st->keep_prev_char = true;
+		pgsql_shared_st->prev_char = 'X';
+		return next_state;
+	}
+	if (esc && pgsql_shared_st->mb_encoding >= 0 && (unsigned char)*pgsql_shared_st->q >= 0x80) {
+		const int left = pgsql_shared_st->q_len - pgsql_shared_st->q_cur_pos - 1;
+		const int len = left > 0 ? PQmblen(pgsql_shared_st->q, pgsql_shared_st->mb_encoding) : 1;
+		str_st->mb_trail = len - 1 < left ? len - 1 : left;
+	}
+
 	// need to be ignored case
 	if(pgsql_shared_st->q > str_st->q_start_pos + SIZECHAR)
 	{
-		// As PostgreSQL reads it: a backslash escapes only in E'..', or with standard_conforming_strings off.
-		const bool esc = str_st->is_escape || pgsql_shared_st->backslash_escapes;
 		if(
 			(esc && pgsql_shared_st->prev_char == '\\' && *pgsql_shared_st->q == '\\') || // to process '\\\\', '\\'
 			(esc && pgsql_shared_st->prev_char == '\\' && *pgsql_shared_st->q == str_st->delim_char) || // to process '\''
@@ -1721,6 +1738,16 @@ enum pgsql_p_st process_array_literal(pgsql_shared_st* pgsql_shared_st, pgsql_ar
 		while (pgsql_shared_st->q_cur_pos < pgsql_shared_st->q_len) {
 			char cc = *pgsql_shared_st->q;
 
+			// A character of a client-only encoding: a 0x5C byte inside it is no backslash.
+			if (esc && pgsql_shared_st->mb_encoding >= 0 && (unsigned char)cc >= 0x80) {
+				const int left = pgsql_shared_st->q_len - pgsql_shared_st->q_cur_pos;
+				int len = left > 1 ? PQmblen(pgsql_shared_st->q, pgsql_shared_st->mb_encoding) : 1;
+				if (len > left) len = left;
+				pgsql_shared_st->q += len;
+				pgsql_shared_st->q_cur_pos += len;
+				continue;
+			}
+
 			// backslash escape
 			if (esc && cc == '\\' && pgsql_shared_st->q_cur_pos + 1 < pgsql_shared_st->q_len) {
 				pgsql_shared_st->q += 2;
@@ -2047,6 +2074,7 @@ void end_compression_stage_it(pgsql_shared_st* pgsql_shared_st, char* digest_end
 static __attribute__((always_inline)) inline
 void stage_1_parsing(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_stage_1_st, const options* opts, char** fst_cmnt) {
 	pgsql_shared_st->backslash_escapes = opts->backslash_escapes;
+	pgsql_shared_st->mb_encoding = opts->mb_encoding;
 	// state required between different iterations of special parsing states
 	pgsql_cmnt_type_1_st* const pgsql_cmnt_type_1_st = &pgsql_stage_1_st->pgsql_cmnt_type_1_st;
 	pgsql_literal_string_st* const literal_str_st = &pgsql_stage_1_st->literal_str_st;
@@ -3813,7 +3841,7 @@ uint32_t pgsql_digest_scan(const char* digest) {
 	return found | pgsql_text_find_words(lost);
 }
 
-char* pgsql_query_full_digest(const char* query, bool backslash_escapes) {
+char* pgsql_query_full_digest(const char* query, int read_flags) {
 	if (query == NULL) return NULL;
 	const size_t len = strlen(query);
 	if (len > INT_MAX) return NULL;
@@ -3822,14 +3850,14 @@ char* pgsql_query_full_digest(const char* query, bool backslash_escapes) {
 	// As long as the query: nothing is cut. Comments are not needed to find statements.
 	opts.max_query_length = (int)len;
 	opts.keep_comment = false;
-	opts.backslash_escapes = backslash_escapes;
+	pgsql_apply_read_flags(&opts, read_flags);
 	char* fst_cmnt = NULL;
 	char* digest = pgsql_query_digest_and_first_comment(query, (int)len, &fst_cmnt, NULL, &opts);
 	free(fst_cmnt);
 	return digest;
 }
 
-uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets, bool backslash_escapes) {
+uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets, int read_flags) {
 	if (digest != NULL && *digest != '\0') {
 		// The digest buffer is as long as the query up to query_digests_max_query_length, so
 		// only the digest of a longer query can have been cut short.
@@ -3847,7 +3875,7 @@ uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t target
 	// nested comments the way PostgreSQL does, "/*/*n*/*/LISTEN ch" digested to nothing.
 	uint32_t found = pgsql_scan_stmt_start(pgsql_stmt_skip_lead(query, NULL)) & words;
 	if (found == words) return found;
-	char* full = pgsql_query_full_digest(query, backslash_escapes);
+	char* full = pgsql_query_full_digest(query, read_flags);
 	if (full == NULL) return words; // cannot be told apart: fail closed
 	found |= pgsql_digest_scan(full);
 	free(full);

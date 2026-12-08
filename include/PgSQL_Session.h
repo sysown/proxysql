@@ -473,9 +473,11 @@ private:
 	// first statement. Classified when it arrives, checked when it is sent, applied after its
 	// ReadyForQuery; cleared at RequestEnd().
 	PgSQL_Multi_Query multi_query;
-	// client_only_encoding(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding.
+	// client_only_encoding(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding,
+	// and its id (-1 when unknown).
 	uint32_t multi_enc_hash = 0;
 	bool multi_enc_client_only = false;
+	int multi_enc_id = -1;
 	// Fills multi_query from CurrentQuery. Returns what locks the hostgroup instead (for
 	// warn_multi_statement_lock()), or nullptr.
 	const char* classify_multi_stmts();
@@ -1049,6 +1051,8 @@ public:
 	bool backslash_escapes();
 	// client_encoding is client-only (SJIS, BIG5, GBK, ...): a character can hold a 0x5C or ';' byte.
 	bool client_only_encoding();
+	// How PostgreSQL reads this client's text, for the digest and its scans (pgsql_read_flags()).
+	int digest_flags();
 	// Put the tracked SET variables back to their values at BEGIN (as ROLLBACK does)
 	// for a transaction ProxySQL ends itself; drops the snapshot if no backend is attached.
 	void rollback_tracked_txn_state();

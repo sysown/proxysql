@@ -33,6 +33,7 @@
 
 #include "proxysql.h"
 #include "c_tokenizer.h"
+#include "libpq-fe.h"
 
 #include <cerrno>
 #include <chrono>
@@ -89,6 +90,7 @@ struct DigestOptions {
 	bool keep_comment = false;
 	int max_query_length = 2048;
 	bool backslash_escapes = false;
+	int mb_encoding = -1;
 };
 
 static std::string digest_query(const char* query, const DigestOptions& digest_options = DigestOptions{}) {
@@ -105,6 +107,7 @@ static std::string digest_query(const char* query, const DigestOptions& digest_o
 	opts.keep_comment = digest_options.keep_comment;
 	opts.max_query_length = digest_options.max_query_length;
 	opts.backslash_escapes = digest_options.backslash_escapes;
+	opts.mb_encoding = digest_options.mb_encoding;
 
 	int q_len = (int)strlen(query);
 	char* result = pgsql_query_digest_and_first_comment(query, q_len, &first_comment, buf, &opts);
@@ -1571,8 +1574,44 @@ static void test_digest_standard_conforming_strings() {
 		PGSQL_SCAN_SET_RESET) == 0, "scan, scs off: a '; RESET' inside an escaped literal is not flagged");
 }
 
+// ============================================================================
+// 23. Client-only encodings: PostgreSQL converts first, so a 0x5C byte inside a character is no backslash.
+// ============================================================================
+
+static void test_digest_client_only_encodings() {
+	const std::string two = digest_query("SELECT 'x'; SELECT 1");
+	DigestOptions sjis;
+	sjis.mb_encoding = pg_char_to_encoding("SJIS");
+	DigestOptions sjis_off = sjis;
+	sjis_off.backslash_escapes = true;
+	DigestOptions gb;
+	gb.mb_encoding = pg_char_to_encoding("GB18030");
+	ok(sjis.mb_encoding > 0 && gb.mb_encoding > 0, "client-only encodings: SJIS and GB18030 are known");
+	// 0x83 0x5C is one SJIS character.
+	ok(digest_query("SELECT E'\x83\x5c'; SELECT 1", sjis) == two, "SJIS: E'..' ends after a character holding 0x5C");
+	ok(digest_query("SELECT E'\x83\x5c'; SELECT 1").find(';') == std::string::npos,
+		"no encoding given: the 0x5C byte escapes the quote");
+	ok(digest_query("SELECT '\x83\x5c'; SELECT 1", sjis_off) == two,
+		"SJIS, standard_conforming_strings off: '..' ends after a character holding 0x5C");
+	ok(digest_query("SELECT ARRAY[E'\x83\x5c']; SELECT 1", sjis) == digest_query("SELECT ARRAY['x']; SELECT 1"),
+		"SJIS: E'..' inside ARRAY[] ends after a character holding 0x5C");
+	// 0xB1 is a one-byte character (half-width katakana): the backslash after it escapes the quote.
+	ok(digest_query("SELECT E'\xb1\\''; SELECT 1", sjis) == two, "SJIS: a backslash after a one-byte character escapes");
+	// GB18030: 0x81 0x5C is one two-byte character, 0x81 0x30 0x81 0x30 one four-byte character.
+	ok(digest_query("SELECT E'\x81\x5c'; SELECT 1", gb) == two && digest_query("SELECT E'\x81\x30\x81\x30\\''; SELECT 1", gb) == two,
+		"GB18030: two- and four-byte characters");
+	ok(digest_query("SELECT E'\x83", sjis) == digest_query("SELECT E'x"), "SJIS: a character cut by the end of the query");
+	const char* q = "SELECT E'\x83\x5c'; RESET ALL";
+	const int flags = pgsql_read_flags(false, sjis.mb_encoding);
+	char* full = pgsql_query_full_digest(q, flags);
+	ok(full && strchr(full, ';') != NULL &&
+		(pgsql_query_scan(digest_query(q, sjis).c_str(), q, PGSQL_SCAN_SET_RESET, flags) & PGSQL_SCAN_SET_RESET),
+		"full digest and scan read the character whole");
+	free(full);
+}
+
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1 + 2 + 14);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1 + 2 + 14 + 9);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -1702,6 +1741,9 @@ int main() {
 
 	// 22. standard_conforming_strings (14 tests)
 	test_digest_standard_conforming_strings(); // 14
+
+	// 23. Client-only encodings (9 tests)
+	test_digest_client_only_encodings();     // 9
 
 	test_cleanup_minimal();
 	return exit_status();
