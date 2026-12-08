@@ -52,44 +52,6 @@
 
 CommandLine cl;
 
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-    auto fnResultType = [](const char* query) -> int {
-        const char* fs = strchr(query, ' ');
-        // NOSONAR: strlen is safe here as we control the input
-        size_t qtlen = strlen(query); // NOSONAR
-        if (fs != NULL) {
-            qtlen = (fs - query) + 1;
-        }
-        char buf[qtlen];
-        memcpy(buf, query, qtlen - 1);
-        buf[qtlen - 1] = 0;
-
-        if (strncasecmp(buf, "SELECT", sizeof("SELECT") - 1) == 0) {
-            return PGRES_TUPLES_OK;
-        }
-        else if (strncasecmp(buf, "COPY", sizeof("COPY") - 1) == 0) {
-            return PGRES_COPY_OUT;
-        }
-
-        return PGRES_COMMAND_OK;
-        };
-
-
-    for (const auto& query : queries) {
-        diag("Running: %s", query.c_str());
-        PGresult* res = PQexec(conn, query.c_str());
-        bool success = PQresultStatus(res) == fnResultType(query.c_str());
-        if (!success) {
-            fprintf(stderr, "Failed to execute query '%s': %s\n",
-                query.c_str(), PQerrorMessage(conn));
-            PQclear(res);
-            return false;
-        }
-        PQclear(res);
-    }
-    return true;
-}
-
 std::shared_ptr<PgConnection> create_pglite_connection() {
     auto conn = std::make_shared<PgConnection>(5000);
     try {
@@ -294,7 +256,7 @@ int main(int argc, char** argv) {
     diag("Setting pgsql-threshold_resultset_size=1024 (LOW threshold to trigger bug)");
     diag("With 5000 Close responses, PSarrayOUT will exceed this threshold");
 
-    if (executeQueries(admin_conn.get(), {
+    if (pg_exec_all(admin_conn.get(), {
         "SET pgsql-authentication_method=1",
         "SET pgsql-threshold_resultset_size=1024",  // LOW threshold to trigger deadlock
         "LOAD PGSQL VARIABLES TO RUNTIME"

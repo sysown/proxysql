@@ -46,22 +46,6 @@ static const std::vector<uint8_t> NULL_BYTES = { 'n', 'u', 'l', 'l' };
 // Its text/hex representation with the default bytea_output=hex.
 static const std::string NULL_HEX_TEXT = "\\x6e756c6c";
 
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-	for (const auto& query : queries) {
-		diag("Running: %s", query.c_str());
-		PGresult* res = PQexec(conn, query.c_str());
-		ExecStatusType st = PQresultStatus(res);
-		bool success = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-		if (!success) {
-			fprintf(stderr, "Failed to execute query '%s': %s\n", query.c_str(), PQerrorMessage(conn));
-			PQclear(res);
-			return false;
-		}
-		PQclear(res);
-	}
-	return true;
-}
-
 std::shared_ptr<PgConnection> create_connection() {
 	auto conn = std::make_shared<PgConnection>(5000);
 	try {
@@ -199,8 +183,8 @@ int main() {
 
 	// The lite protocol client only speaks cleartext-password auth, so switch
 	// ProxySQL's pgsql frontend to cleartext before connecting with it.
-	if (executeQueries(admin_conn.get(), { "SET pgsql-authentication_method=1",
-	                                       "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
+	if (pg_exec_all(admin_conn.get(), { "SET pgsql-authentication_method=1",
+	                                    "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
 		BAIL_OUT("Error: failed to set pgsql-authentication_method=1 in file %s, line %d", __FILE__, __LINE__);
 		return exit_status();
 	}

@@ -26,44 +26,6 @@ CommandLine cl;
 
 int test_count = 1;
 
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-	auto fnResultType = [](const char* query) -> int {
-		const char* fs = strchr(query, ' ');
-		// NOSONAR: strlen is safe here as we control the input
-		size_t qtlen = strlen(query); // NOSONAR
-		if (fs != NULL) {
-			qtlen = (fs - query) + 1;
-		}
-		char buf[qtlen];
-		memcpy(buf, query, qtlen - 1);
-		buf[qtlen - 1] = 0;
-
-		if (strncasecmp(buf, "SELECT", sizeof("SELECT") - 1) == 0) {
-			return PGRES_TUPLES_OK;
-		}
-		if (strncasecmp(buf, "COPY", sizeof("COPY") - 1) == 0) {
-			return PGRES_COPY_OUT;
-		}
-
-		return PGRES_COMMAND_OK;
-		};
-
-
-	for (const auto& query : queries) {
-		diag("Running: %s", query.c_str());
-		PGresult* res = PQexec(conn, query.c_str());
-		bool success = PQresultStatus(res) == fnResultType(query.c_str());
-		if (!success) {
-			fprintf(stderr, "Failed to execute query '%s': %s\n",
-				query.c_str(), PQerrorMessage(conn));
-			PQclear(res);
-			return false;
-		}
-		PQclear(res);
-	}
-	return true;
-}
-
 std::fstream f_proxysql_log{};
 
 bool check_logs_for_command(const std::string& command_regex) {
@@ -4095,26 +4057,26 @@ void test_send_multiple_simple_query_in_transaction_without_waiting_for_response
 void test_send_multiple_simple_query_without_waiting_for_response_proxysql_fast_forward_mode(PGconn* admin_conn) {
 	diag("Test %d: Simple Query - Send multiple queries without waiting for response (ProxySQL Fast Forward Mode)", test_count++);
 	// Enable ProxySQL Fast Forward Mode
-	executeQueries(admin_conn, { "UPDATE pgsql_users SET fast_forward=1",
+	pg_exec_all(admin_conn, { "UPDATE pgsql_users SET fast_forward=1",
 		"LOAD PGSQL USERS TO RUNTIME" });
 
 	test_send_multiple_simple_query_without_waiting_for_response();
 
 	// Restore ProxySQL Fast Forward Mode to default (disabled)
-	executeQueries(admin_conn, { "UPDATE pgsql_users SET fast_forward=0", 
+	pg_exec_all(admin_conn, { "UPDATE pgsql_users SET fast_forward=0", 
 		"LOAD PGSQL USERS TO RUNTIME" });
 }
 
 void test_send_multiple_simple_query_in_transaction_without_waiting_for_response_proxysql_fast_forward_mode(PGconn* admin_conn) {
 	diag("Test %d: Simple Query - Send multiple queries in transaction without waiting for response (ProxySQL Fast Forward Mode)", test_count++);
 	// Enable ProxySQL Fast Forward Mode
-	executeQueries(admin_conn, { "UPDATE pgsql_users SET fast_forward=1",
+	pg_exec_all(admin_conn, { "UPDATE pgsql_users SET fast_forward=1",
 		"LOAD PGSQL USERS TO RUNTIME" });
 
 	test_send_multiple_simple_query_in_transaction_without_waiting_for_response();
 
 	// Restore ProxySQL Fast Forward Mode to default (disabled)
-	executeQueries(admin_conn, { "UPDATE pgsql_users SET fast_forward=0",
+	pg_exec_all(admin_conn, { "UPDATE pgsql_users SET fast_forward=0",
 		"LOAD PGSQL USERS TO RUNTIME" });
 }
 
@@ -4239,13 +4201,13 @@ void test_send_simple_query_and_extended_query_without_waiting_for_response() {
 void test_send_simple_query_and_extended_query_without_waiting_for_response_proxysql_fast_forward_mode(PGconn* admin_conn) {
 	diag("Test %d: Simple Query and Extended Query without waiting for response (ProxySQL Fast Forward Mode)", test_count++);
 	// Enable ProxySQL Fast Forward Mode
-	executeQueries(admin_conn, { "UPDATE pgsql_users SET fast_forward=1",
+	pg_exec_all(admin_conn, { "UPDATE pgsql_users SET fast_forward=1",
 		"LOAD PGSQL USERS TO RUNTIME" });
 
 	test_send_simple_query_and_extended_query_without_waiting_for_response();
 
 	// Restore ProxySQL Fast Forward Mode to default (disabled)
-	executeQueries(admin_conn, { "UPDATE pgsql_users SET fast_forward=0",
+	pg_exec_all(admin_conn, { "UPDATE pgsql_users SET fast_forward=0",
 		"LOAD PGSQL USERS TO RUNTIME" });
 }
 
@@ -5263,8 +5225,8 @@ int main(int argc, char** argv) {
 	}
 
 
-	if (executeQueries(admin_conn.get(), { "SET pgsql-authentication_method=1",
-										   "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
+	if (pg_exec_all(admin_conn.get(), { "SET pgsql-authentication_method=1",
+										"LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
 		BAIL_OUT("Error: failed to set pgsql-authentication_method=1 in file %s, line %d", __FILE__, __LINE__);
 		return exit_status();
 	}

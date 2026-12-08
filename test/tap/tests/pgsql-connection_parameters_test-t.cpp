@@ -34,40 +34,6 @@
 
 CommandLine cl;
 
-	bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-	    auto fnResultType = [](const char* query) -> int {
-	        const size_t qtlen = strcspn(query, " \t\r\n");
-	        std::string query_type(query, qtlen);
-        for (char& c : query_type) {
-        c = std::toupper(c, std::locale::classic());
-        }
-
-        if (query_type == "SELECT") {
-            return PGRES_TUPLES_OK;
-        }
-        if (query_type == "COPY") {
-            return PGRES_COPY_OUT;
-        }
-
-        return PGRES_COMMAND_OK;
-        };
-
-
-    for (const auto& query : queries) {
-        diag("Running: %s", query.c_str());
-        PGresult* res = PQexec(conn, query.c_str());
-        bool success = PQresultStatus(res) == fnResultType(query.c_str());
-        if (!success) {
-            fprintf(stderr, "Failed to execute query '%s': %s\n",
-                query.c_str(), PQerrorMessage(conn));
-            PQclear(res);
-            return false;
-        }
-        PQclear(res);
-    }
-    return true;
-}
-
 struct parameter {
 	std::string name;
 	std::string value;
@@ -620,7 +586,7 @@ bool test_parameters(PGconn* admin_conn, const parameter_test& test) {
     for (const auto& parameter : test.set_admin_vars) {
         snprintf(buffer, sizeof(buffer), "SET %s='%s'", parameter.name.c_str(), parameter.value.c_str());
 
-		if (executeQueries(admin_conn, { buffer, "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
+		if (pg_exec_all(admin_conn, { buffer, "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
 			diag("Error: failed to set admin variable in file %s, line %d", __FILE__, __LINE__);
 			return false;
 		}
@@ -942,8 +908,8 @@ bool test_default_search_path_admin_variable() {
 
     bool result = false;
 
-    if (executeQueries(admin.get(), { "SET pgsql-default_search_path='pg_catalog'",
-                                      "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
+    if (pg_exec_all(admin.get(), { "SET pgsql-default_search_path='pg_catalog'",
+                                   "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
         diag("could not set pgsql-default_search_path");
         return false;
     }
@@ -971,8 +937,8 @@ bool test_default_search_path_admin_variable() {
     // bad value never reaching a new connection.
     const std::string too_long(100, 'x');   // longer than PostgreSQL's identifier limit
     bool refused = false;
-    if (executeQueries(admin.get(), { "SET pgsql-default_search_path='" + too_long + "'",
-                                      "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
+    if (pg_exec_all(admin.get(), { "SET pgsql-default_search_path='" + too_long + "'",
+                                   "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
         diag("could not set the invalid pgsql-default_search_path");
     } else {
         PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
@@ -1000,8 +966,8 @@ bool test_default_search_path_admin_variable() {
     }
     diag("invalid value refused: %s", refused ? "yes" : "no");
 
-    executeQueries(admin.get(), { "SET pgsql-default_search_path='\"$user\", public'",
-                                  "LOAD PGSQL VARIABLES TO RUNTIME" });
+    pg_exec_all(admin.get(), { "SET pgsql-default_search_path='\"$user\", public'",
+                               "LOAD PGSQL VARIABLES TO RUNTIME" });
 
     return result && refused;
 }
@@ -1076,8 +1042,8 @@ int main(int argc, char** argv) {
         return exit_status();
     }
 
-    if (executeQueries(admin_conn.get(), { "SET pgsql-authentication_method=1",
-                                           "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
+    if (pg_exec_all(admin_conn.get(), { "SET pgsql-authentication_method=1",
+                                        "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
         BAIL_OUT("Error: failed to set pgsql-authentication_method=1 in file %s, line %d", __FILE__, __LINE__);
         return exit_status();
     }
@@ -1101,7 +1067,7 @@ int main(int argc, char** argv) {
         t.join();
     }
 
-    auto result = executeQueries(admin_conn.get(), {"SELECT 1"});
+    auto result = pg_exec_all(admin_conn.get(), {"SELECT 1"});
 
 	ok(result, "ProxySQL should be alive");
     // Regression test for Issue#4919

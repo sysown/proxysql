@@ -359,39 +359,12 @@ MYSQLConnPtr create_mysql_connection(const char* host, int port, const char* use
 }
 
 /**
- * @brief Execute a SQL statement on PgSQL and validate status class.
- *
- * @param conn Open PgSQL connection.
- * @param sql SQL statement to execute.
- * @param error Output error text on failure.
- * @return true on success (command or tuple result), false on failure.
- */
-bool execute_pg_sql(PGconn* conn, const std::string& sql, std::string& error) {
-	if (!conn) {
-		error = "PgSQL connection is null";
-		return false;
-	}
-	PGresult* res = PQexec(conn, sql.c_str());
-	if (!res) {
-		error = PQerrorMessage(conn);
-		return false;
-	}
-	const ExecStatusType status = PQresultStatus(res);
-	const bool ok = (status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK);
-	if (!ok) {
-		error = PQresultErrorMessage(res) ? PQresultErrorMessage(res) : "unknown PgSQL execution error";
-	}
-	PQclear(res);
-	return ok;
-}
-
-/**
  * @brief Open a PgSQL connection through ProxySQL.
  *
  * @param cl TAP command-line configuration.
  * @param use_root_credentials Whether to use privileged pgsql root credentials.
  * @param application_name Optional application_name value.
- * @param error Output error text on failure.
+ * @param error Output error text on failure (the libpq message).
  * @return Managed connection pointer (null on failure).
  */
 PGConnPtr create_pg_connection(
@@ -400,27 +373,19 @@ PGConnPtr create_pg_connection(
 	const std::string& application_name,
 	std::string& error
 ) {
-	const char* host = use_root_credentials ? cl.pgsql_root_host : cl.pgsql_host;
-	const int port = use_root_credentials ? cl.pgsql_root_port : cl.pgsql_port;
-	const char* user = use_root_credentials ? cl.pgsql_root_username : cl.pgsql_username;
-	const char* pass = use_root_credentials ? cl.pgsql_root_password : cl.pgsql_password;
-
-	std::ostringstream ss;
-	ss << "host=" << host
-	   << " port=" << port
-	   << " dbname=postgres"
-	   << " user=" << user
-	   << " password=" << pass
-	   << " sslmode=disable"
-	   << " connect_timeout=5";
+	// Root credentials go to the pgsql_root_host/pgsql_root_port endpoint, which pg_root_opts()
+	// does not use (it targets pgsql_host/pgsql_port).
+	pg_conn_opts_t opts = use_root_credentials
+		? pg_opts(cl.pgsql_root_host, cl.pgsql_root_port, cl.pgsql_root_username, cl.pgsql_root_password)
+		: pg_client_opts(cl);
+	opts.dbname("postgres").sslmode("disable").connect_timeout(5);
 	if (!application_name.empty()) {
-		ss << " application_name=" << application_name;
+		opts.extra("application_name=" + application_name);
 	}
 
-	PGconn* raw = PQconnectdb(ss.str().c_str());
-	PGConnPtr conn(raw, &PQfinish);
-	if (!raw || PQstatus(raw) != CONNECTION_OK) {
-		error = raw ? PQerrorMessage(raw) : "PQconnectdb returned null connection";
+	PGConnPtr conn = pg_connect(opts);
+	if (PQstatus(conn.get()) != CONNECTION_OK) {
+		error = conn ? PQerrorMessage(conn.get()) : "PQconnectdb returned null connection";
 		return PGConnPtr(nullptr, &PQfinish);
 	}
 	return conn;
@@ -563,7 +528,7 @@ bool drop_mysql_workload_table(MYSQL* conn, const std::string& table_name, std::
  */
 bool create_pgsql_workload_table(PGconn* conn, const std::string& table_name, std::string& error) {
 	const std::string drop_sql = "DROP TABLE IF EXISTS " + table_name;
-	if (!execute_pg_sql(conn, drop_sql, error)) {
+	if (!pg_exec_ok(conn, drop_sql, &error)) {
 		return false;
 	}
 
@@ -576,7 +541,7 @@ bool create_pgsql_workload_table(PGconn* conn, const std::string& table_name, st
 		"created_at TIMESTAMP NOT NULL DEFAULT NOW()"
 		")";
 
-	return execute_pg_sql(conn, create_sql, error);
+	return pg_exec_ok(conn, create_sql, &error);
 }
 
 /**
@@ -589,7 +554,7 @@ bool create_pgsql_workload_table(PGconn* conn, const std::string& table_name, st
  */
 bool drop_pgsql_workload_table(PGconn* conn, const std::string& table_name, std::string& error) {
 	const std::string drop_sql = "DROP TABLE IF EXISTS " + table_name;
-	return execute_pg_sql(conn, drop_sql, error);
+	return pg_exec_ok(conn, drop_sql, &error);
 }
 
 /**
@@ -775,7 +740,7 @@ void run_pgsql_worker(
 		}
 
 		std::string query_error;
-		if (!execute_pg_sql(conn.get(), sql, query_error)) {
+		if (!pg_exec_ok(conn.get(), sql, &query_error)) {
 			stats.failed_queries.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			stats.total_queries.fetch_add(1, std::memory_order_relaxed);

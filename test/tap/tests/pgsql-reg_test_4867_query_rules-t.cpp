@@ -17,23 +17,6 @@
 
 CommandLine cl;
 
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-    for (const auto& query : queries) {
-        diag("Running: %s", query.c_str());
-        PGresult* res = PQexec(conn, query.c_str());
-        bool success = PQresultStatus(res) == PGRES_COMMAND_OK ||
-            PQresultStatus(res) == PGRES_TUPLES_OK;
-        if (!success) {
-            diag("Failed to execute query '%s': %s",
-                query.c_str(), PQerrorMessage(conn));
-            PQclear(res);
-            return false;
-        }
-        PQclear(res);
-    }
-    return true;
-}
-
 typedef struct {
     int rule_id;
     int active;
@@ -454,8 +437,8 @@ int main() {
     RuleData* rules = (RuleData*)malloc(num_tests * sizeof(RuleData));
     int* rule_ids = (int*)malloc(num_tests * sizeof(int));
 
-    if (!executeQueries(conn.get(), { "DELETE FROM pgsql_query_rules",
-                                      "LOAD PGSQL QUERY RULES TO RUNTIME" })) {
+    if (!pg_exec_all(conn.get(), { "DELETE FROM pgsql_query_rules",
+                                   "LOAD PGSQL QUERY RULES TO RUNTIME" })) {
         goto cleanup;
     }
 
@@ -475,7 +458,7 @@ int main() {
         free(query);
     }
 
-    if (!executeQueries(conn.get(), { "LOAD PGSQL QUERY RULES TO RUNTIME" })) {
+    if (!pg_exec_all(conn.get(), { "LOAD PGSQL QUERY RULES TO RUNTIME" })) {
         goto cleanup;
     }
 
@@ -494,9 +477,9 @@ int main() {
        ok(check_result(res, &rules[i], true), "Rule should match (%d)", rule_ids[i]);
     }
 
-    if (!executeQueries(conn.get(), { "DROP TABLE IF EXISTS pgsql_query_rules_4867",
-                                      "CREATE TABLE pgsql_query_rules_4867 AS SELECT * FROM disk.pgsql_query_rules",
-                                      "SAVE PGSQL QUERY RULES TO DISK" })) {
+    if (!pg_exec_all(conn.get(), { "DROP TABLE IF EXISTS pgsql_query_rules_4867",
+                                   "CREATE TABLE pgsql_query_rules_4867 AS SELECT * FROM disk.pgsql_query_rules",
+                                   "SAVE PGSQL QUERY RULES TO DISK" })) {
         goto cleanup;
     }
 
@@ -516,8 +499,8 @@ int main() {
     }
 
 restore_pgsql_query_rules:
-    if (!executeQueries(conn.get(), { "DELETE FROM disk.pgsql_query_rules",
-                                      "INSERT INTO disk.pgsql_query_rules SELECT * FROM pgsql_query_rules_4867" })) {
+    if (!pg_exec_all(conn.get(), { "DELETE FROM disk.pgsql_query_rules",
+                                   "INSERT INTO disk.pgsql_query_rules SELECT * FROM pgsql_query_rules_4867" })) {
         goto cleanup;
     }
 

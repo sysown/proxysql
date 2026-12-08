@@ -19,45 +19,6 @@ CommandLine cl;
 constexpr unsigned int MAX_ITERATION = 10;
 std::string g_proxysql_log_path {};
 
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-    auto fnResultType = [](const char* query) -> int {
-        const char* fs = strchr(query, ' ');
-        size_t qtlen = strlen(query);
-        if (fs != NULL) {
-            qtlen = (fs - query) + 1;
-        }
-        char buf[qtlen];
-        memcpy(buf, query, qtlen - 1);
-        buf[qtlen - 1] = 0;
-
-        if (strncasecmp(buf, "SHOW", sizeof("SHOW") - 1) == 0) {
-            return PGRES_TUPLES_OK;
-        }
-        else if (strncasecmp(buf, "COPY", sizeof("COPY") - 1) == 0) {
-			if (strstr(query, "FROM") && (strstr(query, "STDIN") || strstr(query, "STDOUT"))) {
-				return PGRES_COPY_IN;
-            }
-        }
-
-        return PGRES_COMMAND_OK;
-        };
-
-
-    for (const auto& query : queries) {
-        diag("Running: %s", query.c_str());
-        PGresult* res = PQexec(conn, query.c_str());
-        bool success = PQresultStatus(res) == fnResultType(query.c_str());
-        if (!success) {
-            fprintf(stderr, "Failed to execute query '%s': %s",
-                query.c_str(), PQerrorMessage(conn));
-            PQclear(res);
-            return false;
-        }
-        PQclear(res);
-    }
-    return true;
-}
-
 bool sendCopyData(PGconn* conn, const char* data, int size, bool last) {
 
     if (data != nullptr && size > 0) {
@@ -96,7 +57,7 @@ bool check_logs_for_command(std::fstream& f_proxysql_log, const std::string& com
 }
 
 bool setupTestTable(PGconn* conn) {
-	return executeQueries(conn, { 
+	return pg_exec_all(conn, { 
         "DROP TABLE IF EXISTS copy_in_test",
 		"CREATE TABLE copy_in_test (column1 INT,column2 TEXT,column3 NUMERIC(10, 2),column4 BOOLEAN,column5 DATE)"
 	});
@@ -112,7 +73,7 @@ std::vector<std::string> interval_style = {
 std::string setIntervalStyle(PGconn* conn, int idx, std::fstream& f_proxysql_log) {
 	const std::string& val = interval_style[idx % interval_style.size()];
 	std::string query = "SET intervalstyle TO " + val;
-	if (!executeQueries(conn, { query.c_str() }))
+	if (!pg_exec_all(conn, { query.c_str() }))
         return "";
     ok(check_logs_for_command(f_proxysql_log, ".*\\[WARNING\\] Unable to parse unknown SET query from client.*") == false, "Should not be locked on a hostgroup");
     f_proxysql_log.clear(f_proxysql_log.rdstate() & ~std::ios_base::failbit);
@@ -260,7 +221,7 @@ int main(int argc, char** argv) {
 
     PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
 
-    if (!executeQueries(admin_conn.get(), {
+    if (!pg_exec_all(admin_conn.get(), {
            "DELETE FROM pgsql_query_rules",
            "LOAD PGSQL QUERY RULES TO RUNTIME",
            "UPDATE pgsql_users SET fast_forward=0" ,

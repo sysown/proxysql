@@ -24,44 +24,6 @@ CommandLine cl;
 
 int test_count = 1;
 
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-    auto fnResultType = [](const char* query) -> int {
-        const char* fs = strchr(query, ' ');
-        // NOSONAR: strlen is safe here as we control the input
-        size_t qtlen = strlen(query); // NOSONAR
-        if (fs != NULL) {
-            qtlen = (fs - query) + 1;
-        }
-        char buf[qtlen];
-        memcpy(buf, query, qtlen - 1);
-        buf[qtlen - 1] = 0;
-
-        if (strncasecmp(buf, "SELECT", sizeof("SELECT") - 1) == 0) {
-            return PGRES_TUPLES_OK;
-        }
-        else if (strncasecmp(buf, "COPY", sizeof("COPY") - 1) == 0) {
-            return PGRES_COPY_OUT;
-        }
-
-        return PGRES_COMMAND_OK;
-        };
-
-
-    for (const auto& query : queries) {
-        diag("Running: %s", query.c_str());
-        PGresult* res = PQexec(conn, query.c_str());
-        bool success = PQresultStatus(res) == fnResultType(query.c_str());
-        if (!success) {
-            fprintf(stderr, "Failed to execute query '%s': %s\n",
-                query.c_str(), PQerrorMessage(conn));
-            PQclear(res);
-            return false;
-        }
-        PQclear(res);
-    }
-    return true;
-}
-
 // Connection creation helper
 std::shared_ptr<PgConnection> create_connection() {
     auto conn = std::make_shared<PgConnection>(5000);
@@ -565,8 +527,8 @@ int main() {
     }
 
 
-    if (executeQueries(admin_conn.get(), { "SET pgsql-authentication_method=1",
-                                           "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
+    if (pg_exec_all(admin_conn.get(), { "SET pgsql-authentication_method=1",
+                                        "LOAD PGSQL VARIABLES TO RUNTIME" }) == false) {
         BAIL_OUT("Error: failed to set pgsql-authentication_method=1 in file %s, line %d", __FILE__, __LINE__);
         return exit_status();
     }
