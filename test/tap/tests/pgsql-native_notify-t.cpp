@@ -1224,11 +1224,6 @@ int main(int, char**) {
 		return exit_status();
 	}
 	diag("Backend under test (hg %d): %s:%s", BACKEND_HG, g_backend_host.c_str(), g_backend_port.c_str());
-	// Every phase drains the pool; this makes a drain take about a second instead of up to ten.
-	if (!native_enable_fast_drain(admin.get())) {
-		BAIL_OUT("cannot lower pgsql-ping_interval_server_msec");
-		return exit_status();
-	}
 
 	for (bool native : { false, true }) {
 		scenario_pinned_session(admin.get(), native);

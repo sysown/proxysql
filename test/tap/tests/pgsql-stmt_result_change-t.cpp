@@ -526,9 +526,6 @@ int main(int argc, char** argv) {
 	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	// leftover_cases() lowers it for its own check, then sets it back for the next mode.
 	const std::string max_stmts = pg_global_var(admin.get(), "pgsql-max_stmts_per_connection");
-	// The pool is drained three times per mode; idle connections are closed by the idle pass, which
-	// runs every ping interval (10 s by default).
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 	const std::string user(cl.pgsql_username);
 	if (!pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_a CASCADE") || !pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_b CASCADE") ||
 		!pg_exec_ok(be.get(), "CREATE SCHEMA sr_a") || !pg_exec_ok(be.get(), "CREATE SCHEMA sr_b") ||

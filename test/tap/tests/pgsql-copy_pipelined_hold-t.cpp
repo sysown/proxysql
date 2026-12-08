@@ -355,11 +355,6 @@ int main(int argc, char** argv) {
 	const std::vector<std::string> protocols = native_supported
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	plan(1 + (int)protocols.size() * ROUNDS * CHECKS_PER_ROUND);
-	// The pool is drained once per protocol; idle connections are closed by the idle pass, which runs
-	// every ping interval (10 s by default).
-	if (!pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000")) {
-		BAIL_OUT("could not lower pgsql-ping_interval_server_msec");
-	}
 
 	// Only a query run in normal mode goes through the query rules.
 	const std::string drop_rule = "DELETE FROM pgsql_query_rules WHERE match_pattern='" + MARK_IN + "'";

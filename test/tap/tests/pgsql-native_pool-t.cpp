@@ -9,7 +9,7 @@
  * with and never converts, so a phase that switches `pgsql-use_native_backend_protocol` drains
  * the hostgroup's pool first (native_phase_setup() / pool_phase_setup(): OFFLINE_SOFT, wait for
  * the connections to close, back ONLINE); otherwise the "native" phase silently measures pooled
- * libpq connections. native_enable_fast_drain() makes each drain take about a second.
+ * libpq connections.
  *
  * pool_reset -- is a pooled connection really reset before the next client reuses it? Client A
  *   leaves state behind (a session variable, an open transaction, a failed transaction) and
@@ -1986,7 +1986,6 @@ int main(int, char**) {
 	g_log_open = open_file_and_seek_end(log_path, f_proxysql_log) == EXIT_SUCCESS;
 	if (!g_log_open) diag("cannot open the ProxySQL log at %s", log_path.c_str());
 
-	if (!native_enable_fast_drain(admin)) diag("could not lower pgsql-ping_interval_server_msec; drains will be slow");
 
 	pool_reset::run(admin);
 	cancel::run(admin);

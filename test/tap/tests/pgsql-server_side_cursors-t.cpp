@@ -97,9 +97,6 @@ int main(int argc, char** argv) {
     // back, by design, so that run stays a todo.
     PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
     pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
-    // The pool is drained twice below; idle connections are closed by the idle pass, which runs
-    // every ping interval (10 s by default).
-    pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
     // Each run switches the backend protocol and drains the hostgroup's pool: a pooled connection
     // keeps the protocol it was opened with, so without this the next run would reuse it. It fails

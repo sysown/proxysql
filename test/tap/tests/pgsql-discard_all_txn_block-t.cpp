@@ -736,9 +736,6 @@ int main(int, char**) {
         BAIL_OUT("failed to force frontend cleartext auth");
     if (pg_scalar_ll(admin, "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG), 0) <= 0)
         BAIL_OUT("no pgsql_servers rows for hostgroup %d", BACKEND_HG);
-    // The pool is drained several times: close idle connections every second, not every 10 s.
-    if (!pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000"))
-        BAIL_OUT("cannot lower pgsql-ping_interval_server_msec");
     // max_connections of the server the mixed-pool case limits to one connection, set again
     // after that case for the parity cases that follow it.
     const std::string first_max_conn = pg_scalar(admin, "SELECT max_connections FROM pgsql_servers WHERE " + firstServer(BACKEND_HG));

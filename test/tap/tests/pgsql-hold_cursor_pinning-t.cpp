@@ -327,9 +327,6 @@ int main(int argc, char** argv) {
 	}
 	g_admin = admin.get();
 	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
-	// Every scenario drains the pool; idle connections are closed by the idle pass, which runs every
-	// ping interval (10 s by default).
-	pg_set_admin_var(g_admin, "pgsql-ping_interval_server_msec", "1000");
 	pg_set_admin_var(g_admin, "pgsql-multiplexing", "true");
 
 	for (const char* native : { "true", "false" }) {

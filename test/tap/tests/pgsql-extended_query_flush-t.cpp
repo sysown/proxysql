@@ -1559,9 +1559,6 @@ int main(int, char**) {
 	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
 	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
-	// The pool is drained after every mode switch and by several cases; idle connections are closed by
-	// the idle pass, which runs every ping interval (10 s by default).
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
 	auto be = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no direct backend connection");

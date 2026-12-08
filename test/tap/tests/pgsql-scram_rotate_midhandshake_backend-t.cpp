@@ -187,8 +187,6 @@ int main(int, char**) {
 	auto be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no backend connection");
 
-	// Every scenario drains the hostgroup: close idle connections every second, not every 10 s.
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
 	pg_exec_ok(be.get(), "SET password_encryption TO 'scram-sha-256'");
 	for (const char* u : { USER, USER2, USER3 }) {

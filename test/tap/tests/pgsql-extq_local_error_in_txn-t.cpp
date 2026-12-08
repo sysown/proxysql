@@ -41,7 +41,7 @@ static std::string tag;
 static void setMode(PGconn* admin, bool native) {
 	if (!pg_set_native_mode(admin, native))
 		BAIL_OUT("could not switch the backend protocol");
-	const long long left = pg_pool_drain(admin, HG, 10000);
+	const long long left = pg_pool_drain(admin, HG);
 	if (left < 0) BAIL_OUT("could not drain hostgroup %d", HG);
 	if (left != 0) BAIL_OUT("the pool did not drain (%lld connections left)", left);
 	usleep(200000);
@@ -245,9 +245,6 @@ int main(int, char**) {
 	PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
 	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
-	// The pool is drained once per mode: close idle connections every second, not every 10 s.
-	if (!pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000"))
-		BAIL_OUT("could not lower pgsql-ping_interval_server_msec");
 
 	for (int m = 0; m < 2; m++) {
 		const bool native = (m == 1);

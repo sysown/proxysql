@@ -1367,9 +1367,6 @@ static void cases_E_F_G_all_modes() {
 		return;
 	}
 	const bool native_supported = pgsql_native_supported(admin);
-	// The pools are drained for every mode and variant; idle connections are closed by the idle pass,
-	// which runs every ping interval (10 s by default).
-	pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000");
 	// Case G's query rule: an error of ProxySQL's, with the backend alive. Case F's: multiplex=0.
 	const bool rule_ok = pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id = " + std::to_string(RULE_G_ID)) &&
 		pg_exec_ok(admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +

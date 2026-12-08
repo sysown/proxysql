@@ -49,9 +49,8 @@
  * -------------
  * Only the runtime configuration in memory is changed (LOAD ... TO RUNTIME), never the
  * configuration on disk, and no server row is ever removed: the harness reloads the configuration
- * before every test. A pool is emptied with pg_pool_drain() (OFFLINE_SOFT, wait, back ONLINE), and
- * native_enable_fast_drain() makes that take about a second (not during the hostile cases: see main()). Settings a scenario changes that a
- * LATER scenario of this file would trip over are put back by that scenario (see each one).
+ * before every test. A pool is emptied with pg_pool_drain() (OFFLINE_SOFT, wait, back ONLINE).
+ * Settings a scenario changes that a LATER scenario of this file would trip over are put back by that scenario (see each one).
  *
  * The mock needs two preconditions, set once for the whole file. A backend that breaks handshakes
  * on purpose trips two mechanisms that would take it out of rotation before most cases run: the
@@ -135,9 +134,6 @@ static bool g_mock_listening = false;   // enough for the self-test, which talks
 static bool g_mock_ready = false;       // listening AND registered in pgsql_servers / pgsql_users
 static std::string g_mock_problem;
 
-// pgsql-ping_interval_server_msec as loaded from the configuration, before fast drain lowered it.
-static std::string g_ping_interval_orig = "10000";
-
 // Why the running scenario group stopped early; reported on its remaining assertions.
 static std::string g_abort;
 
@@ -193,22 +189,6 @@ static bool wait_until(const std::function<bool()>& cond, int timeout_ms = 5000,
 		usleep(poll_ms * 1000);
 	}
 	return false;
-}
-
-/**
- * pgsql-ping_interval_server_msec paces ProxySQL's idle-connection pass, which both closes the
- * connections a drain waits for AND pings every pooled connection idle longer than the interval.
- * native_enable_fast_drain() lowers it to 1000 ms for the whole file, so drains take about a second.
- *
- * The send-failure scenarios need the opposite: a dead connection that sits in the free pool
- * UNNOTICED until a client's query is written to it. With a 1 s pass, a ping finds it first and
- * destroys it, and the query is then served by a new connection -- passing while the send failure
- * under test never happens. So they run their critical window with the configured interval. The
- * hostile cases need it too, for their whole run: see main().
- */
-static bool set_idle_pass(bool fast) {
-	return fast ? native_enable_fast_drain(admin())
-	            : pg_set_admin_var(admin(), "pgsql-ping_interval_server_msec", g_ping_interval_orig);
 }
 
 // --------------------------------------------------------------------------------- the mock
@@ -888,10 +868,6 @@ static void scenario_portals() {
 // recorded, and nothing else happened: the connection still looked live and reusable, so the client
 // got 08006 "send(Query) failed" with no retry and the dead connection went straight back to the
 // pool for the next client to fail on.
-//
-// Both halves run their critical window with the idle-connection pass at its configured interval
-// (see set_idle_pass()): a 1 s pass would ping the dead connection and destroy it before the query
-// is written to it.
 
 // --------------------------------------------------------------------------------- phase 1
 //
@@ -987,13 +963,8 @@ static void scenario_sendfail_mock() {
 		g_abort = "cannot raise pgsql-free_connections_pct";
 		return;
 	}
-	if (!set_idle_pass(false)) {
-		g_abort = "cannot set pgsql-ping_interval_server_msec back to " + g_ping_interval_orig;
-	} else {
-		sendfail_mock_body();
-	}
+	sendfail_mock_body();
 	if (!pg_set_admin_var(a, "pgsql-free_connections_pct", free_pct)) diag("could not put pgsql-free_connections_pct back to %s", free_pct.c_str());
-	if (!set_idle_pass(true)) diag("could not lower pgsql-ping_interval_server_msec again");
 }
 
 // ------------------------------------------------------------------------------ phases 2, 3
@@ -1038,14 +1009,12 @@ static PGConnPtr sendfail_client() {
 }
 
 // Leaves exactly one native connection in hostgroup 0's free pool, runs @p warmup on it first, then
-// kills its backend. Leaves the idle-connection pass slow (see set_idle_pass()); the caller puts it
-// back once its query has drawn the dead connection.
+// kills its backend.
 static bool pool_one_then_kill(PGconn* backend, const char* label, bool (*warmup)(PGconn*)) {
 	PGconn* a = admin();
 	int left = -1;
 	kill_proxied_backends(backend, &left);
 	if (pg_pool_drain(a, 0, DRAIN_TIMEOUT_MS) != 0) { diag("%s: could not empty hostgroup 0", label); return false; }
-	if (!set_idle_pass(false)) { diag("%s: could not slow the idle-connection pass", label); return false; }
 	bool warmed = false;
 	{
 		PGConnPtr c = sendfail_client();
@@ -1110,7 +1079,6 @@ static void scenario_sendfail_real() {
 		   got.c_str(), want.c_str(), err.empty() ? "" : ", error: ", one_line(err).c_str());
 		ok(after == "42", "phase 2: the next query succeeds too (got '%s')", after.c_str());
 	}
-	set_idle_pass(true);
 
 	// ---- phase 3: same, extended query with an 8 MiB parameter ----
 	const bool p3_ready = pool_one_then_kill(backend.get(), "phase 3", warm_prepared);
@@ -1130,7 +1098,6 @@ static void scenario_sendfail_real() {
 		   got.c_str(), want.c_str(), err.empty() ? "" : ", error: ", one_line(err).c_str());
 		ok(after == "42", "phase 3: the next query succeeds too (got '%s')", after.c_str());
 	}
-	set_idle_pass(true);
 
 	// Leave no session of the proxied role behind on PostgreSQL, and no dead connection in the pool
 	// for the scenarios that follow.
@@ -2549,9 +2516,6 @@ int main(int, char**) {
 	}
 
 	// ---- preconditions, for the whole file (see the header) ----
-	g_ping_interval_orig = pg_global_var(admin(), "pgsql-ping_interval_server_msec");
-	if (g_ping_interval_orig.empty()) g_ping_interval_orig = "10000";
-	if (!native_enable_fast_drain(admin())) BAIL_OUT("cannot lower pgsql-ping_interval_server_msec");
 	if (!pg_set_admin_var(admin(), "pgsql-monitor_enabled", "false")) BAIL_OUT("cannot disable the monitor");
 	if (!pg_set_admin_var(admin(), "pgsql-shun_on_failures", "10000")) BAIL_OUT("cannot raise shun_on_failures");
 	// Bound the wait on cases where the mock deliberately stops responding, so a hang shows up as a
@@ -2579,12 +2543,6 @@ int main(int, char**) {
 	run_scenario("send failure, RST while pooled (mock)", PLAN_SENDFAIL_MOCK, Needs::MOCK_READY, scenario_sendfail_mock);
 	run_scenario("TLS pool reuse", PLAN_SSL_REUSE, Needs::NOTHING, scenario_ssl_reuse);
 	run_scenario("send failure, FIN while pooled (PostgreSQL)", PLAN_SENDFAIL_REAL, Needs::NOTHING, scenario_sendfail_real);
-	// From here on the idle-connection pass runs at the configured interval: every hostile case ends
-	// with mock_pool_leftover(), a 10 s window in which a dead connection wrongly put back in the free
-	// pool must still be there to be counted. A 1 s pass would ping it and destroy it within that
-	// window, hiding the leak. It costs nothing when the cases pass: each one leaves the mock's
-	// hostgroup empty, so the drain in the next case's mock_reset() has nothing to wait for.
-	if (!set_idle_pass(false)) diag("could not put pgsql-ping_interval_server_msec back for the hostile cases");
 	run_scenario("hostile: connect phase (TLS)", PLAN_HOSTILE_CONNECT, Needs::MOCK_READY, scenario_hostile_connect);
 	run_scenario("hostile: encrypted transport", PLAN_HOSTILE_TLS, Needs::MOCK_READY, scenario_hostile_tls);
 	run_scenario("hostile: auth phase", PLAN_HOSTILE_AUTH, Needs::MOCK_READY, scenario_hostile_auth);

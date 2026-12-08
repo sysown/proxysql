@@ -224,9 +224,6 @@ int main(int argc, char** argv) {
 	}
 	const int hg = atoi(hg_s.c_str());
 	diag("hostgroup %d", hg);
-	// The pool is drained once per phase; idle connections are closed by the idle pass, which
-	// runs every ping interval (10 s by default).
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
 	runPhase(admin.get(), hg, false);
 	runPhase(admin.get(), hg, true);
