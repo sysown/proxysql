@@ -271,11 +271,15 @@ public:
 		require(set_vars(vars), "could not set " + names);
 	}
 	~ScopedVars() {
-		std::vector<std::pair<std::string, std::string>> back;
-		for (const auto& s : saved_) {
-			if (!s.second.empty()) back.push_back(s);
+		try {
+			std::vector<std::pair<std::string, std::string>> back;
+			for (const auto& s : saved_) {
+				if (!s.second.empty()) back.push_back(s);
+			}
+			if (!back.empty() && !set_vars(back)) diag("could not put the scenario's variables back");
+		} catch (...) {
+			diag("could not put the scenario's variables back: exception");
 		}
-		if (!back.empty() && !set_vars(back)) diag("could not put the scenario's variables back");
 	}
 	ScopedVars(const ScopedVars&) = delete;
 	ScopedVars& operator=(const ScopedVars&) = delete;

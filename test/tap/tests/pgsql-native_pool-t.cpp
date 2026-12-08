@@ -106,7 +106,11 @@ public:
 		diag("================ %s (%d assertions) ================", name_, planned_);
 	}
 	~Scenario() {
-		if (done_ < planned_) fail_rest("assertion not reached");
+		try {
+			if (done_ < planned_) fail_rest("assertion not reached");
+		} catch (...) {
+			diag("%s: could not emit its remaining assertions", name_);
+		}
 		if (done_ > planned_) diag("BUG: %s emitted %d assertions, planned %d", name_, done_, planned_);
 	}
 	Scenario(const Scenario&) = delete;
