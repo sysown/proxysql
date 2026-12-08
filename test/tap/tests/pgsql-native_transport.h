@@ -169,17 +169,6 @@ void ok_native_transport(PGconn* admin, int hg, PrepareFn prepare, OpenFn open_c
 // ---------------------------------------------------------------------------------------------
 
 /**
- * @brief Makes the hostgroup's pool drain quickly.
- * @details pg_pool_drain() waits for ProxySQL's idle-connection pass to close the free
- *   connections, and that pass runs every `pgsql-ping_interval_server_msec` (10 s by default).
- *   The native tests drain the pool before every phase, so they lower it to its minimum, 1000 ms.
- *   Runtime only: the harness reloads the configuration before the next test.
- */
-inline bool native_enable_fast_drain(PGconn* admin) {
-	return pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000");
-}
-
-/**
  * @brief Prepares a phase: sets `pgsql-use_native_backend_protocol` to @p native and the backend
  *   `use_ssl` of hostgroup @p hg to the current transport's, then drains the hostgroup's pool.
  * @details Both settings only apply to backend connections opened afterwards; a pooled connection

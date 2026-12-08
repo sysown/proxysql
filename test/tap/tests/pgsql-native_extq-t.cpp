@@ -3789,7 +3789,6 @@ int main(int, char**) {
 		skip(total, "native backend protocol is unavailable in this tier");
 		return exit_status();
 	}
-	if (!native_enable_fast_drain(g_admin)) diag("could not lower pgsql-ping_interval_server_msec: pool drains will be slow");
 
 	g_tag = std::to_string(getpid()) + "_" + std::to_string(time(nullptr) % 100000);
 	g_be_conn = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));

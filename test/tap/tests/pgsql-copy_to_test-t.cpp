@@ -936,9 +936,6 @@ int main(int argc, char** argv) {
 		plan((int)protocols.size() * per_protocol + teardown_tests);
 	}
 
-	// The pool of hostgroup 0 is drained once per protocol here and in teardown::run(); idle connections
-	// are closed by the idle pass, which runs every ping interval (10 s by default).
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 	for (const std::string& protocol : protocols) {
 		diag("==== backend protocol: %s ====", protocol.c_str());
 		// Draining the pool drops the pooled connections, so the next ones use the protocol set here.

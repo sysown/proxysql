@@ -148,9 +148,6 @@ int main(int argc, char** argv) {
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	// 1 + per protocol: 1 + 6 per COPY form (two for native)
 	plan(1 + (int)protocols.size() * 7 + (native_supported ? 6 : 0));
-	// The pool is drained once per protocol; idle connections are closed by the idle pass, which runs
-	// every ping interval (10 s by default).
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
 	auto setup = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	ok(PQstatus(setup.get()) == CONNECTION_OK && pg_exec_ok(setup.get(), "DROP TABLE IF EXISTS " + TBL)

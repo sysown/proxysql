@@ -510,9 +510,6 @@ int main(int argc, char** argv) {
 
 	if (pg_scalar_ll(admin.get(), "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(BACKEND_HG), 0) <= 0)
 		BAIL_OUT("no servers in hostgroup %d to work with", BACKEND_HG);
-	// The pool is drained once per phase; idle connections are closed by the idle pass, which runs
-	// every ping interval (10 s by default).
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 	// Read once: the cases with messages larger than the limit lower it, then set it back to this.
 	const std::string threshold = pg_runtime_global_var(admin.get(), "pgsql-threshold_resultset_size");
 	const long long limit = 4 * std::atoll(threshold.c_str());

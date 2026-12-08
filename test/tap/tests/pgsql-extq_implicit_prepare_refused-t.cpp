@@ -41,7 +41,7 @@ static void createTable(const std::string& t) {
 
 // Closes every backend connection of the hostgroup, so the next statement runs on a new one.
 static void emptyPool() {
-	const long long left = pg_pool_drain(admin, HG, 10000);
+	const long long left = pg_pool_drain(admin, HG);
 	if (left < 0) BAIL_OUT("could not drain hostgroup %d", HG);
 	if (left != 0) BAIL_OUT("the pool did not drain (%lld connections left)", left);
 	usleep(200000);
@@ -171,9 +171,6 @@ int main(int, char**) {
 	if (PQstatus(admin_conn.get()) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
 	admin = admin_conn.get();
 	pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
-	// Every case drains the pool: close idle connections every second, not every 10 s.
-	if (!pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000"))
-		BAIL_OUT("could not lower pgsql-ping_interval_server_msec");
 	PGConnPtr be_conn = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (PQstatus(be_conn.get()) != CONNECTION_OK) BAIL_OUT("cannot reach PostgreSQL");
 	be = be_conn.get();

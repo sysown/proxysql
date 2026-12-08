@@ -601,9 +601,6 @@ int main(int, char**) {
     pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
     const bool native_supported = pgsql_native_supported(admin);
 
-    // The pool is drained once per protocol phase; idle connections are closed by the idle pass,
-    // which runs every ping interval (10 s by default).
-    pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000");
 
     // Force frontend cleartext so pg_lite_client can drive the proxy leg.
     if (!pg_set_admin_var(admin, "pgsql-authentication_method", "1")) BAIL_OUT("failed to force frontend cleartext auth");

@@ -219,8 +219,7 @@ long long pg_pool_wait(
  * @details Sets the hostgroup's servers to OFFLINE_SOFT and loads the servers to runtime: no new
  *   connection is handed out, a connection in use is closed when its session returns it, and the
  *   idle ones are closed by the next idle-connection pass, which runs every
- *   `pgsql-ping_interval_server_msec` (10 s by default; a test that drains often can lower it,
- *   down to 1000). Waits up to @p timeout_ms until the hostgroup has no idle connection and at most
+ *   `pgsql-ping_interval_server_msec` (10 s by default). Waits up to @p timeout_ms until the hostgroup has no idle connection and at most
  *   @p keep_in_use connections in use, then sets the servers back to ONLINE and loads them to
  *   runtime.
  *

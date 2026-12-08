@@ -265,8 +265,6 @@ int main(int argc, char** argv) {
 	const int hg_id = atoi(hg.c_str());
 	// The servers of that hostgroup, as configured at runtime: the scenarios that empty its pool need some.
 	const long long n_servers = pg_scalar_ll(admin.get(), "SELECT COUNT(*) FROM runtime_pgsql_servers WHERE hostgroup_id=" + hg, 0);
-	// The scenarios below drain the pool several times: close idle connections every second, not every 10 s.
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 	std::fstream proxysql_log;
 	if (open_file_and_seek_end(get_env("REGULAR_INFRA_DATADIR") + "/proxysql.log", proxysql_log) != EXIT_SUCCESS) {
 		BAIL_OUT("Cannot open the ProxySQL log");

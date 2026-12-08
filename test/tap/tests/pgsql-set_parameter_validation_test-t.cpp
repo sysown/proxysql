@@ -1761,9 +1761,6 @@ int main(int argc, char** argv) {
     PGConnPtr pct_admin = pg_create_connection(cl, ConnType::ADMIN);
     pg_pool_cleanup_t pool_cleanup(pct_admin.get(), { 0, 1 });  // final pool cleanup when main() returns
     if (pct_admin) pg_set_admin_var(pct_admin.get(), "pgsql-free_connections_pct", "100");
-    // The pools are drained many times below; idle connections are closed by the idle pass, which
-    // runs every ping interval (10 s by default).
-    if (pct_admin) pg_set_admin_var(pct_admin.get(), "pgsql-ping_interval_server_msec", "1000");
     diag("pgsql-set_parser_algorithm = %d (per-case algo3 override %s)",
          parser_algorithm, parser_algorithm == 3 ? "ACTIVE" : "ignored");
 

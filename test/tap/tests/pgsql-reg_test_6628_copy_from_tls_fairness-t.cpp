@@ -253,9 +253,6 @@ int main(int argc, char** argv) {
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	// 1 + per protocol: 6 (stream) + 3 (vanish)
 	plan(1 + (int)protocols.size() * 9);
-	// The pool is drained once per protocol; idle connections are closed by the idle pass, which runs
-	// every ping interval (10 s by default).
-	pg_set_admin_var(admin.get(), "pgsql-ping_interval_server_msec", "1000");
 
 	// The sink keeps nothing: a trigger counts each row in a sequence and drops it.
 	auto setup = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
