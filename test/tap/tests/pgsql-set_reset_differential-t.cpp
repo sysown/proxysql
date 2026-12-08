@@ -1117,6 +1117,7 @@ static const std::vector<Case> CASES = {
     { "q backslash: SET search_path TO 'C:\\'; SELECT 42 tracks the SET", Backend::OTHER, 0, -1, { { Q("SET search_path TO 'C:\\'; SELECT 42") }, SHOWS } },
     { "q backslash: ARRAY['C:\\'] does not hide the SET after it", Backend::OTHER, 0, -1, { { Q("SET search_path TO app; SELECT ARRAY['C:\\']; SET search_path TO other") }, SHOWS } },
     { "q backslash: a RESET after 'C:\\' past the digest limit", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("SELECT '" + std::string(65100, 'x') + "', 'C:\\'; RESET TimeZone") }, SHOWS } },
+    { "q backslash: standard_conforming_strings off, 'a\\'b' does not hide the RESET after it", Backend::OTHER, 0, -1, { { C("SET standard_conforming_strings TO off") }, { C("SET TimeZone TO 'Europe/Paris'") }, { Q("SELECT 'a\\'b'; RESET TimeZone") }, SHOWS } },
     { "q backslash: failed transaction, PREPARE TRANSACTION 'C:\\'; SET", Backend::OTHER, 0, -1, aborted_then({ { Q("PREPARE TRANSACTION 'C:\\'; SET TimeZone TO 'Asia/Shanghai'") }, SHOWS }) },
     // COMMIT or ROLLBACK with no transaction in progress (PostgreSQL warns): the query's implicit transaction.
     { "q: SELECT 1; COMMIT without BEGIN", Backend::OTHER, 0, -1, { { Q("SELECT 1; COMMIT") }, SHOWS } },
@@ -1534,7 +1535,7 @@ static const int CHECKS_PER_MODE =
 	+ 1           // scenario_pipelined_frames_one_write
 	+ 1           // scenario_pg18_search_path
 	+ 1           // scenario_long_reset_query
-	+ 3 * 2       // scenario_split_disagrees
+	+ 4 * 2       // scenario_split_disagrees
 	+ 9           // scenario_d8_locks
 	+ 1           // scenario_copy_switch_refused
 	+ 1 + 3       // scenario_atomic_body
@@ -1877,6 +1878,9 @@ static void scenario_split_disagrees(Env& env) {
 		  "LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; RESET TimeZone; SELECT 1 AS end; SET search_path TO other",
 		  { "UTC", "other" } },
 		{ "SJIS text ending in a backslash byte", sjis_opts, SJIS_SPLIT_Q, { "Asia/Tokyo", "other" } },
+		// 0x83 0x5C is one SJIS character: the digest reads its 0x5C as an escape in E'..' and hides the RESET.
+		{ "SJIS E'' text ending in a backslash byte, then RESET", sjis_opts, "SELECT E'\x83\x5c'; RESET TimeZone",
+		  { "UTC", "\"$user\", public" }, { "SET TimeZone TO 'Europe/Paris'" } },
 		// The client-only check is cached per client_encoding: a UTF8 multi-statement query first, then SJIS.
 		{ "SJIS text ending in a backslash byte, after a switch from UTF8", LOGIN_OPTS, SJIS_SPLIT_Q,
 		  { "Asia/Tokyo", "other" }, { "SET TimeZone TO 'UTC'; SELECT 1", "SET client_encoding TO 'SJIS'" } },

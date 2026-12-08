@@ -84,7 +84,13 @@ static bool set_config_search_path_ambiguous(PgSQL_Session* session) {
 
 static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, const char* query,
 	uint32_t targets = PGSQL_SCAN_ALL) {
-	const uint32_t found = pgsql_query_scan(digest, query, targets, session->backslash_escapes());
+	uint32_t found = pgsql_query_scan(digest, query, targets, session->backslash_escapes());
+	// In a client-only encoding a character can end in a 0x5C byte. PostgreSQL converts first; the digest reads that
+	// byte as a backslash, which escapes in E'..', and hides the statements after it. The text is read then, and
+	// classify_multi_stmts() locks such a query (non-ASCII text in a client-only encoding).
+	if ((targets & PGSQL_SCAN_SET_RESET) && (found & PGSQL_SCAN_SET_RESET) == 0 && session->client_only_encoding() &&
+		query != nullptr && strchr(query, '\\') != nullptr)
+		found |= pgsql_text_find_words(query, SIZE_MAX, PGSQL_SCAN_SET_RESET);
 	return found | ((found & PGSQL_SCAN_SET_CONFIG) && set_config_search_path_ambiguous(session) ?
 		PGSQL_SCAN_SET_CONFIG_SHADOWABLE : 0);
 }
@@ -379,6 +385,17 @@ void PgSQL_Query_Info::init(unsigned char *_p, int len, bool header) {
 void PgSQL_Query_Info::query_parser_init() {
 	GloPgQPro->query_parser_init(&QueryParserArgs, (char *)QueryPointer, QueryLength,
 		sess->backslash_escapes() ? QP_PARSER_BACKSLASH_ESCAPES : 0);
+}
+
+bool PgSQL_Session::client_only_encoding() {
+	// The encoding is looked up (a table search) only when client_encoding changes.
+	const uint32_t enc_hash = pgsql_variables.client_get_hash(this, PGSQL_CLIENT_ENCODING);
+	if (enc_hash != multi_enc_hash) {
+		const char* enc = pgsql_variables.client_get_value(this, PGSQL_CLIENT_ENCODING);
+		multi_enc_client_only = enc && PgSQL_Connection::valid_server_encoding_id(PgSQL_Connection::char_to_encoding(enc)) == 0;
+		multi_enc_hash = enc_hash;
+	}
+	return multi_enc_client_only;
 }
 
 bool PgSQL_Session::backslash_escapes() {
@@ -10717,14 +10734,7 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	// PostgreSQL converts a query to the server encoding before it reads it; the split reads the client's
 	// bytes. In a client-only encoding (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) a character can
 	// end in a backslash or a ';', so text there that is not all ASCII is not split.
-	// The encoding is looked up (a table search) only when client_encoding changes.
-	const uint32_t enc_hash = pgsql_variables.client_get_hash(this, PGSQL_CLIENT_ENCODING);
-	if (enc_hash != multi_enc_hash) {
-		const char* enc = pgsql_variables.client_get_value(this, PGSQL_CLIENT_ENCODING);
-		multi_enc_client_only = enc && PgSQL_Connection::valid_server_encoding_id(PgSQL_Connection::char_to_encoding(enc)) == 0;
-		multi_enc_hash = enc_hash;
-	}
-	if (multi_enc_client_only && std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; })) {
+	if (client_only_encoding() && std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; })) {
 		return "non-ASCII text in a client-only client_encoding";
 	}
 	// PostgreSQL reads the whole query with the standard_conforming_strings the sync gives the backend: the

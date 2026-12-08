@@ -473,7 +473,7 @@ private:
 	// first statement. Classified when it arrives, checked when it is sent, applied after its
 	// ReadyForQuery; cleared at RequestEnd().
 	PgSQL_Multi_Query multi_query;
-	// classify_multi_stmts(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding.
+	// client_only_encoding(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding.
 	uint32_t multi_enc_hash = 0;
 	bool multi_enc_client_only = false;
 	// Fills multi_query from CurrentQuery. Returns what locks the hostgroup instead (for
@@ -1047,6 +1047,8 @@ public:
 	bool txn_failed_on_backend();
 	// PostgreSQL reads a backslash in '..' as an escape for this client: its standard_conforming_strings is off.
 	bool backslash_escapes();
+	// client_encoding is client-only (SJIS, BIG5, GBK, ...): a character can hold a 0x5C or ';' byte.
+	bool client_only_encoding();
 	// Put the tracked SET variables back to their values at BEGIN (as ROLLBACK does)
 	// for a transaction ProxySQL ends itself; drops the snapshot if no backend is attached.
 	void rollback_tracked_txn_state();
