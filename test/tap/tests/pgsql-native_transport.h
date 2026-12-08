@@ -17,16 +17,16 @@
  *   plan(NATIVE_TRANSPORT_COUNT * (per_transport_assertions + NATIVE_TRANSPORT_CHECKS));
  *   for (size_t t = 0; t < NATIVE_TRANSPORT_COUNT; t++) {
  *       native_transport_select(t);
- *       // client conninfo uses native_client_sslmode();
- *       // the pgsql_servers INSERT uses native_backend_use_ssl();
- *       ok_native_transport(admin, hg, [&]{ ... native mode on, pool flushed ... }, open_client, true);
+ *       // native_client_conn() uses native_client_sslmode();
+ *       // native_phase_setup() sets pgsql_servers.use_ssl to native_backend_use_ssl();
+ *       ok_native_transport(admin, hg, [&]{ return native_phase_setup(admin, hg, true); }, open_client, true);
  *       ... existing corpus ...
  *   }
- *   native_transport_select(0);   // restore the plain transport before the final pool flush
+ *   native_transport_select(0);
  *
  * The TLS row encrypts BOTH legs. Mixed combinations are covered by
- * pgsql-native_ssl_pool_reuse-t, and COPY with only the backend leg encrypted by
- * pgsql-native_copy_tls_differential-t.
+ * pgsql-native_mock_backend-t (ssl pool reuse), and COPY with only the backend leg encrypted by
+ * pgsql-native_differential-t (copy tls differential).
  */
 #ifndef PGSQL_NATIVE_TRANSPORT_H
 #define PGSQL_NATIVE_TRANSPORT_H
@@ -36,7 +36,11 @@
 #include <unistd.h>
 
 #include "libpq-fe.h"
+#include "command_line.h"
+#include "pgsql_utils.h"
 #include "tap.h"
+
+extern CommandLine cl;
 
 struct NativeTransport {
 	const char* name;
@@ -84,7 +88,7 @@ inline std::string native_transport_scalar(PGconn* c, const std::string& q) {
 // Asks PostgreSQL whether the backend connection running this query is
 // encrypted. ProxySQL intercepts pg_backend_pid(), so the backend session is
 // found through a marker in the query text instead, as in
-// pgsql-native_copy_tls_differential-t. Returns "t", "f" or "" (not found).
+// pgsql-native_differential-t (copy tls differential). Returns "t", "f" or "" (not found).
 inline std::string native_backend_leg_ssl(PGconn* client) {
 	return native_transport_scalar(client,
 		"SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
@@ -124,8 +128,9 @@ inline std::string native_pool_mode_problem(PGconn* admin, int hg) {
 /**
  * One assertion that the current transport is really in effect on the native path.
  *
- * @param prepare      puts ProxySQL in native mode and recreates the server rows
- *                     (so no connection built under the previous transport survives).
+ * @param prepare      puts ProxySQL in native mode and drains the pool (usually
+ *                     native_phase_setup()), so no connection built under the previous
+ *                     transport survives.
  * @param open_client  returns a smart pointer to a libpq client connection to ProxySQL.
  * @param check_client whether the client leg is expected to follow client_tls; false for
  *                     tests whose corpus uses a raw client that cannot speak TLS.
@@ -157,6 +162,50 @@ void ok_native_transport(PGconn* admin, int hg, PrepareFn prepare, OpenFn open_c
 	   t.name, t.backend_use_ssl,
 	   check_client ? (t.client_tls ? ", client TLS" : ", client plain") : ", client leg not checked",
 	   problem.empty() ? "" : " -- ", problem.c_str());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helpers shared by the native-protocol tests.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * @brief Makes the hostgroup's pool drain quickly.
+ * @details pg_pool_drain() waits for ProxySQL's idle-connection pass to close the free
+ *   connections, and that pass runs every `pgsql-ping_interval_server_msec` (10 s by default).
+ *   The native tests drain the pool before every phase, so they lower it to its minimum, 1000 ms.
+ *   Runtime only: the harness reloads the configuration before the next test.
+ */
+inline bool native_enable_fast_drain(PGconn* admin) {
+	return pg_set_admin_var(admin, "pgsql-ping_interval_server_msec", "1000");
+}
+
+/**
+ * @brief Prepares a phase: sets `pgsql-use_native_backend_protocol` to @p native and the backend
+ *   `use_ssl` of hostgroup @p hg to the current transport's, then drains the hostgroup's pool.
+ * @details Both settings only apply to backend connections opened afterwards; a pooled connection
+ *   keeps the protocol and TLS state it was opened with. Draining the pool guarantees that every
+ *   query of the phase runs on a connection opened under these settings.
+ * @return False if a setting could not be applied or the pool did not drain (reported by diag()).
+ */
+inline bool native_phase_setup(PGconn* admin, int hg, bool native) {
+	return pg_set_native_mode(admin, native)
+		&& pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=" + std::to_string(native_backend_use_ssl())
+			+ " WHERE hostgroup_id=" + std::to_string(hg))
+		&& pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")
+		&& pg_pool_drain(admin, hg) == 0;
+}
+
+/// A client connection to ProxySQL as `pgsql_username`, with the current transport's sslmode.
+inline PGConnPtr native_client_conn(int connect_timeout = 0) {
+	return pg_connect(
+		pg_client_opts(cl).dbname(cl.pgsql_username).sslmode(native_client_sslmode()).connect_timeout(connect_timeout)
+	);
+}
+
+/// A table name unique to this run and transport: `<prefix>_<transport>_<pid>_<time>`.
+inline std::string native_table_name(const std::string& prefix) {
+	return prefix + "_" + native_transport_name() + "_" + std::to_string(getpid()) + "_"
+		+ std::to_string(time(nullptr));
 }
 
 #endif // PGSQL_NATIVE_TRANSPORT_H

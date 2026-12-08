@@ -1785,8 +1785,10 @@ pair<size_t,vector<line_match_t>> get_matching_lines(
 }
 
 void skip_log_to_end(fstream& f_stream) {
-	// get_matching_lines() reads to EOF; a pattern that never matches only advances the stream.
-	get_matching_lines(f_stream, "__skip_log_to_end_no_such_line__");
+	// Not get_matching_lines() with a pattern that never matches: on no match it seeks back to
+	// where it started, so the stream would not move.
+	f_stream.clear();
+	f_stream.seekg(0, std::ios::end);
 }
 
 
