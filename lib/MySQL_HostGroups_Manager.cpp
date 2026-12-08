@@ -1875,6 +1875,14 @@ bool MySQL_HostGroups_Manager::commit_locked(
 						if (GloMTH->variables.hostgroup_manager_verbose)
 							proxy_info("Changing status for server %d:%s:%d (%s:%d) from %d (%d) to %d\n", mysrvc->myhgc->hid, mysrvc->address, mysrvc->port, r->fields[1], atoi(r->fields[2]), atoi(r->fields[5]), (int)mysrvc->get_status(), atoi(r->fields[15]));
 						mysrvc->set_status((MySerStatus)atoi(r->fields[15]));
+#ifdef PROXYSQL31
+						if (mysrvc->get_status() == MYSQL_SERVER_STATUS_OFFLINE_SOFT) {
+							// Idle connections of an OFFLINE_SOFT server are never handed out again: close them now
+							// instead of at the next idle pass (mysql-ping_interval_server_msec). Connections in use
+							// are closed when their sessions return them, as before (#6792).
+							mysrvc->ConnectionsFree->drop_all_connections();
+						}
+#endif // PROXYSQL31
 					}
 					if (mysrvc->get_status() == MYSQL_SERVER_STATUS_SHUNNED) {
 						mysrvc->shunned_automatic=false;

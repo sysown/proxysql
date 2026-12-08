@@ -633,6 +633,7 @@
   "test_mysqlx_soak_behavioral-t" : [ "mysqlx-soak-g1","@proxysql_min_version:4.0" ],
   "test_mysqlx_soak_stress-t" : [ "mysqlx-soak-g1","@proxysql_min_version:4.0" ],
   "test_noise_injection-t" : [ "legacy-g6","mysql84-g8","mysql90-g3","mysql95-g3" ],
+  "test_offline_soft_drops_idle_conns-t" : [ "legacy-g2","@proxysql_min_version:3.1" ],
   "test_passthrough_auth_admin-t" : [ "no-infra-g1" ],
   "test_passthrough_auth_e2e-t" : [ "mysql84-g4","mysql90-g4","mysql95-g4","@proxysql_min_version:3.1" ],
   "test_passthrough_auth_invalidation-t" : [ "mysql84-g4","mysql90-g4","mysql95-g4","@proxysql_min_version:3.1" ],
