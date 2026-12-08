@@ -19,6 +19,7 @@
 #include "libpq-fe.h"
 
 #include "command_line.h"
+#include "sql_text.h"
 
 /// Owning handle for a libpq connection; closes it with PQfinish().
 using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
@@ -169,5 +170,63 @@ bool pg_set_native_mode(PGconn* admin, bool on);
 
 /// Installs a notice processor that discards server NOTICE messages on @p conn.
 void pg_silence_notices(PGconn* conn);
+
+// ---------------------------------------------------------------------------------------------
+// Admin fixtures. All of these take a connection to the ProxySQL PostgreSQL admin interface.
+//
+// They only change the runtime configuration in memory: none of them reads or writes the
+// configuration on disk, and none removes a server. The harness reloads the configuration from
+// disk before every test, so a test does not need to put back what it changed.
+// ---------------------------------------------------------------------------------------------
+
+/// `variable_value` of @p name in `global_variables`; empty when the variable does not exist.
+std::string pg_global_var(PGconn* admin, const std::string& name);
+/// `variable_value` of @p name in `runtime_global_variables`; empty when it does not exist.
+std::string pg_runtime_global_var(PGconn* admin, const std::string& name);
+/// `Variable_Value` of @p name in `stats_pgsql_global` as an integer, or @p def when the row is
+/// missing or not an integer.
+long long pg_stat_global(PGconn* admin, const std::string& name, long long def = -1);
+
+/**
+ * @brief Stores @p user in `pgsql_users` and loads the users to runtime.
+ * @details Any existing row for @p user is deleted first, so a row left by an earlier run cannot
+ *   shadow the new password. The row is `(username, password, active=1, default_hostgroup)`.
+ * @param password The column as stored: cleartext, or an MD5/SCRAM verifier.
+ */
+bool pg_store_user(PGconn* admin, const std::string& user, const std::string& password, int default_hg = 0);
+
+/**
+ * @brief `SUM(<expr>)` over the `stats_pgsql_connection_pool` rows of hostgroup @p hg.
+ * @param hg The hostgroup, or a negative value for every hostgroup.
+ * @param expr A column or expression of the table, e.g. `"ConnUsed"` or `"ConnUsed+ConnFree"`.
+ * @return The sum (0 when there are no rows), or -1 if the query fails.
+ */
+long long pg_pool_sum(PGconn* admin, int hg, const std::string& expr);
+
+/**
+ * @brief Polls pg_pool_sum() every @p poll_ms until it equals @p want or @p timeout_ms elapse.
+ * @return The last value read: @p want on success.
+ */
+long long pg_pool_wait(
+	PGconn* admin, int hg, const std::string& expr, long long want, int timeout_ms, int poll_ms = 100
+);
+
+/**
+ * @brief Closes every backend connection of hostgroup @p hg, so the next query opens a new one.
+ * @details Sets the hostgroup's servers to OFFLINE_SOFT and loads the servers to runtime: no new
+ *   connection is handed out, a connection in use is closed when its session returns it, and the
+ *   idle ones are closed by the next idle-connection pass, which runs every
+ *   `pgsql-ping_interval_server_msec` (10 s by default; a test that drains often can lower it,
+ *   down to 1000). Waits up to @p timeout_ms for `ConnUsed+ConnFree` of the hostgroup to reach 0,
+ *   then sets the servers back to ONLINE and loads them to runtime.
+ *
+ *   Use it whenever a test needs fresh backend connections: after changing
+ *   `pgsql-use_native_backend_protocol` (pooled connections keep the protocol they were opened
+ *   with) or a server's `use_ssl` / `max_connections`.
+ * @return The connections left when the wait ended (0 = drained), or -1 if an admin statement
+ *   failed. Both are reported with diag(). The servers are set back to ONLINE whenever they were
+ *   set to OFFLINE_SOFT.
+ */
+long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms = 30000);
 
 #endif // __TAP_PGSQL_UTILS_H

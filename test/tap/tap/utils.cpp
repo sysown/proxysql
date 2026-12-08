@@ -1784,6 +1784,11 @@ pair<size_t,vector<line_match_t>> get_matching_lines(
 	return { insp_lines, found_matches };
 }
 
+void skip_log_to_end(fstream& f_stream) {
+	// get_matching_lines() reads to EOF; a pattern that never matches only advances the stream.
+	get_matching_lines(f_stream, "__skip_log_to_end_no_such_line__");
+}
+
 
 bool wait_for_log_match(
 	fstream& f_stream, const string& s_regex, uint32_t timeout_ms, uint32_t poll_interval_ms

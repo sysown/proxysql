@@ -107,13 +107,31 @@ static void test_null_connection_helpers() {
 	ok(!pg_result_ok(nullptr), "pg_result_ok(nullptr) is false");
 }
 
+static void test_sql_literal() {
+	ok(sql_literal("abc") == "'abc'", "sql_literal: plain value is single-quoted");
+	ok(sql_literal("it's") == "'it''s'", "sql_literal: a quote is doubled");
+	ok(sql_literal("") == "''", "sql_literal: empty value is an empty literal");
+	ok(sql_literal("a\\b") == "'a\\b'", "sql_literal: a backslash is left as is");
+}
+
+static void test_null_connection_fixtures() {
+	ok(pg_pool_sum(nullptr, 0, "ConnUsed") == -1, "pg_pool_sum on a null connection returns -1");
+	ok(pg_pool_wait(nullptr, 0, "ConnUsed", 0, 50, 10) == -1, "pg_pool_wait on a null connection returns -1");
+	ok(pg_pool_drain(nullptr, 0, 50) == -1, "pg_pool_drain on a null connection returns -1");
+	ok(pg_stat_global(nullptr, "x", -5) == -5, "pg_stat_global on a null connection returns the default");
+	ok(pg_global_var(nullptr, "x").empty(), "pg_global_var on a null connection returns empty");
+	ok(!pg_store_user(nullptr, "u", "p"), "pg_store_user on a null connection fails");
+}
+
 int main() {
-	plan(17);
+	plan(27);
 
 	test_conninfo_rendering();
 	test_conninfo_quoting();
 	test_failed_connect();
 	test_null_connection_helpers();
+	test_sql_literal();
+	test_null_connection_fixtures();
 
 	return exit_status();
 }

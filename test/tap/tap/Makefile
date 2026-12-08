@@ -77,7 +77,7 @@ noise_utils_mysql57.o: noise_utils.cpp noise_utils.h utils.h command_line.h cpp-
 noise_utils_mysql8.o: noise_utils.cpp noise_utils.h utils.h command_line.h cpp-dotenv/static/cpp-dotenv/libcpp_dotenv.a $(CURL_LDIR)/libcurl.a libcpp_dotenv$(SHLIB_EXT)
 	$(CXX) -DEXCLUDE_REPLACE_STR -DDISABLE_WARNING_COUNT_LOGGING -fPIC -c noise_utils.cpp $(IDIRS) -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL_EDIR) -I$(POSTGRESQL_IDIR) $(OPT) -o $@
 
-pgsql_utils.o: pgsql_utils.cpp pgsql_utils.h command_line.h tap.h
+pgsql_utils.o: pgsql_utils.cpp pgsql_utils.h sql_text.h command_line.h tap.h
 	$(CXX) -fPIC -c pgsql_utils.cpp $(IDIRS) $(OPT)
 
 mcp_client.o: mcp_client.cpp mcp_client.h $(CURL_LDIR)/libcurl.a

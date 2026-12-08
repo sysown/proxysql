@@ -4,6 +4,9 @@
 #include <cstdlib>
 #include <sstream>
 
+#include <chrono>
+#include <thread>
+
 #include "tap.h"
 
 using std::string;
@@ -230,4 +233,78 @@ void pg_silence_notices(PGconn* conn) {
 	if (conn) {
 		PQsetNoticeProcessor(conn, &discard_notice, nullptr);
 	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admin fixtures
+// ---------------------------------------------------------------------------------------------
+
+string pg_global_var(PGconn* admin, const string& name) {
+	return pg_scalar(admin, "SELECT variable_value FROM global_variables WHERE variable_name=" + sql_literal(name));
+}
+
+string pg_runtime_global_var(PGconn* admin, const string& name) {
+	return pg_scalar(
+		admin, "SELECT variable_value FROM runtime_global_variables WHERE variable_name=" + sql_literal(name)
+	);
+}
+
+long long pg_stat_global(PGconn* admin, const string& name, long long def) {
+	return pg_scalar_ll(
+		admin, "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name=" + sql_literal(name), def
+	);
+}
+
+bool pg_store_user(PGconn* admin, const string& user, const string& password, int default_hg) {
+	return pg_exec_ok(admin, "DELETE FROM pgsql_users WHERE username=" + sql_literal(user))
+		&& pg_exec_ok(
+			admin,
+			"INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ("
+				+ sql_literal(user) + "," + sql_literal(password) + ",1," + std::to_string(default_hg) + ")"
+		)
+		&& pg_exec_ok(admin, "LOAD PGSQL USERS TO RUNTIME");
+}
+
+long long pg_pool_sum(PGconn* admin, int hg, const string& expr) {
+	const string where = hg < 0 ? string() : " WHERE hostgroup=" + std::to_string(hg);
+	return pg_scalar_ll(admin, "SELECT COALESCE(SUM(" + expr + "),0) FROM stats_pgsql_connection_pool" + where, -1);
+}
+
+long long pg_pool_wait(PGconn* admin, int hg, const string& expr, long long want, int timeout_ms, int poll_ms) {
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	long long v = pg_pool_sum(admin, hg, expr);
+
+	while (v != want && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+		v = pg_pool_sum(admin, hg, expr);
+	}
+
+	return v;
+}
+
+/// Sets the status of every server of hostgroup @p hg and loads the servers to runtime.
+static bool set_hostgroup_status(PGconn* admin, int hg, const char* status) {
+	return pg_exec_ok(
+		admin,
+		string("UPDATE pgsql_servers SET status='") + status + "' WHERE hostgroup_id=" + std::to_string(hg)
+	) && pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+}
+
+long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms) {
+	if (!set_hostgroup_status(admin, hg, "OFFLINE_SOFT")) {
+		// The UPDATE may have applied without the LOAD: do not leave the servers OFFLINE_SOFT.
+		set_hostgroup_status(admin, hg, "ONLINE");
+		return -1;
+	}
+
+	const long long left = pg_pool_wait(admin, hg, "ConnUsed+ConnFree", 0, timeout_ms);
+	if (left != 0) {
+		diag("Hostgroup %d did not drain in %d ms: %lld connections left", hg, timeout_ms, left);
+	}
+
+	if (!set_hostgroup_status(admin, hg, "ONLINE")) {
+		return -1;
+	}
+
+	return left;
 }
