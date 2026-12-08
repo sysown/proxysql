@@ -6,6 +6,8 @@
 #include "MySQL_Variables.h"
 #include "MySQL_Prepared_Stmt_info.h"
 
+#include <vector>
+
 #ifdef PROXYSQL31
 #include <memory>
 
@@ -333,6 +335,10 @@ class MySQL_Protocol {
 	stmt_execute_metadata_t * get_binds_from_pkt(
 		PtrSize_t& pkt, MySQL_STMT_Global_info *stmt_info, stmt_execute_metadata_t **stmt_meta,
 		const unsigned char *effective_types = nullptr
+	);
+
+	static bool stmt_execute_all_null_types(
+		const PtrSize_t& pkt, uint16_t num_params, std::vector<unsigned char>& null_types
 	);
 
 	bool generate_COM_QUERY_from_COM_FIELD_LIST(PtrSize_t *pkt);

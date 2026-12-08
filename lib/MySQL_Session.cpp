@@ -5403,6 +5403,7 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		// are opaque to cache key construction. Retain types even on noncached
 		// executions, including LongData, for a later new_params_bound_flag=0.
 		bool valid_types = true;
+		std::vector<unsigned char> null_types;
 		if (stmt_info->num_params) {
 			size_t flag_offset = 14 + (stmt_info->num_params + 7) / 8;
 			size_t types_size = size_t(stmt_info->num_params) * 2;
@@ -5416,9 +5417,9 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 					types.assign(execute_bytes + flag_offset + 1, execute_bytes + flag_offset + 1 + types_size);
 				}
 			} else if (types.size() != types_size) {
-				valid_types = false;
+				valid_types = MySQL_Protocol::stmt_execute_all_null_types(pkt, stmt_info->num_params, null_types);
 			}
-			if (valid_types) effective_types = types.data();
+			if (valid_types) effective_types = null_types.empty() ? types.data() : null_types.data();
 		}
 		if (!valid_types) {
 			reject_execute("Missing COM_STMT_EXECUTE parameter types");

@@ -4491,6 +4491,21 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 		stmt_meta, effective_types, stmt_info->query, stmt_info->username, stmt_info->schemaname);
 }
 
+bool MySQL_Protocol::stmt_execute_all_null_types(
+	const PtrSize_t& pkt, uint16_t num_params, std::vector<unsigned char>& null_types
+) {
+	const size_t null_bitmap_length = (static_cast<size_t>(num_params) + 7) / 8;
+	const size_t flag_offset = 14 + null_bitmap_length;
+	const unsigned char *bytes = static_cast<const unsigned char*>(pkt.ptr);
+	if (!num_params || !bytes || pkt.size <= flag_offset || bytes[flag_offset] != 0) return false;
+	for (uint16_t i = 0; i < num_params; i++) {
+		if (!(bytes[14 + i / 8] & (1 << (i % 8)))) return false;
+	}
+	null_types.assign(static_cast<size_t>(num_params) * 2, 0);
+	for (uint16_t i = 0; i < num_params; i++) null_types[2 * i] = MYSQL_TYPE_NULL;
+	return true;
+}
+
 stmt_execute_metadata_t * MySQL_Protocol::decode_stmt_execute(
 	PtrSize_t& pkt, uint16_t num_params, StmtLongDataHandler *long_data,
 	stmt_execute_metadata_t **stmt_meta, const unsigned char *effective_types,
