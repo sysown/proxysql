@@ -1231,8 +1231,9 @@ static void run(PGconn* admin) {
 //   P4 concurrent session-variable churn, which forces RESETTING_CONNECTION and is the path
 //      finding F6 concerns
 //   P5 clients that disappear mid-result (the F1 mirror)
-//   P6 the backend taken away while queries are in flight: the server is set OFFLINE_SOFT and the
-//      backends running the in-flight queries are terminated on PostgreSQL
+//   P6 the backend taken OFFLINE_HARD while queries are in flight. This is the event under test
+//      (connections dropped during traffic), so it is the one place this file uses OFFLINE_HARD; the
+//      server is set back ONLINE right after, and the harness reloads the configuration anyway.
 //
 // The pool is deliberately smaller than the worker count so that sessions must queue for and
 // reuse each other's connections; with a pool large enough for everyone, none of the interesting
@@ -1251,7 +1252,6 @@ static const int CHECKS = PHASES * 2 + 1 + 1 + 1;
 static const int POOL_SIZE  = 4;     // deliberately smaller than WORKERS
 static const int WORKERS    = 16;
 static const int ITERATIONS = 25;
-static const char* P6_MARKER = "native_pool_p6_marker";
 
 // The fixture table, created directly on PostgreSQL (and dropped at the end).
 static std::string g_ctab;
@@ -1428,14 +1428,13 @@ static void run(PGconn* admin) {
 		}
 	}
 
-	// P6: take the backend away while queries are in flight. OFFLINE_SOFT stops new queries from
-	// getting a connection; terminating the backends that run the in-flight queries makes the
-	// backend vanish under them.
+	// P6: take the backend away while queries are in flight. OFFLINE_HARD is deliberate here: what is
+	// under test is ProxySQL dropping the connections of queries still running.
 	{
 		std::atomic<bool> stop {false};
 		std::atomic<int> completed {0}, failed {0};
 		std::vector<std::thread> th;
-		const std::string q = std::string("SELECT count(*) FROM generate_series(1,50000) /* ") + P6_MARKER + " */";
+		const std::string q = "SELECT count(*) FROM generate_series(1,50000)";
 		for (int i = 0; i < 4; i++) {
 			th.emplace_back([&]() {
 				while (!stop.load()) {
@@ -1449,21 +1448,16 @@ static void run(PGconn* admin) {
 		}
 		usleep(400000);
 		const std::string where = " WHERE hostgroup_id=" + std::to_string(BACKEND_HG);
-		pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_SOFT'" + where);
+		pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD'" + where);
 		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-		std::string why;
-		const int killed = terminate_backends_with_marker(P6_MARKER, why);
 		usleep(600000);
 		pg_exec_ok(admin, "UPDATE pgsql_servers SET status='ONLINE'" + where);
 		pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 		usleep(400000);
 		stop.store(true);
 		for (auto& x : th) x.join();
-		diag("P6 backend removal: completed=%d failed=%d, in-flight backends terminated=%d%s%s",
-		     completed.load(), failed.load(), killed, why.empty() ? "" : " -- ", why.c_str());
-		sc.check(proxy_alive(),
-		         "P6: ProxySQL survived the backend being taken OFFLINE_SOFT and its in-flight "
-		         "connections terminated mid-query");
+		diag("P6 backend removal: completed=%d failed=%d", completed.load(), failed.load());
+		sc.check(proxy_alive(), "P6: ProxySQL survived the backend being taken OFFLINE_HARD mid-query");
 	}
 
 	// Settle, then check the pool is not left holding connections it cannot use.
