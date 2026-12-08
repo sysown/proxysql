@@ -2727,7 +2727,7 @@ PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, boo
 	unsigned int conns_used = mysrvc->ConnectionsUsed->conns_length();
 	if (connection_warming == true) {
 		unsigned int total_connections = conns_free + conns_used;
-		unsigned int expected_warm_connections = calculate_free_connections_target(free_connections_pct, mysrvc->max_connections);
+		int64_t expected_warm_connections = calculate_free_connections_target(free_connections_pct, mysrvc->max_connections);
 		if (total_connections < expected_warm_connections) {
 			needs_warming = true;
 		}

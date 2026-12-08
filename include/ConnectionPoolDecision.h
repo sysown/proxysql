@@ -11,6 +11,8 @@
 #ifndef CONNECTION_POOL_DECISION_H
 #define CONNECTION_POOL_DECISION_H
 
+#include <cstdint>
+
 /**
  * @brief Encodes the outcome of a connection-pool evaluation.
  */
@@ -41,7 +43,7 @@ unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conn
  * percentage keeps at least one connection, so small pools are not trimmed
  * to zero (#6729). A percentage of 0, or max_connections of 0, keeps none.
  */
-unsigned int calculate_free_connections_target(int free_connections_pct, unsigned int max_connections);
+int64_t calculate_free_connections_target(int free_connections_pct, int64_t max_connections);
 
 /**
  * @brief Decide whether new-connection creation should be throttled.

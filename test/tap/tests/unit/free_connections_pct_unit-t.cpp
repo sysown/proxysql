@@ -26,7 +26,7 @@ extern PgSQL_HostGroups_Manager *PgHGM;
 extern MySQL_Logger *GloMyLogger;
 extern PgSQL_Logger *GloPgSQL_Logger;
 
-static MySrvC *create_mysql_server(unsigned int hostgroup_id, const char *address, int max_conns) {
+static MySrvC *create_mysql_server(unsigned int hostgroup_id, const char *address, int64_t max_conns) {
 	srv_info_t info;
 	info.addr = address;
 	info.port = 3306;
@@ -48,7 +48,7 @@ static MySrvC *create_mysql_server(unsigned int hostgroup_id, const char *addres
 	return hostgroup->mysrvs->idx(0);
 }
 
-static PgSQL_SrvC *create_pgsql_server(unsigned int hostgroup_id, const char *address, int max_conns) {
+static PgSQL_SrvC *create_pgsql_server(unsigned int hostgroup_id, const char *address, int64_t max_conns) {
 	PgSQL_srv_info_t info;
 	info.addr = address;
 	info.port = 5432;
@@ -104,7 +104,7 @@ static void add_pgsql_free_connections(PgSQL_SrvC *server, unsigned int count) {
  * @brief Run the MySQL idle sweep on a server and return how many free
  * connections it keeps.
  */
-static unsigned int mysql_sweep(unsigned int hostgroup_id, int max_conns, unsigned int free_conns, int pct) {
+static unsigned int mysql_sweep(unsigned int hostgroup_id, int64_t max_conns, unsigned int free_conns, int pct) {
 	char address[64];
 	snprintf(address, sizeof(address), "free-pct-mysql-%u", hostgroup_id);
 	MySrvC *server = create_mysql_server(hostgroup_id, address, max_conns);
@@ -128,7 +128,7 @@ static unsigned int mysql_sweep(unsigned int hostgroup_id, int max_conns, unsign
  * @brief Run the PgSQL idle sweep on a server and return how many free
  * connections it keeps.
  */
-static unsigned int pgsql_sweep(unsigned int hostgroup_id, int max_conns, unsigned int free_conns, int pct) {
+static unsigned int pgsql_sweep(unsigned int hostgroup_id, int64_t max_conns, unsigned int free_conns, int pct) {
 	char address[64];
 	snprintf(address, sizeof(address), "free-pct-pgsql-%u", hostgroup_id);
 	PgSQL_SrvC *server = create_pgsql_server(hostgroup_id, address, max_conns);
@@ -165,6 +165,10 @@ static void test_mysql_idle_sweep() {
 
 	kept = mysql_sweep(305, 8, 3, 0);
 	ok(kept == 0, "MySQL: pct=0 keeps no free connection (kept=%u)", kept);
+
+	// max_connections is int64_t; a value above 2^32 must not be truncated.
+	kept = mysql_sweep(306, 4294967296LL, 3, 10);
+	ok(kept == 3, "MySQL: max_connections=2^32, pct=10 keeps all 3 free connections (kept=%u)", kept);
 }
 
 static void test_pgsql_idle_sweep() {
@@ -184,22 +188,26 @@ static void test_pgsql_idle_sweep() {
 
 	kept = pgsql_sweep(315, 8, 3, 0);
 	ok(kept == 0, "PgSQL: pct=0 keeps no free connection (kept=%u)", kept);
+
+	kept = pgsql_sweep(316, 4294967296LL, 3, 10);
+	ok(kept == 3, "PgSQL: max_connections=2^32, pct=10 keeps all 3 free connections (kept=%u)", kept);
 }
 
-static void test_warming_target() {
-	// Connection warming uses the same target as the idle sweep.
+static void test_evaluate_pool_state_warming_target() {
+	// Warming target as seen by evaluate_pool_state(); the inline warming
+	// checks in get_random_MyConn() use the same helper.
 	ok(evaluate_pool_state(0, 0, 8, 3, true, 10).needs_warming == true,
-		"warming: empty pool with max_connections=8, pct=10 needs warming");
+		"evaluate_pool_state warming: empty pool with max_connections=8, pct=10 needs warming");
 	ok(evaluate_pool_state(1, 0, 8, 3, true, 10).needs_warming == false,
-		"warming: one connection reaches the target for max_connections=8, pct=10");
+		"evaluate_pool_state warming: one connection reaches the target for max_connections=8, pct=10");
 	ok(evaluate_pool_state(0, 0, 8, 3, true, 0).needs_warming == false,
-		"warming: pct=0 never needs warming");
+		"evaluate_pool_state warming: pct=0 never needs warming");
 	ok(evaluate_pool_state(0, 0, 0, 3, true, 10).needs_warming == false,
-		"warming: max_connections=0 never needs warming");
+		"evaluate_pool_state warming: max_connections=0 never needs warming");
 }
 
 int main() {
-	plan(14);
+	plan(16);
 
 	if (test_init_minimal() != 0) {
 		BAIL_OUT("test_init_minimal() failed");
@@ -213,9 +221,9 @@ int main() {
 		BAIL_OUT("test_init_hostgroups() failed");
 	}
 
-	test_mysql_idle_sweep();   // 5
-	test_pgsql_idle_sweep();   // 5
-	test_warming_target();     // 4
+	test_mysql_idle_sweep();   // 6
+	test_pgsql_idle_sweep();   // 6
+	test_evaluate_pool_state_warming_target(); // 4
 
 	test_cleanup_hostgroups();
 	delete GloPgSQL_Logger;
