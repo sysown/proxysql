@@ -791,6 +791,9 @@ static void test_quoted_default_is_a_value() {
         if (!c.setup.empty()) {
             PGresult* r = execMode(conn.get(), c.setup);
             if (PQresultStatus(r) != PGRES_COMMAND_OK) err = "setup failed: " + std::string(PQerrorMessage(conn.get()));
+            // A failed SELECT 2 rolls the setup back: the value before the frame would not be the setup's.
+            else if (g_proto == Proto::PIPELINE && !g_pipe_tail_sqlstate.empty())
+                err = "setup's SELECT 2 ended with " + g_pipe_tail_sqlstate;
             PQclear(r);
         }
         // What a refused frame leaves: the value before it.

@@ -531,7 +531,7 @@ ProxySQL never trusts its split blindly: PostgreSQL's reply confirms it (see [Af
 | Tracked SET | a value SET of a tracked setting, with a value the validator accepts |
 | Pool cleanup | `CLOSE` (any), `UNLISTEN`, `DEALLOCATE`, `DISCARD PLANS`, `DISCARD SEQUENCES`, `DISCARD TEMP`/`TEMPORARY`, `SELECT pg_advisory_unlock_all()`, `SET SESSION AUTHORIZATION DEFAULT` |
 | Transaction control | statements starting with `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE` |
-| Other | everything else, including `SET [LOCAL | SESSION] TRANSACTION`, `DISCARD ALL` |
+| Other | everything else, including `SET [LOCAL \| SESSION] TRANSACTION`, `DISCARD ALL` |
 
 `SET SESSION AUTHORIZATION DEFAULT` counts as cleanup because in a session that is not locked it changes nothing:
 any other `SET SESSION AUTHORIZATION` would have locked the session.

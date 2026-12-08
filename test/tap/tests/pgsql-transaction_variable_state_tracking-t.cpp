@@ -2942,7 +2942,8 @@ int main(int argc, char** argv) {
                 PQexitPipelineMode(conn.get());
                 return false;
             }
-            while (synced == 0 && (res = PQgetResult(conn.get())) != NULL) {
+            // PQgetResult() blocks while busy: only the select() below may wait, so a stall fails in 5 s.
+            while (synced == 0 && !PQisBusy(conn.get()) && (res = PQgetResult(conn.get())) != NULL) {
                 ExecStatusType status = PQresultStatus(res);
                 if (status == PGRES_TUPLES_OK) {
                     select_ok++;
