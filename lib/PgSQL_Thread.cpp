@@ -4738,7 +4738,7 @@ void PgSQL_Thread::refresh_variables() {
 
 	pgsql_thread___have_ssl = (bool)GloPTH->get_variable_int((char*)"have_ssl");
 #ifdef PROXYSQL31
-	pgsql_thread___ssl_verify_client = (bool)GloPTH->get_variable_int((char*)"ssl_verify_client");
+	pgsql_thread___ssl_verify_client = (bool)GloPTH->get_variable_int("ssl_verify_client");
 #endif
 
 	if (pgsql_thread___eventslog_filename) free(pgsql_thread___eventslog_filename);
