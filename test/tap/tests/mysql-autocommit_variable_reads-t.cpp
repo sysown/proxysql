@@ -367,6 +367,9 @@ int main(int, char**) {
 		exec(proxy, "SET autocommit=1");
 		const bool created = exec(proxy, "CREATE TABLE " + table + " (id INT PRIMARY KEY) ENGINE=InnoDB");
 		const bool filled = created && exec(proxy, "INSERT INTO " + table + " VALUES (1)");
+		// The prepared read below is a SELECT, which the infra's query rules route to the readers:
+		// give the row time to replicate there, or the read finds no row.
+		usleep(2000 * 1000);
 		exec(proxy, "SET autocommit=0");
 		// The read aligns the backend's autocommit to the client's 0 first.
 		const std::string probe = text_value(proxy, "SELECT @@autocommit");
