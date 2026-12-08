@@ -1250,8 +1250,8 @@ static void run(PGconn* admin) {
 namespace concurrency {
 
 static const int PHASES = 5;
-// P1-P5 x (no wrong data, proxy alive) + P6 + final pool size + final traffic.
-static const int CHECKS = PHASES * 2 + 1 + 1 + 1;
+// P1-P5 x (workload ran, no wrong data, proxy alive) + P6 + final pool size + final traffic.
+static const int CHECKS = PHASES * 3 + 1 + 1 + 1;
 
 static const int POOL_SIZE  = 4;     // deliberately smaller than WORKERS
 static const int WORKERS    = 16;
@@ -1288,6 +1288,10 @@ static void worker_tokens(int id, Tally& t) {
 	}
 }
 
+// Row keys: P2 uses id * 100000 + i (at most 1500024 with 16 workers) and keeps the committed rows;
+// P3 starts above that, so its INSERTs can never collide with them.
+static const int P3_KEY_BASE = 10000000;
+
 // P2: transactions that commit or roll back, each row tagged by worker.
 static void worker_txn(int id, Tally& t) {
 	for (int i = 0; i < ITERATIONS; i++) {
@@ -1322,7 +1326,7 @@ static void worker_abandon_txn(int id, Tally& t) {
 		// F2 needs a LIVE transaction abandoned, not an already-aborted one. Without this check a
 		// failing INSERT still counted as ok and the phase silently tested nothing.
 		if (!pg_exec_ok(c.get(), "INSERT INTO " + g_ctab + " (id, owner) VALUES ("
-		                         + std::to_string(500000 + id * 1000 + i) + ", " + std::to_string(id) + ")")) {
+		                         + std::to_string(P3_KEY_BASE + id * 1000 + i) + ", " + std::to_string(id) + ")")) {
 			t.query_fail.fetch_add(1);
 			continue;
 		}
@@ -1418,6 +1422,11 @@ static void run(PGconn* admin) {
 	for (const auto& ph : phases) {
 		Tally t;
 		run_workers(ph.label, ph.fn, t);
+		// A phase only proves something if its workload ran: every iteration of every worker must
+		// have connected and completed its statements.
+		sc.check(t.ok.load() == WORKERS * ITERATIONS && t.conn_fail.load() == 0 && t.query_fail.load() == 0,
+		         "%s: the whole workload ran (ok=%d of %d, conn_fail=%d, query_fail=%d)",
+		         ph.label, t.ok.load(), WORKERS * ITERATIONS, t.conn_fail.load(), t.query_fail.load());
 		sc.check(t.wrong_data.load() == 0,
 		         "%s: no session saw another session's data (%d violations%s%s)",
 		         ph.label, t.wrong_data.load(),
