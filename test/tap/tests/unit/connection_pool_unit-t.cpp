@@ -124,6 +124,10 @@ static void test_free_connections_target() {
 	ok(calculate_free_connections_target(100, 8) == 8, "free target: pct=100, max=8 keeps 8");
 	ok(calculate_free_connections_target(0, 8) == 0, "free target: pct=0 keeps none");
 	ok(calculate_free_connections_target(10, 0) == 0, "free target: max=0 keeps none");
+	ok(calculate_free_connections_target(10, 4294967296LL) == 429496730,
+		"free target: max=2^32 is not truncated");
+	ok(calculate_free_connections_target(100, INT64_MAX) == INT64_MAX,
+		"free target: pct=100, max=INT64_MAX does not overflow");
 }
 
 static void test_pool_empty() {
@@ -136,7 +140,7 @@ static void test_pool_empty() {
 // ============================================================================
 
 int main() {
-	plan(31);
+	plan(33);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -154,7 +158,7 @@ int main() {
 	test_pool_quality_2_3();           // 2
 	test_pool_warming();               // 3
 	test_pool_empty();                 // 1
-	test_free_connections_target();     // 7
+	test_free_connections_target();     // 9
 
 	test_cleanup_minimal();
 	return exit_status();
