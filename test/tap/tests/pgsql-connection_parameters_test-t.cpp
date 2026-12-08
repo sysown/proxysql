@@ -966,10 +966,11 @@ bool test_default_search_path_admin_variable() {
     }
     diag("invalid value refused: %s", refused ? "yes" : "no");
 
-    pg_exec_all(admin.get(), { "SET pgsql-default_search_path='\"$user\", public'",
-                               "LOAD PGSQL VARIABLES TO RUNTIME" });
+    const bool restored = pg_exec_all(admin.get(), { "SET pgsql-default_search_path='\"$user\", public'",
+                                                     "LOAD PGSQL VARIABLES TO RUNTIME" });
+    if (!restored) diag("could not put pgsql-default_search_path back to '\"$user\", public'");
 
-    return result && refused;
+    return result && refused && restored;
 }
 
 int main(int argc, char** argv) {

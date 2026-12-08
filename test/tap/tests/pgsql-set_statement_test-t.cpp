@@ -2129,7 +2129,11 @@ bool test_reset_all_locked_hostgroup_pipeline() {
     {
         PGResultPtr rows = pg_exec(admin.get(), "SELECT 'hostgroup_id=' || hostgroup_id || ' AND hostname=' || "
             "quote(hostname) || ' AND port=' || port, max_connections FROM pgsql_servers");
-        for (int i = 0; pg_result_ok(rows.get()) && i < PQntuples(rows.get()); i++)
+        if (!pg_result_ok(rows.get())) {
+            diag("Could not read pgsql_servers, so max_connections could not be restored: not changing it");
+            return false;
+        }
+        for (int i = 0; i < PQntuples(rows.get()); i++)
             restore.max_conns.emplace_back(PQgetvalue(rows.get(), i, 0), PQgetvalue(rows.get(), i, 1));
     }
     if (!pg_exec_ok(admin.get(), "UPDATE pgsql_servers SET max_connections=1") ||
