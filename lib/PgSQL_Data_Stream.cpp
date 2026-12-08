@@ -1923,8 +1923,10 @@ bool PgSQL_Data_Stream::start_client_tls() {
 	}
 	// Keep records within libpq's guaranteed read window. See PGSQL_TLS_MAX_SEND_FRAGMENT.
 	SSL_set_max_send_fragment(ssl, PGSQL_TLS_MAX_SEND_FRAGMENT);
+	// pgsql-ssl_verify_client=false: no certificate is asked for, as PostgreSQL without ssl_ca_file.
 	// A NULL callback would keep the shared context's one: SSL_set_verify() replaces it only when given.
-	SSL_set_verify(ssl, SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE, pgsql_client_verify_cb);
+	SSL_set_verify(ssl, pgsql_thread___ssl_verify_client ? (SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE) : SSL_VERIFY_NONE,
+		pgsql_client_verify_cb);
 	DSS = STATE_SSL_INIT;
 #ifdef PROXYSQL31
 	tls13_handshake_complete = false;

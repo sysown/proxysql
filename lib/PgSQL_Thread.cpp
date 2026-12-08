@@ -320,6 +320,9 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"session_idle_ms",
 #endif // IDLE_THREADS
 	(char*)"have_ssl",
+#ifdef PROXYSQL31
+	(char*)"ssl_verify_client",
+#endif
 	(char*)"have_compress",
 	(char*)"interfaces",
 	(char*)"monitor_enabled",
@@ -1207,6 +1210,9 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.poll_timeout_on_failure = 100;
 	variables.have_compress = true;
 	variables.have_ssl = true; // changed in 2.6.0 , was false by default for performance reason
+#ifdef PROXYSQL31
+	variables.ssl_verify_client = true;
+#endif
 	variables.commands_stats = true;
 	variables.multiplexing = true;
 	variables.preserve_client_on_broken_backend_in_tx = true;
@@ -2352,6 +2358,7 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_bool["monitor_writer_is_also_reader"] = make_tuple(&variables.monitor_writer_is_also_reader, false);
 #ifdef PROXYSQL31
 		VariablesPointers_bool["monitor_unshun_on_ping_success"] = make_tuple(&variables.monitor_unshun_on_ping_success, false);
+		VariablesPointers_bool["ssl_verify_client"] = make_tuple(&variables.ssl_verify_client, false);
 #endif
 		VariablesPointers_bool["multiplexing"] = make_tuple(&variables.multiplexing, false);
 		VariablesPointers_bool["preserve_client_on_broken_backend_in_tx"] = make_tuple(&variables.preserve_client_on_broken_backend_in_tx, false);
@@ -4730,6 +4737,9 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___server_encoding = GloPTH->get_variable_string((char*)"server_encoding");
 
 	pgsql_thread___have_ssl = (bool)GloPTH->get_variable_int((char*)"have_ssl");
+#ifdef PROXYSQL31
+	pgsql_thread___ssl_verify_client = (bool)GloPTH->get_variable_int((char*)"ssl_verify_client");
+#endif
 
 	if (pgsql_thread___eventslog_filename) free(pgsql_thread___eventslog_filename);
 	pgsql_thread___eventslog_filesize = GloPTH->get_variable_int((char*)"eventslog_filesize");
@@ -4821,6 +4831,9 @@ PgSQL_Thread::PgSQL_Thread() {
 	pgsql_thread___server_version = NULL;
 	pgsql_thread___server_encoding = NULL;
 	pgsql_thread___have_ssl = true;
+#ifdef PROXYSQL31
+	pgsql_thread___ssl_verify_client = true;
+#endif
 	//pgsql_thread___default_schema = NULL;
 	pgsql_thread___init_connect = NULL;
 	//pgsql_thread___ldap_user_variable = NULL;

@@ -11,6 +11,10 @@
  * (skipped when a custom CA has no key to sign with), and with a self-signed one, which must be
  * refused and logged in proxysql.log. Direct TLS takes the same code path but is not driven here:
  * libpq 16 cannot do it.
+ *
+ * pgsql-ssl_verify_client=false stops ProxySQL asking for a certificate, as PostgreSQL without
+ * ssl_ca_file: the self-signed certificate then connects. Set back to true (the default), it is
+ * refused again.
  */
 
 #include <fstream>
@@ -49,6 +53,30 @@ static bool connects(const CommandLine& cl, const string& cert, const string& ke
 	return up;
 }
 
+/** Runs an admin statement; false (with a diag) on error. */
+static bool admin_run(MYSQL* admin, const string& query) {
+	if (mysql_query(admin, query.c_str()) == 0) return true;
+	diag("admin query failed: %s -- %s", query.c_str(), mysql_error(admin));
+	return false;
+}
+
+/** The value of pgsql-ssl_verify_client in global_variables, or "" if absent. */
+static string read_verify_client(MYSQL* admin) {
+	string value;
+	if (!admin_run(admin, "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-ssl_verify_client'")) return value;
+	MYSQL_RES* res = mysql_store_result(admin);
+	MYSQL_ROW row = res ? mysql_fetch_row(res) : nullptr;
+	if (row && row[0]) value = row[0];
+	if (res) mysql_free_result(res);
+	return value;
+}
+
+/** Sets pgsql-ssl_verify_client and loads PGSQL variables to runtime. */
+static bool set_verify_client(MYSQL* admin, const char* value) {
+	return admin_run(admin, string("SET pgsql-ssl_verify_client='") + value + "'") &&
+		admin_run(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+}
+
 int main() {
 	CommandLine cl;
 
@@ -71,7 +99,7 @@ int main() {
 		return EXIT_FAILURE;
 	}
 
-	plan(7);
+	plan(12);
 
 	std::fstream proxysql_log {};
 	const bool log_open = open_file_and_seek_end(datadir + "/proxysql.log", proxysql_log) == EXIT_SUCCESS;
@@ -112,6 +140,21 @@ int main() {
 		"The refusal is logged in proxysql.log");
 
 	ok(connects(cl, no_cert, no_cert), "After the refusal: a client without a certificate still connects");
+
+	// pgsql-ssl_verify_client=false: as PostgreSQL without ssl_ca_file, no certificate is asked for.
+	mysql_ptr admin { mysql_init(NULL) };
+	const bool admin_ok = admin && mysql_real_connect(admin.get(), cl.admin_host, cl.admin_username,
+		cl.admin_password, NULL, cl.admin_port, NULL, 0);
+	if (!admin_ok) diag("admin connect failed: %s", admin ? mysql_error(admin.get()) : "mysql_init failed");
+	const string initial = admin_ok ? read_verify_client(admin.get()) : "";
+	ok(initial == "true", "pgsql-ssl_verify_client defaults to true (got '%s')", initial.c_str());
+	ok(admin_ok && set_verify_client(admin.get(), "false"), "pgsql-ssl_verify_client set to false");
+	ok(untrusted_ready && connects(cl, untrusted.cert, untrusted.key),
+		"pgsql-ssl_verify_client=false: the untrusted certificate is not asked for, so the client connects");
+	// Cleanup: back to the default.
+	ok(admin_ok && set_verify_client(admin.get(), "true"), "pgsql-ssl_verify_client set back to true");
+	ok(untrusted_ready && !connects(cl, untrusted.cert, untrusted.key),
+		"pgsql-ssl_verify_client=true again: the untrusted certificate is refused");
 
 	return exit_status();
 }
