@@ -619,11 +619,28 @@ static std::string savepoint_name_at(const std::vector<std::string_view>& tokens
 	return savepoint_name(tok, esc);
 }
 
-// The word after pos, past whitespace; pos moves to its end. A quote or ';' ends the word.
+// pos past whitespace and comments. With pgsql-query_digests_keep_comment the digest keeps comments
+// between words: read as words, COMMIT /* c */ AND CHAIN would be a plain COMMIT.
+static size_t skip_space(std::string_view s, size_t pos) {
+    while (pos < s.size()) {
+        if (fast_isspace(s[pos])) {
+            pos++;
+        } else if (pos + 1 < s.size() && ((s[pos] == '/' && s[pos + 1] == '*') || (s[pos] == '-' && s[pos + 1] == '-'))) {
+            pos = skip_comment(s, pos);
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+// The word after pos, past whitespace and comments; pos moves to its end. A quote, ';', '/' or '-'
+// ends the word: no word read here holds them, and a comment can follow a word directly (AND/* c */CHAIN).
 static std::string_view next_word(std::string_view input, size_t& pos) {
-    while (pos < input.size() && fast_isspace(input[pos])) pos++;
+    pos = skip_space(input, pos);
     const size_t s = pos;
-    while (pos < input.size() && fast_isspace(input[pos]) == false && input[pos] != ';' && input[pos] != '\'') pos++;
+    while (pos < input.size() && fast_isspace(input[pos]) == false && input[pos] != ';' && input[pos] != '\'' &&
+        input[pos] != '/' && input[pos] != '-') pos++;
     return input.substr(s, pos - s);
 }
 
@@ -641,16 +658,7 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
     size_t end = 0;
 
     // Past whitespace and comments: with query_digests_keep_comment the digest keeps a leading one.
-    while (start < input.size()) {
-        if (fast_isspace(input[start])) {
-            start++;
-        } else if (start + 1 < input.size() &&
-            ((input[start] == '/' && input[start + 1] == '*') || (input[start] == '-' && input[start + 1] == '-'))) {
-            start = skip_comment(input, start);
-        } else {
-            break;
-        }
-    }
+    start = skip_space(input, start);
 
     if (start >= input.size()) return cmd;
 
@@ -703,7 +711,7 @@ TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
             size_t e = end;
             if (iequals(next_word(input, e), "transaction")) {
                 // Only with a literal (a digest's '?') after it: else it is a statement named "transaction".
-                while (e < input.size() && fast_isspace(input[e])) e++;
+                e = skip_space(input, e);
                 if (e < input.size() && (input[e] == '\'' || input[e] == '?')) cmd.type = TxnCmd::COMMIT;
             }
             return cmd;

@@ -85,6 +85,27 @@ static void test_parser_commit() {
 	ok(r4.type == TxnCmd::Type::COMMIT, "parser: case-insensitive end");
 }
 
+// With pgsql-query_digests_keep_comment the digest keeps comments between the words.
+static void test_parser_commit_comments() {
+	PgSQL_TxnCmdParser parser;
+	const auto is = [&](const char* q, TxnCmd::Type t) { return parser.parse(q).type == t; };
+	ok(is("COMMIT AND CHAIN", TxnCmd::Type::COMMIT_AND_CHAIN) &&
+		is("COMMIT /* c */ AND CHAIN", TxnCmd::Type::COMMIT_AND_CHAIN) &&
+		is("COMMIT AND/* c */CHAIN", TxnCmd::Type::COMMIT_AND_CHAIN) &&
+		is("COMMIT -- c\nAND CHAIN", TxnCmd::Type::COMMIT_AND_CHAIN) &&
+		is("END /* a */ WORK /* b /* nested */ */ AND -- c\n CHAIN", TxnCmd::Type::COMMIT_AND_CHAIN),
+		"parser: COMMIT AND CHAIN with comments between the words");
+	ok(is("COMMIT /* c */ AND NO CHAIN", TxnCmd::Type::COMMIT) &&
+		is("COMMIT /* c */ PREPARED ?", TxnCmd::Type::UNKNOWN) &&
+		is("COMMIT /* c */", TxnCmd::Type::COMMIT),
+		"parser: COMMIT with comments, AND NO CHAIN and COMMIT PREPARED");
+	ok(is("PREPARE /* c */ TRANSACTION ?", TxnCmd::Type::COMMIT) &&
+		is("PREPARE TRANSACTION /* c */ ?", TxnCmd::Type::COMMIT) &&
+		is("PREPARE -- c\nTRANSACTION/* d */'g1'", TxnCmd::Type::COMMIT) &&
+		is("PREPARE /* c */ p AS SELECT 1", TxnCmd::Type::UNKNOWN),
+		"parser: PREPARE TRANSACTION with comments, SQL PREPARE is not");
+}
+
 // ============================================================
 // ROLLBACK variants
 // ============================================================
@@ -1524,13 +1545,14 @@ static void test_multi_stmt_count_guard() {
 }
 
 int main() {
-	plan(191 + n_raw_path + n_digest_path + n_guard_cases);
+	plan(194 + n_raw_path + n_digest_path + n_guard_cases);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
 	test_parser_begin();                            // 1
 	test_parser_begin_variants();                   // 7
 	test_parser_commit();                           // 4
+	test_parser_commit_comments();                  // 3
 	test_parser_rollback();                         // 6
 	test_parser_rollback_and_chain();               // 3
 	test_parser_savepoint();                        // 6
