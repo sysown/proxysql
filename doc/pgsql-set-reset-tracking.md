@@ -529,7 +529,7 @@ ProxySQL never trusts its split blindly: PostgreSQL's reply confirms it (see [Af
 |---|---|
 | Reset | a reset form of a tracked setting |
 | Tracked SET | a value SET of a tracked setting, with a value the validator accepts |
-| Pool cleanup | `CLOSE` (any), `UNLISTEN`, `DEALLOCATE`, `DISCARD PLANS`, `DISCARD SEQUENCES`, `DISCARD TEMP`/`TEMPORARY`, `SELECT pg_advisory_unlock_all()`, `SET SESSION AUTHORIZATION DEFAULT` |
+| Pool cleanup | `CLOSE` (any), `UNLISTEN`, `DEALLOCATE`, `DISCARD PLANS`, `DISCARD SEQUENCES`, `DISCARD TEMP`/`TEMPORARY`, `SELECT pg_advisory_unlock_all()` (also `pg_catalog.pg_advisory_unlock_all()`; a function of that name in another schema is Other), `SET SESSION AUTHORIZATION DEFAULT` |
 | Transaction control | statements starting with `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE` |
 | Other | everything else, including `SET [LOCAL \| SESSION] TRANSACTION`, `DISCARD ALL` |
 

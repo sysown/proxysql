@@ -212,10 +212,14 @@ bool pgsql_classify_reset_form(const char* text, bool& all, int& idx) {
 bool pgsql_is_pool_cleanup(const char* text) {
 	const char* p = reset_form_lead(text);
 	// SELECT first, and decided alone: it is the statement D8 most often asks about, and only
-	// SELECT pg_advisory_unlock_all() is a cleanup.
+	// SELECT pg_advisory_unlock_all() is a cleanup. pg_catalog. may name the built-in; any other
+	// schema holds a user function, which can do anything.
 	const char* q = reset_form_kw(p, "SELECT");
 	if (q != nullptr) {
-		q = reset_form_lead(reset_form_kw(reset_form_lead(q), "pg_advisory_unlock_all"));
+		q = reset_form_lead(q);
+		const char* dot = reset_form_lead(reset_form_kw(q, "pg_catalog"));
+		if (dot && *dot == '.') q = reset_form_lead(dot + 1);
+		q = reset_form_lead(reset_form_kw(q, "pg_advisory_unlock_all"));
 		if (q == nullptr || *q != '(') return false;
 		q = reset_form_lead(q + 1);
 		return q && *q == ')' && reset_form_ends(q + 1);

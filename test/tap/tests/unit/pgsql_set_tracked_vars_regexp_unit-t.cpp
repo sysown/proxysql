@@ -117,10 +117,13 @@ static const std::vector<const char*> not_reset_forms = {
 static const std::vector<const char*> pool_cleanups = {
 	"CLOSE ALL", "UNLISTEN *", "DISCARD SEQUENCES", "DISCARD TEMP", "discard temporary;", "DISCARD PLANS",
 	"DEALLOCATE ALL", "SELECT pg_advisory_unlock_all()", "select pg_advisory_unlock_all ( );",
+	"SELECT pg_catalog.pg_advisory_unlock_all()", "select PG_CATALOG . /* c */ pg_advisory_unlock_all();",
 	"SET SESSION AUTHORIZATION DEFAULT",
 };
 static const std::vector<const char*> not_pool_cleanups = {
 	"DISCARD ALL", "DISCARD", "SELECT 1", "SELECT pg_advisory_unlock_all() FROM t", "CLOSEALL",
+	"SELECT app.pg_advisory_unlock_all()", "SELECT pg_catalog pg_advisory_unlock_all()",
+	"SELECT pg_catalog.pg_catalog.pg_advisory_unlock_all()", "SELECT pg_catalog.pg_advisory_unlock_all() FROM t",
 	"SET SESSION AUTHORIZATION 'bob'", "SET SESSION AUTHORIZATION DEFAULT, x", "SET ROLE NONE",
 };
 
