@@ -130,7 +130,7 @@ public:
     void adopt_implicit() { implicit = false; }
     // The backend reported the transaction aborted ('E') at a cycle boundary. PostgreSQL answers a
     // COMMIT, END or PREPARE TRANSACTION there with ROLLBACK, so the tracker rolls back instead.
-    // A successful ROLLBACK TO leaves the aborted state, as in PostgreSQL.
+    // A successful ROLLBACK TO clears the aborted state, as in PostgreSQL.
     // Entering it, both copies take the innermost snapshot, as PostgreSQL's abort puts the settings back.
     void set_aborted(bool aborted) {
         if (aborted && this->aborted == false) restore_innermost();

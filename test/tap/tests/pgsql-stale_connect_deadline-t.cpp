@@ -286,15 +286,16 @@ int main(int, char**) {
         const bool poisoned =
             execOk(a.get(), "SET bytea_output = 'escape'")
             && execOk(a.get(),
-                  "DO $$ BEGIN EXECUTE format('CREATE TEMP TABLE stale_deadline_t_pad_%s AS SELECT 1', 1); END $$")
-            && execOk(a.get(),
-                  "SELECT set_config('statement_timeout', '"
-                  + std::to_string(RESET_STATEMENT_TIMEOUT_MS) + "', false)");
+                  "DO $$ BEGIN EXECUTE format('CREATE TEMP TABLE stale_deadline_t_pad_%s AS SELECT 1', 1); END $$");
         if (!poisoned)
             cleanup_and_bail(guard, "session A: could not poison the connection");
+        // Read before the 100 ms timeout is armed: a slow CI host could otherwise cancel this query.
         a_pid = scalar(a.get(), "SELECT pg_catalog.pg_backend_pid()");
         if (a_pid.empty())
             cleanup_and_bail(guard, "session A: could not read its backend PID");
+        if (!execOk(a.get(), "SELECT set_config('statement_timeout', '"
+                + std::to_string(RESET_STATEMENT_TIMEOUT_MS) + "', false)"))
+            cleanup_and_bail(guard, "session A: could not poison the connection");
         // The disconnect returns the connection to the pool still carrying the
         // variable, the temp table and the timeout.
     }

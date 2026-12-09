@@ -112,4 +112,5 @@ and a Boolean literal remain tracked; explicitly qualified `pg_catalog.set_confi
 
 Over the extended protocol a NULL value is not tracked and is refused with 0A000. Simple-protocol
 NULL records the client's connect-time value when one exists; otherwise it locks and forwards the call. `SET ... TO DEFAULT` and `RESET` over
-the extended protocol are forwarded and tracked: see `pgsql-set-reset-tracking.md`.
+the extended protocol are forwarded and tracked for tracked settings on sessions that are not locked on a hostgroup.
+A locked session forwards them without tracking and may refuse an extended RESET: see `pgsql-set-reset-tracking.md`.
