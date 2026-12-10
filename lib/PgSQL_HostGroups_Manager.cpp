@@ -1738,6 +1738,14 @@ bool PgSQL_HostGroups_Manager::commit_locked(
 					if (mysrvc->status==MYSQL_SERVER_STATUS_SHUNNED) {
 						mysrvc->shunned_automatic=false;
 					}
+#ifdef PROXYSQL31
+					if (mysrvc->status==MYSQL_SERVER_STATUS_OFFLINE_SOFT) {
+						// Idle connections of an OFFLINE_SOFT server are never handed out again: close them now
+						// instead of at the next idle pass (pgsql-ping_interval_server_msec). Connections in use
+						// are closed when their sessions return them, as before (#6792).
+						mysrvc->ConnectionsFree->drop_all_connections();
+					}
+#endif // PROXYSQL31
 				}
 				if (atoi(r->fields[5])!=atoi(r->fields[14])) {
 					if (GloPTH->variables.hostgroup_manager_verbose)
@@ -4457,6 +4465,11 @@ void PgSQL_HostGroups_Manager::generate_pgsql_hostgroup_attributes_table() {
 		myhgc->attributes.connection_warming           = connection_warming;
 		myhgc->attributes.throttle_connections_per_sec = throttle_connections_per_sec;
 		myhgc->set_attribute_init_connect(init_connect);
+#ifndef PROXYSQL31
+		if (init_connect != NULL && init_connect[0] != '\0') {
+			proxy_warning("pgsql_hostgroup_attributes.init_connect for hostgroup %u is ignored: it requires ProxySQL v3.1 or later\n", hid);
+		}
+#endif // PROXYSQL31
 		if (myhgc->attributes.comment != NULL)
 			free(myhgc->attributes.comment);
 		myhgc->attributes.comment = strdup(comment);

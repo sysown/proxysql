@@ -6,6 +6,8 @@
 #include "MySQL_Variables.h"
 #include "MySQL_Prepared_Stmt_info.h"
 
+#include <vector>
+
 #ifdef PROXYSQL31
 #include <memory>
 
@@ -54,6 +56,17 @@ class StmtLongDataHandler;
 class MySQL_ResultSet {
 	private:
 	bool deprecate_eof_active;
+	/**
+	 * @brief The result set of a prepared CALL holds the values of its OUT and INOUT
+	 *   parameters (the server flags it SERVER_PS_OUT_PARAMS, see init_with_stmt()).
+	 */
+	bool ps_out_params;
+	/**
+	 * @brief Index in PSarrayOUT of the EOF packet that ends the column definitions of a
+	 *   prepared statement result, or -1 if there is none.
+	 */
+	int stmt_metadata_eof_idx;
+	void set_stmt_metadata_eof_status(uint16_t status);
 	public:
 	bool transfer_started;
 	bool resultset_completed;
@@ -89,6 +102,7 @@ class MySQL_ResultSet {
 	void add_eof(bool suppress_warning_count=false);
 	void remove_last_eof();
 	void add_err(MySQL_Data_Stream *_myds);
+	void stream_resultset(PtrSizeArray *PSarrayFinal, const MySQL_STMT_Global_info *stmt_info);
 	bool get_resultset(PtrSizeArray *PSarrayFinal);
 	//bool generate_COM_FIELD_LIST_response(PtrSizeArray *PSarrayFinal);
 	unsigned char *buffer;
@@ -322,6 +336,22 @@ class MySQL_Protocol {
 		PtrSize_t& pkt, MySQL_STMT_Global_info *stmt_info, stmt_execute_metadata_t **stmt_meta,
 		const unsigned char *effective_types = nullptr
 	);
+
+	/**
+	 * @brief Parameter types for a COM_STMT_EXECUTE that sends none and whose parameters are all NULL.
+	 * @details A client may send a statement's first execution with new_params_bound_flag=0, and so
+	 *   without parameter types. When the NULL bitmap marks every parameter NULL there is no value
+	 *   to decode, and MySQL (5.7, 8.4) executes it. MySQL Connector/J sends this after setNull() on
+	 *   every parameter (#6779).
+	 * @param pkt The whole COM_STMT_EXECUTE packet, header included.
+	 * @param size Its size in bytes.
+	 * @param num_params The statement's parameter count.
+	 * @param types Set to MYSQL_TYPE_VAR_STRING for each parameter (2 bytes each) when true is
+	 *   returned: the type MySQL 5.7 assumes for a parameter sent without one.
+	 * @return True when every parameter is NULL; false otherwise, or when the bitmap is truncated.
+	 */
+	static bool stmt_execute_all_null_types(const unsigned char *pkt, size_t size, uint16_t num_params,
+		std::vector<unsigned char>& types);
 
 	bool generate_COM_QUERY_from_COM_FIELD_LIST(PtrSize_t *pkt);
 

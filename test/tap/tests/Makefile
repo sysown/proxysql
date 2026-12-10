@@ -220,10 +220,12 @@ tests: tests-cpp \
 	prepare_statement_err3024_async-t \
 	fast_forward_grace_close_libmysql-t \
 	mysql-zstd_compression_level_libmysql-t \
+	mysql_query_attributes_libmysql-t \
 	fast_forward_switch_replication_deprecate_eof_libmysql-t \
 	reg_test_mariadb_stmt_store_result_libmysql-t \
 	reg_test_mariadb_stmt_store_result_async-t \
-	reg_test_4618-change_user_caching_sha2_libmysql-t
+	reg_test_4618-change_user_caching_sha2_libmysql-t \
+	reg_test_6758_stmt_call_out_params_libmysql-t
 tests:
 	@echo "Removing empty .gcno files ..."
 	find -L . -type f -name '*.gcno' -empty -ls -delete
@@ -278,6 +280,7 @@ sh-%:
 	chmod +x $(patsubst sh-%.sh,%,$@)
 
  test_com_register_slave_enables_fast_forward-t: binlog_rpl.h
+mysql-query_attributes_malformed-t: mysql_variables_snapshot.h
 
 # The lifecycle regression includes the real fixture implementation.
 kill_connection2_fixture-t: kill_connection2_fixture-t.cpp kill_connection2-t.cpp
@@ -479,6 +482,9 @@ mysql_reconnect_libmysql-t: mysql_reconnect.cpp $(TAP_LDIR)/libtap_mysql8.a
 reg_test_4618-change_user_caching_sha2_libmysql-t: reg_test_4618-change_user_caching_sha2.cpp $(TAP_LDIR)/libtap_mysql8.a
 	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
 
+mysql_query_attributes_libmysql-t: mysql_query_attributes.cpp mysql_variables_snapshot.h $(TAP_LDIR)/libtap_mysql8.a
+	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
+
 mysql-zstd_compression_level_libmysql-t: mysql-zstd_compression_level-t.cpp $(TAP_LDIR)/libtap_mysql8.a
 	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
 
@@ -486,6 +492,9 @@ fast_forward_grace_close_libmysql-t: fast_forward_grace_close.cpp $(TAP_LDIR)/li
 	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
 
 test_match_eof_conn_cap_libmysql-t: test_match_eof_conn_cap.cpp $(TAP_LDIR)/libtap_mysql8.a
+	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
+
+reg_test_6758_stmt_call_out_params_libmysql-t: reg_test_6758_stmt_call_out_params-t.cpp $(TAP_LDIR)/libtap_mysql8.a
 	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
 
 test_match_eof_conn_cap_libmariadb-t: test_match_eof_conn_cap.cpp $(TAP_LDIR)/libtap_mysql8.a
@@ -593,7 +602,8 @@ PGSQL_MOCK_BACKEND_TESTS := \
 	pgsql-native_scram_mechanism-t \
 	pgsql-native_notify-t \
 	pgsql-native_send_failure_pool-t \
-	pgsql-idle_ping_dead_conns-t
+	pgsql-idle_ping_dead_conns-t \
+	pgsql-init_connect_mock-t
 
 $(PGSQL_MOCK_BACKEND_TESTS): %: %.cpp pgsql_mock_backend.cpp pgsql_mock_backend.h $(TAP_LDIR)/libtap$(SHLIB_EXT)
 	$(CXX) $< pgsql_mock_backend.cpp $(IDIRS) $(LDIRS) $(OPT) $(MYLIBS) $(STATIC_LIBS) -o $@

@@ -123,6 +123,8 @@ Every TAP test group (in `test/tap/groups/<group_name>`) defines its required ba
 *   **Order Importance**: In multi-infrastructure groups, the **order of entries is critical**. Shared ProxySQL users (e.g., `testuser`, `root`) are registered using `INSERT OR IGNORE`. The **first** infrastructure in the list that defines a shared user will set its `default_hostgroup`.
 *   **Subgroups**: If a group has a suffix (e.g., `legacy-g1`), the system automatically strips it to find the base group definition (`legacy`).
 
+`ensure-infras.bash` installs the MySQL `query_attributes` component on each MySQL 8.4 and 9.x test server, including replicas. The component is available before TAP starts and stays installed for the lifetime of the infrastructure.
+
 ### Safety-First Initialization
 The `docker-compose-init.bash` scripts implement a strict **non-destructive policy**:
 *   They will **refuse to start** if the target data or log directories on the host are not empty.

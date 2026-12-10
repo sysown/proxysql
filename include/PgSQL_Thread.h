@@ -1113,6 +1113,9 @@ public:
 		char* add_ldap_user_comment;
 		char* default_variables[PGSQL_NAME_LAST_LOW_WM];
 		char* firewall_whitelist_errormsg;
+#ifdef PROXYSQL31
+		char* proxy_protocol_networks; // PROXY protocol v1 trusted networks
+#endif
 #ifdef DEBUG
 		bool session_debug;
 #endif /* DEBUG */

@@ -1,0 +1,325 @@
+--- include/ma_common.h
++++ include/ma_common.h
+@@ -124,6 +124,10 @@
+   unsigned long mariadb_server_capabilities; /* MariaDB specific server capabilities */
+   my_bool auto_local_infile;
+   my_bool tls_validation;
++  /* Query attributes block for the next COM_QUERY (see mariadb_set_query_attributes()).
++     Not owned. Cleared when the next command is sent, whatever the command. */
++  const char *query_attrs;
++  size_t query_attrs_length;
+ };
+ 
+ #define OPT_EXT_VAL(a,key) \
+--- include/mariadb_com.h
++++ include/mariadb_com.h
+@@ -165,6 +165,10 @@
+ #define CLIENT_SESSION_TRACKING  (1UL << 23)
+ #define CLIENT_DEPRECATE_EOF     (1UL << 24)
+ #define CLIENT_ZSTD_COMPRESSION  (1UL << 26)
++/* MySQL 8.0.23+: COM_QUERY and COM_STMT_EXECUTE carry query attributes.
++ * Not part of CLIENT_CAPABILITIES: it is requested per connection through the
++ * client flags of mysql_real_connect(), and kept only if the server advertises it. */
++#define CLIENT_QUERY_ATTRIBUTES  (1UL << 27)
+ #define CLIENT_PROGRESS          (1UL << 29) /* client supports progress indicator */
+ #define CLIENT_PROGRESS_OBSOLETE  CLIENT_PROGRESS 
+ #define CLIENT_SSL_VERIFY_SERVER_CERT (1UL << 30)
+@@ -421,6 +425,9 @@
+ int	ma_net_flush(NET *net);
+ int	ma_net_write(NET *net,const unsigned char *packet, size_t len);
+ int ma_net_write_buff(NET *net, const char *packet, size_t len);
++int	ma_net_write_command_prefix(NET *net,unsigned char command,
++			     const char *prefix, size_t prefix_len,
++			     const char *packet, size_t len, my_bool disable_flush);
+ int	ma_net_write_command(NET *net,unsigned char command,const char *packet,
+ 			  size_t len, my_bool disable_flush);
+ int	ma_net_real_write(NET *net,const char *packet, size_t len);
+--- include/mysql.h
++++ include/mysql.h
+@@ -646,6 +646,24 @@
+ unsigned long STDCALL mysql_get_client_version(void);
+ my_bool STDCALL mariadb_connection(MYSQL *mysql);
+ const char * STDCALL mysql_get_server_name(MYSQL *mysql);
++/* Query attributes (CLIENT_QUERY_ATTRIBUTES, MySQL 8.0.23+).
++ *
++ * mariadb_query_attributes_negotiated() tells whether this connection negotiated the
++ * capability: it was requested in the client flags and the server advertised it. On such a
++ * connection every COM_QUERY is sent with the parameter header the protocol then requires,
++ * and COM_STMT_EXECUTE uses the matching layout.
++ *
++ * mariadb_set_query_attributes() attaches a parameter block to the next COM_QUERY only.
++ * 'attrs' is the wire encoding from the parameter count to the last parameter value
++ * (int<lenenc> parameter_count, int<lenenc> parameter_set_count, NULL bitmap, bind flag,
++ * types and names, values); it is not copied and must stay valid until that command has
++ * been sent. Without it a negotiated connection sends zero parameters. The block is
++ * dropped as soon as the next command is sent, so it can never reach a later one; it is
++ * ignored on a connection that did not negotiate the capability. If sending the command
++ * reconnects to a server that does not have the capability, the command fails: the query
++ * is not run without its attributes. */
++my_bool STDCALL mariadb_query_attributes_negotiated(MYSQL *mysql);
++void STDCALL mariadb_set_query_attributes(MYSQL *mysql, const char *attrs, size_t length);
+ MARIADB_CHARSET_INFO * STDCALL mariadb_get_charset_by_name(const char *csname);
+ MARIADB_CHARSET_INFO * STDCALL mariadb_get_charset_by_nr(unsigned int csnr);
+ size_t STDCALL mariadb_convert_string(const char *from, size_t *from_len, MARIADB_CHARSET_INFO *from_cs,
+--- libmariadb/ma_net.c
++++ libmariadb/ma_net.c
+@@ -209,6 +209,56 @@
+   return 0;
+ }
+ 
++/*
++  Same as ma_net_write_command(), with 'prefix' sent between the command byte and
++  'packet'. Used for COM_QUERY on connections that negotiated CLIENT_QUERY_ATTRIBUTES,
++  where the parameter block precedes the SQL text. The payload is command + prefix +
++  packet; it is split in MAX_PACKET_LENGTH protocol packets exactly as
++  ma_net_write_command() splits command + packet.
++*/
++int ma_net_write_command_prefix(NET *net, uchar command,
++    const char *prefix, size_t prefix_len,
++    const char *packet, size_t len,
++    my_bool disable_flush)
++{
++  uchar buff[NET_HEADER_SIZE+1];
++  size_t buff_size= NET_HEADER_SIZE + 1;
++  size_t length= 1 + prefix_len + len; /* payload not announced yet, command included */
++  int rc;
++
++  buff[NET_HEADER_SIZE]= 0;
++  buff[4]=command;
++
++  while (length >= MAX_PACKET_LENGTH)
++  {
++    /* payload bytes of this protocol packet taken from prefix and packet */
++    size_t room= MAX_PACKET_LENGTH - (buff_size - NET_HEADER_SIZE);
++    size_t n= (prefix_len < room) ? prefix_len : room;
++
++    int3store(buff, MAX_PACKET_LENGTH);
++    buff[3]= (net->compress) ? 0 : (uchar) (net->pkt_nr++);
++
++    if (ma_net_write_buff(net, (char *)buff, buff_size) ||
++        (n && ma_net_write_buff(net, prefix, n)) ||
++        (room - n && ma_net_write_buff(net, packet, room - n)))
++      return(1);
++    prefix+= n;
++    prefix_len-= n;
++    packet+= room - n;
++    len-= room - n;
++    length-= MAX_PACKET_LENGTH;
++    buff_size= NET_HEADER_SIZE; /* don't send command for further packets */
++  }
++  int3store(buff,length);
++  buff[3]= (net->compress) ? 0 :(uchar) (net->pkt_nr++);
++  rc= test (ma_net_write_buff(net,(char *)buff, buff_size) ||
++      (prefix_len && ma_net_write_buff(net, prefix, prefix_len)) ||
++      ma_net_write_buff(net,packet,len));
++  if (!rc && !disable_flush)
++    return test(ma_net_flush(net));
++  return rc;
++}
++
+ int ma_net_write_command(NET *net, uchar command,
+     const char *packet, size_t len,
+     my_bool disable_flush)
+--- libmariadb/mariadb_lib.c
++++ libmariadb/mariadb_lib.c
+@@ -439,12 +439,58 @@
+   }
+ }
+ 
++/* Query attributes: chooses what precedes the SQL text of a COM_QUERY on the connection as
++   it is now. A reconnect runs a new handshake and may negotiate differently, so this is
++   called again after one. 'attrs' is the block attached by the caller, or NULL.
++   Returns 1 when 'attrs' cannot be sent because the connection no longer has the
++   capability: the query must not be run without its attributes. */
++static my_bool
++ma_query_attrs_prefix(MYSQL *mysql, enum enum_server_command command,
++                      const char *attrs, size_t attrs_len,
++                      const char **prefix, size_t *prefix_len)
++{
++  *prefix= NULL;
++  *prefix_len= 0;
++  if (command != COM_QUERY)
++    return 0;
++  if (!(mysql->client_flag & CLIENT_QUERY_ATTRIBUTES))
++    return attrs != NULL;
++  if (attrs)
++  {
++    *prefix= attrs;
++    *prefix_len= attrs_len;
++  }
++  else
++  {
++    /* int<lenenc> parameter_count= 0, int<lenenc> parameter_set_count= 1 */
++    *prefix= "\0\1";
++    *prefix_len= 2;
++  }
++  return 0;
++}
++
+ int
+ mthd_my_send_cmd(MYSQL *mysql,enum enum_server_command command, const char *arg,
+ 	       size_t length, my_bool skip_check, void *opt_arg)
+ {
+   NET *net= &mysql->net;
+   int result= -1;
++  /* Query attributes: a block set with mariadb_set_query_attributes() belongs to this
++     command only. It is taken here, before any early return, so it can never be sent
++     with a later command. */
++  const char *qattrs= NULL;
++  size_t qattrs_len= 0;
++  const char *prefix= NULL;
++  size_t prefix_len= 0;
++  if (mysql->extension && mysql->extension->query_attrs)
++  {
++    qattrs= mysql->extension->query_attrs;
++    qattrs_len= mysql->extension->query_attrs_length;
++    mysql->extension->query_attrs= NULL;
++    mysql->extension->query_attrs_length= 0;
++  }
++  if (command != COM_QUERY || !(mysql->client_flag & CLIENT_QUERY_ATTRIBUTES))
++    qattrs= NULL; /* not a COM_QUERY, or the capability was not negotiated: ignored */
+ 
+   /* CONC-589: If reconnect option was specified, we have to check if the connection
+                (socket) is still available */
+@@ -495,13 +541,31 @@
+   if (!arg)
+     arg="";
+ 
++  if (ma_query_attrs_prefix(mysql, command, qattrs, qattrs_len, &prefix, &prefix_len))
++  {
++    my_set_error(mysql, CR_UNKNOWN_ERROR, SQLSTATE_UNKNOWN,
++                 "Query attributes are not supported by the server reconnected to");
++    goto end;
++  }
++
+   if (net->extension->multi_status== COM_MULTI_ENABLED)
+   {
++    if (prefix)
++    {
++      /* COM_MULTI is a MariaDB extension and query attributes a MySQL one: no server
++         has both. A COM_QUERY is never buffered without the header this connection
++         requires, nor without the attributes attached to it. */
++      my_set_error(mysql, CR_UNKNOWN_ERROR, SQLSTATE_UNKNOWN,
++                   "COM_MULTI is not supported on a connection with CLIENT_QUERY_ATTRIBUTES");
++      goto end;
++    }
+     return net_add_multi_command(net, command, (const uchar *)arg, length);
+   }
+ 
+-  if (ma_net_write_command(net,(uchar) command,arg,
+-			length ? length : (ulong) strlen(arg), 0))
++  if (!length)
++    length= strlen(arg);
++  if (prefix ? ma_net_write_command_prefix(net, (uchar) command, prefix, prefix_len, arg, length, 0)
++             : ma_net_write_command(net,(uchar) command,arg, length, 0))
+   {
+     if (net->last_errno == ER_NET_PACKET_TOO_LARGE)
+     {
+@@ -511,8 +575,15 @@
+     end_server(mysql);
+     if (mariadb_reconnect(mysql))
+       goto end;
+-    if (ma_net_write_command(net,(uchar) command,arg,
+-			  length ? length : (ulong) strlen(arg), 0))
++    /* the new connection negotiated its own capabilities */
++    if (ma_query_attrs_prefix(mysql, command, qattrs, qattrs_len, &prefix, &prefix_len))
++    {
++      my_set_error(mysql, CR_UNKNOWN_ERROR, SQLSTATE_UNKNOWN,
++                   "Query attributes are not supported by the server reconnected to");
++      goto end;
++    }
++    if (prefix ? ma_net_write_command_prefix(net, (uchar) command, prefix, prefix_len, arg, length, 0)
++               : ma_net_write_command(net,(uchar) command,arg, length, 0))
+     {
+       my_set_error(mysql, CR_SERVER_GONE_ERROR, SQLSTATE_UNKNOWN, 0);
+       goto end;
+@@ -2864,6 +2935,27 @@
+ 
+ 
+ 
++my_bool STDCALL
++mariadb_query_attributes_negotiated(MYSQL *mysql)
++{
++  return (mysql && (mysql->client_flag & CLIENT_QUERY_ATTRIBUTES) &&
++          (mysql->server_capabilities & CLIENT_QUERY_ATTRIBUTES)) ? 1 : 0;
++}
++
++void STDCALL
++mariadb_set_query_attributes(MYSQL *mysql, const char *attrs, size_t length)
++{
++  if (!mysql || !mysql->extension)
++    return;
++  if (!attrs || !length)
++  {
++    attrs= NULL;
++    length= 0;
++  }
++  mysql->extension->query_attrs= attrs;
++  mysql->extension->query_attrs_length= length;
++}
++
+ int STDCALL
+ mysql_send_query(MYSQL* mysql, const char* query, unsigned long length)
+ {
+--- libmariadb/mariadb_stmt.c
++++ libmariadb/mariadb_stmt.c
+@@ -865,6 +865,12 @@
+   size_t null_byte_offset= 0;
+   uchar *tmp_start;
+   uint i;
++  /* With CLIENT_QUERY_ATTRIBUTES negotiated (MySQL 8.0.23+) the parameter block is
++     preceded by int<lenenc> parameter_count, and each parameter type is followed by
++     string<lenenc> parameter_name. Statement parameters have an empty name. */
++  const my_bool query_attrs= stmt->mysql &&
++                             (stmt->mysql->client_flag & CLIENT_QUERY_ATTRIBUTES) != 0;
++  const size_t type_size= query_attrs ? 3 : 2;
+ 
+   uchar *start= NULL, *p;
+ 
+@@ -898,6 +904,10 @@
+       p= start + offset;
+     }
+ 
++    /* at most 9 of the 20 spare bytes reserved above */
++    if (query_attrs)
++      p= mysql_net_store_length(p, stmt->param_count);
++
+     null_byte_offset= p - start;
+     memset(p, 0, null_count);
+     p += null_count;
+@@ -912,10 +922,10 @@
+        */
+     if (stmt->send_types_to_server)
+     {
+-      if (free_bytes < stmt->param_count * 2 + 20)
++      if (free_bytes < stmt->param_count * type_size + 20)
+       {
+         size_t offset= p - start;
+-        length= offset + stmt->param_count * 2 + 20;
++        length= offset + stmt->param_count * type_size + 20;
+         if (!(tmp_start= (uchar *)realloc(start, length)))
+           goto mem_error;
+         start= tmp_start;
+@@ -932,6 +942,8 @@
+         /* check if parameter requires indicator variable */
+         int2store(p, buffer_type);
+         p+= 2;
++        if (query_attrs)
++          *p++= 0; /* empty parameter name */
+       }
+     }
+ 
+--- plugins/auth/my_auth.c
++++ plugins/auth/my_auth.c
+@@ -363,6 +363,11 @@
+                        (~(CLIENT_COMPRESS | CLIENT_ZSTD_COMPRESSION | CLIENT_SSL | CLIENT_PROTOCOL_41) 
+                        | mysql->server_capabilities);
+ 
++  /* Query attributes change the layout of COM_QUERY and COM_STMT_EXECUTE: the flag
++     is kept, and sent, only if the server advertises it. */
++  if (!(mysql->server_capabilities & CLIENT_QUERY_ATTRIBUTES))
++    mysql->client_flag&= ~CLIENT_QUERY_ATTRIBUTES;
++
+   /* save compress for reconnect */
+   if (mysql->client_flag & CLIENT_COMPRESS)
+     mysql->options.compress= 1;
