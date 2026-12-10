@@ -332,9 +332,15 @@ long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms, int keep_in_use) 
 }
 
 pg_pool_cleanup_t::~pg_pool_cleanup_t() {
+	// A destructor must not throw: an exception from the drain (e.g. std::bad_alloc) would
+	// terminate the test instead of letting it report its result.
 	for (const int hg : hostgroups_) {
-		if (admin_ && pg_pool_drain(admin_, hg) != 0) {
-			diag("Final pool cleanup: hostgroup %d not drained", hg);
+		try {
+			if (admin_ && pg_pool_drain(admin_, hg) != 0) {
+				diag("Final pool cleanup: hostgroup %d not drained", hg);
+			}
+		} catch (...) {
+			diag("Final pool cleanup: hostgroup %d: drain threw an exception", hg);
 		}
 	}
 }
