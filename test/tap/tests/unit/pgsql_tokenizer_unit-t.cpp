@@ -91,8 +91,6 @@ struct DigestOptions {
 };
 
 static std::string digest_query(const char* query, const DigestOptions& digest_options = DigestOptions{}) {
-	char buf[2048];
-	memset(buf, 0, sizeof(buf));
 	char* first_comment = nullptr;
 
 	options opts;
@@ -105,7 +103,10 @@ static std::string digest_query(const char* query, const DigestOptions& digest_o
 	opts.max_query_length = digest_options.max_query_length;
 
 	int q_len = (int)strlen(query);
-	char* result = pgsql_query_digest_and_first_comment(query, q_len, &first_comment, buf, &opts);
+	// The tokenizer writes up to max_query_length bytes plus the final NUL (more with keep_comment):
+	// a fixed buf[2048] overflows by one byte on a query longer than 2048 bytes.
+	std::vector<char> buf(pgsql_query_digest_buffer_size(q_len, &opts));
+	char* result = pgsql_query_digest_and_first_comment(query, q_len, &first_comment, buf.data(), &opts);
 
 	std::string ret(result);
 	if (first_comment) {
