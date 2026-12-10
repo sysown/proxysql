@@ -131,7 +131,13 @@ class AuroraVariableRestore {
 public:
 	explicit AuroraVariableRestore(MYSQL* admin) : admin_(admin) {}
 
-	bool set_one_replica_minimum() {
+	bool set_replica_minimum(unsigned int minimum) {
+		if (!active_ && !save()) return false;
+		return load(minimum);
+	}
+
+private:
+	bool save() {
 		std::string previous;
 		if (!scalar_query(admin_,
 			"SELECT variable_value FROM global_variables WHERE variable_name='" +
@@ -143,7 +149,12 @@ public:
 		// too.  Marking the guard active before the mutations covers the case
 		// where SET succeeds but LOAD TO RUNTIME fails.
 		active_ = true;
-		if (mysql_query(admin_, "SET mysql-aurora_max_lag_ms_only_read_from_replicas=1") != 0 ||
+		return true;
+	}
+
+	bool load(unsigned int minimum) const {
+		const std::string query = "SET mysql-aurora_max_lag_ms_only_read_from_replicas=" + std::to_string(minimum);
+		if (mysql_query(admin_, query.c_str()) != 0 ||
 			mysql_query(admin_, "LOAD MYSQL VARIABLES TO RUNTIME") != 0) {
 			diag("Could not set %s: errno=%u error=%s", kAuroraReplicaVariable,
 				mysql_errno(admin_), mysql_error(admin_));
@@ -152,6 +163,7 @@ public:
 		return true;
 	}
 
+public:
 	bool restore() {
 		if (!active_) {
 			return true;
@@ -175,6 +187,34 @@ private:
 	bool active_ = false;
 };
 
+bool writer_remains_eligible(MYSQL* admin, MYSQL* proxy) {
+	uint64_t before = 0;
+	if (!get_pool_queries(admin, kWriter, before)) return false;
+
+	// Fresh connections exercise the weighted global pool selection. Both candidates
+	// have positive weight, so give the writer repeated opportunities to be selected.
+	for (unsigned int attempt = 0; attempt < 48; ++attempt) {
+		std::string value;
+		uint64_t after = 0;
+		if (!scalar_query(proxy, kRoutingQuery, value) || !get_pool_queries(admin, kWriter, after)) return false;
+		if (after > before) return true;
+	}
+	return false;
+}
+
+void check_two_replica_minimum(MYSQL* admin, MYSQL* proxy, AuroraVariableRestore& restore_variable,
+	bool caught_up_routing) {
+	const bool writer_in_reader_hg = wait_for_cond(admin,
+		"SELECT COUNT(*) = 1 FROM runtime_mysql_servers WHERE hostgroup_id=1272 "
+		"AND hostname='host.1.11.aws-test.com' AND status='ONLINE' AND weight > 0", 10) == EXIT_SUCCESS;
+	ok(writer_in_reader_hg, "Writer is available in the reader hostgroup");
+	const bool two_replica_minimum = restore_variable.set_replica_minimum(2);
+	ok(two_replica_minimum, "Set a minimum of two eligible replicas for replica-only routing");
+	ok(caught_up_routing && writer_in_reader_hg && two_replica_minimum &&
+		writer_remains_eligible(admin, proxy),
+		"With N=2 and only one eligible replica, the writer remains eligible");
+}
+
 } // namespace
 
 int main(int, char**) {
@@ -191,7 +231,7 @@ int main(int, char**) {
 		return EXIT_FAILURE;
 	}
 
-	plan(16);
+	plan(19);
 	const std::string payload = std::string(tests_root_env) + "/aurora_traffic_payloads/query_routing.json";
 	const bool simulator_ok = run_simulator_payload(simulator_env, payload);
 	ok(simulator_ok, "Aurora monitor state is configured by cluster simulator");
@@ -205,7 +245,7 @@ int main(int, char**) {
 	ok(initial_lags, "Aurora monitor observes the initial replica lags");
 
 	AuroraVariableRestore restore_variable { admin.get() };
-	const bool variable_ok = initial_lags && restore_variable.set_one_replica_minimum();
+	const bool variable_ok = initial_lags && restore_variable.set_replica_minimum(1);
 	ok(variable_ok, "Aurora selection excludes the writer when a replica is eligible");
 
 	uint64_t skipped_before = 0;
@@ -319,6 +359,8 @@ int main(int, char**) {
 		get_pool_queries(admin.get(), kWriter, writer_final_after) &&
 		caught_up_after > caught_up_before && writer_final_after == writer_final_before;
 	ok(routed_to_caught_up_reader, "A zero-lag reader is eligible and the writer is excluded");
+
+	check_two_replica_minimum(admin.get(), proxy.get(), restore_variable, routed_to_caught_up_reader);
 
 	const bool restored = restore_variable.restore();
 	if (!restored) {

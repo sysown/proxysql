@@ -7943,6 +7943,15 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 	// NOTE: Aurora hostnames are built by concatenating the server_id and the domain_name.
 	string full_hostname { string { _server_id } + string { domain_name } };
 
+	// The topology change and role publication must be visible under the same HGM lock.
+	const auto mark_writer = [this, _whid, _rhid, &full_hostname, aurora_port]() {
+		for (int hostgroup : { _whid, _rhid }) {
+			if (MySrvC* server = find_server_in_hg(hostgroup, full_hostname, aurora_port)) {
+				server->set_aws_aurora_lag(0, true);
+			}
+		}
+	};
+
 	resultset = execute(
 		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_aws_aurora_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=reader_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3 AND hostgroup_id IN (?3, ?4)",
 		[&](sqlite3_stmt *statement) {
@@ -8111,8 +8120,10 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 						rc = (*proxy_sqlite3_bind_int64)(statement, 2, _whid); ASSERT_SQLITE_OK(rc, mydb);
 					}
 				);
-				commit();
+				const uint64_t started_at = monotonic_time();
 				wrlock();
+				commit_locked({}, {}, true, false);
+				mark_writer();
 				execute(
 					"DELETE FROM mysql_servers WHERE hostgroup_id IN (?1 , ?2)",
 					[&](sqlite3_stmt *statement) {
@@ -8123,6 +8134,7 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 				generate_mysql_servers_table(&_whid);
 				generate_mysql_servers_table(&_rhid);
 				wrunlock();
+				finish_commit(started_at);
 			} else {
 				if (GloMTH->variables.hostgroup_manager_verbose > 1) {
 					proxy_warning("AWS Aurora: skipping setting node %s%s:%d from hostgroup %d as writer because won't change the list of ONLINE nodes in writer hostgroup\n", _server_id, domain_name, aurora_port, _writer_hostgroup);
@@ -8144,6 +8156,7 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 				srv_opts_t rd_srv_opts { new_reader_weight, -1, -1 };
 				rd_res = create_new_server_in_hg(read_HG, srv_info, rd_srv_opts);
 			}
+			mark_writer();
 
 			// A new server has been created, or an OFFLINE_HARD brought back as ONLINE
 			if (wr_res == 0 || rd_res == 0) {

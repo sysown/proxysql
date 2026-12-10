@@ -13,6 +13,29 @@ static unsigned long long array_mysrvc_cands = 0;
 
 extern MySQL_Threads_Handler *GloMTH;
 
+static void mysql_apply_aurora_replica_minimum(
+	MySrvC** candidates, unsigned int& count, uint64_t& weight, uint64_t& used, unsigned int minimum
+) {
+	if (minimum == 0 || count < minimum) return;
+
+	unsigned int replicas = 0;
+	for (unsigned int i = 0; i < count; ++i) {
+		replicas += !candidates[i]->is_aws_aurora_writer();
+	}
+	if (replicas < minimum) return;
+
+	for (unsigned int i = 0; i < count; ) {
+		MySrvC* server = candidates[i];
+		if (server->is_aws_aurora_writer()) {
+			weight -= server->weight;
+			used -= server->ConnectionsUsed->conns_length();
+			candidates[i] = candidates[--count];
+		} else {
+			++i;
+		}
+	}
+}
+
 #ifdef PROXYSQL31
 namespace {
 
@@ -268,26 +291,9 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 				}
 			}
 		}
-		if (max_lag_ms > 0) { // AWS Aurora lag hint
-			const unsigned int min_num_replicas = sess->thread->variables.aurora_max_lag_ms_only_read_from_replicas;
-			unsigned int num_replicas = 0;
-			if (min_num_replicas && num_candidates >= min_num_replicas) {
-				for (j = 0; j < num_candidates; ++j) {
-					num_replicas += !mysrvcCandidates[j]->is_aws_aurora_writer();
-				}
-				if (num_replicas >= min_num_replicas) {
-					for (j = 0; j < num_candidates; ) {
-						mysrvc = mysrvcCandidates[j];
-						if (mysrvc->is_aws_aurora_writer()) {
-							sum -= mysrvc->weight;
-							TotalUsedConn -= mysrvc->ConnectionsUsed->conns_length();
-							mysrvcCandidates[j] = mysrvcCandidates[--num_candidates];
-						} else {
-							++j;
-						}
-					}
-				}
-			}
+		if (max_lag_ms > 0) {
+			mysql_apply_aurora_replica_minimum(mysrvcCandidates, num_candidates, sum, TotalUsedConn,
+				sess->thread->variables.aurora_max_lag_ms_only_read_from_replicas);
 		}
 #ifdef PROXYSQL31
 		mysql_apply_backup_weight_threshold(this, mysrvcCandidates, num_candidates, sum, TotalUsedConn, used_backup);

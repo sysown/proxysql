@@ -4,6 +4,7 @@
         "cluster_type": "AURORA",
         "mysql_servers": [
             { "hostgroup_id": 1271, "hostname": "host.1.11.aws-test.com", "port": 3306 },
+            { "hostgroup_id": 1272, "hostname": "host.1.11.aws-test.com", "port": 3306 },
             { "hostgroup_id": 1272, "hostname": "host.1.12.aws-test.com", "port": 3306 },
             { "hostgroup_id": 1272, "hostname": "host.1.13.aws-test.com", "port": 3306 },
             { "hostgroup_id": 1272, "hostname": "host.1.14.aws-test.com", "port": 3306 }
@@ -41,12 +42,14 @@
         },
         "proxysql_init_state": [
             { "hostgroup_id": 1271, "hostname": "host.1.11.aws-test.com", "port": 3306, "status": "ONLINE" },
+            { "hostgroup_id": 1272, "hostname": "host.1.11.aws-test.com", "port": 3306, "status": "ONLINE" },
             { "hostgroup_id": 1272, "hostname": "host.1.12.aws-test.com", "port": 3306, "status": "ONLINE" },
             { "hostgroup_id": 1272, "hostname": "host.1.13.aws-test.com", "port": 3306, "status": "ONLINE" },
             { "hostgroup_id": 1272, "hostname": "host.1.14.aws-test.com", "port": 3306, "status": "ONLINE" }
         ],
         "proxysql_final_state": [
             { "hostgroup_id": 1271, "hostname": "host.1.11.aws-test.com", "port": 3306, "status": "ONLINE" },
+            { "hostgroup_id": 1272, "hostname": "host.1.11.aws-test.com", "port": 3306, "status": "ONLINE" },
             { "hostgroup_id": 1272, "hostname": "host.1.12.aws-test.com", "port": 3306, "status": "ONLINE" },
             { "hostgroup_id": 1272, "hostname": "host.1.13.aws-test.com", "port": 3306, "status": "ONLINE" },
             { "hostgroup_id": 1272, "hostname": "host.1.14.aws-test.com", "port": 3306, "status": "ONLINE" }
