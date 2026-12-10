@@ -1,12 +1,12 @@
 #ifndef PROXYSQL_MYSQL_PASSTHROUGH_AUTH_CACHE_H
 #define PROXYSQL_MYSQL_PASSTHROUGH_AUTH_CACHE_H
 
-#include <pthread.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -48,7 +48,7 @@ class MySQL_Passthrough_Auth_Cache {
 			entry_t(entry_t&&) = delete;
 			entry_t& operator=(entry_t&&) = delete;
 		};
-		mutable pthread_rwlock_t lock;
+		mutable std::shared_mutex lock;
 		std::unordered_map<std::string, entry_t> entries;
 		std::atomic<int> inflight_probes;
 
@@ -91,7 +91,7 @@ class MySQL_Passthrough_Auth_Cache {
 		 * we hit the compiled form. A pattern change (admin SET, reload)
 		 * triggers a re-compile under the write lock.
 		 *
-		 * @c pattern_lock is a pthread_rwlock so the COMMON case
+		 * @c pattern_lock is a shared mutex so the COMMON case
 		 * (steady-state pattern, every probe takes the read lock for
 		 * FullMatch) doesn't serialize through a single mutex. The write
 		 * lock is taken only when the pattern STRING changes, which
@@ -103,9 +103,9 @@ class MySQL_Passthrough_Auth_Cache {
 		 * Holds a raw pointer (forward-declared above) rather than
 		 * unique_ptr so we don't need to drag re2/re2.h into this header.
 		 */
-		mutable pthread_rwlock_t pattern_lock;
-		mutable std::string compiled_pattern_str;
-		mutable re2::RE2 *compiled_pattern;
+		std::shared_mutex pattern_lock;
+		std::string compiled_pattern_str;
+		re2::RE2 *compiled_pattern;
 
 	public:
 		MySQL_Passthrough_Auth_Cache();

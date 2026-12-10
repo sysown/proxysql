@@ -2383,6 +2383,14 @@ bool MySQL_Threads_Handler::validate_variable(const char* name, const char* valu
  return false;
 }
 
+static long parse_passthrough_failure_limit(const char* value) {
+	// Zero disables a limit, so accept only a complete numeric value.
+	char* end = nullptr;
+	errno = 0;
+	const long limit = strtol(value, &end, 10);
+	return end == value || *end != '\0' || errno == ERANGE ? -1 : limit;
+}
+
 /**
  * @brief Validate and update a MySQL runtime variable through the admin interface.
  * @param name Null-terminated variable name.
@@ -2430,13 +2438,7 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 				} else if (nameS == "passthrough_auth_max_failures_per_user" ||
 					nameS == "passthrough_auth_max_failures_per_ip" ||
 					nameS == "passthrough_auth_failure_window_s") {
-					// Zero disables a limit, so accept only an explicit numeric value.
-					char *end = nullptr;
-					errno = 0;
-					intv = strtol(value, &end, 10);
-					if (end == value || *end != '\0' || errno == ERANGE) {
-						return false;
-					}
+					intv = parse_passthrough_failure_limit(value);
 				} else {
 					intv = atoi(value);
 				}

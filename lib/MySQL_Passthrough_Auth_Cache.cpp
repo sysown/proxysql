@@ -34,24 +34,10 @@ MySQL_Passthrough_Auth_Cache::MySQL_Passthrough_Auth_Cache()
 	  stat_inflight_cap_rejects(0),
 	  stat_cache_hits(0),
 	  stat_cache_invalidations(0),
-	  compiled_pattern(NULL) {
-	pthread_rwlock_init(&lock, NULL);
-	pthread_rwlock_init(&pattern_lock, NULL);
-}
+	  compiled_pattern(NULL) {}
 
 MySQL_Passthrough_Auth_Cache::~MySQL_Passthrough_Auth_Cache() {
-	pthread_rwlock_wrlock(&lock);
-	entries.clear();
-	pthread_rwlock_unlock(&lock);
-	pthread_rwlock_destroy(&lock);
-	pthread_rwlock_wrlock(&pattern_lock);
-	if (compiled_pattern) {
-		delete compiled_pattern;
-		compiled_pattern = NULL;
-	}
-	compiled_pattern_str.clear();
-	pthread_rwlock_unlock(&pattern_lock);
-	pthread_rwlock_destroy(&pattern_lock);
+	delete compiled_pattern;
 }
 
 bool MySQL_Passthrough_Auth_Cache::lookup(
@@ -74,10 +60,9 @@ bool MySQL_Passthrough_Auth_Cache::lookup(
 	 * slow path below.
 	 */
 	{
-		pthread_rwlock_rdlock(&lock);
+		const std::shared_lock guard(lock);
 		auto it = entries.find(username);
 		if (it == entries.end()) {
-			pthread_rwlock_unlock(&lock);
 			return false;
 		}
 		bool expired = false;
@@ -90,10 +75,8 @@ bool MySQL_Passthrough_Auth_Cache::lookup(
 		}
 		if (!expired) {
 			out_cleartext = it->second.cleartext_password;
-			pthread_rwlock_unlock(&lock);
 			return true;
 		}
-		pthread_rwlock_unlock(&lock);
 	}
 
 	/*
@@ -102,11 +85,10 @@ bool MySQL_Passthrough_Auth_Cache::lookup(
 	 * another thread might have already evicted it, or even inserted
 	 * a fresh one). Standard double-checked-locking pattern.
 	 */
-	pthread_rwlock_wrlock(&lock);
+	const std::unique_lock guard(lock);
 	auto it = entries.find(username);
 	if (it == entries.end()) {
 		/* Another thread evicted it; treat as miss. */
-		pthread_rwlock_unlock(&lock);
 		return false;
 	}
 	if (ttl_s > 0) {
@@ -114,52 +96,46 @@ bool MySQL_Passthrough_Auth_Cache::lookup(
 		const uint64_t age_us = now_us - it->second.learned_at_us;
 		if (age_us > static_cast<uint64_t>(ttl_s) * 1000000ULL) {
 			entries.erase(it);
-			pthread_rwlock_unlock(&lock);
 			return false;
 		}
 	}
 	/* The entry got refreshed by another thread while we were upgrading;
 	 * return its cleartext as a hit. */
 	out_cleartext = it->second.cleartext_password;
-	pthread_rwlock_unlock(&lock);
 	return true;
 }
 
 void MySQL_Passthrough_Auth_Cache::insert(
 	const std::string& username, const char* cleartext, int hostgroup_probed
 ) {
-	pthread_rwlock_wrlock(&lock);
+	const std::unique_lock guard(lock);
 	entry_t& e = entries[username];
 	cleanse_string(e.cleartext_password);
 	e.cleartext_password.assign(cleartext);
 	e.learned_at_us = monotonic_time();
 	e.hostgroup_probed = hostgroup_probed;
-	pthread_rwlock_unlock(&lock);
 }
 
 bool MySQL_Passthrough_Auth_Cache::evict(const std::string& username) {
-	pthread_rwlock_wrlock(&lock);
+	const std::unique_lock guard(lock);
 	const bool removed = (entries.erase(username) > 0);
-	pthread_rwlock_unlock(&lock);
 	return removed;
 }
 
 void MySQL_Passthrough_Auth_Cache::clear() {
-	pthread_rwlock_wrlock(&lock);
+	const std::unique_lock guard(lock);
 	entries.clear();
-	pthread_rwlock_unlock(&lock);
 }
 
 size_t MySQL_Passthrough_Auth_Cache::size() const {
-	pthread_rwlock_rdlock(&lock);
+	const std::shared_lock guard(lock);
 	const size_t n = entries.size();
-	pthread_rwlock_unlock(&lock);
 	return n;
 }
 
 std::vector<passthrough_entry_view> MySQL_Passthrough_Auth_Cache::snapshot() const {
 	std::vector<passthrough_entry_view> out;
-	pthread_rwlock_rdlock(&lock);
+	const std::shared_lock guard(lock);
 	out.reserve(entries.size());
 	for (const auto& kv : entries) {
 		passthrough_entry_view v;
@@ -168,7 +144,6 @@ std::vector<passthrough_entry_view> MySQL_Passthrough_Auth_Cache::snapshot() con
 		v.hostgroup_probed = kv.second.hostgroup_probed;
 		out.push_back(std::move(v));
 	}
-	pthread_rwlock_unlock(&lock);
 	return out;
 }
 
@@ -466,14 +441,12 @@ bool MySQL_Passthrough_Auth_Cache::username_allowed(
 	 * the pattern infrequently relative to connect rate.
 	 */
 	{
-		pthread_rwlock_rdlock(&pattern_lock);
+		const std::shared_lock guard(pattern_lock);
 		if (compiled_pattern != NULL && pattern == compiled_pattern_str) {
 			const bool ok = compiled_pattern->ok()
 				&& re2::RE2::FullMatch(username, *compiled_pattern);
-			pthread_rwlock_unlock(&pattern_lock);
 			return ok;
 		}
-		pthread_rwlock_unlock(&pattern_lock);
 	}
 
 	/**
@@ -488,7 +461,7 @@ bool MySQL_Passthrough_Auth_Cache::username_allowed(
 	 * RE2::Quiet suppresses log spam on operator-supplied bad regexes;
 	 * we discover the bad-ness via ok() below and fail-safe deny.
 	 */
-	pthread_rwlock_wrlock(&pattern_lock);
+	const std::unique_lock guard(pattern_lock);
 	if (compiled_pattern == NULL || pattern != compiled_pattern_str) {
 		if (compiled_pattern) {
 			delete compiled_pattern;
@@ -512,7 +485,6 @@ bool MySQL_Passthrough_Auth_Cache::username_allowed(
 	const bool ok = compiled_pattern->ok()
 		&& re2::RE2::FullMatch(username, *compiled_pattern);
 
-	pthread_rwlock_unlock(&pattern_lock);
 	return ok;
 }
 
