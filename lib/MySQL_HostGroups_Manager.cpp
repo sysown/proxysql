@@ -7703,7 +7703,7 @@ void MySQL_HostGroups_Manager::update_aws_aurora_lag(
 		for (unsigned int hostgroup : { writer_hg, reader_hg }) {
 			MySrvC* server = find_server_in_hg(hostgroup, address, port);
 			if (server) {
-				server->aws_aurora_current_lag_us.store(lag_us, std::memory_order_relaxed);
+				server->set_aws_aurora_lag_us(lag_us);
 			}
 		}
 	}
@@ -7711,7 +7711,7 @@ void MySQL_HostGroups_Manager::update_aws_aurora_lag(
 
 //void MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *address, unsigned int port, float current_replication_lag, bool enable, bool verbose) {
 // this function returns false is the server is in the wrong HG
-bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *_server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, bool verbose) {
+bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *_server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, bool verbose) { // NOSONAR(cpp:S3776): existing topology transitions.
 	bool ret = false; // return false by default
 	bool reader_found_in_whg = false;
 	if (is_writer) {
@@ -7747,8 +7747,7 @@ bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int 
 			MySrvC *mysrvc=(MySrvC *)myhgc->mysrvs->servers->index(j);
 			if (strcmp(mysrvc->address,address)==0 && mysrvc->port==port) {
 				// we found the server
-				mysrvc->aws_aurora_current_lag_us.store(
-					static_cast<uint64_t>(current_replication_lag_ms) * 1000, std::memory_order_relaxed);
+				mysrvc->set_aws_aurora_lag_us(static_cast<uint64_t>(current_replication_lag_ms) * 1000);
 				if (enable==false) {
 					if (mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE) {
 						if (verbose) {

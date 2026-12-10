@@ -215,8 +215,18 @@ class MySrvC {	// MySQL Server Container
 	int64_t weight;
 	unsigned int compression;
 	int64_t max_connections;
-	// Read by worker-local connection pools without the hostgroup manager lock.
+private:
+	// Worker-local pools read this measurement without the hostgroup manager lock.
+	// The value does not publish any other server state.
 	std::atomic<uint64_t> aws_aurora_current_lag_us { 0 };
+
+public:
+	uint64_t get_aws_aurora_lag_us() const {
+		return aws_aurora_current_lag_us.load(std::memory_order_relaxed); // NOSONAR(cpp:S8417): independent measurement.
+	}
+	void set_aws_aurora_lag_us(uint64_t lag_us) {
+		aws_aurora_current_lag_us.store(lag_us, std::memory_order_relaxed); // NOSONAR(cpp:S8417): independent measurement.
+	}
 	unsigned int max_replication_lag;
 	unsigned int max_connections_used; // The maximum number of connections that has been opened
 	unsigned int connect_OK;

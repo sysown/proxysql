@@ -173,7 +173,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 								}
 							} else {
 								if (max_lag_ms >= 0) {
-									if ((unsigned int)max_lag_ms >= mysrvc->aws_aurora_current_lag_us.load(std::memory_order_relaxed) / 1000) {
+									if ((unsigned int)max_lag_ms >= mysrvc->get_aws_aurora_lag_us() / 1000) {
 										sum+=mysrvc->weight;
 										TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 										mysrvcCandidates[num_candidates]=mysrvc;
@@ -248,7 +248,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 										}
 									} else {
 										if (max_lag_ms >= 0) {
-											if ((unsigned int)max_lag_ms >= mysrvc->aws_aurora_current_lag_us.load(std::memory_order_relaxed) / 1000) {
+											if ((unsigned int)max_lag_ms >= mysrvc->get_aws_aurora_lag_us() / 1000) {
 												sum+=mysrvc->weight;
 												TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 												mysrvcCandidates[num_candidates]=mysrvc;
@@ -275,7 +275,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 					// we try to remove the writer
 					bool has_nonzero_lag = false;
 					for (j=0; j<num_candidates; j++) {
-						if (mysrvcCandidates[j]->aws_aurora_current_lag_us.load(std::memory_order_relaxed) != 0) {
+						if (mysrvcCandidates[j]->get_aws_aurora_lag_us() != 0) {
 							has_nonzero_lag = true;
 							break;
 						}
@@ -283,7 +283,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 					if (has_nonzero_lag) {
 						for (j=0; j<num_candidates; ) {
 							mysrvc = mysrvcCandidates[j];
-							if (mysrvc->aws_aurora_current_lag_us.load(std::memory_order_relaxed) == 0) {
+							if (mysrvc->get_aws_aurora_lag_us() == 0) {
 								sum-=mysrvc->weight;
 								TotalUsedConn-=mysrvc->ConnectionsUsed->conns_length();
 								if (j < num_candidates-1) {
@@ -344,7 +344,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 								}
 							} else {
 								if (max_lag_ms >= 0) {
-									if ((unsigned int)max_lag_ms >= mysrvc->aws_aurora_current_lag_us.load(std::memory_order_relaxed) / 1000) {
+									if ((unsigned int)max_lag_ms >= mysrvc->get_aws_aurora_lag_us() / 1000) {
 										sum+=mysrvc->weight;
 										TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 										mysrvcCandidates[num_candidates]=mysrvc;
