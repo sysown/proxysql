@@ -99,6 +99,8 @@ bool mysql_user_variable_commit_post_ok(
 #endif
 unsigned int mysql_user_variable_replay_error_code(unsigned int backend_error_code);
 
+#include "MySQL_Connection_Registers.h"
+
 class MySQL_Connection {
 	private:
 #ifdef PROXYSQL40
@@ -186,6 +188,16 @@ class MySQL_Connection {
 	unsigned long long last_time_used;
 	unsigned long long timeout;
 	int auto_increment_delay_token;
+	/**
+	 * @brief The client sessions (MySQL_Session::register_owner_id) whose statements set the values that the
+	 *   server keeps on this connection: LAST_INSERT_ID(), FOUND_ROWS() and ROW_COUNT() (#6807).
+	 * @details 0 if no client statement set the value since the connection was created or
+	 *   reset; MYSQL_REGISTER_OWNER_UNKNOWN if a statement may have set it, and the value
+	 *   may belong to another session. Updated by update_register_owners().
+	 */
+	uint64_t last_insert_id_owner;
+	uint64_t found_rows_owner;
+	uint64_t row_count_owner;
 	int fd;
 	MySQL_STMTs_local_v14 *local_stmts;	// local view of prepared statements
 	MYSQL *mysql;
@@ -345,6 +357,29 @@ class MySQL_Connection {
 	bool MultiplexDisabled(bool check_delay_token = true);
 	bool IsKeepMultiplexEnabledVariables(char *query_digest_text);
 	void ProcessQueryAndSetStatusFlags(char *query_digest_text, bool user_variable_usage_is_safe);
+	/**
+	 * @brief Records which client session set the per-connection values (LAST_INSERT_ID(),
+	 *   FOUND_ROWS(), ROW_COUNT()) after one of its statements completed here (#6807).
+	 * @param statement The statement, as mysql_digest_registers() classified it.
+	 * @param owner_id The MySQL_Session::register_owner_id of the session that ran it.
+	 * @param failed Whether the statement returned an error: it then may not have set the
+	 *   values a successful one sets.
+	 */
+	void update_register_owners(const mysql_statement_registers& statement, uint64_t owner_id, bool failed);
+	/**
+	 * @brief Checks if this connection holds a value of @p registers that another client
+	 *   session set, or may have set (#6807).
+	 * @param registers A bitmask of mysql_connection_register values.
+	 * @param owner_id The MySQL_Session::register_owner_id of the session that wants to read them.
+	 */
+	bool has_foreign_registers(int registers, uint64_t owner_id) const;
+	/**
+	 * @brief Whether the session @p owner_id set all three per-connection values: then no
+	 *   statement of that session changes the ownership (#6807).
+	 */
+	bool owns_all_registers(uint64_t owner_id) const {
+		return last_insert_id_owner == owner_id && found_rows_owner == owner_id && row_count_owner == owner_id;
+	}
 	void optimize();
 	void close_mysql();
 

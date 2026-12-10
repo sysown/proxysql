@@ -498,6 +498,9 @@ MySQL_Connection::MySQL_Connection() {
 	unknown_transaction_status = false;
 	creation_time=0;
 	auto_increment_delay_token = 0;
+	last_insert_id_owner = 0;
+	found_rows_owner = 0;
+	row_count_owner = 0;
 	processing_multi_statement=false;
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 4, "Creating new MySQL_Connection %p\n", this);
 	local_stmts=new MySQL_STMTs_local_v14(false); // false by default, it is a backend
@@ -3308,6 +3311,134 @@ unsigned int mysql_user_variable_replay_error_code(unsigned int backend_error_co
 	return backend_error_code == 0 ? ER_UNKNOWN_ERROR : backend_error_code;
 }
 
+namespace {
+
+bool digest_identifier_char(char c) {
+	return isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$';
+}
+
+/**
+ * @brief Checks if the keyword @p word (upper case) starts at @p p, case-insensitively,
+ *   and is not followed by an identifier character.
+ */
+bool digest_word_at(const char* p, const char* word, size_t n) {
+	return strncasecmp(p, word, n) == 0 && digest_identifier_char(p[n]) == false;
+}
+
+/**
+ * @brief Marks a register as set by @p owner_id, when the statement surely set it.
+ */
+void register_set_by(uint64_t& owner, uint64_t owner_id) {
+	owner = owner_id;
+}
+
+/**
+ * @brief Marks a register that the statement of @p owner_id may or may not have set:
+ *   unless the session already owned it, the value may belong to another session.
+ */
+void register_maybe_set_by(uint64_t& owner, uint64_t owner_id) {
+	if (owner != owner_id) owner = MYSQL_REGISTER_OWNER_UNKNOWN;
+}
+
+} // namespace
+
+namespace {
+
+/**
+ * @brief Checks if the function name @p name (upper case, @p n bytes) ends at @p e, in
+ *   @p digest_text, as a whole name: not preceded by an identifier character, '.' or '@'.
+ */
+bool digest_name_ends_at(const char* digest_text, const char* e, const char* name, size_t n) {
+	if ((size_t)(e - digest_text) < n) return false;
+	const char* s = e - n;
+	if (strncasecmp(s, name, n) != 0) return false;
+	return s == digest_text || (digest_identifier_char(s[-1]) == false && s[-1] != '.' && s[-1] != '@');
+}
+
+} // namespace
+
+mysql_statement_registers mysql_digest_registers(const char* digest_text) {
+	mysql_statement_registers r;
+	if (digest_text == NULL) return r;
+	r.known = true;
+	const size_t len = strlen(digest_text);
+	const char* const end = digest_text + len;
+	// @@IDENTITY, @@LAST_INSERT_ID, with an optional SESSION. or LOCAL. scope. memchr()
+	// skips the text that cannot contain them: most digests have no '@'.
+	for (const char* p = static_cast<const char*>(memchr(digest_text, '@', len)); p != NULL;
+		p = static_cast<const char*>(memchr(p + 1, '@', end - (p + 1)))) {
+		if (p + 1 >= end || p[1] != '@') continue;
+		const char* q = p + 2;
+		if (strncasecmp(q, "SESSION.", 8) == 0) q += 8;
+		else if (strncasecmp(q, "LOCAL.", 6) == 0) q += 6;
+		if (digest_word_at(q, "IDENTITY", 8) || digest_word_at(q, "LAST_INSERT_ID", 14)) {
+			r.reads |= MYSQL_REGISTER_LAST_INSERT_ID;
+		}
+		p++;
+	}
+	// LAST_INSERT_ID(...), FOUND_ROWS(...), ROW_COUNT(...): only the names right before a
+	// '(' are compared, and only when their last letter matches.
+	for (const char* p = static_cast<const char*>(memchr(digest_text, '(', len)); p != NULL;
+		p = static_cast<const char*>(memchr(p + 1, '(', end - (p + 1)))) {
+		const char* e = p;
+		while (e > digest_text && e[-1] == ' ') e--;
+		if (e == digest_text) continue;
+		const char last = e[-1] | 0x20;
+		if (last == 'd' && digest_name_ends_at(digest_text, e, "LAST_INSERT_ID", 14)) {
+			r.reads |= MYSQL_REGISTER_LAST_INSERT_ID;
+			const char* q = p + 1;
+			while (*q == ' ') q++;
+			if (*q != ')' && *q != '\0') r.sets_last_insert_id = true; // LAST_INSERT_ID(expr)
+		} else if (last == 's' && digest_name_ends_at(digest_text, e, "FOUND_ROWS", 10)) {
+			r.reads |= MYSQL_REGISTER_FOUND_ROWS;
+		} else if (last == 't' && digest_name_ends_at(digest_text, e, "ROW_COUNT", 9)) {
+			r.reads |= MYSQL_REGISTER_ROW_COUNT;
+		}
+	}
+	return r;
+}
+
+void MySQL_Connection::update_register_owners(const mysql_statement_registers& statement, uint64_t owner_id, bool failed) {
+	if (owner_id == 0 || owner_id == MYSQL_REGISTER_OWNER_UNKNOWN) return;
+	// The server sets ROW_COUNT() for every statement, also for one that fails.
+	register_set_by(row_count_owner, owner_id);
+	// LAST_INSERT_ID() changes only with a generated AUTO_INCREMENT value or
+	// LAST_INSERT_ID(expr). The OK packet of an INSERT also reports an explicit value
+	// for the AUTO_INCREMENT column, which leaves LAST_INSERT_ID() unchanged: such a
+	// statement owns the value only if no other session did. A stored procedure may set
+	// it without reporting it; after an error the value is undefined.
+	const bool ok_with_insert_id = failed == false && mysql && mysql->field_count == 0 &&
+		mysql->affected_rows != (my_ulonglong)~0 && mysql->insert_id != 0;
+	if (failed || statement.known == false || statement.call) {
+		register_maybe_set_by(last_insert_id_owner, owner_id);
+	} else if (statement.sets_last_insert_id) {
+		register_set_by(last_insert_id_owner, owner_id);
+	} else if (ok_with_insert_id) {
+		if (last_insert_id_owner == 0) {
+			register_set_by(last_insert_id_owner, owner_id);
+		} else {
+			register_maybe_set_by(last_insert_id_owner, owner_id);
+		}
+	}
+	// FOUND_ROWS() is set by a SELECT that succeeds. Many other statements set it too
+	// (TABLE, VALUES, SHOW, DESCRIBE, EXPLAIN, HANDLER, HELP, CALL, ...): any other
+	// statement may have set it.
+	if (statement.select && failed == false) {
+		register_set_by(found_rows_owner, owner_id);
+	} else {
+		register_maybe_set_by(found_rows_owner, owner_id);
+	}
+}
+
+bool MySQL_Connection::has_foreign_registers(int registers, uint64_t owner_id) const {
+	const auto foreign = [owner_id](uint64_t owner) {
+		return owner != 0 && owner != owner_id;
+	};
+	return ((registers & MYSQL_REGISTER_LAST_INSERT_ID) && foreign(last_insert_id_owner)) ||
+		((registers & MYSQL_REGISTER_FOUND_ROWS) && foreign(found_rows_owner)) ||
+		((registers & MYSQL_REGISTER_ROW_COUNT) && foreign(row_count_owner));
+}
+
 void MySQL_Connection::ProcessQueryAndSetStatusFlags(
 	char *query_digest_text, bool user_variable_usage_is_safe) {
 	if (query_digest_text==NULL) return;
@@ -3623,6 +3754,11 @@ void MySQL_Connection::reset() {
 		options.init_connect_sent = false;
 	}
 	auto_increment_delay_token = 0;
+	// COM_CHANGE_USER and COM_RESET_CONNECTION reset the session state of the server
+	// as a new connection has it: no client session set these values (#6807)
+	last_insert_id_owner = 0;
+	found_rows_owner = 0;
+	row_count_owner = 0;
 	if (options.ldap_user_variable) {
 		if (options.ldap_user_variable_value) {
 			free(options.ldap_user_variable_value);
