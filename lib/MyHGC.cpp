@@ -20,7 +20,8 @@ static void mysql_apply_aurora_replica_minimum(
 
 	unsigned int replicas = 0;
 	for (unsigned int i = 0; i < count; ++i) {
-		replicas += !candidates[i]->is_aws_aurora_writer();
+		const MySrvC* server = candidates[i];
+		replicas += server->weight > 0 && !server->is_aws_aurora_writer();
 	}
 	if (replicas < minimum) return;
 
