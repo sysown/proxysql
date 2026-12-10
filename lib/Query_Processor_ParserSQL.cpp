@@ -1473,7 +1473,9 @@ bool sc_may_set_keepalive(const AstNode* arg) {
     if (arg->type != NodeType::NODE_LITERAL_STRING) return true;
     std::string name;
     if (!sc_decode_string(arg->source(), name)) return true;
-    return strncasecmp(name.c_str(), "tcp_keepalives_", sizeof("tcp_keepalives_") - 1) == 0;
+    return strcasecmp(name.c_str(), "tcp_keepalives_count") == 0 ||
+        strcasecmp(name.c_str(), "tcp_keepalives_idle") == 0 ||
+        strcasecmp(name.c_str(), "tcp_keepalives_interval") == 0;
 }
 
 struct ScWalk {

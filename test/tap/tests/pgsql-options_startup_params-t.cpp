@@ -225,7 +225,8 @@ static void testKeepalives() {
 
         auto next_client = createConnection(keepalive_options, error);
         const auto next_count = getScalar(next_client.get(), first);
-        ok(!next_count.empty() && next_count == pid(next_count) + ":3,30,10",
+        const auto separator = next_count.find(':');
+        ok(separator != std::string::npos && next_count.substr(separator + 1) == "3,30,10",
             "%s: a later client with matching startup options gets its requested keepalives (%s)", mode, next_count.c_str());
         next_client.reset();
 
