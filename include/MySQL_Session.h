@@ -458,7 +458,8 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	 *
 	 * @param myconn Pointer to the MySQL connection from which to extract variable changes
 	 */
-	void handler_rc0_Process_Variables(MySQL_Connection *myconn);
+	bool handler_rc0_Process_Variables(MySQL_Connection *myconn, bool only_optimizer_switch);
+	void keep_optimizer_switch_backend(MySQL_Connection* myconn);
 	void handler_rc0_RefreshActiveTransactions(MySQL_Connection* myconn);
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_INIT_DB_replace_CLICKHOUSE(PtrSize_t& pkt);
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_QUERY___not_mysql(PtrSize_t& pkt);
@@ -489,6 +490,9 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	std::vector<MySQL_User_Variable_Replay_Batch> user_variable_replay_batches;
 	size_t user_variable_replay_batch_index { 0 };
 	bool current_query_user_variable_safe { false };
+	bool capture_optimizer_switch_after_query { false };
+	bool optimizer_switch_backend_only { false };
+	bool optimizer_switch_backend_affinity { false };
 	// CHANGING_AUTOCOMMIT completes a locally tracked mixed SET after its implicit commit.
 	bool committing_tracked_set { false };
 	struct PendingTrackedSet {

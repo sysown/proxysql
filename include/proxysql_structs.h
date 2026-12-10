@@ -351,6 +351,7 @@ enum session_status {
 	SETTING_USER_VARIABLE_CONTEXT,
 	// A buffered extended-query unit sent in one write. Append-only, as above.
 	PROCESSING_EXTQ_BATCH,
+	SETTING_OPTIMIZER_SWITCH_TRACKING,
 	session_status___NONE // special marker
 };
 

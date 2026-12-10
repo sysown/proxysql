@@ -1321,6 +1321,48 @@ static ParseResult parse_mysql_set_for_session(const std::string& query) {
     return result;
 }
 
+MysqlOptimizerSwitchSet parsersql_mysql_optimizer_switch_set(const std::string& query) {
+    const auto parsed = parse_mysql_set_for_session(query);
+    auto answer = MysqlOptimizerSwitchSet::NONE;
+    if (parsed.ast && parsed.ast->type == NodeType::NODE_SET_STMT) {
+        const auto* first = parsed.ast->first_child;
+        const bool standalone = parsed.status == ParseResult::OK && parsed.full_input &&
+            first && !first->next_sibling;
+        bool default_session_scope = true;
+        for (auto* child = first; child; child = child->next_sibling) {
+            if (child->type != NodeType::NODE_VAR_ASSIGNMENT) continue;
+            const auto* target_node = child->first_child;
+            const auto target = replay_context_target(target_node);
+            const auto* prefix = target_node ? target_node->first_child : nullptr;
+            if (!prefix || !prefix->value_ptr) continue;
+            const std::string prefix_value(prefix->value_ptr, prefix->value_len);
+            if (prefix->next_sibling) {
+                if (is_scope(prefix_value, "SESSION") || is_scope(prefix_value, "LOCAL")) {
+                    default_session_scope = true;
+                } else if (is_scope(prefix_value, "GLOBAL") || is_scope(prefix_value, "PERSIST") ||
+                           is_scope(prefix_value, "PERSIST_ONLY")) {
+                    default_session_scope = false;
+                }
+            }
+            const bool qualified = prefix_value.compare(0, 2, "@@") == 0 &&
+                prefix_value.find('.') != std::string::npos;
+            if (target.affects_session && target.name == "optimizer_switch" &&
+                (qualified || default_session_scope)) {
+                const auto* rhs = target_node->next_sibling;
+                const bool literal = rhs && (rhs->type == NodeType::NODE_LITERAL_STRING ||
+                    rhs->type == NodeType::NODE_PLACEHOLDER ||
+                    (rhs->value_ptr && rhs->value_len == 7 &&
+                     strncasecmp(rhs->value_ptr, "DEFAULT", 7) == 0));
+                answer = standalone && literal ? MysqlOptimizerSwitchSet::LITERAL :
+                    MysqlOptimizerSwitchSet::BACKEND_ONLY;
+                break;
+            }
+        }
+    }
+    tl_mysql_parser.reset();
+    return answer;
+}
+
 std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
     const std::string& query, bool session_scope_only)
 {

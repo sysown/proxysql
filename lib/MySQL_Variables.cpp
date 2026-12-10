@@ -1,5 +1,4 @@
 #include "MySQL_Variables.h"
-#include "MySQL_Optimizer_Switch.h"
 #include "proxysql.h"
 
 #include "MySQL_Session.h"
@@ -39,90 +38,6 @@ bool is_perm_track_err(int err, const char* varname) {
 }
 
 #include "proxysql_find_charset.h"
-
-namespace {
-
-// The elements of a SET optimizer_switch value, checked as MySQL checks them:
-// comma-separated 'default' and '<flag>=on|off|default', case-insensitive, with
-// no empty element (a trailing comma is accepted) and no flag or 'default' twice.
-// Flag names are not checked against a list: the flags depend on the server.
-struct optimizer_switch_value {
-	bool has_default = false;
-	std::vector<std::string> flags;
-};
-
-bool optimizer_switch_same_flag(const std::string& a, const std::string& b) {
-	const size_t len = a.find('=');
-	return len == b.find('=') && strncasecmp(a.c_str(), b.c_str(), len) == 0;
-}
-
-bool parse_optimizer_switch(const char* value, optimizer_switch_value& out) {
-	out = optimizer_switch_value {};
-	if (value == nullptr) return false;
-	const char* p = value;
-	while (*p) {
-		const char* comma = strchr(p, ',');
-		const std::string element(p, comma ? static_cast<size_t>(comma - p) : strlen(p));
-		if (element.empty()) return false;
-		if (strcasecmp(element.c_str(), "default") == 0) {
-			if (out.has_default) return false;
-			out.has_default = true;
-		} else {
-			const size_t eq = element.find('=');
-			if (eq == std::string::npos || eq == 0) return false;
-			for (size_t i = 0; i < eq; i++) {
-				const unsigned char c = element[i];
-				if (!isalnum(c) && c != '_') return false;
-			}
-			const char* flag_value = element.c_str() + eq + 1;
-			if (strcasecmp(flag_value, "on") && strcasecmp(flag_value, "off") && strcasecmp(flag_value, "default")) {
-				return false;
-			}
-			for (const auto& flag : out.flags) {
-				if (optimizer_switch_same_flag(flag, element)) return false;
-			}
-			out.flags.push_back(element);
-		}
-		if (comma == nullptr) break;
-		p = comma + 1;
-	}
-	return true;
-}
-
-} // namespace
-
-std::string mysql_optimizer_switch_assign(const char* current, const std::string& assignment) {
-	optimizer_switch_value assigned;
-	if (!parse_optimizer_switch(assignment.c_str(), assigned)) {
-		return assignment;
-	}
-	std::vector<std::string> flags;
-	optimizer_switch_value kept;
-	if (!assigned.has_default && parse_optimizer_switch(current, kept)) {
-		for (const auto& flag : kept.flags) {
-			const bool reassigned = std::any_of(assigned.flags.begin(), assigned.flags.end(),
-				[&flag](const std::string& other) { return optimizer_switch_same_flag(flag, other); });
-			if (!reassigned) flags.push_back(flag);
-		}
-	}
-	flags.insert(flags.end(), assigned.flags.begin(), assigned.flags.end());
-	if (flags.empty()) return "default";
-	std::string result;
-	for (const auto& flag : flags) {
-		if (!result.empty()) result += ',';
-		result += flag;
-	}
-	return result;
-}
-
-std::string mysql_optimizer_switch_replay_value(const char* value) {
-	if (value == nullptr) return "";
-	optimizer_switch_value parsed;
-	if (!parse_optimizer_switch(value, parsed) || parsed.has_default) {
-		return value;
-	}
-	return std::string("default,") + value;
-}
 
 verify_var MySQL_Variables::verifiers[SQL_NAME_LAST_HIGH_WM];
 update_var MySQL_Variables::updaters[SQL_NAME_LAST_HIGH_WM];
@@ -319,22 +234,11 @@ bool MySQL_Variables::client_set_value(MySQL_Session* session, int idx, const st
 		}
 	}
 
-	// A SET of optimizer_switch changes only the flags it names: the session
-	// keeps the flags it set before. See MySQL_Optimizer_Switch.h.
-	std::string optimizer_switch;
-	const std::string* tracked = &value;
-	if (idx == SQL_OPTIMIZER_SWITCH) {
-		const MySQL_Connection* client_conn = session->client_myds->myconn;
-		optimizer_switch = mysql_optimizer_switch_assign(
-			client_conn->var_hash[idx] ? client_conn->variables[idx].value : nullptr, value);
-		tracked = &optimizer_switch;
-	}
-
-	session->client_myds->myconn->var_hash[idx] = SpookyHash::Hash32(tracked->c_str(),strlen(tracked->c_str()),10);
+	session->client_myds->myconn->var_hash[idx] = SpookyHash::Hash32(value.c_str(),strlen(value.c_str()),10);
 	if (session->client_myds->myconn->variables[idx].value) {
 		free(session->client_myds->myconn->variables[idx].value);
 	}
-	session->client_myds->myconn->variables[idx].value = strdup(tracked->c_str());
+	session->client_myds->myconn->variables[idx].value = strdup(value.c_str());
 	// we now regererate dynamic_variables_idx
 	session->client_myds->myconn->reorder_dynamic_variables_idx();
 	return true;
@@ -652,12 +556,9 @@ bool update_server_variable(MySQL_Session* session, int idx, int &_rc) {
 		mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
 		ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, ci->csname, no_quote, st);
 	} else if (idx == SQL_OPTIMIZER_SWITCH) {
-		// The tracked value is sent after 'default', so that the result does not
-		// depend on the flags the connection carries. The connection records the
-		// tracked value: its hash matches the client's. See MySQL_Optimizer_Switch.h.
-		mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
-		const std::string value = mysql_optimizer_switch_replay_value(mysql_variables.server_get_value(session, idx));
-		ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, value.c_str(), no_quote, st);
+		// Record a replay only once this backend accepts the effective flag list.
+		ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name,
+			mysql_variables.client_get_value(session, idx), no_quote, st);
 	} else {
 		mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
 		ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, mysql_variables.server_get_value(session, idx), no_quote, st);
@@ -820,6 +721,10 @@ bool MySQL_Variables::stage_set_variable(
 				idx = i;
 				break;
 			}
+		}
+		if (idx == SQL_OPTIMIZER_SWITCH) {
+			// Its value is incremental and can only be committed after native execution.
+			return false;
 		}
 		if (idx == SQL_NAME_LAST_HIGH_WM) {
 			return std::find(ignore_vars.begin(), ignore_vars.end(), name) != ignore_vars.end();

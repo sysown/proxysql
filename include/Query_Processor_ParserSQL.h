@@ -125,6 +125,10 @@ enum PGSQL_QUERY_command parsersql_command_type_pgsql(const char* query, int que
 std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
     const std::string& query, bool session_scope_only = false);
 
+enum class MysqlOptimizerSwitchSet : uint8_t { NONE, LITERAL, BACKEND_ONLY };
+// Identify a standalone session assignment that can use native flag tracking.
+MysqlOptimizerSwitchSet parsersql_mysql_optimizer_switch_set(const std::string& query);
+
 /**
  * @brief Parses a PostgreSQL SET statement into variable-value pairs.
  *

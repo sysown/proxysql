@@ -232,10 +232,10 @@ void MySQL_Set_Stmt_Parser::set_query(const std::string& nq) {
 #define SESSION_P1 "(?:|SESSION +|LOCAL +|@@|@@session.|@@local.)"
 #define VAR_P1 "`?(@\\w+|\\w+)`?"
 
-// added (?:[\\w]+=(?:on|off|default)|default|,)+ for optimizer_switch
+// added (?:[\\w]+=(?:on|off)|,)+ for optimizer_switch
 #define VAR_VALUE_P1_1 "(?:\\()*(?:SELECT)*(?: )*(?:CONCAT\\()*(?:(?:(?: )*REPLACE|IFNULL|CONCAT)\\()+(?: )*(?:NULL|@OLD_SQL_MODE|@@SQL_MODE),(?:(?:'|\\w|,| |\"|\\))+(?:\\))*)(?:\\))"
 #define VAR_VALUE_P1_2 "|(?:NULL)"
-#define VAR_VALUE_P1_3 "|(?:[\\w]+=(?:on|off|default)|default|,)+"
+#define VAR_VALUE_P1_3 "|(?:[\\w]+=(?:on|off)|,)+"
 #define VAR_VALUE_P1_4 "|(?:[@\\w/\\d:\\+\\-]|,)+"
 #define VAR_VALUE_P1_5 "|(?:(?:'{1}|\"{1})(?:)(?:'{1}|\"{1}))"
 #define VAR_VALUE_P1_6 "|(?: )+"
@@ -397,12 +397,10 @@ void MySQL_Set_Stmt_Parser::generateRE_parse1v2() {
 
 	// regex for optimizer_switch
 	{
-		string v1 = "(?:on|off|default)"; // on|off|default
-		string v2 = "(?:\\w+=" + v1 + "|default)"; // "(?:\\w+=(?:on|off|default)|default)" , example: index_merge_sort_union=on
-				// 'default' resets all the flags to their default first (#6815)
-		string v3 = v2 + "(?:," + v2 + ")*"; // "(?:\\w+=(?:on|off|default)|default)(?:,(?:\\w+=(?:on|off|default)|default))*"
+		string v1 = "(?:on|off)"; // on|off
+		string v2 = "\\w+=" + v1; // "\\w+=(?:on|off)" , example: index_merge_sort_union=on
+		string v3 = v2 + "(?:," + v2 + ")*"; // "\\w+=(?:on|off)(?:,\\w+=(?:on|off))*"
 				// example index_merge=on,index_merge_union=on,index_merge_sort_union=off
-				// example default,index_merge=off
 				// note: spaces are not allowed
 		// NOTE: the whole set of flags must be quoted
 		for (auto it = quote_symbol.begin(); it != quote_symbol.end(); it++) {

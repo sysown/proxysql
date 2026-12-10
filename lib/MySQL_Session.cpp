@@ -1379,6 +1379,12 @@ MySQL_Session::MySQL_Session() {
  * @brief Resets the MySQL session to its initial state.
  */
 void MySQL_Session::reset() {
+	capture_optimizer_switch_after_query = false;
+	optimizer_switch_backend_only = false;
+	if (optimizer_switch_backend_affinity && locked_on_hostgroup >= 0) {
+		thread->status_variables.stvar[st_var_hostgroup_locked]--;
+	}
+	optimizer_switch_backend_affinity = false;
 	const bool was_healthy = healthy;
 	// Registered embedded endpoints own native statements outside proxy metadata.
 	if (session_type == PROXYSQL_SESSION_DUCKDB
@@ -3382,7 +3388,7 @@ bool MySQL_Session::handler_again___verify_multiple_variables(MySQL_Connection* 
 		auto server_hash = myconn->var_hash[i];
 		if (client_hash != server_hash) {
 			if(
-				!myconn->var_absent[i]
+				(!myconn->var_absent[i] || i == SQL_OPTIMIZER_SWITCH)
 				&&
 				mysql_variables.verify_variable(this, i)
 			) {
@@ -4021,6 +4027,8 @@ bool MySQL_Session::handler_again___status_CHANGING_CHARSET(int *_rc) {
 }
 
 bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, const char *var_name, const char *var_value, bool no_quote, bool set_transaction) {
+	const bool optimizer_switch = var_name == mysql_tracked_variables[SQL_OPTIMIZER_SWITCH].set_variable_name;
+	const bool setting_optimizer_tracking = status == SETTING_OPTIMIZER_SWITCH_TRACKING;
 	bool ret = false;
 	assert(mybe->server_myds->myconn);
 	MySQL_Data_Stream *myds=mybe->server_myds;
@@ -4102,6 +4110,14 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 		query=NULL;
 	}
 	if (rc==0) {
+		if (optimizer_switch) {
+			mysql_variables.server_set_value(this, SQL_OPTIMIZER_SWITCH, var_value);
+			myconn->var_absent[SQL_OPTIMIZER_SWITCH] = false;
+		}
+		if (setting_optimizer_tracking) {
+			myconn->options.optimizer_switch_tracking_sent = true;
+			client_myds->myconn->options.optimizer_switch_tracking_sent = true;
+		}
 		myds->revents|=POLLOUT;	// we also set again POLLOUT to send a query immediately!
 		myds->DSS = STATE_MARIADB_GENERIC;
 		st=previous_status.top();
@@ -4147,7 +4163,18 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 				return ret;
 			} else {
 				proxy_warning("Error while setting %s to \"%s\" on %s:%d hg %d :  %d, %s\n", var_name, var_value, myconn->parent->address, myconn->parent->port, current_hostgroup, myerr, mysql_error(myconn->mysql));
-				if (
+				if (setting_optimizer_tracking) {
+					// The internal tracking setup is optional. Execute the client's SET on
+					// this backend, then retain it if the native value cannot be tracked.
+					optimizer_switch_backend_only = true;
+					myconn->async_free_result();
+					myds->DSS = STATE_MARIADB_GENERIC;
+					myds->revents |= POLLOUT;
+					const auto saved = previous_status.top();
+					previous_status.pop();
+					NEXT_IMMEDIATE_NEW(saved);
+				}
+				if (!optimizer_switch && (
 					(myerr == 1064) // You have an error in your SQL syntax
 					||
 					(myerr == 1193) // variable is not found
@@ -4159,7 +4186,7 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 					(myerr == 1651) // Query cache is disabled
 					||
 					(is_perm_track_err(myerr, var_name)) // Special permitted tracking errors (~= '1193')
-				) {
+				)) {
 					int idx = SQL_NAME_LAST_HIGH_WM;
 					for (int i=0; i<SQL_NAME_LAST_HIGH_WM; i++) {
 						if (strcasecmp(mysql_tracked_variables[i].set_variable_name, var_name) == 0) {
@@ -6516,7 +6543,7 @@ __get_pkts_from_client:
 					case STATE_SLEEP:	// only this section can be executed ALSO by mirror
 						command_counters->incr(thread->curtime/1000000);
 						if (transaction_persistent_hostgroup==-1) {
-							if (mysql_thread___set_query_lock_on_hostgroup == 0) { // behavior before 2.0.6
+							if (mysql_thread___set_query_lock_on_hostgroup == 0 && !optimizer_switch_backend_affinity) {
 								current_hostgroup=default_hostgroup;
 							} else {
 								if (locked_on_hostgroup==-1) {
@@ -7427,13 +7454,14 @@ void MySQL_Session::handler_rc0_Process_GTID(MySQL_Connection *myconn) {
 	}
 }
 
-void MySQL_Session::handler_rc0_Process_Variables(MySQL_Connection *myconn) {
+bool MySQL_Session::handler_rc0_Process_Variables(MySQL_Connection *myconn, bool only_optimizer_switch) {
 	std::unordered_map<string, string> var_map;
+	bool optimizer_switch_captured = false;
 
 	if(myconn->get_variables(var_map)) {
 		std::string variable;
 		std::string value;
-		if (client_myds && client_myds->myconn &&
+		if (!only_optimizer_switch && client_myds && client_myds->myconn &&
 			client_myds->myconn->user_variables.size() != 0) {
 			for (const auto& entry : var_map) {
 				if (mysql_user_variable_is_replay_context_name(
@@ -7445,7 +7473,8 @@ void MySQL_Session::handler_rc0_Process_Variables(MySQL_Connection *myconn) {
 			}
 		}
 
-		for (int idx = 0 ; idx < SQL_NAME_LAST_HIGH_WM ; idx++) {
+		for (int idx = only_optimizer_switch ? SQL_OPTIMIZER_SWITCH : 0;
+			idx < (only_optimizer_switch ? SQL_OPTIMIZER_SWITCH + 1 : SQL_NAME_LAST_HIGH_WM); ++idx) {
 			variable = mysql_tracked_variables[idx].set_variable_name;
 
 			auto itr = var_map.find(variable);
@@ -7472,9 +7501,24 @@ void MySQL_Session::handler_rc0_Process_Variables(MySQL_Connection *myconn) {
 					client_myds->myconn->user_variable_database_charset_explicit = explicit_database_charset;
 				}
 				mysql_variables.server_set_value(this, idx, value.c_str());
+				if (idx == SQL_OPTIMIZER_SWITCH) {
+					myconn->var_absent[idx] = false;
+					optimizer_switch_captured = true;
+				}
 			}
 		}
 	}
+	return optimizer_switch_captured;
+}
+
+void MySQL_Session::keep_optimizer_switch_backend(MySQL_Connection* myconn) {
+	if (locked_on_hostgroup < 0) {
+		thread->status_variables.stvar[st_var_hostgroup_locked]++;
+		thread->status_variables.stvar[st_var_hostgroup_locked_set_cmds]++;
+	}
+	locked_on_hostgroup = current_hostgroup;
+	optimizer_switch_backend_affinity = true;
+	myconn->reusable = false;
 }
 
 void MySQL_Session::handler_KillConnectionIfNeeded() {
@@ -7921,6 +7965,21 @@ handler_again:
 				if (myconn->async_state_machine==ASYNC_IDLE) {
 					SetQueryTimeout();
 				}
+				if (capture_optimizer_switch_after_query && !optimizer_switch_backend_only &&
+					status != PROCESSING_STMT_PREPARE && !myconn->options.optimizer_switch_tracking_sent &&
+					!myconn->options.session_track_variables_sent) {
+					if (myconn->mysql->server_capabilities & CLIENT_SESSION_TRACKING) {
+						previous_status.push(status);
+						NEXT_IMMEDIATE(SETTING_OPTIMIZER_SWITCH_TRACKING);
+					}
+					optimizer_switch_backend_only = true;
+				}
+				if (optimizer_switch_backend_only && status != PROCESSING_STMT_PREPARE) {
+					// Companion settings cannot all be replayed. Keep their native state
+					// on this session's backend, including after a partial change or warning.
+					keep_optimizer_switch_backend(myconn);
+					user_variable_backend_authoritative = true;
+				}
 				int rc;
 				// declares two timespec variables begint and endt to store the start and end times of the query execution.
 				timespec begint;
@@ -7991,8 +8050,17 @@ handler_again:
 
 					handler_rc0_Process_GTID(myconn);
 
-					if (mysql_thread___session_track_variables != session_track_variables::DISABLED) {
-						handler_rc0_Process_Variables(myconn);
+					const bool optimizer_set = capture_optimizer_switch_after_query &&
+						status != PROCESSING_STMT_PREPARE;
+					const bool track_all = mysql_thread___session_track_variables != session_track_variables::DISABLED;
+					const bool optimizer_captured = (track_all || optimizer_set) &&
+						handler_rc0_Process_Variables(myconn, !track_all);
+					if (optimizer_set && !optimizer_captured) {
+						// No authoritative notification arrived. Keep the native state on
+						// this connection instead of guessing at what MySQL installed.
+						keep_optimizer_switch_backend(myconn);
+						mysql_variables.client_reset_value(this, SQL_OPTIMIZER_SWITCH);
+						mysql_variables.server_reset_value(this, SQL_OPTIMIZER_SWITCH);
 					}
 
 					// if we are locked on hostgroup, the value of autocommit is copied from the backend connection
@@ -8439,6 +8507,37 @@ bool MySQL_Session::handler_again___multiple_statuses(int *rc) {
 			break;
 		case SETTING_SESSION_TRACK_VARIABLES:
 			ret = handler_again___status_SETTING_SESSION_TRACK_VARIABLES(rc);
+			break;
+		case SETTING_OPTIMIZER_SWITCH_TRACKING:
+			if (killed || (mybe->server_myds->wait_until &&
+				thread->curtime >= mybe->server_myds->wait_until)) {
+				MySQL_Data_Stream* myds = mybe->server_myds;
+				MySQL_Connection* myconn = myds->myconn;
+				const bool close_frontend = !myconn->reusable || myconn->IsActiveTransaction() ||
+					myconn->MultiplexDisabled();
+				status = previous_status.top();
+				previous_status.pop();
+				char state[] = "70100";
+				char message[] = "Optimizer switch tracking setup interrupted";
+				client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, client_myds->pkt_sid + 1,
+					1317, state, message);
+				myds->destroy_MySQL_Connection_From_Pool(false);
+				myds->fd = 0;
+				RequestEnd(myds, 1317, message);
+				if (close_frontend) {
+					writeout();
+					client_myds->array2buffer_full();
+					client_myds->write_to_net();
+					*rc = -1;
+					return false;
+				}
+				return true;
+			}
+			ret = handler_again___status_SETTING_GENERIC_VARIABLE(rc, "session_track_system_variables",
+				"IF(@@SESSION.session_track_system_variables='*' OR "
+				"FIND_IN_SET('optimizer_switch',@@SESSION.session_track_system_variables), "
+				"@@SESSION.session_track_system_variables, CONCAT_WS(',', "
+				"NULLIF(@@SESSION.session_track_system_variables,''),'optimizer_switch'))", true);
 			break;
 		case SETTING_SESSION_TRACK_STATE:
 			ret = handler_again___status_SETTING_SESSION_TRACK_STATE(rc);
@@ -9210,6 +9309,8 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;
 	current_query_user_variable_context_change = false;
+	capture_optimizer_switch_after_query = false;
+	optimizer_switch_backend_only = false;
 
 	// The "GENAI:" / "LLM:" query-prefix escape hatches were removed in
 	// Step 4 of the GenAI plugin carve-out (decision Q2 in the design
@@ -9258,6 +9359,49 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		handler_WCD_SS_MCQ_qpo_error_msg(pkt);
 		reset_warning_hostgroup_flag_and_release_connection();
 		return true;
+	}
+
+	{
+		const bool executing = (prepare_stmt_type & ps_type_execute_stmt) != 0;
+		const char* query = executing ? CurrentQuery.stmt_info->query
+			: reinterpret_cast<const char*>(CurrentQuery.QueryPointer);
+		const size_t length = executing ? CurrentQuery.stmt_info->query_length : CurrentQuery.QueryLength;
+		const char* digest = executing ? CurrentQuery.stmt_info->digest_text : CurrentQuery.QueryParserArgs.digest_text;
+		std::string_view raw(query ? query : "", query ? length : 0);
+		const auto first = raw.find_first_not_of(" \t\r\n");
+		if (first != std::string_view::npos) raw.remove_prefix(first);
+		const bool executable_comment = raw.compare(0, 3, "/*!") == 0 ||
+			raw.compare(0, 4, "/*M!") == 0;
+		const bool raw_set_candidate = !raw.empty() &&
+			((raw.size() >= 3 && strncasecmp(raw.data(), "SET", 3) == 0) ||
+			 raw.front() == '/' || raw.front() == '-' || raw.front() == '#');
+		if (executable_comment || raw_set_candidate ||
+			(digest && strncasecmp(digest, "SET ", 4) == 0 && strcasestr(digest, "optimizer_switch"))) {
+			std::string statement(raw);
+			if (strcasestr(statement.c_str(), "optimizer_switch")) {
+				static const RE2 versioned_set(R"((?is)/\*M?!\s*(?:[0-9]{5,6})?\s*(SET\b.*?)\*/)");
+				std::string body;
+				const size_t comment_end = executable_comment ? statement.find("*/") : std::string::npos;
+				const bool wrapped_set = RE2::PartialMatch(statement, versioned_set, &body);
+				const bool simple_wrapper = wrapped_set && executable_comment && comment_end != std::string::npos &&
+					statement.find_first_not_of(" \t\r\n;", comment_end + 2) == std::string::npos;
+				auto form = parsersql_mysql_optimizer_switch_set(wrapped_set ? body : statement);
+				if (!simple_wrapper &&
+					(wrapped_set || statement.find("/*!") != std::string::npos ||
+					 statement.find("/*M!") != std::string::npos)) {
+					// The native server can execute parts that ParserSQL sees as comments.
+					// Keep the backend if their combined effects cannot be proven.
+					form = MysqlOptimizerSwitchSet::BACKEND_ONLY;
+				}
+				if (form != MysqlOptimizerSwitchSet::NONE) {
+					capture_optimizer_switch_after_query = prepare_stmt_type != ps_type_prepare_stmt;
+					optimizer_switch_backend_only = capture_optimizer_switch_after_query &&
+						form == MysqlOptimizerSwitchSet::BACKEND_ONLY;
+					reset_warning_hostgroup_flag_and_release_connection();
+					goto __exit_set_destination_hostgroup;
+				}
+			}
+		}
 	}
 
 	if (prepare_stmt_type & ps_type_execute_stmt) {	// for prepared statement execute we exit here
@@ -10610,7 +10754,7 @@ __exit_set_destination_hostgroup:
 	}
 	route_unusable_tracked_gtid_to_writer();
 
-	if (mysql_thread___set_query_lock_on_hostgroup == 1) { // algorithm introduced in 2.0.6
+	if (mysql_thread___set_query_lock_on_hostgroup == 1 || optimizer_switch_backend_affinity) {
 		if (locked_on_hostgroup >= 0) {
 			if (current_hostgroup != locked_on_hostgroup) {
 				client_myds->DSS=STATE_QUERY_SENT_NET;
@@ -11618,6 +11762,8 @@ void MySQL_Session::LogQuery(MySQL_Data_Stream *myds, const unsigned int myerrno
 }
 
 void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrno, const char * errmsg) {
+	capture_optimizer_switch_after_query = false;
+	optimizer_switch_backend_only = false;
 #ifndef PROXYSQL31
 	pending_user_variable_set.reset();
 #endif
