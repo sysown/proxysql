@@ -1207,6 +1207,7 @@ struct SqlCase {
 	std::string label, kind;
 	std::string setup;                 // {T} substituted
 	std::vector<std::string> queries;  // {T} substituted
+	std::string native_exempt {};      // if !empty => why the native leg uses no backend connection
 };
 
 static std::vector<SqlCase> build_sql_cases() {
@@ -1234,7 +1235,8 @@ static std::vector<SqlCase> build_sql_cases() {
 		{"EXECUTE no_such_prepared"}});
 	// P7: deallocate of unknown name -> error
 	v.push_back({"P7: DEALLOCATE no_such_prepared (error path)", "PREPARE_SQL", "",
-		{"DEALLOCATE no_such_prepared"}});
+		{"DEALLOCATE no_such_prepared"},
+		"ProxySQL answers a DEALLOCATE of an unknown name itself when no backend is attached"});
 	// P8: prepare in a transaction
 	v.push_back({"P8: BEGIN; PREPARE; EXECUTE; COMMIT", "PREPARE_SQL", "",
 		{"BEGIN", "PREPARE p AS SELECT $1::int + $1", "EXECUTE p(5)", "DEALLOCATE p", "COMMIT"}});
@@ -1265,6 +1267,7 @@ static OpRecord run_sql_case(PGconn* admin, const SqlCase& tc) {
 		return p;
 	});
 	OpRecord r = diff_record(tc.label, tc.kind, d);
+	r.native_exempt = tc.native_exempt;
 	r.detail = "n_queries=" + std::to_string(tc.queries.size())
 		+ (r.detail.empty() ? "" : "; " + r.detail);
 	if (d.ran() && !r.result_match && d.libpq.error.empty() && d.native.error.empty()) {
@@ -1293,14 +1296,44 @@ struct ExtQCase {
 	bool describe_stmt;          // true => Describe statement ('S') before Bind
 	bool close_stmt;             // true => send Close('S', stmt_name) at end
 	bool close_portal;           // true => send Close('P', portal) at end
-	bool expect_error;           // true => we expect an ErrorResponse in the cycle
-	std::string expect_sqlstate; // if !empty => assert exact SQLSTATE on error
+	bool expect_error;           // true => the cycle must get an ErrorResponse; false => it must get none
+	std::string expect_sqlstate; // if !empty => the first ErrorResponse must carry exactly this SQLSTATE
+	std::string native_exempt {}; // if !empty => why the native leg uses no backend connection
 };
 
-// Run an extended-query cycle. Returns a single string that's the concatenation of every PGresult
-// returned by PQgetResult, serialized.
-static std::string run_extq_cycle(PGconn* c, const ExtQCase& tc) {
+// What one extended-query cycle produced: its serialized results, the SQLSTATE of every
+// ErrorResponse, and the libpq error if a message could not even be sent.
+struct ExtQCycleOut {
 	std::string out;
+	std::vector<std::string> sqlstates;
+	std::string send_error;
+};
+
+// Checks a cycle against the case's error expectation. Empty when it holds.
+static std::string extq_expectation_problem(const ExtQCase& tc, const ExtQCycleOut& co) {
+	if (!co.send_error.empty()) return tc.label + ": " + co.send_error;
+	if (!tc.expect_error) {
+		return co.sqlstates.empty() ? "" : tc.label + ": unexpected error, SQLSTATE " + co.sqlstates[0];
+	}
+	if (co.sqlstates.empty()) return tc.label + ": expected an error, got none";
+	if (!tc.expect_sqlstate.empty() && co.sqlstates[0] != tc.expect_sqlstate) {
+		return tc.label + ": expected SQLSTATE " + tc.expect_sqlstate + ", got " + co.sqlstates[0];
+	}
+	return "";
+}
+
+// Run an extended-query cycle. `out` is the concatenation of every PGresult returned by
+// PQgetResult, serialized. The unnamed statement is the empty name, which libpq takes as "" (a
+// NULL name is refused by libpq itself, before anything is sent).
+static ExtQCycleOut run_extq_cycle(PGconn* c, const ExtQCase& tc) {
+	ExtQCycleOut co;
+	std::string& out = co.out;
+	auto collect = [&](PGresult* r) {
+		if (PQresultStatus(r) == PGRES_FATAL_ERROR) {
+			const char* ss = PQresultErrorField(r, PG_DIAG_SQLSTATE);
+			co.sqlstates.push_back(ss ? ss : "");
+		}
+	};
 	// PQsendPrepare takes `const Oid *paramTypes`. Convert our string-form OID list ("23"=int4,
 	// "25"=text) to actual Oid values.
 	Oid paramOids[16] = {0};
@@ -1308,21 +1341,23 @@ static std::string run_extq_cycle(PGconn* c, const ExtQCase& tc) {
 		paramOids[i] = (Oid)atoi(tc.param_types[i].c_str());
 	}
 	// Parse phase: PQsendPrepare.
-	const char* stmt_name = tc.stmt_name.empty() ? NULL : tc.stmt_name.c_str();
+	const char* stmt_name = tc.stmt_name.c_str();
 	if (PQsendPrepare(c, stmt_name, tc.query.c_str(), (int)tc.param_types.size(), paramOids) == 0) {
-		out += "PQsendPrepare:fail:" + std::string(PQerrorMessage(c)) + ";";
-		return out;
+		co.send_error = "PQsendPrepare failed: " + std::string(PQerrorMessage(c));
+		return co;
 	}
 	// Drain ParseComplete.
 	PGresult* res;
 	while ((res = PQgetResult(c)) != NULL) {
 		out += "Parse:" + serialize_result(res) + ";";
+		collect(res);
 		PQclear(res);
 	}
 	// Optional Describe statement.
-	if (tc.describe_stmt && stmt_name) {
+	if (tc.describe_stmt) {
 		PGresult* dr = PQdescribePrepared(c, stmt_name);
 		out += "DescribeStmt:" + serialize_result(dr) + ";";
+		collect(dr);
 		PQclear(dr);
 	}
 	// Bind+Execute steps.
@@ -1337,24 +1372,26 @@ static std::string run_extq_cycle(PGconn* c, const ExtQCase& tc) {
 			paramFormats[i] = bs.param_formats.empty() ? 0 : bs.param_formats[i];
 		}
 		if (PQsendQueryPrepared(c, stmt_name, n_params, paramValues, paramLengths, paramFormats, bs.result_format) == 0) {
-			out += "PQsendQueryPrepared:fail:" + std::string(PQerrorMessage(c)) + ";";
-			return out;
+			co.send_error = "PQsendQueryPrepared failed: " + std::string(PQerrorMessage(c));
+			return co;
 		}
 		while ((res = PQgetResult(c)) != NULL) {
 			out += "Execute:" + serialize_result(res) + ";";
+			collect(res);
 			PQclear(res);
 		}
 	}
 	// Optional Close statement: PQclosePrepared is not in this libpq version; use the SQL
 	// DEALLOCATE path (which is itself a simple query — not strictly extended-query, but tests the
 	// same prepared-statement removal observable).
-	if (tc.close_stmt && stmt_name) {
-		std::string dealloc = "DEALLOCATE \"" + std::string(stmt_name) + "\"";
+	if (tc.close_stmt && !tc.stmt_name.empty()) {
+		std::string dealloc = "DEALLOCATE \"" + tc.stmt_name + "\"";
 		PGresult* dr = PQexec(c, dealloc.c_str());
 		out += "Deallocate:" + serialize_result(dr) + ";";
+		collect(dr);
 		PQclear(dr);
 	}
-	return out;
+	return co;
 }
 
 static std::vector<ExtQCase> build_extq_cases() {
@@ -1383,7 +1420,9 @@ static std::vector<ExtQCase> build_extq_cases() {
 		false, false, true, false, false, ""});
 	// P15: close statement
 	v.push_back({"P15: Parse 's3' + Close 's3'", "EXT_PARSE",
-		"s3", "SELECT 1", {}, {}, false, false, true, false, false, ""});
+		"s3", "SELECT 1", {}, {}, false, false, true, false, false, "",
+		"the libpq leg puts the statement in the global cache, so ProxySQL answers the native leg's "
+		"Parse and its DEALLOCATE itself"});
 	// P16: bad SQL in Parse -> error
 	v.push_back({"P16: Parse with bad SQL (error path)", "EXT_PARSE",
 		"", "NOT VALID SQL", {}, {{"", {}, {}, {}, 0}}, false, false, false, false, true, "42601"});
@@ -1392,7 +1431,9 @@ static std::vector<ExtQCase> build_extq_cases() {
 		"", "SELECT 1/0", {}, {{"", {}, {}, {}, 0}}, false, false, false, false, true, "22012"});
 	// P18: EmptyStatement (empty query string)
 	v.push_back({"P18: Parse with empty query (EmptyQueryResponse)", "EXT_PARSE",
-		"", "", {}, {}, false, false, false, false, false, ""});
+		"", "", {}, {}, false, false, false, false, false, "",
+		"Parse only: the libpq leg puts the statement in the global cache, so ProxySQL answers the "
+		"native leg's Parse itself"});
 	// (P19 used to be a dead "multiple Parse+Execute" placeholder — real coverage for that now
 	// lives in the EXT_MULTI_CYCLE case, since it needs two independent cycles on one connection,
 	// which doesn't fit the single-cycle-per-case shape of run_extq_case().)
@@ -1415,20 +1456,29 @@ static OpRecord run_extq_sequence(PGconn* admin, const std::string& label, const
                                   const std::vector<ExtQCase>& seq, bool same_connection) {
 	auto d = run_differential(admin, [&](bool) {
 		PhaseOutput p;
+		// A cycle that could not be sent, or that broke its error expectation, is a phase error:
+		// two legs failing the same way must not compare equal.
+		auto run_one = [&](PGconn* c, const ExtQCase& tc) {
+			const ExtQCycleOut co = run_extq_cycle(c, tc);
+			p.out += co.out;
+			const std::string problem = extq_expectation_problem(tc, co);
+			if (!problem.empty() && p.error.empty()) p.error = problem;
+		};
 		if (same_connection) {
 			PGConnPtr c = native_client_conn();
 			if (!conn_ok(c)) { p.error = "client connection failed: " + conn_error(c); return p; }
-			for (const auto& tc : seq) p.out += run_extq_cycle(c.get(), tc);
+			for (const auto& tc : seq) run_one(c.get(), tc);
 		} else {
 			for (const auto& tc : seq) {
 				PGConnPtr c = native_client_conn();
 				if (!conn_ok(c)) { p.error = "client connection failed: " + conn_error(c); return p; }
-				p.out += run_extq_cycle(c.get(), tc);
+				run_one(c.get(), tc);
 			}
 		}
 		return p;
 	});
 	OpRecord r = diff_record(label, kind, d);
+	if (seq.size() == 1) r.native_exempt = seq[0].native_exempt;
 	std::string det = seq.size() == 1
 		? "n_steps=" + std::to_string(seq[0].bind_steps.size())
 		: "n_cycles=" + std::to_string(seq.size()) + (same_connection ? " (same conn)" : " (per-conn)");
@@ -1503,6 +1553,10 @@ static OpRecord run_midframe_err(PGconn* admin, const std::string& label, const 
 	// ProxySQL after the error. Sent one message at a time, the bad Parse goes out
 	// Flush-terminated, and only ProxySQL's injected Sync gets a ReadyForQuery back.
 	r.result_match = r.result_match && sqlstate_ok && (conn_opts.empty() || resync_logged);
+	// The unbatched run's connection carries an untracked startup option and is not left in the
+	// free pool, so the pool check cannot see it. The injected-Sync line is logged only by the
+	// native drive, so it is the native evidence for that run.
+	if (!conn_opts.empty() && resync_logged) r.native_path_used = true;
 	std::string det = std::string("midframe error-recovery; sqlstate_ok=") + (sqlstate_ok ? "yes" : "no")
 		+ "; injected_sync_observed=" + (resync_logged ? "yes" : "no");
 	if (d.ran() && d.libpq.out != d.native.out) {
@@ -1646,16 +1700,15 @@ static OpRecord run_describe_after_ddl(PGconn* admin, bool native, const std::st
 	// construction.
 	const std::string native_problem = native ? native_pool_mode_problem(admin, BACKEND_HG) : "libpq mode";
 	rec.native_path_used = native_problem.empty();
+	if (!native) rec.native_exempt = "libpq leg by construction";
 
-	// A prepared statement outlives the schema it was prepared against, and the proxy shares one
-	// global statement per SQL text across sessions, so the second connection is asking about the
-	// statement the first one created. Three answers follow from that and are all accepted: the
-	// table's current description, the description the statement was prepared with, or the backend
-	// refusing a statement whose result type changed. Anything else -- a description belonging to
-	// neither -- is metadata from some other statement and fails.
+	// Two answers are accepted: the table's current description, or the backend refusing a
+	// statement whose result type changed (0A000). The description conn A got before the DDL is
+	// the replay this case exists to catch, so it fails, as does a description belonging to
+	// neither shape.
 	const bool d2_is_current = (d2_serial == ref_serial);
 	const bool d2_is_original = (d2_serial == d1_serial);
-	rec.result_match = d2_is_current || d2_is_original || d2_stale_plan;
+	rec.result_match = d2_is_current || d2_stale_plan;
 
 	std::stringstream det;
 	det << (native ? "native" : "libpq")
@@ -1664,7 +1717,10 @@ static OpRecord run_describe_after_ddl(PGconn* admin, bool native, const std::st
 	    << "; D2=" << (d2_is_current ? "current" : d2_is_original ? "as-prepared"
 	                  : d2_stale_plan ? "backend refused the stale plan" : "UNRELATED")
 	    << " (" << (d2_errored ? "backend error" : std::to_string(d2_nf) + " cols") << ")";
-	if (!rec.result_match) det << " -- D2='" << d2_serial << "' matches neither";
+	if (!rec.result_match) {
+		det << " -- D2='" << d2_serial << "'"
+		    << (d2_is_original ? " replays the pre-DDL description" : " matches neither shape");
+	}
 	if (native && !native_problem.empty()) det << "; native check: " << native_problem;
 	rec.detail = det.str();
 	return rec;
@@ -2652,7 +2708,7 @@ static void group_portals(PGconn* admin) {
 			detail = "admin: libpq phase setup failed";
 		}
 		cov.record({native_transport_label("PORTAL_LIBPQ_MODE_REJECTS: named Bind -> FEATURE_NOT_SUPPORTED (libpq mode)"),
-			"PORTAL_LIBPQ_MODE_REJECTS", reject_ok, false, detail});
+			"PORTAL_LIBPQ_MODE_REJECTS", reject_ok, false, detail, "libpq mode by construction"});
 	}
 
 	// ---- Case 9: unnamed flow client-visible sequence is byte-identical between native and libpq
@@ -3035,15 +3091,15 @@ static void group_transactions(PGconn* admin) {
 //  - COPY ... FROM STDIN                   -> session fast_forward (raw byte forwarding, by design)
 //  - COPY (SELECT ... FROM ...) TO STDOUT  -> session fast_forward (regex over-match; still byte-equal)
 // Both routes must produce byte-equal results vs the libpq oracle. The coverage summary reports
-// which route each case took; fast_forward cases are native_path_used=false with an explanatory
-// detail. A CopyInResponse reaching the native drive is answered with CopyFail (clean error, no
+// which route each case took; fast_forward cases are native_path_used=false, exempt from the
+// native requirement, with an explanatory detail. A CopyInResponse reaching the native drive is answered with CopyFail (clean error, no
 // hang).
 
 // Mirrors CopyCmdMatcher (include/PgSQL_Thread.h): queries matching this are intercepted by the
 // session and routed through fast_forward BEFORE the native connection drive ever sees them. That
 // is the intended design (harden + keep fast_forward): fast_forward is raw byte forwarding, already
-// zero-copy and byte-equal. Such cases are recorded as native_path_used=false so the coverage
-// summary is truthful.
+// zero-copy and byte-equal. Such cases are recorded as native_path_used=false, exempt from the
+// native requirement, so the coverage summary is truthful.
 static bool routed_via_fast_forward(const std::string& sql) {
 	static const std::regex re(R"(\bCOPY\b[^;]*?\bFROM\b[^;]*?\b(?:STDIN|STDOUT)\b)", std::regex::icase);
 	return std::regex_search(sql, re);
@@ -3157,8 +3213,10 @@ struct CopyInCase {
 	std::string setup;     // {T} substituted
 	std::string cmd;       // {T} substituted
 	std::vector<std::string> rows;
-	int expected_count;    // -1 = don't verify
+	int expected_count;    // >= 0: COPY must succeed with this many rows; -1: COPY must fail
 	std::string fail_msg;  // non-empty => use PQputCopyEnd(fail_msg) instead of success
+	std::string verify_sql {};       // if !empty ({T} substituted): its scalar must be verify_expected
+	std::string verify_expected {};
 };
 
 static std::vector<CopyOutCase> copy_out_cases() {
@@ -3215,29 +3273,35 @@ static std::vector<CopyInCase> copy_in_cases() {
 			"COPY {T} FROM STDIN WITH (FORMAT csv, HEADER true)", rows, 50, ""});
 	}
 
-	// C6: COPY FROM STDIN with quoted/escaped values
+	// C6: COPY FROM STDIN with escaped values. Text format: fields are tab-separated, a record
+	// ends at a newline, and a tab, newline or backslash inside a value is written \t, \n, \\.
+	// A double quote and a comma need no escaping in text format.
 	{
 		std::vector<std::string> rows = {
 			"1\thello\tworld",
-			"2\thas\ttab\\there",
-			"3\thas\nnewline",
-			"4\thas\"quote",
-			"5\tcomma,inside",
+			"2\ttab\\there\tx",
+			"3\tline\\nbreak\tx",
+			"4\thas\"quote\tx",
+			"5\tcomma,inside\tback\\\\slash",
 		};
-		v.push_back({"C6: COPY FROM STDIN (quoted/escaped values)", "COPY_IN",
+		v.push_back({"C6: COPY FROM STDIN (escaped values)", "COPY_IN",
 			"DROP TABLE IF EXISTS {T}; CREATE TABLE {T} (id int, name text, note text);",
-			"COPY {T} FROM STDIN", rows, 5, ""});
+			"COPY {T} FROM STDIN", rows, 5, "",
+			"SELECT string_agg(name || '|' || note, ';' ORDER BY id) FROM {T}",
+			"hello|world;tab\there|x;line\nbreak|x;has\"quote|x;comma,inside|back\\slash"});
 	}
 
-	// C7: COPY FROM STDIN with non-default NULL marker '?'
+	// C7: COPY FROM STDIN with non-default NULL marker '?': '?' loads as NULL.
 	{
 		std::vector<std::string> rows = {
-			"1\\N\\N",
-			"2\\N?",
+			"1\t?\t?",
+			"2\tx\t?",
 		};
 		v.push_back({"C7: COPY FROM STDIN (NULL marker '?')", "COPY_IN",
 			"DROP TABLE IF EXISTS {T}; CREATE TABLE {T} (id int, a text, b text);",
-			"COPY {T} FROM STDIN WITH (NULL '?')", rows, 2, ""});
+			"COPY {T} FROM STDIN WITH (NULL '?')", rows, 2, "",
+			"SELECT string_agg(id || ':' || coalesce(a, '<null>') || ',' || coalesce(b, '<null>'), ';' ORDER BY id) FROM {T}",
+			"1:<null>,<null>;2:x,<null>"});
 	}
 
 	// C8: COPY FROM STDIN (2-col out of 4, rest DEFAULT)
@@ -3326,6 +3390,7 @@ static OpRecord run_copy_out_case(PGconn* admin, const CopyOutCase& tc) {
 	}
 	if (ff) {
 		det << " [routed via session fast_forward (by design)]";
+		rec.native_exempt = "routed via session fast_forward by design";
 	} else {
 		rec.native_path_used = d.native_problem.empty();
 		if (!rec.native_path_used) det << "; native check: " << d.native_problem;
@@ -3338,6 +3403,7 @@ struct CopyInPhase {
 	std::string error;
 	CopyInResult r;
 	long long count = 0;
+	std::string verified {};  // the scalar of verify_sql
 };
 
 // The libpq phase uses table {T}, the native phase {T}_n.
@@ -3352,6 +3418,7 @@ static OpRecord run_copy_in_case(PGconn* admin, const CopyInCase& tc) {
 		PQclear(PQexec(c.get(), substitute_table(tc.setup, t).c_str()));
 		p.r = run_copy_in(c.get(), substitute_table(tc.cmd, t), tc.rows, tc.fail_msg);
 		if (tc.expected_count >= 0) p.count = pg_scalar_ll(c.get(), "SELECT count(*) FROM " + t, -1);
+		if (!tc.verify_sql.empty()) p.verified = pg_scalar(c.get(), substitute_table(tc.verify_sql, t));
 		return p;
 	}, /*check_native=*/!ff);
 
@@ -3364,19 +3431,29 @@ static OpRecord run_copy_in_case(PGconn* admin, const CopyInCase& tc) {
 		return rec;
 	}
 	if (tc.expected_count >= 0) {
-		rec.result_match = (lp.r.cmd_tag == nt.r.cmd_tag) && (lp.count == nt.count) &&
-		                   (lp.r.err_sqlstate == nt.r.err_sqlstate);
+		// Each leg on its own must have loaded exactly the expected rows: comparing the legs
+		// alone would pass when both reject the data.
+		const std::string want_tag = "COPY " + std::to_string(tc.expected_count);
+		auto loaded = [&](const CopyInPhase& x) {
+			return x.r.err_sqlstate.empty() && x.r.cmd_tag == want_tag && x.count == tc.expected_count
+				&& x.verified == tc.verify_expected;
+		};
+		rec.result_match = loaded(lp) && loaded(nt);
 	} else {
-		// For error cases, just compare SQLSTATE.
-		rec.result_match = (lp.r.err_sqlstate == nt.r.err_sqlstate);
+		// Error cases: both legs must fail, with the same SQLSTATE.
+		rec.result_match = !lp.r.err_sqlstate.empty() && (lp.r.err_sqlstate == nt.r.err_sqlstate);
 	}
 	std::stringstream det;
+	if (!tc.verify_sql.empty() && !rec.result_match) {
+		det << "verify expected '" << tc.verify_expected << "' lp='" << lp.verified << "' nt='" << nt.verified << "'; ";
+	}
 	det << "lp_count=" << lp.count << " nt_count=" << nt.count
 	    << " lp_tag='" << lp.r.cmd_tag << "' nt_tag='" << nt.r.cmd_tag << "'"
 	    << " sqlstate lp='" << lp.r.err_sqlstate << "' nt='" << nt.r.err_sqlstate << "'";
 	if (!rec.result_match) det << " (mismatch)";
 	if (ff) {
 		det << " [routed via session fast_forward (by design)]";
+		rec.native_exempt = "routed via session fast_forward by design";
 	} else {
 		rec.native_path_used = d.native_problem.empty();
 		if (!rec.native_path_used) det << "; native check: " << d.native_problem;
