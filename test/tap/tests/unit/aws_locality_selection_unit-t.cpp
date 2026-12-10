@@ -412,7 +412,7 @@ int main() {
 	GTID_Server_Data local_gtid(nullptr, local_host.data(), 0, 3306);
 	local_gtid.add_gtid_from_ok("aaaaaaaa-0000-1111-2222-aaaaaaaaaaaa:42");
 	MyHGM->gtid_map.emplace(std::string(kLocal) + ":3306", &local_gtid);
-	local->aws_aurora_current_lag_us = 5000;
+	local->set_aws_aurora_lag(5000, false);
 	char gtid_uuid[] = "aaaaaaaa000011112222aaaaaaaaaaaa";
 	MySQL_Connection* gtid_selected = worker.get_MyConn_local(
 		kHostgroup, session.session, gtid_uuid, 42, 1,
@@ -420,17 +420,17 @@ int main() {
 	ok(gtid_selected != nullptr && gtid_selected->parent == local,
 		"GTID-qualified local reuse preserves the legacy max-lag exemption");
 	if (gtid_selected != nullptr) worker.push_MyConn_local(gtid_selected);
-	local->aws_aurora_current_lag_us = 0;
+	local->set_aws_aurora_lag(0, false);
 	MyHGM->gtid_map.erase(std::string(kLocal) + ":3306");
 
-	remote->aws_aurora_current_lag_us = 5000;
+	remote->set_aws_aurora_lag(5000, false);
 	MySQL_Connection* selected = worker.get_MyConn_local(
 		kHostgroup, session.session, nullptr, 0, 1,
 		MySQLBackendAuthType::PASSWORD);
 	ok(selected != nullptr && selected->parent == local,
 		"replication-lag eligibility excludes a remote parent before locality weighting");
 	worker.push_MyConn_local(selected);
-	remote->aws_aurora_current_lag_us = 0;
+	remote->set_aws_aurora_lag(0, false);
 
 	MySQL_Connection* incompatible = make_connection(regional, 300);
 	std::string incompatible_user{"other_user"};
