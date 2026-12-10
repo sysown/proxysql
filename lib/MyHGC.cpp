@@ -281,7 +281,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 						}
 					}
 					if (has_nonzero_lag) {
-						for (j=0; j<num_candidates; j++) {
+						for (j=0; j<num_candidates; ) {
 							mysrvc = mysrvcCandidates[j];
 							if (mysrvc->aws_aurora_current_lag_us.load(std::memory_order_relaxed) == 0) {
 								sum-=mysrvc->weight;
@@ -290,6 +290,8 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 									mysrvcCandidates[j]=mysrvcCandidates[num_candidates-1];
 								}
 								num_candidates--;
+							} else {
+								j++;
 							}
 						}
 					}
