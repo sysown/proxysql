@@ -26,7 +26,7 @@
         "aurora_servers_init_state": {
             ".aws-test.com": [
                 { "SERVER_ID": "host.1.11", "SESSION_ID": "MASTER_SESSION_ID", "REPLICA_LAG_IN_MILLISECONDS": 0 },
-                { "SERVER_ID": "host.1.12", "SESSION_ID": "", "REPLICA_LAG_IN_MILLISECONDS": 0 },
+                { "SERVER_ID": "host.1.12", "SESSION_ID": "", "REPLICA_LAG_IN_MILLISECONDS": 50 },
                 { "SERVER_ID": "host.1.13", "SESSION_ID": "", "REPLICA_LAG_IN_MILLISECONDS": 4 },
                 { "SERVER_ID": "host.1.14", "SESSION_ID": "", "REPLICA_LAG_IN_MILLISECONDS": 50 }
             ]
@@ -34,7 +34,7 @@
         "aurora_servers_new_state": {
             ".aws-test.com": [
                 { "SERVER_ID": "host.1.11", "SESSION_ID": "MASTER_SESSION_ID", "REPLICA_LAG_IN_MILLISECONDS": 0 },
-                { "SERVER_ID": "host.1.12", "SESSION_ID": "", "REPLICA_LAG_IN_MILLISECONDS": 0 },
+                { "SERVER_ID": "host.1.12", "SESSION_ID": "", "REPLICA_LAG_IN_MILLISECONDS": 50 },
                 { "SERVER_ID": "host.1.13", "SESSION_ID": "", "REPLICA_LAG_IN_MILLISECONDS": 4 },
                 { "SERVER_ID": "host.1.14", "SESSION_ID": "", "REPLICA_LAG_IN_MILLISECONDS": 50 }
             ]

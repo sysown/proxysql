@@ -29,7 +29,7 @@ constexpr const char* kRoutingQuery =
 	"SELECT @@version_comment LIMIT 1 /* ;max_lag_ms=10;create_new_connection=1 */";
 constexpr const char* kSelectedReader = "host.1.13.aws-test.com";
 constexpr const char* kInitiallyHighLagReader = "host.1.14.aws-test.com";
-constexpr const char* kZeroLagReader = "host.1.12.aws-test.com";
+constexpr const char* kCaughtUpReader = "host.1.12.aws-test.com";
 constexpr const char* kWriter = "host.1.11.aws-test.com";
 
 struct MySQLCloser {
@@ -117,11 +117,12 @@ bool get_pool_queries(MYSQL* admin, const char* hostname, uint64_t& value) {
 	return true;
 }
 
-bool wait_for_reader_lags(MYSQL* admin, unsigned int lag_13, unsigned int lag_14) {
+bool wait_for_reader_lags(MYSQL* admin, unsigned int lag_12, unsigned int lag_13, unsigned int lag_14) {
 	const std::string latest_lag =
 		"COALESCE((SELECT estimated_lag_ms FROM monitor.mysql_server_aws_aurora_log WHERE server_id=";
 	return wait_for_cond(admin,
-		"SELECT " + latest_lag + "'host.1.13' ORDER BY time_start_us DESC LIMIT 1), -1)=" + std::to_string(lag_13) +
+		"SELECT " + latest_lag + "'host.1.12' ORDER BY time_start_us DESC LIMIT 1), -1)=" + std::to_string(lag_12) +
+		" AND " + latest_lag + "'host.1.13' ORDER BY time_start_us DESC LIMIT 1), -1)=" + std::to_string(lag_13) +
 		" AND " + latest_lag + "'host.1.14' ORDER BY time_start_us DESC LIMIT 1), -1)=" + std::to_string(lag_14),
 		10) == EXIT_SUCCESS;
 }
@@ -190,7 +191,7 @@ int main(int, char**) {
 		return EXIT_FAILURE;
 	}
 
-	plan(14);
+	plan(16);
 	const std::string payload = std::string(tests_root_env) + "/aurora_traffic_payloads/query_routing.json";
 	const bool simulator_ok = run_simulator_payload(simulator_env, payload);
 	ok(simulator_ok, "Aurora monitor state is configured by cluster simulator");
@@ -200,12 +201,12 @@ int main(int, char**) {
 		BAIL_OUT("Could not connect to ProxySQL Admin");
 	}
 
-	const bool initial_lags = simulator_ok && wait_for_reader_lags(admin.get(), 4, 50);
+	const bool initial_lags = simulator_ok && wait_for_reader_lags(admin.get(), 50, 4, 50);
 	ok(initial_lags, "Aurora monitor observes the initial replica lags");
 
 	AuroraVariableRestore restore_variable { admin.get() };
 	const bool variable_ok = initial_lags && restore_variable.set_one_replica_minimum();
-	ok(variable_ok, "Aurora selection requires one replica before retaining the writer");
+	ok(variable_ok, "Aurora selection excludes the writer when a replica is eligible");
 
 	uint64_t skipped_before = 0;
 	const bool before_ok = variable_ok && get_stat(admin.get(), skipped_before);
@@ -216,13 +217,13 @@ int main(int, char**) {
 		get_pool_queries(admin.get(), kSelectedReader, selected_reader_before);
 	ok(selected_reader_before_ok, "Read nonzero-lag reader query count before frontend traffic");
 
-	uint64_t zero_lag_before = 0;
-	const bool zero_lag_before_ok = selected_reader_before_ok &&
-		get_pool_queries(admin.get(), kZeroLagReader, zero_lag_before);
-	ok(zero_lag_before_ok, "Read zero-lag reader query count before frontend traffic");
+	uint64_t caught_up_initial_before = 0;
+	const bool caught_up_initial_before_ok = selected_reader_before_ok &&
+		get_pool_queries(admin.get(), kCaughtUpReader, caught_up_initial_before);
+	ok(caught_up_initial_before_ok, "Read initially lagging reader query count before frontend traffic");
 
 	uint64_t writer_before = 0;
-	const bool writer_before_ok = zero_lag_before_ok && get_pool_queries(admin.get(), kWriter, writer_before);
+	const bool writer_before_ok = caught_up_initial_before_ok && get_pool_queries(admin.get(), kWriter, writer_before);
 	ok(writer_before_ok, "Read writer query count before frontend traffic");
 
 	char aurora_username[] = "aurora1";
@@ -233,19 +234,19 @@ int main(int, char**) {
 	ok(query_ok, "Normal frontend query with max_lag_ms succeeds");
 
 	uint64_t selected_reader_after = 0;
-	uint64_t zero_lag_after = 0;
+	uint64_t caught_up_initial_after = 0;
 	uint64_t writer_after = 0;
 	const bool selected_low_lag_replica = query_ok &&
 		get_pool_queries(admin.get(), kSelectedReader, selected_reader_after) &&
-		get_pool_queries(admin.get(), kZeroLagReader, zero_lag_after) &&
+		get_pool_queries(admin.get(), kCaughtUpReader, caught_up_initial_after) &&
 		get_pool_queries(admin.get(), kWriter, writer_after) &&
 		selected_reader_after > selected_reader_before &&
-		zero_lag_after == zero_lag_before && writer_after == writer_before;
+		caught_up_initial_after == caught_up_initial_before && writer_after == writer_before;
 	ok(selected_low_lag_replica,
-		"Frontend traffic reaches nonzero-lag reader %s after excluding zero-lag %s and writer %s (%llu->%llu, %llu->%llu, %llu->%llu)",
-		kSelectedReader, kZeroLagReader, kWriter,
+		"Frontend traffic reaches eligible reader %s after excluding lagging %s and writer %s (%llu->%llu, %llu->%llu, %llu->%llu)",
+		kSelectedReader, kCaughtUpReader, kWriter,
 		static_cast<unsigned long long>(selected_reader_before), static_cast<unsigned long long>(selected_reader_after),
-		static_cast<unsigned long long>(zero_lag_before), static_cast<unsigned long long>(zero_lag_after),
+		static_cast<unsigned long long>(caught_up_initial_before), static_cast<unsigned long long>(caught_up_initial_after),
 		static_cast<unsigned long long>(writer_before), static_cast<unsigned long long>(writer_after));
 
 	uint64_t skipped_after = 0;
@@ -267,7 +268,7 @@ int main(int, char**) {
 	if (sqlite && !lags_updated) {
 		diag("Could not change simulator replica lags: %s", mysql_error(sqlite.get()));
 	}
-	const bool swapped_lags = lags_updated && wait_for_reader_lags(admin.get(), 50, 4);
+	const bool swapped_lags = lags_updated && wait_for_reader_lags(admin.get(), 50, 50, 4);
 	ok(swapped_lags, "Aurora monitor observes one reader slowing down and the other catching up");
 
 	std::string online_reader_count;
@@ -297,6 +298,27 @@ int main(int, char**) {
 		get_stat(admin.get(), skipped_after_swap) && skipped_after_swap > skipped_after;
 	ok(newly_lagging_reader_skipped, "Reader that crossed above the query cap was skipped (%llu -> %llu)",
 		static_cast<unsigned long long>(skipped_after), static_cast<unsigned long long>(skipped_after_swap));
+
+	// Leave one replica below the cap with an estimate of zero. The writer also reports zero.
+	const bool caught_up = newly_lagging_reader_skipped && mysql_query(sqlite.get(),
+		"UPDATE REPLICA_HOST_STATUS SET REPLICA_LAG_IN_MILLISECONDS = "
+		"CASE SERVER_ID WHEN 'host.1.12' THEN 0 ELSE 50 END "
+		"WHERE DOMAIN_NAME='.aws-test.com' AND SERVER_ID IN ('host.1.12', 'host.1.14')") == 0 &&
+		wait_for_reader_lags(admin.get(), 0, 50, 50);
+	ok(caught_up, "Aurora monitor observes the caught-up reader at zero lag");
+
+	uint64_t caught_up_before = 0;
+	uint64_t caught_up_after = 0;
+	uint64_t writer_final_before = 0;
+	uint64_t writer_final_after = 0;
+	const bool routed_to_caught_up_reader = caught_up &&
+		get_pool_queries(admin.get(), kCaughtUpReader, caught_up_before) &&
+		get_pool_queries(admin.get(), kWriter, writer_final_before) &&
+		scalar_query(proxy.get(), kRoutingQuery, query_value) &&
+		get_pool_queries(admin.get(), kCaughtUpReader, caught_up_after) &&
+		get_pool_queries(admin.get(), kWriter, writer_final_after) &&
+		caught_up_after > caught_up_before && writer_final_after == writer_final_before;
+	ok(routed_to_caught_up_reader, "A zero-lag reader is eligible and the writer is excluded");
 
 	const bool restored = restore_variable.restore();
 	if (!restored) {

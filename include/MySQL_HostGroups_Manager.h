@@ -219,12 +219,16 @@ private:
 	// Worker-local pools read this measurement without the hostgroup manager lock.
 	// The value does not publish any other server state.
 	std::atomic<uint64_t> aws_aurora_current_lag_us { 0 };
+	// The hostgroup manager lock protects the monitor role and global selection.
+	bool aws_aurora_writer = false;
 
 public:
 	uint64_t get_aws_aurora_lag_us() const {
 		return aws_aurora_current_lag_us.load(std::memory_order_relaxed); // NOSONAR(cpp:S8417): independent measurement.
 	}
-	void set_aws_aurora_lag_us(uint64_t lag_us) {
+	bool is_aws_aurora_writer() const { return aws_aurora_writer; }
+	void set_aws_aurora_lag(uint64_t lag_us, bool is_writer) {
+		aws_aurora_writer = is_writer;
 		aws_aurora_current_lag_us.store(lag_us, std::memory_order_relaxed); // NOSONAR(cpp:S8417): independent measurement.
 	}
 	unsigned int max_replication_lag;

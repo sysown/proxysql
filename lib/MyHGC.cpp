@@ -268,31 +268,22 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 				}
 			}
 		}
-		if (max_lag_ms > 0) { // we are using AWS Aurora, as this logic is implemented only here
-			unsigned int min_num_replicas = sess->thread->variables.aurora_max_lag_ms_only_read_from_replicas;
-			if (min_num_replicas) {
-				if (num_candidates >= min_num_replicas) { // there are at least N replicas
-					// we try to remove the writer
-					bool has_nonzero_lag = false;
-					for (j=0; j<num_candidates; j++) {
-						if (mysrvcCandidates[j]->get_aws_aurora_lag_us() != 0) {
-							has_nonzero_lag = true;
-							break;
-						}
-					}
-					if (has_nonzero_lag) {
-						for (j=0; j<num_candidates; ) {
-							mysrvc = mysrvcCandidates[j];
-							if (mysrvc->get_aws_aurora_lag_us() == 0) {
-								sum-=mysrvc->weight;
-								TotalUsedConn-=mysrvc->ConnectionsUsed->conns_length();
-								if (j < num_candidates-1) {
-									mysrvcCandidates[j]=mysrvcCandidates[num_candidates-1];
-								}
-								num_candidates--;
-							} else {
-								j++;
-							}
+		if (max_lag_ms > 0) { // AWS Aurora lag hint
+			const unsigned int min_num_replicas = sess->thread->variables.aurora_max_lag_ms_only_read_from_replicas;
+			unsigned int num_replicas = 0;
+			if (min_num_replicas && num_candidates >= min_num_replicas) {
+				for (j = 0; j < num_candidates; ++j) {
+					num_replicas += !mysrvcCandidates[j]->is_aws_aurora_writer();
+				}
+				if (num_replicas >= min_num_replicas) {
+					for (j = 0; j < num_candidates; ) {
+						mysrvc = mysrvcCandidates[j];
+						if (mysrvc->is_aws_aurora_writer()) {
+							sum -= mysrvc->weight;
+							TotalUsedConn -= mysrvc->ConnectionsUsed->conns_length();
+							mysrvcCandidates[j] = mysrvcCandidates[--num_candidates];
+						} else {
+							++j;
 						}
 					}
 				}

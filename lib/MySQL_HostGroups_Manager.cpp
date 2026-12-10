@@ -7700,10 +7700,11 @@ void MySQL_HostGroups_Manager::update_aws_aurora_lag(
 	for (const auto* host_status : host_statuses) {
 		const std::string address = host_status->server_id + domain_name;
 		const uint64_t lag_us = static_cast<uint64_t>(host_status->estimated_lag_ms) * 1000;
+		const bool is_writer = strcmp(host_status->session_id, "MASTER_SESSION_ID") == 0;
 		for (unsigned int hostgroup : { writer_hg, reader_hg }) {
 			MySrvC* server = find_server_in_hg(hostgroup, address, port);
 			if (server) {
-				server->set_aws_aurora_lag_us(lag_us);
+				server->set_aws_aurora_lag(lag_us, is_writer);
 			}
 		}
 	}
@@ -7747,7 +7748,7 @@ bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int 
 			MySrvC *mysrvc=(MySrvC *)myhgc->mysrvs->servers->index(j);
 			if (strcmp(mysrvc->address,address)==0 && mysrvc->port==port) {
 				// we found the server
-				mysrvc->set_aws_aurora_lag_us(static_cast<uint64_t>(current_replication_lag_ms) * 1000);
+				mysrvc->set_aws_aurora_lag(static_cast<uint64_t>(current_replication_lag_ms) * 1000, is_writer);
 				if (enable==false) {
 					if (mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE) {
 						if (verbose) {
