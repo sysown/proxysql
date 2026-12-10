@@ -176,7 +176,9 @@ struct AdminSQLitePolicy::Guard final : OperationGuard {
                 case SQLITE_DELETE: g.policy.command_ = Command::delete_; break;
             }
         }
-        if (action == SQLITE_READ && name && schema && strcasecmp(schema, "main") == 0) {
+        // Admin reads the statistics database through its trusted attachment.
+        if (action == SQLITE_READ && name && schema &&
+            (strcasecmp(schema, "main") == 0 || strcasecmp(schema, "stats") == 0)) {
             try {
                 std::string relation(name);
                 for (char& ch : relation)
