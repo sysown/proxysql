@@ -435,7 +435,15 @@ bool SQLite3DB::execute_statement(const char *str, char **error, int *cols, int 
 		ret=true;
 	}
 __exit_execute_statement:
-	(*proxy_sqlite3_reset)(statement);
+	// The result constructor stops on any non-row status. Reset reports the
+	// final step error, so a failed SELECT cannot appear to return partial rows.
+	rc = (*proxy_sqlite3_reset)(statement);
+	if (ret && rc != SQLITE_OK) {
+		delete *resultset;
+		*resultset = nullptr;
+		*error = strdup((*proxy_sqlite3_errmsg)(db));
+		ret = false;
+	}
 	(*proxy_sqlite3_finalize)(statement);
 	return ret;
 }
