@@ -24,6 +24,7 @@ const std::unordered_set<std::string> refresh_tables = {
  "stats_mysql_gtid_executed",
  "stats_mysql_hostgroup_connection_pool",
  "stats_mysql_passthrough_auth_cache",
+ "stats_mysql_passthrough_auth_lockouts",
  "stats_mysql_passthrough_auth_metrics",
  "stats_mysql_prepared_statements_info",
  "stats_mysql_processlist",

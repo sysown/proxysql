@@ -2422,17 +2422,27 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 				// This option is stored as an integer for compatibility with the
 				// existing variable interface, but is documented and commonly set
 				// using the same true/false spelling as boolean variables.
-				int intv;
+				long intv;
 				if (nameS == "aws_blue_green_deployment_auto_discovery" && strcasecmp(value, "true") == 0) {
 					intv = 1;
 				} else if (nameS == "aws_blue_green_deployment_auto_discovery" && strcasecmp(value, "false") == 0) {
 					intv = 0;
+				} else if (nameS == "passthrough_auth_max_failures_per_user" ||
+					nameS == "passthrough_auth_max_failures_per_ip" ||
+					nameS == "passthrough_auth_failure_window_s") {
+					// Zero disables a limit, so accept only an explicit numeric value.
+					char *end = nullptr;
+					errno = 0;
+					intv = strtol(value, &end, 10);
+					if (end == value || *end != '\0' || errno == ERANGE) {
+						return false;
+					}
 				} else {
 					intv = atoi(value);
 				}
 				if (intv >= std::get<1>(it->second) && intv <= std::get<2>(it->second)) {
 					int * v = std::get<0>(it->second);
-					*v = intv;
+					*v = static_cast<int>(intv);
 					return true;
 				}
 				return false;
@@ -3172,9 +3182,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["passthrough_default_hg"]                    = make_tuple(&variables.passthrough_default_hg,                    0,    1024*1024, false);
 		VariablesPointers_int["passthrough_auth_cache_ttl_s"]              = make_tuple(&variables.passthrough_auth_cache_ttl_s,              0, 7*24*3600,    false);
 		VariablesPointers_int["passthrough_auth_max_inflight_probes"]      = make_tuple(&variables.passthrough_auth_max_inflight_probes,      1,      10000, false);
-		VariablesPointers_int["passthrough_auth_max_failures_per_user"]    = make_tuple(&variables.passthrough_auth_max_failures_per_user,    1,    1000000, false);
-		VariablesPointers_int["passthrough_auth_max_failures_per_ip"]      = make_tuple(&variables.passthrough_auth_max_failures_per_ip,      1,    1000000, false);
-		VariablesPointers_int["passthrough_auth_failure_window_s"]         = make_tuple(&variables.passthrough_auth_failure_window_s,         1,    7*24*3600, false);
+		VariablesPointers_int["passthrough_auth_max_failures_per_user"]    = make_tuple(&variables.passthrough_auth_max_failures_per_user,    0,    1000000, false);
+		VariablesPointers_int["passthrough_auth_max_failures_per_ip"]      = make_tuple(&variables.passthrough_auth_max_failures_per_ip,      0,    1000000, false);
+		VariablesPointers_int["passthrough_auth_failure_window_s"]         = make_tuple(&variables.passthrough_auth_failure_window_s,         0,    7*24*3600, false);
 		VariablesPointers_int["passthrough_auth_failure_map_cap"]          = make_tuple(&variables.passthrough_auth_failure_map_cap,        1000, 100000000, false);
 		// backend management
 		VariablesPointers_int["connpoll_reset_queue_length"] = make_tuple(&variables.connpoll_reset_queue_length, 0,           10000, false);

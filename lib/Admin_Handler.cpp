@@ -645,7 +645,100 @@ bool admin_handler_command_kill_mysql_connection(uint32_t session_thd_id, S* ses
 }
 
 template <typename S>
-bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_space_length, S* sess, ProxySQL_Admin *pa) {
+void clear_passthrough_auth_lockout(std::string_view query, S* sess, ProxySQL_Admin *pa) {
+	using Scope = MySQL_Passthrough_Auth_Cache::lockout_scope;
+	constexpr std::string_view whitespace = " \t\r\n\v\f";
+	const auto trim_left = [&]() {
+		const size_t pos = query.find_first_not_of(whitespace);
+		query.remove_prefix(pos == std::string_view::npos ? query.size() : pos);
+	};
+	const auto keyword = [&](std::string_view token) {
+		trim_left();
+		if (query.size() < token.size() || strncasecmp(query.data(), token.data(), token.size()) != 0 ||
+			(query.size() > token.size() && query[token.size()] != ';' &&
+				whitespace.find(query[token.size()]) == std::string_view::npos)) {
+			return false;
+		}
+		query.remove_prefix(token.size());
+		return true;
+	};
+	const auto invalid = [&]() {
+		pa->send_error_msg_to_client(sess,
+			"Expected PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT ALL or FOR USER/IP '<value>'");
+	};
+
+	if (pa->get_read_only()) {
+		pa->send_error_msg_to_client(sess, "ProxySQL admin is in read-only mode");
+		return;
+	}
+
+	// Use the original SQL so whitespace inside a quoted username is preserved.
+	if (query.find('\0') != std::string_view::npos || !keyword("PROXYSQL") ||
+		!keyword("CLEAR") || !keyword("PASSTHROUGH_AUTH_LOCKOUT")) {
+		invalid();
+		return;
+	}
+	const bool all = keyword("ALL");
+	Scope scope = Scope::USER;
+	std::string subject;
+	if (!all) {
+		if (!keyword("FOR")) {
+			invalid();
+			return;
+		}
+		if (keyword("IP")) {
+			scope = Scope::IP;
+		} else if (!keyword("USER")) {
+			invalid();
+			return;
+		}
+		trim_left();
+		if (query.empty() || query.front() != '\'') {
+			invalid();
+			return;
+		}
+		query.remove_prefix(1);
+		for (;;) {
+			const size_t quote = query.find('\'');
+			if (quote == std::string_view::npos) {
+				invalid();
+				return;
+			}
+			subject.append(query.substr(0, quote));
+			query.remove_prefix(quote + 1);
+			if (query.empty() || query.front() != '\'') break;
+			subject.push_back('\'');
+			query.remove_prefix(1);
+		}
+		if (subject.empty()) {
+			invalid();
+			return;
+		}
+	}
+
+	trim_left();
+	if (!query.empty() && query.front() == ';') {
+		query.remove_prefix(1);
+		trim_left();
+	}
+	if (!query.empty()) {
+		invalid();
+		return;
+	}
+
+	size_t count = 0;
+	if (GloMyPTAuthCache) {
+		count = all ? GloMyPTAuthCache->clear_failures()
+			: GloMyPTAuthCache->clear_failures(scope, subject);
+	}
+	proxy_info("Cleared %zu passthrough authentication failure entries (scope %s)\n",
+		count, all ? "ALL" : scope == Scope::USER ? "USER" : "IP");
+	pa->send_ok_msg_to_client(sess, nullptr, static_cast<int>(count), "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT");
+}
+
+template <typename S>
+bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_space_length, S* sess,
+	ProxySQL_Admin *pa, std::string_view query) {
 
 	static const char cmd_coredump[] = "PROXYSQL COREDUMP";
 	static const size_t cmd_coredump_len = sizeof(cmd_coredump) - 1;
@@ -1063,6 +1156,14 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 			GloPTH->flush_client_host_cache();
 		}
 		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
+		return false;
+	}
+
+	constexpr std::string_view clear_lockout = "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT";
+	if (query_no_space_length >= clear_lockout.size() &&
+		strncasecmp(query_no_space, clear_lockout.data(), clear_lockout.size()) == 0 &&
+		(query_no_space_length == clear_lockout.size() || query_no_space[clear_lockout.size()] == ' ')) {
+		clear_passthrough_auth_lockout(query, sess, pa);
 		return false;
 	}
 
@@ -4013,7 +4114,8 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		if ((query_no_space_length>8) && (!strncasecmp("PROXYSQL ", query_no_space, 8))) {
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "Received PROXYSQL command\n");
 			//pthread_mutex_lock(&admin_mutex);
-			run_query=admin_handler_command_proxysql(query_no_space, query_no_space_length, sess, pa);
+			run_query=admin_handler_command_proxysql(query_no_space, query_no_space_length, sess, pa,
+				std::string_view(query, query_length - 1));
 			//pthread_mutex_unlock(&admin_mutex);
 			goto __run_query;
 		}

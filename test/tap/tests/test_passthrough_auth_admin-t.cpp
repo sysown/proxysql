@@ -34,7 +34,6 @@
 
 #include "tap.h"
 #include "command_line.h"
-#include "utils.h"
 
 using std::pair;
 using std::string;
@@ -77,8 +76,9 @@ static const vector<pair<string, string>> EXPECTED_VAR_DEFAULTS {
  * @return @c true on success, @c false if the variable is missing or the
  *         query fails.
  */
-static bool read_var(MYSQL *admin, const string &name, string &out) {
-	const string q = "SELECT variable_value FROM global_variables WHERE variable_name='" + name + "'";
+static bool read_var(MYSQL *admin, const string &name, string &out, bool runtime = false) {
+	const string q = string("SELECT variable_value FROM ") +
+		(runtime ? "runtime_global_variables" : "global_variables") + " WHERE variable_name='" + name + "'";
 	if (mysql_query(admin, q.c_str())) {
 		diag("Query failed: %s -- %s", q.c_str(), mysql_error(admin));
 		return false;
@@ -129,13 +129,14 @@ int main() {
 	 *   1  PROXYSQL FLUSH PASSTHROUGH_AUTH_CACHE (no arg)
 	 *   3  PROXYSQL FLUSH PASSTHROUGH_AUTH_CACHE FOR USER quoted forms
 	 *   1  username_pattern accepts a valid regex
+	 *   15 lockout configuration, stats, and scoped clear checks
 	 *
 	 * Variable count tracks the registration in lib/MySQL_Thread.cpp's
 	 * variables struct AND the EXPECTED_VAR_DEFAULTS table at the top of
 	 * this file. When a passthrough variable is added/removed, update
 	 * all three sites together.
 	 */
-	plan(1 + 13 + 13 + 13 + 1 + 1 + 1 + 3 + 1);
+	plan(1 + 13 + 13 + 13 + 1 + 1 + 1 + 3 + 1 + 15);
 
 	if (cl.getEnv()) {
 		diag("CommandLine getEnv() failed");
@@ -233,6 +234,47 @@ int main() {
 		"PROXYSQL FLUSH ... FOR USER \"bob\" accepted (double quote)");
 	ok(mysql_query(admin, "PROXYSQL FLUSH PASSTHROUGH_AUTH_CACHE FOR USER `carol`") == 0,
 		"PROXYSQL FLUSH ... FOR USER `carol` accepted (backtick)");
+
+	for (const char *name : { "mysql-passthrough_auth_max_failures_per_user",
+		"mysql-passthrough_auth_max_failures_per_ip", "mysql-passthrough_auth_failure_window_s" }) {
+		string actual;
+		ok(set_var(admin, name, "1") && set_var(admin, name, "garbage") &&
+			read_var(admin, name, actual, true) && actual == "1",
+			"%s rejects invalid text at runtime without disabling the limit", name);
+		ok(set_var(admin, name, "0") && read_var(admin, name, actual, true) && actual == "0",
+			"%s accepts explicit zero at runtime", name);
+	}
+
+	const auto query_returns_one = [admin](const char *query) {
+		if (mysql_query(admin, query)) return false;
+		MYSQL_RES *res = mysql_store_result(admin);
+		if (!res) return false;
+		MYSQL_ROW row = mysql_fetch_row(res);
+		const bool success = row && row[0] && string(row[0]) == "1";
+		mysql_free_result(res);
+		return success;
+	};
+	ok(query_returns_one("SELECT COUNT(*) = 0 FROM stats.stats_mysql_passthrough_auth_lockouts"),
+		"the admin lockout table starts empty");
+	ok(query_returns_one("SELECT COUNT(*) = 2 AND SUM(metric_value) = 0 "
+		"FROM stats_mysql_passthrough_auth_metrics "
+		"WHERE metric_name IN ('active_lockouts_user', 'active_lockouts_ip')"),
+		"the active lockout gauges start at zero");
+
+	ok(mysql_query(admin, "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT FOR USER 'operator''s  app';") == 0,
+		"clear accepts a quoted username");
+	ok(mysql_query(admin, "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT FOR IP '2001:db8::1'") == 0,
+		"clear accepts a source IPv6 address");
+	ok(mysql_query(admin, "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT ALL") == 0,
+		"clear accepts explicit ALL");
+	ok(mysql_query(admin, "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT") != 0,
+		"clear requires an explicit scope");
+	ok(mysql_query(admin, "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT FOR USER 'app' invalid") != 0,
+		"clear rejects trailing tokens");
+	ok(mysql_query(admin, "PROXYSQL READONLY") == 0 &&
+		mysql_query(admin, "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT ALL") != 0,
+		"read-only admin mode rejects clear");
+	ok(mysql_query(admin, "PROXYSQL READWRITE") == 0, "admin write mode is restored");
 
 	/*
 	 * Phase 5: username_pattern accepts a non-trivial regex.

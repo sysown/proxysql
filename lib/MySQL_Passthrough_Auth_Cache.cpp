@@ -4,6 +4,7 @@
 
 #include "re2/re2.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <openssl/crypto.h>
 
@@ -35,7 +36,6 @@ MySQL_Passthrough_Auth_Cache::MySQL_Passthrough_Auth_Cache()
 	  stat_cache_invalidations(0),
 	  compiled_pattern(NULL) {
 	pthread_rwlock_init(&lock, NULL);
-	pthread_mutex_init(&failure_lock, NULL);
 	pthread_rwlock_init(&pattern_lock, NULL);
 }
 
@@ -44,11 +44,6 @@ MySQL_Passthrough_Auth_Cache::~MySQL_Passthrough_Auth_Cache() {
 	entries.clear();
 	pthread_rwlock_unlock(&lock);
 	pthread_rwlock_destroy(&lock);
-	pthread_mutex_lock(&failure_lock);
-	failures_by_user.clear();
-	failures_by_ip.clear();
-	pthread_mutex_unlock(&failure_lock);
-	pthread_mutex_destroy(&failure_lock);
 	pthread_rwlock_wrlock(&pattern_lock);
 	if (compiled_pattern) {
 		delete compiled_pattern;
@@ -202,10 +197,16 @@ int MySQL_Passthrough_Auth_Cache::inflight() const {
 }
 
 namespace {
+// The endpoints are inclusive: a failure at the cutoff still counts.
+uint64_t failure_cutoff(uint64_t now_us, uint64_t window_us) {
+	return now_us > window_us ? now_us - window_us : 0;
+}
+
 // Drop timestamps older than the window from a deque; return how many
 // remain. Caller holds failure_lock.
 size_t prune_and_count(std::deque<uint64_t>& dq, uint64_t now_us, uint64_t window_us) {
-	while (!dq.empty() && dq.front() + window_us < now_us) {
+	const uint64_t cutoff = failure_cutoff(now_us, window_us);
+	while (!dq.empty() && dq.front() < cutoff) {
 		dq.pop_front();
 	}
 	return dq.size();
@@ -318,15 +319,36 @@ void evict_oldest(
 		m.erase(oldest);
 	}
 }
+
+// Inspect live failures without pruning them. Reading stats must have no
+// effect on later probes, including after a change to the window length.
+template <typename Visitor>
+void for_each_active_lockout(
+	const std::unordered_map<std::string, std::deque<uint64_t>>& failures,
+	int max_failures, uint64_t now_us, uint64_t window_us, Visitor visit
+) {
+	if (max_failures <= 0 || window_us == 0) return;
+	const uint64_t cutoff = failure_cutoff(now_us, window_us);
+	for (const auto& [subject, timestamps] : failures) {
+		const auto first_live = std::lower_bound(timestamps.begin(), timestamps.end(), cutoff);
+		const size_t count = timestamps.end() - first_live;
+		if (count < static_cast<size_t>(max_failures)) continue;
+
+		// Expiring the oldest failure is only enough to unlock the key
+		// when there are exactly max_failures live failures.
+		const uint64_t last_lockout_us = timestamps[timestamps.size() - max_failures] + window_us;
+		visit(subject, count, last_lockout_us - now_us + 1);
+	}
+}
 } // anonymous namespace
 
 bool MySQL_Passthrough_Auth_Cache::would_lockout_user(
 	const std::string& username, int max_failures, uint32_t window_s
 ) const {
 	if (max_failures <= 0 || window_s == 0 || username.empty()) return false;
+	const std::lock_guard<std::mutex> guard(failure_lock);
 	const uint64_t now_us = monotonic_time();
 	const uint64_t window_us = static_cast<uint64_t>(window_s) * 1000000ULL;
-	pthread_mutex_lock(&failure_lock);
 	auto it = failures_by_user.find(username);
 	bool lockout = false;
 	if (it != failures_by_user.end()) {
@@ -336,7 +358,6 @@ bool MySQL_Passthrough_Auth_Cache::would_lockout_user(
 		 * unconditional map growth from churn (spec §7.2 / B8 follow-up). */
 		erase_if_empty(failures_by_user, it);
 	}
-	pthread_mutex_unlock(&failure_lock);
 	return lockout;
 }
 
@@ -344,9 +365,9 @@ bool MySQL_Passthrough_Auth_Cache::would_lockout_ip(
 	const std::string& ip, int max_failures, uint32_t window_s
 ) const {
 	if (max_failures <= 0 || window_s == 0 || ip.empty()) return false;
+	const std::lock_guard<std::mutex> guard(failure_lock);
 	const uint64_t now_us = monotonic_time();
 	const uint64_t window_us = static_cast<uint64_t>(window_s) * 1000000ULL;
-	pthread_mutex_lock(&failure_lock);
 	auto it = failures_by_ip.find(ip);
 	bool lockout = false;
 	if (it != failures_by_ip.end()) {
@@ -354,18 +375,25 @@ bool MySQL_Passthrough_Auth_Cache::would_lockout_ip(
 			>= static_cast<size_t>(max_failures);
 		erase_if_empty(failures_by_ip, it);
 	}
-	pthread_mutex_unlock(&failure_lock);
 	return lockout;
 }
 
 void MySQL_Passthrough_Auth_Cache::record_failure(
-	const std::string& username, const std::string& ip, int max_keys
+	const std::string& username, const std::string& ip, int max_keys,
+	failure_policy policy
 ) {
-	const uint64_t now_us = monotonic_time();
+	if (policy.window_s == 0) return;
+	const bool record_user = policy.max_user > 0 && !username.empty();
+	const bool record_ip = policy.max_ip > 0 && !ip.empty();
+	if (!record_user && !record_ip) return;
+
 	const size_t cap =
 		max_keys > 0 ? static_cast<size_t>(max_keys) : SIZE_MAX;
-	pthread_mutex_lock(&failure_lock);
-	if (!username.empty()) {
+	const std::lock_guard<std::mutex> guard(failure_lock);
+	// Take the timestamp under the lock so concurrent probe completions
+	// append in chronological order.
+	const uint64_t now_us = monotonic_time();
+	if (record_user) {
 		failures_by_user[username].push_back(now_us);
 		/* Defense-in-depth: if attacker is churning usernames faster than
 		 * the window expires, evict the oldest entry to keep memory
@@ -376,13 +404,43 @@ void MySQL_Passthrough_Auth_Cache::record_failure(
 			evict_oldest(failures_by_user);
 		}
 	}
-	if (!ip.empty()) {
+	if (record_ip) {
 		failures_by_ip[ip].push_back(now_us);
 		if (failures_by_ip.size() > cap) {
 			evict_oldest(failures_by_ip);
 		}
 	}
-	pthread_mutex_unlock(&failure_lock);
+}
+
+std::vector<MySQL_Passthrough_Auth_Cache::lockout_entry>
+MySQL_Passthrough_Auth_Cache::lockouts_snapshot(failure_policy policy) const {
+	std::vector<lockout_entry> out;
+	const std::lock_guard<std::mutex> guard(failure_lock);
+	const uint64_t now_us = monotonic_time();
+	const uint64_t window_us = static_cast<uint64_t>(policy.window_s) * 1000000ULL;
+	for_each_active_lockout(failures_by_user, policy.max_user, now_us, window_us,
+		[&](const std::string& subject, size_t count, uint64_t remaining_us) {
+			out.push_back({ lockout_scope::USER, subject, count, remaining_us });
+		});
+	for_each_active_lockout(failures_by_ip, policy.max_ip, now_us, window_us,
+		[&](const std::string& subject, size_t count, uint64_t remaining_us) {
+			out.push_back({ lockout_scope::IP, subject, count, remaining_us });
+		});
+	return out;
+}
+
+size_t MySQL_Passthrough_Auth_Cache::clear_failures(lockout_scope scope, const std::string& subject) {
+	const std::lock_guard<std::mutex> guard(failure_lock);
+	auto& failures = scope == lockout_scope::USER ? failures_by_user : failures_by_ip;
+	return failures.erase(subject);
+}
+
+size_t MySQL_Passthrough_Auth_Cache::clear_failures() {
+	const std::lock_guard<std::mutex> guard(failure_lock);
+	const size_t count = failures_by_user.size() + failures_by_ip.size();
+	failures_by_user.clear();
+	failures_by_ip.clear();
+	return count;
 }
 
 bool MySQL_Passthrough_Auth_Cache::username_allowed(
@@ -487,7 +545,7 @@ void MySQL_Passthrough_Auth_Cache::bump_cache_invalidations() {
 }
 
 std::vector<MySQL_Passthrough_Auth_Cache::metric_kv>
-MySQL_Passthrough_Auth_Cache::metrics_snapshot() const {
+MySQL_Passthrough_Auth_Cache::metrics_snapshot(failure_policy policy) const {
 	/**
 	 * @brief Order matters here: this is the order @c
 	 * stats_mysql_passthrough_auth_metrics returns to admin clients.
@@ -497,7 +555,7 @@ MySQL_Passthrough_Auth_Cache::metrics_snapshot() const {
 	 * with the increments.
 	 */
 	std::vector<metric_kv> out;
-	out.reserve(11);
+	out.reserve(13);
 	out.push_back({ "probes_attempted",          stat_probes_attempted.load(std::memory_order_relaxed) });
 	out.push_back({ "probes_ok",                 stat_probes_ok.load(std::memory_order_relaxed) });
 	out.push_back({ "probes_failed_credentials", stat_probes_failed_credentials.load(std::memory_order_relaxed) });
@@ -511,6 +569,19 @@ MySQL_Passthrough_Auth_Cache::metrics_snapshot() const {
 	 * lives in one place. */
 	out.push_back({ "inflight_probes",           static_cast<uint64_t>(inflight()) });
 	out.push_back({ "cache_entries",             static_cast<uint64_t>(size()) });
+	uint64_t active_user = 0;
+	uint64_t active_ip = 0;
+	{
+		const std::lock_guard<std::mutex> guard(failure_lock);
+		const uint64_t now_us = monotonic_time();
+		const uint64_t window_us = static_cast<uint64_t>(policy.window_s) * 1000000ULL;
+		for_each_active_lockout(failures_by_user, policy.max_user, now_us, window_us,
+			[&](const std::string&, size_t, uint64_t) { ++active_user; });
+		for_each_active_lockout(failures_by_ip, policy.max_ip, now_us, window_us,
+			[&](const std::string&, size_t, uint64_t) { ++active_ip; });
+	}
+	out.push_back({ "active_lockouts_user", active_user });
+	out.push_back({ "active_lockouts_ip", active_ip });
 	return out;
 }
 
