@@ -1465,7 +1465,19 @@ bool sc_text_has_word(const char* p, size_t len, const char* word) {
     return false;
 }
 
+bool sc_decode_string(StringRef src, std::string& out);
+
+// A nonliteral name could resolve to one of the tracked keepalive settings.
+bool sc_may_set_keepalive(const AstNode* arg) {
+    if (!arg || arg->type == NodeType::NODE_LITERAL_NULL) return false;
+    if (arg->type != NodeType::NODE_LITERAL_STRING) return true;
+    std::string name;
+    if (!sc_decode_string(arg->source(), name)) return true;
+    return strncasecmp(name.c_str(), "tcp_keepalives_", sizeof("tcp_keepalives_") - 1) == 0;
+}
+
 struct ScWalk {
+    bool keepalive_only;
     int calls = 0;                  // set_config calls and names seen anywhere
     const AstNode* call = nullptr;  // the last FUNCTION_CALL naming set_config itself
     bool qualified = false;         // ... written as pg_catalog.set_config
@@ -1477,6 +1489,8 @@ void sc_walk(const AstNode* n, ScWalk& w) {
         switch (n->type) {
             case NodeType::NODE_FUNCTION_CALL: {
                 const ScName k = sc_function_name(n->value());
+                if (w.keepalive_only && (k == ScName::SET_CONFIG || k == ScName::PG_CATALOG_SET_CONFIG) &&
+                    !sc_may_set_keepalive(n->first_child)) break;
                 if (k == ScName::SET_CONFIG || k == ScName::PG_CATALOG_SET_CONFIG) {
                     w.calls++;
                     w.call = n;
@@ -1765,8 +1779,8 @@ PgSetConfigCall sc_error(PgSetConfigError e, std::string message, bool qualified
 }
 
 // The walk of a parsed tree; tl_pgsql_parser is reset by the caller.
-PgSetConfigCall sc_classify_tree(const AstNode* root, const char* q, size_t len) {
-    ScWalk w;
+PgSetConfigCall sc_classify_tree(const AstNode* root, const char* q, size_t len, bool keepalive_only) {
+    ScWalk w { keepalive_only };
     sc_walk(root, w);
     if (w.lock) return sc_verdict(PgSetConfigVerdict::LOCK);
     if (w.calls == 0) return sc_verdict(PgSetConfigVerdict::NOT_SET_CONFIG);
@@ -1849,7 +1863,7 @@ PgSetConfigCall sc_classify_tree(const AstNode* root, const char* q, size_t len)
 } // namespace
 
 PgSetConfigCall parsersql_classify_set_config_pgsql(const char* query, size_t len,
-    bool standard_conforming_strings)
+    bool standard_conforming_strings, bool keepalive_only)
 {
     // With standard_conforming_strings off PostgreSQL reads '\' in a plain string as an escape
     // and ParserSQL does not: the two can disagree on where a string ends.
@@ -1862,7 +1876,7 @@ PgSetConfigCall parsersql_classify_set_config_pgsql(const char* query, size_t le
     PgSetConfigCall c = sc_verdict(PgSetConfigVerdict::LOCK);
     // Not parsed in full (a multi-statement query lands here too): it cannot be followed.
     if (result.status == ParseResult::OK && result.full_input && result.ast) {
-        c = sc_classify_tree(result.ast, query, len);
+        c = sc_classify_tree(result.ast, query, len, keepalive_only);
     }
     tl_pgsql_parser.reset();
     return c;

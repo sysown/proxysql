@@ -89,13 +89,6 @@ static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, c
 		PGSQL_SCAN_SET_CONFIG_SHADOWABLE : 0);
 }
 
-// What a Simple Query is scanned for. With tracking off only LISTEN is used: a query too long for
-// its digest is then digested in full only when it holds the word LISTEN, as before set_config.
-// A Parse scans for every target: the bits stay with the statement after tracking is turned on.
-static inline uint32_t simple_query_scan_targets() {
-	return set_config_tracking_on() ? PGSQL_SCAN_ALL : PGSQL_SCAN_LISTEN;
-}
-
 /*
 static inline char is_digit(char c) {
 	if (c >= '0' && c <= '9')
@@ -2577,8 +2570,7 @@ __implicit_flush:
 								// holding the word is digested in full for this check. Leading
 								// comments are skipped: the digest keeps them with
 								// query_digests_keep_comment.
-								CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(), query_ptr,
-									simple_query_scan_targets());
+								CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(), query_ptr);
 								listen_pending = (CurrentQuery.scan_found & PGSQL_SCAN_LISTEN) != 0;
 								if (listen_pending && listen_can_be_supported() == false) {
 									listen_pending = false;
@@ -5062,7 +5054,7 @@ void PgSQL_Session::handler_WCD_SS_MCQ_qpo_QueryRewrite(PtrSize_t* pkt) {
 		CurrentQuery.begin(reinterpret_cast<unsigned char*>(pkt->ptr), pkt->size, true);
 		// begin() clears the scan: without it a rewritten set_config() goes untracked.
 		CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(),
-			reinterpret_cast<const char*>(CurrentQuery.QueryPointer), simple_query_scan_targets());
+			reinterpret_cast<const char*>(CurrentQuery.QueryPointer));
 
 		delete qpo->new_query;
 		stop_timer(begint);
@@ -5941,7 +5933,7 @@ bool PgSQL_Session::txn_failed_on_backend() {
 
 
 PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_hostgroup) {
-	if (!set_config_tracking_on()) return PgSQL_Local_Reply::NONE;
+	const bool track_set_config = set_config_tracking_on();
 	// At Execute the bits come from the statement being executed. The session's copy is the last
 	// Parse's, possibly another statement's: a portal run in a later round trip went untracked.
 	const PgSQL_STMT_Global_info* exec_stmt = CurrentQuery.extended_query_info.stmt_info;
@@ -5969,7 +5961,14 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 		return PgSQL_Local_Reply::NONE;
 	}
 
-	const PgSetConfigCall call = parsersql_classify_set_config_pgsql(query, query_len, true);
+	const PgSetConfigCall call = parsersql_classify_set_config_pgsql(query, query_len, true, !track_set_config);
+	if (!track_set_config) {
+		// These calls can leave a live socket at a different value from its pooled variable hash.
+		if (call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCK) {
+			unable_to_parse_set_statement(lock_hostgroup, true);
+		}
+		return PgSQL_Local_Reply::NONE;
+	}
 	if (!call.qualified &&
 		(call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCAL_ERROR) &&
 		((scan_found & PGSQL_SCAN_SET_CONFIG_SHADOWABLE) || set_config_search_path_ambiguous(this))) {
@@ -9448,11 +9447,13 @@ static bool extq_special_text(const char* text) {
 }
 
 static bool extq_special_stmt(const PgSQL_STMT_Global_info& s) {
-	// While tracked, set_config() is handled at Execute like SET: batched, its value would not be
-	// recorded. Untracked, it is an ordinary statement and stays in the batch.
-	return s.PgQueryCmd == PGSQL_QUERY_CANCEL_BACKEND || s.PgQueryCmd == PGSQL_QUERY_TERMINATE_BACKEND ||
-		(set_config_tracking_on() && (s.scan_found & (PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS | PGSQL_SCAN_DO))) ||
-		extq_special_text(s.digest_text ? s.digest_text : s.query);
+	if (s.PgQueryCmd == PGSQL_QUERY_CANCEL_BACKEND || s.PgQueryCmd == PGSQL_QUERY_TERMINATE_BACKEND ||
+		extq_special_text(s.digest_text ? s.digest_text : s.query)) return true;
+	// Keep potential mutations out of the batch so Execute can apply the hostgroup lock.
+	if ((s.scan_found & (PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS | PGSQL_SCAN_DO)) == 0) return false;
+	if (set_config_tracking_on()) return true;
+	const auto call = parsersql_classify_set_config_pgsql(s.query, s.query_length, true, true);
+	return call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCK;
 }
 
 PgSQL_Session::PgSQL_Extq_Entry::~PgSQL_Extq_Entry() {

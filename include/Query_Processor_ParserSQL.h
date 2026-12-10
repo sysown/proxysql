@@ -174,9 +174,10 @@ struct PgSetConfigCall {
  *
  * @param standard_conforming_strings The client's setting: when off, PostgreSQL reads '\' in
  *        plain strings as an escape and ParserSQL does not, so every call is LOCK.
+ * @param keepalive_only Ignore calls whose literal setting name is known to be unrelated to TCP keepalives.
  */
 PgSetConfigCall parsersql_classify_set_config_pgsql(const char* query, size_t len,
-	bool standard_conforming_strings);
+	bool standard_conforming_strings, bool keepalive_only = false);
 
 UserVariableQueryDecision mysql_user_variable_query_disposition(
 	const char* query, size_t query_length,

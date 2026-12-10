@@ -1095,7 +1095,20 @@ static const char* verdict_name(V v) {
 	return "?";
 }
 
+static const struct { const char* sql; V verdict; } keepalive_cases[] = {
+	{ "SELECT set_config('tcp_keepalives_count','5',false)", V::TRACK },
+	{ "SELECT set_config('tcp_keepalives_IDLE','30',false)", V::TRACK },
+	{ "SELECT 1, set_config('tcp_keepalives_interval','5',false)", V::LOCK },
+	{ "SELECT set_config($1,'5',false)", V::LOCK },
+	{ "SELECT pg_sleep(0), set_config('extq_batch.flag','x',false)", V::NOT_SET_CONFIG },
+	{ "SELECT set_config('application_name','tcp_keepalives_count',false)", V::NOT_SET_CONFIG },
+};
+
 void TestSetConfigClassifier() {
+	for (const auto& test : keepalive_cases) {
+		const auto result = parsersql_classify_set_config_pgsql(test.sql, strlen(test.sql), true, true);
+		ok(result.verdict == test.verdict, "keepalive-only set_config classifier: %s (%s)", test.sql, verdict_name(result.verdict));
+	}
 	for (const auto& c : set_config_cases) {
 		const PgSetConfigCall r = parsersql_classify_set_config_pgsql(c.query, strlen(c.query), c.scs);
 		bool good = r.verdict == c.verdict && r.error == c.error;
@@ -1194,7 +1207,7 @@ int main(int argc, char** argv) {
 	p += 2;  // TestWalkerToValidatorChain184
 	p += std::size(parsersql_partial_ast_strict);  // TestPartialAstGate
 	p += 13;  // TestPgsqlProtocolTerminator
-	p += std::size(set_config_cases);  // TestSetConfigClassifier
+	p += std::size(set_config_cases) + std::size(keepalive_cases);  // TestSetConfigClassifier
 	p += std::size(guc_list_cases);  // TestGucListToSetList
 	plan(p);
 	TestParse(sql_mode, std::size(sql_mode), "sql_mode");
