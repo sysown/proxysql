@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <climits>
+#include <memory>
 #include <string_view>
 
 #ifdef DEBUG
@@ -388,6 +389,7 @@ bool SQLite3DB::execute_statement(const char *str, char **error, int *cols, int 
 	int rc;
 	sqlite3_stmt *statement=NULL;
 	bool ret=false;
+	std::unique_ptr<SQLite3_result> rows;
 	VALGRIND_DISABLE_ERROR_REPORTING;
 	do {
 		rc = (*proxy_sqlite3_prepare_v2)(db, str, -1, &statement, 0);
@@ -431,7 +433,7 @@ bool SQLite3DB::execute_statement(const char *str, char **error, int *cols, int 
 		}
 	} else {
 		*affected_rows=0;
-		*resultset=new SQLite3_result(statement);
+		rows = std::make_unique<SQLite3_result>(statement);
 		ret=true;
 	}
 __exit_execute_statement:
@@ -439,10 +441,11 @@ __exit_execute_statement:
 	// final step error, so a failed SELECT cannot appear to return partial rows.
 	rc = (*proxy_sqlite3_reset)(statement);
 	if (ret && rc != SQLITE_OK) {
-		delete *resultset;
-		*resultset = nullptr;
 		*error = strdup((*proxy_sqlite3_errmsg)(db));
 		ret = false;
+	}
+	if (ret) {
+		*resultset = rows.release();
 	}
 	(*proxy_sqlite3_finalize)(statement);
 	return ret;

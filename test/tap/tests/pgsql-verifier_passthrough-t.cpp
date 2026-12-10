@@ -21,11 +21,13 @@
  */
 #include <string>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <cstdlib>
 #include "libpq-fe.h"
 #include "command_line.h"
 #include "tap.h"
+#include "utils.h"
 
 using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
@@ -82,7 +84,7 @@ static bool frontendOkButSelect1Fails(const char* user, const char* pass) {
 }
 
 int main(int, char**) {
-	plan(12);
+	plan(13);
 	if (cl.getEnv()) return exit_status();
 
 	auto admin = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
@@ -91,17 +93,16 @@ int main(int, char**) {
 	                   cl.pgsql_server_username, cl.pgsql_server_password, "postgres");
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no backend connection");
 
-	const char* P = "passthrough_pw_1";
-	execOk(be.get(), "SET password_encryption TO 'scram-sha-256'");
-
-	const std::string password = "scram-admin-test only";
+	const std::string token = random_string(20);
+	const std::string password = token + " only";
+	const std::string invalid_input = random_string(20);
 	const char* datadir = getenv("REGULAR_INFRA_DATADIR");
 	if (!datadir) BAIL_OUT("REGULAR_INFRA_DATADIR is required to check ProxySQL logs");
 	std::ifstream log(std::string(datadir) + "/proxysql.log", std::ios::ate);
 	if (!log) BAIL_OUT("could not read ProxySQL log");
 
 	// PostgreSQL SASLprep maps the non-breaking space to an ASCII space.
-	const std::string generate = "SELECT SCRAM_SHA_256('scram-admin-test\u00a0only'";
+	const std::string generate = "SELECT SCRAM_SHA_256('" + token + "\u00a0only'";
 	const std::string default_verifier = execScalar(admin.get(), generate + ") AS verifier");
 	ok(default_verifier.rfind("SCRAM-SHA-256$4096:", 0) == 0, "Admin generates a SCRAM verifier with the default iteration count");
 	const std::string second_verifier = execScalar(admin.get(), generate + ") AS verifier");
@@ -109,30 +110,33 @@ int main(int, char**) {
 	const std::string V = execScalar(admin.get(), generate + ", 8192) AS verifier");
 	ok(V.rfind("SCRAM-SHA-256$8192:", 0) == 0, "Admin generates a SCRAM verifier with a custom iteration count");
 
-	const char* invalid_arguments[] = {
-		"NULL", "''", "CAST(X'610062' AS TEXT)", "'scram-rejected-test-password', 4095",
-		"'scram-rejected-test-password', 9223372036854775807", "'scram-rejected-test-password', '8192'",
+	const std::string invalid_arguments[] = {
+		"NULL", "''", "123456", "CAST(X'610062' AS TEXT)",
+		"'" + invalid_input + "', 4095", "'" + invalid_input + "', 9223372036854775807",
+		"'" + invalid_input + "', '8192'",
 	};
-	for (size_t i = 0; i < sizeof(invalid_arguments) / sizeof(*invalid_arguments); ++i) {
+	for (size_t i = 0; i < std::size(invalid_arguments); ++i) {
 		const std::string query = std::string("SELECT SCRAM_SHA_256(") + invalid_arguments[i] + ") AS verifier";
 		PGresult* result = PQexec(admin.get(), query.c_str());
 		const std::string error = PQerrorMessage(admin.get());
 		ok(PQresultStatus(result) == PGRES_FATAL_ERROR && error.find("Invalid SCRAM") != std::string::npos &&
-		   error.find("scram-rejected-test-password") == std::string::npos,
+		   error.find(invalid_input) == std::string::npos,
 		   "Invalid argument case %zu fails without echoing the password", i + 1);
 		PQclear(result);
 	}
 	std::string log_line;
 	bool password_logged = false;
 	while (std::getline(log, log_line)) {
-		if (log_line.find("scram-admin-test") != std::string::npos ||
-		    log_line.find("scram-rejected-test-password") != std::string::npos) {
+		if (log_line.find(token) != std::string::npos || log_line.find(invalid_input) != std::string::npos) {
 			password_logged = true;
 			break;
 		}
 	}
 	ok(!password_logged && !log.bad(), "Successful and rejected SCRAM calls do not log plaintext passwords");
 	if (V.rfind("SCRAM-SHA-256$8192:", 0) != 0) BAIL_OUT("Admin did not generate the required verifier");
+	if (default_verifier.rfind("SCRAM-SHA-256$4096:", 0) != 0 ||
+	    second_verifier.rfind("SCRAM-SHA-256$4096:", 0) != 0 || default_verifier == second_verifier)
+		BAIL_OUT("Admin did not generate two independently salted verifiers");
 
 	// (1) Create the backend role with the verifier generated in Admin.
 	execOk(be.get(), "DROP ROLE IF EXISTS pt_scram");
@@ -149,17 +153,11 @@ int main(int, char**) {
 	// harvested ClientKey is for the wrong salt, so the fresh backend leg must reject it — proving the
 	// byte-identical-verifier precondition (and that the backend really is authenticating the key).
 	execOk(be.get(), "DROP ROLE IF EXISTS pt_bad");
-	execOk(be.get(), std::string("CREATE ROLE pt_bad LOGIN PASSWORD '") + P + "'");
-	char* mismatch = PQencryptPasswordConn(be.get(), P, "pt_bad", "scram-sha-256"); // fresh random salt
-	// Fail closed: if the mismatched verifier can't be generated, storing "" would let the negative
-	// assertion pass for the wrong reason (frontend auth failing on an empty secret), never exercising
-	// the salt-mismatch backend path.
-	if (!mismatch || std::string(mismatch).rfind("SCRAM-SHA-256$", 0) != 0)
-		BAIL_OUT("failed to generate mismatched SCRAM verifier");
-	storeUser(admin.get(), "pt_bad", mismatch);
-	ok(frontendOkButSelect1Fails("pt_bad", P),
+	if (!execOk(be.get(), "CREATE ROLE pt_bad LOGIN PASSWORD '" + default_verifier + "'"))
+		BAIL_OUT("could not create backend role for salt-mismatch test");
+	storeUser(admin.get(), "pt_bad", second_verifier);
+	ok(frontendOkButSelect1Fails("pt_bad", password.c_str()),
 	   "salt-mismatch verifier: frontend SCRAM ok but backend rejects the wrong ClientKey (pass-through needs the exact verifier)");
-	PQfreemem(mismatch);
 
 	// --- restore runtime + drop backend roles ---
 	execOk(admin.get(), "DELETE FROM pgsql_users WHERE username IN ('pt_scram','pt_bad')");

@@ -112,7 +112,7 @@ static void admin_scram_sha_256(sqlite3_context* context, int argc, sqlite3_valu
 	const char* error = nullptr;
 	char* verifier = pg_fe_scram_build_secret(reinterpret_cast<const char*>(password), iterations, &error);
 	if (!verifier) {
-		sqlite3_result_error(context, "Could not generate SCRAM-SHA-256 verifier", -1);
+		sqlite3_result_error(context, error ? error : "Could not generate SCRAM-SHA-256 verifier", -1);
 		return;
 	}
 	sqlite3_result_text(context, verifier, -1, free);

@@ -2,6 +2,8 @@
 
 `SCRAM_SHA_256(password)` returns a PostgreSQL-compatible SCRAM-SHA-256
 verifier. The function runs in ProxySQL Admin without a PostgreSQL connection.
+Pass the password as non-empty text without NUL bytes. Quote numeric passwords
+as SQL string literals to preserve leading zeroes.
 It uses a fresh random salt for each call and defaults to 4,096 iterations.
 Use `SCRAM_SHA_256(password, iterations)` to set an integer from 4,096 through
 1,000,000. Match the backend's `scram_iterations` setting where available.
