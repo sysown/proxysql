@@ -291,6 +291,9 @@ enum pgsql_variable_name {
 	PGSQL_EXTRA_FLOAT_DIGITS,
 	PGSQL_MAINTENANCE_WORK_MEM,
 	PGSQL_SYNCHRONOUS_COMMIT,
+	PGSQL_TCP_KEEPALIVES_COUNT,
+	PGSQL_TCP_KEEPALIVES_IDLE,
+	PGSQL_TCP_KEEPALIVES_INTERVAL,
 	PGSQL_NAME_LAST_HIGH_WM
 };
 
@@ -2048,6 +2051,8 @@ extern const pgsql_variable_validator pgsql_variable_validator_maintenance_work_
 extern const pgsql_variable_validator pgsql_variable_validator_client_encoding;
 extern const pgsql_variable_validator pgsql_variable_validator_search_path;
 extern const pgsql_variable_validator pgsql_variable_validator_timezone;
+extern const pgsql_variable_validator pgsql_variable_validator_tcp_keepalives_count;
+extern const pgsql_variable_validator pgsql_variable_validator_tcp_keepalives_seconds;
 
 pgsql_variable_st pgsql_tracked_variables[]{
 	{ PGSQL_CLIENT_ENCODING,       SETTING_VARIABLE,	"client_encoding", "client_encoding", "UTF8", (PGTRACKED_VAR_OPT_QUOTE | PGTRACKED_VAR_OPT_PARAM_STATUS), &pgsql_variable_validator_client_encoding, { "names", nullptr } },
@@ -2072,6 +2077,10 @@ pgsql_variable_st pgsql_tracked_variables[]{
 	{ PGSQL_EXTRA_FLOAT_DIGITS,	   SETTING_VARIABLE,    "extra_float_digits", "extra_float_digits", "1", 0, &pgsql_variable_validator_extra_float_digits, nullptr },
 	{ PGSQL_MAINTENANCE_WORK_MEM,  SETTING_VARIABLE,    "maintenance_work_mem", "maintenance_work_mem", "64MB", PGTRACKED_VAR_OPT_QUOTE, &pgsql_variable_validator_maintenance_work_mem, nullptr },
 	{ PGSQL_SYNCHRONOUS_COMMIT,	   SETTING_VARIABLE,	"synchronous_commit", "synchronous_commit", "on", PGTRACKED_VAR_OPT_QUOTE, &pgsql_variable_validator_synchronous_commit, nullptr},
+	// Keep these dynamic so an omitted option leaves the backend's own default in effect.
+	{ PGSQL_TCP_KEEPALIVES_COUNT,   SETTING_VARIABLE,   "tcp_keepalives_count", "tcp_keepalives_count", "0", 0, &pgsql_variable_validator_tcp_keepalives_count, nullptr },
+	{ PGSQL_TCP_KEEPALIVES_IDLE,    SETTING_VARIABLE,   "tcp_keepalives_idle", "tcp_keepalives_idle", "0", 0, &pgsql_variable_validator_tcp_keepalives_seconds, nullptr },
+	{ PGSQL_TCP_KEEPALIVES_INTERVAL, SETTING_VARIABLE, "tcp_keepalives_interval", "tcp_keepalives_interval", "0", 0, &pgsql_variable_validator_tcp_keepalives_seconds, nullptr },
 };
 
 #endif //EXCLUDE_TRACKING_VARIABLES

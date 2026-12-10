@@ -139,7 +139,10 @@ static const std::set<std::string> pgsql_other_variables = {
 	"escape_string_warning",
 	"extra_float_digits",
 	"maintenance_work_mem",
-	"synchronous_commit"
+	"synchronous_commit",
+	"tcp_keepalives_count",
+	"tcp_keepalives_idle",
+	"tcp_keepalives_interval"
 };
 
 static const RE2 re_inline_comment("(?U)/\\*.*\\*/");
@@ -6009,6 +6012,12 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 			idx = i;
 			break;
 		}
+	}
+	// Keepalive set_config() returns the live socket value, which can differ from the requested value.
+	// Let PostgreSQL return it, and keep the backend attached as for an untracked call.
+	if (idx >= PGSQL_TCP_KEEPALIVES_COUNT && idx <= PGSQL_TCP_KEEPALIVES_INTERVAL) {
+		unable_to_parse_set_statement(lock_hostgroup, true);
+		return PgSQL_Local_Reply::NONE;
 	}
 	if (idx == PGSQL_NAME_LAST_HIGH_WM) {
 		for (const auto& ignored : pgsql_variables.ignore_vars) {
