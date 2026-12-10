@@ -100,10 +100,10 @@ static std::string getScalar(PGconn* conn, const std::string& sql) {
     return PQntuples(res.get()) == 1 ? PQgetvalue(res.get(), 0, 0) : "";
 }
 
-static bool execAdmin(PGconn* admin, const std::string& sql) {
-    std::unique_ptr<PGresult, decltype(&PQclear)> res(PQexec(admin, sql.c_str()), &PQclear);
+static bool execCommand(PGconn* conn, const std::string& sql) {
+    std::unique_ptr<PGresult, decltype(&PQclear)> res(PQexec(conn, sql.c_str()), &PQclear);
     if (PQresultStatus(res.get()) == PGRES_COMMAND_OK) return true;
-    diag("Admin command failed: %s: %s", sql.c_str(), PQerrorMessage(admin));
+    diag("Command failed: %s: %s", sql.c_str(), PQerrorMessage(conn));
     return false;
 }
 
@@ -114,16 +114,22 @@ static void testKeepalives() {
     PGConnPtr admin(PQconnectdbParams(keys, values, 0), &PQfinish);
     if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("Cannot connect to PostgreSQL admin: %s", PQerrorMessage(admin.get()));
 
-    const std::string native_before = getScalar(admin.get(),
-        "SELECT COALESCE((SELECT variable_value FROM global_variables "
-        "WHERE variable_name='pgsql-use_native_backend_protocol'),'unsupported')");
-    const bool native_supported = native_before != "unsupported";
-    const std::string lock_before = getScalar(admin.get(),
-        "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_query_lock_on_hostgroup'");
+    const std::string native_count = getScalar(admin.get(), "SELECT COUNT(*) FROM runtime_global_variables "
+        "WHERE variable_name='pgsql-use_native_backend_protocol'");
+    const bool native_supported = native_count == "1";
     const std::string max_hg = getScalar(admin.get(), "SELECT COALESCE(MAX(hostgroup_id),0) FROM pgsql_servers");
     const std::string min_rule = getScalar(admin.get(), "SELECT COALESCE(MIN(rule_id),0) FROM pgsql_query_rules");
-    if (native_before.empty() || lock_before.empty() || max_hg.empty() || min_rule.empty() ||
-        !execAdmin(admin.get(), "SET pgsql-set_query_lock_on_hostgroup=1")) {
+    const std::string snapshot = "temp.keepalive_6802_vars_" + std::to_string(getpid());
+    const auto stage_variables = [&](const char* source) {
+        return execCommand(admin.get(), "UPDATE global_variables SET variable_value=(SELECT variable_value FROM " + snapshot +
+            " WHERE variable_name=global_variables.variable_name AND source='" + source + "') WHERE variable_name LIKE 'pgsql-%'");
+    };
+    // Keep independently edited memory and runtime values across LOAD PGSQL VARIABLES TO RUNTIME.
+    if (native_count.empty() || max_hg.empty() || min_rule.empty() ||
+        !execCommand(admin.get(), "CREATE TEMP TABLE " + snapshot + " AS "
+            "SELECT variable_name,variable_value,'memory' AS source FROM global_variables WHERE variable_name LIKE 'pgsql-%' "
+            "UNION ALL SELECT variable_name,variable_value,'runtime' FROM runtime_global_variables WHERE variable_name LIKE 'pgsql-%'") ||
+        !stage_variables("runtime") || !execCommand(admin.get(), "SET pgsql-set_query_lock_on_hostgroup=1")) {
         BAIL_OUT("Cannot configure keepalive regression test");
     }
 
@@ -133,7 +139,7 @@ static void testKeepalives() {
     const auto pid = [](const std::string& row) { return row.substr(0, row.find(':')); };
     for (bool native : {false, true}) {
         if (native && !native_supported) {
-            skip(4, "Native PostgreSQL backend is unavailable in this build");
+            skip(6, "Native PostgreSQL backend is unavailable in this build");
             continue;
         }
         const char* mode = native ? "native" : "libpq";
@@ -142,19 +148,19 @@ static void testKeepalives() {
         const std::string hg1 = std::to_string(base_hg);
         const std::string hg2 = std::to_string(base_hg + 1);
         const auto add_server = [&](const std::string& hg) {
-            return execAdmin(admin.get(), "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,use_ssl) SELECT " +
+            return execCommand(admin.get(), "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,use_ssl) SELECT " +
                 hg + ",hostname,port,use_ssl FROM pgsql_servers WHERE status='ONLINE' ORDER BY hostgroup_id LIMIT 1");
         };
         const std::string use_native = native ? "true" : "false";
-        if ((native_supported && !execAdmin(admin.get(), "SET pgsql-use_native_backend_protocol='" + use_native + "'")) ||
-            !execAdmin(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME") ||
+        if ((native_supported && !execCommand(admin.get(), "SET pgsql-use_native_backend_protocol='" + use_native + "'")) ||
+            !execCommand(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME") ||
             (native_supported && getScalar(admin.get(), "SELECT variable_value FROM runtime_global_variables "
                 "WHERE variable_name='pgsql-use_native_backend_protocol'") != use_native) ||
-            !add_server(hg1) || !add_server(hg2) || !execAdmin(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME") ||
-            !execAdmin(admin.get(), "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,destination_hostgroup,apply) VALUES (" +
+            !add_server(hg1) || !add_server(hg2) || !execCommand(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME") ||
+            !execCommand(admin.get(), "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,destination_hostgroup,apply) VALUES (" +
                 std::to_string(rule_id) + ",1,'^WITH keepalive_6802 '," + hg1 + ",1),(" +
                 std::to_string(rule_id + 1) + ",1,'^SELECT pg_backend_pid.*AS keepalive_6802$'," + hg2 + ",1)") ||
-            !execAdmin(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME")) {
+            !execCommand(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME")) {
             BAIL_OUT("Cannot configure both keepalive regression hostgroups");
         }
 
@@ -186,6 +192,18 @@ static void testKeepalives() {
             "%s: startup keepalives apply to the pooled backend in the first hostgroup (%s)", mode, after1.c_str());
         ok(!before2.empty() && after2 == pid(before2) + ":3,30,10",
             "%s: startup keepalives apply to the pooled backend in the second hostgroup (%s)", mode, after2.c_str());
+        const bool set_count = custom && execCommand(custom.get(), "SET tcp_keepalives_count=4");
+        const auto changed1 = getScalar(custom.get(), first);
+        const auto changed2 = getScalar(custom.get(), second);
+        ok(set_count && !before1.empty() && !before2.empty() &&
+            changed1 == pid(before1) + ":4,30,10" && changed2 == pid(before2) + ":4,30,10",
+            "%s: SET changes the startup keepalive count on both routed backends (%s and %s)",
+            mode, changed1.c_str(), changed2.c_str());
+
+        const auto config_count = getScalar(custom.get(), "SELECT set_config('tcp_keepalives_count', '5', false)");
+        const auto applied_count = getScalar(custom.get(), "SELECT current_setting('tcp_keepalives_count')");
+        ok(config_count == "5" && applied_count == "5",
+            "%s: set_config returns the applied keepalive count (%s and %s)", mode, config_count.c_str(), applied_count.c_str());
         custom.reset();
 
         const bool returned_to_pool = wait_for_pool();
@@ -197,16 +215,15 @@ static void testKeepalives() {
             "%s: both reused backends restore their original keepalives (%s and %s)", mode, restored1.c_str(), restored2.c_str());
         defaults.reset();
 
-        if (!execAdmin(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(rule_id) + "," +
-                std::to_string(rule_id + 1) + ")") || !execAdmin(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME") ||
-            !execAdmin(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id IN (" + hg1 + "," + hg2 + ")") ||
-            !execAdmin(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME")) {
+        if (!execCommand(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(rule_id) + "," +
+                std::to_string(rule_id + 1) + ")") || !execCommand(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME") ||
+            !execCommand(admin.get(), "DELETE FROM pgsql_servers WHERE hostgroup_id IN (" + hg1 + "," + hg2 + ")") ||
+            !execCommand(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME")) {
             BAIL_OUT("Cannot remove keepalive regression hostgroups and rules");
         }
     }
-    if ((native_supported && !execAdmin(admin.get(), "SET pgsql-use_native_backend_protocol='" + native_before + "'")) ||
-        !execAdmin(admin.get(), "SET pgsql-set_query_lock_on_hostgroup=" + lock_before) ||
-        !execAdmin(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
+    if (!stage_variables("runtime") || !execCommand(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME") ||
+        !stage_variables("memory") || !execCommand(admin.get(), "DROP TABLE " + snapshot)) {
         BAIL_OUT("Cannot restore PostgreSQL variables");
     }
 }
@@ -471,7 +488,7 @@ int main() {
     // Verify DateStyle is actually set
     // This will be verified separately after connection
 
-    const int num_tests = tests.size() + 20; // Includes 8 keepalive routing and isolation checks
+    const int num_tests = tests.size() + 24; // Includes 12 keepalive routing and isolation checks
     plan(num_tests);
 
     int pass_count = 0;
