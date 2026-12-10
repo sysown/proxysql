@@ -36,6 +36,7 @@
  *   memory value not loaded yet.
  */
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -112,6 +113,30 @@ static std::string prepared_value(MYSQL* conn, const char* q) {
 	}
 	mysql_stmt_close(stmt);
 	return v;
+}
+
+static const int REPLICATION_TIMEOUT_MS = 60000;
+
+/**
+ * @brief Waits until reads through @p conn find the row of @p table.
+ * @details The reads go wherever the query rules send a SELECT, the readers here, and each one may
+ *   pick another reader: the row must be found by 20 reads in a row, which leaves a reader without
+ *   it a negligible chance of being missed. Elapsed time alone says nothing about replication.
+ */
+static bool wait_row_on_readers(MYSQL* conn, const std::string& table) {
+	const std::string q = "SELECT COUNT(*) FROM " + table;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(REPLICATION_TIMEOUT_MS);
+	int in_a_row = 0;
+	while (in_a_row < 20) {
+		if (std::chrono::steady_clock::now() >= deadline) return false;
+		if (text_value(conn, q) == "1") {
+			in_a_row++;
+		} else {
+			in_a_row = 0;
+			usleep(100 * 1000);
+		}
+	}
+	return true;
 }
 
 static MYSQL* connect_proxy() {
@@ -368,13 +393,14 @@ int main(int, char**) {
 		const bool created = exec(proxy, "CREATE TABLE " + table + " (id INT PRIMARY KEY) ENGINE=InnoDB");
 		const bool filled = created && exec(proxy, "INSERT INTO " + table + " VALUES (1)");
 		// The prepared read below is a SELECT, which the infra's query rules route to the readers:
-		// give the row time to replicate there, or the read finds no row.
-		usleep(2000 * 1000);
+		// wait until the row has replicated there, or the read finds no row.
+		const bool replicated = filled && wait_row_on_readers(proxy, table);
+		if (filled && !replicated) diag("The row did not replicate to the readers within %d ms", REPLICATION_TIMEOUT_MS);
 		exec(proxy, "SET autocommit=0");
 		// The read aligns the backend's autocommit to the client's 0 first.
 		const std::string probe = text_value(proxy, "SELECT @@autocommit");
 		// The prepared read reports the backend's own autocommit when it runs.
-		const std::string backend = filled ? prepared_value(proxy, ("SELECT id, " + backend_value + " FROM " + table).c_str())
+		const std::string backend = replicated ? prepared_value(proxy, ("SELECT id, " + backend_value + " FROM " + table).c_str())
 			: std::string("ERROR: setup");
 		const bool no_transaction = !in_transaction(proxy);
 		exec(proxy, "ROLLBACK");

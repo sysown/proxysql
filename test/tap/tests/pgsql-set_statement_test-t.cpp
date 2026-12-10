@@ -2116,16 +2116,30 @@ bool test_reset_all_locked_hostgroup_pipeline() {
         PGconn* admin;
         std::string free_pct;
         std::vector<std::pair<std::string, std::string>> max_conns;   // "hostgroup_id=.. AND hostname=.. AND port=..", value
-        ~PoolStateRestore() {
-            pg_set_admin_var(admin, "pgsql-free_connections_pct", "0");
-            if (pg_pool_wait(admin, -1, "ConnFree", 0, 15000) != 0)
+        bool done = false;
+        // Returns false if any step failed; runs once.
+        bool run() {
+            if (done) return true;
+            done = true;
+            bool ok_all = pg_set_admin_var(admin, "pgsql-free_connections_pct", "0");
+            if (pg_pool_wait(admin, -1, "ConnFree", 0, 15000) != 0) {
                 diag("Timed out dropping the free PostgreSQL backend connections");
+                ok_all = false;
+            }
             for (const auto& row : max_conns)
-                pg_exec_ok(admin, "UPDATE pgsql_servers SET max_connections=" + row.second + " WHERE " + row.first);
-            pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-            if (!free_pct.empty()) pg_set_admin_var(admin, "pgsql-free_connections_pct", free_pct);
+                ok_all = pg_exec_ok(admin, "UPDATE pgsql_servers SET max_connections=" + row.second + " WHERE " + row.first) && ok_all;
+            ok_all = pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && ok_all;
+            if (!free_pct.empty()) ok_all = pg_set_admin_var(admin, "pgsql-free_connections_pct", free_pct) && ok_all;
+            if (!ok_all) diag("Could not restore max_connections and pgsql-free_connections_pct");
+            return ok_all;
         }
+        ~PoolStateRestore() { run(); }   // the early returns
     } restore { admin.get(), pg_global_var(admin.get(), "pgsql-free_connections_pct"), {} };
+    if (restore.free_pct.empty()) {
+        restore.done = true;   // nothing changed yet, nothing to restore
+        diag("Could not read pgsql-free_connections_pct, so it could not be restored: not changing it");
+        return false;
+    }
     {
         PGResultPtr rows = pg_exec(admin.get(), "SELECT 'hostgroup_id=' || hostgroup_id || ' AND hostname=' || "
             "quote(hostname) || ' AND port=' || port, max_connections FROM pgsql_servers");
@@ -2257,7 +2271,12 @@ bool test_reset_all_locked_hostgroup_pipeline() {
     bool conn_ok = (PQresultStatus(res) == PGRES_TUPLES_OK);
     PQclear(res);
 
-    return lock_ok && reset_ok && conn_ok;
+    // Close the client first, so its backend is dropped with the other free connections, then
+    // restore the pool settings: the cases after this one depend on them.
+    conn.reset();
+    const bool restored = restore.run();
+
+    return lock_ok && reset_ok && conn_ok && restored;
 }
 
 // Test: DISCARD ALL after another statement in the same pipelined batch.

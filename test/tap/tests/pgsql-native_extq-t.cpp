@@ -3779,7 +3779,8 @@ int main(int, char**) {
 	g_admin = g_admin_conn.get();
 	if (!g_admin || PQstatus(g_admin) != CONNECTION_OK)
 		BAIL_OUT("cannot reach the admin interface: %s", g_admin ? PQerrorMessage(g_admin) : "null");
-	pg_pool_cleanup_t pool_cleanup(g_admin, { 0, 1 });  // final pool cleanup when main() returns
+	// ensure_admin() may replace the admin connection: drain on the one open at exit.
+	pg_pool_cleanup_t pool_cleanup([] { return g_admin; }, { 0, 1 });  // final pool cleanup when main() returns
 
 	const std::string log_path = get_env("REGULAR_INFRA_DATADIR") + "/proxysql.log";
 	if (open_file_and_seek_end(log_path, f_proxysql_log) != EXIT_SUCCESS)

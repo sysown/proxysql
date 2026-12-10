@@ -1444,6 +1444,11 @@ int main(int /*argc*/, char** /*argv*/) {
 	}
 	// The cases open their own admin connections; this one only runs the final pool cleanup.
 	PGConnPtr cleanup_admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)");
+	if (!cleanup_admin) {
+		// Without it the final cleanup cannot drain the pool the cases change: stop before changing it.
+		diag("Cannot open the admin connection for the final pool cleanup; aborting test.");
+		return EXIT_FAILURE;
+	}
 	pg_pool_cleanup_t pool_cleanup(cleanup_admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
 	if (!set_admin_bool("preserve_client_on_broken_backend_in_tx", true)) {

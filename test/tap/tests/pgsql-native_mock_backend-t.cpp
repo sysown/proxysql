@@ -2509,7 +2509,8 @@ int main(int, char**) {
 
 	g_admin = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
 	if (!is_connected(g_admin)) BAIL_OUT("cannot proceed without an admin connection");
-	pg_pool_cleanup_t pool_cleanup(g_admin.get(), { 0, 1 });  // final pool cleanup when main() returns
+	// hostile_invariants() may replace the admin connection: drain on the one open at exit.
+	pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
 	if (!pgsql_native_supported(admin())) {
 		skip(PLAN_TOTAL, "native backend protocol is unavailable in this tier");
 		return exit_status();

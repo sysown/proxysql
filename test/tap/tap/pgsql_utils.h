@@ -12,6 +12,7 @@
 #ifndef __TAP_PGSQL_UTILS_H
 #define __TAP_PGSQL_UTILS_H
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -247,15 +248,22 @@ long long pg_pool_drain(PGconn* admin, int hg, int timeout_ms = 30000, int keep_
  *   session declared after it is closed (and gives its connection back) before the drain runs, on
  *   every return path. `BAIL_OUT()` exits without running destructors, so a bailed test does not
  *   clean up.
+ *
+ *   A test that may replace its admin connection (reconnecting after a crash case, for example)
+ *   passes a function returning the current connection instead of the pointer: the drain then runs
+ *   on the connection open at exit, never on one already freed.
  */
 class pg_pool_cleanup_t {
 public:
-	pg_pool_cleanup_t(PGconn* admin, std::vector<int> hostgroups) : admin_(admin), hostgroups_(std::move(hostgroups)) {}
+	pg_pool_cleanup_t(PGconn* admin, std::vector<int> hostgroups)
+		: admin_([admin] { return admin; }), hostgroups_(std::move(hostgroups)) {}
+	pg_pool_cleanup_t(std::function<PGconn*()> admin, std::vector<int> hostgroups)
+		: admin_(std::move(admin)), hostgroups_(std::move(hostgroups)) {}
 	~pg_pool_cleanup_t();
 	pg_pool_cleanup_t(const pg_pool_cleanup_t&) = delete;
 	pg_pool_cleanup_t& operator=(const pg_pool_cleanup_t&) = delete;
 private:
-	PGconn* admin_;
+	std::function<PGconn*()> admin_;
 	std::vector<int> hostgroups_;
 };
 

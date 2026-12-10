@@ -336,7 +336,8 @@ pg_pool_cleanup_t::~pg_pool_cleanup_t() {
 	// terminate the test instead of letting it report its result.
 	for (const int hg : hostgroups_) {
 		try {
-			if (admin_ && pg_pool_drain(admin_, hg) != 0) {
+			PGconn* const admin = admin_ ? admin_() : nullptr;
+			if (admin && pg_pool_drain(admin, hg) != 0) {
 				diag("Final pool cleanup: hostgroup %d not drained", hg);
 			}
 		} catch (...) {
