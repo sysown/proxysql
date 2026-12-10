@@ -156,6 +156,7 @@ class MySrvConnList;
 class MySrvC;
 class MySrvList;
 class MyHGC;
+class AWS_Aurora_replica_host_status_entry;
 
 struct peer_runtime_mysql_servers_t;
 struct peer_mysql_servers_v2_t;
@@ -214,7 +215,8 @@ class MySrvC {	// MySQL Server Container
 	int64_t weight;
 	unsigned int compression;
 	int64_t max_connections;
-	unsigned int aws_aurora_current_lag_us;
+	// Read by worker-local connection pools without the hostgroup manager lock.
+	std::atomic<uint64_t> aws_aurora_current_lag_us { 0 };
 	unsigned int max_replication_lag;
 	unsigned int max_connections_used; // The maximum number of connections that has been opened
 	unsigned int connect_OK;
@@ -1289,7 +1291,16 @@ class MySQL_HostGroups_Manager : public Base_HostGroups_Manager<MyHGC> {
 	//bool aws_aurora_replication_lag_action(int _whid, int _rhid, char *address, unsigned int port, unsigned int current_replication_lag_us, bool enable, bool is_writer, bool verbose=true);
 	//void update_aws_aurora_set_writer(int _whid, int _rhid, char *address, unsigned int port, bool verbose=true);
 	//void update_aws_aurora_set_reader(int _whid, int _rhid, char *_hostname, int _port);
-	bool aws_aurora_replication_lag_action(int _whid, int _rhid, char *server_id, float current_replication_lag_ms, bool enable, bool is_writer, bool verbose=true);
+	/**
+	 * @brief Publishes the lag estimates from an Aurora monitor poll to query routing.
+	 * @param writer_hg The cluster's writer hostgroup.
+	 * @param reader_hg The cluster's reader hostgroup.
+	 * @param domain_name The domain used by the monitor poll.
+	 * @param host_statuses The instances and estimates from the poll.
+	 */
+	void update_aws_aurora_lag(unsigned int writer_hg, unsigned int reader_hg, const std::string& domain_name,
+		const std::vector<AWS_Aurora_replica_host_status_entry*>& host_statuses);
+	bool aws_aurora_replication_lag_action(int _whid, int _rhid, char *server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, bool verbose=true);
 	void update_aws_aurora_set_writer(int _whid, int _rhid, char *server_id, bool inventory_managed, bool verbose=true);
 	void update_aws_aurora_set_reader(int _whid, int _rhid, char *server_id, bool inventory_managed);
 	/**

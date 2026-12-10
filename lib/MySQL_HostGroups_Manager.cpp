@@ -40,8 +40,9 @@ using json = nlohmann::json;
 
 using std::function;
 
-#ifdef PROXYSQL40
 namespace {
+
+#ifdef PROXYSQL40
 
 std::unique_ptr<SQLite3_result> mysql_desired_rows(
 	const std::vector<ProxySQL_ServerRow>& rows) {
@@ -61,6 +62,8 @@ std::unique_ptr<SQLite3_result> mysql_desired_rows(
 	return result;
 }
 
+#endif
+
 class ScopedMySQLHostgroupLock {
 public:
 	explicit ScopedMySQLHostgroupLock(MySQL_HostGroups_Manager* manager) : manager_(manager) {
@@ -75,7 +78,6 @@ private:
 };
 
 } // namespace
-#endif
 
 extern MySQL_Authentication *GloMyAuth;
 
@@ -7675,9 +7677,41 @@ void MySQL_HostGroups_Manager::generate_mysql_aws_rds_bgd_hostgroups_table() {
 
 
 
+void MySQL_HostGroups_Manager::update_aws_aurora_lag(
+	unsigned int writer_hg, unsigned int reader_hg, const std::string& domain_name,
+	const std::vector<AWS_Aurora_replica_host_status_entry*>& host_statuses
+) {
+	ScopedMySQLHostgroupLock lock(this);
+	int port = -1;
+	pthread_mutex_lock(&AWS_Aurora_Info_mutex);
+	const auto cluster = AWS_Aurora_Info_Map.find(writer_hg);
+	if (cluster != AWS_Aurora_Info_Map.end()) {
+		const AWS_Aurora_Info* info = cluster->second;
+		if (info->active && info->reader_hostgroup == static_cast<int>(reader_hg) &&
+			info->domain_name && domain_name == info->domain_name) {
+			port = info->aurora_port;
+		}
+	}
+	pthread_mutex_unlock(&AWS_Aurora_Info_mutex);
+	if (port < 0) {
+		return;
+	}
+
+	for (const auto* host_status : host_statuses) {
+		const std::string address = host_status->server_id + domain_name;
+		const uint64_t lag_us = static_cast<uint64_t>(host_status->estimated_lag_ms) * 1000;
+		for (unsigned int hostgroup : { writer_hg, reader_hg }) {
+			MySrvC* server = find_server_in_hg(hostgroup, address, port);
+			if (server) {
+				server->aws_aurora_current_lag_us.store(lag_us, std::memory_order_relaxed);
+			}
+		}
+	}
+}
+
 //void MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *address, unsigned int port, float current_replication_lag, bool enable, bool verbose) {
 // this function returns false is the server is in the wrong HG
-bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *_server_id, float current_replication_lag_ms, bool enable, bool is_writer, bool verbose) {
+bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *_server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, bool verbose) {
 	bool ret = false; // return false by default
 	bool reader_found_in_whg = false;
 	if (is_writer) {
@@ -7713,22 +7747,23 @@ bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int 
 			MySrvC *mysrvc=(MySrvC *)myhgc->mysrvs->servers->index(j);
 			if (strcmp(mysrvc->address,address)==0 && mysrvc->port==port) {
 				// we found the server
+				mysrvc->aws_aurora_current_lag_us.store(
+					static_cast<uint64_t>(current_replication_lag_ms) * 1000, std::memory_order_relaxed);
 				if (enable==false) {
 					if (mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE) {
 						if (verbose) {
-							proxy_warning("Shunning server %s:%d from HG %u with replication lag of %f microseconds\n", address, port, myhgc->hid, current_replication_lag_ms);
+							proxy_warning("Shunning server %s:%d from HG %u with replication lag of %u ms\n", address, port, myhgc->hid, current_replication_lag_ms);
 						}
 						mysrvc->set_status(MYSQL_SERVER_STATUS_SHUNNED_REPLICATION_LAG);
 					}
 				} else {
 					if (mysrvc->get_status() == MYSQL_SERVER_STATUS_SHUNNED_REPLICATION_LAG) {
 						if (verbose) {
-							proxy_warning("Re-enabling server %s:%d from HG %u with replication lag of %f microseconds\n", address, port, myhgc->hid, current_replication_lag_ms);
+							proxy_warning("Re-enabling server %s:%d from HG %u with replication lag of %u ms\n", address, port, myhgc->hid, current_replication_lag_ms);
 						}
 						mysrvc->set_status(MYSQL_SERVER_STATUS_ONLINE);
 					}
 				}
-				mysrvc->aws_aurora_current_lag_us = current_replication_lag_ms * 1000;
 				if (mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE || mysrvc->get_status() == MYSQL_SERVER_STATUS_SHUNNED_REPLICATION_LAG) {
 					// we perform check only if ONLINE or lagging
 					if (ret) {

@@ -6478,6 +6478,11 @@ __exit_monitor_aws_aurora_HG_thread:
 			lasts_ase[ase_idx] = ase_l;
 			GloMyMon->evaluate_aws_aurora_results(wHG, rHG, &lasts_ase[0], ase_idx, max_lag_ms, add_lag_ms, min_lag_ms, lag_num_checks, inventory_managed);
 
+			// Publish the current estimates after role changes so newly installed runtime rows get this poll's lag too.
+			if (!ase_l->host_statuses->empty()) {
+				MyHGM->update_aws_aurora_lag(wHG, rHG, domain_name, *ase_l->host_statuses);
+			}
+
 			// Auto-purge servers that disappear from REPLICA_HOST_STATUS
 			// Only process if autopurge is enabled and query was successful with results
 #ifdef PROXYSQL40
