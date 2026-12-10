@@ -41,10 +41,23 @@ static bool command(PGconn* conn, const std::string& sql, const char* tag = null
 	return false;
 }
 
-static bool set_native_mode(PGconn* admin, bool native) {
+static bool configure_native_mode(PGconn* admin, bool native) {
 	return command(admin, native ? "SET pgsql-use_native_backend_protocol='true'"
-			     : "SET pgsql-use_native_backend_protocol='false'") &&
-		command(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+			     : "SET pgsql-use_native_backend_protocol='false'");
+}
+
+static bool set_native_mode(PGconn* admin, bool native) {
+	return configure_native_mode(admin, native) && command(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+}
+
+static bool configured_native_mode(PGconn* admin) {
+	PGResultPtr result(PQexec(admin, "SELECT variable_value FROM global_variables "
+		"WHERE variable_name='pgsql-use_native_backend_protocol'"), &PQclear);
+	if (!expect_status(admin, result, PGRES_TUPLES_OK, "read configured backend mode") ||
+		PQntuples(result.get()) != 1) {
+		BAIL_OUT("could not read configured backend mode");
+	}
+	return strcmp(PQgetvalue(result.get(), 0, 0), "true") == 0;
 }
 
 static bool check_backend(PGconn* conn, bool native) {
@@ -149,14 +162,17 @@ int main() {
 	const auto admin = connect(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password);
 	if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("admin connection failed: %s", PQerrorMessage(admin.get()));
 	const bool native_supported = pgsql_native_supported(admin.get());
-	const bool original_mode = pgsql_native_active(admin.get());
+	const bool original_runtime_mode = pgsql_native_active(admin.get());
+	const bool original_config_mode = native_supported && configured_native_mode(admin.get());
 
 	ok((!native_supported || set_native_mode(admin.get(), false)) && run_bulk_insert(cl, false),
 		"libpq backend describes and executes INSERT with 14,000 parameters in a transaction");
 	if (native_supported) {
 		ok(set_native_mode(admin.get(), true) && run_bulk_insert(cl, true),
 			"native backend describes and executes INSERT with 14,000 parameters in a transaction");
-		ok(set_native_mode(admin.get(), original_mode), "restore original backend protocol mode");
+		const bool runtime_restored = set_native_mode(admin.get(), original_runtime_mode);
+		const bool config_restored = configure_native_mode(admin.get(), original_config_mode);
+		ok(runtime_restored && config_restored, "restore runtime and configured backend protocol mode");
 	} else {
 		skip(2, "native backend protocol is unavailable on Stable");
 	}
