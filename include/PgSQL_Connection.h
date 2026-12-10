@@ -409,7 +409,8 @@ public:
 		PgSQL_Extended_Query_Type type = PGSQL_EXTENDED_QUERY_TYPE_NOT_SET, const PgSQL_Extended_Query_Info* extended_query_info = nullptr);
 	int async_ping(short event);
 	int async_reset_session(short event);
-	int async_send_simple_command(short event, char* stmt, unsigned long length); // no result set expected
+	// A non-null expected value requests verification of one text result.
+	int async_send_simple_command(short event, char* stmt, unsigned long length, const char* expected_value = nullptr);
 	int async_perform_resync(short event);
 
 	void next_event(PG_ASYNC_ST new_st);
@@ -1127,6 +1128,7 @@ public:
 	BIO* saved_backend_wbio = nullptr;
 
 	bool healthy; // false: destroy the connection, never reset it; not restored by reset()
+	bool keepalive_sync_unverified = false; // keep attached until teardown, then close without pooling
 	bool processing_multi_statement;
 	bool multiplex_delayed;
 	bool is_client_connection; // true if this is a client connection, false if it is a server connection

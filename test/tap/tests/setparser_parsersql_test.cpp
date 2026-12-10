@@ -1102,6 +1102,10 @@ static const struct { const char* sql; V verdict; } keepalive_cases[] = {
 	{ "SELECT set_config($1,'5',false)", V::LOCK },
 	{ "SELECT pg_sleep(0), set_config('extq_batch.flag','x',false)", V::NOT_SET_CONFIG },
 	{ "SELECT set_config('application_name','tcp_keepalives_count',false)", V::NOT_SET_CONFIG },
+	{ "SELECT set_config('application_name',5,false)", V::LOCK },
+	{ "SELECT set_config('application_name','x',$1)", V::LOCK },
+	{ "SELECT set_config('standard_conforming_strings','off',false)", V::TRACK },
+	{ "SELECT set_config('tcp_keepalives_\\count','5',false)", V::LOCK },
 	{ "SELECT set_config('tcp_keepalives_typo','5',false)", V::NOT_SET_CONFIG },
 };
 

@@ -148,6 +148,22 @@ static void test_reset_at_ready_for_query() {
 	   (long long)x.affected());
 }
 
+static void test_single_text_result() {
+	Result value;
+	value.T(); value.D(); value.C("SELECT 1"); value.Z();
+	ok(value.r.matches_single_text_result("1"), "A completed text result matches its effective value");
+	ok(!value.r.matches_single_text_result("0"), "A different effective value is rejected");
+
+	Result extra_row;
+	extra_row.T(); extra_row.D(); extra_row.D(); extra_row.C("SELECT 2"); extra_row.Z();
+	ok(!extra_row.r.matches_single_text_result("1"), "An extra row makes the result unverifiable");
+
+	Result null_value;
+	null_value.T(); null_value.msg('D', std::string("\x00\x01\xff\xff\xff\xff", 6));
+	null_value.C("SELECT 1"); null_value.Z();
+	ok(!null_value.r.matches_single_text_result(""), "SQL NULL differs from an empty text value");
+}
+
 // ---------------------------------------------------------------------------
 // Through the native drain (native_fetch_result_cont), fed a framed stream.
 // ---------------------------------------------------------------------------
@@ -251,7 +267,7 @@ static void test_extended_execute_drain() {
 }
 
 int main() {
-	plan(16);
+	plan(20);
 	test_init_minimal();
 
 	test_select_then_dml();                     // 2
@@ -261,6 +277,7 @@ int main() {
 	test_row_returning_statement_alone();       // 4
 	test_error_and_empty_end_the_statement();   // 2
 	test_reset_at_ready_for_query();            // 1
+	test_single_text_result();                  // 4
 	test_simple_query_drain();                  // 1
 	test_extended_execute_drain();              // 3
 

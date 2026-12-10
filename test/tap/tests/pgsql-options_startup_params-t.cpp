@@ -142,7 +142,7 @@ static void testKeepalives() {
     const std::string keepalive_options = "-c tcp_keepalives_count=3 -c tcp_keepalives_idle=30000ms -c tcp_keepalives_interval=10s";
     for (bool native : {false, true}) {
         if (native && !native_supported) {
-            skip(7, "Native PostgreSQL backend is unavailable in this build");
+            skip(8, "Native PostgreSQL backend is unavailable in this build");
             continue;
         }
         const char* mode = native ? "native" : "libpq";
@@ -229,6 +229,23 @@ static void testKeepalives() {
         ok(separator != std::string::npos && next_count.substr(separator + 1) == "3,30,10",
             "%s: a later client with matching startup options gets its requested keepalives (%s)", mode, next_count.c_str());
         next_client.reset();
+
+        auto rejected_client = createConnection(keepalive_options, error);
+        const auto before_rejection = getScalar(rejected_client.get(), first);
+        const bool sent_setting = rejected_client && execCommand(rejected_client.get(), "SET tcp_keepalives_count=2147483647");
+        const auto after_rejection = getScalar(rejected_client.get(), first);
+        rejected_client.reset();
+        if (sent_setting && after_rejection == pid(before_rejection) + ":2147483647,30,10") {
+            skip(1, "Backend applies the test value to its socket");
+        } else {
+            auto fresh_client = createConnection(
+                "-c tcp_keepalives_count=2147483647 -c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10", error);
+            const auto next_after_rejection = getScalar(fresh_client.get(), first);
+            ok(sent_setting && !before_rejection.empty() && after_rejection == before_rejection &&
+                !next_after_rejection.empty() && pid(next_after_rejection) != pid(before_rejection),
+                "%s: a backend whose socket rejects keepalive synchronization is excluded from reuse (%s and %s)",
+                mode, after_rejection.c_str(), next_after_rejection.c_str());
+        }
 
         if (!execCommand(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(rule_id) + "," +
                 std::to_string(rule_id + 1) + ")") || !execCommand(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME") ||
@@ -503,7 +520,7 @@ int main() {
     // Verify DateStyle is actually set
     // This will be verified separately after connection
 
-    const int num_tests = tests.size() + 26; // Includes 14 keepalive routing and isolation checks
+    const int num_tests = tests.size() + 28; // Includes 16 keepalive routing and isolation checks
     plan(num_tests);
 
     int pass_count = 0;

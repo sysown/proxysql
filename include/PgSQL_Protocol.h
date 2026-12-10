@@ -1,6 +1,7 @@
 #ifndef PROXYSQL_PGSQL_PROTOCOL_H
 #define PROXYSQL_PGSQL_PROTOCOL_H
 
+#include <string_view>
 #include "proxysql.h"
 #include "gen_utils.h"
 #include "MySQL_Protocol.h"
@@ -661,6 +662,7 @@ public:
 	inline bool has_multiple_results() const { return native_command_count > 1; }
 	inline unsigned long long get_resultset_size() const { return resultset_size; }
 	inline uint8_t get_result_packet_type() const { return result_packet_type; }
+	bool matches_single_text_result(std::string_view expected) const;
 
 private:
 	/**

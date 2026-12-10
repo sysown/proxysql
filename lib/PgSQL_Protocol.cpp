@@ -3186,6 +3186,30 @@ unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const uns
 	return size;
 }
 
+bool PgSQL_Query_Result::matches_single_text_result(std::string_view expected) const {
+	if (num_fields != 1 || num_rows != 1 || buffer_used != 0) return false;
+	for (unsigned int i = 0; i < PSarrayOUT.len; ++i) {
+		const auto* data = static_cast<const unsigned char*>(PSarrayOUT.pdata[i].ptr);
+		size_t remaining = PSarrayOUT.pdata[i].size;
+		while (remaining >= 5) {
+			uint32_t wire_length;
+			memcpy(&wire_length, data + 1, sizeof(wire_length));
+			const size_t length = ntohl(wire_length);
+			if (length < 4 || length >= remaining) return false;
+			if (data[0] == 'D') {
+				if (length != 10 + expected.size() || data[5] != 0 || data[6] != 1) return false;
+				uint32_t field_length;
+				memcpy(&field_length, data + 7, sizeof(field_length));
+				return ntohl(field_length) == expected.size() &&
+					memcmp(data + 11, expected.data(), expected.size()) == 0;
+			}
+			data += length + 1;
+			remaining -= length + 1;
+		}
+	}
+	return false;
+}
+
 bool PgSQL_Query_Result::get_resultset(PtrSizeArray* PSarrayFinal) {
 	transfer_started = true;
 	// Ready packet confirms that the result is complete

@@ -1751,6 +1751,7 @@ void PgSQL_Data_Stream::destroy_MySQL_Connection_From_Pool(bool sq) {
 	// reset would end that work with a Sync, committing it. It is closed, which rolls it back.
 	if (sq && mysrvc->status == MYSQL_SERVER_STATUS_ONLINE && mc->is_pipeline_active() == false &&
 		mc->healthy == true &&
+		!mc->keepalive_sync_unverified &&
 		mc->is_expired(sess->thread->curtime) == false &&
 		mc->async_state_machine == ASYNC_IDLE &&
 		mc->is_connection_in_reusable_state() == true) {

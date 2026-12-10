@@ -6000,8 +6000,7 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	}
 }
 
-// this function is identical to async_query() , with the only exception that query_result should never contain PGSQL_QUERY_RESULT_TUPLE
-int PgSQL_Connection::async_send_simple_command(short event, char* stmt, unsigned long length) {
+int PgSQL_Connection::async_send_simple_command(short event, char* stmt, unsigned long length, const char* expected_value) {
 	PROXY_TRACE();
 	PROXY_TRACE2();
 	// In native_mode pgsql_conn is permanently NULL; the native query state
@@ -6024,7 +6023,8 @@ int PgSQL_Connection::async_send_simple_command(short event, char* stmt, unsigne
 		handler(event);
 		break;
 	}
-	if (query_result && (query_result->get_result_packet_type() & PGSQL_QUERY_RESULT_TUPLE)) {
+	if (expected_value == nullptr && query_result &&
+		(query_result->get_result_packet_type() & PGSQL_QUERY_RESULT_TUPLE)) {
 		// this is a severe mistake, we shouldn't have reach here
 		// for now we do not assert but report the error
 		// PMC-10003: Retrieved a resultset while running a simple command using async_send_simple_command() .
@@ -6036,8 +6036,12 @@ int PgSQL_Connection::async_send_simple_command(short event, char* stmt, unsigne
 		return -2;
 	}
 	if (async_state_machine == ASYNC_QUERY_END) {
-		// We just needed to know if the query was successful, not. 
-		// We discard the result.
+		// A successful GUC assignment does not guarantee that the socket accepted the value.
+		if (expected_value != nullptr && !is_error_present() &&
+			(!query_result || !query_result->matches_single_text_result(expected_value))) {
+			keepalive_sync_unverified = true;
+			reusable = false;
+		}
 		if (query_result) {
 			assert(!query_result_reuse);
 			query_result->clear();

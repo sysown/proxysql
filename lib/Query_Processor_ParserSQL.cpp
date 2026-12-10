@@ -1465,18 +1465,7 @@ bool sc_text_has_word(const char* p, size_t len, const char* word) {
     return false;
 }
 
-bool sc_decode_string(StringRef src, std::string& out);
-
-// A nonliteral name could resolve to one of the tracked keepalive settings.
-bool sc_may_set_keepalive(const AstNode* arg) {
-    if (!arg || arg->type == NodeType::NODE_LITERAL_NULL) return false;
-    if (arg->type != NodeType::NODE_LITERAL_STRING) return true;
-    std::string name;
-    if (!sc_decode_string(arg->source(), name)) return true;
-    return strcasecmp(name.c_str(), "tcp_keepalives_count") == 0 ||
-        strcasecmp(name.c_str(), "tcp_keepalives_idle") == 0 ||
-        strcasecmp(name.c_str(), "tcp_keepalives_interval") == 0;
-}
+bool sc_can_skip_keepalive_tracking(const AstNode* arg);
 
 struct ScWalk {
     bool keepalive_only;
@@ -1492,7 +1481,7 @@ void sc_walk(const AstNode* n, ScWalk& w) {
             case NodeType::NODE_FUNCTION_CALL: {
                 const ScName k = sc_function_name(n->value());
                 if (w.keepalive_only && (k == ScName::SET_CONFIG || k == ScName::PG_CATALOG_SET_CONFIG) &&
-                    !sc_may_set_keepalive(n->first_child)) break;
+                    sc_can_skip_keepalive_tracking(n->first_child)) break;
                 if (k == ScName::SET_CONFIG || k == ScName::PG_CATALOG_SET_CONFIG) {
                     w.calls++;
                     w.call = n;
@@ -1739,6 +1728,25 @@ bool sc_read_arg(const AstNode* a, ScArg* out) {
     }
 }
 
+// Only skip an ordinary built-in call that leaves keepalives and string parsing unchanged.
+bool sc_can_skip_keepalive_tracking(const AstNode* name_arg) {
+    if (!name_arg || name_arg->type != NodeType::NODE_LITERAL_STRING) return false;
+    const AstNode* value_arg = name_arg->next_sibling;
+    if (!value_arg || (value_arg->type != NodeType::NODE_LITERAL_STRING &&
+        value_arg->type != NodeType::NODE_LITERAL_NULL)) return false;
+    const AstNode* local_arg = value_arg->next_sibling;
+    ScArg is_local;
+    if (!local_arg || local_arg->next_sibling || !sc_read_arg(local_arg, &is_local) ||
+        is_local.type != ScType::BOOLEAN) return false;
+
+    std::string name;
+    if (!sc_decode_string(name_arg->source(), name)) return false;
+    return strcasecmp(name.c_str(), "tcp_keepalives_count") != 0 &&
+        strcasecmp(name.c_str(), "tcp_keepalives_idle") != 0 &&
+        strcasecmp(name.c_str(), "tcp_keepalives_interval") != 0 &&
+        strcasecmp(name.c_str(), "standard_conforming_strings") != 0;
+}
+
 // PostgreSQL's boolean input (parse_bool_with_len) after trimming spaces: 1 true, 0 false,
 // -1 not a boolean.
 int sc_parse_bool(const std::string& raw) {
@@ -1872,7 +1880,9 @@ PgSetConfigCall parsersql_classify_set_config_pgsql(const char* query, size_t le
     if (!standard_conforming_strings || query == nullptr) return sc_verdict(PgSetConfigVerdict::LOCK);
     // A Simple Query's length can include its terminating NUL: framing, not SQL.
     if (len && query[len - 1] == '\0') --len;
-    if (memchr(query, '\0', len)) return sc_verdict(PgSetConfigVerdict::LOCK);
+    if (memchr(query, '\0', len) || (keepalive_only && memchr(query, '\\', len))) {
+        return sc_verdict(PgSetConfigVerdict::LOCK);
+    }
 
     auto result = tl_pgsql_parser.parse(query, len);
     PgSetConfigCall c = sc_verdict(PgSetConfigVerdict::LOCK);

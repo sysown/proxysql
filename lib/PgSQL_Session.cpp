@@ -1465,6 +1465,8 @@ bool PgSQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, co
 	PgSQL_Connection* myconn = myds->myconn;
 	myds->DSS = STATE_MARIADB_QUERY;
 	enum session_status st = status;
+	const bool verify_keepalive = changing_variable_idx >= PGSQL_TCP_KEEPALIVES_COUNT &&
+		changing_variable_idx <= PGSQL_TCP_KEEPALIVES_INTERVAL;
 	if (myds->mypolls == NULL) {
 		thread->mypolls.add(POLLIN | POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 	}
@@ -1472,7 +1474,10 @@ bool PgSQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, co
 	unsigned long query_length = 0;
 	if (myconn->async_state_machine == ASYNC_IDLE) {
 		char* q = NULL;
-		if (set_transaction == false) {
+		if (verify_keepalive) {
+			// The keepalive validators normalize values to nonnegative integers.
+			q = (char*)"SELECT pg_catalog.set_config('%s', '%s', false)";
+		} else if (set_transaction == false) {
 			if (no_quote) {
 				q = (char*)"SET %s TO %s";
 				// An empty list (search_path from '-c search_path=') would send a SET with no value,
@@ -1506,7 +1511,8 @@ bool PgSQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, co
 		sprintf(query, q, var_name, var_value);
 		query_length = strlen(query);
 	}
-	int rc = myconn->async_send_simple_command(myds->revents, query, query_length);
+	int rc = myconn->async_send_simple_command(myds->revents, query, query_length,
+		verify_keepalive ? var_value : nullptr);
 	if (query) {
 		free(query);
 		query = NULL;
@@ -5946,9 +5952,11 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 
 	// With standard_conforming_strings off PostgreSQL reads '\' in plain strings as an escape,
 	// and neither the digest nor ParserSQL does. That is the setting's only effect, so only a
-	// query holding a '\' is read from its text: any mention locks. Stored as exactly "off".
+	// query holding a '\' needs a text scan. With tracking disabled the stored value can lag
+	// behind the backend, so use the same conservative scan regardless of the stored value.
 	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
-	if (scs != nullptr && strcmp(scs, "off") == 0 && memchr(query, '\\', query_len) != nullptr) {
+	if ((!track_set_config || (scs != nullptr && strcmp(scs, "off") == 0)) &&
+		memchr(query, '\\', query_len) != nullptr) {
 		if ((pgsql_text_find_words(query, query_len) & targets) || (scan_found & (targets | PGSQL_SCAN_DO))) {
 			unable_to_parse_set_statement(lock_hostgroup, true);
 		}
@@ -5961,7 +5969,10 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 		return PgSQL_Local_Reply::NONE;
 	}
 
-	const PgSetConfigCall call = parsersql_classify_set_config_pgsql(query, query_len, true, !track_set_config);
+	const bool shadowable = (scan_found & PGSQL_SCAN_SET_CONFIG_SHADOWABLE) ||
+		set_config_search_path_ambiguous(this);
+	const PgSetConfigCall call = parsersql_classify_set_config_pgsql(
+		query, query_len, true, !track_set_config && !shadowable);
 	if (!track_set_config) {
 		// These calls can leave a live socket at a different value from its pooled variable hash.
 		if (call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCK) {
@@ -5971,7 +5982,7 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 	}
 	if (!call.qualified &&
 		(call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCAL_ERROR) &&
-		((scan_found & PGSQL_SCAN_SET_CONFIG_SHADOWABLE) || set_config_search_path_ambiguous(this))) {
+		shadowable) {
 		unable_to_parse_set_statement(lock_hostgroup, true);
 		return PgSQL_Local_Reply::NONE;
 	}
@@ -9451,7 +9462,7 @@ static bool extq_special_stmt(const PgSQL_STMT_Global_info& s) {
 		extq_special_text(s.digest_text ? s.digest_text : s.query)) return true;
 	// Keep potential mutations out of the batch so Execute can apply the hostgroup lock.
 	if ((s.scan_found & (PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS | PGSQL_SCAN_DO)) == 0) return false;
-	if (set_config_tracking_on()) return true;
+	if (set_config_tracking_on() || (s.scan_found & PGSQL_SCAN_SET_CONFIG_SHADOWABLE)) return true;
 	const auto call = parsersql_classify_set_config_pgsql(s.query, s.query_length, true, true);
 	return call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCK;
 }
