@@ -10,6 +10,7 @@
  */
 
 #include <memory>
+#include <unistd.h>
 #include <string>
 #include <sstream>
 #include <vector>
@@ -157,14 +158,25 @@ static void testKeepalives() {
             BAIL_OUT("Cannot configure both keepalive regression hostgroups");
         }
 
+        const std::string free_hostgroups = "SELECT COUNT(DISTINCT hostgroup) FROM stats_pgsql_connection_pool "
+            "WHERE ConnFree > 0 AND hostgroup IN (" + hg1 + "," + hg2 + ")";
+        const auto wait_for_pool = [&]() {
+            for (int attempt = 0; attempt < 100; ++attempt) {
+                if (getScalar(admin.get(), free_hostgroups) == "2") return true;
+                usleep(10000);
+            }
+            diag("Timed out waiting for free backends in hostgroups %s and %s", hg1.c_str(), hg2.c_str());
+            return false;
+        };
+
         std::string error;
         auto defaults = createConnection("", error);
         if (!defaults) diag("Default connection failed: %s", error.c_str());
         const auto before1 = getScalar(defaults.get(), first);
         const auto before2 = getScalar(defaults.get(), second);
-        ok(!before1.empty() && !before2.empty() && pid(before1) != pid(before2),
-            "%s: control queries warm different backends (%s and %s)", mode, before1.c_str(), before2.c_str());
         defaults.reset();
+        ok(!before1.empty() && !before2.empty() && pid(before1) != pid(before2) && wait_for_pool(),
+            "%s: control queries warm different backends (%s and %s)", mode, before1.c_str(), before2.c_str());
 
         auto custom = createConnection("-c tcp_keepalives_count=3 -c tcp_keepalives_idle=30000ms -c tcp_keepalives_interval=10s", error);
         if (!custom) diag("Keepalive connection failed: %s", error.c_str());
@@ -176,11 +188,12 @@ static void testKeepalives() {
             "%s: startup keepalives apply to the pooled backend in the second hostgroup (%s)", mode, after2.c_str());
         custom.reset();
 
+        const bool returned_to_pool = wait_for_pool();
         defaults = createConnection("", error);
         if (!defaults) diag("Default connection failed: %s", error.c_str());
         const auto restored1 = getScalar(defaults.get(), first);
         const auto restored2 = getScalar(defaults.get(), second);
-        ok(!before1.empty() && !before2.empty() && restored1 == before1 && restored2 == before2,
+        ok(returned_to_pool && !before1.empty() && !before2.empty() && restored1 == before1 && restored2 == before2,
             "%s: both reused backends restore their original keepalives (%s and %s)", mode, restored1.c_str(), restored2.c_str());
         defaults.reset();
 
