@@ -1043,7 +1043,7 @@ static StreamFingerprint run_streaming(PGconn* conn, const std::string& q) {
 				if (all_ctx) EVP_DigestUpdate(all_ctx, &NULL_MARK, 1);
 			} else {
 				const char* v = PQgetvalue(res, r, c);
-				size_t vlen = strlen(v);
+				const size_t vlen = static_cast<size_t>(PQgetlength(res, r, c));
 				if (col_ctxs[c]) EVP_DigestUpdate(col_ctxs[c], v, vlen);
 				if (all_ctx) EVP_DigestUpdate(all_ctx, v, vlen);
 			}
