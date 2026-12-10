@@ -14,6 +14,12 @@
 #include "tap.h"
 #include "utils.h"
 
+static void require_query(MYSQL* conn, const std::string& query) {
+	if (mysql_query_t(conn, query) != 0) {
+		BAIL_OUT("Query failed: %s", mysql_error(conn));
+	}
+}
+
 int main() {
 	CommandLine cl;
 	if (cl.getEnv()) return EXIT_FAILURE;
@@ -29,34 +35,36 @@ int main() {
 	// CI routes plain SELECTs to replicas. Keep every statement on the writer.
 	const std::string select = "SELECT /* ;hostgroup=" + std::to_string(writer_hostgroup) + " */ ";
 	const std::string table = "test.autocommit_lock_6795_" + std::to_string(getpid());
-	const bool created = mysql_query_t(observer, "CREATE DATABASE IF NOT EXISTS test") == 0 &&
-		mysql_query_t(observer, "CREATE TABLE " + table + " (id INT PRIMARY KEY) ENGINE=InnoDB") == 0;
-	const bool inserted = created && mysql_query_t(observer, "INSERT INTO " + table + " VALUES (1)") == 0;
-	const bool read_before_lock = inserted && mysql_query_t(client, "SET autocommit=0") == 0 &&
-		exec_dql_query(client, select + "id FROM " + table).first == 0;
-	ok(read_before_lock && !(client->server_status & (SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS)),
+	require_query(observer, "CREATE DATABASE IF NOT EXISTS test");
+	require_query(observer, "CREATE TABLE " + table + " (id INT PRIMARY KEY) ENGINE=InnoDB");
+	require_query(observer, "INSERT INTO " + table + " VALUES (1)");
+	require_query(client, "SET autocommit=0");
+	require_query(client, select + "id FROM " + table);
+	mysql_free_result(mysql_store_result(client));
+	ok(!(client->server_status & (SERVER_STATUS_AUTOCOMMIT | SERVER_STATUS_IN_TRANS)),
 		"An unlocked autocommit=0 session can read an InnoDB table without starting a transaction");
 
-	const bool read_after_lock = read_before_lock && mysql_query_t(client, "SET @session_var=1") == 0 &&
-		exec_dql_query(client, select + "1").first == 0;
+	require_query(client, "SET @session_var=1");
+	require_query(client, select + "1");
+	mysql_free_result(mysql_store_result(client));
 	const bool client_autocommit = client->server_status & SERVER_STATUS_AUTOCOMMIT;
-	const nlohmann::json session = read_after_lock ? fetch_internal_session(client) : nlohmann::json {};
-	const bool locked = session.is_object() && session.value("locked_on_hostgroup", -1) == writer_hostgroup;
-	const bool session_autocommit = !session.is_object() || session.value("autocommit", true);
+	const nlohmann::json session = fetch_internal_session(client);
+	if (!session.is_object()) BAIL_OUT("Could not inspect the locked session");
+	const bool locked = session.value("locked_on_hostgroup", -1) == writer_hostgroup;
+	const bool session_autocommit = session.value("autocommit", true);
 	ok(locked && !client_autocommit && !session_autocommit,
 		"A plain SELECT after the hostgroup is locked preserves autocommit=0 (locked=%d, client=%d, session=%d)",
 		locked, client_autocommit, session_autocommit);
 
-	const bool deleted = read_after_lock && mysql_query_t(client, "DELETE FROM " + table + " WHERE id=1") == 0 &&
-		mysql_affected_rows(client) == 1;
-	const bool rolled_back = mysql_query_t(client, "ROLLBACK") == 0;
-	const auto [err, rows] = exec_dql_query(observer, select + "COUNT(*) FROM " + table);
-	const std::string count = err == 0 && rows.size() == 1 && rows[0].size() == 1 ? rows[0][0] : "unknown";
-	ok(locked && deleted && rolled_back && count == "1",
-		"A separate connection sees the deleted row after ROLLBACK in the locked session (count=%s)", count.c_str());
+	require_query(client, "DELETE FROM " + table + " WHERE id=1");
+	const auto deleted = mysql_affected_rows(client);
+	require_query(client, "ROLLBACK");
+	const auto count = mysql_query_ext_val(observer, select + "COUNT(*) FROM " + table, std::string {});
+	ok(locked && deleted == 1 && count.err == 0 && count.val == "1",
+		"A separate connection sees the deleted row after ROLLBACK in the locked session (count=%s)", count.val.c_str());
 
 	mysql_close(client);
-	if (created) mysql_query_t(observer, "DROP TABLE " + table);
+	mysql_query_t(observer, "DROP TABLE " + table);
 	mysql_close(observer);
 	return exit_status();
 }
