@@ -2144,6 +2144,7 @@ bool test_reset_all_locked_hostgroup_pipeline() {
         PGResultPtr rows = pg_exec(admin.get(), "SELECT 'hostgroup_id=' || hostgroup_id || ' AND hostname=' || "
             "quote(hostname) || ' AND port=' || port, max_connections FROM pgsql_servers");
         if (!pg_result_ok(rows.get())) {
+            restore.done = true;   // nothing changed yet, nothing to restore
             diag("Could not read pgsql_servers, so max_connections could not be restored: not changing it");
             return false;
         }
