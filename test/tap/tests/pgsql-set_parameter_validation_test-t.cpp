@@ -4,6 +4,7 @@
  */
 
 #include <unistd.h>
+#include <map>
 #include <string>
 #include <sstream>
 #include <chrono>
@@ -12,48 +13,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "json.hpp"
 
 using nlohmann::json;
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND,
-    CLIENT
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    const char* host = (conn_type == ADMIN) ? cl.pgsql_admin_host : cl.pgsql_host;
-    int port = (conn_type == ADMIN) ? cl.pgsql_admin_port : cl.pgsql_port;
-    const char* username = (conn_type == ADMIN) ? cl.admin_username :
-        (conn_type == BACKEND ? cl.pgsql_root_username : cl.pgsql_username);
-    const char* password = (conn_type == ADMIN) ? cl.admin_password :
-        (conn_type == BACKEND ? cl.pgsql_root_password : cl.pgsql_password);
-    const char* connection_name = (conn_type == ADMIN) ? "Admin" :
-        (conn_type == BACKEND ? "Backend" : "Client");
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", connection_name, PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 std::string queryCurrentUser(PGconn* conn) {
     PGresult* res = PQexec(conn, "SELECT current_user");
@@ -385,16 +350,10 @@ std::vector<SetTestCase> test_cases = {
 // Returns 0/1/2/3 or -1 if the lookup fails (treated as "use default expected"
 // downstream, which is the algo 0/1/2 column).
 static int query_pgsql_set_parser_algorithm() {
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN, "", false);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN, "", false);
     if (!admin || PQstatus(admin.get()) != CONNECTION_OK) return -1;
-    PGresult* r = PQexec(admin.get(),
-        "SELECT variable_value FROM global_variables "
-        "WHERE variable_name = 'pgsql-set_parser_algorithm'");
     int algo = -1;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) >= 1) {
-        try { algo = std::stoi(PQgetvalue(r, 0, 0)); } catch (...) {}
-    }
-    PQclear(r);
+    try { algo = std::stoi(pg_global_var(admin.get(), "pgsql-set_parser_algorithm")); } catch (...) {}
     return algo;
 }
 
@@ -422,78 +381,54 @@ static const std::vector<UntrackedSetCase> untracked_set_cases = {
 };
 static const int UNTRACKED_SET_TESTS_PER_CASE = 3;
 
-static bool execAdmin(PGconn* admin, const std::string& q) {
-    PGresult* r = PQexec(admin, q.c_str());
-    const ExecStatusType st = PQresultStatus(r);
-    const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-    PQclear(r);
-    return good;
-}
+// Limits hostgroup hg to one server and one backend connection: max_connections is per server,
+// so with a second endpoint client B could reach another backend and pass without ever reusing
+// A's connection. The pool is drained first, so the cap holds from here on; then every server but
+// the first is set OFFLINE_SOFT. False if the hostgroup has no server.
+// max_connections each server of a capped hostgroup is configured with, read before the first cap
+// so uncapHostgroup() can put it back (keyed by hostgroup, then "host:port").
+static std::map<int, std::map<std::string, std::string>> g_configured_max_conns;
 
-static std::string sqlQuote(const std::string& v) {
-    std::string out = "'";
-    for (char c : v) { if (c == '\'') out += "''"; else out += c; }
-    out += "'";
-    return out;
-}
-
-static std::string adminGet(PGconn* admin, const std::string& name) {
-    PGresult* r = PQexec(admin, ("SELECT variable_value FROM global_variables WHERE variable_name=" + sqlQuote(name)).c_str());
-    const std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) ? PQgetvalue(r, 0, 0) : "";
-    PQclear(r);
-    return v;
-}
-
-static bool adminSet(PGconn* admin, const std::string& name, const std::string& value) {
-    return execAdmin(admin, "SET " + name + "=" + sqlQuote(value)) && execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
-
-static const char* SERVER_COLS =
-    "hostgroup_id,hostname,port,status,weight,compression,max_connections,"
-    "max_replication_lag,use_ssl,max_latency_ms,comment";
-
-// The hostgroup's servers, as the INSERT statements that recreate them.
-static std::vector<std::string> snapshotServers(PGconn* admin, int hg) {
-    std::vector<std::string> inserts;
-    const std::string sel = "SELECT " + std::string(SERVER_COLS) +
-        " FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg);
-    PGresult* res = PQexec(admin, sel.c_str());
-    if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-        for (int r = 0; r < PQntuples(res); r++) {
-            std::string ins = "INSERT INTO pgsql_servers (" + std::string(SERVER_COLS) + ") VALUES (";
-            for (int c = 0; c < PQnfields(res); c++) {
-                if (c) ins += ",";
-                ins += PQgetisnull(res, r, c) ? "NULL" : sqlQuote(PQgetvalue(res, r, c));
-            }
-            inserts.push_back(ins + ")");
-        }
-    } else {
-        diag("cannot read pgsql_servers for hostgroup %d: %s", hg, PQerrorMessage(admin));
-    }
-    PQclear(res);
-    return inserts;
-}
-
-// Puts the hostgroup's servers back as 'inserts', or with 'single_conn' only the first of
-// them, capped at one connection: max_connections is per server, so with a second endpoint
-// client B could reach another backend and pass without ever reusing A's connection.
-// Removing them first closes every pooled connection, so the cap holds from here on.
-static bool reloadServers(PGconn* admin, int hg, const std::vector<std::string>& inserts, bool single_conn) {
+static bool capHostgroup(PGconn* admin, int hg) {
     const std::string hg_s = std::to_string(hg);
-    if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg_s)) return false;
-    if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-    for (const auto& q : inserts) {
-        if (!execAdmin(admin, q)) return false;
-        if (single_conn) break;
+    auto& configured = g_configured_max_conns[hg];
+    if (configured.empty()) {
+        PGResultPtr rows = pg_exec(admin, "SELECT hostname || ':' || port, max_connections FROM pgsql_servers"
+            " WHERE hostgroup_id=" + hg_s);
+        for (int i = 0; pg_result_ok(rows.get()) && i < PQntuples(rows.get()); i++) {
+            configured[PQgetvalue(rows.get(), i, 0)] = PQgetvalue(rows.get(), i, 1);
+        }
     }
-    if (single_conn &&
-        !execAdmin(admin, "UPDATE pgsql_servers SET max_connections=1 WHERE hostgroup_id=" + hg_s)) {
+    if (configured.empty()) {
+        diag("no pgsql_servers row for hostgroup %d", hg);
         return false;
     }
-    if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
+    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET max_connections=1 WHERE hostgroup_id=" + hg_s) ||
+        !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") || pg_pool_drain(admin, hg) != 0) {
+        return false;
+    }
+    if (!pg_exec_ok(admin, "UPDATE pgsql_servers SET status='OFFLINE_SOFT' WHERE hostgroup_id=" + hg_s +
+            " AND hostname || ':' || port <> (SELECT hostname || ':' || port FROM pgsql_servers WHERE hostgroup_id=" +
+            hg_s + " ORDER BY hostname, port LIMIT 1)") ||
+        !pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
+        return false;
+    }
     usleep(200000); // let the servers come back online before anyone connects
     return true;
+}
+
+// Lifts the cap: every server of hg back to the max_connections it is configured with, and the
+// pool drained, which also sets every server ONLINE again. Also what a backend mode switch needs:
+// pooled connections keep the mode they were opened in.
+static bool uncapHostgroup(PGconn* admin, int hg) {
+    bool good = true;
+    for (const auto& srv : g_configured_max_conns[hg]) {
+        good = pg_exec_ok(admin, "UPDATE pgsql_servers SET max_connections=" + srv.second + " WHERE hostgroup_id=" +
+            std::to_string(hg) + " AND hostname || ':' || port=" + sql_literal(srv.first)) && good;
+    }
+    good = good && pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") && pg_pool_drain(admin, hg) == 0;
+    usleep(200000); // let the servers come back online before anyone connects
+    return good;
 }
 
 static int lockedOnHostgroup(PGconn* conn) {
@@ -527,7 +462,7 @@ static int rootDefaultHostgroup(PGconn* admin) {
     std::string hg_s;
     if (admin) {
         PGresult* res = PQexec(admin, ("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=" +
-            sqlQuote(cl.pgsql_root_username) + " LIMIT 1").c_str());
+            sql_literal(cl.pgsql_root_username) + " LIMIT 1").c_str());
         if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1) hg_s = PQgetvalue(res, 0, 0);
         PQclear(res);
     }
@@ -535,14 +470,13 @@ static int rootDefaultHostgroup(PGconn* admin) {
 }
 
 static void test_untracked_set_does_not_leak() {
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
-    const std::vector<std::string> servers = (hg >= 0) ? snapshotServers(admin.get(), hg) : std::vector<std::string>{};
-    const bool capped = !servers.empty() && reloadServers(admin.get(), hg, servers, true);
+    const bool capped = hg >= 0 && capHostgroup(admin.get(), hg);
     if (!capped) {
         skip(untracked_set_cases.size() * UNTRACKED_SET_TESTS_PER_CASE,
             "cannot limit hostgroup %d to one backend connection", hg);
-        const bool restored = servers.empty() || reloadServers(admin.get(), hg, servers, false);
+        const bool restored = hg < 0 || uncapHostgroup(admin.get(), hg);
         ok(restored, "servers of hostgroup %d restored", hg);
         return;
     }
@@ -551,7 +485,7 @@ static void test_untracked_set_does_not_leak() {
     for (const auto& c : untracked_set_cases) {
         std::string a_pid;
         {
-            PGConnPtr a = createNewConnection(ConnType::BACKEND);
+            PGConnPtr a = pg_create_connection(cl, ConnType::BACKEND_ROOT);
             PGresult* res = a ? PQexec(a.get(), c.set.c_str()) : nullptr;
             const bool set_ok = res && PQresultStatus(res) == PGRES_COMMAND_OK;
             ok(set_ok, "client A: %s (%s)", c.set.c_str(), set_ok ? "" : (a ? PQerrorMessage(a.get()) : "no connection"));
@@ -563,10 +497,10 @@ static void test_untracked_set_does_not_leak() {
                 c.set.c_str(), hg, locked);
         } // A disconnects: a locked connection is reset before it goes back to the pool
 
-        PGConnPtr b = createNewConnection(ConnType::BACKEND);
+        PGConnPtr b = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string b_pid, value = "<no result>";
         if (b) {
-            const std::string q = "SELECT pg_catalog.pg_backend_pid(), current_setting(" + sqlQuote(c.name) + ", true)";
+            const std::string q = "SELECT pg_catalog.pg_backend_pid(), current_setting(" + sql_literal(c.name) + ", true)";
             PGresult* res = PQexec(b.get(), q.c_str());
             if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1) {
                 b_pid = PQgetvalue(res, 0, 0);
@@ -581,7 +515,7 @@ static void test_untracked_set_does_not_leak() {
             c.name.c_str(), value.c_str(), c.leaked.c_str(), a_pid.c_str(), b_pid.c_str());
     }
 
-    ok(reloadServers(admin.get(), hg, servers, false), "servers of hostgroup %d restored", hg);
+    ok(uncapHostgroup(admin.get(), hg), "servers of hostgroup %d restored", hg);
 }
 
 // ---------------------------------------------------------------------------
@@ -631,23 +565,22 @@ static bool execModeOk(PGconn* c, const std::string& sql) {
 static const int EMPTY_SEARCH_PATH_TESTS = 4; // query ok, value, same backend, servers restored
 
 static void test_empty_search_path_syncs() {
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
-    const std::vector<std::string> servers = (hg >= 0) ? snapshotServers(admin.get(), hg) : std::vector<std::string>{};
-    if (servers.empty() || !reloadServers(admin.get(), hg, servers, true)) {
+    if (hg < 0 || !capHostgroup(admin.get(), hg)) {
         skip(EMPTY_SEARCH_PATH_TESTS - 1, "cannot limit hostgroup %d to one backend connection", hg);
-        ok(servers.empty() || reloadServers(admin.get(), hg, servers, false), "[%s] servers of hostgroup %d restored", g_mode.c_str(), hg);
+        ok(hg < 0 || uncapHostgroup(admin.get(), hg), "[%s] servers of hostgroup %d restored", g_mode.c_str(), hg);
         return;
     }
 
     std::string a_pid;
     {
-        PGConnPtr a = createNewConnection(ConnType::BACKEND);
+        PGConnPtr a = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         a_pid = a ? backendPid(a.get()) : "";
     }
     usleep(200000); // let A's backend connection go back to the pool
 
-    PGConnPtr b = createNewConnection(ConnType::BACKEND, "-c search_path=");
+    PGConnPtr b = pg_create_connection(cl, ConnType::BACKEND_ROOT, "-c search_path=");
     std::string err = b ? "" : "no connection", value = "<no result>", b_pid;
     if (b) {
         PGresult* res = execMode(b.get(), "SELECT pg_catalog.pg_backend_pid(), current_setting('search_path')");
@@ -665,7 +598,7 @@ static void test_empty_search_path_syncs() {
         g_mode.c_str(), a_pid.c_str(), b_pid.c_str());
     b.reset();
     usleep(200000);
-    ok(reloadServers(admin.get(), hg, servers, false), "[%s] servers of hostgroup %d restored", g_mode.c_str(), hg);
+    ok(uncapHostgroup(admin.get(), hg), "[%s] servers of hostgroup %d restored", g_mode.c_str(), hg);
 }
 
 // ---------------------------------------------------------------------------
@@ -756,7 +689,7 @@ static std::string resultField(const PGresult* res, int field) {
 
 static void test_quoted_default_is_a_value() {
     for (const auto& c : all_default_cases()) {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, c.options);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT, c.options);
         if (!conn) {
             ok(false, "[%s] quoted DEFAULT: %s (no connection)", g_mode.c_str(), c.set.c_str());
             continue;
@@ -870,7 +803,7 @@ static const std::vector<StoredFormCase> stored_form_cases = {
 };
 
 static void test_stored_form_matches_postgresql() {
-    PGConnPtr conn = createNewConnection(ConnType::BACKEND);
+    PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT);
     for (const auto& c : stored_form_cases) {
         const std::string set = "SET " + c.name + " = " + c.input;
         std::string err, v;
@@ -894,8 +827,8 @@ static void test_stored_form_matches_postgresql() {
             refused ? "refused, keeps" : "", want.c_str(), v.c_str(), err.c_str());
     }
 
-    PGConnPtr a = createNewConnection(ConnType::BACKEND);
-    PGConnPtr b = createNewConnection(ConnType::BACKEND);
+    PGConnPtr a = pg_create_connection(cl, ConnType::BACKEND_ROOT);
+    PGConnPtr b = pg_create_connection(cl, ConnType::BACKEND_ROOT);
     std::string va = "<no connection>", vb = "<no connection>";
     if (a && b) {
         PQclear(execMode(a.get(), "SET maintenance_work_mem = '1024MB'"));
@@ -916,7 +849,7 @@ static void test_stored_form_matches_postgresql() {
 static const int EXTENDED_EMPTY_DATESTYLE_TESTS = 3;
 
 static void test_extended_empty_datestyle() {
-    PGConnPtr conn = createNewConnection(ConnType::BACKEND);
+    PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT);
     if (!conn) {
         skip(EXTENDED_EMPTY_DATESTYLE_TESTS, "no connection");
         return;
@@ -942,15 +875,9 @@ static void test_extended_empty_datestyle() {
 // PostgreSQL 16. Runs in both backend modes.
 // ---------------------------------------------------------------------------
 
-using PGResPtr = std::unique_ptr<PGresult, decltype(&PQclear)>;
-
-static PGResPtr run(PGconn* c, const std::string& q) {
-    return PGResPtr(PQexec(c, q.c_str()), &PQclear);
-}
-
 // The single value a query returns, or "<error: ...>".
 static std::string oneValue(PGconn* c, const std::string& q) {
-    PGResPtr r = run(c, q);
+    PGResultPtr r = pg_exec(c, q);
     if (PQresultStatus(r.get()) != PGRES_TUPLES_OK || PQntuples(r.get()) != 1 || PQnfields(r.get()) < 1) {
         return std::string("<error: ") + PQerrorMessage(c) + ">";
     }
@@ -1073,8 +1000,8 @@ static const int SC_TESTS = 2 /* setup, restore */ + 2 * SC_PHASE_TESTS;
 // Two clients on a one-connection pool, both connected with `options`: A changes `name` with
 // set_config, B must still see its own value on the backend A used, and A must keep its own.
 static void sc_leak_case(const char* options, const char* name, const char* a_value, const char* b_value) {
-    PGConnPtr a = createNewConnection(ConnType::BACKEND, options);
-    PGConnPtr b = createNewConnection(ConnType::BACKEND, options);
+    PGConnPtr a = pg_create_connection(cl, ConnType::BACKEND_ROOT, options);
+    PGConnPtr b = pg_create_connection(cl, ConnType::BACKEND_ROOT, options);
     std::string got_b = "<no connection>", got_a = "<no connection>", pid_a, pid_b;
     if (a && b) {
         PQclear(execMode(a.get(), std::string("SELECT set_config('") + name + "','" + a_value + "',false)"));
@@ -1097,14 +1024,14 @@ static std::string sc_long_query() {
     return q + ", set_config('TimeZone','UTC',false)";
 }
 
-static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& servers, bool native) {
+static void sc_phase(PGconn* admin, int hg, bool native) {
     const char* mode = native ? "native" : "libpq";
     g_proto = Proto::SIMPLE;
     g_mode = std::string(mode) + " simple";
     diag("set_config tracking, %s backend mode", mode);
 
     // P1-52: the leak, on a one-connection pool.
-    const bool capped = !servers.empty() && reloadServers(admin, hg, servers, true);
+    const bool capped = hg >= 0 && capHostgroup(admin, hg);
     if (capped) {
         sc_leak_case("-c search_path=zz_a", "search_path", "zz_b", "zz_a");
         sc_leak_case("-c maintenance_work_mem=64MB", "maintenance_work_mem", "128MB", "64MB");
@@ -1119,22 +1046,22 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
         if (!capped) { err = "not capped"; }
         for (const char* v : sc_injection_values) {
             if (!capped) break;
-            PGConnPtr c = createNewConnection(ConnType::BACKEND);
+            PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
             if (!c) { err += " no connection"; continue; }
-            run(c.get(), std::string("SELECT set_config('") + name + "'," + v + ",false)");
+            pg_exec(c.get(), std::string("SELECT set_config('") + name + "'," + v + ",false)");
             const std::string pwned = oneValue(c.get(), "SELECT pg_catalog.to_regclass('pg_temp.zz_pwned') IS NULL");
             if (pwned != "t") err += std::string(" [") + v + " -> " + pwned + " stored '" + stored(c.get(), name) + "']";
         }
         ok(err.empty(), "set_config injection, %s: no value ran a statement %s", name, err.c_str());
     }
-    if (capped) reloadServers(admin, hg, servers, false);
+    if (capped) uncapHostgroup(admin, hg);
 
     for (const auto& c : sc_reply_cases) {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, c.options);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT, c.options);
         std::string err = conn ? "" : "no connection";
         if (conn) {
-            if (*c.setup) run(conn.get(), c.setup);
-            PGResPtr r = run(conn.get(), c.query);
+            if (*c.setup) pg_exec(conn.get(), c.setup);
+            PGResultPtr r = pg_exec(conn.get(), c.query);
             err = checkReply(conn.get(), r.get(), c.column, c.value);
             const std::string st = stored(conn.get(), c.name);
             if (st != c.value) err += " stored '" + st + "'";
@@ -1151,10 +1078,10 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
     }
 
     for (const auto& c : sc_error_cases) {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string err = conn ? "" : "no connection";
         if (conn) {
-            PGResPtr r = run(conn.get(), c.query);
+            PGResultPtr r = pg_exec(conn.get(), c.query);
             const std::string state = resultField(r.get(), PG_DIAG_SQLSTATE);
             const std::string msg = resultField(r.get(), PG_DIAG_MESSAGE_PRIMARY);
             if (PQresultStatus(r.get()) != PGRES_FATAL_ERROR || state != c.sqlstate || msg != c.message) {
@@ -1168,10 +1095,10 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
     }
 
     for (const auto& c : sc_lock_cases) {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, c.options);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT, c.options);
         std::string err = conn ? "" : "no connection";
         if (conn) {
-            PGResPtr r = run(conn.get(), c.query);
+            PGResultPtr r = pg_exec(conn.get(), c.query);
             for (const char* invalid : {"Mars/Olympus", "Invalid Zone!", "DEFAULT"}) {
                 if (!strstr(c.query, invalid)) continue;
                 if (resultField(r.get(), PG_DIAG_SQLSTATE) != "22023") err += " wrong SQLSTATE";
@@ -1188,32 +1115,32 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
         ok(err.empty(), "set_config %s, locks: [%s] %s %s", mode, c.options, c.query, err.c_str());
     }
     {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND);
-        const int locked = conn ? (PQresultStatus(run(conn.get(), sc_long_query()).get()) == PGRES_TUPLES_OK ? lockedOnHostgroup(conn.get()) : -3) : -2;
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT);
+        const int locked = conn ? (PQresultStatus(pg_exec(conn.get(), sc_long_query()).get()) == PGRES_TUPLES_OK ? lockedOnHostgroup(conn.get()) : -3) : -2;
         ok(locked >= 0, "set_config %s, locks: the call after byte 70000 of a query (locked_on_hostgroup=%d)", mode, locked);
     }
     {
         // Ignored by ProxySQL, as SET application_name: forwarded, no lock.
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         const std::string v = conn ? oneValue(conn.get(), "SELECT set_config('application_name','zz_app',false)") : "<no connection>";
         const int locked = conn ? lockedOnHostgroup(conn.get()) : -2;
         ok(v == "zz_app" && locked == -1, "set_config %s: application_name forwarded without a lock (got '%s', locked %d)", mode, v.c_str(), locked);
     }
     {
-        PGConnPtr a = createNewConnection(ConnType::BACKEND);
-        PGConnPtr b = createNewConnection(ConnType::BACKEND);
+        PGConnPtr a = pg_create_connection(cl, ConnType::BACKEND_ROOT);
+        PGConnPtr b = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         // Off from inside the session: a call without '\' is still tracked, one with '\' locks.
         int la = -2, lb = -2, la2 = -2, lb2 = -2;
         const char* with_backslash = "SELECT set_config('search_path','zz\\\\q',false)";
         if (a) {
-            run(a.get(), "SET standard_conforming_strings = 'no'");
-            run(a.get(), "SELECT set_config('DateStyle','SQL,DMY',false)"); la = lockedOnHostgroup(a.get());
-            run(a.get(), with_backslash); la2 = lockedOnHostgroup(a.get());
+            pg_exec(a.get(), "SET standard_conforming_strings = 'no'");
+            pg_exec(a.get(), "SELECT set_config('DateStyle','SQL,DMY',false)"); la = lockedOnHostgroup(a.get());
+            pg_exec(a.get(), with_backslash); la2 = lockedOnHostgroup(a.get());
         }
         if (b) {
-            run(b.get(), "SELECT set_config('standard_conforming_strings','off',false)");
-            run(b.get(), "SELECT set_config('DateStyle','SQL,DMY',false)"); lb = lockedOnHostgroup(b.get());
-            run(b.get(), with_backslash); lb2 = lockedOnHostgroup(b.get());
+            pg_exec(b.get(), "SELECT set_config('standard_conforming_strings','off',false)");
+            pg_exec(b.get(), "SELECT set_config('DateStyle','SQL,DMY',false)"); lb = lockedOnHostgroup(b.get());
+            pg_exec(b.get(), with_backslash); lb2 = lockedOnHostgroup(b.get());
         }
         ok(la == -1, "set_config %s: tracked after SET standard_conforming_strings = 'no' (%d)", mode, la);
         ok(la2 >= 0, "set_config %s: a '\\' then locks (%d)", mode, la2);
@@ -1221,14 +1148,14 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
         ok(lb2 >= 0, "set_config %s: a '\\' then locks (%d)", mode, lb2);
     }
     {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string err = c ? "" : "no connection";
         if (c) {
             const std::string before = stored(c.get(), "TimeZone");
-            run(c.get(), "BEGIN");
-            run(c.get(), "SELECT set_config('TimeZone','Asia/Tokyo',false)");
+            pg_exec(c.get(), "BEGIN");
+            pg_exec(c.get(), "SELECT set_config('TimeZone','Asia/Tokyo',false)");
             if (PQtransactionStatus(c.get()) != PQTRANS_INTRANS) err += " not in a transaction after the reply";
-            run(c.get(), "ROLLBACK");
+            pg_exec(c.get(), "ROLLBACK");
             if (stored(c.get(), "TimeZone") != before) err += " stored '" + stored(c.get(), "TimeZone") + "', not '" + before + "'";
             if (oneValue(c.get(), "SHOW TimeZone") != before) err += " SHOW '" + oneValue(c.get(), "SHOW TimeZone") + "'";
         }
@@ -1236,30 +1163,30 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
         err = c ? "" : "no connection";
         if (c) {
             const std::string before = stored(c.get(), "TimeZone");
-            run(c.get(), "BEGIN");
-            run(c.get(), "SAVEPOINT s");
-            run(c.get(), "SELECT set_config('TimeZone','Asia/Tokyo',false)");
-            run(c.get(), "ROLLBACK TO SAVEPOINT s");
+            pg_exec(c.get(), "BEGIN");
+            pg_exec(c.get(), "SAVEPOINT s");
+            pg_exec(c.get(), "SELECT set_config('TimeZone','Asia/Tokyo',false)");
+            pg_exec(c.get(), "ROLLBACK TO SAVEPOINT s");
             if (stored(c.get(), "TimeZone") != before) err += " stored '" + stored(c.get(), "TimeZone") + "', not '" + before + "'";
-            run(c.get(), "COMMIT");
+            pg_exec(c.get(), "COMMIT");
         }
         ok(err.empty(), "set_config %s: ROLLBACK TO SAVEPOINT restores TimeZone %s", mode, err.c_str());
         err = c ? "" : "no connection";
         if (c) {
-            run(c.get(), "BEGIN");
-            run(c.get(), "SELECT 1/0");
-            PGResPtr r = run(c.get(), "SELECT set_config('TimeZone','Asia/Tokyo',false)");
+            pg_exec(c.get(), "BEGIN");
+            pg_exec(c.get(), "SELECT 1/0");
+            PGResultPtr r = pg_exec(c.get(), "SELECT set_config('TimeZone','Asia/Tokyo',false)");
             if (resultField(r.get(), PG_DIAG_SQLSTATE) != "25P02") err = "got '" + resultField(r.get(), PG_DIAG_SQLSTATE) + "'";
-            run(c.get(), "ROLLBACK");
+            pg_exec(c.get(), "ROLLBACK");
         }
         ok(err.empty(), "set_config %s: in a failed transaction the backend refuses it (25P02) %s", mode, err.c_str());
     }
     {
         // Already locked: forwarded, PostgreSQL answers, nothing recorded.
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string err = c ? "" : "no connection";
         if (c) {
-            run(c.get(), "SET zz.locked = '1'");
+            pg_exec(c.get(), "SET zz.locked = '1'");
             const std::string before = stored(c.get(), "TimeZone");
             const std::string v = oneValue(c.get(), "SELECT set_config('TimeZone','asia/tokyo',false)");
             if (v != "Asia/Tokyo") err += " row '" + v + "'";
@@ -1270,17 +1197,17 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
 
     // Function lookup must agree with PostgreSQL, including overloads under the default path.
     {
-        PGConnPtr setup = createNewConnection(ConnType::BACKEND);
+        PGConnPtr setup = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         static unsigned int schema_seq = 0;
         const std::string schema = "zz_sc_resolution_" + std::to_string(getpid()) + "_" + std::to_string(++schema_seq);
-        const bool schema_created = setup && PQresultStatus(run(setup.get(), "CREATE SCHEMA " + schema).get()) == PGRES_COMMAND_OK;
+        const bool schema_created = setup && PQresultStatus(pg_exec(setup.get(), "CREATE SCHEMA " + schema).get()) == PGRES_COMMAND_OK;
         const std::string definitions[] = {
             "CREATE FUNCTION " + schema + ".set_config(text,text,boolean) RETURNS text LANGUAGE sql AS $$SELECT 'shadowed-text'::text$$",
             "CREATE FUNCTION " + schema + ".set_config(text,integer,boolean) RETURNS text LANGUAGE sql AS $$SELECT 'shadowed-int'::text$$",
             "CREATE FUNCTION " + schema + ".set_config(text,text,text) RETURNS text LANGUAGE sql AS $$SELECT 'shadowed-third'::text$$",
         };
         bool created = schema_created;
-        for (const auto& q : definitions) if (schema_created) created = PQresultStatus(run(setup.get(), q).get()) == PGRES_COMMAND_OK && created;
+        for (const auto& q : definitions) if (schema_created) created = PQresultStatus(pg_exec(setup.get(), q).get()) == PGRES_COMMAND_OK && created;
         ok(created, "set_config %s: shadowing functions created", mode);
         struct ResolutionCase { bool extended; const char* path; const char* query; const char* row; bool locks; };
         const ResolutionCase cases[] = {
@@ -1296,13 +1223,13 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
             {true, "", "SELECT set_config('maintenance_work_mem','1024MB',false)", "1GB", false},
         };
         for (const auto& k : cases) {
-            PGConnPtr c = createNewConnection(ConnType::BACKEND);
+            PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
             bool good = created && bool(c);
             std::string row;
             int locked = -2;
             if (c) {
-                run(c.get(), std::string("SET search_path = ") + schema + k.path);
-                PGResPtr r(k.extended ? PQexecParams(c.get(), k.query, 0, nullptr, nullptr, nullptr, nullptr, 0) : PQexec(c.get(), k.query), &PQclear);
+                pg_exec(c.get(), std::string("SET search_path = ") + schema + k.path);
+                PGResultPtr r(k.extended ? PQexecParams(c.get(), k.query, 0, nullptr, nullptr, nullptr, nullptr, 0) : PQexec(c.get(), k.query), &PQclear);
                 if (PQresultStatus(r.get()) == PGRES_TUPLES_OK && PQntuples(r.get()) == 1) row = PQgetvalue(r.get(), 0, 0);
                 locked = lockedOnHostgroup(c.get());
                 good = good && row == k.row && (k.locks ? locked >= 0 : locked == -1);
@@ -1312,13 +1239,13 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
                 k.extended ? "extended" : "simple", k.query, row.c_str(), locked);
         }
         const bool dropped = schema_created &&
-            PQresultStatus(run(setup.get(), "DROP SCHEMA " + schema + " CASCADE").get()) == PGRES_COMMAND_OK;
+            PQresultStatus(pg_exec(setup.get(), "DROP SCHEMA " + schema + " CASCADE").get()) == PGRES_COMMAND_OK;
         ok(dropped, "set_config %s: shadowing functions removed", mode);
     }
 
     // The gates. Only the ParserSQL paths track set_config; tracking no longer needs digests.
-    const std::string algo = adminGet(admin, "pgsql-set_parser_algorithm");
-    const std::string qpp = adminGet(admin, "pgsql-query_processor_parser");
+    const std::string algo = pg_global_var(admin, "pgsql-set_parser_algorithm");
+    const std::string qpp = pg_global_var(admin, "pgsql-query_processor_parser");
     struct Gate { const char* what; const char* var; const char* value; const char* algo; bool tracked; };
     const Gate gates[] = {
         { "query digests off", "pgsql-query_digests", "false", "3", true },
@@ -1326,23 +1253,23 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
         { "query_processor_parser=1", "pgsql-query_processor_parser", "1", "2", true },
     };
     for (const auto& g : gates) {
-        const std::string saved = adminGet(admin, g.var);
+        const std::string saved = pg_global_var(admin, g.var);
         const bool both_digest_gates = (std::string(g.var) == "pgsql-query_digests");
-        const std::string saved_cs = both_digest_gates ? adminGet(admin, "pgsql-commands_stats") : std::string();
-        adminSet(admin, "pgsql-set_parser_algorithm", g.algo);
-        adminSet(admin, g.var, g.value);
-        if (both_digest_gates) adminSet(admin, "pgsql-commands_stats", "false");
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        const std::string saved_cs = both_digest_gates ? pg_global_var(admin, "pgsql-commands_stats") : std::string();
+        pg_set_admin_var(admin, "pgsql-set_parser_algorithm", g.algo);
+        pg_set_admin_var(admin, g.var, g.value);
+        if (both_digest_gates) pg_set_admin_var(admin, "pgsql-commands_stats", "false");
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         const std::string v = c ? oneValue(c.get(), "SELECT set_config('maintenance_work_mem','1024MB',false)") : "<no connection>";
         const std::string st = c ? stored(c.get(), "maintenance_work_mem") : "";
         const int locked = c ? lockedOnHostgroup(c.get()) : -2;
         bool good = g.tracked ? (v == "1GB" && st == "1GB" && locked == -1)
                               : (v == "1GB" && st != "1GB" && locked == -1);
         if (both_digest_gates) {
-            PGConnPtr e = createNewConnection(ConnType::BACKEND);
+            PGConnPtr e = pg_create_connection(cl, ConnType::BACKEND_ROOT);
             if (!e) good = false;
             else {
-                PGResPtr r(PQexecParams(e.get(), "SELECT set_config('maintenance_work_mem','1024MB',false)",
+                PGResultPtr r(PQexecParams(e.get(), "SELECT set_config('maintenance_work_mem','1024MB',false)",
                     0, nullptr, nullptr, nullptr, nullptr, 0), &PQclear);
                 good = good && PQresultStatus(r.get()) == PGRES_TUPLES_OK &&
                     stored(e.get(), "maintenance_work_mem") == "1GB" && lockedOnHostgroup(e.get()) == -1;
@@ -1355,10 +1282,10 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
                 static unsigned int nd_seq = 0;
                 auto execute = [&](PGconn* conn, const std::string& sql) {
                     const std::string q = "/* no_digest_" + std::to_string(getpid()) + "_" + std::to_string(++nd_seq) + " */ " + sql;
-                    return PGResPtr(extended ? PQexecParams(conn, q.c_str(), 0, nullptr, nullptr, nullptr, nullptr, 0) : PQexec(conn, q.c_str()), &PQclear);
+                    return PGResultPtr(extended ? PQexecParams(conn, q.c_str(), 0, nullptr, nullptr, nullptr, nullptr, 0) : PQexec(conn, q.c_str()), &PQclear);
                 };
                 for (int end = 0; end < 3; ++end) {
-                    PGConnPtr tx = createNewConnection(ConnType::BACKEND, "-c DateStyle=ISO,MDY");
+                    PGConnPtr tx = pg_create_connection(cl, ConnType::BACKEND_ROOT, "-c DateStyle=ISO,MDY");
                     bool good_tx = bool(tx);
                     const char* expected = end == 0 ? "ISO, MDY" : "SQL, DMY";
                     if (tx) {
@@ -1370,7 +1297,7 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
                             execute(tx.get(), "ROLLBACK TO SAVEPOINT nd_sp");
                         }
                         execute(tx.get(), end == 0 ? "ROLLBACK" : "COMMIT");
-                        PGResPtr shown = execute(tx.get(), "SHOW DateStyle");
+                        PGResultPtr shown = execute(tx.get(), "SHOW DateStyle");
                         good_tx = PQresultStatus(shown.get()) == PGRES_TUPLES_OK && PQntuples(shown.get()) == 1 &&
                             std::string(PQgetvalue(shown.get(), 0, 0)) == expected && stored(tx.get(), "DateStyle") == expected &&
                             lockedOnHostgroup(tx.get()) == -1;
@@ -1378,42 +1305,41 @@ static void sc_phase(PGconn* admin, int hg, const std::vector<std::string>& serv
                     ok(good_tx, "set_config %s, no digest %s: %s restores/preserves recorded and backend DateStyle", mode,
                         extended ? "extended" : "simple", end == 0 ? "ROLLBACK" : end == 1 ? "COMMIT" : "ROLLBACK TO");
                 }
-                PGConnPtr pin = createNewConnection(ConnType::BACKEND);
+                PGConnPtr pin = pg_create_connection(cl, ConnType::BACKEND_ROOT);
                 bool pinned = bool(pin);
                 if (pin) {
-                    PGResPtr r = execute(pin.get(), "SELECT set_config('statement_timeout','1s',false)");
+                    PGResultPtr r = execute(pin.get(), "SELECT set_config('statement_timeout','1s',false)");
                     pinned = PQresultStatus(r.get()) == PGRES_TUPLES_OK && lockedOnHostgroup(pin.get()) >= 0;
-                    PGResPtr usable = execute(pin.get(), "SELECT 1");
+                    PGResultPtr usable = execute(pin.get(), "SELECT 1");
                     pinned = pinned && PQresultStatus(usable.get()) == PGRES_TUPLES_OK;
                 }
                 ok(pinned, "set_config %s, no digest %s: untracked setting forwards/pins without crashing", mode,
                     extended ? "extended" : "simple");
             }
         }
-        adminSet(admin, g.var, saved);
-        if (both_digest_gates) adminSet(admin, "pgsql-commands_stats", saved_cs);
+        pg_set_admin_var(admin, g.var, saved);
+        if (both_digest_gates) pg_set_admin_var(admin, "pgsql-commands_stats", saved_cs);
     }
-    adminSet(admin, "pgsql-set_parser_algorithm", algo);
-    adminSet(admin, "pgsql-query_processor_parser", qpp);
+    pg_set_admin_var(admin, "pgsql-set_parser_algorithm", algo);
+    pg_set_admin_var(admin, "pgsql-query_processor_parser", qpp);
 }
 
 static void test_set_config_tracking() {
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
-    const std::vector<std::string> servers = (hg >= 0) ? snapshotServers(admin.get(), hg) : std::vector<std::string>{};
-    const std::string saved_algo = adminGet(admin.get(), "pgsql-set_parser_algorithm");
-    const std::string saved_native = adminGet(admin.get(), "pgsql-use_native_backend_protocol");
-    ok(admin && !saved_algo.empty() && adminSet(admin.get(), "pgsql-set_parser_algorithm", "3"),
+    const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
+    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3"),
         "set_config: pgsql-set_parser_algorithm=3 (was %s), native mode was '%s'", saved_algo.c_str(), saved_native.c_str());
     for (const bool native : { true, false }) {
-        adminSet(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
         // Pooled connections keep the mode they were opened in.
-        if (!servers.empty()) reloadServers(admin.get(), hg, servers, false);
-        sc_phase(admin.get(), hg, servers, native);
+        if (hg >= 0) uncapHostgroup(admin.get(), hg);
+        sc_phase(admin.get(), hg, native);
     }
-    const bool restored = adminSet(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
-        adminSet(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
-        (servers.empty() || reloadServers(admin.get(), hg, servers, false));
+    const bool restored = pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+        pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
+        (hg < 0 || uncapHostgroup(admin.get(), hg));
     ok(restored, "set_config: variables and servers restored");
 }
 
@@ -1426,8 +1352,8 @@ static void test_set_config_tracking() {
 static const int SC_EXT_PHASE_TESTS = 9;
 static const int SC_EXT_TESTS = 2 /* setup, restore */ + 2 * SC_EXT_PHASE_TESTS;
 
-static PGResPtr runParams(PGconn* c, const char* sql, int n = 0, const char* const* values = nullptr) {
-    return PGResPtr(PQexecParams(c, sql, n, nullptr, values, nullptr, nullptr, 0), &PQclear);
+static PGResultPtr runParams(PGconn* c, const char* sql, int n = 0, const char* const* values = nullptr) {
+    return PGResultPtr(PQexecParams(c, sql, n, nullptr, values, nullptr, nullptr, 0), &PQclear);
 }
 
 // The row is PostgreSQL's: the statement was forwarded.
@@ -1447,36 +1373,36 @@ static std::string checkExtTracked(PGconn* c, PGresult* r, const char* row, cons
 static void sc_ext_phase(bool native) {
     const char* mode = native ? "native" : "libpq";
     {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string err1 = c ? "" : "no connection", err2 = err1;
         if (c) {
-            PGResPtr p(PQprepare(c.get(), "zz_sc1", "SELECT set_config('DateStyle','SQL, DMY',false)", 0, nullptr), &PQclear);
+            PGResultPtr p(PQprepare(c.get(), "zz_sc1", "SELECT set_config('DateStyle','SQL, DMY',false)", 0, nullptr), &PQclear);
             if (PQresultStatus(p.get()) != PGRES_COMMAND_OK) err1 = std::string("prepare failed: ") + PQerrorMessage(c.get());
-            PGResPtr r1(PQexecPrepared(c.get(), "zz_sc1", 0, nullptr, nullptr, nullptr, 0), &PQclear);
+            PGResultPtr r1(PQexecPrepared(c.get(), "zz_sc1", 0, nullptr, nullptr, nullptr, 0), &PQclear);
             err1 += checkExtTracked(c.get(), r1.get(), "SQL, DMY", "SQL, DMY");
-            run(c.get(), "SET DateStyle = 'ISO, MDY'");
-            PGResPtr r2(PQexecPrepared(c.get(), "zz_sc1", 0, nullptr, nullptr, nullptr, 0), &PQclear);
+            pg_exec(c.get(), "SET DateStyle = 'ISO, MDY'");
+            PGResultPtr r2(PQexecPrepared(c.get(), "zz_sc1", 0, nullptr, nullptr, nullptr, 0), &PQclear);
             err2 += checkExtTracked(c.get(), r2.get(), "SQL, DMY", "SQL, DMY");
         }
         ok(err1.empty(), "set_config %s, extended: named statement tracked and forwarded %s", mode, err1.c_str());
         ok(err2.empty(), "set_config %s, extended: tracked again on its second Execute %s", mode, err2.c_str());
     }
     {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string err = c ? "" : "no connection";
         if (c) {
-            PGResPtr r = runParams(c.get(), "SELECT set_config('DateStyle','SQL, DMY',false)");
+            PGResultPtr r = runParams(c.get(), "SELECT set_config('DateStyle','SQL, DMY',false)");
             err = checkExtTracked(c.get(), r.get(), "SQL, DMY", "SQL, DMY");
         }
         ok(err.empty(), "set_config %s, extended: unnamed statement tracked and forwarded %s", mode, err.c_str());
     }
     {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         int locked = -2;
         std::string row;
         if (c) {
             const char* values[2] = { "DateStyle", "SQL, DMY" };
-            PGResPtr r = runParams(c.get(), "SELECT set_config($1,$2,false)", 2, values);
+            PGResultPtr r = runParams(c.get(), "SELECT set_config($1,$2,false)", 2, values);
             row = PQresultStatus(r.get()) == PGRES_TUPLES_OK ? PQgetvalue(r.get(), 0, 0) : PQerrorMessage(c.get());
             locked = lockedOnHostgroup(c.get());
         }
@@ -1484,10 +1410,10 @@ static void sc_ext_phase(bool native) {
     }
     {
         // Batched: the batching gate must send the call down the one-message path.
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string err = c ? "" : "no connection";
         if (c) {
-            run(c.get(), "SET DateStyle = 'SQL, DMY'");
+            pg_exec(c.get(), "SET DateStyle = 'SQL, DMY'");
             if (!PQenterPipelineMode(c.get())) err = "no pipeline mode";
             const char* qs[] = { "SELECT 1", "SELECT set_config('DateStyle','ISO, MDY',false)", "SHOW DateStyle" };
             for (const char* q : qs) PQsendQueryParams(c.get(), q, 0, nullptr, nullptr, nullptr, nullptr, 0);
@@ -1513,10 +1439,10 @@ static void sc_ext_phase(bool native) {
         ok(err.empty(), "set_config %s, extended: in a pipeline, the next statement sees the value %s", mode, err.c_str());
     }
     {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string state;
         if (c) {
-            PGResPtr p(PQprepare(c.get(), "zz_sc2", "SELECT set_config('DateStyle',42,false)", 0, nullptr), &PQclear);
+            PGResultPtr p(PQprepare(c.get(), "zz_sc2", "SELECT set_config('DateStyle',42,false)", 0, nullptr), &PQclear);
             state = resultField(p.get(), PG_DIAG_SQLSTATE);
         }
         ok(state == "42883", "set_config %s, extended: a wrong argument type fails at Parse, from PostgreSQL (got '%s')", mode, state.c_str());
@@ -1526,11 +1452,11 @@ static void sc_ext_phase(bool native) {
         { "SELECT set_config(NULL,'ISO, MDY',false)", "22004", "SET requires parameter name" },
     };
     for (const auto& e : errs) {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string err = c ? "" : "no connection";
         if (c) {
             const std::string before = stored(c.get(), "DateStyle");
-            PGResPtr r = runParams(c.get(), e.query);
+            PGResultPtr r = runParams(c.get(), e.query);
             const std::string state = resultField(r.get(), PG_DIAG_SQLSTATE), msg = resultField(r.get(), PG_DIAG_MESSAGE_PRIMARY);
             if (state != e.sqlstate || msg != e.message) err = "got " + state + " '" + msg + "'";
             if (stored(c.get(), "DateStyle") != before) err += " stored '" + stored(c.get(), "DateStyle") + "'";
@@ -1542,22 +1468,22 @@ static void sc_ext_phase(bool native) {
     {
         // NULL over the extended protocol is unsupported: PostgreSQL would reset the backend to
         // its own default, so ProxySQL refuses it without mutating the client value.
-        PGConnPtr c = createNewConnection(ConnType::BACKEND, "-c DateStyle=SQL,DMY");
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT, "-c DateStyle=SQL,DMY");
         std::string state = "<no connection>";
         std::string before = "<no connection>";
         std::string after = "<no connection>";
         int locked = -2;
         bool usable = false;
         if (c) {
-            run(c.get(), "SET DateStyle = 'ISO, MDY'");
+            pg_exec(c.get(), "SET DateStyle = 'ISO, MDY'");
             before = stored(c.get(), "DateStyle");
-            PGResPtr r = runParams(c.get(), "SELECT set_config('DateStyle',NULL,false)");
+            PGResultPtr r = runParams(c.get(), "SELECT set_config('DateStyle',NULL,false)");
             state = resultField(r.get(), PG_DIAG_SQLSTATE);
             after = stored(c.get(), "DateStyle");
             locked = lockedOnHostgroup(c.get());
             usable = (oneValue(c.get(), "SELECT 1") == "1");
             const std::string bytea_before = stored(c.get(), "bytea_output");
-            PGResPtr no_startup = runParams(c.get(), "SELECT set_config('bytea_output',NULL,false)");
+            PGResultPtr no_startup = runParams(c.get(), "SELECT set_config('bytea_output',NULL,false)");
             usable = usable && resultField(no_startup.get(), PG_DIAG_SQLSTATE) == "0A000" &&
                 stored(c.get(), "bytea_output") == bytea_before && oneValue(c.get(), "SELECT 1") == "1";
         }
@@ -1568,21 +1494,20 @@ static void sc_ext_phase(bool native) {
 }
 
 static void test_set_config_extended() {
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
-    const std::vector<std::string> servers = (hg >= 0) ? snapshotServers(admin.get(), hg) : std::vector<std::string>{};
-    const std::string saved_algo = adminGet(admin.get(), "pgsql-set_parser_algorithm");
-    const std::string saved_native = adminGet(admin.get(), "pgsql-use_native_backend_protocol");
-    ok(admin && !saved_algo.empty() && adminSet(admin.get(), "pgsql-set_parser_algorithm", "3"),
+    const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
+    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3"),
         "set_config extended: pgsql-set_parser_algorithm=3 (was %s)", saved_algo.c_str());
     for (const bool native : { true, false }) {
-        adminSet(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
-        if (!servers.empty()) reloadServers(admin.get(), hg, servers, false);
+        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+        if (hg >= 0) uncapHostgroup(admin.get(), hg);
         sc_ext_phase(native);
     }
-    const bool restored = adminSet(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
-        adminSet(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
-        (servers.empty() || reloadServers(admin.get(), hg, servers, false));
+    const bool restored = pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+        pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
+        (hg < 0 || uncapHostgroup(admin.get(), hg));
     ok(restored, "set_config extended: variables and servers restored");
 }
 
@@ -1591,12 +1516,12 @@ static void test_set_config_extended() {
 static const int SC_PIPE_PHASE_TESTS = 3 /* tracked */ + 3 /* leak */ + 1 /* lock */ + 1 /* error */;
 static const int SC_PIPE_TESTS = 1 /* setup */ + 2 * SC_PIPE_PHASE_TESTS + 1 /* restore */;
 
-static void sc_pipe_phase(PGconn* admin, int hg, const std::vector<std::string>& servers, bool native) {
+static void sc_pipe_phase(PGconn* admin, int hg, bool native) {
     g_proto = Proto::PIPELINE;
     g_mode = std::string(native ? "native" : "libpq") + " pipeline";
     const char* m = g_mode.c_str();
     {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND, "-c DateStyle=ISO,MDY");
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT, "-c DateStyle=ISO,MDY");
         std::string row = "<no connection>", st = "<no connection>", shown = "<no connection>";
         int locked = -2;
         if (c) {
@@ -1611,15 +1536,15 @@ static void sc_pipe_phase(PGconn* admin, int hg, const std::vector<std::string>&
         ok(st == "SQL, DMY" && locked == -1, "[%s] set_config: recorded, no lock (stored '%s', locked %d)", m, st.c_str(), locked);
         ok(shown == "SQL, DMY", "[%s] set_config: the backend agrees (SHOW DateStyle '%s')", m, shown.c_str());
     }
-    const bool capped = !servers.empty() && reloadServers(admin, hg, servers, true);
+    const bool capped = hg >= 0 && capHostgroup(admin, hg);
     if (capped) {
         sc_leak_case("-c maintenance_work_mem=64MB", "maintenance_work_mem", "128MB", "64MB");
-        reloadServers(admin, hg, servers, false);
+        uncapHostgroup(admin, hg);
     } else {
         skip(3, "cannot limit hostgroup %d to one backend connection", hg);
     }
     {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         int locked = -2;
         if (c) {
             PQclear(execMode(c.get(), "SELECT set_config('DateStyle','ISO, MDY',false), 1"));
@@ -1628,7 +1553,7 @@ static void sc_pipe_phase(PGconn* admin, int hg, const std::vector<std::string>&
         ok(locked >= 0, "[%s] set_config: a form it cannot follow locks (locked %d)", m, locked);
     }
     {
-        PGConnPtr c = createNewConnection(ConnType::BACKEND);
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         std::string state = "<no connection>";
         if (c) {
             PGresult* r = execMode(c.get(), "SELECT set_config(NULL,'x',false)");
@@ -1641,21 +1566,20 @@ static void sc_pipe_phase(PGconn* admin, int hg, const std::vector<std::string>&
 }
 
 static void test_set_config_pipeline() {
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
-    const std::vector<std::string> servers = (hg >= 0) ? snapshotServers(admin.get(), hg) : std::vector<std::string>{};
-    const std::string saved_algo = adminGet(admin.get(), "pgsql-set_parser_algorithm");
-    const std::string saved_native = adminGet(admin.get(), "pgsql-use_native_backend_protocol");
-    ok(admin && !saved_algo.empty() && adminSet(admin.get(), "pgsql-set_parser_algorithm", "3"),
+    const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
+    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3"),
         "set_config pipeline: pgsql-set_parser_algorithm=3 (was %s)", saved_algo.c_str());
     for (const bool native : { true, false }) {
-        adminSet(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
-        if (!servers.empty()) reloadServers(admin.get(), hg, servers, false);
-        sc_pipe_phase(admin.get(), hg, servers, native);
+        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+        if (hg >= 0) uncapHostgroup(admin.get(), hg);
+        sc_pipe_phase(admin.get(), hg, native);
     }
-    const bool restored = adminSet(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
-        adminSet(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
-        (servers.empty() || reloadServers(admin.get(), hg, servers, false));
+    const bool restored = pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+        pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
+        (hg < 0 || uncapHostgroup(admin.get(), hg));
     ok(restored, "set_config pipeline: variables and servers restored");
 }
 
@@ -1664,15 +1588,14 @@ static void test_set_config_pipeline() {
 static const int SET_MODES = 6;
 
 static void test_set_phases_in_every_mode() {
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
-    const std::vector<std::string> servers = (hg >= 0) ? snapshotServers(admin.get(), hg) : std::vector<std::string>{};
-    const std::string saved_native = adminGet(admin.get(), "pgsql-use_native_backend_protocol");
+    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
     const char* proto_name[3] = { "simple", "extended", "pipeline" };
     for (const bool native : { true, false }) {
-        adminSet(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
         // Pooled connections keep the mode they were opened in.
-        if (!servers.empty()) reloadServers(admin.get(), hg, servers, false);
+        if (hg >= 0) uncapHostgroup(admin.get(), hg);
         for (int p = 0; p < 3; p++) {
             g_proto = (Proto)p;
             g_mode = std::string(native ? "native " : "libpq ") + proto_name[p];
@@ -1685,8 +1608,8 @@ static void test_set_phases_in_every_mode() {
         }
     }
     g_proto = Proto::SIMPLE;
-    const bool restored = adminSet(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
-        (servers.empty() || reloadServers(admin.get(), hg, servers, false));
+    const bool restored = pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+        (hg < 0 || uncapHostgroup(admin.get(), hg));
     ok(restored, "SET phases: pgsql-use_native_backend_protocol restored to '%s'", saved_native.c_str());
 }
 
@@ -1726,7 +1649,7 @@ static std::string sc_rw_unique(const char* sql) {
 }
 
 static void sc_rw_case(const ScRwConfig& cfg, const ScRwCase& k) {
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, "-c maintenance_work_mem=64MB");
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT, "-c maintenance_work_mem=64MB");
     std::string row = "<no connection>", st = "<no connection>", shown = "<no connection>";
     int locked = -2;
     if (c) {
@@ -1748,7 +1671,7 @@ static void sc_rw_case(const ScRwConfig& cfg, const ScRwCase& k) {
 // One statement executed twice, the second time after a SET put maintenance_work_mem back: the second Execute
 // must be recorded as well. By an unnamed statement parsed again (a cache hit) and a named one.
 static void sc_rw_reuse_case(bool named) {
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, "-c maintenance_work_mem=64MB");
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT, "-c maintenance_work_mem=64MB");
     std::string st1 = "<no connection>", st2 = "<no connection>";
     if (c) {
         const std::string q = sc_rw_unique("SELECT set_config('maintenance_work_mem','128MB',false)");
@@ -1766,26 +1689,25 @@ static void sc_rw_reuse_case(bool named) {
 }
 
 static void test_set_config_rewritten() {
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
-    const std::vector<std::string> servers = (hg >= 0) ? snapshotServers(admin.get(), hg) : std::vector<std::string>{};
-    const std::string saved_algo = adminGet(admin.get(), "pgsql-set_parser_algorithm");
-    const std::string saved_qpp = adminGet(admin.get(), "pgsql-query_processor_parser");
-    const std::string saved_native = adminGet(admin.get(), "pgsql-use_native_backend_protocol");
+    const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
+    const std::string saved_qpp = pg_global_var(admin.get(), "pgsql-query_processor_parser");
+    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
     bool rules = admin && !saved_algo.empty() && !saved_qpp.empty();
     for (const auto& r : sc_rw_rules) {
-        rules = rules && execAdmin(admin.get(), "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,replace_pattern,apply) "
-            "VALUES (" + std::to_string(r.id) + ",1," + sqlQuote(r.match) + "," + sqlQuote(r.replace) + ",1)");
+        rules = rules && pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,replace_pattern,apply) "
+            "VALUES (" + std::to_string(r.id) + ",1," + sql_literal(r.match) + "," + sql_literal(r.replace) + ",1)");
     }
-    rules = rules && execAdmin(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+    rules = rules && pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
     ok(rules, "set_config rewrite: %zu query rules loaded", std::size(sc_rw_rules));
     const char* proto_name[3] = { "simple", "extended", "pipeline" };
     for (const auto& cfg : sc_rw_configs) {
-        adminSet(admin.get(), "pgsql-set_parser_algorithm", cfg.algo);
-        adminSet(admin.get(), "pgsql-query_processor_parser", cfg.qpp);
+        pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", cfg.algo);
+        pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", cfg.qpp);
         for (const bool native : { true, false }) {
-            adminSet(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
-            if (!servers.empty()) reloadServers(admin.get(), hg, servers, false);
+            pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+            if (hg >= 0) uncapHostgroup(admin.get(), hg);
             for (int p = 0; p < 3; p++) {
                 g_proto = (Proto)p;
                 g_mode = std::string(native ? "native " : "libpq ") + proto_name[p];
@@ -1802,14 +1724,14 @@ static void test_set_config_rewritten() {
     g_proto = Proto::SIMPLE;
     bool restored = true;
     for (const auto& r : sc_rw_rules) {
-        restored = execAdmin(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(r.id)) && restored;
+        restored = pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(r.id)) && restored;
     }
     // With tracking off the rewritten calls changed backends ProxySQL does not know about: drop them.
-    restored = execAdmin(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME") &&
-        adminSet(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
-        adminSet(admin.get(), "pgsql-query_processor_parser", saved_qpp) &&
-        adminSet(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
-        (servers.empty() || reloadServers(admin.get(), hg, servers, false)) && restored;
+    restored = pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME") &&
+        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+        pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", saved_qpp) &&
+        pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
+        (hg < 0 || uncapHostgroup(admin.get(), hg)) && restored;
     ok(restored, "set_config rewrite: rules removed, variables and servers restored");
 }
 
@@ -1836,13 +1758,13 @@ int main(int argc, char** argv) {
     // The one-connection pools below park a backend for the next client. With max_connections=1
     // the default free_connections_pct (10) keeps no free connection: an idle round closes it,
     // and the next client gets a new backend instead of the one it must reuse.
-    PGConnPtr pct_admin = createNewConnection(ConnType::ADMIN);
-    const std::string saved_free_pct = pct_admin ? adminGet(pct_admin.get(), "pgsql-free_connections_pct") : "";
-    if (pct_admin) adminSet(pct_admin.get(), "pgsql-free_connections_pct", "100");
+    PGConnPtr pct_admin = pg_create_connection(cl, ConnType::ADMIN);
+    pg_pool_cleanup_t pool_cleanup(pct_admin.get(), { 0, 1 });  // final pool cleanup when main() returns
+    if (pct_admin) pg_set_admin_var(pct_admin.get(), "pgsql-free_connections_pct", "100");
     diag("pgsql-set_parser_algorithm = %d (per-case algo3 override %s)",
          parser_algorithm, parser_algorithm == 3 ? "ACTIVE" : "ignored");
 
-    PGConnPtr client_conn = createNewConnection(ConnType::CLIENT, "", false);
+    PGConnPtr client_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!client_conn || PQstatus(client_conn.get()) != CONNECTION_OK) {
         BAIL_OUT("Error: failed to create an unprivileged PostgreSQL connection");
         return exit_status();
@@ -1853,7 +1775,7 @@ int main(int argc, char** argv) {
         cl.pgsql_username, client_user.c_str());
     client_conn.reset();
 
-    PGConnPtr conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT, "", false);
     if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return exit_status();
@@ -1952,6 +1874,5 @@ int main(int argc, char** argv) {
     test_set_config_pipeline();
     test_set_config_rewritten();
 
-    if (pct_admin && !saved_free_pct.empty()) adminSet(pct_admin.get(), "pgsql-free_connections_pct", saved_free_pct);
     return exit_status();
 }

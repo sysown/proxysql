@@ -1,22 +1,13 @@
 #include "libpq-fe.h"
 #include "prepared_owned_fixture.h"
 #include "tap.h"
+#include "pgsql_utils.h"
 #include <climits>
 #include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
 
-static bool pg_exec(PGconn *c, const char *sql) {
-    PGresult *r = PQexec(c, sql);
-    bool success =
-        r && (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-    if (!success)
-        diag("PostgreSQL %s: %s", sql, r ? PQresultErrorMessage(r) : PQerrorMessage(c));
-    if (r)
-        PQclear(r);
-    return success;
-}
 static MYSQL_STMT *prepare(MYSQL *c, std::string_view sql) {
     MYSQL_STMT *stmt = mysql_stmt_init(c);
     if (!stmt)
@@ -453,34 +444,34 @@ static void test_sum_avg(MYSQL *c, const char *label) {
     }
 }
 static void test_decimal_refresh(MYSQL *c, PGconn *pg) {
-    bool created = pg_exec(pg, "CREATE TABLE widen_fixture (d DECIMAL(18,4))") &&
-                   pg_exec(pg, "INSERT INTO widen_fixture VALUES (2.0000)");
+    bool created = pg_exec_ok(pg, "CREATE TABLE widen_fixture (d DECIMAL(18,4))") &&
+                   pg_exec_ok(pg, "INSERT INTO widen_fixture VALUES (2.0000)");
     MYSQL_STMT *stmt =
         created ? prepare(c, "SELECT COUNT(*) FROM widen_fixture WHERE d > 1.5") : nullptr;
     ok(stmt && prepared_count(stmt, 1), "prepared DECIMAL COUNT executes before widening");
-    bool widened = pg_exec(pg, "ALTER TABLE widen_fixture ALTER COLUMN d TYPE DECIMAL(22,4)") &&
-                   pg_exec(pg, "INSERT INTO widen_fixture VALUES (999999999999999999.9999)");
+    bool widened = pg_exec_ok(pg, "ALTER TABLE widen_fixture ALTER COLUMN d TYPE DECIMAL(22,4)") &&
+                   pg_exec_ok(pg, "INSERT INTO widen_fixture VALUES (999999999999999999.9999)");
     ok(stmt && widened && prepared_count(stmt, 2),
        "widened DECIMAL column refreshes native cast without overflow");
     if (stmt)
         mysql_stmt_close(stmt);
-    created = pg_exec(pg, "CREATE TABLE rounding_fixture (d DECIMAL(2,2))");
+    created = pg_exec_ok(pg, "CREATE TABLE rounding_fixture (d DECIMAL(2,2))");
     stmt = created ? prepare(c, "SELECT COUNT(*) FROM rounding_fixture WHERE d > .3") : nullptr;
     ok(stmt && prepared_count(stmt, 0), "prepared DECIMAL COUNT executes before scale increase");
-    bool scaled = pg_exec(pg, "ALTER TABLE rounding_fixture ALTER COLUMN d TYPE DECIMAL(3,3)") &&
-                  pg_exec(pg, "INSERT INTO rounding_fixture VALUES (.301)");
+    bool scaled = pg_exec_ok(pg, "ALTER TABLE rounding_fixture ALTER COLUMN d TYPE DECIMAL(3,3)") &&
+                  pg_exec_ok(pg, "INSERT INTO rounding_fixture VALUES (.301)");
     ok(stmt && scaled && prepared_count(stmt, 1),
        "scale increase does not silently round through a stale cast");
     if (stmt)
         mysql_stmt_close(stmt);
     const char *projection = "SELECT f FROM projection_fixture";
-    created = pg_exec(pg, "CREATE TABLE projection_fixture (f DECIMAL(4,4))") &&
-              pg_exec(pg, "INSERT INTO projection_fixture VALUES (.5000)");
+    created = pg_exec_ok(pg, "CREATE TABLE projection_fixture (f DECIMAL(4,4))") &&
+              pg_exec_ok(pg, "INSERT INTO projection_fixture VALUES (.5000)");
     stmt = created ? prepare(c, projection) : nullptr;
     ok(stmt && !mysql_stmt_execute(stmt), "prepared fraction-only projection executes");
     if (stmt)
         mysql_stmt_free_result(stmt);
-    bool changed = pg_exec(pg, "ALTER TABLE projection_fixture ALTER COLUMN f TYPE DECIMAL(5,5)");
+    bool changed = pg_exec_ok(pg, "ALTER TABLE projection_fixture ALTER COLUMN f TYPE DECIMAL(5,5)");
     if (stmt) {
         const int status = mysql_stmt_execute(stmt);
         ok(changed && status != 0 && mysql_stmt_errno(stmt) == 1615,
@@ -533,64 +524,61 @@ int main() {
     if (!pg || PQstatus(pg) != CONNECTION_OK)
         BAIL_OUT("PostgreSQL fixture connect failed: %s",
                  pg ? PQerrorMessage(pg) : "allocation failed");
-    if (!pg_exec(pg, "CREATE TABLE analytical_fixture (id INTEGER PRIMARY KEY, n INTEGER)") ||
-        !pg_exec(pg, "INSERT INTO analytical_fixture VALUES (1,NULL),(2,10),(3,20)") ||
-        !pg_exec(pg, "CREATE TABLE tiny_fixture (id INTEGER PRIMARY KEY, n TINYINT)") ||
-        !pg_exec(pg, "INSERT INTO tiny_fixture VALUES (1,5),(2,6),(3,NULL)") ||
-        !pg_exec(pg, "CREATE TABLE decimal_fixture (id INTEGER PRIMARY KEY, f DECIMAL(2,2), "
+    if (!pg_exec_ok(pg, "CREATE TABLE analytical_fixture (id INTEGER PRIMARY KEY, n INTEGER)") ||
+        !pg_exec_ok(pg, "INSERT INTO analytical_fixture VALUES (1,NULL),(2,10),(3,20)") ||
+        !pg_exec_ok(pg, "CREATE TABLE tiny_fixture (id INTEGER PRIMARY KEY, n TINYINT)") ||
+        !pg_exec_ok(pg, "INSERT INTO tiny_fixture VALUES (1,5),(2,6),(3,NULL)") ||
+        !pg_exec_ok(pg, "CREATE TABLE decimal_fixture (id INTEGER PRIMARY KEY, f DECIMAL(2,2), "
                      "d DECIMAL(18,4))") ||
-        !pg_exec(pg, "INSERT INTO decimal_fixture VALUES (1,.50,1),(2,-.25,2.5),(3,NULL,NULL)") ||
-        !pg_exec(pg, "CREATE TABLE date_fixture (id INTEGER PRIMARY KEY, d DATE, dt TIMESTAMP, ts "
+        !pg_exec_ok(pg, "INSERT INTO decimal_fixture VALUES (1,.50,1),(2,-.25,2.5),(3,NULL,NULL)") ||
+        !pg_exec_ok(pg, "CREATE TABLE date_fixture (id INTEGER PRIMARY KEY, d DATE, dt TIMESTAMP, ts "
                      "TIMESTAMP)") ||
-        !pg_exec(pg, "INSERT INTO date_fixture VALUES (1,'2024-02-29','2024-02-29 10:00:00',"
+        !pg_exec_ok(pg, "INSERT INTO date_fixture VALUES (1,'2024-02-29','2024-02-29 10:00:00',"
                      "'2024-02-29 23:00:00'),(2,NULL,NULL,NULL),"
                      "(3,'1000-01-01','1000-01-01 00:00:00','2024-03-01 00:00:00')") ||
-        !pg_exec(pg, "CREATE SCHEMA proxysql_replica") ||
-        !pg_exec(pg,
-                 "CREATE TABLE proxysql_replica.tables (source_id VARCHAR, schema_name VARCHAR, "
+        !pg_exec_ok(pg, "CREATE SCHEMA proxysql_replica") ||
+        !pg_exec_ok(pg, "CREATE TABLE proxysql_replica.tables (source_id VARCHAR, schema_name VARCHAR, "
                  "table_name VARCHAR, primary_key VARCHAR, "
                  "PRIMARY KEY (source_id, schema_name, table_name))") ||
-        !pg_exec(pg, "CREATE TABLE proxysql_replica.columns (source_id VARCHAR, schema_name "
+        !pg_exec_ok(pg, "CREATE TABLE proxysql_replica.columns (source_id VARCHAR, schema_name "
                      "VARCHAR, table_name VARCHAR, column_name VARCHAR, ordinal INTEGER, "
                      "mysql_data_type VARCHAR, mysql_column_type VARCHAR, character_set_name "
                      "VARCHAR, collation_name VARCHAR, duckdb_type VARCHAR, "
                      "PRIMARY KEY (source_id, schema_name, table_name, column_name))") ||
-        !pg_exec(pg, "INSERT INTO proxysql_replica.tables VALUES "
+        !pg_exec_ok(pg, "INSERT INTO proxysql_replica.tables VALUES "
                      "('fixture','main','date_fixture','id')") ||
-        !pg_exec(pg, "INSERT INTO proxysql_replica.columns VALUES "
+        !pg_exec_ok(pg, "INSERT INTO proxysql_replica.columns VALUES "
                      "('fixture','main','date_fixture','id',1,'int','int','','','INTEGER'),"
                      "('fixture','main','date_fixture','d',2,'date','date','','','DATE'),"
                      "('fixture','main','date_fixture','dt',3,'datetime','datetime(6)','','',"
                      "'TIMESTAMP'),"
                      "('fixture','main','date_fixture','ts',4,'timestamp','timestamp','','',"
                      "'TIMESTAMP')") ||
-        !pg_exec(pg, "CREATE TABLE agg_fixture (id INTEGER PRIMARY KEY, g INTEGER, n BIGINT, "
+        !pg_exec_ok(pg, "CREATE TABLE agg_fixture (id INTEGER PRIMARY KEY, g INTEGER, n BIGINT, "
                      "d DECIMAL(10,2))") ||
-        !pg_exec(pg, "INSERT INTO agg_fixture VALUES (1,1,10,1.25),(2,1,20,2.50),(3,2,NULL,NULL),"
+        !pg_exec_ok(pg, "INSERT INTO agg_fixture VALUES (1,1,10,1.25),(2,1,20,2.50),(3,2,NULL,NULL),"
                      "(4,2,5,0.01),(5,3,-7,-0.03),(6,3,-8,-0.04)") ||
-        !pg_exec(pg, "CREATE TABLE text_fixture (id INTEGER PRIMARY KEY, t VARCHAR, ai VARCHAR)") ||
-        !pg_exec(pg, "INSERT INTO text_fixture VALUES (1,'a','a'),(2,'A','A'),(3,'a ','a '),"
+        !pg_exec_ok(pg, "CREATE TABLE text_fixture (id INTEGER PRIMARY KEY, t VARCHAR, ai VARCHAR)") ||
+        !pg_exec_ok(pg, "INSERT INTO text_fixture VALUES (1,'a','a'),(2,'A','A'),(3,'a ','a '),"
                      "(4,'b','b'),(5,NULL,NULL),(6,'é','é'),(7,'','')") ||
-        !pg_exec(pg, "INSERT INTO proxysql_replica.tables VALUES "
+        !pg_exec_ok(pg, "INSERT INTO proxysql_replica.tables VALUES "
                      "('fixture','main','text_fixture','id')") ||
-        !pg_exec(pg, "INSERT INTO proxysql_replica.columns VALUES "
+        !pg_exec_ok(pg, "INSERT INTO proxysql_replica.columns VALUES "
                      "('fixture','main','text_fixture','id',1,'int','int','','','INTEGER'),"
                      "('fixture','main','text_fixture','t',2,'varchar','varchar(10)','utf8mb4',"
                      "'utf8mb4_0900_bin','VARCHAR'),"
                      "('fixture','main','text_fixture','ai',3,'varchar','varchar(10)','utf8mb4',"
                      "'utf8mb4_0900_ai_ci','VARCHAR')") ||
-        !pg_exec(pg, "CREATE TABLE ns_same (id INTEGER PRIMARY KEY)") ||
-        !pg_exec(pg, "INSERT INTO ns_same VALUES (1)") || !pg_exec(pg, "CREATE SCHEMA ns_other") ||
-        !pg_exec(pg, "CREATE TABLE ns_other.ns_same (id INTEGER PRIMARY KEY)") ||
-        !pg_exec(pg, "INSERT INTO ns_other.ns_same VALUES (2)") ||
-        !pg_exec(pg, "CREATE TABLE jn_l (id INTEGER PRIMARY KEY, k INTEGER, name VARCHAR)") ||
-        !pg_exec(pg, "CREATE TABLE jn_r (id INTEGER PRIMARY KEY, k INTEGER, v BIGINT)") ||
-        !pg_exec(pg, "INSERT INTO jn_l VALUES (1,10,'a'),(2,20,'b'),(3,NULL,'c'),(4,40,'d')") ||
-        !pg_exec(pg, "INSERT INTO jn_r VALUES (1,10,100),(2,10,101),(3,30,102),(4,NULL,103)") ||
-        !pg_exec(pg, "CREATE SEQUENCE analytical_sequence START 1") ||
-        !pg_exec(
-            pg,
-            "CREATE VIEW analytical_side_effect AS SELECT nextval('analytical_sequence') AS id"))
+        !pg_exec_ok(pg, "CREATE TABLE ns_same (id INTEGER PRIMARY KEY)") ||
+        !pg_exec_ok(pg, "INSERT INTO ns_same VALUES (1)") || !pg_exec_ok(pg, "CREATE SCHEMA ns_other") ||
+        !pg_exec_ok(pg, "CREATE TABLE ns_other.ns_same (id INTEGER PRIMARY KEY)") ||
+        !pg_exec_ok(pg, "INSERT INTO ns_other.ns_same VALUES (2)") ||
+        !pg_exec_ok(pg, "CREATE TABLE jn_l (id INTEGER PRIMARY KEY, k INTEGER, name VARCHAR)") ||
+        !pg_exec_ok(pg, "CREATE TABLE jn_r (id INTEGER PRIMARY KEY, k INTEGER, v BIGINT)") ||
+        !pg_exec_ok(pg, "INSERT INTO jn_l VALUES (1,10,'a'),(2,20,'b'),(3,NULL,'c'),(4,40,'d')") ||
+        !pg_exec_ok(pg, "INSERT INTO jn_r VALUES (1,10,100),(2,10,101),(3,30,102),(4,NULL,103)") ||
+        !pg_exec_ok(pg, "CREATE SEQUENCE analytical_sequence START 1") ||
+        !pg_exec_ok(pg, "CREATE VIEW analytical_side_effect AS SELECT nextval('analytical_sequence') AS id"))
         BAIL_OUT("PostgreSQL fixture setup failed");
     ok(true, "native PostgreSQL listener creates tables, data, sequence and view");
     MYSQL *mysql_admin_on_duckdb = mysql_init(nullptr);
@@ -715,7 +703,7 @@ int main() {
     test_decimal_refresh(mysql, pg);
     stmt = prepare(mysql, "SELECT COUNT(*) FROM analytical_fixture WHERE n > 1");
     ok(stmt != nullptr, "prepare COUNT with referenced integer column");
-    bool changed = pg_exec(pg, "ALTER TABLE analytical_fixture ALTER COLUMN n TYPE VARCHAR");
+    bool changed = pg_exec_ok(pg, "ALTER TABLE analytical_fixture ALTER COLUMN n TYPE VARCHAR");
     ok(changed, "native PostgreSQL changes referenced column type");
     if (stmt) {
         const int status = mysql_stmt_execute(stmt);
@@ -724,7 +712,7 @@ int main() {
            mysql_stmt_errno(stmt), mysql_stmt_error(stmt));
         mysql_stmt_close(stmt);
     }
-    bool restored = pg_exec(pg, "ALTER TABLE analytical_fixture ALTER COLUMN n TYPE INTEGER");
+    bool restored = pg_exec_ok(pg, "ALTER TABLE analytical_fixture ALTER COLUMN n TYPE INTEGER");
     ok(restored, "native PostgreSQL restores integer column type");
     stmt =
         restored ? prepare(mysql, "SELECT COUNT(*) FROM analytical_fixture WHERE n > 1") : nullptr;
@@ -805,11 +793,11 @@ int main() {
         mysql_close(proxied);
     }
     const bool replaced =
-        pg_exec(pg, "CREATE TABLE text_saved AS SELECT * FROM text_fixture") &&
-        pg_exec(pg, "DROP TABLE text_fixture") &&
-        pg_exec(pg, "CREATE TABLE text_fixture "
+        pg_exec_ok(pg, "CREATE TABLE text_saved AS SELECT * FROM text_fixture") &&
+        pg_exec_ok(pg, "DROP TABLE text_fixture") &&
+        pg_exec_ok(pg, "CREATE TABLE text_fixture "
                     "(id INTEGER PRIMARY KEY, t VARCHAR COLLATE NOCASE, ai VARCHAR)") &&
-        pg_exec(pg, "INSERT INTO text_fixture SELECT * FROM text_saved");
+        pg_exec_ok(pg, "INSERT INTO text_fixture SELECT * FROM text_saved");
     ok(replaced &&
            text_rows(mysql, "SELECT id FROM text_fixture WHERE t = 'a' ORDER BY id", {"id"},
                      {{"1"}}),

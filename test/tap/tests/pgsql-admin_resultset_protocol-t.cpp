@@ -25,6 +25,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 using std::string;
 using std::vector;
@@ -58,16 +59,6 @@ const vector<string> resultset_queries {
 // query here is answered as a SELECT, hence carries a 'SELECT <nrows>' tag.
 bool expects_show_tag(const string& query) {
 	return query.size() > 5 && query.compare(0, 5, "SHOW ") == 0;
-}
-
-PGconn* connect_pgsql_admin(const CommandLine& cl) {
-	std::stringstream cs;
-	cs << "host=" << cl.pgsql_admin_host
-	   << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password
-	   << " dbname=postgres";
-	return PQconnectdb(cs.str().c_str());
 }
 
 // Returns true if 'SELECT 1' returns exactly the expected single-row resultset.
@@ -110,7 +101,7 @@ int main(int argc, char** argv) {
 
 	plan(resultset_queries.size() + 5);
 
-	PGconn* conn = connect_pgsql_admin(cl);
+	PGconn* conn = pg_connect(pg_admin_opts(cl).dbname("postgres")).release();
 	if (PQstatus(conn) != CONNECTION_OK) {
 		BAIL_OUT("Failed to connect to PostgreSQL admin interface: %s", PQerrorMessage(conn));
 	}

@@ -1738,6 +1738,14 @@ bool PgSQL_HostGroups_Manager::commit_locked(
 					if (mysrvc->status==MYSQL_SERVER_STATUS_SHUNNED) {
 						mysrvc->shunned_automatic=false;
 					}
+#ifdef PROXYSQL31
+					if (mysrvc->status==MYSQL_SERVER_STATUS_OFFLINE_SOFT) {
+						// Idle connections of an OFFLINE_SOFT server are never handed out again: close them now
+						// instead of at the next idle pass (pgsql-ping_interval_server_msec). Connections in use
+						// are closed when their sessions return them, as before (#6792).
+						mysrvc->ConnectionsFree->drop_all_connections();
+					}
+#endif // PROXYSQL31
 				}
 				if (atoi(r->fields[5])!=atoi(r->fields[14])) {
 					if (GloPTH->variables.hostgroup_manager_verbose)

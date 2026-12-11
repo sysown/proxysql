@@ -3566,6 +3566,12 @@ bool MySQL_Session::handler_again___verify_ldap_user_variable() {
 	return false;
 }
 
+static bool enforce_autocommit_on_reads(int locked_on_hostgroup) {
+	// Locked sessions copy the backend's autocommit status after each successful
+	// query to respect forwarded SET statements (#3549).
+	return locked_on_hostgroup >= 0 || mysql_thread___enforce_autocommit_on_reads;
+}
+
 bool MySQL_Session::handler_again___verify_backend_autocommit() {
 	if (sending_set_autocommit) {
 		// if sending_set_autocommit==true, the next query proxysql is going
@@ -3590,7 +3596,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session %p , client: %d , backend: %d\n", this, client_myds->myconn->options.autocommit, mybe->server_myds->myconn->options.autocommit);
 	if (autocommit != mybe->server_myds->myconn->IsAutoCommit()) {
 		// see case #485
-		if (mysql_thread___enforce_autocommit_on_reads == false && autocommit == false) {
+		if (!enforce_autocommit_on_reads(locked_on_hostgroup) && autocommit == false) {
 			// enforce_autocommit_on_reads is disabled
 			// we need to check if it is a SELECT not FOR UPDATE
 			if (CurrentQuery.can_run_with_backend_autocommit()==false) {
@@ -3606,7 +3612,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 		}
 	} else {
 		if (autocommit == false) { // also IsAutoCommit==false
-			if (mysql_thread___enforce_autocommit_on_reads == false) {
+			if (!enforce_autocommit_on_reads(locked_on_hostgroup)) {
 				if (
 					mybe->server_myds->myconn->IsActiveTransaction() == false
 					&&
@@ -3628,16 +3634,6 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 						}
 					}
 				}
-			} else { // mysql_thread___enforce_autocommit_on_reads == true
-				// this code seems wrong. Removed
-/*
-				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
-					if (status == PROCESSING_QUERY) {
-						previous_status.push(PROCESSING_QUERY);
-						NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
-					}
-				}
-*/
 			}
 		}
 	}
@@ -5004,7 +5000,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 	}
 	bool ac = autocommit;
 	if (autocommit == false && !committing_tracked_set) { // also IsAutoCommit==false
-		if (mysql_thread___enforce_autocommit_on_reads == false) {
+		if (!enforce_autocommit_on_reads(locked_on_hostgroup)) {
 			if (mybe->server_myds->myconn->IsAutoCommit() == false) {
 				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
 					if (CurrentQuery.can_run_with_backend_autocommit()==true) {
@@ -5399,6 +5395,9 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 #endif // PROXYSQL31
 		const unsigned char *execute_bytes = (const unsigned char *)pkt.ptr;
 		const unsigned char *effective_types = nullptr;
+		// Types for a first execution sent without types whose parameters are all NULL (#6779).
+		// Used for this execution only: they are not stored as the statement's types.
+		std::vector<unsigned char> null_types;
 		// Only locate the raw type block. NULL bits, lengths and parameter values
 		// are opaque to cache key construction. Retain types even on noncached
 		// executions, including LongData, for a later new_params_bound_flag=0.
@@ -5415,10 +5414,13 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				} else {
 					types.assign(execute_bytes + flag_offset + 1, execute_bytes + flag_offset + 1 + types_size);
 				}
-			} else if (types.size() != types_size) {
+			} else if (types.size() != types_size
+				&& !MySQL_Protocol::stmt_execute_all_null_types(execute_bytes, pkt.size, stmt_info->num_params, null_types)) {
+				// No types sent and none known: the values cannot be decoded. MySQL 8.4 refuses
+				// this too ("Incorrect arguments to mysqld_stmt_execute").
 				valid_types = false;
 			}
-			if (valid_types) effective_types = types.data();
+			if (valid_types) effective_types = null_types.empty() ? types.data() : null_types.data();
 		}
 		if (!valid_types) {
 			reject_execute("Missing COM_STMT_EXECUTE parameter types");
