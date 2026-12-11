@@ -20,7 +20,7 @@
  *  uses. Retention is covered where it can be observed properly, end to end
  *  through the proxy and its admin stats:
  *
- *      test/tap/tests/pgsql-native_framer_retention-t.cpp
+ *      test/tap/tests/pgsql-native_extq-t.cpp (framer retention)
  *
  *  That is the regression guard for the compaction fix (03dd7983b); if buffer
  *  compaction is ever lost, that test is what fails.

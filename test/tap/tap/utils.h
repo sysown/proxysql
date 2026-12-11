@@ -17,6 +17,7 @@
 #include "json_fwd.hpp"
 
 #include "command_line.h"
+#include "sql_text.h"
 #include "mysql.h"
 
 #ifdef CLOCK_MONOTONIC_RAW
@@ -837,6 +838,14 @@ std::pair<size_t,std::vector<line_match_t>> get_matching_lines(
 	std::fstream& f_stream, const std::string& regex, bool get_matches=false
 );
 
+
+/**
+ * @brief Consumes everything currently in the log stream, so the next scan only sees lines
+ *   written after this call.
+ * @details Use it before an action whose log output a test then checks, so that lines left by
+ *   earlier steps cannot satisfy the check.
+ */
+void skip_log_to_end(std::fstream& f_stream);
 
 /**
  * @brief Poll a log stream for a regex match, retrying until a match appears or the

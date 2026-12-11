@@ -35,20 +35,15 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
-using PGConn = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-using PGResult = std::unique_ptr<PGresult, decltype(&PQclear)>;
-
 static const char* REFUSED = "invalid value for parameter \"TimeZone\"";
 
-static PGConn connect_to(const char* host, int port, const char* user, const char* pass, const std::string& extra,
+static PGConnPtr connect_to(const char* host, int port, const char* user, const char* pass, const std::string& extra,
 	std::string* error = nullptr) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass
-	   << " sslmode=disable connect_timeout=10 " << extra;
-	PGConn conn(PQconnectdb(ss.str().c_str()), &PQfinish);
+	PGConnPtr conn = pg_connect(pg_opts(host, port, user, pass).sslmode("disable").connect_timeout(10).extra(extra));
 	if (PQstatus(conn.get()) != CONNECTION_OK) {
 		if (error) *error = PQerrorMessage(conn.get());
 		else diag("Connection to %s:%d with '%s' failed: %s", host, port, extra.c_str(), PQerrorMessage(conn.get()));
@@ -57,30 +52,24 @@ static PGConn connect_to(const char* host, int port, const char* user, const cha
 	return conn;
 }
 
-static PGConn connect_proxy(const std::string& extra, std::string* error = nullptr) {
+static PGConnPtr connect_proxy(const std::string& extra, std::string* error = nullptr) {
 	return connect_to(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, extra, error);
 }
 
-static PGConn connect_backend(const std::string& extra, std::string* error = nullptr) {
+static PGConnPtr connect_backend(const std::string& extra, std::string* error = nullptr) {
 	return connect_to(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
 		cl.pgsql_server_password, "dbname=postgres " + extra, error);
 }
 
 // Runs a statement; on failure, stores the error text in *error.
 static bool exec_ok(PGconn* conn, const std::string& sql, std::string* error = nullptr) {
-	if (!conn) return false;
-	PGResult res(PQexec(conn, sql.c_str()), &PQclear);
-	const ExecStatusType st = PQresultStatus(res.get());
-	if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
-		if (error) *error = PQerrorMessage(conn);
-		return false;
-	}
-	return true;
+	std::string ignored;
+	return conn && pg_exec_ok(conn, sql, error ? error : &ignored);
 }
 
 static std::string shown_timezone(PGconn* conn) {
 	if (!conn) return "";
-	PGResult res(PQexec(conn, "SHOW TimeZone"), &PQclear);
+	PGResultPtr res = pg_exec(conn, "SHOW TimeZone");
 	if (PQresultStatus(res.get()) != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
 		diag("SHOW TimeZone failed: %s", PQerrorMessage(conn));
 		return "";
@@ -106,11 +95,11 @@ static std::string printable(const std::string& value) {
 // Every zone name the backend knows must be accepted, applied to the backend connection,
 // and shown as PostgreSQL shows it. Read from the backend, so the list follows its version.
 static void check_every_zone_name() {
-	PGConn direct = connect_backend("");
-	PGConn proxy = connect_proxy("");
+	PGConnPtr direct = connect_backend("");
+	PGConnPtr proxy = connect_proxy("");
 	std::vector<std::string> names;
 	if (direct) {
-		PGResult res(PQexec(direct.get(), "SELECT name FROM pg_timezone_names ORDER BY name"), &PQclear);
+		PGResultPtr res = pg_exec(direct.get(), "SELECT name FROM pg_timezone_names ORDER BY name");
 		for (int i = 0; PQresultStatus(res.get()) == PGRES_TUPLES_OK && i < PQntuples(res.get()); i++) {
 			names.emplace_back(PQgetvalue(res.get(), i, 0));
 		}
@@ -173,13 +162,13 @@ static void check_samples() {
 	// PostgreSQL reads these as a number of hours; ProxySQL refuses them.
 	const std::vector<std::string> refused_by_proxysql_only = { " 5", "5 ", "\t5" };
 
-	PGConn direct = connect_backend("");
+	PGConnPtr direct = connect_backend("");
 	auto run = [&](const std::string& value, bool pg_accepts, bool proxysql_accepts) {
 		const std::string set = set_statement(value);
 		const bool pg_ok = exec_ok(direct.get(), set);
 		const std::string expected = pg_ok ? shown_timezone(direct.get()) : "";
 
-		PGConn proxy = connect_proxy("");
+		PGConnPtr proxy = connect_proxy("");
 		std::string error;
 		const bool proxy_ok = exec_ok(proxy.get(), set, &error);
 		// Without the direct connection pg_ok is false, which would match every refusal.
@@ -234,8 +223,8 @@ static void check_login_values() {
 			const std::string extra = as_option ? "options='-c TimeZone=" + value + "'" : "";
 			if (!as_option) setenv("PGTZ", value.c_str(), 1);
 			std::string pg_error, proxy_error;
-			PGConn direct = connect_backend(extra, &pg_error);
-			PGConn proxy = connect_proxy(extra, &proxy_error);
+			PGConnPtr direct = connect_backend(extra, &pg_error);
+			PGConnPtr proxy = connect_proxy(extra, &proxy_error);
 			unsetenv("PGTZ");
 			const std::string expected = shown_timezone(direct.get());
 			const std::string got = shown_timezone(proxy.get());
@@ -259,8 +248,8 @@ static void check_login_interval_refused() {
 		if (as_option) setenv("PGOPTIONS", "-c TimeZone=INTERVAL\\ \\'+02:30\\'", 1);
 		else setenv("PGTZ", "INTERVAL '+02:30'", 1);
 		std::string pg_error, proxy_error;
-		PGConn direct = connect_backend("", &pg_error);
-		PGConn proxy = connect_proxy("", &proxy_error);
+		PGConnPtr direct = connect_backend("", &pg_error);
+		PGConnPtr proxy = connect_proxy("", &proxy_error);
 		unsetenv("PGTZ");
 		unsetenv("PGOPTIONS");
 		const std::string shown = shown_timezone(direct.get());
@@ -304,8 +293,8 @@ static void check_statements() {
 		{ "SET TimeZone = 'Europe/Berlin', 'UTC'", false, false },
 	};
 	for (const Case& c : cases) {
-		PGConn direct = connect_backend("");
-		PGConn proxy = connect_proxy("");
+		PGConnPtr direct = connect_backend("");
+		PGConnPtr proxy = connect_proxy("");
 		const std::string direct_start = shown_timezone(direct.get());
 		const std::string proxy_start = shown_timezone(proxy.get());
 		// DEFAULT, RESET and LOCAL are sent after a change, so they have something to undo.
@@ -345,8 +334,8 @@ static void check_reset_to_client_default() {
 	int checked = 0, wrong = 0;
 	for (const char* reset : { "SET TIME ZONE LOCAL", "SET TIME ZONE DEFAULT", "RESET TimeZone" }) {
 		setenv("PGTZ", startup, 1);
-		PGConn direct = connect_backend("");
-		PGConn proxy = connect_proxy("");
+		PGConnPtr direct = connect_backend("");
+		PGConnPtr proxy = connect_proxy("");
 		unsetenv("PGTZ");
 		const std::string start = shown_timezone(direct.get());
 		for (PGconn* c : { direct.get(), proxy.get() }) {
@@ -368,8 +357,8 @@ static void check_reset_to_client_default() {
 // apply each client's value before each of its queries. Every query must see its own client's.
 static void check_clients_keep_their_value() {
 	const std::vector<std::string> zones = { "Europe/Berlin", "America/Port-au-Prince", "-7" };
-	PGConn direct = connect_backend("");
-	std::vector<PGConn> clients;
+	PGConnPtr direct = connect_backend("");
+	std::vector<PGConnPtr> clients;
 	std::vector<std::string> expected;
 	for (const std::string& zone : zones) {
 		expected.push_back(exec_ok(direct.get(), set_statement(zone)) ? shown_timezone(direct.get()) : "");
@@ -442,9 +431,9 @@ static void check_interval_forwarded() {
 	for (const auto& [sql, pg_accepts] : statements) {
 		// The previous case's connections are released once ProxySQL has seen its clients go.
 		for (int i = 0; i < 50 && conn_used() != "0"; i++) usleep(100000);
-		PGConn direct = connect_backend("");
-		PGConn proxy = connect_proxy("");
-		PGConn other = connect_proxy("");
+		PGConnPtr direct = connect_backend("");
+		PGConnPtr proxy = connect_proxy("");
+		PGConnPtr other = connect_proxy("");
 		const std::string proxy_start = shown_timezone(proxy.get());
 		const std::string other_start = shown_timezone(other.get());
 		const bool pg_ok = exec_ok(direct.get(), sql);
@@ -482,8 +471,8 @@ static void check_interval_lock_logged() {
 	if (open_file_and_seek_end(get_env("REGULAR_INFRA_DATADIR") + "/proxysql.log", log) != EXIT_SUCCESS) {
 		BAIL_OUT("Could not open the ProxySQL log");
 	}
-	PGConn a = connect_proxy("");
-	PGConn b = connect_proxy("");
+	PGConnPtr a = connect_proxy("");
+	PGConnPtr b = connect_proxy("");
 	const bool sent = exec_ok(a.get(), "SET TIME ZONE INTERVAL '+02:30' HOUR TO MINUTE")
 		&& exec_ok(a.get(), "SET TimeZone = 'INTERVAL ''+02:30'''")
 		&& exec_ok(b.get(), "SET TimeZone = 'INTERVAL ''+02:30'''");

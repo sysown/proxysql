@@ -1784,6 +1784,13 @@ pair<size_t,vector<line_match_t>> get_matching_lines(
 	return { insp_lines, found_matches };
 }
 
+void skip_log_to_end(fstream& f_stream) {
+	// Not get_matching_lines() with a pattern that never matches: on no match it seeks back to
+	// where it started, so the stream would not move.
+	f_stream.clear();
+	f_stream.seekg(0, std::ios::end);
+}
+
 
 bool wait_for_log_match(
 	fstream& f_stream, const string& s_regex, uint32_t timeout_ms, uint32_t poll_interval_ms

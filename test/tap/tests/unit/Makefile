@@ -727,6 +727,8 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 # Keep group entries discoverable everywhere; unsupported platforms emit TAP skips.
 UNIT_TESTS += startup_permissions_layout_unit-t admin_response_drain_unit-t idle_thread_tls_pending_output_unit-t admin_sqliteserver_flush_startup_unit-t module_lifecycle_unit-t module_startup_unit-t worker_load_unit-t worker_waiter_unit-t server_runtime_load_unit-t startup_tls_ownership_unit-t mysql_set_variable_tracking_unit-t mysql_optimizer_switch_unit-t
 UNIT_TESTS += worker_scheduler_cost_unit-t
+# Shared PostgreSQL helpers of the TAP tests (tap/pgsql_utils.cpp): no 3.1-only dependency.
+UNIT_TESTS += pgsql_utils_unit-t
 
 ifeq ($(PROXYSQL31),1)
 # Tagged @proxysql_min_version:3.1 in groups.json.
@@ -914,6 +916,12 @@ pgsql_waiter_list_unit-t: pgsql_waiter_list_unit-t.cpp $(ODIR)/tap.o $(ODIR)/tap
 	$(CXX) $< $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
 		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include \
 		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+# Shared libpq helpers of the PostgreSQL TAP tests (tap/pgsql_utils.cpp); no server needed.
+pgsql_utils_unit-t: pgsql_utils_unit-t.cpp $(TAP_PATH)/pgsql_utils.cpp $(TAP_PATH)/pgsql_utils.h $(TAP_PATH)/sql_text.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS)
+	$(CXX) $< $(TAP_PATH)/pgsql_utils.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
+		$(POSTGRESQL_STATIC_LIBS) $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
 
 mcp_client_unit-t: mcp_client_unit-t.cpp $(TAP_PATH)/mcp_client.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
 	$(CXX) $< $(TAP_PATH)/mcp_client.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \

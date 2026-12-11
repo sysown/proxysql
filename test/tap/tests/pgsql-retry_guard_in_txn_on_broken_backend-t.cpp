@@ -58,25 +58,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-static PGconn* openConnection(const char* host, int port,
-                              const char* user, const char* password,
-                              const char* label) {
-    std::stringstream ss;
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << user << " password=" << password;
-    ss << " sslmode=disable";
-    PGconn* c = PQconnectdb(ss.str().c_str());
-    if (PQstatus(c) != CONNECTION_OK) {
-        diag("Connection to %s (%s:%d user=%s) failed: %s",
-             label, host, port, user, PQerrorMessage(c));
-        PQfinish(c);
-        return nullptr;
-    }
-    return c;
-}
 
 int main(int /*argc*/, char** /*argv*/) {
     plan(5);
@@ -87,9 +71,7 @@ int main(int /*argc*/, char** /*argv*/) {
     }
 
     // Client <-> ProxySQL.
-    PGconn* cli = openConnection(cl.pgsql_host, cl.pgsql_port,
-                                 cl.pgsql_username, cl.pgsql_password,
-                                 "ProxySQL");
+    PGconn* cli = pg_connect_checked(pg_client_opts(cl).sslmode("disable"), "ProxySQL").release();
     if (!cli) return exit_status();
 
     // Start an explicit transaction. After BEGIN the backend state is
@@ -123,9 +105,8 @@ int main(int /*argc*/, char** /*argv*/) {
         // Let the main thread enter pg_sleep before we look it up.
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
 
-        PGconn* direct = openConnection(cl.pgsql_server_host, cl.pgsql_server_port,
-                                        cl.pgsql_server_username, cl.pgsql_server_password,
-                                        "PG-direct (superuser)");
+        PGconn* direct = pg_connect_checked(pg_server_opts(cl).sslmode("disable"),
+                                            "PG-direct (superuser)").release();
         if (!direct) return;
 
         // Parameterized lookup + kill: find the active backend whose current
