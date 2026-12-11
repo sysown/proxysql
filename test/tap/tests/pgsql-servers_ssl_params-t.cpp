@@ -20,48 +20,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // ============================================================================
 // Helpers
 // ============================================================================
-
-enum ConnType { ADMIN, BACKEND };
-
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl = false) {
-	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = (conn_type == BACKEND) ? cl.pgsql_root_username : cl.admin_username;
-	const char* password = (conn_type == BACKEND) ? cl.pgsql_root_password : cl.admin_password;
-
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port;
-	ss << " user=" << username << " password=" << password;
-	ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		fprintf(stderr, "Connection failed to '%s': %s\n",
-			(conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
-bool exec_ok(PGconn* conn, const char* query) {
-	PGresult* res = PQexec(conn, query);
-	bool ok_result = (PQresultStatus(res) == PGRES_COMMAND_OK ||
-	                  PQresultStatus(res) == PGRES_TUPLES_OK);
-	if (!ok_result) {
-		fprintf(stderr, "Query failed: %s\nError: %s\n", query, PQerrorMessage(conn));
-	}
-	PQclear(res);
-	return ok_result;
-}
 
 int exec_count(PGconn* conn, const char* query) {
 	PGresult* res = PQexec(conn, query);
@@ -74,26 +39,8 @@ int exec_count(PGconn* conn, const char* query) {
 	return count;
 }
 
-std::string exec_scalar(PGconn* conn, const char* query) {
-	PGresult* res = PQexec(conn, query);
-	if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) == 0) {
-		PQclear(res);
-		return "";
-	}
-	std::string val = PQgetvalue(res, 0, 0);
-	PQclear(res);
-	return val;
-}
-
-bool exec_queries(PGconn* conn, const std::vector<const char*>& queries) {
-	for (const auto& q : queries) {
-		if (!exec_ok(conn, q)) return false;
-	}
-	return true;
-}
-
 void cleanup_ssl_params(PGconn* admin) {
-	exec_queries(admin, {
+	pg_exec_all(admin, {
 		"DELETE FROM pgsql_servers_ssl_params",
 		"LOAD PGSQL SERVERS TO RUNTIME",
 		"SAVE PGSQL SERVERS TO DISK"
@@ -152,8 +99,8 @@ static long getConnectInterval(PGconn* admin) {
 static bool setConnectInterval(PGconn* admin, int value) {
 	std::stringstream q;
 	q << "SET pgsql-monitor_connect_interval=" << value << ";";
-	bool ok1 = exec_ok(admin, q.str().c_str());
-	bool ok2 = exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	bool ok1 = pg_exec_ok(admin, q.str().c_str());
+	bool ok2 = pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	usleep(10000);
 	return ok1 && ok2;
 }
@@ -163,17 +110,16 @@ static bool setConnectInterval(PGconn* admin, int value) {
 // ============================================================================
 
 static void test_table_exists(PGconn* admin) {
-	ok(exec_ok(admin, "SELECT * FROM pgsql_servers_ssl_params"),
+	ok(pg_exec_ok(admin, "SELECT * FROM pgsql_servers_ssl_params"),
 		"pgsql_servers_ssl_params table exists and is queryable");
-	ok(exec_ok(admin, "SELECT * FROM runtime_pgsql_servers_ssl_params"),
+	ok(pg_exec_ok(admin, "SELECT * FROM runtime_pgsql_servers_ssl_params"),
 		"runtime_pgsql_servers_ssl_params table exists and is queryable");
 }
 
 static void test_insert_and_select(PGconn* admin) {
 	cleanup_ssl_params(admin);
 
-	ok(exec_ok(admin,
-		"INSERT INTO pgsql_servers_ssl_params "
+	ok(pg_exec_ok(admin, "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_ca, ssl_cert, ssl_key, "
 		"ssl_crl, ssl_crlpath, ssl_protocol_version_range, comment) "
 		"VALUES ('testhost', 5432, 'testuser', '/ca.crt', '/cert.crt', '/key.pem', "
@@ -183,11 +129,11 @@ static void test_insert_and_select(PGconn* admin) {
 	int count = exec_count(admin, "SELECT * FROM pgsql_servers_ssl_params");
 	ok(count == 1, "SELECT returns 1 row after INSERT");
 
-	std::string val = exec_scalar(admin,
+	std::string val = pg_scalar(admin,
 		"SELECT ssl_ca FROM pgsql_servers_ssl_params WHERE hostname='testhost'");
 	ok(val == "/ca.crt", "ssl_ca column round-trips correctly");
 
-	val = exec_scalar(admin,
+	val = pg_scalar(admin,
 		"SELECT ssl_protocol_version_range FROM pgsql_servers_ssl_params WHERE hostname='testhost'");
 	ok(val == "TLSv1.2-TLSv1.3", "ssl_protocol_version_range round-trips correctly");
 }
@@ -203,26 +149,24 @@ static void test_primary_key_constraint(PGconn* admin) {
 }
 
 static void test_load_to_runtime(PGconn* admin) {
-	ok(exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"),
+	ok(pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"),
 		"LOAD PGSQL SERVERS TO RUNTIME succeeds");
 
 	int count = exec_count(admin, "SELECT * FROM runtime_pgsql_servers_ssl_params");
 	ok(count == 1, "runtime table has 1 row after LOAD TO RUNTIME");
 
-	std::string val = exec_scalar(admin,
+	std::string val = pg_scalar(admin,
 		"SELECT ssl_ca FROM runtime_pgsql_servers_ssl_params WHERE hostname='testhost'");
 	ok(val == "/ca.crt", "runtime ssl_ca matches admin table");
 }
 
 static void test_multiple_rows(PGconn* admin) {
-	exec_ok(admin,
-		"INSERT INTO pgsql_servers_ssl_params "
+	pg_exec_ok(admin, "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_ca) VALUES ('host2', 5433, 'user2', '/ca2.crt')");
-	exec_ok(admin,
-		"INSERT INTO pgsql_servers_ssl_params "
+	pg_exec_ok(admin, "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_ca) VALUES ('host3', 5434, '', '/ca3.crt')");
 
-	ok(exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"),
+	ok(pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"),
 		"LOAD with multiple rows succeeds");
 
 	int count = exec_count(admin, "SELECT * FROM runtime_pgsql_servers_ssl_params");
@@ -230,21 +174,21 @@ static void test_multiple_rows(PGconn* admin) {
 }
 
 static void test_save_and_load_disk(PGconn* admin) {
-	ok(exec_ok(admin, "SAVE PGSQL SERVERS TO DISK"), "SAVE TO DISK succeeds");
+	ok(pg_exec_ok(admin, "SAVE PGSQL SERVERS TO DISK"), "SAVE TO DISK succeeds");
 
-	exec_ok(admin, "DELETE FROM pgsql_servers_ssl_params");
+	pg_exec_ok(admin, "DELETE FROM pgsql_servers_ssl_params");
 	int count = exec_count(admin, "SELECT * FROM pgsql_servers_ssl_params");
 	ok(count == 0, "admin table empty after DELETE");
 
-	ok(exec_ok(admin, "LOAD PGSQL SERVERS FROM DISK"), "LOAD FROM DISK succeeds");
+	ok(pg_exec_ok(admin, "LOAD PGSQL SERVERS FROM DISK"), "LOAD FROM DISK succeeds");
 
 	count = exec_count(admin, "SELECT * FROM pgsql_servers_ssl_params");
 	ok(count == 3, "admin table has 3 rows after LOAD FROM DISK");
 }
 
 static void test_delete_and_reload(PGconn* admin) {
-	exec_ok(admin, "DELETE FROM pgsql_servers_ssl_params");
-	ok(exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"),
+	pg_exec_ok(admin, "DELETE FROM pgsql_servers_ssl_params");
+	ok(pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME"),
 		"LOAD TO RUNTIME after DELETE succeeds");
 
 	int count = exec_count(admin, "SELECT * FROM runtime_pgsql_servers_ssl_params");
@@ -252,16 +196,14 @@ static void test_delete_and_reload(PGconn* admin) {
 }
 
 static void test_update_and_reload(PGconn* admin) {
-	exec_ok(admin,
-		"INSERT INTO pgsql_servers_ssl_params "
+	pg_exec_ok(admin, "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_ca) VALUES ('updatehost', 5432, '', '/old_ca.crt')");
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
-	exec_ok(admin,
-		"UPDATE pgsql_servers_ssl_params SET ssl_ca='/new_ca.crt' WHERE hostname='updatehost'");
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "UPDATE pgsql_servers_ssl_params SET ssl_ca='/new_ca.crt' WHERE hostname='updatehost'");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
-	std::string val = exec_scalar(admin,
+	std::string val = pg_scalar(admin,
 		"SELECT ssl_ca FROM runtime_pgsql_servers_ssl_params WHERE hostname='updatehost'");
 	ok(val == "/new_ca.crt", "UPDATE reflected in runtime after LOAD");
 }
@@ -269,11 +211,10 @@ static void test_update_and_reload(PGconn* admin) {
 static void test_default_port(PGconn* admin) {
 	cleanup_ssl_params(admin);
 
-	exec_ok(admin,
-		"INSERT INTO pgsql_servers_ssl_params "
+	pg_exec_ok(admin, "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, username, ssl_ca) VALUES ('defaultport', '', '/ca.crt')");
 
-	std::string val = exec_scalar(admin,
+	std::string val = pg_scalar(admin,
 		"SELECT port FROM pgsql_servers_ssl_params WHERE hostname='defaultport'");
 	ok(val == "5432", "Default port is 5432");
 }
@@ -298,11 +239,11 @@ static bool get_backend_server(PGconn* admin, std::string& hostname, int& port) 
 static void test_backend_ssl_baseline(PGconn* admin) {
 	cleanup_ssl_params(admin);
 
-	exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(500000);
 
-	auto backend = createNewConnection(BACKEND);
+	auto backend = pg_create_connection(cl, BACKEND_ROOT);
 	ok(backend != nullptr, "Baseline: backend connection through ProxySQL succeeds with use_ssl=1");
 
 	if (backend) {
@@ -329,9 +270,9 @@ static void test_per_server_params_promoted_to_runtime(PGconn* admin) {
 	q << "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_ca, ssl_cert, ssl_key, ssl_protocol_version_range) VALUES ('"
 		<< hostname << "', " << port << ", '', '/test/ca.crt', '/test/cert.crt', '/test/key.pem', 'TLSv1.2-TLSv1.3')";
-	exec_ok(admin, q.str().c_str());
+	pg_exec_ok(admin, q.str().c_str());
 
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	// Verify the params appear in the runtime table for the correct server
 	std::stringstream verify;
@@ -368,15 +309,15 @@ static void test_tls_version_pin_causes_failure(PGconn* admin) {
 	q << "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_protocol_version_range) VALUES ('"
 		<< hostname << "', " << port << ", '', 'TLSv1')";
-	exec_ok(admin, q.str().c_str());
+	pg_exec_ok(admin, q.str().c_str());
 
-	exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(500000);
 
 	// Use create_new_connection=1 annotation to force a new backend connection
 	// that will use the per-server SSL params with TLSv1 restriction
-	auto backend = createNewConnection(BACKEND);
+	auto backend = pg_create_connection(cl, BACKEND_ROOT);
 	ok(backend != nullptr, "TLS pin: client connection to ProxySQL established");
 
 	bool query_failed = true;
@@ -407,13 +348,13 @@ static void test_per_server_overrides_global(PGconn* admin) {
 	q << "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_protocol_version_range) VALUES ('"
 		<< hostname << "', " << port << ", '', 'TLSv1')";
-	exec_ok(admin, q.str().c_str());
+	pg_exec_ok(admin, q.str().c_str());
 
-	exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(500000);
 
-	auto backend = createNewConnection(BACKEND);
+	auto backend = pg_create_connection(cl, BACKEND_ROOT);
 	bool query_failed = true;
 	if (backend) {
 		PGresult* res = PQexec(backend.get(), "/* create_new_connection=1 */ SELECT 1");
@@ -428,11 +369,11 @@ static void test_per_server_overrides_global(PGconn* admin) {
 static void test_remove_per_server_fallback_to_global(PGconn* admin) {
 	cleanup_ssl_params(admin);
 
-	exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(500000);
 
-	auto backend = createNewConnection(BACKEND);
+	auto backend = pg_create_connection(cl, BACKEND_ROOT);
 	ok(backend != nullptr,
 		"Fallback to global: after removing per-server params, connection succeeds");
 
@@ -449,8 +390,8 @@ static void test_remove_per_server_fallback_to_global(PGconn* admin) {
 static void test_monitor_ssl_with_per_server_params(PGconn* admin) {
 	cleanup_ssl_params(admin);
 
-	exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	long initial_ssl = getMonitorValue(admin, "PgSQL_Monitor_ssl_connections_OK");
 	diag("Initial PgSQL_Monitor_ssl_connections_OK: %ld", initial_ssl);
@@ -487,8 +428,8 @@ static void test_monitor_uses_per_server_row(PGconn* admin) {
 	}
 
 	cleanup_ssl_params(admin);
-	exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "UPDATE pgsql_servers SET use_ssl=1");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	// Insert a per-server row matching the backend, with TLSv1 pin so the
 	// monitor's connection attempt must fail if tls_version flows through.
@@ -496,8 +437,8 @@ static void test_monitor_uses_per_server_row(PGconn* admin) {
 	q << "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_protocol_version_range) VALUES ('"
 		<< hostname << "', " << port << ", '', 'TLSv1')";
-	exec_ok(admin, q.str().c_str());
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, q.str().c_str());
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	// Drain any monitor connect cycle scheduled with the pre-LOAD config.
 	// Why: the monitor thread may already be mid-cycle when LOAD runs; that
@@ -528,7 +469,7 @@ static void test_monitor_uses_per_server_row(PGconn* admin) {
 	// the previous failure was caused by the per-server row and not by
 	// some unrelated breakage.
 	cleanup_ssl_params(admin);
-	exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	long recover_before = getMonitorValue(admin, "PgSQL_Monitor_ssl_connections_OK");
 	usleep(5000000);
@@ -557,12 +498,11 @@ static void test_cluster_query_ssl_params(PGconn* pgsql_admin) {
 	cleanup_ssl_params(pgsql_admin);
 
 	// Insert test data via PgSQL admin and load to runtime
-	exec_ok(pgsql_admin,
-		"INSERT INTO pgsql_servers_ssl_params "
+	pg_exec_ok(pgsql_admin, "INSERT INTO pgsql_servers_ssl_params "
 		"(hostname, port, username, ssl_ca, ssl_cert, ssl_key, ssl_protocol_version_range, comment) "
 		"VALUES ('cluster-host', 5432, 'clusteruser', '/certs/ca.crt', '/certs/cert.crt', "
 		"'/certs/key.pem', 'TLSv1.2-TLSv1.3', 'cluster test')");
-	exec_ok(pgsql_admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(pgsql_admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	// Connect to MySQL admin port and execute the cluster query
 	MYSQL* mysql_admin = mysql_init(NULL);
@@ -627,7 +567,7 @@ int main(int argc, char** argv) {
 		return exit_status();
 	}
 
-	auto admin = createNewConnection(ADMIN);
+	auto admin = pg_create_connection(cl, ADMIN);
 	ok(admin != nullptr, "Admin connection created");
 
 	if (!admin) {
@@ -674,14 +614,14 @@ int main(int argc, char** argv) {
 	// already uses successfully.
 	long original_connect_interval = getConnectInterval(a);
 	// Read current monitor username for diagnostic logging only.
-	std::string monitor_username = exec_scalar(a,
+	std::string monitor_username = pg_scalar(a,
 		"SELECT Variable_Value FROM global_variables WHERE Variable_Name='pgsql-monitor_username'");
 	diag("Current monitor: user=%s interval=%ld ms",
 		monitor_username.c_str(), original_connect_interval);
 
 	setConnectInterval(a, 2000);
-	exec_ok(a, "UPDATE pgsql_servers SET use_ssl=1");
-	exec_ok(a, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(a, "UPDATE pgsql_servers SET use_ssl=1");
+	pg_exec_ok(a, "LOAD PGSQL SERVERS TO RUNTIME");
 	usleep(3000000); // let the monitor pick up the new settings
 
 	test_monitor_ssl_with_per_server_params(a);
@@ -699,8 +639,8 @@ int main(int argc, char** argv) {
 	// Cleanup
 	remove_bogus_cert_file();
 	cleanup_ssl_params(a);
-	exec_ok(a, "UPDATE pgsql_servers SET use_ssl=0");
-	exec_ok(a, "LOAD PGSQL SERVERS TO RUNTIME");
+	pg_exec_ok(a, "UPDATE pgsql_servers SET use_ssl=0");
+	pg_exec_ok(a, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	return exit_status();
 }

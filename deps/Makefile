@@ -288,7 +288,7 @@ jemalloc/jemalloc/lib/libjemalloc.a:
 jemalloc: jemalloc/jemalloc/lib/libjemalloc.a
 
 
-mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch
+mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch mariadb-client-library/query_attributes.patch
 	cd mariadb-client-library && rm -rf mariadb-connector-c-*/ || true
 	cd mariadb-client-library && tar -zxf mariadb-connector-c-3.3.8-src.tar.gz
 	cd mariadb-client-library/mariadb_client && patch -p0 < ../plugin_auth_CMakeLists.txt.patch
@@ -346,6 +346,10 @@ endif
 	cd mariadb-client-library/mariadb_client && patch -p0 < ../mariadb_lib.c.metadata_column_check.patch
 	# new compilers fix
 	cd mariadb-client-library/mariadb_client && patch -p0 < ../bool_keyword.patch
+	# MySQL query attributes (CLIENT_QUERY_ATTRIBUTES): COM_QUERY and COM_STMT_EXECUTE layout, see #6762.
+	# Dormant unless the capability is requested in the connect flags, which only v3.1+ does.
+	# Keep it last: it is a diff against the tree with all the patches above applied.
+	cd mariadb-client-library/mariadb_client && patch -p0 < ../query_attributes.patch
 
 	cd mariadb-client-library/mariadb_client && CC=${CC} CXX=${CXX} ${MAKE} mariadbclient VERBOSE=1
 #	cd mariadb-client-library/mariadb_client/include && make my_config.h

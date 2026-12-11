@@ -15,6 +15,7 @@ import datetime
 import getopt
 import traceback
 import re
+from contextlib import closing
 
 from packaging import version
 
@@ -230,44 +231,35 @@ class ProxySQLTester:
         summary = []
 
         try:
-            cbcub = self.padmin_command('select Variable_Value from stats_mysql_global '
-                                        'where variable_name = "Com_backend_change_user";')[0]
+            # Use the isolated pool in basictests and the writer in the legacy harness.
+            hostgroup = int(os.environ.get('BASICTESTS_CHANGE_USER_HOSTGROUP', '0'))
+            probe = (f'SELECT /* ;hostgroup={hostgroup} */ @@hostname AS backend_host, '
+                     'CONNECTION_ID() AS backend_id, CURRENT_USER() AS backend_user')
+            counter = ('SELECT Variable_Value FROM stats_mysql_global '
+                       "WHERE Variable_Name = 'Com_backend_change_user'")
 
-            log.debug('Com_backend_change_user before test - {}'.format(cbcub))
+            with closing(utils.open_mysql_conn(**puser_conn_args)) as conn, conn.cursor() as cursor:
+                cursor.execute(probe)
+                first = cursor.fetchone()
 
-            # While user `root` connection is open, open another for `testuser` and interact with DB:
-#            pmysql_user_conn = utils.open_mysql_conn(**puser_conn_args)
-#            user_conn_args = { 'host':'127.0.0.1', 'port':6033, 'user':'testuser', 'passwd':'testuser' }
-#            pmysql_user_conn = utils.open_mysql_conn(**user_conn_args)
+            before = int(self.padmin_command(counter)[0]['Variable_Value'])
+            with closing(utils.open_mysql_conn(**proot_conn_args)) as conn, conn.cursor() as cursor:
+                cursor.execute(probe)
+                second = cursor.fetchone()
+            after = int(self.padmin_command(counter)[0]['Variable_Value'])
 
-            puser_conn = utils.open_mysql_conn(**puser_conn_args)
-            with puser_conn.cursor() as cursor:
-#                cursor.execute('SELECT * FROM sysbench.sbtest1 LIMIT 1')
-                cursor.execute('SELECT 1')
-                puser_result = cursor.fetchall()
-            puser_conn.close()
-
-#            root_result = self.proot_command('SELECT * FROM sysbench.sbtest1 LIMIT 1')
-            proot_conn = utils.open_mysql_conn(**proot_conn_args)
-            with proot_conn.cursor() as cursor:
-                cursor.execute('SELECT 1')
-                proot_result = cursor.fetchall()
-            proot_conn.close()
-
-            log.debug('`root` data - {}'.format(proot_result))
-            log.debug('`user` data - {}'.format(puser_result))
-
-            cbcua = self.padmin_command('select Variable_Value from stats_mysql_global '
-                                        'where variable_name = "Com_backend_change_user";')[0]
-
-            log.debug('Com_backend_change_user after test - {}'.format(cbcua))
-
-            if cbcub['Variable_Value'] == cbcua['Variable_Value']:
-                log.critical('Com_backend_change_user did not increment {}'.format(cbcub))
+            log.debug('Backend sessions in hostgroup %s: %s -> %s', hostgroup, first, second)
+            if (first['backend_host'], first['backend_id']) != (second['backend_host'], second['backend_id']):
+                log.critical('Change user test did not reuse the backend connection: %s -> %s', first, second)
                 return 1, logs, summary
-            else:
-                log.debug('Com_backend_change_user incremented by {}'.format(int(cbcua['Variable_Value']) - int(cbcub['Variable_Value'])))
-                return 0, logs, summary
+            if first['backend_user'] == second['backend_user']:
+                log.critical('Backend user did not change: %s -> %s', first, second)
+                return 1, logs, summary
+            if after <= before:
+                log.critical('Com_backend_change_user did not increment: %s -> %s', before, after)
+                return 1, logs, summary
+            log.debug('Com_backend_change_user incremented by %s', after - before)
+            return 0, logs, summary
         except Exception as e:
             log.critical('Change user test failed due to {}'.format(e))
             return 1, logs, summary

@@ -386,6 +386,10 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"connect_timeout_server_max",
 	(char *)"enable_client_deprecate_eof",
 	(char *)"enable_server_deprecate_eof",
+#ifdef PROXYSQL31
+	(char *)"enable_client_query_attributes",
+	(char *)"enable_server_query_attributes",
+#endif
 	(char *)"enable_load_data_local_infile",
 	(char *)"eventslog_filename",
 	(char *)"eventslog_filesize",
@@ -1597,6 +1601,12 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.query_digests_groups_grouping_limit= 10; // changed in 2.6.0 , was 0
 	variables.enable_client_deprecate_eof=true;
 	variables.enable_server_deprecate_eof=true;
+#ifdef PROXYSQL31
+	// Query attributes (#6762) are opt-in: enabling them changes the COM_QUERY and
+	// COM_STMT_EXECUTE layout used with every client and backend that supports them.
+	variables.enable_client_query_attributes=false;
+	variables.enable_server_query_attributes=false;
+#endif
 	variables.enable_load_data_local_infile=false;
 	variables.log_mysql_warnings_enabled=false;
 	variables.data_packets_history_size=0;
@@ -2786,7 +2796,10 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 			variables.proxy_protocol_networks=strdup(value);
 			return true;
 		} else {
-			return true;
+			// Rejected, and reported as such: the previous list stays in effect, and Admin
+			// warns and puts it back in the configuration. Reporting success here left the
+			// invalid list in memory while every peer of the old list stayed trusted.
+			return false;
 		}
 	}
 	// SSL proxy to server variables
@@ -3014,6 +3027,10 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_bool["default_reconnect"]               = make_tuple(&variables.default_reconnect,               false);
 		VariablesPointers_bool["enable_client_deprecate_eof"]     = make_tuple(&variables.enable_client_deprecate_eof,     false);
 		VariablesPointers_bool["enable_server_deprecate_eof"]     = make_tuple(&variables.enable_server_deprecate_eof,     false);
+#ifdef PROXYSQL31
+		VariablesPointers_bool["enable_client_query_attributes"]  = make_tuple(&variables.enable_client_query_attributes,  false);
+		VariablesPointers_bool["enable_server_query_attributes"]  = make_tuple(&variables.enable_server_query_attributes,  false);
+#endif
 #ifdef PROXYSQLFFTO
 		VariablesPointers_bool["ffto_enabled"]                    = make_tuple(&variables.ffto_enabled,                    false);
 #endif
@@ -4605,10 +4622,6 @@ void MySQL_Thread::idle_thread_to_kill_idle_sessions() {
 		mysess_idx=0;
 	}
 	unsigned int i;
-	if (curtime < (unsigned long long)mysql_thread___wait_timeout*1000) {
-		return; // this should never happen
-		//min_idle = curtime - (unsigned long long)mysql_thread___wait_timeout*1000;
-	}
 	for (i=0 ; i < SESS_TO_SCAN_idle_thread && mysess_idx < mysql_sessions->len; i++) {
 		uint32_t sess_pos=mysess_idx;
 		MySQL_Session *mysess=(MySQL_Session *)mysql_sessions->index(sess_pos);
@@ -4616,8 +4629,14 @@ void MySQL_Thread::idle_thread_to_kill_idle_sessions() {
 			static_cast<unsigned long long>(mysql_thread___wait_timeout),
 			static_cast<unsigned long long>(mysess->wait_timeout)
 		);
+		// curtime is a monotonic clock, so shortly after boot it can still be
+		// smaller than the wait timeout. No session can have been idle for that
+		// long then (min_idle stays 0), but a killed session must be handed
+		// back to a worker all the same, as PgSQL_Thread does.
 		unsigned long long min_idle = 0;
-		min_idle = curtime - (unsigned long long)effective_wait_timeout*1000;
+		if (curtime > (unsigned long long)effective_wait_timeout*1000) {
+			min_idle = curtime - (unsigned long long)effective_wait_timeout*1000;
+		}
 		if (mysess->idle_since < min_idle) {
 			unsigned long long sess_time = curtime - mysess->idle_since;
 			proxy_warning("Killing client connection %s:%d because inactive for %llums\n", mysess->client_myds->addr.addr, mysess->client_myds->addr.port, sess_time/1000);
@@ -5632,6 +5651,10 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_BOOL(default_reconnect);
 	REFRESH_VARIABLE_BOOL(enable_client_deprecate_eof);
 	REFRESH_VARIABLE_BOOL(enable_server_deprecate_eof);
+#ifdef PROXYSQL31
+	REFRESH_VARIABLE_BOOL(enable_client_query_attributes);
+	REFRESH_VARIABLE_BOOL(enable_server_query_attributes);
+#endif
 	REFRESH_VARIABLE_BOOL(enable_load_data_local_infile);
 	REFRESH_VARIABLE_BOOL(log_mysql_warnings_enabled);
 	REFRESH_VARIABLE_INT(client_host_cache_size);
