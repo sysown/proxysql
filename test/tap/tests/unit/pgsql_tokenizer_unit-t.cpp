@@ -78,7 +78,8 @@ static void setup_digest_defaults() {
 /**
  * @brief Convenience wrapper that digests a query using the explicit options API.
  *
- * Returns the digest as a std::string. Uses a stack buffer to avoid malloc.
+ * Returns the digest as a std::string. The output buffer is allocated on the heap, sized by
+ * pgsql_query_digest_buffer_size() for the query and options.
  */
 struct DigestOptions {
 	bool lowercase = true;
