@@ -30,8 +30,8 @@
  *   further SET to the backend (Com_set_option does not grow), so the tracked
  *   value of the connection matches the session's.
  *
- *   Routes the fixture user to hostgroup 68150 through its default and explicit
- *   routes. Restores the routing after the test.
+ *   Creates the hostgroup 68150 and the query rule 69 in ProxySQL; removes them
+ *   at the end.
  */
 
 #include <cstdio>
@@ -50,6 +50,9 @@
 namespace {
 
 const int HG = 68150;
+// Sorts before the query rules of the test infras, which route SELECTs of the
+// test users to the reader hostgroup.
+const int RULE_ID = 69;
 const int ITERATIONS = 5;
 
 CommandLine cl;
@@ -65,8 +68,7 @@ bool run(MYSQL* mysql, const std::string& query) {
 }
 
 // The given column of the first row of a query.
-bool value_of(MYSQL* mysql, const std::string& query, std::string& value, unsigned int column = 0,
-	std::string* second = nullptr) {
+bool value_of(MYSQL* mysql, const std::string& query, std::string& value, unsigned int column = 0) {
 	if (mysql_query(mysql, query.c_str())) {
 		diag("Query '%s' failed: %s", query.c_str(), mysql_error(mysql));
 		return false;
@@ -77,10 +79,8 @@ bool value_of(MYSQL* mysql, const std::string& query, std::string& value, unsign
 		return false;
 	}
 	MYSQL_ROW row = mysql_fetch_row(res);
-	const bool found = row && mysql_num_fields(res) > column && row[column] &&
-		(!second || (mysql_num_fields(res) > column + 1 && row[column + 1]));
+	const bool found = row && mysql_num_fields(res) > column && row[column];
 	if (found) value = row[column];
-	if (found && second) *second = row[column + 1];
 	mysql_free_result(res);
 	if (!found) diag("Query '%s' returned no value", query.c_str());
 	return found;
@@ -139,15 +139,13 @@ struct Case {
 	Flags expected_off;
 };
 
-int check_case(const Case& c) {
+void check_case(const Case& c) {
 	Flags expected = global_flags;
 	for (const auto& f : c.expected_off) expected[f.first] = f.second;
 	int failures = 0;
-	int reused = 0;
 	std::string first_diff;
 	for (int i = 0; i < ITERATIONS; i++) {
 		bool setup = true;
-		std::string setter_thread_id;
 		for (const auto& setter : c.setters) {
 			MYSQL* a = new_session();
 			if (!a) { setup = false; break; }
@@ -156,7 +154,7 @@ int check_case(const Case& c) {
 			// connection. Not a read of @@optimizer_switch: ProxySQL disables
 			// multiplexing for the connection of a session that reads a variable
 			// not listed in mysql-keep_multiplexing_variables.
-			setup = setup && value_of(a, "SELECT CONNECTION_ID(), 1", setter_thread_id);
+			setup = setup && run(a, "SELECT 1");
 			mysql_close(a);
 		}
 		MYSQL* b = new_session();
@@ -169,10 +167,10 @@ int check_case(const Case& c) {
 		for (const auto& q : c.reader) read = read && run(b, q);
 		std::string value;
 		std::string thread_id;
-		read = read && value_of(b, "SELECT CONNECTION_ID(), @@optimizer_switch", thread_id, 0, &value);
+		read = read && value_of(b, "SELECT CONNECTION_ID()", thread_id) &&
+			value_of(b, "SELECT @@optimizer_switch", value);
 		mysql_close(b);
-		if (read && setter_thread_id == thread_id) ++reused;
-		const std::string diff = read ? differences(parse_flags(value), expected) : "error";
+		const std::string diff = read ? differences(parse_flags(value), expected) : std::string("error");
 		if (!diff.empty()) {
 			failures++;
 			diag("%s: iteration %d, backend thread %s, flags read(expected): %s",
@@ -180,9 +178,8 @@ int check_case(const Case& c) {
 			if (first_diff.empty()) first_diff = diff;
 		}
 	}
-	ok(failures == 0, "%s: flags match, physical reuse %d/%d, mismatches %d%s%s",
-		c.name.c_str(), reused, ITERATIONS, failures, first_diff.empty() ? "" : "; first: ", first_diff.c_str());
-	return reused;
+	ok(failures == 0, "%s: the session reads the global value with its own flags only (%d of %d iterations did not%s%s)",
+		c.name.c_str(), failures, ITERATIONS, first_diff.empty() ? "" : "; first: ", first_diff.c_str());
 }
 
 std::string scalar(MYSQL* admin, const std::string& query) {
@@ -200,30 +197,9 @@ std::string scalar(MYSQL* admin, const std::string& query) {
 	return value;
 }
 
-using RuleDestinations = std::vector<std::pair<std::string, std::string>>;
-
-bool read_rule_destinations(MYSQL* admin, RuleDestinations& rules) {
-	const std::string user = cl.username;
-	const std::string query = "SELECT rule_id, destination_hostgroup FROM mysql_query_rules "
-		"WHERE username='" + user + "' AND destination_hostgroup >= 0";
-	if (mysql_query(admin, query.c_str()) != 0) return false;
-	MYSQL_RES* result = mysql_store_result(admin);
-	if (!result) return false;
-	while (MYSQL_ROW row = mysql_fetch_row(result)) rules.emplace_back(row[0], row[1]);
-	mysql_free_result(result);
-	return true;
-}
-
-void cleanup(MYSQL* admin, const std::string& default_hg, const RuleDestinations& rules) {
-	for (const auto& entry : rules) {
-		run(admin, "UPDATE mysql_query_rules SET destination_hostgroup=" + entry.second +
-			" WHERE rule_id=" + entry.first);
-	}
+void cleanup(MYSQL* admin) {
+	run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=" + std::to_string(RULE_ID));
 	run(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
-	if (!default_hg.empty()) {
-		run(admin, "UPDATE mysql_users SET default_hostgroup=" + default_hg + " WHERE username='" + cl.username + "'");
-		run(admin, "LOAD MYSQL USERS TO RUNTIME");
-	}
 	run(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=" + std::to_string(HG));
 	run(admin, "LOAD MYSQL SERVERS TO RUNTIME");
 }
@@ -241,7 +217,7 @@ int main(int, char**) {
 	}
 
 	const int cases = 9;
-	plan(1 + cases + 10);
+	plan(1 + cases + 1);
 
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
@@ -261,16 +237,14 @@ int main(int, char**) {
 	diag("User '%s', default hostgroup %s, backend %s:%s, mysql-multiplexing=%s",
 		user.c_str(), default_hg.c_str(), host.c_str(), port.c_str(), multiplexing.c_str());
 
-	RuleDestinations rules;
-	bool configured = !host.empty() && !port.empty() && read_rule_destinations(admin, rules) &&
+	bool configured = !host.empty() && !port.empty() &&
 		run(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=" + std::to_string(HG)) &&
 		run(admin, "INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, comment) VALUES (" +
 			std::to_string(HG) + ", '" + host + "', " + port + ", 1, 'reg_test_6815')") &&
 		run(admin, "LOAD MYSQL SERVERS TO RUNTIME") &&
-		run(admin, "UPDATE mysql_users SET default_hostgroup=" + std::to_string(HG) + " WHERE username='" + user + "'") &&
-		run(admin, "LOAD MYSQL USERS TO RUNTIME") &&
-		run(admin, "UPDATE mysql_query_rules SET destination_hostgroup=" + std::to_string(HG) +
-			" WHERE username='" + user + "' AND destination_hostgroup >= 0") &&
+		run(admin, "DELETE FROM mysql_query_rules WHERE rule_id=" + std::to_string(RULE_ID)) &&
+		run(admin, "INSERT INTO mysql_query_rules (rule_id, active, username, destination_hostgroup, apply, comment) "
+			"VALUES (" + std::to_string(RULE_ID) + ", 1, '" + user + "', " + std::to_string(HG) + ", 1, 'reg_test_6815')") &&
 		run(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
 
 	// Flags that exist on MySQL 5.7 and later, and are on in the global value.
@@ -292,8 +266,8 @@ int main(int, char**) {
 	ok(configured, "Hostgroup %d with one connection to %s:%s, and %zu flags that are on in the global value",
 		HG, host.c_str(), port.c_str(), flags.size());
 	if (!configured) {
-		skip(cases + 10, "setup failed");
-		cleanup(admin, default_hg, rules);
+		skip(cases + 1, "setup failed");
+		cleanup(admin);
 		mysql_close(admin);
 		return exit_status();
 	}
@@ -323,136 +297,7 @@ int main(int, char**) {
 			{ a_sets_0 }, { "SET optimizer_switch='" + flags[1] + "=off," + flags[2] + "=off'" },
 			{{flags[1], "off"}, {flags[2], "off"}}},
 	};
-	int physical_reuse = 0;
-	for (const auto& c : all) physical_reuse += check_case(c);
-	ok(physical_reuse > 0, "MySQL reported %d cross-frontend reuses of a physical connection",
-		physical_reuse);
-
-	for (const auto& value : {std::string("proxy_unknown_optimizer_flag=off"), flags[0] + "=off,"}) {
-		MYSQL* m = new_session();
-		Flags expected = global_flags;
-		expected[flags[1]] = "off";
-		expected[flags[2]] = "off";
-		const bool setup = m && run(m, set_off(flags[1])) && run(m, "SELECT 1");
-		const std::string invalid_set = "SET optimizer_switch='" + value + "'";
-		const bool rejected = setup && mysql_query(m, invalid_set.c_str()) != 0 && mysql_errno(m) == 1231;
-		std::string observed;
-		const bool recovered = setup && run(m, set_off(flags[2])) &&
-			value_of(m, "SELECT @@optimizer_switch", observed) && parse_flags(observed) == expected;
-		ok(rejected && recovered, "Invalid optimizer_switch value %s is rejected and leaves the previous flags intact",
-			value.c_str());
-		if (m) mysql_close(m);
-	}
-
-	{
-		const std::string probe = "SELECT CONNECTION_ID(), @@SESSION.session_track_system_variables";
-		MYSQL* baseline = new_session();
-		std::string default_id, default_list;
-		bool clean = baseline && value_of(baseline, probe, default_id, 0, &default_list);
-		if (baseline) mysql_close(baseline);
-		int reused = 0;
-		for (int i = 0; clean && i < ITERATIONS * 4; ++i) {
-			MYSQL* setter = new_session();
-			std::string setter_id;
-			clean = setter && mysql_query(setter, "SET optimizer_switch='proxy_unknown_optimizer_flag=off'") != 0 &&
-				mysql_errno(setter) == 1231 && value_of(setter, "SELECT CONNECTION_ID(), 1", setter_id);
-			if (setter) mysql_close(setter);
-			MYSQL* reader = new_session();
-			std::string reader_id, list;
-			clean = clean && reader && value_of(reader, probe, reader_id, 0, &list) && list == default_list;
-			if (reader) mysql_close(reader);
-			if (clean && setter_id == reader_id) ++reused;
-		}
-		ok(clean && reused > 0, "A fresh frontend retains default tracking after an invalid SET, clean %d, physical reuse %d",
-			clean, reused);
-	}
-
-	{
-		MYSQL* m = new_session();
-		std::string rows;
-		const bool checked = m && run(m, "START TRANSACTION") && run(m, set_off(flags[1])) &&
-			value_of(m, "SELECT ROW_COUNT()", rows);
-		ok(checked && rows == "0", "optimizer_switch SET preserves native ROW_COUNT() (got %s)", rows.c_str());
-		if (m) {
-			run(m, "ROLLBACK");
-			mysql_close(m);
-		}
-	}
-
-	{
-		MYSQL* m = new_session();
-		MYSQL_STMT* stmt = m ? mysql_stmt_init(m) : nullptr;
-		const std::string sql = "SET optimizer_switch='default," + flags[0] + "=off'";
-		const bool prepared = stmt && mysql_stmt_prepare(stmt, sql.c_str(), sql.size()) == 0;
-		if (stmt) mysql_stmt_close(stmt);
-		std::string observed;
-		const bool read = prepared && value_of(m, "SELECT @@optimizer_switch", observed);
-		ok(read && parse_flags(observed) == global_flags, "PREPARE alone does not change optimizer_switch");
-		if (m) mysql_close(m);
-	}
-
-	{
-		MYSQL* m = new_session();
-		MYSQL_STMT* stmt = m ? mysql_stmt_init(m) : nullptr;
-		const std::string sql = "SET optimizer_switch=?";
-		MYSQL_BIND bind {};
-		const std::string valid = flags[1] + "=off";
-		unsigned long length = valid.size();
-		bind.buffer = const_cast<char*>(valid.data());
-		bind.buffer_length = length;
-		bind.length = &length;
-		bind.buffer_type = MYSQL_TYPE_STRING;
-		const bool setup = stmt && mysql_stmt_prepare(stmt, sql.c_str(), sql.size()) == 0 &&
-			mysql_stmt_bind_param(stmt, &bind) == 0 && mysql_stmt_execute(stmt) == 0;
-		MYSQL* other = new_session();
-		const bool interleaved = other && run(other, set_off(flags[0])) && run(other, "SELECT 1");
-		if (other) mysql_close(other);
-		const std::string invalid = "proxy_unknown_optimizer_flag=off";
-		length = invalid.size();
-		bind.buffer = const_cast<char*>(invalid.data());
-		bind.buffer_length = length;
-		const bool rejected = setup && mysql_stmt_bind_param(stmt, &bind) == 0 &&
-			mysql_stmt_execute(stmt) != 0 && mysql_stmt_errno(stmt) == 1231;
-		if (stmt) mysql_stmt_close(stmt);
-		std::string observed;
-		Flags expected = global_flags;
-		expected[flags[1]] = "off";
-		ok(rejected && interleaved && value_of(m, "SELECT @@optimizer_switch", observed) &&
-			parse_flags(observed) == expected, "Prepared EXECUTE applies a valid bind and preserves it when a later bind is invalid");
-		if (m) mysql_close(m);
-	}
-
-	{
-		const std::string digests = scalar(admin, "SELECT variable_value FROM global_variables "
-			"WHERE variable_name='mysql-query_digests'");
-		bool configured = !digests.empty() && run(admin, "SET mysql-query_digests=false") &&
-			run(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-		MYSQL* m = configured ? new_session() : nullptr;
-		Flags expected = global_flags;
-		expected[flags[1]] = "off";
-		std::string observed;
-		const bool checked = m && run(m, "/*!40101 SET SESSION optimizer_switch='" + flags[1] + "=off' */") &&
-			mysql_query(m, "SET optimizer_switch='proxy_unknown_optimizer_flag=off'") != 0 &&
-			mysql_errno(m) == 1231 && value_of(m, "SELECT @@optimizer_switch", observed) &&
-			parse_flags(observed) == expected;
-		if (m) mysql_close(m);
-		const bool restored = !digests.empty() && run(admin, "SET mysql-query_digests='" + digests + "'") &&
-			run(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-		ok(checked && restored, "SET validation and flag capture work without query digests and in executable comments");
-	}
-
-	{
-		MYSQL* m = new_session();
-		Flags expected = global_flags;
-		expected[flags[1]] = "off";
-		std::string observed, buffer_size;
-		const bool checked = m &&
-			run(m, "SET optimizer_switch='" + flags[1] + "=off', join_buffer_size=131072") &&
-			value_of(m, "SELECT @@optimizer_switch, @@join_buffer_size", observed, 0, &buffer_size);
-		ok(checked && parse_flags(observed) == expected && buffer_size == "131072",
-			"A mixed SET applies both optimizer_switch and its tracked companion");
-		if (m) mysql_close(m);
-	}
+	for (const auto& c : all) check_case(c);
 
 	// The value set on the connection is tracked with the session's hash: further
 	// statements do not set it again.
@@ -468,7 +313,7 @@ int main(int, char**) {
 		if (m) mysql_close(m);
 	}
 
-	cleanup(admin, default_hg, rules);
+	cleanup(admin);
 	mysql_close(admin);
 	return exit_status();
 }

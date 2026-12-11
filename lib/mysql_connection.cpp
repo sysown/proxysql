@@ -475,7 +475,6 @@ MySQL_Connection::MySQL_Connection() {
 	options.session_track_gtids = NULL;
 	options.session_track_gtids_sent = false;
 	options.session_track_variables_sent = false;
-	options.optimizer_switch_tracking_sent = false;
 	options.session_track_state_sent = false;
 	options.ldap_user_variable=NULL;
 	options.ldap_user_variable_value=NULL;
@@ -775,11 +774,6 @@ bool MySQL_Connection::requires_CHANGE_USER(
 		return true;
 	}
 #endif // PROXYSQL40
-	if (options.optimizer_switch_tracking_sent && !client_conn->options.optimizer_switch_tracking_sent) {
-		// Native tracking was enabled for a participating frontend only.
-		// Restore the backend's defaults before lending it to another frontend.
-		return true;
-	}
 	for (auto i = 0; i < SQL_NAME_LAST_LOW_WM; i++) {
 		if (client_conn->var_hash[i] == 0) {
 			if (var_hash[i]) {
@@ -3644,7 +3638,6 @@ void MySQL_Connection::reset() {
 	}
 	options.session_track_gtids_sent = false;
 	options.session_track_variables_sent = false;
-	options.optimizer_switch_tracking_sent = false;
 	options.session_track_state_sent = false;
 }
 

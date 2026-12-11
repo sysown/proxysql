@@ -142,7 +142,6 @@ class MySQL_Connection {
 		char *ldap_user_variable_value;
 		bool session_track_gtids_sent;		///< Flag indicating if GTID session tracking has been configured on this connection
 		bool session_track_variables_sent;	///< Flag indicating if session_track_system_variables has been configured on this connection
-		bool optimizer_switch_tracking_sent;
 		bool session_track_state_sent;		///< Flag indicating if session_track_state_change has been configured on this connection
 		bool ldap_user_variable_sent;
 		uint8_t protocol_version;
