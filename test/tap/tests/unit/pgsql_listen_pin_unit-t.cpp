@@ -106,7 +106,7 @@ static void test_digest_lost_scan() {
 static bool pin_after_query(bool pinned_before, const char* query) {
 	PgSQL_Connection* c = make_conn();
 	c->set_status(pinned_before, STATUS_PGSQL_CONNECTION_LISTEN);
-	c->update_listen_status_from_query(query);
+	c->update_listen_status_from_query(query, false);
 	const bool r = pinned(c);
 	destroy(c);
 	return r;

@@ -590,7 +590,7 @@ public:
 	bool listen_scan = false;
 	// The same for a query with no digest (pgsql-query_digests off): releases the pin on
 	// UNLISTEN *, which nothing else does in that mode.
-	void update_listen_status_from_query(const char* query);
+	void update_listen_status_from_query(const char* query, int read_flags);
 
 	inline const PGconn* get_pg_connection() const { return pgsql_conn; }
 	inline int get_pg_server_version() {

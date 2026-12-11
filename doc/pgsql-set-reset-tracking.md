@@ -492,9 +492,11 @@ ProxySQL reads every statement of a simple Query when either is true:
 
 The first test is part of the scan ProxySQL already makes of every query. For a Query longer than
 `pgsql-query_digests_max_query_length`, the keyword is looked for right after each raw `;`, in the same single linear
-pass. A Query holding a backslash is also read as text when its digest shows no such keyword: the digest reads `\'`
-as an escaped quote in every literal, so with `standard_conforming_strings` on it would hide the `RESET ALL` of
-`SELECT 'C:\'; RESET ALL`. The rest of this section applies only to Queries that pass this test.
+pass. The digest reads literals as PostgreSQL does: a backslash escapes only inside `E'...'`, or in every literal
+when the client's `standard_conforming_strings` is `off`. So the `RESET ALL` of `SELECT 'C:\'; RESET ALL` shows in
+the digest. In a client-only `client_encoding` (`SJIS`, `BIG5`, `GBK`, ...) a character can end in a `0x5C` byte;
+PostgreSQL converts the Query before it reads it, so that byte is no backslash, and the digest reads each such
+character whole as well. The rest of this section applies only to Queries that pass this test.
 
 The pool-reset queries drivers send are of this kind:
 

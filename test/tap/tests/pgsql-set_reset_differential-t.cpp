@@ -1113,6 +1113,12 @@ static const std::vector<Case> CASES = {
     { "q split: a dollar-quote tag with a non-ASCII letter", Backend::OTHER, 0, -1, { { Q("SET search_path TO app; SELECT $\xc3\xa9$;$\xc3\xa9$; SET search_path TO other") }, SHOWS } },
     { "q split: an E'' literal continued past a -- comment", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; SELECT E'a' -- c\n'b\\'; RESET TimeZone; SELECT '; SET search_path TO other; SELECT 1") }, SHOWS } },
     { "same-values backend: q split: an E'' literal continued past a -- comment", Backend::SAME, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; SELECT E'a' -- c\n'b\\'; RESET TimeZone; SELECT '; SET search_path TO other; SELECT 1") }, SHOWS } },
+    // The digest reads '..' as PostgreSQL does (standard_conforming_strings on): 'C:\' ends at its quote.
+    { "q backslash: SET search_path TO 'C:\\'; SELECT 42 tracks the SET", Backend::OTHER, 0, -1, { { Q("SET search_path TO 'C:\\'; SELECT 42") }, SHOWS } },
+    { "q backslash: ARRAY['C:\\'] does not hide the SET after it", Backend::OTHER, 0, -1, { { Q("SET search_path TO app; SELECT ARRAY['C:\\']; SET search_path TO other") }, SHOWS } },
+    { "q backslash: a RESET after 'C:\\' past the digest limit", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("SELECT '" + std::string(65100, 'x') + "', 'C:\\'; RESET TimeZone") }, SHOWS } },
+    { "q backslash: standard_conforming_strings off, 'a\\'b' does not hide the RESET after it", Backend::OTHER, 0, -1, { { C("SET standard_conforming_strings TO off") }, { C("SET TimeZone TO 'Europe/Paris'") }, { Q("SELECT 'a\\'b'; RESET TimeZone") }, SHOWS } },
+    { "q backslash: failed transaction, PREPARE TRANSACTION 'C:\\'; SET", Backend::OTHER, 0, -1, aborted_then({ { Q("PREPARE TRANSACTION 'C:\\'; SET TimeZone TO 'Asia/Shanghai'") }, SHOWS }) },
     // COMMIT or ROLLBACK with no transaction in progress (PostgreSQL warns): the query's implicit transaction.
     { "q: SELECT 1; COMMIT without BEGIN", Backend::OTHER, 0, -1, { { Q("SELECT 1; COMMIT") }, SHOWS } },
     { "q: SET; COMMIT without BEGIN keeps the SET", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; COMMIT") }, SHOWS } },
@@ -1529,7 +1535,7 @@ static const int CHECKS_PER_MODE =
 	+ 1           // scenario_pipelined_frames_one_write
 	+ 1           // scenario_pg18_search_path
 	+ 1           // scenario_long_reset_query
-	+ 3 * 2       // scenario_split_disagrees
+	+ 4 * 2       // scenario_split_disagrees
 	+ 9           // scenario_d8_locks
 	+ 1           // scenario_copy_switch_refused
 	+ 1 + 3       // scenario_atomic_body
@@ -1540,7 +1546,7 @@ static const int CHECKS_PER_MODE =
 	+ 2 * 2       // scenario_rule_error_after_set
 	+ 2 * 2       // scenario_error_in_flush_segment
 	+ 2           // scenario_reset_error_in_flush_segment
-	+ 2           // scenario_pid_then_reset
+	+ 3           // scenario_pid_then_reset
 	+ 3           // scenario_comment_led_set_reset
 	+ 3 * 2;      // scenario_datestyle_after_txn_locks: DATESTYLE_AFTER_TXN_CASES x (frames, next client)
 
@@ -1872,6 +1878,9 @@ static void scenario_split_disagrees(Env& env) {
 		  "LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; RESET TimeZone; SELECT 1 AS end; SET search_path TO other",
 		  { "UTC", "other" } },
 		{ "SJIS text ending in a backslash byte", sjis_opts, SJIS_SPLIT_Q, { "Asia/Tokyo", "other" } },
+		// 0x83 0x5C is one SJIS character: the digest reads its 0x5C as an escape in E'..' and hides the RESET.
+		{ "SJIS E'' text ending in a backslash byte, then RESET", sjis_opts, "SELECT E'\x83\x5c'; RESET TimeZone",
+		  { "UTC", "\"$user\", public" }, { "SET TimeZone TO 'Europe/Paris'" } },
 		// The client-only check is cached per client_encoding: a UTF8 multi-statement query first, then SJIS.
 		{ "SJIS text ending in a backslash byte, after a switch from UTF8", LOGIN_OPTS, SJIS_SPLIT_Q,
 		  { "Asia/Tokyo", "other" }, { "SET TimeZone TO 'UTC'; SELECT 1", "SET client_encoding TO 'SJIS'" } },
@@ -2613,20 +2622,25 @@ static void scenario_reset_error_in_flush_segment(Env& env) {
 static void scenario_pid_then_reset(Env& env) {
 	std::string tz = "?", why;
 	Reply r;
-	try {
-		if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
-		auto p = connect_to(true, LOGIN_OPTS);
-		run_frame(*p, { Q("SET TimeZone TO 'Europe/Paris'") }, 1);
-		r = run_frame(*p, { Q("SELECT pg_backend_pid(); RESET TimeZone") }, 2);
-		why = fmt(r);
-		const auto v = shows_values(run_frame(*p, { Q("SHOW TimeZone") }, 3));
-		if (v.size() == 1) tz = v[0];
-	} catch (const std::exception& e) {
-		why += std::string(" exception: ") + e.what();
+	// The second: 'C:\' ends at its quote (standard_conforming_strings on), so the digest holds the RESET too.
+	for (const char* q : { "SELECT pg_backend_pid(); RESET TimeZone", "SELECT pg_backend_pid(), 'C:\\'; RESET TimeZone" }) {
+		tz = "?", why.clear();
+		r = Reply{};
+		try {
+			if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
+			auto p = connect_to(true, LOGIN_OPTS);
+			run_frame(*p, { Q("SET TimeZone TO 'Europe/Paris'") }, 1);
+			r = run_frame(*p, { Q(q) }, 2);
+			why = fmt(r);
+			const auto v = shows_values(run_frame(*p, { Q("SHOW TimeZone") }, 3));
+			if (v.size() == 1) tz = v[0];
+		} catch (const std::exception& e) {
+			why += std::string(" exception: ") + e.what();
+		}
+		const bool good = r.first_error.empty() && std::count(r.msgs.begin(), r.msgs.end(), "C(RESET)") == 1 && tz == "UTC";
+		ok(good, "%s | %s runs the RESET", MODE, q);
+		if (!good) diag("    TimeZone '%s': %s", tz.c_str(), why.c_str());
 	}
-	const bool good = r.first_error.empty() && std::count(r.msgs.begin(), r.msgs.end(), "C(RESET)") == 1 && tz == "UTC";
-	ok(good, "%s | SELECT pg_backend_pid(); RESET TimeZone runs the RESET", MODE);
-	if (!good) diag("    TimeZone '%s': %s", tz.c_str(), why.c_str());
 
 	// The same with the ';' past query_digests_max_query_length: the digest is cut before it, the query is not.
 	tz = "?", why.clear();
