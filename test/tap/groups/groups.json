@@ -615,6 +615,7 @@
   "test_offline_soft_drops_idle_conns-t" : [ "legacy-g2","@proxysql_min_version:3.1" ],
   "test_passthrough_auth_admin-t" : [ "no-infra-g1" ],
   "test_passthrough_auth_e2e-t" : [ "mysql84-g4","mysql90-g4","mysql95-g4","@proxysql_min_version:3.1" ],
+  "test_passthrough_auth_ephemeral-t" : [ "mysql84-g4","mysql90-g4","mysql95-g4","@proxysql_min_version:3.1" ],
   "test_passthrough_auth_invalidation-t" : [ "mysql84-g4","mysql90-g4","mysql95-g4","@proxysql_min_version:3.1" ],
   "test_passthrough_auth_metrics-t" : [ "mysql84-g4","mysql90-g4","mysql95-g4","@proxysql_min_version:3.1" ],
   "test_passthrough_auth_misconfig_warning-t" : [ "no-infra-g1","@proxysql_min_version:3.1" ],
