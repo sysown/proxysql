@@ -16,6 +16,7 @@ using json = nlohmann::json;
 #include <memory>
 #include <pthread.h>
 #include <string>
+#include <string_view>
 #include "gen_utils.h"
 
 #include "prometheus/counter.h"
@@ -3242,6 +3243,7 @@ void MySQL_HostGroups_Manager::add(MySrvC *mysrvc, unsigned int _hid) {
 
 	// Update server defaults with hostgroup attributes
 	update_hg_attrs_server_defaults(mysrvc, myhgc);
+	configure_aws_aurora_lag(mysrvc, _hid);
 
 	// Add the server to the hostgroup's servers list
 	myhgc->mysrvs->add(mysrvc);
@@ -7517,9 +7519,13 @@ void MySQL_HostGroups_Manager::generate_mysql_aws_aurora_hostgroups_table() {
 			it3++;
 		}
 	}
-	// TODO: it is now time to compute all the changes
-
-
+	// Existing runtime rows may have entered or left an active Aurora hostgroup.
+	for (unsigned int i = 0; i < MyHostGroups->len; ++i) {
+		auto* hostgroup = static_cast<MyHGC*>(MyHostGroups->index(i));
+		for (unsigned int j = 0; j < hostgroup->mysrvs->cnt(); ++j) {
+			configure_aws_aurora_lag(hostgroup->mysrvs->idx(j), hostgroup->hid);
+		}
+	}
 	pthread_mutex_unlock(&AWS_Aurora_Info_mutex);
 }
 
@@ -7677,6 +7683,23 @@ void MySQL_HostGroups_Manager::generate_mysql_aws_rds_bgd_hostgroups_table() {
 
 
 
+// The hostgroup manager lock protects both the server list and Aurora configuration writes.
+void MySQL_HostGroups_Manager::configure_aws_aurora_lag(MySrvC* server, unsigned int hostgroup) {
+	const std::string_view address { server->address };
+	for (const auto& cluster : AWS_Aurora_Info_Map) {
+		const AWS_Aurora_Info* info = cluster.second;
+		if (!info->active || !info->domain_name || server->port != info->aurora_port ||
+			(hostgroup != static_cast<unsigned int>(info->writer_hostgroup) &&
+			 hostgroup != static_cast<unsigned int>(info->reader_hostgroup))) continue;
+		const std::string_view domain { info->domain_name };
+		if (address.size() > domain.size() && address.substr(address.size() - domain.size()) == domain) {
+			server->set_aws_aurora_monitored(true);
+			return;
+		}
+	}
+	server->set_aws_aurora_monitored(false);
+}
+
 void MySQL_HostGroups_Manager::update_aws_aurora_lag(
 	unsigned int writer_hg, unsigned int reader_hg, const std::string& domain_name,
 	const std::vector<AWS_Aurora_replica_host_status_entry*>& host_statuses
@@ -7699,12 +7722,11 @@ void MySQL_HostGroups_Manager::update_aws_aurora_lag(
 
 	for (const auto* host_status : host_statuses) {
 		const std::string address = host_status->server_id + domain_name;
-		const uint64_t lag_us = static_cast<uint64_t>(host_status->estimated_lag_ms) * 1000;
 		const bool is_writer = strcmp(host_status->session_id, "MASTER_SESSION_ID") == 0;
 		for (unsigned int hostgroup : { writer_hg, reader_hg }) {
 			MySrvC* server = find_server_in_hg(hostgroup, address, port);
 			if (server) {
-				server->set_aws_aurora_lag(lag_us, is_writer);
+				server->set_aws_aurora_lag(host_status->estimated_lag_ms, is_writer, host_status->lag_valid_until_ms);
 			}
 		}
 	}
@@ -7712,7 +7734,7 @@ void MySQL_HostGroups_Manager::update_aws_aurora_lag(
 
 //void MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *address, unsigned int port, float current_replication_lag, bool enable, bool verbose) {
 // this function returns false is the server is in the wrong HG
-bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *_server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, bool verbose) { // NOSONAR(cpp:S3776): existing topology transitions.
+bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int _rhid, char *_server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, uint64_t valid_until_ms, bool verbose) { // NOSONAR(cpp:S3776): existing topology transitions.
 	bool ret = false; // return false by default
 	bool reader_found_in_whg = false;
 	if (is_writer) {
@@ -7748,7 +7770,7 @@ bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int 
 			MySrvC *mysrvc=(MySrvC *)myhgc->mysrvs->servers->index(j);
 			if (strcmp(mysrvc->address,address)==0 && mysrvc->port==port) {
 				// we found the server
-				mysrvc->set_aws_aurora_lag(static_cast<uint64_t>(current_replication_lag_ms) * 1000, is_writer);
+				mysrvc->set_aws_aurora_lag(current_replication_lag_ms, is_writer, valid_until_ms);
 				if (enable==false) {
 					if (mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE) {
 						if (verbose) {
@@ -7947,7 +7969,7 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 	const auto mark_writer = [this, _whid, _rhid, &full_hostname, aurora_port]() {
 		for (int hostgroup : { _whid, _rhid }) {
 			if (MySrvC* server = find_server_in_hg(hostgroup, full_hostname, aurora_port)) {
-				server->set_aws_aurora_lag(0, true);
+				server->set_aws_aurora_lag(0, true, 0);
 			}
 		}
 	};
@@ -8724,6 +8746,7 @@ MySrvC* MySQL_HostGroups_Manager::HostGroup_Server_Mapping::insert_HGM(unsigned 
 		ret_srv = new MySrvC(srv->address, srv->port, srv->gtid_port, srv->weight, srv->get_status(), srv->compression,
 			srv->max_connections, srv->max_replication_lag, srv->use_ssl, (srv->max_latency_us / 1000), srv->comment);
 
+		myHGM->configure_aws_aurora_lag(ret_srv, hostgroup_id);
 		myhgc->mysrvs->add(ret_srv);
 	}
 

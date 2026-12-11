@@ -187,6 +187,93 @@ private:
 	bool active_ = false;
 };
 
+bool exec_query(MYSQL* mysql, const char* query) {
+	if (mysql_query(mysql, query) == 0) return true;
+	diag("Query failed: %s (%s)", mysql_error(mysql), query);
+	return false;
+}
+
+bool routes_to(MYSQL* admin, MYSQL* proxy, const char* hostname) {
+	uint64_t before = 0;
+	uint64_t after = 0;
+	std::string value;
+	return get_pool_queries(admin, hostname, before) && scalar_query(proxy, kRoutingQuery, value) &&
+		get_pool_queries(admin, hostname, after) && after > before;
+}
+
+void check_lag_expiry(MYSQL* admin, MYSQL* proxy, MYSQL* sqlite, AuroraVariableRestore& restore_variable) {
+	constexpr const char* monitor_log = "monitor.mysql_server_aws_aurora_log";
+	const std::string reader_log = std::string(monitor_log) + " WHERE server_id='host.1.12'";
+	std::string last_check;
+	if (!restore_variable.set_replica_minimum(1) ||
+		!scalar_query(admin, "SELECT MAX(time_start_us) FROM " + reader_log, last_check)) {
+		BAIL_OUT("Could not establish routing and monitor state for lag expiry tests");
+	}
+
+	// The SQLite simulator normally refreshes reader timestamps on every check.
+	// Freeze only this reader's timestamp while leaving the other rows available.
+	const bool frozen = exec_query(sqlite,
+		"UPDATE REPLICA_HOST_STATUS SET LAST_UPDATE_TIMESTAMP=datetime('now','-30 seconds','localtime') "
+		"WHERE DOMAIN_NAME='.aws-test.com' AND SERVER_ID='host.1.12'") &&
+		exec_query(sqlite,
+			"CREATE TRIGGER freeze_reader_timestamp BEFORE UPDATE OF LAST_UPDATE_TIMESTAMP "
+			"ON REPLICA_HOST_STATUS WHEN OLD.DOMAIN_NAME='.aws-test.com' AND OLD.SERVER_ID='host.1.12' "
+			"BEGIN SELECT RAISE(IGNORE); END");
+	// Wait past the expiry window while the monitor continues returning the same low-lag row.
+	const bool frozen_polls = frozen && wait_for_cond(admin,
+		"SELECT EXISTS(SELECT 1 FROM " + reader_log + " AND time_start_us >= " + last_check +
+			" + 4000000 AND replica_lag_in_milliseconds=0 AND error IS NULL "
+			"AND last_update_timestamp < datetime('now','-20 seconds','localtime'))", 10) == EXIT_SUCCESS;
+	ok(frozen_polls, "Successful checks continue to report the frozen zero-lag row");
+	ok(frozen_polls && routes_to(admin, proxy, kWriter),
+		"A frozen zero-lag row expires for capped routing even when polls succeed");
+	const bool thawed = exec_query(sqlite, "DROP TRIGGER IF EXISTS freeze_reader_timestamp") &&
+		wait_for_cond(admin, "SELECT EXISTS(SELECT 1 FROM " + reader_log +
+			" AND time_start_us >= " + last_check +
+			" + 4000000 AND last_update_timestamp >= datetime('now','-2 seconds','localtime'))", 10) == EXIT_SUCCESS;
+	ok(thawed && routes_to(admin, proxy, kCaughtUpReader), "A fresh row restores replica eligibility");
+
+	if (!thawed || !scalar_query(admin, "SELECT MAX(time_start_us) FROM " + reader_log, last_check)) {
+		BAIL_OUT("Could not establish a fresh lag estimate before forcing check failures");
+	}
+	// The debug command forces monitor timeouts while the backend still serves traffic.
+	// Keep ping failures from shunning the reader and masking lag-based routing.
+	std::string ping_failures;
+	if (!scalar_query(admin,
+		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-monitor_ping_max_failures'",
+		ping_failures)) {
+		BAIL_OUT("Could not save monitor ping settings");
+	}
+	const bool timeout_enabled = exec_query(admin, "SET mysql-monitor_ping_max_failures=100") &&
+		exec_query(admin, "LOAD MYSQL VARIABLES TO RUNTIME") && exec_query(admin, "PROXYSQLTEST 53 1");
+	const bool failed_polls = timeout_enabled && wait_for_cond(admin,
+		"SELECT EXISTS(SELECT 1 FROM " + std::string(monitor_log) +
+			" WHERE hostname LIKE 'host.1.%.aws-test.com' AND error='timeout check' "
+			"AND time_start_us >= " + last_check + " + 4000000)", 10) == EXIT_SUCCESS;
+	ok(failed_polls, "Aurora checks time out beyond the last valid sample's expiry window");
+	ok(failed_polls && routes_to(admin, proxy, kWriter),
+		"Failed checks expire the previously published zero-lag estimate");
+	const bool timeout_disabled = exec_query(admin, "PROXYSQLTEST 53 0");
+	const bool recovered = timeout_disabled && wait_for_cond(admin,
+		"SELECT EXISTS(SELECT 1 FROM " + reader_log + " AND time_start_us >= " + last_check +
+			" + 4000000 AND error IS NULL)", 10) == EXIT_SUCCESS;
+	ok(recovered && routes_to(admin, proxy, kCaughtUpReader), "A successful check restores replica eligibility");
+
+	// Wait for successful pings before restoring the normal shunning threshold.
+	const bool pings_recovered = timeout_disabled && wait_for_cond(admin,
+		"SELECT COUNT(*) = 4 FROM (SELECT hostname, ping_error, ROW_NUMBER() OVER "
+		"(PARTITION BY hostname ORDER BY time_start_us DESC) AS poll FROM monitor.mysql_server_ping_log "
+		"WHERE hostname IN ('host.1.11.aws-test.com','host.1.12.aws-test.com',"
+		"'host.1.13.aws-test.com','host.1.14.aws-test.com')) WHERE poll=1 AND ping_error IS NULL",
+		15) == EXIT_SUCCESS;
+	const std::string restore_ping = "SET mysql-monitor_ping_max_failures=" + ping_failures;
+	const bool ping_restored = exec_query(admin, restore_ping.c_str()) &&
+		exec_query(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+	if (!pings_recovered || !ping_restored) {
+		BAIL_OUT("Could not restore the monitor ping settings after the timeout test");
+	}
+}
+
 bool writer_remains_eligible(MYSQL* admin, MYSQL* proxy) {
 	uint64_t before = 0;
 	if (!get_pool_queries(admin, kWriter, before)) return false;
@@ -231,7 +318,7 @@ int main(int, char**) {
 		return EXIT_FAILURE;
 	}
 
-	plan(19);
+	plan(25);
 	const std::string payload = std::string(tests_root_env) + "/aurora_traffic_payloads/query_routing.json";
 	const bool simulator_ok = run_simulator_payload(simulator_env, payload);
 	ok(simulator_ok, "Aurora monitor state is configured by cluster simulator");
@@ -361,6 +448,11 @@ int main(int, char**) {
 	ok(routed_to_caught_up_reader, "A zero-lag reader is eligible and the writer is excluded");
 
 	check_two_replica_minimum(admin.get(), proxy.get(), restore_variable, routed_to_caught_up_reader);
+
+	if (!routed_to_caught_up_reader || !sqlite) {
+		BAIL_OUT("Could not prepare the lag expiry tests");
+	}
+	check_lag_expiry(admin.get(), proxy.get(), sqlite.get(), restore_variable);
 
 	const bool restored = restore_variable.restore();
 	if (!restored) {

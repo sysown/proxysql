@@ -216,20 +216,43 @@ class MySrvC {	// MySQL Server Container
 	unsigned int compression;
 	int64_t max_connections;
 private:
-	// Worker-local pools read this measurement without the hostgroup manager lock.
-	// The value does not publish any other server state.
-	std::atomic<uint64_t> aws_aurora_current_lag_us { 0 };
-	// The hostgroup manager lock protects the monitor role and global selection.
-	bool aws_aurora_writer = false;
+	// Worker-local pools need a coherent lag and deadline without the manager lock.
+	// The estimate is at most 1,200,000 ms (600,000 ms measured plus 600,000 ms
+	// configured). The remaining bits hold a monotonic millisecond deadline.
+	static constexpr unsigned int aurora_lag_bits = 21;
+	static constexpr uint64_t aurora_lag_mask = (uint64_t{1} << aurora_lag_bits) - 1;
+	static constexpr uint64_t aurora_lag_unmonitored = UINT64_MAX;
+	static constexpr uint64_t aurora_lag_writer = UINT64_MAX - 1;
+	std::atomic<uint64_t> aws_aurora_lag { aurora_lag_unmonitored };
 
 public:
-	uint64_t get_aws_aurora_lag_us() const {
-		return aws_aurora_current_lag_us.load(std::memory_order_relaxed); // NOSONAR(cpp:S8417): independent measurement.
+	bool meets_aws_aurora_lag_limit(unsigned int max_lag_ms, uint64_t now_ms) const {
+		const uint64_t sample = aws_aurora_lag.load(std::memory_order_relaxed); // NOSONAR(cpp:S8417): self-contained sample.
+		return sample >= aurora_lag_writer ||
+			(now_ms < (sample >> aurora_lag_bits) && (sample & aurora_lag_mask) <= max_lag_ms);
 	}
-	bool is_aws_aurora_writer() const { return aws_aurora_writer; }
-	void set_aws_aurora_lag(uint64_t lag_us, bool is_writer) {
-		aws_aurora_writer = is_writer;
-		aws_aurora_current_lag_us.store(lag_us, std::memory_order_relaxed); // NOSONAR(cpp:S8417): independent measurement.
+	bool is_aws_aurora_writer() const {
+		return aws_aurora_lag.load(std::memory_order_relaxed) == aurora_lag_writer; // NOSONAR(cpp:S8417): self-contained sample.
+	}
+	void set_aws_aurora_lag(unsigned int lag_ms, bool is_writer, uint64_t valid_until_ms) {
+		uint64_t sample = 0;
+		if (is_writer) {
+			sample = aurora_lag_writer;
+		} else if (valid_until_ms != 0) {
+			sample = (valid_until_ms << aurora_lag_bits) | lag_ms;
+		} else {
+			const uint64_t previous = aws_aurora_lag.load(std::memory_order_relaxed); // NOSONAR(cpp:S8417): writers hold the manager lock.
+			// A stale row cannot replace the last valid replica estimate.
+			if (previous < aurora_lag_writer) return;
+		}
+		aws_aurora_lag.store(sample, std::memory_order_relaxed); // NOSONAR(cpp:S8417): self-contained sample.
+	}
+	void set_aws_aurora_monitored(bool monitored) {
+		if (!monitored) {
+			aws_aurora_lag.store(aurora_lag_unmonitored, std::memory_order_relaxed); // NOSONAR(cpp:S8417): self-contained sample.
+		} else if (aws_aurora_lag.load(std::memory_order_relaxed) == aurora_lag_unmonitored) { // NOSONAR(cpp:S8417): writers hold the manager lock.
+			aws_aurora_lag.store(0, std::memory_order_relaxed); // NOSONAR(cpp:S8417): no valid sample yet.
+		}
 	}
 	unsigned int max_replication_lag;
 	unsigned int max_connections_used; // The maximum number of connections that has been opened
@@ -755,6 +778,7 @@ class MySQL_HostGroups_Manager : public Base_HostGroups_Manager<MyHGC> {
 	std::map<int , Galera_Info *> Galera_Info_Map;
 
 	void generate_mysql_aws_aurora_hostgroups_table();
+	void configure_aws_aurora_lag(MySrvC* server, unsigned int hostgroup);
 	SQLite3_result *incoming_aws_aurora_hostgroups;
 
 	pthread_mutex_t AWS_Aurora_Info_mutex;
@@ -1314,7 +1338,7 @@ class MySQL_HostGroups_Manager : public Base_HostGroups_Manager<MyHGC> {
 	 */
 	void update_aws_aurora_lag(unsigned int writer_hg, unsigned int reader_hg, const std::string& domain_name,
 		const std::vector<AWS_Aurora_replica_host_status_entry*>& host_statuses);
-	bool aws_aurora_replication_lag_action(int _whid, int _rhid, char *server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, bool verbose=true);
+	bool aws_aurora_replication_lag_action(int _whid, int _rhid, char *server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, uint64_t valid_until_ms, bool verbose=true);
 	void update_aws_aurora_set_writer(int _whid, int _rhid, char *server_id, bool inventory_managed, bool verbose=true);
 	void update_aws_aurora_set_reader(int _whid, int _rhid, char *server_id, bool inventory_managed);
 	/**

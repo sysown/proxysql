@@ -135,6 +135,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 	uint64_t TotalUsedConn=0;
 	unsigned int l=mysrvs->cnt();
 	static time_t last_hg_log = 0;
+	const uint64_t lag_now_ms = max_lag_ms >= 0 && !gtid_trxid ? monotonic_time() / 1000 : 0;
 	unsigned long long session_track_backoff_until;
 #ifdef TEST_AURORA
 	unsigned long long a1 = array_mysrvc_total/10000;
@@ -197,7 +198,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 								}
 							} else {
 								if (max_lag_ms >= 0) {
-									if ((unsigned int)max_lag_ms >= mysrvc->get_aws_aurora_lag_us() / 1000) {
+									if (mysrvc->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 										sum+=mysrvc->weight;
 										TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 										mysrvcCandidates[num_candidates]=mysrvc;
@@ -272,7 +273,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 										}
 									} else {
 										if (max_lag_ms >= 0) {
-											if ((unsigned int)max_lag_ms >= mysrvc->get_aws_aurora_lag_us() / 1000) {
+											if (mysrvc->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 												sum+=mysrvc->weight;
 												TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 												mysrvcCandidates[num_candidates]=mysrvc;
@@ -342,7 +343,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 								}
 							} else {
 								if (max_lag_ms >= 0) {
-									if ((unsigned int)max_lag_ms >= mysrvc->get_aws_aurora_lag_us() / 1000) {
+									if (mysrvc->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 										sum+=mysrvc->weight;
 										TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 										mysrvcCandidates[num_candidates]=mysrvc;

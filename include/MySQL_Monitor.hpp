@@ -92,6 +92,7 @@ class AWS_Aurora_replica_host_status_entry {
 	char * last_update_timestamp = nullptr;
 	float replica_lag_ms = 0.0; // originally a double
 	unsigned int estimated_lag_ms = 0;
+	uint64_t lag_valid_until_ms = 0;
 	float cpu = 0.0;
 	AWS_Aurora_replica_host_status_entry(char *serid, char *sessid, char * lut, float rlm, float _c);
 	AWS_Aurora_replica_host_status_entry(char *serid, char *sessid, char * lut, char * rlm, char * _c);

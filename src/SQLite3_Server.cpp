@@ -1012,8 +1012,9 @@ __run_query:
 						};
 						const auto hg_info_it = std::find_if(hgs_info.begin(), hgs_info.end(), match_writer);
 						string select_query {
-							"SELECT SERVER_ID,SESSION_ID,LAST_UPDATE_TIMESTAMP,REPLICA_LAG_IN_MILLISECONDS,CPU"
-								" FROM REPLICA_HOST_STATUS "
+							"SELECT SERVER_ID,SESSION_ID,LAST_UPDATE_TIMESTAMP,REPLICA_LAG_IN_MILLISECONDS,CPU,"
+								"CAST(ROUND((julianday('now','localtime') - julianday(LAST_UPDATE_TIMESTAMP))"
+								" * 86400000000) AS INTEGER) FROM REPLICA_HOST_STATUS "
 						};
 
 						if (hg_info_it == hgs_info.end()) {

@@ -7315,6 +7315,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 	if (sess->client_myds->myconn == NULL) return NULL;
 	if (sess->client_myds->myconn->userinfo == NULL) return NULL;
 	unsigned int i;
+	const uint64_t lag_now_ms = max_lag_ms >= 0 && !gtid_uuid ? monotonic_time() / 1000 : 0;
 	unsigned long long session_track_backoff_until;
 	// Mirror of the hot-path optimization in 'MyHGC::get_random_MySrvC()': only ENFORCED
 	// mode ever writes 'MySrvC::session_track_backoff_until', so in DISABLED/OPTIONAL we
@@ -7387,7 +7388,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 								}
 							} else { // gtid_is not used
 								if (max_lag_ms >= 0) {
-									if ((unsigned int)max_lag_ms < (c->parent->get_aws_aurora_lag_us() / 1000)) {
+									if (!c->parent->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 										status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
 										++i;
 										continue;
@@ -7417,7 +7418,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 	auto& thread_status_variables = status_variables;
 
 	auto connection_is_eligible = [requested_connection, requested_auth_type, requested_schema,
-		is_session_track_backoff_enabled, max_lag_ms_local, current_time,
+		is_session_track_backoff_enabled, max_lag_ms_local, current_time, lag_now_ms,
 			&thread_status_variables, gtid_uuid, _hid](
 		MySQL_Connection* candidate, bool record_lag_skip) -> bool {
 		if (!candidate->healthy || !candidate->reusable) {
@@ -7445,8 +7446,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 			return false;
 		}
 		if (gtid_uuid == nullptr && max_lag_ms_local >= 0 &&
-			static_cast<unsigned int>(max_lag_ms_local) <
-				(candidate->parent->get_aws_aurora_lag_us() / 1000)) {
+			!candidate->parent->meets_aws_aurora_lag_limit(max_lag_ms_local, lag_now_ms)) {
 			if (record_lag_skip) {
 				thread_status_variables.stvar[
 					st_var_aws_aurora_replicas_skipped_during_query]++;
