@@ -16,41 +16,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 // Test synchronization utilities
 struct TestSync {
@@ -82,7 +50,7 @@ struct ActiveQueryObservation {
 };
 
 PGConnPtr createAdminConnection() {
-    auto admin = createNewConnection(ADMIN);
+    auto admin = pg_create_connection(cl, ADMIN);
     if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
         BAIL_OUT("Failed to connect to the ProxySQL admin interface for query-state synchronization");
     }
@@ -196,7 +164,7 @@ void test_cancel_via_new_connection() {
     diag("Test 1: Cancel query using new connection method");
 
     // Create main connection for long-running query
-    auto backend_conn = createNewConnection(BACKEND);
+    auto backend_conn = pg_create_connection(cl, BACKEND);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -234,7 +202,7 @@ void test_cancel_via_new_connection() {
     }
 
     // Create connection and cancel the query
-    auto cancel_conn = createNewConnection(BACKEND);
+    auto cancel_conn = pg_create_connection(cl, BACKEND);
     if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
         finish_query(sync, query_thread);
         diag("Error: Failed to create connection for cancellation in file %s, line %d", __FILE__, __LINE__);
@@ -258,7 +226,7 @@ void test_cancel_via_pqcancel() {
     diag("Test 2: Cancel query using PQcancel method");
 
     // Create connection for long-running query
-    auto backend_conn = createNewConnection(BACKEND);
+    auto backend_conn = pg_create_connection(cl, BACKEND);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -309,7 +277,7 @@ void test_terminate_backend() {
     diag("Test 3: Terminate backend connection");
 
     // Create connection that will be terminated
-    auto victim_conn = createNewConnection(BACKEND);
+    auto victim_conn = pg_create_connection(cl, BACKEND);
     if (!victim_conn || PQstatus(victim_conn.get()) != CONNECTION_OK) {
         diag("Error: Failed to create victim backend connection in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -328,7 +296,7 @@ void test_terminate_backend() {
     ok(victim_backend_pid == query_backend_pid, "Connection and query report the same victim backend PID");
 
     // Create connection and cancel the query
-    auto cancel_conn = createNewConnection(BACKEND);
+    auto cancel_conn = pg_create_connection(cl, BACKEND);
     if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
         diag("Error: Failed to create connection for cancellation in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -366,7 +334,7 @@ void test_multiple_concurrent_cancellations() {
 
     // Create multiple backend connections
     for (int i = 0; i < NUM_CONNECTIONS; i++) {
-        auto backend_conn = createNewConnection(BACKEND);
+        auto backend_conn = pg_create_connection(cl, BACKEND);
         if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
             diag("Error: failed to backend connection in file %s, line %d", __FILE__, __LINE__);
             return;
@@ -415,7 +383,7 @@ void test_multiple_concurrent_cancellations() {
     }
 
     // Create connection and cancel the query
-    auto cancel_conn = createNewConnection(BACKEND);
+    auto cancel_conn = pg_create_connection(cl, BACKEND);
     if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
         for (int i = 0; i < NUM_CONNECTIONS; ++i) finish_query(syncs[i], query_threads[i]);
         diag("Error: Failed to create connection for cancellation in file %s, line %d", __FILE__, __LINE__);
@@ -459,13 +427,13 @@ void test_target_specificity() {
     diag("Test 5: Verify cancellation affects only target query/connection");
 
     // Create two backend connections
-    auto backend_conn1 = createNewConnection(BACKEND);
+    auto backend_conn1 = pg_create_connection(cl, BACKEND);
     if (!backend_conn1 || PQstatus(backend_conn1.get()) != CONNECTION_OK) {
         diag("Error: failed to backend connection in file %s, line %d", __FILE__, __LINE__);
         return;
     }
 
-    auto backend_conn2 = createNewConnection(BACKEND);
+    auto backend_conn2 = pg_create_connection(cl, BACKEND);
     if (!backend_conn2 || PQstatus(backend_conn2.get()) != CONNECTION_OK) {
         diag("Error: failed to backend connection in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -516,7 +484,7 @@ void test_target_specificity() {
     }
 
     // Create connection and cancel the query
-    auto cancel_conn = createNewConnection(BACKEND);
+    auto cancel_conn = pg_create_connection(cl, BACKEND);
     if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
         finish_query(sync1, thread1);
         diag("Error: Failed to create connection for cancellation in file %s, line %d", __FILE__, __LINE__);
@@ -547,7 +515,7 @@ void test_cancel_extended_query() {
     diag("Test 6: Cancel extended query protocol operations");
 
     // Create connection for extended query
-    auto backend_conn = createNewConnection(BACKEND);
+    auto backend_conn = pg_create_connection(cl, BACKEND);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: Failed to create backend connection for extended query in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -635,7 +603,7 @@ void test_cancel_extended_query() {
     }
 
     // Cancel using admin connection
-    auto cancel_conn = createNewConnection(BACKEND);
+    auto cancel_conn = pg_create_connection(cl, BACKEND);
     if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
         finish_query(sync, query_thread);
         diag("Error: Failed to create cancel connection for extended query cancellation in file %s, line %d", __FILE__, __LINE__);
@@ -667,7 +635,7 @@ void test_multiple_session_termination() {
 
     // Create multiple backend connections
     for (int i = 0; i < TOTAL_CONNECTIONS; i++) {
-        auto backend_conn = createNewConnection(BACKEND);
+        auto backend_conn = pg_create_connection(cl, BACKEND);
         if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
             diag("Error: Failed to backend connection '%d' in file %s, line %d", i, __FILE__, __LINE__);
             return;
@@ -691,7 +659,7 @@ void test_multiple_session_termination() {
         backend_pids.push_back(backend_pid);
     }
 
-    auto cancel_conn = createNewConnection(BACKEND);
+    auto cancel_conn = pg_create_connection(cl, BACKEND);
     if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
         diag("Error: Failed to create connection for cancellation in file %s, line %d", __FILE__, __LINE__);
         return;

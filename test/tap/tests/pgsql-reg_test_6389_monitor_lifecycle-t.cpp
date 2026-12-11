@@ -6,12 +6,12 @@
 #include "command_line.h"
 #include "libpq-fe.h"
 #include "pgsql_mock_backend.h"
+#include "pgsql_utils.h"
 #include "tap.h"
 #include <chrono>
 #include <cstdlib>
 #include <string>
 #include <unistd.h>
-#include <utility>
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
@@ -25,19 +25,13 @@ static std::string query(PGconn *conn, const std::string &sql) {
 	return value;
 }
 
-static long counter(PGconn *admin, const char *name) {
-	return std::stol(
-		query(admin, "SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='" +
-						 std::string(name) + "'"));
-}
-
 static bool wait_active(PGconn *admin) {
-	const long connect = counter(admin, "PgSQL_Monitor_connect_check_OK");
-	const long ping = counter(admin, "PgSQL_Monitor_ping_check_OK");
+	const long long connect = pg_stat_global(admin, "PgSQL_Monitor_connect_check_OK");
+	const long long ping = pg_stat_global(admin, "PgSQL_Monitor_ping_check_OK");
 	const auto deadline = Clock::now() + std::chrono::seconds(10);
 	do {
-		if (counter(admin, "PgSQL_Monitor_connect_check_OK") > connect &&
-			counter(admin, "PgSQL_Monitor_ping_check_OK") > ping)
+		if (pg_stat_global(admin, "PgSQL_Monitor_connect_check_OK") > connect &&
+			pg_stat_global(admin, "PgSQL_Monitor_ping_check_OK") > ping)
 			return true;
 		usleep(100000);
 	} while (Clock::now() < deadline);
@@ -76,28 +70,14 @@ int main() {
 	CommandLine cl;
 	if (cl.getEnv())
 		return EXIT_FAILURE;
-	const std::string port = std::to_string(cl.pgsql_admin_port);
-	const char *keys[] = {"host", "port", "user", "password", "sslmode", "connect_timeout",
-						  nullptr};
-	const char *values[] = {cl.pgsql_admin_host,
-							port.c_str(),
-							cl.admin_username,
-							cl.admin_password,
-							"disable",
-							"5",
-							nullptr};
-	PGconn *admin = PQconnectdbParams(keys, values, 0);
+	PGconn *admin = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(5)).release();
 	if (PQstatus(admin) != CONNECTION_OK)
 		BAIL_OUT("admin connect: %s", PQerrorMessage(admin));
 	plan(11);
 
-	const std::vector<std::string> names = {"monitor_enabled", "monitor_connect_interval",
-											"monitor_ping_interval", "monitor_threads"};
-	std::vector<std::pair<std::string, std::string>> saved;
-	for (const auto &name : names)
-		saved.emplace_back(name, query(admin, "SELECT variable_value FROM global_variables WHERE "
-											  "variable_name='pgsql-" +
-												  name + "'"));
+	// The configured monitor state, which the last scenario goes back to.
+	const std::string orig_enabled = pg_global_var(admin, "pgsql-monitor_enabled");
+	const std::string orig_threads = pg_global_var(admin, "pgsql-monitor_threads");
 	query(admin, "SET pgsql-monitor_connect_interval=100");
 	query(admin, "SET pgsql-monitor_ping_interval=100");
 	query(admin, "SET pgsql-monitor_enabled=true");
@@ -156,6 +136,10 @@ int main() {
 	query(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	// Keep disabled long enough for the scheduler to observe the transition.
 	ok(wait_stopped(admin), "monitor becomes idle after disabling the stalled backend");
+	// The mock server is removed from the scratch hostgroup while the mock keeps running, so the
+	// worker that is stalled in libpq on it stays stalled while the monitor is re-enabled: that is
+	// the case under test. Removing the server is deliberate here; an OFFLINE_SOFT server would
+	// still be monitored, and stopping the mock first would release the stalled worker.
 	query(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=6389");
 	query(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 	query(admin, "SET pgsql-monitor_enabled=true");
@@ -163,21 +147,16 @@ int main() {
 	ok(wait_active(admin), "monitor resumes even when a previous worker was stalled in libpq");
 	mock.stop();
 
-	// Restore the original worker count through a new enabled period too.
+	// Go back to the configured worker count through a new enabled period too.
 	query(admin, "SET pgsql-monitor_enabled=false");
 	query(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	if (!wait_stopped(admin))
 		BAIL_OUT("monitor did not stop before restoration");
-	query(admin, "SET pgsql-monitor_threads='" + saved.back().second + "'");
-	// Check restoration before putting the original (possibly long) intervals
-	// back.
-	query(admin, "SET pgsql-monitor_enabled='" + saved.front().second + "'");
+	query(admin, "SET pgsql-monitor_threads='" + orig_threads + "'");
+	query(admin, "SET pgsql-monitor_enabled='" + orig_enabled + "'");
 	query(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-	const bool enabled = saved.front().second == "true";
+	const bool enabled = orig_enabled == "true";
 	ok(enabled ? wait_active(admin) : wait_stopped(admin), "original monitor state is restored");
-	for (const auto &setting : saved)
-		query(admin, "SET pgsql-" + setting.first + "='" + setting.second + "'");
-	query(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 	PQfinish(admin);
 	return exit_status();
 }

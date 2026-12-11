@@ -54,13 +54,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 // libpq's own base64 (from libpgcommon) -- ProxySQL uses these exact functions to (de)serialise the
 // key material, so we mirror them rather than OpenSSL base64 (which pads differently on odd inputs).
 extern "C" int pg_b64_encode(const char* src, int len, char* dst, int dstlen);
 extern "C" int pg_b64_decode(const char* src, int len, char* dst, int dstlen);
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 // Direct backend connection with an arbitrary trailing param string (no implicit password: the
@@ -76,20 +76,6 @@ static PGConnPtr connBEsuper() {
 	std::stringstream ss;
 	ss << "user='" << cl.pgsql_server_username << "' password='" << cl.pgsql_server_password << "'";
 	return connBE(ss.str());
-}
-static bool execOk_local(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return okk;
-}
-static std::string execScalar_local(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	return v;
 }
 
 // Parse "SCRAM-SHA-256$<iter>:<b64salt>$<b64storedkey>:<b64serverkey>".
@@ -204,13 +190,12 @@ int main(int, char**) {
 	if (!connOk(be)) BAIL_OUT("no superuser backend connection: %s", be ? PQerrorMessage(be.get()) : "(null)");
 	const std::string ROLE = "lp_scram";
 	const std::string PW   = "libpqparam_pw";
-	execOk_local(be.get(), "SET password_encryption TO 'scram-sha-256'");
-	execOk_local(be.get(), "DROP ROLE IF EXISTS " + ROLE);
-	if (!execOk_local(be.get(), "CREATE ROLE " + ROLE + " LOGIN PASSWORD '" + PW + "'"))
+	pg_exec_ok(be.get(), "SET password_encryption TO 'scram-sha-256'");
+	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS " + ROLE);
+	if (!pg_exec_ok(be.get(), "CREATE ROLE " + ROLE + " LOGIN PASSWORD '" + PW + "'"))
 		BAIL_OUT("could not create backend role %s", ROLE.c_str());
 
-	std::string verifier = execScalar_local(be.get(),
-		"SELECT rolpassword FROM pg_authid WHERE rolname='" + ROLE + "'");
+	std::string verifier = pg_scalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='" + ROLE + "'");
 	diag("stored verifier for %s: %s", ROLE.c_str(), verifier.c_str());
 
 	std::string ck_b64, sk_b64, skMatch;
@@ -226,7 +211,7 @@ int main(int, char**) {
 	{
 		std::string params = "user='" + ROLE + "' scram_client_key='" + ck_b64 + "' scram_server_key='" + sk_b64 + "'";
 		auto c = connBE(params);
-		bool authed = connOk(c) && (execScalar_local(c.get(), "SELECT 1") == "1");
+		bool authed = connOk(c) && (pg_scalar(c.get(), "SELECT 1") == "1");
 		if (!authed) diag("valid-pair connect/SELECT failed: %s", c ? PQerrorMessage(c.get()) : "(null)");
 		ok(authed, "valid scram_client_key+scram_server_key pair authenticates and SELECT 1 works (no password sent)");
 	}
@@ -281,6 +266,6 @@ int main(int, char**) {
 	}
 
 	// Cleanup: all ROLE connections above are closed (scoped); drop the role.
-	execOk_local(be.get(), "DROP ROLE IF EXISTS " + ROLE);
+	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS " + ROLE);
 	return exit_status();
 }
