@@ -5282,6 +5282,88 @@ static void mysql_pkt_update_payload_length(PtrSize_t& pkt) {
 }
 #endif // PROXYSQL31
 
+// Serve the exact forms that can use the frontend's tracked insert ID.
+bool MySQL_Session::try_execute_local_last_insert_id(PtrSize_t& pkt, uint32_t client_stmt_id) {
+	auto* stmt = CurrentQuery.stmt_info;
+	const auto length = stmt->query_length;
+	const bool exact =
+		(length == SELECT_LAST_INSERT_ID_LEN && strncasecmp(stmt->query, SELECT_LAST_INSERT_ID, length) == 0) ||
+		(length == SELECT_VARIABLE_IDENTITY_LEN && strncasecmp(stmt->query, SELECT_VARIABLE_IDENTITY, length) == 0);
+	if (!exact) return false;
+
+	// This value is specific to the session, even when execution goes to MySQL.
+	qpo->cache_ttl = 0;
+	const auto* execute = static_cast<const unsigned char*>(pkt.ptr);
+	// A parameterless COM_STMT_EXECUTE is 14 bytes with no cursor and one iteration.
+	if (pkt.size != 14 || execute[9] != 0 || execute[10] != 1 ||
+		execute[11] != 0 || execute[12] != 0 || execute[13] != 0) {
+		return false;
+	}
+	// Keep the backend chosen by the normal routing path whenever it is needed.
+	if (!mysql_thread___multiplexing || !autocommit || locked_on_hostgroup >= 0 ||
+		transaction_persistent_hostgroup >= 0 || NumActiveTransactions() != 0 ||
+		qpo->create_new_conn || qpo->multiplex == 0 || qpo->min_gtid ||
+		qpo->gtid_from_hostgroup >= 0 || qpo->max_lag_ms >= 0) {
+		return false;
+	}
+	const auto* backend = find_backend(current_hostgroup);
+	if (backend && backend->server_myds && backend->server_myds->myconn) {
+		auto* conn = backend->server_myds->myconn;
+		// In particular, keep the backend's native value during the auto-increment delay.
+		if (!conn->reusable || conn->MultiplexDisabled()) return false;
+	}
+
+	// Use the original prepare metadata for the binary result.
+	pthread_rwlock_rdlock(&stmt->rwlock_);
+	const MYSQL_FIELD* field = stmt->num_columns == 1 && stmt->fields ? stmt->fields[0] : nullptr;
+	if (stmt->num_params != 0 || !field || field->type != MYSQL_TYPE_LONGLONG) {
+		pthread_rwlock_unlock(&stmt->rwlock_);
+		return false;
+	}
+	auto* ds = client_myds;
+	auto& protocol = ds->myprot;
+	const bool deprecate_eof = ds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
+	constexpr uint16_t server_status = SERVER_STATUS_AUTOCOMMIT;
+	uint8_t sid = 1;
+	ds->DSS = STATE_QUERY_SENT_DS;
+	protocol.generate_pkt_column_count(true, nullptr, nullptr, sid++, 1);
+	protocol.generate_pkt_field(true, nullptr, nullptr, sid++, field->db, field->table,
+		field->org_table, field->name, field->org_name, field->charsetnr, field->length,
+		field->type, field->flags, field->decimals, false, 0, nullptr);
+	pthread_rwlock_unlock(&stmt->rwlock_);
+	ds->DSS = STATE_COLUMN_DEFINITION;
+	if (!deprecate_eof) protocol.generate_pkt_EOF(true, nullptr, nullptr, sid++, 0, server_status);
+
+	// Binary row: a zero header, a zero NULL bitmap, and a little-endian LONGLONG.
+	constexpr unsigned int payload_size = 2 + sizeof(uint64_t);
+	mysql_hdr row_header {};
+	row_header.pkt_id = sid++;
+	row_header.pkt_length = payload_size;
+	constexpr unsigned int row_size = sizeof(mysql_hdr) + payload_size;
+	auto* row = static_cast<unsigned char*>(l_alloc(row_size));
+	memcpy(row, &row_header, sizeof(row_header));
+	auto* payload = row + sizeof(mysql_hdr);
+	payload[0] = payload[1] = 0;
+	for (unsigned int i = 0; i < sizeof(uint64_t); ++i) {
+		payload[2 + i] = static_cast<unsigned char>(last_insert_id >> (8 * i));
+	}
+	ds->PSarrayOUT->add(row, row_size);
+	ds->DSS = STATE_ROW;
+	if (deprecate_eof) {
+		protocol.generate_pkt_OK(true, nullptr, nullptr, sid, 0, 0, server_status, 0, nullptr, true);
+	} else {
+		protocol.generate_pkt_EOF(true, nullptr, nullptr, sid, 0, server_status);
+	}
+	ds->DSS = STATE_SLEEP;
+	status = PROCESSING_STMT_EXECUTE;
+	CurrentQuery.rows_sent = 1;
+	LogQuery(nullptr);
+	RequestEnd(nullptr);
+	SLDH->reset(client_stmt_id);
+	l_free(pkt.size, pkt.ptr);
+	return true;
+}
+
 void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_EXECUTE(PtrSize_t& pkt) {
 #ifdef PROXYSQL31
 	CurrentQuery.stmt_cache_valid = false;
@@ -5487,6 +5569,7 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				}
 			}
 		}
+		if (try_execute_local_last_insert_id(pkt, client_stmt_id)) return;
 #ifdef PROXYSQL31
 		// Initial prototype: ordinary executions only; no cursor, LongData,
 		// transaction, locked session or causal-read requirement. Keep the
