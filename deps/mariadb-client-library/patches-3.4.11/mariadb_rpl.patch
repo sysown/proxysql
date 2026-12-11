@@ -10,7 +10,20 @@
      Add new events here - right above this comment!
 --- libmariadb/mariadb_rpl.c
 +++ libmariadb/mariadb_rpl.c
-@@ -2613,6 +2613,9 @@
+@@ -1801,3 +1801,11 @@
+-          if (declared_len > 0 && (uint32_t)declared_len < min_header_len)
++          if (rpl->server_type == RPL_SERVER_MYSQL &&
++              current_event_id == FORMAT_DESCRIPTION_EVENT)
++          {
++            /* MySQL versions advertise different event tables. This entry
++               describes the event body without its five-byte checksum footer. */
++            if ((size_t)declared_len != total_payload - 5)
++              goto malformed_packet;
++          }
++          else if (declared_len > 0 && (uint32_t)declared_len < min_header_len)
+             goto malformed_packet;
+         }
+@@ -2613,6 +2621,9 @@
        }
        break;
      }
