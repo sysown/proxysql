@@ -8,7 +8,10 @@ source "${SCRIPT_DIR}/../mcp_rules_testing/mcp_test_helpers.sh"
 
 TOTAL=0
 FAILED=0
-MARKER="tap_rag_${INFRA_ID:-local}_$$_$(date +%s)"
+# FTS5 treats punctuation such as '-' in an infrastructure ID as query syntax.
+# Hex-encode the ID so each search remains one valid, run-specific FTS token.
+INFRA_TOKEN="$(printf '%s' "${INFRA_ID:-local}" | od -An -tx1 | tr -d ' \n')"
+MARKER="tap_rag_${INFRA_TOKEN}_$$_$(date +%s)"
 RAG_CATALOG_PATH="${RAG_CATALOG_PATH:-/var/lib/proxysql/mcp_catalog.db}"
 
 assertion() {
@@ -59,7 +62,7 @@ log_entry() {
 }
 
 log_count_like() {
-    catalog_query "SELECT COUNT(*) FROM rag_search_log WHERE query LIKE ?" "$1%"
+    catalog_query "SELECT COUNT(*) FROM rag_search_log WHERE substr(query, 1, length(?)) = ?" "$1" "$1"
 }
 
 if ! require_mcp_prerequisites || ! check_proxysql_admin || ! check_mcp_server; then

@@ -702,7 +702,7 @@ SQLite3_result* RAG_Tool_Handler::execute_query(const char* query) {
 
 	if (error) {
 		proxy_error("RAG_Tool_Handler: SQL error: %s\n", error);
-		(*proxy_sqlite3_free)(error);
+		free(error);
 		return NULL;
 	}
 
@@ -775,7 +775,7 @@ SQLite3_result* RAG_Tool_Handler::execute_parameterized_query(const char* query,
 	if (!vector_db->execute_prepared(stmt, &error, &cols, &affected_rows, &result)) {
 		if (error) {
 			proxy_error("RAG_Tool_Handler: SQL error: %s\n", error);
-			(*proxy_sqlite3_free)(error);
+			free(error);
 		}
 		return NULL;
 	}
