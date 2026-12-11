@@ -29,59 +29,16 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-using PGResultPtr = std::unique_ptr<PGresult, decltype(&PQclear)>;
 
 // ============================================================================
 // Helper Functions
 // ============================================================================
 
-PGConnPtr createConnection(const char* username, const char* password, const char* dbname = NULL) {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-    ss << " user=" << username << " password=" << password;
-    ss << " sslmode=disable";
-    if (dbname) {
-        ss << " dbname=" << dbname;
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed: %s\n", PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
-bool executeQuery(PGconn* conn, const char* query, bool* hadError = nullptr) {
-    PGresult* res = PQexec(conn, query);
-    bool success = (PQresultStatus(res) == PGRES_COMMAND_OK ||
-                    PQresultStatus(res) == PGRES_TUPLES_OK);
-    if (hadError) {
-        *hadError = !success;
-    }
-    if (!success) {
-        diag("Query '%s' failed: %s", query, PQerrorMessage(conn));
-    }
-    PQclear(res);
-    return success;
-}
-
 std::string getVariable(PGconn* conn, const char* varname) {
-    std::string query = "SHOW ";
-    query += varname;
-    PGresult* res = PQexec(conn, query.c_str());
-    if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) == 0) {
-        PQclear(res);
-        return "";
-    }
-    std::string value = PQgetvalue(res, 0, 0);
-    PQclear(res);
-    return value;
+    return pg_scalar(conn, std::string("SHOW ") + varname);
 }
 
 PGTransactionStatusType getTransactionStatus(PGconn* conn) {
@@ -94,19 +51,19 @@ PGTransactionStatusType getTransactionStatus(PGconn* conn) {
 void test_basic_transaction_success() {
     diag("=== Test 1: Basic transaction success ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(3, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS txn_test");
-    executeQuery(conn.get(), "CREATE TABLE txn_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS txn_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE txn_test (id INT PRIMARY KEY)");
 
     // Simple transaction
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN executed");
-    ok(executeQuery(conn.get(), "INSERT INTO txn_test VALUES(1)"), "INSERT in transaction");
-    ok(executeQuery(conn.get(), "COMMIT"), "COMMIT executed");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN executed");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO txn_test VALUES(1)"), "INSERT in transaction");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "COMMIT executed");
 
     // Verify data
     PGresult* res = PQexec(conn.get(), "SELECT COUNT(*) FROM txn_test");
@@ -118,7 +75,7 @@ void test_basic_transaction_success() {
     char txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction state is IDLE after COMMIT");
 
-    executeQuery(conn.get(), "DROP TABLE txn_test");
+    pg_exec_ok(conn.get(), "DROP TABLE txn_test");
 }
 
 // ============================================================================
@@ -127,25 +84,25 @@ void test_basic_transaction_success() {
 void test_transaction_with_error() {
     diag("=== Test 2: Transaction with error ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(6, "Could not connect to ProxySQL");
         return;
     }
 
     // Create table
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS txn_error_test");
-    executeQuery(conn.get(), "CREATE TABLE txn_error_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS txn_error_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE txn_error_test (id INT PRIMARY KEY)");
 
     // Start transaction
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN executed");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN executed");
 
     // Insert valid data
-    ok(executeQuery(conn.get(), "INSERT INTO txn_error_test VALUES(1)"), "Valid INSERT");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO txn_error_test VALUES(1)"), "Valid INSERT");
 
     // Execute invalid query that causes error
     bool hadError = false;
-    executeQuery(conn.get(), "INSERT INTO nonexistent_table VALUES(1)", &hadError);
+    hadError = !pg_exec_ok(conn.get(), "INSERT INTO nonexistent_table VALUES(1)");
     ok(hadError == true, "Invalid query caused error as expected");
 
     // Check transaction status - should be INERROR
@@ -153,7 +110,7 @@ void test_transaction_with_error() {
     ok(txnStatus == PQTRANS_INERROR, "Transaction state is INERROR after error");
 
     // Must ROLLBACK to exit error state
-    ok(executeQuery(conn.get(), "ROLLBACK"), "ROLLBACK executed");
+    ok(pg_exec_ok(conn.get(), "ROLLBACK"), "ROLLBACK executed");
 
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction state is IDLE after ROLLBACK");
@@ -164,7 +121,7 @@ void test_transaction_with_error() {
     ok(cnt == 0, "No data committed after ROLLBACK, count=%d", cnt);
     PQclear(res);
 
-    executeQuery(conn.get(), "DROP TABLE txn_error_test");
+    pg_exec_ok(conn.get(), "DROP TABLE txn_error_test");
 }
 
 // ============================================================================
@@ -173,15 +130,15 @@ void test_transaction_with_error() {
 void test_pipeline_transactions() {
     diag("=== Test 3: Pipeline mode transactions ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(8, "Could not connect to ProxySQL");
         return;
     }
 
     // Setup table BEFORE entering pipeline mode
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS pipeline_test");
-    executeQuery(conn.get(), "CREATE TABLE pipeline_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS pipeline_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE pipeline_test (id INT PRIMARY KEY)");
 
     // Enter pipeline mode
     int ret = PQenterPipelineMode(conn.get());
@@ -274,7 +231,7 @@ void test_pipeline_transactions() {
         // Skip remaining tests if pipeline failed
         skip(3, "Pipeline queries failed");
         PQexitPipelineMode(conn.get());
-        executeQuery(conn.get(), "DROP TABLE pipeline_test");
+        pg_exec_ok(conn.get(), "DROP TABLE pipeline_test");
         return;
     }
 
@@ -295,13 +252,13 @@ void test_pipeline_transactions() {
     ok(txnStatus == PQTRANS_IDLE, "Transaction state is IDLE after pipeline COMMIT");
 
     // Cleanup AFTER exiting pipeline mode
-    executeQuery(conn.get(), "DROP TABLE pipeline_test");
+    pg_exec_ok(conn.get(), "DROP TABLE pipeline_test");
 }
 // ============================================================================
 void test_pipeline_error_recovery() {
     diag("=== Test 4: Pipeline error recovery ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(18, "Could not connect to ProxySQL");
         return;
@@ -383,7 +340,7 @@ void test_pipeline_error_recovery() {
 
     // If in error state, must ROLLBACK
     if (txnStatus == PQTRANS_INERROR) {
-        executeQuery(conn.get(), "ROLLBACK");
+        pg_exec_ok(conn.get(), "ROLLBACK");
         txnStatus = getTransactionStatus(conn.get());
         ok(txnStatus == PQTRANS_IDLE, "Transaction state is IDLE after ROLLBACK");
     }
@@ -503,21 +460,21 @@ void test_pipeline_error_recovery() {
 void test_savepoint_operations() {
     diag("=== Test 5: Savepoint operations ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(8, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS savepoint_test");
-    executeQuery(conn.get(), "CREATE TABLE savepoint_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS savepoint_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE savepoint_test (id INT PRIMARY KEY)");
 
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN executed");
-    ok(executeQuery(conn.get(), "INSERT INTO savepoint_test VALUES(1)"), "First INSERT");
-    ok(executeQuery(conn.get(), "SAVEPOINT sp1"), "SAVEPOINT sp1 created");
-    ok(executeQuery(conn.get(), "INSERT INTO savepoint_test VALUES(2)"), "Second INSERT");
-    ok(executeQuery(conn.get(), "ROLLBACK TO SAVEPOINT sp1"), "ROLLBACK TO SAVEPOINT sp1");
-    ok(executeQuery(conn.get(), "COMMIT"), "COMMIT executed");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN executed");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO savepoint_test VALUES(1)"), "First INSERT");
+    ok(pg_exec_ok(conn.get(), "SAVEPOINT sp1"), "SAVEPOINT sp1 created");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO savepoint_test VALUES(2)"), "Second INSERT");
+    ok(pg_exec_ok(conn.get(), "ROLLBACK TO SAVEPOINT sp1"), "ROLLBACK TO SAVEPOINT sp1");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "COMMIT executed");
 
     // Verify only first row committed
     PGresult* res = PQexec(conn.get(), "SELECT COUNT(*) FROM savepoint_test");
@@ -525,7 +482,7 @@ void test_savepoint_operations() {
     ok(cnt == 1, "Only first row committed after savepoint rollback, count=%d", cnt);
     PQclear(res);
 
-    executeQuery(conn.get(), "DROP TABLE savepoint_test");
+    pg_exec_ok(conn.get(), "DROP TABLE savepoint_test");
 }
 
 // ============================================================================
@@ -534,42 +491,42 @@ void test_savepoint_operations() {
 void test_variable_snapshots() {
     diag("=== Test 6: Variable snapshots in transactions ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(6, "Could not connect to ProxySQL");
         return;
     }
 
     // Set initial value
-    executeQuery(conn.get(), "SET extra_float_digits = 0");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 0");
     std::string initial = getVariable(conn.get(), "extra_float_digits");
     ok(initial == "0", "Initial extra_float_digits is 0");
 
     // Begin transaction
-    executeQuery(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "BEGIN");
 
     // Change in transaction
-    executeQuery(conn.get(), "SET extra_float_digits = 3");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 3");
     std::string inTxn = getVariable(conn.get(), "extra_float_digits");
     ok(inTxn == "3", "extra_float_digits changed to 3 in transaction");
 
     // ROLLBACK
-    executeQuery(conn.get(), "ROLLBACK");
+    pg_exec_ok(conn.get(), "ROLLBACK");
 
     // Verify restored
     std::string after = getVariable(conn.get(), "extra_float_digits");
     ok(after == "0", "extra_float_digits restored to 0 after ROLLBACK");
 
     // Test with COMMIT (should persist)
-    executeQuery(conn.get(), "BEGIN");
-    executeQuery(conn.get(), "SET extra_float_digits = 2");
-    executeQuery(conn.get(), "COMMIT");
+    pg_exec_ok(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 2");
+    pg_exec_ok(conn.get(), "COMMIT");
 
     std::string afterCommit = getVariable(conn.get(), "extra_float_digits");
     ok(afterCommit == "2", "extra_float_digits is 2 after COMMIT");
 
     // Cleanup
-    executeQuery(conn.get(), "SET extra_float_digits = 0");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 0");
 }
 
 // ============================================================================
@@ -578,20 +535,20 @@ void test_variable_snapshots() {
 void test_multiple_connections() {
     diag("=== Test 7: Multiple connections with transaction state ===");
 
-    auto conn1 = createConnection(cl.pgsql_username, cl.pgsql_password);
-    auto conn2 = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn1 = pg_create_connection(cl, BACKEND);
+    auto conn2 = pg_create_connection(cl, BACKEND);
 
     if (!conn1 || !conn2) {
         skip(4, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn1.get(), "DROP TABLE IF EXISTS multi_conn_test");
-    executeQuery(conn1.get(), "CREATE TABLE multi_conn_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn1.get(), "DROP TABLE IF EXISTS multi_conn_test");
+    pg_exec_ok(conn1.get(), "CREATE TABLE multi_conn_test (id INT PRIMARY KEY)");
 
     // Connection 1: Start transaction
-    ok(executeQuery(conn1.get(), "BEGIN"), "Conn1: BEGIN");
-    ok(executeQuery(conn1.get(), "INSERT INTO multi_conn_test VALUES(1)"), "Conn1: INSERT");
+    ok(pg_exec_ok(conn1.get(), "BEGIN"), "Conn1: BEGIN");
+    ok(pg_exec_ok(conn1.get(), "INSERT INTO multi_conn_test VALUES(1)"), "Conn1: INSERT");
 
     // Connection 2: Should see empty table (isolation)
     PGresult* res = PQexec(conn2.get(), "SELECT COUNT(*) FROM multi_conn_test");
@@ -600,7 +557,7 @@ void test_multiple_connections() {
     PQclear(res);
 
     // Connection 1: Commit
-    ok(executeQuery(conn1.get(), "COMMIT"), "Conn1: COMMIT");
+    ok(pg_exec_ok(conn1.get(), "COMMIT"), "Conn1: COMMIT");
 
     // Connection 2: Should now see the row
     res = PQexec(conn2.get(), "SELECT COUNT(*) FROM multi_conn_test");
@@ -608,7 +565,7 @@ void test_multiple_connections() {
     ok(cnt == 1, "Conn2: Sees 1 row after COMMIT");
     PQclear(res);
 
-    executeQuery(conn1.get(), "DROP TABLE multi_conn_test");
+    pg_exec_ok(conn1.get(), "DROP TABLE multi_conn_test");
 }
 
 // ============================================================================
@@ -618,18 +575,18 @@ void test_connection_pool_reuse() {
     diag("=== Test 8: Connection pool reuse with transaction state ===");
 
     // Create connection
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(4, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS pool_test");
-    executeQuery(conn.get(), "CREATE TABLE pool_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS pool_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE pool_test (id INT PRIMARY KEY)");
 
     // Start transaction but disconnect without proper cleanup (simulates connection drop)
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN executed");
-    ok(executeQuery(conn.get(), "INSERT INTO pool_test VALUES(1)"), "INSERT in transaction");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN executed");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO pool_test VALUES(1)"), "INSERT in transaction");
 
     // Get transaction status - should be INTRANS
     char txnStatus = getTransactionStatus(conn.get());
@@ -639,7 +596,7 @@ void test_connection_pool_reuse() {
     conn.reset();
 
     // Create new connection (may reuse from pool)
-    conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    conn = pg_create_connection(cl, BACKEND);
 
     // Verify new connection has clean state
     txnStatus = getTransactionStatus(conn.get());
@@ -651,7 +608,7 @@ void test_connection_pool_reuse() {
     ok(cnt == 0, "No data committed after connection drop");
     PQclear(res);
 
-    executeQuery(conn.get(), "DROP TABLE pool_test");
+    pg_exec_ok(conn.get(), "DROP TABLE pool_test");
 }
 
 // ============================================================================
@@ -660,14 +617,14 @@ void test_connection_pool_reuse() {
 void test_prepared_statement_transaction() {
     diag("=== Test 9: Prepared statement in transaction ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(6, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS prep_txn_test");
-    executeQuery(conn.get(), "CREATE TABLE prep_txn_test (id INT PRIMARY KEY, name TEXT)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS prep_txn_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE prep_txn_test (id INT PRIMARY KEY, name TEXT)");
 
     // Prepare statement
     PGresult* prep = PQprepare(conn.get(), "insert_stmt",
@@ -678,19 +635,19 @@ void test_prepared_statement_transaction() {
     PQclear(prep);
 
     if (!prepOk) {
-        executeQuery(conn.get(), "DROP TABLE prep_txn_test");
+        pg_exec_ok(conn.get(), "DROP TABLE prep_txn_test");
         return;
     }
 
     // Execute in transaction
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN");
 
     const char* params[2] = {"1", "test"};
     PGresult* exec = PQexecPrepared(conn.get(), "insert_stmt", 2, params, NULL, NULL, 0);
     ok(PQresultStatus(exec) == PGRES_COMMAND_OK, "Prepared statement executed");
     PQclear(exec);
 
-    ok(executeQuery(conn.get(), "COMMIT"), "COMMIT");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "COMMIT");
 
     // Verify
     PGresult* res = PQexec(conn.get(), "SELECT COUNT(*) FROM prep_txn_test");
@@ -700,7 +657,7 @@ void test_prepared_statement_transaction() {
 
     PGresult* dealloc = PQexec(conn.get(), "DEALLOCATE insert_stmt");
     PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE prep_txn_test");
+    pg_exec_ok(conn.get(), "DROP TABLE prep_txn_test");
 }
 
 // ============================================================================
@@ -709,14 +666,14 @@ void test_prepared_statement_transaction() {
 void test_extended_query_transaction() {
     diag("=== Test 10: Extended query protocol transaction ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(6, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS extq_txn_test");
-    executeQuery(conn.get(), "CREATE TABLE extq_txn_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS extq_txn_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE extq_txn_test (id INT PRIMARY KEY)");
 
     // Use extended query protocol (PQsendQueryParams)
     // Note: Must consume ALL results with PQgetResult until NULL
@@ -743,7 +700,7 @@ void test_extended_query_transaction() {
 
     if (!beginOk) {
         skip(3, "Extended query protocol not fully supported");
-        executeQuery(conn.get(), "DROP TABLE extq_txn_test");
+        pg_exec_ok(conn.get(), "DROP TABLE extq_txn_test");
         return;
     }
 
@@ -771,7 +728,7 @@ void test_extended_query_transaction() {
     ok(cnt == 1, "Data committed via extended query");
     PQclear(res);
 
-    executeQuery(conn.get(), "DROP TABLE extq_txn_test");
+    pg_exec_ok(conn.get(), "DROP TABLE extq_txn_test");
 }
 
 // ============================================================================
@@ -780,7 +737,7 @@ void test_extended_query_transaction() {
 void test_transaction_state_consistency() {
     diag("=== Test 11: Transaction state consistency ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(5, "Could not connect to ProxySQL");
         return;
@@ -791,18 +748,18 @@ void test_transaction_state_consistency() {
     ok(txnStatus == PQTRANS_IDLE, "Initial state is IDLE");
 
     // Nested BEGIN (should be ignored or error depending on server)
-    ok(executeQuery(conn.get(), "BEGIN"), "First BEGIN");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "First BEGIN");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "State is INTRANS after BEGIN");
 
     // Second BEGIN (warning but should be OK)
     bool hadWarning = false;
-    executeQuery(conn.get(), "BEGIN", &hadWarning);
+    hadWarning = !pg_exec_ok(conn.get(), "BEGIN");
     txnStatus = getTransactionStatus(conn.get());
     // Should still be INTRANS
     ok(txnStatus == PQTRANS_INTRANS, "State remains INTRANS after nested BEGIN");
 
-    ok(executeQuery(conn.get(), "COMMIT"), "COMMIT");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "COMMIT");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "State is IDLE after COMMIT");
 }
@@ -813,7 +770,7 @@ void test_transaction_state_consistency() {
 void test_rollback_without_begin() {
     diag("=== Test 12: ROLLBACK without BEGIN ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(2, "Could not connect to ProxySQL");
         return;
@@ -825,7 +782,7 @@ void test_rollback_without_begin() {
 
     // ROLLBACK without BEGIN (should be warning but OK)
     bool hadError = false;
-    executeQuery(conn.get(), "ROLLBACK", &hadError);
+    hadError = !pg_exec_ok(conn.get(), "ROLLBACK");
 
     // State should still be IDLE
     txnStatus = getTransactionStatus(conn.get());
@@ -840,18 +797,18 @@ void test_connection_expiration_during_transaction() {
     diag("=== Test 13: Connection expiration during transaction ===");
     diag("Tests fix for Base_Session::housekeeping_before_pkts");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(6, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS expiry_test");
-    executeQuery(conn.get(), "CREATE TABLE expiry_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS expiry_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE expiry_test (id INT PRIMARY KEY)");
 
     // Start transaction
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN executed");
-    ok(executeQuery(conn.get(), "INSERT INTO expiry_test VALUES(1)"), "INSERT in transaction");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN executed");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO expiry_test VALUES(1)"), "INSERT in transaction");
 
     // Verify transaction is active
     char txnStatus = getTransactionStatus(conn.get());
@@ -864,7 +821,7 @@ void test_connection_expiration_during_transaction() {
 
     // Execute another query - this should work even if connection was recycled
     bool hadError = false;
-    executeQuery(conn.get(), "SELECT 1", &hadError);
+    hadError = !pg_exec_ok(conn.get(), "SELECT 1");
     ok(!hadError, "Query succeeded after idle period");
 
     // Transaction should still be active (or be reset properly)
@@ -874,10 +831,10 @@ void test_connection_expiration_during_transaction() {
 
     // Cleanup
     if (txnStatus == PQTRANS_INTRANS) {
-        executeQuery(conn.get(), "ROLLBACK");
+        pg_exec_ok(conn.get(), "ROLLBACK");
     }
 
-    executeQuery(conn.get(), "DROP TABLE expiry_test");
+    pg_exec_ok(conn.get(), "DROP TABLE expiry_test");
 }
 
 // ============================================================================
@@ -888,22 +845,22 @@ void test_query_error_with_retry() {
     diag("=== Test 14: Query error with connection retry ===");
     diag("Tests fix for error paths in query processing");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(8, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS retry_test");
-    executeQuery(conn.get(), "CREATE TABLE retry_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS retry_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE retry_test (id INT PRIMARY KEY)");
 
     // Test 1: Start transaction, cause error, verify rollback works
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN for retry test");
-    ok(executeQuery(conn.get(), "INSERT INTO retry_test VALUES(1)"), "INSERT first row");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN for retry test");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO retry_test VALUES(1)"), "INSERT first row");
 
     // Cause an error (table doesn't exist)
     bool hadError = false;
-    executeQuery(conn.get(), "INSERT INTO nonexistent_retry_table VALUES(1)", &hadError);
+    hadError = !pg_exec_ok(conn.get(), "INSERT INTO nonexistent_retry_table VALUES(1)");
     ok(hadError, "Error occurred as expected");
 
     // Verify transaction is in error state
@@ -911,16 +868,16 @@ void test_query_error_with_retry() {
     ok(txnStatus == PQTRANS_INERROR, "Transaction in INERROR after error");
 
     // ROLLBACK should work
-    ok(executeQuery(conn.get(), "ROLLBACK"), "ROLLBACK after error");
+    ok(pg_exec_ok(conn.get(), "ROLLBACK"), "ROLLBACK after error");
 
     // Verify IDLE
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "State is IDLE after ROLLBACK");
 
     // Test 2: New transaction should work normally after error recovery
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN after recovery");
-    ok(executeQuery(conn.get(), "INSERT INTO retry_test VALUES(2)"), "INSERT after recovery");
-    ok(executeQuery(conn.get(), "COMMIT"), "COMMIT after recovery");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN after recovery");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO retry_test VALUES(2)"), "INSERT after recovery");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "COMMIT after recovery");
 
     // Verify data
     PGresult* res = PQexec(conn.get(), "SELECT COUNT(*) FROM retry_test");
@@ -928,7 +885,7 @@ void test_query_error_with_retry() {
     ok(cnt == 1, "Only second row committed, count=%d", cnt);
     PQclear(res);
 
-    executeQuery(conn.get(), "DROP TABLE retry_test");
+    pg_exec_ok(conn.get(), "DROP TABLE retry_test");
 }
 
 // ============================================================================
@@ -939,25 +896,25 @@ void test_backend_connection_error() {
     diag("=== Test 15: Backend connection error recovery ===");
     diag("Tests fix for handler_minus1_HandleBackendConnection");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(6, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS backend_err_test");
-    executeQuery(conn.get(), "CREATE TABLE backend_err_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS backend_err_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE backend_err_test (id INT PRIMARY KEY)");
 
     // Multiple transaction cycles to test connection reuse
     for (int i = 1; i <= 3; i++) {
         diag("Transaction cycle %d/3", i);
 
-        ok(executeQuery(conn.get(), "BEGIN"), "Cycle %d: BEGIN", i);
+        ok(pg_exec_ok(conn.get(), "BEGIN"), "Cycle %d: BEGIN", i);
         // Use different values to avoid duplicate key errors
         char insertSql[128];
         snprintf(insertSql, sizeof(insertSql), "INSERT INTO backend_err_test VALUES(%d)", i);
-        ok(executeQuery(conn.get(), insertSql), "Cycle %d: INSERT", i);
-        ok(executeQuery(conn.get(), "COMMIT"), "Cycle %d: COMMIT", i);
+        ok(pg_exec_ok(conn.get(), insertSql), "Cycle %d: INSERT", i);
+        ok(pg_exec_ok(conn.get(), "COMMIT"), "Cycle %d: COMMIT", i);
 
         // Verify clean state after each cycle
         char txnStatus = getTransactionStatus(conn.get());
@@ -970,7 +927,7 @@ void test_backend_connection_error() {
     ok(cnt == 3, "All 3 rows committed, count=%d", cnt);
     PQclear(res);
 
-    executeQuery(conn.get(), "DROP TABLE backend_err_test");
+    pg_exec_ok(conn.get(), "DROP TABLE backend_err_test");
 }
 
 // ============================================================================
@@ -981,18 +938,18 @@ void test_transaction_state_across_reuse() {
     diag("=== Test 16: Transaction state across connection reuse ===");
 
     // Create first connection
-    auto conn1 = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn1 = pg_create_connection(cl, BACKEND);
     if (!conn1) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn1.get(), "DROP TABLE IF EXISTS reuse_test");
-    executeQuery(conn1.get(), "CREATE TABLE reuse_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn1.get(), "DROP TABLE IF EXISTS reuse_test");
+    pg_exec_ok(conn1.get(), "CREATE TABLE reuse_test (id INT PRIMARY KEY)");
 
     // Test 1: Connection 1 - Start but don't complete transaction
-    ok(executeQuery(conn1.get(), "BEGIN"), "Conn1: BEGIN");
-    ok(executeQuery(conn1.get(), "INSERT INTO reuse_test VALUES(1)"), "Conn1: INSERT");
+    ok(pg_exec_ok(conn1.get(), "BEGIN"), "Conn1: BEGIN");
+    ok(pg_exec_ok(conn1.get(), "INSERT INTO reuse_test VALUES(1)"), "Conn1: INSERT");
 
     char txnStatus = getTransactionStatus(conn1.get());
     ok(txnStatus == PQTRANS_INTRANS, "Conn1: Transaction active");
@@ -1002,7 +959,7 @@ void test_transaction_state_across_reuse() {
     diag("Conn1 closed - connection returned to pool");
 
     // Create connection 2 (may reuse from pool)
-    auto conn2 = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn2 = pg_create_connection(cl, BACKEND);
     ok(conn2 != nullptr, "Conn2: Connected");
 
     // Verify connection 2 has clean state
@@ -1016,16 +973,16 @@ void test_transaction_state_across_reuse() {
     PQclear(res);
 
     // Test 2: Complete transaction on conn2
-    ok(executeQuery(conn2.get(), "BEGIN"), "Conn2: BEGIN");
-    ok(executeQuery(conn2.get(), "INSERT INTO reuse_test VALUES(2)"), "Conn2: INSERT");
-    ok(executeQuery(conn2.get(), "COMMIT"), "Conn2: COMMIT");
+    ok(pg_exec_ok(conn2.get(), "BEGIN"), "Conn2: BEGIN");
+    ok(pg_exec_ok(conn2.get(), "INSERT INTO reuse_test VALUES(2)"), "Conn2: INSERT");
+    ok(pg_exec_ok(conn2.get(), "COMMIT"), "Conn2: COMMIT");
 
     res = PQexec(conn2.get(), "SELECT COUNT(*) FROM reuse_test");
     cnt = atoi(PQgetvalue(res, 0, 0));
     ok(cnt == 1, "Conn2: One row committed, count=%d", cnt);
     PQclear(res);
 
-    executeQuery(conn2.get(), "DROP TABLE reuse_test");
+    pg_exec_ok(conn2.get(), "DROP TABLE reuse_test");
 }
 
 // ============================================================================
@@ -1035,32 +992,32 @@ void test_transaction_state_across_reuse() {
 void test_complex_transaction_scenarios() {
     diag("=== Test 17: Complex transaction scenarios ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(12, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS complex_test");
-    executeQuery(conn.get(), "CREATE TABLE complex_test (id INT PRIMARY KEY, val TEXT)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS complex_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE complex_test (id INT PRIMARY KEY, val TEXT)");
 
     // Scenario 1: BEGIN -> ROLLBACK -> BEGIN -> COMMIT
-    ok(executeQuery(conn.get(), "BEGIN"), "Scenario 1: First BEGIN");
-    ok(executeQuery(conn.get(), "INSERT INTO complex_test VALUES(1, 'a')"), "Scenario 1: First INSERT");
-    ok(executeQuery(conn.get(), "ROLLBACK"), "Scenario 1: ROLLBACK");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "Scenario 1: First BEGIN");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO complex_test VALUES(1, 'a')"), "Scenario 1: First INSERT");
+    ok(pg_exec_ok(conn.get(), "ROLLBACK"), "Scenario 1: ROLLBACK");
 
-    ok(executeQuery(conn.get(), "BEGIN"), "Scenario 1: Second BEGIN");
-    ok(executeQuery(conn.get(), "INSERT INTO complex_test VALUES(2, 'b')"), "Scenario 1: Second INSERT");
-    ok(executeQuery(conn.get(), "COMMIT"), "Scenario 1: COMMIT");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "Scenario 1: Second BEGIN");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO complex_test VALUES(2, 'b')"), "Scenario 1: Second INSERT");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "Scenario 1: COMMIT");
 
     // Scenario 2: Multiple savepoints
-    ok(executeQuery(conn.get(), "BEGIN"), "Scenario 2: BEGIN");
-    ok(executeQuery(conn.get(), "SAVEPOINT sp1"), "Scenario 2: SAVEPOINT sp1");
-    ok(executeQuery(conn.get(), "INSERT INTO complex_test VALUES(3, 'c')"), "Scenario 2: INSERT at sp1");
-    ok(executeQuery(conn.get(), "SAVEPOINT sp2"), "Scenario 2: SAVEPOINT sp2");
-    ok(executeQuery(conn.get(), "INSERT INTO complex_test VALUES(4, 'd')"), "Scenario 2: INSERT at sp2");
-    ok(executeQuery(conn.get(), "ROLLBACK TO SAVEPOINT sp1"), "Scenario 2: ROLLBACK TO sp1");
-    ok(executeQuery(conn.get(), "COMMIT"), "Scenario 2: COMMIT");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "Scenario 2: BEGIN");
+    ok(pg_exec_ok(conn.get(), "SAVEPOINT sp1"), "Scenario 2: SAVEPOINT sp1");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO complex_test VALUES(3, 'c')"), "Scenario 2: INSERT at sp1");
+    ok(pg_exec_ok(conn.get(), "SAVEPOINT sp2"), "Scenario 2: SAVEPOINT sp2");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO complex_test VALUES(4, 'd')"), "Scenario 2: INSERT at sp2");
+    ok(pg_exec_ok(conn.get(), "ROLLBACK TO SAVEPOINT sp1"), "Scenario 2: ROLLBACK TO sp1");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "Scenario 2: COMMIT");
 
     // Verify: rows 2 and 3 should exist
     PGresult* res = PQexec(conn.get(), "SELECT COUNT(*) FROM complex_test");
@@ -1084,7 +1041,7 @@ void test_complex_transaction_scenarios() {
     }
     PQclear(res);
 
-    executeQuery(conn.get(), "DROP TABLE complex_test");
+    pg_exec_ok(conn.get(), "DROP TABLE complex_test");
 }
 
 // ============================================================================
@@ -1094,63 +1051,63 @@ void test_complex_transaction_scenarios() {
 void test_rigorous_state_verification() {
     diag("=== Test 18: Rigorous state verification ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(14, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS rigorous_test");
-    executeQuery(conn.get(), "CREATE TABLE rigorous_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS rigorous_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE rigorous_test (id INT PRIMARY KEY)");
 
     // Initial state
     char txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Step 1: Initial state is IDLE");
 
     // After BEGIN
-    executeQuery(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "BEGIN");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Step 2: After BEGIN, state is INTRANS");
 
     // After INSERT
-    executeQuery(conn.get(), "INSERT INTO rigorous_test VALUES(1)");
+    pg_exec_ok(conn.get(), "INSERT INTO rigorous_test VALUES(1)");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Step 3: After INSERT, state is INTRANS");
 
     // After SAVEPOINT
-    executeQuery(conn.get(), "SAVEPOINT sp1");
+    pg_exec_ok(conn.get(), "SAVEPOINT sp1");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Step 4: After SAVEPOINT, state is INTRANS");
 
     // After ROLLBACK TO SAVEPOINT
-    executeQuery(conn.get(), "ROLLBACK TO SAVEPOINT sp1");
+    pg_exec_ok(conn.get(), "ROLLBACK TO SAVEPOINT sp1");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Step 5: After ROLLBACK TO, state is INTRANS");
 
     // After COMMIT
-    executeQuery(conn.get(), "COMMIT");
+    pg_exec_ok(conn.get(), "COMMIT");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Step 6: After COMMIT, state is IDLE");
 
     // Test ROLLBACK path
-    executeQuery(conn.get(), "BEGIN");
-    executeQuery(conn.get(), "INSERT INTO rigorous_test VALUES(2)");
+    pg_exec_ok(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "INSERT INTO rigorous_test VALUES(2)");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Step 7: Second transaction INTRANS");
 
-    executeQuery(conn.get(), "ROLLBACK");
+    pg_exec_ok(conn.get(), "ROLLBACK");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Step 8: After ROLLBACK, state is IDLE");
 
     // Test error path
-    executeQuery(conn.get(), "BEGIN");
-    executeQuery(conn.get(), "INSERT INTO rigorous_test VALUES(3)");
+    pg_exec_ok(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "INSERT INTO rigorous_test VALUES(3)");
     bool hadError = false;
-    executeQuery(conn.get(), "INSERT INTO nonexistent_table VALUES(1)", &hadError);
+    hadError = !pg_exec_ok(conn.get(), "INSERT INTO nonexistent_table VALUES(1)");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INERROR, "Step 9: After error, state is INERROR");
 
-    executeQuery(conn.get(), "ROLLBACK");
+    pg_exec_ok(conn.get(), "ROLLBACK");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Step 10: After ROLLBACK from error, state is IDLE");
 
@@ -1160,7 +1117,7 @@ void test_rigorous_state_verification() {
     ok(cnt == 1, "Only first row committed, count=%d", cnt);
     PQclear(res);
 
-    executeQuery(conn.get(), "DROP TABLE rigorous_test");
+    pg_exec_ok(conn.get(), "DROP TABLE rigorous_test");
 }
 
 // ============================================================================
@@ -1170,14 +1127,14 @@ void test_rigorous_state_verification() {
 void test_simple_prepared_statement_txn() {
     diag("=== Test 19: Simple prepared statement transaction ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS simple_prep_test");
-    executeQuery(conn.get(), "CREATE TABLE simple_prep_test (id INT PRIMARY KEY, name TEXT)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS simple_prep_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE simple_prep_test (id INT PRIMARY KEY, name TEXT)");
 
     // Prepare statement for BEGIN
     PGresult* prep = PQprepare(conn.get(), "begin_stmt", "BEGIN", 0, NULL);
@@ -1227,7 +1184,7 @@ void test_simple_prepared_statement_txn() {
     dealloc = PQexec(conn.get(), "DEALLOCATE begin_stmt"); PQclear(dealloc);
     dealloc = PQexec(conn.get(), "DEALLOCATE insert_stmt"); PQclear(dealloc);
     dealloc = PQexec(conn.get(), "DEALLOCATE commit_stmt"); PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE simple_prep_test");
+    pg_exec_ok(conn.get(), "DROP TABLE simple_prep_test");
 }
 
 // ============================================================================
@@ -1237,14 +1194,14 @@ void test_simple_prepared_statement_txn() {
 void test_extended_query_binary_transaction() {
     diag("=== Test 20: Extended query protocol with binary parameters ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(12, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS binary_txn_test");
-    executeQuery(conn.get(), "CREATE TABLE binary_txn_test (id INT PRIMARY KEY, data BYTEA, amount NUMERIC)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS binary_txn_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE binary_txn_test (id INT PRIMARY KEY, data BYTEA, amount NUMERIC)");
 
     // Step 1: Parse (PREPARE)
     PGresult* parse = PQprepare(conn.get(), "bin_insert",
@@ -1254,7 +1211,7 @@ void test_extended_query_binary_transaction() {
     PQclear(parse);
 
     // Step 2: Begin transaction
-    executeQuery(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "BEGIN");
     char txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Transaction started");
 
@@ -1307,7 +1264,7 @@ void test_extended_query_binary_transaction() {
     PQclear(exec);
 
     // Step 5: Commit
-    executeQuery(conn.get(), "COMMIT");
+    pg_exec_ok(conn.get(), "COMMIT");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction committed");
 
@@ -1336,7 +1293,7 @@ void test_extended_query_binary_transaction() {
 
     PGresult* dealloc = PQexec(conn.get(), "DEALLOCATE bin_insert");
     PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE binary_txn_test");
+    pg_exec_ok(conn.get(), "DROP TABLE binary_txn_test");
 }
 
 // ============================================================================
@@ -1346,14 +1303,14 @@ void test_extended_query_binary_transaction() {
 void test_prepared_statement_error_in_txn() {
     diag("=== Test 21: Prepared statement with error in transaction ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS prep_err_test");
-    executeQuery(conn.get(), "CREATE TABLE prep_err_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS prep_err_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE prep_err_test (id INT PRIMARY KEY)");
 
     // Prepare valid insert
     PGresult* prep = PQprepare(conn.get(), "valid_insert",
@@ -1373,7 +1330,7 @@ void test_prepared_statement_error_in_txn() {
     PQclear(exec);
 
     // Start transaction
-    executeQuery(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "BEGIN");
 
     // Try to insert duplicate (will fail)
     exec = PQexecPrepared(conn.get(), "dup_insert", 0, NULL, NULL, NULL, 0);
@@ -1386,7 +1343,7 @@ void test_prepared_statement_error_in_txn() {
     ok(txnStatus == PQTRANS_INERROR, "Transaction in INERROR after prepared statement error");
 
     // Must ROLLBACK
-    executeQuery(conn.get(), "ROLLBACK");
+    pg_exec_ok(conn.get(), "ROLLBACK");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction IDLE after ROLLBACK");
 
@@ -1403,18 +1360,18 @@ void test_prepared_statement_error_in_txn() {
     PQclear(res);
 
     // Test transaction again after error recovery
-    executeQuery(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "BEGIN");
     val = "3";
     exec = PQexecPrepared(conn.get(), "valid_insert", 1, &val, NULL, NULL, 0);
     ok(PQresultStatus(exec) == PGRES_COMMAND_OK, "Transaction works after error recovery");
     PQclear(exec);
 
-    executeQuery(conn.get(), "COMMIT");
+    pg_exec_ok(conn.get(), "COMMIT");
 
     PGresult* dealloc;
     dealloc = PQexec(conn.get(), "DEALLOCATE valid_insert"); PQclear(dealloc);
     dealloc = PQexec(conn.get(), "DEALLOCATE dup_insert"); PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE prep_err_test");
+    pg_exec_ok(conn.get(), "DROP TABLE prep_err_test");
 }
 
 // ============================================================================
@@ -1424,14 +1381,14 @@ void test_prepared_statement_error_in_txn() {
 void test_extended_query_with_savepoints() {
     diag("=== Test 22: Extended query with savepoints ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(12, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS extq_sp_test");
-    executeQuery(conn.get(), "CREATE TABLE extq_sp_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS extq_sp_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE extq_sp_test (id INT PRIMARY KEY)");
 
     // Prepare statements
     PGresult* prep = PQprepare(conn.get(), "extq_insert",
@@ -1505,7 +1462,7 @@ void test_extended_query_with_savepoints() {
     dealloc = PQexec(conn.get(), "DEALLOCATE extq_commit"); PQclear(dealloc);
     dealloc = PQexec(conn.get(), "DEALLOCATE extq_sp"); PQclear(dealloc);
     dealloc = PQexec(conn.get(), "DEALLOCATE extq_rollback_sp"); PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE extq_sp_test");
+    pg_exec_ok(conn.get(), "DROP TABLE extq_sp_test");
 }
 
 // ============================================================================
@@ -1515,14 +1472,14 @@ void test_extended_query_with_savepoints() {
 void test_multiple_prepared_in_transaction() {
     diag("=== Test 23: Multiple prepared statements in single transaction ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS multi_prep_test");
-    executeQuery(conn.get(), "CREATE TABLE multi_prep_test (id INT PRIMARY KEY, type TEXT, value INT)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS multi_prep_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE multi_prep_test (id INT PRIMARY KEY, type TEXT, value INT)");
 
     // Prepare multiple statements
     PGresult* prep = PQprepare(conn.get(), "ins_type_a",
@@ -1541,7 +1498,7 @@ void test_multiple_prepared_in_transaction() {
     PQclear(prep);
 
     // Begin transaction
-    executeQuery(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "BEGIN");
     char txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Transaction started");
 
@@ -1570,7 +1527,7 @@ void test_multiple_prepared_in_transaction() {
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Still INTRANS after multiple prepared statements");
 
-    executeQuery(conn.get(), "COMMIT");
+    pg_exec_ok(conn.get(), "COMMIT");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction committed");
 
@@ -1589,7 +1546,7 @@ void test_multiple_prepared_in_transaction() {
     dealloc = PQexec(conn.get(), "DEALLOCATE ins_type_a"); PQclear(dealloc);
     dealloc = PQexec(conn.get(), "DEALLOCATE ins_type_b"); PQclear(dealloc);
     dealloc = PQexec(conn.get(), "DEALLOCATE upd_value"); PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE multi_prep_test");
+    pg_exec_ok(conn.get(), "DROP TABLE multi_prep_test");
 }
 
 // ============================================================================
@@ -1599,15 +1556,15 @@ void test_multiple_prepared_in_transaction() {
 void test_prepared_statement_pipeline() {
     diag("=== Test 24: Prepared statement in pipeline mode ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(12, "Could not connect to ProxySQL");
         return;
     }
 
     // Setup BEFORE entering pipeline mode
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS prep_pipe_test");
-    executeQuery(conn.get(), "CREATE TABLE prep_pipe_test (id INT PRIMARY KEY, val TEXT)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS prep_pipe_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE prep_pipe_test (id INT PRIMARY KEY, val TEXT)");
 
     // Prepare statements BEFORE entering pipeline mode
     // (synchronous functions are not allowed in pipeline mode)
@@ -1707,7 +1664,7 @@ void test_prepared_statement_pipeline() {
 
     PGresult* dealloc = PQexec(conn.get(), "DEALLOCATE pipe_insert");
     PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE prep_pipe_test");
+    pg_exec_ok(conn.get(), "DROP TABLE prep_pipe_test");
 }
 
 // ============================================================================
@@ -1717,15 +1674,15 @@ void test_prepared_statement_pipeline() {
 void test_extended_query_with_results() {
     diag("=== Test 25: Extended query with result processing ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS extq_result_test");
-    executeQuery(conn.get(), "CREATE TABLE extq_result_test (id INT PRIMARY KEY, name TEXT)");
-    executeQuery(conn.get(), "INSERT INTO extq_result_test VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie')");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS extq_result_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE extq_result_test (id INT PRIMARY KEY, name TEXT)");
+    pg_exec_ok(conn.get(), "INSERT INTO extq_result_test VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie')");
 
     // Prepare SELECT statement
     PGresult* prep = PQprepare(conn.get(), "select_by_id",
@@ -1734,7 +1691,7 @@ void test_extended_query_with_results() {
     PQclear(prep);
 
     // Transaction with SELECT
-    executeQuery(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "BEGIN");
 
     const char* id = "2";
     PGresult* exec = PQexecPrepared(conn.get(), "select_by_id", 1, &id, NULL, NULL, 0);
@@ -1756,14 +1713,14 @@ void test_extended_query_with_results() {
     ok(strcmp(name, "Charlie") == 0, "Correct name returned (Charlie)");
     PQclear(exec);
 
-    executeQuery(conn.get(), "COMMIT");
+    pg_exec_ok(conn.get(), "COMMIT");
 
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction committed");
 
     PGresult* dealloc = PQexec(conn.get(), "DEALLOCATE select_by_id");
     PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE extq_result_test");
+    pg_exec_ok(conn.get(), "DROP TABLE extq_result_test");
 }
 
 // ============================================================================
@@ -1773,14 +1730,14 @@ void test_extended_query_with_results() {
 void test_mixed_simple_extended_query() {
     diag("=== Test 26: Mixed simple and extended query in transaction ===");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS mixed_test");
-    executeQuery(conn.get(), "CREATE TABLE mixed_test (id INT PRIMARY KEY, data TEXT)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS mixed_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE mixed_test (id INT PRIMARY KEY, data TEXT)");
 
     // Prepare statement
     PGresult* prep = PQprepare(conn.get(), "mixed_insert",
@@ -1789,7 +1746,7 @@ void test_mixed_simple_extended_query() {
     PQclear(prep);
 
     // BEGIN (simple query)
-    executeQuery(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "BEGIN");
     char txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Transaction started (simple)");
 
@@ -1803,7 +1760,7 @@ void test_mixed_simple_extended_query() {
     ok(txnStatus == PQTRANS_INTRANS, "Still INTRANS after extended INSERT");
 
     // Another INSERT (simple query)
-    executeQuery(conn.get(), "INSERT INTO mixed_test VALUES (2, 'simple')");
+    pg_exec_ok(conn.get(), "INSERT INTO mixed_test VALUES (2, 'simple')");
 
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Still INTRANS after simple INSERT");
@@ -1815,7 +1772,7 @@ void test_mixed_simple_extended_query() {
     PQclear(exec);
 
     // COMMIT (simple query)
-    executeQuery(conn.get(), "COMMIT");
+    pg_exec_ok(conn.get(), "COMMIT");
 
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction committed");
@@ -1828,7 +1785,7 @@ void test_mixed_simple_extended_query() {
 
     PGresult* dealloc = PQexec(conn.get(), "DEALLOCATE mixed_insert");
     PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE mixed_test");
+    pg_exec_ok(conn.get(), "DROP TABLE mixed_test");
 }
 
 // ============================================================================
@@ -1839,25 +1796,25 @@ void test_session_reset_clears_transaction_state() {
     diag("=== Test 27: Session reset clears transaction state ===");
     diag("Tests fix for PgSQL_Session::reset() transaction_state_manager->reset_state()");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
     // Setup table
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS session_reset_test");
-    executeQuery(conn.get(), "CREATE TABLE session_reset_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS session_reset_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE session_reset_test (id INT PRIMARY KEY)");
 
     // Test A: Simple query transaction - verify transaction state exists
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN executed (simple)");
-    ok(executeQuery(conn.get(), "INSERT INTO session_reset_test VALUES (1)"), "INSERT in transaction (simple)");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN executed (simple)");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO session_reset_test VALUES (1)"), "INSERT in transaction (simple)");
 
     char txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Transaction is INTRANS (simple)");
 
     // ROLLBACK to simulate session reset scenario
-    ok(executeQuery(conn.get(), "ROLLBACK"), "ROLLBACK executed");
+    ok(pg_exec_ok(conn.get(), "ROLLBACK"), "ROLLBACK executed");
 
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction state IDLE after ROLLBACK (simple)");
@@ -1871,7 +1828,7 @@ void test_session_reset_clears_transaction_state() {
     PQclear(prep);
 
     // Start transaction via simple query (more reliable)
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN (extended query test)");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN (extended query test)");
 
     // Insert via prepared statement
     const char* id = "2";
@@ -1898,7 +1855,7 @@ void test_session_reset_clears_transaction_state() {
 
     PGresult* dealloc = PQexec(conn.get(), "DEALLOCATE reset_test_insert");
     PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE session_reset_test");
+    pg_exec_ok(conn.get(), "DROP TABLE session_reset_test");
 }
 
 // ============================================================================
@@ -1909,21 +1866,21 @@ void test_set_variable_tracking_pipeline() {
     diag("=== Test 27b: SET variable tracking in pipeline mode ===");
     diag("Tests that variable snapshots work correctly with pipeline mode transactions");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(12, "Could not connect to ProxySQL");
         return;
     }
 
     // Set initial value
-    executeQuery(conn.get(), "SET extra_float_digits = 0");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 0");
     std::string initial = getVariable(conn.get(), "extra_float_digits");
     ok(initial == "0", "Initial extra_float_digits is 0");
 
     // Enter pipeline mode
     if (PQenterPipelineMode(conn.get()) != 1) {
         skip(11, "Could not enter pipeline mode");
-        executeQuery(conn.get(), "SET extra_float_digits = 0");
+        pg_exec_ok(conn.get(), "SET extra_float_digits = 0");
         return;
     }
 
@@ -1987,7 +1944,7 @@ void test_set_variable_tracking_pipeline() {
     ok(txnStatus == PQTRANS_INERROR || txnStatus == PQTRANS_IDLE, "Transaction INERROR or IDLE after SET error (status=%d)", txnStatus);
 
     // ROLLBACK to recover
-    executeQuery(conn.get(), "ROLLBACK");
+    pg_exec_ok(conn.get(), "ROLLBACK");
     txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_IDLE, "Transaction IDLE after ROLLBACK from SET error");
 
@@ -1997,7 +1954,7 @@ void test_set_variable_tracking_pipeline() {
     // Re-enter pipeline mode
     if (PQenterPipelineMode(conn.get()) != 1) {
         skip(6, "Could not re-enter pipeline mode");
-        executeQuery(conn.get(), "SET extra_float_digits = 0");
+        pg_exec_ok(conn.get(), "SET extra_float_digits = 0");
         return;
     }
 
@@ -2144,7 +2101,7 @@ void test_set_variable_tracking_pipeline() {
     }
 
     // Cleanup
-    executeQuery(conn.get(), "SET extra_float_digits = 0");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 0");
 }
 
 // ============================================================================
@@ -2155,14 +2112,14 @@ void test_set_variable_prepared_statement() {
     diag("=== Test 27c: SET variable with prepared statements ===");
     diag("Tests that variable snapshots work with prepared statement transactions");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
     // Set initial value
-    executeQuery(conn.get(), "SET extra_float_digits = 0");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 0");
     std::string initial = getVariable(conn.get(), "extra_float_digits");
     ok(initial == "0", "Initial extra_float_digits is 0");
 
@@ -2171,31 +2128,31 @@ void test_set_variable_prepared_statement() {
 
     // Test 1: SET in transaction, ROLLBACK - should restore
     // Note: extra_float_digits valid range is -15 to 3
-    executeQuery(conn.get(), "BEGIN");
-    executeQuery(conn.get(), "SET extra_float_digits = 3");
+    pg_exec_ok(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 3");
 
     std::string inTxn = getVariable(conn.get(), "extra_float_digits");
     ok(inTxn == "3", "extra_float_digits is 3 in transaction");
 
-    executeQuery(conn.get(), "ROLLBACK");
+    pg_exec_ok(conn.get(), "ROLLBACK");
 
     std::string afterRollback = getVariable(conn.get(), "extra_float_digits");
     ok(afterRollback == "0", "extra_float_digits restored to 0 after ROLLBACK");
 
     // Test 2: SET in transaction, COMMIT - should persist
-    executeQuery(conn.get(), "BEGIN");
-    executeQuery(conn.get(), "SET extra_float_digits = 2");
+    pg_exec_ok(conn.get(), "BEGIN");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 2");
 
     std::string inTxn2 = getVariable(conn.get(), "extra_float_digits");
     ok(inTxn2 == "2", "extra_float_digits is 2 in transaction");
 
-    executeQuery(conn.get(), "COMMIT");
+    pg_exec_ok(conn.get(), "COMMIT");
 
     std::string afterCommit = getVariable(conn.get(), "extra_float_digits");
     ok(afterCommit == "2", "extra_float_digits is 2 after COMMIT");
 
     // Cleanup
-    executeQuery(conn.get(), "SET extra_float_digits = 0");
+    pg_exec_ok(conn.get(), "SET extra_float_digits = 0");
 }
 
 // ============================================================================
@@ -2206,20 +2163,20 @@ void test_multiple_sync_points_in_pipeline() {
     diag("=== Test 27d: Multiple sync points in single pipeline ===");
     diag("Tests multiple PQpipelineSync() calls in one pipeline session");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
     }
 
     // Setup
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS multi_sync_test");
-    executeQuery(conn.get(), "CREATE TABLE multi_sync_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS multi_sync_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE multi_sync_test (id INT PRIMARY KEY)");
 
     // Enter pipeline mode
     if (PQenterPipelineMode(conn.get()) != 1) {
         skip(10, "Could not enter pipeline mode");
-        executeQuery(conn.get(), "DROP TABLE multi_sync_test");
+        pg_exec_ok(conn.get(), "DROP TABLE multi_sync_test");
         return;
     }
 
@@ -2351,7 +2308,7 @@ void test_multiple_sync_points_in_pipeline() {
     ok(batch3Syncs == 1, "Third sync received");
 
     PQexitPipelineMode(conn.get());
-    executeQuery(conn.get(), "DROP TABLE multi_sync_test");
+    pg_exec_ok(conn.get(), "DROP TABLE multi_sync_test");
 }
 
 // ============================================================================
@@ -2362,20 +2319,20 @@ void test_savepoint_in_pipeline() {
     diag("=== Test 27e: SAVEPOINT in pipeline mode ===");
     diag("Tests SAVEPOINT operations within pipeline transactions");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(12, "Could not connect to ProxySQL");
         return;
     }
 
     // Setup
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS savepoint_pipe_test");
-    executeQuery(conn.get(), "CREATE TABLE savepoint_pipe_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS savepoint_pipe_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE savepoint_pipe_test (id INT PRIMARY KEY)");
 
     // Enter pipeline mode
     if (PQenterPipelineMode(conn.get()) != 1) {
         skip(12, "Could not enter pipeline mode");
-        executeQuery(conn.get(), "DROP TABLE savepoint_pipe_test");
+        pg_exec_ok(conn.get(), "DROP TABLE savepoint_pipe_test");
         return;
     }
 
@@ -2446,7 +2403,7 @@ void test_savepoint_in_pipeline() {
     PQclear(verify);
 
     // Cleanup
-    executeQuery(conn.get(), "DROP TABLE savepoint_pipe_test");
+    pg_exec_ok(conn.get(), "DROP TABLE savepoint_pipe_test");
 }
 
 // ============================================================================
@@ -2457,7 +2414,7 @@ void test_set_local_in_pipeline() {
     diag("=== Test 27f: SET DateStyle in pipeline mode ===");
     diag("Tests SET DateStyle (ProxySQL-tracked variable) within pipeline");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(10, "Could not connect to ProxySQL");
         return;
@@ -2555,7 +2512,7 @@ void test_set_local_in_pipeline() {
     ok(afterVal.find("DMY") != std::string::npos, "SET DateStyle persisted after pipeline");
 
     // Cleanup - restore original
-    executeQuery(conn.get(), ("SET DateStyle = '" + initialVal + "'").c_str());
+    pg_exec_ok(conn.get(), ("SET DateStyle = '" + initialVal + "'").c_str());
 }
 
 // ============================================================================
@@ -2566,20 +2523,20 @@ void test_pipeline_error_recovery_with_sync() {
     diag("=== Test 27g: Pipeline error recovery with sync ===");
     diag("Tests pipeline recovery after error using PQpipelineSync");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(9, "Could not connect to ProxySQL");
         return;
     }
 
     // Setup
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS recovery_pipe_test");
-    executeQuery(conn.get(), "CREATE TABLE recovery_pipe_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS recovery_pipe_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE recovery_pipe_test (id INT PRIMARY KEY)");
 
     // Enter pipeline mode
     if (PQenterPipelineMode(conn.get()) != 1) {
         skip(9, "Could not enter pipeline mode");
-        executeQuery(conn.get(), "DROP TABLE recovery_pipe_test");
+        pg_exec_ok(conn.get(), "DROP TABLE recovery_pipe_test");
         return;
     }
 
@@ -2701,7 +2658,7 @@ void test_pipeline_error_recovery_with_sync() {
        finalCnt, rowInfo.c_str());
 
     // Cleanup
-    executeQuery(conn.get(), "DROP TABLE recovery_pipe_test");
+    pg_exec_ok(conn.get(), "DROP TABLE recovery_pipe_test");
 }
 
 // ============================================================================
@@ -2713,20 +2670,20 @@ void test_extended_binary_pipeline_error_rollback() {
     diag("Tests that extended query with binary result format works correctly in pipeline mode");
     diag("Specifically: BEGIN → INSERT (error) in pipeline 1, then ROLLBACK in pipeline 2");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         ok(false, "Could not connect to ProxySQL");
         return;
     }
 
     // Setup table
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS binary_pipe_test");
-    executeQuery(conn.get(), "CREATE TABLE binary_pipe_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS binary_pipe_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE binary_pipe_test (id INT PRIMARY KEY)");
 
     // Enter pipeline mode for first pipeline
     if (PQenterPipelineMode(conn.get()) != 1) {
         ok(false, "Could not enter pipeline mode");
-        executeQuery(conn.get(), "DROP TABLE binary_pipe_test");
+        pg_exec_ok(conn.get(), "DROP TABLE binary_pipe_test");
         return;
     }
 
@@ -2798,7 +2755,7 @@ void test_extended_binary_pipeline_error_rollback() {
         ok(false, "Could not enter pipeline mode for Pipeline 2");
         PGresult* rb = PQexec(conn.get(), "ROLLBACK");  // Cleanup
         PQclear(rb);
-        executeQuery(conn.get(), "DROP TABLE binary_pipe_test");
+        pg_exec_ok(conn.get(), "DROP TABLE binary_pipe_test");
         return;
     }
 
@@ -2855,7 +2812,7 @@ void test_extended_binary_pipeline_error_rollback() {
     ok(txnStatus == PQTRANS_IDLE, "Transaction IDLE after ROLLBACK in second binary pipeline");
 
     // Cleanup
-    executeQuery(conn.get(), "DROP TABLE binary_pipe_test");
+    pg_exec_ok(conn.get(), "DROP TABLE binary_pipe_test");
 }
 
 // ============================================================================
@@ -2867,24 +2824,24 @@ void test_locked_on_hostgroup_no_transaction_tracking() {
     diag("Tests that handle_transaction_state() is not called when locked_on_hostgroup is set");
     diag("Note: This test verifies transaction tracking behavior");
 
-    auto conn = createConnection(cl.pgsql_username, cl.pgsql_password);
+    auto conn = pg_create_connection(cl, BACKEND);
     if (!conn) {
         skip(8, "Could not connect to ProxySQL");
         return;
     }
 
     // Setup table
-    executeQuery(conn.get(), "DROP TABLE IF EXISTS locked_hg_test");
-    executeQuery(conn.get(), "CREATE TABLE locked_hg_test (id INT PRIMARY KEY)");
+    pg_exec_ok(conn.get(), "DROP TABLE IF EXISTS locked_hg_test");
+    pg_exec_ok(conn.get(), "CREATE TABLE locked_hg_test (id INT PRIMARY KEY)");
 
     // Test A: Normal transaction (unlocked) - should track transaction state
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN (normal mode)");
-    ok(executeQuery(conn.get(), "INSERT INTO locked_hg_test VALUES (1)"), "INSERT (normal mode)");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN (normal mode)");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO locked_hg_test VALUES (1)"), "INSERT (normal mode)");
 
     char txnStatus = getTransactionStatus(conn.get());
     ok(txnStatus == PQTRANS_INTRANS, "Transaction INTRANS (normal mode)");
 
-    ok(executeQuery(conn.get(), "COMMIT"), "COMMIT (normal mode)");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "COMMIT (normal mode)");
 
     // Verify data committed
     PGresult* res = PQexec(conn.get(), "SELECT COUNT(*) FROM locked_hg_test");
@@ -2893,15 +2850,15 @@ void test_locked_on_hostgroup_no_transaction_tracking() {
     PQclear(res);
 
     // Cleanup
-    executeQuery(conn.get(), "DELETE FROM locked_hg_test");
+    pg_exec_ok(conn.get(), "DELETE FROM locked_hg_test");
 
     // Test B: Test with simple query transaction
     // Note: locked_on_hostgroup is set internally by ProxySQL when session needs
     // to stick to a specific hostgroup. We cannot directly set it, but we can
     // verify that transaction commands work correctly regardless.
-    ok(executeQuery(conn.get(), "BEGIN"), "BEGIN for tracking test");
-    ok(executeQuery(conn.get(), "INSERT INTO locked_hg_test VALUES (2)"), "INSERT");
-    ok(executeQuery(conn.get(), "COMMIT"), "COMMIT");
+    ok(pg_exec_ok(conn.get(), "BEGIN"), "BEGIN for tracking test");
+    ok(pg_exec_ok(conn.get(), "INSERT INTO locked_hg_test VALUES (2)"), "INSERT");
+    ok(pg_exec_ok(conn.get(), "COMMIT"), "COMMIT");
 
     res = PQexec(conn.get(), "SELECT COUNT(*) FROM locked_hg_test");
     cnt = atoi(PQgetvalue(res, 0, 0));
@@ -2935,7 +2892,7 @@ void test_locked_on_hostgroup_no_transaction_tracking() {
 
     PGresult* dealloc = PQexec(conn.get(), "DEALLOCATE locked_insert");
     PQclear(dealloc);
-    executeQuery(conn.get(), "DROP TABLE locked_hg_test");
+    pg_exec_ok(conn.get(), "DROP TABLE locked_hg_test");
 }
 
 // ============================================================================

@@ -24,6 +24,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 // PostgreSQL versions to test (comprehensive coverage)
 const char* PG_VERSIONS[] = {
@@ -42,11 +43,6 @@ const char* PG_VERSIONS[] = {
 };
 const int NUM_PG_VERSIONS = sizeof(PG_VERSIONS) / sizeof(PG_VERSIONS[0]);
 
-// Execute SQL query and return result
-PGresult* execute_sql(PGconn* conn, const char* query) {
-	return PQexec(conn, query);
-}
-
 // Get string value from result
 std::string get_value(PGresult* res, int row, int col) {
 	if (PQgetisnull(res, row, col)) return "";
@@ -55,59 +51,24 @@ std::string get_value(PGresult* res, int row, int col) {
 
 // Set PostgreSQL server version via PostgreSQL admin interface (libpq)
 bool set_pgsql_server_version(PGconn* admin_conn, const char* version) {
-	// Set the version
+	// Set the version, then load to runtime
 	std::stringstream query;
 	query << "SET pgsql-server_version='" << version << "'";
-	PGresult* res = PQexec(admin_conn, query.str().c_str());
-	if (PQresultStatus(res) != PGRES_COMMAND_OK) {
-		diag("Failed to set server_version: %s", PQerrorMessage(admin_conn));
-		PQclear(res);
-		return false;
-	}
-	PQclear(res);
-
-	// Load to runtime
-	res = PQexec(admin_conn, "LOAD PGSQL VARIABLES TO RUNTIME");
-	if (PQresultStatus(res) != PGRES_COMMAND_OK) {
-		diag("Failed to load pgsql variables: %s", PQerrorMessage(admin_conn));
-		PQclear(res);
-		return false;
-	}
-	PQclear(res);
-
-	return true;
+	return pg_exec_expect(admin_conn, query.str(), PGRES_COMMAND_OK)
+		&& pg_exec_expect(admin_conn, "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK);
 }
 
 // Verify the server version is set correctly
 bool verify_server_version(PGconn* conn, const char* expected_version) {
-	PGresult* res = execute_sql(conn, "SHOW VARIABLES LIKE 'pgsql-server_version';");
-	if (PQresultStatus(res) != PGRES_TUPLES_OK) {
-		PQclear(res);
+	PGResultPtr res = pg_exec(conn, "SHOW VARIABLES LIKE 'pgsql-server_version';");
+	if (PQresultStatus(res.get()) != PGRES_TUPLES_OK) {
 		return false;
 	}
 
-	std::string actual_version = get_value(res, 0, 1);
-	PQclear(res);
+	std::string actual_version = get_value(res.get(), 0, 1);
 
 	// Check if actual version starts with expected version
 	return actual_version.find(expected_version) == 0;
-}
-
-// Connect to admin
-PGconn* connect_admin(const CommandLine& cl) {
-
-	const char* host = cl.pgsql_admin_host;
-	int port = cl.pgsql_admin_port;
-	const char* username = cl.admin_username;
-	const char* password = cl.admin_password;
-
-	std::stringstream ss;
-
-	ss << "host=" << host << " port=" << port;
-	ss << " user=" << username << " password=" << password;
-	ss << " sslmode=disable";
-
-	return PQconnectdb(ss.str().c_str());
 }
 
 // Get all tables from SQLite
@@ -118,14 +79,13 @@ std::vector<std::string> get_all_tables(PGconn* conn) {
 		"WHERE type='table' AND name NOT LIKE 'sqlite_%' "
 		"ORDER BY name";
 
-	PGresult* res = execute_sql(conn, query);
-	if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-		int nrows = PQntuples(res);
+	PGResultPtr res = pg_exec(conn, query);
+	if (PQresultStatus(res.get()) == PGRES_TUPLES_OK) {
+		int nrows = PQntuples(res.get());
 		for (int i = 0; i < nrows; i++) {
-			tables.push_back(get_value(res, i, 0));
+			tables.push_back(get_value(res.get(), i, 0));
 		}
 	}
-	PQclear(res);
 	return tables;
 }
 
@@ -135,14 +95,13 @@ std::vector<std::string> get_pragma_columns(PGconn* conn, const char* table) {
 	std::stringstream query;
 	query << "SELECT name FROM pragma_table_info('" << table << "') ORDER BY cid";
 
-	PGresult* res = execute_sql(conn, query.str().c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-		int nrows = PQntuples(res);
+	PGResultPtr res = pg_exec(conn, query.str());
+	if (PQresultStatus(res.get()) == PGRES_TUPLES_OK) {
+		int nrows = PQntuples(res.get());
 		for (int i = 0; i < nrows; i++) {
-			columns.push_back(get_value(res, i, 0));
+			columns.push_back(get_value(res.get(), i, 0));
 		}
 	}
-	PQclear(res);
 	return columns;
 }
 
@@ -232,19 +191,18 @@ VersionTestResult run_tests_for_version(PGconn* admin_conn, const CommandLine& c
 	}
 
 	// Step 2: Create a new connection to verify version (fresh connection gets new params)
-	PGconn* conn = connect_admin(cl);
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection failed: %s", PQerrorMessage(conn));
-		PQfinish(conn);
+	PGConnPtr conn = pg_connect(pg_admin_opts(cl).sslmode("disable"));
+	if (PQstatus(conn.get()) != CONNECTION_OK) {
+		diag("Connection failed: %s", PQerrorMessage(conn.get()));
 		return result;
 	}
 
 	// Verify version is set correctly
-	result.version_verified = verify_server_version(conn, version);
+	result.version_verified = verify_server_version(conn.get(), version);
 	ok(result.version_verified, "Version %s: server_version correctly set and verified", version);
 
 	// Get all tables
-	std::vector<std::string> tables = get_all_tables(conn);
+	std::vector<std::string> tables = get_all_tables(conn.get());
 	result.total_tables = tables.size();
 
 	diag("Found %d admin tables to test for version %s", result.total_tables, version);
@@ -268,7 +226,7 @@ VersionTestResult run_tests_for_version(PGconn* admin_conn, const CommandLine& c
 		   version, table.c_str(), psql_col_count);
 
 		// Test 2: Data accuracy - compare ALL columns with PRAGMA
-		std::vector<std::string> pragma_cols = get_pragma_columns(conn, table.c_str());
+		std::vector<std::string> pragma_cols = get_pragma_columns(conn.get(), table.c_str());
 		bool columns_match = false;
 		int matching_cols = 0;
 
@@ -308,7 +266,6 @@ VersionTestResult run_tests_for_version(PGconn* admin_conn, const CommandLine& c
 		}
 	}
 
-	PQfinish(conn);
 	return result;
 }
 
@@ -323,15 +280,14 @@ int main(int argc, char** argv) {
 	diag("Testing \\d meta-command across %d PostgreSQL versions", NUM_PG_VERSIONS);
 
 	// First, get actual table count for accurate test planning
-	PGconn * temp_conn = connect_admin(cl);
-	if (PQstatus(temp_conn) != CONNECTION_OK) {
-		diag("Initial connection failed: %s", PQerrorMessage(temp_conn));
-		PQfinish(temp_conn);
+	PGConnPtr temp_conn = pg_connect(pg_admin_opts(cl).sslmode("disable"));
+	if (PQstatus(temp_conn.get()) != CONNECTION_OK) {
+		diag("Initial connection failed: %s", PQerrorMessage(temp_conn.get()));
 		return exit_status();
 	}
-	std::vector<std::string> tables = get_all_tables(temp_conn);
+	std::vector<std::string> tables = get_all_tables(temp_conn.get());
 	int actual_table_count = tables.size();
-	PQfinish(temp_conn);
+	temp_conn.reset();
 	
 	diag("Found %d admin tables - calculating exact test plan", actual_table_count);
 	
@@ -343,10 +299,9 @@ int main(int argc, char** argv) {
 	plan(total_tests);
 
 	// Create persistent admin connection for SET/LOAD commands
-	PGconn* admin_conn = connect_admin(cl);
-	if (PQstatus(admin_conn) != CONNECTION_OK) {
-		diag("Admin connection failed: %s", PQerrorMessage(admin_conn));
-		PQfinish(admin_conn);
+	PGConnPtr admin_conn = pg_connect(pg_admin_opts(cl).sslmode("disable"));
+	if (PQstatus(admin_conn.get()) != CONNECTION_OK) {
+		diag("Admin connection failed: %s", PQerrorMessage(admin_conn.get()));
 		return exit_status();
 	}
 
@@ -358,7 +313,7 @@ int main(int argc, char** argv) {
 	// Test each PostgreSQL version
 	for (int i = 0; i < NUM_PG_VERSIONS; i++) {
 		const char* version = PG_VERSIONS[i];
-		VersionTestResult result = run_tests_for_version(admin_conn, cl, version);
+		VersionTestResult result = run_tests_for_version(admin_conn.get(), cl, version);
 
 		// Summary for this version
 		bool structure_summary_ok = (result.passed_structure == result.total_tables);
@@ -393,6 +348,5 @@ int main(int argc, char** argv) {
 	ok(versions_passed == NUM_PG_VERSIONS,
 	   "All %d PostgreSQL versions passed \\d meta-command tests", NUM_PG_VERSIONS);
 
-	PQfinish(admin_conn);
 	return exit_status();
 }

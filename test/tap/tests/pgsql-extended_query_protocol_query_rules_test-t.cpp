@@ -14,45 +14,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "json.hpp"
 
 typedef unsigned int Oid;
 using nlohmann::json;
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 // Helper to clear rules
 void clear_rules(PGconn* admin) {
@@ -104,7 +72,7 @@ int get_hits(PGconn* admin_conn, int rule_id) {
 
 // Function to perform the full flow and check hits after each step
 void test_rule_flow(PGconn* admin, int rule_id, const std::string& test_name, const std::string& query, const std::string& expected_exec_result, bool expect_prepare_fail = false, bool expect_exec_fail = false, int expected_hits_after_prepare = 1, int expected_hits_after_desc = 1, int expected_hits_after_exec = 1, int expected_hits_after_close = 1) {
-    PGConnPtr conn = createNewConnection(BACKEND);
+    PGConnPtr conn = pg_create_connection(cl, BACKEND);
     PGresult* res = PQprepare(conn.get(), "stmt", query.c_str(), 0, nullptr);
     if (expect_prepare_fail) {
         ok(PQresultStatus(res) != PGRES_COMMAND_OK, "%s: Prepare failed as expected", test_name.c_str());
@@ -205,7 +173,7 @@ void consume_results(PGconn* conn) {
 
 void test_query_processor(PGconn* admin_conn) {
 
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -376,7 +344,7 @@ int main(int argc, char** argv) {
 
     plan(101);
     
-    PGConnPtr admin_conn = createNewConnection(ADMIN);
+    PGConnPtr admin_conn = pg_create_connection(cl, ADMIN);
     if (!admin_conn || PQstatus(admin_conn.get()) != CONNECTION_OK) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return exit_status();
@@ -408,7 +376,7 @@ int main(int argc, char** argv) {
     // Test 4: Query OK_msg
     clear_rules(admin_conn.get());
     insert_rule(admin_conn.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, OK_msg, apply) VALUES (4,1,'^SELECT 1$','passed',1)");
-    PGConnPtr conn = createNewConnection(BACKEND);
+    PGConnPtr conn = pg_create_connection(cl, BACKEND);
     PGresult* res = PQprepare(conn.get(), "", "SELECT 1", 0, nullptr);
     if (PQresultStatus(res) == PGRES_COMMAND_OK) {
         ok(true, "OK_msg: Prepare succeeded");
@@ -432,7 +400,7 @@ int main(int argc, char** argv) {
     // Edge case 6: Unnamed statement rewrite
     clear_rules(admin_conn.get());
     insert_rule(admin_conn.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, replace_pattern, apply) VALUES (6,1,'^SELECT 1$','SELECT 3',1)");
-    conn = createNewConnection(BACKEND);
+    conn = pg_create_connection(cl, BACKEND);
     res = PQprepare(conn.get(), "", "SELECT 1", 0, nullptr);
     if (PQresultStatus(res) == PGRES_COMMAND_OK) {
         ok(true, "Unnamed Rewrite: Prepare succeeded");
@@ -450,7 +418,7 @@ int main(int argc, char** argv) {
     // Edge case 7: Rewrite with parameters
     clear_rules(admin_conn.get());
     insert_rule(admin_conn.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, replace_pattern, apply) VALUES (7,1,'^SELECT \\$1 AS val$','SELECT 4 AS val',1)");
-    conn = createNewConnection(BACKEND);
+    conn = pg_create_connection(cl, BACKEND);
     res = PQprepare(conn.get(), "stmt", "SELECT $1 AS val", 1, nullptr);
     if (PQresultStatus(res) == PGRES_COMMAND_OK) {
         ok(true, "Param Rewrite: Prepare succeeded");
@@ -487,7 +455,7 @@ int main(int argc, char** argv) {
     // Additional test 11: Multi-execute
     clear_rules(admin_conn.get());
     insert_rule(admin_conn.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, apply) VALUES (11,1,'^SELECT 1$',1)");
-    conn = createNewConnection(BACKEND);
+    conn = pg_create_connection(cl, BACKEND);
     res = PQprepare(conn.get(), "stmt", "SELECT 1", 0, nullptr);
     if (PQresultStatus(res) == PGRES_COMMAND_OK) {
         ok(true, "Multi-Exec: Prepare succeeded");
@@ -526,7 +494,7 @@ int main(int argc, char** argv) {
     insert_rule(admin_conn.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, flagOUT, apply) VALUES (14,1,'^SELECT 1$',100,0)");
     insert_rule(admin_conn.get(), "INSERT INTO pgsql_query_rules (rule_id, active, flagIN, match_pattern, replace_pattern, apply) VALUES (15,1,100,'^SELECT 1$','SELECT 9',1)");
     // Check hits for both
-    conn = createNewConnection(BACKEND);
+    conn = pg_create_connection(cl, BACKEND);
     res = PQprepare(conn.get(), "stmt", "SELECT 1", 0, nullptr);
     if (PQresultStatus(res) == PGRES_COMMAND_OK) {
         ok(true, "Chain: Prepare succeeded");
@@ -554,7 +522,7 @@ int main(int argc, char** argv) {
     // Additional test 18: Parameter bind with different values
     clear_rules(admin_conn.get());
     insert_rule(admin_conn.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, apply) VALUES (18,1,'^SELECT \\$1 AS val$',1)");
-    conn = createNewConnection(BACKEND);
+    conn = pg_create_connection(cl, BACKEND);
     res = PQprepare(conn.get(), "stmt", "SELECT $1 AS val", 1, nullptr);
     if (PQresultStatus(res) == PGRES_COMMAND_OK) {
         ok(true, "Param Bind: Prepare succeeded");
@@ -590,7 +558,7 @@ int main(int argc, char** argv) {
     // Additional test 20: Error on bind after rewrite to no param
     clear_rules(admin_conn.get());
     insert_rule(admin_conn.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, replace_pattern, apply) VALUES (19,1,'^SELECT \\$1$','SELECT 1',1)");
-    conn = createNewConnection(BACKEND);
+    conn = pg_create_connection(cl, BACKEND);
     res = PQprepare(conn.get(), "stmt", "SELECT $1", 1, nullptr);
     if (PQresultStatus(res) == PGRES_COMMAND_OK) {
         ok(true, "Rewrite No Param: Prepare succeeded");

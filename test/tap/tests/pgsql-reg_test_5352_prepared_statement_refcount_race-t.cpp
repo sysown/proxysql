@@ -16,6 +16,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
@@ -23,42 +24,6 @@ constexpr int NUM_WORKER_THREADS = 3;
 constexpr int MAX_ITERATIONS = 2000;
 constexpr int CREATE_PHASE = 1500;
 constexpr int CACHE_LIMIT = 1024;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-	ADMIN,
-	BACKEND
-};
-
-/**
- * Create a new PostgreSQL connection to ProxySQL
- */
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-
-	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = (conn_type == BACKEND) ? cl.pgsql_root_username : cl.admin_username;
-	const char* password = (conn_type == BACKEND) ? cl.pgsql_root_password : cl.admin_password;
-
-	std::stringstream ss;
-
-	ss << "host=" << host << " port=" << port;
-	ss << " user=" << username << " password=" << password;
-	ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-	if (options.empty() == false) {
-		ss << " options='" << options << "'";
-	}
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
 
 /**
  * Execute a prepared statement using libpq extended query protocol
@@ -147,7 +112,7 @@ void worker_thread(int thread_id, std::atomic<int>* ready_flag,
 		std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	}
 
-	auto conn = createNewConnection(BACKEND);
+	auto conn = pg_create_connection(cl, BACKEND_ROOT);
 
 	if (!conn) {
 		error_count->fetch_add(1, std::memory_order_relaxed);
@@ -195,7 +160,7 @@ void worker_thread(int thread_id, std::atomic<int>* ready_flag,
 
 		// Reconnect periodically to keep connection fresh
 		if (iterations % 200 == 0) {
-			conn = createNewConnection(BACKEND);
+			conn = pg_create_connection(cl, BACKEND_ROOT);
 			if (!conn) {
 				error_count->fetch_add(1, std::memory_order_relaxed);
 				break;
@@ -237,7 +202,7 @@ bool test_concurrent_prepared_statements() {
 	std::atomic<int> error_count { 0 };
 
 	// First, configure ProxySQL to lower the cache limit to trigger purges more frequently
-	auto admin_conn = createNewConnection(ADMIN);
+	auto admin_conn = pg_create_connection(cl, ADMIN);
 	if (!admin_conn) {
 		diag("Failed to configure admin interface - using defaults");
 		return false;
@@ -269,7 +234,7 @@ bool test_concurrent_prepared_statements() {
 	PQclear(res);
 
 	// Create a backend connection to ProxySQL 
-	auto backend_conn = createNewConnection(BACKEND);
+	auto backend_conn = pg_create_connection(cl, BACKEND_ROOT);
 	if (!backend_conn) {
 		diag("FAIL: Could not create check connection - possible crash!");
 		return false;
@@ -378,7 +343,7 @@ bool test_concurrent_prepared_statements() {
 	std::this_thread::sleep_for(std::chrono::seconds(3));
 
 	// Open a new connection and trigger a refcount change so the purge fires
-	backend_conn = createNewConnection(BACKEND);
+	backend_conn = pg_create_connection(cl, BACKEND_ROOT);
 	if (!backend_conn) {
 		diag("FAIL: Could not create purge-trigger backend connection");
 		return false;
@@ -448,14 +413,14 @@ bool test_concurrent_prepared_statements() {
 bool test_refcount_tracking() {
 	diag("=== Test 2: Verify Prepared Statement Refcount Tracking ===");
 
-	auto admin_conn = createNewConnection(ADMIN);
+	auto admin_conn = pg_create_connection(cl, ADMIN);
 	if (!admin_conn) {
 		diag("Failed to connect to admin interface");
 		return false;
 	}
 
 	// Create some prepared statements
-	auto conn = createNewConnection(BACKEND);
+	auto conn = pg_create_connection(cl, BACKEND_ROOT);
 
 	if (!conn) {
 		return false;
