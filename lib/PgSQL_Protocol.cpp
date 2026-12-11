@@ -4,6 +4,7 @@
 #include <openssl/crypto.h>
 #include <limits>
 #include <locale>
+#include <array>
 #include "proxysql.h"
 #include "cpp.h"
 #include "gen_utils.h"
@@ -1053,6 +1054,66 @@ bool PgSQL_Protocol::parse_options(const char* options, std::vector<std::pair<st
 	return true;
 }
 
+namespace {
+
+struct FrontendKeepaliveOption {
+	const char* name;
+	int socket_option;
+	const pgsql_variable_validator& validator;
+};
+
+const FrontendKeepaliveOption frontend_keepalive_options[] = {
+	{ "tcp_keepalives_count",
+#ifdef TCP_KEEPCNT
+		TCP_KEEPCNT,
+#else
+		-1,
+#endif
+		pgsql_variable_validator_tcp_keepalives_count },
+	{ "tcp_keepalives_idle",
+#ifdef TCP_KEEPIDLE
+		TCP_KEEPIDLE,
+#elif defined(TCP_KEEPALIVE)
+		TCP_KEEPALIVE,
+#else
+		-1,
+#endif
+		pgsql_variable_validator_tcp_keepalives_seconds },
+	{ "tcp_keepalives_interval",
+#ifdef TCP_KEEPINTVL
+		TCP_KEEPINTVL,
+#else
+		-1,
+#endif
+		pgsql_variable_validator_tcp_keepalives_seconds }
+};
+
+using FrontendKeepaliveValues = std::array<int, std::size(frontend_keepalive_options)>;
+
+const char* apply_frontend_keepalives(int fd, const FrontendKeepaliveValues& values) {
+	// Zero leaves the listener's defaults in place. The listener also controls
+	// whether frontend TCP keepalive is enabled at all.
+	if (!pgsql_thread___use_tcp_keepalive ||
+		std::none_of(values.begin(), values.end(), [](int value) { return value > 0; })) return nullptr;
+
+	sockaddr_storage address {};
+	socklen_t length = sizeof(address);
+	if (getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) return "frontend socket";
+	if (address.ss_family != AF_INET && address.ss_family != AF_INET6) return nullptr;
+
+	for (size_t i = 0; i < values.size(); ++i) {
+		const auto& option = frontend_keepalive_options[i];
+		if (values[i] > 0 && (option.socket_option < 0 ||
+			setsockopt(fd, IPPROTO_TCP, option.socket_option, &values[i], sizeof(values[i])) != 0)) {
+			return option.name;
+		}
+	}
+	const int enabled = 1;
+	return setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) == 0 ? nullptr : "SO_KEEPALIVE";
+}
+
+} // namespace
+
 EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char* pkt, unsigned int len) {
 #ifdef DEBUG
 	//if (dump_pkt) { __dump_pkt(__func__, pkt, len); }
@@ -1498,12 +1559,28 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 		// which would lock the session on its hostgroup. As in PostgreSQL, a value given as a
 		// connection parameter takes precedence, and among repeated options the last one wins.
 		const bool startup_application_name = (*myds)->myconn->conn_params.get_value(PG_APPLICATION_NAME) != nullptr;
+		FrontendKeepaliveValues keepalives {};
+		const char* invalid_keepalive = nullptr;
 
 		for (const auto&[param_key, param_val] : parameters) {
 
 			if (param_key == "application_name") {
 				if (!startup_application_name)
 					(*myds)->myconn->conn_params.set_value("application_name", param_val.c_str());
+				continue;
+			}
+
+			const auto keepalive = std::find_if(
+				std::begin(frontend_keepalive_options), std::end(frontend_keepalive_options),
+				[&param_key](const FrontendKeepaliveOption& option) { return param_key == option.name; });
+			if (keepalive != std::end(frontend_keepalive_options)) {
+				char* normalized = nullptr;
+				if (!keepalive->validator.validate(param_val.c_str(), &keepalive->validator.params, sess, &normalized)) {
+					invalid_keepalive = keepalive->name;
+					break;
+				}
+				keepalives[keepalive - std::begin(frontend_keepalive_options)] = atoi(normalized);
+				free(normalized);
 				continue;
 			}
 
@@ -1596,6 +1673,17 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 				// reject it with `invalid value for parameter "<key>": "<truncated>\"`.
 				pg_append_escaped_option_value(untracked, val_cstr);
 			}
+		}
+
+		if (!invalid_keepalive) invalid_keepalive = apply_frontend_keepalives((*myds)->fd, keepalives);
+		if (invalid_keepalive) {
+			const std::string message = std::string("invalid or unsupported frontend TCP keepalive setting: ") + invalid_keepalive;
+			generate_error_packet(true, false, message.c_str(), PGSQL_ERROR_CODES::ERRCODE_INVALID_PARAMETER_VALUE, true);
+			// Suppress the generic password failure because a parameter error has already been sent.
+			char empty[] = "";
+			userinfo->set(empty, empty, nullptr, nullptr);
+			ret = EXECUTION_STATE::FAILED;
+			goto __exit_process_pkt_handshake_response;
 		}
 
 		// fill all crtical variables with default values, if not set by client
@@ -3184,30 +3272,6 @@ unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const uns
 	}
 
 	return size;
-}
-
-bool PgSQL_Query_Result::matches_single_text_result(std::string_view expected) const {
-	if (num_fields != 1 || num_rows != 1 || buffer_used != 0) return false;
-	for (unsigned int i = 0; i < PSarrayOUT.len; ++i) {
-		const auto* data = static_cast<const unsigned char*>(PSarrayOUT.pdata[i].ptr);
-		size_t remaining = PSarrayOUT.pdata[i].size;
-		while (remaining >= 5) {
-			uint32_t wire_length;
-			memcpy(&wire_length, data + 1, sizeof(wire_length));
-			const size_t length = ntohl(wire_length);
-			if (length < 4 || length >= remaining) return false;
-			if (data[0] == 'D') {
-				if (length != 10 + expected.size() || data[5] != 0 || data[6] != 1) return false;
-				uint32_t field_length;
-				memcpy(&field_length, data + 7, sizeof(field_length));
-				return ntohl(field_length) == expected.size() &&
-					memcmp(data + 11, expected.data(), expected.size()) == 0;
-			}
-			data += length + 1;
-			remaining -= length + 1;
-		}
-	}
-	return false;
 }
 
 bool PgSQL_Query_Result::get_resultset(PtrSizeArray* PSarrayFinal) {

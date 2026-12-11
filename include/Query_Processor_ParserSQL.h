@@ -170,15 +170,13 @@ struct PgSetConfigCall {
  * Pure: no session state and no ProxySQL globals, so it can move to the ParserSQL repository
  * with its tests. Call it only for a query whose digest scan found set_config, pg_settings or
  * DO: anything ParserSQL does not parse in full is LOCK. Tracked-name lookup, ignored names and
- * value validation are the caller's. The optional keepalive filter considers changes
- * to the three tracked TCP keepalive settings and to standard_conforming_strings.
+ * value validation are the caller's.
  *
  * @param standard_conforming_strings The client's setting: when off, PostgreSQL reads '\' in
  *        plain strings as an escape and ParserSQL does not, so every call is LOCK.
- * @param keepalive_only Skip ordinary built-in calls that cannot affect those settings.
  */
 PgSetConfigCall parsersql_classify_set_config_pgsql(const char* query, size_t len,
-	bool standard_conforming_strings, bool keepalive_only = false);
+	bool standard_conforming_strings);
 
 UserVariableQueryDecision mysql_user_variable_query_disposition(
 	const char* query, size_t query_length,

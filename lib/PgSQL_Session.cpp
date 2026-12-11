@@ -89,6 +89,13 @@ static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, c
 		PGSQL_SCAN_SET_CONFIG_SHADOWABLE : 0);
 }
 
+// What a Simple Query is scanned for. With tracking off only LISTEN is used: a query too long for
+// its digest is then digested in full only when it holds the word LISTEN, as before set_config.
+// A Parse scans for every target: the bits stay with the statement after tracking is turned on.
+static inline uint32_t simple_query_scan_targets() {
+	return set_config_tracking_on() ? PGSQL_SCAN_ALL : PGSQL_SCAN_LISTEN;
+}
+
 /*
 static inline char is_digit(char c) {
 	if (c >= '0' && c <= '9')
@@ -132,10 +139,7 @@ static const std::set<std::string> pgsql_other_variables = {
 	"escape_string_warning",
 	"extra_float_digits",
 	"maintenance_work_mem",
-	"synchronous_commit",
-	"tcp_keepalives_count",
-	"tcp_keepalives_idle",
-	"tcp_keepalives_interval"
+	"synchronous_commit"
 };
 
 static const RE2 re_inline_comment("(?U)/\\*.*\\*/");
@@ -1465,8 +1469,6 @@ bool PgSQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, co
 	PgSQL_Connection* myconn = myds->myconn;
 	myds->DSS = STATE_MARIADB_QUERY;
 	enum session_status st = status;
-	const bool verify_keepalive = changing_variable_idx >= PGSQL_TCP_KEEPALIVES_COUNT &&
-		changing_variable_idx <= PGSQL_TCP_KEEPALIVES_INTERVAL;
 	if (myds->mypolls == NULL) {
 		thread->mypolls.add(POLLIN | POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 	}
@@ -1474,10 +1476,7 @@ bool PgSQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, co
 	unsigned long query_length = 0;
 	if (myconn->async_state_machine == ASYNC_IDLE) {
 		char* q = NULL;
-		if (verify_keepalive) {
-			// The keepalive validators normalize values to nonnegative integers.
-			q = (char*)"SELECT pg_catalog.set_config('%s', '%s', false)";
-		} else if (set_transaction == false) {
+		if (set_transaction == false) {
 			if (no_quote) {
 				q = (char*)"SET %s TO %s";
 				// An empty list (search_path from '-c search_path=') would send a SET with no value,
@@ -1511,8 +1510,7 @@ bool PgSQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, co
 		sprintf(query, q, var_name, var_value);
 		query_length = strlen(query);
 	}
-	int rc = myconn->async_send_simple_command(myds->revents, query, query_length,
-		verify_keepalive ? var_value : nullptr);
+	int rc = myconn->async_send_simple_command(myds->revents, query, query_length);
 	if (query) {
 		free(query);
 		query = NULL;
@@ -2576,7 +2574,8 @@ __implicit_flush:
 								// holding the word is digested in full for this check. Leading
 								// comments are skipped: the digest keeps them with
 								// query_digests_keep_comment.
-								CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(), query_ptr);
+								CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(), query_ptr,
+									simple_query_scan_targets());
 								listen_pending = (CurrentQuery.scan_found & PGSQL_SCAN_LISTEN) != 0;
 								if (listen_pending && listen_can_be_supported() == false) {
 									listen_pending = false;
@@ -5060,7 +5059,7 @@ void PgSQL_Session::handler_WCD_SS_MCQ_qpo_QueryRewrite(PtrSize_t* pkt) {
 		CurrentQuery.begin(reinterpret_cast<unsigned char*>(pkt->ptr), pkt->size, true);
 		// begin() clears the scan: without it a rewritten set_config() goes untracked.
 		CurrentQuery.scan_found = session_query_scan(this, CurrentQuery.get_digest_text(),
-			reinterpret_cast<const char*>(CurrentQuery.QueryPointer));
+			reinterpret_cast<const char*>(CurrentQuery.QueryPointer), simple_query_scan_targets());
 
 		delete qpo->new_query;
 		stop_timer(begint);
@@ -5939,7 +5938,7 @@ bool PgSQL_Session::txn_failed_on_backend() {
 
 
 PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_hostgroup) {
-	const bool track_set_config = set_config_tracking_on();
+	if (!set_config_tracking_on()) return PgSQL_Local_Reply::NONE;
 	// At Execute the bits come from the statement being executed. The session's copy is the last
 	// Parse's, possibly another statement's: a portal run in a later round trip went untracked.
 	const PgSQL_STMT_Global_info* exec_stmt = CurrentQuery.extended_query_info.stmt_info;
@@ -5952,11 +5951,9 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 
 	// With standard_conforming_strings off PostgreSQL reads '\' in plain strings as an escape,
 	// and neither the digest nor ParserSQL does. That is the setting's only effect, so only a
-	// query holding a '\' needs a text scan. With tracking disabled the stored value can lag
-	// behind the backend, so use the same conservative scan regardless of the stored value.
+	// query holding a '\' is read from its text: any mention locks. Stored as exactly "off".
 	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
-	if ((!track_set_config || (scs != nullptr && strcmp(scs, "off") == 0)) &&
-		memchr(query, '\\', query_len) != nullptr) {
+	if (scs != nullptr && strcmp(scs, "off") == 0 && memchr(query, '\\', query_len) != nullptr) {
 		if ((pgsql_text_find_words(query, query_len) & targets) || (scan_found & (targets | PGSQL_SCAN_DO))) {
 			unable_to_parse_set_statement(lock_hostgroup, true);
 		}
@@ -5969,20 +5966,10 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 		return PgSQL_Local_Reply::NONE;
 	}
 
-	const bool shadowable = (scan_found & PGSQL_SCAN_SET_CONFIG_SHADOWABLE) ||
-		set_config_search_path_ambiguous(this);
-	const PgSetConfigCall call = parsersql_classify_set_config_pgsql(
-		query, query_len, true, !track_set_config && !shadowable);
-	if (!track_set_config) {
-		// These calls can leave a live socket at a different value from its pooled variable hash.
-		if (call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCK) {
-			unable_to_parse_set_statement(lock_hostgroup, true);
-		}
-		return PgSQL_Local_Reply::NONE;
-	}
+	const PgSetConfigCall call = parsersql_classify_set_config_pgsql(query, query_len, true);
 	if (!call.qualified &&
 		(call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCAL_ERROR) &&
-		shadowable) {
+		((scan_found & PGSQL_SCAN_SET_CONFIG_SHADOWABLE) || set_config_search_path_ambiguous(this))) {
 		unable_to_parse_set_statement(lock_hostgroup, true);
 		return PgSQL_Local_Reply::NONE;
 	}
@@ -6022,12 +6009,6 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 			idx = i;
 			break;
 		}
-	}
-	// Keepalive set_config() returns the live socket value, which can differ from the requested value.
-	// Let PostgreSQL return it, and keep the backend attached as for an untracked call.
-	if (idx >= PGSQL_TCP_KEEPALIVES_COUNT && idx <= PGSQL_TCP_KEEPALIVES_INTERVAL) {
-		unable_to_parse_set_statement(lock_hostgroup, true);
-		return PgSQL_Local_Reply::NONE;
 	}
 	if (idx == PGSQL_NAME_LAST_HIGH_WM) {
 		for (const auto& ignored : pgsql_variables.ignore_vars) {
@@ -9458,13 +9439,11 @@ static bool extq_special_text(const char* text) {
 }
 
 static bool extq_special_stmt(const PgSQL_STMT_Global_info& s) {
-	if (s.PgQueryCmd == PGSQL_QUERY_CANCEL_BACKEND || s.PgQueryCmd == PGSQL_QUERY_TERMINATE_BACKEND ||
-		extq_special_text(s.digest_text ? s.digest_text : s.query)) return true;
-	// Keep potential mutations out of the batch so Execute can apply the hostgroup lock.
-	if ((s.scan_found & (PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS | PGSQL_SCAN_DO)) == 0) return false;
-	if (set_config_tracking_on() || (s.scan_found & PGSQL_SCAN_SET_CONFIG_SHADOWABLE)) return true;
-	const auto call = parsersql_classify_set_config_pgsql(s.query, s.query_length, true, true);
-	return call.verdict == PgSetConfigVerdict::TRACK || call.verdict == PgSetConfigVerdict::LOCK;
+	// While tracked, set_config() is handled at Execute like SET: batched, its value would not be
+	// recorded. Untracked, it is an ordinary statement and stays in the batch.
+	return s.PgQueryCmd == PGSQL_QUERY_CANCEL_BACKEND || s.PgQueryCmd == PGSQL_QUERY_TERMINATE_BACKEND ||
+		(set_config_tracking_on() && (s.scan_found & (PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS | PGSQL_SCAN_DO))) ||
+		extq_special_text(s.digest_text ? s.digest_text : s.query);
 }
 
 PgSQL_Session::PgSQL_Extq_Entry::~PgSQL_Extq_Entry() {
