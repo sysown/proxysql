@@ -6,67 +6,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-// Runs a cursor-lifecycle command and verifies it actually succeeded, always
-// clearing the PGresult. Previously these were fire-and-forget PQexec() calls:
-// the result leaked, and a failed BEGIN or DECLARE surfaced only indirectly as
-// a FETCH returning 0 rows -- reporting "FETCH 3 returns 3 rows" as the failure
-// while hiding the real cause. `expected` is PGRES_COMMAND_OK for statements
-// that return no tuples and PGRES_TUPLES_OK for FETCH.
-static bool exec_expect(PGconn* c, const char* sql, ExecStatusType expected) {
-    PGresult* r = PQexec(c, sql);
-    const ExecStatusType st = PQresultStatus(r);
-    const bool good = (st == expected);
-    if (!good) {
-        diag("%s failed: %s (%s)", sql, PQresStatus(st), PQerrorMessage(c));
-    }
-    PQclear(r);
-    return good;
-}
-
-static PGConnPtr admin_conn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-       << " user=" << cl.admin_username << " password=" << cl.admin_password << " sslmode=disable";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-// Switches the backend protocol and empties the hostgroup's pool: a pooled connection keeps the
-// protocol it was opened with, so without this the next run would reuse it. Fails if the pool did not
-// empty, as the next run would then use the other protocol.
-static bool set_native(PGconn* admin, bool on) {
-    const std::string v = on ? "true" : "false";
-    if (!exec_expect(admin, ("SET pgsql-use_native_backend_protocol='" + v + "'").c_str(), PGRES_COMMAND_OK) ||
-        !exec_expect(admin, "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK))
-        return false;
-    const bool offline = exec_expect(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=0", PGRES_COMMAND_OK) &&
-        exec_expect(admin, "LOAD PGSQL SERVERS TO RUNTIME", PGRES_COMMAND_OK);
-    bool empty = false;
-    for (int i = 0; offline && i < 100; i++) {
-        PGresult* r = PQexec(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=0");
-        empty = PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1 && atoi(PQgetvalue(r, 0, 0)) == 0;
-        PQclear(r);
-        if (empty) break;
-        usleep(100000);
-    }
-    // Back online whatever happened above, or the hostgroup is left with no server.
-    const bool back = exec_expect(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=0", PGRES_COMMAND_OK) &&
-        exec_expect(admin, "LOAD PGSQL SERVERS TO RUNTIME", PGRES_COMMAND_OK);
-    usleep(200000);
-    return empty && back;
-}
-
-static PGConnPtr backend_conn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-       << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-       << " dbname=" << cl.pgsql_username << " sslmode=disable";
-    PGconn* c = PQconnectdb(ss.str().c_str());
-    return PGConnPtr(c, &PQfinish);
-}
 
 // Extended-protocol portal suspension: Execute with maxRows=2 over a 5-row result.
 //
@@ -112,17 +54,17 @@ int main(int argc, char** argv) {
     if (cl.getEnv()) return exit_status();
     plan(6);
 
-    PGConnPtr c = backend_conn();
+    PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
     ok(c && PQstatus(c.get()) == CONNECTION_OK, "connected for cursor test");
 
     // DECLARE / FETCH / MOVE / CLOSE inside a transaction (cursors require a txn).
     // BEGIN and DECLARE are preconditions for both FETCH assertions below: without
     // them the FETCHes cannot mean anything, so a failure aborts rather than
     // producing two misleading row-count failures.
-    if (!exec_expect(c.get(), "BEGIN", PGRES_COMMAND_OK))
+    if (!pg_exec_expect(c.get(), "BEGIN", PGRES_COMMAND_OK))
         BAIL_OUT("could not open transaction for cursor test");
-    if (!exec_expect(c.get(), "DECLARE cur CURSOR FOR SELECT g FROM generate_series(1,10) g",
-                     PGRES_COMMAND_OK))
+    if (!pg_exec_expect(c.get(), "DECLARE cur CURSOR FOR SELECT g FROM generate_series(1,10) g",
+                        PGRES_COMMAND_OK))
         BAIL_OUT("could not declare cursor");
 
     PGresult* r = PQexec(c.get(), "FETCH 3 cur");
@@ -131,7 +73,7 @@ int main(int argc, char** argv) {
        PQresStatus(PQresultStatus(r)), PQntuples(r));
     PQclear(r);
 
-    if (!exec_expect(c.get(), "MOVE 2 cur", PGRES_COMMAND_OK))   // skip 2
+    if (!pg_exec_expect(c.get(), "MOVE 2 cur", PGRES_COMMAND_OK))   // skip 2
         diag("MOVE 2 failed; the following FETCH row count will not be meaningful");
 
     r = PQexec(c.get(), "FETCH 10 cur");         // remaining 5
@@ -140,8 +82,8 @@ int main(int argc, char** argv) {
        PQresStatus(PQresultStatus(r)), PQntuples(r));
     PQclear(r);
 
-    exec_expect(c.get(), "CLOSE cur", PGRES_COMMAND_OK);
-    exec_expect(c.get(), "COMMIT", PGRES_COMMAND_OK);
+    pg_exec_expect(c.get(), "CLOSE cur", PGRES_COMMAND_OK);
+    pg_exec_expect(c.get(), "COMMIT", PGRES_COMMAND_OK);
 
     // KNOWN GAP (tracked): ProxySQL's PG extended-protocol Execute handler ignores
     // the requested row limit (max_rows parsed but never consumed) and never emits
@@ -153,23 +95,22 @@ int main(int argc, char** argv) {
     // The native backend protocol sends the row limit and returns PortalSuspended, as PostgreSQL
     // does (issue #5900). The libpq protocol cannot pass a row limit at all: there every row comes
     // back, by design, so that run stays a todo.
-    PGConnPtr admin = admin_conn();
-    PGresult* nr = PQexec(admin.get(), "SELECT variable_value FROM runtime_global_variables "
-                                       "WHERE variable_name='pgsql-use_native_backend_protocol'");
-    const std::string native_before = (PQresultStatus(nr) == PGRES_TUPLES_OK && PQntuples(nr) == 1) ? PQgetvalue(nr, 0, 0) : "false";
-    PQclear(nr);
+    PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
+    pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
-    ok(set_native(admin.get(), true) && portal_suspends_at_2(), "native: extended-protocol portal suspends at maxRows=2");
+    // Each run switches the backend protocol and drains the hostgroup's pool: a pooled connection
+    // keeps the protocol it was opened with, so without this the next run would reuse it. It fails
+    // if the pool did not empty, as the next run would then use the other protocol.
+    ok(pg_set_native_mode(admin.get(), true) && pg_pool_drain(admin.get(), 0) == 0 && portal_suspends_at_2(),
+       "native: extended-protocol portal suspends at maxRows=2");
 
     // Outside the todo: if the pool kept a native connection, the libpq run below would use it and
     // pass, as if the libpq gap were fixed.
-    ok(set_native(admin.get(), false), "switched to the libpq protocol with an empty pool");
+    ok(pg_set_native_mode(admin.get(), false) && pg_pool_drain(admin.get(), 0) == 0,
+       "switched to the libpq protocol with an empty pool");
     todo_start("libpq backend protocol: a row limit cannot be passed through libpq, every row is returned (by design)");
     ok(portal_suspends_at_2(), "libpq: extended-protocol portal suspends at maxRows=2");
     todo_end();
-
-    if (!set_native(admin.get(), native_before == "true"))
-        diag("could not restore pgsql-use_native_backend_protocol='%s'", native_before.c_str());
 
     return exit_status();
 }

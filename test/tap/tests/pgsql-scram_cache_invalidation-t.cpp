@@ -23,6 +23,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
@@ -31,39 +32,6 @@ static const char* PASS_1 = "pass1_old";
 static const char* PASS_2 = "pass2_new";
 static const int CONNECT_LOOPS = 10;
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-PGConnPtr createAdminConn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_admin_host
-       << " port=" << cl.pgsql_admin_port
-       << " user=" << cl.admin_username
-       << " password=" << cl.admin_password;
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-PGConnPtr createDataConn(const char* username, const char* password, bool with_ssl) {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host
-       << " port=" << cl.pgsql_port
-       << " user=" << username
-       << " password=" << password
-       << " dbname=" << cl.pgsql_username
-       << (with_ssl ? " sslmode=require" : " sslmode=disable");
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-bool execAdmin(PGconn* admin, const char* query) {
-    PGresult* res = PQexec(admin, query);
-    bool ok = (PQresultStatus(res) == PGRES_COMMAND_OK ||
-               PQresultStatus(res) == PGRES_TUPLES_OK);
-    if (!ok) {
-        diag("Admin query failed: %s -- %s", query, PQerrorMessage(admin));
-    }
-    PQclear(res);
-    return ok;
-}
-
 int main(int argc, char** argv) {
     plan(6);
 
@@ -71,7 +39,7 @@ int main(int argc, char** argv) {
         return exit_status();
 
     // Test 1: Admin connection
-    auto admin = createAdminConn();
+    auto admin = pg_connect(pg_admin_opts(cl));
     ok(admin && PQstatus(admin.get()) == CONNECTION_OK,
        "Admin connection established");
     if (!admin || PQstatus(admin.get()) != CONNECTION_OK) {
@@ -83,8 +51,8 @@ int main(int argc, char** argv) {
     {
         std::stringstream q;
         q << "DELETE FROM pgsql_users WHERE username='" << TEST_USER << "';";
-        execAdmin(admin.get(), q.str().c_str());
-        execAdmin(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
+        pg_exec_ok(admin.get(), q.str().c_str());
+        pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
     }
     usleep(100000);
 
@@ -93,8 +61,8 @@ int main(int argc, char** argv) {
         std::stringstream q;
         q << "INSERT INTO pgsql_users (username, password, active, default_hostgroup) "
           << "VALUES ('" << TEST_USER << "', '" << PASS_1 << "', 1, 0);";
-        bool ins = execAdmin(admin.get(), q.str().c_str());
-        bool load = execAdmin(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
+        bool ins = pg_exec_ok(admin.get(), q.str().c_str());
+        bool load = pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
         ok(ins && load, "User created with pass1 and loaded to runtime");
     }
     usleep(100000);
@@ -103,7 +71,7 @@ int main(int argc, char** argv) {
     {
         bool all_ok = true;
         for (int i = 0; i < CONNECT_LOOPS; i++) {
-            auto conn = createDataConn(TEST_USER, PASS_1, true);
+            auto conn = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, TEST_USER, PASS_1).dbname(cl.pgsql_username).sslmode("require"));
             if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
                 all_ok = false;
                 diag("pass1 connect failed at iteration %d: %s",
@@ -119,8 +87,8 @@ int main(int argc, char** argv) {
         std::stringstream q;
         q << "UPDATE pgsql_users SET password='" << PASS_2
           << "' WHERE username='" << TEST_USER << "';";
-        bool upd = execAdmin(admin.get(), q.str().c_str());
-        bool load = execAdmin(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
+        bool upd = pg_exec_ok(admin.get(), q.str().c_str());
+        bool load = pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
         ok(upd && load, "Password changed to pass2 and reloaded to runtime");
     }
     usleep(100000);
@@ -129,7 +97,7 @@ int main(int argc, char** argv) {
     {
         bool all_ok = true;
         for (int i = 0; i < CONNECT_LOOPS; i++) {
-            auto conn = createDataConn(TEST_USER, PASS_2, true);
+            auto conn = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, TEST_USER, PASS_2).dbname(cl.pgsql_username).sslmode("require"));
             if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
                 all_ok = false;
                 diag("pass2 connect failed at iteration %d: %s",
@@ -142,7 +110,7 @@ int main(int argc, char** argv) {
 
     // Test 6: Connect with old password pass1 — must fail
     {
-        auto conn = createDataConn(TEST_USER, PASS_1, true);
+        auto conn = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, TEST_USER, PASS_1).dbname(cl.pgsql_username).sslmode("require"));
         bool failed = (conn && PQstatus(conn.get()) != CONNECTION_OK);
         if (failed) {
             ok(true, "pass1 correctly rejected after password change");
@@ -155,8 +123,8 @@ int main(int argc, char** argv) {
     {
         std::stringstream q;
         q << "DELETE FROM pgsql_users WHERE username='" << TEST_USER << "';";
-        execAdmin(admin.get(), q.str().c_str());
-        execAdmin(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
+        pg_exec_ok(admin.get(), q.str().c_str());
+        pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
     }
 
     return exit_status();

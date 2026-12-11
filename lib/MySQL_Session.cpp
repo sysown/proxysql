@@ -88,31 +88,6 @@ using json = nlohmann::json;
 #define SHOW_STATUS_LIKE_SSL_VERSION "SHOW STATUS LIKE 'Ssl_version"
 #define SHOW_STATUS_LIKE_SSL_VERSION_LEN 29
 
-/**
- * @brief Checks if a query is one of the forms of 'SELECT LAST_INSERT_ID()' and
- *   'SELECT @@IDENTITY' that ProxySQL answers from the session's own value (#1421, #2564).
- * @param query The SQL text, not NUL terminated.
- * @param length The length of @p query.
- * @return The length of the column name, which starts after 'SELECT ' (7 bytes),
- *   or 0 if @p query is not one of these forms.
- */
-static size_t last_insert_id_query_column_length(const char* query, size_t length) {
-	struct query_form { const char* text; size_t length; size_t column_length; };
-	static const query_form forms[] = {
-		{ SELECT_LAST_INSERT_ID, SELECT_LAST_INSERT_ID_LEN, sizeof("LAST_INSERT_ID()") - 1 },
-		{ SELECT_LAST_INSERT_ID_FROM_DUAL, SELECT_LAST_INSERT_ID_FROM_DUAL_LEN, sizeof("LAST_INSERT_ID()") - 1 },
-		{ SELECT_LAST_INSERT_ID_LIMIT1, SELECT_LAST_INSERT_ID_LIMIT1_LEN, sizeof("LAST_INSERT_ID()") - 1 },
-		{ SELECT_VARIABLE_IDENTITY, SELECT_VARIABLE_IDENTITY_LEN, sizeof("@@IDENTITY") - 1 },
-		{ SELECT_VARIABLE_IDENTITY_LIMIT1, SELECT_VARIABLE_IDENTITY_LIMIT1_LEN, sizeof("@@IDENTITY") - 1 },
-	};
-	for (const query_form& form : forms) {
-		if (length == form.length && strncasecmp(form.text, query, length) == 0) {
-			return form.column_length;
-		}
-	}
-	return 0;
-}
-
 #ifdef PROXYSQL40
 static void record_aws_iam_backend_connection(bool success) {
 	AwsIamTokenSourceLease source = acquire_global_aws_iam_token_source();
@@ -1316,9 +1291,6 @@ int MySQL_Session::handler_again___status_WAITING_AWS_IAM_TOKEN() {
  */
 MySQL_Session::MySQL_Session() {
 	thread_session_id=0;
-	// owner of the per-connection values its statements set (#6807): 64-bit, never reused
-	static std::atomic<uint64_t> register_owner_ids { 0 };
-	register_owner_id = register_owner_ids.fetch_add(1, std::memory_order_relaxed) + 1;
 	//handler_ret = 0;
 	pause_until=0;
 	qpo=new MySQL_Query_Processor_Output();
@@ -3594,6 +3566,12 @@ bool MySQL_Session::handler_again___verify_ldap_user_variable() {
 	return false;
 }
 
+static bool enforce_autocommit_on_reads(int locked_on_hostgroup) {
+	// Locked sessions copy the backend's autocommit status after each successful
+	// query to respect forwarded SET statements (#3549).
+	return locked_on_hostgroup >= 0 || mysql_thread___enforce_autocommit_on_reads;
+}
+
 bool MySQL_Session::handler_again___verify_backend_autocommit() {
 	if (sending_set_autocommit) {
 		// if sending_set_autocommit==true, the next query proxysql is going
@@ -3618,7 +3596,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session %p , client: %d , backend: %d\n", this, client_myds->myconn->options.autocommit, mybe->server_myds->myconn->options.autocommit);
 	if (autocommit != mybe->server_myds->myconn->IsAutoCommit()) {
 		// see case #485
-		if (mysql_thread___enforce_autocommit_on_reads == false && autocommit == false) {
+		if (!enforce_autocommit_on_reads(locked_on_hostgroup) && autocommit == false) {
 			// enforce_autocommit_on_reads is disabled
 			// we need to check if it is a SELECT not FOR UPDATE
 			if (CurrentQuery.can_run_with_backend_autocommit()==false) {
@@ -3634,7 +3612,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 		}
 	} else {
 		if (autocommit == false) { // also IsAutoCommit==false
-			if (mysql_thread___enforce_autocommit_on_reads == false) {
+			if (!enforce_autocommit_on_reads(locked_on_hostgroup)) {
 				if (
 					mybe->server_myds->myconn->IsActiveTransaction() == false
 					&&
@@ -3656,16 +3634,6 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 						}
 					}
 				}
-			} else { // mysql_thread___enforce_autocommit_on_reads == true
-				// this code seems wrong. Removed
-/*
-				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
-					if (status == PROCESSING_QUERY) {
-						previous_status.push(PROCESSING_QUERY);
-						NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
-					}
-				}
-*/
 			}
 		}
 	}
@@ -5032,7 +5000,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 	}
 	bool ac = autocommit;
 	if (autocommit == false && !committing_tracked_set) { // also IsAutoCommit==false
-		if (mysql_thread___enforce_autocommit_on_reads == false) {
+		if (!enforce_autocommit_on_reads(locked_on_hostgroup)) {
 			if (mybe->server_myds->myconn->IsAutoCommit() == false) {
 				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
 					if (CurrentQuery.can_run_with_backend_autocommit()==true) {
@@ -5314,150 +5282,84 @@ static void mysql_pkt_update_payload_length(PtrSize_t& pkt) {
 }
 #endif // PROXYSQL31
 
-/**
- * @brief Classifies the digest of the statement in flight with mysql_digest_registers(),
- *   once per statement (#6807).
- */
-const mysql_statement_registers& MySQL_Session::current_statement_registers() {
-	if (current_registers_valid == false) {
-		const char *dig = (status == PROCESSING_STMT_EXECUTE) ?
-			(CurrentQuery.stmt_info ? CurrentQuery.stmt_info->digest_text : NULL) :
-			CurrentQuery.QueryParserArgs.digest_text;
-		current_registers = mysql_digest_registers(dig);
-		const MYSQL_COM_QUERY_command cmd = (status == PROCESSING_STMT_EXECUTE) ?
-			(CurrentQuery.stmt_info ? CurrentQuery.stmt_info->MyComQueryCmd : MYSQL_COM_QUERY_UNKNOWN) :
-			CurrentQuery.MyComQueryCmd;
-		current_registers.select = cmd == MYSQL_COM_QUERY_SELECT || cmd == MYSQL_COM_QUERY_SELECT_FOR_UPDATE;
-		current_registers.call = cmd == MYSQL_COM_QUERY_CALL;
-		current_registers_valid = true;
-	}
-	return current_registers;
-}
+// Serve the exact forms that can use the frontend's tracked insert ID.
+bool MySQL_Session::try_execute_local_last_insert_id(PtrSize_t& pkt, uint32_t client_stmt_id) {
+	auto* stmt = CurrentQuery.stmt_info;
+	const auto length = stmt->query_length;
+	const bool exact =
+		(length == SELECT_LAST_INSERT_ID_LEN && strncasecmp(stmt->query, SELECT_LAST_INSERT_ID, length) == 0) ||
+		(length == SELECT_VARIABLE_IDENTITY_LEN && strncasecmp(stmt->query, SELECT_VARIABLE_IDENTITY, length) == 0);
+	if (!exact) return false;
 
-/**
- * @brief Checks if the current statement reads a per-connection value (LAST_INSERT_ID(),
- *   FOUND_ROWS(), ROW_COUNT()) that another client session set on @p myconn (#6807).
- * @details The ownership of the values is checked first, so that the digest is
- *   classified only for a connection that holds values of another session.
- */
-bool MySQL_Session::connection_has_foreign_registers(const MySQL_Connection *myconn) {
-	const int all = MYSQL_REGISTER_LAST_INSERT_ID | MYSQL_REGISTER_FOUND_ROWS | MYSQL_REGISTER_ROW_COUNT;
-	if (myconn->has_foreign_registers(all, register_owner_id) == false) {
-		return false;
-	}
-	const int registers = current_statement_registers().reads;
-	return registers != 0 && myconn->has_foreign_registers(registers, register_owner_id);
-}
-
-/**
- * @brief Sends the session's LAST_INSERT_ID() to the client as a one-row result set.
- * @details Used for the queries that last_insert_id_query_column_length() recognizes,
- *   which ProxySQL answers without a backend connection (#1421, #6807).
- * @param name The column name, as the client wrote it in the query.
- * @param name_len The length of @p name.
- * @param binary Whether the row is sent in the binary protocol, as the answer to a
- *   COM_STMT_EXECUTE, rather than as text, as the answer to a COM_QUERY.
- */
-void MySQL_Session::generate_last_insert_id_resultset(const char* name, size_t name_len, bool binary) {
-	char buf[32];
-	snprintf(buf, sizeof(buf), "%llu", last_insert_id);
-	char buf2[32];
-	if (name_len >= sizeof(buf2)) name_len = sizeof(buf2) - 1;
-	memcpy(buf2, name, name_len);
-	buf2[name_len]=0;
-	unsigned int nTrx=NumActiveTransactions();
-	uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
-	if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
-	MySQL_Data_Stream *myds=client_myds;
-	MySQL_Protocol *myprot=&client_myds->myprot;
-	myds->DSS=STATE_QUERY_SENT_DS;
-	int sid=1;
-	myprot->generate_pkt_column_count(true,NULL,NULL,sid,1); sid++;
-	myprot->generate_pkt_field(true,NULL,NULL,sid,(char *)"",(char *)"",(char *)"",buf2,(char *)"",63,31,MYSQL_TYPE_LONGLONG,161,0,false,0,NULL); sid++;
-	myds->DSS=STATE_COLUMN_DEFINITION;
-
-	bool deprecate_eof_active = myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
-	if (!deprecate_eof_active) {
-		myprot->generate_pkt_EOF(true,NULL,NULL,sid,0, setStatus); sid++;
-	}
-	if (binary) {
-		// binary protocol row: 0x00, a NULL bitmap of (1 + 7 + 2) / 8 = 1 byte,
-		// and the MYSQL_TYPE_LONGLONG value in 8 bytes, little endian
-		mysql_hdr myhdr;
-		myhdr.pkt_id=sid;
-		myhdr.pkt_length=1 + 1 + 8;
-		unsigned int size=myhdr.pkt_length+sizeof(mysql_hdr);
-		unsigned char *_ptr=(unsigned char *)l_alloc(size);
-		memcpy(_ptr, &myhdr, sizeof(mysql_hdr));
-		_ptr[sizeof(mysql_hdr)]=0x00;
-		_ptr[sizeof(mysql_hdr)+1]=0x00;
-		uint64_t value=last_insert_id;
-		for (unsigned int i=0; i<8; i++) {
-			_ptr[sizeof(mysql_hdr)+2+i]=(unsigned char)(value >> (8*i));
-		}
-		myds->PSarrayOUT->add((void *)_ptr,size);
-		sid++;
-	} else {
-		char *p[1] = { buf };
-		unsigned long l[1] = { strlen(buf) };
-		myprot->generate_pkt_row(true,NULL,NULL,sid,1,l,p); sid++;
-	}
-	myds->DSS=STATE_ROW;
-	if (deprecate_eof_active) {
-		myprot->generate_pkt_OK(true,NULL,NULL,sid,0,0,setStatus,0,NULL,true); sid++;
-	} else {
-		myprot->generate_pkt_EOF(true,NULL,NULL,sid,0, setStatus); sid++;
-	}
-	myds->DSS=STATE_SLEEP;
-}
-
-/**
- * @brief Handles a COM_STMT_EXECUTE of a statement that reads LAST_INSERT_ID() or
- *   @@IDENTITY, as handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_QUERY_qpo()
- *   does for the text protocol (#1421, #6807).
- * @details The value belongs to the session, not to whatever pooled backend connection
- *   the statement would run on, which another client session may have used last:
- *   - if the backend connection that ran the session's last write is still attached,
- *     the statement is routed to its hostgroup, to run there;
- *   - else, if the statement is one of the forms of 'SELECT LAST_INSERT_ID()' and
- *     'SELECT @@IDENTITY' that the text protocol answers, it is answered with the
- *     session's own value, in the binary protocol;
- *   - else it runs as any other statement.
- *   In all cases the result is not cached.
- * @param pkt The COM_STMT_EXECUTE packet. Freed when the statement is answered.
- * @return true if the statement was answered, false if it must run on a backend.
- */
-bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_EXECUTE_last_insert_id(PtrSize_t& pkt) {
-	const MySQL_STMT_Global_info *stmt_info = CurrentQuery.stmt_info;
-	const char *dig = stmt_info->digest_text;
-	if (dig == NULL || (strcasestr(dig,"LAST_INSERT_ID") == NULL && strcasestr(dig,"@@IDENTITY") == NULL)) {
-		return false;
-	}
-	// the value belongs to the session: the result is never cached
+	// This value is specific to the session, even when execution goes to MySQL.
 	qpo->cache_ttl = 0;
-	// we need to try to execute it where the last write was successful, unless the
-	// session is locked on another hostgroup
-	if (last_HG_affected_rows >= 0 &&
-		(locked_on_hostgroup < 0 || locked_on_hostgroup == last_HG_affected_rows)) {
-		MySQL_Backend *_mybe = find_backend(last_HG_affected_rows);
-		if (_mybe && _mybe->server_myds && _mybe->server_myds->myconn && _mybe->server_myds->myconn->mysql) {
-			current_hostgroup = last_HG_affected_rows;
-			return false; // execute it on backend!
-		}
-	}
-	// The exact forms have no parameters. A cursor (flags byte at offset 9) would
-	// be read with COM_STMT_FETCH from a backend connection.
-	if (stmt_info->num_params != 0 || pkt.size < 10 || ((const unsigned char *)pkt.ptr)[9] != 0) {
+	const auto* execute = static_cast<const unsigned char*>(pkt.ptr);
+	// A parameterless COM_STMT_EXECUTE is 14 bytes with no cursor and one iteration.
+	if (pkt.size != 14 || execute[9] != 0 || execute[10] != 1 ||
+		execute[11] != 0 || execute[12] != 0 || execute[13] != 0) {
 		return false;
 	}
-	const size_t name_len = last_insert_id_query_column_length(stmt_info->query, stmt_info->query_length);
-	if (name_len == 0) {
+	// Keep the backend chosen by the normal routing path whenever it is needed.
+	if (!mysql_thread___multiplexing || !autocommit || locked_on_hostgroup >= 0 ||
+		transaction_persistent_hostgroup >= 0 || NumActiveTransactions() != 0 ||
+		qpo->create_new_conn || qpo->multiplex == 0 || qpo->min_gtid ||
+		qpo->gtid_from_hostgroup >= 0 || qpo->max_lag_ms >= 0) {
 		return false;
 	}
-	generate_last_insert_id_resultset(stmt_info->query + 7, name_len, true);
+	const auto* backend = find_backend(current_hostgroup);
+	if (backend && backend->server_myds && backend->server_myds->myconn) {
+		auto* conn = backend->server_myds->myconn;
+		// In particular, keep the backend's native value during the auto-increment delay.
+		if (!conn->reusable || conn->MultiplexDisabled()) return false;
+	}
+
+	// Use the original prepare metadata for the binary result.
+	pthread_rwlock_rdlock(&stmt->rwlock_);
+	const MYSQL_FIELD* field = stmt->num_columns == 1 && stmt->fields ? stmt->fields[0] : nullptr;
+	if (stmt->num_params != 0 || !field || field->type != MYSQL_TYPE_LONGLONG) {
+		pthread_rwlock_unlock(&stmt->rwlock_);
+		return false;
+	}
+	auto* ds = client_myds;
+	auto& protocol = ds->myprot;
+	const bool deprecate_eof = ds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
+	constexpr uint16_t server_status = SERVER_STATUS_AUTOCOMMIT;
+	uint8_t sid = 1;
+	ds->DSS = STATE_QUERY_SENT_DS;
+	protocol.generate_pkt_column_count(true, nullptr, nullptr, sid++, 1);
+	protocol.generate_pkt_field(true, nullptr, nullptr, sid++, field->db, field->table,
+		field->org_table, field->name, field->org_name, field->charsetnr, field->length,
+		field->type, field->flags, field->decimals, false, 0, nullptr);
+	pthread_rwlock_unlock(&stmt->rwlock_);
+	ds->DSS = STATE_COLUMN_DEFINITION;
+	if (!deprecate_eof) protocol.generate_pkt_EOF(true, nullptr, nullptr, sid++, 0, server_status);
+
+	// Binary row: a zero header, a zero NULL bitmap, and a little-endian LONGLONG.
+	constexpr unsigned int payload_size = 2 + sizeof(uint64_t);
+	mysql_hdr row_header {};
+	row_header.pkt_id = sid++;
+	row_header.pkt_length = payload_size;
+	constexpr unsigned int row_size = sizeof(mysql_hdr) + payload_size;
+	auto* row = static_cast<unsigned char*>(l_alloc(row_size));
+	memcpy(row, &row_header, sizeof(row_header));
+	auto* payload = row + sizeof(mysql_hdr);
+	payload[0] = payload[1] = 0;
+	for (unsigned int i = 0; i < sizeof(uint64_t); ++i) {
+		payload[2 + i] = static_cast<unsigned char>(last_insert_id >> (8 * i));
+	}
+	ds->PSarrayOUT->add(row, row_size);
+	ds->DSS = STATE_ROW;
+	if (deprecate_eof) {
+		protocol.generate_pkt_OK(true, nullptr, nullptr, sid, 0, 0, server_status, 0, nullptr, true);
+	} else {
+		protocol.generate_pkt_EOF(true, nullptr, nullptr, sid, 0, server_status);
+	}
+	ds->DSS = STATE_SLEEP;
 	status = PROCESSING_STMT_EXECUTE;
-	LogQuery(NULL);
-	RequestEnd(NULL);
+	CurrentQuery.rows_sent = 1;
+	LogQuery(nullptr);
+	RequestEnd(nullptr);
+	SLDH->reset(client_stmt_id);
 	l_free(pkt.size, pkt.ptr);
 	return true;
 }
@@ -5575,6 +5477,9 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 #endif // PROXYSQL31
 		const unsigned char *execute_bytes = (const unsigned char *)pkt.ptr;
 		const unsigned char *effective_types = nullptr;
+		// Types for a first execution sent without types whose parameters are all NULL (#6779).
+		// Used for this execution only: they are not stored as the statement's types.
+		std::vector<unsigned char> null_types;
 		// Only locate the raw type block. NULL bits, lengths and parameter values
 		// are opaque to cache key construction. Retain types even on noncached
 		// executions, including LongData, for a later new_params_bound_flag=0.
@@ -5591,10 +5496,13 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				} else {
 					types.assign(execute_bytes + flag_offset + 1, execute_bytes + flag_offset + 1 + types_size);
 				}
-			} else if (types.size() != types_size) {
+			} else if (types.size() != types_size
+				&& !MySQL_Protocol::stmt_execute_all_null_types(execute_bytes, pkt.size, stmt_info->num_params, null_types)) {
+				// No types sent and none known: the values cannot be decoded. MySQL 8.4 refuses
+				// this too ("Incorrect arguments to mysqld_stmt_execute").
 				valid_types = false;
 			}
-			if (valid_types) effective_types = types.data();
+			if (valid_types) effective_types = null_types.empty() ? types.data() : null_types.data();
 		}
 		if (!valid_types) {
 			reject_execute("Missing COM_STMT_EXECUTE parameter types");
@@ -5631,11 +5539,6 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			SLDH->reset(client_stmt_id);
 			return;
 		}
-		// before the hostgroup lock check, which applies to the hostgroup chosen here (#6807)
-		if (handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_EXECUTE_last_insert_id(pkt)) {
-			SLDH->reset(client_stmt_id);
-			return;
-		}
 		if (mysql_thread___set_query_lock_on_hostgroup == 1) { // algorithm introduced in 2.0.6
 			if (locked_on_hostgroup < 0) {
 				if (lock_hostgroup) {
@@ -5666,6 +5569,7 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				}
 			}
 		}
+		if (try_execute_local_last_insert_id(pkt, client_stmt_id)) return;
 #ifdef PROXYSQL31
 		// Initial prototype: ordinary executions only; no cursor, LongData,
 		// transaction, locked session or causal-read requirement. Keep the
@@ -6718,10 +6622,6 @@ __get_pkts_from_client:
 							return handler_ret;
 						}
 						c=*((unsigned char *)pkt.ptr+sizeof(mysql_hdr));
-						// a new command: no new connection asked for it yet, and its digest
-						// is not classified yet (#6807)
-						registers_fresh_conn_tried = false;
-						current_registers_valid = false;
 
 #ifdef PROXYSQL31
 						// Query attributes (#6762). A mirror session got its copy from the session
@@ -8010,24 +7910,6 @@ handler_again:
 					break;
 				}
 #endif // PROXYSQL31
-				// The query reads a value that the server keeps per connection (LAST_INSERT_ID(),
-				// FOUND_ROWS(), ROW_COUNT()), and this pooled connection holds the value another
-				// client session left on it (#6807). If no session state binds the connection,
-				// give it back and ask for a new one, once, before it is synchronized with the
-				// session. A new connection has the values of a new MySQL session.
-				if ((status == PROCESSING_QUERY || status == PROCESSING_STMT_EXECUTE)
-					&& registers_fresh_conn_tried == false
-					&& myconn->async_state_machine == ASYNC_IDLE
-					&& connection_has_foreign_registers(myconn)
-					&& myconn->reusable == true && myconn->IsActiveTransaction() == false
-					&& myconn->MultiplexDisabled() == false) {
-					// Not qpo->create_new_conn: that also drops the GTID causal-read constraint
-					// of the query. get_connection() reads this flag instead.
-					registers_fresh_conn_tried = true;
-					myds->DSS = STATE_NOT_INITIALIZED;
-					myds->return_MySQL_Connection_To_Pool();
-					goto handler_again;
-				}
 				if (default_hostgroup>=0) {
 					if (handler_again___verify_backend_user_schema()) {
 						goto handler_again;
@@ -8212,17 +8094,6 @@ handler_again:
 									myconn->auto_increment_delay_token = mysql_thread___auto_increment_delay_multiplex + 1;
 									__sync_fetch_and_add(&MyHGM->status.auto_increment_delay_multiplex, 1);
 								}
-							}
-						}
-						// SELECT LAST_INSERT_ID(expr) sets LAST_INSERT_ID() without an OK packet
-						// that reports it: the following reads of the session go to this
-						// connection, as after an INSERT (#6807)
-						if (status != PROCESSING_STMT_PREPARE && current_statement_registers().sets_last_insert_id) {
-							last_HG_affected_rows = current_hostgroup;
-							if (mysql_thread___auto_increment_delay_multiplex &&
-								myconn->auto_increment_delay_token <= mysql_thread___auto_increment_delay_multiplex) {
-								myconn->auto_increment_delay_token = mysql_thread___auto_increment_delay_multiplex + 1;
-								__sync_fetch_and_add(&MyHGM->status.auto_increment_delay_multiplex, 1);
 							}
 						}
 					}
@@ -10610,15 +10481,63 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 			// we try to determine if it is a simple "SELECT LAST_INSERT_ID()" or "SELECT @@IDENTITY" and we return mysql->last_insert_id
 
 			//handle 2564
-			const size_t name_len = (pkt->size > 5 && *((char *)(pkt->ptr)+4)==(char)0x03) ?
-				last_insert_id_query_column_length((char *)pkt->ptr+5, pkt->size-5) : 0;
-			if (name_len) {
+			if (
+				(pkt->size==SELECT_LAST_INSERT_ID_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_LAST_INSERT_ID,(char *)pkt->ptr+5,pkt->size-5)==0)
+				||
+				(pkt->size==SELECT_LAST_INSERT_ID_FROM_DUAL_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_LAST_INSERT_ID_FROM_DUAL,(char *)pkt->ptr+5,pkt->size-5)==0)
+				||
+				(pkt->size==SELECT_LAST_INSERT_ID_LIMIT1_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_LAST_INSERT_ID_LIMIT1,(char *)pkt->ptr+5,pkt->size-5)==0)
+                ||
+                (pkt->size==SELECT_VARIABLE_IDENTITY_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_VARIABLE_IDENTITY,(char *)pkt->ptr+5,pkt->size-5)==0)
+                ||
+                (pkt->size==SELECT_VARIABLE_IDENTITY_LIMIT1_LEN+5 && *((char *)(pkt->ptr)+4)==(char)0x03 && strncasecmp((char *)SELECT_VARIABLE_IDENTITY_LIMIT1,(char *)pkt->ptr+5,pkt->size-5)==0)
+			) {
 #ifdef PROXYSQL31
 				if (reject_query_attributes_for_local_query(pkt)) return true;
 #endif
-				generate_last_insert_id_resultset((char *)pkt->ptr+5+7, name_len, false);
+				char buf[32];
+				snprintf(buf, sizeof(buf), "%llu", last_insert_id);
+				char buf2[32];
+                int l0=0;
+                if (strcasestr(dig,"LAST_INSERT_ID")){
+    				l0=strlen("LAST_INSERT_ID()");
+                    memcpy(buf2,(char *)pkt->ptr+5+SELECT_LAST_INSERT_ID_LEN-l0,l0);
+                }else if(strcasestr(dig,"@@IDENTITY")){
+                    l0=strlen("@@IDENTITY");
+                    memcpy(buf2,(char *)pkt->ptr+5+SELECT_VARIABLE_IDENTITY_LEN-l0,l0);
+                }
+				buf2[l0]=0;
+				unsigned int nTrx=NumActiveTransactions();
+				uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
+				if (autocommit) setStatus |= SERVER_STATUS_AUTOCOMMIT;
+				MySQL_Data_Stream *myds=client_myds;
+				MySQL_Protocol *myprot=&client_myds->myprot;
+				myds->DSS=STATE_QUERY_SENT_DS;
+				int sid=1;
+				myprot->generate_pkt_column_count(true,NULL,NULL,sid,1); sid++;
+				myprot->generate_pkt_field(true,NULL,NULL,sid,(char *)"",(char *)"",(char *)"",buf2,(char *)"",63,31,MYSQL_TYPE_LONGLONG,161,0,false,0,NULL); sid++;
+				myds->DSS=STATE_COLUMN_DEFINITION;
+
+				bool deprecate_eof_active = myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
+				if (!deprecate_eof_active) {
+					myprot->generate_pkt_EOF(true,NULL,NULL,sid,0, setStatus); sid++;
+				}
+				char **p=(char **)malloc(sizeof(char*)*1);
+				unsigned long *l=(unsigned long *)malloc(sizeof(unsigned long *)*1);
+				l[0]=strlen(buf);
+				p[0]=buf;
+				myprot->generate_pkt_row(true,NULL,NULL,sid,1,l,p); sid++;
+				myds->DSS=STATE_ROW;
+				if (deprecate_eof_active) {
+					myprot->generate_pkt_OK(true,NULL,NULL,sid,0,0,setStatus,0,NULL,true); sid++;
+				} else {
+					myprot->generate_pkt_EOF(true,NULL,NULL,sid,0, setStatus); sid++;
+				}
+				myds->DSS=STATE_SLEEP;
 				RequestEnd(NULL);
 				l_free(pkt->size,pkt->ptr);
+				free(p);
+				free(l);
 				return true;
 			}
 
@@ -11095,8 +11014,7 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
         // as an unconstrained established-connection checkout.
         if (acquire_mode == Pool_Acquire_Mode::EstablishedOnly &&
             (backend_auth_type != MySQLBackendAuthType::PASSWORD || force_fresh_iam_connection ||
-             session_fast_forward || qpo->create_new_conn || query_attrs_fresh_conn_tried ||
-             registers_fresh_conn_tried || qpo->min_gtid ||
+             session_fast_forward || qpo->create_new_conn || query_attrs_fresh_conn_tried || qpo->min_gtid ||
              qpo->gtid_from_hostgroup >= 0 || qpo->max_lag_ms >= 0)) {
             established_checkout_unavailable = true;
             return;
@@ -11105,16 +11023,13 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 
 #ifdef PROXYSQL31
 		// Query attributes (#6762): the pooled connection given to this query had not negotiated
-		// CLIENT_QUERY_ATTRIBUTES, so a new one is wanted.
+		// CLIENT_QUERY_ATTRIBUTES, so a new one is wanted. Unlike a 'create_new_conn' rule, the
+		// routing constraints of the query (min_gtid, gtid_from_hostgroup, max_lag_ms) still
+		// select the server it is opened on.
 		const bool fresh_conn_for_query_attrs = query_attrs_fresh_conn_tried;
 #else
 		constexpr bool fresh_conn_for_query_attrs = false;
 #endif // PROXYSQL31
-		// A new connection is wanted (query attributes, or the pooled connection held the
-		// LAST_INSERT_ID(), FOUND_ROWS() or ROW_COUNT() of another session, #6807). Unlike a
-		// 'create_new_conn' rule, the routing constraints of the query (min_gtid,
-		// gtid_from_hostgroup, max_lag_ms) still select the server it is opened on.
-		const bool fresh_conn_requested = fresh_conn_for_query_attrs || registers_fresh_conn_tried;
 
 		MySQL_Connection *mc=NULL;
 		MySQL_Backend * _gtid_from_backend = NULL;
@@ -11212,7 +11127,7 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				}
 			}
 
-			if (fresh_conn_requested) {
+			if (fresh_conn_for_query_attrs) {
 				// no connection from the thread's cache: the constraints computed above are
 				// applied by the hostgroup manager, which opens the new connection
 			} else if (gtid_uuid != NULL) {
@@ -11260,14 +11175,14 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				// IAM checkouts may require asynchronous token acquisition or a fresh
 				// connection, so retain their separate waiter FIFO classification.
 				last_pool_ff = (session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
-					fresh_conn_requested ||
+					fresh_conn_for_query_attrs ||
 					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
 				last_pool_gtid = true;
 				last_pool_max_lag_ms = -1;
 #endif // PROXYSQL31
 				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
 					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
-						fresh_conn_requested),
+						fresh_conn_for_query_attrs),
 					uuid, trxid, -1, backend_auth_type
 #ifdef PROXYSQL31
                     , acquire_mode
@@ -11276,14 +11191,14 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 			} else {
 #ifdef PROXYSQL31
 				last_pool_ff = (session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
-					fresh_conn_requested ||
+					fresh_conn_for_query_attrs ||
 					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
 				last_pool_gtid = false;
 				last_pool_max_lag_ms = gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms;
 #endif // PROXYSQL31
 				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
 					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
-						fresh_conn_requested),
+						fresh_conn_for_query_attrs),
 					NULL, 0, gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms, backend_auth_type
 #ifdef PROXYSQL31
                     , acquire_mode
@@ -11806,17 +11721,6 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 	if (qdt && myds && myds->myconn && !committing_tracked_set) {
 		myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe);
 	}
-	// the per-connection values (LAST_INSERT_ID(), FOUND_ROWS(), ROW_COUNT()) this
-	// statement set on the backend connection are now this session's (#6807)
-	// When the session already owns all three values on the connection, no statement can
-	// change that: skip the classification (#6807).
-	if (myds && myds->myconn && (status == PROCESSING_QUERY || status == PROCESSING_STMT_EXECUTE) &&
-		myds->myconn->owns_all_registers(register_owner_id) == false) {
-		const bool failed = myerrno != 0 || (myds->myconn->mysql && mysql_errno(myds->myconn->mysql) != 0);
-		myds->myconn->update_register_owners(current_statement_registers(), register_owner_id, failed);
-	}
-	registers_fresh_conn_tried = false;
-	current_registers_valid = false;
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;
 	current_query_user_variable_context_change = false;

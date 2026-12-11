@@ -7,7 +7,6 @@
 #ifndef PROXYSQL_MYSQL_SESSION_H
 #define PROXYSQL_MYSQL_SESSION_H
 
-#include "MySQL_Connection_Registers.h"
 #include <chrono>
 #include <functional>
 #include <string>
@@ -416,10 +415,7 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_SEND_LONG_DATA(PtrSize_t&);
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_PREPARE(PtrSize_t& pkt);
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_EXECUTE(PtrSize_t& pkt);
-	bool handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_EXECUTE_last_insert_id(PtrSize_t& pkt);
-	void generate_last_insert_id_resultset(const char* name, size_t name_len, bool binary);
-	bool connection_has_foreign_registers(const MySQL_Connection *myconn);
-	const mysql_statement_registers& current_statement_registers();
+	bool try_execute_local_last_insert_id(PtrSize_t& pkt, uint32_t client_stmt_id);
 
 	// these functions have code that used to be inline, and split into functions for readibility
 	int handler_ProcessingQueryError_CheckBackendConnectionStatus(MySQL_Data_Stream *myds);
@@ -550,23 +546,6 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	 */
 	bool query_attributes_for_backend(const char* query_ptr, const char** attrs, size_t* len) const;
 #endif // PROXYSQL31
-	/**
-	 * @brief A new backend connection was requested for the statement in flight because the pooled
-	 *   one held the LAST_INSERT_ID(), FOUND_ROWS() or ROW_COUNT() of another client session (#6807).
-	 *   Limits that to one attempt per statement. Reset by RequestEnd().
-	 */
-	bool registers_fresh_conn_tried { false };
-	/**
-	 * @brief Identifies this session as the owner of the per-connection values its statements
-	 *   set on backend connections (#6807). Unique, from a 64-bit counter; never 0.
-	 */
-	uint64_t register_owner_id { 0 };
-	/**
-	 * @brief mysql_digest_registers() of the statement in flight, valid if current_registers_valid.
-	 *   Reset when a command starts and by RequestEnd().
-	 */
-	mysql_statement_registers current_registers {};
-	bool current_registers_valid { false };
 
 #if 0
 	// uint64_t

@@ -7,7 +7,7 @@
 int main() {
 	plan(8);
 
-	const std::string tail = "T D=1 C Z(I)";   // 12 characters, as pgsql-native_extq_batch-t checks
+	const std::string tail = "T D=1 C Z(I)";   // 12 characters, as pgsql-native_extq-t (extq batch) checks
 
 	// A reply shorter than the suffix: what a broken proxy could send.
 	bool threw = false;

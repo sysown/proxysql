@@ -29,8 +29,9 @@
  * text assertions are a secondary check; the ASAN fan-out is the primary
  * detector.
  *
- * Global variables changed by the test are restored on every exit path, and the
- * log files it created are removed.
+ * The log files the test created are removed on every exit path. The global
+ * variables it changes are not put back: the harness reloads the configuration
+ * before every test.
  */
 
 #include <dirent.h>
@@ -56,112 +57,39 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 using nlohmann::json;
 using std::string;
 
 CommandLine cl;
 
-static PGconn* open_conn(const char* host, int port, const char* user, const char* password,
-                         const char* label) {
-	string conninfo = string("host=") + host + " port=" + std::to_string(port)
-		+ " user=" + user + " password=" + password + " sslmode=disable";
-	PGconn* c = PQconnectdb(conninfo.c_str());
-	if (PQstatus(c) != CONNECTION_OK) {
-		diag("Connection to %s (%s:%d user=%s) failed: %s", label, host, port, user, PQerrorMessage(c));
-		PQfinish(c);
-		return nullptr;
-	}
-	return c;
-}
-
-static PGconn* open_admin() {
-	return open_conn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password,
-	                 "ProxySQL admin (PgSQL protocol)");
-}
-
-static PGconn* open_proxy() {
-	return open_conn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, "ProxySQL");
-}
-
-static PGconn* open_direct_superuser() {
-	return open_conn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
-	                 cl.pgsql_server_password, "PG-direct (superuser)");
-}
-
-static bool exec_command(PGconn* conn, const string& query) {
-	PGresult* r = PQexec(conn, query.c_str());
-	ExecStatusType st = PQresultStatus(r);
-	bool ok_status = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!ok_status) {
-		diag("Query '%s' failed: %s", query.c_str(), PQresultErrorMessage(r));
-	}
-	PQclear(r);
-	return ok_status;
-}
-
-static string sql_quote(const string& value) {
-	string out = "'";
-	for (char c : value) {
-		if (c == '\'') out += '\'';
-		out += c;
-	}
-	return out + "'";
-}
-
 // --------------------------------------------------------------------------
 // Global variable handling
 // --------------------------------------------------------------------------
-
-static const char* const MANAGED_VARIABLES[] = {
-	"pgsql-preserve_client_on_broken_backend_in_tx",
-	"pgsql-eventslog_filename",
-	"pgsql-eventslog_format",
-	"pgsql-eventslog_default_log",
-	"pgsql-eventslog_flush_timeout",
-};
-
-static bool read_variables(std::map<string, string>& values) {
-	PGconn* admin = open_admin();
-	if (!admin) return false;
-	bool all_found = true;
-	for (const char* name : MANAGED_VARIABLES) {
-		string q = string("SELECT variable_value FROM global_variables WHERE variable_name=") + sql_quote(name);
-		PGresult* r = PQexec(admin, q.c_str());
-		if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) {
-			values[name] = PQgetvalue(r, 0, 0);
-		} else {
-			diag("Unable to read global variable %s: %s", name, PQresultErrorMessage(r));
-			all_found = false;
-		}
-		PQclear(r);
-	}
-	PQfinish(admin);
-	return all_found;
-}
 
 // Writes the supplied variables and loads them to runtime. PgSQL worker threads
 // refresh their copies when they next wake from poll(), so a burst of short
 // client connections is opened afterwards to wake every worker before the test
 // relies on the new values (same approach as pgsql-tx_poisoned_recovery-t).
 static bool apply_variables(const std::map<string, string>& values) {
-	PGconn* admin = open_admin();
+	PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)");
 	if (!admin) return false;
 	bool ok_all = true;
 	for (const auto& kv : values) {
-		string q = "UPDATE global_variables SET variable_value=" + sql_quote(kv.second)
-			+ " WHERE variable_name=" + sql_quote(kv.first);
-		ok_all = exec_command(admin, q) && ok_all;
+		string q = "UPDATE global_variables SET variable_value=" + sql_literal(kv.second)
+			+ " WHERE variable_name=" + sql_literal(kv.first);
+		ok_all = pg_exec_ok(admin.get(), q) && ok_all;
 	}
-	ok_all = exec_command(admin, "LOAD PGSQL VARIABLES TO RUNTIME") && ok_all;
-	PQfinish(admin);
+	ok_all = pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME") && ok_all;
+	admin.reset();
 
 	for (int i = 0; i < 8; ++i) {
-		PGconn* warm = open_proxy();
+		PGConnPtr warm = pg_connect_checked(pg_client_opts(cl).sslmode("disable"), "ProxySQL");
 		if (warm) {
-			PGresult* ping = PQexec(warm, "SELECT 1");
+			PGresult* ping = PQexec(warm.get(), "SELECT 1");
 			PQclear(ping);
-			PQfinish(warm);
+			warm.reset();
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
 	}
@@ -169,10 +97,9 @@ static bool apply_variables(const std::map<string, string>& values) {
 }
 
 static bool flush_logs() {
-	PGconn* admin = open_admin();
+	PGConnPtr admin = pg_connect_checked(pg_admin_opts(cl).sslmode("disable"), "ProxySQL admin (PgSQL protocol)");
 	if (!admin) return false;
-	bool ok_flush = exec_command(admin, "PROXYSQL FLUSH LOGS");
-	PQfinish(admin);
+	bool ok_flush = pg_exec_ok(admin.get(), "PROXYSQL FLUSH LOGS");
 	return ok_flush;
 }
 
@@ -196,28 +123,25 @@ static std::vector<string> list_log_files(const string& datadir, const string& b
 	return files;
 }
 
-struct RestoreState {
-	std::map<string, string> original;
+// Removes the events log files of this run on every exit path.
+struct LogFilesCleanup {
 	string datadir;
 	string base_filename;
 
-	RestoreState() = default;
-	RestoreState(const RestoreState&) = delete;
-	RestoreState& operator=(const RestoreState&) = delete;
+	LogFilesCleanup() = default;
+	LogFilesCleanup(const LogFilesCleanup&) = delete;
+	LogFilesCleanup& operator=(const LogFilesCleanup&) = delete;
 
 	// Best-effort cleanup: nothing may escape a destructor.
-	~RestoreState() noexcept {
+	~LogFilesCleanup() noexcept {
 		try {
-			if (!original.empty() && !apply_variables(original)) {
-				diag("WARNING: failed to restore the original PgSQL global variables");
-			}
 			if (!datadir.empty() && !base_filename.empty()) {
 				for (const string& path : list_log_files(datadir, base_filename)) {
 					unlink(path.c_str());
 				}
 			}
 		} catch (...) {
-			diag("WARNING: exception while restoring the test environment");
+			diag("WARNING: exception while removing the events log files");
 		}
 	}
 };
@@ -227,14 +151,14 @@ struct RestoreState {
 // --------------------------------------------------------------------------
 
 static int poll_for_marked_backend_pid(const string& marker, int timeout_ms) {
-	PGconn* direct = open_direct_superuser();
+	PGConnPtr direct = pg_connect_checked(pg_server_opts(cl).sslmode("disable"), "PG-direct (superuser)");
 	if (!direct) return -1;
 	const char* find =
 		"SELECT pid FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%' || $1 || '%'";
 	const char* params[1] = { marker.c_str() };
 	int pid = -1;
 	for (int elapsed = 0; elapsed < timeout_ms && pid <= 0; elapsed += 100) {
-		PGresult* r = PQexecParams(direct, find, 1, nullptr, params, nullptr, nullptr, 0);
+		PGresult* r = PQexecParams(direct.get(), find, 1, nullptr, params, nullptr, nullptr, 0);
 		if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) >= 1) {
 			pid = atoi(PQgetvalue(r, 0, 0));
 		}
@@ -243,17 +167,15 @@ static int poll_for_marked_backend_pid(const string& marker, int timeout_ms) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
 	}
-	PQfinish(direct);
 	return pid;
 }
 
 static bool terminate_backend(int pid) {
-	PGconn* direct = open_direct_superuser();
+	PGConnPtr direct = pg_connect_checked(pg_server_opts(cl).sslmode("disable"), "PG-direct (superuser)");
 	if (!direct) return false;
-	PGresult* r = PQexec(direct, ("SELECT pg_terminate_backend(" + std::to_string(pid) + ")").c_str());
+	PGresult* r = PQexec(direct.get(), ("SELECT pg_terminate_backend(" + std::to_string(pid) + ")").c_str());
 	bool ok_kill = PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1 && PQgetvalue(r, 0, 0)[0] == 't';
 	PQclear(r);
-	PQfinish(direct);
 	return ok_kill;
 }
 
@@ -319,37 +241,35 @@ static void run_recovery_case(RecoveryCase& rc, const string& nonce) {
 	rc.query = string("/* reg_test_6084 ") + rc.label + " " + nonce + " */ " + rc.verb;
 	rc.recovered = false;
 
-	PGconn* cli = open_proxy();
+	PGConnPtr cli = pg_connect_checked(pg_client_opts(cl).sslmode("disable"), "ProxySQL");
 	if (!cli) {
 		ok(0, "%s: connect to ProxySQL", rc.label);
 		ok(0, "%s: skipped, no connection", rc.label);
 		return;
 	}
-	rc.thread_id = proxysql_session_id(cli);
+	rc.thread_id = proxysql_session_id(cli.get());
 	diag("%s: ProxySQL session id %lld", rc.label, rc.thread_id);
 
-	bool poisoned = exec_command(cli, "BEGIN")
-		&& poison_transaction(cli, string("reg_test_6084_") + rc.label + "_" + nonce);
+	bool poisoned = pg_exec_ok(cli.get(), "BEGIN")
+		&& poison_transaction(cli.get(), string("reg_test_6084_") + rc.label + "_" + nonce);
 	ok(poisoned, "%s: backend termination inside BEGIN poisons the transaction (25P02)", rc.label);
 	if (!poisoned) {
 		ok(0, "%s: skipped, transaction was not poisoned", rc.label);
-		PQfinish(cli);
 		return;
 	}
 
-	PGresult* r = PQexec(cli, rc.query.c_str());
+	PGresult* r = PQexec(cli.get(), rc.query.c_str());
 	const char* tag = PQcmdStatus(r);
 	const bool tx_recovered = PQresultStatus(r) == PGRES_COMMAND_OK && tag && strcmp(tag, "ROLLBACK") == 0
-		&& PQtransactionStatus(cli) == PQTRANS_IDLE && PQstatus(cli) == CONNECTION_OK;
-	const int txn_status = (int)PQtransactionStatus(cli);
+		&& PQtransactionStatus(cli.get()) == PQTRANS_IDLE && PQstatus(cli.get()) == CONNECTION_OK;
+	const int txn_status = (int)PQtransactionStatus(cli.get());
 	// The session must remain usable after the logged recovery.
-	const bool usable = tx_recovered && exec_command(cli, "SELECT 1");
+	const bool usable = tx_recovered && pg_exec_ok(cli.get(), "SELECT 1");
 	rc.recovered = tx_recovered && usable;
 	ok(rc.recovered, "%s: '%s' recovers the session and it stays usable (status=%s tag=%s txn=%d usable=%d)",
 	   rc.label, rc.query.c_str(), PQresStatus(PQresultStatus(r)), tag ? tag : "(null)",
 	   txn_status, usable);
 	PQclear(r);
-	PQfinish(cli);
 }
 
 static std::vector<json> read_events(const std::vector<string>& files) {
@@ -415,17 +335,13 @@ int main() {
 	const string nonce = std::to_string((long)time(nullptr)) + "_" + std::to_string(getpid())
 		+ "_" + std::to_string(rd());
 
-	RestoreState restore;
-	if (!read_variables(restore.original)) {
-		restore.original.clear();
-		return EXIT_FAILURE;
-	}
-	restore.datadir = datadir;
-	restore.base_filename = "reg_test_6084_events_" + nonce + ".log";
+	LogFilesCleanup logs;
+	logs.datadir = datadir;
+	logs.base_filename = "reg_test_6084_events_" + nonce + ".log";
 
 	const std::map<string, string> test_values {
 		{ "pgsql-preserve_client_on_broken_backend_in_tx", "true" },
-		{ "pgsql-eventslog_filename", restore.base_filename },
+		{ "pgsql-eventslog_filename", logs.base_filename },
 		{ "pgsql-eventslog_format", "2" },
 		{ "pgsql-eventslog_default_log", "1" },
 		{ "pgsql-eventslog_flush_timeout", "0" },
@@ -441,8 +357,8 @@ int main() {
 
 	std::vector<json> events;
 	if (flush_logs()) {
-		std::vector<string> files = list_log_files(restore.datadir, restore.base_filename);
-		diag("Found %zu events log file(s) for base name %s", files.size(), restore.base_filename.c_str());
+		std::vector<string> files = list_log_files(logs.datadir, logs.base_filename);
+		diag("Found %zu events log file(s) for base name %s", files.size(), logs.base_filename.c_str());
 		events = read_events(files);
 		diag("Read %zu JSON events", events.size());
 	}
