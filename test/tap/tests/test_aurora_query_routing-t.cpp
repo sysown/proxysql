@@ -210,20 +210,24 @@ void check_lag_expiry(MYSQL* admin, MYSQL* proxy, MYSQL* sqlite, AuroraVariableR
 		BAIL_OUT("Could not establish routing and monitor state for lag expiry tests");
 	}
 
-	// The SQLite simulator normally refreshes reader timestamps on every check.
-	// Freeze only this reader's timestamp while leaving the other rows available.
-	const bool frozen = exec_query(sqlite,
-		"UPDATE REPLICA_HOST_STATUS SET LAST_UPDATE_TIMESTAMP=datetime('now','-30 seconds','localtime') "
-		"WHERE DOMAIN_NAME='.aws-test.com' AND SERVER_ID='host.1.12'") &&
-		exec_query(sqlite,
-			"CREATE TRIGGER freeze_reader_timestamp BEFORE UPDATE OF LAST_UPDATE_TIMESTAMP "
-			"ON REPLICA_HOST_STATUS WHEN OLD.DOMAIN_NAME='.aws-test.com' AND OLD.SERVER_ID='host.1.12' "
-			"BEGIN SELECT RAISE(IGNORE); END");
+	// Override the timestamp in the same statement that refreshes it. A separate UPDATE
+	// before installing the trigger lets a monitor poll overwrite the backdated value.
+	std::string frozen_timestamp;
+	if (!scalar_query(sqlite, "SELECT datetime('now','-30 seconds','localtime')", frozen_timestamp)) {
+		BAIL_OUT("Could not establish the frozen Aurora timestamp");
+	}
+	const std::string freeze_trigger =
+		"CREATE TRIGGER freeze_reader_timestamp AFTER UPDATE OF LAST_UPDATE_TIMESTAMP "
+		"ON REPLICA_HOST_STATUS WHEN NEW.DOMAIN_NAME='.aws-test.com' AND NEW.SERVER_ID='host.1.12' "
+		"AND NEW.LAST_UPDATE_TIMESTAMP <> '" + frozen_timestamp + "' "
+		"BEGIN UPDATE REPLICA_HOST_STATUS SET LAST_UPDATE_TIMESTAMP='" + frozen_timestamp + "' "
+		"WHERE DOMAIN_NAME=NEW.DOMAIN_NAME AND SERVER_ID=NEW.SERVER_ID; END";
+	const bool frozen = exec_query(sqlite, freeze_trigger.c_str());
 	// Wait past the expiry window while the monitor continues returning the same low-lag row.
 	const bool frozen_polls = frozen && wait_for_cond(admin,
 		"SELECT EXISTS(SELECT 1 FROM " + reader_log + " AND time_start_us >= " + last_check +
 			" + 4000000 AND replica_lag_in_milliseconds=0 AND error IS NULL "
-			"AND last_update_timestamp < datetime('now','-20 seconds','localtime'))", 10) == EXIT_SUCCESS;
+			"AND last_update_timestamp='" + frozen_timestamp + "')", 10) == EXIT_SUCCESS;
 	ok(frozen_polls, "Successful checks continue to report the frozen zero-lag row");
 	ok(frozen_polls && routes_to(admin, proxy, kWriter),
 		"A frozen zero-lag row expires for capped routing even when polls succeed");
