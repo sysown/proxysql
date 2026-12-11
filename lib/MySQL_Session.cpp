@@ -4755,7 +4755,10 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 						 || pt_errno == ER_HOST_NOT_PRIVILEGED);          /* 1130 */
 					if (credential_failure) {
 						GloMyPTAuthCache->record_failure(pt_user, pt_ip,
-							mysql_thread___passthrough_auth_failure_map_cap);
+							mysql_thread___passthrough_auth_failure_map_cap,
+							{ mysql_thread___passthrough_auth_max_failures_per_user,
+							  mysql_thread___passthrough_auth_max_failures_per_ip,
+							  static_cast<uint32_t>(mysql_thread___passthrough_auth_failure_window_s) });
 						GloMyPTAuthCache->bump_probes_failed_credentials();
 						passthrough_connect_fail_reason =
 							"backend rejected probe (credentials)";

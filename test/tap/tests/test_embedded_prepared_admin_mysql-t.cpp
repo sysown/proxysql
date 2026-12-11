@@ -74,6 +74,23 @@ static void check_legacy_transaction(MYSQL* legacy, MYSQL* admin, MYSQL* stats) 
  mysql_stmt_close(admin_read);
 }
 
+static void check_lockout_stats_refresh(MYSQL* admin) {
+ const std::string table = "stats_mysql_passthrough_auth_lockouts";
+ const std::string subject = "prepared_lockout_refresh_" + std::to_string(getpid());
+ const std::string filter = " WHERE subject='" + subject + "'";
+ for (const std::string qualifier : {"stats.", ""}) {
+  const std::string sql = "SELECT subject FROM " + qualifier + table + filter;
+  MYSQL_STMT* stmt = prepare(admin, sql);
+  // Seed the materialized table without adding anything to the runtime failure map.
+  const bool seeded = query(admin, "INSERT INTO stats." + table +
+      " (scope,subject,failure_count,remaining_us) VALUES ('USER','" + subject + "',1,1000000)");
+  ok(seeded && stmt && !mysql_stmt_execute(stmt) && !mysql_stmt_store_result(stmt) &&
+      mysql_stmt_num_rows(stmt) == 0, "prepared Admin read refreshes %s%s", qualifier.c_str(), table.c_str());
+  if (stmt) mysql_stmt_close(stmt);
+  query(admin, "DELETE FROM stats." + table + filter);
+ }
+}
+
 static void check_statement_limit(MYSQL* c) {
  std::vector<MYSQL_STMT*> handles;
  for (int i=0; i<128; ++i) {
@@ -282,6 +299,7 @@ int main(int argc, char** argv) {
  if (pragma) mysql_stmt_close(pragma);
  if (denied) mysql_stmt_close(denied);
  mysql_stmt_close(stats);
+ check_lockout_stats_refresh(a);
  check_schema_change(a);
  check_statement_limit(a);
  } catch (const std::exception& e) {
