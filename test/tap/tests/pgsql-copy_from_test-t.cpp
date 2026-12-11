@@ -19,39 +19,10 @@
 #include "noise_utils.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-    
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
     auto fnResultType = [](const char* query) -> int {
@@ -804,7 +775,7 @@ void testSTDIN_PERMANENT_FAST_FORWARD(PGconn* admin_conn, PGconn* conn, std::fst
         return;
     }
 
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
 
     if (!executeQueries(backend_conn.get(), {"COPY copy_in_test(column1,column2,column3,column4,column5) FROM STDIN (FORMAT TEXT)"})) {
         return;
@@ -976,30 +947,6 @@ std::vector<std::pair<std::string, void (*)(PGconn*, PGconn*, std::fstream& f_pr
  */
 static const int TLS_BACKEND_TESTS = 11;
 
-struct TlsSrvRow { std::string hostname, port, max_connections, comment; };
-
-// Admin takes no bound parameters, so quote by doubling. A hostname or comment
-// holding an apostrophe would otherwise build a broken INSERT and leave
-// hostgroup 0 empty after the DELETE.
-static std::string tlsQuote(const std::string& v) {
-    std::string out("'");
-    for (char c : v) {
-        if (c == '\'') out += '\'';
-        out += c;
-    }
-    out += '\'';
-    return out;
-}
-
-static std::string tlsQueryOneValue(PGconn* c, const std::string& q) {
-    PGresult* res = PQexec(c, q.c_str());
-    std::string out;
-    if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
-        out = PQgetvalue(res, 0, 0);
-    PQclear(res);
-    return out;
-}
-
 // Gives up after timeout_s. The defect under test strands the query, so a plain
 // PQexec would block until the harness kills the whole test.
 static std::string tlsQueryWithin(PGconn* c, const std::string& q, int timeout_s) {
@@ -1032,44 +979,26 @@ static std::string tlsQueryWithin(PGconn* c, const std::string& q, int timeout_s
     return out;
 }
 
-static std::vector<TlsSrvRow> tlsReadServers(PGconn* admin) {
-    std::vector<TlsSrvRow> rows;
-    PGresult* res = PQexec(admin,
-        "SELECT hostname, port, max_connections, COALESCE(comment,'') FROM pgsql_servers WHERE hostgroup_id=0");
-    if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-        for (int i = 0; i < PQntuples(res); i++)
-            rows.push_back(TlsSrvRow { PQgetvalue(res,i,0), PQgetvalue(res,i,1),
-                                       PQgetvalue(res,i,2), PQgetvalue(res,i,3) });
-    }
-    PQclear(res);
-    return rows;
+// Sets use_ssl on the servers of hostgroup 0 and drains its pool, so the next query
+// opens a fresh connection under the use_ssl setting we want. Updating the row
+// without draining does not: the pooled connection survives and every assertion
+// below would run over plaintext. kept_in_use: connections held for their whole life
+// by sessions the caller keeps open (see pg_pool_drain()).
+static bool tlsSetBackendSsl(PGconn* admin, int use_ssl, int kept_in_use = 0) {
+    return executeQueries(admin, { "UPDATE pgsql_servers SET use_ssl=" + std::to_string(use_ssl) + " WHERE hostgroup_id=0",
+            "LOAD PGSQL SERVERS TO RUNTIME" })
+        && pg_pool_drain(admin, 0, 30000, kept_in_use) == 0;
 }
 
-// Deleting the servers drops the pool, so the next query opens a fresh
-// connection under the use_ssl setting we want. Updating the row in place does
-// not: the pooled connection survives and every assertion below would run over
-// plaintext. Only the columns this test needs are carried across; the harness
-// reloads the whole config from disk before every test, so the rest cannot leak.
-static bool tlsReloadServers(PGconn* admin, const std::vector<TlsSrvRow>& rows, int use_ssl) {
-    if (rows.empty()) return false;
-    std::vector<std::string> q { "DELETE FROM pgsql_servers WHERE hostgroup_id=0", "LOAD PGSQL SERVERS TO RUNTIME" };
-    for (const auto& r : rows) {
-        q.push_back("INSERT INTO pgsql_servers (hostgroup_id,hostname,port,max_connections,use_ssl,comment)"
-            " VALUES (0," + tlsQuote(r.hostname) + "," + r.port + ","
-            + (r.max_connections.empty() ? std::string("1000") : r.max_connections) + ","
-            + std::to_string(use_ssl) + "," + tlsQuote(r.comment) + ")");
-    }
-    q.push_back("LOAD PGSQL SERVERS TO RUNTIME");
-    if (!executeQueries(admin, q)) return false;
-    usleep(300000);
-    return true;
+// True if hostgroup 0 has at least one server to work with.
+static bool tlsHasServers(PGconn* admin) {
+    return pg_scalar_ll(admin, "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id=0", 0) > 0;
 }
 
 // Asks the backend whether this session's connection is encrypted.
 // pg_backend_pid() is intercepted, so match on the text of this very query.
 static bool tlsBackendLegIsEncrypted(PGconn* client) {
-    return tlsQueryOneValue(client,
-        "SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
+    return pg_scalar(client, "SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
         " WHERE a.state = 'active' AND a.query LIKE '%copytls_self_marker%' LIMIT 1") == "t";
 }
 
@@ -1077,7 +1006,7 @@ static bool tlsBackendLegIsEncrypted(PGconn* client) {
 // then every assertion below passes while testing nothing.
 static bool tlsWaitForEncryptedBackend() {
     for (int attempt = 0; attempt < 20; attempt++) {
-        PGConnPtr probe = createNewConnection(ConnType::BACKEND, false);
+        PGConnPtr probe = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (probe && tlsBackendLegIsEncrypted(probe.get())) return true;
         usleep(500000);
     }
@@ -1130,7 +1059,7 @@ void testCopyOverTlsBackend() {
     const char* payload = "1\tone\n2\ttwo\n3\tthree\n";
     const char* copy_out_sql = "COPY (SELECT g, 'row'||g FROM generate_series(1,5) g) TO STDOUT";
 
-    PGConnPtr admin = createNewConnection(ConnType::ADMIN, false);
+    PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN, "", false);
     if (!admin) { BAIL_OUT("Error: failed to connect to admin in file %s, line %d\n", __FILE__, __LINE__); return; }
 
     // The permanent fast forward case above leaves fast_forward=1 and relies on the
@@ -1139,16 +1068,15 @@ void testCopyOverTlsBackend() {
     if (!executeQueries(admin.get(), { "UPDATE pgsql_users SET fast_forward=0", "LOAD PGSQL USERS TO RUNTIME" }))
         return;
 
-    const std::vector<TlsSrvRow> saved = tlsReadServers(admin.get());
-    if (saved.empty()) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
+    if (!tlsHasServers(admin.get())) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
 
-    ok(tlsReloadServers(admin.get(), saved, 1), "backend servers set to use_ssl=1 and pool flushed");
+    ok(tlsSetBackendSsl(admin.get(), 1), "backend servers set to use_ssl=1 and pool flushed");
     const bool tls_ready = tlsWaitForEncryptedBackend();
 
     std::string out;
     bool copy_out_ok = false, copy_in_ok = false, tls = false, still_usable = false;
     {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, false);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!conn) { BAIL_OUT("client connection failed"); return; }
         executeQueries(conn.get(), { "DROP TABLE IF EXISTS " + tbl, "CREATE TABLE " + tbl + " (id int, name text)" });
         tls = tls_ready && tlsBackendLegIsEncrypted(conn.get());
@@ -1163,11 +1091,11 @@ void testCopyOverTlsBackend() {
     // broken connection; the next unrelated session gets it from the pool.
     bool loader_pool_ok = false;
     {
-        PGConnPtr loader = createNewConnection(ConnType::BACKEND, false);
+        PGConnPtr loader = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (loader) tlsCopyIn(loader.get(), tbl, payload);
     }
     {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, false);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (conn) loader_pool_ok = (tlsQueryWithin(conn.get(), "SELECT 7", 20) == "7");
     }
 
@@ -1180,7 +1108,7 @@ void testCopyOverTlsBackend() {
     // A second COPY on the same session exercises adopt -> release -> adopt.
     bool second_copy_ok = false;
     {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, false);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (conn) {
             bool a = tlsCopyIn(conn.get(), tbl, payload);
             bool b = tlsCopyIn(conn.get(), tbl, payload);
@@ -1198,7 +1126,7 @@ void testCopyOverTlsBackend() {
         big.reserve(600 * 1024);
         for (int i = 0; big.size() < 512 * 1024; i++)
             big += std::to_string(i) + "\tpadding-so-the-row-is-not-tiny-" + std::to_string(i) + "\n";
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, false);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (conn) {
             bool a = tlsCopyIn(conn.get(), tbl, big);
             bulk_ok = a && (tlsQueryWithin(conn.get(), "SELECT 9", 20) == "9");
@@ -1210,7 +1138,7 @@ void testCopyOverTlsBackend() {
     // must not confuse it with the backend's.
     bool both_legs_ok = false;
     {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, true);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", true);
         if (conn) {
             bool a = tlsCopyIn(conn.get(), tbl, payload);
             both_legs_ok = a && (tlsQueryWithin(conn.get(), "SELECT 11", 20) == "11");
@@ -1224,16 +1152,16 @@ void testCopyOverTlsBackend() {
     // The COPY cases above only ever exercise the switch into fast forward.
     bool perm_ff_ok = false, perm_ff_pool_ok = false;
     if (executeQueries(admin.get(), { "UPDATE pgsql_users SET fast_forward=1", "LOAD PGSQL USERS TO RUNTIME" })) {
-        // Drop the pool so the first session has to open a connection while the
+        // Drain the pool so the first session has to open a connection while the
         // session is already in fast forward.
-        tlsReloadServers(admin.get(), saved, 1);
+        tlsSetBackendSsl(admin.get(), 1);
         {
-            PGConnPtr conn = createNewConnection(ConnType::BACKEND, false);
+            PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
             if (conn) perm_ff_ok = (tlsQueryWithin(conn.get(), "SELECT 13", 20) == "13");
         }
         // Now one that takes the pooled connection instead of opening its own.
         {
-            PGConnPtr conn = createNewConnection(ConnType::BACKEND, false);
+            PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
             if (conn) perm_ff_pool_ok = (tlsQueryWithin(conn.get(), "SELECT 17", 20) == "17");
         }
         executeQueries(admin.get(), { "UPDATE pgsql_users SET fast_forward=0", "LOAD PGSQL USERS TO RUNTIME" });
@@ -1242,13 +1170,13 @@ void testCopyOverTlsBackend() {
     ok(perm_ff_pool_ok, "a forwarded session works on a TLS backend connection taken from the pool");
 
     {
-        PGConnPtr conn = createNewConnection(ConnType::BACKEND, false);
+        PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (conn) executeQueries(conn.get(), { "DROP TABLE IF EXISTS " + tbl });
     }
-    // Only to leave the pool usable for anything after this; the harness reloads
-    // the config from disk before the next test, so exact fidelity is not needed.
-    if (!tlsReloadServers(admin.get(), saved, 0)) {
-        diag("WARNING: could not restore the original pgsql_servers rows for hostgroup 0");
+    // The tests that follow in this run (the next backend protocol's) expect a plain
+    // backend connection again.
+    if (!tlsSetBackendSsl(admin.get(), 0)) {
+        diag("WARNING: could not set use_ssl=0 on hostgroup 0");
     }
     diag(">>>> Done <<<<");
 }
@@ -1445,14 +1373,7 @@ static const char* WORKS = "1|1,2";
 
 // The backend running this test's COPY ("" when none does).
 static std::string copy_pid(PGconn* be) {
-    return tlsQueryOneValue(be, "SELECT pid FROM pg_stat_activity WHERE query LIKE 'COPY " + TBL + "%' AND state='active' LIMIT 1");
-}
-
-static PGConnPtr open_direct_backend() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port << " user=" << cl.pgsql_server_username
-       << " password=" << cl.pgsql_server_password << " dbname=postgres sslmode=disable";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
+    return pg_scalar(be, "SELECT pid FROM pg_stat_activity WHERE query LIKE 'COPY " + TBL + "%' AND state='active' LIMIT 1");
 }
 
 // The rows the trigger has counted since the last reset.
@@ -1475,10 +1396,10 @@ static void early_end_case(const std::string& phase, bool client_tls, End how, b
         + (msg_bytes != MSG_BYTES ? ", " + std::to_string(msg_bytes >> 20) + " MB messages" : "")
         + (txn ? " in a transaction" : "");
     const std::string expect = (how == End::ERROR_ROW || how == End::ERROR_FIRST_ROW) ? "ERR P0001" : "ERR 57014";
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, client_tls);
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND, "", client_tls);
     PGConnPtr holder(nullptr, &PQfinish);
     if (held) {
-        holder = createNewConnection(ConnType::BACKEND, false);
+        holder = pg_create_connection(cl, ConnType::BACKEND, "", false);
         if (!query(holder.get(), "BEGIN").empty() || !query(holder.get(), "SELECT pg_advisory_xact_lock(" + LOCK_KEY + ")").empty())
             diag("%s: could not hold the backend", what.c_str());
     }
@@ -1506,7 +1427,7 @@ static void early_end_case(const std::string& phase, bool client_tls, End how, b
         }
         case End::BACKEND_KILLED:
             pid = copy_pid(be);
-            if (!pid.empty()) tlsQueryOneValue(be, "SELECT pg_terminate_backend(" + pid + ")");
+            if (!pid.empty()) pg_scalar(be, "SELECT pg_terminate_backend(" + pid + ")");
             break;
         default:
             break;
@@ -1522,7 +1443,7 @@ static void early_end_case(const std::string& phase, bool client_tls, End how, b
     if (how == End::BACKEND_KILLED) {
         ok(!pid.empty() && got.rfind("ERR", 0) == 0 && took < ERROR_MAX_S, "%s: the client gets an error at once"
             " (got '%s' in %.1f s, backend pid %s)", what.c_str(), got.c_str(), took, pid.empty() ? "not found" : pid.c_str());
-        PGConnPtr n = createNewConnection(ConnType::BACKEND, client_tls);
+        PGConnPtr n = pg_create_connection(cl, ConnType::BACKEND, "", client_tls);
         const std::string v = n ? works(n.get()) : "no connection";
         ok(v == WORKS, "%s: a new session works (got '%s')", what.c_str(), v.c_str());
         return;
@@ -1560,7 +1481,7 @@ static void early_end_case(const std::string& phase, bool client_tls, End how, b
 static void notice_case(const std::string& phase, bool client_tls, PGconn* setup) {
     const std::string what = phase + (client_tls ? ", client TLS" : ", client plain") + ", NOTICE in every message";
     long notices = 0;
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, client_tls);
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND, "", client_tls);
     PQsetNoticeProcessor(c.get(), count_notice, &notices);
     query(setup, "SELECT setval('" + SEQ + "', 1, false)");
     const std::string msg = make_msg("N\tn\n");
@@ -1583,17 +1504,14 @@ static void notice_case(const std::string& phase, bool client_tls, PGconn* setup
 static void run(PGconn* admin, bool native_supported, bool ffto) {
     diag(">>>> Running a backend answer during COPY FROM STDIN%s <<<<", ffto ? ", FFTO on" : "");
     if (ffto && !executeQueries(admin, { "SET pgsql-ffto_enabled='true'", "LOAD PGSQL VARIABLES TO RUNTIME" })) return;
-    const std::vector<TlsSrvRow> saved = tlsReadServers(admin);
-    if (saved.empty()) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
-    const std::string saved_native = tlsQueryOneValue(admin,
-        "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-    PGConnPtr be = open_direct_backend();
+    if (!tlsHasServers(admin)) { BAIL_OUT("no servers in hostgroup 0 to work with"); return; }
+    PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
     if (PQstatus(be.get()) != CONNECTION_OK) { BAIL_OUT("direct backend connection failed: %s", PQerrorMessage(be.get())); return; }
 
     // The sink keeps nothing: a trigger counts each row in a sequence and drops it. Row 'S' waits for the
     // advisory lock, row 'E' raises an error, row 'N' a NOTICE.
     if (!executeQueries(admin, { "UPDATE pgsql_users SET fast_forward=0", "LOAD PGSQL USERS TO RUNTIME" })) return;
-    PGConnPtr setup = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr setup = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!setup || !executeQueries(setup.get(), {
             "DROP TABLE IF EXISTS " + TBL,
             "DROP SEQUENCE IF EXISTS " + SEQ,
@@ -1613,16 +1531,16 @@ static void run(PGconn* admin, bool native_supported, bool ffto) {
         ? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
     for (const std::string& protocol : protocols) {
         if (native_supported)
-            executeQueries(admin, { "SET pgsql-use_native_backend_protocol='" + std::string(protocol == "native" ? "true" : "false") + "'",
-                "LOAD PGSQL VARIABLES TO RUNTIME" });
+            pg_set_native_mode(admin, protocol == "native");
         for (int use_ssl : { 0, 1 }) {
             const std::string phase = protocol + (use_ssl ? ", backend TLS" : ", backend plain") + (ffto ? ", FFTO on" : "");
             diag("---- %s ----", phase.c_str());
-            ok(tlsReloadServers(admin, saved, use_ssl), "%s: servers set to use_ssl=%d and the pool flushed", phase.c_str(), use_ssl);
+            // `setup` stays open for the whole run and its CREATE SEQUENCE pins its backend connection:
+            // that one is not handed to other sessions, so the drain leaves it to `setup`.
+            ok(tlsSetBackendSsl(admin, use_ssl, 1), "%s: servers set to use_ssl=%d and the pool flushed", phase.c_str(), use_ssl);
             // pg_backend_pid() is answered by ProxySQL itself: find this backend by the text of the query.
-            PGConnPtr probe = createNewConnection(ConnType::BACKEND, false);
-            const std::string leg = probe ? tlsQueryOneValue(probe.get(),
-                "SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
+            PGConnPtr probe = pg_create_connection(cl, ConnType::BACKEND, "", false);
+            const std::string leg = probe ? pg_scalar(probe.get(), "SELECT s.ssl FROM pg_stat_ssl s JOIN pg_stat_activity a ON s.pid = a.pid"
                 " WHERE a.state = 'active' AND a.query LIKE '%copy_early_end_leg_marker%' LIMIT 1") : "";
             ok(leg == (use_ssl ? "t" : "f"), "%s: the backend connection is %s (pg_stat_ssl says '%s')",
                 phase.c_str(), use_ssl ? "encrypted" : "plain", leg.c_str());
@@ -1651,12 +1569,6 @@ static void run(PGconn* admin, bool native_supported, bool ffto) {
         }
     }
 
-    if (native_supported && !saved_native.empty())
-        executeQueries(admin, { "SET pgsql-use_native_backend_protocol='" + saved_native + "'", "LOAD PGSQL VARIABLES TO RUNTIME" });
-    if (ffto) executeQueries(admin, { "SET pgsql-ffto_enabled='false'", "LOAD PGSQL VARIABLES TO RUNTIME" });
-    // As in testCopyOverTlsBackend(): the harness reloads the config from disk before the next test.
-    if (!tlsReloadServers(admin, saved, 0))
-        diag("WARNING: could not restore the original pgsql_servers rows for hostgroup 0");
     query(setup.get(), "DROP TABLE IF EXISTS " + TBL);
     query(setup.get(), "DROP FUNCTION IF EXISTS " + FN + "()");
     query(setup.get(), "DROP SEQUENCE IF EXISTS " + SEQ);
@@ -1703,19 +1615,19 @@ static std::string numbers(int from, int to, const std::string& prefix = "") {
 }
 
 static void run_protocol(PGconn* admin, const std::string& protocol) {
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!c || !executeQueries(c.get(), { "DROP TABLE IF EXISTS " + TBL, "CREATE TABLE " + TBL + " (id int, a int)" })) {
         BAIL_OUT("could not create %s", TBL.c_str());
         return;
     }
 
     for (bool client_tls : { false, true }) {
-        PGConnPtr w = createNewConnection(ConnType::BACKEND, client_tls);
+        PGConnPtr w = pg_create_connection(cl, ConnType::BACKEND, "", client_tls);
         std::string tag = "no connection", n;
         if (w && executeQueries(w.get(), { "TRUNCATE " + TBL })) {
             tag = copy_in(w.get(), "COPY " + TBL + " (a) FROM STDIN WHERE a > 5", numbers(1, 10));
-            n = tlsQueryOneValue(w.get(), "SELECT count(*) FROM " + TBL + " WHERE a > 5");
-            n += "/" + tlsQueryOneValue(w.get(), "SELECT count(*) FROM " + TBL);
+            n = pg_scalar(w.get(), "SELECT count(*) FROM " + TBL + " WHERE a > 5");
+            n += "/" + pg_scalar(w.get(), "SELECT count(*) FROM " + TBL);
         }
         ok(tag == "5" && n == "5/5", "%s, client %s: COPY FROM STDIN WHERE stores only the matching rows"
             " (tag 'COPY %s', matching/stored rows %s)", protocol.c_str(), client_tls ? "TLS" : "plain", tag.c_str(), n.c_str());
@@ -1728,9 +1640,9 @@ static void run_protocol(PGconn* admin, const std::string& protocol) {
     copy_in(c.get(), "COPY " + TBL + " (a) FROM STDIN WHERE a > 5", numbers(1, 10));
     std::string plain, where;
     for (int i = 0; i < 30 && !(plain == "3" && where == "1"); i++) {
-        plain = tlsQueryOneValue(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest"
+        plain = pg_scalar(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest"
             " WHERE digest_text LIKE 'COPY " + TBL + "%' AND digest_text NOT LIKE '%WHERE%'");
-        where = tlsQueryOneValue(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest"
+        where = pg_scalar(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest"
             " WHERE digest_text LIKE 'COPY " + TBL + "%WHERE%'");
         if (!(plain == "3" && where == "1")) usleep(100000);
     }
@@ -1742,17 +1654,17 @@ static void run_protocol(PGconn* admin, const std::string& protocol) {
     std::vector<std::thread> threads;
     for (int t = 0; t < PAR_SESSIONS; t++) {
         threads.emplace_back([&, t]() {
-            PGConnPtr p = createNewConnection(ConnType::BACKEND, t % 2 == 1);
+            PGConnPtr p = pg_create_connection(cl, ConnType::BACKEND, "", t % 2 == 1);
             if (!p) { tags[t] = "no connection"; return; }
             tags[t] = copy_in(p.get(), "COPY " + TBL + " (id, a) FROM STDIN", numbers(1, PAR_ROWS, std::to_string(t) + "\t"));
-            after[t] = tlsQueryOneValue(p.get(), "SELECT 1");
+            after[t] = pg_scalar(p.get(), "SELECT 1");
         });
     }
     for (auto& th : threads) th.join();
     bool all = true;
     std::string report;
     for (int t = 0; t < PAR_SESSIONS; t++) {
-        const std::string n = tlsQueryOneValue(c.get(), "SELECT count(*) FROM " + TBL + " WHERE id = " + std::to_string(t));
+        const std::string n = pg_scalar(c.get(), "SELECT count(*) FROM " + TBL + " WHERE id = " + std::to_string(t));
         const bool good = tags[t] == std::to_string(PAR_ROWS) && n == tags[t] && after[t] == "1";
         all = all && good;
         if (!good) report += " session " + std::to_string(t) + ": tag '" + tags[t] + "', stored " + n + ", then '" + after[t] + "';";
@@ -1767,7 +1679,7 @@ static void run_protocol(PGconn* admin, const std::string& protocol) {
 
 void execute_tests(bool with_ssl, bool diff_conn, bool query_digests = true) {
 
-    PGConnPtr admin_conn_1 = createNewConnection(ConnType::ADMIN, with_ssl);
+    PGConnPtr admin_conn_1 = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
 
     if (!executeQueries(admin_conn_1.get(), {
            "DELETE FROM pgsql_query_rules",
@@ -1790,8 +1702,8 @@ void execute_tests(bool with_ssl, bool diff_conn, bool query_digests = true) {
     }
 
     if (diff_conn == false) {
-        PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-        PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+        PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+        PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
         if (!admin_conn || !backend_conn) {
             BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -1813,8 +1725,8 @@ void execute_tests(bool with_ssl, bool diff_conn, bool query_digests = true) {
         for (const auto& test : tests) {
             diag(">>>> Running %s - Shared Connection: %s <<<<", test.first.c_str(), diff_conn ? "False" : "True");
 
-            PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-            PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+            PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+            PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
             if (!admin_conn || !backend_conn) {
                 BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -1842,13 +1754,13 @@ int main(int argc, char** argv) {
 	spawn_internal_noise(cl, internal_noise_prometheus_poller);
 	spawn_internal_noise(cl, internal_noise_rest_prometheus_poller, {{"enable_rest_api", "true"}});
 
-	PGConnPtr admin = createNewConnection(ConnType::ADMIN, false);
+	PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN, "", false);
 	if (!admin) { BAIL_OUT("Error: failed to connect to admin in file %s, line %d\n", __FILE__, __LINE__); return exit_status(); }
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	const bool native_supported = pgsql_native_supported(admin.get());
 	const std::vector<std::string> protocols = native_supported
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
-	const bool ffto_supported = tlsQueryOneValue(admin.get(),
-		"SELECT count(*) FROM global_variables WHERE variable_name='pgsql-ffto_enabled'") == "1";
+	const bool ffto_supported = pg_scalar(admin.get(), "SELECT count(*) FROM global_variables WHERE variable_name='pgsql-ffto_enabled'") == "1";
 	const int per_protocol = 59 * 4 + TLS_BACKEND_TESTS + more::TESTS_PER_PROTOCOL;
 	const int early_end_tests = (int)protocols.size()
 		* (early_end::TESTS_PER_PROTOCOL + (ffto_supported ? early_end::FFTO_TESTS_PER_PROTOCOL : 0));
@@ -1859,15 +1771,10 @@ int main(int argc, char** argv) {
 		plan((int)protocols.size() * per_protocol + early_end_tests);
 	}
 
-	const std::string saved_native = tlsQueryOneValue(admin.get(),
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	const std::vector<TlsSrvRow> servers = tlsReadServers(admin.get());
 	for (const std::string& protocol : protocols) {
 		diag("==== backend protocol: %s ====", protocol.c_str());
-		// Reloading the servers drops the pooled connections, so the next ones use the protocol set here.
-		if (native_supported && !(executeQueries(admin.get(), { "SET pgsql-use_native_backend_protocol='"
-				+ std::string(protocol == "native" ? "true" : "false") + "'", "LOAD PGSQL VARIABLES TO RUNTIME" })
-				&& tlsReloadServers(admin.get(), servers, 0)))
+		// Draining the pool drops the pooled connections, so the next ones use the protocol set here.
+		if (native_supported && !(pg_set_native_mode(admin.get(), protocol == "native") && tlsSetBackendSsl(admin.get(), 0)))
 			BAIL_OUT("could not switch the backend protocol to %s", protocol.c_str());
 
 		// query_digests ON: strncasecmp fast-reject path active
@@ -1877,14 +1784,12 @@ int main(int argc, char** argv) {
 		execute_tests(true, false, false);
 		execute_tests(false, false, false);
 
-		// It changes pgsql_servers.use_ssl and restores it.
+		// It changes pgsql_servers.use_ssl, and sets it back to 0 when it ends.
 		testCopyOverTlsBackend();
 		more::run_protocol(admin.get(), protocol);
 	}
-	if (native_supported && !saved_native.empty())
-		executeQueries(admin.get(), { "SET pgsql-use_native_backend_protocol='" + saved_native + "'", "LOAD PGSQL VARIABLES TO RUNTIME" });
 
-	// Runs last: it changes pgsql_servers.use_ssl and the backend protocol, and restores them.
+	// Runs last: it changes pgsql_servers.use_ssl and the backend protocol.
     early_end::run(admin.get(), native_supported, false);
     if (ffto_supported) early_end::run(admin.get(), native_supported, true);
 

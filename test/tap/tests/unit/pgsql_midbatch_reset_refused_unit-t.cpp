@@ -18,7 +18,7 @@
  * Only the native path is driven. is_pipeline_active() asks libpq for the pipeline
  * status of a real PGconn, which a fabricated connection cannot own, and
  * PQpipelineStatus(NULL) answers PQ_PIPELINE_OFF. The guard reads that one
- * protocol-agnostic accessor, and pgsql-native_extq_orphaned_sync-t exercises both
+ * protocol-agnostic accessor, and pgsql-native_extq-t (extq orphaned sync) exercises both
  * paths end to end.
  */
 #include <poll.h>

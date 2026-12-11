@@ -3566,6 +3566,12 @@ bool MySQL_Session::handler_again___verify_ldap_user_variable() {
 	return false;
 }
 
+static bool enforce_autocommit_on_reads(int locked_on_hostgroup) {
+	// Locked sessions copy the backend's autocommit status after each successful
+	// query to respect forwarded SET statements (#3549).
+	return locked_on_hostgroup >= 0 || mysql_thread___enforce_autocommit_on_reads;
+}
+
 bool MySQL_Session::handler_again___verify_backend_autocommit() {
 	if (sending_set_autocommit) {
 		// if sending_set_autocommit==true, the next query proxysql is going
@@ -3590,7 +3596,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session %p , client: %d , backend: %d\n", this, client_myds->myconn->options.autocommit, mybe->server_myds->myconn->options.autocommit);
 	if (autocommit != mybe->server_myds->myconn->IsAutoCommit()) {
 		// see case #485
-		if (mysql_thread___enforce_autocommit_on_reads == false && autocommit == false) {
+		if (!enforce_autocommit_on_reads(locked_on_hostgroup) && autocommit == false) {
 			// enforce_autocommit_on_reads is disabled
 			// we need to check if it is a SELECT not FOR UPDATE
 			if (CurrentQuery.can_run_with_backend_autocommit()==false) {
@@ -3606,7 +3612,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 		}
 	} else {
 		if (autocommit == false) { // also IsAutoCommit==false
-			if (mysql_thread___enforce_autocommit_on_reads == false) {
+			if (!enforce_autocommit_on_reads(locked_on_hostgroup)) {
 				if (
 					mybe->server_myds->myconn->IsActiveTransaction() == false
 					&&
@@ -3628,16 +3634,6 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 						}
 					}
 				}
-			} else { // mysql_thread___enforce_autocommit_on_reads == true
-				// this code seems wrong. Removed
-/*
-				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
-					if (status == PROCESSING_QUERY) {
-						previous_status.push(PROCESSING_QUERY);
-						NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
-					}
-				}
-*/
 			}
 		}
 	}
@@ -5007,7 +5003,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 	}
 	bool ac = autocommit;
 	if (autocommit == false && !committing_tracked_set) { // also IsAutoCommit==false
-		if (mysql_thread___enforce_autocommit_on_reads == false) {
+		if (!enforce_autocommit_on_reads(locked_on_hostgroup)) {
 			if (mybe->server_myds->myconn->IsAutoCommit() == false) {
 				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
 					if (CurrentQuery.can_run_with_backend_autocommit()==true) {

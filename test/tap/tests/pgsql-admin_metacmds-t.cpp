@@ -16,6 +16,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 // Case-insensitive string search using GNU strcasestr
 bool case_insensitive_find(const std::string& haystack, const char* needle) {
@@ -42,33 +43,8 @@ const int NUM_PG_VERSIONS = sizeof(PG_VERSIONS) / sizeof(PG_VERSIONS[0]);
 
 // Set PostgreSQL server version via PostgreSQL admin interface
 bool set_pgsql_server_version(PGconn* admin_conn, const char* version) {
-	std::stringstream query;
-	query << "SET pgsql-server_version='" << version << "'";
-	PGresult* res = PQexec(admin_conn, query.str().c_str());
-	if (PQresultStatus(res) != PGRES_COMMAND_OK) {
-		PQclear(res);
-		return false;
-	}
-	PQclear(res);
-
-	res = PQexec(admin_conn, "LOAD PGSQL VARIABLES TO RUNTIME");
-	if (PQresultStatus(res) != PGRES_COMMAND_OK) {
-		PQclear(res);
-		return false;
-	}
-	PQclear(res);
-	return true;
-}
-
-// Connect to admin
-PGconn* connect_admin(const CommandLine& cl) {
-	std::stringstream cs;
-	cs << "host=" << cl.pgsql_admin_host
-	   << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password
-	   << " dbname=postgres";
-	return PQconnectdb(cs.str().c_str());
+	return pg_exec_expect(admin_conn, std::string("SET pgsql-server_version='") + version + "'", PGRES_COMMAND_OK)
+		&& pg_exec_expect(admin_conn, "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK);
 }
 
 // Execute a command and return its output
@@ -289,10 +265,9 @@ int main(int argc, char** argv) {
 	ok(connected, "Connected to PostgreSQL admin interface");
 
 	// Create admin connection for SET/LOAD commands
-	PGconn* admin_conn = connect_admin(cl);
-	if (PQstatus(admin_conn) != CONNECTION_OK) {
-		diag("Admin connection failed: %s", PQerrorMessage(admin_conn));
-		PQfinish(admin_conn);
+	PGConnPtr admin_conn = pg_connect(pg_admin_opts(cl).dbname("postgres"));
+	if (PQstatus(admin_conn.get()) != CONNECTION_OK) {
+		diag("Admin connection failed: %s", PQerrorMessage(admin_conn.get()));
 		return exit_status();
 	}
 
@@ -300,12 +275,12 @@ int main(int argc, char** argv) {
 
 	// Run tests for each PostgreSQL version
 	for (int i = 0; i < NUM_PG_VERSIONS; i++) {
-		if (run_tests_for_version(admin_conn, cl, PG_VERSIONS[i])) {
+		if (run_tests_for_version(admin_conn.get(), cl, PG_VERSIONS[i])) {
 			versions_passed++;
 		}
 	}
 
-	PQfinish(admin_conn);
+	admin_conn.reset();
 
 	ok(versions_passed == NUM_PG_VERSIONS,
 	   "All %d PostgreSQL versions passed meta-command tests", NUM_PG_VERSIONS);

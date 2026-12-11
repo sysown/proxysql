@@ -9,14 +9,19 @@
  *
  * The monitor is disabled for the duration: its probes would connect to the mock too.
  *
+ * One mock listener serves the whole file: its server row in hostgroup 6700 is inserted once,
+ * and every scenario drains the hostgroup's pool first (pg_pool_drain), so it starts from fresh
+ * backend connections and the mock's counters only see that scenario.
+ *
  * State touched: hostgroup 6700 in pgsql_servers and pgsql_hostgroup_attributes, and
- * pgsql_query_rules rule_id 6700, are created and removed on exit (the test refuses to run if
- * they already exist). 'pgsql-monitor_enabled' and 'pgsql-use_native_backend_protocol' are
- * restored on exit.
+ * pgsql_query_rules rule_id 6700 (the test refuses to run if they already exist);
+ * 'pgsql-monitor_enabled', 'pgsql-use_native_backend_protocol' and
+ * 'pgsql-ping_interval_server_msec'. The harness reloads the configuration before every test.
  */
 
 #include "pgsql_init_connect_common.h"
 #include "pgsql_mock_backend.h"
+#include "pgsql_utils.h"
 
 #include <unistd.h>
 #include <string>
@@ -27,23 +32,8 @@ CommandLine cl;
 static constexpr int kHg = 6700;
 static const char* const kQuery = "SELECT 'ic_mock_query'";   // routed to kHg by match_pattern
 
-static std::string global_value(PGconn* admin, const char* name) {
-	return ic_admin_value(admin, std::string("SELECT variable_value FROM global_variables WHERE variable_name='") + name + "'");
-}
-
-static void set_global(PGconn* admin, const char* name, const std::string& value) {
-	ic_admin(admin, std::string("UPDATE global_variables SET variable_value=") + ic_literal(value) +
-		" WHERE variable_name='" + name + "'");
-	ic_admin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
-
-static void run_mode(PGconn* admin, bool native) {
-	set_global(admin, "pgsql-use_native_backend_protocol", native ? "true" : "false");
-
-	PgSQL_Mock_Backend mock;
-	if (!mock.start()) BAIL_OUT("mock backend could not listen");
-	const std::string mockhost = pgmb_local_ip_towards(cl.pgsql_host, cl.pgsql_port);
-	if (mockhost.empty()) BAIL_OUT("cannot discover the mock's address");
+static void run_mode(PGconn* admin, PgSQL_Mock_Backend& mock, bool native) {
+	pg_set_native_mode(admin, native);
 
 	// First connection: read the init_connect statement, then go away.
 	std::vector<Step> drop = pgmb_script_accept_trust();
@@ -57,10 +47,8 @@ static void run_mode(PGconn* admin, bool native) {
 	answer.push_back(step_expect_message());
 	mock.set_script(drop);
 
-	ic_admin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(kHg));
-	ic_admin(admin, "INSERT INTO pgsql_servers(hostgroup_id,hostname,port) VALUES(" + std::to_string(kHg) +
-		",'" + mockhost + "'," + std::to_string(mock.port()) + ")");
-	ic_admin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	// Fresh backend connections, opened with the protocol just selected.
+	pg_pool_drain(admin, kHg);
 	mock.reset_stats();
 
 	PGConnPtr client = ic_connect_client(cl);
@@ -83,16 +71,13 @@ static void run_mode(PGconn* admin, bool native) {
 	   native, mock.queries_observed());
 
 	client.reset();
-	ic_admin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(kHg));
-	ic_admin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	mock.stop();
 }
 
 // Report a backend ErrorResponse verbatim, even if the socket closes before ReadyForQuery.
 // Installing a successful script for later connections makes an incorrect retry observable
 // without leaving the test stuck in a reconnect loop.
-static void run_backend_errors(PGconn* admin, bool native) {
-	set_global(admin, "pgsql-use_native_backend_protocol", native ? "true" : "false");
+static void run_backend_errors(PGconn* admin, PgSQL_Mock_Backend& mock, bool native) {
+	pg_set_native_mode(admin, native);
 	struct Case { const char* code; bool fatal; bool close; };
 	const Case cases[] = {
 		{ "42601", false, true }, // ordinary error must survive EOF
@@ -101,10 +86,6 @@ static void run_backend_errors(PGconn* admin, bool native) {
 		{ "ZX001", false, false }, // preserve raw SQLSTATE; cleanup must close without another connection
 	};
 	for (const Case& tc : cases) {
-		PgSQL_Mock_Backend mock;
-		if (!mock.start()) BAIL_OUT("mock backend could not listen");
-		const std::string host = pgmb_local_ip_towards(cl.pgsql_host, cl.pgsql_port);
-		if (host.empty()) BAIL_OUT("cannot discover the mock's address");
 		std::string error = pgmb_error_response(tc.code, "init_connect rejected");
 		if (tc.fatal) {
 			// ERROR and FATAL have equal length, preserving the wire frame length.
@@ -117,9 +98,9 @@ static void run_backend_errors(PGconn* admin, bool native) {
 		reject.push_back(step_send(error + (tc.close ? "" : pgmb_ready_for_query('I'))));
 		reject.push_back(tc.close ? step_close() : step_expect_message());
 		mock.set_script(reject);
-		ic_admin(admin, "INSERT INTO pgsql_servers(hostgroup_id,hostname,port) VALUES(" +
-			std::to_string(kHg) + ",'" + host + "'," + std::to_string(mock.port()) + ")");
-		ic_admin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+		// Fresh backend connections: none left over from the previous case.
+		pg_pool_drain(admin, kHg);
+		mock.reset_stats();
 
 		PGConnPtr client = ic_connect_client(cl);
 		const unsigned long long start = monotonic_time();
@@ -139,9 +120,6 @@ static void run_backend_errors(PGconn* admin, bool native) {
 			"[native=%d] backend error %s is not retried (%d connections)",
 			native, tc.code, mock.connections_accepted());
 		client.reset();
-		ic_admin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(kHg));
-		ic_admin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-		mock.stop();
 	}
 }
 
@@ -154,14 +132,15 @@ int main(int, char**) {
 	PGConnPtr admin_conn = ic_connect_admin(cl);
 	PGconn* admin = admin_conn.get();
 	if (PQstatus(admin) != CONNECTION_OK) return exit_status();
+	pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
 	plan(22);
 	if (!ic_is_v31(admin)) {
 		skip(22, "init_connect needs ProxySQL v3.1+");
 		return exit_status();
 	}
 
-	// The test owns hostgroup and rule 6700 and removes them on exit, so refuse to run if
-	// anything already uses them rather than overwrite it.
+	// The test owns hostgroup and rule 6700, so refuse to run if anything already uses them
+	// rather than overwrite it.
 	const std::string in_use = ic_admin_value(admin,
 		"SELECT (SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(kHg) + ")"
 		" + (SELECT COUNT(*) FROM pgsql_hostgroup_attributes WHERE hostgroup_id=" + std::to_string(kHg) + ")"
@@ -169,25 +148,31 @@ int main(int, char**) {
 	if (in_use != "0")
 		BAIL_OUT("hostgroup or query rule 6700 is already configured (%s rows); this test would overwrite it", in_use.c_str());
 
-	const std::string orig_monitor = global_value(admin, "pgsql-monitor_enabled");
-	const std::string orig_native = global_value(admin, "pgsql-use_native_backend_protocol");
-	set_global(admin, "pgsql-monitor_enabled", "false");
+	pg_set_admin_var(admin, "pgsql-monitor_enabled", "false");
+	// pgsql-ping_interval_server_msec stays at its default although every case drains the pool: with
+	// a 1 s idle-connection pass, ProxySQL opened extra connections to the mock inside a case's
+	// counting window, and "backend error ... is not retried (N connections)" counted them (seen with
+	// 08P01 and ZX001 in libpq mode; with the default interval the cases pass).
 	ic_admin(admin, "INSERT OR REPLACE INTO pgsql_hostgroup_attributes(hostgroup_id, init_connect) VALUES(" +
 		std::to_string(kHg) + ", 'SET ic.marker TO ''mock''')");
 	ic_admin(admin, "INSERT OR REPLACE INTO pgsql_query_rules(rule_id,active,match_pattern,destination_hostgroup,apply) "
 		"VALUES(6700,1,'ic_mock_query'," + std::to_string(kHg) + ",1)");
 	ic_admin(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 
+	// The one mock listener of the file, inserted once in hostgroup 6700.
+	PgSQL_Mock_Backend mock;
+	if (!mock.start()) BAIL_OUT("mock backend could not listen");
+	const std::string mockhost = pgmb_local_ip_towards(cl.pgsql_host, cl.pgsql_port);
+	if (mockhost.empty()) BAIL_OUT("cannot discover the mock's address");
+	ic_admin(admin, "INSERT INTO pgsql_servers(hostgroup_id,hostname,port) VALUES(" + std::to_string(kHg) +
+		"," + sql_literal(mockhost) + "," + std::to_string(mock.port()) + ")");
+	ic_admin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+
 	for (bool native : {true, false}) {
-		run_mode(admin, native);
-		run_backend_errors(admin, native);
+		run_mode(admin, mock, native);
+		run_backend_errors(admin, mock, native);
 	}
 
-	ic_admin(admin, "DELETE FROM pgsql_query_rules WHERE rule_id=6700");
-	ic_admin(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
-	ic_admin(admin, "DELETE FROM pgsql_hostgroup_attributes WHERE hostgroup_id=" + std::to_string(kHg));
-	ic_admin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	set_global(admin, "pgsql-use_native_backend_protocol", orig_native);
-	set_global(admin, "pgsql-monitor_enabled", orig_monitor);
+	mock.stop();
 	return exit_status();
 }

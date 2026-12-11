@@ -19,48 +19,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-/**
- * @brief Creates a new PostgreSQL connection
- * @param with_ssl Whether to use SSL for the connection
- * @return A unique pointer to the PGconn structure
- */
-PGConnPtr createNewConnection(bool with_ssl) {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-    ss << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-    ss << " dbname=postgres";
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed: %s", PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
-/**
- * @brief Executes a single query and checks the result status
- * @param conn The PostgreSQL connection
- * @param query The query to execute
- * @param expected_status The expected result status
- * @return true if the query succeeded with expected status, false otherwise
- */
-bool executeQuery(PGconn* conn, const char* query, ExecStatusType expected_status = PGRES_COMMAND_OK) {
-    PGresult* res = PQexec(conn, query);
-    bool success = PQresultStatus(res) == expected_status;
-    if (!success) {
-        diag("Query '%s' failed: %s", query, PQerrorMessage(conn));
-    }
-    PQclear(res);
-    return success;
-}
 
 /**
  * @brief Setup test table
@@ -393,7 +354,7 @@ int main(int argc, char** argv) {
     }
 
     // Create connection
-    PGConnPtr conn = createNewConnection(false);
+    PGConnPtr conn = pg_connect_checked(pg_client_opts(cl).dbname("postgres").sslmode("disable"), "Backend");
     if (!conn) {
         BAIL_OUT("Failed to connect to ProxySQL");
         return exit_status();

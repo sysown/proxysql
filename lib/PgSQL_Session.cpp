@@ -4305,7 +4305,7 @@ handler_again:
 				// ROLLBACK ends the transaction and destroys every portal server-side
 				// too; the old extended-only gate left stale registry entries whose
 				// sticky pin (below) kept the backend conn attached to the session
-				// forever (found by pgsql-native_portals-t's pin-release check).
+				// forever (found by pgsql-native_differential-t (portals)'s pin-release check).
 				// libpq-safe: named_portals can only be non-empty in native mode
 				// (named Bind is native-only) and clear_named_portals() is a no-op
 				// when empty, so a libpq conn's unmaintained native_txn_status is

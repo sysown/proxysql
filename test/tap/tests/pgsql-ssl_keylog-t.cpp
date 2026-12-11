@@ -40,10 +40,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 // The keylog file has to live in a path that is visible to BOTH the
 // ProxySQL process (which writes it) AND the test-runner process (which
@@ -57,39 +56,6 @@ using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 // test-runner.<id> containers), so writes on one side are readable on the
 // other. Use that path here.
 static const char* KEYLOG_PATH = "/var/lib/proxysql/pgsql_ssl_keylog_test.log";
-
-// ============================================================
-// Helper: open PgSQL admin connection
-// ============================================================
-static PGConnPtr open_admin() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_admin_host
-       << " port=" << cl.pgsql_admin_port
-       << " user=" << cl.admin_username
-       << " password=" << cl.admin_password
-       << " sslmode=disable";
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Admin connection failed: %s", PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
-// ============================================================
-// Helper: run admin SQL, return true on success
-// ============================================================
-static bool admin_exec(PGconn* admin, const char* sql) {
-    PGresult* res = PQexec(admin, sql);
-    ExecStatusType st = PQresultStatus(res);
-    bool ok = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-    if (!ok) {
-        diag("Admin query failed: '%s' err='%s'", sql, PQerrorMessage(admin));
-    }
-    PQclear(res);
-    return ok;
-}
 
 // ============================================================
 // Helper: run admin SQL and return first column of first row
@@ -114,36 +80,8 @@ static bool set_keylog_file(PGconn* admin, const char* path) {
     std::string sql = "SET admin-ssl_keylog_file='";
     if (path) sql += path;
     sql += "'";
-    if (!admin_exec(admin, sql.c_str())) return false;
-    return admin_exec(admin, "LOAD ADMIN VARIABLES TO RUNTIME");
-}
-
-// ============================================================
-// Helper: make a PgSQL backend connection with SSL
-// ============================================================
-static PGConnPtr make_pgsql_ssl_conn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host
-       << " port=" << cl.pgsql_port
-       << " user=" << cl.pgsql_root_username
-       << " password=" << cl.pgsql_root_password
-       << " sslmode=require";
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    return PGConnPtr(conn, &PQfinish);
-}
-
-// ============================================================
-// Helper: make a PgSQL backend connection without SSL
-// ============================================================
-static PGConnPtr make_pgsql_nossl_conn() {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host
-       << " port=" << cl.pgsql_port
-       << " user=" << cl.pgsql_root_username
-       << " password=" << cl.pgsql_root_password
-       << " sslmode=disable";
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    return PGConnPtr(conn, &PQfinish);
+    if (!pg_exec_ok(admin, sql.c_str())) return false;
+    return pg_exec_ok(admin, "LOAD ADMIN VARIABLES TO RUNTIME");
 }
 
 // ============================================================
@@ -187,8 +125,8 @@ static bool file_has_regex_match(const char* path, const std::regex& re) {
 // ============================================================
 static bool set_pgsql_use_ssl(PGconn* admin, int value) {
     std::string sql = "UPDATE pgsql_servers SET use_ssl=" + std::to_string(value);
-    if (!admin_exec(admin, sql.c_str())) return false;
-    return admin_exec(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+    if (!pg_exec_ok(admin, sql.c_str())) return false;
+    return pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 
 // ============================================================
@@ -213,7 +151,7 @@ int main(int argc, char** argv) {
     ::remove(KEYLOG_PATH);
 
     // Open PgSQL admin connection
-    auto admin_conn = open_admin();
+    auto admin_conn = pg_create_connection(cl, ADMIN);
     if (!admin_conn) {
         BAIL_OUT("Admin connection failed — cannot continue");
         return exit_status();
@@ -236,7 +174,7 @@ int main(int argc, char** argv) {
     diag("Set admin-ssl_keylog_file='%s' result=%s", KEYLOG_PATH, set_ok ? "ok" : "FAIL");
 
     if (set_ok) {
-        auto conn1 = make_pgsql_ssl_conn();
+        auto conn1 = pg_connect(pg_root_opts(cl).sslmode("require"));
         if (PQstatus(conn1.get()) != CONNECTION_OK) {
             diag("PgSQL SSL connection failed: %s", PQerrorMessage(conn1.get()));
         }
@@ -296,7 +234,7 @@ int main(int argc, char** argv) {
 
     for (int i = 0; i < NUM_THREADS; ++i) {
         threads.emplace_back([&conn_ok_count]() {
-            auto c = make_pgsql_ssl_conn();
+            auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
             if (PQstatus(c.get()) == CONNECTION_OK) {
                 ++conn_ok_count;
             }
@@ -336,7 +274,7 @@ int main(int argc, char** argv) {
     diag("Lines before disable connection: %ld", lines_disabled);
 
     for (int i = 0; i < 3; ++i) {
-        auto c = make_pgsql_ssl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
         (void)c;
     }
     usleep(200000);
@@ -356,7 +294,7 @@ int main(int argc, char** argv) {
     usleep(50000);
 
     {
-        auto c = make_pgsql_ssl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
         (void)c;
     }
     usleep(100000);
@@ -364,11 +302,11 @@ int main(int argc, char** argv) {
     long lines_pre_flush = count_file_lines(KEYLOG_PATH);
     diag("Lines before PROXYSQL FLUSH LOGS: %ld", lines_pre_flush);
 
-    bool flush_ok = admin_exec(admin, "PROXYSQL FLUSH LOGS");
+    bool flush_ok = pg_exec_ok(admin, "PROXYSQL FLUSH LOGS");
     diag("PROXYSQL FLUSH LOGS result=%s", flush_ok ? "ok" : "FAIL");
 
     {
-        auto c = make_pgsql_ssl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
         (void)c;
     }
     usleep(100000);
@@ -435,8 +373,8 @@ int main(int argc, char** argv) {
     // ================================================================
     diag("---- Test 8: Non-SSL connection produces no keylog entries ----");
 
-    admin_exec(admin, "SET pgsql-monitor_enabled='false'");
-    admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+    pg_exec_ok(admin, "SET pgsql-monitor_enabled='false'");
+    pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
     usleep(500000);
 
     ::remove(KEYLOG_PATH);
@@ -447,7 +385,7 @@ int main(int argc, char** argv) {
     diag("Lines before non-SSL connections: %ld", lines_nossl_before);
 
     for (int i = 0; i < 3; ++i) {
-        auto c = make_pgsql_nossl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("disable"));
         if (PQstatus(c.get()) != CONNECTION_OK) {
             diag("Non-SSL PgSQL connection failed (may be expected): %s",
                  PQerrorMessage(c.get()));
@@ -461,8 +399,8 @@ int main(int argc, char** argv) {
         "Test 8: Non-SSL PgSQL connections do not add keylog entries "
         "(before=%ld after=%ld)", lines_nossl_before, lines_nossl_after);
 
-    admin_exec(admin, "SET pgsql-monitor_enabled='true'");
-    admin_exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+    pg_exec_ok(admin, "SET pgsql-monitor_enabled='true'");
+    pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 
     // ================================================================
     // Test 9: Invalid keylog path — graceful handling
@@ -473,7 +411,7 @@ int main(int argc, char** argv) {
     set_keylog_file(admin, bad_path);
 
     {
-        auto c = make_pgsql_ssl_conn();
+        auto c = pg_connect(pg_root_opts(cl).sslmode("require"));
         (void)c;
     }
     usleep(100000);
