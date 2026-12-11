@@ -30,7 +30,7 @@ int test_reconnect(const CommandLine& cl, const _conn_cnf_t& cnf) {
 	MYSQL* proxy = mysql_init(NULL);
 
 	bool reconnect = 1;
-	int cflags = 0;
+	unsigned long cflags = 0;
 
 	if (cnf.ssl) {
 #ifdef LIBMYSQL_HELPER8

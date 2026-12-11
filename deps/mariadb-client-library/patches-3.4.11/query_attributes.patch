@@ -24,7 +24,15 @@
  #define CLIENT_PROGRESS          (1UL << 29) /* client supports progress indicator */
  #define CLIENT_PROGRESS_OBSOLETE  CLIENT_PROGRESS 
  #define CLIENT_SSL_VERIFY_SERVER_CERT (1UL << 30)
-@@ -421,6 +425,9 @@
+@@ -218,6 +222,7 @@
+ #define CLIENT_ALLOWED_FLAGS     (CLIENT_SUPPORTED_FLAGS |\
+                                  CLIENT_DEPRECATE_EOF |\
++                                 CLIENT_QUERY_ATTRIBUTES |\
+                                  CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA |\
+                                  CLIENT_CAN_HANDLE_EXPIRED_PASSWORDS |\
+                                  CLIENT_ZSTD_COMPRESSION |\
+                                  CLIENT_PS_MULTI_RESULTS |\
+@@ -421,6 +426,9 @@
  int	ma_net_flush(NET *net);
  int	ma_net_write(NET *net,const unsigned char *packet, size_t len);
  int ma_net_write_buff(NET *net, const char *packet, size_t len);
