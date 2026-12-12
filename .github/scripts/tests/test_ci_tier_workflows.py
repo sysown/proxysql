@@ -16,7 +16,7 @@ class WorkflowTests(unittest.TestCase):
    for name,body in [('git','exit 0'),('make',make_body)]:
     p=root/'tools'/name;p.write_text('#!/bin/sh\n'+body+'\n');p.chmod(0o755)
    env=dict(os.environ,PATH=str(root/'tools')+os.pathsep+os.environ['PATH'],TIER=tier,VARIANT='fixture',TAP_BUILD_MODE=mode)
-   for name in ('WITHASAN','TEST_WITHASAN'):env.pop(name,None)
+   for name in ('WITHASAN','TEST_WITHASAN','PROXYSQL31','PROXYSQL40'):env.pop(name,None)
    result=subprocess.run(['bash','-e','-c',script],cwd=root,env=env,capture_output=True,text=True,timeout=10)
    return result
  def test_failed_build_survives_tee_even_after_a_successful_container_exit(self):
@@ -40,6 +40,13 @@ class WorkflowTests(unittest.TestCase):
      self.assertIn('host sanitizer: '+flag+'/'+flag,result.stdout)
      for name in ('WITHASAN','TEST_WITHASAN'):
       self.assertEqual('- '+name+'=1' in result.stdout,mode=='asan')
+ def test_host_make_receives_the_selected_product_tier(self):
+  for tier,flags in [('v30','0/'),('v31','1/'),('v40','1/1')]:
+   with self.subTest(tier=tier):
+    body='printf "host tier: %s/%s\\n" "${PROXYSQL31-unset}" "${PROXYSQL40-unset}"\n'
+    result=self.run_build_prefix(body+'echo "builder exited with code 0"',tier=tier)
+    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    self.assertIn('host tier: '+flags+'\n',result.stdout)
  def test_explicit_context_permissions_allow_stale_run_cancellation(self):
   docs={file.name:workflow(file.name) for file in (ROOT/'.github/workflows').glob('*.yml')}
   # Include wrappers (for example ci-ai-g1 -> ci-ai-gcov -> ci-tier-context):
