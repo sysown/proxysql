@@ -13,76 +13,76 @@ env:
   BIN_PKG:
 
 jobs:
-  clean:
+  prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
-      gitdescribe: ${{ steps.gitdescribe.outputs.gitdescribe }}
-    steps:
-    
-    - name: Git describe
-      id: gitdescribe
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        VERS=$(gh api repos/${{ github.repository }}/git/refs/tags/${BRANCH#v} | jq -r '.[-1].ref' | sed -e 's|refs/tags/||g')
-        HASH=$(gh api repos/${{ github.repository }}/git/refs/heads/${BRANCH} | jq -r '.object.sha' | cut -c-7)
-        CMTS=$(gh api repos/${{ github.repository }}/compare/${VERS}...${BRANCH} | jq -r '.ahead_by')
-        echo "GIT_VERSION=${VERS}-${CMTS}-g${HASH}" >> $GITHUB_ENV
-        echo "gitdescribe=${VERS}-${CMTS}-g${HASH}" >> $GITHUB_OUTPUT
-    
-    - name: Clean packages
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        # gh release delete-asset ${BRANCH}-head
-        gh release delete ${{ env.BRANCH }}-head --repo ${{ github.repository }} --cleanup-tag || true
-        gh release create ${{ env.BRANCH }}-head --repo ${{ github.repository }} --title "${{ env.BRANCH }}-head - ${{ env.GIT_VERSION }}" --target ${{ env.SHA }} --draft --prerelease --notes-file - << EOF
-        ## Development Snapshot
-        
-        GH-Action Package-Build on ${{ env.BRANCH }} merge
-        
-        Version : **${{ env.GIT_VERSION }}**
-        
-        Started : **$(date '+%Y-%m-%d %H:%M:%S %Z')**
-        
-        Status : **Build in progress**
-        
-        [![CI-Package-Build](https://github.com/${{ github.repository }}/actions/workflows/CI-package-build.yml/badge.svg)](https://github.com/${{ github.repository }}/actions/workflows/CI-package-build.yml)
-        
-        EOF
-   
-  select:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    outputs:
+      release_id: ${{ steps.draft.outputs.release_id }}
+      version: ${{ steps.package.outputs.version }}
       dists: ${{ steps.select.outputs.dists }}
     steps:
-    
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        ref: ${{ env.SHA }}
+        fetch-depth: 0
+        persist-credentials: false
+
     - name: Select distros
       id: select
       run: |
-        set -x
-        fn_get_targets () {
-          # make -n amd64-packages | grep -i binaries/proxysql | wc -l
-          # make -n arm64-packages | grep -i binaries/proxysql | wc -l
-          # recursive get targets
-          [[ -z ${MKFL} ]] && MKFL=$(curl -sL https://raw.githubusercontent.com/sysown/proxysql/${BRANCH}/Makefile)
-          for TRG in ${@}; do
-            local SUBTRG=$(echo "${MKFL}" | grep "${TRG}:")
-            if [[ "${SUBTRG#*:}" =~ (arm64|amd64) ]]; then
-              fn_get_targets ${SUBTRG#*:}
-            else
-              echo "${SUBTRG#*: }" | sed 's/ /\n/g'
-            fi
+        set -euo pipefail
+        package_targets() {
+          local rule target
+          local -a children
+          rule=$(grep "^$1:" Makefile)
+          read -ra children <<< "${rule#*:}"
+          for target in "${children[@]}"; do
+            case "$target" in
+              amd64-*) package_targets "$target" ;;
+              *) printf '%s\n' "$target" ;;
+            esac
           done
         }
-        echo "dists=$(fn_get_targets amd64-packages | sed 's/-clang//g; s/-dbg//g' | sort | uniq | jq -Rcs 'split("\n") | .[:-1]')" >> $GITHUB_OUTPUT
-        #echo "dists=$(fn_get_targets arm64-packages | sed 's/-clang//g; s/-dbg//g' | sort | uniq | jq -Rcs 'split("\n") | .[:-1]')" >> $GITHUB_OUTPUT
-        #echo "dists=$(make pkglist | sed 's/proxysql[_0-9.-]*//g; s/[._].*//; s/dbg-//; s/-clang//' | sort | uniq | jq -Rcs 'split("\n") | .[:-1]')" >> $GITHUB_OUTPUT
+        dists=$(package_targets amd64-packages | sed -E 's/-(dbg|clang)$//' | sort -u | jq -Rsc 'split("\n") | .[:-1]')
+        jq -e 'length > 0' <<< "$dists" > /dev/null
+        echo "dists=$dists" >> "$GITHUB_OUTPUT"
+
+    - name: Resolve package version
+      id: package
+      run: |
+        set -euo pipefail
+        # Use the same version as the package build, including double-digit patch releases.
+        case "$BRANCH" in
+          v3.0) version=$(PROXYSQL31=0 PROXYSQL40='' make -s print-build-version) ;;
+          v3.1) version=$(PROXYSQL31=1 PROXYSQL40='' make -s print-build-version) ;;
+          *) version=$(git describe --long --abbrev=7) ;;
+        esac
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
+    - name: Create snapshot draft
+      id: draft
+      env:
+        VERSION: ${{ steps.package.outputs.version }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        repo="repos/$GITHUB_REPOSITORY"
+        head=$(gh api "$repo/git/ref/heads/$BRANCH" --jq .object.sha)
+        if [[ "$head" != "$SHA" ]]; then
+          echo "::error::The branch advanced beyond $SHA"
+          exit 1
+        fi
+
+        tag="$BRANCH-head"
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        notes=$(printf '## Development Snapshot\n\nVersion : **%s**\n\nStatus : **Build in progress**\n\n[Workflow run](%s)' "$VERSION" "$run_url")
+        draft=$(gh api -X POST "$repo/releases" -f tag_name="$tag" -f target_commitish="$SHA" \
+          -f name="$tag - $VERSION" -F draft=true -F prerelease=true -f body="$notes")
+        release_id=$(jq -er '.id' <<< "$draft")
+        echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: [ clean, select ]
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -91,7 +91,7 @@ jobs:
 #       # v3.0
 #        dist: [ 'almalinux8','almalinux9','centos9','debian12','fedora40','fedora41','opensuse15','ubuntu22','ubuntu24' ]
         arch: [ 'amd64','arm64' ]
-        dist: ${{ fromJson(needs.select.outputs.dists) }}
+        dist: ${{ fromJson(needs.prepare.outputs.dists) }}
         type: [ '','-dbg','-clang' ]
         exclude:
 #         broken - clang too old
@@ -148,12 +148,11 @@ jobs:
 
     - name: Build package
       run: |
-        #[[ $(git describe --long --abbrev=7) == ${{ needs.clean.outputs.gitdescribe }} ]] || exit 1
         tier31=0
         if [[ "$BRANCH" == v3.1 ]]; then
           tier31=1
         fi
-        PROXYSQL31="$tier31" PROXYSQL40= make ${{ matrix.dist }}${{ matrix.type }}
+        PROXYSQL31="$tier31" PROXYSQL40='' make ${{ matrix.dist }}${{ matrix.type }}
         shopt -s nullglob
         packages=(binaries/*.deb binaries/*.rpm binaries/*.tar.gz)
         if [[ ${#packages[@]} -ne 1 ]]; then
@@ -161,7 +160,7 @@ jobs:
           printf '  %s\n' "${packages[@]:-<none>}" >&2
           exit 1
         fi
-        echo "BIN_PKG=${packages[0]}" >> $GITHUB_ENV
+        echo "BIN_PKG=${packages[0]}" >> "$GITHUB_ENV"
 
     - name: Test tarball runtime
       if: startsWith(matrix.dist, 'tarball')
@@ -171,12 +170,25 @@ jobs:
 
     - name: Push packages
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
       run: |
-        GIT_VERSION=$(gh release --repo ${{ github.repository }} view ${{ env.BRANCH }}-head | tr -d '*' | grep -Po "(?<=Version : ).*")
-        [[ ${GIT_VERSION} == ${{ needs.clean.outputs.gitdescribe }} ]] || exit 1
-        gh release upload ${{ env.BRANCH }}-head --repo ${{ github.repository }} --clobber "$BIN_PKG"
- 
+        set -euo pipefail
+        release="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+        gh api -X GET "$release" | jq -e --arg sha "$SHA" --arg tag "$BRANCH-head" \
+          '.draft and .target_commitish == $sha and .tag_name == $tag' > /dev/null
+
+        # A retry may have already uploaded this one package.
+        name=$(basename "$BIN_PKG")
+        prior=$(gh api "$release/assets?per_page=100" --paginate | \
+          jq -r --arg name "$name" '.[] | select(.name == $name) | .id')
+        if [[ -n "$prior" ]]; then
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$prior"
+        fi
+        encoded=$(jq -rn --arg name "$name" '$name | @uri')
+        gh api -X POST "https://uploads.github.com/$release/assets?name=$encoded" \
+          -H 'Content-Type: application/octet-stream' --input "$BIN_PKG" --silent
+
     - uses: LouisBrunner/checks-action@6b626ffbad7cc56fd58627f774b9067e6118af23 # v2.0.0
       if: always()
       with:
@@ -191,27 +203,28 @@ jobs:
   finalize:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    needs: [ clean, select, build ]
+    needs: [ prepare, build ]
     steps:
     - name: Update release
       env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+        VERSION: ${{ needs.prepare.outputs.version }}
       run: |
-        GIT_VERSION=$(gh release --repo ${{ github.repository }} view ${{ env.BRANCH }}-head | tr -d '*' | grep -Po "(?<=Version : ).*")
-        [[ ${GIT_VERSION} == ${{ needs.clean.outputs.gitdescribe }} ]] || exit 1
-        gh release edit ${{ env.BRANCH }}-head --draft --prerelease --repo ${{ github.repository }} --tag ${{ env.BRANCH }}-head --notes-file - << EOF
-        ## Development Snapshot
-        
-        GH-Action Package-Build on ${{ env.BRANCH }} merge
-        
-        Version : **${{ needs.clean.outputs.gitdescribe }}**
-        
-        Finished : **$(date '+%Y-%m-%d %H:%M:%S %Z')**
-        
-        Status : **Build is finished**
-        
-        [![CI-Package-Build](https://github.com/${{ github.repository }}/actions/workflows/CI-package-build.yml/badge.svg)](https://github.com/${{ github.repository }}/actions/workflows/CI-package-build.yml)
-        
-        EOF
-        
-        
+        set -euo pipefail
+        releases="repos/$GITHUB_REPOSITORY/releases"
+        gh api -X GET "$releases/$RELEASE_ID" | jq -e --arg sha "$SHA" --arg tag "$BRANCH-head" \
+          '.draft and .target_commitish == $sha and .tag_name == $tag' > /dev/null
+        run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        notes=$(printf '## Development Snapshot\n\nVersion : **%s**\n\nStatus : **Build is finished**\n\n[Workflow run](%s)' "$VERSION" "$run_url")
+        gh api -X PATCH "$releases/$RELEASE_ID" -f body="$notes" --silent
+
+        # Keep the previous snapshot until its replacement is complete.
+        older=$(gh api "$releases?per_page=100" --paginate | \
+          jq -r --arg tag "$BRANCH-head" --argjson current "$RELEASE_ID" '
+            .[] | select(.draft and .tag_name == $tag and .id < $current
+              and .author.login == "github-actions[bot]"
+              and (.body // "" | startswith("## Development Snapshot"))) | .id')
+        for id in $older; do
+          gh api -X DELETE "$releases/$id"
+        done
