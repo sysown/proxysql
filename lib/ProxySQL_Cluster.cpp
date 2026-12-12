@@ -4558,6 +4558,7 @@ void ProxySQL_Cluster_Nodes::get_peer_to_sync_variables_module(const char* modul
 	unsigned long long max_epoch = 0;
 	char *hostname = NULL;
 	char* ip_addr = NULL;
+	std::string snapshot_ip; // IP stored in the selected node entry, copied while selecting it
 	uint16_t p = 0;
 	char *checksum = NULL;
 	char *secondary_checksum = NULL;
@@ -4579,15 +4580,13 @@ void ProxySQL_Cluster_Nodes::get_peer_to_sync_variables_module(const char* modul
 
 					// Clean up existing allocations
 					if (hostname) free(hostname);
-					if (ip_addr) free(ip_addr);
 					if (checksum) free(checksum);
 					if (secondary_checksum) free(secondary_checksum);
 
 					// Allocate new values
 					hostname=strdup(node->get_hostname());
 					const char* ip = node->get_ipaddress();
-					if (ip)
-						ip_addr = strdup(ip);
+					snapshot_ip = ip ? ip : "";
 					p = node->get_port();
 
 					if (config->has_checksum) {
@@ -4613,13 +4612,25 @@ void ProxySQL_Cluster_Nodes::get_peer_to_sync_variables_module(const char* modul
 
 			// Clean up allocated memory
 			if (hostname) { free(hostname); hostname = NULL; }
-			if (ip_addr) { free(ip_addr); ip_addr = NULL; }
 			if (checksum) { free(checksum); checksum = NULL; }
 			if (secondary_checksum) { free(secondary_checksum); secondary_checksum = NULL; }
 		}
 	}
 
 	if (hostname) {
+		// The IP stored in the node entry is a snapshot taken when the entry was created or when
+		// proxysql_servers was last loaded. The DNS cache is refreshed in the background by
+		// MySQL_Monitor::monitor_dns_cache(), so a peer that was rescheduled to a new IP (for example a
+		// Kubernetes pod) would keep being contacted at its old address until the next LOAD
+		// PROXYSQL SERVERS TO RUNTIME. Prefer the current cached resolution, and keep the snapshot only
+		// when the cache has no record for the hostname.
+		const std::string live_ip = MySQL_Monitor::dns_lookup(hostname, false);
+		if (live_ip.empty() == false) {
+			ip_addr = strdup(live_ip.c_str());
+		} else if (snapshot_ip.empty() == false) {
+			ip_addr = strdup(snapshot_ip.c_str());
+		}
+
 		*host = hostname;
 		*port = p;
 		if (ip_address) {
