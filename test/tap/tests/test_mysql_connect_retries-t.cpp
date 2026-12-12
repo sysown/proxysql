@@ -350,13 +350,13 @@ int check_connect_error_consistency(
 	diag("START: checking behavior first 'ConnectionError' in the connection");
 	int q_err = query_until_connect_error(proxy);
 
-	ok(q_err == 2002, "Connection should have failed with error 'Can't connect to MySQL server...'");
+	ok(q_err == 9002, "Exhausted backend connection attempts return ProxySQL error 9002 (got %d)", q_err);
 
 	diag("START: Checking behavior of subsequent connection attempts (queries) in the connection");
 	for (uint32_t i = 0; i < queries; i++) {
 		int q_err = query_until_connect_error(proxy);
 
-		ok(q_err == 2002, "Connection should have failed with error 'Can't connect to MySQL server...'");
+		ok(q_err == 9002, "Exhausted backend connection attempts return ProxySQL error 9002 (got %d)", q_err);
 	}
 
 	uint32_t timeout_sleep = timeout * 1000 + 500 * 1000;
@@ -365,7 +365,7 @@ int check_connect_error_consistency(
 
 	q_err = query_until_connect_error(proxy);
 
-	ok(q_err == 2002, "Error should still be '2002' after waiting beyond 'connect_timeout_server'");
+	ok(q_err == 9002, "Error remains 9002 after waiting beyond 'connect_timeout_server' (got %d)", q_err);
 	mysql_close(proxy);
 
 	return EXIT_SUCCESS;
