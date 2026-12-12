@@ -128,7 +128,7 @@ void mysql_apply_backup_weight_threshold(
 }
 #endif
 
-MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, MySQL_Session *sess) {
+MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, MySQL_Session *sess, bool respect_priority) {
 	MySrvC *mysrvc=NULL;
 	unsigned int j;
 	uint64_t sum=0;
@@ -457,6 +457,14 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 			}
 		}
 
+#ifdef PROXYSQL31
+		if (respect_priority) {
+			pool_fairness.filter(sess->waiter_node.request, mysrvcCandidates, num_candidates, New_sum, monotonic_time);
+			if (!New_sum) {
+				return nullptr;
+			}
+		}
+#endif
 #ifdef PROXYSQL40
 		if (use_aws_locality) {
 			uint64_t total_weight = 0;

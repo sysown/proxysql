@@ -17,6 +17,7 @@ struct PgSQL_Waiter_Node {
 	PgSQL_Waiter_Node *prev = nullptr, *next = nullptr;
 	unsigned hid = 0;
 #ifdef PROXYSQL31
+	PoolFairness::Request request;
 	bool eligible = false;
 #endif
 	void *session = nullptr;
@@ -35,6 +36,7 @@ class PgSQL_Waiter_Lists {
 		PoolFairness::Waiter worker;
 		PgSQL_Waiter_Node *first_eligible = nullptr;
 		size_t eligible_count = 0;
+		uint64_t admissions = 0;
 
 		// Constrained checkouts keep their position in the local list,
 		// but cannot represent this worker in the shared queue.
@@ -101,8 +103,14 @@ public:
 		auto it = by_hid.find(hid);
 		if (!cancel || it == by_hid.end() || it->second.first_eligible != &s->waiter_node) return;
 		auto *stream = s->mybe ? s->mybe->server_myds : nullptr;
-		pool.observe_miss(it->second.worker, s, stats, s->thread->curtime,
-			s->hostgroup_pool_wait.started_us(), stream ? stream->max_connect_time : 0, it->second.eligible_count);
+		pool.observe_miss(it->second.worker, s->waiter_node.request, stats, s->thread->curtime,
+			s->hostgroup_pool_wait.started_us(), stream ? stream->max_connect_time : 0,
+			it->second.eligible_count, it->second.admissions, s->thread->pipefd[1]);
+	}
+
+	bool wake_pending(unsigned hid, const PgSQL_Waiter_Node& n) const {
+		const auto& list = by_hid.at(hid);
+		return list.first_eligible == &n && list.worker.wake_pending();
 	}
 
 	void local_acquisition(unsigned hid) {
@@ -126,6 +134,7 @@ public:
 		L.tail = &n;
 		L.size++;
 #ifdef PROXYSQL31
+		n.request.admission = ++L.admissions;
 		if (n.eligible) {
 			if (!L.first_eligible) L.first_eligible = &n;
 			++L.eligible_count;

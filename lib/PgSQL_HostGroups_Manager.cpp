@@ -2215,6 +2215,9 @@ void PgSQL_HostGroups_Manager::push_MyConn_to_pool(PgSQL_Connection *c, bool _lo
 	mysrvc=(PgSQL_SrvC *)c->parent;
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning PgSQL_Connection %p, server %s:%d with status %d\n", c, mysrvc->address, mysrvc->port, mysrvc->status);
 	mysrvc->ConnectionsUsed->remove(c);
+#ifdef PROXYSQL31
+	mysrvc->myhgc->pool_fairness.notify();
+#endif
 	if (GloPTH == NULL) { goto __exit_push_MyConn_to_pool; }
 	if (c->largest_query_length > (unsigned int)GloPTH->variables.threshold_query_length) {
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Destroying PgSQL_Connection %p, server %s:%d with status %d . largest_query_length = %lu\n", c, mysrvc->address, mysrvc->port, mysrvc->status, c->largest_query_length);
@@ -2259,7 +2262,7 @@ void PgSQL_HostGroups_Manager::push_MyConn_to_pool_array(PgSQL_Connection **ca, 
 	wrunlock();
 }
 
-PgSQL_SrvC *PgSQL_HGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess) {
+PgSQL_SrvC *PgSQL_HGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess, bool respect_priority) {
 	PgSQL_SrvC *mysrvc=NULL;
 	unsigned int j;
 	uint64_t sum=0;
@@ -2589,6 +2592,15 @@ PgSQL_SrvC *PgSQL_HGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, 
 		}
 
 
+#ifdef PROXYSQL31
+		if (respect_priority) {
+			pool_fairness.filter(sess->waiter_node.request, mysrvcCandidates, num_candidates, New_sum, monotonic_time);
+			if (!New_sum) {
+				if (l > 32) free(mysrvcCandidates);
+				return nullptr;
+			}
+		}
+#endif
 		uint64_t k;
 		//if (New_sum > 32768) {
 		//	k=rand()%New_sum;
@@ -2917,19 +2929,24 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 	status.pgconnpoll_get++;
 	PgSQL_HGC *myhgc=MyHGC_lookup(_hid);
 	PgSQL_SrvC *mysrvc = NULL;
-#ifdef TEST_AURORA
-	for (int i=0; i<10; i++)
-#endif // TEST_AURORA
-	mysrvc = myhgc->get_random_MySrvC(gtid_uuid, gtid_trxid, max_lag_ms, sess);
 #ifdef PROXYSQL31
 	auto& fairness = myhgc->pool_fairness;
-	auto eligible = [&] {
+	auto eligible = [sess, ff, gtid_uuid, max_lag_ms] {
 		return sess && sess->scheduler_managed && !sess->mirror &&
 			vanilla_pool_checkout(ff, gtid_uuid, max_lag_ms);
 	};
-	if (mysrvc && (fairness.empty() || !eligible() || !fairness.defer(sess, mysrvc, monotonic_time)))
+	const bool respect_priority = !fairness.empty() && eligible();
+#else
+	constexpr bool respect_priority = false;
+#endif
+#ifdef TEST_AURORA
+	for (int i=0; i<10; i++)
+#endif // TEST_AURORA
+	mysrvc = myhgc->get_random_MySrvC(gtid_uuid, gtid_trxid, max_lag_ms, sess, respect_priority);
+#ifdef PROXYSQL31
+	if (mysrvc)
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
-	if (conn) fairness.acquired(sess, mysrvc, monotonic_time);
+	if (conn) fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc, monotonic_time);
 	else if (mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
 		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
 #else

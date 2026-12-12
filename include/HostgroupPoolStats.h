@@ -15,7 +15,7 @@ struct HostgroupPoolStatsSnapshot {
 
 class HostgroupPoolStats {
 public:
-	uint64_t acquisitions() const { return acquisitions_total_.load(std::memory_order_relaxed); }
+	uint64_t acquisitions() const { return acquisitions_total_.load(); }
 
 	void record_acquisition() {
 		acquisitions_total_.fetch_add(1);

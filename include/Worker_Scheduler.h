@@ -68,8 +68,9 @@ public:
                 node = next;
                 continue;
             }
-            if (waiting->pause_until > worker.curtime && !deadline_due) { node = next; continue; }
-            if (deadline_due) waiting->pause_until = 0;
+            if (waiting->pause_until > worker.curtime && !deadline_due &&
+                !worker.waiter_lists.wake_pending(hid, *node)) { node = next; continue; }
+            if (deadline_due || waiting->pause_until > worker.curtime) waiting->pause_until = 0;
             waiting->to_process = 1;
             const auto waiting_result = run_session(waiting, retry_unavailable
                 ? Pool_Acquire_Mode::Normal : Pool_Acquire_Mode::EstablishedOnly);
@@ -80,7 +81,13 @@ public:
                 node = next;
                 continue;
             }
-            if (waiting_result == Session_Run_Result::EstablishedUnavailable) break;
+            if (waiting_result == Session_Run_Result::EstablishedUnavailable) {
+                // An expired request can unlink itself and start a buffered
+                // command in the same step. It needs a normal checkout even
+                // when there is no more frontend I/O to schedule it.
+                if (!waiting->waiter_node.session) worker.queue_session_continuation(waiting);
+                break;
+            }
             const bool got = waiting->mybe && waiting->mybe->server_myds && waiting->mybe->server_myds->myconn;
             if (got) {
                 worker.leave_waiter(waiting);
