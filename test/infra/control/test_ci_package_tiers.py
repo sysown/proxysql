@@ -1,4 +1,4 @@
-"""Keep maintenance package jobs off the v3.1 release line."""
+"""Only the maintenance branch can package v3.0."""
 
 from pathlib import Path
 import unittest
@@ -17,14 +17,18 @@ class PackageTierTests(unittest.TestCase):
                     jobs = yaml.safe_load(path.read_text())["jobs"]
                     build = jobs["build"]
                     if "-tarball" in path.stem:
-                        profiles = build["strategy"]["matrix"]["include"]
-                        self.assertCountEqual(
-                            [(p["tier"], p["flags"]) for p in profiles],
-                            [("v3.1", "PROXYSQL31=1"), ("v4.0", "PROXYSQL40=1")],
+                        self.assertEqual(
+                            build["strategy"]["matrix"]["tier"],
+                            """${{ fromJSON(github.ref == 'refs/heads/v3.0' && '["v3.0","v3.1","v4.0"]' || '["v3.1","v4.0"]') }}""",
                         )
+                        self.assertEqual(build["env"]["PROXYSQL31"], "${{ matrix.tier == 'v3.0' && '0' || '1' }}")
+                        self.assertEqual(build["env"]["PROXYSQL40"], "${{ matrix.tier == 'v4.0' && '1' || '' }}")
                     elif "-genai" not in path.stem and "-v31" not in path.stem:
                         self.assertEqual(jobs["init_release"].get("if"), "github.ref == 'refs/heads/v3.0'")
                         self.assertEqual(build["needs"], "init_release")
+                        if "macos" not in path.stem:
+                            step = next(s for s in build["steps"] if s.get("name") == "Build package")
+                            self.assertIn("PROXYSQL31=0 PROXYSQL40= make ", step["run"])
                     else:
                         self.assertNotIn("if", jobs["init_release"])
                         if "macos" in path.stem:
