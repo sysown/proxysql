@@ -204,7 +204,11 @@ void check_execute(MYSQL* proxy, const vector<stmt_params_t>& stmts, bool exp_sc
 			if (!sent) BAIL_OUT("Incomplete EXECUTE request");
 
 			unsigned char res_buf[200] { 0 }; // OK ~= 11 bytes || ERR ~= 50 bytes
-			const bool header = tap_socket::recv_all(proxy->net.fd, res_buf, 4);
+			// A completed write only means the kernel accepted the data. Allow
+			// slow ASan runners extra time to process the large request before
+			// the first reply. Keep the usual deadline for the small reply body.
+			constexpr int first_reply_timeout_ms = 90 * 1000;
+			const bool header = tap_socket::recv_all(proxy->net.fd, res_buf, 4, first_reply_timeout_ms);
 			const size_t payload_size = res_buf[0] | (size_t(res_buf[1]) << 8) | (size_t(res_buf[2]) << 16);
 			bool complete = header && payload_size >= 1 && payload_size <= sizeof(res_buf) - 4;
 			if (complete) {
