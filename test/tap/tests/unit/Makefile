@@ -708,7 +708,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	cluster_sync_unit-t cluster_admin_lock_order_unit-t \
 	parsersql_unit-t parsersql_v30_flow_unit-t parsersql_digest_fallback_unit-t parsersql_first_comment_unit-t \
 	parsersql_set_transaction_digest_unit-t parsersql_command_type_unit-t \
-	parsersql_in_values_digest_unit-t \
+	parsersql_in_values_digest_unit-t parsersql_digest_alias_unit-t \
 	query_digest_parser_parity_unit-t \
 	mysql_set_parser_jdbc_unit-t \
 	mysql_session_parser_regex_cache_unit-t \
