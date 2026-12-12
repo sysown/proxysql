@@ -3304,6 +3304,7 @@ void PgSQL_Thread::close_scheduled_session(unsigned index) {
 }
 
 void PgSQL_Thread::enter_waiter(PgSQL_Session *sess, unsigned hid) {
+	waiter_lists.admit(sess);
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
@@ -4798,7 +4799,11 @@ void PgSQL_Thread::refresh_variables() {
 	pthread_mutex_unlock(&GloVars.global.ext_glopth_mutex);
 }
 
-PgSQL_Thread::PgSQL_Thread() {
+PgSQL_Thread::PgSQL_Thread()
+#ifdef PROXYSQL31
+	: waiter_lists([](PoolFairness::Waiter& waiter) { PgHGM->cancel_pool_wait(waiter); })
+#endif
+{
 	pthread_mutex_init(&thread_mutex, NULL);
 	my_idle_conns = NULL;
 	cached_connections = NULL;

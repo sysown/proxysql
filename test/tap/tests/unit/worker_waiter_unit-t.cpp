@@ -10,6 +10,8 @@
 #include <sstream>
 #include <type_traits>
 #include <memory>
+#include <future>
+#include <thread>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -63,8 +65,24 @@ extern "C" int __wrap__ZN13PgSQL_Session7handlerEb(PgSQL_Session *s, bool io_onl
 #else
 extern "C" int __wrap__ZN13PgSQL_Session7handlerEv(PgSQL_Session *s) { return handle(s); }
 #endif
+#ifdef PROXYSQL31
+static constexpr unsigned buffered_hid = 994;
+static PgSQL_Session *buffered;
+static PgSQL_Connection *buffered_conn;
+#endif
 extern "C" PgSQL_Session_Run_Result __wrap__ZN13PgSQL_Session8run_stepE23PgSQL_Pool_Acquire_Modeb(
-	PgSQL_Session *s, PgSQL_Pool_Acquire_Mode, bool io_only) {
+	PgSQL_Session *s, PgSQL_Pool_Acquire_Mode mode, bool io_only) {
+#ifdef PROXYSQL31
+	if (s == buffered) {
+		if (mode == Pool_Acquire_Mode::EstablishedOnly) {
+			s->RequestEnd(s->mybe->server_myds, true);
+			s->mybe = s->find_or_create_backend(buffered_hid);
+			s->status = CONNECTING_SERVER;
+		}
+		buffered_conn = PgHGM->get_MyConn_from_pool(buffered_hid, s, false, nullptr, 0, -1, mode);
+		return buffered_conn ? Session_Run_Result::WaitIO : Session_Run_Result::EstablishedUnavailable;
+	}
+#endif
 	if (io_only) return PgSQL_Session_Run_Result::WaitIO;
 	const int rc = handle(s);
 	s->to_process = 0;
@@ -356,14 +374,15 @@ void test_waiter_invalid_fd(const char *name) {
 	close(peer);
 }
 
-static void test_mysql_deadline_hint() {
-    MySQL_Thread worker;
+template<class Worker, class Session, class Stream>
+static void test_deadline_hint(const char *name) {
+    Worker worker;
     if (!worker.init()) BAIL_OUT("worker init failed");
     worker.maintenance_loop = false;
     worker.curtime = 1000000;
     int head_peer, tail_peer;
-    auto *head = new_waiter<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>(worker, head_peer);
-    auto *tail = new_waiter<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>(worker, tail_peer);
+    auto *head = new_waiter<Worker, Session, Stream>(worker, head_peer);
+    auto *tail = new_waiter<Worker, Session, Stream>(worker, tail_peer);
     head->mybe = head->find_or_create_backend(1);
     tail->mybe = tail->find_or_create_backend(1);
     head->mybe->server_myds->max_connect_time = worker.curtime + 1000000;
@@ -373,19 +392,19 @@ static void test_mysql_deadline_hint() {
     honor_deadlines = true;
     other_calls = 0;
     worker.process_all_sessions();
-    ok(worker.waiter_deadline_hint == tail->mybe->server_myds->max_connect_time && !other_calls,
-        "MySQL: unknown deadline hint is refreshed without retrying an unavailable tail");
+    ok(worker.waiter_lists.deadline_hint() == tail->mybe->server_myds->max_connect_time && !other_calls,
+        "%s: unknown deadline hint is refreshed without retrying an unavailable tail", name);
     worker.curtime += 99;
     worker.process_all_sessions();
     ok(tail->waiter_node.session && !other_calls,
-        "MySQL: a future tail deadline does not bypass blocked ordinary recovery");
+        "%s: a future tail deadline does not bypass blocked ordinary recovery", name);
     ++worker.curtime;
     worker.process_all_sessions();
     ok(!tail->waiter_node.session && head->waiter_node.session && other_calls == 1,
-        "MySQL: the exact earliest deadline services an expired tail behind an unavailable head");
+        "%s: the exact earliest deadline services an expired tail behind an unavailable head", name);
     worker.process_all_sessions();
-    ok(worker.waiter_deadline_hint == head->mybe->server_myds->max_connect_time,
-        "MySQL: a removed earliest waiter leaves only a conservative stale hint until refresh");
+    ok(worker.waiter_lists.deadline_hint() == head->mybe->server_myds->max_connect_time,
+        "%s: a removed earliest waiter leaves only a conservative stale hint until refresh", name);
     tail->status = CONNECTING_SERVER;
     tail->mybe->server_myds->max_connect_time = worker.curtime + 100;
     worker.enter_waiter(tail, 1);
@@ -394,21 +413,21 @@ static void test_mysql_deadline_hint() {
     worker.curtime += 20;
     worker.process_all_sessions();
     ok(!tail->waiter_node.session && head->waiter_node.session,
-        "MySQL: lowering an existing tail deadline invalidates a later future bound");
+        "%s: lowering an existing tail deadline invalidates a later future bound", name);
     worker.process_all_sessions();
     int other_peer;
-    auto *other = new_waiter<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>(worker, other_peer, 2, worker.curtime + 10);
-    ok(worker.waiter_deadline_hint == other->mybe->server_myds->max_connect_time,
-        "MySQL: an earlier deadline in another hostgroup lowers the global bound");
+    auto *other = new_waiter<Worker, Session, Stream>(worker, other_peer, 2, worker.curtime + 10);
+    ok(worker.waiter_lists.deadline_hint() == other->mybe->server_myds->max_connect_time,
+        "%s: an earlier deadline in another hostgroup lowers the global bound", name);
     worker.curtime += 10;
     worker.process_all_sessions();
     ok(!other->waiter_node.session && head->waiter_node.session,
-        "MySQL: an expired second hostgroup progresses while the first remains blocked");
+        "%s: an expired second hostgroup progresses while the first remains blocked", name);
     head->mybe->server_myds->max_connect_time = 0;
     worker.enter_waiter(head, 1);
     worker.process_all_sessions();
-    ok(worker.waiter_deadline_hint == ~0ULL && head->waiter_node.session,
-        "MySQL: disabled connect deadlines retain a valid unbounded hint");
+    ok(worker.waiter_lists.deadline_hint() == ~0ULL && head->waiter_node.session,
+        "%s: disabled connect deadlines retain a valid unbounded hint", name);
     tail->status = CONNECTING_SERVER;
     tail->mybe->server_myds->max_connect_time = 0;
     worker.enter_waiter(tail, 1);
@@ -417,10 +436,10 @@ static void test_mysql_deadline_hint() {
     worker.curtime += 10;
     worker.process_all_sessions();
     ok(!tail->waiter_node.session && head->waiter_node.session,
-        "MySQL: a deadline added to an unbounded waiter still expires behind a blocked head");
+        "%s: a deadline added to an unbounded waiter still expires behind a blocked head", name);
     honor_deadlines = false;
     while (worker.mysql_sessions->len) {
-        auto *sess = static_cast<MySQL_Session*>(worker.mysql_sessions->index(0));
+        auto *sess = static_cast<Session*>(worker.mysql_sessions->index(0));
         worker.unregister_session(0);
         delete sess;
     }
@@ -608,6 +627,281 @@ static void test_pgsql_timeout() {
 	worker.waiter_lists.unlink(node);
 }
 
+// Use a deterministic clock and model the final slot on two servers. The
+// scheduler must give an old request a chance without blocking spare capacity.
+static void test_pool_fairness() {
+	struct Used {
+		unsigned count = 1;
+		unsigned conns_length() const { return count; }
+	} used;
+	struct Server {
+		Used *ConnectionsUsed;
+		unsigned max_connections = 2;
+	} first{&used}, second{&used};
+	PoolFairness pool;
+	HostgroupPoolStats stats;
+	PoolFairness::Waiter a, b;
+	uint64_t now = 1000000;
+	unsigned clocks = 0;
+	auto clock = [&clocks, &now] { ++clocks; return now; };
+	PoolFairness::Request first_request{1}, other{1}, successor{2}, fresh_request{3};
+	auto retry = [&pool, &first_request, &other, &a, &stats, &now](PoolFairness::Waiter& worker, uint64_t deadline = 0, size_t depth = 1) {
+		pool.observe_miss(worker, &worker == &a ? first_request : other, stats, now,
+			1000000, deadline, depth, 2, -1);
+	};
+	auto peers = [&stats] { stats.record_acquisition(); stats.record_acquisition(); };
+
+	ok(!pool.defer(&other, &first, clock) && !clocks, "normal checkout skips the clock");
+	retry(a);
+	now += 1000000;
+	retry(a);
+	ok(pool.empty(), "no preference when nobody can acquire a connection");
+	peers();
+	a.local_acquisition();
+	a.local_acquisition();
+	retry(a);
+	ok(pool.empty(), "own acquisitions cannot establish peer progress");
+	stats.record_acquisition();
+	retry(a);
+	ok(pool.empty(), "one isolated acquisition does not establish starvation");
+	for (int i = 0; i < 10; ++i) {
+		a.advance();
+		retry(a);
+		peers();
+		now += 100000;
+		retry(a);
+	}
+	ok(pool.empty(), "a long wait with continuing local progress stays local");
+	now += 400000;
+	retry(a);
+	const auto detection = now;
+	ok(a.queued() && pool.defer(&other, &first, clock), "peer progress during a local stall protects the last slot");
+	ok(!pool.defer(&first_request, &first, clock), "the preferred local head can acquire");
+	ok(!pool.defer(&other, &second, clock), "another server remains available");
+	used.count = 0;
+	ok(!pool.defer(&other, &first, clock), "spare capacity stays available");
+	used.count = 1;
+	now += 3000;
+	ok(!pool.defer(&other, &first, clock), "the grace period expires if the worker cannot run");
+	pool.acquired(&other, &first, clock);
+	ok(pool.defer(&other, &first, clock), "the next release retries a missed handoff");
+	ok(a.queued(), "another session cannot hide a stalled queue head");
+	// The selected server disappears while the worker is waiting.
+	now += 3000;
+	pool.acquired(&other, &second, clock);
+	ok(pool.defer(&other, &second, clock), "a surviving server can offer the next turn after grace expires");
+	pool.acquired(&other, &first, clock);
+	ok(pool.defer(&other, &second, clock) && !pool.defer(&other, &first, clock),
+		"an unrelated checkout during grace keeps the selected slot protected");
+	pool.acquired(&first_request, &second, clock);
+	a.advance();
+	ok(pool.empty(), "service of the stalled head releases preference");
+	pool.observe_miss(a, successor, stats, now, detection, 0, 1, 3, -1);
+	ok(a.queued(), "a successor present at detection can catch up without a second stall");
+	a.cancel();
+	a.advance();
+	now += 1000;
+	auto fresh = detection;
+	pool.observe_miss(a, fresh_request, stats, now, fresh, 0, 1, 3, -1);
+	peers();
+	now += 125000;
+	pool.observe_miss(a, fresh_request, stats, now, fresh, 0, 1, 3, -1);
+	ok(pool.empty(), "a later admission in the same worker tick needs new starvation evidence");
+	retry(b);
+	peers();
+	now += 30000;
+	retry(b, now, 5);
+	ok(pool.empty(), "an expired request never claims a turn");
+	retry(b, now + 250000, 5);
+	ok(b.queued(), "a short deadline and a backlog trigger earlier intervention");
+	now += 500000;
+	pool.observe_miss(a, fresh_request, stats, now, fresh, 0, 1, 3, -1);
+	ok(a.queued() && pool.defer(&fresh_request, &first, clock), "workers are served by oldest request");
+	b.cancel();
+	ok(!pool.defer(&fresh_request, &first, clock), "cancelling the head passes preference to the next worker");
+	a.cancel();
+	ok(pool.empty(), "drained queue stops deferring checkouts");
+}
+
+template<class Worker, class Session, class Stream, bool spare, class Pool>
+static void test_cross_worker_wait(Pool *pool, const char *name) {
+	// Keep the second worker parked while the first disconnects. Each
+	// worker owns thread-local query processor state.
+	constexpr unsigned hid = spare ? 995 : 990;
+	pool->wrlock();
+	auto *hg = pool->MyHGC_lookup(hid);
+	pool->wrunlock();
+	auto join_queue = [hg, pool](Worker& worker, int& peer) {
+		if (!worker.init()) BAIL_OUT("worker init failed");
+		worker.curtime = 1000000;
+		auto *s = new_waiter<Worker, Session, Stream>(worker, peer, hid);
+		s->hostgroup_pool_wait.observe(&hg->pool_stats, worker.curtime, false, hid);
+		s->scheduler_managed = true;
+		pool->get_MyConn_from_pool(hid, s, false, nullptr, 0, -1);
+		hg->pool_stats.record_acquisition();
+		hg->pool_stats.record_acquisition();
+		worker.curtime += 500000;
+		pool->get_MyConn_from_pool(hid, s, false, nullptr, 0, -1);
+		s->scheduler_managed = false;
+		return s;
+	};
+	Worker a;
+	int pa;
+	join_queue(a, pa);
+	ok(!hg->pool_fairness.empty(), "%s: stalled local head registers with the shared pool", name);
+	std::promise<int> ready;
+	std::promise<void> release;
+	auto discard = [pool](auto *conn) {
+		if (!conn) return;
+		conn->send_quit = false; // checkout only, no backend socket was opened
+		pool->destroy_MyConn_from_pool(conn);
+	};
+	bool granted = false;
+	bool drained = false;
+	bool signaled = false, retried = false;
+	std::thread peer_worker([&join_queue, &ready, &release, &granted, &drained, &signaled, &retried, pool, hg, discard] {
+		Worker b;
+		int pb;
+		auto *s = join_queue(b, pb);
+		ready.set_value(b.pipefd[0]);
+		release.get_future().wait();
+		unsigned char bytes[2];
+		signaled = read(b.pipefd[0], bytes, sizeof(bytes)) == 1 && bytes[0] == 0;
+		s->pause_until = b.curtime + 50000;
+		Worker_Scheduler<Worker, Session, void, Pool> scheduler(b, *pool);
+		scheduler.serve_waiters(hid, 1, true);
+		retried = !s->pause_until;
+		s->scheduler_managed = true;
+		auto *conn = pool->get_MyConn_from_pool(hid, s, false, nullptr, 0, -1);
+		granted = conn != nullptr;
+		drained = hg->pool_fairness.empty();
+		discard(conn);
+		b.close_scheduled_session(0);
+		close(pb);
+	});
+	pollfd wake{ready.get_future().get(), POLLIN, 0};
+	a.close_scheduled_session(0);
+	ok(!hg->pool_fairness.empty(), "%s: disconnect leaves the other worker registered", name);
+	close(pa);
+	// Make one slot available and use the real manager for both attempts.
+	pool->wrlock();
+	int rc = pool->create_new_server_in_hg(hid, {"handoff", 1234, "unit"}, {1, 1, 0});
+	pool->wrunlock();
+	if (rc) BAIL_OUT("server init failed");
+	auto *peer = new_waiter<Worker, Session, Stream>(a, pa, hid);
+	peer->scheduler_managed = true;
+	auto checkout = [pool, peer] { return pool->get_MyConn_from_pool(hid, peer, false, nullptr, 0, -1); };
+	// Return capacity while the other worker is parked. The first
+	// competing checkout must not send a second wakeup.
+	auto *held = pool->get_MyConn_from_pool(hid, nullptr, false, nullptr, 0, -1);
+	if (!held) BAIL_OUT("initial checkout failed");
+	held->largest_query_length = UINT_MAX;
+	held->send_quit = false;
+	pool->push_MyConn_to_pool(held);
+	ok(poll(&wake, 1, 0) == 1 && (wake.revents & POLLIN), "%s: release wakes the parked worker", name);
+	if (spare) {
+		pool->wrlock();
+		rc = pool->create_new_server_in_hg(hid, {"spare", 1235, "unit"}, {1, 2, 0});
+		pool->wrunlock();
+		if (rc) BAIL_OUT("second server init failed");
+	}
+	auto *conn = checkout();
+	if (spare)
+		ok(conn && conn->parent->port == 1235, "%s: a peer uses another eligible server during handoff", name);
+	else
+		ok(!conn, "%s: another worker yields the last slot", name);
+	discard(conn);
+	release.set_value();
+	peer_worker.join();
+	ok(signaled && retried, "%s: one wakeup lets a paused head retry before the timer expires", name);
+	ok(granted && drained, "%s: preferred checkout drains priority before unregister", name);
+	conn = checkout();
+	ok(conn != nullptr, "%s: ordinary checkout resumes after the handoff", name);
+	discard(conn);
+	a.close_scheduled_session(0);
+	close(pa);
+}
+
+template<class Worker, class Session, class Stream, class Pool>
+static void test_mixed_waiters(Pool *pool, const char *name) {
+	constexpr unsigned hid = 991;
+	Worker worker;
+	if (!worker.init()) BAIL_OUT("worker init failed");
+	worker.curtime = 1000000;
+	pool->wrlock();
+	auto *hg = pool->MyHGC_lookup(hid);
+	pool->wrunlock();
+	int pa, pb;
+	auto *constrained = new_waiter<Worker, Session, Stream>(worker, pa, hid);
+	constrained->last_pool_max_lag_ms = 10;
+	worker.enter_waiter(constrained, hid);
+	auto *ordinary = new_waiter<Worker, Session, Stream>(worker, pb, hid, 5000000);
+	ordinary->scheduler_managed = true;
+	ordinary->hostgroup_pool_wait.observe(&hg->pool_stats, worker.curtime, false, hid);
+	auto retry = [pool, ordinary] { pool->get_MyConn_from_pool(hid, ordinary, false, nullptr, 0, -1); };
+	retry();
+	hg->pool_stats.record_acquisition();
+	hg->pool_stats.record_acquisition();
+	worker.curtime += 500000;
+	retry();
+	ok(!hg->pool_fairness.empty() && worker.waiter_lists.head(hid) == &constrained->waiter_node,
+		"%s: the first ordinary waiter can qualify behind a constrained waiter", name);
+	constrained->last_pool_max_lag_ms = -1;
+	worker.enter_waiter(constrained, hid);
+	ok(hg->pool_fairness.empty(), "%s: becoming eligible restores the older waiter's place", name);
+	constrained->last_pool_gtid = true;
+	worker.enter_waiter(constrained, hid);
+	retry();
+	ok(!hg->pool_fairness.empty(), "%s: the delayed successor can resume behind a GTID waiter", name);
+
+	// RequestEnd runs before the handler can process the next buffered command.
+	if constexpr (std::is_same_v<Session, MySQL_Session>)
+		ordinary->RequestEnd(ordinary->mybe->server_myds, 9001, "timeout");
+	else
+		ordinary->RequestEnd(ordinary->mybe->server_myds, true);
+	ok(hg->pool_fairness.empty() && !ordinary->waiter_node.owner && !ordinary->hostgroup_pool_wait.active(),
+		"%s: an aborted command gives up its turn before returning to the scheduler", name);
+	ordinary->mybe = ordinary->find_or_create_backend(hid + 1);
+	worker.enter_waiter(ordinary, hid + 1);
+	ok(worker.waiter_lists.head(hid + 1) == &ordinary->waiter_node && !constrained->waiter_node.next,
+		"%s: a buffered command waits only in its new hostgroup", name);
+	worker.close_scheduled_session(1);
+	close(pb);
+	worker.close_scheduled_session(0);
+	close(pa);
+}
+
+
+// The handler consumes the next command immediately after timing out.
+// No new frontend event or backendless scan should be needed to run it.
+static void test_buffered_pgsql_retry() {
+	PgSQL_Thread worker;
+	if (!worker.init()) BAIL_OUT("worker init failed");
+	worker.curtime = 1000000;
+	PgHGM->wrlock();
+	int rc = PgHGM->create_new_server_in_hg(buffered_hid, {"buffered", 5432, "unit"}, {1, 1, 0});
+	PgHGM->wrunlock();
+	if (rc) BAIL_OUT("server init failed");
+	int peer;
+	buffered = new_waiter<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>(worker, peer, 993, worker.curtime);
+	Worker_Scheduler<PgSQL_Thread, PgSQL_Session, PgSQL_Connection, PgSQL_HostGroups_Manager> scheduler(worker, *PgHGM);
+	worker.released_hostgroups.push_back(993);
+	scheduler.dispatch_released();
+	ok(buffered->continuation_queued && worker.waiter_lists.empty() && !buffered_conn,
+		"PgSQL: a speculative miss after timeout schedules the next buffered command");
+	scheduler.run_late(false);
+	ok(buffered_conn && !buffered->continuation_queued && worker.session_continuations.empty(),
+		"PgSQL: buffered command gets a normal checkout without another frontend event");
+	if (buffered_conn) {
+		buffered_conn->send_quit = false;
+		PgHGM->destroy_MyConn_from_pool(buffered_conn);
+		buffered_conn = nullptr;
+	}
+	buffered = nullptr;
+	worker.close_scheduled_session(0);
+	close(peer);
+}
+
 static void test_pgsql_cache() {
 	PgSQL_Thread worker;
 	if (!worker.init()) BAIL_OUT("worker init failed");
@@ -718,7 +1012,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(124);
+	plan(195);
 #else
 	plan(27);
 #endif
@@ -742,10 +1036,19 @@ int main() {
 #ifdef PROXYSQL31
     test_release_phase<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, "MySQL");
     test_release_phase<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, PgSQL_Connection>(PgHGM, "PgSQL");
-	test_mysql_deadline_hint();
+	test_deadline_hint<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>("MySQL");
+	test_deadline_hint<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>("PgSQL");
 	test_mysql_backendless_scan();
 	test_mysql_timeout();
 	test_pgsql_timeout();
+	test_pool_fairness();
+	test_buffered_pgsql_retry();
+	test_cross_worker_wait<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, false>(MyHGM, "MySQL");
+	test_cross_worker_wait<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, true>(MyHGM, "MySQL");
+	test_cross_worker_wait<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, false>(PgHGM, "PgSQL");
+	test_cross_worker_wait<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, true>(PgHGM, "PgSQL");
+	test_mixed_waiters<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>(MyHGM, "MySQL");
+	test_mixed_waiters<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>(PgHGM, "PgSQL");
 	test_pgsql_cache();
 #else
 	test_stable_tier();

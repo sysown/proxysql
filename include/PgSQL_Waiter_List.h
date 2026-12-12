@@ -1,23 +1,125 @@
 #ifndef __CLASS_PGSQL_WAITER_LIST_H
 #define __CLASS_PGSQL_WAITER_LIST_H
 
+#include <algorithm>
 #include <cassert>
 #include <map>
 #include <vector>
+#include "PoolFairness.h"
+
+inline bool vanilla_pool_checkout(bool ff, const char *gtid_uuid, int max_lag_ms) {
+	return !ff && gtid_uuid == nullptr && max_lag_ms < 0;
+}
 
 class PgSQL_Waiter_Lists;
 
 struct PgSQL_Waiter_Node {
 	PgSQL_Waiter_Node *prev = nullptr, *next = nullptr;
 	unsigned hid = 0;
+#ifdef PROXYSQL31
+	PoolFairness::Request request;
+	bool eligible = false;
+#endif
 	void *session = nullptr;
 	const PgSQL_Waiter_Lists *owner = nullptr;
 };
 
 class PgSQL_Waiter_Lists {
-	struct List { PgSQL_Waiter_Node *head = nullptr, *tail = nullptr; size_t size = 0; };
+#ifdef PROXYSQL31
+	using Cancel = void (*)(PoolFairness::Waiter&);
+	Cancel cancel;
+#endif
+	struct List {
+		PgSQL_Waiter_Node *head = nullptr, *tail = nullptr;
+		size_t size = 0;
+#ifdef PROXYSQL31
+		PoolFairness::Waiter worker;
+		PgSQL_Waiter_Node *first_eligible = nullptr;
+		size_t eligible_count = 0;
+		uint64_t admissions = 0;
+
+		// Constrained checkouts keep their position in the local list,
+		// but cannot represent this worker in the shared queue.
+		void select_first(PgSQL_Waiter_Node *n, Cancel cancel) {
+			while (n && !n->eligible) n = n->next;
+			if (n == first_eligible) return;
+			if (worker.queued()) cancel(worker);
+			worker.advance();
+			first_eligible = n;
+		}
+#endif
+	};
 	std::map<unsigned, List> by_hid;
+	// Lower bound across hostgroups. Zero is unknown, ~0ULL is unbounded.
+	unsigned long long earliest = 0;
 public:
+#ifdef PROXYSQL31
+	// Standalone lists can be used without a shared pool. Registering
+	// with a pool requires its cancellation callback for every unlink.
+	explicit PgSQL_Waiter_Lists(Cancel cancel = nullptr) : cancel(cancel) {}
+#endif
+	unsigned long long deadline_hint() const { return earliest; }
+
+	template<class Stream>
+	void observe_deadline(const Stream *stream) {
+		if (!stream) earliest = 0;
+		else if (stream->max_connect_time) earliest = std::min(earliest, stream->max_connect_time);
+	}
+
+	template<class Stream>
+	void admit_deadline(const Stream *stream) {
+		if (empty()) earliest = ~0ULL;
+		observe_deadline(stream);
+	}
+
+	bool begin_deadline_refresh(unsigned long long now) {
+		if (empty() || now < earliest) return false;
+		earliest = ~0ULL;
+		return true;
+	}
+
+#ifdef PROXYSQL31
+	template<class Session>
+	void admit(Session *s) {
+		admit_deadline(s->mybe ? s->mybe->server_myds : nullptr);
+		auto& n = s->waiter_node;
+		const bool eligible = !s->mirror && vanilla_pool_checkout(s->last_pool_ff,
+			s->last_pool_gtid ? "" : nullptr, s->last_pool_max_lag_ms);
+		if (n.eligible == eligible) return;
+		n.eligible = eligible;
+		// A retry can change constraints. Recompute the candidate only
+		// on that transition, preserving the local queue order.
+		if (n.owner == this) {
+			auto& list = by_hid.at(n.hid);
+			if (eligible) ++list.eligible_count;
+			else --list.eligible_count;
+			list.select_first(list.head, cancel);
+		}
+	}
+
+	// Called on a normal retry under the pool lock.
+	template<class Session>
+	void observe_miss(unsigned hid, Session *s, PoolFairness& pool, const HostgroupPoolStats& stats) {
+		auto it = by_hid.find(hid);
+		if (!cancel || it == by_hid.end() || it->second.first_eligible != &s->waiter_node) return;
+		auto *stream = s->mybe ? s->mybe->server_myds : nullptr;
+		pool.observe_miss(it->second.worker, s->waiter_node.request, stats, s->thread->curtime,
+			s->hostgroup_pool_wait.started_us(), stream ? stream->max_connect_time : 0,
+			it->second.eligible_count, it->second.admissions, s->thread->pipefd[1]);
+	}
+
+	bool wake_pending(unsigned hid, const PgSQL_Waiter_Node& n) const {
+		const auto& list = by_hid.at(hid);
+		return list.first_eligible == &n && list.worker.wake_pending();
+	}
+
+	void local_acquisition(unsigned hid) {
+		if (empty()) return;
+		auto it = by_hid.find(hid);
+		if (it != by_hid.end()) it->second.worker.local_acquisition();
+	}
+#endif
+
 	void push_back(PgSQL_Waiter_Node& n) {
 		List& L = by_hid[n.hid];
 		assert(n.owner == nullptr && n.prev == nullptr && n.next == nullptr && L.head != &n);
@@ -31,6 +133,13 @@ public:
 		}
 		L.tail = &n;
 		L.size++;
+#ifdef PROXYSQL31
+		n.request.admission = ++L.admissions;
+		if (n.eligible) {
+			if (!L.first_eligible) L.first_eligible = &n;
+			++L.eligible_count;
+		}
+#endif
 	}
 
 	void unlink(PgSQL_Waiter_Node& n) {
@@ -43,6 +152,10 @@ public:
 		// A copied node has the same owner, but is not linked at this address.
 		if ((n.prev ? n.prev->next != &n : L.head != &n) ||
 			(n.next ? n.next->prev != &n : L.tail != &n)) return;
+#ifdef PROXYSQL31
+		if (n.eligible) --L.eligible_count;
+		if (L.first_eligible == &n) L.select_first(n.next, cancel);
+#endif
 		if (n.prev) {
 			n.prev->next = n.next;
 		} else {
@@ -58,6 +171,7 @@ public:
 		n.owner = nullptr;
 		if (L.head == nullptr) {
 			by_hid.erase(it);
+			if (empty()) earliest = 0;
 		} else {
 			L.size--;
 		}
@@ -98,9 +212,5 @@ public:
 		}
 	}
 };
-
-inline bool vanilla_pool_checkout(bool ff, const char *gtid_uuid, int max_lag_ms) {
-	return !ff && gtid_uuid == nullptr && max_lag_ms < 0;
-}
 
 #endif // __CLASS_PGSQL_WAITER_LIST_H

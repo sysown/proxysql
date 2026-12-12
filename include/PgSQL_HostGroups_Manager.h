@@ -257,7 +257,7 @@ class PgSQL_SrvList: public BaseSrvList<PgSQL_HGC> {
 class PgSQL_HGC: public BaseHGC<PgSQL_HGC> {
 	public:
 	PgSQL_HGC(int _hid) : BaseHGC<PgSQL_HGC>(_hid) {}
-	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess);
+	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess, bool respect_priority = false);
 };
 
 struct PgSQL_p_hg_counter {

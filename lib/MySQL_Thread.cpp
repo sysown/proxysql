@@ -4112,11 +4112,7 @@ void MySQL_Thread::close_scheduled_session(unsigned index) {
 }
 
 void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
-    auto *bds = sess->mybe ? sess->mybe->server_myds : nullptr;
-    const auto deadline = bds ? bds->max_connect_time : 0;
-    if (waiter_lists.empty()) waiter_deadline_hint = bds ? (deadline ? deadline : ~0ULL) : 0;
-    else if (!bds || !waiter_deadline_hint) waiter_deadline_hint = 0;
-    else if (deadline) waiter_deadline_hint = std::min(waiter_deadline_hint, deadline);
+	waiter_lists.admit(sess);
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
@@ -4132,7 +4128,6 @@ void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
 void MySQL_Thread::leave_waiter(MySQL_Session *sess, bool restore_client) {
 	if (!sess->waiter_node.session) return;
 	waiter_lists.unlink(sess->waiter_node);
-	if (waiter_lists.empty()) waiter_deadline_hint = 0;
 	sess->waiter_node = PgSQL_Waiter_Node{};
 	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
 		const int idx = sess->client_myds->poll_fds_idx;
@@ -5682,7 +5677,11 @@ void MySQL_Thread::refresh_variables() {
 	pthread_mutex_unlock(&GloVars.global.ext_glomth_mutex);
 }
 
-MySQL_Thread::MySQL_Thread() {
+MySQL_Thread::MySQL_Thread()
+#ifdef PROXYSQL31
+	: waiter_lists([](PoolFairness::Waiter& waiter) { MyHGM->cancel_pool_wait(waiter); })
+#endif
+{
 	pthread_mutex_init(&thread_mutex,NULL);
 	my_idle_conns=NULL;
 	cached_connections=NULL;
