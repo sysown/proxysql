@@ -82,7 +82,7 @@ jobs:
       matrix:
         include:
           - tier: v3.0
-            flags: ''
+            flags: 'PROXYSQL31=0 PROXYSQL40='
           - tier: v3.1
             flags: 'PROXYSQL31=1'
           - tier: v4.0
