@@ -2187,19 +2187,24 @@ void ProxySQL_Admin::stats___mysql_passthrough_auth_cache() {
 	statsdb->execute("COMMIT");
 }
 
-/**
- * @brief Populate stats_mysql_passthrough_auth_metrics from
- *        @c GloMyPTAuthCache->metrics_snapshot().
- *
- * The snapshot returns a vector of (name, value) pairs in stable order
- * (counters first, gauges last). Each pair becomes one row. The
- * counters are monotonic-since-startup; gauges (inflight_probes,
- * cache_entries) reflect the current state at query time.
- */
+static MySQL_Passthrough_Auth_Cache::failure_policy runtime_passthrough_auth_failure_policy() {
+	MySQL_Passthrough_Auth_Cache::failure_policy policy {};
+	if (GloMTH) {
+		GloMTH->rdlock();
+		if (GloMTH->get_variable_int("passthrough_auth_enabled")) {
+			policy.max_user = GloMTH->get_variable_int("passthrough_auth_max_failures_per_user");
+			policy.max_ip = GloMTH->get_variable_int("passthrough_auth_max_failures_per_ip");
+			policy.window_s = GloMTH->get_variable_int("passthrough_auth_failure_window_s");
+		}
+		GloMTH->rdunlock();
+	}
+	return policy;
+}
+
 void ProxySQL_Admin::stats___mysql_passthrough_auth_metrics() {
 	if (!GloMyPTAuthCache) return;
 
-	const auto snap = GloMyPTAuthCache->metrics_snapshot();
+	const auto snap = GloMyPTAuthCache->metrics_snapshot(runtime_passthrough_auth_failure_policy());
 
 	statsdb->execute("BEGIN");
 	statsdb->execute("DELETE FROM stats_mysql_passthrough_auth_metrics");
@@ -2213,6 +2218,36 @@ void ProxySQL_Admin::stats___mysql_passthrough_auth_metrics() {
 	for (const auto &m : snap) {
 		rc=(*proxy_sqlite3_bind_text)(statement, 1, m.name.c_str(), -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, statsdb);
 		rc=(*proxy_sqlite3_bind_int64)(statement, 2, static_cast<int64_t>(m.value)); ASSERT_SQLITE_OK(rc, statsdb);
+
+		SAFE_SQLITE3_STEP2(statement);
+		rc=(*proxy_sqlite3_clear_bindings)(statement);
+		rc=(*proxy_sqlite3_reset)(statement);
+	}
+
+	statsdb->execute("COMMIT");
+}
+
+void ProxySQL_Admin::stats___mysql_passthrough_auth_lockouts() {
+	if (!GloMyPTAuthCache) return;
+
+	const auto snap = GloMyPTAuthCache->lockouts_snapshot(runtime_passthrough_auth_failure_policy());
+
+	statsdb->execute("BEGIN");
+	statsdb->execute("DELETE FROM stats_mysql_passthrough_auth_lockouts");
+
+	const auto [prepare_rc, statement_unique] = statsdb->prepare_v2(
+		"INSERT INTO stats_mysql_passthrough_auth_lockouts VALUES (?1, ?2, ?3, ?4)");
+	int rc = prepare_rc;
+	sqlite3_stmt *statement = statement_unique.get();
+	ASSERT_SQLITE_OK(rc, statsdb);
+
+	for (const auto& entry : snap) {
+		using Scope = MySQL_Passthrough_Auth_Cache::lockout_scope;
+		const char *scope = entry.scope == Scope::USER ? "USER" : "IP";
+		rc=(*proxy_sqlite3_bind_text)(statement, 1, scope, -1, SQLITE_STATIC); ASSERT_SQLITE_OK(rc, statsdb);
+		rc=(*proxy_sqlite3_bind_text)(statement, 2, entry.subject.c_str(), -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, statsdb);
+		rc=(*proxy_sqlite3_bind_int64)(statement, 3, entry.failure_count); ASSERT_SQLITE_OK(rc, statsdb);
+		rc=(*proxy_sqlite3_bind_int64)(statement, 4, entry.remaining_us); ASSERT_SQLITE_OK(rc, statsdb);
 
 		SAFE_SQLITE3_STEP2(statement);
 		rc=(*proxy_sqlite3_clear_bindings)(statement);

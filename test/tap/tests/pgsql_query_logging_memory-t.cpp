@@ -14,45 +14,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using std::string;
-
-/**
- * @brief Opens a PostgreSQL connection using the supplied connection parameters.
- */
-PGConnPtr create_connection(const std::string& conn_info) {
-	PGconn* conn = PQconnectdb(conn_info.c_str());
-	if (!conn || PQstatus(conn) != CONNECTION_OK) {
-		if (conn) {
-			diag("Connection failed: %s", PQerrorMessage(conn));
-			PQfinish(conn);
-		} else {
-			diag("Connection failed: PQconnectdb returned nullptr");
-		}
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
-/**
- * @brief Executes a statement and expects either command-ok or tuples-ok result.
- */
-bool exec_ok(PGconn* conn, const std::string& query) {
-	PGresult* res = PQexec(conn, query.c_str());
-	if (res == nullptr) {
-		diag("Query failed (null result): %s", query.c_str());
-		return false;
-	}
-	ExecStatusType st = PQresultStatus(res);
-	bool ok_status = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!ok_status) {
-		diag("Query failed: %s", query.c_str());
-		diag("Error: %s", PQresultErrorMessage(res));
-	}
-	PQclear(res);
-	return ok_status;
-}
 
 /**
  * @brief Executes a scalar query returning one integer value.
@@ -164,13 +128,7 @@ int main() {
 	p += 10;                         // row accounting + SQLSTATE checks
 	plan(p);
 
-	std::stringstream admin_ss;
-	admin_ss << "host=" << cl.pgsql_admin_host
-	         << " port=" << cl.pgsql_admin_port
-	         << " user=" << cl.admin_username
-	         << " password=" << cl.admin_password
-	         << " dbname=postgres";
-	PGConnPtr admin_conn = create_connection(admin_ss.str());
+	PGConnPtr admin_conn = pg_connect_checked(pg_admin_opts(cl).dbname("postgres"), "Admin");
 	if (!admin_conn) {
 		return -1;
 	}
@@ -184,19 +142,14 @@ int main() {
 		"history_pgsql_query_events columns match expectation"
 	);
 
-	if (!exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=1000000")) return EXIT_FAILURE;
-	if (!exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=1")) return EXIT_FAILURE;
-	if (!exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) return EXIT_FAILURE;
-	if (!exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO BOTH")) return EXIT_FAILURE;
-	if (!exec_ok(admin_conn.get(), "DELETE FROM stats_pgsql_query_events")) return EXIT_FAILURE;
-	if (!exec_ok(admin_conn.get(), "DELETE FROM history_pgsql_query_events")) return EXIT_FAILURE;
+	if (!pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=1000000")) return EXIT_FAILURE;
+	if (!pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=1")) return EXIT_FAILURE;
+	if (!pg_exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) return EXIT_FAILURE;
+	if (!pg_exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO BOTH")) return EXIT_FAILURE;
+	if (!pg_exec_ok(admin_conn.get(), "DELETE FROM stats_pgsql_query_events")) return EXIT_FAILURE;
+	if (!pg_exec_ok(admin_conn.get(), "DELETE FROM history_pgsql_query_events")) return EXIT_FAILURE;
 
-	std::stringstream proxy_ss;
-	proxy_ss << "host=" << cl.pgsql_host
-	         << " port=" << cl.pgsql_port
-	         << " user=" << cl.pgsql_username
-	         << " password=" << cl.pgsql_password;
-	PGConnPtr proxy_conn = create_connection(proxy_ss.str());
+	PGConnPtr proxy_conn = pg_connect_checked(pg_client_opts(cl), "ProxySQL");
 	if (!proxy_conn) {
 		return -1;
 	}
@@ -239,7 +192,7 @@ int main() {
 		if (res) PQclear(res);
 	}
 
-	if (!exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO BOTH")) return EXIT_FAILURE;
+	if (!pg_exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO BOTH")) return EXIT_FAILURE;
 
 	const long long expected_total = static_cast<long long>(num_selects) + 3;
 	long long history_total = -1;
@@ -308,11 +261,11 @@ int main() {
 	);
 
 	ok(
-		exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO MEMORY"),
+		pg_exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO MEMORY"),
 		"DUMP PGSQL EVENTSLOG FROM BUFFER TO MEMORY succeeds"
 	);
 	ok(
-		exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO DISK"),
+		pg_exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO DISK"),
 		"DUMP PGSQL EVENTSLOG FROM BUFFER TO DISK succeeds"
 	);
 

@@ -13,6 +13,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "noise_utils.h"
 
 
@@ -38,25 +39,11 @@
 CommandLine cl;
 
 PGconn* create_new_connection(bool with_ssl) {
-    std::stringstream ss;
+    PGConnPtr conn = pg_connect(pg_client_opts(cl).sslmode(with_ssl ? "require" : "disable"));
+    const bool res = (conn && PQstatus(conn.get()) == CONNECTION_OK);
+    ok(res, "Connection created successfully. %s", PQerrorMessage(conn.get()));
 
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-    ss << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-
-    if (with_ssl) {
-        ss << " sslmode=require";
-    } else {
-        ss << " sslmode=disable";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    const bool res = (conn && PQstatus(conn) == CONNECTION_OK);
-    ok(res, "Connection created successfully. %s", PQerrorMessage(conn));
-
-    if (res) return conn;
-
-    PQfinish(conn);
-    return nullptr;
+    return res ? conn.release() : nullptr;
 }
 
 // Function to set up the test environment

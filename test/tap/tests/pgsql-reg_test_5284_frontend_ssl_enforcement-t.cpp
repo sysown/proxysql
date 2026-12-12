@@ -21,42 +21,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-/**
- * @brief Creates a new PostgreSQL connection with specified SSL mode.
- *
- * @param conn_type Type of connection (ADMIN or BACKEND)
- * @param with_ssl Whether to use SSL for the connection
- * @return PGConnPtr Smart pointer to the connection
- */
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl = false) {
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        // For expected failures, we still return the conn so caller can check
-        return PGConnPtr(conn, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 /**
  * @brief Checks if a connection uses SSL.
@@ -86,7 +53,7 @@ int main(int argc, char** argv) {
     // ============================================
     // Test 1: Connect to ADMIN interface
     // ============================================
-    auto admin = createNewConnection(ADMIN, false);
+    auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
     ok(admin != nullptr && PQstatus(admin.get()) == CONNECTION_OK,
        "ADMIN connection created");
 
@@ -101,13 +68,8 @@ int main(int argc, char** argv) {
     {
         std::stringstream q;
         q << "UPDATE pgsql_users SET use_ssl=1 WHERE username='" << cl.pgsql_username << "';";
-        PGresult* res = PQexec(admin.get(), q.str().c_str());
-        bool update_ok = (PQresultStatus(res) == PGRES_COMMAND_OK);
-        PQclear(res);
-
-        res = PQexec(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
-        bool load_ok = (PQresultStatus(res) == PGRES_COMMAND_OK);
-        PQclear(res);
+        bool update_ok = pg_exec_expect(admin.get(), q.str(), PGRES_COMMAND_OK);
+        bool load_ok = pg_exec_expect(admin.get(), "LOAD PGSQL USERS TO RUNTIME;", PGRES_COMMAND_OK);
 
         ok(update_ok && load_ok, "Set use_ssl=1 and loaded to runtime");
 
@@ -124,7 +86,7 @@ int main(int argc, char** argv) {
     // Test 3: Connection WITHOUT SSL should FAIL when use_ssl=1
     // ============================================
     {
-        auto conn = createNewConnection(BACKEND, false); // sslmode=disable
+        auto conn = pg_connect(pg_client_opts(cl).sslmode("disable"));
         bool conn_failed = (conn && PQstatus(conn.get()) != CONNECTION_OK);
 
         if (conn_failed) {
@@ -139,7 +101,7 @@ int main(int argc, char** argv) {
     // Test 4: Connection WITH SSL should SUCCEED when use_ssl=1
     // ============================================
     {
-        auto conn = createNewConnection(BACKEND, true); // sslmode=require
+        auto conn = pg_connect(pg_client_opts(cl).sslmode("require"));
         bool conn_ok = (conn && PQstatus(conn.get()) == CONNECTION_OK);
         bool uses_ssl = conn_ok && is_connection_using_ssl(conn.get());
 
@@ -161,13 +123,8 @@ int main(int argc, char** argv) {
     {
         std::stringstream q;
         q << "UPDATE pgsql_users SET use_ssl=0 WHERE username='" << cl.pgsql_username << "';";
-        PGresult* res = PQexec(admin.get(), q.str().c_str());
-        bool update_ok = (PQresultStatus(res) == PGRES_COMMAND_OK);
-        PQclear(res);
-
-        res = PQexec(admin.get(), "LOAD PGSQL USERS TO RUNTIME;");
-        bool load_ok = (PQresultStatus(res) == PGRES_COMMAND_OK);
-        PQclear(res);
+        bool update_ok = pg_exec_expect(admin.get(), q.str(), PGRES_COMMAND_OK);
+        bool load_ok = pg_exec_expect(admin.get(), "LOAD PGSQL USERS TO RUNTIME;", PGRES_COMMAND_OK);
 
         ok(update_ok && load_ok, "Set use_ssl=0 and loaded to runtime");
 
@@ -184,7 +141,7 @@ int main(int argc, char** argv) {
     // Test 6: Connection WITHOUT SSL should SUCCEED when use_ssl=0
     // ============================================
     {
-        auto conn = createNewConnection(BACKEND, false); // sslmode=disable
+        auto conn = pg_connect(pg_client_opts(cl).sslmode("disable"));
         bool conn_ok = (conn && PQstatus(conn.get()) == CONNECTION_OK);
 
         if (conn_ok) {
@@ -200,7 +157,7 @@ int main(int argc, char** argv) {
     // (SSL is optional when use_ssl=0)
     // ============================================
     {
-        auto conn = createNewConnection(BACKEND, true); // sslmode=require
+        auto conn = pg_connect(pg_client_opts(cl).sslmode("require"));
         bool conn_ok = (conn && PQstatus(conn.get()) == CONNECTION_OK);
         bool uses_ssl = conn_ok && is_connection_using_ssl(conn.get());
 

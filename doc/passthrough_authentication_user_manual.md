@@ -190,11 +190,12 @@ of them before enabling in production.
   pattern is empty — set a pattern. An invalid regex **fails safe (deny)**.
 - **Per-user and per-IP rate limiting.** A sliding window
   (`mysql-passthrough_auth_failure_window_s`, default 60s) counts credential
-  failures. When a username exceeds `mysql-passthrough_auth_max_failures_per_user`
-  (default 3) or a source IP exceeds `mysql-passthrough_auth_max_failures_per_ip`
-  (default 10) within the window, further attempts are rejected for the rest of
-  the window. Backend **timeouts do not count** — a slow backend cannot lock you
-  out.
+  failures. When a username reaches `mysql-passthrough_auth_max_failures_per_user`
+  (default 3) or a source IP reaches `mysql-passthrough_auth_max_failures_per_ip`
+  (default 10), further backend probes are rejected until enough failures age
+  out of the window. Only backend credential rejections count toward the limit.
+  Set a threshold to `0` to disable its limit, or set the window to `0` to
+  disable both. Keep these protections enabled for untrusted clients.
 - **Global in-flight probe cap** (`mysql-passthrough_auth_max_inflight_probes`,
   default 100). Bounds how many backend probes can be in flight at once, protecting
   the backend from a thundering herd (e.g. after a mass password rotation).
@@ -224,7 +225,9 @@ Useful signals:
 
 - `probes_ok / probes_attempted` — success ratio; a healthy deployment trends high.
 - `cache_hits` — climbing means most connects are served from cache (no probe).
-- `lockouts_user + lockouts_ip` spiking — attack pressure or a misconfigured app.
+- A rising `lockouts_user` or `lockouts_ip` counts repeated attempts rejected
+  by an active lockout. `active_lockouts_user` and `active_lockouts_ip` show
+  how many usernames and source IPs are currently locked.
 - `cache_invalidations` spiking — backend passwords are being rotated.
 - `inflight_cap_rejects` climbing — you may need a higher
   `mysql-passthrough_auth_max_inflight_probes`.
@@ -251,6 +254,25 @@ Passwords are **never** exposed by this view.
   PROXYSQL FLUSH PASSTHROUGH_AUTH_CACHE FOR USER 'appuser';   -- clear one user
   ```
 
+### 7.4 Inspecting and clearing lockouts
+
+```sql
+SELECT scope, subject, failure_count, remaining_us
+FROM stats_mysql_passthrough_auth_lockouts;
+```
+
+Use the reported username or source IP to clear its recorded failures from a
+writable admin connection. Clear both scopes if both are blocking the client.
+
+```sql
+PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT FOR USER 'appuser';
+PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT FOR IP '192.0.2.45';
+```
+
+`PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT ALL` clears every username and source IP
+failure record. The clear command preserves cached credentials. Cache flush
+commands preserve lockouts.
+
 ---
 
 ## 8. Troubleshooting
@@ -260,7 +282,7 @@ Passwords are **never** exposed by this view.
 | Client gets `Access denied`, pass-through never triggers | Client isn't using `caching_sha2_password` | Confirm `mysql-default_authentication_plugin='caching_sha2_password'` and that the client/connector uses it |
 | `Access denied` on a plaintext connection | TLS required | Connect with SSL, or (not recommended) set `require_tls=false` |
 | First connect works, later ones fail after a rotation | Stale cached password | It self-heals on next connect via invalidation; or `PROXYSQL FLUSH PASSTHROUGH_AUTH_CACHE FOR USER '<u>'` |
-| Legitimate user locked out | Too many recent failures | Inspect `stats_mysql_passthrough_auth_metrics`; wait out `failure_window_s` or raise `max_failures_per_user` |
+| Legitimate user locked out | Too many recent failures | Inspect `stats_mysql_passthrough_auth_lockouts` and wait for expiry or clear the affected username and source IP as needed |
 | Unknown users rejected despite gate on | Username allowlist / no route | Check `mysql-passthrough_auth_username_pattern` matches, and `mysql-passthrough_default_hg` has a healthy server |
 | Passwordless login stopped working | Empty-password behavior change | Expected when the empty-password gate is on — see §4 |
 | `COM_CHANGE_USER` fails for a pass-through user | Not supported in Phase 1 | Reconnect instead of switching users |

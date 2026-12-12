@@ -1,4 +1,5 @@
 #include "MySQL_Variables.h"
+#include "MySQL_Optimizer_Switch.h"
 #include "proxysql.h"
 
 #include "MySQL_Session.h"
@@ -38,6 +39,95 @@ bool is_perm_track_err(int err, const char* varname) {
 }
 
 #include "proxysql_find_charset.h"
+
+namespace {
+
+// The elements of a SET optimizer_switch value, checked as MySQL checks them:
+// comma-separated 'default' and '<flag>=on|off|default', case-insensitive, with
+// no empty element (a trailing comma is accepted) and no flag or 'default' twice.
+// Flag names are not checked against a list: the flags depend on the server.
+struct optimizer_switch_value {
+	bool has_default = false;
+	std::vector<std::string> flags;
+};
+
+bool optimizer_switch_same_flag(const std::string& a, const std::string& b) {
+	const size_t len = a.find('=');
+	return len == b.find('=') && strncasecmp(a.c_str(), b.c_str(), len) == 0;
+}
+
+bool parse_optimizer_switch(const char* value, optimizer_switch_value& out) {
+	out = optimizer_switch_value {};
+	if (value == nullptr) return false;
+	const char* p = value;
+	while (*p) {
+		const char* comma = strchr(p, ',');
+		const std::string element(p, comma ? static_cast<size_t>(comma - p) : strlen(p));
+		if (element.empty()) return false;
+		if (strcasecmp(element.c_str(), "default") == 0) {
+			if (out.has_default) return false;
+			out.has_default = true;
+		} else {
+			const size_t eq = element.find('=');
+			if (eq == std::string::npos || eq == 0) return false;
+			for (size_t i = 0; i < eq; i++) {
+				const unsigned char c = element[i];
+				if (!isalnum(c) && c != '_') return false;
+			}
+			const char* flag_value = element.c_str() + eq + 1;
+			if (strcasecmp(flag_value, "on") && strcasecmp(flag_value, "off") && strcasecmp(flag_value, "default")) {
+				return false;
+			}
+			for (const auto& flag : out.flags) {
+				if (optimizer_switch_same_flag(flag, element)) return false;
+			}
+			out.flags.push_back(element);
+		}
+		if (comma == nullptr) break;
+		p = comma + 1;
+	}
+	return true;
+}
+
+} // namespace
+
+std::string mysql_optimizer_switch_assign(const char* current, const std::string& assignment) {
+	optimizer_switch_value assigned;
+	if (!parse_optimizer_switch(assignment.c_str(), assigned)) {
+		return assignment;
+	}
+	std::vector<std::string> flags;
+	optimizer_switch_value kept;
+	if (!assigned.has_default && parse_optimizer_switch(current, kept)) {
+		for (const auto& flag : kept.flags) {
+			const bool reassigned = std::any_of(assigned.flags.begin(), assigned.flags.end(),
+				[&flag](const std::string& other) { return optimizer_switch_same_flag(flag, other); });
+			if (!reassigned) flags.push_back(flag);
+		}
+	}
+	for (const auto& flag : assigned.flags) {
+		// The replay already starts from the backend's defaults.
+		if (strcasecmp(flag.c_str() + flag.find('=') + 1, "default") != 0) {
+			flags.push_back(flag);
+		}
+	}
+	if (flags.empty()) return "default";
+	std::string result;
+	for (const auto& flag : flags) {
+		if (!result.empty()) result += ',';
+		result += flag;
+	}
+	return result;
+}
+
+std::string mysql_optimizer_switch_replay_value(const char* value) {
+	if (value == nullptr) return "";
+	optimizer_switch_value parsed;
+	if (!parse_optimizer_switch(value, parsed) || parsed.has_default) {
+		return value;
+	}
+	return std::string("default,") + value;
+}
 
 verify_var MySQL_Variables::verifiers[SQL_NAME_LAST_HIGH_WM];
 update_var MySQL_Variables::updaters[SQL_NAME_LAST_HIGH_WM];
@@ -234,11 +324,22 @@ bool MySQL_Variables::client_set_value(MySQL_Session* session, int idx, const st
 		}
 	}
 
-	session->client_myds->myconn->var_hash[idx] = SpookyHash::Hash32(value.c_str(),strlen(value.c_str()),10);
+	// A SET of optimizer_switch changes only the flags it names: the session
+	// keeps the flags it set before. See MySQL_Optimizer_Switch.h.
+	std::string optimizer_switch;
+	const std::string* tracked = &value;
+	if (idx == SQL_OPTIMIZER_SWITCH) {
+		const MySQL_Connection* client_conn = session->client_myds->myconn;
+		optimizer_switch = mysql_optimizer_switch_assign(
+			client_conn->var_hash[idx] ? client_conn->variables[idx].value : nullptr, value);
+		tracked = &optimizer_switch;
+	}
+
+	session->client_myds->myconn->var_hash[idx] = SpookyHash::Hash32(tracked->c_str(),strlen(tracked->c_str()),10);
 	if (session->client_myds->myconn->variables[idx].value) {
 		free(session->client_myds->myconn->variables[idx].value);
 	}
-	session->client_myds->myconn->variables[idx].value = strdup(value.c_str());
+	session->client_myds->myconn->variables[idx].value = strdup(tracked->c_str());
 	// we now regererate dynamic_variables_idx
 	session->client_myds->myconn->reorder_dynamic_variables_idx();
 	return true;
@@ -485,7 +586,44 @@ bool update_server_variable(MySQL_Session* session, int idx, int &_rc) {
 			}
 		} else {
 			mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
-			ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, ci->csname, no_quote, st);
+			// 'SET character_set_results=<name>' selects the character set's
+			// primary collation on the backend: enough when the client's value
+			// is that collation (see proxysql_charset_name_selects_collation()), and
+			// the only form for character sets that cannot be a client
+			// character set (ucs2, utf16, utf16le, utf32), which SET NAMES
+			// refuses. Otherwise 'SET NAMES <name> COLLATE <collation>' sets
+			// the client's collation using names only. It also sets
+			// character_set_client, character_set_connection and
+			// collation_connection: they are recorded with the new value, and
+			// the next verification aligns again the ones the client set
+			// differently.
+			// Only when the client has a value for all three: a backend value
+			// the client has none for (e.g. character_set_connection and
+			// collation_connection after 'SET CHARACTER SET') makes
+			// requires_CHANGE_USER() reset the connection, and the reset
+			// connection needs character_set_results again, endlessly. Such a
+			// client gets 'SET character_set_results=<name>', which leaves the
+			// other variables as they are.
+			const bool client_charset_allowed = strcasecmp(ci->csname, "ucs2") && strcasecmp(ci->csname, "utf16") &&
+				strcasecmp(ci->csname, "utf16le") && strcasecmp(ci->csname, "utf32");
+			bool client_sets_names_variables = true;
+			for (const int other : {SQL_CHARACTER_SET_CLIENT, SQL_CHARACTER_SET_CONNECTION, SQL_COLLATION_CONNECTION}) {
+				if (mysql_variables.client_get_hash(session, other) == 0) {
+					client_sets_names_variables = false;
+				}
+			}
+			const MySQL_Connection* backend = session->mybe->server_myds->myconn;
+			const char* server_version = backend && backend->mysql ? backend->mysql->server_version : NULL;
+			if (proxysql_charset_name_selects_collation(ci, server_version) || !client_charset_allowed || !client_sets_names_variables) {
+				ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, ci->csname, no_quote, st);
+			} else {
+				const std::string nr = std::to_string(ci->nr);
+				for (const int other : {SQL_CHARACTER_SET_CLIENT, SQL_CHARACTER_SET_CONNECTION, SQL_COLLATION_CONNECTION}) {
+					mysql_variables.server_set_value(session, other, nr.c_str());
+				}
+				const std::string names = std::string(ci->csname) + " COLLATE " + ci->name;
+				ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, "NAMES", names.c_str(), true, true);
+			}
 		}
 	} else if (idx==SQL_COLLATION_CONNECTION) {
 		const MARIADB_CHARSET_INFO *ci = NULL;
@@ -518,6 +656,11 @@ bool update_server_variable(MySQL_Session* session, int idx, int &_rc) {
 		ss << ci->nr;
 		mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
 		ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, ci->csname, no_quote, st);
+	} else if (idx == SQL_OPTIMIZER_SWITCH) {
+		// Reset omitted flags as part of the existing replay. The handler
+		// records the tracked value only after MySQL accepts the SET.
+		const std::string value = mysql_optimizer_switch_replay_value(mysql_variables.client_get_value(session, idx));
+		ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, value.c_str(), no_quote, st);
 	} else {
 		mysql_variables.server_set_value(session, idx, mysql_variables.client_get_value(session, idx));
 		ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, mysql_variables.server_get_value(session, idx), no_quote, st);

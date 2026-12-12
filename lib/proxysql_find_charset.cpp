@@ -21,6 +21,39 @@ const MARIADB_CHARSET_INFO * proxysql_find_charset_nr(unsigned int nr) {
 	return NULL;
 }
 
+bool proxysql_charset_name_selects_collation(const MARIADB_CHARSET_INFO* ci, const char* server_version) {
+	if (ci == NULL || server_version == NULL || *server_version == '\0') {
+		return false;
+	}
+	const bool mariadb = strstr(server_version, "MariaDB") != NULL;
+	if (mariadb && strncmp(server_version, "5.5.5-", 6) == 0) {
+		server_version += 6; // replication version prefix of MariaDB 10.x
+	}
+	int major = 0;
+	int minor = 0;
+	if (sscanf(server_version, "%d.%d", &major, &minor) < 1 || major == 0) {
+		return false;
+	}
+	const bool utf8mb4 = !strcasecmp(ci->csname, "utf8mb4");
+	if (!mariadb && major >= 8 && utf8mb4) {
+		return ci->nr == 255; // utf8mb4_0900_ai_ci
+	}
+	if (mariadb && (major > 11 || (major == 11 && minor >= 5))) {
+		if (utf8mb4 || !strcasecmp(ci->csname, "utf8") || !strcasecmp(ci->csname, "ucs2") ||
+			!strcasecmp(ci->csname, "utf16") || !strcasecmp(ci->csname, "utf32")) {
+			return false; // a uca1400 collation, not in the compiled table
+		}
+	}
+	const MARIADB_CHARSET_INFO* c = mariadb_compiled_charsets;
+	do {
+		if (!strcasecmp(c->csname, ci->csname)) {
+			return c->nr == ci->nr; // the first collation of the character set
+		}
+		++c;
+	} while (c[0].nr != 0);
+	return false;
+}
+
 /**
  * @brief Finds the default (first) collation for the supplied 'charset name'.
  * @details Previously, this function just returned the first collation found (default). Since v2.5.3, this

@@ -50,9 +50,9 @@
  *   8  ProxySQL is still alive -- a fresh full login succeeds. This is the assertion that actually
  *      catches the crash: against the unfixed code the process is gone by now
  *
- * Only LOAD ... TO RUNTIME is used (never SAVE ... TO DISK). No end-of-test restore is needed: the
- * harness reloads every config table FROM DISK before each test (proxysql-tester.py), so runtime
- * edits cannot leak into the next one.
+ * Only the runtime configuration is changed; the configuration on disk is never touched. No
+ * end-of-test restore is needed: the harness reloads every config table from disk before each test
+ * (proxysql-tester.py), so runtime edits cannot leak into the next one.
  */
 #include <string>
 #include <sstream>
@@ -63,41 +63,18 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const char* USER = "vanish_user";
 static const char* PASS = "vanish_pw";
 static const char* GHOST = "user_that_never_existed_xyz";
 
-static PGConnPtr adminConn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password
-	   << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool execAdmin(PGconn* a, const std::string& q) {
-	PGresult* r = PQexec(a, q.c_str());
-	bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("admin query failed: %s -- %s", q.c_str(), PQerrorMessage(a));
-	PQclear(r);
-	return okk;
-}
-// DELETE-then-INSERT so a row left by an aborted run cannot make the INSERT fail on the username PK
-// and silently leave a stale verifier behind. BAIL_OUT on failure: a swallowed setup error would make
-// a later assertion fail for the wrong reason.
-static void setVerifier(PGconn* a, const char* user, const std::string& verifier) {
-	execAdmin(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	if (!execAdmin(a, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
-	               + user + "','" + verifier + "',1,0)") ||
-	    !execAdmin(a, "LOAD PGSQL USERS TO RUNTIME"))
-		BAIL_OUT("could not seed pgsql_users['%s']", user);
-}
+// The mutation under test: removes the user from the runtime between server-first and client-final.
 static void dropUser(PGconn* a, const char* user) {
-	execAdmin(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
-	execAdmin(a, "LOAD PGSQL USERS TO RUNTIME");
+	pg_exec_ok(a, std::string("DELETE FROM pgsql_users WHERE username='") + user + "'");
+	pg_exec_ok(a, "LOAD PGSQL USERS TO RUNTIME");
 }
 
 // The client-visible denial echoes the username the client supplied, which legitimately differs
@@ -159,7 +136,7 @@ int main(int, char**) {
 	plan(8);
 	if (cl.getEnv()) return exit_status();
 
-	auto admin = adminConn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
 
 	char* verifier = PQencryptPasswordConn(admin.get(), PASS, USER, "scram-sha-256");
@@ -168,12 +145,13 @@ int main(int, char**) {
 
 	// An UNKNOWN user is challenged with the configured floor, so the anti-enumeration comparison in
 	// assertion 4 only holds when that floor is SCRAM. Pin it. No restore: the harness reloads every
-	// config table FROM DISK before each test, so this cannot leak into the next one.
-	execAdmin(admin.get(), "SET pgsql-authentication_method='3'");
-	execAdmin(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	// config table from disk before each test, so this cannot leak into the next one.
+	pg_set_admin_var(admin.get(), "pgsql-authentication_method", "3");
 
 	// --- (2) POSITIVE CONTROL: nothing mutated, the stepwise login must still work. ---------------
-	setVerifier(admin.get(), USER, verifier);
+	// BAIL_OUT whenever the user cannot be stored: a swallowed setup error would make a later
+	// assertion fail for the wrong reason.
+	if (!pg_store_user(admin.get(), USER, verifier)) BAIL_OUT("could not seed pgsql_users['%s']", USER);
 	const Episode ctl = run_episode(USER, PASS, nullptr, /*wait_ready_on_accept=*/true);
 	ok(ctl.server_first_ok, "server-first received for the stored verifier (server-first='%s')",
 	   ctl.server_first.c_str());
@@ -182,7 +160,7 @@ int main(int, char**) {
 	   ctl.threw ? (" -- threw: " + ctl.err).c_str() : "");
 
 	// --- (3) THE BUG: delete the user between server-first and client-final. ----------------------
-	setVerifier(admin.get(), USER, verifier);
+	if (!pg_store_user(admin.get(), USER, verifier)) BAIL_OUT("could not seed pgsql_users['%s']", USER);
 	const Episode del = run_episode(USER, PASS, [&]{
 		dropUser(admin.get(), USER);
 		diag("deleted pgsql_users['%s'] + LOAD PGSQL USERS TO RUNTIME (mid-handshake)", USER);
@@ -203,7 +181,7 @@ int main(int, char**) {
 	   "vs unknown='%s'", maskUser(del.err).c_str(), maskUser(ghost.err).c_str());
 
 	// --- (5) CONTROL: existing user, wrong password -- the ordinary failure path. ------------------
-	setVerifier(admin.get(), USER, verifier);
+	if (!pg_store_user(admin.get(), USER, verifier)) BAIL_OUT("could not seed pgsql_users['%s']", USER);
 	const Episode badpw = run_episode(USER, "definitely-not-the-password", nullptr, false);
 	ok(badpw.rejected_clean && maskUser(badpw.err) == maskUser(del.err),
 	   "control: a wrong password is still rejected the ordinary way, same template [%s]",
@@ -211,7 +189,7 @@ int main(int, char**) {
 
 	// --- (6) Deleted AND wrong password: proof fails and the credential is gone. -------------------
 	//     Exercises the combination the guard must NOT claim -- it belongs on the ordinary path.
-	setVerifier(admin.get(), USER, verifier);
+	if (!pg_store_user(admin.get(), USER, verifier)) BAIL_OUT("could not seed pgsql_users['%s']", USER);
 	const Episode del_badpw = run_episode(USER, "definitely-not-the-password", [&]{
 		dropUser(admin.get(), USER);
 	}, false);
@@ -219,7 +197,7 @@ int main(int, char**) {
 	   "removed user with a wrong password is also rejected cleanly [%s]", del_badpw.err.c_str());
 
 	// --- (7) A second episode must behave identically: the first left no damaged state. -----------
-	setVerifier(admin.get(), USER, verifier);
+	if (!pg_store_user(admin.get(), USER, verifier)) BAIL_OUT("could not seed pgsql_users['%s']", USER);
 	const Episode del2 = run_episode(USER, PASS, [&]{ dropUser(admin.get(), USER); }, false);
 	ok(del2.rejected_clean,
 	   "a second remove-mid-exchange episode still rejects cleanly (no lasting state damage) [%s]",
@@ -228,12 +206,12 @@ int main(int, char**) {
 	// --- (8) The assertion that actually catches the crash: is ProxySQL still there? ---------------
 	bool alive_after = false;
 	{
-		auto admin2 = adminConn();
+		auto admin2 = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 		if (!admin2 || PQstatus(admin2.get()) != CONNECTION_OK) {
 			diag("post-episode admin connection FAILED -- ProxySQL is not answering: %s",
 			     admin2 ? PQerrorMessage(admin2.get()) : "(null)");
 		} else {
-			setVerifier(admin2.get(), USER, verifier);
+			if (!pg_store_user(admin2.get(), USER, verifier)) BAIL_OUT("could not seed pgsql_users['%s']", USER);
 			try {
 				PgConnection h(4000);
 				h.connect(cl.pgsql_host, cl.pgsql_port, USER /*db*/, USER, PASS);  // full atomic SASL
@@ -241,7 +219,6 @@ int main(int, char**) {
 			} catch (const PgException& ex) {
 				diag("post-episode fresh login threw: %s", ex.what());
 			}
-			dropUser(admin2.get(), USER);
 		}
 	}
 	ok(alive_after, "ProxySQL survived every episode: a fresh SCRAM login still authenticates");

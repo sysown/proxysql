@@ -307,7 +307,10 @@ PgSQL_Query_Processor_Output* PgSQL_Query_Processor::process_query(PgSQL_Session
 		len = qi->extended_query_info.stmt_info->query_length;
 	}
 
-	Query_Processor::process_query(sess, ptr == NULL, query, len, ret, qp);
+	// The rules see the SQL text's own length. A wire query, and some
+	// registered statement texts, count the C string terminator: leave it out.
+	const unsigned int sql_length = (len && query[len - 1] == '\0') ? len - 1 : len;
+	Query_Processor::process_query(sess, ptr == NULL, query, sql_length, ret, qp);
 
 	// FIXME : there is too much data being copied around
 	if (len < stackbuffer_size) {

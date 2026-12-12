@@ -1443,7 +1443,7 @@ int execute_eof_test(
 int execute_eof_test(const CommandLine& cl, MYSQL* mysql, const string& test, const conn_cnf_t& conn_cnf) {
 	if (!mysql) { return -1; }
 
-	int test_res = 0;
+	int test_res = EXIT_FAILURE;
 
 	// Set 'DEPRECATE_EOF' flags
 	string q_client_deprecate_eof { "SET mysql-enable_client_deprecate_eof='" + std::to_string(conn_cnf.f_conn_eof) + "'" };
@@ -1456,6 +1456,7 @@ int execute_eof_test(const CommandLine& cl, MYSQL* mysql, const string& test, co
 
 	// Set server 'compression' flags
 	string q_server_compr { "UPDATE mysql_servers SET compression=" + std::to_string(conn_cnf.b_conn_compr) };
+	MYSQL_QUERY_T(mysql, q_server_compr.c_str());
 	// Set client connection flags enabling compression
 	if (conn_cnf.f_conn_compr) {
 		setenv("TAP_CLIENT_FLAGS", "32", 1);
@@ -1782,6 +1783,13 @@ pair<size_t,vector<line_match_t>> get_matching_lines(
 	}
 
 	return { insp_lines, found_matches };
+}
+
+void skip_log_to_end(fstream& f_stream) {
+	// Not get_matching_lines() with a pattern that never matches: on no match it seeks back to
+	// where it started, so the stream would not move.
+	f_stream.clear();
+	f_stream.seekg(0, std::ios::end);
 }
 
 

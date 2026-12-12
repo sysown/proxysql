@@ -644,6 +644,96 @@ bool admin_handler_command_kill_mysql_connection(uint32_t session_thd_id, S* ses
 	return false;
 }
 
+namespace {
+constexpr std::string_view clear_lockout_command = "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT";
+constexpr std::string_view lockout_whitespace = " \t\r\n\v\f";
+using LockoutScope = MySQL_Passthrough_Auth_Cache::lockout_scope;
+
+void trim_lockout_query(std::string_view& query) {
+	const size_t start = query.find_first_not_of(lockout_whitespace);
+	query.remove_prefix(start == std::string_view::npos ? query.size() : start);
+}
+
+bool consume_lockout_keyword(std::string_view& query, std::string_view token) {
+	trim_lockout_query(query);
+	if (query.size() < token.size() || strncasecmp(query.data(), token.data(), token.size()) != 0) return false;
+	if (query.size() > token.size() && query[token.size()] != ';' &&
+		lockout_whitespace.find(query[token.size()]) == std::string_view::npos) return false;
+	query.remove_prefix(token.size());
+	return true;
+}
+
+bool read_lockout_subject(std::string_view& query, std::string& subject) {
+	trim_lockout_query(query);
+	if (query.empty() || query.front() != '\'') return false;
+	query.remove_prefix(1);
+	for (;;) {
+		const size_t quote = query.find('\'');
+		if (quote == std::string_view::npos) return false;
+		subject.append(query.substr(0, quote));
+		query.remove_prefix(quote + 1);
+		if (query.empty() || query.front() != '\'') return !subject.empty();
+		subject.push_back('\'');
+		query.remove_prefix(1);
+	}
+}
+
+bool parse_clear_lockout(std::string_view query, LockoutScope& scope, bool& all, std::string& subject) {
+	// Use the original SQL so whitespace inside a quoted username is preserved.
+	if (query.find('\0') != std::string_view::npos || !consume_lockout_keyword(query, "PROXYSQL") ||
+		!consume_lockout_keyword(query, "CLEAR") || !consume_lockout_keyword(query, "PASSTHROUGH_AUTH_LOCKOUT")) return false;
+
+	all = consume_lockout_keyword(query, "ALL");
+	if (!all) {
+		if (!consume_lockout_keyword(query, "FOR")) return false;
+		if (consume_lockout_keyword(query, "IP")) {
+			scope = LockoutScope::IP;
+		} else if (!consume_lockout_keyword(query, "USER")) {
+			return false;
+		}
+		if (!read_lockout_subject(query, subject)) return false;
+	}
+
+	trim_lockout_query(query);
+	if (!query.empty() && query.front() == ';') {
+		query.remove_prefix(1);
+		trim_lockout_query(query);
+	}
+	return query.empty();
+}
+
+bool is_clear_lockout_command(std::string_view normalized_query) {
+	return consume_lockout_keyword(normalized_query, clear_lockout_command);
+}
+} // namespace
+
+template <typename S>
+void clear_passthrough_auth_lockout(std::string_view query, S* sess, ProxySQL_Admin *pa) {
+	if (pa->get_read_only()) {
+		pa->send_error_msg_to_client(sess, "ProxySQL admin is in read-only mode");
+		return;
+	}
+
+	LockoutScope scope = LockoutScope::USER;
+	bool all = false;
+	std::string subject;
+	if (!parse_clear_lockout(query, scope, all, subject)) {
+		pa->send_error_msg_to_client(sess,
+			"Expected PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT ALL or FOR USER/IP '<value>'");
+		return;
+	}
+
+	size_t count = 0;
+	if (GloMyPTAuthCache) {
+		count = all ? GloMyPTAuthCache->clear_failures()
+			: GloMyPTAuthCache->clear_failures(scope, subject);
+	}
+	const char* scope_name = scope == LockoutScope::USER ? "USER" : "IP";
+	proxy_info("Cleared %zu passthrough authentication failure entries (scope %s)\n",
+		count, all ? "ALL" : scope_name);
+	pa->send_ok_msg_to_client(sess, nullptr, static_cast<int>(count), clear_lockout_command.data());
+}
+
 template <typename S>
 bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_space_length, S* sess, ProxySQL_Admin *pa) {
 
@@ -4076,6 +4166,12 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 
 
 #endif /* PROXYSQL40 */
+
+		if (is_clear_lockout_command(std::string_view(query_no_space, query_no_space_length))) {
+			clear_passthrough_auth_lockout(std::string_view(query, query_length - 1), sess, pa);
+			run_query = false;
+			goto __run_query;
+		}
 
 		if ((query_no_space_length>8) && (!strncasecmp("PROXYSQL ", query_no_space, 8))) {
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "Received PROXYSQL command\n");

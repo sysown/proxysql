@@ -1455,6 +1455,7 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 	bool stats_mysql_client_host_cache_reset=false;
 	bool stats_mysql_passthrough_auth_cache=false;
 	bool stats_mysql_passthrough_auth_metrics=false;
+	bool stats_mysql_passthrough_auth_lockouts=false;
 	bool stats_pgsql_client_host_cache = false;
 	bool stats_pgsql_client_host_cache_reset = false;
 	bool stats_tls_certificates=false;
@@ -1659,8 +1660,10 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 		{ stats_mysql_client_host_cache_reset=true; refresh=true; }
 	if (strstr(query_no_space,"stats_mysql_passthrough_auth_cache"))
 		{ stats_mysql_passthrough_auth_cache=true; refresh=true; }
-	if (strstr(query_no_space,"stats_mysql_passthrough_auth_metrics"))
+	if (strcasestr(query_no_space,"stats_mysql_passthrough_auth_metrics"))
 		{ stats_mysql_passthrough_auth_metrics=true; refresh=true; }
+	if (strcasestr(query_no_space,"stats_mysql_passthrough_auth_lockouts"))
+		{ stats_mysql_passthrough_auth_lockouts=true; refresh=true; }
 	if (strstr(query_no_space, "stats_pgsql_client_host_cache"))
 		{ stats_pgsql_client_host_cache = true; refresh = true; }
 	if (strstr(query_no_space, "stats_pgsql_client_host_cache_reset"))
@@ -1958,6 +1961,9 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 		}
 		if (stats_mysql_passthrough_auth_metrics) {
 			stats___mysql_passthrough_auth_metrics();
+		}
+		if (stats_mysql_passthrough_auth_lockouts) {
+			stats___mysql_passthrough_auth_lockouts();
 		}
 		if (stats_pgsql_client_host_cache) {
 			stats___pgsql_client_host_cache(false);
@@ -2499,6 +2505,9 @@ void *child_mysql(void *arg) {
 				myds->read_pkts();
 			}
 		}
+		// Set while reading, e.g. for a malformed PROXY protocol header from a trusted peer:
+		// the connection is closed, as on the MySQL listeners.
+		if (sess->healthy == 0) goto __exit_child_mysql;
 		sess->to_process=1;
 		int rc=sess->handler();
 		if (rc==-1) goto __exit_child_mysql;

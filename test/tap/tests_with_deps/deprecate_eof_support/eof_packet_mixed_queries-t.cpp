@@ -3,7 +3,7 @@
  * @brief This test performs a generic load in both TEXT and binary protocol. It can be cross-compiled between
  *   different versions of libmariadbclient with and without support for 'deprecate_eof'.
  * @details The test is compiled twice, once with support for 'DEPRECATE_EOF' and another time without. Since
- *   the test performs a generic traffic test, is used by `eof_cache_mixed_flags` to check multiple different
+ *   the test performs a generic traffic test, is used by `eof_mixed_flags_queries-t` to check multiple different
  *   configurations. These are:
  *     - 'mysql-enable_client_deprecate_eof'
  *     - 'mysql-enable_server_deprecate_eof'
@@ -13,6 +13,7 @@
 
 #include <unistd.h>
 #include <sys/stat.h>
+#include <cstdlib>
 #include <vector>
 #include <string>
 #include <string.h>
@@ -31,56 +32,68 @@ using std::pair;
 using std::string;
 using std::vector;
 
-std::vector<std::string> queries {
-	"SELECT * FROM test.ok_packet_mariadb_test WHERE id=%d",
-	"INSERT INTO test.ok_packet_mariadb_test (c, pad) VALUES ('%s', '%s')",
-	"UPDATE test.ok_packet_mariadb_test SET c='%s', pad='%s' WHERE id=%d"
+constexpr const char* text_table = "test.eof_mixed_queries_text";
+constexpr const char* stmt_table = "test.eof_mixed_queries_stmt";
+// Every matrix case exercises the same command paths. Keep enough rows for
+// repeated reads and writes while bounding the number of serial round trips.
+constexpr size_t rows_per_protocol = 64;
+
+struct test_row {
+	uint32_t id;
+	string c;
+	string pad;
 };
 
-int create_testing_tables(MYSQL* mysql_server) {
-	// Create the testing database
-	mysql_query(mysql_server, "CREATE DATABASE IF NOT EXISTS test");
-	mysql_query(mysql_server, "DROP TABLE IF EXISTS test.ok_packet_mariadb_test");
-
-	mysql_query(
-		mysql_server,
-		"CREATE TABLE IF NOT EXISTS test.ok_packet_mariadb_test ("
-		"  id INTEGER NOT NULL AUTO_INCREMENT,"
-		"  c varchar(255),"
-		"  pad CHAR(60),"
-		"  PRIMARY KEY (id)"
-		")"
-	);
-
-	return mysql_errno(mysql_server);
+int reset_test_table(MYSQL* proxy, const char* table) {
+	// Keep the table and its AUTO_INCREMENT sequence. The workload records
+	// the ID returned by each insert, so it only addresses rows from this run.
+	const string clear = string("DELETE FROM ") + table;
+	if (mysql_query(proxy, clear.c_str()) == 0) {
+		return EXIT_SUCCESS;
+	}
+	if (mysql_errno(proxy) != ER_NO_SUCH_TABLE && mysql_errno(proxy) != ER_BAD_DB_ERROR) {
+		diag("Could not clear %s: %s", table, mysql_error(proxy));
+		return EXIT_FAILURE;
+	}
+	const string create = string("CREATE TABLE IF NOT EXISTS ") + table +
+		" (id INTEGER NOT NULL AUTO_INCREMENT PRIMARY KEY, c VARCHAR(255), pad CHAR(60))";
+	MYSQL_QUERY(proxy, "CREATE DATABASE IF NOT EXISTS test");
+	MYSQL_QUERY(proxy, create.c_str());
+	MYSQL_QUERY(proxy, clear.c_str());
+	return EXIT_SUCCESS;
 }
+
+bool check_backend_compression(MYSQL* proxy, const char* expected) {
+	if (mysql_query(proxy, "SHOW SESSION STATUS LIKE 'Compression'") != 0) {
+		diag("Could not read backend session compression: %s", mysql_error(proxy));
+		return false;
+	}
+	MYSQL_RES* result = mysql_store_result(proxy);
+	if (result == nullptr) {
+		diag("Could not read backend session compression result: %s", mysql_error(proxy));
+		return false;
+	}
+	MYSQL_ROW row = mysql_fetch_row(result);
+	const bool matched = row && row[1] && strcmp(row[1], expected) == 0;
+	diag("Backend session compression is %s, expected %s", row && row[1] ? row[1] : "unknown", expected);
+	mysql_free_result(result);
+	return matched;
+}
+
+std::vector<std::string> queries {
+	string("SELECT * FROM ") + text_table + " WHERE id=%u",
+	string("INSERT INTO ") + text_table + " (c, pad) VALUES ('%s', '%s')",
+	string("UPDATE ") + text_table + " SET c='%s', pad='%s' WHERE id=%u"
+};
 
 std::vector<std::string> stmt_queries {
-	"SELECT id,c,pad FROM test.stmt_ok_packet_mariadb_test WHERE id=?",
-	"INSERT INTO test.stmt_ok_packet_mariadb_test (c, pad) VALUES (?, ?)",
-	"UPDATE test.stmt_ok_packet_mariadb_test SET c=?, pad=? WHERE id=?"
+	string("SELECT id,c,pad FROM ") + stmt_table + " WHERE id=?",
+	string("INSERT INTO ") + stmt_table + " (c, pad) VALUES (?, ?)",
+	string("UPDATE ") + stmt_table + " SET c=?, pad=? WHERE id=?"
 };
 
-int create_stmt_testing_tables(MYSQL* mysql_server) {
-	// Create the testing database
-	mysql_query(mysql_server, "CREATE DATABASE IF NOT EXISTS test");
-	mysql_query(mysql_server, "DROP TABLE IF EXISTS test.stmt_ok_packet_mariadb_test");
-
-	mysql_query(
-		mysql_server,
-		"CREATE TABLE IF NOT EXISTS test.stmt_ok_packet_mariadb_test ("
-		"  id INTEGER NOT NULL AUTO_INCREMENT,"
-		"  c varchar(255),"
-		"  pad CHAR(60),"
-		"  PRIMARY KEY (id)"
-		")"
-	);
-
-	return mysql_errno(mysql_server);
-}
-
 pair<uint32_t,string> perform_stmt_insert_query(
-	MYSQL* mysql_server, MYSQL_STMT* stmti, vector<pair<string,string>>& stored_pairs
+	MYSQL_STMT* stmti, vector<test_row>& rows
 ) {
 	string err_msg {};
 
@@ -88,9 +101,6 @@ pair<uint32_t,string> perform_stmt_insert_query(
 	const string rnd_pad = random_string(rand() % 15);
 
 	string insert_query {};
-
-	// Store the random generated strings
-	stored_pairs.push_back(pair<string, string>{rnd_c, rnd_pad});
 
 	uint64_t c_length = rnd_c.size();
 	uint64_t pad_length = rnd_pad.size();
@@ -118,13 +128,13 @@ pair<uint32_t,string> perform_stmt_insert_query(
 	if (mysql_stmt_execute(stmti)) {
 		string_format("'mysql_stmt_execute' at line %d failed: %s", err_msg, __LINE__, mysql_stmt_error(stmti));
 		return { EXIT_FAILURE, err_msg };
-	} else {
-		return { EXIT_SUCCESS, "" };
 	}
+	rows.push_back({ static_cast<uint32_t>(mysql_stmt_insert_id(stmti)), rnd_c, rnd_pad });
+	return { EXIT_SUCCESS, "" };
 }
 
 pair<uint32_t,string> perform_stmt_select_query(
-	MYSQL* mysql_server, MYSQL_STMT* stmts, const vector<pair<string,string>>& stored_pairs, uint32_t id
+	MYSQL* mysql_server, MYSQL_STMT* stmts, const test_row& expected
 ) {
 	string err_msg {};
 
@@ -141,6 +151,7 @@ pair<uint32_t,string> perform_stmt_select_query(
 	char b_c[255] = { 0 };
 	char b_pad[60] = { 0 };
 	uint32_t b_id = 0;
+	uint32_t id = expected.id;
 
 	memset(p_binds, 0, sizeof(p_binds));
 	memset(r_binds, 0, sizeof(r_binds));
@@ -200,13 +211,13 @@ pair<uint32_t,string> perform_stmt_select_query(
 		return { EXIT_FAILURE, err_msg };
 	}
 
-	bool same_c = stored_pairs[id].first == b_c;
-	bool same_pad = stored_pairs[id].second == b_pad;
+	bool same_c = expected.c == b_c;
+	bool same_pad = expected.pad == b_pad;
 
 	if (same_c == false || same_pad == false) {
 		string_format(
 			"Received 'c' and 'pad' matches expected values. 'c': (Act: %s, Exp: %s), 'pad': (Act: %s, Exp: %s)",
-			err_msg, b_c, stored_pairs[id].first.c_str(), b_pad, stored_pairs[id].second.c_str()
+			err_msg, b_c, expected.c.c_str(), b_pad, expected.pad.c_str()
 		);
 		return { EXIT_FAILURE, err_msg };
 	}
@@ -216,11 +227,11 @@ pair<uint32_t,string> perform_stmt_select_query(
 
 
 pair<uint32_t,string> perform_select_query(
-	MYSQL* mysql_server, const vector<pair<string,string>>& stored_pairs, uint32_t id
+	MYSQL* mysql_server, const test_row& expected
 ) {
 	const std::string& t_select_query = queries[0];
 	std::string select_query {};
-	string_format(t_select_query, select_query, id);
+	string_format(t_select_query, select_query, expected.id);
 
 	MYSQL_RES* select_res = nullptr;
 	string err_msg {};
@@ -254,8 +265,8 @@ pair<uint32_t,string> perform_select_query(
 		}
 
 		MYSQL_ROW row = mysql_fetch_row(select_res);
-		bool same_c = stored_pairs[id].first == row[1];
-		bool same_pad = stored_pairs[id].second == row[2];
+		bool same_c = expected.c == row[1];
+		bool same_pad = expected.pad == row[2];
 
 		if (same_c == false || same_pad == false) {
 			const string t_select_err_str {
@@ -263,8 +274,8 @@ pair<uint32_t,string> perform_select_query(
 				" ('c': %s) == ('exp_c': %s), ('pad': %s) == ('exp_pad': %s)",
 			};
 			string_format(
-				t_select_err_str, err_msg, row[1], stored_pairs[id].first.c_str(),
-				row[2], stored_pairs[id].second.c_str()
+				t_select_err_str, err_msg, row[1], expected.c.c_str(),
+				row[2], expected.pad.c_str()
 			);
 			goto cleanup;
 		}
@@ -278,7 +289,7 @@ cleanup:
 }
 
 pair<uint32_t,string> perform_stmt_update_query(
-	MYSQL* mysql_server, MYSQL_STMT* stmtu, vector<pair<string,string>>& stored_pairs, uint32_t id
+	MYSQL_STMT* stmtu, const test_row& target
 ) {
 	string err_msg {};
 
@@ -287,10 +298,6 @@ pair<uint32_t,string> perform_stmt_update_query(
 
 	std::string rnd_c = random_string(rand() % 100);
 	std::string rnd_pad = random_string(rand() % 60);
-
-	// Store the new random generated strings
-	stored_pairs[id].first = rnd_c;
-	stored_pairs[id].second = rnd_pad;
 
 	uint64_t c_length = rnd_c.size();
 	uint64_t pad_length = rnd_pad.size();
@@ -308,6 +315,7 @@ pair<uint32_t,string> perform_stmt_update_query(
 	bindsu[1].length = &pad_length;
 
 	bindsu[2].buffer_type = MYSQL_TYPE_LONG;
+	uint32_t id = target.id;
 	bindsu[2].buffer = reinterpret_cast<char*>(&id);
 	bindsu[2].is_null = 0;
 	bindsu[2].length = 0;
@@ -328,19 +336,15 @@ pair<uint32_t,string> perform_stmt_update_query(
 }
 
 pair<uint32_t,string> perform_update_query(
-	MYSQL* mysql_server, vector<pair<string,string>> stored_pairs, uint32_t id
+	MYSQL* mysql_server, const test_row& target
 ) {
 	std::string rnd_c = random_string(rand() % 100);
 	std::string rnd_pad = random_string(rand() % 60);
 
-	// Store the new random generated strings
-	stored_pairs[id].first = rnd_c;
-	stored_pairs[id].second = rnd_pad;
-
 	const std::string& t_update_query = queries[2];
 	std::string update_query {};
 
-	string_format(t_update_query, update_query, rnd_c.c_str(), rnd_pad.c_str(), id);
+	string_format(t_update_query, update_query, rnd_c.c_str(), rnd_pad.c_str(), target.id);
 	int u_res = mysql_query(mysql_server, update_query.c_str());
 	string update_err_str {};
 
@@ -353,8 +357,8 @@ pair<uint32_t,string> perform_update_query(
 }
 
 int test_target_stmt_queries(MYSQL* proxy) {
-	int c_err = create_stmt_testing_tables(proxy);
-	ok(c_err == 0, "Table creation should succeed. ErrCode: %d", c_err);
+	int c_err = reset_test_table(proxy, stmt_table);
+	ok(c_err == 0, "Test table setup should succeed. ErrCode: %d", c_err);
 
 	if (c_err != 0) {
 		std::string error = mysql_error(proxy);
@@ -363,13 +367,8 @@ int test_target_stmt_queries(MYSQL* proxy) {
 		return EXIT_FAILURE;
 	}
 
-	uint32_t c_operations = 500;
-	vector<pair<string, string>> stored_pairs {};
-	std::string pad {};
-	std::string c {};
-
-	// Include one initial null element to make index match
-	stored_pairs.push_back(pair<string, string>{"", ""});
+	vector<test_row> rows;
+	rows.reserve(rows_per_protocol);
 	srand(time(NULL));
 
 	MYSQL_STMT* stmti = mysql_stmt_init(proxy);
@@ -380,11 +379,8 @@ int test_target_stmt_queries(MYSQL* proxy) {
 
 	pair<uint32_t,string> op_res {};
 
-	MYSQL_BIND bindsi[2];
-	memset(bindsi, 0, sizeof(bindsi));
-
-	for (auto i = 0; i < c_operations; i++) {
-		op_res = perform_stmt_insert_query(proxy, stmti, stored_pairs);
+	for (size_t i = 0; i < rows_per_protocol; i++) {
+		op_res = perform_stmt_insert_query(stmti, rows);
 		if (op_res.first != EXIT_SUCCESS) { break; }
 	}
 
@@ -404,14 +400,12 @@ int test_target_stmt_queries(MYSQL* proxy) {
 			return EXIT_FAILURE;
 		}
 
-		for (auto id = 1; id < c_operations; id++) {
-			int64_t op = rand() % 2;
-
-			if (op == 0) { // Do a random SELECT
-				op_res = perform_stmt_select_query(proxy, stmts, stored_pairs, id);
+		for (size_t i = 0; i < rows.size(); i++) {
+			if (i % 2 == 0) {
+				op_res = perform_stmt_select_query(proxy, stmts, rows[i]);
 				if (op_res.first != EXIT_SUCCESS) { break; }
-			} else { // Do a random UPDATE
-				op_res = perform_stmt_update_query(proxy, stmtu, stored_pairs, id);
+			} else {
+				op_res = perform_stmt_update_query(stmtu, rows[i]);
 				if (op_res.first != EXIT_SUCCESS) { break; }
 			}
 		}
@@ -429,8 +423,8 @@ int test_target_stmt_queries(MYSQL* proxy) {
 }
 
 int test_target_queries(MYSQL* proxy) {
-	int c_err = create_testing_tables(proxy);
-	ok(c_err == 0, "Table creation should succeed. ErrCode: %d", c_err);
+	int c_err = reset_test_table(proxy, text_table);
+	ok(c_err == 0, "Test table setup should succeed. ErrCode: %d", c_err);
 
 	if (c_err) {
 		std::string error = mysql_error(proxy);
@@ -438,27 +432,19 @@ int test_target_queries(MYSQL* proxy) {
 		return EXIT_FAILURE;
 	}
 
-	uint32_t c_operations = 500;
-	vector<pair<string, string>> stored_pairs {};
-	std::string pad {};
-	std::string c {};
-
-	// Include one initial null element to make index match
-	stored_pairs.push_back(pair<string, string>{"", ""});
+	vector<test_row> rows;
+	rows.reserve(rows_per_protocol);
 	srand(time(NULL));
 
 	string insert_error {};
 	uint32_t i_err = 0;
 	string i_err_str {};
 
-	for (auto i = 0; i < c_operations; i++) {
+	for (size_t i = 0; i < rows_per_protocol; i++) {
 		const string rnd_c = random_string(rand() % 80);
 		const string rnd_pad = random_string(rand() % 15);
 		const string& t_insert_query = queries[1];
 		string insert_query {};
-
-		// Store the random generated strings
-		stored_pairs.push_back(pair<string, string>{rnd_c, rnd_pad});
 
 		// Execute the INSERT queries
 		string_format(t_insert_query, insert_query, rnd_c.c_str(), rnd_pad.c_str());
@@ -469,6 +455,7 @@ int test_target_queries(MYSQL* proxy) {
 			i_err_str = mysql_error(proxy);
 			break;
 		}
+		rows.push_back({ static_cast<uint32_t>(mysql_insert_id(proxy)), rnd_c, rnd_pad });
 	}
 
 	ok(i_err == 0, "Insert queries should be executed correctly. ErrCode: %d, ErrMsg: %s", i_err, i_err_str.c_str());
@@ -478,14 +465,12 @@ int test_target_queries(MYSQL* proxy) {
 
 	pair<uint32_t,string> op_res {};
 
-	for (auto id = 1; id < c_operations; id++) {
-		int64_t op = rand() % 2;
-
-		if (op == 0) { // Do a random SELECT
-			op_res = perform_select_query(proxy, stored_pairs, id);
+	for (size_t i = 0; i < rows.size(); i++) {
+		if (i % 2 == 0) {
+			op_res = perform_select_query(proxy, rows[i]);
 			if (op_res.first != EXIT_SUCCESS) { break; }
-		} else { // Do a random UPDATE
-			op_res = perform_update_query(proxy, stored_pairs, id);
+		} else {
+			op_res = perform_update_query(proxy, rows[i]);
 			if (op_res.first != EXIT_SUCCESS) { break; }
 		}
 	}
@@ -501,10 +486,8 @@ int test_target_queries(MYSQL* proxy) {
 int main(int argc, char** argv) {
 	CommandLine cl;
 
-	plan(
-		3 + // TEXT protocol checks
-		2 // Binary protocol checks
-	);
+	const char* expected_compression = std::getenv("TAP_EOF_EXPECT_BACKEND_COMPRESSION");
+	plan(3 + 2 + (expected_compression ? 1 : 0));
 
 	if (cl.getEnv()) {
 		diag("Failed to get the required environmental variables.");
@@ -608,6 +591,9 @@ int main(int argc, char** argv) {
 		goto cleanup;
 	}
 
+	if (expected_compression) {
+		ok(check_backend_compression(proxy, expected_compression), "Backend session negotiated the expected compression");
+	}
 	mysql_close(proxy);
 
 cleanup:

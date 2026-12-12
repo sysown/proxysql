@@ -23,7 +23,6 @@ MySrvC::MySrvC(
 	cur_replication_lag_count=0;
 	max_latency_us=_max_latency_ms*1000;
 	current_latency_us=0;
-	aws_aurora_current_lag_us = 0;
 	connect_OK=0;
 	connect_ERR=0;
 	queries_sent=0;

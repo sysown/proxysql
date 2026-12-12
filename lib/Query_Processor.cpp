@@ -196,13 +196,16 @@ static void pcre2_rule_release_pinned_heapframes(pcre2_match_data** md,
 
 // 'out_rc' receives the pcre2_match() code, so a caller can tell a limit hit
 // or another error apart from PCRE2_ERROR_NOMATCH. Ignored when NULL.
-bool pcre2_partial_match(const pcre2_code* code, pcre2_match_data* match_data, pcre2_match_context* match_context, const char* subject, int* out_rc = nullptr) {
+// 'subject_length' is the subject's byte count, or PCRE2_ZERO_TERMINATED.
+bool pcre2_partial_match(const pcre2_code* code, pcre2_match_data* match_data,
+		pcre2_match_context* match_context, const char* subject, int* out_rc = nullptr,
+		PCRE2_SIZE subject_length = PCRE2_ZERO_TERMINATED) {
 	if (out_rc) *out_rc = PCRE2_ERROR_NOMATCH;
 	if (code == nullptr || match_data == nullptr || subject == nullptr) return false;
 	const int rc = pcre2_match(
 		code,
 		reinterpret_cast<PCRE2_SPTR>(subject),
-		PCRE2_ZERO_TERMINATED,
+		subject_length,
 		0,
 		0,
 		match_data,
@@ -1180,7 +1183,8 @@ static bool rule_matches_regex(
 	void* regex_engine,
 	int regex_index,
 	const char* subject,
-	int query_processor_regex
+	int query_processor_regex,
+	size_t subject_length = std::string::npos
 ) {
 	if (subject == NULL) return false;
 
@@ -1199,13 +1203,16 @@ static bool rule_matches_regex(
 	bool regex_is_valid = false;
 	bool rc = false;
 	if (compiled_regex) {
+		// A SQL text can hold NUL bytes (in a string literal): match all of it.
+		if (subject_length == std::string::npos) subject_length = strlen(subject);
 		if (compiled_regex->re2) {
 			regex_is_valid = true;
-			rc = compiled_regex->re2->ok() && RE2::PartialMatch(subject, *compiled_regex->re2);
+			rc = compiled_regex->re2->ok() &&
+				RE2::PartialMatch(re2::StringPiece(subject, subject_length), *compiled_regex->re2);
 		} else if (compiled_regex->pcre2) {
 			int match_rc = PCRE2_ERROR_NOMATCH;
 			rc = pcre2_partial_match(compiled_regex->pcre2, compiled_regex->pcre2_md,
-				compiled_regex->pcre2_mctx, subject, &match_rc);
+				compiled_regex->pcre2_mctx, subject, &match_rc, subject_length);
 			// One oversized subject must not pin its backtracking frames in
 			// the worker thread until the rules are recompiled (#6423).
 			pcre2_rule_release_pinned_heapframes(&compiled_regex->pcre2_md, compiled_regex->pcre2);
@@ -1227,7 +1234,7 @@ static bool rule_matches_regex(
 			// except that a recursion/match limit hit is not a "no match":
 			// the rule is not applied, negated or not, as on engine 3 (#6466).
 			int match_rc = PCRE_ERROR_NOMATCH;
-			rc = pcre1_partial_match(compiled_regex, subject, strlen(subject), &match_rc);
+			rc = pcre1_partial_match(compiled_regex, subject, subject_length, &match_rc);
 			regex_is_valid = !pcre1_is_limit_error(match_rc);
 			if (!regex_is_valid) {
 				static std::atomic<time_t> pcre1_match_limit_log_ts{0};
@@ -1264,7 +1271,9 @@ bool rule_matches_query(
 	const char* digest_text,
 	const char* query_text,
 	const char* rewritten_query,
-	int query_processor_regex
+	int query_processor_regex,
+	size_t query_length,
+	size_t rewritten_length
 ) {
 	if (qr == NULL) return false;
 
@@ -1321,7 +1330,8 @@ bool rule_matches_query(
 
 	if (qr->match_pattern) {
 		const char* match_query = (rewritten_query ? rewritten_query : query_text);
-		if (rule_matches_regex(qr, qr->regex_engine2, 2, match_query, query_processor_regex) == false) {
+		const size_t match_length = (rewritten_query ? rewritten_length : query_length);
+		if (rule_matches_regex(qr, qr->regex_engine2, 2, match_query, query_processor_regex, match_length) == false) {
 			return false;
 		}
 	}
@@ -3230,7 +3240,9 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 				(qp ? qp->digest_text : NULL),
 				query,
 				((ret && ret->new_query) ? ret->new_query->c_str() : NULL),
-				GET_THREAD_VARIABLE(query_processor_regex)
+				GET_THREAD_VARIABLE(query_processor_regex),
+				len,
+				((ret && ret->new_query) ? ret->new_query->size() : std::string::npos)
 			) == false) {
 				// Reset qr so a non-matching rule does not leak into the
 				// fast-routing check. That check reads qr->apply to decide
@@ -3352,7 +3364,7 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 			if (stmt_exec == false) { // we aren't processing a STMT_EXECUTE
 				if (qr->replace_pattern) {
 					proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 5, "query rule %d on match_pattern \"%s\" has a replace_pattern \"%s\" to apply\n", qr->rule_id, qr->match_pattern, qr->replace_pattern);
-					if (ret->new_query==NULL) ret->new_query=new std::string(query);
+					if (ret->new_query==NULL) ret->new_query=new std::string(query, len);
 					re2_t *re2p=(re2_t *)qr->regex_engine2;
 					if (re2p->re2) {
 						// Replace()/GlobalReplace() are static: they must be given the

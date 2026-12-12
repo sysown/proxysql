@@ -18,15 +18,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-	ADMIN,
-	BACKEND
-};
 
 PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
 	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
@@ -90,17 +84,6 @@ int get_query_hg_from_stats(PGconn* admin, const char* query_digest_text) {
 	return hg;
 }
 
-// Helper to run admin command and check result for critical operations
-static bool run_admin_checked(PGconn* admin, const char* sql) {
-	PGresult* res = PQexec(admin, sql);
-	bool success = (PQresultStatus(res) == PGRES_COMMAND_OK || PQresultStatus(res) == PGRES_TUPLES_OK);
-	if (!success) {
-		diag("Admin command failed [%s]: %s", sql, PQerrorMessage(admin));
-	}
-	PQclear(res);
-	return success;
-}
-
 int main(int argc, char** argv) {
 	if (cl.getEnv()) {
 		diag("Failed to get the required environmental variables.");
@@ -124,13 +107,13 @@ int main(int argc, char** argv) {
 	// Setup: Create hostgroup 1000 with a backend server for testing comment routing
 	diag("Setup: Creating hostgroup 1000 with backend server and enabling digests");
 	{
-		run_admin_checked(admin.get(), "SET pgsql-query_digests='true'");
-		run_admin_checked(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		pg_exec_ok(admin.get(), "SET pgsql-query_digests='true'");
+		pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 		std::stringstream ss;
 		ss << "INSERT OR REPLACE INTO pgsql_servers (hostgroup_id, hostname, port) VALUES (1000, '"
 		   << cl.pgsql_server_host << "', " << cl.pgsql_server_port << ")";
-		run_admin_checked(admin.get(), ss.str().c_str());
-		run_admin_checked(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
+		pg_exec_ok(admin.get(), ss.str().c_str());
+		pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME");
 	}
 
 	diag(" ========== Test 1: Default behavior (parsed after rules) ==========");
@@ -138,14 +121,14 @@ int main(int argc, char** argv) {
 
 	// Rule to strip the comment. PostgreSQL comments can be /* */ or --
 	// Note: the regex needs to match the comment format used in the test query.
-	if (!run_admin_checked(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, replace_pattern, apply) VALUES (1, 1, '/\\\\*.*?\\\\*/ ?', '', 1)") ||
-	    !run_admin_checked(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME")) {
+	if (!pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, replace_pattern, apply) VALUES (1, 1, '/\\\\*.*?\\\\*/ ?', '', 1)") ||
+	    !pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME")) {
 		BAIL_OUT("Failed to set up query rules");
 		return exit_status();
 	}
 
-	if (!run_admin_checked(admin.get(), "SET pgsql-query_processor_first_comment_parsing = 2") ||
-	    !run_admin_checked(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
+	if (!pg_exec_ok(admin.get(), "SET pgsql-query_processor_first_comment_parsing = 2") ||
+	    !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
 		BAIL_OUT("Failed to set first_comment_parsing mode");
 		return exit_status();
 	}
@@ -166,8 +149,8 @@ int main(int argc, char** argv) {
 
 	diag(" ========== Test 2: New behavior (parsed before rules) ==========");
 	{
-		if (!run_admin_checked(admin.get(), "SET pgsql-query_processor_first_comment_parsing = 1") ||
-		    !run_admin_checked(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
+		if (!pg_exec_ok(admin.get(), "SET pgsql-query_processor_first_comment_parsing = 1") ||
+		    !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
 			BAIL_OUT("Failed to set first_comment_parsing mode for Test 2");
 			return exit_status();
 		}
@@ -188,8 +171,8 @@ int main(int argc, char** argv) {
 
 	diag(" ========== Test 3: Both passes (mode 3) ==========");
 	{
-		if (!run_admin_checked(admin.get(), "SET pgsql-query_processor_first_comment_parsing = 3") ||
-		    !run_admin_checked(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
+		if (!pg_exec_ok(admin.get(), "SET pgsql-query_processor_first_comment_parsing = 3") ||
+		    !pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
 			BAIL_OUT("Failed to set first_comment_parsing mode for Test 3");
 			return exit_status();
 		}

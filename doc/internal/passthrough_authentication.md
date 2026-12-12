@@ -53,9 +53,9 @@ mysql-passthrough_auth_require_tls              bool   default true
 mysql-passthrough_auth_cache_ttl_s              int    default 0       (0 = never)
 mysql-passthrough_auth_max_inflight_probes      int    default 100
 mysql-passthrough_auth_username_pattern         str    default ''      (regex; '' = allow all)
-mysql-passthrough_auth_max_failures_per_user    int    default 3
-mysql-passthrough_auth_max_failures_per_ip      int    default 10
-mysql-passthrough_auth_failure_window_s         int    default 60
+mysql-passthrough_auth_max_failures_per_user    int    default 3       (0 = disable per-user limit)
+mysql-passthrough_auth_max_failures_per_ip      int    default 10      (0 = disable per-IP limit)
+mysql-passthrough_auth_failure_window_s         int    default 60      (0 = disable both limits)
 mysql-passthrough_auth_failure_map_cap          int    default 100000  (max distinct keys retained in failure deques)
 ```
 
@@ -369,9 +369,14 @@ PROXYSQL FLUSH PASSTHROUGH_AUTH_CACHE FOR USER 'alice'
 
 Modeled on existing `PROXYSQL FLUSH LOGS` / `PROXYSQL FLUSH CONFIGDB`. The no-argument form clears the entire cache; the `FOR USER` form clears a single entry.
 
+Failure records survive cache eviction. A writable admin session can remove
+those records using `PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT` with
+`FOR USER '<name>'`, `FOR IP '<address>'`, or `ALL`. The clear operation
+preserves cached credentials and historical counters.
+
 ### 8.6 Observability
 
-Two read-only stats views for ops (not authoritative, snapshots in-memory state):
+Three read-only stats views show snapshots of in-memory state.
 
 **Cache contents:**
 
@@ -411,8 +416,8 @@ probes_failed_credentials     uint64   probes rejected by backend with a
                                        credential-class errno (1045/1698/1130)
 probes_failed_transport       uint64   probes that failed at transport (errno
                                        2xxx, timeouts, infrastructure problems)
-lockouts_user                 uint64   per-user sliding-window cap fired
-lockouts_ip                   uint64   per-source-IP sliding-window cap fired
+lockouts_user                 uint64   probe attempts rejected by the user limit
+lockouts_ip                   uint64   probe attempts rejected by the IP limit
 inflight_cap_rejects          uint64   max_inflight_probes saturated
 cache_hits                    uint64   PPHR_verify_password served a cleartext
                                        from the cache (no probe needed)
@@ -421,9 +426,26 @@ cache_invalidations           uint64   ER_ACCESS_DENIED_ERROR (1045) during quer
                                        from pass-through (see N4 gate)
 inflight_probes               uint64   current in-flight probe count (gauge)
 cache_entries                 uint64   current cache size (gauge)
+active_lockouts_user          uint64   currently locked usernames (gauge)
+active_lockouts_ip            uint64   currently locked source IPs (gauge)
 ```
 
-All counter values are monotonic since process start; reset only by restart. The two gauges read live state. None of the counters expose passwords or any cleartext credential material. Operator tooling that watches `probes_ok / probes_attempted` ratio gets a good "is pass-through healthy?" signal; `lockouts_user + lockouts_ip` spiking signals attack pressure; `cache_invalidations` spiking signals backend password rotation activity.
+Counters increase until process restart. An attempt blocked by both limits
+increments both lockout counters. Gauges read live state. The active lockout
+gauges and the per-key view below use the same runtime thresholds and window.
+
+**Active lockouts** (`stats_mysql_passthrough_auth_lockouts`):
+
+```
+scope          TEXT     USER or IP
+subject        TEXT     exact username or source IP
+failure_count  BIGINT   recorded credential failures in the runtime window
+remaining_us   BIGINT   time until the count drops below the threshold
+```
+
+Rows reflect the monotonic clock and the runtime policy. Reading the table
+leaves the failure records intact. Expiry depends on the oldest of the
+most recent failures needed to meet the threshold.
 
 ## 9. Code layout
 
@@ -450,7 +472,10 @@ int    inflight() const;
 // Sliding-window rate limit (spec §7.2)
 bool   would_lockout_user(const std::string& username, int max_failures, uint32_t window_s) const;
 bool   would_lockout_ip(const std::string& ip, int max_failures, uint32_t window_s) const;
-void   record_failure(const std::string& username, const std::string& ip, int max_keys);
+void   record_failure(const std::string& username, const std::string& ip, int max_keys, failure_policy policy);
+std::vector<lockout_entry> lockouts_snapshot(failure_policy policy) const;
+size_t clear_failures(lockout_scope scope, const std::string& subject);
+size_t clear_failures();
 
 // Observability counters (spec §8.6)
 void   bump_probes_attempted();
@@ -462,7 +487,7 @@ void   bump_lockouts_ip();
 void   bump_inflight_cap_rejects();
 void   bump_cache_hits();
 void   bump_cache_invalidations();
-std::vector<metric_kv> metrics_snapshot() const;    // for stats_mysql_passthrough_auth_metrics
+std::vector<metric_kv> metrics_snapshot(failure_policy policy) const;
 ```
 
 Does not modify or depend on `GloMyAuth` internals.
@@ -490,14 +515,19 @@ The connection that authenticates the credential is returned to the pool on succ
 
 `Admin_Handler.cpp` — register `PROXYSQL FLUSH PASSTHROUGH_AUTH_CACHE [FOR USER '<name>']`, calling `GloMyPTAuthCache->clear()` / `->evict(name)`.
 
+`PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT` calls the scoped or global
+`GloMyPTAuthCache->clear_failures()` overload from a writable admin session.
+
 ### 9.7 Stats tables
 
-Register two `stats_mysql_*` virtual tables in `lib/Admin_Bootstrap.cpp` and `lib/ProxySQL_Admin.cpp`:
+Register three `stats_mysql_*` virtual tables in `lib/Admin_Bootstrap.cpp` and `lib/ProxySQL_Admin.cpp`:
 
 - `stats_mysql_passthrough_auth_cache` — snapshot of cache entries (no passwords); populated from `GloMyPTAuthCache->snapshot()` on query. Schema in §8.6.
-- `stats_mysql_passthrough_auth_metrics` — 9 monotonic counters + 2 current-state gauges; populated from `GloMyPTAuthCache->metrics_snapshot()` on query. Schema and per-metric semantics in §8.6.
+- `stats_mysql_passthrough_auth_metrics` — 9 monotonic counters and 4 gauges from `GloMyPTAuthCache->metrics_snapshot(policy)`.
+- `stats_mysql_passthrough_auth_lockouts` — locked keys and their remaining durations from `GloMyPTAuthCache->lockouts_snapshot(policy)`.
 
-Both are read-only and refresh from `GloMyPTAuthCache` on every SELECT.
+The tables are read-only on the stats interface and refresh from
+`GloMyPTAuthCache` on every SELECT.
 
 ## 10. Phasing
 

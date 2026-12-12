@@ -241,6 +241,64 @@ class AiShellContractTest(unittest.TestCase):
                     1,
                 )
 
+    def test_rag_search_log_uses_valid_fts_queries_for_ci_infra_id(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            temporary_path = Path(temporary)
+            db_path = temporary_path / "catalog.db"
+            bin_path = temporary_path / "bin"
+            bin_path.mkdir()
+            with sqlite3.connect(db_path) as connection:
+                connection.execute(
+                    "CREATE TABLE rag_search_log (log_id INTEGER PRIMARY KEY, query TEXT, k INTEGER, filters TEXT, searched_at TEXT)"
+                )
+                connection.execute("CREATE VIRTUAL TABLE docs USING fts5(body)")
+
+            fake_mysql = bin_path / "mysql"
+            fake_mysql.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_mysql.chmod(0o755)
+            fake_curl = bin_path / "curl"
+            fake_curl.write_text(
+                """#!/usr/bin/env python3
+import json
+import os
+import sqlite3
+import sys
+
+payload = json.loads(sys.argv[sys.argv.index("--data") + 1])
+if payload["method"] == "ping":
+    print(json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {}}))
+    sys.exit(0)
+
+args = payload["params"]["arguments"]
+with sqlite3.connect(os.environ["RAG_CATALOG_PATH"]) as db:
+    db.execute(
+        "INSERT INTO rag_search_log(query, k, filters, searched_at) VALUES (?, ?, ?, datetime('now'))",
+        (args["query"], args["k"], json.dumps(args["filters"])),
+    )
+    try:
+        db.execute("SELECT * FROM docs WHERE docs MATCH ?", (args["query"],)).fetchall()
+        failed = False
+    except sqlite3.OperationalError:
+        failed = True
+print(json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"isError": failed}}))
+""",
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+            env = os.environ.copy()
+            env.update({
+                "PATH": f"{bin_path}:{os.environ['PATH']}",
+                "INFRA_ID": "ci-ai-g2-v40-48721580246",
+                "RAG_CATALOG_PATH": str(db_path),
+                "TAP_MCP_AUTH_TOKEN": "contract-token",
+            })
+            result = subprocess.run(
+                ["bash", str(RAG_DIR / "test_rag_search_log.sh")],
+                cwd=ROOT, env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("7 logging assertions, 0 failed", result.stdout)
+
     def test_all_shell_sources_parse(self):
         sources = list(SHELL_PROGRAMS)
         sources.extend(
