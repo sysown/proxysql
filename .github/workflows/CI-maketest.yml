@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tier:
-        description: Product version to compile
+        description: Product version to compile (branch uses the release branch default)
         type: choice
-        options: [v4.0, v3.1]
+        options: [v4.0, v3.1, branch]
         default: v4.0
 
 permissions:
@@ -31,7 +31,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       PROXYSQL40: ${{ (inputs.tier == 'v4.0' || inputs.tier == '') && '1' || '' }}
-      PROXYSQL31: '1'
+      PROXYSQL31: ${{ inputs.tier == 'branch' && github.ref == 'refs/heads/v3.0' && '0' || '1' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
