@@ -24,6 +24,7 @@
 #include "mysql.h"
 
 #include "tap.h"
+#include "tap_socket.h"
 #include "command_line.h"
 #include "utils.h"
 
@@ -149,26 +150,16 @@ uint32_t perform_real_execute(const stmt_params_t& sp) {
 }
 
 
-int perform_fake_execute(MYSQL* mysql, const hdr_t& hdr, const vector<char>& data) {
+bool perform_fake_execute(MYSQL* mysql, const hdr_t& hdr, const vector<char>& data) {
 	size_t pkt_size_1 { 16 * 1024 * 1024 - 1 + 4 };
 
-	int rc = write(mysql->net.fd, hdr.hdr_1, hdr.size_1);
-	diag("1 - Header written to socket   len=%d", rc);
-	if (rc == -1) { return rc; }
-
-	size_t body_size_1 { pkt_size_1 - hdr.size_1 };
-	rc = write(mysql->net.fd, data.data(), body_size_1);
-	diag("1 - Body written to socket   len=%d", rc);
-	if (rc == -1) { return rc; }
-
-	rc = write(mysql->net.fd, hdr.hdr_2, hdr.size_2);
-	diag("2 - Header written to socket   len=%d", rc);
-
-	size_t body_size_2 { data.size() - body_size_1 };
-	rc = write(mysql->net.fd, data.data() + body_size_1, body_size_2);
-	diag("2 - Body written to socket   len=%d body_size_2=%ld", rc, body_size_2);
-
-	return rc;
+	const size_t body_size_1 = pkt_size_1 - hdr.size_1;
+	const size_t body_size_2 = data.size() - body_size_1;
+	const int fd = mysql->net.fd;
+	return tap_socket::send_all(fd, hdr.hdr_1, hdr.size_1)
+		&& tap_socket::send_all(fd, data.data(), body_size_1)
+		&& tap_socket::send_all(fd, hdr.hdr_2, hdr.size_2)
+		&& tap_socket::send_all(fd, data.data() + body_size_1, body_size_2);
 }
 
 int prepare_server_defaults(const CommandLine& cl) {
@@ -204,25 +195,25 @@ void check_execute(MYSQL* proxy, const vector<stmt_params_t>& stmts, bool exp_sc
 		} else {
 			errno = 0;
 
-			int rc = perform_fake_execute(proxy, sp.hdrs, sp.d);
+			const bool sent = perform_fake_execute(proxy, sp.hdrs, sp.d);
 			ok (
-				rc > 0,
+				sent,
 				"%ld - Fake EXECUTE written correctly   error=\"%s\"",
-				exec_count, strerror(errno)
+				exec_count, sent ? "" : strerror(errno)
 			);
+			if (!sent) BAIL_OUT("Incomplete EXECUTE request");
 
 			unsigned char res_buf[200] { 0 }; // OK ~= 11 bytes || ERR ~= 50 bytes
-			rc = recv(proxy->net.fd, res_buf, 4, MSG_WAITALL);
+			const bool header = tap_socket::recv_all(proxy->net.fd, res_buf, 4);
 			const size_t payload_size = res_buf[0] | (size_t(res_buf[1]) << 8) | (size_t(res_buf[2]) << 16);
-			bool complete = rc == 4 && payload_size >= 1 && payload_size <= sizeof(res_buf) - 4;
+			bool complete = header && payload_size >= 1 && payload_size <= sizeof(res_buf) - 4;
 			if (complete) {
-				rc = recv(proxy->net.fd, res_buf + 4, payload_size, MSG_WAITALL);
-				complete = rc == ssize_t(payload_size);
+				complete = tap_socket::recv_all(proxy->net.fd, res_buf + 4, payload_size);
 			}
 			ok (
 				complete,
 				"%ld - Complete Fake EXECUTE response read   error=\"%s\" payload_size=%zu",
-				exec_count, strerror(errno), payload_size
+				exec_count, complete ? "" : strerror(errno), payload_size
 			);
 			if (!complete) BAIL_OUT("Incomplete or oversized Fake EXECUTE response");
 

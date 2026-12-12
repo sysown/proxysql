@@ -42,6 +42,7 @@
 
 #include "command_line.h"
 #include "tap.h"
+#include "tap_socket.h"
 #include "utils.h"
 
 using std::string;
@@ -80,25 +81,17 @@ void append_query(vector<uint8_t>& buf, const string& query) {
 }
 
 bool send_all(int fd, const vector<uint8_t>& buf) {
-	size_t sent = 0;
-	while (sent < buf.size()) {
-		ssize_t n = send(fd, buf.data() + sent, buf.size() - sent, MSG_NOSIGNAL);
-		if (n <= 0) return false;
-		sent += n;
-	}
-	return true;
+	if (tap_socket::send_all(fd, buf.data(), buf.size(), kRecvTimeoutMs)) return true;
+	const int error = errno;
+	shutdown(fd, SHUT_RDWR); // Wake a concurrent reader on an incomplete stream.
+	errno = error;
+	return false;
 }
 
 bool recv_all(int fd, uint8_t* buf, size_t len) {
-	size_t got = 0;
-	while (got < len) {
-		struct pollfd pfd { fd, POLLIN, 0 };
-		if (poll(&pfd, 1, kRecvTimeoutMs) != 1) return false;
-		ssize_t n = recv(fd, buf + got, len - got, 0);
-		if (n <= 0) return false;
-		got += n;
-	}
-	return true;
+	if (tap_socket::recv_all(fd, buf, len, kRecvTimeoutMs)) return true;
+	diag("Socket read failed: %s", strerror(errno));
+	return false;
 }
 
 bool read_packet(int fd, vector<uint8_t>& payload) {
@@ -235,7 +228,7 @@ string unexpected_packets(MYSQL* admin) {
 vector<Resp> pipeline(MYSQL* mysql, const vector<uint8_t>& buf, size_t n) {
 	vector<Resp> resps;
 	if (!send_all(mysql->net.fd, buf)) {
-		diag("Failed to write the pipelined commands");
+		diag("Failed to write the pipelined commands: %s", strerror(errno));
 		return resps;
 	}
 	const bool deof = deprecate_eof(mysql);
@@ -250,9 +243,7 @@ vector<Resp> pipeline(MYSQL* mysql, const vector<uint8_t>& buf, size_t n) {
 bool wait_for_close(int fd) {
 	uint8_t buf[4096];
 	for (;;) {
-		struct pollfd pfd { fd, POLLIN, 0 };
-		if (poll(&pfd, 1, kRecvTimeoutMs) != 1) return false;
-		ssize_t n = recv(fd, buf, sizeof(buf), 0);
+		ssize_t n = tap_socket::recv_some(fd, buf, sizeof(buf), kRecvTimeoutMs);
 		if (n == 0) return true;
 		if (n < 0) return errno == ECONNRESET;
 	}
@@ -391,9 +382,11 @@ int main(int argc, char** argv) {
 		diag("Large batch: %d INSERTs, %zu bytes", n, buf.size());
 		int oks = 0;
 		string first_bad;
+		int write_error = 0;
 		if (mysql) {
-			bool sent = false;
-			std::thread writer([&]() { sent = send_all(mysql->net.fd, buf); });
+			std::thread writer([&]() {
+				if (!send_all(mysql->net.fd, buf)) write_error = errno;
+			});
 			const bool deof = deprecate_eof(mysql);
 			for (int i = 0; i < n; i++) {
 				Resp r = read_response(mysql->net.fd, deof);
@@ -405,13 +398,13 @@ int main(int argc, char** argv) {
 				}
 			}
 			writer.join();
-			if (!sent) diag("The writer failed to send the whole batch");
+			if (write_error) diag("The writer failed to send the whole batch: %s", strerror(write_error));
 		}
-		ok(oks == n, "%d pipelined INSERTs in a large batch get %d OK packets. %s", n, oks, first_bad.c_str());
+		ok(!write_error && oks == n, "%d pipelined INSERTs in a large batch get %d OK packets. %s", n, oks, first_bad.c_str());
 		ok(count_rows(setup, base, base + n - 1) == std::to_string(n), "All the INSERTs of the large batch were applied");
 
 		// 7. The connection is still usable with regular, non pipelined, traffic.
-		ok(mysql && query_value(mysql, "SELECT 1") == "1", "Connection still usable after the pipelined batches");
+		ok(mysql && !write_error && oks == n && query_value(mysql, "SELECT 1") == "1", "Connection still usable after the pipelined batches");
 		if (mysql) mysql_close(mysql);
 	}
 
@@ -488,6 +481,8 @@ int main(int argc, char** argv) {
 				ssize_t n = send(mysql->net.fd, big.data() + accepted, big.size() - accepted, MSG_NOSIGNAL | MSG_DONTWAIT);
 				if (n > 0) {
 					accepted += n;
+				} else if (n < 0 && errno == EINTR) {
+					continue;
 				} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
 					struct pollfd pfd { mysql->net.fd, POLLOUT, 0 };
 					poll(&pfd, 1, 50);
@@ -497,9 +492,11 @@ int main(int argc, char** argv) {
 			}
 			diag("Bytes of the batch accepted while the session is delayed: %zu of %zu", accepted, big.size());
 
-			bool sent = false;
+			int write_error = 0;
 			const vector<uint8_t> rest(big.begin() + accepted, big.end());
-			std::thread writer([&]() { sent = rest.empty() || send_all(mysql->net.fd, rest); });
+			std::thread writer([&]() {
+				if (!send_all(mysql->net.fd, rest)) write_error = errno;
+			});
 			const bool deof = deprecate_eof(mysql);
 			const vector<string> head_vals { "a", "delayed_5930", "b" };
 			in_order = true;
@@ -513,7 +510,10 @@ int main(int argc, char** argv) {
 				if (i == 1) delayed_resp_ms = elapsed_ms();
 			}
 			writer.join();
-			if (!sent) diag("The writer failed to send the rest of the batch");
+			if (write_error) {
+				diag("The writer failed to send the rest of the batch: %s", strerror(write_error));
+				in_order = false;
+			}
 		}
 		ok(accepted < big.size(),
 			"The proxy stops reading from the client while a deferred command is delayed. Accepted %zu of %zu bytes",

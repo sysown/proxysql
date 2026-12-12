@@ -281,6 +281,9 @@ sh-%:
 
  test_com_register_slave_enables_fast_forward-t: binlog_rpl.h
 mysql-query_attributes_malformed-t: mysql_variables_snapshot.h
+mysql-prepared_query_cache-t reg_test_stmt_inv_param_offset-t \
+reg_test_com_change_user_malformed_packet-t reg_test_5930_mysql_client_pipelining-t \
+reg_test_5930_mysql_client_no_read_backpressure-t: tap_socket.h
 
 # The lifecycle regression includes the real fixture implementation.
 kill_connection2_fixture-t: kill_connection2_fixture-t.cpp kill_connection2-t.cpp

@@ -45,6 +45,7 @@
 
 #include "command_line.h"
 #include "tap.h"
+#include "tap_socket.h"
 #include "utils.h"
 
 using std::string;
@@ -71,16 +72,6 @@ void append_cmd(vector<uint8_t>& buf, uint8_t cmd, const string& arg = "") {
 	buf.push_back(0); // sequence id: every command starts a new exchange
 	buf.push_back(cmd);
 	buf.insert(buf.end(), arg.begin(), arg.end());
-}
-
-bool send_all(int fd, const uint8_t* data, size_t len) {
-	size_t sent = 0;
-	while (sent < len) {
-		ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-		if (n <= 0) return false;
-		sent += n;
-	}
-	return true;
 }
 
 /** @brief Buffered packet reader: millions of small OK packets are read in bulk. */
@@ -110,9 +101,8 @@ private:
 	}
 
 	bool fill() {
-		struct pollfd pfd { fd_, POLLIN, 0 };
-		if (poll(&pfd, 1, kRecvTimeoutMs) != 1) return false;
-		ssize_t n = recv(fd_, buf_.data(), buf_.size(), 0);
+		ssize_t n = tap_socket::recv_some(fd_, buf_.data(), buf_.size(), kRecvTimeoutMs);
+		if (n < 0) diag("Socket read failed: %s", strerror(errno));
 		if (n <= 0) return false;
 		pos_ = 0;
 		end_ = n;
@@ -254,9 +244,12 @@ int main(int argc, char** argv) {
 		if (n > 0) {
 			sent_bytes += n;
 			chunk_off = (chunk_off + n) % chunk.size();
+		} else if (n < 0 && errno == EINTR) {
+			continue;
 		} else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
 			struct pollfd pfd { fd, POLLOUT, 0 };
 			const int rc = poll(&pfd, 1, kStallMs);
+			if (rc < 0 && errno == EINTR) continue;
 			if (rc == 0) {
 				stalled = true;
 				break;
@@ -291,8 +284,13 @@ int main(int argc, char** argv) {
 	const uint64_t n_pings = (sent_bytes + kPingPktLen - 1) / kPingPktLen;
 	vector<uint8_t> tail(chunk.begin() + chunk_off, chunk.begin() + (chunk_off + kPingPktLen - 1) / kPingPktLen * kPingPktLen);
 	append_cmd(tail, kComQuery, "SELECT 'last'");
-	bool tail_sent = false;
-	std::thread writer([&]() { tail_sent = send_all(fd, tail.data(), tail.size()); });
+	int write_error = 0;
+	std::thread writer([&]() {
+		if (!tap_socket::send_all(fd, tail.data(), tail.size())) {
+			write_error = errno;
+			shutdown(fd, SHUT_RDWR);
+		}
+	});
 
 	PktReader rd(fd);
 	vector<uint8_t> p;
@@ -311,12 +309,13 @@ int main(int argc, char** argv) {
 		if (!last_ok) first_bad = "the final SELECT did not return 'last'";
 	}
 	writer.join();
-	if (!tail_sent) diag("The writer failed to send the final packets");
-	ok(oks == n_pings && last_ok, "All %lu COM_PING get an OK packet, then the final SELECT its resultset. Got %lu OK. %s",
+	if (write_error) diag("The writer failed to send the final packets: %s", strerror(write_error));
+	const bool drained = !write_error && oks == n_pings && last_ok;
+	ok(drained, "All %lu COM_PING get an OK packet, then the final SELECT its resultset. Got %lu OK. %s",
 		n_pings, oks, first_bad.c_str());
 
 	// 4. The connection is still usable with regular, non pipelined, traffic.
-	ok(query_value(mysql, "SELECT 1") == "1", "Connection still usable after the client drained its responses");
+	ok(drained && query_value(mysql, "SELECT 1") == "1", "Connection still usable after the client drained its responses");
 
 	mysql_close(mysql);
 	mysql_close(admin);
