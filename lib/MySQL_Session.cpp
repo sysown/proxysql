@@ -12,6 +12,7 @@ using json = nlohmann::json;
 #include "re2/re2.h"
 #include "re2/regexp.h"
 #include "mysqld_error.h"
+#include <errmsg.h>
 
 #include <openssl/crypto.h>
 
@@ -4857,7 +4858,12 @@ __exit_handler_again___status_CONNECTING_SERVER_with_err:
 						char sqlstate[10];
 						errmsg = string(mysql_error(myconn->mysql));
 						snprintf(sqlstate, sizeof(sqlstate), "%s", mysql_sqlstate(myconn->mysql));
-						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,mysql_errno(myconn->mysql),sqlstate, errmsg.c_str(), true);
+						// Connector/C 3.4 rejects client error codes in server ERR packets.
+						// Report exhausted backend connection attempts as a ProxySQL error,
+						// keeping the original diagnostic and genuine server errors intact.
+						const int frontend_error = (myerr == CR_CONNECTION_ERROR || myerr == CR_CONN_HOST_ERROR)
+							? 9002 : myerr;
+						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,frontend_error,sqlstate, errmsg.c_str(), true);
 					} else {
 						errmsg = "Max connect failure while reaching hostgroup " + to_string(current_hostgroup);
 						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,9002,(char *)"HY000", errmsg.c_str(), true);
