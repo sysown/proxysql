@@ -5,6 +5,7 @@
 #include "libpq-fe.h"
 #include "command_line.h"
 #include "tap.h"
+#include "pgsql_native_tier.h"
 #include "utils.h"
 
 CommandLine cl;
@@ -154,22 +155,22 @@ int main(int argc, char** argv) {
     // does (issue #5900). The libpq protocol cannot pass a row limit at all: there every row comes
     // back, by design, so that run stays a todo.
     PGConnPtr admin = admin_conn();
-    PGresult* nr = PQexec(admin.get(), "SELECT variable_value FROM runtime_global_variables "
-                                       "WHERE variable_name='pgsql-use_native_backend_protocol'");
-    const std::string native_before = (PQresultStatus(nr) == PGRES_TUPLES_OK && PQntuples(nr) == 1) ? PQgetvalue(nr, 0, 0) : "false";
-    PQclear(nr);
+    const bool supported = pgsql_native_supported(admin.get());
+    const bool native_before = supported && pgsql_native_active(admin.get());
+    if (supported) {
+        ok(set_native(admin.get(), true) && portal_suspends_at_2(), "native: extended-protocol portal suspends at maxRows=2");
 
-    ok(set_native(admin.get(), true) && portal_suspends_at_2(), "native: extended-protocol portal suspends at maxRows=2");
-
-    // Outside the todo: if the pool kept a native connection, the libpq run below would use it and
-    // pass, as if the libpq gap were fixed.
-    ok(set_native(admin.get(), false), "switched to the libpq protocol with an empty pool");
+        // Keep the switch outside todo so a stale native connection cannot hide the libpq gap.
+        ok(set_native(admin.get(), false), "switched to the libpq protocol with an empty pool");
+    } else {
+        skip(2, "libpq-only tier has no native mode or protocol switch");
+    }
     todo_start("libpq backend protocol: a row limit cannot be passed through libpq, every row is returned (by design)");
     ok(portal_suspends_at_2(), "libpq: extended-protocol portal suspends at maxRows=2");
     todo_end();
 
-    if (!set_native(admin.get(), native_before == "true"))
-        diag("could not restore pgsql-use_native_backend_protocol='%s'", native_before.c_str());
+    if (supported && !set_native(admin.get(), native_before))
+        BAIL_OUT("could not restore pgsql-use_native_backend_protocol");
 
     return exit_status();
 }
