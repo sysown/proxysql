@@ -3,10 +3,10 @@
 
 ### NOTES:
 ### version string is fetched from git history
-### when not available, specify GIT_VERSION_BASE during make:
+### when not available (for example, in a source archive), specify GIT_VERSION_BASE:
 ###
 ### ```
-### make GIT_VERSION_BASE="v3.x.y"
+### make GIT_VERSION_BASE="v3.1.14"
 ### ```
 
 GIT_VERSION_BASE := $(shell git describe --long --abbrev=7 2>/dev/null || git describe --long --abbrev=7 --always)
@@ -34,65 +34,25 @@ lint-tests:
 
 
 ### RELEASE TIERS & FEATURE FLAGS:
-### ProxySQL supports three distinct release tiers built from the same codebase.
-### The tier is controlled by environment variables which enable feature guards
-### and dynamically adjust the version number to maintain a clear upgrade path.
-###
-### 1. ProxySQL v3.0.x (Stable Tier)
-###    - The default build.
-###    - Includes bug fixes and core enhancements.
-###    - No extra flags required.
-###
-### 2. ProxySQL v3.1.x (Innovative Tier)
-###    - Enabled by setting `PROXYSQL31=1`.
-###    - Includes v3.0 features plus:
-###      * FFTO (Fast Forward Traffic Observer)
-###      * TSDB (Time Series Database subsystem)
-###    - Automatically increments the minor version (e.g., 3.0.6 -> 3.1.6).
-###
-### 3. ProxySQL v4.0.x (Plugin Chassis Tier)
-###    - Enabled by setting `PROXYSQL40=1`.
-###    - Includes v3.1 features plus:
-###      * Four-phase plugin lifecycle (register_schemas + init split)
-###      * Pre-execution query-hook plugin ABI
-###      * Shared Prometheus registry access for plugins
-###      * Generic admin-command alias dispatch
-###      * GenAI plugin (built alongside core)
-###    - Automatically increments the major version (e.g., 3.0.6 -> 4.0.6).
-###
-### HIERARCHY: `PROXYSQL40=1` implies `PROXYSQL31=1` implies `PROXYSQLFFTO=1` + `PROXYSQLTSDB=1` + `PROXYSQLED25519=1`.
+### This branch builds ProxySQL 3.1 by default, including FFTO, TSDB and
+### ED25519. Set PROXYSQL40=1 for the 4.0 plugin chassis and its plugins.
+### Use the v3.0 branch for ProxySQL 3.0 builds.
 
-# If PROXYSQL40 is enabled, it automatically enables PROXYSQL31
-ifeq ($(PROXYSQL40),1)
-    PROXYSQL31 := 1
-endif
-
-# If PROXYSQL31 is enabled, it automatically enables FFTO, TSDB and ED25519
-ifeq ($(PROXYSQL31),1)
-    PROXYSQLFFTO := 1
-    PROXYSQLTSDB := 1
-    PROXYSQLED25519 := 1
-endif
-
-# Only increment version at the top-level make to avoid double-incrementing in recursive makes
-GIT_VERSION ?= $(GIT_VERSION_BASE)
+# The source version supplies the patch number and any development suffix.
+# Select the series once, then export the result to recursive builds.
 ifeq ($(MAKELEVEL),0)
-# Normalize GIT_VERSION by stripping leading 'v' for arithmetic
-GIT_VERSION_NORM := $(shell echo "$(GIT_VERSION_BASE)" | sed 's/^v//')
-# If PROXYSQL40 is enabled, increment the major version number by 1
+version_for_series = $(shell printf '%s\n' "$(2)" | sed -E 's/^(v?)[0-9]+\.[0-9]+\.([0-9])/\1$(1).\2/')
 ifeq ($(PROXYSQL40),1)
-	GIT_VERSION := $(shell echo "$(GIT_VERSION_NORM)" | awk -F. '{printf "%d.%s", $$1+1, substr($$0, length($$1)+2)}')
+	GIT_VERSION := $(call version_for_series,4.0,$(patsubst v%,%,$(GIT_VERSION_BASE)))
 else
-# If PROXYSQL31 is enabled, increment the minor version number by 1
-ifeq ($(PROXYSQL31),1)
-	GIT_VERSION := $(shell echo "$(GIT_VERSION_NORM)" | awk -F. '{printf "%s.%d.%s", $$1, $$2+1, substr($$0, length($$1)+length($$2)+3)}')
+	GIT_VERSION := $(call version_for_series,3.1,$(patsubst v%,%,$(GIT_VERSION_BASE)))
 endif
 endif
-endif
+GIT_VERSION ?= $(GIT_VERSION_BASE)
 
 export GIT_VERSION
 
-# Extract CURVER from GIT_VERSION (first 3 numbers, e.g., 3.0.6 from 3.0.6-388-ga94b7d6)
+# Extract CURVER from GIT_VERSION (first 3 numbers, e.g., 3.1.6 from 3.1.6-388-ga94b7d6)
 CURVER := $(shell echo "$(GIT_VERSION)" | sed -nE 's/^v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -1)
 
 # Validate CURVER has 3 numbers separated by dots
@@ -101,6 +61,8 @@ CURVER_CHECK := $(shell echo "$(CURVER)" | grep -cE '^[0-9]+\.[0-9]+\.[0-9]+$$')
 ifeq ($(CURVER_CHECK),0)
     $(error CURVER "$(CURVER)" derived from GIT_VERSION "$(GIT_VERSION)" does not have 3 numbers separated by dots. Expected format: X.Y.Z)
 endif
+
+include include/proxysql_tier.mk
 
 export CURVER
 export DEPS_MODE ?= auto
@@ -200,6 +162,10 @@ endif
 .DEFAULT_GOAL := default
 .PHONY: default
 default: build_src
+
+.PHONY: print-build-version
+print-build-version:
+	@printf '%s\n' "$(GIT_VERSION)"
 
 .PHONY: debug
 debug: build_src_debug

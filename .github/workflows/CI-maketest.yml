@@ -9,7 +9,7 @@ on:
       tier:
         description: Product version to compile
         type: choice
-        options: [v4.0, v3.1, v3.0]
+        options: [v4.0, v3.1]
         default: v4.0
 
 permissions:
@@ -31,7 +31,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       PROXYSQL40: ${{ (inputs.tier == 'v4.0' || inputs.tier == '') && '1' || '' }}
-      PROXYSQL31: ${{ inputs.tier == 'v3.1' && '1' || '' }}
+      PROXYSQL31: '1'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -46,10 +46,9 @@ jobs:
         run: |
           set -euo pipefail
           cd proxysql
-          GIT_VERSION="$(git describe --long --abbrev=7)"
           BUILD_JOBS="$(nproc)"
-          export GIT_VERSION BUILD_JOBS
-          echo "Building ${TARGET} at ${GITHUB_SHA} (${GIT_VERSION})"
+          export BUILD_JOBS
+          echo "Building ${TARGET} at ${GITHUB_SHA}"
           compose_project="maketest-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${TARGET}"
           trap 'docker compose -p "$compose_project" down --volumes --remove-orphans' EXIT
           docker compose -p "$compose_project" run --rm -T \

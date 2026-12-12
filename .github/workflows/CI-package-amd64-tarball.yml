@@ -81,8 +81,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - tier: v3.0
-            flags: ''
           - tier: v3.1
             flags: 'PROXYSQL31=1'
           - tier: v4.0
