@@ -9,7 +9,7 @@ on:
       tier:
         description: Product version to compile
         type: choice
-        options: [v4.0, v3.1, v3.0]
+        options: [v4.0, v3.1]
         default: v4.0
 
 permissions:
@@ -31,7 +31,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       PROXYSQL40: ${{ (inputs.tier == 'v4.0' || inputs.tier == '') && '1' || '' }}
-      PROXYSQL31: ${{ inputs.tier == 'v3.1' && '1' || '0' }}
+      PROXYSQL31: '1'
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

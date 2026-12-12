@@ -22,7 +22,7 @@ class MakeTestScheduleTests(unittest.TestCase):
         self.assertEqual(events['schedule'], [{'cron': '17 2 * * *'}])
         tier = events['workflow_dispatch']['inputs']['tier']
         self.assertEqual(tier['default'], 'v4.0')
-        self.assertEqual(set(tier['options']), {'v4.0', 'v3.1', 'v3.0'})
+        self.assertEqual(set(tier['options']), {'v4.0', 'v3.1'})
 
     def test_builds_are_independent_of_the_pr_producer(self):
         self.assertEqual(set(self.workflow['jobs']), {'builds'})

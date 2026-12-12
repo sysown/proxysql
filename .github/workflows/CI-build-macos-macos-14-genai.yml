@@ -84,7 +84,7 @@ jobs:
       MATRIX: '(macos-arm64-genai)'
       BRANCH: ${{ github.ref_name }}
       RELEASE_ID: ${{ needs.init_release.outputs.release_id }}
-      PROXYSQL31: "0"
+      PROXYSQL31: "1"
       PROXYSQL40: "1"
 
     steps:

@@ -156,12 +156,11 @@ Install the package as usual on the target system.
 For valid target distros see above or inspect the Makefile.
 
 For Ubuntu 26.04, check out the `v3.1` branch to build 3.1.x by default.
-The `v3.0` branch still defaults to 3.0.x.
+For 3.0.x packages, check out the `v3.0` branch.
 
 ```bash
 git checkout v3.1
 make ubuntu26                  # ProxySQL 3.1.x
-PROXYSQL31=0 make ubuntu26     # ProxySQL 3.0.x
 PROXYSQL40=1 make ubuntu26     # ProxySQL 4.0.x
 ```
 
@@ -236,8 +235,8 @@ For CLang builds, inspect the docker build-clang images:
 
 https://github.com/ProxySQL/docker-images/tree/main/build-clang-images
 
-On the `v3.1` branch, plain `make` builds ProxySQL 3.1.x. Use `make PROXYSQL31=0`
-for 3.0.x or `make PROXYSQL40=1` for 4.0.x.
+On the `v3.1` branch, plain `make` builds ProxySQL 3.1.x and `make PROXYSQL40=1`
+builds 4.0.x. To build 3.0.x, check out the `v3.0` branch.
 
 Go to the directory where you cloned the repo (or unpacked the tarball) and run:
 
