@@ -11,6 +11,8 @@
 #ifndef CONNECTION_POOL_DECISION_H
 #define CONNECTION_POOL_DECISION_H
 
+#include <cstdint>
+
 /**
  * @brief Encodes the outcome of a connection-pool evaluation.
  */
@@ -32,6 +34,16 @@ struct ConnectionPoolDecision {
  * @return Number of free connections to evict; 0 if eviction is not needed.
  */
 unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conns_used, unsigned int max_connections);
+
+/**
+ * @brief Number of free connections to keep per server for free_connections_pct.
+ *
+ * Used both by the idle-connection sweep and by connection warming, so the
+ * two agree on one target. The result is rounded up, and a non-zero
+ * percentage keeps at least one connection, so small pools are not trimmed
+ * to zero (#6729). A percentage of 0, or max_connections of 0, keeps none.
+ */
+int64_t calculate_free_connections_target(int free_connections_pct, int64_t max_connections);
 
 /**
  * @brief Decide whether new-connection creation should be throttled.
