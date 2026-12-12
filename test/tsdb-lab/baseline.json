@@ -1,0 +1,13 @@
+{
+  "_comment": "Reference profile: expand.py --raw-window 1h --span 1d --nodes 3 using seed-10min.csv.gz and the current v4 schema, including the cluster timestamp index. bytes_per_row measures payload (metric_name + labels + 16, plus node for the cluster table). file_payload_ratio measures page_count*page_size divided by payload across the three tiers, including indexes. Regenerate with the same profile after an intentional schema or fixture change; keep the drift threshold unchanged.",
+  "tsdb_metrics": {
+    "bytes_per_row": 91.36
+  },
+  "tsdb_metrics_hour": {
+    "bytes_per_row": 91.38
+  },
+  "tsdb_metrics_cluster": {
+    "bytes_per_row": 104.36
+  },
+  "file_payload_ratio": 3.03
+}

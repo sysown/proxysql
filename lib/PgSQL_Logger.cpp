@@ -1633,6 +1633,13 @@ void PgSQL_Logger::insertPgSQLEventsIntoDb(SQLite3DB* db, const std::string& tab
 	};
 
 	char digest_hex_str[20];
+#ifdef PROXYSQL40
+	// Serializes concurrent users of this SQLite3DB instance (e.g., admin main loop's
+	// periodic eventslog flush vs DUMP EVENTSLOG admin command). TSDB writer threads
+	// use a separate SQLite3DB connection to the same file, serialized at the SQLite
+	// file level.
+	db->wrlock();
+#endif /* PROXYSQL40 */
 	db->execute("BEGIN");
 
 	int row_idx = 0;
@@ -1678,6 +1685,9 @@ void PgSQL_Logger::insertPgSQLEventsIntoDb(SQLite3DB* db, const std::string& tab
 	}
 
 	db->execute("COMMIT");
+#ifdef PROXYSQL40
+	db->wrunlock();
+#endif /* PROXYSQL40 */
 }
 
 int PgSQL_Logger::processEvents(SQLite3DB* statsdb, SQLite3DB* statsdb_disk) {

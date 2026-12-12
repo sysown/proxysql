@@ -157,7 +157,11 @@ int main() {
 	MYSQL_RES* res = mysql_store_result(admin);
 	if (res) {
 		int rows = mysql_num_rows(res);
+#ifdef PROXYSQL40
+		ok(rows == 11, "SHOW TSDB VARIABLES returns 11 rows (found %d)", rows);
+#else
 		ok(rows == 5, "SHOW TSDB VARIABLES returns 5 rows (found %d)", rows);
+#endif /* PROXYSQL40 */
 		mysql_free_result(res);
 	} else {
 		ok(0, "SHOW TSDB VARIABLES returned no result set");
@@ -172,7 +176,11 @@ int main() {
 		"SELECT COUNT(*) FROM runtime_global_variables WHERE variable_name LIKE 'tsdb-%'",
 		count
 	);
+#ifdef PROXYSQL40
+	ok(count_ok && count == "11", "Eleven tsdb-* runtime variables are present (found %s)", count.c_str());
+#else
 	ok(count_ok && count == "5", "Five tsdb-* runtime variables are present (found %s)", count.c_str());
+#endif /* PROXYSQL40 */
 
 	// 5. Test SAVE TSDB VARIABLES
 	diag("Running command: SAVE TSDB VARIABLES TO DISK");

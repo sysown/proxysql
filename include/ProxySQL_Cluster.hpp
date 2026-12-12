@@ -11,6 +11,10 @@
 
 #include "prometheus/counter.h"
 #include "prometheus/gauge.h"
+#ifdef PROXYSQL40
+
+#include "ProxySQL_Cluster_Leader.h"
+#endif /* PROXYSQL40 */
 
 #define PROXYSQL_NODE_METRICS_LEN	5
 
@@ -284,6 +288,9 @@ private:
 };
 
 class ProxySQL_Node_Entry {
+#ifdef PROXYSQL40
+	friend class ProxySQL_Cluster_Nodes;
+#endif /* PROXYSQL40 */
 	private:
 	uint64_t hash;
 	char *hostname;
@@ -291,6 +298,13 @@ class ProxySQL_Node_Entry {
 	uint64_t weight;
 	char *comment;
 	char* ip_addr;
+#ifdef PROXYSQL40
+	char *uuid;                              // learned via SELECT GLOBAL_UUID(); NULL until known
+	unsigned long long last_success_at_us;   // monotonic_time() of last successful GLOBAL_CHECKSUM poll; 0 = never
+	uint64_t global_version;                 // number of observed global checksum changes on this peer
+	uint64_t checks_ok;
+	uint64_t checks_err;
+#endif /* PROXYSQL40 */
 	uint64_t generate_hash();
 	bool active;
 	int metrics_idx_prev;
@@ -325,6 +339,14 @@ class ProxySQL_Node_Entry {
 	uint16_t get_port() {
 		return port;
 	}
+#ifdef PROXYSQL40
+	const char * get_uuid() { return uuid; }
+	void set_uuid(const char* u);            // strdup, frees previous
+	unsigned long long get_last_success_at_us() { return last_success_at_us; }
+	uint64_t get_global_version() { return global_version; }
+	uint64_t get_checks_ok() { return checks_ok; }
+	uint64_t get_checks_err() { return checks_err; }
+#endif /* PROXYSQL40 */
 	ProxySQL_Node_Metrics * get_metrics_curr();
 	ProxySQL_Node_Metrics * get_metrics_prev();
 	struct {
@@ -377,6 +399,9 @@ struct p_cluster_nodes_dyn_gauge {
 		proxysql_servers_metrics_response_time_ms,
 		proxysql_servers_metrics_last_check_ms,
 		proxysql_servers_metrics_client_conns_connected,
+#ifdef PROXYSQL40
+		proxysql_servers_alive,
+#endif /* PROXYSQL40 */
 		SIZE_
 	};
 };
@@ -420,19 +445,37 @@ class ProxySQL_Cluster_Nodes {
 		std::map<std::string, prometheus::Gauge*> p_proxysql_servers_metrics_response_time_ms {};
 		std::map<std::string, prometheus::Gauge*> p_proxysql_servers_metrics_last_check_ms {};
 		std::map<std::string, prometheus::Gauge*> p_proxysql_servers_metrics_client_conns_connected {};
+#ifdef PROXYSQL40
+		std::map<std::string, prometheus::Gauge*> p_proxysql_servers_alive {};
+#endif /* PROXYSQL40 */
 	} metrics;
 	public:
 	ProxySQL_Cluster_Nodes();
 	~ProxySQL_Cluster_Nodes();
 	void load_servers_list(SQLite3_result *, bool _lock);
 	bool Update_Node_Metrics(char * _h, uint16_t _p, MYSQL_RES *_r, unsigned long long _response_time);
+#ifdef PROXYSQL40
+	bool Update_Global_Checksum(char * _h, uint16_t _p, MYSQL_RES *_r, unsigned long long response_time_us = 0);
+#else
 	bool Update_Global_Checksum(char * _h, uint16_t _p, MYSQL_RES *_r);
+#endif
 	bool Update_Node_Checksums(char * _h, uint16_t _p, MYSQL_RES *_r);
+#ifdef PROXYSQL40
+	void Update_Node_UUID(char * _hostname, uint16_t _port, const char * _uuid);
+	void Update_Node_Failure(char * _hostname, uint16_t _port);
+#endif /* PROXYSQL40 */
 	void Reset_Global_Checksums(bool lock);
+#ifdef PROXYSQL40
+	void update_prometheus_nodes_metrics(unsigned long long alive_timeout_us = 3000000);
+#else
 	void update_prometheus_nodes_metrics();
+#endif /* PROXYSQL40 */
 	SQLite3_result * dump_table_proxysql_servers();
 	SQLite3_result * stats_proxysql_servers_checksums();
 	SQLite3_result * stats_proxysql_servers_metrics();
+#ifdef PROXYSQL40
+	SQLite3_result * stats_proxysql_servers_status(const std::string& leader_uuid);
+#endif /* PROXYSQL40 */
 	void get_peer_to_sync_mysql_query_rules(char **host, uint16_t *port, char** ip_address);
 	void get_peer_to_sync_runtime_mysql_servers(char **host, uint16_t *port, char **peer_checksum, char** ip_address);
 	void get_peer_to_sync_mysql_servers_v2(char** host, uint16_t* port, char** peer_mysql_servers_v2_checksum, 
@@ -449,6 +492,9 @@ class ProxySQL_Cluster_Nodes {
 	void get_peer_to_sync_pgsql_servers_v2(char** host, uint16_t* port, char** peer_pgsql_servers_v2_checksum,
 		char** peer_runtime_pgsql_servers_checksum, char** ip_address);
 	void get_peer_to_sync_pgsql_users(char **host, uint16_t *port, char** ip_address);
+#ifdef PROXYSQL40
+	std::vector<Cluster_Leader_Candidate> get_leader_candidates(unsigned long long alive_timeout_us);
+#endif /* PROXYSQL40 */
 };
 
 struct p_cluster_counter {
@@ -526,12 +572,19 @@ struct p_cluster_counter {
 		sync_delayed_pgsql_users_version_one,
 		sync_delayed_pgsql_variables_version_one,
 
+#ifdef PROXYSQL40
+		cluster_leader_changes,
+
+#endif /* PROXYSQL40 */
 		SIZE_
 	};
 };
 
 struct p_cluster_gauge {
 	enum metric : uint8_t {
+#ifdef PROXYSQL40
+		cluster_leader_status,
+#endif /* PROXYSQL40 */
 		SIZE_
 	};
 };
@@ -626,6 +679,21 @@ public:
 
 	char* admin_mysql_ifaces;
 	int cluster_check_interval_ms;
+#ifdef PROXYSQL40
+	int cluster_leader_election;          // 0/1, __sync access
+	int cluster_leader_node_timeout_ms;
+	int cluster_leader_grace_ms;
+private:
+	pthread_mutex_t leader_mutex;         // guards leader_state + leader_hostname/leader_port
+	Cluster_Leader_State leader_state;
+	char * leader_hostname;               // NULL = no leader
+	int leader_port;
+	unsigned long long leader_next_check_at; // monotonic us, 0 initially
+public:
+	void leader_election_tick(unsigned long long curtime_us);
+	bool is_leader();
+	void get_leader_info(std::string& hostname, int& port, std::string& uuid);
+#endif /* PROXYSQL40 */
 	int cluster_check_status_frequency;
 	std::atomic<int> cluster_mysql_query_rules_diffs_before_sync;
 	std::atomic<int> cluster_mysql_servers_diffs_before_sync;
@@ -673,9 +741,15 @@ public:
 	bool Update_Node_Metrics(char* _h, uint16_t _p, MYSQL_RES* _r, unsigned long long _response_time) {
 		return nodes.Update_Node_Metrics(_h, _p, _r, _response_time);
 	}
+#ifdef PROXYSQL40
+	bool Update_Global_Checksum(char* _h, uint16_t _p, MYSQL_RES* _r, unsigned long long response_time_us = 0) {
+		return nodes.Update_Global_Checksum(_h, _p, _r, response_time_us);
+	}
+#else
 	bool Update_Global_Checksum(char* _h, uint16_t _p, MYSQL_RES* _r) {
 		return nodes.Update_Global_Checksum(_h, _p, _r);
 	}
+#endif
 	bool Update_Node_Checksums(char* _h, uint16_t _p, MYSQL_RES* _r = NULL) {
 		return nodes.Update_Node_Checksums(_h, _p, _r);
 	}
@@ -691,6 +765,15 @@ public:
 	SQLite3_result* get_stats_proxysql_servers_metrics() {
 		return nodes.stats_proxysql_servers_metrics();
 	}
+#ifdef PROXYSQL40
+	SQLite3_result* get_stats_proxysql_servers_status();
+	void Update_Node_UUID(char* h, uint16_t p, const char* u) {
+		nodes.Update_Node_UUID(h, p, u);
+	}
+	void Update_Node_Failure(char* h, uint16_t p) {
+		nodes.Update_Node_Failure(h, p);
+	}
+#endif /* PROXYSQL40 */
 	void p_update_metrics();
 	void thread_ending(pthread_t);
 	void join_term_thread();

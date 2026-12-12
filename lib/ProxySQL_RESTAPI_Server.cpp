@@ -419,16 +419,52 @@ public:
             string s_to = req.get_arg("to");
             if (!s_to.empty()) to = atol(s_to.c_str());
             string agg = req.get_arg("agg");
+#ifdef PROXYSQL40
+            // A separate control name preserves existing metric labels named node.
+            string node = req.get_arg("cluster_node");
+            string decoded;
+            bool valid_node = true;
+            auto hex = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            for (size_t i = 0; i < node.size(); ++i) {
+                char c = node[i];
+                if (c == '%') {
+                    if (i + 2 >= node.size() || hex(node[i+1]) < 0 || hex(node[i+2]) < 0) { valid_node = false; break; }
+                    c = static_cast<char>(hex(node[i+1]) * 16 + hex(node[i+2]));
+                    i += 2;
+                } else if (c == '+') c = ' ';
+                if (c == '\0') { valid_node = false; break; }
+                decoded += c;
+            }
+            if (!valid_node) {
+                auto response = std::shared_ptr<http_response>(new string_response(json{{"error", "Invalid cluster_node encoding"}}.dump(), http::http_utils::http_bad_request));
+                add_headers(response);
+                return response;
+            }
+            node = std::move(decoded);
+#endif /* PROXYSQL40 */
 
             std::map<string, string> labels;
             auto all_args = req.get_args();
             for (auto const& [key, val] : all_args) {
+#ifdef PROXYSQL40
+                if (key != "metric" && key != "from" && key != "to" && key != "agg" && key != "cluster_node") {
+#else
                 if (key != "metric" && key != "from" && key != "to" && key != "agg") {
+#endif /* PROXYSQL40 */
                     labels[key] = val;
                 }
             }
 
+#ifdef PROXYSQL40
+		SQLite3_result *res = GloProxyStats->query_tsdb_metrics(metric, labels, from, to, agg, node);
+#else
 		SQLite3_result *res = GloProxyStats->query_tsdb_metrics(metric, labels, from, to, agg);
+#endif /* PROXYSQL40 */
             if (!res) {
                 j_resp = json::array();
             } else {
@@ -442,6 +478,13 @@ public:
                         row["labels"] = res->rows[i]->fields[2];
                     }
                     row["value"] = atof(res->rows[i]->fields[3]);
+#ifdef PROXYSQL40
+                    if (res->columns >= 5) {
+                        // Cluster-scoped query: node column identifies which
+                        // node each row came from (relevant for node=*).
+                        row["node"] = res->rows[i]->fields[4];
+                    }
+#endif /* PROXYSQL40 */
                     j_resp.push_back(row);
                 }
                 delete res;
@@ -459,6 +502,41 @@ public:
 		j_resp["disk_size_bytes"] = status.disk_size_bytes;
 		j_resp["oldest_datapoint"] = status.oldest_datapoint;
 		j_resp["newest_datapoint"] = status.newest_datapoint;
+#ifdef PROXYSQL40
+		j_resp["cluster_aggregation_active"] = GloProxyStats->tsdb_agg_active.load();
+		j_resp["cluster_rows_replicated"] = GloProxyStats->tsdb_agg_rows_total.load();
+		j_resp["cluster_last_cycle"] = GloProxyStats->tsdb_agg_last_cycle_ts.load();
+		j_resp["cluster_cap_hit_last_cycle"] = GloProxyStats->tsdb_agg_cap_hit_last_cycle.load();
+	} else if (req_path == "/api/tsdb/nodes") {
+		if (!GloProxyStats || !GloProxyStats->statsdb_disk) {
+			j_resp = json {{"error", "TSDB not initialized"}};
+			auto response = std::shared_ptr<http_response>(new string_response(j_resp.dump(), http::http_utils::http_internal_server_error));
+			add_headers(response);
+			return response;
+		}
+		json nodes_arr = json::array();
+		SQLite3_result *res = GloProxyStats->get_tsdb_cluster_nodes();
+		if (!res) {
+			auto response = std::shared_ptr<http_response>(new string_response(json{{"error", "TSDB node query failed"}}.dump(), http::http_utils::http_internal_server_error));
+			add_headers(response);
+			return response;
+		}
+		time_t now = time(NULL);
+		if (res) {
+			for (std::vector<SQLite3_row *>::iterator it = res->rows.begin(); it != res->rows.end(); ++it) {
+				SQLite3_row *r = *it;
+				json jn;
+				jn["node"] = r->fields[0];
+				long last_ts = atol(r->fields[1]);
+				jn["last_timestamp"] = last_ts;
+				jn["watermark_age_s"] = (long)now - last_ts;
+				jn["datapoints"] = atoll(r->fields[2]);
+				nodes_arr.push_back(jn);
+			}
+			delete res;
+		}
+		j_resp = nodes_arr;
+#endif /* PROXYSQL40 */
         } else {
             return std::shared_ptr<http_response>(new string_response("Not Found", http::http_utils::http_not_found));
         }
@@ -1082,6 +1160,9 @@ ProxySQL_RESTAPI_Server::ProxySQL_RESTAPI_Server(
 	ws->register_resource("/api/tsdb/metrics", tsdb_endpoint.get(), true);
 	ws->register_resource("/api/tsdb/query", tsdb_endpoint.get(), true);
 	ws->register_resource("/api/tsdb/status", tsdb_endpoint.get(), true);
+#ifdef PROXYSQL40
+	ws->register_resource("/api/tsdb/nodes", tsdb_endpoint.get(), true);
+#endif /* PROXYSQL40 */
 
 	/* Serve the dashboard HTML and its Chart.bundle.js asset on the
 	 * same port as the API, so the dashboard's relative fetch() calls
