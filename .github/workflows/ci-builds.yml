@@ -209,40 +209,18 @@ jobs:
           sed -i "/command/i \      - WITHASAN=1" docker-compose.yml
           sed -i "/command/i \      - TEST_WITHASAN=1" docker-compose.yml
         fi
-        # Feature tier. The Makefile cascades the defines itself
-        # (PROXYSQL40=1 => PROXYSQL31/FFTO/TSDB; Makefile:66-79) and bumps
-        # GITVERSION per tier (Makefile:82-92), which is what makes
-        # `proxysql --version` -- and therefore the @proxysql_min_version filter
-        # in run-tests-isolated.bash -- tier-aware. v30 injects nothing: the
-        # bare tree already *is* the Stable tier.
-        #
-        # docker-compose.yml needs no edit for this: the `_build` service's
-        # `environment:` block already passes PROXYSQL40/PROXYSQL31/PROXYSQLFFTO/
-        # PROXYSQLTSDB through to the container (docker-compose.yml:9-25), and
-        # `Makefile:106-111` re-exports them, so a value injected here reaches
-        # make. PROXYSQL40 is additionally forwarded to the plugin sub-makes by
-        # entrypoint.bash's EXTRA (entrypoint.bash:52-53).
-        # Instrument every product tier identically.
-        sed -i "/command/i \      - WITHGCOV=1" docker-compose.yml
+        # Set the same tier for host make and the container. Compose forwards
+        # these variables through the build service's environment list.
+        sed -i "/command/i \\      - WITHGCOV=1" docker-compose.yml
         case "${TIER}" in
           v40)
-            # GenAI / v4.0 chassis tier flag. PROXYSQLGENAI was REMOVED in
-            # #5815 -- the GenAI/MCP/AI/RAG tier is now selected with
-            # PROXYSQL40=1, which the top-level Makefile cascades into
-            # PROXYSQL31 / PROXYSQLFFTO / PROXYSQLTSDB automatically. Injecting
-            # the dead PROXYSQLGENAI flag was a silent no-op, so this build's
-            # core libproxysql compiled as BARE STABLE (GITVERSION 3.0.x, no
-            # tier defines) -- every test group consuming the genai-gcov cache
-            # was exercising a Stable core, with FFTO/TSDB/genai/pass-through
-            # #ifdef'd out. Use PROXYSQL40=1 so the core matches the tier.
-            sed -i "/command/i \      - PROXYSQL40=1" docker-compose.yml
+            export PROXYSQL31=1 PROXYSQL40=1
             ;;
           v31)
-            # v3.1 tier: FFTO + TSDB + ED25519, no plugin chassis.
-            sed -i "/command/i \      - PROXYSQL31=1" docker-compose.yml
+            export PROXYSQL31=1 PROXYSQL40=
             ;;
           v30)
-            echo ">>> v30 (Stable) tier: injecting no tier flag"
+            export PROXYSQL31=0 PROXYSQL40=
             ;;
           *)
             echo "::error::unhandled tier '${TIER}' reached the Build step"
