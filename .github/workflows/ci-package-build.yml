@@ -149,7 +149,11 @@ jobs:
     - name: Build package
       run: |
         #[[ $(git describe --long --abbrev=7) == ${{ needs.clean.outputs.gitdescribe }} ]] || exit 1
-        PROXYSQL31=0 PROXYSQL40= make ${{ matrix.dist }}${{ matrix.type }}
+        tier31=0
+        if [[ "$BRANCH" == v3.1 ]]; then
+          tier31=1
+        fi
+        PROXYSQL31="$tier31" PROXYSQL40= make ${{ matrix.dist }}${{ matrix.type }}
         shopt -s nullglob
         packages=(binaries/*.deb binaries/*.rpm binaries/*.tar.gz)
         if [[ ${#packages[@]} -ne 1 ]]; then

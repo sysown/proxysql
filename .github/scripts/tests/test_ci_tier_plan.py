@@ -22,6 +22,13 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(got['mode'],'asan' if asan else 'normal')
             fetch.assert_called_once_with(42)
 
+    def test_v31_pr_cannot_request_a_v30_build(self):
+        for base,expected in [('v3.0',['v40','v30','v31']),('v3.1',['v40','v31'])]:
+            with self.subTest(base=base):
+                pr={'base':{'ref':base},'labels':[{'name':'ci:v3.0'},{'name':'ci:v3.1'}]}
+                got=resolve_selection(self.context(),True,lambda number:pr)
+                self.assertEqual(got['tiers'],expected)
+
     def test_pr_plans_do_not_require_nightly_codeql_for_any_product_or_mode(self):
         catalogue=json.loads((Path(__file__).resolve().parents[2]/'ci-tier-consumers.json').read_text())
         context=self.context()

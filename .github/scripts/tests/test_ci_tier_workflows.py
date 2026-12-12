@@ -47,6 +47,19 @@ class WorkflowTests(unittest.TestCase):
     result=self.run_build_prefix(body+'echo "builder exited with code 0"',tier=tier)
     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
     self.assertIn('host tier: '+flags+'\n',result.stdout)
+ def test_snapshot_package_follows_release_branch(self):
+  steps=workflow('ci-package-build.yml')['jobs']['build']['steps']
+  script=next(step['run'] for step in steps if step.get('name')=='Build package')
+  script=script.replace('${{ matrix.dist }}','ubuntu24').replace('${{ matrix.type }}','')
+  for branch,flag in [('v3.0','0'),('v3.1','1')]:
+   with self.subTest(branch=branch),tempfile.TemporaryDirectory() as folder:
+    root=Path(folder)
+    (root/'binaries').mkdir()
+    fixture='make() { echo "$PROXYSQL31/$PROXYSQL40"; touch binaries/test.deb; }\n'
+    env=dict(os.environ,BRANCH=branch,GITHUB_ENV=str(root/'env'),PROXYSQL40='1')
+    result=subprocess.run(['bash','-ec',fixture+script],cwd=root,env=env,capture_output=True,text=True)
+    self.assertEqual(result.returncode,0,result.stderr)
+    self.assertEqual(result.stdout.strip(),flag+'/')
  def test_explicit_context_permissions_allow_stale_run_cancellation(self):
   docs={file.name:workflow(file.name) for file in (ROOT/'.github/workflows').glob('*.yml')}
   # Include wrappers (for example ci-ai-g1 -> ci-ai-gcov -> ci-tier-context):

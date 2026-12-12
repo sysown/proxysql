@@ -19,6 +19,9 @@ def resolve_selection(context, trusted, fetch_pr):
     result['pr_number'] = prs[0]['number']
     pr = fetch_pr(result['pr_number'])
     labels = {label['name'] for label in pr['labels']}
+    # A retargeted PR can retain the maintenance label.
+    if pr.get('base',{}).get('ref') == 'v3.1':
+        labels.discard('ci:v3.0')
     result['tiers'] += [tier for tier, label in [('v30', 'ci:v3.0'), ('v31', 'ci:v3.1')] if label in labels]
     result['mode'] = 'asan' if 'ci:asan' in labels else 'normal'
     return result
