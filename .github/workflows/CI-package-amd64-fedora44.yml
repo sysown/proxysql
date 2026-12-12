@@ -112,7 +112,7 @@ jobs:
 
     - name: Build package
       run: |
-        make ${{ env.MAKE_TARGET }}
+        PROXYSQL31=0 PROXYSQL40= make ${{ env.MAKE_TARGET }}
 
     - name: Upload to release
       env:
