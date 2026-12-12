@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 
+#include "json.hpp"
 #include "mysql.h"
 #include "tap.h"
 #include "command_line.h"
@@ -283,7 +284,7 @@ int main(int argc, char** argv) {
 		plan(1);
 		ok(1, "TSDB or leader election not compiled in this build - skipping");
 	} else {
-		plan(0);
+		plan(37);
 		long seed_now = (long)time(NULL);
 
 		// --- Setup under FORCED_RW: tsdb vars + synthetic seed --- (3+3+3)
@@ -404,7 +405,7 @@ int main(int argc, char** argv) {
 
 		// Cluster selection is decoded independently of ordinary metric labels.
 		ok(query_ok(a[0], ("INSERT INTO stats_history.tsdb_metrics_cluster VALUES ('test&% 😀:1'," + std::to_string(seed_now) + ",'api_encoding','{}',12345)").c_str())
-			&& query_ok(a[0], ("INSERT INTO stats_history.tsdb_metrics VALUES (" + std::to_string(seed_now) + ",'api_labels','{\"node\":\"plain\"}',17)").c_str()),
+			&& query_ok(a[0], ("INSERT INTO stats_history.tsdb_metrics VALUES (" + std::to_string(seed_now) + ",'api_labels','{\"node\":\"plain\"}',17), (" + std::to_string(seed_now) + ",'api_labels','{\"node\":\"other\"}',18)").c_str()),
 			"seed API node encoding and label fixtures");
 		auto api_get = [&](const string& query) {
 			const string cmd = "curl -s --max-time 5 'http://127.0.0.1:" + std::to_string(nodes_def[0].restapi_port)
@@ -418,9 +419,14 @@ int main(int argc, char** argv) {
 			}
 			return result;
 		};
-		ok(api_get("metric=api_encoding&cluster_node=test%26%25%20%F0%9F%98%80%3A1").find("12345") != string::npos,
+		auto has_single_value = [&](const string& query, int expected) {
+			const auto rows = nlohmann::json::parse(api_get(query), nullptr, false);
+			return rows.is_array() && rows.size() == 1 && rows[0].contains("value")
+				&& rows[0]["value"] == expected;
+		};
+		ok(has_single_value("metric=api_encoding&cluster_node=test%26%25%20%F0%9F%98%80%3A1", 12345),
 			"cluster selector decodes escaped punctuation and non-BMP Unicode");
-		ok(api_get("metric=api_labels&node=plain").find("17") != string::npos,
+		ok(has_single_value("metric=api_labels&node=plain", 17),
 			"node remains an ordinary local metric label");
 		ok(api_get("metric=api_encoding&cluster_node=%ZZ").find("Invalid cluster_node encoding") != string::npos,
 			"malformed cluster selector is rejected");

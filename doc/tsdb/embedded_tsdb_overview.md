@@ -52,6 +52,9 @@ REST API endpoints are available under `/api/tsdb/` for external integrations.
 ## Cluster aggregation (v4 only)
 
 The elected leader can collect peer samples in `tsdb_metrics_cluster`, keyed by
-`(node, timestamp, metric_name, labels)`. Collection requires both TSDB and election to be enabled; both are disabled by default.
+`(node, timestamp, metric_name, labels)`. Configure cluster credentials and enable
+`tsdb-enabled` and `admin-cluster_leader_election` (both disabled by default).
+Collection also requires `tsdb-cluster_aggregation=1`, the default.
+
 The six v4 configuration variables, recovery behavior and `cluster_node` query
 selector are documented in [the reference manual](embedded_tsdb_reference.md#cluster-history-v4-only).

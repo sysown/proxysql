@@ -2,7 +2,7 @@
 
 Date: 2026-08-11
 Status: approved for planning
-Depends on: cluster leader election (PR #6034, `docs/superpowers/specs/2026-08-11-cluster-leader-election-design.md`). Branch stacked on `feat/cluster-leader-election`; rebase onto `v3.0` after #6034 merges.
+Depends on: cluster leader election (PR #6034, `docs/superpowers/specs/2026-08-11-cluster-leader-election-design.md`).
 
 ## Motivation
 
@@ -45,8 +45,8 @@ leader failover can recover samples still present in source retention.
   The Admin main-loop tick only starts/stops the thread on leadership or
   variable transitions (same `*_timetoget` pattern as the other TSDB loops
   for the transition checks).
-- All code inside the existing `#ifdef PROXYSQLTSDB` region — no new tier
-  surface. (PROXYSQL31 implies PROXYSQLTSDB.)
+- Local TSDB is available in v3.1 and v4.0 (`PROXYSQLTSDB`). Cluster
+  aggregation and leader election require v4.0 (`PROXYSQL40`).
 
 ### 2. Data flow
 
@@ -215,5 +215,6 @@ Aggregation is v4-only (`PROXYSQL40`). Full-key bounded pages advance through
 large timestamp groups. Restart replays the stored boundary timestamp; committed
 rows deduplicate retries. The backfill horizon applies only to initial replication,
 not an existing recovery cursor. Initial backfill is limited by cluster retention.
-Runtime settings use atomic access. Peer version and plugin-set compatibility are
-validated on the replication connection.
+The five cluster aggregation settings and `tsdb-hourly_retention_days` use
+atomic access. The replication connection checks the peer version and plugin
+set for compatibility.

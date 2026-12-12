@@ -215,9 +215,10 @@ systemctl start proxysql
 ## Files
 
 - `expand.py` — Tiling engine, CLI, duration parser, seed reader.
-- `test_expand.py` — 15 tests: duration parsing (2), seed loading (1), raw expansion (5), table detection (1), hourly aggregation (4), cluster expansion (2).
+- `test_expand.py` — 16 tests covering duration parsing (3), seed loading (1), raw expansion (5), table detection (1), hourly aggregation (4), cluster expansion (2).
 - `fixtures/seed-10min.csv.gz` — Real captured metrics (5s samples, 417 series, ~10 minutes).
 - `capture.bash` — Fixture regeneration script.
+- `test_capture.py` — Verifies that capture aborts on an occupied port without contacting the existing listener.
 - `measure.py` — Query harness, storage/query analytics, and the bytes/row + file/payload-ratio baseline drift checks.
 - `baseline.json` — Recorded bytes/row per tier and the whole-file overhead ratio from the local small-profile run; `measure.py`'s drift baseline.
 - `../../.github/workflows/CI-tsdb-sizing.yml` — Nightly build-expand-measure workflow.

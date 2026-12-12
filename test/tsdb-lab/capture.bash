@@ -473,7 +473,7 @@ cat > "${FIXTURE_README}" <<EOF
 Captured by: test/tsdb-lab/capture.bash
 Capture date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)
 ProxySQL version: ${PROXYSQL_VERSION}
-Build tier: PROXYSQL31 debug (src/proxysql)
+Build tier: PROXYSQL40 debug (src/proxysql)
 
 ## Cluster
 

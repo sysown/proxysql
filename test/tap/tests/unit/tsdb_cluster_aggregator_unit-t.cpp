@@ -14,7 +14,7 @@
 #include <memory>
 
 int main() {
-	plan(0);
+	plan(20);
 	test_init_minimal();
 
 	const long now = 1000000000L;
