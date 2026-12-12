@@ -637,6 +637,7 @@ static void test_pool_fairness() {
 	struct Server {
 		Used *ConnectionsUsed;
 		unsigned max_connections = 2;
+		unsigned weight = 1;
 	} first{&used}, second{&used};
 	PoolFairness pool;
 	HostgroupPoolStats stats;
@@ -683,17 +684,25 @@ static void test_pool_fairness() {
 	used.count = 1;
 	now += 3000;
 	ok(!pool.defer(&other, &first, clock), "the grace period expires if the worker cannot run");
-	pool.acquired(&other, &first, clock);
+	pool.acquired(&other, &first);
 	ok(pool.defer(&other, &first, clock), "the next release retries a missed handoff");
 	ok(a.queued(), "another session cannot hide a stalled queue head");
-	// The selected server disappears while the worker is waiting.
 	now += 3000;
-	pool.acquired(&other, &second, clock);
-	ok(pool.defer(&other, &second, clock), "a surviving server can offer the next turn after grace expires");
-	pool.acquired(&other, &first, clock);
+	pool.acquired(&other, &second);
+	Server *candidates[] = {&second, &first};
+	unsigned count = 2;
+	uint64_t weight = 2;
+	pool.filter(other, candidates, count, weight, clock);
+	ok(count == 2 && weight == 2, "an unrelated checkout cannot renew an expired hold on the same slot");
+	// Once the first server disappears, a survivor can offer a turn.
+	count = 1;
+	weight = 1;
+	pool.filter(other, candidates, count, weight, clock);
+	ok(!count && !weight, "a surviving server can offer the next turn after grace expires");
+	pool.acquired(&other, &first);
 	ok(pool.defer(&other, &second, clock) && !pool.defer(&other, &first, clock),
 		"an unrelated checkout during grace keeps the selected slot protected");
-	pool.acquired(&first_request, &second, clock);
+	pool.acquired(&first_request, &second);
 	a.advance();
 	ok(pool.empty(), "service of the stalled head releases preference");
 	pool.observe_miss(a, successor, stats, now, detection, 0, 1, 3, -1);
@@ -721,6 +730,24 @@ static void test_pool_fairness() {
 	ok(!pool.defer(&fresh_request, &first, clock), "cancelling the head passes preference to the next worker");
 	a.cancel();
 	ok(pool.empty(), "drained queue stops deferring checkouts");
+
+	// Unlike a disconnect, service of the head consumes the released slot.
+	int fds[2];
+	if (pipe(fds)) BAIL_OUT("wake pipe failed");
+	PoolFairness::Waiter served, waiting;
+	served.start(first_request, stats, now);
+	waiting.start(other, stats, now);
+	peers();
+	pool.observe_miss(served, first_request, stats, now + 500000, now, 0, 1, 1, fds[1]);
+	pool.observe_miss(waiting, other, stats, now + 500000, now, 0, 1, 1, fds[1]);
+	pool.notify();
+	ok(served.wake_pending() && !waiting.wake_pending(), "only the head receives the release");
+	pool.acquired(&first_request, &first);
+	ok(!served.queued() && waiting.queued() && !waiting.wake_pending(),
+		"a successful checkout does not forward the consumed wakeup");
+	waiting.cancel();
+	close(fds[0]);
+	close(fds[1]);
 }
 
 template<class Worker, class Session, class Stream, bool spare, class Pool>
@@ -734,13 +761,16 @@ static void test_cross_worker_wait(Pool *pool, const char *name) {
 	auto join_queue = [hg, pool](Worker& worker, int& peer) {
 		if (!worker.init()) BAIL_OUT("worker init failed");
 		worker.curtime = 1000000;
-		auto *s = new_waiter<Worker, Session, Stream>(worker, peer, hid);
+		auto *s = new_waiter<Worker, Session, Stream>(worker, peer, hid, worker.curtime + 1500000);
+		worker.leave_waiter(s);
+		// Match the first miss in the session handler. The only retry
+		// before the deadline must see checkouts since admission.
 		s->hostgroup_pool_wait.observe(&hg->pool_stats, worker.curtime, false, hid);
+		worker.enter_waiter(s, hid);
 		s->scheduler_managed = true;
-		pool->get_MyConn_from_pool(hid, s, false, nullptr, 0, -1);
 		hg->pool_stats.record_acquisition();
 		hg->pool_stats.record_acquisition();
-		worker.curtime += 500000;
+		worker.curtime += 1000000;
 		pool->get_MyConn_from_pool(hid, s, false, nullptr, 0, -1);
 		s->scheduler_managed = false;
 		return s;
@@ -780,17 +810,11 @@ static void test_cross_worker_wait(Pool *pool, const char *name) {
 		close(pb);
 	});
 	pollfd wake{ready.get_future().get(), POLLIN, 0};
-	a.close_scheduled_session(0);
-	ok(!hg->pool_fairness.empty(), "%s: disconnect leaves the other worker registered", name);
-	close(pa);
-	// Make one slot available and use the real manager for both attempts.
+	// Make a slot available before the first worker disconnects.
 	pool->wrlock();
 	int rc = pool->create_new_server_in_hg(hid, {"handoff", 1234, "unit"}, {1, 1, 0});
 	pool->wrunlock();
 	if (rc) BAIL_OUT("server init failed");
-	auto *peer = new_waiter<Worker, Session, Stream>(a, pa, hid);
-	peer->scheduler_managed = true;
-	auto checkout = [pool, peer] { return pool->get_MyConn_from_pool(hid, peer, false, nullptr, 0, -1); };
 	// Return capacity while the other worker is parked. The first
 	// competing checkout must not send a second wakeup.
 	auto *held = pool->get_MyConn_from_pool(hid, nullptr, false, nullptr, 0, -1);
@@ -798,16 +822,28 @@ static void test_cross_worker_wait(Pool *pool, const char *name) {
 	held->largest_query_length = UINT_MAX;
 	held->send_quit = false;
 	pool->push_MyConn_to_pool(held);
-	ok(poll(&wake, 1, 0) == 1 && (wake.revents & POLLIN), "%s: release wakes the parked worker", name);
+	pollfd head_wake{a.pipefd[0], POLLIN, 0};
+	ok(poll(&head_wake, 1, 0) == 1 && poll(&wake, 1, 0) == 0,
+		"%s: release wakes only the first worker", name);
+	a.close_scheduled_session(0);
+	close(pa);
+	ok(!hg->pool_fairness.empty() && poll(&wake, 1, 0) == 1 && (wake.revents & POLLIN),
+		"%s: disconnect forwards an outstanding wake to the parked worker", name);
+	auto *peer = new_waiter<Worker, Session, Stream>(a, pa, hid);
+	peer->scheduler_managed = true;
+	auto checkout = [pool, peer] { return pool->get_MyConn_from_pool(hid, peer, false, nullptr, 0, -1); };
 	if (spare) {
 		pool->wrlock();
 		rc = pool->create_new_server_in_hg(hid, {"spare", 1235, "unit"}, {1, 2, 0});
 		pool->wrunlock();
 		if (rc) BAIL_OUT("second server init failed");
+		a.variables.min_num_servers_lantency_awareness = 2;
+		hg->mysrvs->idx(0)->current_latency_us = 100;
+		hg->mysrvs->idx(1)->current_latency_us = 300;
 	}
 	auto *conn = checkout();
 	if (spare)
-		ok(conn && conn->parent->port == 1235, "%s: a peer uses another eligible server during handoff", name);
+		ok(conn && conn->parent->port == 1235, "%s: a peer can use a slower eligible server while the faster one is held", name);
 	else
 		ok(!conn, "%s: another worker yields the last slot", name);
 	discard(conn);
@@ -1012,7 +1048,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(195);
+	plan(198);
 #else
 	plan(27);
 #endif

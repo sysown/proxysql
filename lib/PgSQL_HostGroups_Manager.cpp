@@ -2526,7 +2526,11 @@ PgSQL_SrvC *PgSQL_HGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, 
 */
 
 		uint64_t New_sum=sum;
-
+#ifdef PROXYSQL31
+		// Exclude a held slot before applying the optional latency preference.
+		if (respect_priority)
+			pool_fairness.filter(sess->waiter_node.request, mysrvcCandidates, num_candidates, New_sum, monotonic_time);
+#endif
 		if (New_sum==0) {
 			proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning PgSQL_SrvC NULL because no backend ONLINE or with weight\n");
 			if (l>32) {
@@ -2592,15 +2596,6 @@ PgSQL_SrvC *PgSQL_HGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, 
 		}
 
 
-#ifdef PROXYSQL31
-		if (respect_priority) {
-			pool_fairness.filter(sess->waiter_node.request, mysrvcCandidates, num_candidates, New_sum, monotonic_time);
-			if (!New_sum) {
-				if (l > 32) free(mysrvcCandidates);
-				return nullptr;
-			}
-		}
-#endif
 		uint64_t k;
 		//if (New_sum > 32768) {
 		//	k=rand()%New_sum;
@@ -2946,7 +2941,7 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 #ifdef PROXYSQL31
 	if (mysrvc)
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
-	if (conn) fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc, monotonic_time);
+	if (conn) fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc);
 	else if (mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
 		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
 #else

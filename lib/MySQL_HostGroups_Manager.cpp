@@ -3047,7 +3047,7 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 #ifdef PROXYSQL31
 	if (mysrvc)
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type, mode);
-	if (conn) fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc, monotonic_time);
+	if (conn) fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc);
 	else if (mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
 		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
 #else

@@ -4122,7 +4122,7 @@ void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
 		else mypolls.fds[idx].events = waiter_client_poll_events();
 	}
 	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
-	waiter_lists.push_back(sess->waiter_node);
+	waiter_lists.push_back(sess->waiter_node, &sess->hostgroup_pool_wait);
 }
 
 void MySQL_Thread::leave_waiter(MySQL_Session *sess, bool restore_client) {

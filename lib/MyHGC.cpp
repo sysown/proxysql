@@ -395,7 +395,11 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 */
 
 		uint64_t New_sum=sum;
-
+#ifdef PROXYSQL31
+		// Exclude a held slot before applying the optional latency preference.
+		if (respect_priority)
+			pool_fairness.filter(sess->waiter_node.request, mysrvcCandidates, num_candidates, New_sum, monotonic_time);
+#endif
 		if (New_sum==0) {
 			proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning MySrvC NULL because no backend ONLINE or with weight\n");
 #ifdef TEST_AURORA
@@ -457,14 +461,6 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 			}
 		}
 
-#ifdef PROXYSQL31
-		if (respect_priority) {
-			pool_fairness.filter(sess->waiter_node.request, mysrvcCandidates, num_candidates, New_sum, monotonic_time);
-			if (!New_sum) {
-				return nullptr;
-			}
-		}
-#endif
 #ifdef PROXYSQL40
 		if (use_aws_locality) {
 			uint64_t total_weight = 0;

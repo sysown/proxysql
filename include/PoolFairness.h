@@ -50,12 +50,25 @@ public:
 
 		bool wake_pending() const { return notified.load(); }
 
-		void cancel() {
+		// Record peer progress from the first wait, even if the retry
+		// delay leaves only one retry before the connect deadline.
+		void start(const Request& candidate, const HostgroupPoolStats& stats, uint64_t now) {
+			request = &candidate;
+			since = now;
+			checkpoint = stats.acquisitions();
+		}
+
+		void cancel() { unlink(false); }
+
+	private:
+		void unlink(bool served) {
 			if (!queue) return;
 			if (prev) prev->next = next;
 			else {
 				queue->head = next;
 				queue->prefer_until = 0;
+				// A withdrawing head leaves its wakeup for the next worker.
+				if (!served && wake_pending()) queue->notify();
 			}
 			if (next) next->prev = prev;
 			else queue->tail = prev;
@@ -63,6 +76,7 @@ public:
 			notified.store(false);
 		}
 
+	public:
 		// The oldest local request left. Do not let an unrelated checkout
 		// by this worker hide repeated overtaking of the same head.
 		void advance() {
@@ -81,11 +95,8 @@ public:
 			return;
 		}
 		if (!started || (deadline && now >= deadline)) return;
-		if (w.request != &request) {
-			w.request = &request;
-			w.since = now;
-			w.checkpoint = stats.acquisitions();
-		}
+		// A successor outside the rescued backlog must show a fresh stall.
+		if (w.request != &request) w.start(request, stats, now);
 		if (request.admission > w.drain_through) {
 			// Limit the stall interval by the time left to serve the local
 			// backlog. A long but steadily advancing queue stays local.
@@ -102,7 +113,7 @@ public:
 		}
 
 		// Order the affected workers by their oldest request, so that a
-		// worker with a deeper queue can catch up. Ordering remains by wait time.
+		// worker with a deeper queue can catch up.
 		w.since = started;
 		w.queue = this;
 		w.wake_fd = wake_fd;
@@ -114,6 +125,7 @@ public:
 		else {
 			head = &w;
 			prefer_until = 0;
+			if (w.next && w.next->wake_pending()) notify();
 		}
 		if (w.next) w.next->prev = &w;
 		else tail = &w;
@@ -128,15 +140,12 @@ public:
 		while (::write(head->wake_fd, &wake, 1) < 0 && errno == EINTR) {}
 	}
 
-	template<class Server, class Clock>
-	void acquired(const Request *request, const Server *server, Clock now) {
+	template<class Server>
+	void acquired(const Request *request, const Server *server) {
 		if (!head) return;
-		if (head->request == request) head->cancel();
-		// If the selected server disappears, a peer can only make progress
-		// elsewhere. After grace, that checkout must rearm priority too.
-		else if (prefer_until && (preferred_server == reinterpret_cast<uintptr_t>(server) ||
-			now() >= prefer_until))
-			prefer_until = 0;
+		if (head->request == request) head->unlink(true);
+		// A checkout elsewhere cannot renew grace on an unchanged slot.
+		else if (preferred_server == reinterpret_cast<uintptr_t>(server)) prefer_until = 0;
 	}
 
 	bool empty() const { return !head; }
@@ -147,6 +156,7 @@ public:
 	bool defer(const Request *request, Server *server, Clock now) {
 		if (!head || head->request == request ||
 			server->ConnectionsUsed->conns_length() + 1 < server->max_connections) return false;
+		if (prefer_until && preferred_server != reinterpret_cast<uintptr_t>(server)) return false;
 		const auto t = now();
 		if (!prefer_until) {
 			preferred_server = reinterpret_cast<uintptr_t>(server);
@@ -154,7 +164,7 @@ public:
 			// Capacity can also appear without a connection return.
 			notify();
 		}
-		return preferred_server == reinterpret_cast<uintptr_t>(server) && t < prefer_until;
+		return t < prefer_until;
 	}
 
 	// Apply priority after routing filters, before the weighted draw. Only
@@ -162,6 +172,14 @@ public:
 	template<class Server, class Clock>
 	void filter(const Request& request, Server **servers, unsigned& count, uint64_t& weight, Clock now) {
 		if (!head || head->request == &request) return;
+		// An expired hold remains spent while its server is still eligible.
+		// If that server disappeared, a survivor may offer the next turn.
+		if (prefer_until && now() >= prefer_until) {
+			for (unsigned i = 0; i < count; ++i) {
+				if (servers[i]->weight && reinterpret_cast<uintptr_t>(servers[i]) == preferred_server) return;
+			}
+			prefer_until = 0;
+		}
 		for (unsigned i = 0; i < count; ++i) {
 			auto *server = servers[i];
 			if (!server->weight || !defer(&request, server, now)) continue;

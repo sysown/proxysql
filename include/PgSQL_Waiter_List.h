@@ -120,7 +120,11 @@ public:
 	}
 #endif
 
-	void push_back(PgSQL_Waiter_Node& n) {
+	void push_back(PgSQL_Waiter_Node& n
+#ifdef PROXYSQL31
+		, const HostgroupPoolWait *wait = nullptr
+#endif
+	) {
 		List& L = by_hid[n.hid];
 		assert(n.owner == nullptr && n.prev == nullptr && n.next == nullptr && L.head != &n);
 		n.owner = this;
@@ -136,7 +140,11 @@ public:
 #ifdef PROXYSQL31
 		n.request.admission = ++L.admissions;
 		if (n.eligible) {
-			if (!L.first_eligible) L.first_eligible = &n;
+			if (!L.first_eligible) {
+				L.first_eligible = &n;
+				if (const auto *stats = wait ? wait->active_stats(n.hid) : nullptr)
+					L.worker.start(n.request, *stats, wait->started_us());
+			}
 			++L.eligible_count;
 		}
 #endif
