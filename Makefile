@@ -6,7 +6,7 @@
 ### when not available (for example, in a source archive), specify GIT_VERSION_BASE:
 ###
 ### ```
-### make GIT_VERSION_BASE="v3.0.14"
+### make GIT_VERSION_BASE="v3.1.14"
 ### ```
 
 GIT_VERSION_BASE := $(shell git describe --long --abbrev=7 2>/dev/null || git describe --long --abbrev=7 --always)
@@ -39,12 +39,11 @@ lint-tests:
 ### and select the release series independently of the source tag.
 ###
 ### 1. ProxySQL v3.0.x (Stable Tier)
-###    - The default build.
+###    - Select with `PROXYSQL31=0`.
 ###    - Includes bug fixes and core enhancements.
-###    - No extra flags required.
 ###
 ### 2. ProxySQL v3.1.x (Innovative Tier)
-###    - Enabled by setting `PROXYSQL31=1`.
+###    - The default build on the v3.1 branch.
 ###    - Includes v3.0 features plus:
 ###      * FFTO (Fast Forward Traffic Observer)
 ###      * TSDB (Time Series Database subsystem)
@@ -59,6 +58,8 @@ lint-tests:
 ###      * GenAI plugin (built alongside core)
 ###
 ### HIERARCHY: `PROXYSQL40=1` implies `PROXYSQL31=1` implies `PROXYSQLFFTO=1` + `PROXYSQLTSDB=1` + `PROXYSQLED25519=1`.
+
+PROXYSQL31 ?= 1
 
 # If PROXYSQL40 is enabled, it automatically enables PROXYSQL31
 ifeq ($(PROXYSQL40),1)
