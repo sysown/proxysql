@@ -4017,6 +4017,7 @@ bool MySQL_Session::handler_again___status_CHANGING_CHARSET(int *_rc) {
 }
 
 bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, const char *var_name, const char *var_value, bool no_quote, bool set_transaction) {
+	const bool optimizer_switch = var_name == mysql_tracked_variables[SQL_OPTIMIZER_SWITCH].set_variable_name;
 	bool ret = false;
 	assert(mybe->server_myds->myconn);
 	MySQL_Data_Stream *myds=mybe->server_myds;
@@ -4098,6 +4099,10 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 		query=NULL;
 	}
 	if (rc==0) {
+		if (optimizer_switch) {
+			mysql_variables.server_set_value(this, SQL_OPTIMIZER_SWITCH,
+				mysql_variables.client_get_value(this, SQL_OPTIMIZER_SWITCH));
+		}
 		myds->revents|=POLLOUT;	// we also set again POLLOUT to send a query immediately!
 		myds->DSS = STATE_MARIADB_GENERIC;
 		st=previous_status.top();
@@ -4143,7 +4148,7 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 				return ret;
 			} else {
 				proxy_warning("Error while setting %s to \"%s\" on %s:%d hg %d :  %d, %s\n", var_name, var_value, myconn->parent->address, myconn->parent->port, current_hostgroup, myerr, mysql_error(myconn->mysql));
-				if (
+				if (!optimizer_switch && (
 					(myerr == 1064) // You have an error in your SQL syntax
 					||
 					(myerr == 1193) // variable is not found
@@ -4155,7 +4160,7 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 					(myerr == 1651) // Query cache is disabled
 					||
 					(is_perm_track_err(myerr, var_name)) // Special permitted tracking errors (~= '1193')
-				) {
+				)) {
 					int idx = SQL_NAME_LAST_HIGH_WM;
 					for (int i=0; i<SQL_NAME_LAST_HIGH_WM; i++) {
 						if (strcasecmp(mysql_tracked_variables[i].set_variable_name, var_name) == 0) {
