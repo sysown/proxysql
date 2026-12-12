@@ -23,38 +23,11 @@
 #include <vector>
 #include "libpq-fe.h"
 #include "command_line.h"
+#include "pgsql_utils.h"
 #include "tap.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType { ADMIN, BACKEND };
-
-static PGConnPtr createNewConnection(ConnType t, const std::string& extra = "") {
-	const char* host = (t == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (t == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* user = (t == BACKEND) ? cl.pgsql_username : cl.admin_username;
-	const char* pass = (t == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port
-	   << " user=" << user << " password=" << pass
-	   << " sslmode=disable";
-	if (!extra.empty()) {
-		ss << " " << extra;
-	}
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		fprintf(stderr, "Connection to %s:%d failed: %s\n",
-			host, port, PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
 
 static long readMonitorCounter(PGConnPtr& admin, const char* var) {
 	std::stringstream q;
@@ -82,23 +55,12 @@ static long readGlobalVar(PGConnPtr& admin, const char* var, long fallback) {
 	return v;
 }
 
-static bool execSql(PGConnPtr& admin, const std::string& sql) {
-	PGresult* res = PQexec(admin.get(), sql.c_str());
-	bool ok = PQresultStatus(res) == PGRES_COMMAND_OK;
-	if (!ok) {
-		fprintf(stderr, "SQL failed: %s | %s\n",
-			sql.c_str(), PQerrorMessage(admin.get()));
-	}
-	PQclear(res);
-	return ok;
-}
-
 int main(int argc, char** argv) {
 	plan(10);
 
 	if (cl.getEnv()) return exit_status();
 
-	auto admin = createNewConnection(ADMIN);
+	auto admin = pg_create_connection(cl, ADMIN);
 	ok(admin != nullptr, "ADMIN connection created");
 
 	if (admin == nullptr) {
@@ -131,10 +93,10 @@ int main(int argc, char** argv) {
 	//    "invalid port number: \"0\"".
 	// -----------------------------------------------------------------
 	if (native_supported) {
-		bool native_on = execSql(admin, "SET pgsql-use_native_backend_protocol='true'") &&
-			execSql(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		bool native_on = pg_exec_expect(admin.get(), "SET pgsql-use_native_backend_protocol='true'", PGRES_COMMAND_OK) &&
+			pg_exec_expect(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK);
 		ok(native_on, "Native backend protocol enabled for the Unix-socket query");
-		auto backend = createNewConnection(BACKEND);
+		auto backend = pg_create_connection(cl, BACKEND);
 		ok(backend != nullptr, "Native-enabled client connection via Unix-socket backend succeeds");
 
 		if (backend != nullptr) {
@@ -158,10 +120,10 @@ int main(int argc, char** argv) {
 		skip(3, "native backend protocol is unavailable in v3.0");
 	}
 	bool native_off = !native_supported ||
-		(execSql(admin, "SET pgsql-use_native_backend_protocol='false'") &&
-		 execSql(admin, "LOAD PGSQL VARIABLES TO RUNTIME"));
+		(pg_exec_expect(admin.get(), "SET pgsql-use_native_backend_protocol='false'", PGRES_COMMAND_OK) &&
+		 pg_exec_expect(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK));
 	ok(native_off, "Native backend protocol restored after the Unix-socket query");
-	auto libpq_backend = createNewConnection(BACKEND);
+	auto libpq_backend = pg_create_connection(cl, BACKEND);
 	ok(libpq_backend != nullptr, "Libpq-mode client connection via Unix-socket backend succeeds");
 	if (libpq_backend != nullptr) {
 		PGresult* res = PQexec(libpq_backend.get(), "SELECT 1 AS one");

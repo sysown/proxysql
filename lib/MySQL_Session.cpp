@@ -3567,6 +3567,12 @@ bool MySQL_Session::handler_again___verify_ldap_user_variable() {
 	return false;
 }
 
+static bool enforce_autocommit_on_reads(int locked_on_hostgroup) {
+	// Locked sessions copy the backend's autocommit status after each successful
+	// query to respect forwarded SET statements (#3549).
+	return locked_on_hostgroup >= 0 || mysql_thread___enforce_autocommit_on_reads;
+}
+
 bool MySQL_Session::handler_again___verify_backend_autocommit() {
 	if (sending_set_autocommit) {
 		// if sending_set_autocommit==true, the next query proxysql is going
@@ -3591,7 +3597,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session %p , client: %d , backend: %d\n", this, client_myds->myconn->options.autocommit, mybe->server_myds->myconn->options.autocommit);
 	if (autocommit != mybe->server_myds->myconn->IsAutoCommit()) {
 		// see case #485
-		if (mysql_thread___enforce_autocommit_on_reads == false && autocommit == false) {
+		if (!enforce_autocommit_on_reads(locked_on_hostgroup) && autocommit == false) {
 			// enforce_autocommit_on_reads is disabled
 			// we need to check if it is a SELECT not FOR UPDATE
 			if (CurrentQuery.can_run_with_backend_autocommit()==false) {
@@ -3607,7 +3613,7 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 		}
 	} else {
 		if (autocommit == false) { // also IsAutoCommit==false
-			if (mysql_thread___enforce_autocommit_on_reads == false) {
+			if (!enforce_autocommit_on_reads(locked_on_hostgroup)) {
 				if (
 					mybe->server_myds->myconn->IsActiveTransaction() == false
 					&&
@@ -3629,16 +3635,6 @@ bool MySQL_Session::handler_again___verify_backend_autocommit() {
 						}
 					}
 				}
-			} else { // mysql_thread___enforce_autocommit_on_reads == true
-				// this code seems wrong. Removed
-/*
-				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
-					if (status == PROCESSING_QUERY) {
-						previous_status.push(PROCESSING_QUERY);
-						NEXT_IMMEDIATE_NEW(CHANGING_AUTOCOMMIT);
-					}
-				}
-*/
 			}
 		}
 	}
@@ -4022,6 +4018,7 @@ bool MySQL_Session::handler_again___status_CHANGING_CHARSET(int *_rc) {
 }
 
 bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, const char *var_name, const char *var_value, bool no_quote, bool set_transaction) {
+	const bool optimizer_switch = var_name == mysql_tracked_variables[SQL_OPTIMIZER_SWITCH].set_variable_name;
 	bool ret = false;
 	assert(mybe->server_myds->myconn);
 	MySQL_Data_Stream *myds=mybe->server_myds;
@@ -4103,6 +4100,10 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 		query=NULL;
 	}
 	if (rc==0) {
+		if (optimizer_switch) {
+			mysql_variables.server_set_value(this, SQL_OPTIMIZER_SWITCH,
+				mysql_variables.client_get_value(this, SQL_OPTIMIZER_SWITCH));
+		}
 		myds->revents|=POLLOUT;	// we also set again POLLOUT to send a query immediately!
 		myds->DSS = STATE_MARIADB_GENERIC;
 		st=previous_status.top();
@@ -4148,7 +4149,7 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 				return ret;
 			} else {
 				proxy_warning("Error while setting %s to \"%s\" on %s:%d hg %d :  %d, %s\n", var_name, var_value, myconn->parent->address, myconn->parent->port, current_hostgroup, myerr, mysql_error(myconn->mysql));
-				if (
+				if (!optimizer_switch && (
 					(myerr == 1064) // You have an error in your SQL syntax
 					||
 					(myerr == 1193) // variable is not found
@@ -4160,7 +4161,7 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 					(myerr == 1651) // Query cache is disabled
 					||
 					(is_perm_track_err(myerr, var_name)) // Special permitted tracking errors (~= '1193')
-				) {
+				)) {
 					int idx = SQL_NAME_LAST_HIGH_WM;
 					for (int i=0; i<SQL_NAME_LAST_HIGH_WM; i++) {
 						if (strcasecmp(mysql_tracked_variables[i].set_variable_name, var_name) == 0) {
@@ -4760,7 +4761,10 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 						 || pt_errno == ER_HOST_NOT_PRIVILEGED);          /* 1130 */
 					if (credential_failure) {
 						GloMyPTAuthCache->record_failure(pt_user, pt_ip,
-							mysql_thread___passthrough_auth_failure_map_cap);
+							mysql_thread___passthrough_auth_failure_map_cap,
+							{ mysql_thread___passthrough_auth_max_failures_per_user,
+							  mysql_thread___passthrough_auth_max_failures_per_ip,
+							  static_cast<uint32_t>(mysql_thread___passthrough_auth_failure_window_s) });
 						GloMyPTAuthCache->bump_probes_failed_credentials();
 						passthrough_connect_fail_reason =
 							"backend rejected probe (credentials)";
@@ -5010,7 +5014,7 @@ bool MySQL_Session::handler_again___status_CHANGING_AUTOCOMMIT(int *_rc) {
 	}
 	bool ac = autocommit;
 	if (autocommit == false && !committing_tracked_set) { // also IsAutoCommit==false
-		if (mysql_thread___enforce_autocommit_on_reads == false) {
+		if (!enforce_autocommit_on_reads(locked_on_hostgroup)) {
 			if (mybe->server_myds->myconn->IsAutoCommit() == false) {
 				if (mybe->server_myds->myconn->IsActiveTransaction() == false) {
 					if (CurrentQuery.can_run_with_backend_autocommit()==true) {

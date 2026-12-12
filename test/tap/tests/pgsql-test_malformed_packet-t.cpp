@@ -45,6 +45,7 @@
 #include "tap.h"
 #include "command_line.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 constexpr size_t BUFFER_SIZE = 4096;
 constexpr int TIMEOUT_SEC = 5;
@@ -65,11 +66,6 @@ bool recv_exact(int sock, void* buf, size_t len);
         close(sock); \
         return; \
     } while (0)
-
-typedef enum {
-    BACKEND = 0,
-    ADMIN
-} Connection_type_t;
 
 /**
  * @brief Create a raw TCP socket connection to the specified host and port
@@ -221,19 +217,10 @@ void test_gss_encrypt_request(const std::string& test_name, const std::string& h
 /**
  * @brief Verify ProxySQL is still operational after malformed packet test
  */
-bool verify_proxysql_alive(const CommandLine& cl, Connection_type_t conn_type) {
-    std::stringstream ss;
-    if (conn_type == BACKEND) {
-        ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-        ss << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-    } else {
+bool verify_proxysql_alive(const CommandLine& cl, ConnType conn_type) {
+    PGconn* conn = pg_connect((conn_type == BACKEND ? pg_client_opts(cl)
         // Admin interface - use MySQL admin credentials on PostgreSQL admin port
-        ss << "host=" << cl.admin_host << " port=" << cl.pgsql_admin_port;
-        ss << " user=" << cl.admin_username << " password=" << cl.admin_password;
-    }
-    ss << " sslmode=disable";
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
+        : pg_opts(cl.admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password)).sslmode("disable")).release();
     if (PQstatus(conn) != CONNECTION_OK) {
         PQfinish(conn);
         return false;
@@ -608,12 +595,7 @@ void test_malformed_packet_phase2(const std::string& test_name,
                                    bool accept_ready_for_query = false) {
 
     // Use libpq to establish authenticated connection, then extract socket
-    std::stringstream conninfo;
-    conninfo << "host=" << host << " port=" << port
-             << " user=" << username << " password=" << password
-             << " sslmode=disable";
-
-    PGconn* conn = PQconnectdb(conninfo.str().c_str());
+    PGconn* conn = pg_connect(pg_opts(host, port, username, password).sslmode("disable")).release();
     if (PQstatus(conn) != CONNECTION_OK) {
         diag("libpq connection failed: %s", PQerrorMessage(conn));
         PQfinish(conn);
@@ -1000,12 +982,7 @@ bool final_crash_check(const CommandLine& cl) {
     diag(">>> Final crash verification - checking if ProxySQL survived all malformed packets <<<");
 
     // Try to connect to BACKEND
-    std::stringstream ss_backend;
-    ss_backend << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-    ss_backend << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-    ss_backend << " sslmode=disable";
-
-    PGconn* conn = PQconnectdb(ss_backend.str().c_str());
+    PGconn* conn = pg_connect(pg_client_opts(cl).sslmode("disable")).release();
     if (PQstatus(conn) != CONNECTION_OK) {
         diag("CRASH DETECTED: Cannot connect to BACKEND: %s", PQerrorMessage(conn));
         PQfinish(conn);
@@ -1023,12 +1000,7 @@ bool final_crash_check(const CommandLine& cl) {
     }
 
     // Try to connect to ADMIN
-    std::stringstream ss_admin;
-    ss_admin << "host=" << cl.admin_host << " port=" << cl.pgsql_admin_port;
-    ss_admin << " user=" << cl.admin_username << " password=" << cl.admin_password;
-    ss_admin << " sslmode=disable";
-
-    conn = PQconnectdb(ss_admin.str().c_str());
+    conn = pg_connect(pg_opts(cl.admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password).sslmode("disable")).release();
     if (PQstatus(conn) != CONNECTION_OK) {
         diag("CRASH DETECTED: Cannot connect to ADMIN: %s", PQerrorMessage(conn));
         PQfinish(conn);

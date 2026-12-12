@@ -4,50 +4,18 @@
 #include <string>
 
 #include "command_line.h"
+#include "pgsql_utils.h"
 #include "libpq-fe.h"
 #include "tap.h"
 
 CommandLine cl;
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-	ADMIN,
-	BACKEND
-};
-
 static PGConnPtr create_new_connection(ConnType conn_type) {
-	const char* host = conn_type == BACKEND ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = conn_type == BACKEND ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = conn_type == BACKEND ? cl.pgsql_username : cl.admin_username;
-	const char* password = conn_type == BACKEND ? cl.pgsql_password : cl.admin_password;
-	if (port <= 0) {
-		port = conn_type == BACKEND ? 6133 : 6132;
+	pg_conn_opts_t opts = (conn_type == BACKEND ? pg_client_opts(cl) : pg_admin_opts(cl)).sslmode("disable");
+	if (opts.port <= 0) {
+		opts.port = conn_type == BACKEND ? 6133 : 6132;
 	}
-
-	std::stringstream options;
-	options << "host=" << host << " port=" << port << " user=" << username << " password=" << password
-		<< " sslmode=disable";
-	PGconn* conn = PQconnectdb(options.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection failed: %s", PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
-static bool run_admin_checked(PGconn* admin, const char* sql) {
-	PGresult* result = PQexec(admin, sql);
-	const bool success = result != nullptr &&
-		(PQresultStatus(result) == PGRES_COMMAND_OK || PQresultStatus(result) == PGRES_TUPLES_OK);
-	if (!success) {
-		diag("Admin command failed [%s]: %s", sql, PQerrorMessage(admin));
-	}
-	if (result != nullptr) {
-		PQclear(result);
-	}
-	return success;
+	return pg_connect_checked(opts, conn_type == BACKEND ? "proxy" : "admin");
 }
 
 static bool get_single_value(PGconn* conn, const char* sql, std::string& value) {
@@ -72,9 +40,9 @@ static bool run_rewrite_case(PGconn* admin, PGconn* proxy, const char* insert_ru
 	const char* query, const char* expected, const char* label) {
 	std::string value;
 	const bool setup_ok =
-		run_admin_checked(admin, "DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN 61190 AND 61194") &&
-		run_admin_checked(admin, insert_rule) &&
-		run_admin_checked(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN 61190 AND 61194") &&
+		pg_exec_ok(admin, insert_rule) &&
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	const bool query_ok = setup_ok && get_single_value(proxy, query, value);
 	ok(query_ok && value == expected, "%s: %s (expected '%s', got '%s')", engine_label.c_str(), label, expected,
 		query_ok ? value.c_str() : "<query failed>");
@@ -84,9 +52,9 @@ static bool run_rewrite_case(PGconn* admin, PGconn* proxy, const char* insert_ru
 static void run_negated_error_case(PGconn* admin, PGconn* proxy, const char* insert_rule) {
 	std::string value;
 	const bool setup_ok =
-		run_admin_checked(admin, "DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN 61190 AND 61194") &&
-		run_admin_checked(admin, insert_rule) &&
-		run_admin_checked(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin, "DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN 61190 AND 61194") &&
+		pg_exec_ok(admin, insert_rule) &&
+		pg_exec_ok(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 	const bool matching_ok = setup_ok && get_single_value(proxy, "SELECT 8", value);
 	ok(matching_ok && value == "8",
 		"%s: negated rule permits its matching statement (expected '8', got '%s')",
@@ -110,8 +78,8 @@ static constexpr int kCasesPerEngine = 8;
 static void run_engine_cases(PGconn* admin, PGconn* proxy, int engine) {
 	engine_label = (engine == 3 ? "engine 3 (PCRE2)" : "engine 1 (PCRE)");
 	const std::string set_engine = "SET pgsql-query_processor_regex=" + std::to_string(engine);
-	if (!run_admin_checked(admin, set_engine.c_str()) ||
-		!run_admin_checked(admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
+	if (!pg_exec_ok(admin, set_engine.c_str()) ||
+		!pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
 		for (int i = 0; i < kCasesPerEngine; ++i) {
 			ok(0, "%s: could not configure pgsql-query_processor_regex", engine_label.c_str());
 		}
@@ -182,11 +150,11 @@ int main(int, char**) {
 	}
 
 	bool teardown_ok = true;
-	teardown_ok &= run_admin_checked(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN 61190 AND 61194");
-	teardown_ok &= run_admin_checked(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+	teardown_ok &= pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id BETWEEN 61190 AND 61194");
+	teardown_ok &= pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 	if (!original_regex.empty()) {
-		teardown_ok &= run_admin_checked(admin.get(), ("SET pgsql-query_processor_regex=" + original_regex).c_str());
-		teardown_ok &= run_admin_checked(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+		teardown_ok &= pg_exec_ok(admin.get(), ("SET pgsql-query_processor_regex=" + original_regex).c_str());
+		teardown_ok &= pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	}
 	if (!teardown_ok) {
 		diag("Failed to restore PostgreSQL query-rule test state");

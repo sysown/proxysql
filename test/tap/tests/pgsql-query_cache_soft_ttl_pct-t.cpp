@@ -18,6 +18,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 #define NUM_QUERIES	3
 #define NUM_THREADS 8
@@ -42,34 +43,8 @@ private:
     std::chrono::time_point<std::chrono::high_resolution_clock> lastTime;
 };
 
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGconn* createNewConnection(ConnType conn_type, bool with_ssl) {
-    std::stringstream ss;
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        diag("Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return nullptr;
-    }
-    return conn;
-}
-
 void runDummyQuery(double* timer_result) {
-    std::unique_ptr<PGconn, decltype(&PQfinish)> pg_conn(createNewConnection(BACKEND, false), &PQfinish);
+    PGConnPtr pg_conn = pg_create_connection(cl, BACKEND, "", false);
     if (!pg_conn) {
         *timer_result = -1.0;
         return;
@@ -124,7 +99,7 @@ std::map<std::string, int> getDigestStatsDummyQuery(PGconn* proxy_admin) {
 }
 
 void executeTests(bool with_ssl) {
-    std::unique_ptr<PGconn, decltype(&PQfinish)> pg_admin_conn(createNewConnection(ADMIN, with_ssl), &PQfinish);
+    PGConnPtr pg_admin_conn = pg_create_connection(cl, ADMIN, "", with_ssl);
     if (!pg_admin_conn) return;
 
     std::vector<std::string> admin_queries = {
@@ -148,7 +123,7 @@ void executeTests(bool with_ssl) {
 
     auto stats_before = getDigestStatsDummyQuery(pg_admin_conn.get());
 
-    std::unique_ptr<PGconn, decltype(&PQfinish)> pg_conn(createNewConnection(BACKEND, with_ssl), &PQfinish);
+    PGConnPtr pg_conn = pg_create_connection(cl, BACKEND, "", with_ssl);
     if (!pg_conn) return;
 
     diag("Running: %s", DUMMY_QUERY);

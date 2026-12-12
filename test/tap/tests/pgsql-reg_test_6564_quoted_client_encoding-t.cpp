@@ -29,18 +29,13 @@
 #include "mysql.h"
 #include "command_line.h"
 #include "tap.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
-using PGConn = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-using PGResult = std::unique_ptr<PGresult, decltype(&PQclear)>;
-
-static PGConn connect_to(const char* host, int port, const char* user, const char* pass, const std::string& extra,
+static PGConnPtr connect_to(const char* host, int port, const char* user, const char* pass, const std::string& extra,
 	std::string* error = nullptr) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass
-	   << " sslmode=disable connect_timeout=10 " << extra;
-	PGConn conn(PQconnectdb(ss.str().c_str()), &PQfinish);
+	PGConnPtr conn = pg_connect(pg_opts(host, port, user, pass).sslmode("disable").connect_timeout(10).extra(extra));
 	if (PQstatus(conn.get()) != CONNECTION_OK) {
 		if (error) *error = PQerrorMessage(conn.get());
 		diag("Connection to %s:%d with '%s' failed: %s", host, port, extra.c_str(), PQerrorMessage(conn.get()));
@@ -49,11 +44,11 @@ static PGConn connect_to(const char* host, int port, const char* user, const cha
 	return conn;
 }
 
-static PGConn connect_proxy(const std::string& extra) {
+static PGConnPtr connect_proxy(const std::string& extra) {
 	return connect_to(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, extra);
 }
 
-static PGConn connect_backend(const std::string& extra, std::string* error = nullptr) {
+static PGConnPtr connect_backend(const std::string& extra, std::string* error = nullptr) {
 	return connect_to(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
 		cl.pgsql_server_password, "dbname=postgres " + extra, error);
 }
@@ -61,9 +56,9 @@ static PGConn connect_backend(const std::string& extra, std::string* error = nul
 // Every encoding the backend knows, so the list follows its PostgreSQL version.
 static std::vector<std::string> backend_encodings() {
 	std::vector<std::string> names;
-	PGConn conn = connect_backend("");
+	PGConnPtr conn = connect_backend("");
 	if (!conn) return names;
-	PGResult res(PQexec(conn.get(), "SELECT pg_encoding_to_char(i) FROM generate_series(0, 255) AS i "
+	PGResultPtr res(PQexec(conn.get(), "SELECT pg_encoding_to_char(i) FROM generate_series(0, 255) AS i "
 		"WHERE pg_encoding_to_char(i) <> '' ORDER BY i"), &PQclear);
 	if (PQresultStatus(res.get()) == PGRES_TUPLES_OK) {
 		for (int i = 0; i < PQntuples(res.get()); i++) names.emplace_back(PQgetvalue(res.get(), i, 0));
@@ -71,22 +66,11 @@ static std::vector<std::string> backend_encodings() {
 	return names;
 }
 
-static bool exec_ok(PGconn* conn, const char* sql) {
-	if (!conn) return false;
-	PGResult res(PQexec(conn, sql), &PQclear);
-	const ExecStatusType st = PQresultStatus(res.get());
-	if (st != PGRES_COMMAND_OK && st != PGRES_TUPLES_OK) {
-		diag("'%s' failed: %s", sql, PQerrorMessage(conn));
-		return false;
-	}
-	return true;
-}
-
 // Parse/Bind/Execute/Sync instead of a simple Query.
 static bool exec_params_ok(PGconn* conn) {
 	if (!conn) return false;
 	const char* values[1] = { "x" };
-	PGResult res(PQexecParams(conn, "SELECT $1::text", 1, nullptr, values, nullptr, nullptr, 0), &PQclear);
+	PGResultPtr res(PQexecParams(conn, "SELECT $1::text", 1, nullptr, values, nullptr, nullptr, 0), &PQclear);
 	if (PQresultStatus(res.get()) != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
 		diag("Extended query failed: %s", PQerrorMessage(conn));
 		return false;
@@ -97,7 +81,7 @@ static bool exec_params_ok(PGconn* conn) {
 // Answered by the backend, after ProxySQL brought the connection in line.
 static std::string shown_encoding(PGconn* conn) {
 	if (!conn) return "";
-	PGResult res(PQexec(conn, "SHOW client_encoding"), &PQclear);
+	PGResultPtr res(PQexec(conn, "SHOW client_encoding"), &PQclear);
 	if (PQresultStatus(res.get()) != PGRES_TUPLES_OK || PQntuples(res.get()) != 1) {
 		diag("SHOW client_encoding failed: %s", PQerrorMessage(conn));
 		return "";
@@ -112,8 +96,8 @@ static std::string reported_encoding(PGconn* conn) {
 }
 
 static void leave_pooled_connection(const char* encoding) {
-	PGConn conn = connect_proxy(std::string("client_encoding=") + encoding);
-	exec_ok(conn.get(), "SELECT 1");
+	PGConnPtr conn = connect_proxy(std::string("client_encoding=") + encoding);
+	pg_exec_ok(conn.get(), "SELECT 1");
 }
 
 static MYSQL* admin = nullptr;
@@ -142,7 +126,7 @@ static std::string admin_value(const std::string& sql) {
 static bool query_on_pooled_connection(PGconn* conn, bool extended = false) {
 	const char* opened_sql = "SELECT COALESCE(SUM(ConnOK), 0) FROM stats_pgsql_connection_pool";
 	const long long before = atoll(admin_value(opened_sql).c_str());
-	const bool query_ok = extended ? exec_params_ok(conn) : exec_ok(conn, "SELECT 1");
+	const bool query_ok = extended ? exec_params_ok(conn) : pg_exec_ok(conn, "SELECT 1");
 	const long long opened = atoll(admin_value(opened_sql).c_str()) - before;
 	if (opened != 0) {
 		diag("The query opened %lld new backend connection(s) instead of reusing a pooled one", opened);
@@ -152,7 +136,7 @@ static bool query_on_pooled_connection(PGconn* conn, bool extended = false) {
 
 static void check_login_quoted() {
 	leave_pooled_connection("LATIN1");
-	PGConn conn = connect_proxy("client_encoding='\\'utf-8\\''");
+	PGConnPtr conn = connect_proxy("client_encoding='\\'utf-8\\''");
 	ok(query_on_pooled_connection(conn.get()),
 		"Login with client_encoding='utf-8': a query on a pooled connection succeeds");
 	const std::string shown = shown_encoding(conn.get());
@@ -165,7 +149,7 @@ static void check_login_quoted() {
 
 static void check_login_quoted_extended() {
 	leave_pooled_connection("LATIN1");
-	PGConn conn = connect_proxy("client_encoding='\\'utf8\\''");
+	PGConnPtr conn = connect_proxy("client_encoding='\\'utf8\\''");
 	ok(query_on_pooled_connection(conn.get(), true),
 		"Login with client_encoding='utf8': an extended query on a pooled connection succeeds");
 }
@@ -173,7 +157,7 @@ static void check_login_quoted_extended() {
 // Only exactly "UNICODE" is kept as written; a quoted 'unicode' is stored as UTF8.
 static void check_options_quoted() {
 	leave_pooled_connection("LATIN1");
-	PGConn conn = connect_proxy("options='-c client_encoding=\\'unicode\\''");
+	PGConnPtr conn = connect_proxy("options='-c client_encoding=\\'unicode\\''");
 	ok(query_on_pooled_connection(conn.get()),
 		"options -c client_encoding='unicode': a query on a pooled connection succeeds");
 	const std::string reported = reported_encoding(conn.get());
@@ -183,20 +167,20 @@ static void check_options_quoted() {
 
 static void check_set_alias() {
 	leave_pooled_connection("LATIN1");
-	PGConn conn = connect_proxy("client_encoding=LATIN1");
-	const bool set_ok = exec_ok(conn.get(), "SET client_encoding = 'utf-8'");
+	PGConnPtr conn = connect_proxy("client_encoding=LATIN1");
+	const bool set_ok = pg_exec_ok(conn.get(), "SET client_encoding = 'utf-8'");
 	const std::string reported = reported_encoding(conn.get());
 	ok(set_ok && reported == "UTF8", "SET client_encoding = 'utf-8': reported to the client as UTF8 (got '%s')",
 		reported.c_str());
-	ok(exec_ok(conn.get(), "SELECT 1"), "SET client_encoding = 'utf-8': the next query succeeds");
+	ok(pg_exec_ok(conn.get(), "SELECT 1"), "SET client_encoding = 'utf-8': the next query succeeds");
 }
 
 // DEFAULT goes back to the login value, so it must be stored in a form that can be sent.
 static void check_default_after_quoted_login() {
 	leave_pooled_connection("LATIN1");
-	PGConn conn = connect_proxy("client_encoding='\\'utf_8\\''");
-	const bool moved = exec_ok(conn.get(), "SET client_encoding = 'LATIN1'") && exec_ok(conn.get(), "SELECT 1")
-		&& exec_ok(conn.get(), "SET client_encoding TO DEFAULT");
+	PGConnPtr conn = connect_proxy("client_encoding='\\'utf_8\\''");
+	const bool moved = pg_exec_ok(conn.get(), "SET client_encoding = 'LATIN1'") && pg_exec_ok(conn.get(), "SELECT 1")
+		&& pg_exec_ok(conn.get(), "SET client_encoding TO DEFAULT");
 	ok(moved && query_on_pooled_connection(conn.get()),
 		"Login with client_encoding='utf_8', SET LATIN1, SET TO DEFAULT: the next query succeeds");
 	const std::string shown = shown_encoding(conn.get());
@@ -206,8 +190,8 @@ static void check_default_after_quoted_login() {
 
 static void check_unicode_kept() {
 	leave_pooled_connection("LATIN1");
-	PGConn conn = connect_proxy("client_encoding=LATIN1");
-	const bool set_ok = exec_ok(conn.get(), "SET client_encoding = 'UNICODE'");
+	PGConnPtr conn = connect_proxy("client_encoding=LATIN1");
+	const bool set_ok = pg_exec_ok(conn.get(), "SET client_encoding = 'UNICODE'");
 	const std::string reported = reported_encoding(conn.get());
 	ok(set_ok && reported == "UNICODE", "SET client_encoding = 'UNICODE': reported as UNICODE (got '%s')",
 		reported.c_str());
@@ -228,7 +212,7 @@ static void check_every_encoding(const std::vector<std::string>& names) {
 
 		std::string expected, error;
 		{
-			PGConn direct = connect_backend(login, &error);
+			PGConnPtr direct = connect_backend(login, &error);
 			expected = reported_encoding(direct.get());
 		}
 		// Only an encoding PostgreSQL cannot convert to the database's is skipped. Any other failure
@@ -243,7 +227,7 @@ static void check_every_encoding(const std::vector<std::string>& names) {
 		}
 
 		leave_pooled_connection(name == "LATIN1" ? "UTF8" : "LATIN1");
-		PGConn conn = connect_proxy(login);
+		PGConnPtr conn = connect_proxy(login);
 		const bool query_ok = query_on_pooled_connection(conn.get());
 		const std::string reported = reported_encoding(conn.get());
 		ok(query_ok && reported == expected,
@@ -270,7 +254,7 @@ static void check_quoted_default_variable() {
 
 	leave_pooled_connection("UTF8");
 	{
-		PGConn conn = connect_proxy("");
+		PGConnPtr conn = connect_proxy("");
 		ok(query_on_pooled_connection(conn.get()),
 			"pgsql-default_client_encoding='latin1': a query on a pooled connection from a client that sends no encoding succeeds");
 		const std::string reported = reported_encoding(conn.get());

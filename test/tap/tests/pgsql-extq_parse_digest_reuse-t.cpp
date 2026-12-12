@@ -19,38 +19,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType { ADMIN, BACKEND };
-
-PGConnPtr createNewConnection(ConnType conn_type) {
-	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-	const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << username << " password=" << password << " sslmode=disable";
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
-static bool admin_exec(PGconn* admin, const std::string& q) {
-	PGresult* res = PQexec(admin, q.c_str());
-	const bool good = PQresultStatus(res) == PGRES_COMMAND_OK || PQresultStatus(res) == PGRES_TUPLES_OK;
-	if (!good) diag("Admin query '%s' failed: %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(res);
-	return good;
-}
 
 static long long admin_value(PGconn* admin, const std::string& q) {
 	PGresult* res = PQexec(admin, q.c_str());
@@ -132,15 +103,15 @@ int main(int argc, char** argv) {
 
 	plan(7);
 
-	PGConnPtr admin = createNewConnection(ADMIN);
+	PGConnPtr admin = pg_create_connection(cl, ADMIN);
 	if (!admin) {
 		BAIL_OUT("Failed to connect to the admin interface");
 		return exit_status();
 	}
 	// Runtime only: the harness reloads variables from disk before the next test.
-	if (!admin_exec(admin.get(), "SET pgsql-query_digests='true'") ||
-		!admin_exec(admin.get(), "SET pgsql-commands_stats='true'") ||
-		!admin_exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
+	if (!pg_exec_ok(admin.get(), "SET pgsql-query_digests='true'") ||
+		!pg_exec_ok(admin.get(), "SET pgsql-commands_stats='true'") ||
+		!pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
 		BAIL_OUT("Failed to enable digests and command stats");
 		return exit_status();
 	}
@@ -151,8 +122,8 @@ int main(int argc, char** argv) {
 	const std::string query = "SELECT $1::int AS " + marker + " ORDER BY " + marker;
 	diag("Probe query: %s", query.c_str());
 
-	PGConnPtr conn1 = createNewConnection(BACKEND);
-	PGConnPtr conn2 = createNewConnection(BACKEND);
+	PGConnPtr conn1 = pg_create_connection(cl, BACKEND);
+	PGConnPtr conn2 = pg_create_connection(cl, BACKEND);
 	if (!conn1 || !conn2) {
 		BAIL_OUT("Failed to connect to ProxySQL");
 		return exit_status();
@@ -179,15 +150,15 @@ int main(int argc, char** argv) {
 
 	// A rule added after the text is cached must still match its digest on the next Parse.
 	const int rule_id = 9731;
-	admin_exec(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(rule_id));
-	admin_exec(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, error_msg, apply) VALUES (" +
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(rule_id));
+	pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, error_msg, apply) VALUES (" +
 		std::to_string(rule_id) + ",1,'" + marker + "','digest reuse probe blocked',1)");
-	admin_exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 	const std::string err = run_probe(conn2.get(), query);
 	ok(err.find("digest reuse probe blocked") != std::string::npos,
 		"A match_digest rule blocks the cached text: '%s'", err.c_str());
-	admin_exec(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(rule_id));
-	admin_exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(rule_id));
+	pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 
 	return exit_status();
 }

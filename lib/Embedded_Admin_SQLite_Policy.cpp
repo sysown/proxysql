@@ -24,6 +24,7 @@ const std::unordered_set<std::string> refresh_tables = {
  "stats_mysql_gtid_executed",
  "stats_mysql_hostgroup_connection_pool",
  "stats_mysql_passthrough_auth_cache",
+ "stats_mysql_passthrough_auth_lockouts",
  "stats_mysql_passthrough_auth_metrics",
  "stats_mysql_prepared_statements_info",
  "stats_mysql_processlist",
@@ -175,7 +176,9 @@ struct AdminSQLitePolicy::Guard final : OperationGuard {
                 case SQLITE_DELETE: g.policy.command_ = Command::delete_; break;
             }
         }
-        if (action == SQLITE_READ && name && schema && strcasecmp(schema, "main") == 0) {
+        // Admin reads the statistics database through its trusted attachment.
+        if (action == SQLITE_READ && name && schema &&
+            (strcasecmp(schema, "main") == 0 || strcasecmp(schema, "stats") == 0)) {
             try {
                 std::string relation(name);
                 for (char& ch : relation)

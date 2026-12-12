@@ -13,6 +13,30 @@ static unsigned long long array_mysrvc_cands = 0;
 
 extern MySQL_Threads_Handler *GloMTH;
 
+static void mysql_apply_aurora_replica_minimum(
+	MySrvC** candidates, unsigned int& count, uint64_t& weight, uint64_t& used, unsigned int minimum
+) {
+	if (minimum == 0 || count < minimum) return;
+
+	unsigned int replicas = 0;
+	for (unsigned int i = 0; i < count; ++i) {
+		const MySrvC* server = candidates[i];
+		replicas += server->weight > 0 && !server->is_aws_aurora_writer();
+	}
+	if (replicas < minimum) return;
+
+	for (unsigned int i = 0; i < count; ) {
+		MySrvC* server = candidates[i];
+		if (server->is_aws_aurora_writer()) {
+			weight -= server->weight;
+			used -= server->ConnectionsUsed->conns_length();
+			candidates[i] = candidates[--count];
+		} else {
+			++i;
+		}
+	}
+}
+
 #ifdef PROXYSQL31
 namespace {
 
@@ -111,6 +135,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 	uint64_t TotalUsedConn=0;
 	unsigned int l=mysrvs->cnt();
 	static time_t last_hg_log = 0;
+	const uint64_t lag_now_ms = max_lag_ms >= 0 && !gtid_trxid ? monotonic_time() / 1000 : 0;
 	unsigned long long session_track_backoff_until;
 #ifdef TEST_AURORA
 	unsigned long long a1 = array_mysrvc_total/10000;
@@ -173,7 +198,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 								}
 							} else {
 								if (max_lag_ms >= 0) {
-									if ((unsigned int)max_lag_ms >= mysrvc->aws_aurora_current_lag_us / 1000) {
+									if (mysrvc->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 										sum+=mysrvc->weight;
 										TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 										mysrvcCandidates[num_candidates]=mysrvc;
@@ -248,7 +273,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 										}
 									} else {
 										if (max_lag_ms >= 0) {
-											if ((unsigned int)max_lag_ms >= mysrvc->aws_aurora_current_lag_us/1000) {
+											if (mysrvc->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 												sum+=mysrvc->weight;
 												TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 												mysrvcCandidates[num_candidates]=mysrvc;
@@ -268,31 +293,9 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 				}
 			}
 		}
-		if (max_lag_ms > 0) { // we are using AWS Aurora, as this logic is implemented only here
-			unsigned int min_num_replicas = sess->thread->variables.aurora_max_lag_ms_only_read_from_replicas;
-			if (min_num_replicas) {
-				if (num_candidates >= min_num_replicas) { // there are at least N replicas
-					// we try to remove the writer
-					unsigned int total_aws_aurora_current_lag_us=0;
-					for (j=0; j<num_candidates; j++) {
-						mysrvc = mysrvcCandidates[j];
-						total_aws_aurora_current_lag_us += mysrvc->aws_aurora_current_lag_us;
-					}
-					if (total_aws_aurora_current_lag_us) { // we are just double checking that we don't have all servers with aws_aurora_current_lag_us==0
-						for (j=0; j<num_candidates; j++) {
-							mysrvc = mysrvcCandidates[j];
-							if (mysrvc->aws_aurora_current_lag_us==0) {
-								sum-=mysrvc->weight;
-								TotalUsedConn-=mysrvc->ConnectionsUsed->conns_length();
-								if (j < num_candidates-1) {
-									mysrvcCandidates[j]=mysrvcCandidates[num_candidates-1];
-								}
-								num_candidates--;
-							}
-						}
-					}
-				}
-			}
+		if (max_lag_ms > 0) {
+			mysql_apply_aurora_replica_minimum(mysrvcCandidates, num_candidates, sum, TotalUsedConn,
+				sess->thread->variables.aurora_max_lag_ms_only_read_from_replicas);
 		}
 #ifdef PROXYSQL31
 		mysql_apply_backup_weight_threshold(this, mysrvcCandidates, num_candidates, sum, TotalUsedConn, used_backup);
@@ -340,7 +343,7 @@ MySrvC *MyHGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_
 								}
 							} else {
 								if (max_lag_ms >= 0) {
-									if ((unsigned int)max_lag_ms >= mysrvc->aws_aurora_current_lag_us/1000) {
+									if (mysrvc->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 										sum+=mysrvc->weight;
 										TotalUsedConn+=mysrvc->ConnectionsUsed->conns_length();
 										mysrvcCandidates[num_candidates]=mysrvc;
