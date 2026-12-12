@@ -3030,20 +3030,25 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 	for (int i=0; i<10; i++)
 #endif // TEST_AURORA
 	mysrvc = myhgc->get_random_MySrvC(gtid_uuid, gtid_trxid, max_lag_ms, sess);
-	if (mysrvc) { // a MySrvC exists. If not, we return NULL = no targets
-		// Attempt to get a random MySQL_Connection from the server's free connection pool
-		conn=mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type
 #ifdef PROXYSQL31
-            , mode
+	auto& fairness = myhgc->pool_fairness;
+	auto eligible = [&] {
+		return sess && sess->scheduler_managed && !sess->mirror &&
+			vanilla_pool_checkout(ff, gtid_uuid, max_lag_ms) &&
+			requested_type == MySQLBackendAuthType::PASSWORD;
+	};
+	if (mysrvc && (fairness.empty() || !eligible() || !fairness.defer(sess, mysrvc, monotonic_time)))
+		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type, mode);
+	if (conn) fairness.acquired(sess, mysrvc, monotonic_time);
+	else if (mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
+		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
+#else
+	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type);
 #endif
-        );
-
-		// If a connection is obtained, mark it as used and update connection pool statistics
-		if (conn) {
-			mysrvc->ConnectionsUsed->add(conn);
-			status.myconnpoll_get_ok++;
-			mysrvc->update_max_connections_used();
-		}
+	if (conn) {
+		mysrvc->ConnectionsUsed->add(conn);
+		status.myconnpoll_get_ok++;
+		mysrvc->update_max_connections_used();
 	}
 
 	// Release the write lock after accessing the connection pool

@@ -21,6 +21,7 @@ class MetricsCollector;
 #include "GTID_Server_Data.h"
 #ifdef PROXYSQL31
 #include "HostgroupPoolStats.h"
+#include "PoolFairness.h"
 #include "Hostgroup_Strings.h"
 #endif
 #ifdef PROXYSQL40
@@ -96,6 +97,7 @@ class BaseHGC {	// MySQL Host Group Container
 	unsigned int hid;
 #ifdef PROXYSQL31
 	HostgroupPoolStats pool_stats;
+	PoolFairness pool_fairness;
 #endif
 	std::atomic<uint32_t> num_online_servers;
 #ifdef PROXYSQL31
@@ -206,6 +208,14 @@ class Base_HostGroups_Manager {
 	SQLite3_result * execute_query_under_lock(const char *query, char **error);
 #ifdef PROXYSQL31
 	HostgroupPoolStats * get_hostgroup_pool_stats(unsigned int hid);
+
+	// Only the owner unlinks a worker, including on local cache hits,
+	// timeouts and disconnects. Other workers inspect the queue under lock.
+	void cancel_pool_wait(PoolFairness::Waiter& waiter) {
+		wrlock();
+		waiter.cancel();
+		wrunlock();
+	}
 	SQLite3_result * SQL3_Hostgroup_Connection_Pool(bool reset);
 #endif
 

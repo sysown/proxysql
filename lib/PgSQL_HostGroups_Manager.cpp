@@ -2921,13 +2921,24 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 	for (int i=0; i<10; i++)
 #endif // TEST_AURORA
 	mysrvc = myhgc->get_random_MySrvC(gtid_uuid, gtid_trxid, max_lag_ms, sess);
-	if (mysrvc) { // a PgSQL_SrvC exists. If not, we return NULL = no targets
-		conn=mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
-		if (conn) {
-			mysrvc->ConnectionsUsed->add(conn);
-			status.pgconnpoll_get_ok++;
-			mysrvc->update_max_connections_used();
-		}
+#ifdef PROXYSQL31
+	auto& fairness = myhgc->pool_fairness;
+	auto eligible = [&] {
+		return sess && sess->scheduler_managed && !sess->mirror &&
+			vanilla_pool_checkout(ff, gtid_uuid, max_lag_ms);
+	};
+	if (mysrvc && (fairness.empty() || !eligible() || !fairness.defer(sess, mysrvc, monotonic_time)))
+		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
+	if (conn) fairness.acquired(sess, mysrvc, monotonic_time);
+	else if (mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
+		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
+#else
+	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
+#endif
+	if (conn) {
+		mysrvc->ConnectionsUsed->add(conn);
+		status.pgconnpoll_get_ok++;
+		mysrvc->update_max_connections_used();
 	}
 	wrunlock();
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning MySQL Connection %p, server %s:%d\n", conn, (conn ? conn->parent->address : "") , (conn ? conn->parent->port : 0 ));
