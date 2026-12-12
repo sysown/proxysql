@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""Check that 3.0 packages explicitly disable the newer build tiers."""
+"""Keep maintenance package jobs off the v3.1 release line."""
 
 from pathlib import Path
 import unittest
@@ -11,17 +10,29 @@ WORKFLOWS = Path(__file__).resolve().parents[3] / ".github" / "workflows"
 
 
 class PackageTierTests(unittest.TestCase):
-    def test_linux_package_profiles(self):
-        for path in sorted(WORKFLOWS.glob("CI-package-*-*.yml")):
-            with self.subTest(workflow=path.name):
-                job = yaml.safe_load(path.read_text())["jobs"]["build"]
-                if "-tarball" in path.stem:
-                    profiles = job["strategy"]["matrix"]["include"]
-                    flags = next(profile["flags"] for profile in profiles if profile["tier"] == "v3.0")
-                    self.assertEqual(flags.split(), ["PROXYSQL31=0", "PROXYSQL40="])
-                elif "-genai" not in path.stem and "-v31" not in path.stem:
-                    step = next(step for step in job["steps"] if step.get("name") == "Build package")
-                    self.assertIn("PROXYSQL31=0 PROXYSQL40= make ", step["run"])
+    def test_release_profiles(self):
+        for pattern in ("CI-package-*-*.yml", "CI-build-macos-*.yml"):
+            for path in sorted(WORKFLOWS.glob(pattern)):
+                with self.subTest(workflow=path.name):
+                    jobs = yaml.safe_load(path.read_text())["jobs"]
+                    build = jobs["build"]
+                    if "-tarball" in path.stem:
+                        profiles = build["strategy"]["matrix"]["include"]
+                        self.assertCountEqual(
+                            [(p["tier"], p["flags"]) for p in profiles],
+                            [("v3.1", "PROXYSQL31=1"), ("v4.0", "PROXYSQL40=1")],
+                        )
+                    elif "-genai" not in path.stem and "-v31" not in path.stem:
+                        self.assertEqual(jobs["init_release"].get("if"), "github.ref == 'refs/heads/v3.0'")
+                        self.assertEqual(build["needs"], "init_release")
+                    else:
+                        self.assertNotIn("if", jobs["init_release"])
+                        if "macos" in path.stem:
+                            self.assertEqual(build["env"]["PROXYSQL31"], "1")
+                        else:
+                            step = next(s for s in build["steps"] if s.get("name") == "Build package")
+                            flag = "PROXYSQL40=1" if "-genai" in path.stem else "PROXYSQL31=1"
+                            self.assertIn(flag + " make ", step["run"])
 
 
 if __name__ == "__main__":
