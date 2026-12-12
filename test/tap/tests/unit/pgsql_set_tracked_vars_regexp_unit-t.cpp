@@ -10,6 +10,10 @@
  *
  * The pattern is built from the real name list and matched through Session_Regex, the
  * same class and options PgSQL_Thread uses.
+ *
+ * Also pgsql_classify_reset_form(), which tells the reset forms (RESET, SET .. TO DEFAULT, ...)
+ * an extended frame forwards and resyncs afterwards, and pgsql_is_pool_cleanup(), the statements a
+ * simple multi-statement query may hold after such a reset.
  */
 
 #include "tap.h"
@@ -66,6 +70,80 @@ static const std::vector<std::string> untracked = {
 	"SET TIME ZONE_x = ?",
 };
 
+// pgsql_classify_reset_form(): every spelling of a reset form, with the setting it covers.
+struct Reset_Case { const char* text; bool all; int idx; };
+static const std::vector<Reset_Case> reset_forms = {
+	{ "RESET TimeZone", false, PGSQL_TIMEZONE },
+	{ "reset timezone;", false, PGSQL_TIMEZONE },
+	{ "RESET \"TimeZone\"", false, PGSQL_TIMEZONE },
+	{ "/* c */ RESET   TimeZone", false, PGSQL_TIMEZONE },
+	{ "-- c\nRESET ALL", true, PGSQL_NAME_LAST_HIGH_WM },
+	{ "RESET ALL", true, PGSQL_NAME_LAST_HIGH_WM },
+	{ "RESET TIME ZONE", false, PGSQL_TIMEZONE },
+	{ "SET TimeZone TO DEFAULT", false, PGSQL_TIMEZONE },
+	{ "SET TimeZone = DEFAULT", false, PGSQL_TIMEZONE },
+	{ "SET TimeZone=DEFAULT", false, PGSQL_TIMEZONE },
+	{ "SET SESSION TimeZone TO DEFAULT", false, PGSQL_TIMEZONE },
+	{ "Set Search_Path = Default", false, PGSQL_SEARCH_PATH },
+	{ "SET TIME ZONE DEFAULT", false, PGSQL_TIMEZONE },
+	{ "SET TIME ZONE LOCAL", false, PGSQL_TIMEZONE },
+	{ "SET  time  zone  local", false, PGSQL_TIMEZONE },
+	{ "SET NAMES DEFAULT", false, PGSQL_CLIENT_ENCODING },
+	{ "SET NAMES", false, PGSQL_CLIENT_ENCODING },
+	{ "SET search_path TO DEFAULT", false, PGSQL_SEARCH_PATH },
+	{ "SET extra_float_digits TO DEFAULT", false, PGSQL_EXTRA_FLOAT_DIGITS },
+	{ "RESET enable_seqscan", false, PGSQL_ENABLE_SEQSCAN },
+	{ "RESET my.custom", false, PGSQL_NAME_LAST_HIGH_WM },
+};
+
+static const std::vector<const char*> not_reset_forms = {
+	"SET TimeZone TO 'UTC'",
+	"SET LOCAL TimeZone TO DEFAULT",
+	"SET TIME ZONE 'UTC'",
+	"SET NAMES 'UTF8'",
+	"SET TimeZone TO 'DEFAULT'",
+	"SELECT 'RESET ALL'",
+	"RESETX",
+	"RESET",
+	"RESET ALL; SELECT 1",
+	"SET ROLE NONE",
+	"SET SESSION AUTHORIZATION DEFAULT",
+	"RESET SESSION AUTHORIZATION",
+	"SET TimeZone TO DEFAULT, 'UTC'",
+};
+
+// pgsql_is_pool_cleanup(): what may follow a reset in a simple multi-statement query (D8), besides
+// another reset form and a tracked SET.
+static const std::vector<const char*> pool_cleanups = {
+	"CLOSE ALL", "UNLISTEN *", "DISCARD SEQUENCES", "DISCARD TEMP", "discard temporary;", "DISCARD PLANS",
+	"DEALLOCATE ALL", "SELECT pg_advisory_unlock_all()", "select pg_advisory_unlock_all ( );",
+	"SELECT pg_catalog.pg_advisory_unlock_all()", "select PG_CATALOG . /* c */ pg_advisory_unlock_all();",
+	"SET SESSION AUTHORIZATION DEFAULT",
+};
+static const std::vector<const char*> not_pool_cleanups = {
+	"DISCARD ALL", "DISCARD", "SELECT 1", "SELECT pg_advisory_unlock_all() FROM t", "CLOSEALL",
+	"SELECT app.pg_advisory_unlock_all()", "SELECT pg_catalog pg_advisory_unlock_all()",
+	"SELECT pg_catalog.pg_catalog.pg_advisory_unlock_all()", "SELECT pg_catalog.pg_advisory_unlock_all() FROM t",
+	"SET SESSION AUTHORIZATION 'bob'", "SET SESSION AUTHORIZATION DEFAULT, x", "SET ROLE NONE",
+};
+
+static void test_classify_reset_form() {
+	for (const char* t : pool_cleanups) ok(pgsql_is_pool_cleanup(t), "pool cleanup: '%s'", t);
+	for (const char* t : not_pool_cleanups) ok(!pgsql_is_pool_cleanup(t), "not a pool cleanup: '%s'", t);
+	for (const auto& c : reset_forms) {
+		bool all = false;
+		int idx = -1;
+		const bool r = pgsql_classify_reset_form(c.text, all, idx);
+		ok(r && all == c.all && idx == c.idx,
+		   "reset form: '%s' (got %d, all=%d, idx=%d)", c.text, r, all, idx);
+	}
+	for (const char* t : not_reset_forms) {
+		bool all = false;
+		int idx = -1;
+		ok(!pgsql_classify_reset_form(t, all, idx), "not a reset form: '%s'", t);
+	}
+}
+
 int main(int, char**) {
 	test_init_minimal();
 	pattern = PgSQL_Variables::build_set_tracked_vars_regexp(pgsql_variables.variables_regexp);
@@ -77,7 +155,8 @@ int main(int, char**) {
 		for (int a = 0; a < 2 && pgsql_tracked_variables[i].alias[a]; a++) n_names++;
 	}
 
-	plan(tracked.size() + untracked.size() + 5 * n_names + 1);
+	plan(tracked.size() + untracked.size() + 5 * n_names + 1 + reset_forms.size() + not_reset_forms.size() +
+		pool_cleanups.size() + not_pool_cleanups.size());
 
 	ok(pattern.find("timezone") != std::string::npos || pattern.find("TimeZone") != std::string::npos,
 	   "pattern is built from the tracked names: %s", pattern.c_str());
@@ -105,6 +184,8 @@ int main(int, char**) {
 			ok(!matches("SET " + name + ".x = ?"), "'SET %s.x = ?' does not match", name.c_str());
 		}
 	}
+
+	test_classify_reset_form();
 
 	test_cleanup_minimal();
 	return exit_status();

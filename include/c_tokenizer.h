@@ -95,6 +95,10 @@ enum : uint32_t {
 	PGSQL_SCAN_SET_CONFIG  = 1u << 2, // the word set_config anywhere (also "set_config")
 	PGSQL_SCAN_PG_SETTINGS = 1u << 3, // the word pg_settings anywhere (also "pg_settings")
 	PGSQL_SCAN_ALL         = PGSQL_SCAN_LISTEN | PGSQL_SCAN_DO | PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS,
+	// A statement after the first starts with SET or RESET, or with a transaction keyword (BEGIN,
+	// START, COMMIT, END, ROLLBACK, ABORT, SAVEPOINT, RELEASE, PREPARE). Only a Simple Query asks
+	// for it: a Parse holds one statement. Not in PGSQL_SCAN_ALL.
+	PGSQL_SCAN_SET_RESET   = 1u << 4,
 };
 
 // Every target found in `digest`, in one walk over it: a statement keyword when any statement
@@ -104,14 +108,21 @@ enum : uint32_t {
 // A U&"..." identifier cannot be compared, so it counts as every word target: it can over-match.
 // From the point the scan is lost at -- the opening of an unterminated comment or quote -- any
 // whole-word occurrence of any target counts, so a damaged digest errs toward a match. That
-// includes the text of a kept comment cut at FIRST_COMMENT_MAX_LENGTH.
+// includes the text of a kept comment cut at FIRST_COMMENT_MAX_LENGTH. A scan lost right after a
+// ';' also counts as PGSQL_SCAN_SET_RESET: the statement there cannot be read.
 uint32_t pgsql_digest_scan(const char* digest);
 
 // Every target standing as a whole word anywhere in `text`, statement keywords included, by the
 // boundary rule of pgsql_text_has_word(). Raw text: words inside literals and comments count.
 // A U&"..." identifier counts as every word target, as in pgsql_digest_scan().
-// Reads at most `len` bytes and stops at a NUL, so a query buffer is read in place.
-uint32_t pgsql_text_find_words(const char* text, size_t len = SIZE_MAX);
+// PGSQL_SCAN_SET_RESET counts when a ';' (any, also one inside a literal or comment) is followed,
+// past whitespace and comments, by a keyword PGSQL_SCAN_SET_RESET looks for, or by a comment that
+// holds a ';': every statement after the first follows a ';'. A ';' inside a literal can match too
+// (`SELECT 'a; RESET ALL'`), so a caller confirms the statements before relying on the bit.
+// Only the `targets` bits are reported; without PGSQL_SCAN_SET_RESET the ';' are not looked at.
+// Linear in the text. Reads at most `len` bytes and stops at a NUL, so a query buffer is read in place.
+uint32_t pgsql_text_find_words(const char* text, size_t len = SIZE_MAX,
+	uint32_t targets = PGSQL_SCAN_ALL | PGSQL_SCAN_SET_RESET);
 
 // Digest of the whole of `query` (NUL-terminated), with the current query_digests_* options
 // except that nothing is cut at query_digests_max_query_length and comments are dropped.
@@ -139,6 +150,21 @@ char* pgsql_query_digest_and_first_comment_2(const char* const q, int q_len, cha
 char* pgsql_query_digest_and_first_comment_one_it(char* s, int len, char** first_comment, char* buf);
 #ifdef __cplusplus
 }
+
+#include <string_view>
+#include <vector>
+
+// Statement texts of a simple Query, split at the ';' that end statements as psql reads them: not
+// inside a literal, quoted name, dollar-quoted string, comment, parentheses or the BEGIN ATOMIC body
+// of CREATE [OR REPLACE] FUNCTION|PROCEDURE. A backslash escapes inside E'..' literals, and inside
+// every literal when `backslash_escapes` (the client's standard_conforming_strings is off). Empty
+// statements dropped. Each one starts past its leading whitespace and comments and ends before its
+// trailing whitespace. Reads at most `len` bytes and stops at a NUL. The bytes are read as they are:
+// in a client-only encoding (SJIS, BIG5, ...) a character can hold a backslash or ';' byte, so the
+// caller must not split such text. `atomic_body`, when given, is set when a BEGIN ATOMIC body was met:
+// psql's rule for its end (CASE and END words) misreads a body that uses them as labels (`AS end`).
+std::vector<std::string_view> pgsql_split_statements(const char* query, size_t len, bool backslash_escapes = false,
+	bool* atomic_body = nullptr);
 #endif /* __cplusplus */
 
 #endif

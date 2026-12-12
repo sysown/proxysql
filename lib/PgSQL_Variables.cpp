@@ -115,6 +115,126 @@ bool PgSQL_Variables::is_set_transaction(const char* digest, const char* query) 
 	return is_set_transaction_stmt(digest) && is_set_transaction_stmt(query);
 }
 
+// Whitespace and comments, then `p`; nullptr at the end of the text or in an unterminated comment.
+static const char* reset_form_lead(const char* p) {
+	return p ? pgsql_stmt_skip_lead(p, NULL) : nullptr;
+}
+
+// `p` points after the last word: only whitespace, comments and one ';' may follow.
+static bool reset_form_ends(const char* p) {
+	const char* lost = NULL;
+	p = pgsql_stmt_skip_lead(p, &lost);
+	if (p && *p == ';') p = pgsql_stmt_skip_lead(p + 1, &lost);
+	return p == nullptr && lost == nullptr;
+}
+
+// The keyword at `p`, then the text after it; nullptr when `p` does not start with it.
+static const char* reset_form_kw(const char* p, const char* keyword) {
+	return (p && pgsql_stmt_first_keyword_is(p, keyword)) ? p + strlen(keyword) : nullptr;
+}
+
+// A setting name, plain (a custom one has a '.') or double-quoted; nullptr when there is none.
+static const char* reset_form_name(const char* p, std::string& name) {
+	name.clear();
+	if (p == nullptr) return nullptr;
+	if (*p == '"') {
+		for (p++; *p; p++) {
+			if (*p == '"') {
+				if (p[1] != '"') return name.empty() ? nullptr : p + 1;
+				p++;
+			}
+			name += *p;
+		}
+		return nullptr;
+	}
+	if (!isalpha((unsigned char)*p) && *p != '_') return nullptr;
+	while (isalnum((unsigned char)*p) || *p == '_' || *p == '$' || *p == '.') name += *p++;
+	return p;
+}
+
+bool pgsql_classify_reset_form(const char* text, bool& all, int& idx) {
+	all = false;
+	idx = PGSQL_NAME_LAST_HIGH_WM;
+	const char* p = reset_form_lead(text);
+	std::string name;
+	const char* q = nullptr;
+	if ((q = reset_form_kw(p, "RESET")) != nullptr) {
+		p = reset_form_lead(q);
+		if ((q = reset_form_kw(p, "ALL")) != nullptr) {
+			all = true;
+			return reset_form_ends(q);
+		}
+		if ((q = reset_form_kw(reset_form_lead(reset_form_kw(p, "TIME")), "ZONE")) != nullptr) {
+			idx = PGSQL_TIMEZONE;
+			return reset_form_ends(q);
+		}
+		q = reset_form_name(p, name);
+	} else if ((q = reset_form_kw(p, "SET")) != nullptr) {
+		p = reset_form_lead(q);
+		// SET SESSION AUTHORIZATION / CHARACTERISTICS are not settings; SET LOCAL ends with the transaction.
+		if ((q = reset_form_kw(p, "SESSION")) != nullptr) {
+			p = reset_form_lead(q);
+			if (reset_form_kw(p, "AUTHORIZATION") || reset_form_kw(p, "CHARACTERISTICS")) return false;
+		}
+		if ((q = reset_form_kw(reset_form_lead(reset_form_kw(p, "TIME")), "ZONE")) != nullptr) {
+			q = reset_form_lead(q);
+			const char* e = reset_form_kw(q, "DEFAULT");
+			if (e == nullptr) e = reset_form_kw(q, "LOCAL");
+			idx = PGSQL_TIMEZONE;
+			return e && reset_form_ends(e);
+		}
+		if ((q = reset_form_kw(p, "NAMES")) != nullptr) {
+			idx = PGSQL_CLIENT_ENCODING;
+			if (reset_form_ends(q)) return true;
+			q = reset_form_kw(reset_form_lead(q), "DEFAULT");
+			return q && reset_form_ends(q);
+		}
+		q = reset_form_lead(reset_form_name(p, name));
+		if (q && *q == '=') {
+			q++;
+		} else {
+			q = reset_form_kw(q, "TO");
+		}
+		q = reset_form_kw(reset_form_lead(q), "DEFAULT");
+	} else {
+		return false;
+	}
+	if (q == nullptr || name.empty() || !reset_form_ends(q)) return false;
+	for (int i = 0; i < PGSQL_NAME_LAST_HIGH_WM; i++) {
+		if (i != PGSQL_NAME_LAST_LOW_WM && strcasecmp(pgsql_tracked_variables[i].set_variable_name, name.c_str()) == 0) {
+			idx = i;
+			break;
+		}
+	}
+	return true;
+}
+
+bool pgsql_is_pool_cleanup(const char* text) {
+	const char* p = reset_form_lead(text);
+	// SELECT first, and decided alone: it is the statement D8 most often asks about, and only
+	// SELECT pg_advisory_unlock_all() is a cleanup. pg_catalog. may name the built-in; any other
+	// schema holds a user function, which can do anything.
+	const char* q = reset_form_kw(p, "SELECT");
+	if (q != nullptr) {
+		q = reset_form_lead(q);
+		const char* dot = reset_form_lead(reset_form_kw(q, "pg_catalog"));
+		if (dot && *dot == '.') q = reset_form_lead(dot + 1);
+		q = reset_form_lead(reset_form_kw(q, "pg_advisory_unlock_all"));
+		if (q == nullptr || *q != '(') return false;
+		q = reset_form_lead(q + 1);
+		return q && *q == ')' && reset_form_ends(q + 1);
+	}
+	if (reset_form_kw(p, "CLOSE") || reset_form_kw(p, "UNLISTEN") || reset_form_kw(p, "DEALLOCATE")) return true;
+	q = reset_form_lead(reset_form_kw(p, "DISCARD"));
+	for (const char* what : { "SEQUENCES", "TEMP", "TEMPORARY", "PLANS" }) {
+		const char* e = reset_form_kw(q, what);
+		if (e && reset_form_ends(e)) return true;
+	}
+	q = reset_form_lead(reset_form_kw(reset_form_lead(reset_form_kw(p, "SET")), "SESSION"));
+	q = reset_form_kw(reset_form_lead(reset_form_kw(q, "AUTHORIZATION")), "DEFAULT");
+	return q && reset_form_ends(q);
+}
+
 bool PgSQL_Variables::client_set_hash_and_value(PgSQL_Session* session, int idx, const std::string& value, uint32_t hash) {
 	if (!session || !session->client_myds || !session->client_myds->myconn) {
 		proxy_warning("Session validation failed\n");
@@ -289,6 +409,13 @@ bool update_server_variable(PgSQL_Session* session, int idx, int &_rc) {
 	bool ret = false;
 
 	const char* value = pgsql_variables.client_get_value(session, idx);
+	if (value == NULL) {
+		// The client has no value: handler_again___verify_backend_user_db() unsets the setting.
+		// Like a value, the backend copy changes before the SET runs; a failing SET drops the
+		// connection, or (42704) marks the setting absent.
+		pgsql_variables.server_reset_value(session, idx, true);
+		return session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, "DEFAULT", true, false);
+	}
 	pgsql_variables.server_set_value(session, idx, value, true);
 	ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, value, no_quote, st);
 	return ret;

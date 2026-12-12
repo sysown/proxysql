@@ -2461,9 +2461,8 @@ struct LockedResetProbe {
 // fixture, inverted, is what pgsql-set_statement_test-t builds for its matching-values case.
 //
 // The refusal TEXT is what is checked, not merely that a refusal happened: without the lock this
-// very RESET ALL is refused by a different route -- the one the routes scenario already covers --
-// and the two are indistinguishable to a client. A text that is not the startup-mismatch one means
-// the fixture did not hold, and the case fails rather than passing while exercising the wrong route.
+// very RESET ALL is forwarded and runs, as on PostgreSQL. A text that is not the startup-mismatch one
+// means the fixture did not hold, and the case fails rather than passing while exercising the wrong route.
 static LockedResetProbe run_locked_reset_scenario(const std::string& marker, const char* label) {
 	LockedResetProbe r;
 	const std::string hg = std::to_string(HG);
@@ -2997,12 +2996,12 @@ static constexpr Scenario ORPHANED_SYNC_SCENARIOS[] = {
 	// finishQuery() on the spot, some through RequestEnd with no data stream -- and the point of
 	// listing them is that the outcome has to be the same however they leave: the write the client
 	// was told failed must not survive.
-	{ "orphaned Sync: other refusal routes", 24, [] {
+	{ "orphaned Sync: other refusal routes", 18, [] {
 		struct Route { const char* name; const char* sql; };
 		static const Route routes[] = {
 			{ "discard",  "DISCARD ALL" },
 			{ "copy",     "COPY orphsync_t (v) FROM STDIN" },
-			{ "resetall", "RESET ALL" },
+			// No RESET ALL: an extended one is no longer refused, it runs (B4 of the SET/RESET tracking design).
 			{ "badparam", "SET DateStyle TO 'INVALID_STYLE'" },
 		};
 		for (const Route& r : routes) {
@@ -3129,8 +3128,8 @@ static constexpr Scenario ORPHANED_SYNC_SCENARIOS[] = {
 		}
 	} },
 };
-// Was pgsql-native_extq_orphaned_sync-t: 102.
-static constexpr int ORPHANED_SYNC_CHECKS = 102;
+// Was pgsql-native_extq_orphaned_sync-t: 102, less the 6 checks of the RESET ALL route the SET/RESET tracking fix removed.
+static constexpr int ORPHANED_SYNC_CHECKS = 96;
 static_assert(group_checks(ORPHANED_SYNC_SCENARIOS) == ORPHANED_SYNC_CHECKS, "orphaned Sync scenario counts");
 
 // =============================================================================================

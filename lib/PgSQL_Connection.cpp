@@ -3549,7 +3549,7 @@ unsigned int PgSQL_Connection::add_local_replies(const std::string& bytes) {
 	while (off + 5 <= bytes.size()) {
 		const unsigned char* p = (const unsigned char*)bytes.data() + off;
 		const uint32_t len = ((uint32_t)p[1] << 24) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 8) | (uint32_t)p[4];
-		n += query_result->add_native_backend_message((char)p[0], p + 5, len - 4);
+		n += query_result->add_native_backend_message((char)p[0], p + 5, len - 4, true);
 		off += 1 + len;
 	}
 	return n;
