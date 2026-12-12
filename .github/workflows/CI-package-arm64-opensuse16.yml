@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   init_release:
+    if: github.ref == 'refs/heads/v3.0'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # No concurrency group: GitHub's "1 running + 1 pending" rule causes

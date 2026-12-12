@@ -4,6 +4,7 @@
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
+include $(PROXYSQL_PATH)/include/proxysql_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk
 
 IDIRS :=	-I$(PROXYSQL_IDIR) \

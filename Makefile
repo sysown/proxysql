@@ -34,44 +34,9 @@ lint-tests:
 
 
 ### RELEASE TIERS & FEATURE FLAGS:
-### ProxySQL supports three distinct release tiers built from the same codebase.
-### The tier is controlled by environment variables which enable feature guards
-### and select the release series independently of the source tag.
-###
-### 1. ProxySQL v3.0.x (Stable Tier)
-###    - Select with `PROXYSQL31=0`.
-###    - Includes bug fixes and core enhancements.
-###
-### 2. ProxySQL v3.1.x (Innovative Tier)
-###    - The default build on the v3.1 branch.
-###    - Includes v3.0 features plus:
-###      * FFTO (Fast Forward Traffic Observer)
-###      * TSDB (Time Series Database subsystem)
-###
-### 3. ProxySQL v4.0.x (Plugin Chassis Tier)
-###    - Enabled by setting `PROXYSQL40=1`.
-###    - Includes v3.1 features plus:
-###      * Four-phase plugin lifecycle (register_schemas + init split)
-###      * Pre-execution query-hook plugin ABI
-###      * Shared Prometheus registry access for plugins
-###      * Generic admin-command alias dispatch
-###      * GenAI plugin (built alongside core)
-###
-### HIERARCHY: `PROXYSQL40=1` implies `PROXYSQL31=1` implies `PROXYSQLFFTO=1` + `PROXYSQLTSDB=1` + `PROXYSQLED25519=1`.
-
-PROXYSQL31 ?= 1
-
-# If PROXYSQL40 is enabled, it automatically enables PROXYSQL31
-ifeq ($(PROXYSQL40),1)
-    PROXYSQL31 := 1
-endif
-
-# If PROXYSQL31 is enabled, it automatically enables FFTO, TSDB and ED25519
-ifeq ($(PROXYSQL31),1)
-    PROXYSQLFFTO := 1
-    PROXYSQLTSDB := 1
-    PROXYSQLED25519 := 1
-endif
+### This branch builds ProxySQL 3.1 by default, including FFTO, TSDB and
+### ED25519. Set PROXYSQL40=1 for the 4.0 plugin chassis and its plugins.
+### Use the v3.0 branch for ProxySQL 3.0 builds.
 
 # The source version supplies the patch number and any development suffix.
 # Select the series once, then export the result to recursive builds.
@@ -79,17 +44,15 @@ ifeq ($(MAKELEVEL),0)
 version_for_series = $(shell printf '%s\n' "$(2)" | sed -E 's/^(v?)[0-9]+\.[0-9]+\.([0-9])/\1$(1).\2/')
 ifeq ($(PROXYSQL40),1)
 	GIT_VERSION := $(call version_for_series,4.0,$(patsubst v%,%,$(GIT_VERSION_BASE)))
-else ifeq ($(PROXYSQL31),1)
+else
 	GIT_VERSION := $(call version_for_series,3.1,$(patsubst v%,%,$(GIT_VERSION_BASE)))
-else ifeq ($(origin GIT_VERSION),undefined)
-	GIT_VERSION := $(call version_for_series,3.0,$(GIT_VERSION_BASE))
 endif
 endif
 GIT_VERSION ?= $(GIT_VERSION_BASE)
 
 export GIT_VERSION
 
-# Extract CURVER from GIT_VERSION (first 3 numbers, e.g., 3.0.6 from 3.0.6-388-ga94b7d6)
+# Extract CURVER from GIT_VERSION (first 3 numbers, e.g., 3.1.6 from 3.1.6-388-ga94b7d6)
 CURVER := $(shell echo "$(GIT_VERSION)" | sed -nE 's/^v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -1)
 
 # Validate CURVER has 3 numbers separated by dots
@@ -98,6 +61,8 @@ CURVER_CHECK := $(shell echo "$(CURVER)" | grep -cE '^[0-9]+\.[0-9]+\.[0-9]+$$')
 ifeq ($(CURVER_CHECK),0)
     $(error CURVER "$(CURVER)" derived from GIT_VERSION "$(GIT_VERSION)" does not have 3 numbers separated by dots. Expected format: X.Y.Z)
 endif
+
+include include/proxysql_tier.mk
 
 export CURVER
 export DEPS_MODE ?= auto

@@ -63,7 +63,7 @@ run_check "Check pre-push lint hook contract" \
 	test/infra/control/test-pre-push-lint-hook.bash
 run_check "Check build version selection" \
 	bash test/infra/control/test-build-version.bash
-run_check "Check explicit 3.0 package tier" \
+run_check "Check package tiers by release branch" \
 	python3 test/infra/control/test_ci_package_tiers.py
 run_check "Check package CI verification hook" \
 	test/infra/control/test-package-ci-verification.bash
