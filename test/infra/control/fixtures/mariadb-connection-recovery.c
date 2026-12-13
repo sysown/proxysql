@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert((CLIENT_ALLOWED_FLAGS & CLIENT_MULTI_RESULTS) == CLIENT_MULTI_RESULTS,
+               "Allow explicit CLIENT_MULTI_RESULTS");
+_Static_assert((CLIENT_ALLOWED_FLAGS & CLIENT_PS_MULTI_RESULTS) == CLIENT_PS_MULTI_RESULTS,
+               "Allow explicit CLIENT_PS_MULTI_RESULTS");
+
 static MYSQL_STMT *buffering_stmt;
 static unsigned int rows_requested;
 static my_bool terminal_error;
@@ -122,8 +127,34 @@ static void check_native_password_modes(void)
   mysql_close(mysql);
 }
 
+static unsigned int handler_closes;
+static void close_fixture_handler(MYSQL *mysql)
+{
+  assert(!mysql->net.pvio);
+  ++handler_closes;
+}
+
+static void check_close_without_command(void)
+{
+  MYSQL *mysql= mysql_init(NULL);
+  assert(mysql);
+  MYSQL_STMT *stmt= mysql_stmt_init(mysql);
+  assert(stmt && stmt->mysql == mysql);
+  MARIADB_CONNECTION_PLUGIN plugin= { .close= close_fixture_handler };
+  MA_CONNECTION_HANDLER *handler= calloc(1, sizeof(*handler));
+  assert(handler);
+  handler->plugin= &plugin;
+  mysql->extension->conn_hdlr= handler;
+
+  mysql_close_no_command(mysql);
+  assert(handler_closes == 1);
+  assert(stmt->mysql == NULL && mysql_stmt_errno(stmt) == CR_STMT_CLOSED);
+  assert(mysql_stmt_close(stmt) == 0);
+}
+
 int main(void)
 {
+  check_close_without_command();
   check_default_charset();
   check_native_password_modes();
   check_store_result_error(TRUE);

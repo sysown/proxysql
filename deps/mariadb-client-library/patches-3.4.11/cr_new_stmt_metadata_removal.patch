@@ -1,6 +1,6 @@
 --- libmariadb/mariadb_stmt.c
 +++ libmariadb/mariadb_stmt.c
-@@ -2220,7 +2220,71 @@
+@@ -2220,7 +2220,73 @@
      stmt->state= MYSQL_STMT_WAITING_USE_OR_STORE;
      /* in certain cases parameter types can change: For example see bug
         4026 (SELECT ?), so we need to update field information */
@@ -52,7 +52,9 @@
 +      {
 +        memcpy(&stmt->fields[i], &mysql->fields[i], sizeof(MYSQL_FIELD));
 +
-+        stmt->fields[i].extension= 0; /* not in use yet */
++        stmt->fields[i].extension= mysql->fields[i].extension ?
++          ma_field_extension_deep_dup(fields_ma_alloc_root, mysql->fields[i].extension) :
++          NULL;
 +        if (mysql->fields[i].db)
 +          stmt->fields[i].db= ma_strdup_root(fields_ma_alloc_root, mysql->fields[i].db);
 +        if (mysql->fields[i].table)
@@ -73,7 +75,7 @@
      {
        uint i;
        for (i=0; i < stmt->field_count; i++)
-@@ -2232,12 +2296,8 @@
+@@ -2232,12 +2298,8 @@
          stmt->fields[i].charsetnr= mysql->fields[i].charsetnr;
          stmt->fields[i].max_length= mysql->fields[i].max_length;
        }

@@ -20,11 +20,13 @@
  
 --- libmariadb/mariadb_lib.c
 +++ libmariadb/mariadb_lib.c
-@@ -3805,6 +3805,9 @@
+@@ -3805,6 +3805,11 @@
      if (opt_set_value_str((void **)&mysql->options.extension->ssl_crlpath, (char *)arg1))
        goto mem_error;
      break;
 +  case MARIADB_OPT_SSL_KEYLOG_CALLBACK:
++    if (!mysql->options.extension)
++      goto mem_error;
 +    mysql->options.extension->ssl_keylog_callback= arg1;
 +    break;
    case MYSQL_OPT_CONNECT_ATTR_DELETE:

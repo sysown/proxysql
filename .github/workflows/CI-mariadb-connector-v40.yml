@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
       - name: Install Connector/C build prerequisites
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake perl zlib1g-dev
-      - name: Build and link Stable, v4.0, then Stable again
+      - name: Build and link v3.1, v4.0, then v3.1 again
         run: bash test/infra/control/test-mariadb-connector-selection.bash --linked
 
   connector-regressions-asan:

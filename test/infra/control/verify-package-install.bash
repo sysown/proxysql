@@ -193,9 +193,8 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> Starting clean container from $IMAGE ..."
-# Dependency installation can outlast a fixed keepalive. The EXIT trap owns
-# the container lifetime and removes it when verification finishes.
-if ! docker run -d --name "$CID" "$IMAGE" sleep infinity >/dev/null 2>&1; then
+# Allow slow installs while bounding the lifetime if the EXIT trap cannot run.
+if ! docker run --rm -d --name "$CID" "$IMAGE" sleep 3600 >/dev/null 2>&1; then
     echo "ERROR: could not start container from $IMAGE" >&2
     exit 1
 fi

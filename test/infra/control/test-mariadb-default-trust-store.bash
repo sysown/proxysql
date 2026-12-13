@@ -31,6 +31,8 @@ connector-path:
 	@printf '%s\n' '$(MARIADB_PATH)'
 MAKEFILE
 	)
+	test -f "${source_dir}/libmariadb/libmariadbclient.a" || \
+		fail "v4.0 Connector/C archive is missing. Run PROXYSQL40=1 make -C deps mariadb_client first."
 else
 	tar --no-same-owner -zxf \
 		"${connector_dir}/mariadb-connector-c-3.3.8-src.tar.gz" \

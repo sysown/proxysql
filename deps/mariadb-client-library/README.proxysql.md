@@ -27,19 +27,20 @@ zero fuzz. All 3.3.8 patches stay in place for lower tiers.
 | --- | --- |
 | Build and plugins | Replace `plugin_auth_CMakeLists.txt.patch` with upstream static options for Ed25519, caching SHA-2, SHA-256 and cleartext. Add `ed25519_visibility.patch` to preserve the core's access to the keypair and verification symbols when it is linked as a shared TAP library. Replace `cmakelists.txt.patch` with explicit charset and warnings settings. Replace `mariadb_asan.patch` with upstream `WITH_ASAN`, which instruments the actual RelWithDebInfo target. |
 | Compiler portability | Upstream guards its C23 `bool` typedef and fixes the bundled zlib prototypes and old `fdopen` stubs. The candidate omits `bool_keyword.patch`, `zutil.c.patch` and `zutil.h.patch`. The separate allocator and zlib overflow guards are retained. |
-| Async and connection lifecycle | Retain `mariadb_lib.c.patch`, `mariadb_lib.c.proxy_header.patch`, `mariadb_async.c.patch`, `mysql.h.patch`, `ma_priv.h.patch`, and conditional `ma_context.h.patch`. Use upstream nonblocking socket and TLS I/O. Preserve the pre-greeting PROXY header and close-without-command API. `async_auth_reply_cleanup.patch` gives the async context ownership of a pending authentication reply until the send finishes or the connection closes. |
+| Async and connection lifecycle | Retain `mariadb_lib.c.patch`, `mariadb_async.c.patch`, `mysql.h.patch`, `ma_priv.h.patch`, and conditional `ma_context.h.patch`. Use upstream nonblocking socket and TLS I/O. Rename `mariadb_lib.c.ipv6_fix.patch` to `mariadb_lib.c.proxy_header.patch` and handle short writes. Preserve the close-without-command API. `async_auth_reply_cleanup.patch` gives the async context ownership of a pending authentication reply until the send finishes or the connection closes. |
 | Charsets, allocation and password handling | Retain `ma_charset.c.patch`, `ma_alloc.c.patch`, `ma_array.c-multiplication-overflow.patch`, `mariadb_dyncol.c-multiplication-overflow.patch`, and `zutil.c-multiplication-overflow.patch`. The connection recovery patch preserves the default charset and limits precomputed native-password hashes to explicit ProxySQL callers. Adapt the `unittest_basic-t.c.patch` and `unittest_charset.c.patch` test callers to the patched charset interface. |
-| Prepared statements and wire protocol | Retain `mariadb_stmt.c.patch`, `cr_new_stmt_metadata_removal.patch`, `ps_buffer_stmt_read_all_rows.patch`, `mariadb_lib.c.metadata_column_check.patch`, `client_deprecate_eof.patch` and `mariadb_com.h.patch`. Preserve upstream metadata bounds checks and allow explicit EOF negotiation. Track the start of each result set when flushing unread results under deprecated EOF. Close the transport if the prepared row reader cannot consume the response. |
+| Prepared statements and wire protocol | Retain `mariadb_stmt.c.patch`, `cr_new_stmt_metadata_removal.patch`, `ps_buffer_stmt_read_all_rows.patch`, `mariadb_lib.c.metadata_column_check.patch`, `client_deprecate_eof.patch` and `mariadb_com.h.patch`. Preserve upstream metadata bounds checks and allow explicit EOF negotiation. Track the start of each result set when flushing unread results under deprecated EOF. Use upstream handling for zero-length compressed terminators, dropping `empty_split_compress_packet.patch` in 3.4.11. Close the transport if the prepared row reader cannot consume the response. |
+| Query attributes | Apply `query_attributes.patch` to preserve ProxySQL negotiation and forwarding for query and prepared-statement attributes. |
 | TLS | Retain `tls_server_name.patch`, `sslkeylogfile.patch`, and `x509cache.patch`. Place ProxySQL's TLS options after upstream's latest option range. Use vendored OpenSSL and explicitly retain the 3.3.8 certificate verification default. Preserve chain verification when a CA is configured and peer name verification when requested. |
 | Replication | Retain `mariadb_rpl.patch` and `mariadb_rpl_rows.patch` for heartbeat and rows-query events, row decoding and binlog rotation. DuckDB uses 3.4.11's typed timestamp values without changing the resulting SQL representation. |
 
 ## Verification and rollback
 
 Run `bash test/infra/control/test-mariadb-connector-selection.bash --linked`
-to build and link probes across Stable, v4.0 and v3.1 in one checkout. The
+to build and link probes across v3.1, v4.0, and v3.1 again in one checkout. The
 probe checks both the compile-time and linked version. It also checks that
 switching tiers preserves both archives. The lightweight form also verifies
-standalone TAP tier inference and the complete set of TAP objects invalidated
+standalone TAP tier inference and the shared TAP library objects invalidated
 when Connector/C headers change. `CI-mariadb-connector-v40` runs the linked
 bidirectional switch on Linux for every connector change.
 

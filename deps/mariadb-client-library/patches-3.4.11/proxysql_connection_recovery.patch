@@ -30,6 +30,16 @@
    char *server_public_key_path;
 --- libmariadb/mariadb_lib.c
 +++ libmariadb/mariadb_lib.c
+@@ -265,7 +265,8 @@
+       {
+         if (cli_report_progress(mysql, (uchar *)pos, (uint) (len-1)))
+         {
+-          /* Wrong packet */
++          /* Invalid progress does not terminate the outstanding result. */
++          ma_abort_result_read(mysql);
+           my_set_error(mysql, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
+           return (packet_error);
+         }
 @@ -717,6 +717,33 @@
    ma_net_end(&mysql->net);
    free_old_query(mysql);

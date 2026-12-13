@@ -26,7 +26,7 @@
    {
      if (ctxt)
        my_context_install_suspend_resume_hook(ctxt, NULL, NULL);
-@@ -2668,6 +2687,60 @@
+@@ -2668,6 +2687,72 @@
    return;
  }
  
@@ -59,6 +59,18 @@
 +        }
 +      }
 +    }
++    if (mysql->extension && mysql->extension->conn_hdlr)
++    {
++      MA_CONNECTION_HANDLER *handler= mysql->extension->conn_hdlr;
++      if (handler->plugin->close)
++        handler->plugin->close(mysql);
++      free(handler);
++      mysql->extension->conn_hdlr= NULL;
++    }
++
++    ma_invalidate_stmts(mysql, "mysql_close_no_command()");
++    ma_clear_session_state(mysql);
++    reset_tls_error(mysql);
 +    mysql_close_memory(mysql);
 +    mysql_close_options(mysql);
 +    mysql->host_info=mysql->user=mysql->passwd=mysql->db=0;

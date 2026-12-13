@@ -69,6 +69,13 @@ for directory in test/tap/tap test/tap/tests test/tap/tests/unit; do
 	}
 done
 
+printf '%s\n' 'invalid archive fixture' > "$probe_dir/unreadable.a"
+if probe_auto test/tap/tests "$probe_dir/unreadable.a" >"$probe_dir/nm.log" 2>&1; then
+	printf '%s\n' 'TAP silently accepted an unreadable core archive' >&2
+	exit 1
+fi
+grep -Fq 'Cannot inspect' "$probe_dir/nm.log"
+
 # Check that the shared TAP library invalidates all objects compiled against
 # the selected MariaDB headers. Discover those objects from their recipes.
 declared_tap_objects=$(make --no-print-directory -s -C "$repo/test/tap/tap" \
@@ -130,11 +137,10 @@ check_linked_version() {
 	"$temporary/linked-version"
 }
 
-check_linked_version 0 0 30308
+check_linked_version 0 1 30308
 cp "$connector/mariadb_client/libmariadb/libmariadbclient.a" "$temporary/legacy.a"
 check_linked_version 1 1 30411
 cp "$connector/mariadb-connector-c-3.4.11-src/libmariadb/libmariadbclient.a" "$temporary/v40.a"
 check_linked_version 0 1 30308
-check_linked_version 0 0 30308
 cmp "$temporary/legacy.a" "$connector/mariadb_client/libmariadb/libmariadbclient.a"
 cmp "$temporary/v40.a" "$connector/mariadb-connector-c-3.4.11-src/libmariadb/libmariadbclient.a"

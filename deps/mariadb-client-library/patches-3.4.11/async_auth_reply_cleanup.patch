@@ -264,7 +264,7 @@
 +    ready= wait_for_mysql(mysql, status);
 +    status= mysql_real_connect_cont(&ret, mysql, ready);
 +  }
-+  if (!ctxt->pending_auth_reply)
++  if (!status || !ctxt->suspended || !ctxt->pending_auth_reply)
 +  {
 +    diag("Authentication did not suspend while owning its reply buffer: %s",
 +         mysql_error(mysql));

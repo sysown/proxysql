@@ -206,11 +206,15 @@ endif
 
 OBJ_CXX := $(patsubst %,$(ODIR)/%,$(_OBJ_CXX))
 HEADERS := ../include/*.h ../include/*.hpp
+# Recompile against changes to the selected Connector/C installation,
+# even when the tier flag and include path remain the same.
+MARIADB_BUILD_INPUTS := $(wildcard $(MARIADB_IDIR)/*.h $(MARIADB_IDIR)/mysql/*.h) \
+	$(wildcard $(MARIADB_LDIR)/libmariadbclient.a)
 
 %.ko: %.cpp $(HEADERS)
 	$(CXX) -fPIC -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS)
 
-$(ODIR)/proxy_sqlite3_symbols.oo: proxy_sqlite3_symbols.cpp $(HEADERS) $(BUILD_FLAGS_STAMP)
+$(ODIR)/proxy_sqlite3_symbols.oo: proxy_sqlite3_symbols.cpp $(HEADERS) $(MARIADB_BUILD_INPUTS) $(BUILD_FLAGS_STAMP)
 	$(CXX) -fPIC -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS) -DSQLITE_CORE -DSQLITE_VEC_STATIC
 
 # Keep the ABI-9 server-discovery registry object fresh when its public
@@ -221,7 +225,7 @@ $(ODIR)/ProxySQL_PluginManager.oo: ../include/ProxySQL_ServerDiscovery.h
 # ParserSQL header/ABI updates accompany its rebuilt archive.
 $(addprefix $(ODIR)/,Query_Processor_ParserSQL.oo): $(PARSERSQL_LDIR)/libsqlparser.a
 
-$(ODIR)/%.oo: %.cpp $(HEADERS) $(BUILD_FLAGS_STAMP)
+$(ODIR)/%.oo: %.cpp $(HEADERS) $(MARIADB_BUILD_INPUTS) $(BUILD_FLAGS_STAMP)
 	$(CXX) -fPIC -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS)
 
 # Recreate the archive from scratch: `ar rcs` replaces/inserts members but never

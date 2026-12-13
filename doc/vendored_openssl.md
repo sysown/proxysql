@@ -166,7 +166,7 @@ archives. It compiles and runs both public-header include orders, checking that
 the APIs coexist in the same executable. It is a post-build check, not a
 dependency-free lint check.
 
-The MariaDB check builds the patched connector in a temporary directory and
+The default MariaDB check builds Connector/C 3.3.8 in a temporary directory and
 tests explicit and default CA isolation, file rotation, failed-load retries,
 cache hits, CRL-option isolation, repeated thread cleanup, and release of the
 per-thread cache when a thread exits without calling `mysql_thread_end()`,
@@ -184,8 +184,11 @@ store lifetime after thread-cache cleanup. The `CI-macos-unit-smoke` pull-reques
 workflow enables it after building ProxySQL and also runs when the MariaDB test
 script or fixtures change.
 
-The integration mode can be combined with AddressSanitizer instrumentation of
-the connector and test fixtures:
+With `PROXYSQL40=1`, the test uses the existing production Connector/C 3.4.11
+archive. Build it first with `PROXYSQL40=1 make -C deps mariadb_client`.
+Set `WITHASAN=1` for that build to instrument the archive.
+`CA_CACHE_SANITIZER_FLAGS` instruments the fixture binaries and the temporary
+3.3.8 build. For the default integration mode, run:
 
 ```bash
 CA_CACHE_TEST_SYSTEM_DEFAULTS=1 \

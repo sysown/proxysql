@@ -201,6 +201,10 @@ _OBJ := main.o proxysql_global.o SQLite3_Server.o proxy_tls.o
 OBJ := $(patsubst %,$(ODIR)/%,$(_OBJ))
 
 HEADERS := ../include/*.h ../include/*.hpp
+# Recompile against changes to the selected Connector/C installation,
+# even when the tier flag and include path remain the same.
+MARIADB_BUILD_INPUTS := $(wildcard $(MARIADB_IDIR)/*.h $(MARIADB_IDIR)/mysql/*.h) \
+	$(wildcard $(MARIADB_LDIR)/libmariadbclient.a)
 
 # Same guard as lib/Makefile, for the same reason: the top-level Makefile passes
 # these flags as environment variables on the recursive make command line, so a
@@ -228,7 +232,7 @@ $(BUILD_FLAGS_STAMP): FORCE | $(ODIR)
 .PHONY: FORCE
 FORCE:
 
-$(ODIR)/%.o: %.cpp $(HEADERS) $(BUILD_FLAGS_STAMP)
+$(ODIR)/%.o: %.cpp $(HEADERS) $(MARIADB_BUILD_INPUTS) $(BUILD_FLAGS_STAMP)
 	$(CXX) -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS) -Wall
 
 $(EXECUTABLE): $(ODIR) $(OBJ) $(LIBPROXYSQLAR) $(MARIADB_LDIR)/libmariadbclient.a $(CURL_AR) $(LIB_SSL_PATH) $(LIB_CRYPTO_PATH)

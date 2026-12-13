@@ -68,12 +68,13 @@
  
    if (!(mysql->server_status & SERVER_STATUS_AUTOCOMMIT))
      mysql->server_status|= SERVER_STATUS_IN_TRANS;
-@@ -3261,6 +3282,10 @@
+@@ -3261,6 +3282,11 @@
    mysql->status=MYSQL_STATUS_GET_RESULT;
    mysql->field_count=field_count;
    return(0);
 +
 +malformed:
++  mysql->net.error= 2;
 +  SET_CLIENT_ERROR(mysql, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
 +  return -1;
  }
