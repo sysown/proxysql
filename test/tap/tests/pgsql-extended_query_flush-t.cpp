@@ -516,10 +516,24 @@ static void case_large_result(Mode m, bool) {
 	try {
 		c->prepareStatement("", uniq() + "SELECT g FROM generate_series(1,100000) g", false);
 		c->bindStatement("", "", {}, {}, false); c->executePortal("", 0, false); c->sendFlush();
-		for (const auto& msg : c->readUntilQuiet(1000)) {
-			if (msg.first == 'D') d++;
-			else if (msg.first == 'Z') z = true;
-			else last = tokens(Msgs{ msg });
+		auto count_reply = [&](char type, const std::vector<uint8_t>& payload) {
+			if (type == 'D') d++;
+			else if (type == 'Z') z = true;
+			else last = tokens(Msgs{ { type, payload } });
+		};
+		// Silence during a large Flush response does not imply completion.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		for (;;) {
+			if (std::chrono::steady_clock::now() >= deadline)
+				throw PgException("Large Flush result deadline exceeded");
+			char type;
+			std::vector<uint8_t> payload;
+			c->readMessage(type, payload);
+			count_reply(type, payload);
+			if (type == 'C' || type == 'E' || type == 'Z') break;
+		}
+		for (const auto& msg : c->readUntilQuiet(QUIET_MS)) {
+			count_reply(msg.first, msg.second);
 		}
 	} catch (const PgException& e) { last = std::string("CLOSED:") + e.what(); }
 	ok(d == 100000 && last == "C(SELECT 100000)" && !z, "large result [%s]: 100000 rows, CommandComplete, no ReadyForQuery (rows=%d, last='%s', Z=%d)",
