@@ -1,20 +1,26 @@
 --- libmariadb/mariadb_lib.c
 +++ libmariadb/mariadb_lib.c
-@@ -1924,19 +1924,29 @@
+@@ -1924,19 +1924,35 @@
      goto error;
    }
  
 +  /* The peer may wait for the PROXY header before sending its greeting. */
 +  if (mysql->options.extension && mysql->options.extension->proxy_header)
 +  {
-+    char *hdr= mysql->options.extension->proxy_header;
-+    size_t len= mysql->options.extension->proxy_header_len;
-+    if (ma_pvio_write(pvio, (unsigned char *)hdr, len) <= 0)
++    const unsigned char *hdr= (const unsigned char *)mysql->options.extension->proxy_header;
++    size_t remaining= mysql->options.extension->proxy_header_len;
++    while (remaining)
 +    {
-+      if (mysql->options.extension->async_context)
-+        mysql->options.extension->async_context->pvio= NULL;
-+      ma_pvio_close(pvio);
-+      goto error;
++      ssize_t written= ma_pvio_write(pvio, hdr, remaining);
++      if (written <= 0)
++      {
++        if (mysql->options.extension->async_context)
++          mysql->options.extension->async_context->pvio= NULL;
++        ma_pvio_close(pvio);
++        goto error;
++      }
++      hdr+= written;
++      remaining-= (size_t)written;
 +    }
 +  }
 +

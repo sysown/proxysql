@@ -12,8 +12,13 @@ on:
       - include/makefiles_paths.mk
       - include/makefiles_vars.mk
       - lib/Makefile
+      - deps/libssl/**
       - plugins/duckdb/Makefile
+      - plugins/genai/Makefile
+      - plugins/mysql_router/Makefile
+      - plugins/mysqlx/Makefile
       - src/Makefile
+      - test/deps/cluster_simulator/Makefile
       - test/PrepStmt/Makefile
       - test/infra/control/test-mariadb-connector-selection.bash
       - test/tap/connector_tier.mk

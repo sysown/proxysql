@@ -69,9 +69,8 @@ for directory in test/tap/tap test/tap/tests test/tap/tests/unit; do
 	}
 done
 
-# Every TAP object compiled with MARIADB_IDIR must be invalidated when the
-# selected connector changes. Discover header consumers from their recipes so
-# a new one cannot silently escape the authoritative invalidation list.
+# Check that the shared TAP library invalidates all objects compiled against
+# the selected MariaDB headers. Discover those objects from their recipes.
 declared_tap_objects=$(make --no-print-directory -s -C "$repo/test/tap/tap" \
 	-f Makefile -f - print-mariadb-header-objects <<'MAKEFILE'
 .PHONY: print-mariadb-header-objects

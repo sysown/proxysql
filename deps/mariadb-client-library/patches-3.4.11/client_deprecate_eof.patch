@@ -696,7 +696,7 @@
      return(MYSQL_NO_DATA);
    } else {
      *row = stmt->mysql->net.read_pos;
-@@ -240,10 +252,11 @@
+@@ -240,18 +252,20 @@
    MYSQL_ROWS *current, **pprevious;
    ulong packet_len;
    unsigned char *p;
@@ -707,10 +707,10 @@
 -  while ((packet_len = ma_net_safe_read(stmt->mysql)) != packet_error)
 +  while ((packet_len = ma_net_safe_read(stmt->mysql, &is_data_packet)) != packet_error)
    {
-     // This change is required due to the new algorithm introduced in ProxySQL in #3295.
-     // ********************************************************************************
-@@ -264,7 +277,8 @@
-     // ********************************************************************************
+     /* ProxySQL may retain a single row while streaming a prepared result.
+        Append the next row after that retained row. */
+     if (stmt->result.rows == 1)
+       pprevious= &result->data->next;
  
      p= stmt->mysql->net.read_pos;
 -    if (packet_len > 7 || p[0] != 254)

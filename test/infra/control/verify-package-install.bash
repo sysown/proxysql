@@ -57,17 +57,15 @@ fi
 
 # ---- Detect whether this package ships plugins ----
 # Check the package metadata for .so files under /usr/lib/proxysql/.
-# Consume the full listing so pipefail can distinguish a broken package
-# listing from a successful match.
-HAS_PLUGINS=false
+# Check the listing command's result before looking for plugins.
 if [[ "$PKG_TYPE" == deb ]]; then
-    if dpkg -c "$PKG_PATH" 2>/dev/null | grep 'usr/lib/proxysql/.*\.so' >/dev/null; then
-        HAS_PLUGINS=true
-    fi
+    listing=$(dpkg -c "$PKG_PATH")
 else
-    if rpm -qpl "$PKG_PATH" 2>/dev/null | grep '/usr/lib/proxysql/.*\.so' >/dev/null; then
-        HAS_PLUGINS=true
-    fi
+    listing=$(rpm -qpl "$PKG_PATH")
+fi
+HAS_PLUGINS=false
+if grep -q '/usr/lib/proxysql/.*\.so' <<< "$listing"; then
+    HAS_PLUGINS=true
 fi
 
 # ---- Map distro name to a clean Docker image ----

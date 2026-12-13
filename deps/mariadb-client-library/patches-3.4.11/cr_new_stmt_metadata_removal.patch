@@ -1,12 +1,12 @@
 --- libmariadb/mariadb_stmt.c
 +++ libmariadb/mariadb_stmt.c
-@@ -2220,7 +2220,61 @@
+@@ -2220,7 +2220,71 @@
      stmt->state= MYSQL_STMT_WAITING_USE_OR_STORE;
      /* in certain cases parameter types can change: For example see bug
         4026 (SELECT ?), so we need to update field information */
 -    if (mysql->field_count == stmt->field_count)
 +
-+    /* ProxySQL #1574: We never set the CR_NEW_STMT_METADATA error because
++    /* ProxySQL #1574: ProxySQL does not bind result buffers, because
 +       we get the information about the changes on the metadata from the
 +       column definitions in the resulset itself. This change allows ProxySQL
 +       to avoid a extra query for MEDATADA fetch that otherwise would need
@@ -20,6 +20,13 @@
 +                        &((MADB_STMT_EXTENSION *)stmt->extension)->fields_ma_alloc_root;
 +      uint i;
 +
++      if (stmt->bind_result_done)
++      {
++        /* Bound result buffers describe the previous result shape. */
++        stmt_set_error(stmt, CR_NEW_STMT_METADATA, SQLSTATE_UNKNOWN, 0);
++        return(1);
++      }
++
 +      // 'ma_free_root' will free all the allocated memory for 'fields_ma_alloc_root'
 +      // for this reason we need to allocate again all the fields and also allocate
 +      // the required space for 'MYSQL_BIND'.
@@ -29,6 +36,9 @@
 +          !(stmt->fields= (MYSQL_FIELD *)ma_alloc_root(fields_ma_alloc_root,
 +          sizeof(MYSQL_FIELD) * mysql->field_count)))
 +      {
++        stmt->bind= NULL;
++        stmt->fields= NULL;
++        stmt->field_count= 0;
 +        stmt_set_error(stmt, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
 +        return(1);
 +      }
@@ -63,7 +73,7 @@
      {
        uint i;
        for (i=0; i < stmt->field_count; i++)
-@@ -2232,12 +2286,8 @@
+@@ -2232,12 +2296,8 @@
          stmt->fields[i].charsetnr= mysql->fields[i].charsetnr;
          stmt->fields[i].max_length= mysql->fields[i].max_length;
        }

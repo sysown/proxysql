@@ -26,27 +26,6 @@
    {
      if (ctxt)
        my_context_install_suspend_resume_hook(ctxt, NULL, NULL);
-@@ -2336,10 +2353,11 @@
-   return(0);
- }
- 
--void ma_invalidate_stmts(MYSQL *mysql, const char *function_name)
-+void ma_invalidate_stmts(MYSQL *mysql, const char *function_name __attribute__((unused)))
- {
-   if (mysql->stmts)
-   {
-+    /*
-     LIST *li_stmt= mysql->stmts;
- 
-     for (; li_stmt; li_stmt= li_stmt->next)
-@@ -2348,6 +2366,7 @@
-       stmt->mysql= NULL;
-       stmt_set_error(stmt, CR_STMT_CLOSED, SQLSTATE_UNKNOWN, 0, function_name);
-     }
-+    */
-     mysql->stmts= NULL;
-   }
- }
 @@ -2668,6 +2687,60 @@
    return;
  }

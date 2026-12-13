@@ -210,14 +210,20 @@ void check_execute(MYSQL* proxy, const vector<stmt_params_t>& stmts, bool exp_sc
 			constexpr int first_reply_timeout_ms = 90 * 1000;
 			const bool header = tap_socket::recv_all(proxy->net.fd, res_buf, 4, first_reply_timeout_ms);
 			const size_t payload_size = res_buf[0] | (size_t(res_buf[1]) << 8) | (size_t(res_buf[2]) << 16);
-			bool complete = header && payload_size >= 1 && payload_size <= sizeof(res_buf) - 4;
-			if (complete) {
+			bool complete = false;
+			std::string read_error;
+			if (!header) {
+				read_error = strerror(errno);
+			} else if (payload_size < 1 || payload_size > sizeof(res_buf) - 4) {
+				read_error = "Invalid response payload size";
+			} else {
 				complete = tap_socket::recv_all(proxy->net.fd, res_buf + 4, payload_size);
+				if (!complete) read_error = strerror(errno);
 			}
 			ok (
 				complete,
 				"%ld - Complete Fake EXECUTE response read   error=\"%s\" payload_size=%zu",
-				exec_count, complete ? "" : strerror(errno), payload_size
+				exec_count, read_error.c_str(), payload_size
 			);
 			if (!complete) BAIL_OUT("Incomplete or oversized Fake EXECUTE response");
 

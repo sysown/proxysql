@@ -74,7 +74,6 @@ jobs:
         archive="proxysql-macos-$(uname -m).tar.gz"
         tar -C "$GITHUB_WORKSPACE/src" -czf "$archive" proxysql
         shasum -a 256 "$archive" | tee "$archive.sha256"
-        shasum -a 256 -c "$archive.sha256"
         test "$(tar -tzf "$archive")" = proxysql
         tar -xzf "$archive"
         cmp proxysql "$GITHUB_WORKSPACE/src/proxysql"
@@ -90,6 +89,7 @@ jobs:
     paths:
     - .github/workflows/CI-macos-unit-smoke.yml
     - Makefile
+    - common_mk/mariadb_connector.mk
     - deps/**
     - include/**
     - lib/**
