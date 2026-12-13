@@ -1695,6 +1695,22 @@ static void sc_rw_reuse_case(bool named) {
         st1.c_str(), st2.c_str());
 }
 
+// Exercise rewrites with each frontend protocol on the backend mode selected by the caller.
+static void sc_rw_test_mode(const ScRwConfig& cfg, bool native) {
+    const char* proto_name[] = { "simple", "extended", "pipeline" };
+    for (int p = 0; p < CLIENT_PROTOCOLS; p++) {
+        g_proto = (Proto)p;
+        g_mode = std::string(native ? "native " : "libpq ") + proto_name[p];
+        for (const auto& k : sc_rw_cases) sc_rw_case(cfg, k);
+    }
+    g_proto = Proto::SIMPLE;
+    if (cfg.tracks && std::string(cfg.algo) == "3") {
+        g_mode = std::string(native ? "native" : "libpq") + " extended";
+        sc_rw_reuse_case(false);
+        sc_rw_reuse_case(true);
+    }
+}
+
 static void test_set_config_rewritten(const BackendModes& modes) {
     PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
@@ -1707,24 +1723,13 @@ static void test_set_config_rewritten(const BackendModes& modes) {
     }
     rules = rules && pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
     ok(rules, "set_config rewrite: %zu query rules loaded", std::size(sc_rw_rules));
-    const char* proto_name[3] = { "simple", "extended", "pipeline" };
     for (const auto& cfg : sc_rw_configs) {
         pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", cfg.algo);
         pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", cfg.qpp);
         for (const bool native : modes.native) {
             modes.select(admin.get(), native);
             if (hg >= 0) uncapHostgroup(admin.get(), hg);
-            for (int p = 0; p < CLIENT_PROTOCOLS; p++) {
-                g_proto = (Proto)p;
-                g_mode = std::string(native ? "native " : "libpq ") + proto_name[p];
-                for (const auto& k : sc_rw_cases) sc_rw_case(cfg, k);
-            }
-            g_proto = Proto::SIMPLE;
-            if (cfg.tracks && std::string(cfg.algo) == "3") {
-                g_mode = std::string(native ? "native" : "libpq") + " extended";
-                sc_rw_reuse_case(false);
-                sc_rw_reuse_case(true);
-            }
+            sc_rw_test_mode(cfg, native);
         }
     }
     g_proto = Proto::SIMPLE;
