@@ -231,7 +231,6 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 	template<class, class, class, class> friend class Worker_Scheduler;
 #ifdef PROXYSQL31
     bool collecting_releases = false;
-    bool refreshing_waiter_deadlines = false;
     std::vector<unsigned> released_hostgroups;
     std::deque<MySQL_Session*> session_continuations;
 #endif
@@ -302,8 +301,6 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 	ProxySQL_Poll<MySQL_Data_Stream> mypolls;
 #ifdef PROXYSQL31
 	PgSQL_Waiter_Lists waiter_lists;
-	// Conservative lower bound: zero is unknown, ~0ULL means no deadline.
-	unsigned long long waiter_deadline_hint { 0 };
 	unsigned long long last_b_rearm_us = 0;
 #endif // PROXYSQL31
 	pthread_t thread_id;

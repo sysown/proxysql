@@ -6551,6 +6551,7 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 		pool_stats = PgHGM->get_hostgroup_pool_stats(pool_stats_hid);
 	}
 	hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid);
+	if (mc) thread->waiter_lists.local_acquisition(pool_stats_hid);
 #endif
 	if (mc) {
 		mybe->server_myds->attach_connection(mc);
@@ -6991,6 +6992,9 @@ void PgSQL_Session::handle_transaction_state() {
 
 void PgSQL_Session::RequestEnd(PgSQL_Data_Stream* myds, bool called_on_failure) {
 #ifdef PROXYSQL31
+	// A timeout or cancellation can dispatch a buffered command before
+	// control returns to the scheduler. Retire this request's turn first.
+	if (waiter_node.session) thread->leave_waiter(this);
 	hostgroup_pool_wait.finish(thread ? thread->curtime : monotonic_time());
 #endif
 
