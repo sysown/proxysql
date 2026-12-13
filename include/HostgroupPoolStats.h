@@ -127,6 +127,7 @@ public:
 		stats_ = stats;
 		hostgroup_id_ = hostgroup_id;
 		started_us_ = now_us;
+		started_acquisitions_ = stats->acquisitions();
 		stats_->begin_wait();
 	}
 
@@ -154,6 +155,7 @@ public:
 	}
 
 	uint64_t started_us() const { return started_us_; }
+	uint64_t started_acquisitions() const { return started_acquisitions_; }
 
 	bool active() const {
 		return stats_ != nullptr;
@@ -163,6 +165,7 @@ private:
 	HostgroupPoolStats* stats_ {nullptr};
 	unsigned int hostgroup_id_ {0};
 	uint64_t started_us_ {0};
+	uint64_t started_acquisitions_ {0};
 };
 
 #endif // PROXYSQL31

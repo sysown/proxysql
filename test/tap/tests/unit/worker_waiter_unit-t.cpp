@@ -638,12 +638,14 @@ static void test_pool_fairness() {
 		Used *ConnectionsUsed;
 		unsigned max_connections = 2;
 		unsigned weight = 1;
+		uint64_t pool_hold_turn = 0;
 	} first{&used}, second{&used};
 	PoolFairness pool;
 	HostgroupPoolStats stats;
 	PoolFairness::Waiter a, b;
 	uint64_t now = 1000000;
 	unsigned clocks = 0;
+	const auto no_capacity = [] { return false; };
 	auto clock = [&clocks, &now] { ++clocks; return now; };
 	PoolFairness::Request first_request{1}, other{1}, successor{2}, fresh_request{3};
 	auto retry = [&pool, &first_request, &other, &a, &stats, &now](PoolFairness::Waiter& worker, uint64_t deadline = 0, size_t depth = 1) {
@@ -684,11 +686,11 @@ static void test_pool_fairness() {
 	used.count = 1;
 	now += 3000;
 	ok(!pool.defer(&other, &first, clock), "the grace period expires if the worker cannot run");
-	pool.acquired(&other, &first);
+	pool.acquired(&other, &first, no_capacity);
 	ok(pool.defer(&other, &first, clock), "the next release retries a missed handoff");
 	ok(a.queued(), "another session cannot hide a stalled queue head");
 	now += 3000;
-	pool.acquired(&other, &second);
+	pool.acquired(&other, &second, no_capacity);
 	Server *candidates[] = {&second, &first};
 	unsigned count = 2;
 	uint64_t weight = 2;
@@ -699,10 +701,17 @@ static void test_pool_fairness() {
 	weight = 1;
 	pool.filter(other, candidates, count, weight, clock);
 	ok(!count && !weight, "a surviving server can offer the next turn after grace expires");
-	pool.acquired(&other, &first);
-	ok(pool.defer(&other, &second, clock) && !pool.defer(&other, &first, clock),
-		"an unrelated checkout during grace keeps the selected slot protected");
-	pool.acquired(&first_request, &second);
+	now += 3000;
+	candidates[0] = &first;
+	count = 1;
+	weight = 1;
+	pool.filter(other, candidates, count, weight, clock);
+	ok(count == 1 && weight == 1, "a different routing view cannot renew the original hold");
+	pool.acquired(&other, &first, no_capacity);
+	ok(pool.defer(&other, &first, clock), "the original slot can be held again after use");
+	ok(!pool.defer(&other, &second, clock),
+		"another server stays available during the new hold");
+	pool.acquired(&first_request, &second, no_capacity);
 	a.advance();
 	ok(pool.empty(), "service of the stalled head releases preference");
 	pool.observe_miss(a, successor, stats, now, detection, 0, 1, 3, -1);
@@ -723,8 +732,8 @@ static void test_pool_fairness() {
 	ok(pool.empty(), "an expired request never claims a turn");
 	retry(b, now + 250000, 5);
 	ok(b.queued(), "a short deadline and a backlog trigger earlier intervention");
-	now += 500000;
-	pool.observe_miss(a, fresh_request, stats, now, fresh, 0, 1, 3, -1);
+	now += 200000;
+	pool.observe_miss(a, fresh_request, stats, now, fresh, now + 100000, 1, 3, -1);
 	ok(a.queued() && pool.defer(&fresh_request, &first, clock), "workers are served by oldest request");
 	b.cancel();
 	ok(!pool.defer(&fresh_request, &first, clock), "cancelling the head passes preference to the next worker");
@@ -735,16 +744,31 @@ static void test_pool_fairness() {
 	int fds[2];
 	if (pipe(fds)) BAIL_OUT("wake pipe failed");
 	PoolFairness::Waiter served, waiting;
-	served.start(first_request, stats, now);
-	waiting.start(other, stats, now);
+	served.start(first_request, stats.acquisitions(), now);
+	waiting.start(other, stats.acquisitions(), now);
 	peers();
 	pool.observe_miss(served, first_request, stats, now + 500000, now, 0, 1, 1, fds[1]);
 	pool.observe_miss(waiting, other, stats, now + 500000, now, 0, 1, 1, fds[1]);
 	pool.notify();
 	ok(served.wake_pending() && !waiting.wake_pending(), "only the head receives the release");
-	pool.acquired(&first_request, &first);
+	pool.acquired(&first_request, &first, no_capacity);
 	ok(!served.queued() && waiting.queued() && !waiting.wake_pending(),
 		"a successful checkout does not forward the consumed wakeup");
+	waiting.cancel();
+
+	served.start(first_request, stats.acquisitions(), now);
+	waiting.start(other, stats.acquisitions(), now);
+	peers();
+	pool.observe_miss(served, first_request, stats, now + 500000, now, now + 750000, 1, 1, fds[1]);
+	pool.observe_miss(waiting, other, stats, now + 500000, now, 0, 1, 1, fds[1]);
+	now += 750000;
+	ok(served.queued() && !pool.defer(&other, &first, clock),
+		"a queued head cannot reserve a slot after its connect deadline");
+	pool.notify();
+	pool.notify();
+	pool.acquired(&first_request, &first, [] { return true; });
+	ok(!served.queued() && waiting.queued() && waiting.wake_pending(),
+		"coalesced releases wake the successor when capacity remains after checkout");
 	waiting.cancel();
 	close(fds[0]);
 	close(fds[1]);
@@ -761,10 +785,8 @@ static void test_cross_worker_wait(Pool *pool, const char *name) {
 	auto join_queue = [hg, pool](Worker& worker, int& peer) {
 		if (!worker.init()) BAIL_OUT("worker init failed");
 		worker.curtime = 1000000;
-		auto *s = new_waiter<Worker, Session, Stream>(worker, peer, hid, worker.curtime + 1500000);
+		auto *s = new_waiter<Worker, Session, Stream>(worker, peer, hid);
 		worker.leave_waiter(s);
-		// Match the first miss in the session handler. The only retry
-		// before the deadline must see checkouts since admission.
 		s->hostgroup_pool_wait.observe(&hg->pool_stats, worker.curtime, false, hid);
 		worker.enter_waiter(s, hid);
 		s->scheduler_managed = true;
@@ -856,6 +878,46 @@ static void test_cross_worker_wait(Pool *pool, const char *name) {
 	discard(conn);
 	a.close_scheduled_session(0);
 	close(pa);
+}
+
+template<class Worker, class Session, class Stream, class Pool>
+static void test_stall_checkpoint(Pool *pool, const char* name) {
+	constexpr unsigned hid = 997;
+	Worker worker;
+	if (!worker.init()) BAIL_OUT("worker init failed");
+	worker.curtime = 1000000;
+	pool->wrlock();
+	auto* hg = pool->MyHGC_lookup(hid);
+	pool->wrunlock();
+
+	int first_fd, next_fd;
+	auto* first = new_waiter<Worker, Session, Stream>(worker, first_fd, hid, 2500000);
+	worker.leave_waiter(first);
+	first->hostgroup_pool_wait.observe(&hg->pool_stats, worker.curtime, false, hid);
+	hg->pool_stats.record_acquisition();
+	hg->pool_stats.record_acquisition();
+	worker.enter_waiter(first, hid);
+
+	auto* next = new_waiter<Worker, Session, Stream>(worker, next_fd, hid, 3500000);
+	next->hostgroup_pool_wait.observe(&hg->pool_stats, worker.curtime, false, hid);
+	worker.curtime = 2000000;
+	first->scheduler_managed = true;
+	pool->get_MyConn_from_pool(hid, first, false, nullptr, 0, -1);
+	ok(!hg->pool_fairness.empty(), "%s: the first retry sees peer checkouts before enqueue", name);
+
+	// Add a successor after the rescued backlog has been recorded.
+	worker.leave_waiter(next);
+	worker.enter_waiter(next, hid);
+	worker.close_scheduled_session(0);
+	close(first_fd);
+	hg->pool_stats.record_acquisition();
+	hg->pool_stats.record_acquisition();
+	worker.curtime = 3000000;
+	next->scheduler_managed = true;
+	pool->get_MyConn_from_pool(hid, next, false, nullptr, 0, -1);
+	ok(!hg->pool_fairness.empty(), "%s: the first retry sees peer checkouts since promotion", name);
+	worker.close_scheduled_session(0);
+	close(next_fd);
 }
 
 template<class Worker, class Session, class Stream, class Pool>
@@ -1048,7 +1110,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(198);
+	plan(206);
 #else
 	plan(27);
 #endif
@@ -1078,6 +1140,8 @@ int main() {
 	test_mysql_timeout();
 	test_pgsql_timeout();
 	test_pool_fairness();
+	test_stall_checkpoint<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>(MyHGM, "MySQL");
+	test_stall_checkpoint<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>(PgHGM, "PgSQL");
 	test_buffered_pgsql_retry();
 	test_cross_worker_wait<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, false>(MyHGM, "MySQL");
 	test_cross_worker_wait<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, true>(MyHGM, "MySQL");
