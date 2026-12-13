@@ -725,26 +725,29 @@ void MySQL_Data_Stream::check_data_flow() {
 		// @note This is a "temporary" solution that should be removed if packet queueing is implemented, since
 		// it will make the 'unexp_com_pings' field obsolete.
 		///////////////////////////////////////////////////////////////////////////////////////////////
-		if (PSarrayIN->len >= 1 && PSarrayIN->pdata[0].size == 5) {
-			const uint8_t c = *(static_cast<uint8_t*>(PSarrayIN->pdata[0].ptr) + sizeof(mysql_hdr));
-
-			if (c == _MYSQL_COM_PING && this->sess->status != WAITING_CLIENT_DATA) {
-				const string cli_addr { get_client_addr(this->client_addr) };
-				proxy_warning(
-					"Handling unexpected COM_PING packet   client_addr=\"%s\" sess_status=%d myds_status=%d\n",
-					cli_addr.c_str(), this->sess->status, this->DSS
-				);
-
-				// Queue the COM_PING for later handling at MySQL_Session level
-				this->unexp_com_pings += 1;
-				this->sess->thread->status_variables.stvar[st_var_unexpected_com_ping] += 1;
-
-				// Discard the packet before session attempts to handle it
-				PtrSize_t pkt {};
-				PSarrayIN->remove_index(0, &pkt);
+		if (sess && sess->status != WAITING_CLIENT_DATA) {
+			// A single poll cycle can queue several pings, including from separate TLS records.
+			// Consume only the leading pings so other commands keep their place in the queue.
+			unsigned int ping_count = 0;
+			while (ping_count < PSarrayIN->len) {
+				const PtrSize_t& pkt = *PSarrayIN->index(ping_count);
+				if (pkt.size != sizeof(mysql_hdr) + 1 ||
+					static_cast<const uint8_t*>(pkt.ptr)[sizeof(mysql_hdr)] != _MYSQL_COM_PING) {
+					break;
+				}
 				l_free(pkt.size, pkt.ptr);
+				++ping_count;
+			}
 
-				// Return without further checks
+			if (ping_count != 0) {
+				const string cli_addr { get_client_addr(client_addr) };
+				proxy_warning(
+					"Handling unexpected COM_PING packet(s)   client_addr=\"%s\" sess_status=%d myds_status=%d count=%u\n",
+					cli_addr.c_str(), sess->status, DSS, ping_count
+				);
+				unexp_com_pings += ping_count;
+				sess->thread->status_variables.stvar[st_var_unexpected_com_ping] += ping_count;
+				PSarrayIN->remove_index_range(0, ping_count);
 				return;
 			}
 		}
