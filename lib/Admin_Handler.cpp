@@ -851,17 +851,41 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 	}
 	if (query_no_space_length==sizeof("PROXYSQL READONLY") - 1 && !strncasecmp("PROXYSQL READONLY",query_no_space, query_no_space_length)) {
 		// this command enables admin_read_only , so the admin module is in read_only mode
+#ifdef PROXYSQL40
+		proxy_info("Received PROXYSQL READONLY command: forcing read-only mode (FORCED_RO)\n");
+#else
 		proxy_info("Received PROXYSQL READONLY command\n");
+#endif /* PROXYSQL40 */
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+#ifdef PROXYSQL40
+		SPA->set_ro_mode(ADMIN_RO_MODE_FORCED_RO);
+#else
 		SPA->set_read_only(true);
+#endif /* PROXYSQL40 */
 		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 		return false;
 	}
 	if (query_no_space_length==sizeof("PROXYSQL READWRITE") - 1 && !strncasecmp("PROXYSQL READWRITE",query_no_space, query_no_space_length)) {
 		// this command disables admin_read_only , so the admin module won't be in read_only mode
+#ifdef PROXYSQL40
+		proxy_info("Received PROXYSQL WRITE command: forcing read-write mode (FORCED_RW)\n");
+#else
 		proxy_info("Received PROXYSQL WRITE command\n");
+#endif /* PROXYSQL40 */
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+#ifdef PROXYSQL40
+		SPA->set_ro_mode(ADMIN_RO_MODE_FORCED_RW);
+		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
+		return false;
+	}
+	if (query_no_space_length==strlen("PROXYSQL READONLY AUTO") && !strncasecmp("PROXYSQL READONLY AUTO",query_no_space, query_no_space_length)) {
+		// returns read-only control to the cluster leader election (AUTO mode)
+		proxy_info("Received PROXYSQL READONLY AUTO command\n");
+		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+		SPA->set_ro_mode(ADMIN_RO_MODE_AUTO);
+#else
 		SPA->set_read_only(false);
+#endif /* PROXYSQL40 */
 		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 		return false;
 	}
@@ -1632,6 +1656,12 @@ bool admin_handler_command_set(char *query_no_space, unsigned int query_no_space
 template <typename S>
 bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query_no_space_length, S* sess, ProxySQL_Admin *pa, char **q, unsigned int *ql) {
 	proxy_debug(PROXY_DEBUG_ADMIN, 5, "Received command %s\n", query_no_space);
+#ifdef PROXYSQL40
+	if (pa->effective_read_only()) {
+		pa->send_error_msg_to_client(sess, pa->read_only_command_error().c_str());
+		return false;
+	}
+#endif /* PROXYSQL40 */
 
 #ifdef DEBUG
 	if ((query_no_space_length>11) && ( (!strncasecmp("SAVE DEBUG ", query_no_space, 11)) || (!strncasecmp("LOAD DEBUG ", query_no_space, 11))) ) {
@@ -3999,7 +4029,11 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		query_length=strlen(q)+5;
 		query=(char *)l_alloc(query_length);
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+#ifdef PROXYSQL40
+		bool ro=SPA->effective_read_only();
+#else
 		bool ro=SPA->get_read_only();
+#endif /* PROXYSQL40 */
 		//sprintf(query,q,( ro ? "ON" : "OFF"));
 		PtrSize_t pkt_2;
 		if (ro) {
@@ -4024,7 +4058,11 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		query_length=strlen(q)+5;
 		query=(char *)l_alloc(query_length);
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+#ifdef PROXYSQL40
+		bool ro=SPA->effective_read_only();
+#else
 		bool ro=SPA->get_read_only();
+#endif /* PROXYSQL40 */
 		//sprintf(query,q,( ro ? "ON" : "OFF"));
 		PtrSize_t pkt_2;
 		if (ro) {
@@ -4099,6 +4137,35 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			goto __run_query;
 		}
 
+
+#ifdef PROXYSQL40
+		if ((query_no_space_length == strlen("SELECT GLOBAL_UUID()")) && (!strncasecmp("SELECT GLOBAL_UUID()", query_no_space, strlen("SELECT GLOBAL_UUID()")))) {
+			const char *uuid_val = (GloVars.uuid ? GloVars.uuid : "");
+			uint16_t setStatus = 0;
+			auto *myds=sess->client_myds;
+			auto *myprot=&sess->client_myds->myprot;
+			myds->DSS=STATE_QUERY_SENT_DS;
+			int sid=1;
+			myprot->generate_pkt_column_count(true,NULL,NULL,sid,1); sid++;
+			myprot->generate_pkt_field(true,NULL,NULL,sid,(char *)"",(char *)"",(char *)"",(char *)"UUID",(char *)"",33,36,MYSQL_TYPE_VAR_STRING,0,0,false,0,NULL); sid++;
+			myds->DSS=STATE_COLUMN_DEFINITION;
+			myprot->generate_pkt_EOF(true,NULL,NULL,sid,0, setStatus); sid++;
+			char **p=(char **)malloc(sizeof(char*)*1);
+			unsigned long *l=(unsigned long *)malloc(sizeof(unsigned long)*1);
+			l[0]=strnlen(uuid_val, 64);
+			p[0]=(char *)uuid_val;
+			myprot->generate_pkt_row(true,NULL,NULL,sid,1,l,p); sid++;
+			myds->DSS=STATE_ROW;
+			myprot->generate_pkt_EOF(true,NULL,NULL,sid,0, setStatus); sid++;
+			myds->DSS=STATE_SLEEP;
+			run_query=false;
+			free(l);
+			free(p);
+			goto __run_query;
+		}
+
+
+#endif /* PROXYSQL40 */
 
 		if (is_clear_lockout_command(std::string_view(query_no_space, query_no_space_length))) {
 			clear_passthrough_auth_lockout(std::string_view(query, query_length - 1), sess, pa);
@@ -5715,7 +5782,11 @@ __run_query:
 	if (run_query) {
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
 		if (sess->session_type == PROXYSQL_SESSION_ADMIN) { // no stats
+#ifdef PROXYSQL40
+			if (SPA->effective_read_only()) { // disable writes if the admin interface is in read_only mode
+#else
 			if (SPA->get_read_only()) { // disable writes if the admin interface is in read_only mode
+#endif /* PROXYSQL40 */
 				SPA->admindb->execute("PRAGMA query_only = ON");
 				SPA->admindb->execute_statement(query, &error , &cols , &affected_rows , &resultset);
 				SPA->admindb->execute("PRAGMA query_only = OFF");

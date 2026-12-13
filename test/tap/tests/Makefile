@@ -317,6 +317,13 @@ test_duckdb_replica_recovery-t test_duckdb_replica_bench-t test_duckdb_mysql_typ
 		-DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' \
 		$(MYLIBS) $(STATIC_LIBS) -o $@
 
+ifeq ($(PROXYSQL40),1)
+CLUSTER_LEADER_TEST_PLUGIN := $(PROXYSQL_PATH)/test/tap/test_helpers/libproxysql_fake_plugin.so
+test_cluster_leader_election-t: $(CLUSTER_LEADER_TEST_PLUGIN)
+$(CLUSTER_LEADER_TEST_PLUGIN): $(PROXYSQL_PATH)/test/tap/test_helpers/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
+	$(MAKE) -C unit $@
+endif
+
 %-t: %-t.cpp $(TAP_LDIR)/libtap$(SHLIB_EXT) $(POSTGRESQL_STATIC_LIBS)
 	$(CXX) $< $(IDIRS) $(LDIRS) $(OPT) $(MYLIBS) $(STATIC_LIBS) -o $@
 

@@ -870,6 +870,10 @@ UNIT_TESTS += $(AI_GENAI_UNIT_TESTS) \
 endif
 endif
 
+ifeq ($(PROXYSQL40),1)
+UNIT_TESTS += cluster_leader_election_unit-t cluster_leader_membership_unit-t tsdb_cluster_aggregator_unit-t
+endif
+
 .PHONY: all
 
 # Alias: top-level 'make unit_tests' (via test/tap/Makefile) forwards the goal
