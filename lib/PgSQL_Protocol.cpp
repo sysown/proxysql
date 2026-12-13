@@ -1572,7 +1572,7 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 
 			const auto keepalive = std::find_if(
 				std::begin(frontend_keepalive_options), std::end(frontend_keepalive_options),
-				[&param_key](const FrontendKeepaliveOption& option) { return param_key == option.name; });
+				[&key = param_key](const FrontendKeepaliveOption& option) { return key == option.name; });
 			if (keepalive != std::end(frontend_keepalive_options)) {
 				char* normalized = nullptr;
 				if (!keepalive->validator.validate(param_val.c_str(), &keepalive->validator.params, sess, &normalized)) {
