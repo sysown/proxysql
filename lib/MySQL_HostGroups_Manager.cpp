@@ -3047,14 +3047,17 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 #ifdef PROXYSQL31
 	if (mysrvc)
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type, mode);
-	if (conn) fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc);
-	else if (mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
+	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
 		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
 #else
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type);
 #endif
 	if (conn) {
 		mysrvc->ConnectionsUsed->add(conn);
+#ifdef PROXYSQL31
+		fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc,
+			[myhgc] { return myhgc->has_pool_capacity(); });
+#endif
 		status.myconnpoll_get_ok++;
 		mysrvc->update_max_connections_used();
 	}

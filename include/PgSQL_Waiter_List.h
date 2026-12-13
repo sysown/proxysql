@@ -37,15 +37,17 @@ class PgSQL_Waiter_Lists {
 		PgSQL_Waiter_Node *first_eligible = nullptr;
 		size_t eligible_count = 0;
 		uint64_t admissions = 0;
+		const HostgroupPoolStats* stats = nullptr;
 
 		// Constrained checkouts keep their position in the local list,
 		// but cannot represent this worker in the shared queue.
-		void select_first(PgSQL_Waiter_Node *n, Cancel cancel) {
+		void select_first(PgSQL_Waiter_Node *n, Cancel cancel, uint64_t now) {
 			while (n && !n->eligible) n = n->next;
 			if (n == first_eligible) return;
 			if (worker.queued()) cancel(worker);
 			worker.advance();
 			first_eligible = n;
+			if (n && stats && now) worker.start(n->request, stats->acquisitions(), now);
 		}
 #endif
 	};
@@ -93,7 +95,7 @@ public:
 			auto& list = by_hid.at(n.hid);
 			if (eligible) ++list.eligible_count;
 			else --list.eligible_count;
-			list.select_first(list.head, cancel);
+			list.select_first(list.head, cancel, s->thread->curtime);
 		}
 	}
 
@@ -138,19 +140,24 @@ public:
 		L.tail = &n;
 		L.size++;
 #ifdef PROXYSQL31
+		if (wait && wait->active_stats(n.hid)) L.stats = wait->active_stats(n.hid);
 		n.request.admission = ++L.admissions;
 		if (n.eligible) {
 			if (!L.first_eligible) {
 				L.first_eligible = &n;
-				if (const auto *stats = wait ? wait->active_stats(n.hid) : nullptr)
-					L.worker.start(n.request, *stats, wait->started_us());
+				if (wait && wait->active_stats(n.hid))
+					L.worker.start(n.request, wait->started_acquisitions(), wait->started_us());
 			}
 			++L.eligible_count;
 		}
 #endif
 	}
 
-	void unlink(PgSQL_Waiter_Node& n) {
+	void unlink(PgSQL_Waiter_Node& n
+#ifdef PROXYSQL31
+		, uint64_t now = 0
+#endif
+	) {
 		if (n.owner != this) return;
 		auto it = by_hid.find(n.hid);
 		if (it == by_hid.end()) {
@@ -162,7 +169,7 @@ public:
 			(n.next ? n.next->prev != &n : L.tail != &n)) return;
 #ifdef PROXYSQL31
 		if (n.eligible) --L.eligible_count;
-		if (L.first_eligible == &n) L.select_first(n.next, cancel);
+		if (L.first_eligible == &n) L.select_first(n.next, cancel, now);
 #endif
 		if (n.prev) {
 			n.prev->next = n.next;

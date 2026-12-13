@@ -33,6 +33,7 @@ public:
 		int wake_fd = -1;
 		std::atomic<bool> notified{false};
 		uint64_t since = 0;
+		uint64_t deadline = 0;
 		uint64_t checkpoint = 0;
 		uint64_t drain_through = 0;
 	public:
@@ -52,23 +53,22 @@ public:
 
 		// Record peer progress from the first wait, even if the retry
 		// delay leaves only one retry before the connect deadline.
-		void start(const Request& candidate, const HostgroupPoolStats& stats, uint64_t now) {
+		void start(const Request& candidate, uint64_t acquisitions, uint64_t now) {
 			request = &candidate;
 			since = now;
-			checkpoint = stats.acquisitions();
+			checkpoint = acquisitions;
 		}
 
-		void cancel() { unlink(false); }
+		void cancel() { unlink(wake_pending()); }
 
 	private:
-		void unlink(bool served) {
+		void unlink(bool forward_wake) {
 			if (!queue) return;
 			if (prev) prev->next = next;
 			else {
 				queue->head = next;
-				queue->prefer_until = 0;
-				// A withdrawing head leaves its wakeup for the next worker.
-				if (!served && wake_pending()) queue->notify();
+				queue->next_turn();
+				if (forward_wake) queue->notify();
 			}
 			if (next) next->prev = prev;
 			else queue->tail = prev;
@@ -89,6 +89,7 @@ public:
 		uint64_t now, uint64_t started, uint64_t deadline, std::size_t depth,
 		uint64_t last_admission, int wake_fd) {
 		assert(depth);
+		w.deadline = deadline;
 		if (w.queued()) {
 			// A normal retry consumed the wakeup but lost the slot.
 			w.notified.store(false);
@@ -96,7 +97,7 @@ public:
 		}
 		if (!started || (deadline && now >= deadline)) return;
 		// A successor outside the rescued backlog must show a fresh stall.
-		if (w.request != &request) w.start(request, stats, now);
+		if (w.request != &request) w.start(request, stats.acquisitions(), now);
 		if (request.admission > w.drain_through) {
 			// Limit the stall interval by the time left to serve the local
 			// backlog. A long but steadily advancing queue stays local.
@@ -124,7 +125,7 @@ public:
 		if (prev) prev->next = &w;
 		else {
 			head = &w;
-			prefer_until = 0;
+			next_turn();
 			if (w.next && w.next->wake_pending()) notify();
 		}
 		if (w.next) w.next->prev = &w;
@@ -140,12 +141,16 @@ public:
 		while (::write(head->wake_fd, &wake, 1) < 0 && errno == EINTR) {}
 	}
 
-	template<class Server>
-	void acquired(const Request *request, const Server *server) {
+	template<class Server, class HasCapacity>
+	void acquired(const Request *request, Server *server, HasCapacity has_capacity) {
 		if (!head) return;
-		if (head->request == request) head->unlink(true);
-		// A checkout elsewhere cannot renew grace on an unchanged slot.
-		else if (preferred_server == reinterpret_cast<uintptr_t>(server)) prefer_until = 0;
+		if (head->request == request) {
+			head->unlink(head->next && has_capacity());
+		} else if (server->pool_hold_turn == turn) {
+			// This checkout consumes the slot. A future return can offer it again.
+			server->pool_hold_turn = 0;
+			if (preferred_server == reinterpret_cast<uintptr_t>(server)) prefer_until = 0;
+		}
 	}
 
 	bool empty() const { return !head; }
@@ -158,7 +163,10 @@ public:
 			server->ConnectionsUsed->conns_length() + 1 < server->max_connections) return false;
 		if (prefer_until && preferred_server != reinterpret_cast<uintptr_t>(server)) return false;
 		const auto t = now();
+		if (head->deadline && t >= head->deadline) return false;
 		if (!prefer_until) {
+			if (server->pool_hold_turn == turn) return false;
+			server->pool_hold_turn = turn;
 			preferred_server = reinterpret_cast<uintptr_t>(server);
 			prefer_until = t + grace_us;
 			// Capacity can also appear without a connection return.
@@ -173,7 +181,8 @@ public:
 	void filter(const Request& request, Server **servers, unsigned& count, uint64_t& weight, Clock now) {
 		if (!head || head->request == &request) return;
 		// An expired hold remains spent while its server is still eligible.
-		// If that server disappeared, a survivor may offer the next turn.
+		// A different candidate can offer a turn if the old server is absent
+		// from this selection. The old server's hold is still spent.
 		if (prefer_until && now() >= prefer_until) {
 			for (unsigned i = 0; i < count; ++i) {
 				if (servers[i]->weight && reinterpret_cast<uintptr_t>(servers[i]) == preferred_server) return;
@@ -190,6 +199,12 @@ public:
 	}
 
 private:
+	void next_turn() {
+		++turn;
+		prefer_until = 0;
+	}
+
+	uint64_t turn = 0;
 	Waiter *head = nullptr, *tail = nullptr;
 	uintptr_t preferred_server = 0;
 	uint64_t prefer_until = 0;

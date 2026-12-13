@@ -188,6 +188,9 @@ class PgSQL_SrvC {	// MySQL Server Container
 	enum MySerStatus status;
 	unsigned int compression;
 	int64_t max_connections;
+#ifdef PROXYSQL31
+	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
+#endif
 	unsigned int aws_aurora_current_lag_us;
 	unsigned int max_replication_lag;
 	unsigned int max_connections_used; // The maximum number of connections that has been opened

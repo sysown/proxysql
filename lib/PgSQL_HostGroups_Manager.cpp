@@ -2941,14 +2941,17 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 #ifdef PROXYSQL31
 	if (mysrvc)
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
-	if (conn) fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc);
-	else if (mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
+	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
 		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
 #else
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
 #endif
 	if (conn) {
 		mysrvc->ConnectionsUsed->add(conn);
+#ifdef PROXYSQL31
+		fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc,
+			[myhgc] { return myhgc->has_pool_capacity(); });
+#endif
 		status.pgconnpoll_get_ok++;
 		mysrvc->update_max_connections_used();
 	}

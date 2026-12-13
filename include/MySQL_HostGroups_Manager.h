@@ -215,6 +215,9 @@ class MySrvC {	// MySQL Server Container
 	int64_t weight;
 	unsigned int compression;
 	int64_t max_connections;
+#ifdef PROXYSQL31
+	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
+#endif
 private:
 	// Worker-local pools need a coherent lag and deadline without the manager lock.
 	// The estimate is at most 1,200,000 ms (600,000 ms measured plus 600,000 ms

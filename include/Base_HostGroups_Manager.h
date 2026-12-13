@@ -174,6 +174,22 @@ class BaseHGC {	// MySQL Host Group Container
 	using TypeSess = typename std::conditional<
 		 std::is_same_v<HGC, MyHGC>, MySQL_Session, PgSQL_Session
 	>::type;
+#ifdef PROXYSQL31
+	// A wake offers a normal retry. Each worker still applies its own
+	// routing constraints when it tries to use this capacity.
+	bool has_pool_capacity() const {
+		for (unsigned i = 0; i < mysrvs->cnt(); ++i) {
+			const auto* server = mysrvs->idx(i);
+			const auto status = [&] {
+				if constexpr (std::is_same_v<HGC, MyHGC>) return server->get_status();
+				else return server->status;
+			}();
+			if (status == MYSQL_SERVER_STATUS_ONLINE && server->weight > 0 &&
+				server->ConnectionsUsed->conns_length() < server->max_connections) return true;
+		}
+		return false;
+	}
+#endif
 	TypeSess *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, TypeSess *sess);
 	void refresh_online_server_count();
 	void log_num_online_server_count_error();
