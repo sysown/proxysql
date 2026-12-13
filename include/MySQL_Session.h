@@ -912,6 +912,9 @@ public:
 	int kill_type;
 	unsigned int hid;
 	int use_ssl;
+#ifdef PROXYSQL40
+	bool native_password_sha1 { false };
+#endif
 	MySQLBackendAuthType backend_auth_type { MySQLBackendAuthType::PASSWORD };
 	std::string configured_endpoint;
 	std::string region;

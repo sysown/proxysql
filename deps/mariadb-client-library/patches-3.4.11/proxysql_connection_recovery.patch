@@ -1,0 +1,244 @@
+--- include/mysql.h
++++ include/mysql.h
+@@ -265,6 +265,8 @@
+     MARIADB_OPT_MAX_COLUMNS,
+     MARIADB_OPT_SSL_KEYLOG_CALLBACK = MARIADB_OPT_MAX_COLUMNS + 1,
+     MARIADB_OPT_TLS_SERVER_NAME = MARIADB_OPT_MAX_COLUMNS + 2,
++    /* The supplied native-password credential encodes the first SHA-1 stage. */
++    MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1 = MARIADB_OPT_MAX_COLUMNS + 3,
+   };
+ 
+   enum mariadb_value {
+--- include/ma_common.h
++++ include/ma_common.h
+@@ -48,9 +48,16 @@
+ 
+ struct mysql_async_context;
+ 
++/* Internal helpers shared by the client and the native password plugin. */
++void ma_abort_result_read(MYSQL *mysql);
++int ma_native_password_stage1(const MYSQL *mysql, unsigned char *digest);
++int ma_scramble_41_from_stage1(const unsigned char *buffer, const char *scramble,
++                              const unsigned char *stage1);
++
+ struct st_mysql_options_extension {
+   char *plugin_dir;
+   char *default_auth;
++  my_bool proxysql_native_password_sha1;
+   char *ssl_crl;
+   char *ssl_crlpath;
+   char *server_public_key_path;
+--- libmariadb/mariadb_lib.c
++++ libmariadb/mariadb_lib.c
+@@ -717,6 +717,33 @@
+   ma_net_end(&mysql->net);
+   free_old_query(mysql);
+   return;
++}
++
++/* A named option takes precedence. Otherwise keep the preselected
++   collation (mysql_init supplies the ordinary default). */
++static int ma_select_auth_charset(MYSQL *mysql)
++{
++  const char *name= mysql->options.charset_name;
++  const MARIADB_CHARSET_INFO *charset= mysql->charset;
++
++  if (name)
++    charset= mysql_find_charset_name(name);
++  else if (!charset)
++    charset= mysql_find_charset_name(MARIADB_DEFAULT_CHARSET);
++  if (!charset)
++  {
++    my_set_error(mysql, CR_CANT_READ_CHARSET, SQLSTATE_UNKNOWN, 0,
++                 name ? name : MARIADB_DEFAULT_CHARSET, "compiled_in");
++    return 1;
++  }
++  mysql->charset= charset;
++  return 0;
++}
++
++void ma_abort_result_read(MYSQL *mysql)
++{
++  end_server(mysql);
++  mysql->server_status&= ~SERVER_MORE_RESULTS_EXIST;
+ }
+ 
+ void mthd_my_skip_result(MYSQL *mysql)
+@@ -2261,21 +2288,8 @@
+     }
+   }
+ 
+-  /* Set character set */
+-  if (mysql->options.charset_name)
+-    mysql->charset= mysql_find_charset_name(mysql->options.charset_name);
+-  else
+-    mysql->charset=mysql_find_charset_name(MARIADB_DEFAULT_CHARSET);
+-
+-  if (!mysql->charset)
+-  {
+-    net->last_errno=CR_CANT_READ_CHARSET;
+-    sprintf(net->last_error,ER(net->last_errno),
+-      mysql->options.charset_name ? mysql->options.charset_name :
+-                                    MARIADB_DEFAULT_CHARSET,
+-      "compiled_in");
++  if (ma_select_auth_charset(mysql))
+     goto error;
+-  }
+ 
+   mysql->client_flag= client_flag;
+ 
+@@ -2578,10 +2592,8 @@
+   int rc;
+   unsigned char old_status= mysql->net.tls_verify_status;
+ 
+-  if (mysql->options.charset_name)
+-    mysql->charset= mysql_find_charset_name(mysql->options.charset_name);
+-  else
+-    mysql->charset=mysql_find_charset_name(MARIADB_DEFAULT_CHARSET);
++  if (ma_select_auth_charset(mysql))
++    return 1;
+ 
+   mysql->user= strdup(user ? user : "");
+   mysql->passwd= strdup(passwd ? passwd : "");
+@@ -4300,6 +4312,9 @@
+     break;
+   case MARIADB_OPT_CONNECTION_READ_ONLY:
+     mysql->options.extension->read_only= *(my_bool *)arg1;
++    break;
++  case MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1:
++    mysql->options.extension->proxysql_native_password_sha1= arg1 && *(const my_bool *)arg1;
+     break;
+   case MARIADB_OPT_PROXY_HEADER:
+     {
+--- libmariadb/ma_password.c
++++ libmariadb/ma_password.c
+@@ -41,6 +41,7 @@
+ #include <ma_string.h>
+ #include <ma_crypt.h>
+ #include "mysql.h"
++#include "ma_common.h"
+ 
+ 
+ void ma_randominit(struct rand_struct *rand_st,ulong seed1, ulong seed2)
+@@ -98,16 +99,56 @@
+ 	}
+ }
+ 
++static int ma_decode_hex(char c)
++{
++  if (c >= '0' && c <= '9')
++    return c - '0';
++  if (c >= 'A' && c <= 'F')
++    return c - 'A' + 10;
++  if (c >= 'a' && c <= 'f')
++    return c - 'a' + 10;
++  return -1;
++}
++
++static my_bool ma_decode_proxy_password(const char *password, unsigned char *hash)
++{
++  size_t i;
++
++  if (password[0] != '*' || strlen(password) != 1 + 2 * MA_SHA1_HASH_SIZE)
++    return FALSE;
++
++  for (i= 0; i < MA_SHA1_HASH_SIZE; i++)
++  {
++    int high= ma_decode_hex(password[1 + 2 * i]);
++    int low= ma_decode_hex(password[2 + 2 * i]);
++    if (high < 0 || low < 0)
++      return FALSE;
++    hash[i]= (unsigned char)((high << 4) | low);
++  }
++  return TRUE;
++}
++
++int ma_native_password_stage1(const MYSQL *mysql, unsigned char *digest)
++{
++  if (mysql->options.extension && mysql->options.extension->proxysql_native_password_sha1)
++    return !ma_decode_proxy_password(mysql->passwd, digest);
++  return ma_hash(MA_HASH_SHA1, (const unsigned char *)mysql->passwd,
++                 strlen(mysql->passwd), digest);
++}
++
+ int ma_scramble_41(const unsigned char *buffer, const char *scramble, const char *password)
+ {
++  unsigned char sha1[MA_SHA1_HASH_SIZE];
++  if (ma_hash(MA_HASH_SHA1, (const unsigned char *)password, strlen(password), sha1))
++    return 1;
++  return ma_scramble_41_from_stage1(buffer, scramble, sha1);
++}
++
++int ma_scramble_41_from_stage1(const unsigned char *buffer, const char *scramble,
++                              const unsigned char *sha1)
++{
+ 	MA_HASH_CTX *ctx;
+-	unsigned char sha1[MA_SHA1_HASH_SIZE];
+ 	unsigned char sha2[MA_SHA1_HASH_SIZE];
+-
+-
+-	/* Phase 1: hash password */
+-  if (ma_hash(MA_HASH_SHA1, (unsigned char *)password, strlen(password), sha1))
+-    return 1;
+ 
+ 	/* Phase 2: hash sha1 */
+   if (ma_hash(MA_HASH_SHA1, (unsigned char *)sha1, MA_SHA1_HASH_SIZE, sha2))
+--- plugins/auth/my_auth.c
++++ plugins/auth/my_auth.c
+@@ -137,8 +137,10 @@
+   if (mysql && mysql->passwd[0])
+   {
+     char scrambled[SCRAMBLE_LENGTH + 1];
++    unsigned char stage1[MA_SHA1_HASH_SIZE];
+     memset(scrambled, 0, SCRAMBLE_LENGTH + 1);
+-    if (ma_scramble_41((uchar *)scrambled, (char*)pkt, mysql->passwd))
++    if (ma_native_password_stage1(mysql, stage1) ||
++        ma_scramble_41_from_stage1((uchar *)scrambled, (char*)pkt, stage1))
+     {
+       SET_CLIENT_ERROR(mysql, CR_AUTH_PLUGIN_ERR, SQLSTATE_UNKNOWN,
+                        "SHA1 hash computation failed");
+@@ -163,8 +165,7 @@
+   *out_length= MA_SHA1_HASH_SIZE;
+ 
+   /* would it be better to reuse instead of recalculating here? see ed25519 */
+-  if (ma_hash(MA_HASH_SHA1, (unsigned char*)mysql->passwd, strlen(mysql->passwd),
+-              digest))
++  if (ma_native_password_stage1(mysql, digest))
+     return 1;
+   if (ma_hash(MA_HASH_SHA1, digest, sizeof(digest), out))
+     return 1;
+--- libmariadb/mariadb_stmt.c
++++ libmariadb/mariadb_stmt.c
+@@ -270,6 +270,8 @@
+       /* allocate space for rows */
+       if (!(current= (MYSQL_ROWS *)ma_alloc_root(&result->alloc, sizeof(MYSQL_ROWS) + packet_len)))
+       {
++        /* Rows may still be unread. Do not send another command on this transport. */
++        ma_abort_result_read(stmt->mysql);
+         stmt_set_error(stmt, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, 0);
+         return(1);
+       }
+@@ -351,7 +353,10 @@
+     {
+       *pprevious= 0;
+       if (ma_read_result_end(stmt->mysql, packet_len))
++      {
++        ma_abort_result_read(stmt->mysql);
+         break;
++      }
+       stmt->upsert_status.warning_count= stmt->mysql->warning_count;
+       stmt->upsert_status.server_status= stmt->mysql->server_status;
+       stmt->result_cursor= result->data;
+@@ -2040,8 +2045,12 @@
+     /* error during read - reset stmt->data */
+     ma_free_root(&stmt->result.alloc, 0);
+     stmt->result.data= NULL;
++    stmt->result_cursor= NULL;
+     stmt->result.rows= 0;
++    /* A server ERR terminates the result. If the read was abandoned, the
++       reader drops the transport before we mark the statement finished. */
+     stmt->mysql->status= MYSQL_STATUS_READY;
++    stmt->state= MYSQL_STMT_FETCH_DONE;
+     return(1);
+   }
+ 

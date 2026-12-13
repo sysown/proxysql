@@ -21,6 +21,7 @@ on:
       - test/deps/cluster_simulator/Makefile
       - test/PrepStmt/Makefile
       - test/infra/control/test-mariadb-connector-selection.bash
+      - test/infra/control/fixtures/mariadb-connection-recovery.c
       - test/tap/connector_tier.mk
       - test/tap/tap/Makefile
       - test/tap/tests/Makefile
@@ -72,7 +73,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Install Connector/C build prerequisites
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake perl zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake perl zlib1g-dev libzstd-dev
       - name: Keep AddressSanitizer shadow memory in range
         run: sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Build patched Connector/C regressions with AddressSanitizer
@@ -80,6 +81,18 @@ jobs:
           PROXYSQL40: '1'
           WITHASAN: '1'
         run: make -C deps mariadb_client_regressions
+      - name: Verify native passwords, default charset and result recovery
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+        run: |
+          connector=deps/mariadb-client-library/mariadb-connector-c-3.4.11-src
+          ssl=deps/libssl/openssl
+          cc -fsanitize=address -I"$connector/include" -I"$ssl/include" \
+            test/infra/control/fixtures/mariadb-connection-recovery.c \
+            -Wl,--wrap=ma_net_safe_read -Wl,--wrap=ma_alloc_root \
+            "$connector/libmariadb/libmariadbclient.a" "$ssl/libssl.a" "$ssl/libcrypto.a" \
+            -lz -lzstd -ldl -lpthread -lm -o "$RUNNER_TEMP/connector-recovery"
+          "$RUNNER_TEMP/connector-recovery"
       - name: Run unread-result and async-auth cancellation regressions
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1

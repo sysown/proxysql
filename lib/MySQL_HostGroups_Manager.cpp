@@ -279,6 +279,10 @@ void * HGCU_thread_run() {
 				// https://github.com/sysown/proxysql/pull/3249#issuecomment-761887970
 				if (myconn->mysql->charset->nr >= 255)
 					mysql_options(myconn->mysql, MYSQL_SET_CHARSET_NAME, myconn->mysql->charset->csname);
+#ifdef PROXYSQL40
+				const my_bool native_password_sha1 = auth_password && auth_password == userinfo->sha1_pass;
+				mysql_options(myconn->mysql, MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1, &native_password_sha1);
+#endif
 				statuses[i]=mysql_change_user_start(&ret[i], myconn->mysql, myconn->userinfo->username, auth_password, myconn->userinfo->schemaname);
 				if (myconn->mysql->net.pvio==NULL || myconn->mysql->net.fd==0 || myconn->mysql->net.buff==NULL) {
 					statuses[i]=0; ret[i]=1;
@@ -3126,6 +3130,9 @@ void MySQL_HostGroups_Manager::destroy_MyConn_from_pool(MySQL_Connection *c, boo
 								}
 							}
 							ka = new KillArgs(ui->username, auth_password, c->parent->address, c->parent->port, c->parent->myhgc->hid, c->mysql->thread_id, KILL_CONNECTION, c->parent->use_ssl, NULL, c->connected_host_details.ip);
+#ifdef PROXYSQL40
+							ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
+#endif
 						}
 						pthread_attr_t attr;
 						pthread_attr_init(&attr);

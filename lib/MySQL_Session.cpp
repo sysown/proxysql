@@ -419,7 +419,12 @@ void* kill_query_thread(void *arg) {
 	//! Sets specific connection attributes such as program_name and _server_host using mysql_options4().
 	mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD, "program_name", "proxysql_killer");
 	mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD, "_server_host", ka->hostname);
-
+#ifdef PROXYSQL40
+	{
+		const my_bool native_password_sha1 = ka->native_password_sha1;
+		mysql_options(mysql, MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1, &native_password_sha1);
+	}
+#endif
 
 	//! If SSL is enabled and port information is available, it retrieves SSL parameters for the server from MyHGM and configures the MySQL connection accordingly.
 	if (ka->use_ssl && ka->port) {
@@ -3103,6 +3108,9 @@ void MySQL_Session::handler_again___new_thread_to_kill_connection() {
 					connection->mysql->thread_id, KILL_QUERY,
 					connection->parent->use_ssl, thread,
 					connection->connected_host_details.ip);
+#ifdef PROXYSQL40
+				ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
+#endif
 			}
 			pthread_attr_t attr;
 			pthread_attr_init(&attr);
