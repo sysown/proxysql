@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "mysql.h"
+#include "errmsg.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -260,11 +261,17 @@ void test_malformed_packet() {
 	// Should be able to read through malformed packet to the healthy one
 	{
 		int rc = 0;
+		int attempts = 0;
 		while ((rc = mysql_query(conn, "SELECT 1"))) {
+			const unsigned int err = mysql_errno(conn);
 			diag(
 				"Client: Still reading malformed packet...   rc=%d errno=%d error='%s'",
-				rc, mysql_errno(conn), mysql_error(conn)
+				rc, err, mysql_error(conn)
 			);
+			// A closed connection cannot recover; stop instead of retrying until the timeout.
+			if (err == CR_SERVER_GONE_ERROR || err == CR_SERVER_LOST || ++attempts >= 1000) {
+				break;
+			}
 		}
 
 		diag("Client: Integrity checks allowed to continue reading");
@@ -275,13 +282,15 @@ void test_malformed_packet() {
 			rc, mysql_errno(conn), mysql_error(conn)
 		);
 
-		MYSQL_RES* myres = mysql_store_result(conn);
-		MYSQL_ROW myrow = mysql_fetch_row(myres);
+		MYSQL_RES* myres = rc == 0 ? mysql_store_result(conn) : nullptr;
+		MYSQL_ROW myrow = myres ? mysql_fetch_row(myres) : nullptr;
+		const bool well_formed = myres && myrow && myrow[0] && myres->field_count == 1 && myrow[0][0] == 49;
 
 		ok(
-			myres->field_count == 1 && myrow[0][0] == 49,
+			well_formed,
 			"Fetched resulset should be well-formed   fields=%d data=%d",
-			myres->field_count, myrow[0][0]
+			myres ? static_cast<int>(myres->field_count) : -1,
+			myrow && myrow[0] ? myrow[0][0] : -1
 		);
 
 		mysql_free_result(myres);

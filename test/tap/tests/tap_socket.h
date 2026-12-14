@@ -8,12 +8,15 @@
 
 // Connector/C can leave even a synchronous connection nonblocking. Use per-call
 // flags so raw TAP I/O also respects deadlines on a blocking connector socket.
+// The timeout bounds inactivity, not the whole transfer: it restarts whenever
+// bytes move, so a large transfer to a slow peer is not cut off while it progresses.
 namespace tap_socket {
 using Clock = std::chrono::steady_clock;
 
 template<class Operation>
 inline ssize_t transfer(int fd, short event, size_t size, int timeout_ms, bool exact, Operation op) {
-	const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+	const auto timeout = std::chrono::milliseconds(timeout_ms);
+	auto deadline = Clock::now() + timeout;
 	size_t done = 0;
 	while (done < size) {
 		const auto left = deadline - Clock::now();
@@ -24,6 +27,7 @@ inline ssize_t transfer(int fd, short event, size_t size, int timeout_ms, bool e
 		const ssize_t n = op(done, size - done);
 		if (n > 0) {
 			done += n;
+			deadline = Clock::now() + timeout;
 			if (!exact) break;
 			continue;
 		}
