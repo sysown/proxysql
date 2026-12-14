@@ -170,6 +170,7 @@ Available TAP groups are defined in `test/tap/groups/groups.json`. Group names f
 - **DO NOT** manually create Docker networks (`docker network create`)
 - **DO NOT** manually start containers (`docker start`, `docker run`)
 - **DO NOT** run `docker-compose-init.bash` directly — use `ensure-infras.bash`
+- **DO NOT** reuse an `INFRA_ID` (such as the `dev-$USER` in the examples above) without cleaning it up: `destroy-infras.bash` keeps `ci_infra_logs/${INFRA_ID}` and `ci_infra_logs/*-${INFRA_ID}`, and the next `ensure-infras.bash` refuses to start. Remove them (see `test/infra/README.md`, Step 4) or use a new `INFRA_ID`, as CI does. Destroy the current group before moving to one with different backends.
 - **DO NOT** symlink build artifacts between worktrees — build in each worktree separately
 - **DO NOT** copy source files between worktrees or repos
 - **DO NOT** run `cd test/tap/tests && make` and expect tests to pass without infrastructure
