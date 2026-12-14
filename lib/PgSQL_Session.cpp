@@ -1628,6 +1628,13 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 	auto send_wait_error = [this](const char* msg, PGSQL_ERROR_CODES code, char txn_state) {
 		client_myds->myprot.generate_error_packet(true, true, msg, code, false, true, NULL, txn_state);
 	};
+	// Connect errors that end the wait go to stats_pgsql_errors, as MySQL records 9001/9002.
+	// Without it, timeouts and backend login failures never show there.
+	auto record_wait_error = [this](const char* sqlstate, const char* msg) {
+		PgHGM->add_pgsql_errors(current_hostgroup, "", 0, client_myds->myconn->userinfo->username,
+			(client_myds->addr.addr ? client_myds->addr.addr : "unknown"), client_myds->myconn->userinfo->dbname,
+			sqlstate, msg);
+	};
 	// Gives up the wait with an error for the client. The rest of an extended-query unit goes too:
 	// left queued, it would run ahead of the client's next unit and fail it.
 	auto give_up_waiting = [this, &send_wait_error](const char* msg, PGSQL_ERROR_CODES code) {
@@ -1677,6 +1684,7 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 			}
 			string hg_status{};
 			generate_status_one_hostgroup(current_hostgroup, hg_status);
+			record_wait_error(PGSQL_GET_ERROR_CODE_STR(ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION), errmsg.c_str());
 			give_up_waiting(errmsg.c_str(), PGSQL_ERROR_CODES::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION);
 			proxy_error("%s . HG status: %s\n", errmsg.c_str(), hg_status.c_str());
 			NEXT_IMMEDIATE_NEW(WAITING_CLIENT_DATA);
@@ -1845,10 +1853,12 @@ __exit_handler_again___status_CONNECTING_SERVER_with_err:
 				const char txn_state = txn_state_for_local_error();
 				if (is_error_present) {
 					send_wait_error(myconn->error_info.message.c_str(), myconn->error_info.code, txn_state);
+					record_wait_error(myconn->get_error_code_str(), myconn->error_info.message.c_str());
 				} else {
 					char buf[256];
 					snprintf(buf, sizeof(buf), "Max connect failure while reaching hostgroup %d", current_hostgroup);
 					send_wait_error(buf, PGSQL_ERROR_CODES::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION, txn_state);
+					record_wait_error(PGSQL_GET_ERROR_CODE_STR(ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION), buf);
 					if (thread) {
 						thread->status_variables.stvar[st_var_max_connect_timeout_err]++;
 					}
@@ -5255,6 +5265,12 @@ PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string va
 	if (transformed_value) {
 		value = transformed_value;
 		free(transformed_value);
+	}
+
+	// Counts the client's SET client_encoding / SET NAMES / set_config(), like MySQL's
+	// Frontend_set_names; startup parameters and ROLLBACK restores do not come through here.
+	if (idx == PGSQL_CLIENT_ENCODING) {
+		__sync_fetch_and_add(&PgHGM->status.frontend_set_client_encoding, 1);
 	}
 
 	// PostgreSQL keeps the DateStyle it has. Recorded, '' would leave no current style, and the
