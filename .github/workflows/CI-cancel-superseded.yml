@@ -5,8 +5,11 @@ run-name: >-
       || format('Cancel superseded CI for PR {0}', github.event.pull_request.number) }}
 
 on:
-  # Execute trusted base-branch control code only; never check out PR code.
-  pull_request_target:
+  # The job runs only the GH-Actions copy of the sweep and never checks out PR
+  # code. pull_request, not pull_request_target: GitHub blocks the latter in
+  # public repositories by default (#6843). Fork PRs get a read-only token, so
+  # their sweep only warns that it cannot cancel.
+  pull_request:
     # `closed` cancels all CI of a merged or closed PR; without it that CI
     # stays queued ahead of the open PRs (GH-Actions #6462).
     types: [opened, reopened, synchronize, closed]
