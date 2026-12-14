@@ -53,6 +53,10 @@ class SkipLabelTests(unittest.TestCase):
 
     def test_label_blocks_all_direct_pr_jobs(self):
         for name, doc in self.workflows('pull_request'):
+            # The sweep runs no CI: it only cancels a PR's older CI, which a
+            # ci:skip PR (and a closed one) still wants gone (#6843).
+            if name == 'CI-cancel-superseded.yml':
+                continue
             for jid, job in doc['jobs'].items():
                 if jid == 'push-label':
                     continue
