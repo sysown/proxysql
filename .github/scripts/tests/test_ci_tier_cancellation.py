@@ -1,8 +1,14 @@
 """Cancellation must follow PR provenance, not workflow_run's default-branch SHA."""
+import contextlib
 import copy
+import io
+import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ci_cancel_superseded
@@ -306,6 +312,66 @@ class ClosedPRTests(unittest.TestCase):
         api = closed_api([run(1), run(2)])
         api.reopen_on_read = 4
         self.assertEqual(cancel_closed_pr(api, 42, 99), [1])
+
+
+class EntryPointTests(unittest.TestCase):
+    """main() dispatches each event to the right sweep (#6843)."""
+
+    def main_with(self, name, event, api):
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
+            json.dump(event, f)
+        self.addCleanup(os.unlink, f.name)
+        env = dict(GITHUB_EVENT_NAME=name, GITHUB_EVENT_PATH=f.name,
+                   GITHUB_REPOSITORY=REPO, GITHUB_RUN_ID='99')
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(ci_cancel_superseded, 'GitHubAPI', lambda repository: api), \
+                contextlib.redirect_stdout(out):
+            ci_cancel_superseded.main()
+        return out.getvalue()
+
+    @staticmethod
+    def pr_event(action, sha=CURRENT, head_repo=REPO):
+        return dict(action=action, number=42,
+                    pull_request=dict(number=42, head=dict(sha=sha, ref='feature/test',
+                                                           repo=head_repo and dict(full_name=head_repo))))
+
+    def test_pull_request_sweeps_like_pull_request_target(self):
+        for name in ('pull_request', 'pull_request_target'):
+            with self.subTest(event=name):
+                api = API([run(1), run(2, CURRENT)])
+                self.main_with(name, self.pr_event('synchronize'), api)
+                self.assertEqual(api.cancelled, [1])
+
+    def test_closed_pull_request_cancels_all_of_its_ci(self):
+        for name in ('pull_request', 'pull_request_target'):
+            with self.subTest(event=name):
+                api = closed_api([run(1), run(2, CURRENT)])
+                self.main_with(name, self.pr_event('closed'), api)
+                self.assertEqual(set(api.cancelled), {1, 2})
+
+    def test_fork_pull_request_warns_and_touches_nothing(self):
+        # A fork PR's pull_request token is read-only: no request may be made.
+        for head_repo in ('someone/proxysql', None):
+            with self.subTest(head_repo=head_repo):
+                api = mock.Mock(spec=['request', 'pages', 'repository'])
+                out = self.main_with('pull_request', self.pr_event('synchronize', head_repo=head_repo), api)
+                self.assertIn('::warning', out)
+                self.assertIn('fork', out)
+                api.request.assert_not_called()
+                api.pages.assert_not_called()
+
+    def test_fork_pull_request_target_is_still_swept(self):
+        # pull_request_target gets a write token even for forks.
+        api = API([run(1, head_repository=dict(full_name='someone/proxysql'))],
+                  current=dict(pr(), head=dict(sha=CURRENT, ref='feature/test',
+                                               repo=dict(full_name='someone/proxysql'))))
+        self.main_with('pull_request_target', self.pr_event('synchronize', head_repo='someone/proxysql'), api)
+        self.assertEqual(api.cancelled, [1])
+
+    def test_unsupported_event_is_still_rejected(self):
+        with self.assertRaises(ValueError):
+            self.main_with('schedule', {}, API([]))
 
 
 if __name__ == '__main__':

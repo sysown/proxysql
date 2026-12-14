@@ -82,7 +82,7 @@ class WorkflowTests(unittest.TestCase):
   d=workflow('ci-cancel-superseded.yml');job=d['jobs']['cancel']
   self.assertEqual(d['permissions'],{'actions':'write','contents':'read','pull-requests':'read'})
   self.assertEqual(job['runs-on'],'ubuntu-24.04')
-# Both trusted events are swept: pull_request_target for PRs, push for
+# Both events are swept: pull_request for PRs (#6843), push for
  # long-lived branches. Neither path may check out the code under test.
  # There is deliberately no event guard: the job must also run for an
  # unsupported event so ci_cancel_superseded.py rejects it, instead of
