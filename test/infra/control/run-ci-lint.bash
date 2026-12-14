@@ -100,6 +100,10 @@ if git rev-parse --verify --quiet "${CI_ENGINE_REF}" >/dev/null; then
 		python3 test/infra/control/validate_fork_pr_builds.py HEAD "${CI_ENGINE_REF}"
 	run_check "Check selected-tier fanout and migrated coverage" \
 		python3 test/infra/control/check_ci_tier_fanout.py --callers-ref HEAD --engine-ref "${CI_ENGINE_REF}"
+	# Reads the consumer catalogue from the engine ref; also guards the only
+	# allowed pull_request_target workflow (#6843).
+	run_check "Check superseded-CI cancellation callers" \
+		python3 -m unittest discover -s test/infra/control -p test_cancel_superseded.py
 else
 	echo ">>> Paired fork and tier coverage checks: SKIPPED (${CI_ENGINE_REF} not fetched)"
 fi
