@@ -37,9 +37,11 @@ class CancelSupersededTests(unittest.TestCase):
     def test_every_pr_update_calls_trusted_cancellation_with_write_permission(self):
         workflow = yaml.safe_load((ROOT / '.github/workflows/CI-cancel-superseded.yml').read_text())
         events = workflow.get('on', workflow.get(True, {}))
-        # `closed` cancels all CI of a merged or closed PR.
-        self.assertEqual(events['pull_request_target'],
+        # `closed` cancels all CI of a merged or closed PR. pull_request, not
+        # pull_request_target: GitHub blocks the latter by default (#6843).
+        self.assertEqual(events['pull_request'],
                          {'types': ['opened', 'reopened', 'synchronize', 'closed']})
+        self.assertNotIn('pull_request_target', events)
         self.assertEqual(workflow['permissions'], {'actions': 'write', 'contents': 'read', 'pull-requests': 'read'})
         self.assertEqual(workflow['jobs'], {'cancel': {
             'uses': 'sysown/proxysql/.github/workflows/ci-cancel-superseded.yml@GH-Actions'}})
