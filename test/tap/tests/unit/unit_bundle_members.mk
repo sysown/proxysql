@@ -5,7 +5,8 @@ core_unit_suite-t := \
 	admin_sqliteserver_flush_startup_unit-t auth_unit-t aws_iam_connection_config_unit-t \
 	aws_iam_policy_unit-t aws_locality_config_unit-t aws_locality_selection_unit-t \
 	backend_sync_unit-t cacert_load_and_verify_duration_parser_unit-t charset_find_unit-t \
-	cluster_admin_lock_order_unit-t cluster_plugin_set_hash_unit-t cluster_sync_unit-t \
+	cluster_admin_lock_order_unit-t cluster_peer_dns_refresh_unit-t \
+	cluster_plugin_set_hash_unit-t cluster_sync_unit-t \
 	config_validation_unit-t config_write_unit-t connection_max_age_unit-t \
 	connection_pool_unit-t connection_unhealthy_unit-t ed25519_unit-t \
 	embedded_mysql_prepared_unit-t embedded_mysql_result_unit-t embedded_pgsql_frontend_unit-t \
