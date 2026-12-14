@@ -11,9 +11,10 @@ permissions:
 jobs:
   cancel:
     # No event guard on purpose. `pull_request` (or `pull_request_target`)
-    # sweeps a PR's older CI and `push` prunes older CI cascades on the branch
-    # that was just pushed; no path checks out the code under test, since the
-    # step below always runs the GH-Actions copy of the script. Any other event must still run so that ci_cancel_superseded.py
+    # sweeps a PR's older CI, except under `pull_request` for a fork PR, whose
+    # read-only token cannot cancel: the script only warns. `push` prunes older
+    # CI cascades on the branch that was just pushed. No path checks out the
+    # code under test: the step below always runs the GH-Actions copy of the script. Any other event must still run so that ci_cancel_superseded.py
     # rejects it with a ValueError -- a guard that skipped those events
     # would report success having cancelled nothing, which is exactly the
     # failure mode this is meant to prevent.

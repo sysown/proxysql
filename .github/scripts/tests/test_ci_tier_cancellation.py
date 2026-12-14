@@ -338,10 +338,11 @@ class EntryPointTests(unittest.TestCase):
 
     def test_pull_request_sweeps_like_pull_request_target(self):
         for name in ('pull_request', 'pull_request_target'):
-            with self.subTest(event=name):
-                api = API([run(1), run(2, CURRENT)])
-                self.main_with(name, self.pr_event('synchronize'), api)
-                self.assertEqual(api.cancelled, [1])
+            for action in ('opened', 'reopened', 'synchronize'):
+                with self.subTest(event=name, action=action):
+                    api = API([run(1), run(2, CURRENT)])
+                    self.main_with(name, self.pr_event(action), api)
+                    self.assertEqual(api.cancelled, [1])
 
     def test_closed_pull_request_cancels_all_of_its_ci(self):
         for name in ('pull_request', 'pull_request_target'):
