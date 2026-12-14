@@ -111,9 +111,15 @@ Destroy ProxySQL and the backends of the group:
 
 Destroying keeps the log and data directories under `ci_infra_logs/`, so they can still be read (CI uploads them as artifacts after this step). This is why Step 1 uses a new `INFRA_ID` for every run, as CI does. To reuse an `INFRA_ID` instead, remove its directories first; some files belong to container users, hence `sudo`:
 ```bash
-sudo rm -rf "ci_infra_logs/${INFRA_ID}" ci_infra_logs/*-"${INFRA_ID}"
+[ -n "${INFRA_ID}" ] && {
+	sudo rm -rf "ci_infra_logs/${INFRA_ID}"
+	for infra in test/infra/*/; do sudo rm -rf "ci_infra_logs/$(basename "${infra}")-${INFRA_ID}"; done
+}
 ```
-The second pattern matches the per-backend directories (`<infra>-${INFRA_ID}`, e.g. `docker-pgsql16-single-dev-alice`). Check what it expands to if another `INFRA_ID` ends with yours.
+The `[ -n "${INFRA_ID}" ]` check matters: with an empty `INFRA_ID` the first command would remove all of `ci_infra_logs/`.
+The loop removes the per-backend directories by their exact names (`<infra>-${INFRA_ID}`, e.g. `docker-pgsql16-single-dev-alice`), so the directories of other runs are not touched, even when their `INFRA_ID` ends with yours.
+
+`infra-pgsql17-repl` also mounts `test/infra/infra-pgsql17-repl/log/pgsql1` and `log/pgsql2`, which every `INFRA_ID` shares. If one of them is reported as not empty, make sure no other run uses that infrastructure, then remove its contents with `sudo`.
 
 To move to a group that needs different backends, destroy the current group first, even with the same `INFRA_ID`: configuring a second set of backends into a ProxySQL that still has the first one fails, e.g. with `UNIQUE constraint failed: mysql_query_rules.rule_id`.
 
@@ -332,6 +338,6 @@ For more details, see `test/tap/NOISE_TESTING.md`.
 
 ## 11. Troubleshooting
 
-*   **"Directory Not Empty"**: The `INFRA_ID` still has the directories of an earlier run. Run `destroy-infras.bash`, then remove `ci_infra_logs/${INFRA_ID}` and `ci_infra_logs/*-${INFRA_ID}` (see [Step 4: Teardown](#step-4-teardown)), or use a new `INFRA_ID`. `stop-proxysql-isolated.bash` does not remove them.
+*   **"Directory Not Empty"**: The `INFRA_ID` still has the directories of an earlier run. Run `destroy-infras.bash`, then remove the run's directories as shown in [Step 4: Teardown](#step-4-teardown), or use a new `INFRA_ID`. If the reported path is under `test/infra/infra-pgsql17-repl/log/`, it is shared by every `INFRA_ID`; see the same step. `stop-proxysql-isolated.bash` does not remove them.
 *   **Permission Denied**: The system uses `sudo` for log directory management. Ensure your user has sudo privileges.
 *   **Container Crash**: Check logs in `ci_infra_logs/${INFRA_ID}/${COMPOSE_PROJECT}/${CONTAINER_NAME}/`.
