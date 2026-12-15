@@ -38,6 +38,9 @@ class PgSQL_Waiter_Lists {
 		size_t eligible_count = 0;
 		uint64_t admissions = 0;
 		const HostgroupPoolStats* stats = nullptr;
+		// Last acquisition count seen by pool_turning_over(), and when it changed.
+		uint64_t seen_acquisitions = 0;
+		uint64_t progress_us = 0;
 
 		// Constrained checkouts keep their position in the local list,
 		// but cannot represent this worker in the shared queue.
@@ -113,6 +116,24 @@ public:
 	bool wake_pending(unsigned hid, const PgSQL_Waiter_Node& n) const {
 		const auto& list = by_hid.at(hid);
 		return list.first_eligible == &n && list.worker.wake_pending();
+	}
+
+	// True while a waited hostgroup's pool is handing out connections: one was
+	// checked out within the last window_us. Then a connection returned by another
+	// worker is worth re-checking at once; otherwise waiters can sleep until their retry.
+	bool pool_turning_over(uint64_t now, uint64_t window_us) {
+		bool hot = false;
+		for (auto& kv : by_hid) {
+			List& L = kv.second;
+			if (!L.stats) return true;
+			const uint64_t a = L.stats->acquisitions();
+			if (a != L.seen_acquisitions) {
+				L.seen_acquisitions = a;
+				L.progress_us = now;
+			}
+			if (now - L.progress_us < window_us) hot = true;
+		}
+		return hot;
 	}
 
 	void local_acquisition(unsigned hid) {
@@ -227,5 +248,17 @@ public:
 		}
 	}
 };
+
+#ifdef PROXYSQL31
+// Converts the shortest session pause (us) to a poll timeout (ms). Rounded up:
+// truncating a pause under 1 ms gives poll(0), and a worker whose sessions wait
+// for a pool connection (connect_retries_delay=1) would spin at 100% CPU for the
+// whole wait. Polling without sleeping is kept only while the pool is turning
+// over, where a connection returned by another worker is worth taking at once.
+inline unsigned int poll_timeout_ms(unsigned int pause_us, PgSQL_Waiter_Lists &waiters, unsigned long long now) {
+	if (pause_us < 1000 && !waiters.empty() && waiters.pool_turning_over(now, 1000)) return 0;
+	return (pause_us + 999) / 1000;
+}
+#endif // PROXYSQL31
 
 #endif // __CLASS_PGSQL_WAITER_LIST_H

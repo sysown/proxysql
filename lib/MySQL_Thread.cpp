@@ -4304,7 +4304,12 @@ int MySQL_Thread::run_ComputePollTimeout() {
 
 
 	pre_poll_time=curtime;
-	int ttw = ( mypolls.poll_timeout ? ( mypolls.poll_timeout/1000 < (unsigned int) mysql_thread___poll_timeout ? mypolls.poll_timeout/1000 : mysql_thread___poll_timeout ) : mysql_thread___poll_timeout );
+#ifdef PROXYSQL31
+	const unsigned int pause_ms = poll_timeout_ms(mypolls.poll_timeout, waiter_lists, curtime);
+#else
+	const unsigned int pause_ms = mypolls.poll_timeout/1000;
+#endif // PROXYSQL31
+	int ttw = ( mypolls.poll_timeout ? ( pause_ms < (unsigned int) mysql_thread___poll_timeout ? pause_ms : mysql_thread___poll_timeout ) : mysql_thread___poll_timeout );
 #ifdef PROXYSQL31
     if (tune_queued_work_poll_timeout(session_continuations, curtime, ttw)) return 0;
 	if (!waiter_lists.empty()) {

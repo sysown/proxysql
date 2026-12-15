@@ -326,6 +326,7 @@
   "pgsql_unit_suite-t" : [ "unit-tests-g1" ],
   "pgsql_utils_unit-t" : [ "unit-tests-g1" ],
   "pgsql_waiter_list_unit-t" : [ "unit-tests-g1" ],
+  "pool_wait_poll_timeout_unit-t" : [ "unit-tests-g1","@proxysql_min_version:3.1" ],
   "plugin_cli_unit-t" : [ "mysqlx-g1","mysqlx-tsan-g1","unit-tests-g1","@proxysql_min_version:4.0" ],
   "plugin_config_unit-t" : [ "mysqlx-g1","mysqlx-tsan-g1","unit-tests-g1","@proxysql_min_version:4.0" ],
   "plugin_dispatch_unit-t" : [ "mysqlx-g1","mysqlx-tsan-g1","unit-tests-g1","@proxysql_min_version:4.0" ],

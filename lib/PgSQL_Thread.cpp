@@ -3379,7 +3379,8 @@ void PgSQL_Thread::run___cleanup_mirror_queue() {
 #ifdef PROXYSQL31
 
 int PgSQL_Thread::run_ComputePollTimeout() {
-	int ttw = (mypolls.poll_timeout ? (mypolls.poll_timeout / 1000 < (unsigned int)pgsql_thread___poll_timeout ? mypolls.poll_timeout / 1000 : pgsql_thread___poll_timeout) : pgsql_thread___poll_timeout);
+	const unsigned int pause_ms = poll_timeout_ms(mypolls.poll_timeout, waiter_lists, curtime);
+	int ttw = (mypolls.poll_timeout ? (pause_ms < (unsigned int)pgsql_thread___poll_timeout ? pause_ms : pgsql_thread___poll_timeout) : pgsql_thread___poll_timeout);
 	// Buffered next-command work survives run_SetAllSession_ToProcess0().
 	// A reply throttle may have paused it during the preceding writeout;
 	// sleep until its deadline, but never block with eligible work queued.

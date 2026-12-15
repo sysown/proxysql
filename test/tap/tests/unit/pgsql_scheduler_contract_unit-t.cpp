@@ -313,8 +313,8 @@ static void test_paused_buffered_work() {
     worker.mypolls.poll_timeout = 500;
     worker.apt_bucket_start = 0;
     worker.apt_last_queries = 0;
-    ok(worker.run_ComputePollTimeout() == 0 && worker.apt_bucket_start == worker.curtime && worker.apt_last_queries == 17,
-       "an unqueued sub-millisecond timeout still samples the adaptive window");
+    ok(worker.run_ComputePollTimeout() == 1 && worker.apt_bucket_start == worker.curtime && worker.apt_last_queries == 17,
+       "an unqueued sub-millisecond timeout sleeps 1 ms and still samples the adaptive window");
 	close(fds[1]);
 }
 
