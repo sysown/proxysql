@@ -19,15 +19,16 @@ def select_for_pr(result, number, fetch_pr):
     pr = fetch_pr(number)
     labels = {label['name'] for label in pr['labels']}
     base = pr.get('base',{}).get('ref')
+    result['mode'] = 'asan' if 'ci:asan' in labels else 'normal'
+    # The v3.0 branch ships only the v3.0 tier: a PR against it builds and tests that tier alone,
+    # whatever its labels say.
+    if base == 'v3.0':
+        result['tiers'] = ['v30']
+        return result
     # A retargeted PR can retain the maintenance label.
     if base == 'v3.1':
         labels.discard('ci:v3.0')
-    # A PR against v3.0 always builds and tests Stable, the product that branch ships; ci:v3.0
-    # only adds it to PRs against other branches.
-    if base == 'v3.0':
-        labels.add('ci:v3.0')
     result['tiers'] += [tier for tier, label in [('v30', 'ci:v3.0'), ('v31', 'ci:v3.1')] if label in labels]
-    result['mode'] = 'asan' if 'ci:asan' in labels else 'normal'
     return result
 
 def resolve_selection(context, trusted, fetch_pr):
@@ -35,9 +36,9 @@ def resolve_selection(context, trusted, fetch_pr):
     if not trusted:
         return result
     if context.get('event') == 'push':
-        # A push to v3.0, such as a merge, builds and tests Stable too, as a PR against v3.0 does.
+        # A push to v3.0, such as a merge, builds and tests only the v3.0 tier, as a PR against v3.0 does.
         if context.get('branch') == 'v3.0':
-            result['tiers'].append('v30')
+            result['tiers'] = ['v30']
         return result
     if context.get('event') == 'workflow_dispatch':
         # A dispatch on ci/pr-<N> runs a fork PR's reviewed commit: select as PR N would.
