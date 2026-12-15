@@ -661,12 +661,12 @@ Cache entries expire after 7 days of inactivity (GitHub's default policy).
 
 ## PR-label-selected product tiers
 
-All standard TAP configurations build the same source revision. CI always
-builds v4.0 (`PROXYSQL40=1`). A pull request against `v3.0` and a push to
-`v3.0` also build Stable (no tier flag), with or without a label. `ci:v3.0`
-adds Stable to a pull request against another branch (it is ignored against
-`v3.1`), and `ci:v3.1` adds Innovative (`PROXYSQL31=1`). Pushes to other
-branches and manual dispatches build only v4.0.
+All standard TAP configurations build the same source revision. A pull
+request against `v3.0` and a push to `v3.0` build and test only the v3.0 tier
+(no tier flag), whatever the labels: that branch ships only v3.0. Elsewhere CI
+builds v4.0 (`PROXYSQL40=1`); `ci:v3.0` adds the v3.0 tier (it is ignored
+against `v3.1`), and `ci:v3.1` adds the v3.1 tier (`PROXYSQL31=1`). Pushes to
+other branches and manual dispatches build only v4.0.
 `ci:asan` selects ASAN for each selected tier instead of a second normal build.
 The independent unit ASAN/TSAN and cluster-simulator pipelines retain their scope.
 
