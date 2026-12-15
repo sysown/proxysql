@@ -468,6 +468,11 @@ PgSQL_Data_Stream::~PgSQL_Data_Stream() {
 		}
 		if (ssl) SSL_free(ssl);
 	}
+	// Ciphertext that a closed session never got to send.
+	if (ssl_write_buf) {
+		free(ssl_write_buf);
+		ssl_write_buf = NULL;
+	}
 	//if (multi_pkt.ptr) {
 	//	l_free(multi_pkt.size, multi_pkt.ptr);
 	//	multi_pkt.ptr = NULL;
