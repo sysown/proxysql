@@ -2718,6 +2718,25 @@ void PgSQL_SrvConnList::get_random_MyConn_inner_search(unsigned int start, unsig
 	}
 }
 
+// Whether creating a connection to hostgroup hgc now exceeds its throttle_connections_per_sec.
+// With count, this is an attempt and is counted; without, it only looks.
+static bool connection_creation_throttled(PgSQL_HGC* hgc, bool count) {
+	const unsigned long long curtime = monotonic_time() / 1000 / 1000; // seconds
+	if (curtime > hgc->current_time_now) {
+		hgc->current_time_now = curtime;
+		hgc->new_connections_now = 0;
+	}
+	if (count) {
+		hgc->new_connections_now++;
+	}
+	unsigned int throttle_connections_per_sec_to_hostgroup = (unsigned int) pgsql_thread___throttle_connections_per_sec_to_hostgroup;
+	if (hgc->attributes.configured == true) {
+		// pgsql_hostgroup_attributes takes priority
+		throttle_connections_per_sec_to_hostgroup = hgc->attributes.throttle_connections_per_sec;
+	}
+	return should_throttle_connection_creation(hgc->new_connections_now + (count ? 0 : 1), throttle_connections_per_sec_to_hostgroup);
+}
+
 PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, bool ff, PgSQL_Pool_Acquire_Mode mode) {
 	PgSQL_Connection * conn=NULL;
 	unsigned int i;
@@ -2762,6 +2781,11 @@ PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, boo
         }
         return nullptr;
     }
+	if (l && ff==false && needs_warming==true && connection_creation_throttled(mysrvc->myhgc, false)) {
+		// Warming wants a new connection, but creating one is throttled: the branch below would
+		// return NULL and make the query wait while a connection is idle here. Reuse it instead.
+		needs_warming = false;
+	}
 	if (l && ff==false && needs_warming==false) {
 		i = rand_fast() % l;
 		if (sess && sess->client_myds && sess->client_myds->myconn && sess->client_myds->myconn->userinfo) {
@@ -2836,20 +2860,7 @@ PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, boo
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning PostgreSQL Connection %p, server %s:%d\n", conn, conn->parent->address, conn->parent->port);
 		return conn;
 	} else {
-		unsigned long long curtime = monotonic_time();
-		curtime = curtime / 1000 / 1000; // convert to second
-		PgSQL_HGC *_myhgc = mysrvc->myhgc;
-		if (curtime > _myhgc->current_time_now) {
-			_myhgc->current_time_now = curtime;
-			_myhgc->new_connections_now = 0;
-		}
-		_myhgc->new_connections_now++;
-		unsigned int throttle_connections_per_sec_to_hostgroup = (unsigned int) pgsql_thread___throttle_connections_per_sec_to_hostgroup;
-		if (_myhgc->attributes.configured == true) {
-			// pgsql_hostgroup_attributes takes priority
-			throttle_connections_per_sec_to_hostgroup = _myhgc->attributes.throttle_connections_per_sec;
-		}
-		if (should_throttle_connection_creation(_myhgc->new_connections_now, throttle_connections_per_sec_to_hostgroup)) {
+		if (connection_creation_throttled(mysrvc->myhgc, true)) {
 			__sync_fetch_and_add(&PgHGM->status.server_connections_delayed, 1);
 			return NULL;
 		} else {

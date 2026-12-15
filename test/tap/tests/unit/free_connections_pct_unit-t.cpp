@@ -206,8 +206,78 @@ static void test_evaluate_pool_state_warming_target() {
 		"evaluate_pool_state warming: max_connections=0 never needs warming");
 }
 
+// With connection_warming, a server below its free-connection target asks for a new connection.
+// If creating one is throttled, an idle connection must be reused instead of returning NULL, and
+// that check must not count as a connection attempt. Without throttling, warming still creates.
+// max_connections=11 at 10% gives a target of 2, so the one idle connection is below it.
+static void test_mysql_warming_throttle() {
+	const bool saved_warming = mysql_thread___connection_warming;
+	const int saved_pct = mysql_thread___free_connections_pct;
+	const int saved_throttle = mysql_thread___throttle_connections_per_sec_to_hostgroup;
+	mysql_thread___connection_warming = true;
+	mysql_thread___free_connections_pct = 10;
+
+	MySrvC *server = create_mysql_server(321, "free-pct-mysql-warm-throttled", 11);
+	add_mysql_free_connections(server, 1);
+	MySQL_Connection *idle = (MySQL_Connection *)server->ConnectionsFree->index(0);
+	mysql_thread___throttle_connections_per_sec_to_hostgroup = 0;   // every new connection is throttled
+	server->myhgc->current_time_now = monotonic_time() / 1000 / 1000;
+	server->myhgc->new_connections_now = 0;
+	MySQL_Connection *conn = server->ConnectionsFree->get_random_MyConn(nullptr, false, MySQLBackendAuthType::PASSWORD);
+	ok(conn == idle && server->ConnectionsFree->conns_length() == 0 && server->myhgc->new_connections_now == 0,
+		"MySQL: warming while creation is throttled reuses the idle connection, without counting an attempt (reused=%d, attempts=%u)",
+		conn == idle, server->myhgc->new_connections_now);
+	delete conn;
+
+	server = create_mysql_server(322, "free-pct-mysql-warm-unthrottled", 11);
+	add_mysql_free_connections(server, 1);
+	idle = (MySQL_Connection *)server->ConnectionsFree->index(0);
+	mysql_thread___throttle_connections_per_sec_to_hostgroup = 1000000;
+	conn = server->ConnectionsFree->get_random_MyConn(nullptr, false, MySQLBackendAuthType::PASSWORD);
+	ok(conn != nullptr && conn != idle && server->ConnectionsFree->conns_length() == 1,
+		"MySQL: warming without throttling creates a new connection and keeps the idle one");
+	delete conn;
+
+	mysql_thread___connection_warming = saved_warming;
+	mysql_thread___free_connections_pct = saved_pct;
+	mysql_thread___throttle_connections_per_sec_to_hostgroup = saved_throttle;
+}
+
+static void test_pgsql_warming_throttle() {
+	const bool saved_warming = pgsql_thread___connection_warming;
+	const int saved_pct = pgsql_thread___free_connections_pct;
+	const int saved_throttle = pgsql_thread___throttle_connections_per_sec_to_hostgroup;
+	pgsql_thread___connection_warming = true;
+	pgsql_thread___free_connections_pct = 10;
+
+	PgSQL_SrvC *server = create_pgsql_server(331, "free-pct-pgsql-warm-throttled", 11);
+	add_pgsql_free_connections(server, 1);
+	PgSQL_Connection *idle = server->ConnectionsFree->index(0);
+	pgsql_thread___throttle_connections_per_sec_to_hostgroup = 0;   // every new connection is throttled
+	server->myhgc->current_time_now = monotonic_time() / 1000 / 1000;
+	server->myhgc->new_connections_now = 0;
+	PgSQL_Connection *conn = server->ConnectionsFree->get_random_MyConn(nullptr, false);
+	ok(conn == idle && server->ConnectionsFree->conns_length() == 0 && server->myhgc->new_connections_now == 0,
+		"PgSQL: warming while creation is throttled reuses the idle connection, without counting an attempt (reused=%d, attempts=%u)",
+		conn == idle, server->myhgc->new_connections_now);
+	delete conn;
+
+	server = create_pgsql_server(332, "free-pct-pgsql-warm-unthrottled", 11);
+	add_pgsql_free_connections(server, 1);
+	idle = server->ConnectionsFree->index(0);
+	pgsql_thread___throttle_connections_per_sec_to_hostgroup = 1000000;
+	conn = server->ConnectionsFree->get_random_MyConn(nullptr, false);
+	ok(conn != nullptr && conn != idle && server->ConnectionsFree->conns_length() == 1,
+		"PgSQL: warming without throttling creates a new connection and keeps the idle one");
+	delete conn;
+
+	pgsql_thread___connection_warming = saved_warming;
+	pgsql_thread___free_connections_pct = saved_pct;
+	pgsql_thread___throttle_connections_per_sec_to_hostgroup = saved_throttle;
+}
+
 int main() {
-	plan(16);
+	plan(20);
 
 	if (test_init_minimal() != 0) {
 		BAIL_OUT("test_init_minimal() failed");
@@ -224,6 +294,8 @@ int main() {
 	test_mysql_idle_sweep();   // 6
 	test_pgsql_idle_sweep();   // 6
 	test_evaluate_pool_state_warming_target(); // 4
+	test_mysql_warming_throttle();   // 2
+	test_pgsql_warming_throttle();   // 2
 
 	test_cleanup_hostgroups();
 	delete GloPgSQL_Logger;
