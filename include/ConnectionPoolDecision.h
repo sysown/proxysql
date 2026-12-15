@@ -33,7 +33,7 @@ struct ConnectionPoolDecision {
  *
  * @return Number of free connections to evict; 0 if eviction is not needed.
  */
-unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conns_used, unsigned int max_connections);
+unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conns_used, int64_t max_connections);
 
 /**
  * @brief Number of free connections to keep per server for free_connections_pct.
@@ -56,7 +56,7 @@ bool should_throttle_connection_creation(unsigned int new_connections_now, unsig
 ConnectionPoolDecision evaluate_pool_state(
 	unsigned int conns_free,
 	unsigned int conns_used,
-	unsigned int max_connections,
+	int64_t max_connections,
 	unsigned int connection_quality_level,
 	bool connection_warming,
 	int free_connections_pct
