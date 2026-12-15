@@ -104,18 +104,19 @@ The test runner script will **verify** that all required containers are running 
 ```
 
 ### Step 4: Teardown
-Destroy ProxySQL and the backends of the group:
+Destroy ProxySQL and the backends of the group, with `INFRA_ID` and `TAP_GROUP` still exported from Step 1:
 ```bash
 ./test/infra/control/destroy-infras.bash
 ```
 
-Destroying keeps the log and data directories under `ci_infra_logs/`, so they can still be read (CI uploads them as artifacts after this step). This is why Step 1 uses a new `INFRA_ID` for every run, as CI does. To reuse an `INFRA_ID` instead, remove its directories first; some files belong to container users, hence `sudo`:
+Destroying keeps the log and data directories under `ci_infra_logs/`, so they can still be read (CI uploads them as artifacts after this step). This is why Step 1 uses a new `INFRA_ID` for every run, as CI does. To reuse an `INFRA_ID` instead, remove its directories first. Do this only after the destroy printed no `WARNING` and `docker ps --filter "name=${INFRA_ID}"` lists no container: a backend that is still running keeps using them. Some files belong to container users, hence `sudo`:
 ```bash
 [ -n "${INFRA_ID}" ] && {
 	sudo rm -rf "ci_infra_logs/${INFRA_ID}"
 	for infra in test/infra/*/; do sudo rm -rf "ci_infra_logs/$(basename "${infra}")-${INFRA_ID}"; done
 }
 ```
+If you set `INFRA_LOGS_PATH`, the backends keep their `<infra>-${INFRA_ID}` directories there, so use it in place of `ci_infra_logs` in the loop; ProxySQL's own `${INFRA_ID}` directory stays under `ci_infra_logs/`.
 The `[ -n "${INFRA_ID}" ]` check matters: with an empty `INFRA_ID` the first command would remove all of `ci_infra_logs/`.
 The loop removes the per-backend directories by their exact names (`<infra>-${INFRA_ID}`, e.g. `docker-pgsql16-single-dev-alice`), so the directories of other runs are not touched, even when their `INFRA_ID` ends with yours.
 
