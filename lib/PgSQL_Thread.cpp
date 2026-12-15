@@ -2454,7 +2454,7 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_rules_fast_routing_algorithm"] = make_tuple(&variables.query_rules_fast_routing_algorithm, 1, 2, false);
 		VariablesPointers_int["query_processor_iterations"] = make_tuple(&variables.query_processor_iterations, 0, 1000 * 1000, false);
 		VariablesPointers_int["query_processor_first_comment_parsing"] = make_tuple(&variables.query_processor_first_comment_parsing, 0, 3, false);
-		// See MySQL_Thread.cpp: engine 3 (PCRE2) is unavailable on the Stable
+		// See MySQL_Thread.cpp: engine 3 (PCRE2) is unavailable on the v3.0
 		// tier (issue #6411).
 #ifdef PROXYSQL31
 		VariablesPointers_int["query_processor_regex"] = make_tuple(&variables.query_processor_regex, 1, 3, false);
@@ -4574,7 +4574,7 @@ void PgSQL_Thread::refresh_variables() {
 #ifdef PROXYSQL31
 	pgsql_thread___use_native_backend_protocol = (bool)GloPTH->get_variable_int((char*)"use_native_backend_protocol");
 #else
-	// Stable builds do not expose this setting and always use libpq.
+	// v3.0-tier builds do not expose this setting and always use libpq.
 	pgsql_thread___use_native_backend_protocol = false;
 #endif
 	pgsql_thread___max_allowed_packet = GloPTH->get_variable_int((char*)"max_allowed_packet");

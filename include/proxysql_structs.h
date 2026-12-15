@@ -817,7 +817,7 @@ enum proxysql_session_type {
  *   a row of the same name overwrote each other. That is the only reason the
  *   documentation states those users cannot also appear in mysql_users.
  *
- *   From the Innovative tier onward they get their own scope, removing the
+ *   From the v3.1 tier onward they get their own scope, removing the
  *   collision rather than policing it. This is an INCOMPATIBLE change (a
  *   colliding name currently resolves to one entry; afterwards the two are
  *   independent), so it is gated to PROXYSQL31. On the stable tier this is

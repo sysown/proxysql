@@ -8865,7 +8865,7 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 						// connection already went through that at login, and a compressed one
 						// would stay in STATE_CLIENT_AUTH_OK and reject the next command as an
 						// unexpected packet. Go straight to STATE_SLEEP, like the COM_CHANGE_USER
-						// path that needs no switch does. v3.1+ only; Stable keeps the old state.
+						// path that needs no switch does. v3.1+ only; the v3.0 tier keeps the old state.
 #ifdef PROXYSQL31
 						client_myds->DSS = switching_user ? STATE_SLEEP : STATE_CLIENT_AUTH_OK;
 #else

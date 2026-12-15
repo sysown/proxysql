@@ -511,7 +511,7 @@ public:
 	struct pollfd* get_pollfd(unsigned int i);
 
 	/**
-	 * Process readiness in the poll scan on Stable. With PROXYSQL31, record it
+	 * Process readiness in the poll scan on the v3.0 tier. With PROXYSQL31, record it
 	 * for deferred consumption in the session handler. Returns false when the
 	 * scan must revisit a poll slot removed by migration or connection cleanup.
 	 */

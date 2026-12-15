@@ -1,9 +1,9 @@
 # Pass-Through Authentication — Reference Manual
 
-> **Availability:** Innovative tier (3.1.x) and AI/MCP tier (4.0.x), from
-> 3.1.10 / 4.0.10 onward. The code ships in the Stable tier (3.0.x) but cannot be
+> **Availability:** v3.1 tier (3.1.x) and v4.0 tier (4.0.x), from
+> 3.1.10 / 4.0.10 onward. The code ships in the v3.0 tier (3.0.x) but cannot be
 > enabled there — `mysql-passthrough_auth_enabled=true` is refused at
-> `LOAD MYSQL VARIABLES TO RUNTIME` on a Stable build and forced to `false`.
+> `LOAD MYSQL VARIABLES TO RUNTIME` on a v3.0-tier build and forced to `false`.
 > Both 3.1.x and 4.0.x builds define `PROXYSQL31` (4.0 implies 3.1), which is the
 > compile flag that permits the feature to be armed. MySQL protocol only.
 > **Companion:** task-oriented guidance is in the
@@ -29,7 +29,7 @@ None are read-only.
 
 | Variable | Type | Default | Meaning |
 |---|---|---|---|
-| `mysql-passthrough_auth_enabled` | bool | `false` | Master switch. When `false`, all pass-through logic is inert and the other variables have no effect. **Stable tier (3.0.x): forced to `false`** — a build without `PROXYSQL31` refuses to arm the feature and coerces this back to `false` at `LOAD MYSQL VARIABLES TO RUNTIME`, logging an error. |
+| `mysql-passthrough_auth_enabled` | bool | `false` | Master switch. When `false`, all pass-through logic is inert and the other variables have no effect. **v3.0 tier (3.0.x): forced to `false`** — a build without `PROXYSQL31` refuses to arm the feature and coerces this back to `false` at `LOAD MYSQL VARIABLES TO RUNTIME`, logging an error. |
 | `mysql-passthrough_auth_empty_password` | bool | `true` | When the master switch is on, treat `mysql_users` rows with `password=''` as a pass-through signal (see §5). Only honored if `passthrough_auth_enabled=true`. |
 | `mysql-passthrough_auth_unknown_users` | bool | `false` | When the master switch is on, allow pass-through for usernames with **no** `mysql_users` row. Only honored if `passthrough_auth_enabled=true`. |
 | `mysql-passthrough_auth_require_tls` | bool | `true` | Refuse to run the full-auth exchange (and thus refuse pass-through) on a non-TLS frontend connection. |

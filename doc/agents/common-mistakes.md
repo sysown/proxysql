@@ -341,7 +341,7 @@ gh pr diff <PR> | grep "^+++ b/" | grep -v "<expected_files_pattern>"
 
 ## 19. Changing a Contract Under a `fix(...)` Label
 
-**Symptom:** A commit titled `fix(...)` changes what a user-visible operation does: it can now fail when it could not before, it replies differently, it becomes conditional on plugin state, or it behaves differently on the Stable tier. Reviewers apply fix-level scrutiny, and the change ships.
+**Symptom:** A commit titled `fix(...)` changes what a user-visible operation does: it can now fail when it could not before, it replies differently, it becomes conditional on plugin state, or it behaves differently on a lower tier (for example the v3.0 tier). Reviewers apply fix-level scrutiny, and the change ships.
 
 **Root cause:** The agent is solving a local problem ("make installs transactional") and does not see that the local solution changes a product contract. The contracts were never written down, so nothing told it otherwise.
 

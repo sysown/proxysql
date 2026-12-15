@@ -4697,7 +4697,7 @@ void ProxySQL_Admin::add_credentials(char *credentials, int hostgroup_id) {
 		if constexpr (pt == SERVER_TYPE_MYSQL) { 
 			if (GloMyAuth) { // this check if required if GloMyAuth doesn't exist yet
 				// ADMIN_CRED_SCOPE keeps these out of the mysql_users namespace from
-				// the Innovative tier onward; on the stable tier it is
+				// the v3.1 tier onward; on the v3.0 tier it is
 				// USERNAME_FRONTEND and behaviour is unchanged. See #5987.
 				GloMyAuth->add(user, pass, ADMIN_CRED_SCOPE, 0, hostgroup_id, (char*)"main", 0, 0, 0, 1000, (char*)"", (char*)"");
 			}
