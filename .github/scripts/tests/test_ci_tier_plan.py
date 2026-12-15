@@ -29,6 +29,18 @@ class SelectionTests(unittest.TestCase):
                 got=resolve_selection(self.context(),True,lambda number:pr)
                 self.assertEqual(got['tiers'],expected)
 
+    def test_v30_pr_always_builds_stable(self):
+        for labels,expected in [([],['v40','v30']),(['ci:v3.0'],['v40','v30']),
+                                (['ci:v3.1'],['v40','v30','v31']),(['ci:asan'],['v40','v30'])]:
+            with self.subTest(labels=labels):
+                pr={'base':{'ref':'v3.0'},'labels':[{'name':n} for n in labels]}
+                got=resolve_selection(self.context(),True,lambda number:pr)
+                self.assertEqual(got['tiers'],expected)
+        for base in ('v3.1','GH-Actions'):
+            with self.subTest(base=base):
+                pr={'base':{'ref':base},'labels':[]}
+                self.assertEqual(resolve_selection(self.context(),True,lambda number:pr)['tiers'],['v40'])
+
     def test_pr_plans_do_not_require_nightly_codeql_for_any_product_or_mode(self):
         catalogue=json.loads((Path(__file__).resolve().parents[2]/'ci-tier-consumers.json').read_text())
         context=self.context()
