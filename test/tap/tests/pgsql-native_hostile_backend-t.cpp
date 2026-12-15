@@ -560,6 +560,14 @@ int main(int, char**) {
     // rather than a knob.
     if (!setVar(admin, "pgsql-use_native_backend_protocol", "true"))
         BAIL_OUT("cannot enable the native backend protocol");
+    // The leak invariant (mockPoolConns() must reach 0) needs the pool to keep no idle
+    // connection. free_connections_pct keeps ceil(pct * max_connections / 100) of them (#6729),
+    // so at the default 10% the mock's max_connections=4 keeps one: a healthy idle connection,
+    // not a stranded one. 0 keeps none. Set back when main() returns.
+    const std::string saved_free_pct = adminScalar(admin,
+        "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-free_connections_pct'");
+    if (!setVar(admin, "pgsql-free_connections_pct", "0"))
+        BAIL_OUT("cannot set pgsql-free_connections_pct");
 
     // ---- start the mock and point ProxySQL at it ---------------------------
     PgSQL_Mock_Backend mock;
@@ -1462,5 +1470,6 @@ int main(int, char**) {
     }
 
     mock.stop();
+    setVar(admin, "pgsql-free_connections_pct", saved_free_pct.empty() ? "10" : saved_free_pct);
     return exit_status();
 }
