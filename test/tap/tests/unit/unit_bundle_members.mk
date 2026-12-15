@@ -9,7 +9,7 @@ core_unit_suite-t := \
 	config_validation_unit-t config_write_unit-t connection_max_age_unit-t \
 	connection_pool_unit-t connection_unhealthy_unit-t ed25519_unit-t \
 	embedded_mysql_prepared_unit-t embedded_mysql_result_unit-t embedded_pgsql_frontend_unit-t \
-	embedded_plugin_service_unit-t gen_utils_unit-t glovars_unit-t \
+	embedded_plugin_service_unit-t free_connections_pct_unit-t gen_utils_unit-t glovars_unit-t \
 	hgc_attribute_strings_unit-t hgm_mapping_commit_sentinel_unit-t hostgroup_routing_unit-t \
 	hostgroups_unit-t http_server_unit-t latency_awareness_selection_unit-t \
 	listen_validator_unit-t listeners_manager_identity_unit-t log_filename_variables_unit-t \

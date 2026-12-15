@@ -878,9 +878,9 @@ static void scenario_portals() {
 //
 // pgsql-free_connections_pct is raised to 100 for the phase: with max_connections=1 the default 10%
 // allows no free connection at all, and the pool maintenance would drop the parked connection before
-// the query could draw it. It is put back afterwards, because the hostile cases below count on the
-// default: with max_connections=4 it keeps no free connection, so a case's served connection does not
-// linger in the pool and read as a leak.
+// the query could draw it. It is put back afterwards. The hostile cases below set it to 0 for
+// themselves (see main()), so a case's served connection does not linger in the pool and read as a
+// leak.
 
 static void sendfail_mock_body() {
 	PGconn* a = admin();
@@ -2544,6 +2544,12 @@ int main(int, char**) {
 	run_scenario("send failure, RST while pooled (mock)", PLAN_SENDFAIL_MOCK, Needs::MOCK_READY, scenario_sendfail_mock);
 	run_scenario("TLS pool reuse", PLAN_SSL_REUSE, Needs::NOTHING, scenario_ssl_reuse);
 	run_scenario("send failure, FIN while pooled (PostgreSQL)", PLAN_SENDFAIL_REAL, Needs::NOTHING, scenario_sendfail_real);
+	// The hostile cases' leak check expects the mock's pool (max_connections=4) to empty after each
+	// case. free_connections_pct keeps ceil(pct * max_connections / 100) idle connections (#6729): at
+	// the default 10% that is one healthy connection, which the check would count as stranded. 0
+	// keeps none. Set back after the last hostile case.
+	const std::string hostile_saved_free_pct = pg_global_var(admin(), "pgsql-free_connections_pct");
+	if (!pg_set_admin_var(admin(), "pgsql-free_connections_pct", "0")) BAIL_OUT("cannot set pgsql-free_connections_pct");
 	run_scenario("hostile: connect phase (TLS)", PLAN_HOSTILE_CONNECT, Needs::MOCK_READY, scenario_hostile_connect);
 	run_scenario("hostile: encrypted transport", PLAN_HOSTILE_TLS, Needs::MOCK_READY, scenario_hostile_tls);
 	run_scenario("hostile: auth phase", PLAN_HOSTILE_AUTH, Needs::MOCK_READY, scenario_hostile_auth);
@@ -2551,6 +2557,8 @@ int main(int, char**) {
 	run_scenario("hostile: final pool check", PLAN_HOSTILE_FINAL, Needs::MOCK_READY, scenario_hostile_final);
 	// MUST stay last: see scenario_hostile_r23().
 	run_scenario("hostile: R23 (F5)", PLAN_HOSTILE_R23, Needs::MOCK_READY, scenario_hostile_r23);
+	if (!pg_set_admin_var(admin(), "pgsql-free_connections_pct", hostile_saved_free_pct.empty() ? "10" : hostile_saved_free_pct))
+		diag("could not put pgsql-free_connections_pct back to %s", hostile_saved_free_pct.c_str());
 
 	mock_backend.stop();
 	return exit_status();
