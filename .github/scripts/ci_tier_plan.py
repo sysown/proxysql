@@ -9,22 +9,46 @@ import re
 TIERS = {'v40': 'v4.0', 'v30': 'v3.0', 'v31': 'v3.1'}
 UNIT_GROUPS = {'unit-tests-g1','ai-g1','ai-g2','mysqlx-g1','mysqlx-tsan-g1','no-infra-g1'}
 
+# Branch a maintainer pushes a reviewed fork PR commit to, then dispatches CI-builds on
+# (doc/GH-Actions/README.md, "Full CI for a fork pull request").
+FORK_PR_RUN_BRANCH = re.compile(r'ci/pr-([1-9][0-9]*)')
+
+def select_for_pr(result, number, fetch_pr):
+    """Tiers and mode from PR `number`'s labels and base branch."""
+    result['pr_number'] = number
+    pr = fetch_pr(number)
+    labels = {label['name'] for label in pr['labels']}
+    base = pr.get('base',{}).get('ref')
+    # A retargeted PR can retain the maintenance label.
+    if base == 'v3.1':
+        labels.discard('ci:v3.0')
+    # A PR against v3.0 always builds and tests Stable, the product that branch ships; ci:v3.0
+    # only adds it to PRs against other branches.
+    if base == 'v3.0':
+        labels.add('ci:v3.0')
+    result['tiers'] += [tier for tier, label in [('v30', 'ci:v3.0'), ('v31', 'ci:v3.1')] if label in labels]
+    result['mode'] = 'asan' if 'ci:asan' in labels else 'normal'
+    return result
+
 def resolve_selection(context, trusted, fetch_pr):
     result = {'tiers': ['v40'], 'mode': 'normal', 'pr_number': None}
-    if not trusted or context.get('event') != 'pull_request':
+    if not trusted:
+        return result
+    if context.get('event') == 'push':
+        # A push to v3.0, such as a merge, builds and tests Stable too, as a PR against v3.0 does.
+        if context.get('branch') == 'v3.0':
+            result['tiers'].append('v30')
+        return result
+    if context.get('event') == 'workflow_dispatch':
+        # A dispatch on ci/pr-<N> runs a fork PR's reviewed commit: select as PR N would.
+        match = FORK_PR_RUN_BRANCH.fullmatch(context.get('branch') or '')
+        return select_for_pr(result, int(match.group(1)), fetch_pr) if match else result
+    if context.get('event') != 'pull_request':
         return result
     prs = context.get('pull_requests', [])
     if len(prs) != 1 or not isinstance(prs[0].get('number'), int):
         raise ValueError('PR-backed execution requires one unambiguous PR association')
-    result['pr_number'] = prs[0]['number']
-    pr = fetch_pr(result['pr_number'])
-    labels = {label['name'] for label in pr['labels']}
-    # A retargeted PR can retain the maintenance label.
-    if pr.get('base',{}).get('ref') == 'v3.1':
-        labels.discard('ci:v3.0')
-    result['tiers'] += [tier for tier, label in [('v30', 'ci:v3.0'), ('v31', 'ci:v3.1')] if label in labels]
-    result['mode'] = 'asan' if 'ci:asan' in labels else 'normal'
-    return result
+    return select_for_pr(result, prs[0]['number'], fetch_pr)
 
 def check_key(workflow, job, tier, cell):
     identity = json.dumps([workflow, job, tier, cell], sort_keys=True, separators=(',', ':'))
