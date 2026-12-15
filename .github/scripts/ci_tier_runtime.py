@@ -29,7 +29,8 @@ def context():
         head_sha=pr['head']['sha'] if pr else gh['sha'],event=gh['event_name'],
         pull_requests=[{'number':pr['number']}] if pr else [])
     return dict(repository=os.environ.get('SOURCE_REPOSITORY') or gh['repository'],sha=os.environ.get('SOURCE_SHA') or origin['head_sha'],
-        event=origin['event'],pull_requests=origin.get('pull_requests',[]),trigger_id=int(origin['id']),trigger_attempt=int(origin.get('run_attempt',1)),
+        event=origin['event'],branch=origin.get('head_branch') if upstream else gh.get('ref_name'),
+        pull_requests=origin.get('pull_requests',[]),trigger_id=int(origin['id']),trigger_attempt=int(origin.get('run_attempt',1)),
         build_id=int(gh['run_id']),build_attempt=int(gh['run_attempt']),control_sha=subprocess.check_output(['git','-C',str(ROOT.parent),'rev-parse','HEAD'],text=True).strip(),
         variables=json.loads(os.environ.get('CI_VARIABLES','{}')))
 
@@ -54,7 +55,7 @@ def plan_command():
     if trusted:cancel_if_superseded(ctx,api,ctx['build_id'])
     selection=resolve_selection(ctx,trusted,lambda number:api.request(f"repos/{ctx['repository']}/pulls/{number}"))
     plan=make_plan(ctx,selection,json.loads((ROOT/'ci-tier-consumers.json').read_text()) if trusted else {'consumers':[]})
-    plan.pop('variables',None)
+    plan.pop('variables',None);plan.pop('branch',None)
     if trusted:register(plan,api)
     Path('plan.json').write_text(json.dumps(plan))
     matrix=[]
@@ -79,7 +80,7 @@ def standalone_selection():
             raise ValueError('standalone selection identity mismatch')
     else:
         pr=gh.get('event',{}).get('pull_request')
-        ctx=dict(event=gh['event_name'],pull_requests=[{'number':pr['number']}] if pr else [])
+        ctx=dict(event=gh['event_name'],branch=gh.get('ref_name'),pull_requests=[{'number':pr['number']}] if pr else [])
         selection=resolve_selection(ctx,True,lambda number:api.request(f"repos/{gh['repository']}/pulls/{number}"))
         snapshot=dict(identity,selection=selection,control_sha=subprocess.check_output(
             ['git','-C',str(ROOT.parent),'rev-parse','HEAD'],text=True).strip())

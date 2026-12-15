@@ -11,7 +11,14 @@ UNIT_GROUPS = {'unit-tests-g1','ai-g1','ai-g2','mysqlx-g1','mysqlx-tsan-g1','no-
 
 def resolve_selection(context, trusted, fetch_pr):
     result = {'tiers': ['v40'], 'mode': 'normal', 'pr_number': None}
-    if not trusted or context.get('event') != 'pull_request':
+    if not trusted:
+        return result
+    if context.get('event') == 'push':
+        # A push to v3.0, such as a merge, builds and tests Stable too, as a PR against v3.0 does.
+        if context.get('branch') == 'v3.0':
+            result['tiers'].append('v30')
+        return result
+    if context.get('event') != 'pull_request':
         return result
     prs = context.get('pull_requests', [])
     if len(prs) != 1 or not isinstance(prs[0].get('number'), int):
