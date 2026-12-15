@@ -526,6 +526,24 @@ int main(int argc, char** argv) {
 	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	// leftover_cases() lowers it for its own check, then sets it back for the next mode.
 	const std::string max_stmts = pg_global_var(admin.get(), "pgsql-max_stmts_per_connection");
+	// The one backend connection stays only if the pool may keep it idle. With max_connections=1,
+	// free_connections_pct (default 10) allows 10% of 1 = 0 idle connections: each worker thread's
+	// idle pass, once per pgsql-ping_interval_server_msec, closes it. A check that runs across that
+	// moment loses the statements kept on it, e.g. a Describe after ADD COLUMN prepares the statement
+	// again on the new connection instead of failing as PostgreSQL does. 100 keeps the one connection.
+	// Runtime only, and set back when main() returns.
+	struct free_pct_guard_t {
+		PGconn* admin;
+		std::string saved;
+		~free_pct_guard_t() {
+			pg_exec_ok(admin, "SET pgsql-free_connections_pct=" + (saved.empty() ? std::string("10") : saved));
+			pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		}
+	} free_pct_guard { admin.get(), pg_global_var(admin.get(), "pgsql-free_connections_pct") };
+	if (!pg_exec_ok(admin.get(), "SET pgsql-free_connections_pct=100") ||
+		!pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME")) {
+		BAIL_OUT("could not set pgsql-free_connections_pct");
+	}
 	const std::string user(cl.pgsql_username);
 	if (!pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_a CASCADE") || !pg_exec_ok(be.get(), "DROP SCHEMA IF EXISTS sr_b CASCADE") ||
 		!pg_exec_ok(be.get(), "CREATE SCHEMA sr_a") || !pg_exec_ok(be.get(), "CREATE SCHEMA sr_b") ||
