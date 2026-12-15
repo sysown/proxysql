@@ -212,17 +212,34 @@ def cancel_if_superseded(context, api, current_run_id):
     raise RuntimeError('PR commit was superseded; cancelled this workflow before starting CI work')
 
 
+PR_EVENTS = ('pull_request', 'pull_request_target')
+
+
+def is_fork_pr(event, repository):
+    """True when the PR's head lives outside this repository (or was deleted)."""
+    head_repo = event['pull_request']['head'].get('repo') or {}
+    return head_repo.get('full_name') != repository
+
+
 def main():
     name = os.environ['GITHUB_EVENT_NAME']
     event = json.loads(open(os.environ['GITHUB_EVENT_PATH']).read())
-    api = GitHubAPI(os.environ['GITHUB_REPOSITORY'])
+    repository = os.environ['GITHUB_REPOSITORY']
+    api = GitHubAPI(repository)
     run_id = int(os.environ['GITHUB_RUN_ID'])
-    # Both sweeps must run from a trusted context: `pull_request_target`
-    # executes base-branch code, and `push` only ever fires on a branch the
-    # actor can already write to. Neither checks out the tested code.
-    if name == 'pull_request_target' and event.get('action') == 'closed':
+    # No sweep checks out the tested code: this script always comes from the
+    # trusted GH-Actions branch. `pull_request` is the PR event since GitHub
+    # blocks `pull_request_target` by default in public repositories (#6843);
+    # `pull_request_target` is still accepted, should a policy allow it again.
+    if name == 'pull_request' and is_fork_pr(event, repository):
+        # A fork PR's `pull_request` token is read-only: cancelling would fail
+        # with 403. Say so instead of failing, or of reporting a clean sweep.
+        print(f'::warning title=Superseded CI not cancelled::PR #{event["number"]} comes from a fork; '
+              'its read-only token cannot cancel runs, so older CI of this PR is left running')
+        return
+    if name in PR_EVENTS and event.get('action') == 'closed':
         cancelled = cancel_closed_pr(api, event['number'], run_id)
-    elif name == 'pull_request_target':
+    elif name in PR_EVENTS:
         cancelled = cancel_superseded(api, event['number'],
                                       event['pull_request']['head']['sha'], run_id)
     elif name == 'push':
