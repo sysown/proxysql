@@ -1629,9 +1629,10 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 		client_myds->myprot.generate_error_packet(true, true, msg, code, false, true, NULL, txn_state);
 	};
 	// Connect errors that end the wait go to stats_pgsql_errors, as MySQL records 9001/9002.
-	// Without it, timeouts and backend login failures never show there.
-	auto record_wait_error = [this](const char* sqlstate, const char* msg) {
-		PgHGM->add_pgsql_errors(current_hostgroup, "", 0, client_myds->myconn->userinfo->username,
+	// Without it, timeouts and backend login failures never show there. A server's own error names
+	// that server; ProxySQL's own messages name none ('', 0), as MySQL does.
+	auto record_wait_error = [this](const char* sqlstate, const char* msg, const char* host = "", int port = 0) {
+		PgHGM->add_pgsql_errors(current_hostgroup, host, port, client_myds->myconn->userinfo->username,
 			(client_myds->addr.addr ? client_myds->addr.addr : "unknown"), client_myds->myconn->userinfo->dbname,
 			sqlstate, msg);
 	};
@@ -1853,12 +1854,15 @@ __exit_handler_again___status_CONNECTING_SERVER_with_err:
 				const char txn_state = txn_state_for_local_error();
 				if (is_error_present) {
 					send_wait_error(myconn->error_info.message.c_str(), myconn->error_info.code, txn_state);
-					record_wait_error(myconn->get_error_code_str(), myconn->error_info.message.c_str());
+					// labelled as the error counter above labels it: a libpq failure without a SQLSTATE
+					// (refused port, DNS, TLS) is 08006, not the P0001 the client gets
+					record_wait_error(myconn->get_connect_error_code_str(), myconn->error_info.message.c_str(),
+						myconn->parent->address, myconn->parent->port);
 				} else {
 					char buf[256];
 					snprintf(buf, sizeof(buf), "Max connect failure while reaching hostgroup %d", current_hostgroup);
 					send_wait_error(buf, PGSQL_ERROR_CODES::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION, txn_state);
-					record_wait_error(PGSQL_GET_ERROR_CODE_STR(ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION), buf);
+					record_wait_error(myconn->get_connect_error_code_str(), buf);
 					if (thread) {
 						thread->status_variables.stvar[st_var_max_connect_timeout_err]++;
 					}

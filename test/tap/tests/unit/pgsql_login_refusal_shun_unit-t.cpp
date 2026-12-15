@@ -426,6 +426,7 @@ static void check_session_connect_failure(PgSQL_Thread* thr, int hid, bool nativ
 	sess->client_myds = client_ds;
 	client_ds->myprot.init(&sess->client_myds, client_ds->myconn->userinfo, sess); // the session answers the client
 	client_ds->DSS = STATE_SLEEP; // a fast_forward client waiting for its backend
+	sess->current_hostgroup = hid; // as routing leaves it; names the stats_pgsql_errors row
 	sess->mybe = sess->find_or_create_backend(hid);
 	PgSQL_Data_Stream* server_ds = sess->mybe->server_myds;
 	server_ds->reinit_queues();
@@ -481,6 +482,18 @@ static void check_session_connect_failure(PgSQL_Thread* thr, int hid, bool nativ
 			if (e.first.compare(0, id.size(), id) == 0) diag("counted: %s = %.0f", e.first.c_str(), e.second->Value());
 		}
 	}
+	// The session writes the same failure to stats_pgsql_errors, under the same label. A server's own
+	// error (the refused port) names that server; ProxySQL's own timeout message names none.
+	const std::string want_host = silent_backend ? "" : "127.0.0.1";
+	const std::string want_port = silent_backend ? "0" : std::to_string(port);
+	const auto errs = PgHGM->get_pgsql_errors(false);
+	bool row = false;
+	for (const SQLite3_row* r : errs->rows) {
+		row = row || (std::to_string(hid) == r->fields[0] && want_host == r->fields[1] && want_port == r->fields[2]
+			&& std::string(expected) == r->fields[6]);
+	}
+	ok(row, "%s session: %s, recorded in stats_pgsql_errors as %s on '%s':%s", mode, what, expected,
+		want_host.c_str(), want_port.c_str());
 	close(client_sp[1]);
 	close(silent);
 }
@@ -681,7 +694,7 @@ int main() {
 
 	const int ncases = sizeof(CASES) / sizeof(CASES[0]);
 	const int npings = sizeof(PINGS) / sizeof(PINGS[0]);
-	plan(2 * ncases * CHECKS_PER_CASE + 2 * 2 + 1 + 2 + 1 + 2 + 2 * 2 * 2 + 1 + 4 + 3 + 2 + npings);
+	plan(2 * ncases * CHECKS_PER_CASE + 2 * 2 + 1 + 2 + 1 + 2 + 2 * 2 * 3 + 1 + 4 + 3 + 2 + npings);
 
 	int hid = 9600;
 	for (bool native : { true, false }) {

@@ -30,7 +30,7 @@ int main(int, char**) {
 	PGConnPtr admin = pg_create_connection(cl, ADMIN);
 	if (!admin) BAIL_OUT("cannot connect to the admin interface");
 	const string pg_hg = pg_scalar(admin.get(),
-		string("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username='") + cl.pgsql_username + "' LIMIT 1");
+		string("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=") + sql_literal(cl.pgsql_username) + " LIMIT 1");
 	if (pg_hg.empty()) BAIL_OUT("no runtime_pgsql_users row for '%s'", cl.pgsql_username);
 	const string db = cl.pgsql_username;
 
@@ -73,8 +73,9 @@ int main(int, char**) {
 		pg_exec_ok(c2.get(), "SELECT 1", &err);
 		diag("client error: %s", err.c_str());
 		const string l = pg_scalar(admin.get(),
-			"SELECT count_star FROM stats_pgsql_errors WHERE username='reg6858_nologin' AND sqlstate='28P01'");
-		ok(l == "1", "stats_pgsql_errors records the backend's login error 28P01 (count_star: '%s')", l.c_str());
+			"SELECT count_star FROM stats_pgsql_errors WHERE username='reg6858_nologin' AND sqlstate='28P01'"
+			" AND hostname<>'' AND port<>0");
+		ok(l == "1", "stats_pgsql_errors records the backend's login error 28P01 with its server (count_star: '%s')", l.c_str());
 
 		// ProxySQL's own timeout: the user's hostgroup has no servers. After the login case, so the
 		// short timeout cannot end that one first.
