@@ -3,7 +3,7 @@
  * @brief Per-tier default and range of '*-query_processor_regex' (issue #6411).
  *
  * Maintainer decision on #6411:
- *   - v3.0 (Stable): PCRE (engine 1) only; PCRE2 (engine 3) cannot be selected.
+ *   - v3.0: PCRE (engine 1) only; PCRE2 (engine 3) cannot be selected.
  *   - v3.1 (PROXYSQL31): default 1, engine 3 is opt-in.
  *   - v4.0 (PROXYSQL40): default 3.
  * Checked on the real MySQL and PgSQL threads handlers.

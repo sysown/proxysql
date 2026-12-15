@@ -1,9 +1,9 @@
 # Pass-Through Authentication — User Manual
 
 > **Availability:** Pass-through authentication is a feature of the ProxySQL
-> **Innovative tier (3.1.x)** and **AI/MCP tier (4.0.x)**, from 3.1.10 / 4.0.10
-> onward. The code ships in the **Stable tier (3.0.x)** as well, but it
-> **cannot be enabled there** — on a Stable build, setting
+> **v3.1 tier (3.1.x)** and **v4.0 tier (4.0.x)**, from 3.1.10 / 4.0.10
+> onward. The code ships in the **v3.0 tier (3.0.x)** as well, but it
+> **cannot be enabled there** — on a v3.0-tier build, setting
 > `mysql-passthrough_auth_enabled=true` is refused at
 > `LOAD MYSQL VARIABLES TO RUNTIME` (forced back to `false` with a log message).
 > Use a 3.1.x or 4.0.x build to enable it.

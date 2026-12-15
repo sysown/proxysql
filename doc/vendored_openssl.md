@@ -148,7 +148,7 @@ test/infra/control/test-libusual-incremental.bash
 python3 test/infra/control/test_router_openssl_build.py
 ```
 
-Then perform clean Stable 3.0, Innovative 3.1, and Chassis 4.0 builds. Check the
+Then perform clean v3.0-, v3.1- and v4.0-tier builds. Check the
 executable and, for 4.0, both shared plugins:
 
 ```bash
@@ -205,7 +205,7 @@ and OpenSSL error-queue TAP groups. The release matrix must cover:
 - Debian packages, RHEL-family and SUSE RPMs, and the generic tarball;
 - macOS Intel and Apple Silicon, and FreeBSD;
 - release, debug, ASAN, TSAN, coverage, and cluster-simulator jobs; and
-- Stable 3.0, Innovative 3.1, and Chassis 4.0.
+- the v3.0, v3.1 and v4.0 tiers.
 
 Inspect each produced executable and plugin with the linkage checker or the
 platform-equivalent `readelf`, `ldd`, or `otool` evidence. Install packages in

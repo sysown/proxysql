@@ -1107,7 +1107,7 @@ static void test_match_pattern_byte_length() {
 
 int main() {
 #ifdef PROXYSQL31
-	// Engine-3 tests run only on the Innovative/Plugin tiers.
+	// Engine-3 tests run only on the v3.1 and v4.0 tiers.
 #	ifdef DEBUG
 	plan(254);
 #	else
@@ -1146,7 +1146,7 @@ int main() {
 	test_digest();
 	test_match_digest_re2();
 	test_match_digest_pcre();
-// Engine 3 (PCRE2) exists only on the Innovative/Plugin tiers; on the Stable
+// Engine 3 (PCRE2) exists only on the v3.1 and v4.0 tiers; on the v3.0
 // tier these would exercise engine 1 and fail (issue #6411).
 #ifdef PROXYSQL31
 	test_match_digest_pcre2();
