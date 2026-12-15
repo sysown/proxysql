@@ -56,13 +56,14 @@ void MySrvConnList::mark_connections_unhealthy() {
 	}
 }
 
-unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conns_used, unsigned int max_connections) {
+unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conns_used, int64_t max_connections) {
 	if (conns_free < 1) return 0;
-	unsigned int pct_max_connections = (3 * max_connections) / 4;
-	unsigned int total = conns_free + conns_used;
+	// floor(3 * max / 4), split so that the product cannot overflow
+	const int64_t pct_max_connections = max_connections <= 0 ? 0 : (max_connections / 4) * 3 + (max_connections % 4) * 3 / 4;
+	const int64_t total = (int64_t)conns_free + conns_used;
 	if (pct_max_connections <= total) {
-		unsigned int count = total - pct_max_connections;
-		return (count == 0) ? 1 : count;
+		const int64_t count = total - pct_max_connections;
+		return (count == 0) ? 1 : (unsigned int)count;
 	}
 	return 0;
 }
@@ -80,7 +81,7 @@ bool should_throttle_connection_creation(unsigned int new_connections_now, unsig
 ConnectionPoolDecision evaluate_pool_state(
 	unsigned int conns_free,
 	unsigned int conns_used,
-	unsigned int max_connections,
+	int64_t max_connections,
 	unsigned int connection_quality_level,
 	bool connection_warming,
 	int free_connections_pct
@@ -251,7 +252,7 @@ MySQL_Connection * MySrvConnList::get_random_MyConn(
 			}
 			// Evaluate pool state to determine create-vs-reuse and eviction (warming already handled above)
 			ConnectionPoolDecision decision = evaluate_pool_state(
-				conns_free, conns_used, (unsigned int)mysrvc->max_connections,
+				conns_free, conns_used, mysrvc->max_connections,
 				connection_quality_level, false, 0
 			);
 			// connection_quality_level:

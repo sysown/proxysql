@@ -2757,7 +2757,7 @@ PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, boo
 			}
 			// Evaluate pool state to determine create-vs-reuse and eviction (warming already handled above)
 			ConnectionPoolDecision decision = evaluate_pool_state(
-				conns_free, conns_used, (unsigned int)mysrvc->max_connections,
+				conns_free, conns_used, mysrvc->max_connections,
 				connection_quality_level, false, 0
 			);
 			// connection_quality_level:

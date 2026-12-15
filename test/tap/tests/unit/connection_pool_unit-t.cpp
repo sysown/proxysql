@@ -130,6 +130,16 @@ static void test_free_connections_target() {
 		"free target: pct=100, max=INT64_MAX does not overflow");
 }
 
+// max_connections is int64_t in the pool decisions too: above 2^32 it must not be cut to 0.
+static void test_pool_large_max_connections() {
+	ok(calculate_eviction_count(1, 0, 4294967296LL) == 0,
+		"eviction: max=2^32 is not truncated (1 connection is far below 75%%)");
+	ok(evaluate_pool_state(0, 0, 4294967296LL, 3, true, 10).needs_warming == true,
+		"warming: max=2^32 is not truncated (an empty pool is below its target)");
+	ok(calculate_eviction_count(1, 0, INT64_MAX) == 0,
+		"eviction: max=INT64_MAX does not overflow");
+}
+
 static void test_pool_empty() {
 	auto d = evaluate_pool_state(0, 0, 100, 0, false, 0);
 	ok(d.create_new_connection == true, "empty pool: creates");
@@ -140,7 +150,7 @@ static void test_pool_empty() {
 // ============================================================================
 
 int main() {
-	plan(33);
+	plan(36);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -159,6 +169,7 @@ int main() {
 	test_pool_warming();               // 3
 	test_pool_empty();                 // 1
 	test_free_connections_target();     // 9
+	test_pool_large_max_connections();  // 3
 
 	test_cleanup_minimal();
 	return exit_status();
