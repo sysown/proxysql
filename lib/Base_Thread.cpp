@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include "PgSQL_Data_Stream.h"
 #include "MySQL_Data_Stream.h"
+#include "DataStreamOutputPending.h"
+#include "Session_Scheduler.h"
 
 
 // Explicitly instantiate the required template class and member functions
@@ -27,6 +29,11 @@ template void Base_Thread::register_session(MySQL_Thread*, MySQL_Session*, bool)
 template void Base_Thread::register_session(PgSQL_Thread*, PgSQL_Session*, bool);
 template void Base_Thread::run_SetAllSession_ToProcess0<MySQL_Thread, MySQL_Session>();
 template void Base_Thread::run_SetAllSession_ToProcess0<PgSQL_Thread, PgSQL_Session>();
+#ifdef IDLE_THREADS
+// Called directly by the idle-thread move unit test (#6679).
+template bool Base_Thread::move_session_to_idle_mysql_sessions<MySQL_Thread, MySQL_Data_Stream>(MySQL_Data_Stream*, unsigned int);
+template bool Base_Thread::move_session_to_idle_mysql_sessions<PgSQL_Thread, PgSQL_Data_Stream>(PgSQL_Data_Stream*, unsigned int);
+#endif // IDLE_THREADS
 
 Base_Thread::Base_Thread() :
 	curtime(0),
@@ -249,7 +256,8 @@ void Base_Thread::check_timing_out_session(unsigned int n) {
  * @brief Checks for an invalid file descriptor (FD) and raises an error if found.
  * 
  * This function checks if the file descriptor (FD) at the specified index in the `mypolls.fds` array is invalid (`POLLNVAL`).
- * If an invalid FD is found, it raises an error and asserts to ensure that the program does not proceed with an invalid FD.
+ * Invalid waiter frontends are left for terminal cleanup. Other invalid FDs raise
+ * an error and assert so the worker does not continue using them.
  * 
  * @param n The index of the file descriptor in the `mypolls.fds` array.
  */
@@ -258,8 +266,14 @@ void Base_Thread::check_for_invalid_fd(unsigned int n) {
 	// check if the FD is valid
 	T* thr = static_cast<T*>(this);
 	if (thr->mypolls.fds[n].revents==POLLNVAL) {
-		// debugging output before assert
+		// A retained waiter watch may report an already closed frontend.
+		// Let the terminal-event path remove its session and poll entry.
 		auto *_myds=thr->mypolls.myds[n];
+#ifdef PROXYSQL31
+		if (_myds && _myds->myds_type == MYDS_FRONTEND && _myds->sess &&
+			_myds->sess->waiter_node.session) return;
+#endif
+		// debugging output before assert
 		if (_myds) {
 			if (_myds->myconn) {
 				proxy_error("revents==POLLNVAL for FD=%d, events=%d, MyDSFD=%d, MyConnFD=%d\n", thr->mypolls.fds[n].fd, thr->mypolls.fds[n].events, _myds->fd, _myds->myconn->fd);
@@ -506,6 +520,12 @@ void Base_Thread::tune_timeout_for_session_needs_pause(DS * myds) {
 template<typename T, typename DS>
 void Base_Thread::configure_pollout(DS * myds, unsigned int n) {
 	T* thr = static_cast<T*>(this);
+#ifdef PROXYSQL31
+	if (myds->myds_type == MYDS_FRONTEND && myds->sess && myds->sess->waiter_node.session) {
+		thr->mypolls.fds[n].events = waiter_client_poll_events();
+		return;
+	}
+#endif
 	if (myds->myds_type==MYDS_FRONTEND && myds->DSS==STATE_SLEEP && myds->sess && myds->sess->status==WAITING_CLIENT_DATA) {
 		myds->set_pollout();
 	} else {
@@ -543,17 +563,56 @@ void Base_Thread::configure_pollout(DS * myds, unsigned int n) {
 	if (myds->myds_type==MYDS_BACKEND) {
 		set_backend_to_be_skipped_if_frontend_is_slow<T>(myds, n);
 	}
+	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+		// Fast forward (COPY FROM STDIN) queues every client message for the backend. Stop reading
+		// the client while that queue is over the limit used for the other direction, so TCP pushes
+		// back on the client instead of ProxySQL buffering without bound. Without POLLIN, poll()
+		// still reports POLLHUP and POLLERR.
+		if (myds->myds_type==MYDS_FRONTEND && myds->sess->status==FAST_FORWARD &&
+			myds->sess->mybe && myds->sess->mybe->server_myds) {
+			const PgSQL_Data_Stream* be = myds->sess->mybe->server_myds;
+			const PtrSizeArray* out = be->PSarrayOUT;
+			const uint64_t limit = overflow_safe_multiply<4,unsigned int>(pgsql_thread___threshold_resultset_size);
+			// The message being copied into the send buffer has left PSarrayOUT, but is held whole until then.
+			uint64_t bytes = be->queueOUT.partial ? be->queueOUT.pkt.size : 0;
+			// The count bounds the per-message costs of tiny messages, the bytes the memory of big ones.
+			bool over = bytes > limit || (uint64_t)out->len * PGSQL_RESULTSET_BUFLEN > limit;
+			for (unsigned int i = 0; !over && i < out->len; i++) {
+				bytes += out->pdata[i].size;
+				over = bytes > limit;
+			}
+			if (over) {
+				thr->mypolls.fds[n].events &= ~POLLIN;
+			}
+		}
+	}
 }
 
 template<typename T, typename DS>
 bool Base_Thread::set_backend_to_be_skipped_if_frontend_is_slow(DS * myds, unsigned int n) {
 	T* thr = static_cast<T*>(this);
 	if (myds->sess && myds->sess->client_myds && myds->sess->mirror==false) {
-		// we pause receiving from backend at mysql_thread___threshold_resultset_size * 8
+		// We pause receiving from backend at mysql_thread___threshold_resultset_size * 8
 		// but assuming that client isn't completely blocked, we will stop checking for data
-		// only at mysql_thread___threshold_resultset_size * 4
+		// only at mysql_thread___threshold_resultset_size * 4.
+#ifdef PROXYSQL31
+		//
+		// `len * RESULTSET_BUFLEN` estimates the bytes queued in PSarrayOUT: a
+		// result slab is normally about that large, but a single row can exceed
+		// one slab and receive its own allocation, so this is an estimate rather
+		// than a strict upper bound. The estimate (and therefore the point at
+		// which the backend is paused) scales with the slab size, which is why
+		// the constant is larger in this tier. A packet that array2buffer()
+		// removed from PSarrayOUT is owned by queueOUT.pkt and is added back
+		// below, because PSarrayOUT->len no longer counts it.
+#endif
 		if constexpr (std::is_same_v<T, PgSQL_Thread>) {
-			const unsigned int buffered_data = myds->sess->client_myds->PSarrayOUT->len * PGSQL_RESULTSET_BUFLEN;
+			unsigned int buffered_data = myds->sess->client_myds->PSarrayOUT->len * PGSQL_RESULTSET_BUFLEN;
+#ifdef PROXYSQL31
+			if (myds->sess->client_myds->queueOUT.pkt.ptr) {
+				buffered_data += myds->sess->client_myds->queueOUT.pkt.size;
+			}
+#endif
 			if (buffered_data > overflow_safe_multiply<4,unsigned int>(pgsql_thread___threshold_resultset_size)) {
 				thr->mypolls.fds[n].events = 0;
 				return true;
@@ -562,6 +621,11 @@ bool Base_Thread::set_backend_to_be_skipped_if_frontend_is_slow(DS * myds, unsig
 			unsigned int buffered_data = 0;
 			buffered_data = myds->sess->client_myds->PSarrayOUT->len * RESULTSET_BUFLEN;
 			buffered_data += myds->sess->client_myds->resultset->len * RESULTSET_BUFLEN;
+#ifdef PROXYSQL31
+			if (myds->sess->client_myds->queueOUT.pkt.ptr) {
+				buffered_data += myds->sess->client_myds->queueOUT.pkt.size;
+			}
+#endif
 			if (buffered_data > overflow_safe_multiply<4,unsigned int>(mysql_thread___threshold_resultset_size)) {
 				thr->mypolls.fds[n].events = 0;
 				return true;
@@ -608,8 +672,10 @@ bool Base_Thread::move_session_to_idle_mysql_sessions(DS * myds, unsigned int n)
 
 	if (_tmp_idle < ( (curtime > (unsigned int)session_idle_ms * 1000) ? (curtime - session_idle_ms * 1000) : 0)) {
 		// make sure data stream has no pending data out and session is not throttled (#1939)
-		// because epoll thread does not handle data stream with data out
-		if (myds->sess->client_myds == myds && !myds->available_data_out() && myds->sess->pause_until <= curtime) {
+		// because epoll thread does not handle data stream with data out: idle threads poll
+		// for EPOLLIN only and never write. For TLS this includes ciphertext kept after a
+		// short write, while the plaintext queues are already empty (#6679).
+		if (myds->sess->client_myds == myds && !proxysql_stream_output_pending(*myds) && myds->sess->pause_until <= curtime) {
 			//unsigned int j;
 			bool has_backends = myds->sess->has_any_backend();
 			if (has_backends==false) {

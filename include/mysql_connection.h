@@ -387,6 +387,16 @@ class MySQL_Connection {
 	void reduce_auto_increment_delay_token() { if (auto_increment_delay_token) auto_increment_delay_token--; };
 
 	bool match_ff_req_options(const MySQL_Connection *c);
+#ifdef PROXYSQL31
+	/**
+	 * @brief Whether this backend connection negotiated CLIENT_QUERY_ATTRIBUTES (#6762).
+	 * @details True only if ProxySQL requested the capability when connecting and the server
+	 *   advertised it. It is a property of the connection, not of the server version, and it
+	 *   does not change for the life of the connection: pooled connections keep what they
+	 *   negotiated when they were created.
+	 */
+	bool query_attributes_negotiated() const;
+#endif
 	bool match_tracked_options(const MySQL_Connection *c);
 #ifdef PROXYSQL40
 	bool backend_auth_compatible(

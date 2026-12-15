@@ -18,7 +18,7 @@ health, administrative status,
 counters and errors belong exclusively to the named native MySQL/PostgreSQL
 hostgroup manager (HGM).
 
-Mapped mode requires a matching rebuilt v4 core with plugin ABI 18 and raw
+Mapped mode requires a matching rebuilt v4 core with plugin ABI 19 and raw
 backend service version 2. Build the core and plugin from this checkout
 together.
 

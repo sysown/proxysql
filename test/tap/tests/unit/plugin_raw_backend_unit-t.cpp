@@ -1,6 +1,6 @@
 /**
  * @file plugin_raw_backend_unit-t.cpp
- * @brief Focused real-HGM coverage for the ABI-18 raw TCP backend service.
+ * @brief Focused real-HGM coverage for the ABI-19 raw TCP backend service.
  *
  * Every acquisition below goes through the real MySQL/PostgreSQL hostgroup
  * managers.  The service must register a fresh protocol object in the actual
@@ -313,7 +313,7 @@ void test_mysql_real_hgm() {
 	if (server == nullptr) return;
 
 	const auto* svc = service();
-	ok(valid_service(svc), "ABI-18 raw backend service exposes the frozen V2 callback table");
+	ok(valid_service(svc), "ABI-19 raw backend service exposes the frozen V2 callback table");
 
 	ProxySQL_RawBackendEndpoint endpoint;
 	std::string error = "stale";

@@ -120,7 +120,7 @@ static_assert(offsetof(ProxySQL_PluginServices, lock_configuration) == sizeof(Di
 
 // Complete frozen ABI-16 service prefix: the ABI-14 discovery tail plus the
 // six ABI-15 caller-held-mutex/managed-runtime callbacks.  ABI-17 appends its
-// listener-validation service strictly after this prefix.  Keeping the six
+// embedded execution getter strictly after this prefix.  Keeping the six
 // callbacks explicit here detects an earlier field being moved or resized;
 // comparing only the current struct's final-field end cannot.
 struct ManagedConfigurationAbi16 {
@@ -150,32 +150,49 @@ static_assert(offsetof(ProxySQL_PluginServices, activate_managed_runtime_locked)
 static_assert(offsetof(ProxySQL_PluginServices, destroy_managed_prepared_runtime) ==
 	offsetof(ManagedConfigurationAbi16, destroy_managed_prepared_runtime),
 	"ABI-16 destroy_managed_prepared_runtime slot moved");
-static_assert(offsetof(ProxySQL_PluginServices, validate_listener_interfaces) ==
+static_assert(offsetof(ProxySQL_PluginServices, get_embedded_execution_service) ==
 	sizeof(ManagedConfigurationAbi16),
-	"ABI-17 listener validation must follow the complete frozen ABI-16 prefix");
+	"ABI-17 embedded execution getter must follow the complete frozen ABI-16 prefix");
 
 // Complete frozen ABI-17 service prefix: the whole frozen ABI-16 prefix plus
-// the listener-validation callback.  ABI-18 appends its raw-backend getter
+// the embedded execution getter.  ABI-18 appends its listener-validation
+// service strictly after this object.
+struct EmbeddedExecutionAbi17 {
+	ManagedConfigurationAbi16 managed_configuration;
+	decltype(ProxySQL_PluginServices::get_embedded_execution_service) get_embedded_execution_service;
+};
+
+static_assert(sizeof(EmbeddedExecutionAbi17::get_embedded_execution_service) == sizeof(void (*)()),
+	"ABI-17 embedded execution slot must stay one function pointer");
+static_assert(offsetof(ProxySQL_PluginServices, get_embedded_execution_service) ==
+	offsetof(EmbeddedExecutionAbi17, get_embedded_execution_service),
+	"ABI-17 embedded execution slot moved inside the frozen prefix");
+static_assert(offsetof(ProxySQL_PluginServices, validate_listener_interfaces) ==
+	sizeof(EmbeddedExecutionAbi17),
+	"ABI-18 listener validation must follow the complete frozen ABI-17 prefix");
+
+// Complete frozen ABI-18 service prefix: the whole frozen ABI-17 prefix plus
+// the listener-validation callback.  ABI-19 appends its raw-backend getter
 // strictly after this object, so an earlier field resize/move is detected
 // without relying only on the current struct's final-member end.
-struct ListenerValidationAbi17 {
-	ManagedConfigurationAbi16 managed_configuration;
+struct ListenerValidationAbi18 {
+	EmbeddedExecutionAbi17 embedded_execution;
 	decltype(ProxySQL_PluginServices::validate_listener_interfaces) validate_listener_interfaces;
 };
 
-static_assert(sizeof(ListenerValidationAbi17::validate_listener_interfaces) ==
+static_assert(sizeof(ListenerValidationAbi18::validate_listener_interfaces) ==
 	sizeof(bool (*)(const char*, const char*, std::string&)),
-	"ABI-17 listener validation slot must stay one function pointer");
+	"ABI-18 listener validation slot must stay one function pointer");
 static_assert(offsetof(ProxySQL_PluginServices, validate_listener_interfaces) ==
-	offsetof(ListenerValidationAbi17, validate_listener_interfaces),
-	"ABI-17 listener validation slot moved inside the frozen prefix");
+	offsetof(ListenerValidationAbi18, validate_listener_interfaces),
+	"ABI-18 listener validation slot moved inside the frozen prefix");
 static_assert(offsetof(ProxySQL_PluginServices, get_raw_backend_service) ==
-	sizeof(ListenerValidationAbi17),
-	"ABI-18 raw backend getter must follow the complete frozen ABI-17 prefix");
+	sizeof(ListenerValidationAbi18),
+	"ABI-19 raw backend getter must follow the complete frozen ABI-18 prefix");
 static_assert(offsetof(ProxySQL_PluginServices, get_raw_backend_service) ==
 	offsetof(ProxySQL_PluginServices, validate_listener_interfaces) +
 		sizeof(ProxySQL_PluginServices::validate_listener_interfaces),
-	"ABI-18 raw backend getter must be the single pointer immediately after listener validation");
+	"ABI-19 raw backend getter must be the single pointer immediately after listener validation");
 static_assert(std::is_same<decltype(ProxySQL_RawBackendServiceV2::destroy),
 	bool (*)(ProxySQL_RawBackend*) noexcept>::value,
 	"V2 destroy must return the final HARD bool from its noexcept callback");
@@ -183,6 +200,6 @@ static_assert(std::is_same<decltype(ProxySQL_RawBackendServiceV2::version), uint
 	"V2 service version must remain a uint32_t");
 static_assert(std::is_same<decltype(ProxySQL_PluginServices::get_raw_backend_service),
 	const ProxySQL_RawBackendServiceV2* (*)()>::value,
-	"ABI-18 raw backend getter must return the frozen V2 service pointer");
+	"ABI-19 raw backend getter must return the frozen V2 service pointer");
 } // namespace plugin_services_abi_layout_test
 #endif

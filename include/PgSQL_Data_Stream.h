@@ -6,6 +6,7 @@
 
 #include "PgSQL_Protocol.h"
 #include "scram.h"
+#include "proxy_protocol_info.h"
 
 #ifndef uchar
 typedef unsigned char uchar;
@@ -13,8 +14,63 @@ typedef unsigned char uchar;
 
 #include "ma_pvio.h"
 
+#ifdef PROXYSQL31
+// Input ring. One per connection, paid by idle clients.
+#define QUEUE_IN_DEFAULT_SIZE	32768
+// Output ring. Packs only what is not sent as its own span.
+// 1 KiB holds protocol chatter; result slabs point at their own buffer.
+// A packet larger than this is sent directly from its own allocation once the
+// ring is empty (see pgsql_queue_t); it is not copied through the ring.
+#define QUEUE_OUT_DEFAULT_SIZE	1024
+// Bytes on the wire before writeout() looks at the client rate. Not a capacity.
+// The old code compared against QUEUE_T_DEFAULT_SIZE because the output ring was
+// always 32 KiB; the throttle is about wire bytes, so keep it as its own name.
+#define WRITEOUT_THROTTLE_BYTES	32768
+// Historical name for the input ring.
+#define QUEUE_T_DEFAULT_SIZE	QUEUE_IN_DEFAULT_SIZE
+
+/*
+ * A queue has two independent identities:
+ *
+ *   storage / capacity
+ *       The owned, contiguous ring. Allocated by queue_init() and never
+ *       resized. PostgreSQL has no per-connection compression, so queueOUT
+ *       never grows after init.
+ *
+ *   buffer / size
+ *       The span the next send()/SSL_write() reads. It is normally storage, but
+ *       while a packet larger than the ring is being sent from an empty ring it
+ *       points directly at that packet ("borrowed span"). Borrowing avoids the
+ *       copy that the old staging path made for every large resultset slab.
+ *
+ * head / tail are offsets into buffer and queue_data(q) == head - tail is the
+ * number of queued bytes in the current span. For an owned ring, array2buffer()
+ * appends at head. For a borrowed span the whole packet is one span: head is
+ * its length and tail advances as the socket accepts bytes. Because a borrowed
+ * packet is not ring storage:
+ *
+ *   - a borrow may only start when the ring is empty (queue_data() == 0);
+ *   - array2buffer() must not append while a borrow is active;
+ *   - release_borrowed_out_span() restores storage only after the span drains;
+ *   - queue_zero(), which compacts in place, is used on queueIN only.
+ *
+ * partial is the number of bytes of pkt already copied into an owned ring. It
+ * is always 0 for a borrowed span. pkt owns the packet (from PSarrayOUT) and is
+ * freed by queue_destroy() if the stream dies mid-transfer.
+ */
+typedef struct _pgsql_queue_t {
+	void* buffer;		// span send()/SSL_write() read; storage, or a borrowed packet
+	void* storage;		// owned ring. destroy() frees this, never buffer
+	unsigned int size;	// length of the current span (capacity for an owned ring)
+	unsigned int capacity;	// immutable size of storage, set at init
+	unsigned int head;	// end of queued data within buffer
+	unsigned int tail;	// start of unsent data within buffer
+	unsigned int partial;	// bytes of pkt already copied into an owned ring
+	PtrSize_t pkt;		// packet being staged, or the borrowed span
+	mysql_hdr hdr;
+} pgsql_queue_t;
+#else
 #define QUEUE_T_DEFAULT_SIZE	32768
-#define MY_SSL_BUFFER	8192
 
 typedef struct _pgsql_queue_t {
 	void* buffer;
@@ -25,6 +81,21 @@ typedef struct _pgsql_queue_t {
 	PtrSize_t pkt;
 	mysql_hdr hdr;
 } pgsql_queue_t;
+#endif // PROXYSQL31
+#define MY_SSL_BUFFER	8192
+
+/*
+ * Largest TLS record ProxySQL sends to a PostgreSQL client (issue #6721).
+ *
+ * libpq's pqReadData() guarantees 8 KiB of free input buffer, calls SSL_read()
+ * once, and SSL_read() returns data from a single record. A larger record can
+ * leave the end of a response decrypted inside OpenSSL with nothing left on
+ * the socket, and a client that waits on PQsocket() (pgbench, async drivers)
+ * then waits forever. Upstream libpq fixed this in July 2026, backpatched to
+ * 14, but older client libraries stay in use for years. PostgreSQL itself
+ * writes records of about 8 KiB, so this also matches the server.
+ */
+#define PGSQL_TLS_MAX_SEND_FRAGMENT	8192
 
 // this class avoid copying data
 class PgSQL_MyDS_real_query {
@@ -72,6 +143,13 @@ private:
 	int array2buffer();
 	int buffer2array();
 	enum pgsql_sslstatus do_ssl_handshake();
+#ifdef PROXYSQL31
+	/**
+	 * @brief Best-effort send of any pending TLS output (e.g. a failure alert) to the client.
+	 * Call only right before shutting the stream down: its TLS output state is dead afterwards.
+	 */
+	void flush_tls_output_on_failure();
+#endif
 	void queue_encrypted_bytes(const char* buf, size_t len);
 public:
 	void* operator new(size_t);
@@ -144,6 +222,23 @@ public:
 	AUTHENTICATION_METHOD auth_method = AUTHENTICATION_METHOD::NO_PASSWORD;
 	uint32_t auth_next_pkt_type = 0;
 	bool auth_received_startup = false;
+#ifdef PROXYSQL31
+	// An SSLRequest and a GSSENCRequest are each honoured once per connection (see PgSQL_Protocol).
+	bool startup_ssl_done = false;
+	bool startup_gss_done = false;
+	// The first byte of a client connection is checked once, to spot a direct TLS ClientHello.
+	bool first_byte_checked = false;
+	// A PROXY protocol v1 header is accepted once, before the first packet (pgsql-proxy_protocol_networks).
+	bool proxy_header_checked = false;
+	// The part of a PROXY header read so far, when the network split it: the rest is read on the
+	// next POLLIN. Never committed to queueIN.
+	char proxy_header_buf[PROXY_V1_MAX_HEADER_LEN + 1] = {};
+	size_t proxy_header_len = 0;
+	// Set when a PROXY header was accepted from a trusted network; owned by this stream.
+	ProxyProtocolInfo* PROXY_info = nullptr;
+	// TLS started on a ClientHello with no SSLRequest first; ALPN postgresql is then required.
+	bool direct_tls = false;
+#endif
 	unsigned char tmp_login_salt[4];
 	ScramState* scram_state;
 	// The stored secret of a login still in progress. SCRAM takes two packets and the credential is
@@ -201,6 +296,36 @@ public:
 	int array2buffer_full();
 	void init();	// initialize the data stream
 	void init(PgSQL_DS_type, PgSQL_Session*, int); // initialize with arguments
+#ifdef PROXYSQL31
+	/**
+	 * @brief Begins the server-side TLS handshake on this client stream.
+	 * Needs a valid fd and no SSL object or BIOs yet; call it at most once per stream
+	 * (after an SSLRequest, or on a direct TLS ClientHello).
+	 * @return false when the TLS objects cannot be created (out of memory); the stream then
+	 * holds no SSL object or BIOs and is not marked encrypted, and the caller must close it.
+	 */
+	bool start_client_tls();
+	/**
+	 * @brief Consumes a PROXY protocol v1 header from a client stream, possibly over several reads.
+	 * Call when proxy_header_buf holds the start of the connection, which is a prefix of "PROXY"
+	 * or starts with it. The rest of the line is read up to CRLF, and no further, so the startup
+	 * packet that follows is read as usual. What arrived without CRLF is kept in proxy_header_buf
+	 * and the header is completed on a later call. Once complete, when the peer matches
+	 * pgsql-proxy_protocol_networks, addr is set to the source address in the header, except for
+	 * "PROXY UNKNOWN", which carries no usable address: addr then keeps the socket peer. A header
+	 * from any other peer is dropped with a warning.
+	 * @return false when the peer closed before the end of the header, when it is longer than
+	 *   PROXY v1 allows, does not start with "PROXY", or is malformed and sent by a trusted peer;
+	 *   the caller must close the stream. true when it was consumed, or more bytes are needed
+	 *   (proxy_header_len is then non zero).
+	 */
+	bool read_proxy_protocol_header();
+	/**
+	 * @brief Applies a PROXY header: accepts it only from pgsql-proxy_protocol_networks.
+	 * @return false when a trusted peer sent a malformed header; the caller must close the stream.
+	 */
+	bool apply_proxy_protocol_header(const char* header, size_t len);
+#endif
 	void shut_soft();
 	void shut_hard();
 #ifdef PROXYSQL31
@@ -208,7 +333,8 @@ public:
 		return tls13_handshake_complete || SSL_is_init_finished(ssl);
 	}
 #endif
-	int read_from_net();
+	// allow_recv=false (TLS only): do not read the socket, only decrypt what rbio_ssl already holds
+	int read_from_net(bool allow_recv = true);
 	int write_to_net();
 	int write_to_net_poll();
 	bool available_data_out();
@@ -296,4 +422,30 @@ public:
 
 	void reset_connection();
 };
+
+#ifdef PROXYSQL31
+/**
+ * @brief Index of the SSL ex_data slot that marks a TLS object as a PgSQL client (owner: its PgSQL_Data_Stream).
+ * @return The ex_data index.
+ */
+int pgsql_client_ssl_ex_index();
+/**
+ * @brief ALPN selection as PostgreSQL's alpn_cb(): objects not marked as PgSQL clients (MySQL) get NOACK;
+ * marked ones must offer "postgresql" or receive a fatal alert.
+ * @param ssl TLS object being negotiated.
+ * @param out Receives the selected protocol.
+ * @param outlen Receives the selected protocol length.
+ * @param in Client's ALPN protocol list (wire format).
+ * @param inlen Length of @p in.
+ * @param arg Unused.
+ * @return SSL_TLSEXT_ERR_OK, SSL_TLSEXT_ERR_NOACK or SSL_TLSEXT_ERR_ALERT_FATAL.
+ */
+int pgsql_alpn_select_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
+	const unsigned char* in, unsigned int inlen, void* arg);
+/**
+ * @brief Installs pgsql_alpn_select_cb on a context; a null context is ignored.
+ * @param ctx Context to install it on.
+ */
+void pgsql_install_alpn(SSL_CTX* ctx);
+#endif // PROXYSQL31
 #endif /* PROXYSQL_PGSQL_DATA_STREAM_H */

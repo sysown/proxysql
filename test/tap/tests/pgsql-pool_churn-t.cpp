@@ -9,24 +9,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-static PGConnPtr mk() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static std::string scalar(PGconn* c, const char* q) {
-	PGresult* r = PQexec(c, q);
-	std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) ? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	return v;
-}
 
 static MYSQL* admin_connect() {
 	MYSQL* conn = mysql_init(NULL);
@@ -137,15 +122,15 @@ int main(int argc, char** argv) {
 	if (!drained) diag("WARNING: backend free connections did not drain to 0; reuse may be non-deterministic");
 
 	{
-		PGConnPtr a = mk();
+		PGConnPtr a = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		PQclear(PQexec(a.get(), "SET TimeZone = 'Antarctica/Troll'"));
-		std::string a_val = scalar(a.get(), "SHOW TimeZone");
+		std::string a_val = pg_scalar(a.get(), "SHOW TimeZone");
 		ok(a_val == "Antarctica/Troll", "connection A sees its own SET TimeZone (got '%s')", a_val.c_str());
 
 		a.reset(); // close A -> its single backend returns to the pool, session-dirtied
 
-		PGConnPtr b = mk(); // cap=1 + no spares => B must reuse A's dirtied backend
-		std::string b_val = scalar(b.get(), "SHOW TimeZone");
+		PGConnPtr b = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable")); // cap=1 + no spares => B must reuse A's dirtied backend
+		std::string b_val = pg_scalar(b.get(), "SHOW TimeZone");
 		ok(b_val != "Antarctica/Troll",
 		   "connection B (forced to reuse A's backend) does NOT inherit A's session state (got '%s')", b_val.c_str());
 	}
@@ -177,9 +162,9 @@ int main(int argc, char** argv) {
 	// ---------------------------------------------------------------------------
 	int failures = 0;
 	for (int i = 0; i < 100; ++i) {
-		PGConnPtr c = mk();
+		PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		if (!c || PQstatus(c.get()) != CONNECTION_OK) { failures++; continue; }
-		if (scalar(c.get(), "SELECT 1") != "1") { failures++; }
+		if (pg_scalar(c.get(), "SELECT 1") != "1") { failures++; }
 	}
 	ok(failures == 0, "100 sequential short connections all succeed (no pool leak/exhaustion); %d/100 failed", failures);
 

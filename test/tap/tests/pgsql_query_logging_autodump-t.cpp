@@ -13,45 +13,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using std::string;
-
-/**
- * @brief Creates a PostgreSQL connection from a libpq connection string.
- */
-PGConnPtr create_connection(const std::string& conn_info) {
-	PGconn* conn = PQconnectdb(conn_info.c_str());
-	if (conn == nullptr || PQstatus(conn) != CONNECTION_OK) {
-		if (conn) {
-			diag("Connection failed: %s", PQerrorMessage(conn));
-			PQfinish(conn);
-		} else {
-			diag("Connection failed: PQconnectdb returned nullptr");
-		}
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
-/**
- * @brief Executes a query and expects command-ok or tuples-ok.
- */
-bool exec_ok(PGconn* conn, const std::string& query) {
-	PGresult* res = PQexec(conn, query.c_str());
-	if (res == nullptr) {
-		diag("Query failed (null result): %s", query.c_str());
-		return false;
-	}
-	ExecStatusType status = PQresultStatus(res);
-	bool ok_status = (status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK);
-	if (!ok_status) {
-		diag("Query failed: %s", query.c_str());
-		diag("Error: %s", PQresultErrorMessage(res));
-	}
-	PQclear(res);
-	return ok_status;
-}
 
 /**
  * @brief Executes scalar query returning one integer result.
@@ -99,37 +63,26 @@ int main() {
 
 	plan(8);
 
-	std::stringstream admin_ss;
-	admin_ss << "host=" << cl.pgsql_admin_host
-	         << " port=" << cl.pgsql_admin_port
-	         << " user=" << cl.admin_username
-	         << " password=" << cl.admin_password
-	         << " dbname=postgres";
-	PGConnPtr admin_conn = create_connection(admin_ss.str());
+	PGConnPtr admin_conn = pg_connect_checked(pg_admin_opts(cl).dbname("postgres"), "Admin");
 	ok(admin_conn != nullptr, "Connected to PostgreSQL admin interface");
 	if (!admin_conn) {
 		return exit_status();
 	}
 
-	std::stringstream backend_ss;
-	backend_ss << "host=" << cl.pgsql_host
-	           << " port=" << cl.pgsql_port
-	           << " user=" << cl.pgsql_username
-	           << " password=" << cl.pgsql_password;
-	PGConnPtr backend_conn = create_connection(backend_ss.str());
+	PGConnPtr backend_conn = pg_connect_checked(pg_client_opts(cl), "Backend");
 	ok(backend_conn != nullptr, "Connected to PostgreSQL frontend interface");
 	if (!backend_conn) {
 		return exit_status();
 	}
 
 	bool setup_ok = true;
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=1000000");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=1");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "SET admin-stats_pgsql_eventslog_sync_buffer_to_disk=1");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "LOAD ADMIN VARIABLES TO RUNTIME");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO DISK");
-	setup_ok = setup_ok && exec_ok(admin_conn.get(), "DELETE FROM history_pgsql_query_events");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=1000000");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=1");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "SET admin-stats_pgsql_eventslog_sync_buffer_to_disk=1");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "LOAD ADMIN VARIABLES TO RUNTIME");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "DUMP PGSQL EVENTSLOG FROM BUFFER TO DISK");
+	setup_ok = setup_ok && pg_exec_ok(admin_conn.get(), "DELETE FROM history_pgsql_query_events");
 	ok(setup_ok, "Configured PGSQL eventslog buffer and auto-dump scheduler");
 	if (!setup_ok) {
 		return exit_status();
@@ -183,11 +136,11 @@ int main() {
 	ok(success_rows_ok && success_rows >= num_queries, "History table includes expected successful rows");
 
 	bool cleanup_ok = true;
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "SET admin-stats_pgsql_eventslog_sync_buffer_to_disk=0");
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=0");
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=0");
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "LOAD ADMIN VARIABLES TO RUNTIME");
-	cleanup_ok = cleanup_ok && exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "SET admin-stats_pgsql_eventslog_sync_buffer_to_disk=0");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_default_log=0");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "SET pgsql-eventslog_buffer_history_size=0");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "LOAD ADMIN VARIABLES TO RUNTIME");
+	cleanup_ok = cleanup_ok && pg_exec_ok(admin_conn.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	ok(cleanup_ok, "Cleanup completed and auto-dump scheduler disabled");
 
 	return exit_status();

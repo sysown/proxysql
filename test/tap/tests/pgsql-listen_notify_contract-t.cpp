@@ -42,18 +42,10 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-static PGConnPtr mk() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
 
 static std::string sqlstate_of(PGresult* r) {
 	const char* s = PQresultErrorField(r, PG_DIAG_SQLSTATE);
@@ -63,7 +55,7 @@ static std::string sqlstate_of(PGresult* r) {
 // A rejected statement can leave the connection unusable; reconnect if so, so one
 // failure does not cascade into every later assertion.
 static void ensure_usable(PGConnPtr& c) {
-	if (!c || PQstatus(c.get()) != CONNECTION_OK) c = mk();
+	if (!c || PQstatus(c.get()) != CONNECTION_OK) c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 }
 
 // PQexec sends a Query message; PQexecParams with zero parameters sends
@@ -81,6 +73,28 @@ static std::string run_extended(PGConnPtr& c, const char* q) {
 	PGresult* r = PQexecParams(c.get(), q, 0, NULL, NULL, NULL, NULL, 0);
 	std::string st = sqlstate_of(r);
 	PQclear(r);
+	return st;
+}
+
+// The statement between SELECT 1 and SELECT 2 in one pipeline, all before one Sync: its SQLSTATE.
+static std::string run_pipeline(PGConnPtr& c, const char* q) {
+	ensure_usable(c);
+	if (PQenterPipelineMode(c.get()) != 1) return "<no pipeline>";
+	const char* qs[3] = { "SELECT 1", q, "SELECT 2" };
+	for (const char* one : qs) PQsendQueryParams(c.get(), one, 0, NULL, NULL, NULL, NULL, 0);
+	PQpipelineSync(c.get());
+	std::string st = "<no result>";
+	for (int i = 0; i < 3; i++) {
+		for (PGresult* r = PQgetResult(c.get()); r != NULL; r = PQgetResult(c.get())) {
+			if (i == 1 && st == "<no result>") {
+				if (PQresultStatus(r) == PGRES_PIPELINE_ABORTED) st = "<aborted>";
+				else st = sqlstate_of(r);
+			}
+			PQclear(r);
+		}
+	}
+	for (PGresult* r = PQgetResult(c.get()); r != NULL; r = PQgetResult(c.get())) PQclear(r); // the Sync's
+	PQexitPipelineMode(c.get());
 	return st;
 }
 
@@ -174,26 +188,22 @@ static std::string admin_scalar(PGconn* admin, const char* q) {
 
 int main(int, char**) {
 	if (cl.getEnv()) return exit_status();
-	plan(1 + (int)(N_REFUSED * 2) + (int)(N_NOT_REFUSED * 2) +
+	plan(1 + (int)(N_REFUSED * 3) + (int)(N_NOT_REFUSED * 3) +
 	     (int)N_MULTI_REFUSED + (int)N_MULTI_NOT_REFUSED + 1 +
 	     1 + (int)(KEEP_REFUSED.size() * 2) + (int)KEEP_MULTI_REFUSED.size() + (int)KEEP_NOT_REFUSED.size() + 1 +
 	     1 + (int)NODIGEST_MULTI_REFUSED.size() + (int)NODIGEST_NOT_REFUSED.size() + 1 + 1);
 
 	// Pin the backend protocol: the refusals below are the libpq contract.
-	std::stringstream as;
-	as << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-	   << " user=" << cl.admin_username << " password=" << cl.admin_password;
-	PGConnPtr admin(PQconnectdb(as.str().c_str()), &PQfinish);
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (admin && PQstatus(admin.get()) == CONNECTION_OK) {
 		if (pgsql_native_supported(admin.get())) {
-			PQclear(PQexec(admin.get(), "SET pgsql-use_native_backend_protocol='false'"));
-			PQclear(PQexec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"));
+			pg_set_native_mode(admin.get(), false);
 		}
 	} else {
 		diag("could not reach admin to pin the backend protocol");
 	}
 
-	PGConnPtr c = mk();
+	PGConnPtr c = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	ok(c && PQstatus(c.get()) == CONNECTION_OK, "connected for listen/notify contract");
 	if (!c || PQstatus(c.get()) != CONNECTION_OK) return exit_status();
 
@@ -207,6 +217,11 @@ int main(int, char**) {
 		ok(st == "0A000", "extended LISTEN refused with 0A000 -- %s (got '%s')",
 		   REFUSED[i].label, st.c_str());
 	}
+	for (size_t i = 0; i < N_REFUSED; i++) {
+		std::string st = run_pipeline(c, REFUSED[i].sql);
+		ok(st == "0A000", "pipelined LISTEN refused with 0A000 -- %s (got '%s')",
+		   REFUSED[i].label, st.c_str());
+	}
 	for (size_t i = 0; i < N_NOT_REFUSED; i++) {
 		std::string st = run_simple(c, NOT_REFUSED[i].sql);
 		ok(st != "0A000", "simple statement not refused as LISTEN -- %s (got '%s')",
@@ -215,6 +230,13 @@ int main(int, char**) {
 	for (size_t i = 0; i < N_NOT_REFUSED; i++) {
 		std::string st = run_extended(c, NOT_REFUSED[i].sql);
 		ok(st != "0A000", "extended statement not refused as LISTEN -- %s (got '%s')",
+		   NOT_REFUSED[i].label, st.c_str());
+	}
+	for (size_t i = 0; i < N_NOT_REFUSED; i++) {
+		std::string st = run_pipeline(c, NOT_REFUSED[i].sql);
+		// The pipeline must have run and answered the statement: the sentinels are not results.
+		ok(st != "0A000" && st != "<no result>" && st != "<no pipeline>" && st != "<aborted>",
+		   "pipelined statement not refused as LISTEN -- %s (got '%s')",
 		   NOT_REFUSED[i].label, st.c_str());
 	}
 	for (size_t i = 0; i < N_MULTI_REFUSED; i++) {
@@ -234,8 +256,7 @@ int main(int, char**) {
 	{
 		const std::string prev = admin_scalar(admin.get(),
 			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_keep_comment'");
-		PQclear(PQexec(admin.get(), "SET pgsql-query_digests_keep_comment='true'"));
-		PQclear(PQexec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"));
+		pg_set_admin_var(admin.get(), "pgsql-query_digests_keep_comment", "true");
 		const std::string marker = "lnc_kc_probe_" + std::to_string(getpid());
 		const std::string probe = "SELECT /*" + marker + "*/ 1";
 		const std::string seen = "SELECT COUNT(*) FROM stats_pgsql_query_digest WHERE digest_text LIKE '%" + marker + "%'";
@@ -287,8 +308,7 @@ int main(int, char**) {
 	{
 		const std::string prev = admin_scalar(admin.get(),
 			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests'");
-		PQclear(PQexec(admin.get(), "SET pgsql-query_digests='false'"));
-		PQclear(PQexec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME"));
+		pg_set_admin_var(admin.get(), "pgsql-query_digests", "false");
 		bool off = false;
 		for (int i = 0; i < 50 && !off; i++) {
 			const std::string marker = "lnc_nd_probe_" + std::to_string(getpid()) + "_" + std::to_string(i);
@@ -332,7 +352,7 @@ int main(int, char**) {
 
 	// NOTIFY is a plain statement and stays supported; only delivery is not.
 	{
-		PGConnPtr c2 = mk();
+		PGConnPtr c2 = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 		PGresult* rn = PQexec(c2.get(), "NOTIFY lnc_plain, 'hello'");
 		bool notify_ok = (PQresultStatus(rn) == PGRES_COMMAND_OK);
 		PQclear(rn);

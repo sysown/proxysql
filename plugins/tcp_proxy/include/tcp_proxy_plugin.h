@@ -22,7 +22,7 @@
 
 class SQLite3DB;
 
-/* Frozen core ABI-18 service table (include/ProxySQL_PluginRawBackend.h). */
+/* Frozen core ABI-19 service table (include/ProxySQL_PluginRawBackend.h). */
 struct ProxySQL_RawBackendServiceV2;
 
 namespace tcp_proxy_plugin {
@@ -88,7 +88,7 @@ Context& context();
  *
  * make_raw_backend_provider() wraps one borrowed V2 service table (version 2);
  * a null/incomplete/foreign-version table yields a provider whose available()
- * is false.  core_backend_provider() resolves the frozen ABI-18 nullable
+ * is false.  core_backend_provider() resolves the frozen ABI-19 nullable
  * getter. A null getter yields nullptr; a null or incompatible service table
  * yields an unavailable provider. Both are exposed for the focused Admin tests.
  */

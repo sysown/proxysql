@@ -231,7 +231,6 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 	template<class, class, class, class> friend class Worker_Scheduler;
 #ifdef PROXYSQL31
     bool collecting_releases = false;
-    bool refreshing_waiter_deadlines = false;
     std::vector<unsigned> released_hostgroups;
     std::deque<MySQL_Session*> session_continuations;
 #endif
@@ -302,8 +301,6 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 	ProxySQL_Poll<MySQL_Data_Stream> mypolls;
 #ifdef PROXYSQL31
 	PgSQL_Waiter_Lists waiter_lists;
-	// Conservative lower bound: zero is unknown, ~0ULL means no deadline.
-	unsigned long long waiter_deadline_hint { 0 };
 	unsigned long long last_b_rearm_us = 0;
 #endif // PROXYSQL31
 	pthread_t thread_id;
@@ -658,6 +655,9 @@ class MySQL_Threads_Handler
 		//! ProxySQL session wait timeout. Unit: 'ms'.
 		bool monitor_wait_timeout;
 		bool monitor_writer_is_also_reader;
+#ifdef PROXYSQL31
+		bool monitor_unshun_on_ping_success;
+#endif
 		bool monitor_replication_lag_group_by_host;
 		//! How frequently a replication lag check is performed. Unit: 'ms'.
 		int monitor_replication_lag_interval;
@@ -859,6 +859,12 @@ class MySQL_Threads_Handler
 		bool update_gtid_from_ok;
 		bool enable_client_deprecate_eof;
 		bool enable_server_deprecate_eof;
+#ifdef PROXYSQL31
+		/** @brief Advertise CLIENT_QUERY_ATTRIBUTES to MySQL clients (#6762). */
+		bool enable_client_query_attributes;
+		/** @brief Request CLIENT_QUERY_ATTRIBUTES on backend connections (#6762). */
+		bool enable_server_query_attributes;
+#endif
 		bool enable_load_data_local_infile;
 		bool log_mysql_warnings_enabled;
 		int data_packets_history_size;

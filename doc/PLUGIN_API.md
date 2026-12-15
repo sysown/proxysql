@@ -121,7 +121,7 @@ struct ProxySQL_PluginDescriptor {
 | Field              | Type          | Description                                               |
 |--------------------|---------------|-----------------------------------------------------------|
 | `name`             | `const char*` | Plugin identifier, used in logging.                        |
-| `abi_version`      | `uint32_t`    | Set from `PROXYSQL_PLUGIN_ABI_VERSION`. An ABI-18 core accepts generic plugin layouts 1–10, 13, 16, 17, and 18. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15 are rejected because their by-value discovery payload is incompatible with ABI 16. The plugin's DEBUG tag must also match the core. See the ABI reference for the per-version matrix. |
+| `abi_version`      | `uint32_t`    | Set from `PROXYSQL_PLUGIN_ABI_VERSION`. An ABI-19 core accepts generic plugin layouts 1–10, 13, 16, 17, 18, and 19. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15 are rejected because their by-value discovery payload is incompatible with ABI 16. The plugin's DEBUG tag must also match the core. See the ABI reference for the per-version matrix. |
 | `init`             | callback      | Phase E — called with live services; register commands, hooks, and non-persistent tables here. Persistent `config_db` tables must have been declared through `register_schemas` in Phase B. |
 | `start`            | callback      | Phase F — start threads, open sockets, load config.        |
 | `stop`             | callback      | Called on shutdown.  Pairs with `init`, not `start`: if `init` returned true and `start` later failed, `stop` is still called so the plugin can release resources it allocated in `init`. |
@@ -142,20 +142,20 @@ ProxySQL to exit.
 
 `include/ProxySQL_Plugin.h` exposes a layout version and a build-mode tag:
 
-- `PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION` is currently `18`.
+- `PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION` is currently `19`.
 - `PROXYSQL_PLUGIN_ABI_DEBUG_BIT` is bit 30. It is set when the plugin is
   compiled with `-DDEBUG` and clear otherwise.
 - `PROXYSQL_PLUGIN_ABI_VERSION` combines those values. Its raw value is
-therefore `18` in a release build and `0x40000012` in a DEBUG build.
+therefore `19` in a release build and `0x40000013` in a DEBUG build.
 
 Plugins MUST assign `abi_version` from `PROXYSQL_PLUGIN_ABI_VERSION` rather
 than hard-coding either raw value. The loader first requires the DEBUG bit to
 match the running core exactly, because DEBUG-only fields change core object
-layouts. It then masks that bit. An ABI-18 core accepts generic plugin layouts
-1–10, 13, 16, 17, and 18. Layouts 11 and 12 are reserved and rejected. Layouts 14 and
+layouts. It then masks that bit. An ABI-19 core accepts generic plugin layouts
+1–10, 13, 16, 17, 18, and 19. Layouts 11 and 12 are reserved and rejected. Layouts 14 and
 15 are rejected because their by-value discovery payload is incompatible with
 ABI 16. A release plugin cannot load into a DEBUG core, or
-vice versa, even when both use layout version 18.
+vice versa, even when both use layout version 19.
 
 The plugin named `aws` requires layout 16 or newer. Pre-integration AWS
 binaries used conflicting layouts 10, 11, and 12, and ABI-14/15 builds use an
@@ -229,10 +229,12 @@ struct ProxySQL_PluginServices {
     proxysql_plugin_uninstall_server_discovery_controller_cb uninstall_server_discovery_controller;
     proxysql_plugin_post_server_desired_set_cb post_server_desired_set;
     // ABI 15 managed-configuration callbacks omitted here; see the header.
-    // ABI 17 tail extension:
+    // ABI 17 tail extension (embedded execution, see the header):
+    const ProxySQL_Embedded_ServiceV1* (*get_embedded_execution_service)() noexcept;
+    // ABI 18 tail extension:
     bool (*validate_listener_interfaces)(const char* owner, const char* interfaces,
         std::string& error);
-    // ABI 18 tail extension (raw table version is independently 2):
+    // ABI 19 tail extension (raw table version is independently 2):
     const ProxySQL_RawBackendServiceV2* (*get_raw_backend_service)();
 };
 ```
@@ -267,6 +269,10 @@ hostgroup placement. The desired set supplies initial placement for a new
 endpoint. A claim with monitor kind `none` leaves placement under plugin
 control. In both cases, core preserves the effective runtime status of an
 existing endpoint. The desired row status initializes only a new endpoint.
+A runtime row in `OFFLINE_HARD` belongs to a server being removed (it lingers
+until its used connections end) and counts as absent: its status and placement
+are not preserved, and it is not kept in other claims. An endpoint live only
+as `OFFLINE_HARD` takes the desired row and status.
 
 An installed discovery controller with active claims owns the complete runtime
 server inventory for its protocol. A desired set replaces its selected claimed
@@ -274,11 +280,84 @@ pair, preserves rows in other active claims, and removes runtime rows outside
 all active claims. This convergence changes runtime only; it does not remove
 rows from Admin MEMORY or disk.
 
+A server reload follows the same ownership rule from the other side.
+`LOAD MYSQL|PGSQL SERVERS TO RUNTIME`, a plugin configuration publication and
+a Cluster pull keep the live runtime rows of hostgroups held by active claims
+(except `OFFLINE_HARD` rows) and ignore configuration or peer rows in those
+hostgroups. Kept servers are not re-created, their status and connection pools
+survive, and the controller does not need to republish them. Hostgroups
+outside every claim are still replaced by the reload. If keeping the live rows
+fails, the change is rolled back, the error is logged and the reload replaces
+the claimed hostgroups as it does for unclaimed ones.
+
+The reload never rejects ignored rows (#6448). For each claimed hostgroup
+with at least one ignored row it logs one warning with two counts, naming the
+rows "configured" (Admin LOAD, managed install, plugin publication) or "peer"
+(Cluster pull): servers that are not live, and live servers whose weight,
+compression, max_connections, max_replication_lag, use_ssl, max_latency_ms,
+comment, `gtid_port` (MySQL) or `OFFLINE_SOFT` / `OFFLINE_HARD` status differ.
+A claimed hostgroup without ignored rows logs nothing. Such operator edits, for example
+`UPDATE mysql_servers SET status='OFFLINE_SOFT'` followed by `LOAD`, have no
+effect on a claimed hostgroup; ONLINE/SHUNNED differences belong to the
+monitors and are not counted.
+
+The reload of a managed discovery install keeps only the claims that the
+install leaves unchanged: same hostgroups (including the blue/green pair),
+role monitor kind, `writer_is_also_reader`, and for Aurora claims
+`domain_name` and `aurora_port`. Fields of another monitor kind are ignored,
+as claim validation ignores them. A removed or changed claim keeps nothing; a change of monitor
+tuning alone keeps the rows. Releasing the claims keeps nothing. Core cannot
+see that an unchanged claim now points at another database cluster: a
+controller that re-targets the same hostgroups must release or change the claim
+in a separate install, or accept that the old servers stay until its next
+desired set replaces them.
+
+The runtime snapshot published to the controller still carries the
+configuration rows only; the live rows are not exposed through the plugin
+service table. It is the accepted configuration/policy projection, not a live
+health or inventory view: a deliberate configuration-only snapshot may differ
+from the effective Hostgroups Manager retained managed inventory.
+
+A save from runtime into Admin MEMORY follows the same rule: discovered
+servers are runtime state, never configuration. `SAVE MYSQL|PGSQL SERVERS FROM
+RUNTIME` and the save that follows a Cluster v1 or v2 pull (with
+`cluster_mysql_servers_save_to_disk` / `cluster_pgsql_servers_save_to_disk`)
+leave the `mysql_servers` / `pgsql_servers` rows of hostgroups held by the
+active manager's claims, or by a retiring manager's claims until its
+controllers release them, as they are, and save the runtime rows of every
+other hostgroup. A SAVE in the retirement window therefore preserves those
+rows, while a reload in that same window keeps nothing. After a
+v1 pull those hostgroups keep the node's own rows; after a v2 pull they keep the
+peer's configuration rows, which the pull wrote before loading. The
+`runtime_mysql_servers` / `runtime_pgsql_servers` tables still show the live
+rows. The scoped save of a desired set with `memory` or `memory_and_disk`
+persistence is a separate path and still writes the rows it materializes.
+
+Limits of this rule:
+
+- Cluster: a node that installs a ready-made runtime resultset (Cluster v1 and
+  v2 pulls, plugin configuration publication and restore) still stores and
+  serves that resultset to its peers, with its checksum, although its runtime
+  differs in claimed hostgroups. A peer without an active claim that pulls from
+  it installs those rows, which are the source rows of that pull, not the live
+  rows of the node it pulls from. The served rows are not rebuilt from the live
+  table on purpose: a pulling peer installs them only if they hash to the
+  advertised checksum, and changing that checksum restarts the epoch-driven
+  pulls between nodes whose claimed rows differ.
+- Startup: the boot-time load runs before plugins start, so it installs the
+  saved configuration rows, as before. A controller that restarts while
+  discovery fails therefore serves the saved rows of its hostgroups, if any;
+  with runtime-only discovery they stay empty until the first desired set, as
+  before this rule.
+- Manager retirement: the active manager is unpublished before its controllers
+  release their claims. A reload in that window keeps nothing, which the
+  release that follows would also do.
+
 These structures changed layout, so core accepts server-discovery controller
 registration only from compatible plugins with layout 16 or newer. Build the controller and core from
 matching headers and with the same DEBUG setting.
 
-#### Listener validation (ABI 17)
+#### Listener validation (ABI 18)
 
 `validate_listener_interfaces(owner, interfaces, error)` validates a semicolon-
 separated list of numeric IPv4/IPv6 listener interfaces against the core-owned
@@ -288,14 +367,14 @@ mean zero listeners. The service performs no SQL, DNS, bind, or listener mutatio
 Phase B exposes a rejecting stub; normal init/start and Admin LOAD use the live
 callback. Validation does not reserve ports or replace the final bind check.
 
-#### Raw TCP backend service (ABI 18)
+#### Raw TCP backend service (ABI 19)
 
-`get_raw_backend_service()` appends one service slot after the ABI-17 listener
+`get_raw_backend_service()` appends one service slot after the ABI-18 listener
 validator, preserving every earlier offset. The getter is callable when present;
 Phase B returns `nullptr`, while normal init/start and later return a borrowed,
 process-resident `ProxySQL_RawBackendServiceV2` table with `version == 2`.
-The raw table is independently versioned; chassis ABI 18 does not mean raw
-service version 18. See `include/ProxySQL_PluginRawBackend.h` for the frozen V2
+The raw table is independently versioned; chassis ABI 19 does not mean raw
+service version 19. See `include/ProxySQL_PluginRawBackend.h` for the frozen V2
 signatures.
 
 `acquire` selects an actual MySQL/PgSQL HGM connection and returns one owned
@@ -756,8 +835,8 @@ void register_stats_table(ProxySQL_PluginServices& services,
 - **No dependency resolution**: Plugins are loaded in the order listed in
   `proxysql.cnf`. If one plugin depends on another, the dependency must be
   listed first.
-- **ABI compatibility**: An ABI-18 core accepts generic plugin layouts 1–10,
-  13, 16, 17, and 18. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15
+- **ABI compatibility**: An ABI-19 core accepts generic plugin layouts 1–10,
+  13, 16, 17, 18, and 19. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15
   are rejected because their by-value discovery payload is incompatible with
   ABI 16. The core also requires the `PROXYSQL_PLUGIN_ABI_DEBUG_BIT` setting to
   match exactly. Newly built plugins must set

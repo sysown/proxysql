@@ -1,4 +1,4 @@
-// Core-owned raw TCP backend service (plugin ABI 18).
+// Core-owned raw TCP backend service (plugin ABI 19).
 //
 // A raw stream is not a SQL session: this translation unit never fabricates a
 // MySQL_Session/PgSQL_Session, never performs protocol I/O, and never touches a
@@ -656,7 +656,11 @@ void connect_result_impl(ProxySQL_RawBackend* handle, int socket_errno) noexcept
 		{
 			ScopedHgmWrite<PgSQL_HostGroups_Manager> lock(PgHGM);
 			if (PgHGM != nullptr && handle->parent != nullptr) {
-				static_cast<PgSQL_SrvC*>(handle->parent)->connect_error(2003, false);
+				// The backend never accepted the TCP connect: like a native connect
+				// timeout, this is not a refused login and counts toward shunning.
+				static_cast<PgSQL_SrvC*>(handle->parent)->connect_error(
+					PGSQL_ERROR_CODES::ERRCODE_SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION,
+					nullptr, false);
 			}
 		}
 

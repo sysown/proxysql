@@ -2113,7 +2113,7 @@ bool EngineImpl::require_provider_for(const Config& config,
 	}
 	if (!provider) {
 		error = "tcp_hostgroups require the core raw backend service "
-			"(ABI 18), which is unavailable";
+			"(ABI 19), which is unavailable";
 		return false;
 	}
 	if (!provider->available()) {

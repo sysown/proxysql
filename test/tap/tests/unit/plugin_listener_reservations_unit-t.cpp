@@ -1,7 +1,7 @@
 /**
  * @file plugin_listener_reservations_unit-t.cpp
  * @brief Standalone TAP coverage for the generic core listener reservation
- *        service introduced by plugin ABI 17.
+ *        service introduced by plugin ABI 18.
  *
  * The service owns the enabled core listener strings that startup already
  * collected, validates plugin candidates as numeric TCP endpoints only, and
@@ -48,36 +48,37 @@ int main() {
 	plan(NO_PLAN);
 
 	// ------------------------------------------------------------------
-	// ABI-18 tail placement: the raw-backend getter follows the frozen
-	// ABI-17 validator, and every ABI-16 service slot keeps its exact offset.
+	// ABI-19 tail placement: the raw-backend getter follows the frozen
+	// ABI-18 validator, which follows the frozen ABI-17 embedded execution
+	// getter, and every ABI-16 service slot keeps its exact offset.
 	// ------------------------------------------------------------------
-	ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION == 18u,
-		"ABI18: current layout version is 18");
-	ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX == 18u,
-		"ABI18: maximum accepted layout version is 18");
-	ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) == 18u,
-		"ABI18: DEBUG tag remains independent of the layout number");
+	ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION == 19u,
+		"ABI19: current layout version is 19");
+	ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX == 19u,
+		"ABI19: maximum accepted layout version is 19");
+	ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) == 19u,
+		"ABI19: DEBUG tag remains independent of the layout number");
 #ifdef DEBUG
 	ok(PROXYSQL_PLUGIN_ABI_VERSION ==
 		(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION | PROXYSQL_PLUGIN_ABI_DEBUG_BIT),
-		"ABI17: a DEBUG build sets the DEBUG bit");
+		"ABI19: a DEBUG build sets the DEBUG bit");
 #else
 	ok(PROXYSQL_PLUGIN_ABI_VERSION == PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION,
-		"ABI17: a release build leaves the DEBUG bit clear");
+		"ABI19: a release build leaves the DEBUG bit clear");
 #endif
 	ok(std::is_same<decltype(ProxySQL_PluginServices::validate_listener_interfaces),
 		bool (*)(const char*, const char*, std::string&)>::value,
-		"ABI17: listener validation service has the documented callback shape");
+		"ABI18: listener validation service has the documented callback shape");
 	ok(offsetof(ProxySQL_PluginServices, validate_listener_interfaces) ==
-		sizeof(plugin_services_abi_layout_test::ManagedConfigurationAbi16),
-		"ABI17: validate_listener_interfaces starts exactly where the frozen complete ABI16 prefix ends");
+		sizeof(plugin_services_abi_layout_test::EmbeddedExecutionAbi17),
+		"ABI18: validate_listener_interfaces starts exactly where the frozen complete ABI17 prefix ends");
 	ok(offsetof(ProxySQL_PluginServices, get_raw_backend_service) ==
-		sizeof(plugin_services_abi_layout_test::ListenerValidationAbi17),
-		"ABI18: raw-backend getter starts exactly where the complete frozen ABI17 prefix ends");
+		sizeof(plugin_services_abi_layout_test::ListenerValidationAbi18),
+		"ABI19: raw-backend getter starts exactly where the complete frozen ABI18 prefix ends");
 	ok(offsetof(ProxySQL_PluginServices, get_raw_backend_service) ==
 		offsetof(ProxySQL_PluginServices, validate_listener_interfaces) +
 		sizeof(ProxySQL_PluginServices::validate_listener_interfaces),
-		"ABI18: raw-backend getter is the single pointer directly after listener validation");
+		"ABI19: raw-backend getter is the single pointer directly after listener validation");
 
 	// ------------------------------------------------------------------
 	// Exact and wildcard collisions, both address families.

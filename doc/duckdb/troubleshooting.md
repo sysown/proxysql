@@ -92,11 +92,17 @@ objects, permissions, and unsupported wire behavior.
 
 ## Prepared statement or parameterized query fails
 
-Client-visible prepared statements are not supported. PostgreSQL extended
-query messages receive SQLSTATE `0A000` and resynchronize at `Sync`.
-
-Configure the driver for simple-query mode or use its non-prepared text-query
-API. Do not solve this by concatenating untrusted values into SQL.
+Check that the connection uses UTF-8 (MySQL handshake or a separate
+`SET NAMES utf8mb4`; PostgreSQL UTF8), is in autocommit with no explicit client
+transaction, and uses a supported native read-only SELECT. DuckDB must resolve
+output metadata at prepare time: an untyped selected parameter expression can
+fail even when a typed table column with a bound predicate works. PostgreSQL can
+use an explicit `CAST($1 AS BIGINT)` and parameter OID. Parser and type limits
+are listed in [protocol compatibility](protocol-compatibility.md#prepared-queries).
+On the MySQL listener, `SET autocommit=0` is refused because implicit transactions are not implemented;
+use explicit text `BEGIN`/`COMMIT`/`ROLLBACK` for text work and finish the
+transaction before prepared execution. Do not concatenate untrusted values
+into SQL as a workaround.
 
 ## Multiple SQL statements are rejected
 
@@ -108,17 +114,21 @@ as a compatibility no-op.
 
 ## Values arrive as strings
 
-This is current behavior. Both protocol serializers advertise text columns.
-Applications must parse values based on the query contract rather than rely on
-MySQL/PostgreSQL type metadata.
+Numeric columns carry MySQL/PostgreSQL type metadata, but the wire transfer
+format is still text. Client APIs such as `mysql_fetch_row` and `PQgetvalue`
+return textual values; use their column metadata to choose a conversion.
+MySQL DATE/TIME/microsecond TIMESTAMP have native temporal metadata. Unsupported
+columns and exceptional scalar values use text fallback; supported columns next
+to a wrapped column keep their own types. See
+[Protocol compatibility](protocol-compatibility.md).
 
-## A special DuckDB value arrives as NULL
+## An unsupported result type produces SQLSTATE 0A000
 
 Most unsupported direct types are re-rendered through a VARCHAR wrapper.
-However, some DML `RETURNING` shapes cannot be wrapped. In that degraded path,
-an unsupported result type can appear as NULL even though the underlying value
-is not SQL NULL. Cast the returned expression explicitly to `VARCHAR` in the
-original SQL as a workaround:
+However, some DML `RETURNING` shapes cannot be wrapped. The plugin rejects these
+statements before execution, preserving the table and avoiding false NULL
+values. Cast the returned expression explicitly to `VARCHAR` in the original
+SQL:
 
 ```sql
 INSERT INTO t VALUES (...) RETURNING special_column::VARCHAR;
@@ -164,3 +174,18 @@ lower `duckdb-memory_limit`, choose a conservative `duckdb-threads` value, and
 reduce `duckdb-max_connections`; all three apply live. If a live query must be stopped and the client cannot cancel it,
 controlled process recovery may be required; assess the impact on normal
 ProxySQL traffic before acting.
+
+## An old development configuration contains mysql_compatibility
+
+The experimental `duckdb-mysql_compatibility` switch and custom SQL translator
+were removed to follow #6280's ParserSQL requirement. This is an unpublished
+branch migration. Before restarting a previously configured development
+instance, remove the stale variable from Main and Disk through Admin:
+
+```sql
+DELETE FROM global_variables WHERE variable_name='duckdb-mysql_compatibility';
+DELETE FROM disk.global_variables WHERE variable_name='duckdb-mysql_compatibility';
+```
+
+Unknown DuckDB variables fail configuration validation. There is no replacement
+switch; use native DuckDB SQL pending ParserSQL-based compatibility.

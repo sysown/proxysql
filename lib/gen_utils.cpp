@@ -242,8 +242,7 @@ bool ip_cidr_parse(const char *token, IP_CIDR_t *out) {
 	}
 
 	// Family is decided by the address, and an IPv4 prefix length above 32 is
-	// out of range. (ProxyProtocolInfo::is_valid_subnet() accepts /33 for IPv4;
-	// we reject it so a typo fails loudly instead of matching nothing.)
+	// out of range: rejected, so a typo fails loudly instead of matching nothing.
 	int family = strchr(addr_str, ':') != NULL ? AF_INET6 : AF_INET;
 	if (family == AF_INET && prefix_len > 32) {
 		return false;

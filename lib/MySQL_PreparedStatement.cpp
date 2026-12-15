@@ -1,6 +1,8 @@
 #include "proxysql.h"
 #include "cpp.h"
 #include <string_view>
+#include <limits>
+#include <algorithm>
 
 #ifndef SPOOKYV2
 #include "SpookyV2.h"
@@ -9,6 +11,7 @@
 
 #include "MySQL_PreparedStatement.h"
 #include "MySQL_Protocol.h"
+#include "proxysql_find_charset.h"
 
 //extern MySQL_STMT_Manager *GloMyStmt;
 //static uint32_t add_prepared_statement_calls = 0;
@@ -94,31 +97,54 @@ StmtLongDataHandler::~StmtLongDataHandler() {
 	delete long_datas;
 }
 
-bool StmtLongDataHandler::add(uint32_t _stmt_id, uint16_t _param_id,
-                              void *_data, unsigned long _size) {
-	stmt_long_data_t *sld = NULL;
-	unsigned int i;
-	for (i = 0; i < long_datas->len; i++) {
-		sld = (stmt_long_data_t *)long_datas->index(i);
-		if (sld->stmt_id == _stmt_id && sld->param_id == _param_id) {
-			// we found it!
-			unsigned long _new_size = sld->size + _size;
-			sld->data = realloc(sld->data, _new_size);
-			memcpy((unsigned char *)sld->data + sld->size, _data, _size);
-			sld->size = _new_size;
-			return true;
-		}
-	}
-	// if we reached here, we didn't find it
-	sld = (stmt_long_data_t *)malloc(sizeof(stmt_long_data_t));
-	sld->stmt_id = _stmt_id;
-	sld->param_id = _param_id;
-	sld->size = _size;
-	sld->data = malloc(_size);
-	sld->is_null = 0; // because the client is sending data, the field cannot be NULL
-	memcpy(sld->data, _data, _size);
-	long_datas->add(sld);
-	return false;  // a new entry was created
+bool StmtLongDataHandler::add(uint32_t stmt_id, uint16_t param_id,
+                              void *data, unsigned long size) {
+ bool appended = false;
+ return add_checked(stmt_id, param_id, data, size, &appended) && appended;
+}
+
+bool StmtLongDataHandler::add_checked(uint32_t stmt_id, uint16_t param_id,
+                                     const void *data, unsigned long size,
+                                     bool *appended) {
+ if (appended) *appended = false;
+ if (size && !data) return false;
+ for (unsigned int i = 0; i < long_datas->len; ++i) {
+  auto *entry = static_cast<stmt_long_data_t *>(long_datas->index(i));
+  if (entry->stmt_id != stmt_id || entry->param_id != param_id) continue;
+  if (size > std::numeric_limits<unsigned long>::max() - entry->size) return false;
+  const unsigned long total = entry->size + size;
+  void *replacement = realloc(entry->data, total ? total : 1);
+  if (!replacement) return false;
+  if (size) memcpy(static_cast<unsigned char *>(replacement) + entry->size, data, size);
+  entry->data = replacement;
+  entry->size = total;
+  if (appended) *appended = true;
+  return true;
+ }
+ // Reserve the pointer array with checked allocation rather than PtrArray::add,
+ // whose legacy expansion assumes allocation succeeds.
+ if (long_datas->len == long_datas->size) {
+  if (long_datas->len == std::numeric_limits<unsigned int>::max()) return false;
+  const size_t needed = static_cast<size_t>(long_datas->len) + 1;
+  const size_t capacity = std::min<size_t>(std::numeric_limits<unsigned int>::max(),
+      std::max<size_t>(4, needed > std::numeric_limits<size_t>::max() / 2 ? needed : needed * 2));
+  if (capacity > std::numeric_limits<size_t>::max() / sizeof(void *)) return false;
+  void *replacement = realloc(long_datas->pdata, capacity * sizeof(void *));
+  if (!replacement) return false;
+  long_datas->pdata = static_cast<void **>(replacement);
+  long_datas->size = static_cast<unsigned int>(capacity);
+ }
+ auto *entry = static_cast<stmt_long_data_t *>(malloc(sizeof(stmt_long_data_t)));
+ if (!entry) return false;
+ entry->data = malloc(size ? size : 1);
+ if (!entry->data) { free(entry); return false; }
+ entry->stmt_id = stmt_id;
+ entry->param_id = param_id;
+ entry->size = size;
+ entry->is_null = 0;
+ if (size) memcpy(entry->data, data, size);
+ long_datas->pdata[long_datas->len++] = entry;
+ return true;
 }
 
 #ifdef PROXYSQL31
@@ -169,7 +195,8 @@ MySQL_STMT_Global_info::MySQL_STMT_Global_info(uint64_t id,
                                                char *u, char *s, char *q,
                                                unsigned int ql,
                                                char *fc,
-                                               MYSQL_STMT *stmt, uint64_t _h) {
+                                               MYSQL_STMT *stmt, uint64_t _h)
+	: prepare_has_result_columns(stmt->field_count != 0) {
 	pthread_rwlock_init(&rwlock_, NULL);
 	total_mem_usage = 0;
 	statement_id = id;
@@ -313,29 +340,11 @@ __exit_MySQL_STMT_Global_info___search_select:
 		}
 	}
 
-	params = NULL;
-	if (num_params == 2) {
-		PROXY_TRACE();
-	}
-	if (num_params) {
-		params = (MYSQL_BIND **)malloc(num_params * sizeof(MYSQL_BIND *));
-		uint16_t i;
-		for (i = 0; i < num_params; i++) {
-			params[i] = (MYSQL_BIND *)malloc(sizeof(MYSQL_BIND));
-			// MYSQL_BIND *ps=&(stmt->params[i]);
-			// MYSQL_BIND *pd=params[i];
-			// copy all params
-			// memcpy(pd,ps,sizeof(MYSQL_BIND));
-			memset(params[i], 0, sizeof(MYSQL_BIND));
-		}
-	}
-
 	calculate_mem_usage();
 }
 
 void MySQL_STMT_Global_info::calculate_mem_usage() {
 	total_mem_usage = sizeof(MySQL_STMT_Global_info) +
-		(num_params * (sizeof(MYSQL_BIND) + sizeof(MYSQL_BIND*))) +
 		(num_columns * (sizeof(MYSQL_FIELD) + sizeof(MYSQL_FIELD*))) +
 		query_length + 1;// +
 		//(ref_count_client * 24) +
@@ -358,6 +367,96 @@ void MySQL_STMT_Global_info::calculate_mem_usage() {
 	}
 }
 
+/**
+ * @brief The maximum number of bytes of a character in collation 'nr', or 0
+ *   when it is not known.
+ * @details MySQL 8.0 and later number collations from 255 (up to 323 in 8.4)
+ *   and all of those are utf8mb4; the client library does not list all of them
+ *   (e.g. utf8mb4_0900_bin, 309). With character_set_results=NULL, the server
+ *   reports a column's own collation, which can be one of them.
+ */
+static unsigned int max_bytes_per_char(unsigned int nr) {
+	const MARIADB_CHARSET_INFO* ci = proxysql_find_charset_nr(nr);
+	if (ci) {
+		return ci->char_maxlen;
+	}
+	if (nr >= 255 && nr < 2048) { // from 2048: MariaDB's uca1400 collations, of several character sets
+		return 4;
+	}
+	return 0;
+}
+
+/**
+ * @brief Compares what a table defines for a result column, as two backends
+ *   describe it.
+ * @details A text column is described in the backend connection's
+ *   character_set_results: the same statement reports another character set,
+ *   and a length in bytes of that set, to clients with different settings. A
+ *   text column therefore compares as text, with its length in characters; a
+ *   binary column (character set 63) compares its character set and length
+ *   exactly, a TINYTEXT/TEXT/MEDIUMTEXT/LONGTEXT column its size. When the size
+ *   of a character is not known for one of the two collations, the lengths in
+ *   bytes are compared.
+ */
+static bool same_column_definition(const MYSQL_FIELD* a, const MYSQL_FIELD* b) {
+	if (a->type != b->type || a->decimals != b->decimals || a->flags != b->flags) {
+		return false;
+	}
+	const bool a_binary = (a->charsetnr == 63);
+	const bool b_binary = (b->charsetnr == 63);
+	if (a_binary != b_binary) {
+		return false;
+	}
+	if (a_binary) {
+		return a->length == b->length;
+	}
+	if (a->type == MYSQL_TYPE_TINY_BLOB || a->type == MYSQL_TYPE_BLOB || a->type == MYSQL_TYPE_MEDIUM_BLOB ||
+		a->type == MYSQL_TYPE_LONG_BLOB) {
+		// TINYTEXT, TEXT, MEDIUMTEXT, LONGTEXT: the server reports the length in
+		// bytes of the column's own character set with character_set_results=NULL,
+		// and converted to the result character set otherwise (capped at
+		// 4294967295), even with the same collation. A conversion changes a length
+		// by a factor of about 4 either way (utf32 to latin1: 65535 to 16383,
+		// slightly more than 4), while the four sizes differ by a factor of at
+		// least 64: two descriptors are of the same size when the larger length is
+		// at most 8 times the smaller one. A change of the column's character set
+		// within the same size (e.g. a utf32 TEXT to a latin1 TEXT) is therefore
+		// not detected.
+		const uint64_t small = std::min<uint64_t>(a->length, b->length);
+		const uint64_t large = std::max<uint64_t>(a->length, b->length);
+		return large <= small * 8;
+	}
+	if (a->charsetnr == b->charsetnr) {
+		return a->length == b->length;
+	}
+	const unsigned int a_max = max_bytes_per_char(a->charsetnr);
+	const unsigned int b_max = max_bytes_per_char(b->charsetnr);
+	if (a_max == 0 || b_max == 0) {
+		// The lengths in characters are not known: the lengths in bytes must
+		// match. Clients describing the column in other character sets then
+		// refresh the cached descriptor when they alternate.
+		return a->length == b->length;
+	}
+	// Compare lengths in characters. The server caps a reported length at
+	// 4294967295 bytes (e.g. LONGTEXT): a capped length gives only a lower bound
+	// of the length in characters, which the other length must reach.
+	constexpr unsigned long cap = 4294967295UL;
+	const unsigned long a_chars = a->length / a_max;
+	const unsigned long b_chars = b->length / b_max;
+	const bool a_capped = (a->length == cap);
+	const bool b_capped = (b->length == cap);
+	if (a_capped && b_capped) {
+		return true;
+	}
+	if (a_capped) {
+		return b_chars >= a_chars;
+	}
+	if (b_capped) {
+		return a_chars >= b_chars;
+	}
+	return a_chars == b_chars;
+}
+
 void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 	int i;
 	bool need_refresh = false;
@@ -371,9 +470,11 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 	}
 	for (i = 0; i < num_columns; i++) {
 		if (need_refresh == false) { // don't bother to check if need_refresh == true
-			bool ok = true;
 			MYSQL_FIELD *fs = &(stmt->fields[i]);
 			MYSQL_FIELD *fd = fields[i];
+			// A column can keep its name while its definition changes (e.g.
+			// ALTER TABLE ... MODIFY): compare the descriptor's attributes too.
+			bool ok = same_column_definition(fd, fs);
 			if (ok) {
 				ok = false;
 				if (fd->name == NULL && fs->name == NULL) {
@@ -453,7 +554,12 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 		if (digest_text && strncasecmp(digest_text, "EXPLAIN", strlen("EXPLAIN"))==0) {
 			// do not print any message in case of EXPLAIN
 		} else {
-			proxy_warning("Updating metadata for stmt %lu , user %s, query %s\n", statement_id, username, query);
+			// At most one message per statement per minute.
+			const time_t now = time(NULL);
+			if (now - metadata_warning_time >= 60) {
+				metadata_warning_time = now;
+				proxy_warning("Updating metadata for stmt %lu , user %s, query %s\n", statement_id, username, query);
+			}
 		}
 // from here is copied from destructor
 		if (num_columns) {
@@ -493,14 +599,6 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 			free(fields);
 			fields = NULL;
 		}
-		if (num_params) {
-			uint16_t i;
-			for (i = 0; i < num_params; i++) {
-				free(params[i]);
-			}
-			free(params);
-			params = NULL;
-		}
 // till here is copied from destructor
 
 // from here is copied from constructor
@@ -524,23 +622,6 @@ void MySQL_STMT_Global_info::update_metadata(MYSQL_STMT *stmt) {
 				fd->db = (fs->db ? strdup(fs->db) : NULL);
 				fd->catalog = (fs->catalog ? strdup(fs->catalog) : NULL);
 				fd->def = (fs->def ? strdup(fs->def) : NULL);
-			}
-		}
-	
-		params = NULL;
-		if (num_params == 2) {
-			PROXY_TRACE();
-		}
-		if (num_params) {
-			params = (MYSQL_BIND **)malloc(num_params * sizeof(MYSQL_BIND *));
-			uint16_t i;
-			for (i = 0; i < num_params; i++) {
-				params[i] = (MYSQL_BIND *)malloc(sizeof(MYSQL_BIND));
-				// MYSQL_BIND *ps=&(stmt->params[i]);
-				// MYSQL_BIND *pd=params[i];
-				// copy all params
-				// memcpy(pd,ps,sizeof(MYSQL_BIND));
-				memset(params[i], 0, sizeof(MYSQL_BIND));
 			}
 		}
 // till here is copied from constructor
@@ -594,14 +675,6 @@ MySQL_STMT_Global_info::~MySQL_STMT_Global_info() {
 		fields = NULL;
 	}
 
-	if (num_params) {
-		uint16_t i;
-		for (i = 0; i < num_params; i++) {
-			free(params[i]);
-		}
-		free(params);
-		params = NULL;
-	}
 	if (digest_text) {
 		free(digest_text);
 		digest_text = NULL;

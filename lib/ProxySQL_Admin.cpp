@@ -4,7 +4,9 @@ using json = nlohmann::json;
 
 #include <iostream>     // std::cout
 #include <sstream>      // std::stringstream
+#include <exception>
 #include <fstream>
+#include <iterator>
 #include <algorithm>    // std::sort
 #include <memory>
 #include <mutex>
@@ -13,6 +15,7 @@ using json = nlohmann::json;
 #include <vector>       // std::vector
 #include <unordered_set>
 #include <optional>
+#include <utility>
 #include "prometheus/exposer.h"
 #include "prometheus/counter.h"
 #include "openssl/ssl.h"
@@ -48,6 +51,7 @@ using json = nlohmann::json;
 #include "MySQL_Query_Processor.h"
 #include "PgSQL_Query_Processor.h"
 #include "ProxySQL_HTTP_Server.hpp" // HTTP server
+#include "ProxySQL_RESTAPI_Server.hpp"
 #include "MySQL_Authentication.hpp"
 #include "PgSQL_Authentication.h"
 #include "scram_hmac_cached.h"
@@ -541,6 +545,13 @@ static char * admin_variables_names[]= {
 	(char *)"cluster_username",
 	(char *)"cluster_password",
 	(char *)"cluster_check_interval_ms",
+#ifdef PROXYSQL40
+#ifdef PROXYSQL31
+	(char *)"cluster_leader_election",
+#endif /* PROXYSQL31 */
+	(char *)"cluster_leader_node_timeout_ms",
+	(char *)"cluster_leader_grace_ms",
+#endif /* PROXYSQL40 */
 	(char *)"cluster_check_status_frequency",
 	(char *)"cluster_mysql_query_rules_diffs_before_sync",
 	(char *)"cluster_mysql_servers_diffs_before_sync",
@@ -577,10 +588,17 @@ static char * admin_variables_names[]= {
 	(char *)"checksum_pgsql_variables",
 	(char *)"restapi_enabled",
 	(char *)"restapi_port",
+	(char *)"restapi_use_ssl",
+	(char *)"restapi_ssl_verify_client",
+	(char *)"restapi_interface",
+	(char *)"restapi_ssl_ca",
 	(char *)"web_enabled",
 	(char *)"web_port",
 	(char *)"web_verbosity",
 	(char *)"prometheus_memory_metrics_interval",
+#ifdef PROXYSQL31
+	(char *)"stats_query_digest_memory_refresh_pct",
+#endif
 #ifdef DEBUG
 	(char *)"debug",
 	(char *)"debug_output",
@@ -1437,6 +1455,7 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 	bool stats_mysql_client_host_cache_reset=false;
 	bool stats_mysql_passthrough_auth_cache=false;
 	bool stats_mysql_passthrough_auth_metrics=false;
+	bool stats_mysql_passthrough_auth_lockouts=false;
 	bool stats_pgsql_client_host_cache = false;
 	bool stats_pgsql_client_host_cache_reset = false;
 	bool stats_tls_certificates=false;
@@ -1495,7 +1514,11 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 	bool stats_proxysql_message_metrics = false;
 	bool stats_proxysql_message_metrics_reset = false;
 
+#ifdef PROXYSQL40
+	bool stats_proxysql_servers_status = false;
+#else
 	//bool stats_proxysql_servers_status = false; // temporary disabled because not implemented
+#endif /* PROXYSQL40 */
 
 	if (strcasestr(query_no_space, "pgsql processlist") ||
 		strcasestr(query_no_space, "pgsql activity") ||
@@ -1637,8 +1660,10 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 		{ stats_mysql_client_host_cache_reset=true; refresh=true; }
 	if (strstr(query_no_space,"stats_mysql_passthrough_auth_cache"))
 		{ stats_mysql_passthrough_auth_cache=true; refresh=true; }
-	if (strstr(query_no_space,"stats_mysql_passthrough_auth_metrics"))
+	if (strcasestr(query_no_space,"stats_mysql_passthrough_auth_metrics"))
 		{ stats_mysql_passthrough_auth_metrics=true; refresh=true; }
+	if (strcasestr(query_no_space,"stats_mysql_passthrough_auth_lockouts"))
+		{ stats_mysql_passthrough_auth_lockouts=true; refresh=true; }
 	if (strstr(query_no_space, "stats_pgsql_client_host_cache"))
 		{ stats_pgsql_client_host_cache = true; refresh = true; }
 	if (strstr(query_no_space, "stats_pgsql_client_host_cache_reset"))
@@ -1656,11 +1681,16 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 	if (strstr(query_no_space,"stats_proxysql_message_metrics_reset"))
 		{ stats_proxysql_message_metrics_reset=true; refresh=true; }
 
+#ifdef PROXYSQL40
+	if (strstr(query_no_space,"stats_proxysql_servers_status"))
+		{ stats_proxysql_servers_status = true; refresh = true; }
+#else
 	// temporary disabled because not implemented
 /*
 	if (strstr(query_no_space,"stats_proxysql_servers_status"))
 		{ stats_proxysql_servers_status = true; refresh = true; }
 */
+#endif /* PROXYSQL40 */
 	if (strstr(query_no_space,"stats_mysql_prepared_statements_info")) {
 		stats_mysql_prepared_statements_info=true; refresh=true;
 	}
@@ -1902,10 +1932,16 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 			}
 		}
 
+#ifdef PROXYSQL40
+		if (stats_proxysql_servers_status) {
+			stats___proxysql_servers_status();
+		}
+#else
 		// temporary disabled because not implemented
 //		if (stats_proxysql_servers_status) {
 //			stats___proxysql_servers_status();
 //		}
+#endif /* PROXYSQL40 */
 		if (stats_mysql_prepared_statements_info) {
 			stats___mysql_prepared_statements_info();
 		}
@@ -1925,6 +1961,9 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 		}
 		if (stats_mysql_passthrough_auth_metrics) {
 			stats___mysql_passthrough_auth_metrics();
+		}
+		if (stats_mysql_passthrough_auth_lockouts) {
+			stats___mysql_passthrough_auth_lockouts();
 		}
 		if (stats_pgsql_client_host_cache) {
 			stats___pgsql_client_host_cache(false);
@@ -2466,6 +2505,9 @@ void *child_mysql(void *arg) {
 				myds->read_pkts();
 			}
 		}
+		// Set while reading, e.g. for a malformed PROXY protocol header from a trusted peer:
+		// the connection is closed, as on the MySQL listeners.
+		if (sess->healthy == 0) goto __exit_child_mysql;
 		sess->to_process=1;
 		int rc=sess->handler();
 		if (rc==-1) goto __exit_child_mysql;
@@ -2836,7 +2878,15 @@ __end_while_pool:
 			if (GloProxyStats->tsdb_retention_timetoget(curtime)) {
 				GloProxyStats->tsdb_retention_cleanup();
 			}
+#ifdef PROXYSQL40
+			GloProxyStats->tsdb_cluster_aggregation_check(curtime);
+#endif /* PROXYSQL40 */
 #endif
+#ifdef PROXYSQL40
+			if (GloProxyCluster) {
+				GloProxyCluster->leader_election_tick(curtime);
+			}
+#endif /* PROXYSQL40 */
 		}
 		if (S_amll.get_version()!=version) {
 			S_amll.wrlock();
@@ -3110,6 +3160,11 @@ ProxySQL_Admin::ProxySQL_Admin() :
 	variables.cluster_username=strdup((char *)"");
 	variables.cluster_password=strdup((char *)"");
 	variables.cluster_check_interval_ms=1000;
+#ifdef PROXYSQL40
+	variables.cluster_leader_election=false;
+	variables.cluster_leader_node_timeout_ms=3000;
+	variables.cluster_leader_grace_ms=3000;
+#endif /* PROXYSQL40 */
 	variables.cluster_check_status_frequency=10;
 	variables.cluster_mysql_query_rules_diffs_before_sync = 3;
 	variables.cluster_mysql_servers_diffs_before_sync = 3;
@@ -3167,12 +3222,19 @@ ProxySQL_Admin::ProxySQL_Admin() :
 	variables.restapi_enabled_old = false;
 	variables.restapi_port = 6070;
 	variables.restapi_port_old = variables.restapi_port;
+	variables.restapi_use_ssl = false;
+	variables.restapi_ssl_verify_client = false;
+	variables.restapi_interface = strdup("");
+	variables.restapi_ssl_ca = strdup("");
 	variables.web_enabled = false;
 	variables.web_enabled_old = false;
 	variables.web_port = 6080;
 	variables.web_port_old = variables.web_port;
 	variables.web_verbosity = 0;
 	variables.p_memory_metrics_interval = 61;
+#ifdef PROXYSQL31
+	variables.stats_query_digest_memory_refresh_pct = 5;
+#endif
 	all_modules_started = false;
 #ifdef DEBUG
 	variables.debug=GloVars.global.gdbg;
@@ -3422,6 +3484,13 @@ void ProxySQL_Admin::shutdown_threads() {
 		return;
 	}
 	admin_threads_shutdown = true;
+
+	// Stop the REST lifecycle worker while the admin interface is still
+	// accepting connections: its MHD_stop_daemon may wait for an active /sync
+	// callback that needs an admin reply. The worker owns AdminRestApiServer
+	// and destroys it before returning.
+	stop_restapi_worker();
+
 	shutdown_server_discovery_updates();
 	__atomic_store_n(&main_shutdown, 1, __ATOMIC_RELEASE);
 
@@ -3432,10 +3501,6 @@ void ProxySQL_Admin::shutdown_threads() {
 		}
 	}
 	delete AdminHTTPServer;
-	if (AdminRestApiServer) {
-		delete AdminRestApiServer;
-		AdminRestApiServer = NULL;
-	}
 	AdminHTTPServer = NULL;
 	pthread_join(admin_thr, NULL);
 	while (__sync_fetch_and_add(&admin_client_threads_active, 0) != 0) {
@@ -3504,6 +3569,12 @@ void ProxySQL_Admin::admin_shutdown() {
 	}
 	if (variables.ssl_keylog_file) {
 		free(variables.ssl_keylog_file);
+	}
+	if (variables.restapi_interface) {
+		free(variables.restapi_interface);
+	}
+	if (variables.restapi_ssl_ca) {
+		free(variables.restapi_ssl_ca);
 	}
 };
 
@@ -4015,71 +4086,259 @@ void ProxySQL_Admin::load_or_update_global_settings(SQLite3DB *db) {
 	}
 }
 
-void ProxySQL_Admin::load_restapi_server() {
+void ProxySQL_request_restapi_reload() {
+	if (GloAdmin) {
+		GloAdmin->load_restapi_server(true);
+	}
+}
+
+static bool restapi_read_pem_file(const std::string& path, std::string& out) {
+	out.clear();
+	std::ifstream input(path, std::ios::in | std::ios::binary);
+	if (!input.is_open()) {
+		return false;
+	}
+	try {
+		out.assign(
+			std::istreambuf_iterator<char>(input),
+			std::istreambuf_iterator<char>()
+		);
+	} catch (const std::exception&) {
+		out.clear();
+		return false;
+	}
+	return !out.empty();
+}
+
+void ProxySQL_Admin::load_restapi_server(bool force_tls_reload) {
 	if (!all_modules_started) { return; }
 
-	std::function<std::shared_ptr<httpserver::http_response>(const httpserver::http_request&)> prometheus_callback {
-		[this](const httpserver::http_request& request) {
-			auto headers = request_headers(request);
-			auto serial_response = this->serial_exposer(headers);
-			auto http_response = make_response(serial_response);
+	{
+		std::lock_guard<std::mutex> lock(restapi_queue_mutex);
+		restapi_queue_pending = true;
+		restapi_queue_force_tls = restapi_queue_force_tls || force_tls_reload;
+	}
+	restapi_queue_cv.notify_one();
+}
 
-			return http_response;
+void * ProxySQL_Admin::restapi_worker_main(void *arg) {
+	static_cast<ProxySQL_Admin*>(arg)->restapi_worker_loop();
+	return NULL;
+}
+
+void ProxySQL_Admin::start_restapi_worker() {
+	if (restapi_worker_started) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(restapi_queue_mutex);
+		restapi_queue_stop = false;
+		restapi_queue_pending = false;
+		restapi_queue_force_tls = false;
+	}
+	restapi_worker_started = true;
+	if (pthread_create(&restapi_worker_thread, NULL, restapi_worker_main, this) != 0) {
+		restapi_worker_started = false;
+		perror("Thread creation");
+		exit(EXIT_FAILURE);
+	}
+}
+
+void ProxySQL_Admin::stop_restapi_worker() {
+	if (!restapi_worker_started) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(restapi_queue_mutex);
+		restapi_queue_stop = true;
+	}
+	restapi_queue_cv.notify_all();
+	pthread_join(restapi_worker_thread, NULL);
+	restapi_worker_started = false;
+}
+
+void ProxySQL_Admin::restapi_worker_loop() {
+	set_thread_name("RESTAPI_Life", GloVars.set_thread_name);
+	for (;;) {
+		bool force_tls_reload = false;
+		{
+			std::unique_lock<std::mutex> lock(restapi_queue_mutex);
+			restapi_queue_cv.wait(lock, [this]() {
+				return restapi_queue_pending || restapi_queue_stop;
+			});
+			if (restapi_queue_stop) {
+				break;
+			}
+			restapi_queue_pending = false;
+			force_tls_reload = restapi_queue_force_tls;
+			restapi_queue_force_tls = false;
 		}
-	};
+		// No queue/admin/global-SQL lock is held while the listener is
+		// destroyed or started. This is what allows /sync callbacks to finish.
+		apply_restapi_config(force_tls_reload);
+	}
 
-	bool free_restapi_port = false;
+	// Worker owns the listener for its whole lifetime.
+	if (AdminRestApiServer) {
+		delete AdminRestApiServer;
+		AdminRestApiServer = NULL;
+	}
+}
 
-	// Helper lambda taking a boolean reference as a parameter to check if 'restapi_port' is available.
-	// In case of port not being free or error, logs an error 'ProxySQL_RestAPI_Server' isn't able to be started.
-	const auto check_restapi_port = [&](bool& restapi_port_free) -> void {
-		int e_port_check = check_port_availability(variables.restapi_port, &restapi_port_free);
+void ProxySQL_Admin::apply_restapi_config(bool force_tls_reload) {
+	RestapiWorkerSettings desired {};
+	{
+		// Snapshot the desired configuration briefly. The worker (not the LOAD
+		// caller) owns the applied snapshot, so a newer LOAD cannot be
+		// overwritten by an older in-flight apply.
+		wrlock();
+		desired.valid = true;
+		desired.enabled = variables.restapi_enabled;
+		desired.port = variables.restapi_port;
+		desired.use_ssl = variables.restapi_use_ssl;
+		desired.verify_client = variables.restapi_ssl_verify_client;
+		desired.interface_name = variables.restapi_interface ? variables.restapi_interface : "";
+		desired.ca_config = variables.restapi_ssl_ca ? variables.restapi_ssl_ca : "";
+		wrunlock();
+	}
 
-		if (restapi_port_free == false) {
-			if (e_port_check == -1) {
-				proxy_error("Unable to start 'ProxySQL_RestAPI_Server', failed to set 'SO_REUSEADDR' to check port availability.\n");
-			} else {
+	// A TLS reload only affects an HTTPS listener. Do not churn an unchanged
+	// plain-HTTP listener just because PROXYSQL RELOAD TLS ran.
+	if (force_tls_reload && !desired.use_ssl) {
+		force_tls_reload = false;
+	}
+
+	const RestapiWorkerSettings& applied = restapi_worker_applied;
+	const bool same_config =
+		applied.valid &&
+		desired.enabled == applied.enabled &&
+		desired.port == applied.port &&
+		desired.use_ssl == applied.use_ssl &&
+		desired.verify_client == applied.verify_client &&
+		desired.interface_name == applied.interface_name &&
+		desired.ca_config == applied.ca_config;
+
+	// A queued apply that failed leaves the last desired configuration in
+	// restapi_worker_applied with no live listener. An identical later LOAD
+	// must retry it (for example after the CA file appears) instead of
+	// treating the failed apply as satisfied.
+	const bool listener_matches =
+		!desired.enabled ||
+		(AdminRestApiServer != NULL && AdminRestApiServer->is_running());
+	if (same_config && !force_tls_reload && listener_matches) {
+		return;
+	}
+
+	// Stop the previous listener first so a failed new configuration cannot
+	// leave an older, possibly weaker listener serving traffic.
+	if (AdminRestApiServer) {
+		delete AdminRestApiServer;
+		AdminRestApiServer = NULL;
+	}
+
+	if (!desired.enabled) {
+		restapi_worker_applied = std::move(desired);
+		return;
+	}
+
+	do {
+		if (desired.verify_client && !desired.use_ssl) {
+			proxy_error(
+				"Unable to start 'ProxySQL_RestAPI_Server': "
+				"admin-restapi_ssl_verify_client=true requires admin-restapi_use_ssl=true. "
+				"Refusing to serve plain HTTP.\n"
+			);
+			break;
+		}
+
+		bool has_bind_address = false;
+		struct sockaddr_storage bind_address {};
+		socklen_t bind_address_len = 0;
+		std::string unix_socket_path;
+		std::string parse_error;
+		if (!ProxySQL_RESTAPI_parse_bind_address(
+				desired.interface_name, desired.port,
+				has_bind_address, bind_address, bind_address_len,
+				unix_socket_path, parse_error)) {
+			proxy_error("Unable to start 'ProxySQL_RestAPI_Server': %s\n", parse_error.c_str());
+			break;
+		}
+
+		ProxySQL_RESTAPI_Config config {};
+		config.port = desired.port;
+		config.interface_name = desired.interface_name;
+		config.use_ssl = desired.use_ssl;
+		config.verify_client = desired.verify_client;
+
+		if (config.use_ssl) {
+			char* key_pem = NULL;
+			char* cert_pem = NULL;
+			GloVars.get_SSL_pem_mem(&key_pem, &cert_pem);
+			if (key_pem && cert_pem) {
+				config.ssl_key_pem.assign(key_pem);
+				config.ssl_cert_pem.assign(cert_pem);
+			}
+			free(key_pem);
+			free(cert_pem);
+			if (config.ssl_key_pem.empty() || config.ssl_cert_pem.empty()) {
 				proxy_error(
-					"Unable to start 'ProxySQL_RestAPI_Server', port '%d' already in use.\n",
-					variables.restapi_port
+					"Unable to start 'ProxySQL_RestAPI_Server': SSL certificates are not loaded. "
+					"Refusing to fall back to plain HTTP.\n"
 				);
+				break;
 			}
 		}
-	};
 
-	if (variables.restapi_enabled != variables.restapi_enabled_old) {
-		if (variables.restapi_enabled) {
-			check_restapi_port(free_restapi_port);
+		if (config.verify_client) {
+			if (!desired.ca_config.empty()) {
+				std::string ca_path = desired.ca_config;
+				if (ca_path[0] != '/') {
+					ca_path = std::string(GloVars.datadir) + "/" + ca_path;
+				}
+				if (!restapi_read_pem_file(ca_path, config.ssl_ca_pem)) {
+					proxy_error(
+						"Unable to start 'ProxySQL_RestAPI_Server': cannot read "
+						"admin-restapi_ssl_ca '%s'.\n", ca_path.c_str()
+					);
+					break;
+				}
+			} else {
+				char* ca_pem = NULL;
+				GloVars.get_SSL_ca_pem_mem(&ca_pem);
+				if (ca_pem) {
+					config.ssl_ca_pem.assign(ca_pem);
+				}
+				free(ca_pem);
+			}
+			if (config.ssl_ca_pem.empty()) {
+				proxy_error(
+					"Unable to start 'ProxySQL_RestAPI_Server': client certificate verification "
+					"requires a non-empty CA (admin-restapi_ssl_ca or ProxySQL's CA PEM).\n"
+				);
+				break;
+			}
 		}
 
-		if (variables.restapi_enabled && free_restapi_port) {
-			AdminRestApiServer = new ProxySQL_RESTAPI_Server(
-				variables.restapi_port, {{"/metrics", prometheus_callback}}
-			);
-		} else {
+		std::function<std::shared_ptr<httpserver::http_response>(const httpserver::http_request&)> prometheus_callback {
+			[this](const httpserver::http_request& request) {
+				auto headers = request_headers(request);
+				auto serial_response = this->serial_exposer(headers);
+				auto http_response = make_response(serial_response);
+
+				return http_response;
+			}
+		};
+
+		AdminRestApiServer = new ProxySQL_RESTAPI_Server(
+			config, {{"/metrics", prometheus_callback}}
+		);
+		if (!AdminRestApiServer->is_running()) {
 			delete AdminRestApiServer;
 			AdminRestApiServer = NULL;
 		}
-		variables.restapi_enabled_old = variables.restapi_enabled;
-	} else {
-		if (variables.restapi_port != variables.restapi_port_old) {
-			if (AdminRestApiServer) {
-				delete AdminRestApiServer;
-				AdminRestApiServer = NULL;
-			}
+	} while (false);
 
-			if (variables.restapi_enabled) {
-				check_restapi_port(free_restapi_port);
-			}
-
-			if (variables.restapi_enabled && free_restapi_port) {
-				AdminRestApiServer = new ProxySQL_RESTAPI_Server(
-					variables.restapi_port, {{"/metrics", prometheus_callback}}
-				);
-			}
-			variables.restapi_port_old = variables.restapi_port;
-		}
-	}
+	restapi_worker_applied = std::move(desired);
 }
 
 
@@ -4251,6 +4510,21 @@ char * ProxySQL_Admin::get_variable(char *name) {
 		snprintf(intbuf, sizeof(intbuf),"%d",variables.cluster_check_interval_ms);
 		return strdup(intbuf);
 	}
+#ifdef PROXYSQL40
+#ifdef PROXYSQL31
+	if (!strcasecmp(name,"cluster_leader_election")) {
+		return strdup((variables.cluster_leader_election ? "true" : "false"));
+	}
+#endif /* PROXYSQL31 */
+	if (!strcasecmp(name,"cluster_leader_node_timeout_ms")) {
+		snprintf(intbuf, sizeof(intbuf),"%d",variables.cluster_leader_node_timeout_ms);
+		return strdup(intbuf);
+	}
+	if (!strcasecmp(name,"cluster_leader_grace_ms")) {
+		snprintf(intbuf, sizeof(intbuf),"%d",variables.cluster_leader_grace_ms);
+		return strdup(intbuf);
+	}
+#endif /* PROXYSQL40 */
 	if (!strcasecmp(name,"cluster_check_status_frequency")) {
 		snprintf(intbuf, sizeof(intbuf),"%d",variables.cluster_check_status_frequency);
 		return strdup(intbuf);
@@ -4388,6 +4662,18 @@ char * ProxySQL_Admin::get_variable(char *name) {
 		snprintf(intbuf, sizeof(intbuf),"%d",variables.restapi_port);
 		return strdup(intbuf);
 	}
+	if (!strcasecmp(name,"restapi_use_ssl")) {
+		return strdup(variables.restapi_use_ssl ? "true" : "false");
+	}
+	if (!strcasecmp(name,"restapi_ssl_verify_client")) {
+		return strdup(variables.restapi_ssl_verify_client ? "true" : "false");
+	}
+	if (!strcasecmp(name,"restapi_interface")) {
+		return strdup(variables.restapi_interface ? variables.restapi_interface : "");
+	}
+	if (!strcasecmp(name,"restapi_ssl_ca")) {
+		return strdup(variables.restapi_ssl_ca ? variables.restapi_ssl_ca : "");
+	}
 	if (!strcasecmp(name,"web_enabled")) {
 		return strdup(variables.web_enabled ? "true" : "false");
 	}
@@ -4403,6 +4689,12 @@ char * ProxySQL_Admin::get_variable(char *name) {
 		snprintf(intbuf, sizeof(intbuf), "%d", variables.p_memory_metrics_interval);
 		return strdup(intbuf);
 	}
+#ifdef PROXYSQL31
+	if (!strcasecmp(name,"stats_query_digest_memory_refresh_pct")) {
+		snprintf(intbuf, sizeof(intbuf), "%d", variables.stats_query_digest_memory_refresh_pct);
+		return strdup(intbuf);
+	}
+#endif
 #ifdef DEBUG
 	if (!strcasecmp(name,"debug")) {
 		return strdup(variables.debug ? "true" : "false");
@@ -4765,6 +5057,58 @@ bool ProxySQL_Admin::set_variable(char *name, char *value, bool lock) {  // this
 		if (intv >= 10 && intv <= 300000) {
 			variables.cluster_check_interval_ms=intv;
 			__sync_lock_test_and_set(&GloProxyCluster->cluster_check_interval_ms, intv);
+#ifdef PROXYSQL40
+			return true;
+		} else {
+			return false;
+		}
+	}
+#ifdef PROXYSQL31
+	if (!strcasecmp(name,"cluster_leader_election")) {
+		bool old_v = variables.cluster_leader_election;
+		if (strcasecmp(value,"true")==0 || strcasecmp(value,"1")==0) {
+			variables.cluster_leader_election=true;
+			__sync_lock_test_and_set(&GloProxyCluster->cluster_leader_election, 1);
+			// Spec: with election enabled a node is effective-RO until the first
+			// election settles. Assume follower immediately; the next tick corrects
+			// it (the elected leader flips back to RW within tick+grace).
+			// Only flip on the false->true transition: this variable is
+			// re-applied on every LOAD ADMIN VARIABLES TO RUNTIME (including
+			// cluster syncs), and unconditionally forcing follower(true) here
+			// would kick an already-elected leader back to effective-RO on
+			// every reload.
+			if (old_v == false) {
+				set_cluster_follower(true);
+			}
+			return true;
+		}
+		if (strcasecmp(value,"false")==0 || strcasecmp(value,"0")==0) {
+			variables.cluster_leader_election=false;
+			__sync_lock_test_and_set(&GloProxyCluster->cluster_leader_election, 0);
+			if (old_v == true) {
+				set_cluster_follower(false); // immediate, don't wait for the next tick
+			}
+			return true;
+		}
+		return false;
+	}
+#endif /* PROXYSQL31 */
+	if (!strcasecmp(name,"cluster_leader_node_timeout_ms")) {
+		int intv=atoi(value);
+		if (intv >= 1000 && intv <= 600000) {
+			variables.cluster_leader_node_timeout_ms=intv;
+			__sync_lock_test_and_set(&GloProxyCluster->cluster_leader_node_timeout_ms, intv);
+			return true;
+		} else {
+			return false;
+		}
+	}
+	if (!strcasecmp(name,"cluster_leader_grace_ms")) {
+		int intv=atoi(value);
+		if (intv >= 0 && intv <= 600000) {
+			variables.cluster_leader_grace_ms=intv;
+			__sync_lock_test_and_set(&GloProxyCluster->cluster_leader_grace_ms, intv);
+#endif /* PROXYSQL40 */
 			return true;
 		} else {
 			return false;
@@ -5015,6 +5359,39 @@ bool ProxySQL_Admin::set_variable(char *name, char *value, bool lock) {  // this
 		} else {
 			return false;
 		}
+	}
+	if (!strcasecmp(name,"restapi_use_ssl")) {
+		if (strcasecmp(value,"true")==0 || strcasecmp(value,"1")==0) {
+			variables.restapi_use_ssl=true;
+			return true;
+		}
+		if (strcasecmp(value,"false")==0 || strcasecmp(value,"0")==0) {
+			variables.restapi_use_ssl=false;
+			return true;
+		}
+		return false;
+	}
+	if (!strcasecmp(name,"restapi_ssl_verify_client")) {
+		if (strcasecmp(value,"true")==0 || strcasecmp(value,"1")==0) {
+			variables.restapi_ssl_verify_client=true;
+			return true;
+		}
+		if (strcasecmp(value,"false")==0 || strcasecmp(value,"0")==0) {
+			variables.restapi_ssl_verify_client=false;
+			return true;
+		}
+		return false;
+	}
+	if (!strcasecmp(name,"restapi_interface")) {
+		// Empty is valid and preserves the historical "all interfaces" bind.
+		free(variables.restapi_interface);
+		variables.restapi_interface=strdup(vallen ? value : "");
+		return true;
+	}
+	if (!strcasecmp(name,"restapi_ssl_ca")) {
+		free(variables.restapi_ssl_ca);
+		variables.restapi_ssl_ca=strdup(vallen ? value : "");
+		return true;
 	}
 	if (!strcasecmp(name,"web_enabled")) {
 		if (strcasecmp(value,"true")==0 || strcasecmp(value,"1")==0) {
@@ -5341,12 +5718,25 @@ bool ProxySQL_Admin::set_variable(char *name, char *value, bool lock) {  // this
 		return false;
 	}
 	if (!strcasecmp(name,"read_only")) {
+#ifdef PROXYSQL40
+		bool old_admin_read_only = variables.admin_read_only;
+#endif /* PROXYSQL40 */
 		if (strcasecmp(value,"true")==0 || strcasecmp(value,"1")==0) {
 			variables.admin_read_only=true;
+#ifdef PROXYSQL40
+			if (old_admin_read_only != variables.admin_read_only) {
+				set_ro_mode(variables.admin_read_only ? ADMIN_RO_MODE_FORCED_RO : ADMIN_RO_MODE_AUTO);
+			}
+#endif /* PROXYSQL40 */
 			return true;
 		}
 		if (strcasecmp(value,"false")==0 || strcasecmp(value,"0")==0) {
 			variables.admin_read_only=false;
+#ifdef PROXYSQL40
+			if (old_admin_read_only != variables.admin_read_only) {
+				set_ro_mode(variables.admin_read_only ? ADMIN_RO_MODE_FORCED_RO : ADMIN_RO_MODE_AUTO);
+			}
+#endif /* PROXYSQL40 */
 			return true;
 		}
 		return false;
@@ -5360,6 +5750,19 @@ bool ProxySQL_Admin::set_variable(char *name, char *value, bool lock) {  // this
 			return false;
 		}
 	}
+#ifdef PROXYSQL31
+	if (!strcasecmp(name,"stats_query_digest_memory_refresh_pct")) {
+		char* end = nullptr;
+		errno = 0;
+		const long fval = strtol(value, &end, 10);
+		if (end != value && *end == '\0' && errno == 0 && fval >= 0 && fval <= 100) {
+			variables.stats_query_digest_memory_refresh_pct = static_cast<int>(fval);
+			return true;
+		} else {
+			return false;
+		}
+	}
+#endif
 #ifdef DEBUG
 	if (!strcasecmp(name,"debug")) {
 		if (strcasecmp(value,"true")==0 || strcasecmp(value,"1")==0) {
@@ -7308,6 +7711,17 @@ void ProxySQL_Admin::send_error_msg_to_client(S* sess, const char *msg, uint16_t
 }
 
 #ifdef PROXYSQL40
+std::string ProxySQL_Admin::read_only_command_error() {
+	std::string host, uuid;
+	int port = 0;
+	if (GloProxyCluster) GloProxyCluster->get_leader_info(host, port, uuid);
+	std::string message = "Admin is in read-only mode.";
+	if (!host.empty()) {
+		message += " Current cluster leader is " + host + ":" + std::to_string(port) + " (" + uuid + ").";
+	}
+	return message + " Use PROXYSQL READWRITE to override.";
+}
+
 template <typename S>
 bool ProxySQL_Admin::dispatch_plugin_admin_command(S* sess, const char* sql) {
 	// The plugin may hand the mutex this Admin session holds for the statement
@@ -8470,6 +8884,55 @@ bool save_memory_server_rows_to_disk_scoped(SQLite3DB* db, const char* table,
 	return finish(db->execute("COMMIT"));
 }
 
+/**
+ * Hostgroups whose configuration rows a save from runtime leaves untouched
+ * (sorted, unique): with PROXYSQL40, those of the managed discovery claims
+ * held by the active manager, or by a retiring manager until its controllers
+ * release them. Discovered servers are runtime state, never configuration, and
+ * a server reload ignores configuration rows in these hostgroups. Empty for a
+ * refresh of the runtime_* tables, which show the live rows, and without
+ * PROXYSQL40.
+ */
+std::vector<uint32_t> server_save_excluded_hostgroups(bool runtime_tables, bool mysql) {
+#ifdef PROXYSQL40
+	if (runtime_tables) return {};
+	return normalized_hostgroups(proxysql_server_save_retained_hostgroups(
+		mysql ? ProxySQL_ServerProtocol::mysql : ProxySQL_ServerProtocol::pgsql));
+#else
+	(void)runtime_tables;
+	(void)mysql;
+	return {};
+#endif
+}
+
+/** DELETE of a save from runtime that keeps the rows of `excluded` hostgroups. */
+std::string server_save_delete_sql(const std::string& table, const std::vector<uint32_t>& excluded) {
+	std::string sql = "DELETE FROM main." + table;
+	if (!excluded.empty()) sql += " WHERE hostgroup_id NOT IN " + hostgroup_predicate(excluded);
+	return sql;
+}
+
+/**
+ * Drops the dumped server rows of `excluded` hostgroups (column 0 is
+ * hostgroup_id) and fixes rows_count, which the bulk insert relies on.
+ */
+void drop_server_rows_in_hostgroups(SQLite3_result* rows, const std::vector<uint32_t>& excluded) {
+	if (rows == nullptr || excluded.empty()) return;
+	const std::set<uint32_t> skipped(excluded.begin(), excluded.end());
+	std::vector<SQLite3_row*> kept;
+	kept.reserve(rows->rows.size());
+	for (SQLite3_row* row : rows->rows) {
+		if (row != nullptr && row->fields != nullptr && row->fields[0] != nullptr &&
+			skipped.count(static_cast<uint32_t>(strtoul(row->fields[0], nullptr, 10))) != 0) {
+			delete row;
+			continue;
+		}
+		kept.push_back(row);
+	}
+	rows->rows.swap(kept);
+	rows->rows_count = static_cast<int>(rows->rows.size());
+}
+
 } // namespace
 
 bool ProxySQL_Admin::save_mysql_servers_runtime_to_database_scoped(
@@ -8536,14 +8999,18 @@ void ProxySQL_Admin::save_mysql_servers_runtime_to_database(bool _runtime) {
 	string StrQuery;
 	SQLite3_result *resultset=NULL;
 	// dump mysql_servers
+	// A save into main (Admin SAVE FROM RUNTIME, Cluster pulls) keeps the rows of
+	// managed discovery hostgroups: their live servers are not configuration.
+	const std::vector<uint32_t> excluded_hostgroups = server_save_excluded_hostgroups(_runtime, true);
 	if (_runtime) {
-		query=(char *)"DELETE FROM main.runtime_mysql_servers";
+		StrQuery = "DELETE FROM main.runtime_mysql_servers";
 	} else {
-		query=(char *)"DELETE FROM main.mysql_servers";
+		StrQuery = server_save_delete_sql("mysql_servers", excluded_hostgroups);
 	}
-	proxy_debug(PROXY_DEBUG_ADMIN, 4, "%s\n", query);
-	admindb->execute(query);
+	proxy_debug(PROXY_DEBUG_ADMIN, 4, "%s\n", StrQuery.c_str());
+	admindb->execute(StrQuery.c_str());
 	resultset=MyHGM->dump_table_mysql("mysql_servers");
+	drop_server_rows_in_hostgroups(resultset, excluded_hostgroups);
 	if (resultset) {
 		char *query1=NULL;
 		char *query32=NULL;
@@ -8937,15 +9404,19 @@ void ProxySQL_Admin::save_pgsql_servers_runtime_to_database(bool _runtime) {
 	string StrQuery;
 	SQLite3_result* resultset = NULL;
 	// dump pgsql_servers
+	// A save into main (Admin SAVE FROM RUNTIME, Cluster pulls) keeps the rows of
+	// managed discovery hostgroups: their live servers are not configuration.
+	const std::vector<uint32_t> excluded_hostgroups = server_save_excluded_hostgroups(_runtime, false);
 	if (_runtime) {
-		query = (char*)"DELETE FROM main.runtime_pgsql_servers";
+		StrQuery = "DELETE FROM main.runtime_pgsql_servers";
 	}
 	else {
-		query = (char*)"DELETE FROM main.pgsql_servers";
+		StrQuery = server_save_delete_sql("pgsql_servers", excluded_hostgroups);
 	}
-	proxy_debug(PROXY_DEBUG_ADMIN, 4, "%s\n", query);
-	admindb->execute(query);
+	proxy_debug(PROXY_DEBUG_ADMIN, 4, "%s\n", StrQuery.c_str());
+	admindb->execute(StrQuery.c_str());
 	resultset = PgHGM->dump_table_pgsql("pgsql_servers");
+	drop_server_rows_in_hostgroups(resultset, excluded_hostgroups);
 	if (resultset) {
 		int rc;
 		sqlite3_stmt* statement1 = NULL;
@@ -9147,7 +9618,7 @@ void ProxySQL_Admin::load_scheduler_to_runtime() {
 void ProxySQL_Admin::load_mysql_servers_to_runtime(const incoming_servers_t& incoming_servers,
 	const runtime_mysql_servers_checksum_t& peer_runtime_mysql_server,
 	const mysql_servers_v2_checksum_t& peer_mysql_server_v2, bool hgm_acquire_lock,
-	bool emit_runtime_install) {
+	bool emit_runtime_install, const std::vector<uint32_t>* retained_hostgroups) {
 	// make sure that the caller has called mysql_servers_wrlock()
 #ifdef PROXYSQL40
 	// Lock order: Admin servers lock -> runtime install -> HGM. Taken before the
@@ -9155,8 +9626,13 @@ void ProxySQL_Admin::load_mysql_servers_to_runtime(const incoming_servers_t& inc
 	std::optional<ProxySQL_ServerRuntimeInstallLock> install_lock;
 	if (emit_runtime_install) install_lock.emplace(ProxySQL_ServerProtocol::mysql);
 	std::optional<ProxySQL_ServerRuntimeSnapshot> publication;
+	// Managed discovery claims own their hostgroups: the commit keeps their live rows.
+	const std::vector<uint32_t> retained = retained_hostgroups != nullptr ? *retained_hostgroups :
+		proxysql_server_reload_retained_hostgroups(ProxySQL_ServerProtocol::mysql);
 #else
 	(void)emit_runtime_install;
+	(void)retained_hostgroups;
+	const std::vector<uint32_t> retained {};
 #endif
 	char *error=NULL;
 	int cols=0;
@@ -9385,7 +9861,8 @@ void ProxySQL_Admin::load_mysql_servers_to_runtime(const incoming_servers_t& inc
 	MyHGM->commit(
 		{ runtime_mysql_servers, peer_runtime_mysql_server },
 		{ incoming_mysql_servers_v2, peer_mysql_server_v2 },
-		false, true, hgm_acquire_lock
+		false, true, hgm_acquire_lock, retained,
+		peer_runtime_mysql_server.value.empty() && peer_mysql_server_v2.value.empty() ? "configured" : "peer"
 	);
 #ifdef PROXYSQL40
 	if (publication) publish_server_runtime(std::move(*publication));
@@ -9427,7 +9904,7 @@ void ProxySQL_Admin::load_mysql_servers_to_runtime(const incoming_servers_t& inc
 
 void ProxySQL_Admin::load_pgsql_servers_to_runtime(const incoming_pgsql_servers_t& incoming_pgsql_servers,
 	const runtime_pgsql_servers_checksum_t& peer_runtime_pgsql_server, const pgsql_servers_v2_checksum_t& peer_pgsql_server_v2,
-	bool emit_runtime_install) {
+	bool emit_runtime_install, const std::vector<uint32_t>* retained_hostgroups) {
 	// make sure that the caller has called pgsql_servers_wrlock()
 #ifdef PROXYSQL40
 	// Lock order: Admin servers lock -> runtime install -> HGM. Taken before the
@@ -9435,8 +9912,13 @@ void ProxySQL_Admin::load_pgsql_servers_to_runtime(const incoming_pgsql_servers_
 	std::optional<ProxySQL_ServerRuntimeInstallLock> install_lock;
 	if (emit_runtime_install) install_lock.emplace(ProxySQL_ServerProtocol::pgsql);
 	std::optional<ProxySQL_ServerRuntimeSnapshot> publication;
+	// Managed discovery claims own their hostgroups: the commit keeps their live rows.
+	const std::vector<uint32_t> retained = retained_hostgroups != nullptr ? *retained_hostgroups :
+		proxysql_server_reload_retained_hostgroups(ProxySQL_ServerProtocol::pgsql);
 #else
 	(void)emit_runtime_install;
+	(void)retained_hostgroups;
+	const std::vector<uint32_t> retained {};
 #endif
 	char* error = NULL;
 	int cols = 0;
@@ -9555,7 +10037,8 @@ void ProxySQL_Admin::load_pgsql_servers_to_runtime(const incoming_pgsql_servers_
 	PgHGM->commit(
 		{ runtime_pgsql_servers, peer_runtime_pgsql_server },
 		{ incoming_pgsql_servers_v2, peer_pgsql_server_v2 },
-		false, true
+		false, true, retained,
+		peer_runtime_pgsql_server.value.empty() && peer_pgsql_server_v2.value.empty() ? "configured" : "peer"
 	);
 #ifdef PROXYSQL40
 	if (publication) publish_server_runtime(std::move(*publication));

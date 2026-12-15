@@ -13,45 +13,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "json.hpp"
 
 typedef unsigned int Oid;
 using nlohmann::json;
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 // Fatal error if query fails
 void check_result(PGresult* res, PGconn* conn) {
@@ -65,9 +33,9 @@ void check_result(PGresult* res, PGconn* conn) {
 
 void executeQuery(PGconn* conn, const std::string& query) {
     diag("Executing: %s", query.c_str());
-    PGresult* res = PQexec(conn, query.c_str());
-	check_result(res, conn);
-    PQclear(res);
+    if (!pg_exec_ok(conn, query)) {
+		throw std::runtime_error("Query execution failed");
+    }
 }
 
 // Forward declaration for the new has_lock signature
@@ -184,7 +152,7 @@ void test_table_locks(Oid test_table_oid) {
         "ACCESS EXCLUSIVE"
     };
 
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -233,7 +201,7 @@ void test_table_locks(Oid test_table_oid) {
 
 // 2. Advisory locks
 void test_advisory_locks() {
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return;
@@ -290,7 +258,7 @@ void test_advisory_session_cleanup() {
 
     try {
         {
-            PGConnPtr conn = createNewConnection(ConnType::BACKEND, "", false);
+            PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
             if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
                 diag("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
 				throw std::runtime_error("Failed to connect for advisory session cleanup test");
@@ -302,7 +270,7 @@ void test_advisory_session_cleanup() {
         }
         {
             // reconnect and count any lingering advisory locks for this PID
-            PGConnPtr conn2 = createNewConnection(ConnType::BACKEND, "", false);
+            PGConnPtr conn2 = pg_create_connection(cl, ConnType::BACKEND, "", false);
             if (!conn2 || PQstatus(conn2.get()) != CONNECTION_OK) {
                 diag("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
 				throw std::runtime_error("Failed to reconnect for advisory session cleanup test");
@@ -325,7 +293,7 @@ void test_advisory_session_cleanup() {
 
 // 4. Temp table lock tracking
 void test_temp_table() {
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect for temp table test");
         return;
@@ -359,7 +327,7 @@ void test_temp_table() {
 
 // 5. Sequence tracking
 void test_sequence() {
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect for sequence lock test");
         return;
@@ -387,13 +355,13 @@ void test_sequence() {
 
 // 6. Query Rules - Multiplex
 void test_query_rules_multiplex() {
-    PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, "", false);
+    PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
     if (!admin_conn || PQstatus(admin_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect to admin for query rules - multiplex test");
         return;
     }
 
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect to backend for query rules - multiplex test");
         return;
@@ -434,7 +402,7 @@ void test_query_rules_multiplex() {
 // 7. WITH HOLD cursor tracking (behaviour is in pgsql-hold_cursor_pinning-t). The cursor outlives
 // COMMIT on the backend connection, so the flag has to hold the connection until CLOSE ALL.
 void test_hold_cursor() {
-    PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
         diag("Error: failed to connect for hold cursor test");
         return;
@@ -492,7 +460,7 @@ int main(int argc, char** argv) {
 
     plan(88);
     
-    PGConnPtr conn = createNewConnection(ConnType::BACKEND, "", false);
+    PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return exit_status();

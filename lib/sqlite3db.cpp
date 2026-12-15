@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <climits>
+#include <memory>
 #include <string_view>
 
 #ifdef DEBUG
@@ -388,6 +389,7 @@ bool SQLite3DB::execute_statement(const char *str, char **error, int *cols, int 
 	int rc;
 	sqlite3_stmt *statement=NULL;
 	bool ret=false;
+	std::unique_ptr<SQLite3_result> rows;
 	VALGRIND_DISABLE_ERROR_REPORTING;
 	do {
 		rc = (*proxy_sqlite3_prepare_v2)(db, str, -1, &statement, 0);
@@ -431,11 +433,20 @@ bool SQLite3DB::execute_statement(const char *str, char **error, int *cols, int 
 		}
 	} else {
 		*affected_rows=0;
-		*resultset=new SQLite3_result(statement);
+		rows = std::make_unique<SQLite3_result>(statement);
 		ret=true;
 	}
 __exit_execute_statement:
-	(*proxy_sqlite3_reset)(statement);
+	// The result constructor stops on any non-row status. Reset reports the
+	// final step error, so a failed SELECT cannot appear to return partial rows.
+	rc = (*proxy_sqlite3_reset)(statement);
+	if (ret && rc != SQLITE_OK) {
+		*error = strdup((*proxy_sqlite3_errmsg)(db));
+		ret = false;
+	}
+	if (ret) {
+		*resultset = rows.release();
+	}
 	(*proxy_sqlite3_finalize)(statement);
 	return ret;
 }
@@ -1196,7 +1207,11 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 	proxy_sqlite3_bind_null = NULL;
 	proxy_sqlite3_bind_text = NULL;
 	proxy_sqlite3_bind_blob = NULL;
+	proxy_sqlite3_bind_parameter_count = NULL;
+	proxy_sqlite3_bind_parameter_name = NULL;
 	proxy_sqlite3_column_name = NULL;
+	proxy_sqlite3_column_blob = NULL;
+	proxy_sqlite3_column_decltype = NULL;
 	proxy_sqlite3_column_text = NULL;
 	proxy_sqlite3_column_bytes = NULL;
 	proxy_sqlite3_column_type = NULL;
@@ -1215,6 +1230,7 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 	proxy_sqlite3_clear_bindings = NULL;
 	proxy_sqlite3_close_v2 = NULL;
 	proxy_sqlite3_get_autocommit = NULL;
+	proxy_sqlite3_set_authorizer = NULL;
 	proxy_sqlite3_free = NULL;
 	proxy_sqlite3_status = NULL;
 	proxy_sqlite3_status64 = NULL;
@@ -1225,6 +1241,7 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 	proxy_sqlite3_prepare_v2 = NULL;
 	proxy_sqlite3_open_v2 = NULL;
 	proxy_sqlite3_exec = NULL;
+	proxy_sqlite3_stmt_readonly = NULL;
 	if (plugin_name && allow_load_plugin == true) {
 		int fd = -1;
 		fd = ::open(plugin_name, O_RDONLY);
@@ -1270,6 +1287,21 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 			proxy_load_sqlite3 = (int (*)()) dlsym(handle_sqlite3_plugin, "proxy_load_sqlite3"); dlsym_error = dlerror();
 			if (dlsym_error!=NULL) { cerr << "Cannot load symbol proxy_load_sqlite3: " << dlsym_error << '\n'; exit(EXIT_FAILURE); }
 			(*proxy_load_sqlite3)();
+#ifdef PROXYSQL40
+			// An older SQLite plugin may not expose this optional capability.
+			// Preserve a pointer supplied by its loader and consume optional lookup
+			// errors so they cannot contaminate later required symbol checks.
+			if (!proxy_sqlite3_bind_parameter_name) {
+				dlerror();
+				proxy_sqlite3_bind_parameter_name = reinterpret_cast<decltype(proxy_sqlite3_bind_parameter_name)>(dlsym(handle_sqlite3_plugin, "sqlite3_bind_parameter_name"));
+				dlerror();
+			}
+			if (!proxy_sqlite3_set_authorizer) {
+				dlerror();
+				proxy_sqlite3_set_authorizer = reinterpret_cast<decltype(proxy_sqlite3_set_authorizer)>(dlsym(handle_sqlite3_plugin, "sqlite3_set_authorizer"));
+				dlerror();
+			}
+#endif
 		}
 		if (handle_sqlite3_plugin==NULL || dlsym_error) {
 			proxy_error("Unable to load SQLite3 plugin from %s\n", plugin_name);
@@ -1284,7 +1316,11 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 		proxy_sqlite3_bind_null = sqlite3_bind_null;
 		proxy_sqlite3_bind_text = sqlite3_bind_text;
 		proxy_sqlite3_bind_blob = sqlite3_bind_blob;
+		proxy_sqlite3_bind_parameter_count = sqlite3_bind_parameter_count;
+		proxy_sqlite3_bind_parameter_name = sqlite3_bind_parameter_name;
 		proxy_sqlite3_column_name = sqlite3_column_name;
+		proxy_sqlite3_column_blob = sqlite3_column_blob;
+		proxy_sqlite3_column_decltype = sqlite3_column_decltype;
 		proxy_sqlite3_column_text = sqlite3_column_text;
 		proxy_sqlite3_column_bytes = sqlite3_column_bytes;
 		proxy_sqlite3_column_type = sqlite3_column_type; /* signature matches */
@@ -1303,6 +1339,7 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 		proxy_sqlite3_clear_bindings = sqlite3_clear_bindings;
 		proxy_sqlite3_close_v2 = sqlite3_close_v2;
 		proxy_sqlite3_get_autocommit = sqlite3_get_autocommit;
+		proxy_sqlite3_set_authorizer = sqlite3_set_authorizer;
 		proxy_sqlite3_free = sqlite3_free;
 		proxy_sqlite3_status = sqlite3_status;
 		proxy_sqlite3_status64 = sqlite3_status64;
@@ -1313,6 +1350,7 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 		proxy_sqlite3_prepare_v2 = sqlite3_prepare_v2;
 		proxy_sqlite3_open_v2 = sqlite3_open_v2;
 		proxy_sqlite3_exec = sqlite3_exec;
+		proxy_sqlite3_stmt_readonly = sqlite3_stmt_readonly;
 		proxy_info("Loaded built-in SQLite3\n");
 	}
 	assert(proxy_sqlite3_config);
@@ -1351,6 +1389,12 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 	assert(proxy_sqlite3_prepare_v2);
 	assert(proxy_sqlite3_open_v2);
 	assert(proxy_sqlite3_exec);
+#ifdef PROXYSQL40
+	assert(proxy_sqlite3_bind_parameter_count);
+	assert(proxy_sqlite3_column_blob);
+	assert(proxy_sqlite3_column_decltype);
+	assert(proxy_sqlite3_stmt_readonly);
+#endif
 	{
 		/* moved here, so if needed by multiple modules it applies to all of them */
 		int i=(*proxy_sqlite3_config)(SQLITE_CONFIG_URI, 1);

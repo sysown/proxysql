@@ -4,6 +4,7 @@
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
+include $(PROXYSQL_PATH)/include/proxysql_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk
 
 IDIRS :=	-I$(PROXYSQL_IDIR) \
@@ -179,13 +180,27 @@ _OBJ_CXX := ProxySQL_GloVars.oo network.oo debug.oo configfile.oo Query_Cache.oo
 	Query_Processor_ParserSQL.oo \
 	proxy_sqlite3_symbols.oo
 
+_OBJ_CXX += Embedded_Prepared.oo Embedded_Quota.oo Embedded_Plugin_Adapter.oo Embedded_Plugin_Service.oo Embedded_MySQL_Result.oo Embedded_MySQL_Prepared.oo Embedded_PgSQL_Value.oo Embedded_PgSQL_Result.oo Embedded_PgSQL_Prepared.oo Embedded_PgSQL_Frontend.oo
+
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += Embedded_SQLite_Adapter.oo Embedded_Admin_SQLite_Policy.oo Embedded_Admin_PgSQL_Prepared.oo Embedded_Admin_MySQL_Prepared.oo
+endif
+
 ifeq ($(PROXYSQL31),1)
-_OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo
+_OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo MySQL_Query_Attributes.oo
+endif
+
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += ProxySQL_Cluster_Leader.oo TSDB_Cluster_Aggregator.oo
 endif
 
 # TSDB object files
 ifeq ($(PROXYSQLTSDB),1)
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += TSDB_Dashboard_v40_html.oo
+else
 _OBJ_CXX += TSDB_Dashboard_html.oo
+endif
 endif
 
 # FFTO object files
@@ -211,6 +226,9 @@ $(ODIR)/proxy_sqlite3_symbols.oo: proxy_sqlite3_symbols.cpp $(HEADERS) $(BUILD_F
 # contract changes; this is intentionally explicit despite $(HEADERS), as
 # external plugin builds consume this header directly.
 $(ODIR)/ProxySQL_PluginManager.oo: ../include/ProxySQL_ServerDiscovery.h
+
+# ParserSQL header/ABI updates accompany its rebuilt archive.
+$(addprefix $(ODIR)/,Query_Processor_ParserSQL.oo): $(PARSERSQL_LDIR)/libsqlparser.a
 
 $(ODIR)/%.oo: %.cpp $(HEADERS) $(BUILD_FLAGS_STAMP)
 	$(CXX) -fPIC -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS)

@@ -30,7 +30,7 @@ bool plugin_init(ProxySQL_PluginServices* services) {
 	{
 		std::lock_guard<std::mutex> guard(ctx.engine_mutex);
 		ctx.engine.reset();
-		// The ABI-18 getter is live after Phase B.  An older header (or a
+		// The ABI-19 getter is live after Phase B.  An older header (or a
 		// Phase-B-style stub returning nullptr) yields no provider, so any
 		// configured tcp_hostgroups start/apply fails with a clear diagnostic.
 		ctx.backend_provider = core_backend_provider(services);
@@ -126,7 +126,7 @@ bool plugin_start() {
 		if (!config.hostgroups.empty() &&
 			(!provider || !provider->available())) {
 			set_last_error(ctx, "tcp_hostgroups require the core raw backend "
-				"service (ABI 18), which is unavailable");
+				"service (ABI 19), which is unavailable");
 			set_state(ctx, "start_failed");
 			return false;
 		}

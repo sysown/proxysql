@@ -15,7 +15,7 @@ This directory contains the production ProxySQL 4.0 TCP proxy plugin:
   tests using a real isolated `SQLite3DB` and a deterministic Engine test
   double. The DSO itself is built from the real Engine sources.
 * `exports.map` — exports only `proxysql_plugin_descriptor_v1`.
-* `src/backend_provider.cpp` — ABI18 adapter to the core raw-backend service
+* `src/backend_provider.cpp` — ABI19 adapter to the core raw-backend service
   V2. Every TCP hostgroup is mapped to an actual MySQL/PostgreSQL HGM; the
   native manager owns selection, shared limits, counters, status, health and
   monitor decisions. Every connection is destroyed on release; `OFFLINE_HARD`

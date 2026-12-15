@@ -4,6 +4,7 @@
 #include <openssl/crypto.h>
 #include <limits>
 #include <locale>
+#include <array>
 #include "proxysql.h"
 #include "cpp.h"
 #include "gen_utils.h"
@@ -589,9 +590,15 @@ bool PgSQL_Protocol::get_header(unsigned char* pkt, unsigned int pkt_len, pgsql_
 		}
 		else if (code == PG_PKT_SSLREQ) {
 			type = PG_PKT_SSLREQ;
+#ifdef PROXYSQL31
+			version = code;
+#endif
 		}
 		else if (code == PG_PKT_GSSENCREQ) {
 			type = PG_PKT_GSSENCREQ;
+#ifdef PROXYSQL31
+			version = code;
+#endif
 		}
 		else if ((code >> 16) == (PG_PROTOCOL_LATEST >> 16)) {
 			// Every minor version of the major we speak is accepted here, including ones we do
@@ -651,6 +658,34 @@ unsigned int get_string(const char* data, unsigned int len, const char** dst_p)
 	return (nul + 1 - data);
 }
 
+bool pgsql_parse_sasl_initial_response(const unsigned char* data, uint32_t size, const char** mech,
+	const unsigned char** response, uint32_t* response_len) {
+	if (data == NULL || size == 0) {
+		return false;
+	}
+	// Mechanism name, NUL-terminated. get_string() returns the offset just past the NUL, which
+	// can be 'size' when the NUL is the last byte of the message.
+	const uint32_t pos = get_string((const char*)data, size, mech);
+	if (pos == 0) {
+		return false;
+	}
+	// The 4-byte length must lie inside the message: get_uint32be() reads 4 bytes
+	// unconditionally (GHSA-5xv5-24pg-gmq8).
+	if (size - pos < 4) {
+		return false;
+	}
+	uint32_t len = 0;
+	get_uint32be(data + pos, &len);
+	const uint32_t avail = size - pos - 4;
+	// Also rejects -1 ("no initial response"): SCRAM needs the client-first-message.
+	if (len > avail) {
+		return false;
+	}
+	*response = data + pos + 4;
+	*response_len = len;
+	return true;
+}
+
 bool PgSQL_Protocol::load_conn_parameters(pgsql_hdr* pkt)
 {
 	uint32_t offset = 0;
@@ -707,6 +742,40 @@ bool PgSQL_Protocol::process_startup_packet(unsigned char* pkt, unsigned int len
 		return false;
 	}
 
+#ifdef PROXYSQL31
+	// v3.1+ only. One SSLRequest and one GSSENCRequest per connection, as in PostgreSQL's
+	// ProcessStartupPacket() ssl_done / gss_done. A repeat falls through to the refusal below.
+	if (hdr.type == PG_PKT_SSLREQ && !(*myds)->startup_ssl_done) {
+		// Never offer TLS on a connection that is already encrypted.
+		const bool accept_ssl = pgsql_thread___have_ssl && !(*myds)->encrypted;
+		char* ssl_supported = (char*)malloc(1);
+		*ssl_supported = accept_ssl ? 'S' : 'N';
+		(*myds)->PSarrayOUT->add((void*)ssl_supported, 1);
+		(*myds)->sess->writeout();
+		if (accept_ssl) {
+			(*myds)->encrypted = true;
+			(*myds)->startup_gss_done = true;
+		}
+		(*myds)->startup_ssl_done = true;
+		ssl_request = true;
+		proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 8, "Session=%p , DS=%p. SSL_REQUEST:'%c'\n", (*myds)->sess, (*myds), accept_ssl ? 'S' : 'N');
+		return true;
+	}
+
+	if (hdr.type == PG_PKT_GSSENCREQ && !(*myds)->startup_gss_done) {
+		// We do not speak GSSAPI encryption. PostgreSQL answers 'N' and lets the client fall back
+		// to SSL or plaintext on the same connection; closing instead strands a client that only
+		// offered it. Reusing ssl_request here means "reply sent, wait for the real startup packet".
+		char* gss_supported = (char*)malloc(1);
+		*gss_supported = 'N';
+		(*myds)->PSarrayOUT->add((void*)gss_supported, 1);
+		(*myds)->sess->writeout();
+		(*myds)->startup_gss_done = true;
+		ssl_request = true;
+		proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 8, "Session=%p , DS=%p. GSSENC_REQUEST:'N'\n", (*myds)->sess, (*myds));
+		return true;
+	}
+#else
 	if (hdr.type == PG_PKT_SSLREQ) {
 		const bool have_ssl = pgsql_thread___have_ssl;
 		char* ssl_supported = (char*)malloc(1);
@@ -731,6 +800,7 @@ bool PgSQL_Protocol::process_startup_packet(unsigned char* pkt, unsigned int len
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 8, "Session=%p , DS=%p. GSSENC_REQUEST:'N'\n", (*myds)->sess, (*myds));
 		return true;
 	}
+#endif
 
 	if (hdr.type == PG_PKT_CANCEL) {	
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 8, "Session=%p , DS=%p. CANCEL_REQUEST packet received. len=%u\n", (*myds)->sess, (*myds), len);
@@ -984,6 +1054,66 @@ bool PgSQL_Protocol::parse_options(const char* options, std::vector<std::pair<st
 	return true;
 }
 
+namespace {
+
+struct FrontendKeepaliveOption {
+	const char* name;
+	int socket_option;
+	const pgsql_variable_validator& validator;
+};
+
+const FrontendKeepaliveOption frontend_keepalive_options[] = {
+	{ "tcp_keepalives_count",
+#ifdef TCP_KEEPCNT
+		TCP_KEEPCNT,
+#else
+		-1,
+#endif
+		pgsql_variable_validator_tcp_keepalives_count },
+	{ "tcp_keepalives_idle",
+#ifdef TCP_KEEPIDLE
+		TCP_KEEPIDLE,
+#elif defined(TCP_KEEPALIVE)
+		TCP_KEEPALIVE,
+#else
+		-1,
+#endif
+		pgsql_variable_validator_tcp_keepalives_seconds },
+	{ "tcp_keepalives_interval",
+#ifdef TCP_KEEPINTVL
+		TCP_KEEPINTVL,
+#else
+		-1,
+#endif
+		pgsql_variable_validator_tcp_keepalives_seconds }
+};
+
+using FrontendKeepaliveValues = std::array<int, std::size(frontend_keepalive_options)>;
+
+const char* apply_frontend_keepalives(int fd, const FrontendKeepaliveValues& values) {
+	// Zero leaves the listener's defaults in place. The listener also controls
+	// whether frontend TCP keepalive is enabled at all.
+	if (!pgsql_thread___use_tcp_keepalive ||
+		std::none_of(values.begin(), values.end(), [](int value) { return value > 0; })) return nullptr;
+
+	sockaddr_storage address {};
+	socklen_t length = sizeof(address);
+	if (getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) return "frontend socket";
+	if (address.ss_family != AF_INET && address.ss_family != AF_INET6) return nullptr;
+
+	for (size_t i = 0; i < values.size(); ++i) {
+		const auto& option = frontend_keepalive_options[i];
+		if (values[i] > 0 && (option.socket_option < 0 ||
+			setsockopt(fd, IPPROTO_TCP, option.socket_option, &values[i], sizeof(values[i])) != 0)) {
+			return option.name;
+		}
+	}
+	const int enabled = 1;
+	return setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) == 0 ? nullptr : "SO_KEEPALIVE";
+}
+
+} // namespace
+
 EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char* pkt, unsigned int len) {
 #ifdef DEBUG
 	//if (dump_pkt) { __dump_pkt(__func__, pkt, len); }
@@ -1198,7 +1328,6 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 			const char* mech;
 			uint32_t length;
 			const unsigned char* data;
-			int read_pos = 0;
 			using_password = true;
 
 			if ((*myds)->scram_state == NULL) {
@@ -1216,14 +1345,12 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 
 			if (!(*myds)->scram_state->server_nonce) {
 				/* process as SASLInitialResponse */
-				int pos = get_string((const char*)hdr.data.ptr, hdr.data.size, &mech);
-
-				if (pos == 0) {
-					proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. SASL mechanism not found.\n", (*myds)->sess, (*myds), user);
+				const unsigned char* initial_response = NULL;
+				if (!pgsql_parse_sasl_initial_response((const unsigned char*)hdr.data.ptr, hdr.data.size,
+					&mech, &initial_response, &length)) {
+					proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. Malformed SASLInitialResponse.\n", (*myds)->sess, (*myds), user);
 					break;
 				}
-
-				read_pos = pos;
 
 				proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. Selected SASL mechanism: %s.\n", (*myds)->sess, (*myds), user, mech);
 				if (strcmp(mech, "SCRAM-SHA-256") != 0) {
@@ -1233,21 +1360,7 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 					break;
 				}
 
-				if (get_uint32be(((unsigned char*)hdr.data.ptr) + read_pos, &length) == false) {
-					proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. Malformed packet.\n", (*myds)->sess, (*myds), user);
-					break;
-				}
-
-				read_pos += 4;
-
-				if ((hdr.data.size - read_pos) < length) {
-					proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. Malformed packet.\n", (*myds)->sess, (*myds), user);
-					break;
-				}
-
-				// check mem boundry
-
-				if (!scram_handle_client_first((*myds)->scram_state, &stored_user_info, ((const unsigned char*)hdr.data.ptr) + read_pos, length)) {
+				if (!scram_handle_client_first((*myds)->scram_state, &stored_user_info, initial_response, length)) {
 					proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. SASL authentication failed\n", (*myds)->sess, (*myds),  user);
 					generate_error_packet(true, false, "SASL authentication failed", PGSQL_ERROR_CODES::ERRCODE_PROTOCOL_VIOLATION, true);
 					break;
@@ -1440,7 +1553,36 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 		// This is needed by PgSQL_DateStyle_Util::parse_datestyle
 		sess->current_datestyle = PgSQL_DateStyle_Util::parse_datestyle(pgsql_thread___default_variables[PGSQL_DATESTYLE]);
 
+		// application_name is a connection-level parameter, so when it reaches the list below it came
+		// from the "options" parameter ("-c application_name=..."), as sent by PGOPTIONS and some
+		// drivers. Handle it like the connection parameter instead of as an untracked variable,
+		// which would lock the session on its hostgroup. As in PostgreSQL, a value given as a
+		// connection parameter takes precedence, and among repeated options the last one wins.
+		const bool startup_application_name = (*myds)->myconn->conn_params.get_value(PG_APPLICATION_NAME) != nullptr;
+		FrontendKeepaliveValues keepalives {};
+		const char* invalid_keepalive = nullptr;
+
 		for (const auto&[param_key, param_val] : parameters) {
+
+			if (param_key == "application_name") {
+				if (!startup_application_name)
+					(*myds)->myconn->conn_params.set_value("application_name", param_val.c_str());
+				continue;
+			}
+
+			const auto keepalive = std::find_if(
+				std::begin(frontend_keepalive_options), std::end(frontend_keepalive_options),
+				[&key = param_key](const FrontendKeepaliveOption& option) { return key == option.name; });
+			if (keepalive != std::end(frontend_keepalive_options)) {
+				char* normalized = nullptr;
+				if (!keepalive->validator.validate(param_val.c_str(), &keepalive->validator.params, sess, &normalized)) {
+					invalid_keepalive = keepalive->name;
+					break;
+				}
+				keepalives[keepalive - std::begin(frontend_keepalive_options)] = atoi(normalized);
+				free(normalized);
+				continue;
+			}
 
 			int idx = PGSQL_NAME_LAST_HIGH_WM;
 			for (int i = 0; i < PGSQL_NAME_LAST_HIGH_WM; i++) {
@@ -1531,6 +1673,17 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 				// reject it with `invalid value for parameter "<key>": "<truncated>\"`.
 				pg_append_escaped_option_value(untracked, val_cstr);
 			}
+		}
+
+		if (!invalid_keepalive) invalid_keepalive = apply_frontend_keepalives((*myds)->fd, keepalives);
+		if (invalid_keepalive) {
+			const std::string message = std::string("invalid or unsupported frontend TCP keepalive setting: ") + invalid_keepalive;
+			generate_error_packet(true, false, message.c_str(), PGSQL_ERROR_CODES::ERRCODE_INVALID_PARAMETER_VALUE, true);
+			// Suppress the generic password failure because a parameter error has already been sent.
+			char empty[] = "";
+			userinfo->set(empty, empty, nullptr, nullptr);
+			ret = EXECUTION_STATE::FAILED;
+			goto __exit_process_pkt_handshake_response;
 		}
 
 		// fill all crtical variables with default values, if not set by client
@@ -1663,6 +1816,11 @@ bool PgSQL_Protocol::welcome_client() {
 
 void PgSQL_Protocol::generate_error_packet(bool send, bool ready, const char* msg, PGSQL_ERROR_CODES code, bool fatal, bool track, PtrSize_t* _ptr,
 	char txn_state) {
+	generate_error_packet(send, ready, msg, PgSQL_Error_Helper::get_error_code(code), fatal, track, _ptr, txn_state);
+}
+
+void PgSQL_Protocol::generate_error_packet(bool send, bool ready, const char* msg, const char* sqlstate, bool fatal, bool track, PtrSize_t* _ptr,
+	char txn_state) {
 	// to avoid memory leak
 	assert(send == true || _ptr);
 	PgSQL_Data_Stream* ds = myds ? *myds : nullptr;
@@ -1684,7 +1842,7 @@ void PgSQL_Protocol::generate_error_packet(bool send, bool ready, const char* ms
 	pgpkt.write_generic('E', "cscscscsc", 
 		'S', fatal ? "FATAL" : "ERROR",
 		'V', fatal ? "FATAL" : "ERROR",
-		'C', PgSQL_Error_Helper::get_error_code(code), 'M', msg, 0);
+		'C', sqlstate, 'M', msg, 0);
 
 	if (ready == true) {
 		pgpkt.write_ReadyForQuery(txn_state);
@@ -2854,8 +3012,7 @@ unsigned int PgSQL_Query_Result::add_copy_out_response_start(const PGresult* res
 
 unsigned int PgSQL_Query_Result::add_copy_out_row(const void* data, unsigned int len) {
 	const unsigned int res = proto->copy_out_row_to_PgSQL_Query_Result(false, this, (const unsigned char*)data, len);
-	result_packet_type |= PGSQL_QUERY_RESULT_COPY_OUT; 
-	num_rows += 1;
+	result_packet_type |= PGSQL_QUERY_RESULT_COPY_OUT;
 	return res;
 }
 
@@ -3077,7 +3234,7 @@ unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const uns
 	case 'H': // CopyOutResponse: bytes forwarded verbatim (stream-through)
 		result_packet_type |= PGSQL_QUERY_RESULT_COPY_OUT;
 		break;
-	case 'd': // CopyData: count as a row for stats parity with the libpq path (add_copy_out_row also increments num_rows)
+	case 'd': // CopyData: count as a row for stats parity with the libpq path (copy_out_row_to_PgSQL_Query_Result also increments num_rows)
 		num_rows++;
 		break;
 	case 'c': // CopyDone: no side effect; CommandComplete follows

@@ -159,7 +159,7 @@ static void test_client_addr_wildcard() {
 	QP_rule_t r = make_rule();
 	r.client_addr = const_cast<char *>("192.168.%");
 	ok(qp_addr_predicate_init(&r.client_addr_pred, r.client_addr, QP_ADDR_FIELD_CLIENT), "wildcard predicate resolves");
-	ok(r.client_addr_pred.match == QP_ADDR_MATCH_WILDCARD, "trailing % selects wildcard mode");
+	ok(r.client_addr_pred.match == QP_ADDR_MATCH_WILDCARD, "trailing %% selects wildcard mode");
 	ok(rule_matches_query(&r, 0, "u", "d", "192.168.55.19",
 		nullptr,
 		"127.0.0.1",
@@ -388,17 +388,17 @@ static void test_addr_predicate_mode_selection() {
 	ok(pred.match == QP_ADDR_MATCH_EXACT, "proxy_addr literal stays exact");
 
 	ok(qp_addr_predicate_init(&pred, "%", QP_ADDR_FIELD_CLIENT), "catch-all resolves");
-	ok(pred.match == QP_ADDR_MATCH_WILDCARD, "'%' selects wildcard mode");
+	ok(pred.match == QP_ADDR_MATCH_WILDCARD, "'%%' selects wildcard mode");
 
 	ok(qp_addr_predicate_init(&pred, "10.0.128.%", QP_ADDR_FIELD_CLIENT), "suffix wildcard resolves");
-	ok(pred.match == QP_ADDR_MATCH_WILDCARD, "trailing % selects wildcard mode");
+	ok(pred.match == QP_ADDR_MATCH_WILDCARD, "trailing %% selects wildcard mode");
 
 	ok(qp_addr_predicate_init(&pred, "10.0.13_", QP_ADDR_FIELD_CLIENT), "single-char wildcard resolves");
 	ok(pred.match == QP_ADDR_MATCH_WILDCARD, "bare '_' selects wildcard mode, not exact");
 
 	// proxy_addr has never supported wildcards and must keep its strcmp.
 	ok(qp_addr_predicate_init(&pred, "10.0.0.%", QP_ADDR_FIELD_PROXY), "proxy_addr wildcard-shaped value resolves");
-	ok(pred.match == QP_ADDR_MATCH_EXACT, "proxy_addr stays exact even with a % in the value");
+	ok(pred.match == QP_ADDR_MATCH_EXACT, "proxy_addr stays exact even with a %% in the value");
 	// The same value on client_addr does select wildcard matching.
 	ok(qp_addr_predicate_init(&pred, "10.0.0.%", QP_ADDR_FIELD_CLIENT), "client_addr wildcard-shaped value resolves");
 	ok(pred.match == QP_ADDR_MATCH_WILDCARD, "client_addr selects wildcard for the same value");
@@ -428,8 +428,8 @@ static void test_addr_predicate_mode_selection() {
 		QP_ADDR_FIELD_PROXY), "an over-long socket path is accepted on proxy_addr");
 	ok(pred.match == QP_ADDR_MATCH_EXACT, "an over-long socket path stays exact");
 	ok(qp_addr_predicate_init(&pred, "/run/a%b.sock", QP_ADDR_FIELD_PROXY),
-		"a socket path containing '%' is accepted on proxy_addr");
-	ok(pred.match == QP_ADDR_MATCH_EXACT, "a socket path containing '%' stays exact");
+		"a socket path containing '%%' is accepted on proxy_addr");
+	ok(pred.match == QP_ADDR_MATCH_EXACT, "a socket path containing '%%' stays exact");
 }
 
 // Issue #6426: a Unix listener may be declared with a RELATIVE path, and
@@ -584,17 +584,17 @@ static void test_bare_underscore_wildcard_matches() {
 	// The documented form pairs '_' with a trailing '%' to absorb the tail.
 	QP_rule_t rp = make_rule();
 	rp.client_addr = const_cast<char *>("10.0.13_.%");
-	ok(qp_addr_predicate_init(&rp.client_addr_pred, rp.client_addr, QP_ADDR_FIELD_CLIENT), "'_.' with trailing % resolves");
+	ok(qp_addr_predicate_init(&rp.client_addr_pred, rp.client_addr, QP_ADDR_FIELD_CLIENT), "'_.' with trailing %% resolves");
 	ok(rule_matches_query(&rp, 0, "u", "d", "10.0.135.7",
 		nullptr,
 		"127.0.0.1",
 		nullptr, 6033, 0, nullptr, "SELECT 1", nullptr, 2),
-		"'10.0.13_.%' matches 10.0.135.7");
+		"'10.0.13_.%%' matches 10.0.135.7");
 	ok(!rule_matches_query(&rp, 0, "u", "d", "10.0.145.7",
 		nullptr,
 		"127.0.0.1",
 		nullptr, 6033, 0, nullptr, "SELECT 1", nullptr, 2),
-		"'10.0.13_.%' rejects 10.0.145.7");
+		"'10.0.13_.%%' rejects 10.0.145.7");
 }
 
 // Acceptance criterion 5: malformed values are rejected by the parser rather
@@ -1074,6 +1074,33 @@ static void test_null_rule() {
 		"null rule returns false");
 }
 
+/**
+ * @brief match_pattern is evaluated on the given byte length of the original
+ *   and of the rewritten query, so text after a NUL byte in a string literal
+ *   is matched.
+ */
+static void test_match_pattern_byte_length() {
+	const char query[] = "SELECT 'first\0second'";
+	const char rewritten[] = "SELECT 'first\0updated'";
+	QP_rule_t rule = make_rule();
+#ifdef PROXYSQL31
+	const int engines[] = {1, 2, 3};
+#else
+	const int engines[] = {1, 2};
+#endif
+	for (const int engine : engines) {
+		rule.match_pattern = const_cast<char*>("second'");
+		ok(rule_matches_query(&rule, 0, "u", "d", nullptr, nullptr, nullptr,
+			nullptr, 6033, 0, nullptr, query, nullptr, engine, sizeof(query) - 1),
+			"engine %d: match_pattern matches text after a NUL byte of the query", engine);
+		rule.match_pattern = const_cast<char*>("updated'");
+		ok(rule_matches_query(&rule, 0, "u", "d", nullptr, nullptr, nullptr,
+			nullptr, 6033, 0, nullptr, query, rewritten, engine,
+			sizeof(query) - 1, sizeof(rewritten) - 1),
+			"engine %d: match_pattern matches text after a NUL byte of the rewritten query", engine);
+	}
+}
+
 // ============================================================================
 // Main
 // ============================================================================
@@ -1082,15 +1109,15 @@ int main() {
 #ifdef PROXYSQL31
 	// Engine-3 tests run only on the Innovative/Plugin tiers.
 #	ifdef DEBUG
-	plan(248);
+	plan(254);
 #	else
-	plan(238);
+	plan(244);
 #	endif
 #else
 #	ifdef DEBUG
-	plan(240);
+	plan(244);
 #	else
-	plan(230);
+	plan(234);
 #	endif
 #endif
 
@@ -1141,6 +1168,7 @@ int main() {
 #endif
 	test_combined_criteria();
 	test_null_rule();
+	test_match_pattern_byte_length();
 
 	test_cleanup_minimal();
 	return exit_status();

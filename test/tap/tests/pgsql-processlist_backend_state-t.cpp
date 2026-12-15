@@ -23,9 +23,10 @@
  * Connections are matched by backend pid. A bare "SELECT pg_backend_pid()" is
  * answered by ProxySQL itself, so the pid is read through pg_stat_activity.
  *
- * Pool flush: the hostgroup's servers are deleted, loaded, and put back unchanged
- * (OFFLINE_HARD keeps the pool). Runtime state is restored at the end, never
- * saved to disk.
+ * Pool flush: pg_pool_drain() sets the hostgroup's servers OFFLINE_SOFT, waits
+ * for its connections to close and sets them back ONLINE. Only the runtime
+ * configuration is changed, and it is not put back: the harness reloads the
+ * configuration before every test.
  */
 #include <chrono>
 #include <cstdlib>
@@ -40,56 +41,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 using nlohmann::json;
 CommandLine cl;
 
 static const char* ACTIVE_MARKER = "bstate_6434_active";
-
-static PGConnPtr openConn(const char* host, int port, const char* user,
-                          const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable connect_timeout=10";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-
-static PGConnPtr createAdminConn() {
-	return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port,
-	                cl.admin_username, cl.admin_password, nullptr);
-}
-
-static PGConnPtr createClientConn() {
-	return openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username,
-	                cl.pgsql_password, cl.pgsql_username);
-}
-
-static bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* r = PQexec(admin, q.c_str());
-	const ExecStatusType st = PQresultStatus(r);
-	const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(r);
-	return good;
-}
-
-static std::string scalar(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string v;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		v = PQgetvalue(r, 0, 0);
-	PQclear(r);
-	return v;
-}
-
-static ExecStatusType execClient(PGconn* c, const char* q) {
-	PGresult* r = PQexec(c, q);
-	const ExecStatusType st = PQresultStatus(r);
-	PQclear(r);
-	return st;
-}
 
 template <typename Predicate>
 static bool waitUntil(Predicate predicate, int timeout_ms) {
@@ -101,92 +58,9 @@ static bool waitUntil(Predicate predicate, int timeout_ms) {
 	return false;
 }
 
-static bool setNativeMode(PGconn* admin, bool enabled) {
-	return execAdmin(admin, std::string("SET pgsql-use_native_backend_protocol='") +
-	                        (enabled ? "true" : "false") + "'") &&
-	       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
-
-static const char* SERVER_COLS =
-	"hostgroup_id,hostname,port,status,weight,compression,max_connections,"
-	"max_replication_lag,use_ssl,max_latency_ms,comment";
-
-static std::string sqlQuote(const std::string& v) {
-	std::string out = "'";
-	for (char c : v) { if (c == '\'') out += "''"; else out += c; }
-	return out + "'";
-}
-
-// The hostgroup's servers as the INSERTs that recreate them, every column included.
-static std::vector<std::string> snapshotServers(PGconn* admin, int hg) {
-	std::vector<std::string> inserts;
-	std::stringstream sel;
-	sel << "SELECT " << SERVER_COLS << " FROM pgsql_servers WHERE hostgroup_id=" << hg;
-	PGresult* res = PQexec(admin, sel.str().c_str());
-	if (PQresultStatus(res) == PGRES_TUPLES_OK) {
-		const int rows = PQntuples(res), cols = PQnfields(res);
-		for (int r = 0; r < rows; r++) {
-			std::stringstream ins;
-			ins << "INSERT INTO pgsql_servers (" << SERVER_COLS << ") VALUES (";
-			for (int c = 0; c < cols; c++) {
-				if (c) ins << ",";
-				if (PQgetisnull(res, r, c)) ins << "NULL";
-				else ins << sqlQuote(PQgetvalue(res, r, c));
-			}
-			ins << ")";
-			inserts.push_back(ins.str());
-		}
-	} else {
-		diag("snapshotServers: %s", PQerrorMessage(admin));
-	}
-	PQclear(res);
-	return inserts;
-}
-
-static bool restoreServers(PGconn* admin, int hg, const std::vector<std::string>& inserts) {
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-	for (const auto& q : inserts) {
-		if (!execAdmin(admin, q)) return false;
-	}
-	return execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-}
-
-static int poolCount(PGconn* admin, int hg, const char* col) {
-	const std::string v = scalar(admin, std::string("SELECT COALESCE(SUM(") + col +
-		"),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(hg));
-	return v.empty() ? -1 : atoi(v.c_str());
-}
-
-// Removing the servers closes their free connections; OFFLINE_HARD does not.
-// Connections still in use survive the removal: the server object is revived
-// when it is put back, and they return to the pool afterwards -- still built in
-// whatever mode a previous test left behind. So wait for the hostgroup to have
-// none in use first, and check the pool really is empty afterwards.
-static bool flushBackendPool(PGconn* admin, int hg, const std::vector<std::string>& inserts) {
-	if (inserts.empty()) return false;
-	diag("flushBackendPool: hostgroup %d before flush ConnUsed=%d ConnFree=%d", hg,
-	     poolCount(admin, hg, "ConnUsed"), poolCount(admin, hg, "ConnFree"));
-	for (int attempt = 0; attempt < 3; attempt++) {
-		// Those would survive the flush anyway, so do not remove the servers under the
-		// clients still using them.
-		if (!waitUntil([&]() { return poolCount(admin, hg, "ConnUsed") == 0; }, 10000)) {
-			diag("flushBackendPool: hostgroup %d still has connections in use", hg);
-			return false;
-		}
-		if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg))) return false;
-		if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-		if (!restoreServers(admin, hg, inserts)) return false;
-		usleep(200000);
-		const int used = poolCount(admin, hg, "ConnUsed"), free_ = poolCount(admin, hg, "ConnFree");
-		if (used == 0 && free_ == 0) return true;
-		diag("flushBackendPool: attempt %d left ConnUsed=%d ConnFree=%d", attempt, used, free_);
-	}
-	return false;
-}
-
 // The real backend pid: a bare SELECT pg_backend_pid() is answered by ProxySQL.
 static std::string backendPid(PGconn* c) {
-	return scalar(c, "SELECT pid FROM pg_stat_activity WHERE pid = pg_backend_pid()");
+	return pg_scalar(c, "SELECT pid FROM pg_stat_activity WHERE pid = pg_backend_pid()");
 }
 
 // backend_state of one backend pid, as seen through the four places it is exposed.
@@ -221,8 +95,8 @@ static std::string showLookup(PGconn* admin, const char* show, const std::string
 
 static States readStates(PGconn* admin, const std::string& pid) {
 	States s;
-	s.processlist = scalar(admin, "SELECT backend_state FROM stats_pgsql_processlist WHERE backend_pid=" + pid);
-	s.stat_activity = scalar(admin, "SELECT state FROM stats_pgsql_stat_activity WHERE backend_pid=" + pid);
+	s.processlist = pg_scalar(admin, "SELECT backend_state FROM stats_pgsql_processlist WHERE backend_pid=" + pid);
+	s.stat_activity = pg_scalar(admin, "SELECT state FROM stats_pgsql_stat_activity WHERE backend_pid=" + pid);
 	s.show_processlist = showLookup(admin, "SHOW PGSQL PROCESSLIST", pid);
 	s.show_activity = showLookup(admin, "SHOW PGSQL ACTIVITY", pid);
 	return s;
@@ -265,16 +139,17 @@ static json pooledInfo(PGconn* admin, const std::string& pid) {
 
 static const int TESTS_PER_PHASE = 16;
 
-static void runPhase(PGconn* admin, int hg, const std::vector<std::string>& servers, bool native) {
+static void runPhase(PGconn* admin, int hg, bool native) {
 	const char* phase = native ? "native" : "libpq";
-	const bool ready = setNativeMode(admin, native) && flushBackendPool(admin, hg, servers);
+	// A backend connection is built as libpq or native once and never converts.
+	const bool ready = pg_set_native_mode(admin, native) && pg_pool_drain(admin, hg) == 0;
 	ok(ready, "%s: backend mode selected and pool of hostgroup %d emptied", phase, hg);
 	if (!ready) { skip(TESTS_PER_PHASE - 1, "%s: could not prepare the phase", phase); return; }
 
 	// Client A: an open transaction pins the backend to the session.
-	auto A = createClientConn();
+	auto A = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
 	std::string a_pid;
-	if (PQstatus(A.get()) == CONNECTION_OK && execClient(A.get(), "BEGIN") == PGRES_COMMAND_OK) {
+	if (PQstatus(A.get()) == CONNECTION_OK && pg_exec_expect(A.get(), "BEGIN", PGRES_COMMAND_OK)) {
 		a_pid = backendPid(A.get());
 	}
 	ok(!a_pid.empty() && atoi(a_pid.c_str()) > 0, "%s: client A in a transaction on backend pid '%s'",
@@ -287,19 +162,19 @@ static void runPhase(PGconn* admin, int hg, const std::vector<std::string>& serv
 	checkStates(admin, phase, "A", a_pid, "idle in transaction");
 
 	// A failed statement leaves the transaction aborted on the same backend.
-	if (execClient(A.get(), "SELECT 1/0") != PGRES_FATAL_ERROR)
+	if (!pg_exec_expect(A.get(), "SELECT 1/0", PGRES_FATAL_ERROR))
 		diag("%s: SELECT 1/0 did not fail as expected", phase);
 	checkStates(admin, phase, "A", a_pid, "idle in transaction (aborted)");
 
 	// Client B: a query in flight on the backend.
-	auto B = createClientConn();
+	auto B = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
 	const std::string sleep_q = std::string("SELECT pg_sleep(5), '") + ACTIVE_MARKER + "'";
 	const bool sent = PQstatus(B.get()) == CONNECTION_OK && PQsendQuery(B.get(), sleep_q.c_str());
 	std::string b_pid;
 	if (sent) {
 		const std::string q = std::string("SELECT backend_pid FROM stats_pgsql_processlist WHERE backend_pid > 0 "
 		                                  "AND info LIKE '%") + ACTIVE_MARKER + "%'";
-		waitUntil([&]() { b_pid = scalar(admin, q); return !b_pid.empty(); }, 3000);
+		waitUntil([&]() { b_pid = pg_scalar(admin, q); return !b_pid.empty(); }, 3000);
 	}
 	if (b_pid.empty()) {
 		diag("%s: client B's in-flight query not found in the processlist (sent=%d)", phase, sent);
@@ -318,7 +193,7 @@ static void runPhase(PGconn* admin, int hg, const std::vector<std::string>& serv
 	ok(b_done, "%s: client B's pg_sleep completed", phase);
 
 	// A's connection back in the pool: it must be the mode under test.
-	execClient(A.get(), "ROLLBACK");
+	pg_exec_ok(A.get(), "ROLLBACK");
 	json info;
 	waitUntil([&]() { info = pooledInfo(admin, a_pid); return !info.is_null(); }, 3000);
 	const bool is_native = info.is_object() && info.contains("native_mode") && info["native_mode"] == true;
@@ -334,35 +209,24 @@ int main(int argc, char** argv) {
 
 	plan(2 * TESTS_PER_PHASE);
 
-	auto admin = createAdminConn();
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable").connect_timeout(10));
 	if (PQstatus(admin.get()) != CONNECTION_OK) {
 		BAIL_OUT("admin connection failed: %s", PQerrorMessage(admin.get()));
 		return exit_status();
 	}
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
-	const std::string hg_s = scalar(admin.get(),
-		std::string("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=") +
-		sqlQuote(cl.pgsql_username) + " LIMIT 1");
-	const std::string orig_native = scalar(admin.get(),
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
-	if (hg_s.empty() || orig_native.empty()) {
-		BAIL_OUT("cannot read default hostgroup ('%s') or pgsql-use_native_backend_protocol ('%s')",
-		         hg_s.c_str(), orig_native.c_str());
+	const std::string hg_s = pg_scalar(admin.get(), std::string("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=") +
+		sql_literal(cl.pgsql_username) + " LIMIT 1");
+	if (hg_s.empty()) {
+		BAIL_OUT("cannot read default hostgroup ('%s')", hg_s.c_str());
 		return exit_status();
 	}
 	const int hg = atoi(hg_s.c_str());
-	const std::vector<std::string> servers = snapshotServers(admin.get(), hg);
-	diag("hostgroup %d, %zu server(s), pgsql-use_native_backend_protocol originally '%s'",
-	     hg, servers.size(), orig_native.c_str());
+	diag("hostgroup %d", hg);
 
-	runPhase(admin.get(), hg, servers, false);
-	runPhase(admin.get(), hg, servers, true);
-
-	// Restore the original mode with a pool built under it.
-	execAdmin(admin.get(), "SET pgsql-use_native_backend_protocol='" + orig_native + "'");
-	execAdmin(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
-	if (!servers.empty() && !flushBackendPool(admin.get(), hg, servers))
-		restoreServers(admin.get(), hg, servers);
+	runPhase(admin.get(), hg, false);
+	runPhase(admin.get(), hg, true);
 
 	return exit_status();
 }

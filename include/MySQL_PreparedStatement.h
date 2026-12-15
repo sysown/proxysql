@@ -56,6 +56,7 @@ class MySQL_STMT_Global_info {
 	int ref_count_client;
 	int ref_count_server;
 	uint64_t statement_id;
+	time_t metadata_warning_time = 0; // last "Updating metadata" message, see update_metadata()
 	uint16_t num_columns;
 	uint16_t num_params;
 	uint16_t warning_count;
@@ -68,11 +69,11 @@ class MySQL_STMT_Global_info {
 //		int delay;
 //	} properties;
 	bool is_select_NOT_for_update;
+	const bool prepare_has_result_columns; // Column metadata from COM_STMT_PREPARE, before any execute.
 #ifdef PROXYSQL31
 	// Conservative full-SQL guard for result caching, separate from routing.
 	bool has_cache_locking_tokens;
 #endif
-	MYSQL_BIND **params; // seems unused (?)
 	MySQL_STMT_Global_info(uint64_t id, char *u, char *s, char *q, unsigned int ql, char *fc, MYSQL_STMT *stmt, uint64_t _h);
 	void update_metadata(MYSQL_STMT *stmt);
 	~MySQL_STMT_Global_info();
@@ -136,6 +137,9 @@ class StmtLongDataHandler {
 	bool has_data(uint32_t stmt_id) const;
 #endif
 	bool add(uint32_t _stmt_id, uint16_t _param_id, void *_data, unsigned long _size);
+	// Reports allocation/overflow failure without altering an existing value.
+	// add() retains its historical created=false/appended=true result.
+	bool add_checked(uint32_t stmt_id, uint16_t param_id, const void *data, unsigned long size, bool *appended=nullptr);
 	void *get(uint32_t _stmt_id, uint16_t _param_id, unsigned long **_size, my_bool **_is_null);
 };
 

@@ -30,9 +30,9 @@ Embedded time-series storage in SQLite for ProxySQL runtime metrics and backend 
 
 ## Retention
 
-- Raw metrics retention: `tsdb-retention_days`
+- Raw metrics retention: `tsdb-retention_days` (default 7 days in v3.1; 2 days in v4)
 - Backend probe retention: `tsdb-retention_days`
-- Hourly rollup retention: 365 days
+- Hourly rollup retention: 365 days in v3.1; configurable in v4 with `tsdb-hourly_retention_days` (default 365; range 1..3650)
 
 ## Variable Semantics
 
@@ -50,3 +50,10 @@ Embedded time-series storage in SQLite for ProxySQL runtime metrics and backend 
     - `/api/tsdb/metrics`
     - `/api/tsdb/query`
     - `/api/tsdb/status`- Web Dashboard at `/tsdb`.
+
+## Cluster aggregation (v4 only)
+
+The elected leader can collect peer samples in `tsdb_metrics_cluster`, keyed by
+`(node, timestamp, metric_name, labels)`. Collection requires both TSDB and election to be enabled; both are disabled by default.
+The six v4 configuration variables, recovery behavior and `cluster_node` query
+selector are documented in [the reference manual](embedded_tsdb_reference.md#cluster-history-v4-only).

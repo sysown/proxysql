@@ -3,47 +3,24 @@
  * @brief Tests COPY TO functionality in ProxySQL
  */
 
+#include <sys/wait.h>
 #include <unistd.h>
 #include <string>
 #include <sstream>
 #include <chrono>
 #include <thread>
+#include <functional>
+#include <memory>
+#include <vector>
 #include "libpq-fe.h"
 #include "command_line.h"
 #include "noise_utils.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
+#include "pgsql_native_tier.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
     auto fnResultType = [](const char* query) -> int {
@@ -444,9 +421,453 @@ std::vector<std::pair<std::string, void (*)(PGconn*, PGconn*)>> tests = {
     { "Multi Statement With Copy Test", testMultistatementWithCopy }
 };
 
+/**
+ * Regression #6628: a session torn down in the middle of a COPY must not return its backend connection
+ * to the pool.
+ *
+ * A COPY switches the session to fast forward. ProxySQL then stops reading the protocol and only relays
+ * bytes, so the connection's own state still describes it as it was before the COPY: idle, healthy,
+ * reusable. When such a session was torn down mid-COPY, reset_connection() trusted that state and
+ * pooled the connection:
+ * - **backend killed:** a dead connection went into the pool. The next session's query failed on it
+ *   (hidden only by a query retry) until the idle ping found it, about 10 s later;
+ * - **client gone:** a connection whose backend was still running the COPY went into the pool. The
+ *   next session got its output, and the ping later failed with 08P01.
+ * A connection whose session is still in fast forward is now destroyed instead.
+ *
+ * Each case starts a COPY from a client process and, one second later, ends it from one side:
+ * - it kills the backend over a direct connection, or it kills the client process;
+ * - at that point PostgreSQL is still building the COPY's result. That is the window in which the
+ *   connection was pooled. (Once rows were flowing, the connection was already destroyed before the
+ *   fix, by a path this test does not cover.)
+ *
+ * It then checks:
+ * - the COPY's connection, found by its backend pid, never shows up among the free connections. A
+ *   torn-down session's connection first goes to its worker thread's cache, which these stats do not
+ *   show, and reaches the pool on a later pass, so the check watches for a few seconds;
+ * - a new session's query works with query retries off.
+ * The same two endings run for:
+ * - a COPY (SELECT ...) TO STDOUT, which goes through fast forward in both modes;
+ * - a COPY FROM STDIN that the client keeps streaming;
+ * - a COPY table TO STDOUT read slowly by the client, so that rows are still flowing. In native mode
+ *   this form takes the native drive, not fast forward.
+ * A last case sends the COPY with the extended protocol. ProxySQL refuses a COPY at Parse, so it
+ * never reaches fast forward; the case checks that the refusal holds and leaves the session usable.
+ *
+ * Scope:
+ * - It runs for libpq and for native mode (when the build has it).
+ * - It uses a role of its own, named after the run, so the backend lookups see only this test and no
+ *   connection pooled by an earlier run can be handed to it.
+ * - Only the runtime configuration is changed, and it is not put back: the harness reloads the
+ *   configuration before every test.
+ */
+namespace teardown {
+
+static const int   HG   = 0;
+// Named after this run, so a connection ProxySQL still pools from an earlier run is never handed to this one.
+static const std::string USER = "copy_teardown_" + std::to_string(getpid());
+static const char* PASS = "copy_teardown_pass";
+// generate_series() in FROM builds the whole set before the first row goes out, which takes a few
+// seconds for 50 million rows: one second in, the COPY is under way and no row has been sent.
+static const char* COPY_SQL = "COPY (SELECT g, repeat('x', 1000) FROM generate_series(1, 50000000) g) TO STDOUT";
+// The tables of the COPY FROM and COPY table TO cases, named after this run like the role.
+static const std::string SINK = "copy_teardown_sink_" + std::to_string(getpid());
+static const std::string SRC = "copy_teardown_src_" + std::to_string(getpid());
+// More than ProxySQL and the kernel buffer, so a slow reader leaves the backend in the middle of it.
+static const int SRC_ROWS = 100000;
+
+struct CopyKind {
+	const char* label;
+	std::string sql;
+	bool from;  // the client streams CopyData until it fails
+	bool slow;  // the client reads its first rows at one per millisecond
+};
+
+// Exit codes of the client process.
+static const int CHILD_COPY_ERROR = 3, CHILD_COPY_DONE = 4, CHILD_NO_COPY = 5;
+
+static bool waitFor(const std::function<bool()>& cond, int seconds) {
+	const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+	while (std::chrono::steady_clock::now() < end) {
+		if (cond()) return true;
+		usleep(100000);
+	}
+	return cond();
+}
+
+// Whether the connection to backend `pid` shows up among the free connections within `seconds`.
+static bool pooledWithin(PGconn* admin, const std::string& pid, int seconds) {
+	const std::string q = "SELECT count(*) FROM stats_pgsql_free_connections WHERE pgsql_info LIKE '%\"backend_pid\":" + pid + ",%'";
+	const bool seen = waitFor([&]() { return pg_scalar(admin, q) != "0"; }, seconds);
+	if (seen) diag("the connection to backend %s is in the pool as free", pid.c_str());
+	return seen;
+}
+
+// Backend protocol of this role's free connections, as ProxySQL records it.
+static std::string poolMode(PGconn* admin) {
+	const std::string info = pg_scalar(admin, std::string("SELECT group_concat(pgsql_info) FROM stats_pgsql_free_connections WHERE user='") + USER + "'");
+	const bool native = info.find("\"native_mode\":true") != std::string::npos;
+	const bool libpq = info.find("\"native_mode\":false") != std::string::npos;
+	return native && !libpq ? "native" : libpq && !native ? "libpq" : "(" + info + ")";
+}
+
+// A query from a new session. With query retries off, a session handed the pooled connection fails
+// instead of quietly retrying on another one.
+static bool newQueryWorks() {
+	auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, USER, PASS).dbname("postgres").sslmode("disable").connect_timeout(10).no_notices());
+	if (PQstatus(c.get()) != CONNECTION_OK) {
+		diag("new client connect failed: %s", PQerrorMessage(c.get()));
+		return false;
+	}
+	const std::string v = pg_scalar(c.get(), "SELECT 1");
+	if (v != "1") diag("new session's SELECT 1 failed: %s", PQerrorMessage(c.get()));
+	return v == "1";
+}
+
+// A client process that runs the COPY: it reads a COPY TO to the end, and streams a COPY FROM until that
+// fails. Its exit code says how the COPY ended.
+static pid_t startCopyClient(const std::string& conninfo, const CopyKind& k) {
+	const pid_t child = fork();
+	if (child != 0) return child;
+	PGconn* c = PQconnectdb(conninfo.c_str());
+	if (PQstatus(c) != CONNECTION_OK) {
+		fprintf(stderr, "# copy client: connect failed: %s\n", PQerrorMessage(c));
+		_exit(CHILD_NO_COPY);
+	}
+	PGresult* r = PQexec(c, k.sql.c_str());
+	if (k.from) {
+		if (PQresultStatus(r) != PGRES_COPY_IN) {
+			fprintf(stderr, "# copy client: COPY did not start (%s): %s\n", PQresStatus(PQresultStatus(r)), PQerrorMessage(c));
+			_exit(CHILD_COPY_ERROR);
+		}
+		const std::string row = "1\t" + std::string(1000, 'x') + "\n";
+		while (PQputCopyData(c, row.data(), (int)row.size()) == 1) {}
+		_exit(CHILD_COPY_ERROR);
+	}
+	if (PQresultStatus(r) != PGRES_COPY_OUT) {
+		fprintf(stderr, "# copy client: COPY did not start (%s): %s\n", PQresStatus(PQresultStatus(r)), PQerrorMessage(c));
+		_exit(CHILD_COPY_ERROR);
+	}
+	char* buf = nullptr;
+	int n;
+	// Slow for the first 2 s only: rows still flow when the case ends the COPY, and a client still
+	// reading what was buffered reaches the error soon after.
+	long read = 0;
+	while ((n = PQgetCopyData(c, &buf, 0)) > 0) {
+		PQfreemem(buf);
+		buf = nullptr;
+		if (k.slow && read++ < 2000) usleep(1000);
+	}
+	if (n == -1) {
+		r = PQgetResult(c);
+		if (r != nullptr && PQresultStatus(r) == PGRES_COMMAND_OK) _exit(CHILD_COPY_DONE);
+	}
+	_exit(CHILD_COPY_ERROR);
+}
+
+// The child's exit code, or -1 if it is still running after `seconds` (it is then killed).
+static int waitChild(pid_t child, int seconds) {
+	int status = 0;
+	const bool exited = waitFor([&]() { return waitpid(child, &status, WNOHANG) == child; }, seconds);
+	if (!exited) {
+		kill(child, SIGKILL);
+		waitpid(child, &status, 0);
+		return -1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// The backend running this role's COPY.
+static std::string copyBackendPid(PGconn* be) {
+	return pg_scalar(be, std::string("SELECT pid FROM pg_stat_activity WHERE usename='") + USER
+		+ "' AND query LIKE 'COPY%' AND state='active' ORDER BY backend_start DESC LIMIT 1");
+}
+
+// What the backend and ProxySQL show for this role, for a failure report.
+static void diagState(PGconn* admin, PGconn* be) {
+	diag("backend sees: %s", pg_scalar(be, std::string("SELECT string_agg(pid || ' ' || state || ' ' || coalesce(wait_event, '-') || ' '"
+		" || left(query, 40), '; ') FROM pg_stat_activity WHERE usename='") + USER + "'").c_str());
+	diag("ProxySQL sees: %s", pg_scalar(admin, std::string("SELECT group_concat(SessionID || ' ' || command || ' ' || backend_pid || ' '"
+		" || coalesce(backend_state, '-'), '; ') FROM stats_pgsql_processlist WHERE user='") + USER + "'").c_str());
+}
+
+// Starts the COPY and returns its backend pid once the COPY has run for a second ("" if it never shows up).
+// A COPY of an earlier case may still be finishing on the backend; it is waited out first, so the pid
+// found is this COPY's.
+// *early_rc is the client's exit code if it already ended while the COPY was awaited, else -2.
+static std::string startCopy(PGconn* admin, PGconn* be, const CopyKind& k, pid_t* child, int* early_rc) {
+	*early_rc = -2;
+	if (!waitFor([&]() { return copyBackendPid(be).empty(); }, 15)) diag("a COPY of an earlier case is still running on the backend");
+	*child = startCopyClient(pg_conninfo(pg_opts(cl.pgsql_host, cl.pgsql_port, USER, PASS).dbname("postgres").sslmode("disable").connect_timeout(10)), k);
+	std::string pid;
+	int status = 0;
+	if (*child > 0) waitFor([&]() {
+		pid = copyBackendPid(be);
+		if (pid.empty() && waitpid(*child, &status, WNOHANG) == *child) *early_rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+		return !pid.empty() || *early_rc != -2;
+	}, 15);
+	if (pid.empty()) {
+		diag("the COPY never showed up on the backend (client exit %d)", *early_rc);
+		diagState(admin, be);
+	}
+	sleep(1);
+	return pid;
+}
+
+// The test's role, tables and function on PostgreSQL.
+static void cleanupRole(PGconn* be) {
+	pg_scalar(be, std::string("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename='") + USER + "'");
+	pg_exec_ok(be, "DROP TABLE IF EXISTS " + SINK + ", " + SRC);
+	pg_exec_ok(be, "DROP FUNCTION IF EXISTS " + SINK + "_drop()");
+	pg_exec_ok(be, std::string("DROP ROLE IF EXISTS ") + USER);
+}
+
+// Roles of earlier runs that did not get to clean up, found by their name.
+static void cleanupLeftovers(PGconn* be) {
+	pg_scalar(be, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename LIKE 'copy\\_teardown\\_%'");
+	pg_exec_ok(be, "DO $$DECLARE r text; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE tablename LIKE 'copy\\_teardown\\_%' LOOP"
+		" EXECUTE format('DROP TABLE %I', r); END LOOP; END$$");
+	pg_exec_ok(be, "DO $$DECLARE r text; BEGIN FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'copy\\_teardown\\_%' LOOP"
+		" EXECUTE format('DROP ROLE %I', r); END LOOP; END$$");
+}
+
+// One COPY ended from one side: the backend is killed, or the client process is. 3 checks.
+static void teardownCase(PGconn* admin, PGconn* be, const std::string& mode, const CopyKind& k, bool kill_backend) {
+	const std::string what = mode + ", " + k.label + (kill_backend ? ", backend killed" : ", client gone");
+	pid_t child = -1;
+	int early_rc;
+	const std::string pid = startCopy(admin, be, k, &child, &early_rc);
+	if (kill_backend) {
+		const std::string terminated = pid.empty() ? "" : pg_scalar(be, "SELECT pg_terminate_backend(" + pid + ")");
+		const int rc = early_rc != -2 ? early_rc : child > 0 ? waitChild(child, 15) : -1;
+		if (rc != CHILD_COPY_ERROR) {
+			diag("pg_terminate_backend(%s) returned '%s'; the client exited with %d (-1: still running after 15 s)",
+				pid.c_str(), terminated.c_str(), rc);
+			diagState(admin, be);
+		}
+		ok(!pid.empty() && rc == CHILD_COPY_ERROR, "%s: the COPY ended with an error (backend pid %s, client exit %d)",
+			what.c_str(), pid.empty() ? "not found" : pid.c_str(), rc);
+		ok(!pid.empty() && !pooledWithin(admin, pid, 4), "%s: the dead connection was not pooled (watched for 4 s)", what.c_str());
+	} else {
+		// The backend keeps running the COPY.
+		const bool killed = child > 0 && early_rc == -2 && kill(child, SIGKILL) == 0;
+		if (child > 0 && early_rc == -2) waitpid(child, nullptr, 0);
+		ok(!pid.empty() && killed, "%s: the client process was killed during the COPY (backend pid %s)",
+			what.c_str(), pid.empty() ? "not found" : pid.c_str());
+		ok(!pid.empty() && !pooledWithin(admin, pid, 4),
+			"%s: the connection whose backend is still in the COPY was not pooled (watched for 4 s)", what.c_str());
+	}
+	ok(newQueryWorks(), "%s: a new session's query right after works, with query retries off", what.c_str());
+	if (!pid.empty()) pg_scalar(be, "SELECT pg_terminate_backend(" + pid + ")");  // it would run the whole COPY first
+}
+
+static void runMode(PGconn* admin, PGconn* be, const std::string& mode) {
+	diag("---- %s mode ----", mode.c_str());
+	const std::vector<CopyKind> kinds = {
+		{ "COPY (SELECT ...) TO", COPY_SQL, false, false },
+		{ "COPY FROM STDIN", "COPY " + SINK + " FROM STDIN", true, false },
+		{ "COPY table TO, read slowly", "COPY " + SRC + " TO STDOUT", false, true },
+	};
+	for (const CopyKind& k : kinds) {
+		teardownCase(admin, be, mode, k, true);
+		if (&k == &kinds[0]) {
+			// That query's connection is pooled once its client is gone; it shows the mode really under test.
+			std::string pm;
+			waitFor([&]() { pm = poolMode(admin); return pm == "native" || pm == "libpq"; }, 5);
+			ok(pm == mode, "%s: the pooled connections use the mode under test (%s)", mode.c_str(), pm.c_str());
+		}
+		teardownCase(admin, be, mode, k, false);
+	}
+
+	// The COPY (SELECT ...) TO sent with the extended protocol (Parse/Bind/Describe/Execute/Sync). ProxySQL
+	// refuses a COPY at Parse, so it never switches to fast forward and no session can be torn down
+	// in the middle of one. This checks that the refusal holds and leaves nothing behind.
+	{
+		auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, USER, PASS).dbname("postgres").sslmode("disable").connect_timeout(10).no_notices());
+		std::string sqlstate;
+		if (PQstatus(c.get()) == CONNECTION_OK) {
+			PGresult* r = PQexecParams(c.get(), COPY_SQL, 0, nullptr, nullptr, nullptr, nullptr, 0);
+			const char* st = PQresultErrorField(r, PG_DIAG_SQLSTATE);
+			sqlstate = st ? st : PQresStatus(PQresultStatus(r));
+			PQclear(r);
+		} else {
+			diag("client connect failed: %s", PQerrorMessage(c.get()));
+		}
+		ok(sqlstate == "0A000", "%s, extended query: ProxySQL refuses the COPY with 0A000 (got %s)", mode.c_str(), sqlstate.c_str());
+		ok(copyBackendPid(be).empty(), "%s, extended query: no backend runs the refused COPY", mode.c_str());
+		ok(pg_scalar(c.get(), "SELECT 1") == "1", "%s, extended query: the session still works after the refusal", mode.c_str());
+	}
+}
+
+
+// Checks per backend mode: 3 kinds x 2 endings x 3, the pool mode, 3 for the extended query. run() adds
+// one for the setup.
+static const int TESTS_PER_MODE = 3 * 2 * 3 + 1 + 3;
+
+static void run(PGconn* admin, bool native_supported) {
+	diag(">>>> Running a COPY torn down mid-stream <<<<");
+	PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(10).no_notices());
+	if (PQstatus(be.get()) != CONNECTION_OK) { BAIL_OUT("direct backend connect failed: %s", PQerrorMessage(be.get())); return; }
+
+	const std::vector<std::string> modes = native_supported ? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
+	const std::string servers = pg_scalar(admin, "SELECT count(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG));
+	if (servers.empty() || servers == "0") { BAIL_OUT("no pgsql_servers rows in hostgroup %d", HG); return; }
+
+	cleanupLeftovers(be.get());  // roles left by aborted runs
+	const bool role_ok = pg_exec_ok(be.get(), std::string("CREATE ROLE ") + USER + " LOGIN PASSWORD '" + PASS + "'")
+		&& pg_store_user(admin, USER, PASS, HG)
+		&& pg_set_admin_var(admin, "pgsql-query_retries_on_failure", "0")
+		&& pg_exec_ok(be.get(), "CREATE UNLOGGED TABLE " + SINK + " (a int, b text)")
+		// The sink keeps nothing.
+		&& pg_exec_ok(be.get(), "CREATE OR REPLACE FUNCTION " + SINK + "_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+		&& pg_exec_ok(be.get(), "CREATE TRIGGER " + SINK + "_drop BEFORE INSERT ON " + SINK + " FOR EACH ROW EXECUTE FUNCTION " + SINK + "_drop()")
+		&& pg_exec_ok(be.get(), "CREATE UNLOGGED TABLE " + SRC + " AS SELECT g, repeat('x', 1000) AS b FROM generate_series(1, "
+			+ std::to_string(SRC_ROWS) + ") g")
+		&& pg_exec_ok(be.get(), "GRANT INSERT ON " + SINK + " TO " + USER)
+		&& pg_exec_ok(be.get(), "GRANT SELECT ON " + SRC + " TO " + USER);
+	ok(role_ok, "test role %s, its tables created and query retries turned off", USER.c_str());
+
+	if (role_ok) {
+		for (const auto& mode : modes) {
+			if (native_supported) pg_set_native_mode(admin, mode == "native");
+			// Pooled connections keep their backend mode: the next ones are opened in the mode now set.
+			pg_pool_drain(admin, HG);
+			runMode(admin, be.get(), mode);
+		}
+	}
+
+	pg_pool_drain(admin, HG);  // nothing of this test's role stays pooled
+	cleanupRole(be.get());
+	diag(">>>> Done <<<<");
+}
+
+} // namespace teardown
+
+/**
+ * More of COPY TO STDOUT, for each backend protocol. Both forms run: a COPY table TO has no FROM, so it does
+ * not go through fast forward, while a COPY (SELECT ... FROM ...) TO does.
+ *  - the query digests count each COPY, and the rows a COPY table TO sends;
+ *  - 8 sessions, half of them over TLS and half of each form, COPY at the same time: each must get every
+ *    byte of its own result, and keep working;
+ *  - where the build has the fast forward traffic observer (FFTO), both forms with it on.
+ */
+namespace more_to {
+
+static const std::string SRC = "copy_more_to_src";
+static const int SRC_ROWS = 1000;
+static const int PAR_SESSIONS = 8;
+static const int PAR_ROWS = 50000;
+// Per backend protocol: 2 digest + 1 parallel, and 1 with FFTO where the build has it.
+static const int TESTS_PER_PROTOCOL = 3;
+
+// Runs a COPY TO STDOUT. Returns "<rows> <bytes>", or "ERR ..." on failure.
+static std::string copy_out(PGconn* c, const std::string& sql) {
+    PGresult* r = PQexec(c, sql.c_str());
+    const bool started = PQresultStatus(r) == PGRES_COPY_OUT;
+    PQclear(r);
+    if (!started) return std::string("ERR start: ") + PQerrorMessage(c);
+    long rows = 0, bytes = 0;
+    char* buf = nullptr;
+    int n;
+    while ((n = PQgetCopyData(c, &buf, 0)) > 0) {
+        rows++;
+        bytes += n;
+        PQfreemem(buf);
+        buf = nullptr;
+    }
+    std::string out = std::to_string(rows) + " " + std::to_string(bytes);
+    while ((r = PQgetResult(c)) != nullptr) {
+        if (PQresultStatus(r) != PGRES_COMMAND_OK) out = std::string("ERR ") + PQerrorMessage(c);
+        PQclear(r);
+    }
+    return n == -1 ? out : std::string("ERR ") + PQerrorMessage(c);
+}
+
+// "<rows> <bytes>" of a COPY of generate_series(1, n) with each number and its md5.
+static std::string series_size(int n) {
+    long bytes = 0;
+    for (int g = 1; g <= n; g++) bytes += std::to_string(g).size() + 1 + 32 + 1;
+    return std::to_string(n) + " " + std::to_string(bytes);
+}
+
+static std::string series_sql(int n) {
+    return "COPY (SELECT g, md5(g::text) FROM generate_series(1, " + std::to_string(n) + ") g) TO STDOUT";
+}
+
+static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) {
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND, "", false);
+    if (!c || !executeQueries(c.get(), { "DROP TABLE IF EXISTS " + SRC,
+            "CREATE TABLE " + SRC + " AS SELECT g, md5(g::text) AS h FROM generate_series(1, " + std::to_string(SRC_ROWS) + ") g" })) {
+        BAIL_OUT("could not create %s", SRC.c_str());
+        return;
+    }
+    const std::string table_sql = "COPY " + SRC + " TO STDOUT";
+    const std::string expect_table = series_size(SRC_ROWS);
+
+    executeQueries(admin, { "SELECT * FROM stats_pgsql_query_digest_reset" });
+    std::string got;
+    for (int i = 0; i < 2; i++) got += copy_out(c.get(), table_sql) + ";";
+    for (int i = 0; i < 3; i++) got += copy_out(c.get(), series_sql(100)) + ";";
+    std::string table_n, series_n, table_rows;
+    for (int i = 0; i < 30 && !(table_n == "2" && series_n == "3"); i++) {
+        table_n = pg_scalar(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY " + SRC + " TO STDOUT'");
+        table_rows = pg_scalar(admin, "SELECT COALESCE(SUM(sum_rows_sent),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY " + SRC + " TO STDOUT'");
+        series_n = pg_scalar(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY (SELECT g,md5(%'"
+            " OR digest_text LIKE 'COPY (SELECT g, md5(%'");
+        if (!(table_n == "2" && series_n == "3")) usleep(100000);
+    }
+    ok(table_n == "2" && series_n == "3", "%s: the query digests count each COPY TO STDOUT (table form %s of 2, query form"
+        " %s of 3; results %s)", protocol.c_str(), table_n.c_str(), series_n.c_str(), got.c_str());
+    // A COPY in fast forward is relayed without being read, so only the table form has its rows counted. With
+    // libpq each row used to be counted twice.
+    ok(table_rows == std::to_string(2 * SRC_ROWS), "%s: the digest of COPY table TO counts the rows sent (%s of %d)",
+        protocol.c_str(), table_rows.c_str(), 2 * SRC_ROWS);
+
+    std::vector<std::string> results(PAR_SESSIONS), after(PAR_SESSIONS);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < PAR_SESSIONS; t++) {
+        threads.emplace_back([&, t]() {
+            PGConnPtr p = pg_create_connection(cl, ConnType::BACKEND, "", t % 2 == 1);
+            if (!p) { results[t] = "no connection"; return; }
+            results[t] = copy_out(p.get(), t % 4 < 2 ? series_sql(PAR_ROWS) : table_sql);
+            after[t] = pg_scalar(p.get(), "SELECT 1");
+        });
+    }
+    for (auto& th : threads) th.join();
+    bool all = true;
+    std::string report;
+    for (int t = 0; t < PAR_SESSIONS; t++) {
+        const bool good = results[t] == (t % 4 < 2 ? series_size(PAR_ROWS) : expect_table) && after[t] == "1";
+        all = all && good;
+        if (!good) report += " session " + std::to_string(t) + ": '" + results[t] + "', then '" + after[t] + "';";
+    }
+    ok(all, "%s: %d sessions COPY TO STDOUT at once: each gets its whole result and keeps working%s",
+        protocol.c_str(), PAR_SESSIONS, report.c_str());
+
+    if (ffto) {
+        executeQueries(admin, { "SET pgsql-ffto_enabled='true'", "LOAD PGSQL VARIABLES TO RUNTIME" });
+        std::string ff;
+        bool good = true;
+        for (bool client_tls : { false, true }) {
+            PGConnPtr f = pg_create_connection(cl, ConnType::BACKEND, "", client_tls);
+            const std::string a = f ? copy_out(f.get(), table_sql) : "no connection";
+            const std::string b = f ? copy_out(f.get(), series_sql(PAR_ROWS)) : "no connection";
+            const std::string v = f ? pg_scalar(f.get(), "SELECT 1") : "";
+            good = good && a == expect_table && b == series_size(PAR_ROWS) && v == "1";
+            ff += std::string(client_tls ? " TLS: " : " plain: ") + a + " / " + b + " / " + v + ";";
+        }
+        executeQueries(admin, { "SET pgsql-ffto_enabled='false'", "LOAD PGSQL VARIABLES TO RUNTIME" });
+        ok(good, "%s, FFTO on: both COPY TO forms deliver every byte, over plain and TLS clients (%s)", protocol.c_str(), ff.c_str());
+    }
+
+    executeQueries(c.get(), { "DROP TABLE IF EXISTS " + SRC });
+}
+
+} // namespace more_to
+
 void execute_tests(bool with_ssl, bool diff_conn) {
 
-    PGConnPtr admin_conn_1 = createNewConnection(ConnType::ADMIN, with_ssl);
+    PGConnPtr admin_conn_1 = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
 
     if (!executeQueries(admin_conn_1.get(), {
        "DELETE FROM pgsql_query_rules",
@@ -455,8 +876,8 @@ void execute_tests(bool with_ssl, bool diff_conn) {
         return;
 
     if (diff_conn == false) {
-        PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-        PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+        PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+        PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
         if (!admin_conn || !backend_conn) {
             BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -475,8 +896,8 @@ void execute_tests(bool with_ssl, bool diff_conn) {
         for (const auto& test : tests) {
             diag(">>>> Running %s - Shared Connection: %s <<<<", test.first.c_str(), diff_conn ? "False" : "True");
 
-            PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-            PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+            PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+            PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
             if (!admin_conn || !backend_conn) {
                 BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -498,14 +919,36 @@ int main(int argc, char** argv) {
 	spawn_internal_noise(cl, internal_noise_prometheus_poller);
 	spawn_internal_noise(cl, internal_noise_rest_prometheus_poller, {{"enable_rest_api", "true"}});
 
+	PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN, "", false);
+	if (!admin) { BAIL_OUT("Error: failed to connect to admin in file %s, line %d\n", __FILE__, __LINE__); return exit_status(); }
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
+	const bool native_supported = pgsql_native_supported(admin.get());
+	const std::vector<std::string> protocols = native_supported
+		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
+	const int teardown_tests = 1 + (int)protocols.size() * teardown::TESTS_PER_MODE;
+	const bool ffto_supported = pg_scalar(admin.get(),
+		"SELECT count(*) FROM global_variables WHERE variable_name='pgsql-ffto_enabled'") == "1";
+	const int per_protocol = 42 * 2 + more_to::TESTS_PER_PROTOCOL + (ffto_supported ? 1 : 0);
+
 	if (cl.use_noise) {
-		plan(42 * 2 + 3);
+		plan((int)protocols.size() * per_protocol + 3 + teardown_tests);
 	} else {
-		plan(42 * 2);
+		plan((int)protocols.size() * per_protocol + teardown_tests);
 	}
 
-    execute_tests(true, false);
-    execute_tests(false, false);
+	for (const std::string& protocol : protocols) {
+		diag("==== backend protocol: %s ====", protocol.c_str());
+		// Draining the pool drops the pooled connections, so the next ones use the protocol set here.
+		if (native_supported && !(pg_set_native_mode(admin.get(), protocol == "native")
+				&& pg_pool_drain(admin.get(), teardown::HG) == 0))
+			BAIL_OUT("could not switch the backend protocol to %s", protocol.c_str());
+		execute_tests(true, false);
+		execute_tests(false, false);
+		more_to::run_protocol(admin.get(), protocol, ffto_supported);
+	}
+
+    // Runs last: it changes query retries and the backend protocol, and drains the pool.
+    teardown::run(admin.get(), native_supported);
 
     return exit_status();
 }

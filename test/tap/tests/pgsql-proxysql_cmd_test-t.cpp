@@ -12,41 +12,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_root_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_root_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeAdminCommand(PGConnPtr& conn, const std::string& command) {
     PGresult* res = PQexec(conn.get(), command.c_str());
@@ -64,7 +32,7 @@ bool executeAdminCommand(PGConnPtr& conn, const std::string& command) {
 }
 
 bool canConnectToBackend() {
-    auto conn = createNewConnection(BACKEND);
+    auto conn = pg_create_connection(cl, BACKEND_ROOT);
     if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
         return false;
     }
@@ -85,7 +53,7 @@ void waitForProxySQLState(int seconds) {
 void testPauseResumeSequence() {
     diag("Testing PROXYSQL PAUSE/RESUME sequence");
 
-    auto admin_conn = createNewConnection(ADMIN);
+    auto admin_conn = pg_create_connection(cl, ADMIN);
     if (!admin_conn) {
         ok(false, "Connect to ProxySQL admin");
         return;
@@ -123,7 +91,7 @@ void testPauseResumeSequence() {
 void testStopStartSequence() {
     diag("Testing PROXYSQL STOP/START sequence");
 
-    auto admin_conn = createNewConnection(ADMIN);
+    auto admin_conn = pg_create_connection(cl, ADMIN);
     if (!admin_conn) {
         ok(false, "Connect to ProxySQL admin");
         return;
@@ -142,7 +110,7 @@ void testStopStartSequence() {
     if (PQstatus(admin_conn.get()) != CONNECTION_OK) {
         diag("Admin connection closed as expected during PROXYSQL STOP");
         // Reconnect for the rest of the test
-        admin_conn = createNewConnection(ADMIN);
+        admin_conn = pg_create_connection(cl, ADMIN);
         if (!admin_conn) {
             ok(false, "Reconnect after PROXYSQL STOP failed");
             return;

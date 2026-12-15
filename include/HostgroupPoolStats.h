@@ -15,6 +15,9 @@ struct HostgroupPoolStatsSnapshot {
 
 class HostgroupPoolStats {
 public:
+	// Fairness only compares counter deltas. No other state is published here.
+	uint64_t acquisitions() const { return acquisitions_total_.load(std::memory_order_relaxed); }
+
 	void record_acquisition() {
 		acquisitions_total_.fetch_add(1);
 	}
@@ -124,6 +127,7 @@ public:
 		stats_ = stats;
 		hostgroup_id_ = hostgroup_id;
 		started_us_ = now_us;
+		started_acquisitions_ = stats->acquisitions();
 		stats_->begin_wait();
 	}
 
@@ -150,6 +154,9 @@ public:
 		started_us_ = 0;
 	}
 
+	uint64_t started_us() const { return started_us_; }
+	uint64_t started_acquisitions() const { return started_acquisitions_; }
+
 	bool active() const {
 		return stats_ != nullptr;
 	}
@@ -158,6 +165,7 @@ private:
 	HostgroupPoolStats* stats_ {nullptr};
 	unsigned int hostgroup_id_ {0};
 	uint64_t started_us_ {0};
+	uint64_t started_acquisitions_ {0};
 };
 
 #endif // PROXYSQL31

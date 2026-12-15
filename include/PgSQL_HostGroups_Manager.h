@@ -188,6 +188,9 @@ class PgSQL_SrvC {	// MySQL Server Container
 	enum MySerStatus status;
 	unsigned int compression;
 	int64_t max_connections;
+#ifdef PROXYSQL31
+	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
+#endif
 	unsigned int aws_aurora_current_lag_us;
 	unsigned int max_replication_lag;
 	unsigned int max_connections_used; // The maximum number of connections that has been opened
@@ -232,7 +235,7 @@ class PgSQL_SrvC {	// MySQL Server Container
 		char* _comment
 	);
 	~PgSQL_SrvC();
-	void connect_error(int, bool get_mutex=true);
+	void connect_error(PGSQL_ERROR_CODES err_code, const char* err_msg = nullptr, bool get_mutex=true);
 	void shun_and_killall();
 	/**
 	 * @brief Update the maximum number of used connections
@@ -257,7 +260,7 @@ class PgSQL_SrvList: public BaseSrvList<PgSQL_HGC> {
 class PgSQL_HGC: public BaseHGC<PgSQL_HGC> {
 	public:
 	PgSQL_HGC(int _hid) : BaseHGC<PgSQL_HGC>(_hid) {}
-	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess);
+	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess, bool respect_priority = false);
 };
 
 struct PgSQL_p_hg_counter {
@@ -703,6 +706,10 @@ class PgSQL_HostGroups_Manager : public Base_HostGroups_Manager<PgSQL_HGC> {
 	 * @param errno The error code itself.
 	 */
 	void p_update_pgsql_error_counter(p_pgsql_error_type err_type, unsigned int hid, char* address, uint16_t port, unsigned int code);
+	/**
+	 * @brief As above, labelled with a backend error's SQLSTATE. An empty one (no error) is labelled XXXXX.
+	 */
+	void p_update_pgsql_error_counter(p_pgsql_error_type err_type, unsigned int hid, char* address, uint16_t port, const std::string& sqlstate);
 
 	wqueue<PgSQL_Connection *> queue;
 
@@ -719,11 +726,19 @@ class PgSQL_HostGroups_Manager : public Base_HostGroups_Manager<PgSQL_HGC> {
 	 */
 	std::string gen_global_pgsql_servers_v2_checksum(uint64_t servers_v2_hash);
 	void refresh_pgsql_servers_v2_checksum();
+	/**
+	 * @param retained_hostgroups With PROXYSQL40, hostgroups whose live rows (OFFLINE_HARD excluded)
+	 *  replace the staged rows, so their servers survive the commit unchanged. Used by server
+	 *  reloads for the hostgroups of managed discovery claims.
+	 * @param reload_source Names the staged rows in the reload warnings: "configured" or "peer".
+	 */
 	bool commit(
 		const peer_runtime_pgsql_servers_t& peer_runtime_pgsql_servers = {},
 		const peer_pgsql_servers_v2_t& peer_pgsql_servers_v2 = {},
 		bool only_commit_runtime_pgsql_servers = true,
-		bool update_version = false
+		bool update_version = false,
+		const std::vector<uint32_t>& retained_hostgroups = {},
+		const char* reload_source = "configured"
 	);
 	/**
 	 * @brief Extracted from 'commit'. Performs the following actions:
@@ -890,6 +905,19 @@ class PgSQL_HostGroups_Manager : public Base_HostGroups_Manager<PgSQL_HGC> {
 	unsigned int copy_hostgroup_strings(HostgroupStringsMap& out);
 	void wait_servers_table_version(unsigned, unsigned);
 	bool shun_and_killall(char *hostname, int port);
+#ifdef PROXYSQL31
+	/**
+	 * @brief Brings a server the monitor shunned back ONLINE after a successful ping.
+	 * @details Only rows SHUNNED automatically are changed, in every hostgroup, and
+	 *   only when can_unshun_server() allows it: the same recovery time and connection
+	 *   drain rules a query applies in get_random_MySrvC(). Unlike a query's unshun with
+	 *   pgsql-unshun_algorithm=0, every hostgroup's row of the server comes back: the ping
+	 *   checks the server, not one hostgroup. Rows shunned for replication lag (a
+	 *   different status) or set OFFLINE by an admin are never changed.
+	 * @return true if at least one row was brought back ONLINE.
+	 */
+	bool unshun_on_monitor_success(char *hostname, int port);
+#endif
 	void set_server_current_latency_us(char *hostname, int port, unsigned int _current_latency_us);
 	unsigned long long Get_Memory_Stats();
 
@@ -909,7 +937,9 @@ private:
 	bool commit_locked(
 		const peer_runtime_pgsql_servers_t& peer_runtime_pgsql_servers,
 		const peer_pgsql_servers_v2_t& peer_pgsql_servers_v2,
-		bool only_commit_runtime_pgsql_servers, bool update_version);
+		bool only_commit_runtime_pgsql_servers, bool update_version,
+		const std::vector<uint32_t>& retained_hostgroups = {},
+		const char* reload_source = "configured");
 	void finish_commit(unsigned long long started_at);
 	/**
 	 * @brief Rebuilds 'hostgroup_server_mapping' when its inputs changed.

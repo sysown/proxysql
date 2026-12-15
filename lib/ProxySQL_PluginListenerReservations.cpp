@@ -1,4 +1,4 @@
-// Generic core listener reservation service for plugin ABI 17.
+// Generic core listener reservation service for plugin ABI 18.
 //
 // This translation unit intentionally depends only on the header-only core
 // listener validator and the C library.  It must remain safe to call from

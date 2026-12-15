@@ -5,6 +5,14 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../../.." && pwd)"
 
+# Several checks create fixture repositories with plain `git` commands. If the
+# caller exported repository-local variables (GIT_DIR, GIT_WORK_TREE,
+# GIT_INDEX_FILE, ...), as git does for hooks, those commands would operate on
+# the caller's repository instead of the fixture. Clear them before any check.
+while IFS= read -r variable_name; do
+	unset "${variable_name}"
+done < <(git rev-parse --local-env-vars)
+
 if ! command -v envsubst >/dev/null 2>&1; then
 	echo "CI lint prerequisite missing: envsubst (install gettext-base on Debian/Ubuntu or gettext on macOS)." >&2
 	exit 1
@@ -53,6 +61,10 @@ run_check "Test interface TAP disk-safety validator" \
 	test/infra/control/test-interface-tap-disk-safety.bash
 run_check "Check pre-push lint hook contract" \
 	test/infra/control/test-pre-push-lint-hook.bash
+run_check "Check build version selection" \
+	bash test/infra/control/test-build-version.bash
+run_check "Check package tiers by release branch" \
+	python3 test/infra/control/test_ci_package_tiers.py
 run_check "Check package CI verification hook" \
 	test/infra/control/test-package-ci-verification.bash
 run_check "Check package release upload pagination" \
@@ -65,10 +77,10 @@ run_check "Check RE2 platform and unit linker flags" \
 	test/infra/control/test-re2-platform-link.bash
 run_check "Check RE2 system-library link mode" \
 	test/infra/control/test-re2-system-link.bash
-run_check "Check ClickHouse feature propagation and platform linker flags" \
-	python3 test/infra/control/test_clickhouse_build.py
 run_check "Check configured DuckDB static archives" \
 	python3 test/infra/control/test_duckdb_archives.py
+run_check "Check DuckDB portable CPU profile" \
+	python3 test/infra/control/test_duckdb_build_profile.py
 run_check "Check Router vendored OpenSSL headers" \
 	python3 test/infra/control/test_router_openssl_build.py
 run_check "Check MariaDB TLS option patch portability" \
@@ -106,6 +118,8 @@ run_check "Check superseded PR cancellation trigger" \
 
 run_check "Test CI skip-label gates" \
     python3 -m unittest discover -s test/infra/control -p test_ci_skip_label.py
+run_check "Test unit suite dispatch" \
+    python3 test/infra/control/test_unit_bundles.py
 run_check "Test unit binary timeout and sanitizer failures" \
     python3 -m unittest discover -s test/infra/control -p test_unit_runner_timeout.py
 

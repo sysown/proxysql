@@ -11,7 +11,7 @@
  * holds that peak for the rest of its life.
  *
  * The end-to-end guard for that lives in
- * test/tap/tests/pgsql-native_framer_retention-t.cpp, but it can only see the
+ * test/tap/tests/pgsql-native_extq-t.cpp (framer retention), but it can only see the
  * defect while the backend is outrunning the drain -- on a fast machine or with a
  * slow client the loop exits on a short read anyway and a broken build looks
  * clean. This file removes the timing entirely: the socket is filled before the
@@ -172,7 +172,7 @@ int main(int, char**) {
 	// connection error instead.
 	//
 	// Over TCP the alignment cannot be arranged, which is why the end-to-end case in
-	// pgsql-native_hostile_backend-t says of itself that it cannot prove this one:
+	// pgsql-native_mock_backend-t (hostile backend) says of itself that it cannot prove this one:
 	// the proxy wakes on the first readable segment, about 1448 bytes over a Docker
 	// bridge, so the final read is short and the loop never asks again. Over a
 	// socketpair it is exact.

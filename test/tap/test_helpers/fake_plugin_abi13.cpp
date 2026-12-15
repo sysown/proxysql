@@ -184,11 +184,12 @@ static_assert(offsetof(ProxySQL_PluginDescriptorAbi16, managed_configuration_ser
 	sizeof(ProxySQL_PluginDescriptor),
 	"frozen ABI-16 managed accessor must follow the complete ABI-13 descriptor prefix");
 
-// Independently frozen ABI-17 service table: the complete ABI-13 prefix plus
-// the ABI-14 discovery tail, six ABI-15 managed-runtime callbacks, and the
-// ABI-17 listener validator.  ABI-18 appends its raw-backend getter after the
-// validator, so an old ABI-17 plugin must keep loading and calling this tail.
-struct ProxySQL_PluginServicesAbi17 {
+// Independently frozen ABI-18 service table: the complete ABI-13 prefix plus
+// the ABI-14 discovery tail, six ABI-15 managed-runtime callbacks, the ABI-17
+// embedded execution getter, and the ABI-18 listener validator.  ABI-19
+// appends its raw-backend getter after the validator, so an old ABI-18 plugin
+// must keep loading and calling this tail.
+struct ProxySQL_PluginServicesAbi18 {
 	ProxySQL_PluginServices abi13;
 	opaque_tail_cb register_server_module;
 	opaque_tail_cb install_server_discovery_controller;
@@ -200,14 +201,15 @@ struct ProxySQL_PluginServicesAbi17 {
 	opaque_tail_cb prepare_managed_runtime_locked;
 	opaque_tail_cb activate_managed_runtime_locked;
 	opaque_tail_cb destroy_managed_prepared_runtime;
+	opaque_tail_cb get_embedded_execution_service;
 	bool (*validate_listener_interfaces)(const char*, const char*, std::string&);
 };
 
 using validate_listener_interfaces_cb =
 	bool (*)(const char*, const char*, std::string&);
-static_assert(sizeof(ProxySQL_PluginServicesAbi17::validate_listener_interfaces) ==
+static_assert(sizeof(ProxySQL_PluginServicesAbi18::validate_listener_interfaces) ==
 	sizeof(validate_listener_interfaces_cb),
-	"frozen ABI-17 listener validation slot must stay one function pointer");
+	"frozen ABI-18 listener validation slot must stay one function pointer");
 
 // The loader requires the DEBUG tag to match the core exactly.
 #ifdef DEBUG
@@ -229,17 +231,17 @@ bool start() { return true; }
 bool stop() { return true; }
 const char *status_json() { return "{\"name\":\"fake_plugin_abi13\"}"; }
 
-bool abi17_tail_called = false;
+bool abi18_tail_called = false;
 
-bool init17(ProxySQL_PluginServices *services) {
-	auto *frozen17 = reinterpret_cast<ProxySQL_PluginServicesAbi17 *>(services);
-	if (frozen17 == nullptr || frozen17->validate_listener_interfaces == nullptr) return false;
+bool init18(ProxySQL_PluginServices *services) {
+	auto *frozen18 = reinterpret_cast<ProxySQL_PluginServicesAbi18 *>(services);
+	if (frozen18 == nullptr || frozen18->validate_listener_interfaces == nullptr) return false;
 	std::string error = "stale";
 	// Empty interface list is always a valid zero-listener request; a live
-	// ABI-18 core still serves this old ABI-17 tail without reading past it.
-	abi17_tail_called = frozen17->validate_listener_interfaces(
-		"fake_plugin_abi17", "", error) && error.empty();
-	return abi17_tail_called;
+	// ABI-19 core still serves this old ABI-18 tail without reading past it.
+	abi18_tail_called = frozen18->validate_listener_interfaces(
+		"fake_plugin_abi18", "", error) && error.empty();
+	return abi18_tail_called;
 }
 
 const ProxySQL_PluginDescriptor descriptor {
@@ -247,21 +249,21 @@ const ProxySQL_PluginDescriptor descriptor {
 	nullptr, nullptr, nullptr
 };
 
-// ABI-17 descriptor is full sized: the loader reads the ABI-15 managed
+// ABI-18 descriptor is full sized: the loader reads the ABI-15 managed
 // configuration accessor by offset after checking layout >= 15.  Relabelling a
 // truncated frozen ABI-13 descriptor would make that read run past the object.
-const ProxySQL_PluginDescriptorAbi16 compatible_abi17_descriptor {
-	"fake_plugin_abi17", 17u | frozen_debug_bit, &init17, &start, &stop, &status_json, nullptr,
+const ProxySQL_PluginDescriptorAbi16 compatible_abi18_descriptor {
+	"fake_plugin_abi18", 18u | frozen_debug_bit, &init18, &start, &stop, &status_json, nullptr,
 	nullptr, nullptr, nullptr, nullptr
 };
 
 const ProxySQL_PluginDescriptor unsupported_descriptor {
-	"fake_plugin_abi19", 19u | frozen_debug_bit, &init, &start, &stop, &status_json, nullptr,
+	"fake_plugin_abi20", 20u | frozen_debug_bit, &init, &start, &stop, &status_json, nullptr,
 	nullptr, nullptr, nullptr
 };
 
-// ABI 16 remains a compatible prefix even though ABI 17 appends a service
-// tail.  It is a complete, correctly sized ABI-16 descriptor with a null
+// ABI 16 remains a compatible prefix even though ABI 17 and later append
+// service tails.  It is a complete, correctly sized ABI-16 descriptor with a null
 // managed-configuration accessor: provider lookup must treat it as "no
 // provider" without reading past the object.
 const ProxySQL_PluginDescriptorAbi16 compatible_abi16_descriptor {
@@ -293,11 +295,11 @@ extern "C" const frozen_abi13::ProxySQL_PluginDescriptor *proxysql_plugin_descri
 		return reinterpret_cast<const frozen_abi13::ProxySQL_PluginDescriptor *>(
 			&frozen_abi13::compatible_abi16_descriptor);
 	}
-	if (std::getenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI17") != nullptr) {
+	if (std::getenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI18") != nullptr) {
 		return reinterpret_cast<const frozen_abi13::ProxySQL_PluginDescriptor *>(
-			&frozen_abi13::compatible_abi17_descriptor);
+			&frozen_abi13::compatible_abi18_descriptor);
 	}
-	if (std::getenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI19") != nullptr) {
+	if (std::getenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI20") != nullptr) {
 		return &frozen_abi13::unsupported_descriptor;
 	}
 	const char *legacy = std::getenv("PROXYSQL_FAKE_PLUGIN_LEGACY_AWS_ABI");
@@ -320,6 +322,6 @@ extern "C" bool proxysql_fake_plugin_abi13_tail_called() {
 	return frozen_abi13::abi13_tail_called;
 }
 
-extern "C" bool proxysql_fake_plugin_abi17_tail_called() {
-	return frozen_abi13::abi17_tail_called;
+extern "C" bool proxysql_fake_plugin_abi18_tail_called() {
+	return frozen_abi13::abi18_tail_called;
 }

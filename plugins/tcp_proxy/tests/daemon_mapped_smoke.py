@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Real-daemon mapped TCP hostgroup smoke tests.
 
-Tests are written against the approved four-table mapping SQL and ABI-18
+Tests are written against the approved four-table mapping SQL and ABI-19
 behaviour:
 
   * tcp_hostgroups carries the mandatory mapping columns directly:

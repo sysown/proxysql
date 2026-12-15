@@ -149,9 +149,9 @@ typedef struct _main_args {
 	volatile int *shutdown;
 } main_args;
 
-typedef struct _ifaces_desc_t {
+typedef struct _sqlite3_ifaces_desc_t {
 		char **mysql_ifaces;
-} ifaces_desc_t;
+} sqlite3_ifaces_desc_t;
 
 #define MAX_IFACES	128
 #define MAX_SQLITE3SERVER_LISTENERS 128
@@ -213,7 +213,7 @@ class sqlite3server_main_loop_listeners {
 		pthread_rwlock_unlock(&rwlock);
 	}
 	ifaces_desc *ifaces_mysql;
-	ifaces_desc_t descriptor_new;
+	sqlite3_ifaces_desc_t descriptor_new;
 	sqlite3server_main_loop_listeners() {
 		pthread_rwlock_init(&rwlock, NULL);
 		ifaces_mysql=new ifaces_desc();
@@ -1012,8 +1012,9 @@ __run_query:
 						};
 						const auto hg_info_it = std::find_if(hgs_info.begin(), hgs_info.end(), match_writer);
 						string select_query {
-							"SELECT SERVER_ID,SESSION_ID,LAST_UPDATE_TIMESTAMP,REPLICA_LAG_IN_MILLISECONDS,CPU"
-								" FROM REPLICA_HOST_STATUS "
+							"SELECT SERVER_ID,SESSION_ID,LAST_UPDATE_TIMESTAMP,REPLICA_LAG_IN_MILLISECONDS,CPU,"
+								"CAST(ROUND((julianday('now','localtime') - julianday(LAST_UPDATE_TIMESTAMP))"
+								" * 86400000000) AS INTEGER) FROM REPLICA_HOST_STATUS "
 						};
 
 						if (hg_info_it == hgs_info.end()) {

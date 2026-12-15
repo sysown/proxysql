@@ -32,6 +32,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 // Execute a SQL query and return result
 PGresult* execute_query(PGconn* conn, const char* query) {
@@ -55,19 +56,6 @@ std::string get_column_value(PGresult* res, int row, int col) {
 		return "";
 	}
 	return std::string(PQgetvalue(res, row, col));
-}
-
-// Build connection string
-PGconn* connect_to_admin(const CommandLine& cl) {
-	std::stringstream conninfo;
-	conninfo << "host=" << cl.pgsql_admin_host;
-	conninfo << " port=" << cl.pgsql_admin_port;
-	conninfo << " user=" << cl.admin_username;
-	conninfo << " password=" << cl.admin_password;
-	conninfo << " dbname=postgres";
-	conninfo << " connect_timeout=10";
-
-	return PQconnectdb(conninfo.str().c_str());
 }
 
 // ==================== DATA VALIDATION HELPERS ====================
@@ -511,11 +499,10 @@ int main(int argc, char** argv) {
 	plan(18);
 
 	// Connect to admin interface
-	PGconn* conn = connect_to_admin(cl);
+	PGConnPtr conn = pg_connect(pg_admin_opts(cl).dbname("postgres").connect_timeout(10));
 
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection to admin interface failed: %s", PQerrorMessage(conn));
-		PQfinish(conn);
+	if (PQstatus(conn.get()) != CONNECTION_OK) {
+		diag("Connection to admin interface failed: %s", PQerrorMessage(conn.get()));
 		return -1;
 	}
 
@@ -526,26 +513,23 @@ int main(int argc, char** argv) {
 	diag("================================================================");
 
 	// Run all 8 query tests with data validation
-	test_query_1_pg_class_lookup(conn);
-	test_query_2_pg_class_attributes(conn);
-	test_query_3_pg_attribute_with_validation(conn);
-	test_query_4_pg_policy_empty(conn);
-	test_query_5_pg_statistic_ext_empty(conn);
-	test_query_6_pg_publication_empty(conn);
-	test_query_7_pg_inherits_parent_empty(conn);
-	test_query_8_pg_inherits_child_empty(conn);
+	test_query_1_pg_class_lookup(conn.get());
+	test_query_2_pg_class_attributes(conn.get());
+	test_query_3_pg_attribute_with_validation(conn.get());
+	test_query_4_pg_policy_empty(conn.get());
+	test_query_5_pg_statistic_ext_empty(conn.get());
+	test_query_6_pg_publication_empty(conn.get());
+	test_query_7_pg_inherits_parent_empty(conn.get());
+	test_query_8_pg_inherits_child_empty(conn.get());
 
 	// Cross-table validation
-	test_column_consistency_across_tables(conn);
+	test_column_consistency_across_tables(conn.get());
 
 	// Describe mode reset functionality test
-	test_describe_mode_reset(conn);
+	test_describe_mode_reset(conn.get());
 
 	// Error handling tests
-	test_describe_error_handling(conn);
-
-	// Cleanup
-	PQfinish(conn);
+	test_describe_error_handling(conn.get());
 
 	return exit_status();
 }

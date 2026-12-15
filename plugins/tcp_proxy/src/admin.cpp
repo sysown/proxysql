@@ -1133,7 +1133,7 @@ ProxySQL_PluginCommandResult load_to_runtime(
 		}
 		if (!provider || !provider->available()) {
 			error = "tcp_hostgroups require the core raw backend service "
-				"(ABI 18), which is unavailable";
+				"(ABI 19), which is unavailable";
 			set_last_error(ctx, error);
 			handoff.reacquire_noexcept();
 			return command_failure(error);

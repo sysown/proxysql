@@ -156,6 +156,7 @@ class MySrvConnList;
 class MySrvC;
 class MySrvList;
 class MyHGC;
+class AWS_Aurora_replica_host_status_entry;
 
 struct peer_runtime_mysql_servers_t;
 struct peer_mysql_servers_v2_t;
@@ -214,7 +215,48 @@ class MySrvC {	// MySQL Server Container
 	int64_t weight;
 	unsigned int compression;
 	int64_t max_connections;
-	unsigned int aws_aurora_current_lag_us;
+#ifdef PROXYSQL31
+	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
+#endif
+private:
+	// Worker-local pools need a coherent lag and deadline without the manager lock.
+	// The estimate is at most 1,200,000 ms (600,000 ms measured plus 600,000 ms
+	// configured). The remaining bits hold a monotonic millisecond deadline.
+	static constexpr unsigned int aurora_lag_bits = 21;
+	static constexpr uint64_t aurora_lag_mask = (uint64_t{1} << aurora_lag_bits) - 1;
+	static constexpr uint64_t aurora_lag_unmonitored = UINT64_MAX;
+	static constexpr uint64_t aurora_lag_writer = UINT64_MAX - 1;
+	std::atomic<uint64_t> aws_aurora_lag { aurora_lag_unmonitored };
+
+public:
+	bool meets_aws_aurora_lag_limit(unsigned int max_lag_ms, uint64_t now_ms) const {
+		const uint64_t sample = aws_aurora_lag.load(std::memory_order_relaxed); // NOSONAR(cpp:S8417): self-contained sample.
+		return sample >= aurora_lag_writer ||
+			(now_ms < (sample >> aurora_lag_bits) && (sample & aurora_lag_mask) <= max_lag_ms);
+	}
+	bool is_aws_aurora_writer() const {
+		return aws_aurora_lag.load(std::memory_order_relaxed) == aurora_lag_writer; // NOSONAR(cpp:S8417): self-contained sample.
+	}
+	void set_aws_aurora_lag(unsigned int lag_ms, bool is_writer, uint64_t valid_until_ms) {
+		uint64_t sample = 0;
+		if (is_writer) {
+			sample = aurora_lag_writer;
+		} else if (valid_until_ms != 0) {
+			sample = (valid_until_ms << aurora_lag_bits) | lag_ms;
+		} else {
+			const uint64_t previous = aws_aurora_lag.load(std::memory_order_relaxed); // NOSONAR(cpp:S8417): writers hold the manager lock.
+			// A stale row cannot replace the last valid replica estimate.
+			if (previous < aurora_lag_writer) return;
+		}
+		aws_aurora_lag.store(sample, std::memory_order_relaxed); // NOSONAR(cpp:S8417): self-contained sample.
+	}
+	void set_aws_aurora_monitored(bool monitored) {
+		if (!monitored) {
+			aws_aurora_lag.store(aurora_lag_unmonitored, std::memory_order_relaxed); // NOSONAR(cpp:S8417): self-contained sample.
+		} else if (aws_aurora_lag.load(std::memory_order_relaxed) == aurora_lag_unmonitored) { // NOSONAR(cpp:S8417): writers hold the manager lock.
+			aws_aurora_lag.store(0, std::memory_order_relaxed); // NOSONAR(cpp:S8417): no valid sample yet.
+		}
+	}
 	unsigned int max_replication_lag;
 	unsigned int max_connections_used; // The maximum number of connections that has been opened
 	unsigned int connect_OK;
@@ -312,7 +354,7 @@ class MySrvList: public BaseSrvList<MyHGC> { // MySQL Server List
 class MyHGC: public BaseHGC<MyHGC> {
 	public:
 	MyHGC(int _hid) : BaseHGC<MyHGC>(_hid) {}
-	MySrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, MySQL_Session *sess);
+	MySrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, MySQL_Session *sess, bool respect_priority = false);
 };
 
 class Group_Replication_Info {
@@ -739,6 +781,7 @@ class MySQL_HostGroups_Manager : public Base_HostGroups_Manager<MyHGC> {
 	std::map<int , Galera_Info *> Galera_Info_Map;
 
 	void generate_mysql_aws_aurora_hostgroups_table();
+	void configure_aws_aurora_lag(MySrvC* server, unsigned int hostgroup);
 	SQLite3_result *incoming_aws_aurora_hostgroups;
 
 	pthread_mutex_t AWS_Aurora_Info_mutex;
@@ -943,12 +986,20 @@ class MySQL_HostGroups_Manager : public Base_HostGroups_Manager<MyHGC> {
 	std::string gen_global_mysql_servers_v2_checksum(uint64_t servers_v2_hash);
 	void refresh_mysql_servers_v2_checksum();
 	bool commit();
+	/**
+	 * @param retained_hostgroups With PROXYSQL40, hostgroups whose live rows (OFFLINE_HARD excluded)
+	 *  replace the staged rows, so their servers survive the commit unchanged. Used by server
+	 *  reloads for the hostgroups of managed discovery claims.
+	 * @param reload_source Names the staged rows in the reload warnings: "configured" or "peer".
+	 */
 	bool commit(
 		const peer_runtime_mysql_servers_t& peer_runtime_mysql_servers,
 		const peer_mysql_servers_v2_t& peer_mysql_servers_v2,
 		bool only_commit_runtime_mysql_servers = true,
 		bool update_version = false,
-		bool acquire_lock = true
+		bool acquire_lock = true,
+		const std::vector<uint32_t>& retained_hostgroups = {},
+		const char* reload_source = "configured"
 	);
 	/**
 	 * @brief Extracted from 'commit'. Performs the following actions:
@@ -1133,6 +1184,19 @@ class MySQL_HostGroups_Manager : public Base_HostGroups_Manager<MyHGC> {
 	unsigned int copy_hostgroup_strings(HostgroupStringsMap& out);
 	void wait_servers_table_version(unsigned, unsigned);
 	bool shun_and_killall(char *hostname, int port);
+#ifdef PROXYSQL31
+	/**
+	 * @brief Brings a server the monitor shunned back ONLINE after a successful ping.
+	 * @details Only rows SHUNNED automatically are changed, in every hostgroup, and
+	 *   only when can_unshun_server() allows it: the same recovery time and connection
+	 *   drain rules a query applies in get_random_MySrvC(). Unlike a query's unshun with
+	 *   mysql-unshun_algorithm=0, every hostgroup's row of the server comes back: the ping
+	 *   checks the server, not one hostgroup. Rows shunned for replication lag (a
+	 *   different status) or set OFFLINE by an admin are never changed.
+	 * @return true if at least one row was brought back ONLINE.
+	 */
+	bool unshun_on_monitor_success(char *hostname, int port);
+#endif
 	void set_server_current_latency_us(char *hostname, int port, unsigned int _current_latency_us);
 	void set_Readyset_status(char *hostname, int port, enum MySerStatus status);
 	/**
@@ -1268,7 +1332,16 @@ class MySQL_HostGroups_Manager : public Base_HostGroups_Manager<MyHGC> {
 	//bool aws_aurora_replication_lag_action(int _whid, int _rhid, char *address, unsigned int port, unsigned int current_replication_lag_us, bool enable, bool is_writer, bool verbose=true);
 	//void update_aws_aurora_set_writer(int _whid, int _rhid, char *address, unsigned int port, bool verbose=true);
 	//void update_aws_aurora_set_reader(int _whid, int _rhid, char *_hostname, int _port);
-	bool aws_aurora_replication_lag_action(int _whid, int _rhid, char *server_id, float current_replication_lag_ms, bool enable, bool is_writer, bool verbose=true);
+	/**
+	 * @brief Publishes the lag estimates from an Aurora monitor poll to query routing.
+	 * @param writer_hg The cluster's writer hostgroup.
+	 * @param reader_hg The cluster's reader hostgroup.
+	 * @param domain_name The domain used by the monitor poll.
+	 * @param host_statuses The instances and estimates from the poll.
+	 */
+	void update_aws_aurora_lag(unsigned int writer_hg, unsigned int reader_hg, const std::string& domain_name,
+		const std::vector<AWS_Aurora_replica_host_status_entry*>& host_statuses);
+	bool aws_aurora_replication_lag_action(int _whid, int _rhid, char *server_id, unsigned int current_replication_lag_ms, bool enable, bool is_writer, uint64_t valid_until_ms, bool verbose=true);
 	void update_aws_aurora_set_writer(int _whid, int _rhid, char *server_id, bool inventory_managed, bool verbose=true);
 	void update_aws_aurora_set_reader(int _whid, int _rhid, char *server_id, bool inventory_managed);
 	/**
@@ -1327,7 +1400,9 @@ private:
 	bool commit_locked(
 		const peer_runtime_mysql_servers_t& peer_runtime_mysql_servers,
 		const peer_mysql_servers_v2_t& peer_mysql_servers_v2,
-		bool only_commit_runtime_mysql_servers, bool update_version);
+		bool only_commit_runtime_mysql_servers, bool update_version,
+		const std::vector<uint32_t>& retained_hostgroups = {},
+		const char* reload_source = "configured");
 	void finish_commit(unsigned long long started_at, bool acquire_lock = true);
 	GTID_Server_Data* get_or_create_gtid_server_data(MySrvC* server, const std::string& endpoint);
 	void start_gtid_reader_if_needed(MySrvC* server, GTID_Server_Data* gtid_data);

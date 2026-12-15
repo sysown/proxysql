@@ -1363,7 +1363,7 @@ int main() {
 
 		ProxySQL_PluginServices no_provider {};
 		ok(tcp_proxy_plugin::core_backend_provider(&no_provider) == nullptr,
-			"a null ABI18 services getter yields no provider");
+			"a null ABI19 services getter yields no provider");
 
 		// Explicit destroy returns and caches the final HARD fence exactly once.
 		raw.port = 3306;

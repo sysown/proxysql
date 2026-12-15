@@ -1,12 +1,13 @@
 /**
  * @file charset_find_unit-t.cpp
- * @brief Unit tests for the four charset lookup functions in proxysql_find_charset.cpp.
+ * @brief Unit tests for the charset lookup functions in proxysql_find_charset.cpp.
  *
  * Tests:
  *   - proxysql_find_charset_nr()
  *   - proxysql_find_charset_name()
  *   - proxysql_find_charset_collate_names()
  *   - proxysql_find_charset_collate()
+ *   - proxysql_charset_name_selects_collation()
  *
  * These are pure lookup functions over the static mariadb_compiled_charsets table.
  * Coverage gaps addressed: NULL return paths, utf8mb3 translation, edge cases.
@@ -264,11 +265,50 @@ static void test_find_charset_collate_case_insensitive() {
 }
 
 // ============================================================================
+// 5. proxysql_charset_name_selects_collation — does 'SET character_set_results=<name>'
+//    give the backend this collation?
+// ============================================================================
+
+static bool selects(unsigned int nr, const char* server_version) {
+	return proxysql_charset_name_selects_collation(proxysql_find_charset_nr(nr), server_version);
+}
+
+static void test_charset_name_selects_collation() {
+	ok(!proxysql_charset_name_selects_collation(NULL, "8.4.3"), "selects(NULL) is false");
+	ok(!selects(45, NULL), "unknown server version: not selected by name");
+	ok(!selects(45, ""), "empty server version: not selected by name");
+	// MySQL 5.7: the first compiled collation of the character set.
+	ok(selects(45, "5.7.44-log"), "MySQL 5.7, utf8mb4_general_ci (45): selected by name");
+	ok(!selects(46, "5.7.44-log"), "MySQL 5.7, utf8mb4_bin (46): not selected by name");
+	ok(!selects(224, "5.7.44-log"), "MySQL 5.7, utf8mb4_unicode_ci (224): not selected by name");
+	ok(!selects(255, "5.7.44-log"), "MySQL 5.7, utf8mb4_0900_ai_ci (255): not selected by name");
+	ok(selects(8, "5.7.44-log"), "MySQL 5.7, latin1_swedish_ci (8): selected by name");
+	ok(!selects(5, "5.7.44-log"), "MySQL 5.7, latin1_german1_ci (5, a lower number than the primary 8): not selected");
+	// MySQL 8.0 and later: utf8mb4_0900_ai_ci for utf8mb4.
+	ok(selects(255, "8.4.3"), "MySQL 8.4, utf8mb4_0900_ai_ci (255): selected by name");
+	ok(!selects(45, "8.4.3"), "MySQL 8.4, utf8mb4_general_ci (45): not selected by name");
+	ok(!selects(45, "8.0.40"), "MySQL 8.0, utf8mb4_general_ci (45): not selected by name");
+	ok(selects(8, "8.4.3"), "MySQL 8.4, latin1_swedish_ci (8): selected by name");
+	ok(selects(33, "9.1.0"), "MySQL 9.1, utf8_general_ci (33): selected by name");
+	ok(selects(60, "8.4.3"), "MySQL 8.4, utf32_general_ci (60): selected by name");
+	// MariaDB before 11.5: the first compiled collation.
+	ok(selects(45, "10.11.9-MariaDB-log"), "MariaDB 10.11, 45: selected by name");
+	ok(selects(45, "5.5.5-10.6.18-MariaDB"), "MariaDB 10.6 with the replication prefix, 45: selected by name");
+	ok(!selects(255, "10.11.9-MariaDB-log"), "MariaDB 10.11, 255: not selected by name");
+	ok(selects(45, "11.4.3-MariaDB"), "MariaDB 11.4, 45: selected by name");
+	// MariaDB 11.5 and later: uca1400 collations for the Unicode character sets.
+	ok(!selects(45, "11.5.2-MariaDB"), "MariaDB 11.5, 45: not selected by name");
+	ok(!selects(33, "11.8.1-MariaDB"), "MariaDB 11.8, utf8_general_ci (33): not selected by name");
+	ok(!selects(60, "12.0.1-MariaDB"), "MariaDB 12.0, utf32_general_ci (60): not selected by name");
+	ok(selects(8, "11.5.2-MariaDB"), "MariaDB 11.5, latin1_swedish_ci (8): selected by name");
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 
 int main() {
-	plan(62);
+	plan(62 + 23);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -293,6 +333,9 @@ int main() {
 	test_find_charset_collate_known();          // 8
 	test_find_charset_collate_not_found();      // 2
 	test_find_charset_collate_case_insensitive(); // 3
+
+	// 5. proxysql_charset_name_selects_collation
+	test_charset_name_selects_collation(); // 23
 
 	// Reset thread-local to avoid any leaks
 	mysql_thread___default_variables[SQL_COLLATION_CONNECTION] = NULL;

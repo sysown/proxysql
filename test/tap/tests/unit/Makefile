@@ -413,7 +413,16 @@ endif
 # submake.  Keep that rebuild in the same DEBUG configuration detected above:
 # MySQL_Data_Stream embeds MySQL_Protocol, whose DEBUG-only members affect the
 # public class layout used by both the archive and these test translation units.
-LIB_OPTZ_ARG :=
+#
+# A release tree must be refreshed with the release flags too. Passing no OPTZ
+# changes lib/obj/.build_flags, so lib/ recompiled every object without any -O
+# level and the $(PROXYSQL_BINARY) rule relinked src/proxysql against that
+# archive: building the unit tests after `make` silently replaced the release
+# binary with an unoptimised one. The value must equal the top-level
+# build_lib_default / build_src_default OPTZ, "${O2} -ggdb" with
+# O2 := -O2 -fno-omit-frame-pointer, so the flag stamp matches and nothing is
+# rebuilt.
+LIB_OPTZ_ARG := OPTZ="-O2 -fno-omit-frame-pointer -ggdb"
 ifneq ($(PSQLDEBUG),)
 	LIB_OPTZ_ARG := OPTZ="-O0 -ggdb -DDEBUG"
 endif
@@ -610,15 +619,17 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	str_ends_with_unit-t \
 	query_cache_unit-t pgsql_query_cache_allocation_unit-t pgsql_result_flush_allocation_unit-t pgsql_scheduler_contract_unit-t query_processor_unit-t digest_stats_unit-t \
 	gtid_local_cache_unit-t gtid_writer_fallback_route_unit-t mysql_resultset_add_row2_unit-t \
-	protocol_unit-t auth_unit-t aws_locality_policy_unit-t aws_locality_manager_unit-t connection_pool_unit-t \
+	protocol_unit-t auth_unit-t connection_pool_unit-t \
 	stmt_execute_short_packet_unit-t \
+	stmt_execute_shared_decoder_unit-t \
+	stmt_prepare_shared_response_unit-t \
 	stmt_long_data_param_type_unit-t \
+	stmt_global_info_mem_usage_unit-t \
 	mysql_replication_pipeline_unit-t \
 	rule_matching_unit-t rule_matching_missing_digest_unit-t query_processor_regex_default_unit-t pcre1_query_rule_limits_unit-t hostgroups_unit-t hgc_attribute_strings_unit-t hgm_mapping_commit_sentinel_unit-t monitor_health_unit-t \
 	pgsql_backend_framing-t pgsql_backend_auth-t pgsql_backend_extq-t \
 	pgsql_command_complete_unit-t \
 	pgsql_extq_batch_unit-t \
-	ffto_protocol_unit-t \
 	server_selection_unit-t \
   hostgroup_routing_unit-t \
 	transaction_state_unit-t \
@@ -631,6 +642,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	mysql_users_rejected_attributes_unit-t \
 	mysql_user_variables_unit-t \
 	mysql_decompress_payload_unit-t \
+	mysql_compressed_large_packet_unit-t \
 	mysql_resolution_unit-t \
 	mariadb_tls_server_name_unit-t \
 	pgsql_variables_validator_unit-t pgsql_startup_options_escape_unit-t \
@@ -650,9 +662,11 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	pgsql_native_tier_policy_unit-t \
 	pgsql_native_read_burst_unit-t \
 	pgsql_native_scram_order_unit-t \
+	pgsql_scram_client_final_unit-t \
 	pgsql_native_send_failure_unit-t \
 	pgsql_native_startup_params_reset_unit-t \
 	pgsql_native_teardown_state_unit-t \
+	pgsql_init_connect_unit-t \
 	pgsql_native_unread_reply_unit-t \
 	pgsql_named_portal_teardown_unit-t \
 	pgsql_native_tls_verify_modes_unit-t \
@@ -662,6 +676,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	pgsql_native_affected_rows_unit-t \
 	pgsql_listen_pin_unit-t \
 	pgsql_dns_cache_all_ips_unit-t \
+	pgsql_login_refusal_shun_unit-t \
 	pgsql_native_tls_handover_unit-t \
 	charset_find_unit-t \
 	config_validation_unit-t \
@@ -689,33 +704,43 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	glovars_unit-t \
 	pgsql_servers_ssl_params_unit-t \
 	connection_unhealthy_unit-t \
-	connection_max_age_unit-t latency_awareness_selection_unit-t \
+	connection_max_age_unit-t free_connections_pct_unit-t latency_awareness_selection_unit-t \
 	cluster_sync_unit-t cluster_admin_lock_order_unit-t \
 	parsersql_unit-t parsersql_v30_flow_unit-t parsersql_digest_fallback_unit-t parsersql_first_comment_unit-t \
 	parsersql_set_transaction_digest_unit-t parsersql_command_type_unit-t \
 	parsersql_in_values_digest_unit-t \
 	query_digest_parser_parity_unit-t \
+	mysql_set_parser_jdbc_unit-t \
+	mysql_session_parser_regex_cache_unit-t \
+	mysql_client_packet_size_unit-t \
 	mysql_set_transaction_characteristics_unit-t \
 	pgsql_query_processor_unit-t pgsql_parser_command_type_unit-t \
 	http_server_unit-t \
-	mysql_resultset_framer_unit-t \
-	mysql_resultset_framer_traffic_unit-t \
-	pgsql_response_framer_unit-t \
-	pgsql_response_framer_traffic_unit-t \
 	pgsql_reconcile_unit-t \
-	ffto_state_machine_unit-t \
+	pgsql_sasl_initial_response_unit-t \
 	pgsql_conninfo_credentials_unit-t \
 	re2_vendor_unit-t \
 	restapi_server_unit-t \
-	mcp_client_unit-t \
+	restapi_tls_config_unit-t \
 	pgsql_waiter_list_unit-t
 
 # Keep group entries discoverable everywhere; unsupported platforms emit TAP skips.
-UNIT_TESTS += startup_permissions_layout_unit-t admin_response_drain_unit-t module_lifecycle_unit-t module_startup_unit-t worker_load_unit-t worker_waiter_unit-t server_runtime_load_unit-t startup_tls_ownership_unit-t mysql_set_variable_tracking_unit-t
+UNIT_TESTS += startup_permissions_layout_unit-t admin_response_drain_unit-t idle_thread_tls_pending_output_unit-t admin_sqliteserver_flush_startup_unit-t module_lifecycle_unit-t module_startup_unit-t worker_load_unit-t worker_waiter_unit-t server_runtime_load_unit-t startup_tls_ownership_unit-t mysql_set_variable_tracking_unit-t mysql_optimizer_switch_unit-t
 UNIT_TESTS += worker_scheduler_cost_unit-t
+UNIT_TESTS += passthrough_auth_lockout_unit-t
+# Shared PostgreSQL helpers of the TAP tests (tap/pgsql_utils.cpp): no 3.1-only dependency.
+UNIT_TESTS += pgsql_utils_unit-t
 
 ifeq ($(PROXYSQL31),1)
+# Tagged @proxysql_min_version:3.1 in groups.json.
+UNIT_TESTS += \
+	ffto_protocol_unit-t ffto_state_machine_unit-t mysql_compressed_output_ring_unit-t \
+	mysql_output_span_unit-t mysql_resultset_framer_traffic_unit-t mysql_resultset_framer_unit-t \
+	pgsql_alpn_unit-t pgsql_output_span_unit-t pgsql_response_framer_traffic_unit-t \
+	pgsql_response_framer_unit-t pgsql_start_client_tls_unit-t
 UNIT_TESTS += caching_sha2_rsa_unit-t hostgroup_pool_stats_unit-t mysql_server_version_by_interface_unit-t
+UNIT_TESTS += digest_memory_size_unit-t
+UNIT_TESTS += mysql_query_attributes_unit-t
 endif
 
 ifeq ($(PROXYSQLED25519),1)
@@ -732,6 +757,16 @@ include $(PROXYSQL_PATH)/test/tap/ai_genai_unit_tests.mk
 # mysqlx plugin source references chassis types, so none of these are
 # compilable under !PROXYSQL40.
 ifeq ($(PROXYSQL40),1)
+# Tagged @proxysql_min_version:4.0 in groups.json: the embedded engines and DuckDB (reached only
+# through the plugin chassis), AWS locality, GenAI and MCP.
+UNIT_TESTS += embedded_mysql_prepared_unit-t \
+	aws_locality_manager_unit-t aws_locality_policy_unit-t duckdb_mysql_set_unit-t \
+	duckdb_prepared_adapter_unit-t duckdb_prepared_provider_unit-t embedded_mysql_result_unit-t \
+	embedded_parameter_positions_unit-t embedded_pgsql_frontend_unit-t embedded_pgsql_prepared_unit-t \
+	embedded_pgsql_result_unit-t embedded_pgsql_value_unit-t embedded_plugin_adapter_unit-t \
+	embedded_plugin_service_unit-t embedded_prepared_unit-t embedded_quota_unit-t \
+	embedded_sqlite_adapter_unit-t embedded_sqlite_pg_profile_unit-t genai_sql_readonly_unit-t \
+	mcp_client_unit-t
 # AWS IAM backend authentication is compiled only with PROXYSQL40.
 UNIT_TESTS += aws_iam_policy_unit-t aws_iam_connection_config_unit-t \
 	aws_iam_provider_boundary_unit-t aws_iam_completion_queue_unit-t \
@@ -743,6 +778,7 @@ UNIT_TESTS += \
 	managed_configuration_contract_unit-t \
 	managed_configuration_lifecycle_unit-t \
 	managed_configuration_database_unit-t \
+	managed_discovery_reload_unit-t \
 	managed_discovery_unit-t \
 	managed_runtime_mysql_unit-t \
 	managed_runtime_pgsql_unit-t \
@@ -783,6 +819,12 @@ UNIT_TESTS += \
 	test_mysqlx_plugin_load-t \
 	test_duckdb_plugin_load-t \
 	duckdb_config_unit-t \
+	duckdb_mysql_select_compat_unit-t \
+	duckdb_mysql_select_translation_unit-t \
+	duckdb_mysql_select_context_unit-t \
+	duckdb_mysql_select_metadata_unit-t \
+	duckdb_replica_unit-t \
+	duckdb_replica_storage_unit-t \
 	duckdb_engine_unit-t \
 	duckdb_result_unit-t \
 	duckdb_admin_schema_unit-t \
@@ -830,8 +872,11 @@ UNIT_TESTS += $(AI_GENAI_UNIT_TESTS) \
 endif
 endif
 
+ifeq ($(PROXYSQL40),1)
+UNIT_TESTS += cluster_leader_election_unit-t cluster_leader_membership_unit-t tsdb_cluster_aggregator_unit-t
+endif
+
 .PHONY: all
-all: $(UNIT_TESTS)
 
 # Alias: top-level 'make unit_tests' (via test/tap/Makefile) forwards the goal
 # name here via $(MAKECMDGOALS), so this target must exist even though `all`
@@ -844,7 +889,6 @@ ai_genai_unit_tests: $(AI_GENAI_UNIT_TESTS)
 
 .PHONY: debug
 debug: OPT += -DDEBUG
-debug: $(UNIT_TESTS)
 
 ALLOW_MULTI_DEF :=
 ifneq ($(UNAME_S),Darwin)
@@ -852,6 +896,8 @@ ifneq ($(UNAME_S),Darwin)
 endif
 
 ifeq ($(UNAME_S),Linux)
+restapi_tls_config_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=listen -Wl,--wrap=lstat -Wl,--wrap=fstatat
+mysql_session_parser_regex_cache_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=_ZN3re23RE2C1ESt17basic_string_viewIcSt11char_traitsIcEERKNS0_7OptionsE
 ifneq ($(PROXYSQL31),1)
 parsersql_v30_flow_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=mysql_query_digest_and_first_comment -Wl,--wrap=pgsql_query_digest_and_first_comment -Wl,--wrap=_Z28parsersql_command_type_mysqlPKci -Wl,--wrap=_Z28parsersql_command_type_pgsqlPKci
 endif
@@ -882,6 +928,12 @@ plugin_listener_reservations_unit-t: plugin_listener_reservations_unit-t.cpp $(P
 	$(CXX) $< $(PROXYSQL_PATH)/lib/ProxySQL_PluginListenerReservations.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
 		-DPROXYSQL40 -I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(TEST_HELPERS_DIR) \
 		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+# Shared libpq helpers of the PostgreSQL TAP tests (tap/pgsql_utils.cpp); no server needed.
+pgsql_utils_unit-t: pgsql_utils_unit-t.cpp $(TAP_PATH)/pgsql_utils.cpp $(TAP_PATH)/pgsql_utils.h $(TAP_PATH)/sql_text.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS)
+	$(CXX) $< $(TAP_PATH)/pgsql_utils.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
+		$(POSTGRESQL_STATIC_LIBS) $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
 
 mcp_client_unit-t: mcp_client_unit-t.cpp $(TAP_PATH)/mcp_client.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
 	$(CXX) $< $(TAP_PATH)/mcp_client.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
@@ -1074,14 +1126,64 @@ test_duckdb_plugin_load-t: ../test_duckdb_plugin_load-t.cpp $(TEST_HELPERS_OBJ) 
 		-I$(PROXYSQL_PATH)/plugins/duckdb/include \
 		$(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
 
+embedded_plugin_adapter_unit-t: embedded_plugin_adapter_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Plugin_Adapter.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/include/Embedded_Plugin_Adapter.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(PROXYSQL_PATH)/include/ProxySQL_EmbeddedExecution.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Plugin_Adapter.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+embedded_quota_unit-t: embedded_quota_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/include/Embedded_Quota.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+embedded_prepared_unit-t: embedded_prepared_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/include/Embedded_Prepared.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+# Engine proof without a running endpoint or the shared core class layouts.
+embedded_pgsql_value_unit-t: embedded_pgsql_value_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Value.cpp $(PROXYSQL_PATH)/include/Embedded_PgSQL_Value.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Value.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+embedded_pgsql_result_unit-t: embedded_pgsql_result_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Value.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Result.cpp $(PROXYSQL_PATH)/include/Embedded_PgSQL_Value.h $(PROXYSQL_PATH)/include/Embedded_PgSQL_Result.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Value.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Result.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+embedded_pgsql_prepared_unit-t: embedded_pgsql_prepared_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Value.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Result.cpp $(PROXYSQL_PATH)/include/Embedded_PgSQL_Value.h $(PROXYSQL_PATH)/include/Embedded_PgSQL_Result.h $(PROXYSQL_PATH)/include/Embedded_PgSQL_Prepared.h $(PROXYSQL_PATH)/include/Embedded_Prepared.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Value.cpp $(PROXYSQL_PATH)/lib/Embedded_PgSQL_Result.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+# Characterize the vendored parser independently of engine and core runtime.
+duckdb_mysql_select_compat_unit-t: duckdb_mysql_select_compat_unit-t.cpp $(PARSERSQL_LDIR)/libsqlparser.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PARSERSQL_IDIR) $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) $(PARSERSQL_LDIR)/libsqlparser.a -lpthread -o $@
+
 duckdb_config_unit-t: duckdb_config_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
 	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(TEST_HELPERS_OBJ) $(IDIRS) $(LDIRS) $(OPT) \
 		-I$(PROXYSQL_PATH)/plugins/duckdb/include \
 		$(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
 
+duckdb_replica_unit-t: duckdb_replica_unit-t.cpp \
+		$(MARIADB_LDIR)/libmariadbclient.a \
+		$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_replica.cpp \
+		$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_replica_types.cpp \
+		$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_replica_values.cpp \
+		$(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
+	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_replica.cpp \
+		$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_replica_types.cpp \
+		$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_replica_values.cpp \
+		$(TEST_HELPERS_OBJ) $(IDIRS) $(LDIRS) $(OPT) \
+		-I$(PROXYSQL_PATH)/plugins/duckdb/include \
+		$(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
+
 # libduckdb_static.a alone does not satisfy DuckDB's symbols -- see the long
 # comment in plugins/duckdb/Makefile. It's kept as the prerequisite that
-# forces the deps/duckdb build; DUCKDB_ARS enumerates the full 16-archive
+# forces the deps/duckdb build; DUCKDB_ARS enumerates the configured static archive
 # set actually needed on the link line. Recursively-expanded (=), not
 # simply-expanded (:=), so `find` runs at recipe time, after $(DUCKDB_AR)
 # has forced the deps build to complete.
@@ -1092,6 +1194,13 @@ $(DUCKDB_AR):
 	$(MAKE) -C $(PROXYSQL_PATH)/deps PROXYSQL40=1 duckdb
 	@test -f $@ || { echo "ERROR: deps duckdb build did not produce $@" >&2; exit 1; }
 
+$(DUCKDB_STATIC_LOADER_SRCS): $(DUCKDB_AR)
+	@test -s $@ || { echo "ERROR: missing DuckDB static extension loader: $@; rebuild deps/duckdb" >&2; exit 1; }
+
+duckdb_mysql_select_metadata_unit-t: $(DUCKDB_STATIC_LOADER_SRCS)
+
+duckdb_prepared_adapter_unit-t: $(DUCKDB_STATIC_LOADER_SRCS)
+
 DUCKDB_LINK_GROUP_START :=
 DUCKDB_LINK_GROUP_END :=
 ifneq ($(UNAME_S),Darwin)
@@ -1099,52 +1208,40 @@ DUCKDB_LINK_GROUP_START := -Wl,--start-group
 DUCKDB_LINK_GROUP_END := -Wl,--end-group
 endif
 
-duckdb_engine_unit-t: duckdb_engine_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_engine.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(DUCKDB_AR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_engine.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(TEST_HELPERS_OBJ) $(IDIRS) -I$(DUCKDB_IDIR) $(LDIRS) $(OPT) \
-		-I$(PROXYSQL_PATH)/plugins/duckdb/include \
-		$(WHOLE_LIBPROXYSQL) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
+duckdb_prepared_adapter_unit-t: duckdb_prepared_adapter_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_prepared_adapter.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_prepared_adapter.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(DUCKDB_AR)
+	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_prepared_adapter.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(TAP_IDIR) -I$(PROXYSQL_PATH)/plugins/duckdb/include -I$(DUCKDB_IDIR) $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) $(DUCKDB_STATIC_LOADER_SRCS) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) -lpthread -ldl -lm -o $@
 
-duckdb_result_unit-t: duckdb_result_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_result.cpp $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(DUCKDB_AR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_result.cpp $(TEST_HELPERS_OBJ) $(IDIRS) -I$(DUCKDB_IDIR) $(LDIRS) $(OPT) \
-		-I$(PROXYSQL_PATH)/plugins/duckdb/include \
-		$(WHOLE_LIBPROXYSQL) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
+# Pure analytical admission, with native preparation only in the test.
+duckdb_mysql_select_translation_unit-t: duckdb_mysql_select_translation_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_compat.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_select_compat.h $(PARSERSQL_LDIR)/libsqlparser.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(DUCKDB_AR) $(DUCKDB_STATIC_LOADER_SRCS)
+	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_compat.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/plugins/duckdb/include -I$(PARSERSQL_IDIR) -I$(DUCKDB_IDIR) $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) $(PARSERSQL_LDIR)/libsqlparser.a $(DUCKDB_STATIC_LOADER_SRCS) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) -lpthread -ldl -lm -o $@
 
-# duckdb_session.cpp pulls in MySQL_Session.h / PgSQL_Session.h / *_Protocol.h
-# for the templated handler, but this test exercises only the two pure
-# functions (duckdb_classify_query, duckdb_build_intercept_result) -- the
-# socket-bound handler is covered end-to-end in later tasks. The result,
-# engine, and configuration sources provide the session handler's result
-# conversion and managed-SET dependencies.
-duckdb_session_unit-t: duckdb_session_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_session.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_result.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_engine.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(DUCKDB_AR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_session.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_result.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_engine.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(TEST_HELPERS_OBJ) $(IDIRS) -I$(DUCKDB_IDIR) $(LDIRS) $(OPT) \
-		-I$(PROXYSQL_PATH)/plugins/duckdb/include \
-		$(WHOLE_LIBPROXYSQL) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
+# Native read-only catalog facts for the analytical translator.
+duckdb_mysql_select_context_unit-t: duckdb_mysql_select_context_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_context.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_metadata.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_select_context.h $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_select_compat.h $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_select_metadata.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(DUCKDB_AR) $(DUCKDB_STATIC_LOADER_SRCS)
+	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_context.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_metadata.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/plugins/duckdb/include -I$(DUCKDB_IDIR) $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) $(DUCKDB_STATIC_LOADER_SRCS) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) -lpthread -ldl -lm -o $@
 
-# The listener pulls in the session handler (duckdb_session.cpp, which in
-# turn needs duckdb_result.cpp -- see the duckdb_session_unit-t comment
-# above) and the engine (duckdb_engine.cpp), plus duckdb_config.cpp and
-# duckdb_plugin.cpp for DuckDBConfigStore/DuckDBPluginContext.
-# duckdb_admin_schema.cpp is also required: since Task 8, duckdb_start()
-# (in duckdb_plugin.cpp) calls duckdb_sync_variables_disk_to_memory() and
-# duckdb_install_variables_from_admin(), both defined there. Same full
-# 16-archive DUCKDB_ARS link group as duckdb_session_unit-t.
-duckdb_listener_unit-t: duckdb_listener_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_listener.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_session.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_result.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_engine.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_plugin.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_admin_schema.cpp $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(DUCKDB_AR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_listener.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_session.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_result.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_engine.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_plugin.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_admin_schema.cpp $(TEST_HELPERS_OBJ) $(IDIRS) -I$(DUCKDB_IDIR) $(LDIRS) $(OPT) \
-		-I$(PROXYSQL_PATH)/plugins/duckdb/include \
-		$(WHOLE_LIBPROXYSQL) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
+# Metadata API test; intentionally independent of the SQL parser.
+duckdb_mysql_select_metadata_unit-t: duckdb_mysql_select_metadata_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_metadata.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_select_metadata.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(DUCKDB_AR)
+	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_metadata.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/plugins/duckdb/include -I$(DUCKDB_IDIR) $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) $(DUCKDB_STATIC_LOADER_SRCS) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) -lpthread -ldl -lm -o $@
 
-# duckdb_plugin.cpp is linked in for duckdb_context() (the process-wide
-# DuckDBPluginContext accessor); duckdb_admin_schema.cpp calls it to reach
-# the DuckDBConfigStore singleton. Since Task 8, duckdb_plugin.cpp also
-# includes duckdb_engine.h/duckdb_listener.h to complete the types held by
-# DuckDBPluginContext's unique_ptr members, which pulls in duckdb.h and
-# the DuckDBEngine/DuckDBListener destructor symbols transitively -- hence
-# the same DUCKDB_IDIR/DUCKDB_ARS additions duckdb_listener_unit-t needs,
-# even though this test never calls duckdb_start()/duckdb_stop() itself.
-duckdb_admin_schema_unit-t: duckdb_admin_schema_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_admin_schema.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_plugin.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_engine.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_listener.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_session.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_result.cpp $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(DUCKDB_AR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_admin_schema.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_config.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_plugin.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_engine.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_listener.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_session.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_result.cpp $(TEST_HELPERS_OBJ) $(IDIRS) -I$(DUCKDB_IDIR) $(LDIRS) $(OPT) \
-		-I$(PROXYSQL_PATH)/plugins/duckdb/include \
-		$(WHOLE_LIBPROXYSQL) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
+# Shared by unit targets that compile the session handler or listener.
+DUCKDB_SESSION_SUPPORT_SRCS := $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_set.cpp \
+	$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_compat.cpp \
+	$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_context.cpp \
+	$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_metadata.cpp
+DUCKDB_LISTENER_SUPPORT_SRCS := $(DUCKDB_SESSION_SUPPORT_SRCS) \
+	$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_prepared_adapter.cpp \
+	$(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_prepared_provider.cpp
+
+# The DuckDB suite links the plugin context, which owns the replica lifecycle.
+DUCKDB_REPLICA_SRCS := $(wildcard $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_replica*.cpp)
 
 mysqlx_config_store_unit-t: mysqlx_config_store_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
 	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(TEST_HELPERS_OBJ) $(IDIRS) $(LDIRS) $(OPT) \
@@ -1241,30 +1338,6 @@ mysqlx_connection_unit-t: mysqlx_connection_unit-t.cpp $(PROXYSQL_PATH)/plugins/
 		$(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) $(MYLIBS) \
 		$(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -o $@
 
-mysqlx_session_unit-t: mysqlx_session_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) \
-		-I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_PROTO_DIR) \
-		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
-		$(MYLIBS) $(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -lpthread -o $@
-
-mysqlx_thread_unit-t: mysqlx_thread_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) \
-		-I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_PROTO_DIR) \
-		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
-		$(MYLIBS) $(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -lpthread -o $@
-
-mysqlx_message_dispatch_unit-t: mysqlx_message_dispatch_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) \
-		-I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_PROTO_DIR) \
-		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
-		$(MYLIBS) $(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -lpthread -o $@
-
-mysqlx_concurrent_unit-t: mysqlx_concurrent_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) \
-		-I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_PROTO_DIR) \
-		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
-		$(MYLIBS) $(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -lpthread -o $@
-
 mysqlx_backend_auth_unit-t: mysqlx_backend_auth_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
 	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) \
 		-I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_PROTO_DIR) \
@@ -1283,30 +1356,12 @@ mysqlx_robustness_unit-t: mysqlx_robustness_unit-t.cpp $(PROXYSQL_PATH)/plugins/
 		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
 		$(MYLIBS) $(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -lpthread -o $@
 
-mysqlx_frontend_tls_unit-t: mysqlx_frontend_tls_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) \
-		-I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_PROTO_DIR) \
-		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
-		$(MYLIBS) $(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -lpthread -o $@
-
 mysqlx_tls_unit-t: mysqlx_tls_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
 	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) \
 		-I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_PROTO_DIR) \
 		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
 		$(MYLIBS) $(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -lpthread -o $@
 
-# X Protocol compression negotiation + decompression / compression wire-up.
-# Same source-set as mysqlx_session_unit-t since it drives MysqlxSession via
-# a socketpair; the underlying zstd/lz4 dependencies are pulled in through
-# $(STATIC_LIBS) (the -lzstd already there) plus the explicit liblz4.a we
-# add here for the lz4_message algorithm path.
-mysqlx_compression_unit-t: mysqlx_compression_unit-t.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
-	$(CXX) $< $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_session.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_data_stream.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_connection.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_thread.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_protocol.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_config_store.cpp $(PROXYSQL_PATH)/plugins/mysqlx/src/mysqlx_stats.cpp $(MYSQLX_PROTO_OBJS) $(TEST_HELPERS_OBJ) \
-		-I$(PROXYSQL_PATH)/plugins/mysqlx/include -I$(MYSQLX_PROTO_DIR) \
-		-I$(ZSTD_IDIR) -I$(PROXYSQL_PATH)/deps/lz4/lz4/lib \
-		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
-		$(LZ4_LDIR)/liblz4.a \
-		$(MYLIBS) $(PROTOBUF_LIB) $(ALLOW_MULTI_DEF) -lpthread -o $@
 mysql_resolution_unit-t: mysql_resolution_unit-t.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
 	$(CXX) $< $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
 		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include \
@@ -1407,7 +1462,7 @@ $(GENAI_TEST_ARCHIVE): $(GENAI_ALL_OBJS)
 	$(RM) $@
 	$(AR) rcs $@ $^
 
-$(AI_GENAI_UNIT_TESTS): %: %.cpp $(GENAI_TEST_ARCHIVE) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
+genai_thread_unit-t: genai_thread_unit-t.cpp $(GENAI_TEST_ARCHIVE) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
 	$(CXX) $< $(TEST_HELPERS_OBJ) $(GENAI_TEST_ARCHIVE) \
 		$(GENAI_PLUGIN_DEFINES) $(GENAI_PLUGIN_INCLUDE) $(IDIRS) $(LDIRS) $(OPT) \
 		$(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) $(MYLIBS) -ldl $(ALLOW_MULTI_DEF) -o $@
@@ -1502,7 +1557,7 @@ STATIC_LIBPROXYSQL_TESTS := genai_thread_unit-t pgsql_result_flush_allocation_un
 	gtid_local_cache_unit-t parsersql_v30_flow_unit-t \
 	aws_iam_connection_secret_unit-t aws_iam_session_state_unit-t \
 	aws_iam_pool_unit-t aws_iam_failure_unit-t aws_iam_kill_helper_unit-t
-STATIC_LIBPROXYSQL_TESTS += worker_scheduler_cost_unit-t
+STATIC_LIBPROXYSQL_TESTS += worker_scheduler_cost_unit-t restapi_tls_config_unit-t mysql_session_parser_regex_cache_unit-t
 $(STATIC_LIBPROXYSQL_TESTS): WHOLE_LIBPROXYSQL := \
 	-Wl,--whole-archive $(LIBPROXYSQLAR_FULL) -Wl,--no-whole-archive
 
@@ -1554,6 +1609,15 @@ backend_unplug_unit-t: backend_unplug_unit-t.cpp \
 		$(TEST_HELPERS_OBJ) $(IDIRS) $(LDIRS) $(OPT) -fsanitize=null -fno-sanitize-recover=null \
 		$(LIBPROXYSQLAR_FULL) $(STATIC_LIBS) $(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
 
+include unit_bundle.mk
+include unit_bundle_groups.mk
+
+all debug: $(UNIT_BINARY_TARGETS)
+	$(RM) $(UNIT_BUNDLED_CASES)
+
+ai_genai_unit_tests:
+	$(RM) $(genai_g1_unit_suite-t) $(genai_g2_unit_suite-t)
+
 # Pattern rule: all unit tests use the same compile + link flags.
 # Each test binary is built from its .cpp source, linked against
 # the test harness objects and libproxysql.a with all dependencies.
@@ -1571,7 +1635,7 @@ backend_unplug_unit-t: backend_unplug_unit-t.cpp \
 .SILENT: clean
 clean:
 	rm -rf $(ODIR)
-	rm -f $(MANAGED_FAKE_PROVIDER_SO) $(MANAGED_FAKE_PROVIDER2_SO) *-t $(FAKE_PLUGIN_SO) $(FAKE_PLUGIN2_SO) $(ROUTER_CONTRACT_FAKE_SO) $(FAKE_PLUGIN_DEBUG_MISMATCH_SO) \
+	rm -f $(MANAGED_FAKE_PROVIDER_SO) $(MANAGED_FAKE_PROVIDER2_SO) *-t *_unit_suite-t.tmp $(FAKE_PLUGIN_SO) $(FAKE_PLUGIN2_SO) $(ROUTER_CONTRACT_FAKE_SO) $(FAKE_PLUGIN_DEBUG_MISMATCH_SO) \
 		$(FAKE_PLUGIN_ABI13_SO)
 	rm -f $(STAGED_LIBPROXYSQLSO) $(addsuffix .tmp,$(STAGED_LIBPROXYSQLSO))
 	rm -f $(PROXYSQL_LDIR)/libproxysql.so
@@ -1598,6 +1662,12 @@ managed_discovery_unit-t: managed_discovery_unit-t.cpp $(FAKE_PLUGIN_SO) $(ODIR)
 		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
 		$(MYLIBS) -ldl $(ALLOW_MULTI_DEF) -o $@
 
+managed_discovery_reload_unit-t: managed_discovery_reload_unit-t.cpp $(FAKE_PLUGIN_SO) $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
+	$(CXX) $< $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o \
+		-DPROXYSQL_FAKE_PLUGIN_PATH=\"$(FAKE_PLUGIN_SO)\" \
+		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
+		$(MYLIBS) -ldl $(ALLOW_MULTI_DEF) -o $@
+
 # Exercise the real TLS reload operation, replacing only its generic unit stub.
 $(ODIR)/managed_runtime_globals.o: $(TEST_HELPERS_DIR)/test_globals.cpp $(PROXYSQL_TEST_HEADERS) | $(ODIR)
 	$(CXX) -c -o $@ $< $(OPT) $(IDIRS) -I$(PROXYSQL_PATH)/test -Wall -DProxySQL_create_or_load_TLS=unused_managed_tls_stub
@@ -1611,3 +1681,40 @@ managed_runtime_pgsql_unit-t: managed_runtime_pgsql_unit-t.cpp $(ODIR)/tap.o $(O
 	$(CXX) $< $(ODIR)/tap.o $(ODIR)/managed_runtime_globals.o $(ODIR)/test_init.o $(PROXYSQL_PATH)/src/obj/proxy_tls.o \
 		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
 		$(MYLIBS) -ldl $(ALLOW_MULTI_DEF) -lpthread -o $@
+
+# Header-only ParserSQL policy needs no GenAI runtime or database fixtures.
+genai_sql_readonly_unit-t: genai_sql_readonly_unit-t.cpp $(PROXYSQL_PATH)/plugins/genai/include/SQL_Readonly_Validator.h $(PROXYSQL_PATH)/plugins/genai/include/PgSQL_Readonly_Transaction.h $(PARSERSQL_IDIR)/sql_parser/tokenizer.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/plugins/genai/include -I$(PARSERSQL_IDIR) \
+		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
+duckdb_prepared_provider_unit-t: duckdb_prepared_provider_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_prepared_adapter.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_prepared_provider.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_prepared_adapter.h $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_prepared_provider.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(PROXYSQL_PATH)/include/ProxySQL_EmbeddedExecution.h $(PARSERSQL_LDIR)/libsqlparser.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(DUCKDB_AR) $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_compat.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_select_compat.h $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_context.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_select_context.h $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_metadata.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_select_metadata.h
+	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_prepared_adapter.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_prepared_provider.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_compat.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_context.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_select_metadata.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(PROXYSQL_PATH)/plugins/duckdb/include -I$(DUCKDB_IDIR) -I$(PARSERSQL_IDIR) $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) $(PARSERSQL_LDIR)/libsqlparser.a $(DUCKDB_STATIC_LOADER_SRCS) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) -lpthread -ldl -lm -o $@
+
+duckdb_mysql_set_unit-t: duckdb_mysql_set_unit-t.cpp $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_set.cpp $(PROXYSQL_PATH)/plugins/duckdb/include/duckdb_mysql_set.h $(PARSERSQL_LDIR)/libsqlparser.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/plugins/duckdb/src/duckdb_mysql_set.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/plugins/duckdb/include -I$(PARSERSQL_IDIR) $(STDCPP) -O0 -ggdb \
+		$(WGCOV) $(LWGCOV) $(WASAN) $(PARSERSQL_LDIR)/libsqlparser.a -lpthread -o $@
+
+embedded_sqlite_adapter_unit-t: embedded_sqlite_adapter_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp $(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp $(PROXYSQL_PATH)/include/Embedded_Prepared.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(PROXYSQL_PATH)/include/Embedded_SQLite_Adapter.h $(PROXYSQL_PATH)/include/sqlite3db.h $(SQLITE3_LDIR)/sqlite3.o $(SSL_LDIR)/libcrypto.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp \
+		$(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp \
+		$(SQLITE3_LDIR)/sqlite3.o $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) -I$(SSL_IDIR) \
+		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) $(SSL_LDIR)/libcrypto.a -ldl -lpthread -lm -o $@
+
+embedded_sqlite_pg_profile_unit-t: embedded_sqlite_pg_profile_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp $(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp $(PROXYSQL_PATH)/include/Embedded_Prepared.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(PROXYSQL_PATH)/include/Embedded_SQLite_Adapter.h $(PROXYSQL_PATH)/include/sqlite3db.h $(SQLITE3_LDIR)/sqlite3.o $(SSL_LDIR)/libcrypto.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp \
+		$(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp \
+		$(SQLITE3_LDIR)/sqlite3.o $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) -I$(SSL_IDIR) \
+		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) $(SSL_LDIR)/libcrypto.a -ldl -lpthread -lm -o $@
+
+embedded_parameter_positions_unit-t: embedded_parameter_positions_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp $(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp $(PROXYSQL_PATH)/include/Embedded_Prepared.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(PROXYSQL_PATH)/include/Embedded_SQLite_Adapter.h $(PROXYSQL_PATH)/include/sqlite3db.h $(SQLITE3_LDIR)/sqlite3.o $(SSL_LDIR)/libcrypto.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp \
+		$(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp \
+		$(SQLITE3_LDIR)/sqlite3.o $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) -I$(SSL_IDIR) \
+		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) $(SSL_LDIR)/libcrypto.a -ldl -lpthread -lm -o $@

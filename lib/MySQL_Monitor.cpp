@@ -3295,6 +3295,32 @@ __sleep_monitor_connect_loop:
 	return NULL;
 }
 
+#ifdef PROXYSQL31
+/**
+ * @brief Whether the latest ping of hostname:port in 'mysql_server_ping_log' succeeded.
+ * @details A prepared statement with bound parameters; any SQLite failure answers false,
+ *   so the caller leaves the server as it is until the next ping cycle.
+ */
+static bool mysql_latest_ping_succeeded(SQLite3DB *db, const char *hostname, int port) {
+	auto [rc, stmt_unique] = db->prepare_v2(
+		"SELECT 1 FROM (SELECT ping_error FROM mysql_server_ping_log WHERE hostname=?1 AND port=?2"
+		" ORDER BY time_start_us DESC LIMIT 1) a WHERE ping_error IS NULL"
+	);
+	if (rc != SQLITE_OK) {
+		proxy_error("Monitor: cannot prepare the latest ping query, rc=%d\n", rc);
+		return false;
+	}
+	sqlite3_stmt *statement = stmt_unique.get();
+	if ((*proxy_sqlite3_bind_text)(statement, 1, hostname, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+		return false;
+	}
+	if ((*proxy_sqlite3_bind_int)(statement, 2, port) != SQLITE_OK) {
+		return false;
+	}
+	return (*proxy_sqlite3_step)(statement) == SQLITE_ROW;
+}
+#endif
+
 void * MySQL_Monitor::monitor_ping() {
 	mysql_close(mysql_init(NULL));
 	// initialize the MySQL Thread (note: this is not a real thread, just the structures associated with it)
@@ -3467,6 +3493,16 @@ VALGRIND_ENABLE_ERROR_REPORTING;
 
 			new_query=(char *)"SELECT hostname,port,COALESCE(CAST(AVG(ping_success_time_us) AS INTEGER),10000) FROM (SELECT hostname,port,ping_success_time_us,ping_error FROM mysql_server_ping_log WHERE hostname='%s' AND port='%s' ORDER BY time_start_us DESC LIMIT 3) a WHERE ping_error IS NULL GROUP BY hostname,port";
 			for (j=0;j<i;j++) {
+#ifdef PROXYSQL31
+				// Bring back a host shunned for errors once its latest ping succeeded. Without
+				// this, a shunned host returns only when a query selects its hostgroup, so a
+				// hostgroup with no traffic keeps it SHUNNED indefinitely after it recovered.
+				if (mysql_thread___monitor_unshun_on_ping_success &&
+					mysql_latest_ping_succeeded(monitordb, addresses[j], atoi(ports[j])) &&
+					MyHGM->unshun_on_monitor_success(addresses[j], atoi(ports[j]))) {
+					proxy_info("Monitor: server %s:%s answers pings again; no longer SHUNNED\n", addresses[j], ports[j]);
+				}
+#endif
 				char *buff=(char *)malloc(strlen(new_query)+strlen(addresses[j])+strlen(ports[j])+16);
 				sprintf(buff,new_query,addresses[j],ports[j]);
 				monitordb->execute_statement(buff, &error , &cols , &affected_rows , &resultset);
@@ -6334,7 +6370,7 @@ void * monitor_AWS_Aurora_thread_HG(void *arg) {
 			") SESSION_ID, " // it seems that during a failover, the old writer can keep MASTER_SESSION_ID because not updated
 			"LAST_UPDATE_TIMESTAMP, "
 			"IF(SESSION_ID = 'MASTER_SESSION_ID', 0, REPLICA_LAG_IN_MILLISECONDS) AS REPLICA_LAG_IN_MILLISECONDS, "
-			"CPU "
+			"CPU, TIMESTAMPDIFF(MICROSECOND, LAST_UPDATE_TIMESTAMP, NOW(6)) "
 			"FROM INFORMATION_SCHEMA.REPLICA_HOST_STATUS WHERE"
 			" ( "
 			"(REPLICA_LAG_IN_MILLISECONDS >= 0 AND REPLICA_LAG_IN_MILLISECONDS <= 600000)" // lag between 0 and 10 minutes
@@ -6417,22 +6453,28 @@ __exit_monitor_aws_aurora_HG_thread:
 			//AWS_Aurora_status_entry *ase_l = new AWS_Aurora_status_entry(mmsd->t1, mmsd->t2-mmsd->t1, mmsd->mysql_error_msg);
 			AWS_Aurora_status_entry *ase = new AWS_Aurora_status_entry(time_now, mmsd->t2-mmsd->t1, mmsd->mysql_error_msg);
 			AWS_Aurora_status_entry *ase_l = new AWS_Aurora_status_entry(time_now, mmsd->t2-mmsd->t1, mmsd->mysql_error_msg);
-			if (mmsd->interr == 0 && mmsd->result) {
-				int num_fields=0;
-				num_fields = mysql_num_fields(mmsd->result);
-				if (num_fields!=5) {
+			if (mmsd->interr == 0 && !mmsd->mysql_error_msg && mmsd->result) {
+				if (mysql_num_fields(mmsd->result) != 6) {
 					proxy_error("Incorrect number of fields, please report a bug\n");
 				} else {
+					// Allow one missed poll and a full check timeout.
+					const uint64_t valid_until_ms = mmsd->t1 / 1000 + 2 * check_interval_ms + check_timeout_ms;
+					// Aurora status rows can be several hundred milliseconds old during normal operation.
+					constexpr int64_t max_row_age_us = 2'000'000;
 					MYSQL_ROW row;
 					while ((row = mysql_fetch_row(mmsd->result))) {
-						AWS_Aurora_replica_host_status_entry *arhse = new AWS_Aurora_replica_host_status_entry(row[0], row[1], row[2], row[3], row[4]);
-						ase->add_host_status(arhse);
-						AWS_Aurora_replica_host_status_entry *arhse_l = new AWS_Aurora_replica_host_status_entry(row[0], row[1], row[2], row[3], row[4]);
-						ase_l->add_host_status(arhse_l);
+						auto* status = new AWS_Aurora_replica_host_status_entry(row[0], row[1], row[2], row[3], row[4]);
+						auto* logged_status = new AWS_Aurora_replica_host_status_entry(row[0], row[1], row[2], row[3], row[4]);
+						const int64_t row_age_us = row[5] ? strtoll(row[5], nullptr, 10) : -1;
+						if (row_age_us >= 0 && row_age_us <= max_row_age_us) {
+							status->lag_valid_until_ms = valid_until_ms;
+						}
+						ase_l->add_host_status(status);
+						ase->add_host_status(logged_status);
 					}
 				}
 				mysql_free_result(mmsd->result);
-				mmsd->result=NULL;
+				mmsd->result = nullptr;
 			}
 
 			if (lasts_ase[ase_idx]) {
@@ -6441,6 +6483,11 @@ __exit_monitor_aws_aurora_HG_thread:
 			}
 			lasts_ase[ase_idx] = ase_l;
 			GloMyMon->evaluate_aws_aurora_results(wHG, rHG, &lasts_ase[0], ase_idx, max_lag_ms, add_lag_ms, min_lag_ms, lag_num_checks, inventory_managed);
+
+			// Publish the current estimates after role changes so newly installed runtime rows get this poll's lag too.
+			if (!ase_l->host_statuses->empty()) {
+				MyHGM->update_aws_aurora_lag(wHG, rHG, domain_name, *ase_l->host_statuses);
+			}
 
 			// Auto-purge servers that disappear from REPLICA_HOST_STATUS
 			// Only process if autopurge is enabled and query was successful with results
@@ -8401,9 +8448,9 @@ void MySQL_Monitor::evaluate_aws_aurora_results(unsigned int wHG, unsigned int r
 #ifdef TEST_AURORA
 					action_yes++;
 					(enable ? enabling++ : disabling++);
-					rla_rc = MyHGM->aws_aurora_replication_lag_action(wHG, rHG, hse->server_id, current_lag_ms, enable, is_writer, verbose);
+					rla_rc = MyHGM->aws_aurora_replication_lag_action(wHG, rHG, hse->server_id, current_lag_ms, enable, is_writer, hse->lag_valid_until_ms, verbose);
 #else
-					rla_rc = MyHGM->aws_aurora_replication_lag_action(wHG, rHG, hse->server_id, current_lag_ms, enable, is_writer);
+					rla_rc = MyHGM->aws_aurora_replication_lag_action(wHG, rHG, hse->server_id, current_lag_ms, enable, is_writer, hse->lag_valid_until_ms);
 #endif // TEST_AURORA
 				} else {
 #ifdef TEST_AURORA
@@ -8411,7 +8458,7 @@ void MySQL_Monitor::evaluate_aws_aurora_results(unsigned int wHG, unsigned int r
 #endif // TEST_AURORA
 					if (is_writer ) {
 						// if the server is a writer we run it anyway. This will perform some sanity check
-						rla_rc = MyHGM->aws_aurora_replication_lag_action(wHG, rHG, hse->server_id, current_lag_ms, enable, is_writer);
+						rla_rc = MyHGM->aws_aurora_replication_lag_action(wHG, rHG, hse->server_id, current_lag_ms, enable, is_writer, hse->lag_valid_until_ms);
 					}
 				}
 				//if (is_writer == true && rla_rc == false) {

@@ -15,6 +15,7 @@
 #include "MySQL_Query_Processor.h"
 #include "MySQL_Logger.hpp"
 #include "Session_Scheduler.h"
+#include "Worker_Scheduler.h"
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -23,6 +24,24 @@ extern PgSQL_Threads_Handler* GloPTH;
 extern PgSQL_Logger* GloPgSQL_Logger;
 extern MySQL_Logger* GloMyLogger;
 #ifdef PROXYSQL31
+
+static PgSQL_Session* new_pgsql_client(PgSQL_Thread& worker, int (&fds)[2], int hid) {
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) BAIL_OUT("socketpair failed");
+	auto* sess = new PgSQL_Session();
+	sess->thread = &worker;
+	sess->status = WAITING_CLIENT_DATA;
+	sess->current_hostgroup = sess->default_hostgroup = hid;
+	auto* client = sess->client_myds = new PgSQL_Data_Stream();
+	client->init(MYDS_FRONTEND, sess, fds[0]);
+	client->myconn = new PgSQL_Connection(true);
+	char username[] = "scheduler", password[] = "", database[] = "unit";
+	client->myconn->userinfo->set(username, password, database, nullptr);
+	client->myprot.init(&sess->client_myds, client->myconn->userinfo, sess);
+	client->DSS = STATE_SLEEP;
+	worker.mysql_sessions->add(sess);
+	worker.mypolls.add(POLLIN, fds[0], client, worker.curtime);
+	return sess;
+}
 
 static void test_speculative_miss() {
 	PgSQL_Thread worker;
@@ -36,25 +55,12 @@ static void test_speculative_miss() {
 	PgHGM->wrunlock();
 	if (rc || !hg) BAIL_OUT("hostgroup initialization failed");
 	int fds[2];
-	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) BAIL_OUT("socketpair failed");
-	auto* sess = new PgSQL_Session();
-	sess->thread = &worker;
+	auto* sess = new_pgsql_client(worker, fds, 810);
 	sess->connections_handler = true;
 	sess->status = CONNECTING_SERVER;
-	sess->current_hostgroup = sess->default_hostgroup = 810;
-	sess->client_myds = new PgSQL_Data_Stream();
-	sess->client_myds->init(MYDS_FRONTEND, sess, fds[0]);
-	sess->client_myds->myconn = new PgSQL_Connection(true);
-	char username[] = "scheduler";
-	char password[] = "";
-	char database[] = "unit";
-	sess->client_myds->myconn->userinfo->set(username, password, database, nullptr);
-	sess->client_myds->DSS = STATE_SLEEP;
 	sess->mybe = sess->find_or_create_backend(810);
 	sess->mybe->server_myds->max_connect_time = worker.curtime + 1000000;
 	sess->to_process = 1;
-	worker.mysql_sessions->add(sess);
-	worker.mypolls.add(POLLIN, fds[0], sess->client_myds, worker.curtime);
 	const auto failures = worker.status_variables.stvar[st_var_ConnPool_get_conn_failure];
 	const auto created = PgHGM->status.server_connections_created;
 	const int poll_index = sess->client_myds->poll_fds_idx;
@@ -78,7 +84,7 @@ static void test_speculative_miss() {
 	auto* incompatible = new PgSQL_Connection(false);
 	incompatible->parent = server;
 	incompatible->async_state_machine = ASYNC_IDLE;
-	char other_username[] = "other_user";
+	char other_username[] = "other_user", password[] = "", database[] = "unit";
 	incompatible->userinfo->set(other_username, password, database, nullptr);
 	server->ConnectionsFree->add(incompatible);
 	const auto incompatible_result = sess->run_step(PgSQL_Pool_Acquire_Mode::EstablishedOnly);
@@ -91,6 +97,47 @@ static void test_speculative_miss() {
 		"incompatible speculative miss preserves waiter, retry, poll and failure state");
 	worker.unregister_session(0);
 	delete sess;
+	close(fds[1]);
+}
+
+// Two simple queries arrive in one read. The first times out during a
+// release handoff. The second needs a new connection to another hostgroup.
+static void test_buffered_timeout_retry() {
+	PgSQL_Thread worker;
+	if (!worker.init()) BAIL_OUT("worker initialization failed");
+	worker.curtime = monotonic_time();
+	PgHGM->wrlock();
+	auto* empty = PgHGM->MyHGC_lookup(813);
+	const int rc = PgHGM->create_new_server_in_hg(814, {"127.0.0.1", 1, "unit"}, {1, 1, 0});
+	auto* target = PgHGM->MyHGC_find(814);
+	PgHGM->wrunlock();
+	if (!empty || rc || !target) BAIL_OUT("hostgroup initialization failed");
+	int fds[2];
+	auto* sess = new_pgsql_client(worker, fds, 813);
+	auto* client = sess->client_myds;
+	const char queries[][14] = {"Q\0\0\0\x0dSELECT 1", "Q\0\0\0\x0dSELECT 2"};
+	for (const auto& query : queries) {
+		void* packet = l_alloc(sizeof(query));
+		memcpy(packet, query, sizeof(query));
+		client->PSarrayIN->add(packet, sizeof(query));
+	}
+	const auto first = sess->run_step(Pool_Acquire_Mode::Normal);
+	ok(first == Session_Run_Result::WaitBackend && worker.waiter_lists.head(813) && client->PSarrayIN->len == 1,
+		"first query waits while the second remains buffered");
+	if (!sess->mybe) BAIL_OUT("missing backend");
+	sess->mybe->server_myds->max_connect_time = worker.curtime;
+	sess->default_hostgroup = 814;
+	Worker_Scheduler<PgSQL_Thread, PgSQL_Session, PgSQL_Connection, PgSQL_HostGroups_Manager> scheduler(worker, *PgHGM);
+	worker.released_hostgroups.push_back(813);
+	scheduler.dispatch_released();
+	ok(worker.status_variables.stvar[st_var_max_connect_timeout_err] == 1 && sess->established_checkout_unavailable &&
+		worker.waiter_lists.empty() && sess->continuation_queued && !client->PSarrayIN->len &&
+		sess->current_hostgroup == 814 && !target->pool_stats.acquisitions(),
+		"timeout and speculative miss queue the buffered query without opening a connection");
+	scheduler.run_late(false);
+	ok(target->pool_stats.acquisitions() == 1 && worker.session_continuations.empty(),
+		"normal checkout runs without a new frontend event or a backendless scan");
+	if (worker.mysql_sessions->len) worker.close_scheduled_session(0);
 	close(fds[1]);
 }
 
@@ -543,13 +590,14 @@ static void test_mysql_paused_buffered_work() {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(45);
+	plan(48);
 	if (test_init_minimal() || test_init_auth() || test_init_query_processor() || test_init_hostgroups())
 		BAIL_OUT("scheduler test initialization failed");
 	GloPgSQL_Logger = new PgSQL_Logger();
 	GloMyLogger = new MySQL_Logger();
 	pgsql_thread___connect_retries_delay = 1;
 	test_speculative_miss();
+	test_buffered_timeout_retry();
 	test_mysql_speculative_miss();
 	test_mysql_warming_policy();
 	test_pgsql_warming_policy();

@@ -872,6 +872,13 @@ bool MySQL_Connection::match_ff_req_options(const MySQL_Connection *c) {
 	if (frontend->myds && frontend->myds->sess->session_fast_forward) {
 		bool ret = (frontend->options.client_flag & CLIENT_DEPRECATE_EOF) ==
 				(backend->mysql->server_capabilities & CLIENT_DEPRECATE_EOF);
+#ifdef PROXYSQL31
+		// Packets are relayed as they are: COM_QUERY and COM_STMT_EXECUTE are laid out
+		// differently with CLIENT_QUERY_ATTRIBUTES, so client and backend must agree (#6762).
+		if (((frontend->options.client_flag & CLIENT_QUERY_ATTRIBUTES) != 0) != backend->query_attributes_negotiated()) {
+			ret = false;
+		}
+#endif // PROXYSQL31
 		if (ret == false) {
 			if (frontend->myds && frontend->myds->PSarrayIN) {
 				PtrSizeArray * PSarrayIN = frontend->myds->PSarrayIN;
@@ -898,19 +905,20 @@ bool MySQL_Connection::match_ff_req_options(const MySQL_Connection *c) {
 	}
 }
 
+#ifdef PROXYSQL31
+bool MySQL_Connection::query_attributes_negotiated() const {
+	return mysql != NULL && mariadb_query_attributes_negotiated(mysql);
+}
+#endif // PROXYSQL31
+
 bool MySQL_Connection::match_tracked_options(const MySQL_Connection *c) {
 	uint32_t cf1 = options.client_flag; // own client flags
 	uint32_t cf2 = c->options.client_flag; // other client flags
-	if ((cf1 & CLIENT_FOUND_ROWS) == (cf2 & CLIENT_FOUND_ROWS)) {
-		if ((cf1 & CLIENT_MULTI_STATEMENTS) == (cf2 & CLIENT_MULTI_STATEMENTS)) {
-			if ((cf1 & CLIENT_MULTI_RESULTS) == (cf2 & CLIENT_MULTI_RESULTS)) {
-				if ((cf1 & CLIENT_IGNORE_SPACE) == (cf2 & CLIENT_IGNORE_SPACE)) {
-					return true;
-				}
-			}
-		}
-	}
-	return false;
+	// CLIENT_PS_MULTI_RESULTS decides whether the server returns the OUT parameters of a
+	// prepared CALL: a client without it must not get a backend connection with it (#6758).
+	const uint32_t tracked = CLIENT_FOUND_ROWS | CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS |
+		CLIENT_PS_MULTI_RESULTS | CLIENT_IGNORE_SPACE;
+	return (cf1 & tracked) == (cf2 & tracked);
 }
 
 void MySQL_Connection::connect_start_SetAttributes() {
@@ -1018,6 +1026,10 @@ void MySQL_Connection::connect_start_SetClientFlag(unsigned long& client_flags) 
 					if (orig_client_flags & CLIENT_MULTI_RESULTS) {
 						client_flags |= CLIENT_MULTI_RESULTS;
 					}
+					// The OUT parameters of a prepared CALL are returned only with it (#6758)
+					if (orig_client_flags & CLIENT_PS_MULTI_RESULTS) {
+						client_flags |= CLIENT_PS_MULTI_RESULTS;
+					}
 					if (orig_client_flags & CLIENT_IGNORE_SPACE) {
 						client_flags |= CLIENT_IGNORE_SPACE;
 					}
@@ -1050,12 +1062,27 @@ void MySQL_Connection::connect_start_SetClientFlag(unsigned long& client_flags) 
 		client_flags |= CLIENT_DEPRECATE_EOF;
 	}
 
+#ifdef PROXYSQL31
+	// Query attributes (#6762): a request only. The connector keeps the flag if the backend
+	// advertises it; query_attributes_negotiated() reports the outcome for this connection.
+	if (mysql_thread___enable_server_query_attributes) {
+		client_flags |= CLIENT_QUERY_ATTRIBUTES;
+	}
+#endif // PROXYSQL31
+
 	if (myds != NULL) {
 		if (myds->sess != NULL) {
 			if (myds->sess->session_fast_forward) { // this is a fast_forward connection
 				assert(myds->sess->client_myds != NULL);
 				MySQL_Connection * c = myds->sess->client_myds->myconn;
 				assert(c != NULL);
+#ifdef PROXYSQL31
+				// Fast forward relays packets unchanged: follow what the client negotiated.
+				client_flags &= ~CLIENT_QUERY_ATTRIBUTES;
+				if (c->options.client_flag & CLIENT_QUERY_ATTRIBUTES) {
+					client_flags |= CLIENT_QUERY_ATTRIBUTES;
+				}
+#endif // PROXYSQL31
 				client_flags &= ~(CLIENT_DEPRECATE_EOF); // we disable it by default
 				// if both client_flag and server_capabilities (used for client) , set CLIENT_DEPRECATE_EOF
 				if (c->options.client_flag & CLIENT_DEPRECATE_EOF) {
@@ -1384,6 +1411,19 @@ void MySQL_Connection::apply_local_infile_policy() {
 void MySQL_Connection::real_query_start() {
 	PROXY_TRACE();
 	apply_local_infile_policy();
+#ifdef PROXYSQL31
+	// Query attributes (#6762). On a connection that negotiated CLIENT_QUERY_ATTRIBUTES the
+	// connector frames every COM_QUERY accordingly, with no attributes unless a block is
+	// attached here. Only the client's own query gets its attributes; the connector drops the
+	// block once this command is sent, so it cannot reach a later query on this connection.
+	if (myds != NULL && myds->sess != NULL) {
+		const char* attrs = NULL;
+		size_t attrs_len = 0;
+		if (myds->sess->query_attributes_for_backend(query.ptr, &attrs, &attrs_len)) {
+			mariadb_set_query_attributes(mysql, attrs, attrs_len);
+		}
+	}
+#endif // PROXYSQL31
 	async_exit_status = mysql_real_query_start(&interr , mysql, query.ptr, query.length);
 }
 
@@ -1910,6 +1950,13 @@ handler_again:
 			}
 */
 			update_warning_count_from_statement();
+			if (!mysql_stmt_errno(query.stmt) && !mysql_errno(mysql) && mysql_stmt_more_results(query.stmt)) {
+				// A CALL returns one result per result set of the procedure, then
+				// its final OK (CLIENT_PS_MULTI_RESULTS). Return control to the
+				// session (async_query() returns 2) so it sends this result before
+				// the next one is read.
+				async_state_machine = ASYNC_NEXT_RESULT_START;
+			}
 			break;
 //		case ASYNC_STMT_EXECUTE_SUCCESSFUL:
 //			break;
@@ -1917,6 +1964,21 @@ handler_again:
 //			break;
 
 		case ASYNC_NEXT_RESULT_START:
+			if (query.stmt) {
+				// The previous result of the prepared statement was already sent.
+				if (query.stmt_result) {
+					mysql_free_result(query.stmt_result);
+					query.stmt_result = NULL;
+				}
+				mysql_stmt_free_result(query.stmt);
+				async_exit_status = mysql_stmt_next_result_start(&interr, query.stmt);
+				if (async_exit_status) {
+					next_event(ASYNC_NEXT_RESULT_CONT);
+				} else {
+					NEXT_IMMEDIATE(ASYNC_STMT_EXECUTE_STORE_RESULT_START);
+				}
+				break;
+			}
 			async_exit_status = mysql_next_result_start(&interr, mysql);
 			if (async_exit_status) {
 				next_event(ASYNC_NEXT_RESULT_CONT);
@@ -1931,11 +1993,18 @@ handler_again:
 
 		case ASYNC_NEXT_RESULT_CONT:
 			if (event) {
-				async_exit_status = mysql_next_result_cont(&interr, mysql, mysql_status(event, true));
+				if (query.stmt) {
+					async_exit_status = mysql_stmt_next_result_cont(&interr, query.stmt, mysql_status(event, true));
+				} else {
+					async_exit_status = mysql_next_result_cont(&interr, mysql, mysql_status(event, true));
+				}
 			}
 			if (async_exit_status) {
 				next_event(ASYNC_NEXT_RESULT_CONT);
 			} else {
+				if (query.stmt) {
+					NEXT_IMMEDIATE(ASYNC_STMT_EXECUTE_STORE_RESULT_START);
+				}
 #ifdef PROXYSQL_USE_RESULT
 				NEXT_IMMEDIATE(ASYNC_USE_RESULT_START);
 #else
@@ -2539,6 +2608,7 @@ int MySQL_Connection::async_query(short event, char *stmt, unsigned long length,
 	if (async_state_machine==ASYNC_STMT_EXECUTE_END) {
 		PROXY_TRACE2();
 		query.stmt_meta=NULL;
+		processing_multi_statement=false; // the last result of a multi-result execute was read
 		async_state_machine=ASYNC_QUERY_END;
 		compute_unknown_transaction_status();
 		if (mysql_stmt_errno(query.stmt)) {
@@ -3820,6 +3890,10 @@ void MySQL_Connection::get_backend_conn_info_json(json& j) {
 	j["client_flag"]["client_found_rows"] = (options.client_flag & CLIENT_FOUND_ROWS ? 1 : 0);
 	j["client_flag"]["client_multi_statements"] = (options.client_flag & CLIENT_MULTI_STATEMENTS ? 1 : 0);
 	j["client_flag"]["client_deprecate_eof"] = (options.client_flag & CLIENT_DEPRECATE_EOF ? 1 : 0);
+#ifdef PROXYSQL31
+	// What this backend connection negotiated, not what was requested (#6762).
+	j["client_flag"]["client_query_attributes"] = (query_attributes_negotiated() ? 1 : 0);
+#endif
 	if (mysql && ret_mysql) {
 		json& jcm = j["mysql"];
 		get_mysql_info_json(jcm);

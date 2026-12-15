@@ -18,9 +18,12 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
+#include "json.hpp"
+
+using nlohmann::json;
 
 CommandLine cl;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 struct TestCase {
     std::string name;
@@ -31,36 +34,36 @@ struct TestCase {
 };
 
 // Helper to create connection
-PGConnPtr createConnection(const std::string& options, std::string& error_msg) {
-    std::stringstream ss;
-    ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-    ss << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-    ss << " sslmode=disable";
-    if (!options.empty()) {
-        ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        error_msg = PQerrorMessage(conn);
-        PQfinish(conn);
+PGConnPtr createConnection(const std::string& options, std::string& error_msg,
+                           const std::string& application_name = "") {
+    PGConnPtr conn = pg_connect(pg_client_opts(cl).sslmode("disable").options(options)
+        .extra(application_name.empty() ? "" : "application_name=" + application_name));
+    if (PQstatus(conn.get()) != CONNECTION_OK) {
+        error_msg = PQerrorMessage(conn.get());
         return PGConnPtr(nullptr, &PQfinish);
     }
     error_msg.clear();
-    return PGConnPtr(conn, &PQfinish);
+    return conn;
 }
 
-// Helper to get variable value
-std::string getVar(PGconn* conn, const char* name) {
-    PGresult* res = PQexec(conn, (std::string("SHOW ") + name).c_str());
+// Helper to get the hostgroup the session is locked on (-1 when not locked).
+// The lock for untracked options is set when the first query is routed, so run one first.
+int getLockedHostgroup(PGconn* conn) {
+    PGresult* res = PQexec(conn, "SELECT 1");
+    PQclear(res);
+    res = PQexec(conn, "PROXYSQL INTERNAL SESSION");
     if (!res || PQresultStatus(res) != PGRES_TUPLES_OK) {
         PQclear(res);
-        return "";
+        return -2;
     }
-    char* val = PQgetvalue(res, 0, 0);
-    std::string result = val ? val : "";
+    const std::string json_str = PQgetvalue(res, 0, 0);
     PQclear(res);
-    return result;
+    try {
+        const json j = json::parse(json_str);
+        return j.at("locked_on_hostgroup").get<int>();
+    } catch (...) {
+        return -2;
+    }
 }
 
 int main(int argc, char** argv) {
@@ -323,7 +326,7 @@ int main(int argc, char** argv) {
     // Verify DateStyle is actually set
     // This will be verified separately after connection
 
-    const int num_tests = tests.size() + 6; // +4 verification tests, +2 conninfo-quoting tests
+    const int num_tests = tests.size() + 12; // +4 verification tests, +2 conninfo-quoting tests, +6 application_name tests
     plan(num_tests);
 
     int pass_count = 0;
@@ -373,7 +376,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c DateStyle=SQL,\\\\ DMY", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "DateStyle");
+            std::string val = pg_scalar(conn.get(), "SHOW DateStyle");
             bool correct = (val.find("SQL") != std::string::npos && val.find("DMY") != std::string::npos);
             diag("Expected: SQL, DMY");
             diag("Got: %s", val.c_str());
@@ -390,7 +393,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c DateStyle=MDY", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "DateStyle");
+            std::string val = pg_scalar(conn.get(), "SHOW DateStyle");
             // Should be completed to "ISO, MDY" (format from default, order from param)
             bool has_order = (val.find("MDY") != std::string::npos);
             diag("Got: %s (should contain MDY)", val.c_str());
@@ -407,7 +410,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c DateStyle=SQL,\\\\ DMY", error);
         if (conn) {
-            std::string startup_val = getVar(conn.get(), "DateStyle");
+            std::string startup_val = pg_scalar(conn.get(), "SHOW DateStyle");
             diag("Startup value: %s", startup_val.c_str());
 
             // SET to different value
@@ -417,7 +420,7 @@ int main(int argc, char** argv) {
                 diag("SET failed: %s", set_res ? PQresultErrorMessage(set_res) : "null result");
             }
             PQclear(set_res);
-            std::string set_val = getVar(conn.get(), "DateStyle");
+            std::string set_val = pg_scalar(conn.get(), "SHOW DateStyle");
             diag("After SET: %s", set_val.c_str());
 
             // Verify SET actually changed the value
@@ -433,7 +436,7 @@ int main(int argc, char** argv) {
                 diag("RESET failed: %s", reset_res ? PQresultErrorMessage(reset_res) : "null result");
             }
             PQclear(reset_res);
-            std::string reset_val = getVar(conn.get(), "DateStyle");
+            std::string reset_val = pg_scalar(conn.get(), "SHOW DateStyle");
             diag("After RESET: %s", reset_val.c_str());
 
             // Verify all conditions: SET worked, RESET worked, and value reverted
@@ -451,7 +454,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c search_path=public,\\\\ private", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "search_path");
+            std::string val = pg_scalar(conn.get(), "SHOW search_path");
             // search_path should contain both schemas
             bool has_public = (val.find("public") != std::string::npos);
             bool has_private = (val.find("private") != std::string::npos);
@@ -480,7 +483,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c myapp.tag=a\\'b", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "myapp.tag");
+            std::string val = pg_scalar(conn.get(), "SHOW myapp.tag");
             diag("Expected: a'b");
             diag("Got: %s", val.c_str());
             ok(val == "a'b", "apostrophe in an option value reaches the backend intact");
@@ -501,7 +504,7 @@ int main(int argc, char** argv) {
         std::string error;
         PGConnPtr conn = createConnection("-c myapp.tag=x\\'\\\\ host=\\'127.0.0.99", error);
         if (conn) {
-            std::string val = getVar(conn.get(), "myapp.tag");
+            std::string val = pg_scalar(conn.get(), "SHOW myapp.tag");
             diag("Expected: x' host='127.0.0.99");
             diag("Got: %s", val.c_str());
             ok(val == "x' host='127.0.0.99",
@@ -509,6 +512,79 @@ int main(int argc, char** argv) {
         } else {
             diag("Connection failed: %s", error.c_str());
             ok(false, "quote+keyword in an option value stays a literal (connect failed)");
+        }
+    }
+
+    // Test 7 (issue #6478): application_name given in options ("-c application_name=...", as
+    // set by PGOPTIONS and some drivers) is a connection parameter, not an untracked variable.
+    // It must be reported back to the client and must not lock the session on its hostgroup.
+    // When it is also given as a connection parameter, that value wins, and among repeated
+    // options the last one wins, as in PostgreSQL.
+    {
+        diag("\n--- Verifying application_name in options ---");
+        std::string error;
+        PGConnPtr conn = createConnection("-c application_name=options_app", error);
+        if (conn) {
+            const char* val = PQparameterStatus(conn.get(), "application_name");
+            diag("Expected: options_app");
+            diag("Got: %s", val ? val : "(null)");
+            ok(val && std::string(val) == "options_app",
+               "application_name in options is reported to the client");
+            int hg = getLockedHostgroup(conn.get());
+            diag("locked_on_hostgroup: %d", hg);
+            ok(hg == -1, "application_name in options does not lock the hostgroup");
+        } else {
+            diag("Connection failed: %s", error.c_str());
+            ok(false, "application_name in options is reported to the client (connect failed)");
+            ok(false, "application_name in options does not lock the hostgroup (connect failed)");
+        }
+    }
+    {
+        diag("\n--- Verifying application_name as connection parameter and in options ---");
+        std::string error;
+        PGConnPtr conn = createConnection("-c application_name=options_app", error, "startup_app");
+        if (conn) {
+            const char* val = PQparameterStatus(conn.get(), "application_name");
+            diag("Expected: startup_app");
+            diag("Got: %s", val ? val : "(null)");
+            ok(val && std::string(val) == "startup_app",
+               "application_name connection parameter takes precedence over options");
+            int hg = getLockedHostgroup(conn.get());
+            diag("locked_on_hostgroup: %d", hg);
+            ok(hg == -1, "application_name in both places does not lock the hostgroup");
+        } else {
+            diag("Connection failed: %s", error.c_str());
+            ok(false, "application_name connection parameter takes precedence over options (connect failed)");
+            ok(false, "application_name in both places does not lock the hostgroup (connect failed)");
+        }
+    }
+    {
+        diag("\n--- Verifying repeated application_name in options ---");
+        std::string error;
+        PGConnPtr conn = createConnection("-c application_name=first_app -c application_name=last_app", error);
+        if (conn) {
+            const char* val = PQparameterStatus(conn.get(), "application_name");
+            diag("Expected: last_app");
+            diag("Got: %s", val ? val : "(null)");
+            ok(val && std::string(val) == "last_app",
+               "last of repeated application_name options wins");
+        } else {
+            diag("Connection failed: %s", error.c_str());
+            ok(false, "last of repeated application_name options wins (connect failed)");
+        }
+    }
+    // Control: an untracked option still locks the hostgroup, so the checks above can fail.
+    {
+        diag("\n--- Verifying an untracked option still locks the hostgroup ---");
+        std::string error;
+        PGConnPtr conn = createConnection("-c geqo=off", error);
+        if (conn) {
+            int hg = getLockedHostgroup(conn.get());
+            diag("locked_on_hostgroup: %d", hg);
+            ok(hg >= 0, "untracked option (geqo) locks the hostgroup");
+        } else {
+            diag("Connection failed: %s", error.c_str());
+            ok(false, "untracked option (geqo) locks the hostgroup (connect failed)");
         }
     }
 

@@ -2,7 +2,7 @@
  * Core ABI adapter for mapped-hostgroup backend acquisition.
  *
  * The Engine is deliberately independent of ProxySQL types.  This unit is the
- * only production plugin code that touches the borrowed ABI-18 raw-backend
+ * only production plugin code that touches the borrowed ABI-19 raw-backend
  * service table; the standalone engine test target does not compile it.
  *
  * Ownership contract:

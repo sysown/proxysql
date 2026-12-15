@@ -981,6 +981,9 @@ public:
 		//! ProxySQL session wait timeout. Unit: 'ms'.
 		bool monitor_wait_timeout;
 		bool monitor_writer_is_also_reader;
+#ifdef PROXYSQL31
+		bool monitor_unshun_on_ping_success;
+#endif
 		bool monitor_replication_lag_group_by_host;
 		//! How frequently a replication lag check is performed. Unit: 'ms'.
 		int monitor_replication_lag_interval;
@@ -1110,6 +1113,9 @@ public:
 		char* add_ldap_user_comment;
 		char* default_variables[PGSQL_NAME_LAST_LOW_WM];
 		char* firewall_whitelist_errormsg;
+#ifdef PROXYSQL31
+		char* proxy_protocol_networks; // PROXY protocol v1 trusted networks
+#endif
 #ifdef DEBUG
 		bool session_debug;
 #endif /* DEBUG */
