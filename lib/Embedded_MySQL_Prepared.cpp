@@ -986,13 +986,19 @@ bool handle_mysql_prepared(MySQL_Session& session, PtrSize_t& pkt) {
         }
 
         const unsigned char* eff = nullptr;
+        // Types for a first execution sent without types whose parameters are all NULL (#6779).
+        // Used for this execution only: they are not stored in st.effective_types.
+        std::vector<unsigned char> null_types;
         if (num_params > 0 && !new_flag) {
-            if (st.effective_types.empty()) {
+            if (!st.effective_types.empty()) {
+                eff = st.effective_types.data();
+            } else if (MySQL_Protocol::stmt_execute_all_null_types(base, pkt.size, num_params, null_types)) {
+                eff = null_types.data();
+            } else {
                 send_err(session, rseq + 1, 1210, "HY000", "Missing COM_STMT_EXECUTE parameter types");
                 finish_consume();
                 return true;
             }
-            eff = st.effective_types.data();
         }
 
         // decode

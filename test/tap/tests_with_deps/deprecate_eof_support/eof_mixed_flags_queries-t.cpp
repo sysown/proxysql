@@ -37,7 +37,6 @@ vector<conn_cnf_t> gen_all_configs(const string& ff_user) {
 	for (const vector<bool>& bin_vec : all_bin_vec) {
 		all_test_cnfs.push_back({ bin_vec[4], bin_vec[3], bin_vec[2], bin_vec[1], bin_vec[0], ff_user });
 	}
-
 	return all_test_cnfs;
 }
 
@@ -81,55 +80,57 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	const auto execute_target_test = [&cl, &admin, &FF_USER] (const string test_file, bool clear_conns) -> int {
-		vector<conn_cnf_t> all_test_confs { gen_all_configs(FF_USER) };
+	const vector<conn_cnf_t> all_test_confs { gen_all_configs(FF_USER) };
+	const vector<string> test_files { "eof_packet_mixed_queries-t", "ok_packet_mixed_queries-t" };
+	plan(2 * all_test_confs.size() * test_files.size());
 
-		for (const conn_cnf_t& cnf : all_test_confs) {
-			const string cnf_str { to_string(cnf) };
-
-			if (clear_conns) {
-				diag("Executing test '%s' in FRESH backend conns with config '%s'", test_file.c_str(), cnf_str.c_str());
-
-				MYSQL_QUERY_T(admin, "UPDATE mysql_servers set max_connections=0");
-				MYSQL_QUERY_T(admin, "LOAD MYSQL SERVERS TO RUNTIME");
-
-				int wait_res = wait_for_cond(admin,
-					"SELECT IIF((SELECT SUM(ConnFree) FROM stats_mysql_connection_pool)=0, 'TRUE', 'FALSE')",
-					5
-				);
-				if (wait_res != EXIT_SUCCESS) {
-					diag("Error waiting for ProxySQL to close backend connection.");
-					return EXIT_FAILURE;
-				}
-
-				MYSQL_QUERY_T(admin, "LOAD MYSQL SERVERS FROM DISK");
-				MYSQL_QUERY_T(admin, "LOAD MYSQL SERVERS TO RUNTIME");
-			} else {
-				diag("Executing test '%s' REUSING backend conns with config '%s'", test_file.c_str(), cnf_str.c_str());
-			}
-
-			int test_res = execute_eof_test(cl, admin, test_file, cnf);
-			if (test_res != 0) {
-				break;
-			}
+	const auto reset_backend_pool = [admin]() -> int {
+		MYSQL_QUERY_T(admin, "UPDATE mysql_servers SET max_connections=0");
+		MYSQL_QUERY_T(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+		const int wait_res = wait_for_cond(admin,
+			"SELECT COALESCE(SUM(ConnFree), 0)=0 FROM stats_mysql_connection_pool", 5);
+		// Restore limits even if waiting for the pool to drain failed.
+		MYSQL_QUERY_T(admin, "LOAD MYSQL SERVERS FROM DISK");
+		MYSQL_QUERY_T(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+		if (wait_res != EXIT_SUCCESS) {
+			diag("Error waiting for ProxySQL to close idle backend connections");
+			return EXIT_FAILURE;
 		}
-
 		return EXIT_SUCCESS;
 	};
 
-	diag("Executing target tests with FRESH backend connections");
-	int rc = execute_target_test("eof_packet_mixed_queries-t", true);
-	if (rc != EXIT_SUCCESS) return rc;
-	rc = execute_target_test("ok_packet_mixed_queries-t", true);
-	if (rc != EXIT_SUCCESS) return rc;
+	const auto run_configurations = [&](const string& test_file) -> int {
+		for (const conn_cnf_t& cnf : all_test_confs) {
+			// Fast forward follows the frontend's negotiated compression.
+			const bool backend_compression = cnf.fast_forward ? cnf.f_conn_compr : cnf.b_conn_compr;
+			if (setenv("TAP_EOF_EXPECT_BACKEND_COMPRESSION", backend_compression ? "ON" : "OFF", 1) != 0) {
+				diag("Could not set the expected backend compression");
+				return EXIT_FAILURE;
+			}
+			// Negotiate this configuration on fresh connections before attempting reuse.
+			// A connection left by a different case can have different backend capabilities.
+			const string cnf_str { to_string(cnf) };
+			diag("Executing test '%s' in FRESH backend conns with config '%s'", test_file.c_str(), cnf_str.c_str());
+			if (reset_backend_pool() != EXIT_SUCCESS || execute_eof_test(cl, admin, test_file, cnf) != 0) {
+				return EXIT_FAILURE;
+			}
+			diag("Executing test '%s' REUSING backend conns with config '%s'", test_file.c_str(), cnf_str.c_str());
+			if (execute_eof_test(cl, admin, test_file, cnf) != 0) {
+				return EXIT_FAILURE;
+			}
+		}
+		return EXIT_SUCCESS;
+	};
 
-	diag("Executing target tests REUSING backend connections");
-	rc = execute_target_test("eof_packet_mixed_queries-t", false);
-	if (rc != EXIT_SUCCESS) return rc;
-	rc = execute_target_test("ok_packet_mixed_queries-t", false);
-	if (rc != EXIT_SUCCESS) return rc;
-
+	int rc = EXIT_SUCCESS;
+	for (const string& test_file : test_files) {
+		rc = run_configurations(test_file);
+		if (rc != EXIT_SUCCESS) {
+			break;
+		}
+	}
+	const int restored = reset_backend_pool();
 	mysql_close(admin);
 
-	return exit_status();
+	return rc == EXIT_SUCCESS && restored == EXIT_SUCCESS ? exit_status() : EXIT_FAILURE;
 }

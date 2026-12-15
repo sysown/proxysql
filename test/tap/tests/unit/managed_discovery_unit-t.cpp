@@ -135,7 +135,7 @@ void create_server_load_schema(SQLite3DB& db) {
 
 } // namespace
 int main() {
-    plan(54);
+    plan(56);
     test_init_minimal();
     test_init_query_processor();
     test_init_hostgroups();
@@ -368,6 +368,11 @@ int main() {
 		find_row(*aurora_runtime, 802, "aurora-reader.example", 3306) == nullptr &&
 		find_row(*aurora_runtime, 802, "aurora-writer.example", 3306) != nullptr,
 		"managed Aurora monitoring continues to apply writer and reader placement");
+	MyHGM->wrlock();
+	const MySrvC* promoted = MyHGM->find_server_in_hg(801, "aurora-reader.example", 3306);
+	const bool promoted_role = promoted && promoted->is_aws_aurora_writer();
+	MyHGM->wrunlock();
+	ok(promoted_role, "a promoted Aurora server has the writer role before the next monitor publication");
 	MyHGM->update_aws_aurora_set_reader(
 		801, 802, const_cast<char*>("aurora-native"), false);
 	aurora_runtime.reset(MyHGM->dump_table_mysql("mysql_servers"));
@@ -387,6 +392,12 @@ int main() {
 		!has_aurora_monitor_endpoint("aurora-native.example", 3306) &&
 		has_aurora_monitor_endpoint("aurora-reader-2.example", 3306),
 		"the refreshed Aurora monitor input removes stale endpoints");
+	MyHGM->update_aws_aurora_set_writer(801, 802, const_cast<char*>("aurora-native-writer"), false);
+	MyHGM->wrlock();
+	const MySrvC* discovered = MyHGM->find_server_in_hg(801, "aurora-native-writer.example", 3306);
+	const bool discovered_role = discovered && discovered->is_aws_aurora_writer();
+	MyHGM->wrunlock();
+	ok(discovered_role, "an auto-discovered Aurora writer has its role before the next monitor publication");
 	ok(manager->uninstall_server_discovery_controller(ProxySQL_ServerProtocol::mysql),
 		"Aurora discovery controller retires cleanly");
     return exit_status();

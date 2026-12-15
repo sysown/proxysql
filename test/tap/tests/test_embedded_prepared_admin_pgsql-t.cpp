@@ -205,8 +205,6 @@ static void libpq_checks(const char* host, const char* port, const char* user, c
         r = PQexec(c, ("SELECT COUNT(*) FROM mysql_servers WHERE " + where).c_str());
         ok(quota_error && PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1 && !strcmp(PQgetvalue(r, 0, 0), "0"), "Admin INSERT RETURNING rolls back on result quota failure");
         PQclear(r);
-        // Clean up even if a preceding assertion failed.
-        r = PQexec(c, ("DELETE FROM mysql_servers WHERE " + where).c_str()); PQclear(r);
         r = PQexec(c, "PROXY_SELECT hostgroup_id, hostname, port, CASE status WHEN 'ONLINE' "
                       "THEN 'ONLINE' WHEN 'SHUNNED' THEN 'ONLINE' WHEN 'OFFLINE_SOFT' THEN "
                       "'OFFLINE_SOFT' WHEN 'OFFLINE_HARD' THEN 'OFFLINE_HARD' ELSE status END status, "

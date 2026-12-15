@@ -6,7 +6,7 @@
  * WHY A UNIT TEST AND NOT A TAP TEST
  * ----------------------------------
  * Both accessors read what the backend announced by ParameterStatus during the native
- * handshake (PgSQL_Connection::native_params). pgsql-native_query_differential-t already
+ * handshake (PgSQL_Connection::native_params). pgsql-native_differential-t (query differential) already
  * compares them against the libpq path on a LIVE backend, but a live backend only ever
  * announces one thing: the infra runs PostgreSQL 16, so it says "16.14" and "UTF8". That
  * reaches exactly one of the four routes through the version conversion, and one encoding

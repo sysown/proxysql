@@ -2383,6 +2383,14 @@ bool MySQL_Threads_Handler::validate_variable(const char* name, const char* valu
  return false;
 }
 
+static long parse_passthrough_failure_limit(const char* value) {
+	// Zero disables a limit, so accept only a complete numeric value.
+	char* end = nullptr;
+	errno = 0;
+	const long limit = strtol(value, &end, 10);
+	return end == value || *end != '\0' || errno == ERANGE ? -1 : limit;
+}
+
 /**
  * @brief Validate and update a MySQL runtime variable through the admin interface.
  * @param name Null-terminated variable name.
@@ -2422,17 +2430,21 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 				// This option is stored as an integer for compatibility with the
 				// existing variable interface, but is documented and commonly set
 				// using the same true/false spelling as boolean variables.
-				int intv;
+				long intv;
 				if (nameS == "aws_blue_green_deployment_auto_discovery" && strcasecmp(value, "true") == 0) {
 					intv = 1;
 				} else if (nameS == "aws_blue_green_deployment_auto_discovery" && strcasecmp(value, "false") == 0) {
 					intv = 0;
+				} else if (nameS == "passthrough_auth_max_failures_per_user" ||
+					nameS == "passthrough_auth_max_failures_per_ip" ||
+					nameS == "passthrough_auth_failure_window_s") {
+					intv = parse_passthrough_failure_limit(value);
 				} else {
 					intv = atoi(value);
 				}
 				if (intv >= std::get<1>(it->second) && intv <= std::get<2>(it->second)) {
 					int * v = std::get<0>(it->second);
-					*v = intv;
+					*v = static_cast<int>(intv);
 					return true;
 				}
 				return false;
@@ -3172,9 +3184,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["passthrough_default_hg"]                    = make_tuple(&variables.passthrough_default_hg,                    0,    1024*1024, false);
 		VariablesPointers_int["passthrough_auth_cache_ttl_s"]              = make_tuple(&variables.passthrough_auth_cache_ttl_s,              0, 7*24*3600,    false);
 		VariablesPointers_int["passthrough_auth_max_inflight_probes"]      = make_tuple(&variables.passthrough_auth_max_inflight_probes,      1,      10000, false);
-		VariablesPointers_int["passthrough_auth_max_failures_per_user"]    = make_tuple(&variables.passthrough_auth_max_failures_per_user,    1,    1000000, false);
-		VariablesPointers_int["passthrough_auth_max_failures_per_ip"]      = make_tuple(&variables.passthrough_auth_max_failures_per_ip,      1,    1000000, false);
-		VariablesPointers_int["passthrough_auth_failure_window_s"]         = make_tuple(&variables.passthrough_auth_failure_window_s,         1,    7*24*3600, false);
+		VariablesPointers_int["passthrough_auth_max_failures_per_user"]    = make_tuple(&variables.passthrough_auth_max_failures_per_user,    0,    1000000, false);
+		VariablesPointers_int["passthrough_auth_max_failures_per_ip"]      = make_tuple(&variables.passthrough_auth_max_failures_per_ip,      0,    1000000, false);
+		VariablesPointers_int["passthrough_auth_failure_window_s"]         = make_tuple(&variables.passthrough_auth_failure_window_s,         0,    7*24*3600, false);
 		VariablesPointers_int["passthrough_auth_failure_map_cap"]          = make_tuple(&variables.passthrough_auth_failure_map_cap,        1000, 100000000, false);
 		// backend management
 		VariablesPointers_int["connpoll_reset_queue_length"] = make_tuple(&variables.connpoll_reset_queue_length, 0,           10000, false);
@@ -7315,6 +7327,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 	if (sess->client_myds->myconn == NULL) return NULL;
 	if (sess->client_myds->myconn->userinfo == NULL) return NULL;
 	unsigned int i;
+	const uint64_t lag_now_ms = max_lag_ms >= 0 && !gtid_uuid ? monotonic_time() / 1000 : 0;
 	unsigned long long session_track_backoff_until;
 	// Mirror of the hot-path optimization in 'MyHGC::get_random_MySrvC()': only ENFORCED
 	// mode ever writes 'MySrvC::session_track_backoff_until', so in DISABLED/OPTIONAL we
@@ -7387,7 +7400,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 								}
 							} else { // gtid_is not used
 								if (max_lag_ms >= 0) {
-									if ((unsigned int)max_lag_ms < (c->parent->aws_aurora_current_lag_us / 1000)) {
+									if (!c->parent->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 										status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
 										++i;
 										continue;
@@ -7417,7 +7430,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 	auto& thread_status_variables = status_variables;
 
 	auto connection_is_eligible = [requested_connection, requested_auth_type, requested_schema,
-		is_session_track_backoff_enabled, max_lag_ms_local, current_time,
+		is_session_track_backoff_enabled, max_lag_ms_local, current_time, lag_now_ms,
 			&thread_status_variables, gtid_uuid, _hid](
 		MySQL_Connection* candidate, bool record_lag_skip) -> bool {
 		if (!candidate->healthy || !candidate->reusable) {
@@ -7445,8 +7458,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 			return false;
 		}
 		if (gtid_uuid == nullptr && max_lag_ms_local >= 0 &&
-			static_cast<unsigned int>(max_lag_ms_local) <
-				(candidate->parent->aws_aurora_current_lag_us / 1000)) {
+			!candidate->parent->meets_aws_aurora_lag_limit(max_lag_ms_local, lag_now_ms)) {
 			if (record_lag_skip) {
 				thread_status_variables.stvar[
 					st_var_aws_aurora_replicas_skipped_during_query]++;

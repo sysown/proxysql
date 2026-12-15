@@ -3,10 +3,10 @@
 
 ### NOTES:
 ### version string is fetched from git history
-### when not available, specify GIT_VERSION_BASE during make:
+### when not available (for example, in a source archive), specify GIT_VERSION_BASE:
 ###
 ### ```
-### make GIT_VERSION_BASE="v3.x.y"
+### make GIT_VERSION_BASE="v3.0.14"
 ### ```
 
 GIT_VERSION_BASE := $(shell git describe --long --abbrev=7 2>/dev/null || git describe --long --abbrev=7 --always)
@@ -36,7 +36,7 @@ lint-tests:
 ### RELEASE TIERS & FEATURE FLAGS:
 ### ProxySQL supports three distinct release tiers built from the same codebase.
 ### The tier is controlled by environment variables which enable feature guards
-### and dynamically adjust the version number to maintain a clear upgrade path.
+### and select the release series independently of the source tag.
 ###
 ### 1. ProxySQL v3.0.x (Stable Tier)
 ###    - The default build.
@@ -48,7 +48,6 @@ lint-tests:
 ###    - Includes v3.0 features plus:
 ###      * FFTO (Fast Forward Traffic Observer)
 ###      * TSDB (Time Series Database subsystem)
-###    - Automatically increments the minor version (e.g., 3.0.6 -> 3.1.6).
 ###
 ### 3. ProxySQL v4.0.x (Plugin Chassis Tier)
 ###    - Enabled by setting `PROXYSQL40=1`.
@@ -58,7 +57,6 @@ lint-tests:
 ###      * Shared Prometheus registry access for plugins
 ###      * Generic admin-command alias dispatch
 ###      * GenAI plugin (built alongside core)
-###    - Automatically increments the major version (e.g., 3.0.6 -> 4.0.6).
 ###
 ### HIERARCHY: `PROXYSQL40=1` implies `PROXYSQL31=1` implies `PROXYSQLFFTO=1` + `PROXYSQLTSDB=1` + `PROXYSQLED25519=1`.
 
@@ -74,21 +72,19 @@ ifeq ($(PROXYSQL31),1)
     PROXYSQLED25519 := 1
 endif
 
-# Only increment version at the top-level make to avoid double-incrementing in recursive makes
-GIT_VERSION ?= $(GIT_VERSION_BASE)
+# The source version supplies the patch number and any development suffix.
+# Select the series once, then export the result to recursive builds.
 ifeq ($(MAKELEVEL),0)
-# Normalize GIT_VERSION by stripping leading 'v' for arithmetic
-GIT_VERSION_NORM := $(shell echo "$(GIT_VERSION_BASE)" | sed 's/^v//')
-# If PROXYSQL40 is enabled, increment the major version number by 1
+version_for_series = $(shell printf '%s\n' "$(2)" | sed -E 's/^(v?)[0-9]+\.[0-9]+\.([0-9])/\1$(1).\2/')
 ifeq ($(PROXYSQL40),1)
-	GIT_VERSION := $(shell echo "$(GIT_VERSION_NORM)" | awk -F. '{printf "%d.%s", $$1+1, substr($$0, length($$1)+2)}')
-else
-# If PROXYSQL31 is enabled, increment the minor version number by 1
-ifeq ($(PROXYSQL31),1)
-	GIT_VERSION := $(shell echo "$(GIT_VERSION_NORM)" | awk -F. '{printf "%s.%d.%s", $$1, $$2+1, substr($$0, length($$1)+length($$2)+3)}')
+	GIT_VERSION := $(call version_for_series,4.0,$(patsubst v%,%,$(GIT_VERSION_BASE)))
+else ifeq ($(PROXYSQL31),1)
+	GIT_VERSION := $(call version_for_series,3.1,$(patsubst v%,%,$(GIT_VERSION_BASE)))
+else ifeq ($(origin GIT_VERSION),undefined)
+	GIT_VERSION := $(call version_for_series,3.0,$(GIT_VERSION_BASE))
 endif
 endif
-endif
+GIT_VERSION ?= $(GIT_VERSION_BASE)
 
 export GIT_VERSION
 
@@ -200,6 +196,10 @@ endif
 .DEFAULT_GOAL := default
 .PHONY: default
 default: build_src
+
+.PHONY: print-build-version
+print-build-version:
+	@printf '%s\n' "$(GIT_VERSION)"
 
 .PHONY: debug
 debug: build_src_debug

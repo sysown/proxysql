@@ -44,6 +44,28 @@ class CancelSupersededTests(unittest.TestCase):
         self.assertEqual(workflow['jobs'], {'cancel': {
             'uses': 'sysown/proxysql/.github/workflows/ci-cancel-superseded.yml@GH-Actions'}})
 
+    def test_only_the_sweep_may_use_pull_request_target(self):
+        """`pull_request_target` runs with a write token on fork PRs (#6843).
+
+        The repository allows the event only for CI-cancel-superseded, which is
+        safe because it runs nothing but the GH-Actions reusable and never
+        checks out PR code. Any other use, or inline steps in the sweep's
+        caller, would need a fresh security review first.
+        """
+        allowed = 'CI-cancel-superseded.yml'
+        for path in sorted((ROOT / '.github/workflows').glob('*.y*ml')):
+            workflow = yaml.safe_load(path.read_text())
+            events = workflow.get('on', workflow.get(True, {}))
+            names = [events] if isinstance(events, str) else list(events or [])
+            if 'pull_request_target' not in names:
+                continue
+            with self.subTest(workflow=path.name):
+                self.assertEqual(path.name, allowed)
+                for name, job in workflow.get('jobs', {}).items():
+                    self.assertNotIn('steps', job, f'job {name} must not run inline steps')
+                    self.assertTrue(job.get('uses', '').endswith('@GH-Actions'),
+                                    f'job {name} must call a GH-Actions reusable')
+
     def test_push_sweep_mirrors_ci_trigger_filters(self):
         """The push sweeper must fire exactly when CI-builds starts a cascade.
 

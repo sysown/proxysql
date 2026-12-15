@@ -20,41 +20,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 struct TestSync {
     std::mutex mutex;
@@ -234,7 +202,7 @@ int main(int argc, char** argv) {
     // Test 1: Basic parameterized pg_cancel_backend with text format
     diag("Test 1: Parameterized pg_cancel_backend with text format");
     {
-        auto backend_conn = createNewConnection(BACKEND);
+        auto backend_conn = pg_create_connection(cl, BACKEND);
         if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
             diag("Error: failed to connect to the database");
             skip(1, "Connection failed");
@@ -253,7 +221,7 @@ int main(int argc, char** argv) {
             }
 
             // Create connection and cancel the query using parameterized statement
-            auto cancel_conn = createNewConnection(BACKEND);
+            auto cancel_conn = pg_create_connection(cl, BACKEND);
             if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
                 query_thread.join();
                 skip(1, "Connection failed");
@@ -279,14 +247,14 @@ int main(int argc, char** argv) {
     // Test 2: Basic parameterized pg_terminate_backend with text format
     diag("Test 2: Parameterized pg_terminate_backend with text format");
     {
-        auto victim_conn = createNewConnection(BACKEND);
+        auto victim_conn = pg_create_connection(cl, BACKEND);
         if (!victim_conn || PQstatus(victim_conn.get()) != CONNECTION_OK) {
             skip(1, "Connection failed");
         } else {
             int victim_pid = PQbackendPID(victim_conn.get());
             
             // Create connection and terminate using parameterized statement
-            auto killer_conn = createNewConnection(BACKEND);
+            auto killer_conn = pg_create_connection(cl, BACKEND);
             if (!killer_conn || PQstatus(killer_conn.get()) != CONNECTION_OK) {
                 skip(1, "Connection failed");
             } else {
@@ -309,7 +277,7 @@ int main(int argc, char** argv) {
     // Test 3: Parameterized pg_cancel_backend with binary format (int4)
     diag("Test 3: Parameterized pg_cancel_backend with binary format (int4)");
     {
-        auto backend_conn = createNewConnection(BACKEND);
+        auto backend_conn = pg_create_connection(cl, BACKEND);
         if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
             diag("Error: failed to connect to the database");
             skip(1, "Connection failed");
@@ -333,7 +301,7 @@ int main(int argc, char** argv) {
             }
 
             // Create connection and cancel the query using binary format
-            auto cancel_conn = createNewConnection(BACKEND);
+            auto cancel_conn = pg_create_connection(cl, BACKEND);
             if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
                 query_thread.join();
                 skip(1, "Connection failed");
@@ -358,14 +326,14 @@ int main(int argc, char** argv) {
     // Test 4: Parameterized pg_terminate_backend with binary format (int4)
     diag("Test 4: Parameterized pg_terminate_backend with binary format (int4)");
     {
-        auto victim_conn = createNewConnection(BACKEND);
+        auto victim_conn = pg_create_connection(cl, BACKEND);
         if (!victim_conn || PQstatus(victim_conn.get()) != CONNECTION_OK) {
             skip(1, "Connection failed");
         } else {
             int victim_pid = PQbackendPID(victim_conn.get());
             
             // Create connection and terminate using binary format
-            auto killer_conn = createNewConnection(BACKEND);
+            auto killer_conn = pg_create_connection(cl, BACKEND);
             if (!killer_conn || PQstatus(killer_conn.get()) != CONNECTION_OK) {
                 skip(1, "Connection failed");
             } else {
@@ -387,7 +355,7 @@ int main(int argc, char** argv) {
     // Test 5: Parameterized pg_cancel_backend with binary format (int8)
     diag("Test 5: Parameterized pg_cancel_backend with binary format (int8)");
     {
-        auto backend_conn = createNewConnection(BACKEND);
+        auto backend_conn = pg_create_connection(cl, BACKEND);
         if (!backend_conn || PQstatus(backend_conn.get()) != CONNECTION_OK) {
             diag("Error: failed to connect to the database");
             skip(1, "Connection failed");
@@ -411,7 +379,7 @@ int main(int argc, char** argv) {
             }
 
             // Create connection and cancel the query using int8 binary format
-            auto cancel_conn = createNewConnection(BACKEND);
+            auto cancel_conn = pg_create_connection(cl, BACKEND);
             if (!cancel_conn || PQstatus(cancel_conn.get()) != CONNECTION_OK) {
                 query_thread.join();
                 skip(1, "Connection failed");
@@ -436,7 +404,7 @@ int main(int argc, char** argv) {
     // Test 6: Error handling - NULL parameter
     diag("Test 6: Error handling - NULL parameter");
     {
-        auto test_conn = createNewConnection(BACKEND);
+        auto test_conn = pg_create_connection(cl, BACKEND);
         if (!test_conn || PQstatus(test_conn.get()) != CONNECTION_OK) {
             skip(2, "Connection failed");
         } else {
@@ -453,7 +421,7 @@ int main(int argc, char** argv) {
     // Test 7: Error handling - Invalid text (non-integer)
     diag("Test 7: Error handling - Invalid text parameter");
     {
-        auto test_conn = createNewConnection(BACKEND);
+        auto test_conn = pg_create_connection(cl, BACKEND);
         if (!test_conn || PQstatus(test_conn.get()) != CONNECTION_OK) {
             skip(2, "Connection failed");
         } else {
@@ -470,7 +438,7 @@ int main(int argc, char** argv) {
     // Test 8: Error handling - Negative integer
     diag("Test 8: Error handling - Negative integer");
     {
-        auto test_conn = createNewConnection(BACKEND);
+        auto test_conn = pg_create_connection(cl, BACKEND);
         if (!test_conn || PQstatus(test_conn.get()) != CONNECTION_OK) {
             skip(2, "Connection failed");
         } else {
@@ -487,7 +455,7 @@ int main(int argc, char** argv) {
     // Test 9: Error handling - Empty string
     diag("Test 9: Error handling - Empty string");
     {
-        auto test_conn = createNewConnection(BACKEND);
+        auto test_conn = pg_create_connection(cl, BACKEND);
         if (!test_conn || PQstatus(test_conn.get()) != CONNECTION_OK) {
             skip(1, "Connection failed");
         } else {
@@ -500,7 +468,7 @@ int main(int argc, char** argv) {
     // Test 10: Error handling - Multiple parameters
     diag("Test 10: Error handling - Multiple parameters");
     {
-        auto test_conn = createNewConnection(BACKEND);
+        auto test_conn = pg_create_connection(cl, BACKEND);
         if (!test_conn || PQstatus(test_conn.get()) != CONNECTION_OK) {
             skip(1, "Connection failed");
         } else {
@@ -523,14 +491,14 @@ int main(int argc, char** argv) {
     // Test 11: Mixed queries (literal still works)
     diag("Test 11: Literal queries still work");
     {
-        auto victim_conn = createNewConnection(BACKEND);
+        auto victim_conn = pg_create_connection(cl, BACKEND);
         if (!victim_conn || PQstatus(victim_conn.get()) != CONNECTION_OK) {
             skip(2, "Connection failed");
         } else {
             int victim_pid = PQbackendPID(victim_conn.get());
             
             // Create connection and terminate using literal query (not parameterized)
-            auto killer_conn = createNewConnection(BACKEND);
+            auto killer_conn = pg_create_connection(cl, BACKEND);
             if (!killer_conn || PQstatus(killer_conn.get()) != CONNECTION_OK) {
                 skip(2, "Connection failed");
             } else {
@@ -554,7 +522,7 @@ int main(int argc, char** argv) {
     // Test 12: Very large PID (boundary test)
     diag("Test 12: Boundary test - large PID");
     {
-        auto test_conn = createNewConnection(BACKEND);
+        auto test_conn = pg_create_connection(cl, BACKEND);
         if (!test_conn || PQstatus(test_conn.get()) != CONNECTION_OK) {
             skip(1, "Connection failed");
         } else {

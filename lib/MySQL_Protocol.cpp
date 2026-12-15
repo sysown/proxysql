@@ -4491,6 +4491,22 @@ stmt_execute_metadata_t * MySQL_Protocol::get_binds_from_pkt(
 		stmt_meta, effective_types, stmt_info->query, stmt_info->username, stmt_info->schemaname);
 }
 
+bool MySQL_Protocol::stmt_execute_all_null_types(const unsigned char *pkt, size_t size, uint16_t num_params,
+	std::vector<unsigned char>& types) {
+	// Header (4), command (1), statement id (4), flags (1), iteration count (4), then the NULL bitmap.
+	const size_t bitmap_offset = 14;
+	const size_t bitmap_length = (static_cast<size_t>(num_params) + 7) / 8;
+	if (!pkt || num_params == 0 || size < bitmap_offset + bitmap_length) return false;
+	for (uint16_t i = 0; i < num_params; i++) {
+		if (!(pkt[bitmap_offset + i / 8] & (1 << (i % 8)))) return false;
+	}
+	types.assign(static_cast<size_t>(num_params) * 2, 0);
+	// What MySQL 5.7 assumes for a parameter sent without a type: the result metadata matches a
+	// direct execution (e.g. VAR_STRING for SELECT ?). MySQL 8.4 keeps the types of the prepare.
+	for (uint16_t i = 0; i < num_params; i++) types[2 * i] = MYSQL_TYPE_VAR_STRING;
+	return true;
+}
+
 stmt_execute_metadata_t * MySQL_Protocol::decode_stmt_execute(
 	PtrSize_t& pkt, uint16_t num_params, StmtLongDataHandler *long_data,
 	stmt_execute_metadata_t **stmt_meta, const unsigned char *effective_types,

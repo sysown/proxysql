@@ -58,9 +58,9 @@ None are read-only.
 | Variable | Type | Default | Range | Meaning |
 |---|---|---|---|---|
 | `mysql-passthrough_auth_max_inflight_probes` | int | `100` | `1`–`10000` | Global cap on the number of backend probes in flight simultaneously. New attempts are rejected while saturated. |
-| `mysql-passthrough_auth_max_failures_per_user` | int | `3` | `1`–`1000000` | Credential failures per username within the window before that username is locked out for the rest of the window. |
-| `mysql-passthrough_auth_max_failures_per_ip` | int | `10` | `1`–`1000000` | Credential failures per source IP within the window before that IP is locked out for the rest of the window. |
-| `mysql-passthrough_auth_failure_window_s` | int | `60` | `1`–`604800` | Sliding-window length, in seconds, for both failure counters. |
+| `mysql-passthrough_auth_max_failures_per_user` | int | `3` | `0`–`1000000` | Credential failures in the window that trigger a username lockout. `0` disables the per-user limit. |
+| `mysql-passthrough_auth_max_failures_per_ip` | int | `10` | `0`–`1000000` | Credential failures in the window that trigger a source IP lockout. `0` disables the per-IP limit. |
+| `mysql-passthrough_auth_failure_window_s` | int | `60` | `0`–`604800` | Sliding-window length in seconds. `0` disables both limits. |
 | `mysql-passthrough_auth_failure_map_cap` | int | `100000` | `1000`–`100000000` | Maximum distinct keys retained in the per-user and per-IP failure maps (churn defense; see §7.2). |
 
 > **Interaction rule:** `mysql-passthrough_auth_empty_password` and
@@ -72,9 +72,8 @@ None are read-only.
 
 ## 2. Stats tables
 
-Both tables are read-only virtual tables on the **stats** admin interface. They
-are re-populated from the live in-memory cache on every `SELECT`. Neither table
-exposes any password or cleartext credential material.
+These tables are read-only on the stats interface and reflect live in-memory
+state at query time. They expose only operational metadata.
 
 ### 2.1 `stats_mysql_passthrough_auth_cache`
 
@@ -118,13 +117,27 @@ CREATE TABLE stats_mysql_passthrough_auth_metrics (
 | `probes_ok` | counter | Probes the backend accepted; cache populated. |
 | `probes_failed_credentials` | counter | Probes rejected by the backend with a credential-class errno (1045 / 1698 / 1130). |
 | `probes_failed_transport` | counter | Probes that failed at transport (2xxx client errors, timeouts, infrastructure). Do **not** count toward lockout. |
-| `lockouts_user` | counter | Times a per-user sliding-window cap fired. |
-| `lockouts_ip` | counter | Times a per-source-IP sliding-window cap fired. |
+| `lockouts_user` | counter | Pass-through probe attempts rejected because the username was locked. |
+| `lockouts_ip` | counter | Pass-through probe attempts rejected because the source IP was locked. The same attempt can increment both counters. |
 | `inflight_cap_rejects` | counter | Attempts rejected because `max_inflight_probes` was saturated. |
 | `cache_hits` | counter | Verifications served from the cache without a backend probe. |
 | `cache_invalidations` | counter | Cached entries evicted because a later query-time backend connection was rejected with 1045 (see §8). |
 | `inflight_probes` | gauge | Current number of in-flight probes. |
 | `cache_entries` | gauge | Current number of cache entries. |
+| `active_lockouts_user` | gauge | Current number of locked usernames under the runtime settings. |
+| `active_lockouts_ip` | gauge | Current number of locked source IPs under the runtime settings. |
+
+### 2.3 `stats_mysql_passthrough_auth_lockouts`
+
+One row per actively locked username or source IP under the runtime settings.
+Lockouts apply to backend credential probes. Cached credentials are verified locally.
+
+| Column | Meaning |
+|---|---|
+| `scope` | `USER` or `IP`. |
+| `subject` | Exact username or source IP. |
+| `failure_count` | Number of recorded credential failures within the current window. |
+| `remaining_us` | Microseconds until enough failures expire to release the lock, assuming no additional failures. |
 
 ---
 
@@ -141,8 +154,23 @@ quotes (`'`), double quotes (`"`), or backticks (`` ` ``), or given unquoted; a
 trailing `;` and surrounding whitespace are tolerated. Evicting a user that is not
 cached is a no-op and still returns `OK`.
 
-Both forms return an OK packet and log an informational line. They are modeled on
-`PROXYSQL FLUSH LOGS` / `PROXYSQL FLUSH CONFIGDB`.
+Both forms return an OK packet and log an informational line. Lockouts and
+failure counts persist through a credential-cache flush.
+
+### `PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT`
+
+```sql
+PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT FOR USER 'appuser';
+PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT FOR IP '192.0.2.45';
+PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT ALL;
+```
+
+Run this command on a writable admin interface. It removes recorded failures
+for one username, one source IP, or both entire maps. Use the exact `subject`
+from the lockout table and double any single quote in a username. The affected
+row count gives the number of failure-map entries removed, including entries
+below the lockout threshold. Clearing an absent entry succeeds with zero
+affected rows. Cached credentials and historical metrics are preserved.
 
 ---
 
@@ -206,14 +234,20 @@ RSA public key is **not** supported in Phase 1.
 
 Two sliding-window failure counters are maintained: one keyed by **username**, one
 by **source IP**, both over `mysql-passthrough_auth_failure_window_s` seconds. When
-a key exceeds its threshold (`max_failures_per_user` / `max_failures_per_ip`),
-further pass-through attempts for that key are rejected with the generic error for
-the remainder of the window.
+a key reaches its threshold (`max_failures_per_user` / `max_failures_per_ip`),
+further backend probes for that key are rejected until enough failures age out
+of the window.
 
 - **Only credential-class failures** (backend errno 1045 / 1698 / 1130) count.
 - **Transport-class failures** (2xxx, timeouts) do **not** count — a slow or
   unreachable backend cannot lock out legitimate users.
 - Successful probes neither increment nor decrement the counters.
+- Failures are recorded only for enabled scopes. Existing records can take effect
+  again if a scope is re-enabled while its failures are within the configured
+  window. The clear command can remove those records while a scope is disabled.
+
+Keep the default limits for untrusted clients. Setting a limit to zero removes
+the corresponding protection against repeated backend credential probes.
 
 **Churn defense.** The two failure maps are bounded by
 `mysql-passthrough_auth_failure_map_cap`. On recording a failure, if a map exceeds
@@ -303,7 +337,7 @@ These details are not configuration but explain observable behavior:
 
 | Phase | Scope |
 |---|---|
-| **Phase 1 (current)** | `caching_sha2_password`; empty-password and unknown-user modes; in-memory cache with TTL + backend-rejection invalidation; `PROXYSQL FLUSH PASSTHROUGH_AUTH_CACHE`; two stats tables; TLS required; per-user/per-IP rate limiting + global in-flight cap; audit logging; `COM_CHANGE_USER` to pass-through users rejected. |
+| **Phase 1 (current)** | `caching_sha2_password`; empty-password and unknown-user modes; in-memory cache with TTL + backend-rejection invalidation; cache and lockout admin commands; three stats tables; TLS required; per-user/per-IP rate limiting + global in-flight cap; audit logging; `COM_CHANGE_USER` to pass-through users rejected. |
 | **Phase 2** | `mysql_clear_password` (LDAP-style cleartext); RSA public-key support for non-TLS `caching_sha2_password`. |
 | **Phase 3 (if demand)** | `mysql_native_password` via scramble relay; `COM_CHANGE_USER` to pass-through users; per-username probe serialization. |
 
@@ -325,8 +359,8 @@ mysql-passthrough_default_schema              string  ''         default schema 
 mysql-passthrough_auth_cache_ttl_s            int     0          [0..604800]   0 = never expire
 mysql-passthrough_auth_username_pattern       string  ''         regex allowlist ('' = allow all; invalid = deny all)
 mysql-passthrough_auth_max_inflight_probes    int     100        [1..10000]
-mysql-passthrough_auth_max_failures_per_user  int     3          [1..1000000]
-mysql-passthrough_auth_max_failures_per_ip    int     10         [1..1000000]
-mysql-passthrough_auth_failure_window_s       int     60         [1..604800]
+mysql-passthrough_auth_max_failures_per_user  int     3          [0..1000000]  0 = disable per-user limit
+mysql-passthrough_auth_max_failures_per_ip    int     10         [0..1000000]  0 = disable per-IP limit
+mysql-passthrough_auth_failure_window_s       int     60         [0..604800]   0 = disable both limits
 mysql-passthrough_auth_failure_map_cap        int     100000     [1000..100000000]
 ```

@@ -51,10 +51,10 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 using std::string;
 using nlohmann::json;
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 CommandLine cl;
 

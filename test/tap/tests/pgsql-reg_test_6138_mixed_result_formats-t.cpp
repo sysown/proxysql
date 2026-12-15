@@ -31,6 +31,7 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
@@ -71,21 +72,11 @@ static std::shared_ptr<PgConnection> create_connection() {
 }
 
 static bool set_cleartext_auth() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port << " user=" << cl.admin_username
-	   << " password=" << cl.admin_password << " sslmode=disable";
-	PGconn* admin = PQconnectdb(ss.str().c_str());
-	bool ret = PQstatus(admin) == CONNECTION_OK;
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	// The lite protocol client only speaks cleartext-password auth.
-	for (const char* q : { "SET pgsql-authentication_method=1", "LOAD PGSQL VARIABLES TO RUNTIME" }) {
-		if (!ret) break;
-		PGresult* r = PQexec(admin, q);
-		ret = PQresultStatus(r) == PGRES_COMMAND_OK;
-		if (!ret) diag("Admin query '%s' failed: %s", q, PQerrorMessage(admin));
-		PQclear(r);
-	}
-	PQfinish(admin);
-	return ret;
+	return PQstatus(admin.get()) == CONNECTION_OK
+		&& pg_exec_expect(admin.get(), "SET pgsql-authentication_method=1", PGRES_COMMAND_OK)
+		&& pg_exec_expect(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME", PGRES_COMMAND_OK);
 }
 
 // Bind + Describe portal + Execute + Sync, like pgx does for a cached statement.
