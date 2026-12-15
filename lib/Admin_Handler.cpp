@@ -119,6 +119,67 @@ extern "C" void __gcov_reset();
 
 #define READ_ONLY_1 "\x01\x00\x00\x01\x01\x28\x00\x00\x02\x03\x64\x65\x66\x00\x00\x00\x12\x40\x40\x67\x6c\x6f\x62\x61\x6c\x2e\x72\x65\x61\x64\x5f\x6f\x6e\x6c\x79\x00\x0c\x3f\x00\x01\x00\x00\x00\x08\x80\x00\x00\x00\x00\x05\x00\x00\x03\xfe\x00\x00\x02\x00\x02\x00\x00\x04\x01\x31\x05\x00\x00\x05\xfe\x00\x00\x02\x00"
 
+// READ_ONLY_0 and READ_ONLY_1 name their column '@@global.read_only'. A query
+// that gives an alias, as the Monitor's 'SELECT @@global.read_only read_only'
+// does, must get a column with that name: the Monitor reads the column named
+// 'read_only' and treats a missing one as read_only=1.
+
+// Parses 'rest', the text after 'SELECT @@global.read_only', as '[AS] alias'.
+// Returns false when there is no alias, or when 'rest' is anything else; the
+// caller then sends the pre-built answer unchanged.
+static bool read_only_query_alias(const char* rest, std::string& alias) {
+	std::string s(rest);
+	while (!s.empty() && (isspace((unsigned char)s.back()) || s.back() == ';')) {
+		s.pop_back();
+	}
+	if (s.empty() || !isspace((unsigned char)s[0])) {
+		return false;
+	}
+	size_t i = 0;
+	while (i < s.size() && isspace((unsigned char)s[i])) i++;
+	if (s.size() - i > 3 && strncasecmp(s.c_str() + i, "AS", 2) == 0 && isspace((unsigned char)s[i + 2])) {
+		i += 2;
+		while (i < s.size() && isspace((unsigned char)s[i])) i++;
+	}
+	std::string a = s.substr(i);
+	if (a.size() >= 2 && (a[0] == '`' || a[0] == '\'' || a[0] == '"') && a.back() == a[0]) {
+		a = a.substr(1, a.size() - 2);
+	}
+	if (a.empty() || a.size() > 64) {
+		return false;
+	}
+	for (const char c : a) {
+		if (!isalnum((unsigned char)c) && c != '_' && c != '$') {
+			return false;
+		}
+	}
+	alias = a;
+	return true;
+}
+
+// Copies READ_ONLY_0 or READ_ONLY_1 ('tmpl') into 'pkt' with the column named
+// 'alias' (at most 64 bytes). Template layout, 73 bytes: column count packet
+// (5), column definition header (4), catalog 'def' and empty schema, table and
+// org_table (7), name length (1) and name (18), the rest of the column
+// definition (14), then the EOF, row and EOF packets (24).
+static void read_only_pkt_with_alias(const char* tmpl, const std::string& alias, PtrSize_t& pkt) {
+	const size_t tmpl_size = 73;
+	const size_t name_off = 16;
+	const size_t old_name_len = 18;
+	const size_t tail_off = name_off + 1 + old_name_len;
+	const size_t coldef_len = 0x28 - old_name_len + alias.size();
+	pkt.size = tmpl_size - old_name_len + alias.size();
+	pkt.ptr = l_alloc(pkt.size);
+	unsigned char* p = (unsigned char*)pkt.ptr;
+	memcpy(p, tmpl, name_off);
+	p[5] = coldef_len & 0xff;
+	p[6] = 0;
+	p[7] = 0;
+	p[name_off] = alias.size();
+	memcpy(p + name_off + 1, alias.data(), alias.size());
+	memcpy(p + name_off + 1 + alias.size(), tmpl + tail_off, tmpl_size - tail_off);
+}
+
 extern struct MHD_Daemon *Admin_HTTP_Server;
 
 extern ProxySQL_Statistics *GloProxyStats;
@@ -4027,7 +4088,10 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		bool ro=SPA->get_read_only();
 		//sprintf(query,q,( ro ? "ON" : "OFF"));
 		PtrSize_t pkt_2;
-		if (ro) {
+		std::string alias;
+		if (read_only_query_alias(query_no_space + sizeof("SELECT @@global.read_only") - 1, alias)) {
+			read_only_pkt_with_alias(ro ? READ_ONLY_1 : READ_ONLY_0, alias, pkt_2);
+		} else if (ro) {
 			pkt_2.size=73;
 			pkt_2.ptr=l_alloc(pkt_2.size);
 			memcpy(pkt_2.ptr,READ_ONLY_1,pkt_2.size);
