@@ -196,6 +196,15 @@ CA_CACHE_SANITIZER_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
   test/infra/control/test-mariadb-default-trust-store.bash
 ```
 
+For the production 3.4.11 connector, run the same command with `PROXYSQL40=1`
+after building the archive:
+
+```bash
+PROXYSQL40=1 make -C deps mariadb_client
+PROXYSQL40=1 CA_CACHE_TEST_SYSTEM_DEFAULTS=1 \
+  test/infra/control/test-mariadb-default-trust-store.bash
+```
+
 The executable must report the new embedded OpenSSL version and must not depend
 on a host `libssl` or `libcrypto`. Plugins must import the executable-owned
 OpenSSL core; they must not embed or dynamically link another core.
