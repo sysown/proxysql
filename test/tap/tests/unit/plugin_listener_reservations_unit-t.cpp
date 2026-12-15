@@ -107,6 +107,17 @@ int main() {
 	ok(rejects("tcp_proxy", "[::]:6033", "MySQL"),
 		"IPv6 wildcard candidate covers a concrete IPv6 reservation");
 
+	// Equivalent wildcard spellings in a reservation are wildcards too.
+	replace_reservations({{"MySQL", "[0::0]:6033"}});
+	ok(rejects("tcp_proxy", "[::1]:6033", "MySQL"),
+		"reserved [0::0] is the IPv6 wildcard and covers a concrete IPv6 candidate");
+	replace_reservations({{"MySQL", "[0:0:0:0:0:0:0:0]:6033"}});
+	ok(rejects("tcp_proxy", "[2001:db8::1]:6033", "MySQL"),
+		"reserved fully expanded IPv6 zero address is the IPv6 wildcard");
+	replace_reservations({{"MySQL", "[0::0]:6033"}});
+	ok(accepts("tcp_proxy", "127.0.0.1:6033"),
+		"a normalized IPv6 wildcard reservation still leaves IPv4 alone");
+
 	replace_reservations({{"MySQL", "[::1]:6033"}});
 	ok(accepts("tcp_proxy", "127.0.0.1:6033"),
 		"distinct address families on the same port do not conflict");

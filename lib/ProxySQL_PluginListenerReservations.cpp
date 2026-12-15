@@ -184,6 +184,21 @@ bool parse_numeric_candidate(const std::string& listener,
 	return true;
 }
 
+// The core parser classifies a wildcard only by its exact spelling ("::",
+// "0.0.0.0", "*" or empty).  Equivalent numeric spellings such as "0::0" or
+// "0" resolve through getaddrinfo() to the wildcard address but land in the
+// address sets, where a candidate on a specific address of that family would
+// not be seen as conflicting.  Reclassify them here, without changing the core
+// parser that core listeners use.
+void normalize_wildcards(listener_validator::parsed_listener& parsed) {
+	if (parsed.ipv4_addrs.erase("0.0.0.0") > 0) {
+		parsed.wildcard_v4 = true;
+	}
+	if (parsed.ipv6_addrs.erase("::") > 0) {
+		parsed.wildcard_v6 = true;
+	}
+}
+
 std::string owner_name(const char* owner) {
 	return owner != nullptr && owner[0] != '\0' ? std::string(owner) : std::string("plugin");
 }
@@ -205,6 +220,7 @@ void replace_reservations(std::vector<ModuleReservation> reservations) {
 			listener_validator::parsed_listener parsed =
 				listener_validator::parse_listener(reservation.module_name, listener);
 			if (parsed.valid) {
+				normalize_wildcards(parsed);
 				parsed_reservations.push_back(std::move(parsed));
 			}
 		}
