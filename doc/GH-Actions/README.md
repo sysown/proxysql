@@ -427,9 +427,9 @@ gh workflow run CI-builds.yml --ref "ci/pr-$PR"
 Delete the branch once the tier runs have finished
 (`git push origin --delete "ci/pr-$PR"`). The check runs stay on the commit.
 If the PR gets new commits, the results stay with the old commit: review the
-new ones and run again. PR labels do not apply to a dispatched run, so it tests
-the tiers that a manual dispatch selects. This was first used on #6781, where
-it ran the `v4.0` tier.
+new ones and run again. On a `ci/pr-<N>` branch, the tier selection follows
+PR N's base branch and labels, as for the PR itself: a fork PR against `v3.0`
+also builds and tests Stable.
 
 ---
 
