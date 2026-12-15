@@ -362,13 +362,17 @@ int check_connect_error_consistency(
 
 int check_connect_timeout_precedence(const CommandLine& cl, MYSQL* admin, uint32_t hg, bool ff) {
 	const string user { "sbtest10" };
-	const uint32_t retries = 2;
+	// The target port refuses connections at once, so the wait only reaches the timeout if the server is
+	// shunned while retries remain: shun_on_failures must be lower than retries + 1 (the shun threshold is
+	// the smaller of the two). With fewer retries the last attempt shuns it and the client gets 2002.
+	const uint32_t retries = 10;
+	const uint32_t shun_on_failures = 5;
 	const uint32_t timeout = 1000;
 
 	diag(
-		"CONFIG: Setting hardcode values for: 'connect_retries'=%d, 'connect_timeout_server'=%d"
+		"CONFIG: Setting hardcode values for: 'connect_retries'=%d, 'shun_on_failures'=%d, 'connect_timeout_server'=%d"
 			" and 'connect_timeout_server_max'=%d",
-		retries, timeout, timeout
+		retries, shun_on_failures, timeout, timeout
 	);
 
 	int cnf_user_err = configure_target_user(admin, user, hg, ff);
@@ -378,6 +382,7 @@ int check_connect_timeout_precedence(const CommandLine& cl, MYSQL* admin, uint32
 	}
 
 	MYSQL_QUERY_T(admin, string {"SET mysql-connect_retries_on_failure=" + std::to_string(retries)}.c_str());
+	MYSQL_QUERY_T(admin, string {"SET mysql-shun_on_failures=" + std::to_string(shun_on_failures)}.c_str());
 	MYSQL_QUERY_T(admin, string {"SET mysql-connect_timeout_server=" + std::to_string(timeout)}.c_str());
 	MYSQL_QUERY_T(admin, string {"SET mysql-connect_timeout_server_max=" + std::to_string(timeout)}.c_str());
 	MYSQL_QUERY_T(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
