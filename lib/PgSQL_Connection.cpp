@@ -4102,6 +4102,10 @@ int PgSQL_Connection::async_connect(short event) {
 		creation_time = monotonic_time();
 		return 0;
 	}
+	// The thread loop calls handler() directly for a connecting stream, so these final states
+	// may already have run: running them again counts the failure twice (ConnERR, shunning).
+	if (async_state_machine == ASYNC_CONNECT_FAILED) return -1;
+	if (async_state_machine == ASYNC_CONNECT_TIMEOUT) return -2;
 	handler(event);
 	switch (async_state_machine) {
 	case ASYNC_CONNECT_SUCCESSFUL:
