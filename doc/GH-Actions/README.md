@@ -394,6 +394,43 @@ if [[ "${{ matrix.type }}" =~ "-gcov" ]]; then
 fi
 ```
 
+### Full CI for a fork pull request
+
+A pull request from a fork gets only `CI-builds-fork`: an isolated build with
+`trusted: false`, and no TAP groups. `CI-builds` skips fork PRs on purpose. It
+runs with `permissions: write-all` and `secrets: inherit`, on self-hosted
+runners for maintainers, so running a fork's code there automatically would
+give any fork author the repository's secrets.
+
+A maintainer can run the full CI on one fork commit after reviewing it. The
+tier check runs are attached to the commit SHA, so their results appear on the
+fork PR itself, as long as the PR head is still that commit.
+
+1. Review the whole diff. The build runs the fork's Makefiles and the tests run
+   its code, with the trusted permissions above.
+2. Do not run a PR that changes anything under `.github/`. A dispatched run
+   uses the caller workflow from the dispatched commit, which here is the
+   fork's.
+3. Push the reviewed commit to a `ci/pr-<N>` branch and dispatch `CI-builds` on
+   it. A push to that branch starts nothing by itself: `CI-builds` builds pushes
+   only for release branches.
+
+```bash
+PR=6781
+SHA=$(gh pr view "$PR" --json headRefOid -q .headRefOid)   # the commit you reviewed
+gh pr diff "$PR" --name-only | grep '^\.github/' && echo "changes .github/: do not run"
+git fetch origin "pull/$PR/head" && test "$(git rev-parse FETCH_HEAD)" = "$SHA"
+git push origin "$SHA:refs/heads/ci/pr-$PR"
+gh workflow run CI-builds.yml --ref "ci/pr-$PR"
+```
+
+Delete the branch once the tier runs have finished
+(`git push origin --delete "ci/pr-$PR"`). The check runs stay on the commit.
+If the PR gets new commits, the results stay with the old commit: review the
+new ones and run again. On a `ci/pr-<N>` branch, the tier selection follows
+PR N's base branch and labels, as for the PR itself: a fork PR against `v3.0`
+also builds and tests Stable.
+
 ---
 
 ## The dedicated-reusable pattern
