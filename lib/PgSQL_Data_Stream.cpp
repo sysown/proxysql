@@ -672,7 +672,7 @@ int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
 					}
 					return 0; // the startup packet (or a direct TLS ClientHello) is read on the next POLLIN
 				}
-				// v3.1+ only: on the Stable tier these bytes still read as a packet and close the connection, as before.
+				// v3.1+ only: on the v3.0 tier these bytes still read as a packet and close the connection, as before.
 				// Direct TLS (PostgreSQL 17+ sslnegotiation=direct): the client opens with a TLS handshake record
 				// (0x16) instead of a startup packet. Spotted in this read, so no extra syscall: as PostgreSQL's
 				// raw_buf, the bytes already read are replayed into OpenSSL. EOF and EAGAIN are left to the code below.

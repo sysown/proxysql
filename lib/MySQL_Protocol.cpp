@@ -1670,9 +1670,9 @@ bool MySQL_Protocol::verify_user_pass(
 			//   'caching_sha2_password' response here for the session types that can complete
 			//   an Auth Switch: it answers with an 'Auth Switch Request' and the handshake state
 			//   machine verifies the response (#4618). Only sessions that cannot switch get here.
-			// - v3.0 Stable: COM_CHANGE_USER with inline 'caching_sha2_password' data is a
+			// - v3.0 tier: COM_CHANGE_USER with inline 'caching_sha2_password' data is a
 			//   documented limitation (https://proxysql.com/documentation/authentication-methods/#limitations).
-			//   The #4618 support is deliberately not backported to keep the Stable
+			//   The #4618 support is deliberately not backported to keep the v3.0-tier
 			//   authentication core unchanged.
 			ret = false;
 #ifdef PROXYSQLED25519
@@ -2017,7 +2017,7 @@ bool MySQL_Protocol::process_pkt_COM_CHANGE_USER(unsigned char *pkt, unsigned in
 			ret=true;
 		} else {
 #ifdef PROXYSQL31
-			// v3.1+ only (#4618): the Stable tier keeps the pre-#4618 behaviour below.
+			// v3.1+ only (#4618): the v3.0 tier keeps the pre-#4618 behaviour below.
 			// A 'caching_sha2_password' client cannot be verified from the COM_CHANGE_USER
 			// packet alone: libmysqlclient-style clients send no auth data and wait for a
 			// scramble, while Connector/J-style clients send a SHA-256 scramble that can
@@ -2265,7 +2265,7 @@ int MySQL_Protocol::PPHR_1(unsigned char *pkt, unsigned int len, bool& ret, MyPr
 	// (process_pkt_COM_CHANGE_USER): the raw 32-byte SHA-256 scramble, not NUL
 	// terminated, or a single 0x00 when the client has no password. The initial
 	// handshake never switches to 'caching_sha2_password', so stage 0 with this plugin
-	// is only reached from COM_CHANGE_USER. v3.1+ only: the Stable tier never sends that
+	// is only reached from COM_CHANGE_USER. v3.1+ only: the v3.0 tier never sends that
 	// switch.
 #ifdef PROXYSQL31
 	// Check the stream's own state first: PPHR_1 can run on a stream without a session

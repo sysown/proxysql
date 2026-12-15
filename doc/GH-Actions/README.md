@@ -429,7 +429,7 @@ Delete the branch once the tier runs have finished
 If the PR gets new commits, the results stay with the old commit: review the
 new ones and run again. On a `ci/pr-<N>` branch, the tier selection follows
 PR N's base branch and labels, as for the PR itself: a fork PR against `v3.0`
-also builds and tests Stable.
+builds and tests only the v3.0 tier.
 
 ---
 
@@ -675,9 +675,12 @@ Cache entries expire after 7 days of inactivity (GitHub's default policy).
 
 ## PR-label-selected product tiers
 
-All standard TAP configurations build the same source revision. With no tier
-labels CI builds v4.0 (`PROXYSQL40=1`). `ci:v3.0` adds Stable (no tier flag),
-and `ci:v3.1` adds Innovative (`PROXYSQL31=1`). Both labels select all three.
+All standard TAP configurations build the same source revision. A pull
+request against `v3.0` and a push to `v3.0` build and test only the v3.0 tier
+(no tier flag), whatever the labels: that branch ships only v3.0. Elsewhere CI
+builds v4.0 (`PROXYSQL40=1`); `ci:v3.0` adds the v3.0 tier (it is ignored
+against `v3.1`), and `ci:v3.1` adds the v3.1 tier (`PROXYSQL31=1`). Pushes to
+other branches and manual dispatches build only v4.0.
 `ci:asan` selects ASAN for each selected tier instead of a second normal build.
 The independent unit ASAN/TSAN and cluster-simulator pipelines retain their scope.
 
@@ -1061,7 +1064,7 @@ To build a tarball locally (the exact command the workflow runs — needs Docker
 and access to the AlmaLinux 9 packaging image; arch is taken from `uname -m`):
 
 ```bash
-make tarball-almalinux9                 # Stable (v3.0.x)
+make tarball-almalinux9                 # v3.0 tier (3.0.x)
 make tarball-almalinux9 PROXYSQL31=1    # v3.1.x (FFTO + TSDB)
 make tarball-almalinux9 PROXYSQL40=1    # v4.0.x (+ mysqlx/genai plugins)
 ```
