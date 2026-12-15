@@ -34,20 +34,20 @@ make packages
 
 ### Feature Tiers
 
-The same codebase produces three product tiers via feature flags:
+The same codebase produces three product tiers via feature flags. Tiers are named by version: whether a release line is "stable" is its release status, not the tier's name (v3.1 becomes stable too), so do not call a tier Stable or Innovative.
 
-| Tier | Flag | Version | Adds |
+| Tier | Flag | Releases | Adds |
 |------|------|---------|------|
-| Stable | (default) | v3.0.x | Core proxy |
-| Innovative | `PROXYSQL31=1` | v3.1.x | FFTO, TSDB |
-| Plugin Chassis | `PROXYSQL40=1` | v4.0.x | Plugin loader + ABI (4-phase lifecycle, query-hook, shared Prometheus); builds and packages all v4.0 plugins including mysqlx and genai/MCP |
+| v3.0 | (default) | 3.0.x | Core proxy |
+| v3.1 | `PROXYSQL31=1` | 3.1.x | FFTO, TSDB |
+| v4.0 | `PROXYSQL40=1` | 4.0.x | Plugin loader + ABI (4-phase lifecycle, query-hook, shared Prometheus); builds and packages all v4.0 plugins including mysqlx and genai/MCP |
 
 **`PROXYSQL40=1` implies `PROXYSQL31=1` which implies `PROXYSQLFFTO=1` and `PROXYSQLTSDB=1`.**
 There is no separate `PROXYSQLGENAI` flag — `PROXYSQL40=1` builds and packages all v4.0 plugins (mysqlx, genai/MCP, anomaly detection). All AI/MCP/RAG/LLM features live in `plugins/genai/` and load as a `.so` at runtime.
 
 ### Building a tier — pass the flag on EVERY make, and clean when switching (IMPORTANT)
 
-**CI never builds the bare default.** Every CI package/test build sets a tier flag: `PROXYSQL31=1` (v3.1) or `PROXYSQL40=1` (v4.0/genai) — see `.github/workflows/CI-*.yml`. Build with the tier you are targeting. **Bare `make` compiles the Stable tier with FFTO and TSDB left OUT** (`MySQLFFTO.cpp`/`PgSQLFFTO.cpp` are excluded and the `#ifdef PROXYSQLFFTO` symbols like `*_thread___ffto_max_buffer_size` are not defined). For most work, build `PROXYSQL31=1` (or `PROXYSQL40=1` if touching plugins/genai).
+**Bare `make` builds the v3.0 tier.** CI builds the bare default only for the v3.0 tier: a pull request against, or a push to, `v3.0` builds only that tier, and other branches build `PROXYSQL40=1` (v4.0), plus `PROXYSQL31=1` (v3.1) or the v3.0 tier when labelled — see `doc/GH-Actions/README.md`. Build with the tier you are targeting. **Bare `make` compiles the v3.0 tier with FFTO and TSDB left OUT** (`MySQLFFTO.cpp`/`PgSQLFFTO.cpp` are excluded and the `#ifdef PROXYSQLFFTO` symbols like `*_thread___ffto_max_buffer_size` are not defined). For most work, build `PROXYSQL31=1` (or `PROXYSQL40=1` if touching plugins/genai).
 
 **The `deps` tree does NOT track the tier flag between invocations.** `lib/` and `src/` now do (see below), but dependency libraries produced under one tier are silently reused when you next build under a different tier (or against a tree someone else built under a different tier). The classic symptom is a link failure:
 
@@ -263,7 +263,7 @@ MySQL and PostgreSQL share parallel class hierarchies with the same architecture
 ## Agent Guidelines
 
 See `doc/agents/` for detailed guidance on working with AI coding agents:
-- `doc/agents/invariants.md` — **Read first.** Product contracts (e.g. LOAD ... SERVERS TO RUNTIME never fails; Stable unchanged by v3.1/v4.0 work). Touching one is a design change that needs a maintainer decision — never a `fix(...)`.
+- `doc/agents/invariants.md` — **Read first.** Product contracts (e.g. LOAD ... SERVERS TO RUNTIME never fails; a lower tier is unchanged by higher-tier work). Touching one is a design change that needs a maintainer decision — never a `fix(...)`.
 - `doc/agents/project-conventions.md` — ProxySQL-specific rules (directories, build, test harness, git workflow)
 - `doc/agents/task-assignment-template.md` — Template for writing issues assignable to AI agents
 - `doc/agents/common-mistakes.md` — Known agent failure patterns with prevention and detection

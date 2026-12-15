@@ -6,7 +6,7 @@
 #include "libpq-fe.h"
 #include "tap.h"
 
-// Probe the target server, not the test binary. Stable does not register this
+// Probe the target server, not the test binary. The v3.0 tier does not register this
 // setting. A failed probe is an infrastructure failure, never a reason to skip.
 inline bool pgsql_native_supported(PGconn* admin) {
 	PGresult* result = PQexec(admin,

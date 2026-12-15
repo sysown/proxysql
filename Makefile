@@ -38,18 +38,18 @@ lint-tests:
 ### The tier is controlled by environment variables which enable feature guards
 ### and select the release series independently of the source tag.
 ###
-### 1. ProxySQL v3.0.x (Stable Tier)
+### 1. ProxySQL v3.0.x (v3.0 tier)
 ###    - The default build.
 ###    - Includes bug fixes and core enhancements.
 ###    - No extra flags required.
 ###
-### 2. ProxySQL v3.1.x (Innovative Tier)
+### 2. ProxySQL v3.1.x (v3.1 tier)
 ###    - Enabled by setting `PROXYSQL31=1`.
 ###    - Includes v3.0 features plus:
 ###      * FFTO (Fast Forward Traffic Observer)
 ###      * TSDB (Time Series Database subsystem)
 ###
-### 3. ProxySQL v4.0.x (Plugin Chassis Tier)
+### 3. ProxySQL v4.0.x (v4.0 tier)
 ###    - Enabled by setting `PROXYSQL40=1`.
 ###    - Includes v3.1 features plus:
 ###      * Four-phase plugin lifecycle (register_schemas + init split)

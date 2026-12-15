@@ -14,7 +14,7 @@ connection:
     direct_text          direct_binary
 
 Native-backend axis (spec 2.2): the two ``proxy_native_*`` targets toggle
-``pgsql-use_native_backend_protocol``. Stable v3.0 builds do not register
+``pgsql-use_native_backend_protocol``. v3.0-tier builds do not register
 that variable; v3.1/v4.0 builds do. ``all_targets`` probes the admin once
 and marks unavailable native targets with a reason, reported as pytest
 SKIPS. The libpq and direct targets remain available in every tier.
@@ -78,7 +78,7 @@ def native_var_present(admin):
     """True iff ProxySQL knows ``pgsql-use_native_backend_protocol``.
 
     Probes the admin once. An absent variable means the native targets
-    are unavailable, including on Stable v3.0 builds.
+    are unavailable, including on v3.0-tier builds.
     """
     rows = admin.query(
         "SELECT count(*) FROM global_variables "
