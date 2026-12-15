@@ -628,7 +628,10 @@ using proxysql_plugin_stop_cb =
 	bool (*)();
 
 // Returned pointer must have static storage duration (string literal or static
-// buffer). The caller does not free it.
+// buffer). The caller does not free it.  A static buffer may be rewritten by
+// the next status_json() call: the pointed-to text is only guaranteed until
+// then, so a caller copies it before calling again and does not call one
+// plugin's status_json() concurrently from several threads.
 using proxysql_plugin_status_json_cb =
 	const char *(*)();
 

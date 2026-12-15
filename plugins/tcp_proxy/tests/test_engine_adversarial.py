@@ -703,16 +703,27 @@ def bin_02(ctx: Context) -> dict:
         rss0 = lib.proc_rss_kb(h.pid)
         rss_peak = rss0
         stall_deadline = time.monotonic() + 0.45
+        send_stalled = False
         while sent < len(payload) and time.monotonic() < stall_deadline:
             try:
                 sent += sock.send(view[sent:sent + 65536])
             except BlockingIOError:
+                send_stalled = True
                 import select as _select
                 _select.select([], [sock], [], 0.02)
             rss_peak = max(rss_peak, lib.proc_rss_kb(h.pid))
+        # Sending the whole payload while the backend is paused means the relay
+        # buffered 32 MiB instead of pushing back: that is a failure.
         require(sent < len(payload),
                 "client sent the whole 32 MiB payload while the backend was paused; "
-                "backpressure was not observed (INCONCLUSIVE environment)")
+                "the relay did not apply backpressure")
+        # Not reaching the end is not proof either: the window can also run out
+        # in payload slicing and /proc reads.  Only a send that would block shows
+        # that the relay stopped reading.
+        if not send_stalled:
+            raise Inconclusive(
+                f"no send stalled within 450 ms ({sent} of {len(payload)} bytes sent); "
+                "backpressure was not established")
         before_resume = sent
         self_stall = True
 
@@ -800,7 +811,11 @@ def bin_04(ctx: Context) -> dict:
             sock.shutdown(socket.SHUT_WR)
             require(backend.wait_bytes_c2s(len(request), 10.0),
                     "client-to-backend stream incomplete after backend half-close")
-            require(backend.eof_total == 1, "backend did not observe client EOF")
+            # The byte counter is updated before the next recv() records EOF:
+            # wait for the EOF itself, then check it happened exactly once.
+            require(backend.wait_eof(1, 10.0), "backend did not observe client EOF")
+            require(backend.eof_total == 1,
+                    f"backend observed {backend.eof_total} EOFs instead of one")
         finally:
             close_quietly(sock)
     return {"response_bytes": 256 * 1024, "reverse_bytes": 64 * 1024}
@@ -1357,11 +1372,19 @@ def sel_04(ctx: Context) -> dict:
             ],
         )
         start_ok(h, cfg)
-        try:
-            echo_once(lib.LOOPBACK_V4, port, b"default", 3.0, source="127.0.0.1")
-            echo_once(lib.LOOPBACK_V4, port, b"route2", 3.0, source="127.0.0.2")
-        except OSError as exc:
-            raise Blocked(f"cannot bind loopback source aliases: {exc}") from exc
+        # Only an unavailable source alias is an environment problem (BLOCKED).
+        # Check that separately, so a reset or timeout while forwarding below
+        # fails the scenario instead of being reported as BLOCKED.
+        for alias in ("127.0.0.2", "127.0.0.3"):
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                probe.bind((alias, 0))
+            except OSError as exc:
+                raise Blocked(f"cannot bind loopback source alias {alias}: {exc}") from exc
+            finally:
+                probe.close()
+        echo_once(lib.LOOPBACK_V4, port, b"default", 3.0, source="127.0.0.1")
+        echo_once(lib.LOOPBACK_V4, port, b"route2", 3.0, source="127.0.0.2")
         require(b1.connections_total >= 1 and b2.connections_total >= 1,
                 f"routing did not hit both backends: {b1.connections_total}/"
                 f"{b2.connections_total}")
@@ -2368,7 +2391,8 @@ def race_03(ctx: Context) -> dict:
             thread.start()
         deadline = time.monotonic() + 2.0
         applied = 0
-        while time.monotonic() < deadline and applied < 50:
+        apply_failures: list[str] = []
+        while time.monotonic() < deadline and applied < 50 and not apply_failures:
             candidate = copy.deepcopy(base)
             candidate.backend_fixtures[0]["weight"] = 1 + (applied % 4)
             candidate.backend_fixtures[1]["weight"] = 1 + ((applied + 1) % 4)
@@ -2378,9 +2402,16 @@ def race_03(ctx: Context) -> dict:
             response = h.apply(candidate)
             if response["ok"]:
                 applied += 1
+            else:
+                # This is the only caller of apply(): every activation is valid
+                # and must succeed, or the scenario proves nothing about it.
+                apply_failures.append(str(response.get("error", response)))
         stop.set()
         for thread in workers:
             thread.join(timeout=10.0)
+        require(not apply_failures,
+                f"policy activation failed under admission load: {apply_failures[:3]}")
+        require(applied > 0, "no policy activation completed within the 2 s window")
         require(completed[0] > 0, "no admissions completed under activation load")
         require(not errors, f"admission errors under policy activation: {errors[:3]}")
         time.sleep(0.5)

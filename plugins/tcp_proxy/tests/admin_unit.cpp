@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -115,7 +116,14 @@ bool Engine::apply(const Config& config, std::string& error) {
 	if (state.block_apply) {
 		state.apply_entered = true;
 		state.cv.notify_all();
-		state.cv.wait(guard, [&state]() { return state.release_apply; });
+		// Bounded: if the test never releases this apply (for example because a
+		// competing command entered it instead of the intended one), fail the
+		// apply instead of hanging the whole unit binary.
+		if (!state.cv.wait_for(guard, std::chrono::seconds(30),
+				[&state]() { return state.release_apply; })) {
+			error = "test apply was blocked and never released";
+			return false;
+		}
 	}
 	if (state.fail_apply) {
 		error = "test apply failure";
@@ -622,6 +630,19 @@ bool find_metric_family(prometheus::Registry& registry, const std::string& name,
 		}
 	}
 	return false;
+}
+
+/* Poll until the sampler has published what a check expects.  A fixed sleep of
+ * one sampling interval assumes the sampler thread ran in that window, which a
+ * loaded host does not guarantee.  Returns false at the deadline. */
+bool eventually(const std::function<bool()>& predicate,
+		std::chrono::milliseconds timeout = std::chrono::milliseconds(15000)) {
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
+	for (;;) {
+		if (predicate()) return true;
+		if (std::chrono::steady_clock::now() >= deadline) return false;
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
 }
 
 bool metric_family_type(prometheus::Registry& registry, const std::string& name,
@@ -1749,8 +1770,9 @@ int main() {
 		Scenario scenario;
 		ok(descriptor->init(&scenario.services), "init registers metrics");
 		ok(descriptor->start(), "start begins the metrics sampler");
-		std::this_thread::sleep_for(std::chrono::milliseconds(150));
-		ok(count_metric_families(scenario.env.registry, "proxysql_tcp_") >= 9,
+		ok(eventually([&]() {
+				return count_metric_families(scenario.env.registry, "proxysql_tcp_") >= 9;
+			}),
 			"TCP metric families publish samples after sampling");
 		ok(scenario.env.with_admin_db_lock_calls.load() == 0,
 			"the sampler never waits for the Admin SQL mutex");
@@ -1775,30 +1797,9 @@ int main() {
 			listener.active_connections = 1;
 			tcp_proxy::fake().snapshot.listeners = { listener };
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-		bool listener_label_present = false;
-		for (const auto& family : scenario.env.registry.Collect()) {
-			if (family.name != "proxysql_tcp_active_connections") continue;
-			for (const auto& metric : family.metric) {
-				bool listener_scope = false;
-				bool matching_id = false;
-				for (const auto& label : metric.label) {
-					if (label.name == "scope" && label.value == "listener") listener_scope = true;
-					if (label.name == "id" && label.value == "42") matching_id = true;
-				}
-				if (listener_scope && matching_id) listener_label_present = true;
-			}
-		}
-		ok(listener_label_present, "configured listener samples are published before removal");
-		{
-			std::lock_guard<std::mutex> guard(tcp_proxy::fake().mutex);
-			tcp_proxy::fake().snapshot.listeners.clear();
-			tcp_proxy::fake().snapshot.rules.clear();
-		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-		bool pruned = true;
-		for (const auto& family : scenario.env.registry.Collect()) {
-			if (family.name == "proxysql_tcp_active_connections") {
+		auto listener_42_published = [&]() {
+			for (const auto& family : scenario.env.registry.Collect()) {
+				if (family.name != "proxysql_tcp_active_connections") continue;
 				for (const auto& metric : family.metric) {
 					bool listener_scope = false;
 					bool matching_id = false;
@@ -1806,11 +1807,20 @@ int main() {
 						if (label.name == "scope" && label.value == "listener") listener_scope = true;
 						if (label.name == "id" && label.value == "42") matching_id = true;
 					}
-					if (listener_scope && matching_id) pruned = false;
+					if (listener_scope && matching_id) return true;
 				}
 			}
+			return false;
+		};
+		ok(eventually(listener_42_published),
+			"configured listener samples are published before removal");
+		{
+			std::lock_guard<std::mutex> guard(tcp_proxy::fake().mutex);
+			tcp_proxy::fake().snapshot.listeners.clear();
+			tcp_proxy::fake().snapshot.rules.clear();
 		}
-		ok(pruned, "retired per-ID metric series are pruned after removal");
+		ok(eventually([&]() { return !listener_42_published(); }),
+			"retired per-ID metric series are pruned after removal");
 		ok(descriptor->stop(), "stop after sampling succeeds");
 		ok(count_metric_families(scenario.env.registry, "proxysql_tcp_") == 0,
 			"metrics are unregistered before stop returns");
@@ -1903,6 +1913,9 @@ int main() {
 			"SELECT comment FROM tcp_hostgroups WHERE hostgroup_id=10") == "hg",
 			"successful SAVE restored the effective runtime row");
 
+		ok(refresh("runtime_tcp_hostgroups"), "runtime hostgroups projected before the read failure");
+		const int runtime_rows_before = one_int(scenario.database.db,
+			"SELECT COUNT(*) FROM runtime_tcp_hostgroups");
 		{
 			std::lock_guard<std::mutex> guard(tcp_proxy::fake().mutex);
 			tcp_proxy::fake().throw_snapshot = true;
@@ -1920,6 +1933,11 @@ int main() {
 		}
 		ok(views_survived,
 			"projection refreshes contain snapshot read exceptions");
+		ok(runtime_rows_before > 0 &&
+			one_int(scenario.database.db,
+				"SELECT COUNT(*) FROM runtime_tcp_hostgroups") == runtime_rows_before,
+			"a failed read of a running Engine keeps the runtime rows instead of emptying them (%d rows)",
+			runtime_rows_before);
 		const char* status = descriptor->status_json();
 		ok(status != nullptr && std::strstr(status, "\"plugin\":\"tcp_proxy\"") != nullptr,
 			"status_json returns module-owned JSON during a read failure");
@@ -1959,7 +1977,12 @@ int main() {
 			rule.matched_total = 2;
 			state.snapshot.rules = { rule };
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+		eventually([&]() {
+			return global_metric_value(scenario.env.registry,
+					"proxysql_tcp_accepted_total") == 10 &&
+				global_metric_value(scenario.env.registry,
+					"proxysql_tcp_active_connections") == 4;
+		});
 		const std::set<std::string> counters {
 			"proxysql_tcp_accepted_total",
 			"proxysql_tcp_rejected_total",
@@ -2003,7 +2026,14 @@ int main() {
 			state.snapshot.accepted_total = 25;
 			state.snapshot.bytes_client_to_server = 300;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+		eventually([&]() {
+			return global_metric_value(scenario.env.registry,
+					"proxysql_tcp_accepted_total") == 25 &&
+				global_metric_value(scenario.env.registry,
+					"proxysql_tcp_bytes_client_to_server_total") == 300 &&
+				global_metric_value(scenario.env.registry,
+					"proxysql_tcp_active_connections") == 6;
+		});
 		ok(global_metric_value(scenario.env.registry,
 			"proxysql_tcp_accepted_total") == 25,
 			"counter adds only the positive delta between samples");
@@ -2018,37 +2048,52 @@ int main() {
 			std::lock_guard<std::mutex> guard(tcp_proxy::fake().mutex);
 			tcp_proxy::fake().snapshot.accepted_total = 5;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
-		ok(global_metric_value(scenario.env.registry,
-			"proxysql_tcp_accepted_total") == 5,
+		ok(eventually([&]() {
+				return global_metric_value(scenario.env.registry,
+					"proxysql_tcp_accepted_total") == 5;
+			}),
 			"a decreased Engine total recreates the counter series at zero");
 
 		std::string diagnostic;
+		auto read_diagnostic = [&]() {
+			std::lock_guard<std::mutex> guard(
+				tcp_proxy_plugin::context().status_mutex);
+			diagnostic = tcp_proxy_plugin::context().metrics_diagnostic;
+			return !diagnostic.empty();
+		};
+		{
+			/* The diagnostic is never cleared by the plugin: clear it here so
+			 * the wait below observes the failure injected next. */
+			std::lock_guard<std::mutex> guard(
+				tcp_proxy_plugin::context().status_mutex);
+			tcp_proxy_plugin::context().metrics_diagnostic.clear();
+		}
 		{
 			std::lock_guard<std::mutex> guard(tcp_proxy::fake().mutex);
 			tcp_proxy::fake().throw_snapshot = true;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
-		{
-			std::lock_guard<std::mutex> guard(
-				tcp_proxy_plugin::context().status_mutex);
-			diagnostic = tcp_proxy_plugin::context().metrics_diagnostic;
-		}
+		eventually(read_diagnostic);
 		ok(!diagnostic.empty() && diagnostic.size() <= 512,
 			"sampler records a bounded diagnostic after a read exception (size %zu)",
 			diagnostic.size());
 		{
+			/* A value the sampler has not published yet: seeing it proves the
+			 * sampler is still running after the contained exception. */
 			std::lock_guard<std::mutex> guard(tcp_proxy::fake().mutex);
 			tcp_proxy::fake().throw_snapshot = false;
+			tcp_proxy::fake().snapshot.active_connections = 7;
 		}
-		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
-		ok(global_metric_value(scenario.env.registry,
-			"proxysql_tcp_running") == 1,
+		ok(eventually([&]() {
+				return global_metric_value(scenario.env.registry,
+						"proxysql_tcp_active_connections") == 7 &&
+					global_metric_value(scenario.env.registry,
+						"proxysql_tcp_running") == 1;
+			}),
 			"sampler keeps publishing after containing a read exception");
 		ok(descriptor->stop(), "stop after contained sampler failure succeeds");
 	}
 
-	/* A late registration conflict must roll back every owned family, keep the
+	/* A late registration conflict must undo every sample it created, keep the
 	 * preexisting foreign family and allow a later plugin init to succeed. */
 	{
 		diag(">>> metrics partial registration rollback");
@@ -2059,13 +2104,17 @@ int main() {
 				.Name("proxysql_tcp_matched_total")
 				.Help("foreign preexisting family marker.")
 				.Register(scenario.env.registry);
-		/* Give the foreign family a sample so Registry::Collect() exposes it
-		 * (an empty family is intentionally absent from Collect()). */
-		foreign.Add({ { "owner", "foreign" } }).Set(1);
+		/* Keep the foreign family empty during init: Registry::Collect() hides
+		 * it, so the pre-mutation conflict check passes and init fails only
+		 * when it registers proxysql_tcp_matched_total (a Counter) over this
+		 * Gauge, after four owned families are already registered.  That is
+		 * the late failure whose rollback this case checks. */
 		ok(!descriptor->init(&scenario.services),
 			"init fails on a late conflicting family name");
+		/* Now give the foreign family a sample so Collect() exposes it. */
+		foreign.Add({ { "owner", "foreign" } }).Set(1);
 		ok(count_metric_families(scenario.env.registry, "proxysql_tcp_") == 1,
-			"failed init rolls back every family it already registered (got %d)",
+			"failed init leaves only the foreign family with samples (got %d)",
 			count_metric_families(scenario.env.registry, "proxysql_tcp_"));
 		prometheus::MetricFamily preserved;
 		ok(find_metric_family(scenario.env.registry,
@@ -2073,22 +2122,12 @@ int main() {
 			preserved.help == "foreign preexisting family marker.",
 			"the preexisting foreign family is preserved exactly");
 		scenario.env.registry.Remove(foreign);
-		/* Registry::Collect() hides empty families, but a leaked early family
-		 * would still occupy its name.  A same-name Counter probe therefore
-		 * detects the different-type orphan that a missing rollback leaves. */
-		bool early_family_rolled_back = true;
-		try {
-			prometheus::Family<prometheus::Counter>& probe =
-				prometheus::BuildCounter()
-					.Name("proxysql_tcp_active_connections")
-					.Help("rollback probe.")
-					.Register(scenario.env.registry);
-			scenario.env.registry.Remove(probe);
-		} catch (...) {
-			early_family_rolled_back = false;
-		}
-		ok(early_family_rolled_back,
-			"failed init leaves no earlier owned family registered");
+		/* Families are process-owned and are never removed (see
+		 * metrics_unregister()): the four families registered before the
+		 * conflict stay registered, empty, and a later init borrows them.  What
+		 * the failed init must undo is every sample it created. */
+		ok(retained_families_have_no_samples(scenario.env.registry),
+			"failed init leaves no sample in the families it registered first");
 		ok(descriptor->init(&scenario.services),
 			"a later plugin init succeeds after the conflict is removed");
 		ok(descriptor->start(), "metrics start after the recovered init");
@@ -2207,7 +2246,17 @@ int main() {
 		foreign.Set(99);
 		ok(descriptor->start(),
 			"sampler starts with a colliding foreign sample present");
-		std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+		{
+			std::lock_guard<std::mutex> guard(
+				tcp_proxy_plugin::context().status_mutex);
+			tcp_proxy_plugin::context().metrics_diagnostic.clear();
+		}
+		/* The sampler reports the collision; wait for that, not one interval. */
+		eventually([&]() {
+			std::lock_guard<std::mutex> guard(
+				tcp_proxy_plugin::context().status_mutex);
+			return !tcp_proxy_plugin::context().metrics_diagnostic.empty();
+		});
 		double value = -1;
 		ok(find_labeled_sample(scenario.env.registry,
 				"proxysql_tcp_active_connections", "scope", "global", value) &&
@@ -2279,8 +2328,9 @@ int main() {
 			"metrics init succeeds after forced tracking failures: %s",
 			init_error.c_str());
 		ok(descriptor->start(), "sampler starts after tracking failure recovery");
-		std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-		ok(count_metric_families(scenario.env.registry, "proxysql_tcp_") >= 9,
+		ok(eventually([&]() {
+				return count_metric_families(scenario.env.registry, "proxysql_tcp_") >= 9;
+			}),
 			"metrics publish normally after tracking failure recovery");
 		ok(descriptor->stop(),
 			"stop after tracking failure recovery succeeds");
@@ -2323,8 +2373,9 @@ int main() {
 		scenario.env.registry.ResetCounters();
 		ok(descriptor->init(&scenario.services) && descriptor->start(),
 			"restart after quiesced counter reset succeeds");
-		std::this_thread::sleep_for(std::chrono::milliseconds(150));
-		ok(count_metric_families(scenario.env.registry, "proxysql_tcp_") >= 9,
+		ok(eventually([&]() {
+				return count_metric_families(scenario.env.registry, "proxysql_tcp_") >= 9;
+			}),
 			"sampler republishes retained families after restart");
 		ok(descriptor->stop(), "stop after quiesced counter reset succeeds");
 	}

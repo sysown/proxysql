@@ -971,6 +971,17 @@ int main()
 			write_response(response);
 			continue;
 		}
+		// value() throws a type_error, outside the request try block, for a
+		// non-string "op": reject it here so the harness keeps running.
+		if (request.contains("op") && !request["op"].is_string()) {
+			json response;
+			response["id"] = nullptr;
+			response["op"] = "parse";
+			response["ok"] = false;
+			response["error"] = "request op must be a string";
+			write_response(response);
+			continue;
+		}
 
 		const std::string op = request.value("op", std::string());
 		try {

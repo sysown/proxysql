@@ -480,7 +480,13 @@ def check_metrics(case, label, text):
                f"missing={sorted(METRIC_FAMILIES - names)} extra={sorted(names - METRIC_FAMILIES)}")
     dups = [n for n, c in help_counts.items() if c != 1]
     dups += [n for n, c in type_counts.items() if c != 1]
-    case.check(f"{label}: one HELP/TYPE per family", not dups, str(dups))
+    # Every expected family needs its TYPE line too: an output with HELP lines
+    # only would otherwise pass, since an empty type_counts has no duplicates.
+    type_names = set(type_counts)
+    case.check(f"{label}: one HELP/TYPE per family",
+               not dups and type_names == METRIC_FAMILIES,
+               f"dups={dups} missing_type={sorted(METRIC_FAMILIES - type_names)} "
+               f"extra_type={sorted(type_names - METRIC_FAMILIES)}")
     label_dups = {n: len(v) - len(set(v)) for n, v in samples.items() if len(v) != len(set(v))}
     case.check(f"{label}: no duplicate sample labels", not label_dups, str(label_dups))
     return names

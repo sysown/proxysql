@@ -455,15 +455,22 @@ def case_limits(ctx, protocol):
             {"port": weighted_a.port, "weight": 1, "max_connections": 100},
             {"port": weighted_b.port, "weight": 4, "max_connections": 100},
         ])
+        # 200 draws at 1:4: a ~ Binomial(200, 0.2), mean 40.  Accepting
+        # 8 <= a <= 75 fails a correct selector with probability ~3e-9, and still
+        # fails a selector that ignores weights (a ~ Binomial(200, 0.5)) with
+        # probability ~0.99975.
+        draws = 200
         a_before, b_before = weighted_a.connections_total, weighted_b.connections_total
-        for _ in range(40):
+        for _ in range(draws):
             base.roundtrip(listener, b"weighted")
         a_delta = weighted_a.connections_total - a_before
         b_delta = weighted_b.connections_total - b_before
         case.check("unequal weights select both backends", a_delta > 0 and b_delta > 0,
                    f"1:4 deltas a={a_delta} b={b_delta}")
-        case.check("unequal weight distribution within generous bounds",
-                   2 <= a_delta <= 20 and b_delta >= 20, f"1:4 deltas a={a_delta} b={b_delta}")
+        case.check("every weighted draw reached one of the two backends",
+                   a_delta + b_delta == draws, f"1:4 deltas a={a_delta} b={b_delta} draws={draws}")
+        case.check("unequal weight distribution within binomial bounds",
+                   8 <= a_delta <= 75, f"1:4 deltas a={a_delta} b={b_delta}")
 
         # Unreachable loopback port: connect error, no leaked usage.
         unreachable = base.free_port()
@@ -1209,6 +1216,9 @@ def selected_cases(raw):
     names = []
     for item in raw or ["all"]:
         names.extend(x.strip() for x in item.split(",") if x.strip())
+    if not names:
+        # An explicit --case that names nothing would run zero cases and pass.
+        raise SystemExit("no case selected: --case needs a case name or 'all'")
     if "all" in names:
         return list(CASES)
     unknown = [name for name in names if name not in CASES]

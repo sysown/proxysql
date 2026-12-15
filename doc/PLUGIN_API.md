@@ -125,7 +125,7 @@ struct ProxySQL_PluginDescriptor {
 | `init`             | callback      | Phase E — called with live services; register commands, hooks, and non-persistent tables here. Persistent `config_db` tables must have been declared through `register_schemas` in Phase B. |
 | `start`            | callback      | Phase F — start threads, open sockets, load config.        |
 | `stop`             | callback      | Called on shutdown.  Pairs with `init`, not `start`: if `init` returned true and `start` later failed, `stop` is still called so the plugin can release resources it allocated in `init`. |
-| `status_json`      | callback      | Return a static JSON string describing plugin status.      |
+| `status_json`      | callback      | Return a static JSON string describing plugin status. A static buffer may be rewritten by the next call: copy the text before calling again, and do not call it concurrently. |
 | `register_schemas` | callback      | Phase B (ABI 2+).  Optional; leave null to skip Phase B entirely.  Services passed here have `register_table` / `register_command` / `register_command_alias` / `register_runtime_view` LIVE but DB-handle getters returning `nullptr`. |
 | `register_cli_options` | callback | ABI 6+. Registers options before the one definitive core parse. |
 | `early_action` | callback | ABI 6+. Runs once after Admin is live and may continue startup or request process exit. |

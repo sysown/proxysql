@@ -468,6 +468,13 @@ class PgWireFixture:
                 continue
             except OSError:
                 return
+            if self._stop.is_set():
+                # close() has begun: do not start a worker it may not collect.
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                return
             conn.settimeout(10.0)
             with self._lock:
                 self.accepted += 1
@@ -627,20 +634,24 @@ class PgWireFixture:
             self._sock.close()
         except OSError:
             pass
+        deadline = time.monotonic() + 3.0
+        # Join the accept thread before collecting connections and workers: a
+        # connection it accepted just before stop would otherwise be missing
+        # from the snapshot below, and its worker would outlive close().
+        with self._lock:
+            accept_thread = self._thread
+        if accept_thread is not None and accept_thread.is_alive():
+            accept_thread.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._lock:
             conns = list(self._conns)
             self._conns.clear()
             threads = list(self._threads)
-            accept_thread = self._thread
         for conn in conns:
             for action in (lambda: conn.shutdown(socket.SHUT_RDWR), conn.close):
                 try:
                     action()
                 except OSError:
                     pass
-        deadline = time.monotonic() + 3.0
-        if accept_thread is not None and accept_thread.is_alive():
-            accept_thread.join(timeout=max(0.0, deadline - time.monotonic()))
         for thread in threads:
             if thread is not None and thread.is_alive():
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))

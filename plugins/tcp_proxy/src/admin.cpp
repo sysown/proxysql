@@ -700,9 +700,15 @@ std::string rule_row(const tcp_proxy::Rule& rule, uint64_t generation) {
 }
 
 bool coherent_runtime_view(Context& ctx, tcp_proxy::Config& config,
-		tcp_proxy::Snapshot& snapshot, std::string& error) {
+		tcp_proxy::Snapshot& snapshot, std::string& error,
+		bool* engine_inactive = nullptr) {
+	// engine_inactive tells the caller why the view failed: true when there is
+	// no running Engine (so the runtime configuration really is empty), false
+	// when a running Engine could not be read coherently.
+	if (engine_inactive != nullptr) *engine_inactive = false;
 	std::shared_ptr<tcp_proxy::Engine> engine = copy_engine(ctx);
 	if (!engine) {
+		if (engine_inactive != nullptr) *engine_inactive = true;
 		error = "TCP engine is not available";
 		return false;
 	}
@@ -725,6 +731,7 @@ bool coherent_runtime_view(Context& ctx, tcp_proxy::Config& config,
 			tcp_proxy::Snapshot after = engine->snapshot();
 			if (before.generation == after.generation) {
 				if (!after.running) {
+					if (engine_inactive != nullptr) *engine_inactive = true;
 					error = "TCP engine is not running";
 					return false;
 				}
@@ -832,7 +839,15 @@ void refresh_runtime_settings(SQLite3DB* db, void*) {
 	tcp_proxy::Config config;
 	tcp_proxy::Snapshot snapshot;
 	std::string error;
-	if (!coherent_runtime_view(ctx, config, snapshot, error)) {
+	bool engine_inactive = false;
+	if (!coherent_runtime_view(ctx, config, snapshot, error, &engine_inactive)) {
+		// A running Engine that could not be read is not an empty runtime
+		// configuration: keep the previous rows (they carry their generation)
+		// and report the failure, instead of presenting an empty table.
+		if (!engine_inactive) {
+			log_projection_error("runtime_tcp_settings", error);
+			return;
+		}
 		Transaction transaction(*db);
 		if (!transaction.begin(error) ||
 			!replace_table(*db, "main", "runtime_tcp_settings",
@@ -860,7 +875,15 @@ void refresh_runtime_hostgroups(SQLite3DB* db, void*) {
 	tcp_proxy::Config config;
 	tcp_proxy::Snapshot snapshot;
 	std::string error;
-	if (!coherent_runtime_view(ctx, config, snapshot, error)) {
+	bool engine_inactive = false;
+	if (!coherent_runtime_view(ctx, config, snapshot, error, &engine_inactive)) {
+		// A running Engine that could not be read is not an empty runtime
+		// configuration: keep the previous rows (they carry their generation)
+		// and report the failure, instead of presenting an empty table.
+		if (!engine_inactive) {
+			log_projection_error("runtime_tcp_hostgroups", error);
+			return;
+		}
 		Transaction transaction(*db);
 		if (!transaction.begin(error) ||
 			!replace_table(*db, "main", "runtime_tcp_hostgroups",
@@ -888,7 +911,15 @@ void refresh_runtime_listeners(SQLite3DB* db, void*) {
 	tcp_proxy::Config config;
 	tcp_proxy::Snapshot snapshot;
 	std::string error;
-	if (!coherent_runtime_view(ctx, config, snapshot, error)) {
+	bool engine_inactive = false;
+	if (!coherent_runtime_view(ctx, config, snapshot, error, &engine_inactive)) {
+		// A running Engine that could not be read is not an empty runtime
+		// configuration: keep the previous rows (they carry their generation)
+		// and report the failure, instead of presenting an empty table.
+		if (!engine_inactive) {
+			log_projection_error("runtime_tcp_listeners", error);
+			return;
+		}
 		Transaction transaction(*db);
 		if (!transaction.begin(error) ||
 			!replace_table(*db, "main", "runtime_tcp_listeners",
@@ -916,7 +947,15 @@ void refresh_runtime_rules(SQLite3DB* db, void*) {
 	tcp_proxy::Config config;
 	tcp_proxy::Snapshot snapshot;
 	std::string error;
-	if (!coherent_runtime_view(ctx, config, snapshot, error)) {
+	bool engine_inactive = false;
+	if (!coherent_runtime_view(ctx, config, snapshot, error, &engine_inactive)) {
+		// A running Engine that could not be read is not an empty runtime
+		// configuration: keep the previous rows (they carry their generation)
+		// and report the failure, instead of presenting an empty table.
+		if (!engine_inactive) {
+			log_projection_error("runtime_tcp_routing_rules", error);
+			return;
+		}
 		Transaction transaction(*db);
 		if (!transaction.begin(error) ||
 			!replace_table(*db, "main", "runtime_tcp_routing_rules",
