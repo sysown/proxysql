@@ -189,6 +189,25 @@ void MySrvConnList::get_random_MyConn_inner_search(unsigned int start, unsigned 
 
 
 
+// Whether creating a connection to hostgroup hgc now exceeds its throttle_connections_per_sec.
+// With count, this is an attempt and is counted; without, it only looks.
+static bool connection_creation_throttled(MyHGC* hgc, bool count) {
+	const unsigned long long curtime = monotonic_time() / 1000 / 1000; // seconds
+	if (curtime > hgc->current_time_now) {
+		hgc->current_time_now = curtime;
+		hgc->new_connections_now = 0;
+	}
+	if (count) {
+		hgc->new_connections_now++;
+	}
+	unsigned int throttle_connections_per_sec_to_hostgroup = (unsigned int) mysql_thread___throttle_connections_per_sec_to_hostgroup;
+	if (hgc->attributes.configured == true) {
+		// mysql_hostgroup_attributes takes priority
+		throttle_connections_per_sec_to_hostgroup = hgc->attributes.throttle_connections_per_sec;
+	}
+	return should_throttle_connection_creation(hgc->new_connections_now + (count ? 0 : 1), throttle_connections_per_sec_to_hostgroup);
+}
+
 MySQL_Connection * MySrvConnList::get_random_MyConn(
 	MySQL_Session *sess, bool ff, MySQLBackendAuthType requested_type
 #ifdef PROXYSQL31
@@ -242,6 +261,11 @@ MySQL_Connection * MySrvConnList::get_random_MyConn(
         return nullptr;
     }
 #endif
+	if (l && ff==false && needs_warming==true && connection_creation_throttled(mysrvc->myhgc, false)) {
+		// Warming wants a new connection, but creating one is throttled: the branch below would
+		// return NULL and make the query wait while a connection is idle here. Reuse it instead.
+		needs_warming = false;
+	}
 	if (l && ff==false && needs_warming==false) {
 		i=rand_fast()%l;
 		if (sess && sess->client_myds && sess->client_myds->myconn && sess->client_myds->myconn->userinfo) {
@@ -316,20 +340,7 @@ MySQL_Connection * MySrvConnList::get_random_MyConn(
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning MySQL Connection %p, server %s:%d\n", conn, conn->parent->address, conn->parent->port);
 		return conn;
 	} else {
-		unsigned long long curtime = monotonic_time();
-		curtime = curtime / 1000 / 1000; // convert to second
-		MyHGC *_myhgc = mysrvc->myhgc;
-		if (curtime > _myhgc->current_time_now) {
-			_myhgc->current_time_now = curtime;
-			_myhgc->new_connections_now = 0;
-		}
-		_myhgc->new_connections_now++;
-		unsigned int throttle_connections_per_sec_to_hostgroup = (unsigned int) mysql_thread___throttle_connections_per_sec_to_hostgroup;
-		if (_myhgc->attributes.configured == true) {
-			// mysql_hostgroup_attributes takes priority
-			throttle_connections_per_sec_to_hostgroup = _myhgc->attributes.throttle_connections_per_sec;
-		}
-		if (should_throttle_connection_creation(_myhgc->new_connections_now, throttle_connections_per_sec_to_hostgroup)) {
+		if (connection_creation_throttled(mysrvc->myhgc, true)) {
 			__sync_fetch_and_add(&MyHGM->status.server_connections_delayed, 1);
 			return NULL;
 		} else {
