@@ -429,6 +429,7 @@ ProxySQL_RawBackend* acquire_impl(ProxySQL_RawBackendProtocol protocol, uint32_t
 		}
 
 		std::string host;
+		std::string resolved;
 		uint16_t port = 0;
 		{
 			ScopedHgmWrite<MySQL_HostGroups_Manager> lock(MyHGM);
@@ -442,6 +443,22 @@ ProxySQL_RawBackend* acquire_impl(ProxySQL_RawBackendProtocol protocol, uint32_t
 			MySrvC* server = hostgroup_ptr->get_random_MySrvC(nullptr, 0, -1, nullptr);
 			if (server == nullptr) {
 				error = "MySQL hostgroup " + std::to_string(hostgroup) + " has no eligible server";
+				return nullptr;
+			}
+
+			// Resolve the endpoint before anything else changes: an acquisition
+			// that fails here must not consume a throttle slot, evict idle SQL
+			// connections or count as a successful get.  dns_lookup() reads only
+			// the monitor DNS cache, whose lock is a leaf lock, so it is safe and
+			// non-blocking under the hostgroup manager lock.
+			host = server->address != nullptr ? server->address : "";
+			resolved = host;
+			if (!host.empty() && !validate_ip(host)) {
+				resolved = MySQL_Monitor::dns_lookup(host, false);
+			}
+			if (resolved.empty() || !validate_ip(resolved)) {
+				error = "DNS cache lookup failed for MySQL backend '" + host +
+					"'; a numeric address or a warm monitor DNS cache entry is required";
 				return nullptr;
 			}
 
@@ -494,22 +511,10 @@ ProxySQL_RawBackend* acquire_impl(ProxySQL_RawBackendProtocol protocol, uint32_t
 
 			handle->object = connection;
 			handle->parent = server;
-			host = server->address != nullptr ? server->address : "";
 			port = server->port;
 			register_live_handle(handle.get());
 		}
 
-		std::string resolved = host;
-		if (!host.empty() && !validate_ip(host)) {
-			resolved = MySQL_Monitor::dns_lookup(host, false);
-		}
-		if (resolved.empty() || !validate_ip(resolved)) {
-			release_accounted_object(handle.get());
-			unwind.armed = false;
-			error = "DNS cache lookup failed for MySQL backend '" + host +
-				"'; a numeric address or a warm monitor DNS cache entry is required";
-			return nullptr;
-		}
 		endpoint.address = resolved;
 		endpoint.port = port;
 		unwind.armed = false;
@@ -522,6 +527,7 @@ ProxySQL_RawBackend* acquire_impl(ProxySQL_RawBackendProtocol protocol, uint32_t
 	}
 
 	std::string host;
+	std::string resolved;
 	uint16_t port = 0;
 	{
 		ScopedHgmWrite<PgSQL_HostGroups_Manager> lock(PgHGM);
@@ -535,6 +541,22 @@ ProxySQL_RawBackend* acquire_impl(ProxySQL_RawBackendProtocol protocol, uint32_t
 		PgSQL_SrvC* server = hostgroup_ptr->get_random_MySrvC(nullptr, 0, -1, nullptr);
 		if (server == nullptr) {
 			error = "PgSQL hostgroup " + std::to_string(hostgroup) + " has no eligible server";
+			return nullptr;
+		}
+
+		// Resolve the endpoint before anything else changes: an acquisition
+		// that fails here must not consume a throttle slot, evict idle SQL
+		// connections or count as a successful get.  dns_lookup() reads only
+		// the monitor DNS cache, whose lock is a leaf lock, so it is safe and
+		// non-blocking under the hostgroup manager lock.
+		host = server->address != nullptr ? server->address : "";
+		resolved = host;
+		if (!host.empty() && !validate_ip(host)) {
+			resolved = PgSQL_Monitor::dns_lookup(host, false);
+		}
+		if (resolved.empty() || !validate_ip(resolved)) {
+			error = "DNS cache lookup failed for PgSQL backend '" + host +
+				"'; a numeric address or a warm monitor DNS cache entry is required";
 			return nullptr;
 		}
 
@@ -583,22 +605,10 @@ ProxySQL_RawBackend* acquire_impl(ProxySQL_RawBackendProtocol protocol, uint32_t
 
 		handle->object = connection;
 		handle->parent = server;
-		host = server->address != nullptr ? server->address : "";
 		port = server->port;
 		register_live_handle(handle.get());
 	}
 
-	std::string resolved = host;
-	if (!host.empty() && !validate_ip(host)) {
-		resolved = PgSQL_Monitor::dns_lookup(host, false);
-	}
-	if (resolved.empty() || !validate_ip(resolved)) {
-		release_accounted_object(handle.get());
-		unwind.armed = false;
-		error = "DNS cache lookup failed for PgSQL backend '" + host +
-			"'; a numeric address or a warm monitor DNS cache entry is required";
-		return nullptr;
-	}
 	endpoint.address = resolved;
 	endpoint.port = port;
 	unwind.armed = false;

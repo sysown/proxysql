@@ -522,6 +522,66 @@ void test_failures_do_not_fabricate() {
 	ok(pg_server->connect_ERR == pg_connect_err_before &&
 		pgsql_error_rows(pg_hg, pg_host, 15433, "08001") == pg_errors_before,
 		"PgSQL pre-connect DNS failure fabricates no connect error or errors-map row");
+
+	// A failed resolution must leave the pool alone: no idle connection is
+	// evicted for capacity and the acquisition is not counted as a successful
+	// get, although the backend is full (max_connections=1, one idle entry).
+	const uint32_t evict_hg = 9605;
+	const char* evict_host = "raw-cache-miss-evict.invalid";
+	ok(add_mysql_server(evict_hg, evict_host, 33064, 1, 1) == 0,
+		"MySQL full-backend DNS-miss fixture server is created");
+	MySrvC* evict_server = find_mysql_server(evict_hg, evict_host);
+	if (evict_server != nullptr) {
+		MyHGM->wrlock();
+		auto* idle = new MySQL_Connection();
+		idle->parent = evict_server;
+		idle->send_quit = false;
+		idle->reusable = true;
+		evict_server->ConnectionsFree->add(idle);
+		const unsigned long get_ok_before = MyHGM->status.myconnpoll_get_ok;
+		MyHGM->wrunlock();
+		error = "stale";
+		ProxySQL_RawBackend* none = svc->acquire(ProxySQL_RawBackendProtocol::mysql, evict_hg, endpoint, error);
+		MyHGM->wrlock();
+		ok(none == nullptr && error.find("DNS") != std::string::npos &&
+			evict_server->ConnectionsFree->conns_length() == 1 &&
+			evict_server->ConnectionsUsed->conns_length() == 0 &&
+			MyHGM->status.myconnpoll_get_ok == get_ok_before,
+			"MySQL DNS cache miss evicts no idle connection and counts no successful get");
+		while (evict_server->ConnectionsFree->conns_length())
+			delete evict_server->ConnectionsFree->remove(0);
+		MyHGM->wrunlock();
+	} else {
+		ok(false, "MySQL full-backend DNS-miss fixture server is addressable");
+	}
+
+	const uint32_t pg_evict_hg = 9606;
+	ok(add_pgsql_server(pg_evict_hg, evict_host, 15434, 1, 1) == 0,
+		"PgSQL full-backend DNS-miss fixture server is created");
+	PgSQL_SrvC* pg_evict_server = find_pgsql_server(pg_evict_hg, evict_host);
+	if (pg_evict_server != nullptr) {
+		PgHGM->wrlock();
+		auto* idle = new PgSQL_Connection(false);
+		idle->parent = pg_evict_server;
+		idle->send_quit = false;
+		idle->reusable = true;
+		pg_evict_server->ConnectionsFree->add(idle);
+		const unsigned long get_ok_before = PgHGM->status.pgconnpoll_get_ok;
+		PgHGM->wrunlock();
+		error = "stale";
+		ProxySQL_RawBackend* none = svc->acquire(ProxySQL_RawBackendProtocol::pgsql, pg_evict_hg, endpoint, error);
+		PgHGM->wrlock();
+		ok(none == nullptr && error.find("DNS") != std::string::npos &&
+			pg_evict_server->ConnectionsFree->conns_length() == 1 &&
+			pg_evict_server->ConnectionsUsed->conns_length() == 0 &&
+			PgHGM->status.pgconnpoll_get_ok == get_ok_before,
+			"PgSQL DNS cache miss evicts no idle connection and counts no successful get");
+		while (pg_evict_server->ConnectionsFree->conns_length())
+			delete pg_evict_server->ConnectionsFree->remove(0);
+		PgHGM->wrunlock();
+	} else {
+		ok(false, "PgSQL full-backend DNS-miss fixture server is addressable");
+	}
 }
 
 void test_connect_error_once_and_map() {
@@ -1214,7 +1274,11 @@ int main() {
 		BAIL_OUT("test_init_hostgroups() failed");
 	}
 
-	ok(valid_service(service()), "raw backend service is available before any hostgroup work");
+	// Every case calls through the service table: an invalid one is a setup failure.
+	if (!valid_service(service())) {
+		BAIL_OUT("raw backend service table or its callbacks are unavailable");
+	}
+	ok(true, "raw backend service is available before any hostgroup work");
 	test_raw_reclaims_idle_capacity();
 	test_mysql_real_hgm();
 	test_pgsql_real_hgm();
