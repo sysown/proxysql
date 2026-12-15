@@ -50,6 +50,24 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(resolve_selection(c,trusted,fetch)['tiers'],expected)
                 fetch.assert_not_called()
 
+    def test_dispatch_on_fork_pr_run_branch_selects_as_that_pr(self):
+        for base,labels,expected,mode in [('v3.0',[],['v40','v30'],'normal'),
+                                          ('v3.0',['ci:v3.1','ci:asan'],['v40','v30','v31'],'asan'),
+                                          ('v3.1',['ci:v3.0'],['v40'],'normal')]:
+            with self.subTest(base=base,labels=labels):
+                c=self.context();c['event']='workflow_dispatch';c['branch']='ci/pr-6781';c['pull_requests']=[]
+                fetch=Mock(return_value={'base':{'ref':base},'labels':[{'name':n} for n in labels]})
+                got=resolve_selection(c,True,fetch)
+                self.assertEqual((got['tiers'],got['mode'],got['pr_number']),(expected,mode,6781))
+                fetch.assert_called_once_with(6781)
+        for branch,trusted in [('ci/pr-0',True),('ci/pr-12a',True),('ci/pr-',True),('v3.0',True),
+                               ('xci/pr-1',True),('ci/pr-6781',False),(None,True)]:
+            with self.subTest(branch=branch,trusted=trusted):
+                c=self.context();c['event']='workflow_dispatch';c['branch']=branch
+                fetch=Mock(side_effect=AssertionError('must not query'))
+                self.assertEqual(resolve_selection(c,trusted,fetch)['tiers'],['v40'])
+                fetch.assert_not_called()
+
     def test_pr_plans_do_not_require_nightly_codeql_for_any_product_or_mode(self):
         catalogue=json.loads((Path(__file__).resolve().parents[2]/'ci-tier-consumers.json').read_text())
         context=self.context()
