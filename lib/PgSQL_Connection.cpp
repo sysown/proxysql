@@ -3598,6 +3598,9 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 	// the caller compares against pgsql-threshold_resultset_size to decide when
 	// to pause the fetch.
 	auto count_bytes = [&](unsigned int n) { if (processed_bytes) *processed_bytes += n; };
+	// Bytes the backend sent also go to Bytes_data_recv, as the libpq loop counts them;
+	// replies ProxySQL builds itself (add_local_replies()) do not.
+	auto count_backend = [&](unsigned int n) { update_bytes_recv(n); count_bytes(n); };
 	// Waiting for the backend: a batch that still has bytes to send waits to write as well.
 	auto wait_for_read = [&]() {
 		async_exit_status = PG_EVENT_READ | (native_outbuf.empty() && native_ssl_outbuf.empty() ? 0 : PG_EVENT_WRITE);
@@ -3791,7 +3794,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 					return;
 				}
 				if (v == Extq_Verdict::RELAY) {
-					count_bytes(query_result->add_native_backend_message(msg.type, msg.payload, msg.payload_len));
+					count_backend(query_result->add_native_backend_message(msg.type, msg.payload, msg.payload_len));
 				} else if (msg.type == 'Z') {
 					// The ReadyForQuery of the Sync added before a simple Query: the client waits
 					// for the simple Query's own.
@@ -3849,7 +3852,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 				// waits for its 'Z' below.
 				if (t == '2') {
 					if (native_stmt_step == PG_Native_Stmt_Step::BIND) {
-						count_bytes(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
+						count_backend(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
 						if (!native_stmt_sync_terminated) {
 							native_result_complete = true;
 							return;
@@ -3867,7 +3870,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 				// unexpected in native extq (unnamed Close is synthesized) - forward it
 				// defensively rather than drop it.
 				if (t == '3') {
-					count_bytes(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
+					count_backend(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
 					if (native_stmt_step == PG_Native_Stmt_Step::CLOSE_P &&
 						!native_stmt_sync_terminated) {
 						native_result_complete = true;
@@ -3882,7 +3885,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 				// for its 'Z'.
 				if (t == '1') {
 					if (!native_suppress_parse_complete) {
-						count_bytes(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
+						count_backend(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
 					}
 					if (native_stmt_step == PG_Native_Stmt_Step::PARSE && !native_stmt_sync_terminated) {
 						native_result_complete = true;
@@ -3894,7 +3897,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 				// ErrorResponse: forward it (its side effect fills error_info, so the
 				// session sees rc -1), then get the backend back to ReadyForQuery.
 				if (t == 'E') {
-					count_bytes(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
+					count_backend(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
 					if (native_stmt_sync_terminated) {
 						// A Sync already reached the backend, so it WILL emit 'Z' after
 						// the error; keep draining until we consume it.
@@ -3952,7 +3955,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 						if (msg.payload_len >= 1) set_ready_for_query_status((char)msg.payload[0]);
 						query_result->buffer_to_PSarrayOut();
 					} else {
-						count_bytes(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
+						count_backend(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
 					}
 					native_result_complete = true;
 					return;
@@ -3961,7 +3964,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 				// Everything else (ParameterDescription 't', RowDescription 'T', NoData
 				// 'n', DataRow 'D', CommandComplete 'C', EmptyQueryResponse 'I',
 				// ParameterStatus 'S', NoticeResponse 'N', etc.) streams through.
-				count_bytes(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
+				count_backend(query_result->add_native_backend_message(t, msg.payload, msg.payload_len));
 
 				// Named-portal suspend/resume bookkeeping (Task P2): record whether the
 				// EXECUTE step's terminator was 's' (PortalSuspended — max_rows cut the
@@ -4013,7 +4016,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 				unsigned int rows = 1;
 				const unsigned int extra = (unsigned int)native_framer.coalesce_data_rows(
 					PGSQL_RESULTSET_BUFLEN - row_size, rows);
-				count_bytes(query_result->add_native_data_rows(msg.payload - 5, row_size + extra, rows));
+				count_backend(query_result->add_native_data_rows(msg.payload - 5, row_size + extra, rows));
 				if (pause_after('D')) return;
 				continue;
 			}
@@ -4039,7 +4042,7 @@ void PgSQL_Connection::native_fetch_result_cont(short /*event*/, uint64_t* proce
 			if (msg.type == 'Z') {
 				reject_result_without_outcome();
 			}
-			count_bytes(query_result->add_native_backend_message(msg.type, msg.payload, msg.payload_len));
+			count_backend(query_result->add_native_backend_message(msg.type, msg.payload, msg.payload_len));
 			if (msg.type == 'Z') {
 				// ReadyForQuery: the result stream for this query is complete.
 				native_result_complete = true;
