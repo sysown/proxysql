@@ -23,26 +23,26 @@ class SelectionTests(unittest.TestCase):
             fetch.assert_called_once_with(42)
 
     def test_v31_pr_cannot_request_a_v30_build(self):
-        for base,expected in [('v3.0',['v40','v30','v31']),('v3.1',['v40','v31'])]:
+        for base,expected in [('v3.0',['v30']),('v3.1',['v40','v31'])]:
             with self.subTest(base=base):
                 pr={'base':{'ref':base},'labels':[{'name':'ci:v3.0'},{'name':'ci:v3.1'}]}
                 got=resolve_selection(self.context(),True,lambda number:pr)
                 self.assertEqual(got['tiers'],expected)
 
-    def test_v30_pr_always_builds_stable(self):
-        for labels,expected in [([],['v40','v30']),(['ci:v3.0'],['v40','v30']),
-                                (['ci:v3.1'],['v40','v30','v31']),(['ci:asan'],['v40','v30'])]:
+    def test_v30_pr_builds_only_v30(self):
+        for labels,mode in [([],'normal'),(['ci:v3.0'],'normal'),(['ci:v3.1'],'normal'),
+                            (['ci:v3.0','ci:v3.1','ci:asan'],'asan'),(['ci:asan'],'asan')]:
             with self.subTest(labels=labels):
                 pr={'base':{'ref':'v3.0'},'labels':[{'name':n} for n in labels]}
                 got=resolve_selection(self.context(),True,lambda number:pr)
-                self.assertEqual(got['tiers'],expected)
+                self.assertEqual((got['tiers'],got['mode']),(['v30'],mode))
         for base in ('v3.1','GH-Actions'):
             with self.subTest(base=base):
                 pr={'base':{'ref':base},'labels':[]}
                 self.assertEqual(resolve_selection(self.context(),True,lambda number:pr)['tiers'],['v40'])
 
-    def test_push_to_v30_builds_stable(self):
-        for branch,trusted,expected in [('v3.0',True,['v40','v30']),('v3.1',True,['v40']),
+    def test_push_to_v30_builds_only_v30(self):
+        for branch,trusted,expected in [('v3.0',True,['v30']),('v3.1',True,['v40']),
                                         ('GH-Actions',True,['v40']),(None,True,['v40']),('v3.0',False,['v40'])]:
             with self.subTest(branch=branch,trusted=trusted):
                 c=self.context();c['event']='push';c['branch']=branch
@@ -51,8 +51,8 @@ class SelectionTests(unittest.TestCase):
                 fetch.assert_not_called()
 
     def test_dispatch_on_fork_pr_run_branch_selects_as_that_pr(self):
-        for base,labels,expected,mode in [('v3.0',[],['v40','v30'],'normal'),
-                                          ('v3.0',['ci:v3.1','ci:asan'],['v40','v30','v31'],'asan'),
+        for base,labels,expected,mode in [('v3.0',[],['v30'],'normal'),
+                                          ('v3.0',['ci:v3.1','ci:asan'],['v30'],'asan'),
                                           ('v3.1',['ci:v3.0'],['v40'],'normal')]:
             with self.subTest(base=base,labels=labels):
                 c=self.context();c['event']='workflow_dispatch';c['branch']='ci/pr-6781';c['pull_requests']=[]
