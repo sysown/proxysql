@@ -394,6 +394,43 @@ if [[ "${{ matrix.type }}" =~ "-gcov" ]]; then
 fi
 ```
 
+### Full CI for a fork pull request
+
+A pull request from a fork gets only `CI-builds-fork`: an isolated build with
+`trusted: false`, and no TAP groups. `CI-builds` skips fork PRs on purpose. It
+runs with `permissions: write-all` and `secrets: inherit`, on self-hosted
+runners for maintainers, so running a fork's code there automatically would
+give any fork author the repository's secrets.
+
+A maintainer can run the full CI on one fork commit after reviewing it. The
+tier check runs are attached to the commit SHA, so their results appear on the
+fork PR itself, as long as the PR head is still that commit.
+
+1. Review the whole diff. The build runs the fork's Makefiles and the tests run
+   its code, with the trusted permissions above.
+2. Do not run a PR that changes anything under `.github/`. A dispatched run
+   uses the caller workflow from the dispatched commit, which here is the
+   fork's.
+3. Push the reviewed commit to a `ci/pr-<N>` branch and dispatch `CI-builds` on
+   it. A push to that branch starts nothing by itself: `CI-builds` builds pushes
+   only for release branches.
+
+```bash
+PR=6781
+SHA=$(gh pr view "$PR" --json headRefOid -q .headRefOid)   # the commit you reviewed
+gh pr diff "$PR" --name-only | grep '^\.github/' && echo "changes .github/: do not run"
+git fetch origin "pull/$PR/head" && test "$(git rev-parse FETCH_HEAD)" = "$SHA"
+git push origin "$SHA:refs/heads/ci/pr-$PR"
+gh workflow run CI-builds.yml --ref "ci/pr-$PR"
+```
+
+Delete the branch once the tier runs have finished
+(`git push origin --delete "ci/pr-$PR"`). The check runs stay on the commit.
+If the PR gets new commits, the results stay with the old commit: review the
+new ones and run again. On a `ci/pr-<N>` branch, the tier selection follows
+PR N's base branch and labels, as for the PR itself: a fork PR against `v3.0`
+builds and tests only the v3.0 tier.
+
 ---
 
 ## The dedicated-reusable pattern
@@ -638,9 +675,12 @@ Cache entries expire after 7 days of inactivity (GitHub's default policy).
 
 ## PR-label-selected product tiers
 
-All standard TAP configurations build the same source revision. With no tier
-labels CI builds v4.0 (`PROXYSQL40=1`). `ci:v3.0` adds Stable (no tier flag),
-and `ci:v3.1` adds Innovative (`PROXYSQL31=1`). Both labels select all three.
+All standard TAP configurations build the same source revision. A pull
+request against `v3.0` and a push to `v3.0` build and test only the v3.0 tier
+(no tier flag), whatever the labels: that branch ships only v3.0. Elsewhere CI
+builds v4.0 (`PROXYSQL40=1`); `ci:v3.0` adds the v3.0 tier (it is ignored
+against `v3.1`), and `ci:v3.1` adds the v3.1 tier (`PROXYSQL31=1`). Pushes to
+other branches and manual dispatches build only v4.0.
 `ci:asan` selects ASAN for each selected tier instead of a second normal build.
 The independent unit ASAN/TSAN and cluster-simulator pipelines retain their scope.
 
@@ -1024,7 +1064,7 @@ To build a tarball locally (the exact command the workflow runs — needs Docker
 and access to the AlmaLinux 9 packaging image; arch is taken from `uname -m`):
 
 ```bash
-make tarball-almalinux9                 # Stable (v3.0.x)
+make tarball-almalinux9                 # v3.0 tier (3.0.x)
 make tarball-almalinux9 PROXYSQL31=1    # v3.1.x (FFTO + TSDB)
 make tarball-almalinux9 PROXYSQL40=1    # v4.0.x (+ mysqlx/genai plugins)
 ```

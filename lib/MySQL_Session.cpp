@@ -6358,12 +6358,39 @@ int MySQL_Session::GPFC_QueryRule_SwitchToFastForward(PtrSize_t& pkt) {
 		// returning 0 would make the caller fall through into
 		// find_or_create_backend() and touch freed state. See the reviewer
 		// discussion on the #6440 comment for the follow-up option.
+#ifdef PROXYSQL31
+		// An oversized packet is sent as a borrowed span, and TLS output is encrypted at most
+		// MySQL_Data_Stream::ssl_write_chunk bytes per write_to_net() call: a fixed number of calls
+		// can leave the error unsent behind an earlier response (pipelined client), and
+		// array2buffer_full() stages the error only once a borrowed span is fully sent. Keep
+		// flushing while the socket takes everything it is given; stop at the first call it does
+		// not fully accept.
+		for (;;) {
+			client_myds->array2buffer_full();
+			if (client_myds->queueOUT.head == client_myds->queueOUT.tail &&
+				!(client_myds->encrypted && client_myds->ssl_write_len)) {
+				break;
+			}
+			const uint64_t sent_before = client_myds->bytes_info.bytes_sent;
+			client_myds->write_to_net();
+			// Partly accepted: plaintext left in queueOUT, or ciphertext left in ssl_write_buf
+			// (with TLS, queueOUT may still hold the part of a span not yet encrypted).
+			if (client_myds->bytes_info.bytes_sent == sent_before ||
+				(client_myds->encrypted ? client_myds->ssl_write_len != 0 :
+					client_myds->queueOUT.head != client_myds->queueOUT.tail)) {
+				break;
+			}
+		}
+		if (client_myds->queueOUT.head != client_myds->queueOUT.tail ||
+			(client_myds->encrypted && client_myds->ssl_write_len)) {
+#else
 		client_myds->array2buffer_full();
 		for (int flush_attempt = 0; flush_attempt < 2 &&
 			client_myds->queueOUT.head != client_myds->queueOUT.tail; flush_attempt++) {
 			client_myds->write_to_net();
 		}
 		if (client_myds->queueOUT.head != client_myds->queueOUT.tail) {
+#endif // PROXYSQL31
 			static std::atomic<time_t> gpee_flush_ts{0};
 			const time_t flush_now = time(NULL);
 			if (flush_now - gpee_flush_ts.load(std::memory_order_relaxed) >= 10) {
@@ -8879,7 +8906,7 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 						// connection already went through that at login, and a compressed one
 						// would stay in STATE_CLIENT_AUTH_OK and reject the next command as an
 						// unexpected packet. Go straight to STATE_SLEEP, like the COM_CHANGE_USER
-						// path that needs no switch does. v3.1+ only; Stable keeps the old state.
+						// path that needs no switch does. v3.1+ only; the v3.0 tier keeps the old state.
 #ifdef PROXYSQL31
 						client_myds->DSS = switching_user ? STATE_SLEEP : STATE_CLIENT_AUTH_OK;
 #else
@@ -11182,6 +11209,7 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 			pool_stats = MyHGM->get_hostgroup_pool_stats(pool_stats_hid);
 		}
 		hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid);
+		if (mc) thread->waiter_lists.local_acquisition(pool_stats_hid);
 #endif
 		if (mc) {
 			mybe->server_myds->attach_connection(mc);
@@ -11641,6 +11669,9 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 #endif
 
 #ifdef PROXYSQL31
+	// A timeout or cancellation can dispatch a buffered command before
+	// control returns to the scheduler. Retire this request's turn first.
+	if (waiter_node.session) thread->leave_waiter(this);
 	hostgroup_pool_wait.finish(thread ? thread->curtime : monotonic_time());
 	query_attrs.clear(); // query attributes belong to the command that just ended (#6762)
 	query_attrs_fresh_conn_tried = false;

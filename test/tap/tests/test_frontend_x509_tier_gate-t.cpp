@@ -1,6 +1,6 @@
 /**
  * @file test_frontend_x509_tier_gate-t.cpp
- * @brief Verifies that require_x509 is available only in Innovative builds.
+ * @brief Verifies that require_x509 is available only in v3.1-tier and later builds.
  */
 
 #include <climits>

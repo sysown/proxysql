@@ -2,7 +2,7 @@
 
 ## Requirements
 
-The DuckDB plugin requires the ProxySQL v4.0 Plugin Chassis build tier:
+The DuckDB plugin requires the ProxySQL v4.0 build tier:
 
 ```text
 PROXYSQL40=1

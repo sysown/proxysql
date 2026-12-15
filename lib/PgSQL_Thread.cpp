@@ -2454,7 +2454,7 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_rules_fast_routing_algorithm"] = make_tuple(&variables.query_rules_fast_routing_algorithm, 1, 2, false);
 		VariablesPointers_int["query_processor_iterations"] = make_tuple(&variables.query_processor_iterations, 0, 1000 * 1000, false);
 		VariablesPointers_int["query_processor_first_comment_parsing"] = make_tuple(&variables.query_processor_first_comment_parsing, 0, 3, false);
-		// See MySQL_Thread.cpp: engine 3 (PCRE2) is unavailable on the Stable
+		// See MySQL_Thread.cpp: engine 3 (PCRE2) is unavailable on the v3.0
 		// tier (issue #6411).
 #ifdef PROXYSQL31
 		VariablesPointers_int["query_processor_regex"] = make_tuple(&variables.query_processor_regex, 1, 3, false);
@@ -3304,6 +3304,7 @@ void PgSQL_Thread::close_scheduled_session(unsigned index) {
 }
 
 void PgSQL_Thread::enter_waiter(PgSQL_Session *sess, unsigned hid) {
+	waiter_lists.admit(sess);
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
@@ -3313,12 +3314,12 @@ void PgSQL_Thread::enter_waiter(PgSQL_Session *sess, unsigned hid) {
 		else mypolls.fds[idx].events = waiter_client_poll_events();
 	}
 	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
-	waiter_lists.push_back(sess->waiter_node);
+	waiter_lists.push_back(sess->waiter_node, &sess->hostgroup_pool_wait);
 }
 
 void PgSQL_Thread::leave_waiter(PgSQL_Session *sess, bool restore_client) {
 	if (!sess->waiter_node.session) return;
-	waiter_lists.unlink(sess->waiter_node);
+	waiter_lists.unlink(sess->waiter_node, curtime);
 	sess->waiter_node = PgSQL_Waiter_Node{};
 	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
 		const int idx = sess->client_myds->poll_fds_idx;
@@ -4574,7 +4575,7 @@ void PgSQL_Thread::refresh_variables() {
 #ifdef PROXYSQL31
 	pgsql_thread___use_native_backend_protocol = (bool)GloPTH->get_variable_int((char*)"use_native_backend_protocol");
 #else
-	// Stable builds do not expose this setting and always use libpq.
+	// v3.0-tier builds do not expose this setting and always use libpq.
 	pgsql_thread___use_native_backend_protocol = false;
 #endif
 	pgsql_thread___max_allowed_packet = GloPTH->get_variable_int((char*)"max_allowed_packet");
@@ -4798,7 +4799,11 @@ void PgSQL_Thread::refresh_variables() {
 	pthread_mutex_unlock(&GloVars.global.ext_glopth_mutex);
 }
 
-PgSQL_Thread::PgSQL_Thread() {
+PgSQL_Thread::PgSQL_Thread()
+#ifdef PROXYSQL31
+	: waiter_lists([](PoolFairness::Waiter& waiter) { PgHGM->cancel_pool_wait(waiter); })
+#endif
+{
 	pthread_mutex_init(&thread_mutex, NULL);
 	my_idle_conns = NULL;
 	cached_connections = NULL;

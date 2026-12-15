@@ -2215,6 +2215,9 @@ void PgSQL_HostGroups_Manager::push_MyConn_to_pool(PgSQL_Connection *c, bool _lo
 	mysrvc=(PgSQL_SrvC *)c->parent;
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning PgSQL_Connection %p, server %s:%d with status %d\n", c, mysrvc->address, mysrvc->port, mysrvc->status);
 	mysrvc->ConnectionsUsed->remove(c);
+#ifdef PROXYSQL31
+	mysrvc->myhgc->pool_fairness.notify();
+#endif
 	if (GloPTH == NULL) { goto __exit_push_MyConn_to_pool; }
 	if (c->largest_query_length > (unsigned int)GloPTH->variables.threshold_query_length) {
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Destroying PgSQL_Connection %p, server %s:%d with status %d . largest_query_length = %lu\n", c, mysrvc->address, mysrvc->port, mysrvc->status, c->largest_query_length);
@@ -2259,7 +2262,7 @@ void PgSQL_HostGroups_Manager::push_MyConn_to_pool_array(PgSQL_Connection **ca, 
 	wrunlock();
 }
 
-PgSQL_SrvC *PgSQL_HGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess) {
+PgSQL_SrvC *PgSQL_HGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess, bool respect_priority) {
 	PgSQL_SrvC *mysrvc=NULL;
 	unsigned int j;
 	uint64_t sum=0;
@@ -2523,7 +2526,11 @@ PgSQL_SrvC *PgSQL_HGC::get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, 
 */
 
 		uint64_t New_sum=sum;
-
+#ifdef PROXYSQL31
+		// Exclude a held slot before applying the optional latency preference.
+		if (respect_priority)
+			pool_fairness.filter(sess->waiter_node.request, mysrvcCandidates, num_candidates, New_sum, monotonic_time);
+#endif
 		if (New_sum==0) {
 			proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning PgSQL_SrvC NULL because no backend ONLINE or with weight\n");
 			if (l>32) {
@@ -2711,6 +2718,25 @@ void PgSQL_SrvConnList::get_random_MyConn_inner_search(unsigned int start, unsig
 	}
 }
 
+// Whether creating a connection to hostgroup hgc now exceeds its throttle_connections_per_sec.
+// With count, this is an attempt and is counted; without, it only looks.
+static bool connection_creation_throttled(PgSQL_HGC* hgc, bool count) {
+	const unsigned long long curtime = monotonic_time() / 1000 / 1000; // seconds
+	if (curtime > hgc->current_time_now) {
+		hgc->current_time_now = curtime;
+		hgc->new_connections_now = 0;
+	}
+	if (count) {
+		hgc->new_connections_now++;
+	}
+	unsigned int throttle_connections_per_sec_to_hostgroup = (unsigned int) pgsql_thread___throttle_connections_per_sec_to_hostgroup;
+	if (hgc->attributes.configured == true) {
+		// pgsql_hostgroup_attributes takes priority
+		throttle_connections_per_sec_to_hostgroup = hgc->attributes.throttle_connections_per_sec;
+	}
+	return should_throttle_connection_creation(hgc->new_connections_now + (count ? 0 : 1), throttle_connections_per_sec_to_hostgroup);
+}
+
 PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, bool ff, PgSQL_Pool_Acquire_Mode mode) {
 	PgSQL_Connection * conn=NULL;
 	unsigned int i;
@@ -2735,7 +2761,7 @@ PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, boo
 	unsigned int conns_used = mysrvc->ConnectionsUsed->conns_length();
 	if (connection_warming == true) {
 		unsigned int total_connections = conns_free + conns_used;
-		unsigned int expected_warm_connections = (unsigned int)free_connections_pct * mysrvc->max_connections / 100;
+		int64_t expected_warm_connections = calculate_free_connections_target(free_connections_pct, mysrvc->max_connections);
 		if (total_connections < expected_warm_connections) {
 			needs_warming = true;
 		}
@@ -2755,6 +2781,11 @@ PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, boo
         }
         return nullptr;
     }
+	if (l && ff==false && needs_warming==true && connection_creation_throttled(mysrvc->myhgc, false)) {
+		// Warming wants a new connection, but creating one is throttled: the branch below would
+		// return NULL and make the query wait while a connection is idle here. Reuse it instead.
+		needs_warming = false;
+	}
 	if (l && ff==false && needs_warming==false) {
 		i = rand_fast() % l;
 		if (sess && sess->client_myds && sess->client_myds->myconn && sess->client_myds->myconn->userinfo) {
@@ -2765,7 +2796,7 @@ PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, boo
 			}
 			// Evaluate pool state to determine create-vs-reuse and eviction (warming already handled above)
 			ConnectionPoolDecision decision = evaluate_pool_state(
-				conns_free, conns_used, (unsigned int)mysrvc->max_connections,
+				conns_free, conns_used, mysrvc->max_connections,
 				connection_quality_level, false, 0
 			);
 			// connection_quality_level:
@@ -2829,20 +2860,7 @@ PgSQL_Connection * PgSQL_SrvConnList::get_random_MyConn(PgSQL_Session *sess, boo
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning PostgreSQL Connection %p, server %s:%d\n", conn, conn->parent->address, conn->parent->port);
 		return conn;
 	} else {
-		unsigned long long curtime = monotonic_time();
-		curtime = curtime / 1000 / 1000; // convert to second
-		PgSQL_HGC *_myhgc = mysrvc->myhgc;
-		if (curtime > _myhgc->current_time_now) {
-			_myhgc->current_time_now = curtime;
-			_myhgc->new_connections_now = 0;
-		}
-		_myhgc->new_connections_now++;
-		unsigned int throttle_connections_per_sec_to_hostgroup = (unsigned int) pgsql_thread___throttle_connections_per_sec_to_hostgroup;
-		if (_myhgc->attributes.configured == true) {
-			// pgsql_hostgroup_attributes takes priority
-			throttle_connections_per_sec_to_hostgroup = _myhgc->attributes.throttle_connections_per_sec;
-		}
-		if (should_throttle_connection_creation(_myhgc->new_connections_now, throttle_connections_per_sec_to_hostgroup)) {
+		if (connection_creation_throttled(mysrvc->myhgc, true)) {
 			__sync_fetch_and_add(&PgHGM->status.server_connections_delayed, 1);
 			return NULL;
 		} else {
@@ -2917,17 +2935,36 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 	status.pgconnpoll_get++;
 	PgSQL_HGC *myhgc=MyHGC_lookup(_hid);
 	PgSQL_SrvC *mysrvc = NULL;
+#ifdef PROXYSQL31
+	auto& fairness = myhgc->pool_fairness;
+	auto eligible = [sess, ff, gtid_uuid, max_lag_ms] {
+		return sess && sess->scheduler_managed && !sess->mirror &&
+			vanilla_pool_checkout(ff, gtid_uuid, max_lag_ms);
+	};
+	const bool respect_priority = !fairness.empty() && eligible();
+#else
+	constexpr bool respect_priority = false;
+#endif
 #ifdef TEST_AURORA
 	for (int i=0; i<10; i++)
 #endif // TEST_AURORA
-	mysrvc = myhgc->get_random_MySrvC(gtid_uuid, gtid_trxid, max_lag_ms, sess);
-	if (mysrvc) { // a PgSQL_SrvC exists. If not, we return NULL = no targets
-		conn=mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
-		if (conn) {
-			mysrvc->ConnectionsUsed->add(conn);
-			status.pgconnpoll_get_ok++;
-			mysrvc->update_max_connections_used();
-		}
+	mysrvc = myhgc->get_random_MySrvC(gtid_uuid, gtid_trxid, max_lag_ms, sess, respect_priority);
+#ifdef PROXYSQL31
+	if (mysrvc)
+		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
+	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
+		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
+#else
+	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
+#endif
+	if (conn) {
+		mysrvc->ConnectionsUsed->add(conn);
+#ifdef PROXYSQL31
+		fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc,
+			[myhgc] { return myhgc->has_pool_capacity(); });
+#endif
+		status.pgconnpoll_get_ok++;
+		mysrvc->update_max_connections_used();
 	}
 	wrunlock();
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning MySQL Connection %p, server %s:%d\n", conn, (conn ? conn->parent->address : "") , (conn ? conn->parent->port : 0 ));
@@ -3172,7 +3209,7 @@ void PgSQL_HostGroups_Manager::drop_all_idle_connections() {
 				// pgsql_hostgroup_attributes takes priority
 				free_connections_pct = mysrvc->myhgc->attributes.free_connections_pct;
 			}
-			while (mscl->conns_length() > free_connections_pct*mysrvc->max_connections/100) {
+			while (mscl->conns_length() > calculate_free_connections_target(free_connections_pct, mysrvc->max_connections)) {
 				PgSQL_Connection *mc=mscl->remove(0);
 				delete mc;
 			}

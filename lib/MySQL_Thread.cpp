@@ -1848,11 +1848,11 @@ MySQLThreadsCommitResult MySQL_Threads_Handler::commit() {
 
 #ifndef PROXYSQL31
 	/**
-	 * @brief Tier gate: pass-through authentication is Innovative-tier only.
+	 * @brief Tier gate: pass-through authentication is v3.1-tier and later only.
 	 *
-	 * Pass-through authentication is a feature of the ProxySQL Innovative
-	 * tier (3.1.x) and AI/MCP tier (4.0.x); both define PROXYSQL31 (4.0
-	 * implies 3.1). On the Stable tier (3.0.x, PROXYSQL31 undefined) the
+	 * Pass-through authentication is a feature of the ProxySQL v3.1
+	 * tier (3.1.x) and v4.0 tier (4.0.x); both define PROXYSQL31 (4.0
+	 * implies 3.1). On the v3.0 tier (3.0.x, PROXYSQL31 undefined) the
 	 * code still ships, but the feature must not be arm-able.
 	 *
 	 * We enforce that here, at commit() time, because commit() runs once
@@ -1860,7 +1860,7 @@ MySQLThreadsCommitResult MySQL_Threads_Handler::commit() {
 	 * `variables` struct *before* the worker threads refresh their
 	 * per-thread `mysql_thread___passthrough_auth_enabled` copies from it.
 	 * Coercing the master flag to false here therefore guarantees the
-	 * runtime gate is never armed on a Stable build, no matter how the
+	 * runtime gate is never armed on a v3.0-tier build, no matter how the
 	 * value arrived (SET + LOAD, config file, a saved config carried over
 	 * from a 3.1.x/4.0.x install, or a ProxySQL Cluster sync push).
 	 *
@@ -1868,7 +1868,7 @@ MySQLThreadsCommitResult MySQL_Threads_Handler::commit() {
 	 * it is simply forced back to 'false' with a single log line, rather
 	 * than erroring the load. The coercion runs before the unknown_users
 	 * misconfig warning below, so that warning does not spuriously fire on
-	 * a Stable build where the feature is inert anyway.
+	 * a v3.0-tier build where the feature is inert anyway.
 	 */
 	if (variables.passthrough_auth_enabled) {
 		proxy_error(
@@ -3163,7 +3163,7 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_processor_first_comment_parsing"] = make_tuple(&variables.query_processor_first_comment_parsing, 0, 3, false);
 		// Engine 1 is PCRE (the semantics every released 3.x tag shipped),
 		// engine 2 is RE2; engine 3, PCRE2, is opt-in and unavailable on the
-		// Stable tier because the regex behaviour differences would change
+		// v3.0 tier because the regex behaviour differences would change
 		// matches silently (issue #6411).
 #ifdef PROXYSQL31
 		VariablesPointers_int["query_processor_regex"]           = make_tuple(&variables.query_processor_regex,            1,           3, false);
@@ -4112,11 +4112,7 @@ void MySQL_Thread::close_scheduled_session(unsigned index) {
 }
 
 void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
-    auto *bds = sess->mybe ? sess->mybe->server_myds : nullptr;
-    const auto deadline = bds ? bds->max_connect_time : 0;
-    if (waiter_lists.empty()) waiter_deadline_hint = bds ? (deadline ? deadline : ~0ULL) : 0;
-    else if (!bds || !waiter_deadline_hint) waiter_deadline_hint = 0;
-    else if (deadline) waiter_deadline_hint = std::min(waiter_deadline_hint, deadline);
+	waiter_lists.admit(sess);
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
@@ -4126,13 +4122,12 @@ void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
 		else mypolls.fds[idx].events = waiter_client_poll_events();
 	}
 	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
-	waiter_lists.push_back(sess->waiter_node);
+	waiter_lists.push_back(sess->waiter_node, &sess->hostgroup_pool_wait);
 }
 
 void MySQL_Thread::leave_waiter(MySQL_Session *sess, bool restore_client) {
 	if (!sess->waiter_node.session) return;
-	waiter_lists.unlink(sess->waiter_node);
-	if (waiter_lists.empty()) waiter_deadline_hint = 0;
+	waiter_lists.unlink(sess->waiter_node, curtime);
 	sess->waiter_node = PgSQL_Waiter_Node{};
 	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
 		const int idx = sess->client_myds->poll_fds_idx;
@@ -5682,7 +5677,11 @@ void MySQL_Thread::refresh_variables() {
 	pthread_mutex_unlock(&GloVars.global.ext_glomth_mutex);
 }
 
-MySQL_Thread::MySQL_Thread() {
+MySQL_Thread::MySQL_Thread()
+#ifdef PROXYSQL31
+	: waiter_lists([](PoolFairness::Waiter& waiter) { MyHGM->cancel_pool_wait(waiter); })
+#endif
+{
 	pthread_mutex_init(&thread_mutex,NULL);
 	my_idle_conns=NULL;
 	cached_connections=NULL;

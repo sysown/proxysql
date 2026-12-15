@@ -42,22 +42,26 @@ This invariant covers the SERVERS commands only. Whether it extends to the other
 internal failure modes to any core LOAD command without one. Plugin-owned LOAD commands report
 their own errors; I-3 applies to them only where they would affect a core command.
 
-## I-2. The Stable tier is unchanged by innovative-tier work
+## I-2. A lower tier is unchanged by higher-tier work
 
 *Decisions: #6448, #6411.*
 
+Tiers are named by version (v3.0, v3.1, v4.0), not Stable or Innovative: being stable is the
+status of a release line, and v3.1 becomes stable too.
+
 Code written for v3.1 (`PROXYSQL31`, FFTO, TSDB) or v4.0 (`PROXYSQL40`, plugin chassis) must not
-change any behaviour of a v3.0 Stable build. This covers:
+change any behaviour of a v3.0-tier build, and code written for v4.0 must not change a v3.1-tier
+build. This covers:
 - control flow, locking, error paths and failure modes;
 - performance on hot paths;
 - default values;
 - the behaviour of dependency libraries (for example, the regex engine).
 
-Code that only exists to serve v3.1/v4.0 features is either tier-gated, or provably inert on
-Stable. "Compiled on every tier but only used by plugins" is not inert if it sits on a core path.
+Code that only exists to serve a higher tier's features is either tier-gated, or provably inert
+on the lower tiers. "Compiled on every tier but only used by plugins" is not inert if it sits on a core path.
 
-The reverse also holds: **a correctness fix must not be confined to v3.1+** unless the bug only
-exists there.
+The reverse also holds: **a correctness fix must not be confined to a higher tier** (for example v3.1+)
+unless the bug only exists there.
 
 ## I-3. Plugins extend ProxySQL; they do not hold core admin operations hostage
 

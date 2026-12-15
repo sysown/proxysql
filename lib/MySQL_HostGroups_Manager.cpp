@@ -3,6 +3,7 @@ using json = nlohmann::json;
 #define PROXYJSON
 
 #include "MySQL_HostGroups_Manager.h"
+#include "ConnectionPoolDecision.h"
 #ifdef PROXYSQL31
 #include "MonitorHealthDecision.h"
 #endif
@@ -2844,6 +2845,9 @@ void MySQL_HostGroups_Manager::push_MyConn_to_pool(MySQL_Connection *c, bool _lo
 
 	// Remove the connection from the list of used connections for the parent server
 	mysrvc->ConnectionsUsed->remove(c);
+#ifdef PROXYSQL31
+	mysrvc->myhgc->pool_fairness.notify();
+#endif
 
 	// If the global thread handler (GloMTH) is not available, skip further processing
 	if (GloMTH == nullptr) {
@@ -3030,24 +3034,37 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 	// Look up the hostgroup by ID and retrieve a random MySQL server from it based on specified criteria
 	MyHGC *myhgc=MyHGC_lookup(_hid);
 	MySrvC *mysrvc = NULL;
+#ifdef PROXYSQL31
+	auto& fairness = myhgc->pool_fairness;
+	auto eligible = [sess, ff, gtid_uuid, max_lag_ms, requested_type] {
+		return sess && sess->scheduler_managed && !sess->mirror &&
+			vanilla_pool_checkout(ff, gtid_uuid, max_lag_ms) &&
+			requested_type == MySQLBackendAuthType::PASSWORD;
+	};
+	const bool respect_priority = !fairness.empty() && eligible();
+#else
+	constexpr bool respect_priority = false;
+#endif
 #ifdef TEST_AURORA
 	for (int i=0; i<10; i++)
 #endif // TEST_AURORA
-	mysrvc = myhgc->get_random_MySrvC(gtid_uuid, gtid_trxid, max_lag_ms, sess);
-	if (mysrvc) { // a MySrvC exists. If not, we return NULL = no targets
-		// Attempt to get a random MySQL_Connection from the server's free connection pool
-		conn=mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type
+	mysrvc = myhgc->get_random_MySrvC(gtid_uuid, gtid_trxid, max_lag_ms, sess, respect_priority);
 #ifdef PROXYSQL31
-            , mode
+	if (mysrvc)
+		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type, mode);
+	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
+		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
+#else
+	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type);
 #endif
-        );
-
-		// If a connection is obtained, mark it as used and update connection pool statistics
-		if (conn) {
-			mysrvc->ConnectionsUsed->add(conn);
-			status.myconnpoll_get_ok++;
-			mysrvc->update_max_connections_used();
-		}
+	if (conn) {
+		mysrvc->ConnectionsUsed->add(conn);
+#ifdef PROXYSQL31
+		fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc,
+			[myhgc] { return myhgc->has_pool_capacity(); });
+#endif
+		status.myconnpoll_get_ok++;
+		mysrvc->update_max_connections_used();
 	}
 
 	// Release the write lock after accessing the connection pool
@@ -3561,7 +3578,7 @@ void MySQL_HostGroups_Manager::drop_all_idle_connections() {
 				// mysql_hostgroup_attributes takes priority
 				free_connections_pct = mysrvc->myhgc->attributes.free_connections_pct;
 			}
-			while (mscl->conns_length() > free_connections_pct*mysrvc->max_connections/100) {
+			while (mscl->conns_length() > calculate_free_connections_target(free_connections_pct, mysrvc->max_connections)) {
 				MySQL_Connection *mc=mscl->remove(0);
 				delete mc;
 			}

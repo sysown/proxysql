@@ -204,7 +204,7 @@ int main(int argc, char** argv) {
 	MYSQL* admin = admin_connect();
 	if (!admin) BAIL_OUT("cannot connect to admin");
 
-	// Direct TLS and the ALPN refusal are v3.1+ (PROXYSQL31): the Stable tier keeps its old behaviour.
+	// Direct TLS and the ALPN refusal are v3.1+ (PROXYSQL31): the v3.0 tier keeps its old behaviour.
 	std::string version;
 	int major = 0, minor = 0;
 	if (get_variable_value(admin, "admin-version", version, true) != EXIT_SUCCESS ||

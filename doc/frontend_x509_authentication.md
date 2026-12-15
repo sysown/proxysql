@@ -1,6 +1,6 @@
 # Frontend X.509 authentication
 
-`require_x509` is available in v3.1.x Innovative-tier and v4.x builds. v3.0.x does not recognize or read the key; it does not look up, validate, log, or enforce `require_x509`.
+`require_x509` is available in v3.1-tier and v4.0-tier builds. v3.0.x does not recognize or read the key; it does not look up, validate, log, or enforce `require_x509`.
 
 ## Configure a frontend account
 
