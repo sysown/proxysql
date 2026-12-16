@@ -2850,12 +2850,12 @@ int main(int argc, char** argv) {
     // RESET Pipeline Mode Tests - Verify pipeline invariant fix
     // ============================================================================
 
-    // Test: RESET ALL in pipeline mode runs, as on PostgreSQL. It used to be refused with 0A000 "RESET
-    // ALL is not supported in pipeline mode" (bug B4 of the SET/RESET tracking design). The client sends
-    // extra_float_digits at login, which is never a startup option of a backend connection: after RESET
-    // ALL the backend has the server's default and the client its login value, on whichever backend the
-    // pool gives. So D2's strict rule always refuses the SELECT after it in the same frame (0A000), and
-    // nothing runs out of step.
+    // Test (#6749): RESET ALL in pipeline mode runs, as on PostgreSQL. It used to be refused with 0A000
+    // "RESET ALL is not supported in pipeline mode". The client sends extra_float_digits at login, which
+    // is never a startup option of a backend connection: after RESET ALL the backend has the server's
+    // default and the client its login value, on whichever backend the pool gives. So the strict
+    // out-of-sync rule always refuses the SELECT after it in the same frame (0A000 "Tracked variables
+    // out of sync"), and nothing runs out of step.
     add_test("Pipeline: RESET ALL runs, the statement after it in the frame is refused", [&]() {
         auto conn = pg_create_connection(cl, ConnType::BACKEND, "-c extra_float_digits=2", false);
         if (!conn) return false;

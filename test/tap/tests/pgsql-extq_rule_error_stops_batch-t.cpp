@@ -440,8 +440,7 @@ int main(int argc, char** argv) {
 		// savepoint taken before the error, as drivers with autosave do, recovers it. A lost transaction
 		// has no savepoint left, and the temp table created in it is gone.
 		if (native) {
-			// An extended RESET ALL is no refusal any more: it goes to the backend (B4 of the SET/RESET
-			// tracking design).
+			// #6749: an extended RESET ALL is no refusal any more: it goes to the backend.
 			for (const char* refused : { "SET DateStyle = 'extq_bogus_style'" }) {
 				pg_exec_ok(conn7.get(), "BEGIN");
 				pg_exec_ok(conn7.get(), "CREATE TEMP TABLE extq_txn_probe (a int)");
@@ -457,7 +456,10 @@ int main(int argc, char** argv) {
 				pg_exec_ok(conn7.get(), "ROLLBACK");
 			}
 		} else {
-			skip(1, "libpq mode: an error ProxySQL gives itself inside a transaction still drops the transaction");
+			// Kept as a skip by maintainer decision (#6749): libpq mode is not fixed for this, so its check
+			// would fail on known behaviour; native mode above carries the check.
+			skip(1, "maintainer decision (#6749): in libpq mode an error ProxySQL gives itself inside a transaction "
+				"still drops the transaction");
 		}
 	}
 

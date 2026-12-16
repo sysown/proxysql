@@ -696,22 +696,23 @@ static std::string resultField(const PGresult* res, int field) {
     return v ? v : "";
 }
 
+// SHOW <name>, or "<no result>" when the query fails, so a failed SHOW never matches a value.
 static std::string showValue(PGconn* conn, const std::string& name) {
-    PGresult* r = PQexec(conn, ("SHOW " + name).c_str());
-    const std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) ? PQgetvalue(r, 0, 0) : "<no result>";
-    PQclear(r);
-    return v;
+    std::string err;
+    const std::string v = pg_scalar(conn, "SHOW " + name, &err);
+    if (!err.empty()) diag("SHOW %s failed: %s", name.c_str(), err.c_str());
+    return err.empty() ? v : "<no result>";
 }
 
 static void test_quoted_default_is_a_value() {
     for (const auto& c : all_default_cases()) {
-        // Extended SET x TO DEFAULT matches PostgreSQL since D2 (spec 2026-11-23, B3), and DateStyle
-        // 'DEFAULT' since the final review (I4: the backend reads DEFAULT as its own start value, so the
-        // server copy is left unknown and the next statement's sync sends the client's): both are asserted.
+        // #6749: an extended SET x TO DEFAULT, and DateStyle 'DEFAULT', match PostgreSQL (the backend reads
+        // DEFAULT as its own start value, so the server copy is left unknown and the next statement's sync
+        // sends the client's): both are asserted.
         // In the pipeline ([SELECT 1, SET, SELECT 2] Sync) on a backend opened with other start values,
-        // D2's strict rule refuses SELECT 2 (0A000) and the frame rolls back, the SET with it: that
-        // diverges from PostgreSQL by design (D2) and is asserted as such. A new backend connection still
-        // gets a quoted search_path with its quotes (the value is sent raw at connect time): todo.
+        // the strict out-of-sync rule refuses SELECT 2 (0A000) and the frame rolls back, the SET with it:
+        // that diverges from PostgreSQL by design (#6749) and is asserted as such. A new backend connection
+        // still gets a quoted search_path with its quotes (the value is sent raw at connect time): todo.
         const bool datestyle_default = c.sqlstate.empty() && c.show == "DateStyle" && c.set.find("'DEFAULT'") != std::string::npos;
         const bool pipelined_reset = g_proto == Proto::PIPELINE && c.sqlstate.empty() && !c.show.empty() &&
             (c.set.find(" TO DEFAULT") != std::string::npos || datestyle_default);
@@ -759,7 +760,7 @@ static void test_quoted_default_is_a_value() {
         const bool tail_refused = pipelined_reset && tail_sqlstate == "0A000";
         const bool refused = tail_refused && !before.empty() && before != "<no result>";
         if (tail_refused && !refused) err = "refused (0A000), but the value before the frame is unknown ('" + before + "')";
-        // Any other end of SELECT 2 is neither PostgreSQL's (success) nor D2's refusal.
+        // Any other end of SELECT 2 is neither PostgreSQL's (success) nor the strict out-of-sync rule's refusal.
         if (pipelined_reset && !tail_refused && !tail_sqlstate.empty() && err.empty())
             err = "the pipeline's SELECT 2 ended with " + tail_sqlstate;
         // A refused frame rolled back, its SET too: the value is the one before it, not c.expected, which a SET
@@ -769,9 +770,12 @@ static void test_quoted_default_is_a_value() {
         if (refused && !pass) err = "refused (0A000), but SHOW " + c.show + " is '" + shown + "', not the value before the frame '" + before + "'";
         // The refusal drops the backend connection, and the new one gets the setup's quoted search_path raw.
         const bool quoted_after_refusal = refused && c.show == "search_path" && shown == "'" + before + "'";
-        if (quoted_search_path || quoted_after_refusal) todo_start("a new backend connection gets the quoted search_path raw");
+        // These rows stay todo by maintainer decision (#6749): the quoted search_path a new backend connection
+        // gets at connect time is a known behaviour, not fixed yet.
+        if (quoted_search_path || quoted_after_refusal)
+            todo_start("maintainer decision (#6749): a new backend connection gets the quoted search_path raw; not fixed yet");
         ok(pass, "[%s] quoted DEFAULT: [%s] %s%s%s %s", g_mode.c_str(), c.options.c_str(), c.setup.c_str(),
-            c.setup.empty() ? "" : "; ", c.set.c_str(), by_design ? "diverges from PostgreSQL by design (D2)" : err.c_str());
+            c.setup.empty() ? "" : "; ", c.set.c_str(), by_design ? "diverges from PostgreSQL by design (#6749)" : err.c_str());
         if (quoted_search_path || quoted_after_refusal) todo_end();
     }
 }

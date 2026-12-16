@@ -705,6 +705,7 @@ parsersql_digest_test-t: parsersql_digest_test
 # These tests query the target server capability or active backend mode.
 pgsql-server_side_cursors-t pgsql-extended_query_flush-t pgsql-set_parameter_validation_test-t: pgsql_native_tier.h
 pgsql-set_reset_differential-t: pgsql_native_tier.h
+pgsql-reg_test_6852_native_bytes_recv-t reg_test_6856_connerr_counted_once-t pgsql-verifier_auth-t: pgsql_native_tier.h
 pgsql-reg_test_6793_client_cert_verify-t: frontend_x509_test_utils.h
 pgsql-reg_test_6805_large_parameter_description-t pgsql-backend_protocol_tier-t pgsql-discard_all_txn_block-t pgsql-local_error_txn_state-t pgsql-unix_socket-t pgsql-backend_death_query_retry-t pgsql-listen_notify_contract-t pgsql-reg_test_6375_offline_retry-t pgsql-extended_query_protocol_test-t pgsql-unsupported_feature_test-t pgsql-idle_ping_dead_conns-t pgsql-stale_connect_deadline-t: pgsql_native_tier.h
 

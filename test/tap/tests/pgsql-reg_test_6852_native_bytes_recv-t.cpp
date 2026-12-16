@@ -16,6 +16,7 @@
 #include "tap.h"
 #include "utils.h"
 #include "pgsql_utils.h"
+#include "pgsql_native_tier.h"
 
 using std::string;
 
@@ -31,11 +32,10 @@ int main(int, char**) {
 	PGConnPtr admin = pg_create_connection(cl, ADMIN);
 	if (!admin) BAIL_OUT("cannot connect to the admin interface");
 	const string hg_s = pg_scalar(admin.get(),
-		string("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username='") + cl.pgsql_username + "' LIMIT 1");
+		"SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=" + sql_literal(cl.pgsql_username) + " LIMIT 1");
 	if (hg_s.empty()) BAIL_OUT("no runtime_pgsql_users row for '%s'", cl.pgsql_username);
 	const int hg = std::stoi(hg_s);
-	const bool has_native = pg_scalar(admin.get(),
-		"SELECT COUNT(*) FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'") == "1";
+	const bool has_native = pgsql_native_supported(admin.get());
 
 	// The bytes are counted on hg, the user's default hostgroup: with no active query rule every
 	// statement runs there.
@@ -66,15 +66,23 @@ int main(int, char**) {
 		}
 
 		PGConnPtr c = pg_connect_checked(pg_client_opts(cl).dbname(cl.pgsql_username));
-		if (!c) BAIL_OUT("cannot connect to ProxySQL's PgSQL port");
+		// Not BAIL_OUT: it skips the pool cleanup, and the pool may hold this mode's connections.
+		if (!c) {
+			ok(false, "%s mode: cannot connect to ProxySQL's PgSQL port", mode);
+			continue;
+		}
 		// Inside a transaction the backend connection is already set up: only SELECT 1 is read.
-		pg_exec_ok(c.get(), "BEGIN");
+		if (!pg_exec_ok(c.get(), "BEGIN")) {
+			ok(false, "%s mode: BEGIN failed, Bytes_data_recv not checked", mode);
+			continue;
+		}
 		const long long before = pg_pool_sum(admin.get(), hg, "Bytes_data_recv");
 		const string v = pg_scalar(c.get(), "SELECT 1");
 		const long long after = pg_pool_sum(admin.get(), hg, "Bytes_data_recv");
-		pg_exec_ok(c.get(), "COMMIT");
-		ok(v == "1" && after - before == 66, "%s mode: Bytes_data_recv +66 for the reply to SELECT 1 (got %lld -> %lld, result '%s')",
-			mode, before, after, v.c_str());
+		const bool committed = pg_exec_ok(c.get(), "COMMIT");
+		ok(committed && v == "1" && after - before == 66,
+			"%s mode: Bytes_data_recv +66 for the reply to SELECT 1 (got %lld -> %lld, result '%s', COMMIT %s)",
+			mode, before, after, v.c_str(), committed ? "ok" : "failed");
 	}
 
 	return exit_status();

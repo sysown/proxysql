@@ -4,10 +4,10 @@
  *        the same session (a7d74332f, "fix(pgsql): clear stale connect deadline in RequestEnd").
  *
  * The defect needed a connection reset (DISCARD ALL) that failed while the session survived. Since the
- * SET/RESET tracking fix (D1) no client action reaches that reset any more: a non-critical setting the
- * client lacks is unset with SET .. TO DEFAULT instead (session B's first query). So these assertions
- * can no longer catch a revert of a7d74332f (pgsql_txn_state_unit-t guards it: RequestEnd() clears the
- * deadline); they check that the unset replaced the reset, and that a
+ * SET/RESET tracking fix (D1, issue #6749) no client action reaches that reset any more: a non-critical
+ * setting the client lacks is unset with SET .. TO DEFAULT instead (session B's first query). So these
+ * assertions can no longer catch a revert of a7d74332f (pgsql_txn_state_unit-t guards it: RequestEnd()
+ * clears the deadline); they check that the unset replaced the reset, and that a
  * deadline armed while query 1 waited for its backend does not outlive it.
  */
 #include <chrono>
@@ -87,6 +87,13 @@ int main(int, char**) {
     if (!flushed)
         BAIL_OUT("cannot flush the backend pool");
 
+    // Not BAIL_OUT, which skips pool_cleanup's drain and leaves session A's connection pooled: fail the 7
+    // checks left (plan 9, 2 done) and return.
+    const auto fail_rest = [](const char* why) {
+        for (int i = 1; i <= 7; i++) ok(false, "%s: check %d of the 7 left not run", why, i);
+        return exit_status();
+    };
+
     // ---- session A: poison exactly one pooled connection -------------------
     // Its backend's PID, to see that session B gets this connection and not a new one. pg_catalog.: ProxySQL
     // answers a plain SELECT pg_backend_pid() itself.
@@ -99,14 +106,14 @@ int main(int, char**) {
             pg_exec_ok(a.get(), "SET bytea_output = 'escape'")
             && pg_exec_ok(a.get(), "DO $$ BEGIN EXECUTE format('CREATE TEMP TABLE stale_deadline_t_pad_%s AS SELECT 1', 1); END $$");
         if (!poisoned)
-            BAIL_OUT("session A: could not poison the connection");
+            return fail_rest("session A: could not poison the connection");
         // Read before the 100 ms timeout is armed: a slow CI host could otherwise cancel this query.
         a_pid = pg_scalar(a.get(), "SELECT pg_catalog.pg_backend_pid()");
         if (a_pid.empty())
-            BAIL_OUT("session A: could not read its backend PID");
+            return fail_rest("session A: could not read its backend PID");
         if (!pg_exec_ok(a.get(), "SELECT set_config('statement_timeout', '"
                 + std::to_string(RESET_STATEMENT_TIMEOUT_MS) + "', false)"))
-            BAIL_OUT("session A: could not poison the connection");
+            return fail_rest("session A: could not set its statement_timeout");
         // The disconnect returns the connection to the pool still carrying the
         // variable, the temp table and the timeout.
     }
@@ -143,11 +150,11 @@ int main(int, char**) {
         BAIL_OUT("cannot take the pg_depend share lock");
     }
 
-    // ---- session B, query 1: the pickup, with no connection reset ------------
+    // ---- session B, query 1 (issue #6749): the pickup, with no connection reset
     // Session B does not have session A's bytea_output. That used to make the
     // pickup reset the connection (DISCARD ALL), which blocked on the helper's
     // lock, was cancelled by session A's statement timeout and reached the
-    // client as 57014. The SET/RESET tracking fix (D1) unsets a non-critical
+    // client as 57014. The SET/RESET tracking fix (D1, #6749) unsets a non-critical
     // setting with 'SET bytea_output TO DEFAULT' instead, because the reset also
     // rolled back the client's open transaction. No client-driven trigger of
     // that reset remains:
