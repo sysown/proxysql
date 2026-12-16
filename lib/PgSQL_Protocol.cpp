@@ -1956,8 +1956,13 @@ bool PgSQL_Protocol::scram_handle_client_first(ScramState* scram_state, PgCreden
 		&scram_state->client_first_message_bare,
 		&scram_state->client_nonce,
 		(*myds)->auth_method == AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256_PLUS, // PLUS offered
-		scram_state->client_cbind_input != NULL))                                // PLUS picked
+		scram_state->client_cbind_input != NULL)) {                              // PLUS picked
+		// The client only gets a generic error. Without this line a channel-binding refusal (a
+		// downgrade, a client that cannot bind) cannot be told apart from any other failed login.
+		proxy_warning("Client %s:%d , user='%s'. SCRAM client-first-message rejected: %s\n",
+			(*myds)->addr.addr, (*myds)->addr.port, user->name, scram_error());
 		goto failed;
+	}
 
 	if (!user->mock_auth) {
 		proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. stored secret = \"%s\"\n", (*myds)->sess, (*myds), user->name, user->passwd);
@@ -2009,8 +2014,13 @@ bool PgSQL_Protocol::scram_handle_client_final(ScramState* scram_state, PgCreden
 	proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. SCRAM client-final-message = \"%s\"\n", (*myds)->sess, (*myds), user->name, input);
 	if (!read_client_final_message(scram_state, data, input,
 		&client_final_nonce,
-		&proof))
+		&proof)) {
+		// Same as for client-first. A channel-binding mismatch here usually means a TLS middlebox
+		// between the client and ProxySQL: the client bound to another certificate.
+		proxy_warning("Client %s:%d , user='%s'. SCRAM client-final-message rejected: %s\n",
+			(*myds)->addr.addr, (*myds)->addr.port, user->name, scram_error());
 		goto failed;
+	}
 
 	proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. SCRAM client-final-message-without-proof = \"%s\"\n", (*myds)->sess, (*myds),
 		user->name, scram_state->client_final_message_without_proof);
