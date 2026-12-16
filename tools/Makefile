@@ -19,7 +19,9 @@ eventlog_reader_to_json: eventlog_reader_to_json.cpp
 
 
 bench_connect: bench_connect.c
-	$(CC) -O2 -o $@ $< -I$(POSTGRESQL_IDIR) -L$(POSTGRESQL_PATH)/interfaces/libpq -L$(POSTGRESQL_PATH)/common -L$(POSTGRESQL_PATH)/port -lpq -lpgcommon -lpgport -lm -lpthread
+	$(CC) -O2 -o $@ $< -I$(POSTGRESQL_IDIR) -L$(POSTGRESQL_LDIR) \
+		-lpq -lpgcommon_shlib -lpgport $(OPENSSL_STATIC_LIBS) $(OPENSSL_SANITIZER_LDFLAGS) \
+		-lm -pthread -lz $(if $(filter Linux,$(UNAME_S)),-ldl)
 
 .PHONY: clean
 clean:

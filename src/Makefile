@@ -130,7 +130,7 @@ STATICMYLIBS := -Wl,-Bstatic \
 				-lscram \
 				-lusual \
 				-lpq \
-				-lpgcommon \
+				-lpgcommon_shlib \
 				-lpgport \
 				-lsqlparser \
 
