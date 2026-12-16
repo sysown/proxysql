@@ -2,6 +2,11 @@
  * @file pgsql-set_reset_differential-t.cpp
  * @brief Tracked PostgreSQL settings after SET / RESET / transaction control: ProxySQL against PostgreSQL.
  *
+ * Issue #6749: after RESET, SET ... TO DEFAULT, ROLLBACK, savepoints and pipelined frames, ProxySQL's copies of
+ * the tracked settings no longer matched what PostgreSQL did. Clients saw wrong values, the values leaked through
+ * the pool, and in one case (B1) a transaction's writes were lost. A label Bn names the bug of that number in the
+ * issue. The test runs each sequence straight at PostgreSQL and through ProxySQL, and compares the two.
+ *
  * ProxySQL keeps two copies of each tracked setting (what the client should have, what the backend
  * connection has) and syncs them lazily. A SET / RESET / ROLLBACK / savepoint that ProxySQL models
  * wrongly leaves the copies different from what PostgreSQL holds; the client then sees wrong values
@@ -22,20 +27,20 @@
  * (OTHER_OPTS, so RESET / DEFAULT go back to values that are not this client's) or with the case
  * client's own login values (SAME). The PostgreSQL reference always runs with LOGIN_OPTS.
  *
- * The case tables come from a PostgreSQL 16 model of the fixed design (spec
- * 2026-11-23-pgsql-set-reset-tracking-design.md, sections D2 and 8). `ext_refuse` / `simple_refuse`
- * name the frame the design refuses with 0A000; every other frame must match PostgreSQL.
+ * `ext_refuse` / `simple_refuse` name the frame ProxySQL must refuse with 0A000: a reset form on a backend
+ * whose start values are not the client's, followed in the same frame by a statement it cannot run safely
+ * there. Each gives the ReadyForQuery status the refusal must end in. Every other frame must match PostgreSQL.
  *
  * Scenarios (scenario_*): checks that are not a message-for-message comparison with PostgreSQL.
  * Data loss on the backend (B1), one SET per extended SET (B8), prepared transactions (B11),
- * refusals and the poisoned transaction after one (D2), pipelined frames in one write, PG 18
- * search_path reporting, a long pool-reset query and the hostgroup lock (D8), an extended RESET ALL whose
+ * refusals and the poisoned transaction after one, pipelined frames in one write, PG 18
+ * search_path reporting, a long pool-reset query and the hostgroup lock, an extended RESET ALL whose
  * backend dies or whose session is locked (B4), a frame a query rule fails after its SET and
- * an error read before the client's Sync (B6). The comment above each scenario names the task of the
- * SET/RESET tracking plan that makes it pass. They run after the differential cases, in libpq and
+ * an error read before the client's Sync (B6). They run after the differential cases, in libpq and
  * native backend mode, on the same pinned pool.
  *
- * INFRA: legacy-g4. Runtime state restored in memory only -- never SAVE ... TO DISK.
+ * INFRA: legacy-g4. Changes only configuration the harness reloads before the next test (never SAVE ... TO
+ * DISK), and drains the pool at exit: pooled connections keep the backend protocol they were opened with.
  */
 
 #include <algorithm>
@@ -48,7 +53,6 @@
 #include <exception>
 #include <map>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <strings.h>
 #include <unistd.h>
@@ -61,6 +65,8 @@
 #include "tap.h"
 #include "json.hpp"
 #include "pgsql_native_tier.h"
+#include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
@@ -119,9 +125,18 @@ inline const std::vector<std::string> LOGIN_SHOWS = {
 
 enum class Backend { OTHER, SAME };
 
-// ext_refuse: 0 = every frame matches PostgreSQL; N = frame N (1-based) is refused (0A000).
-// simple_refuse: -1 = no simple variant; otherwise the same meaning for the simple variant.
-struct Case { const char* name; Backend backend; int ext_refuse; int simple_refuse; std::vector<Frame> frames; };
+// frame: 0 = every frame matches PostgreSQL; N = frame N (1-based) is refused (0A000).
+// z: the ReadyForQuery status that refusal must end in: 'E' when a transaction is open at the refused message (the
+// refusal leaves it failed), 'I' when none is. A simple Query is refused before any of its statements runs.
+struct Refusal {
+	int frame;
+	char z = 0;
+	Refusal(int f = 0) : frame(f) {}
+	Refusal(int f, char s) : frame(f), z(s) {}
+};
+// ext_refuse: the extended variant. simple_refuse: frame -1 = no simple variant; otherwise the same for the
+// simple variant.
+struct Case { const char* name; Backend backend; Refusal ext_refuse; Refusal simple_refuse; std::vector<Frame> frames; };
 
 struct Reply {
 	std::vector<std::string> msgs;                               // one token per message, N dropped
@@ -246,10 +261,6 @@ inline Reply read_quiet(PgConnection& c, int quiet_ms) {
 
 // ------------------------------------------------------------------ frame runner
 
-inline bool is_simple_frame(const Frame& f) {
-	return !f.empty() && std::all_of(f.begin(), f.end(), [](const Item& i) { return i.k == K::Q; });
-}
-
 // Writes the frame's messages (Sync last for an extended frame) and returns how many ReadyForQuery
 // messages PostgreSQL answers them with. A Q inside an extended frame gets its own.
 inline int emit_frame(PgConnection& c, const Frame& f, int frame_no) {
@@ -313,7 +324,7 @@ inline const std::string SIMPLE_ERROR = "SELECT 1/0";
 
 // Every frame made only of C/CD items becomes one simple Query joining their SQL with "; ".
 inline bool to_simple(const Case& in, Case& out) {
-	if (in.simple_refuse == -1) return false;
+	if (in.simple_refuse.frame == -1) return false;
 	out = in;
 	out.ext_refuse = in.simple_refuse;
 	out.simple_refuse = -1;
@@ -351,8 +362,8 @@ inline bool native_only(const Case& k) {
 // ------------------------------------------------------------------ comparison
 
 // search_path is left out of the ParameterStatus comparison: PG 18 reports it and PG 16/17 do
-// not, and ProxySQL may write one with the client's own value (accepted by the spec). It is checked
-// on its own instead (run_case). Sorted: the protocol sets no order for the ParameterStatus of one
+// not, and ProxySQL may write one with the client's own value (harmless: the client has that value).
+// It is checked on its own instead (run_case). Sorted: the protocol sets no order for the ParameterStatus of one
 // reply, and a client reads each one alone (ProxySQL writes restored settings in its own order).
 inline std::vector<std::pair<std::string, std::string>> compared_params(const Reply& r) {
 	std::vector<std::pair<std::string, std::string>> v;
@@ -417,38 +428,27 @@ inline std::unique_ptr<PgConnection> connect_to(bool proxy, const std::string& o
 	return c;
 }
 
-// A plain libpq connection straight to PostgreSQL, for fixtures and for reading what PostgreSQL kept.
-inline std::unique_ptr<PGconn, decltype(&PQfinish)> backend_libpq() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_server_host << " port=" << cl.pgsql_server_port
-	   << " user=" << cl.pgsql_root_username << " password=" << cl.pgsql_root_password
-	   << " dbname=postgres sslmode=disable";
-	std::unique_ptr<PGconn, decltype(&PQfinish)> be(PQconnectdb(ss.str().c_str()), &PQfinish);
-	// DROP TABLE IF EXISTS notices would land in the TAP output.
-	if (be) PQsetNoticeProcessor(be.get(), [](void*, const char*) {}, nullptr);
-	return be;
+// A libpq connection straight to PostgreSQL, for fixtures and for reading what PostgreSQL kept. Database postgres,
+// as the case clients; notices off: DROP TABLE IF EXISTS notices would land in the TAP output.
+inline PGConnPtr backend_conn() {
+	return pg_connect_checked(pg_server_opts(cl).dbname("postgres").sslmode("disable").no_notices(), "PostgreSQL");
 }
 
-// Runs `q` straight on PostgreSQL. Returns false on any error.
-inline bool backend_exec(const std::string& q) {
-	auto be = backend_libpq();
-	if (!be || PQstatus(be.get()) != CONNECTION_OK) return false;
-	PGresult* r = PQexec(be.get(), q.c_str());
-	const ExecStatusType st = PQresultStatus(r);
-	PQclear(r);
-	return st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK;
+// Runs `q` straight on PostgreSQL. Returns false on any error, logged unless `err` takes it.
+inline bool backend_exec(const std::string& q, std::string* err = nullptr) {
+	auto be = backend_conn();
+	return be && pg_exec_ok(be.get(), q, err);
 }
 
-// First column of the first row of `q`, straight on PostgreSQL; `fallback` on error or no row.
-inline std::string backend_scalar(const std::string& q, const std::string& fallback = "") {
-	auto be = backend_libpq();
-	if (!be || PQstatus(be.get()) != CONNECTION_OK) return fallback;
-	PGresult* r = PQexec(be.get(), q.c_str());
-	std::string v = fallback;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0)
-		v = PQgetisnull(r, 0, 0) ? "" : PQgetvalue(r, 0, 0);
-	PQclear(r);
-	return v;
+// First column of the first row of `q`, straight on PostgreSQL ("" for no row or NULL); `on_error` when it fails.
+inline std::string backend_scalar(const std::string& q, const std::string& on_error) {
+	auto be = backend_conn();
+	if (!be) return on_error;
+	std::string err;
+	const std::string v = pg_scalar(be.get(), q, &err);
+	if (err.empty()) return v;
+	diag("PostgreSQL: '%s' failed: %s", q.c_str(), err.c_str());
+	return on_error;
 }
 
 // `PROXYSQL INTERNAL SESSION` on this client connection.
@@ -470,119 +470,32 @@ inline bool internal_session(PgConnection& c, nlohmann::json& j, std::string& wh
 
 // ------------------------------------------------------------------ admin + pool
 
-inline bool execAdmin(PGconn* admin, const std::string& q) {
-	PGresult* r = PQexec(admin, q.c_str());
-	ExecStatusType st = PQresultStatus(r);
-	bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("admin failed: %s -- %s", q.c_str(), PQerrorMessage(admin));
-	PQclear(r);
-	return good;
-}
-
-inline std::string adminScalar(PGconn* admin, const std::string& q) {
-	PGresult* r = PQexec(admin, q.c_str());
-	std::string v;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		v = PQgetvalue(r, 0, 0);
-	PQclear(r);
-	return v;
-}
-
-inline bool setNativeMode(PGconn* admin, bool on) {
-	return execAdmin(admin, std::string("SET pgsql-use_native_backend_protocol='") +
-	                        (on ? "true" : "false") + "'") &&
-	       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
-
-// RAII: force frontend cleartext so pg_lite_client can drive the proxy leg.
-// BAIL_OUT() is exit(255) and skips destructors, so every exit path after
-// construction must call restore() explicitly. restore() is idempotent.
-struct AuthMethodScope {
-	PGconn* admin;
-	std::string saved;
-	bool ok = false, restored = false;
-	explicit AuthMethodScope(PGconn* a) : admin(a) {
-		saved = adminScalar(admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-authentication_method'");
-		if (saved.empty()) { diag("cannot read pgsql-authentication_method"); return; }
-		ok = execAdmin(admin, "SET pgsql-authentication_method=1") &&
-		     execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-	}
-	void restore() {
-		if (restored) return;
-		restored = true;
-		if (saved.empty()) return;
-		execAdmin(admin, "SET pgsql-authentication_method=" + saved);
-		execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-	}
-	~AuthMethodScope() { restore(); }
-	AuthMethodScope(const AuthMethodScope&) = delete;
-	AuthMethodScope& operator=(const AuthMethodScope&) = delete;
-};
-
-// The hostgroup's pgsql_servers rows, whole, in two admin temp tables: the memory rows and the runtime rows. Only
-// max_connections changes while the test runs; everything else is put back as it was.
-struct ServerSnapshot {
-	std::string mem, rt;   // temp table names
-	int rows = 0;
-};
-
-inline bool takeServerSnapshot(PGconn* admin, int hg, ServerSnapshot& s) {
-	const std::string base = "temp.srt_servers_" + std::to_string(getpid());
-	const std::string where = " WHERE hostgroup_id=" + std::to_string(hg);
-	s.mem = base + "_mem";
-	s.rt = base + "_rt";
-	execAdmin(admin, "DROP TABLE IF EXISTS " + s.mem);
-	execAdmin(admin, "DROP TABLE IF EXISTS " + s.rt);
-	if (!execAdmin(admin, "CREATE TEMP TABLE " + s.mem + " AS SELECT * FROM pgsql_servers" + where) ||
-	    !execAdmin(admin, "CREATE TEMP TABLE " + s.rt + " AS SELECT * FROM runtime_pgsql_servers" + where)) {
-		return false;
-	}
-	s.rows = atoi(adminScalar(admin, "SELECT count(*) FROM " + s.mem).c_str());
-	return true;
-}
-
-// Reloads the hostgroup from the snapshot table `from`, with max_connections=1 when `pin`. Re-inserting the rows
-// drops every pooled backend connection with them.
-inline bool flushBackendPool(PGconn* admin, int hg, const std::string& from, bool pin) {
-	const std::string where = " WHERE hostgroup_id=" + std::to_string(hg);
-	if (!execAdmin(admin, "DELETE FROM pgsql_servers" + where)) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-	if (!execAdmin(admin, "INSERT INTO pgsql_servers SELECT * FROM " + from)) return false;
-	if (pin && !execAdmin(admin, "UPDATE pgsql_servers SET max_connections=1" + where)) return false;
-	if (!execAdmin(admin, "LOAD PGSQL SERVERS TO RUNTIME")) return false;
-	usleep(200000);
-	return true;
-}
-
 // The backend pool of the case client's hostgroup, pinned to one connection so that a second
 // client lands on the backend the first one used.
 struct Env {
 	PGconn* admin = nullptr;
 	int hg = -1;
-	ServerSnapshot saved;
-	// With max_connections=1, the default free_connections_pct (10) leaves room for 0 idle
-	// connections, and the periodic idle sweep would close the pinned one between two clients.
-	std::string saved_free_pct;
 
+	// Changes nothing until the hostgroup is known to hold one server: the reference runs straight at
+	// cl.pgsql_server_host, so ProxySQL must have no other server to pick.
 	bool init(PGconn* a) {
 		admin = a;
-		const std::string h = adminScalar(admin, std::string("SELECT default_hostgroup FROM pgsql_users WHERE username='") +
-		                                         cl.pgsql_root_username + "' LIMIT 1");
+		const std::string h = pg_scalar(admin, std::string("SELECT default_hostgroup FROM pgsql_users WHERE username='") +
+		                                       cl.pgsql_root_username + "' LIMIT 1");
 		if (h.empty()) { diag("no pgsql_users row for %s", cl.pgsql_root_username); return false; }
 		hg = atoi(h.c_str());
-		if (!takeServerSnapshot(admin, hg, saved)) { diag("cannot snapshot pgsql_servers"); return false; }
-		if (saved.rows == 0) { diag("no pgsql_servers rows for hostgroup %d", hg); return false; }
-		if (saved.rows != 1)
-			diag("hostgroup %d has %d servers: max_connections=1 pins one connection per server, not one in all", hg, saved.rows);
-		saved_free_pct = adminScalar(admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-free_connections_pct'");
-		return execAdmin(admin, "SET pgsql-free_connections_pct=100") &&
-		       execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		const std::string where = " WHERE hostgroup_id=" + std::to_string(hg);
+		const std::string n = pg_scalar(admin, "SELECT count(*) FROM pgsql_servers" + where);
+		if (n != "1") { diag("hostgroup %d has %s servers: the test needs exactly 1", hg, n.empty() ? "?" : n.c_str()); return false; }
+		// max_connections=1 pins the pool to one connection. The default free_connections_pct (10) leaves room for
+		// 0 idle connections then, and the periodic idle sweep would close the pinned one between two clients.
+		return pg_exec_ok(admin, "UPDATE pgsql_servers SET max_connections=1" + where) &&
+		       pg_exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME") &&
+		       pg_set_admin_var(admin, "pgsql-free_connections_pct", "100");
 	}
 
-	// Flushes only: the case client opens the backend itself, with its own start values.
-	bool open_backend_fresh() { return flushBackendPool(admin, hg, saved.mem, true); }
+	// Drains the pool only: the case client opens the backend itself, with its own start values.
+	bool open_backend_fresh() { return pg_pool_drain(admin, hg) == 0; }
 
 	// The backend is opened by another client with `opts` and left in the pool for the case client.
 	bool open_backend_as(const std::string& opts) {
@@ -596,26 +509,6 @@ struct Env {
 			return false;
 		}
 		return true;
-	}
-
-	// The runtime rows go back to runtime, then the memory rows to memory, without a LOAD: as they were.
-	void restore() {
-		if (!admin) return;
-		if (saved.rows > 0) {
-			if (!flushBackendPool(admin, hg, saved.rt, false)) diag("cannot restore the runtime pgsql_servers rows");
-			if (!execAdmin(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(hg)) ||
-			    !execAdmin(admin, "INSERT INTO pgsql_servers SELECT * FROM " + saved.mem)) {
-				diag("cannot restore the pgsql_servers rows in memory");
-			}
-		}
-		if (!saved.mem.empty()) {
-			execAdmin(admin, "DROP TABLE IF EXISTS " + saved.mem);
-			execAdmin(admin, "DROP TABLE IF EXISTS " + saved.rt);
-		}
-		if (!saved_free_pct.empty()) {
-			execAdmin(admin, "SET pgsql-free_connections_pct=" + saved_free_pct);
-			execAdmin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-		}
 	}
 };
 
@@ -638,7 +531,7 @@ inline std::string probe_search_path(PgConnection& c, const std::string& last) {
 	return (r.first_error.empty() && v.size() == 1) ? v[0] : last;
 }
 
-// The tracked client copy must equal what the session's final SHOWS printed (spec section 8).
+// The tracked client copy must equal what the session's final SHOWS printed: what PostgreSQL holds.
 inline bool check_tracked(PgConnection& p, const std::vector<std::string>& shows, std::string& why) {
 	static const char* NAMES[] = { "TimeZone", "search_path", "DateStyle", "IntervalStyle",
 	                               "standard_conforming_strings", "client_encoding", "extra_float_digits" };
@@ -673,42 +566,6 @@ inline bool check_tracked(PgConnection& p, const std::vector<std::string>& shows
 	return good;
 }
 
-inline std::string upper_trimmed(const std::string& sql) {
-	size_t b = sql.find_first_not_of(" \t\n");
-	std::string s = b == std::string::npos ? "" : sql.substr(b);
-	for (auto& ch : s) ch = (char)std::toupper((unsigned char)ch);
-	return s;
-}
-
-inline bool is_reset_form(const std::string& sql) {
-	const std::string s = upper_trimmed(sql);
-	auto ends_with = [&](const char* t) { const size_t n = strlen(t); return s.size() >= n && s.compare(s.size() - n, n, t) == 0; };
-	return s.compare(0, 5, "RESET") == 0 ||
-	       (s.compare(0, 4, "SET ") == 0 && (ends_with("DEFAULT") || s.find("TIME ZONE LOCAL") != std::string::npos ||
-	                                         s.compare(0, 9, "SET NAMES") == 0));
-}
-
-// Whether the refused message arrives inside a transaction: the state after the earlier frames
-// (`before`, a ReadyForQuery status), then, in an extended frame, the transaction control that ran
-// before its first reset form ([BEGIN, RESET, COMMIT]: the COMMIT is refused inside the BEGIN's
-// transaction). A simple Query is refused before any of its statements runs (D8).
-inline bool in_txn_at_refusal(char before, const Frame& f) {
-	bool in_txn = before == 'T' || before == 'E';
-	if (is_simple_frame(f)) return in_txn;
-	for (const Item& it : f) {
-		if (it.k != K::C && it.k != K::CD && it.k != K::CP) continue;
-		const std::string& sql = it.k == K::CP ? it.b : it.a;
-		if (is_reset_form(sql)) break;
-		const std::string s = upper_trimmed(sql);
-		auto starts = [&](const char* t) { return s.compare(0, strlen(t), t) == 0; };
-		if (starts("BEGIN") || starts("START TRANSACTION")) in_txn = true;
-		else if (s.find("AND CHAIN") != std::string::npos && s.find("NO CHAIN") == std::string::npos) continue;
-		else if (starts("COMMIT") || starts("END") || starts("ABORT") || starts("PREPARE TRANSACTION") ||
-		         (starts("ROLLBACK") && !starts("ROLLBACK TO") && !starts("ROLLBACK TRANSACTION TO"))) in_txn = false;
-	}
-	return in_txn;
-}
-
 // Leak check: the next client on the one pooled backend sees its own login values. "" when it does.
 inline std::string next_client_diff() {
 	try {
@@ -735,7 +592,7 @@ inline void run_case(Env& env, const Case& k, const char* mode_name, const char*
 		frames_ok = false;
 	};
 	const int nf = (int)k.frames.size();
-	const int N = k.ext_refuse;
+	const int N = k.ext_refuse.frame;
 
 	// 1. Reference: the same frames straight at PostgreSQL.
 	std::vector<Reply> ref;
@@ -791,10 +648,10 @@ inline void run_case(Env& env, const Case& k, const char* mode_name, const char*
 				// What PostgreSQL holds when the refused frame never ran and its transaction was
 				// rolled back: frames 1..N-1, then ROLLBACK if the refusal hit a transaction.
 				auto r2 = connect_to(false, LOGIN_OPTS);
-				Reply last;
-				last.status = 'I';
-				for (int i = 0; i < N - 1; i++) last = run_frame(*r2, k.frames[i], i + 1);
-				const char expected = in_txn_at_refusal(last.status, k.frames[N - 1]) ? 'E' : 'I';
+				for (int i = 0; i < N - 1; i++) run_frame(*r2, k.frames[i], i + 1);
+				const char expected = k.ext_refuse.z;
+				if (expected != 'E' && expected != 'I')
+					fail("frame " + std::to_string(N) + ": the case table gives no ReadyForQuery status for the refusal");
 				// At 'I' (the transaction was begun inside the refused frame) this ROLLBACK changes nothing.
 				const Reply r2_rollback = expected == 'E' ? run_frame(*r2, { Q("ROLLBACK") }, 901) : Reply();
 				const Reply rs = run_frame(*r2, SHOWS, 902);
@@ -973,7 +830,7 @@ static std::vector<Frame> aborted_in_savepoint_then(std::vector<Frame> tail) {
 }
 
 static const std::vector<Case> CASES = {
-    // ================= Appendix A: simulator cases =================
+    // ================= Reset forms in frames, transactions and pipelines =================
     // ---- base ----
     { "jdbc style P B D E S, alone", Backend::OTHER, 0, 0, { { CD("RESET TimeZone") }, SHOWS } },
     { "named portal re-created over frames (a new Parse each frame)", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { CP("p", "RESET TimeZone", 0) }, SH, { C("SET TimeZone TO 'Europe/Paris'") }, { CP("p", "RESET TimeZone", 0) }, SHOWS } },
@@ -999,10 +856,10 @@ static const std::vector<Case> CASES = {
     { "earlier statement fails, RESET ALL later in the frame is skipped", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET enable_seqscan TO off") }, { C(EXT_ERROR), C("RESET ALL") }, SHOWS } },
     { "named portal: Describe and re-Execute later in txn", Backend::OTHER, 0, 0, { { C("BEGIN") }, { CP("c1", "RESET TimeZone", 0) }, { DESCP("c1") }, { EXECP("c1", 0) }, { C("ROLLBACK") }, SHOWS } },
     { "named portal: Close and rebind later in txn", Backend::OTHER, 0, 0, { { C("BEGIN") }, { CP("c1", "RESET TimeZone", 0) }, { CLOSEP("c1"), CP("c1", "SELECT 1", 0) }, { C("COMMIT") }, SHOWS } },
-    { "suspended unnamed portal + named RESET", Backend::OTHER, 2, 2, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), CP("", "SELECT g::text FROM generate_series(1,5) g", 2) }, { CP("c1", "RESET TimeZone", 0) }, { EXECP("", 2) }, { C("COMMIT") }, SHOWS } },
+    { "suspended unnamed portal + named RESET", Backend::OTHER, { 2, 'E' }, { 2, 'E' }, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), CP("", "SELECT g::text FROM generate_series(1,5) g", 2) }, { CP("c1", "RESET TimeZone", 0) }, { EXECP("", 2) }, { C("COMMIT") }, SHOWS } },
     { "sqlx framing: B E(RESET) Close(portal) S", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { CP("", "RESET TimeZone", 0), CLOSEP("") }, SHOWS } },
     { "executemany of the same reset (asyncpg, psycopg 3)", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("RESET TimeZone") }, SHOWS } },
-    { "RESET ALL then SET in one frame", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public") }, { C("RESET ALL"), C("SET TimeZone TO 'Asia/Kolkata'") }, SHOWS } },
+    { "RESET ALL then SET in one frame", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public") }, { C("RESET ALL"), C("SET TimeZone TO 'Asia/Kolkata'") }, SHOWS } },
     { "SET DEFAULT then RESET in one frame", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SET search_path TO DEFAULT"), C("RESET TimeZone") }, SHOWS } },
     { "pgJDBC setSchema(null)", Backend::OTHER, 0, 0, { { C("SET SESSION search_path TO 'public'") }, { CD("SET SESSION search_path TO DEFAULT") }, SHOWS } },
     { "asyncpg pool reset", Backend::OTHER, 0, 0, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;") }, SHOWS } },
@@ -1012,50 +869,50 @@ static const std::vector<Case> CASES = {
     { "simple: several SETs and resets in one query", Backend::OTHER, 0, 0, { { Q("SET TimeZone TO 'Europe/Paris'; SET search_path TO public; RESET search_path; SET extra_float_digits TO 1") }, SHOWS } },
     { "simple: reset query inside a transaction, rolled back", Backend::OTHER, 0, 0, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN") }, { Q("SELECT pg_advisory_unlock_all(); RESET ALL") }, { Q("SHOW TimeZone") }, { Q("ROLLBACK") }, SHOWS } },
     { "simple: reset query that fails part way", Backend::OTHER, 0, 0, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("RESET ALL; CLOSE nosuchcursor") }, SHOWS } },
-    { "simple: RESET ALL then a statement that reads settings", Backend::OTHER, 2, 2, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("RESET ALL; SELECT now()::text") }, SHOWS } },
+    { "simple: RESET ALL then a statement that reads settings", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { Q("SET TimeZone TO 'Europe/Paris'") }, { Q("RESET ALL; SELECT now()::text") }, SHOWS } },
     // ---- pipeline ----
     { "flush: SET H RESET H Sync", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), FLUSH(), C("RESET TimeZone"), FLUSH() }, SHOWS } },
     // The simple Query ends the open group; ProxySQL answers the RESET itself, and the batch that carries only the
     // group's Sync must not unset enable_seqscan inside it (the next statement does).
     { "flush: [SET enable_seqscan, Flush, Query RESET enable_seqscan]", Backend::OTHER, 0, -1, { { C("SET enable_seqscan TO off"), FLUSH(), Q("RESET enable_seqscan") }, SHOWS } },
-    { "flush: RESET H SHOW Sync (must refuse)", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), FLUSH(), C("SHOW TimeZone") }, SHOWS } },
-    { "BEGIN, RESET, COMMIT in one frame (psycopg 3 pipeline)", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("COMMIT") }, SHOWS } },
-    { "BEGIN, RESET, ROLLBACK in one frame", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("ROLLBACK") }, SHOWS } },
-    { "SAVEPOINT, RESET ALL, ROLLBACK TO in one frame", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a"), C("RESET ALL"), C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
-    { "SAVEPOINT, RESET, RELEASE, COMMIT in one frame", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a"), C("RESET TimeZone"), C("RELEASE a"), C("COMMIT") }, SHOWS } },
-    { "RESET then BEGIN in one frame, later ROLLBACK (RESET is part of the txn)", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("BEGIN") }, SH, { C("ROLLBACK") }, SHOWS } },
-    { "RESET then BEGIN in one frame, later COMMIT", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("BEGIN") }, SH, { C("COMMIT") }, SHOWS } },
+    { "flush: RESET H SHOW Sync (must refuse)", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), FLUSH(), C("SHOW TimeZone") }, SHOWS } },
+    { "BEGIN, RESET, COMMIT in one frame (psycopg 3 pipeline)", Backend::OTHER, { 2, 'E' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("COMMIT") }, SHOWS } },
+    { "BEGIN, RESET, ROLLBACK in one frame", Backend::OTHER, { 2, 'E' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("ROLLBACK") }, SHOWS } },
+    { "SAVEPOINT, RESET ALL, ROLLBACK TO in one frame", Backend::OTHER, { 2, 'E' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a"), C("RESET ALL"), C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
+    { "SAVEPOINT, RESET, RELEASE, COMMIT in one frame", Backend::OTHER, { 2, 'E' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a"), C("RESET TimeZone"), C("RELEASE a"), C("COMMIT") }, SHOWS } },
+    { "RESET then BEGIN in one frame, later ROLLBACK (RESET is part of the txn)", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("BEGIN") }, SH, { C("ROLLBACK") }, SHOWS } },
+    { "RESET then BEGIN in one frame, later COMMIT", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("BEGIN") }, SH, { C("COMMIT") }, SHOWS } },
     { "SET, COMMIT, RESET in one frame", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET TimeZone TO 'Europe/Paris'"), C("COMMIT"), C("RESET TimeZone") }, SHOWS } },
-    { "RESET then a failing safe statement in the same frame", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("CLOSE nosuchcursor") }, SHOWS } },
+    { "RESET then a failing safe statement in the same frame", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("CLOSE nosuchcursor") }, SHOWS } },
     { "error frame between the RESET frame and the next", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone") }, { C("SELECT 1/(random()*0)::int") }, SHOWS } },
     { "error frame then RESET ALL frame", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SELECT 1/(random()*0)::int") }, { C("RESET ALL") }, SHOWS } },
     { "aborted txn, ROLLBACK TO, then RESET", Backend::OTHER, 0, 0, { { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("SELECT 1/(random()*0)::int") }, { C("ROLLBACK TO a") }, { C("RESET TimeZone") }, SH, { C("COMMIT") }, SHOWS } },
-    { "BEGIN, RESET, error, COMMIT in one frame", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("CLOSE nosuch"), C("COMMIT") }, { C("ROLLBACK") }, SHOWS } },
+    { "BEGIN, RESET, error, COMMIT in one frame", Backend::OTHER, { 2, 'E' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("CLOSE nosuch"), C("COMMIT") }, { C("ROLLBACK") }, SHOWS } },
     { "four resets of different settings in one frame", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public"), C("SET extra_float_digits TO 1"), C("SET enable_seqscan TO off") }, { C("RESET TimeZone"), C("RESET search_path"), C("SET extra_float_digits TO DEFAULT"), C("RESET enable_seqscan") }, SHOWS } },
-    { "RESET, SET, RESET ALL, SET in one frame", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET TimeZone TO 'Asia/Kolkata'"), C("RESET ALL"), C("SET search_path TO public") }, SHOWS } },
+    { "RESET, SET, RESET ALL, SET in one frame", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET TimeZone TO 'Asia/Kolkata'"), C("RESET ALL"), C("SET search_path TO public") }, SHOWS } },
     { "five frames back to back", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone") }, SH, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("RESET ALL") }, SH, SHOWS } },
     { "named RESET ALL prepared once, executed in later frames with SETs between", Backend::OTHER, 0, 0, { { PARSE("s_reset", "RESET ALL"), PARSE("s_set", "SET TimeZone TO 'Europe/Paris'") }, { EXEC("s_set") }, { EXEC("s_reset") }, SH, { EXEC("s_set"), EXEC("s_reset") }, SHOWS } },
     { "named RESET executed twice in one frame (executemany)", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { PARSE("s_r1", "RESET TimeZone"), EXEC("s_r1"), EXEC("s_r1") }, SHOWS } },
-    { "Describe statement of a later SELECT after the reset (must refuse)", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), PARSE("s_q", "SELECT now()"), DESCS("s_q") }, SHOWS } },
+    { "Describe statement of a later SELECT after the reset (must refuse)", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), PARSE("s_q", "SELECT now()"), DESCS("s_q") }, SHOWS } },
     { "RESET followed by Describe/Close of its own portal", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { CP("c9", "RESET TimeZone", 0), DESCP("c9"), CLOSEP("c9") }, SHOWS } },
     // ---- same ----
     { "same-values backend: RESET search_path then SELECT in one frame", Backend::SAME, 0, 0, { { C("SET search_path TO public") }, { C("RESET search_path"), C("SHOW search_path") }, SHOWS } },
-    { "same-values backend: RESET ALL then SHOW (extra_float_digits sent at login, never a startup option)", Backend::SAME, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET ALL"), C("SHOW TimeZone") }, SHOWS } },
+    { "same-values backend: RESET ALL then SHOW (extra_float_digits sent at login, never a startup option)", Backend::SAME, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET ALL"), C("SHOW TimeZone") }, SHOWS } },
     { "same-values backend: RESET ALL alone", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET extra_float_digits TO 1") }, { C("RESET ALL") }, SHOWS } },
     // ---- bind ----
-    { "RESET, then Bind with a text timestamptz parameter (statement prepared earlier)", Backend::OTHER, 3, 3, { { PARSE("s_ts", "SELECT $1::timestamptz::text") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), BINDV("", "s_ts", "2024-01-01 10:00"), EXECP("", 0) }, SHOWS } },
-    { "RESET, then Bind with a text date parameter after RESET DateStyle", Backend::OTHER, 3, 3, { { PARSE("s_d", "SELECT $1::date::text") }, { C("SET DateStyle TO 'SQL, DMY'") }, { C("RESET DateStyle"), BINDV("", "s_d", "02/03/2024"), EXECP("", 0) }, SHOWS } },
-    { "portal bound before the RESET, executed after it", Backend::OTHER, 3, 3, { { PARSE("s_n", "SELECT '2024-01-01 10:00+00'::timestamptz::text") }, { C("SET TimeZone TO 'Europe/Paris'") }, { BINDN("p1", "s_n"), C("RESET TimeZone"), EXECP("p1", 0) }, SHOWS } },
-    { "suspended portal from an earlier frame, fetched after a RESET (in a txn)", Backend::OTHER, 2, 2, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), PARSE("s_g", "SELECT ('2024-01-01 10:00+00'::timestamptz + g * interval '1 hour')::text FROM generate_series(1,4) g"), BINDN("pg", "s_g"), EXECP("pg", 2) }, { C("RESET TimeZone"), EXECP("pg", 2) }, { C("COMMIT") }, SHOWS } },
+    { "RESET, then Bind with a text timestamptz parameter (statement prepared earlier)", Backend::OTHER, { 3, 'I' }, { 3, 'I' }, { { PARSE("s_ts", "SELECT $1::timestamptz::text") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), BINDV("", "s_ts", "2024-01-01 10:00"), EXECP("", 0) }, SHOWS } },
+    { "RESET, then Bind with a text date parameter after RESET DateStyle", Backend::OTHER, { 3, 'I' }, { 3, 'I' }, { { PARSE("s_d", "SELECT $1::date::text") }, { C("SET DateStyle TO 'SQL, DMY'") }, { C("RESET DateStyle"), BINDV("", "s_d", "02/03/2024"), EXECP("", 0) }, SHOWS } },
+    { "portal bound before the RESET, executed after it", Backend::OTHER, { 3, 'I' }, { 3, 'I' }, { { PARSE("s_n", "SELECT '2024-01-01 10:00+00'::timestamptz::text") }, { C("SET TimeZone TO 'Europe/Paris'") }, { BINDN("p1", "s_n"), C("RESET TimeZone"), EXECP("p1", 0) }, SHOWS } },
+    { "suspended portal from an earlier frame, fetched after a RESET (in a txn)", Backend::OTHER, { 2, 'E' }, { 2, 'E' }, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), PARSE("s_g", "SELECT ('2024-01-01 10:00+00'::timestamptz + g * interval '1 hour')::text FROM generate_series(1,4) g"), BINDN("pg", "s_g"), EXECP("pg", 2) }, { C("RESET TimeZone"), EXECP("pg", 2) }, { C("COMMIT") }, SHOWS } },
     { "RESET, then Bind/Execute of the RESET statement again (safe)", Backend::OTHER, 0, 0, { { PARSE("s_rr", "RESET TimeZone") }, { C("SET TimeZone TO 'Europe/Paris'") }, { EXEC("s_rr"), EXEC("s_rr") }, SHOWS } },
     { "RESET, then Close of another statement (safe)", Backend::OTHER, 0, 0, { { PARSE("s_x", "SELECT '2024-01-01 10:00+00'::timestamptz::text") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), CLOSES("s_x") }, SHOWS } },
     // ---- rollback ext ----
     { "ROLLBACK after RESET", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("ROLLBACK") }, SHOWS } },
     { "ABORT after RESET", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("ABORT") }, SHOWS } },
     { "START TRANSACTION / ROLLBACK WORK", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("START TRANSACTION") }, { C("RESET ALL") }, { C("ROLLBACK WORK") }, SHOWS } },
-    { "ROLLBACK TRANSACTION in the reset frame", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("ROLLBACK TRANSACTION") }, SHOWS } },
+    { "ROLLBACK TRANSACTION in the reset frame", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("ROLLBACK TRANSACTION") }, SHOWS } },
     { "ROLLBACK AND CHAIN, then reset + ROLLBACK", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("ROLLBACK AND CHAIN") }, SH, { C("RESET TimeZone") }, SH, { C("ROLLBACK") }, SHOWS } },
-    { "ABORT AND CHAIN in the reset frame", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("ABORT AND CHAIN") }, SH, { C("COMMIT") }, SHOWS } },
+    { "ABORT AND CHAIN in the reset frame", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("ABORT AND CHAIN") }, SH, { C("COMMIT") }, SHOWS } },
     { "ROLLBACK AND NO CHAIN", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("ROLLBACK AND NO CHAIN") }, SHOWS } },
     { "COMMIT AND CHAIN after reset, then ROLLBACK", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("COMMIT AND CHAIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
     { "END in aborted txn", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("SELECT 1/(random()*0)::int") }, { C("END") }, SHOWS } },
@@ -1063,34 +920,34 @@ static const std::vector<Case> CASES = {
     { "PREPARE TRANSACTION in aborted txn", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("SELECT 1/(random()*0)::int") }, { C("PREPARE TRANSACTION 'g1'") }, SHOWS } },
     { "PREPARE TRANSACTION that fails (disabled)", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("PREPARE TRANSACTION 'g1'") }, SHOWS } },
     { "COMMIT that fails (deferred unique)", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("INSERT INTO srt_du VALUES (1)") }, { C("INSERT INTO srt_du VALUES (1)") }, { C("COMMIT") }, SHOWS } },
-    { "SAVEPOINT after RESET in one frame, then ROLLBACK TO", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("SAVEPOINT a") }, { C("SELECT 1") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
-    { "[RESET, BEGIN, SAVEPOINT] then ROLLBACK TO, ROLLBACK", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("ROLLBACK") }, SHOWS } },
-    { "RESET ALL + SAVEPOINT, error, ROLLBACK TO SAVEPOINT, COMMIT", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public") }, { C("BEGIN") }, { C("RESET ALL"), C("SAVEPOINT a") }, { C("SELECT 1/(random()*0)::int") }, { C("ROLLBACK TO SAVEPOINT a") }, SHOWS, { C("COMMIT") }, SHOWS } },
-    { "[BEGIN, RESET, SAVEPOINT, SET, ROLLBACK TO] one frame", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("SAVEPOINT a"), C("SET TimeZone TO 'America/New_York'"), C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
+    { "SAVEPOINT after RESET in one frame, then ROLLBACK TO", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("SAVEPOINT a") }, { C("SELECT 1") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
+    { "[RESET, BEGIN, SAVEPOINT] then ROLLBACK TO, ROLLBACK", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("ROLLBACK") }, SHOWS } },
+    { "RESET ALL + SAVEPOINT, error, ROLLBACK TO SAVEPOINT, COMMIT", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public") }, { C("BEGIN") }, { C("RESET ALL"), C("SAVEPOINT a") }, { C("SELECT 1/(random()*0)::int") }, { C("ROLLBACK TO SAVEPOINT a") }, SHOWS, { C("COMMIT") }, SHOWS } },
+    { "[BEGIN, RESET, SAVEPOINT, SET, ROLLBACK TO] one frame", Backend::OTHER, { 2, 'E' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("RESET TimeZone"), C("SAVEPOINT a"), C("SET TimeZone TO 'America/New_York'"), C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     { "ROLLBACK TRANSACTION TO SAVEPOINT / RELEASE SAVEPOINT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone") }, { C("ROLLBACK TRANSACTION TO SAVEPOINT a") }, SH, { C("RESET TimeZone") }, { C("RELEASE SAVEPOINT a") }, { C("COMMIT") }, SHOWS } },
-    { "nested savepoints, ROLLBACK TO outer", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("SAVEPOINT b") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO b") }, SH, { C("ROLLBACK TO a") }, SH, { C("RELEASE a") }, { C("COMMIT") }, SHOWS } },
-    { "duplicate savepoint names, ROLLBACK TO twice", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("RELEASE a") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
+    { "nested savepoints, ROLLBACK TO outer", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("SAVEPOINT b") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO b") }, SH, { C("ROLLBACK TO a") }, SH, { C("RELEASE a") }, { C("COMMIT") }, SHOWS } },
+    { "duplicate savepoint names, ROLLBACK TO twice", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a") }, SH, { C("RELEASE a") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     { "error in savepoint after RESET, ROLLBACK TO, COMMIT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SELECT 1/(random()*0)::int") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     { "RELEASE then ROLLBACK (all undone)", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone") }, { C("RELEASE a") }, { C("ROLLBACK") }, SHOWS } },
     { "ROLLBACK TO unknown savepoint (error), ROLLBACK", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone") }, { C("ROLLBACK TO nosuch") }, { C("ROLLBACK") }, SHOWS } },
-    { "[BEGIN] then [RESET, COMMIT, BEGIN], ROLLBACK", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("COMMIT"), C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
-    { "[RESET, COMMIT AND CHAIN] then ROLLBACK", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("COMMIT AND CHAIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
-    { "[RESET, SAVEPOINT], later [ROLLBACK TO, SHOW] one frame", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a"), C("SHOW TimeZone") }, { C("COMMIT") }, SHOWS } },
-    { "[BEGIN] then [RESET, COMMIT, SET, CLOSE nosuch]", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("COMMIT"), C("SET TimeZone TO 'America/New_York'"), C("CLOSE nosuch") }, SHOWS } },
-    { "[BEGIN] then [RESET, COMMIT, CLOSE nosuch]", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("COMMIT"), C("CLOSE nosuch") }, SHOWS } },
-    { "[BEGIN] then [RESET, ROLLBACK, SET]", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("ROLLBACK"), C("SET TimeZone TO 'America/New_York'") }, SHOWS } },
-    { "SET TO DEFAULT + savepoint + ROLLBACK TO", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO DEFAULT"), C("SAVEPOINT b") }, { C("ROLLBACK TO b") }, SH, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
+    { "[BEGIN] then [RESET, COMMIT, BEGIN], ROLLBACK", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("COMMIT"), C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
+    { "[RESET, COMMIT AND CHAIN] then ROLLBACK", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("COMMIT AND CHAIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS } },
+    { "[RESET, SAVEPOINT], later [ROLLBACK TO, SHOW] one frame", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK TO a"), C("SHOW TimeZone") }, { C("COMMIT") }, SHOWS } },
+    { "[BEGIN] then [RESET, COMMIT, SET, CLOSE nosuch]", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("COMMIT"), C("SET TimeZone TO 'America/New_York'"), C("CLOSE nosuch") }, SHOWS } },
+    { "[BEGIN] then [RESET, COMMIT, CLOSE nosuch]", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("COMMIT"), C("CLOSE nosuch") }, SHOWS } },
+    { "[BEGIN] then [RESET, ROLLBACK, SET]", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET TimeZone"), C("ROLLBACK"), C("SET TimeZone TO 'America/New_York'") }, SHOWS } },
+    { "SET TO DEFAULT + savepoint + ROLLBACK TO", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO DEFAULT"), C("SAVEPOINT b") }, { C("ROLLBACK TO b") }, SH, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     // ---- rollback simple ----
-    { "q: BEGIN; RESET TimeZone; ROLLBACK", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone; ROLLBACK") }, SHOWS } },
-    { "q: BEGIN; RESET ALL; COMMIT", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET ALL; COMMIT") }, SHOWS } },
-    { "q: BEGIN; RESET; SAVEPOINT; SET; ROLLBACK TO; COMMIT", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone; SAVEPOINT a; SET TimeZone TO 'America/New_York'; ROLLBACK TO a; COMMIT") }, SHOWS } },
-    { "q: BEGIN; SAVEPOINT; RESET; ROLLBACK TO; RELEASE; COMMIT", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SAVEPOINT a; RESET TimeZone; ROLLBACK TO a; RELEASE a; COMMIT") }, SHOWS } },
-    { "q: BEGIN; RESET; COMMIT; CLOSE nosuch (error after commit)", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone; COMMIT; CLOSE nosuch") }, SHOWS } },
+    { "q: BEGIN; RESET TimeZone; ROLLBACK", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone; ROLLBACK") }, SHOWS } },
+    { "q: BEGIN; RESET ALL; COMMIT", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET ALL; COMMIT") }, SHOWS } },
+    { "q: BEGIN; RESET; SAVEPOINT; SET; ROLLBACK TO; COMMIT", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone; SAVEPOINT a; SET TimeZone TO 'America/New_York'; ROLLBACK TO a; COMMIT") }, SHOWS } },
+    { "q: BEGIN; SAVEPOINT; RESET; ROLLBACK TO; RELEASE; COMMIT", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; SAVEPOINT a; RESET TimeZone; ROLLBACK TO a; RELEASE a; COMMIT") }, SHOWS } },
+    { "q: BEGIN; RESET; COMMIT; CLOSE nosuch (error after commit)", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone; COMMIT; CLOSE nosuch") }, SHOWS } },
     { "q: SET; BEGIN; RESET; CLOSE nosuch, then ROLLBACK", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("SET TimeZone TO 'America/New_York'; BEGIN; RESET TimeZone; CLOSE nosuch") }, { C("ROLLBACK") }, SHOWS } },
-    { "q: RESET; BEGIN; CLOSE nosuch, then ROLLBACK", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("RESET TimeZone; BEGIN; CLOSE nosuch") }, { C("ROLLBACK") }, SHOWS } },
+    { "q: RESET; BEGIN; CLOSE nosuch, then ROLLBACK", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("RESET TimeZone; BEGIN; CLOSE nosuch") }, { C("ROLLBACK") }, SHOWS } },
     { "q: BEGIN; RESET (left open), ROLLBACK", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone") }, SH, { C("ROLLBACK") }, SHOWS } },
     { "q: BEGIN; RESET (left open), COMMIT", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { Q("BEGIN; RESET TimeZone") }, { C("COMMIT") }, SHOWS } },
-    { "q: ROLLBACK AND CHAIN in the query", Backend::OTHER, 3, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { Q("RESET TimeZone; ROLLBACK AND CHAIN") }, SH, { C("COMMIT") }, SHOWS } },
+    { "q: ROLLBACK AND CHAIN in the query", Backend::OTHER, { 3, 'E' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { Q("RESET TimeZone; ROLLBACK AND CHAIN") }, SH, { C("COMMIT") }, SHOWS } },
     { "q: ROLLBACK TO unknown savepoint in aborted txn inside the query", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("SELECT 1/(random()*0)::int") }, { Q("ROLLBACK TO nosuch; RESET TimeZone") }, { C("ROLLBACK") }, SHOWS } },
     // A comment between the words of a transaction statement: the tracker reads its digest, not its text. Read as
     // a plain ROLLBACK it would restore BEGIN's Paris instead of the savepoint's Kolkata.
@@ -1117,11 +974,11 @@ static const std::vector<Case> CASES = {
     { "q: SELECT 1; COMMIT without BEGIN", Backend::OTHER, 0, -1, { { Q("SELECT 1; COMMIT") }, SHOWS } },
     { "q: SET; COMMIT without BEGIN keeps the SET", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; COMMIT") }, SHOWS } },
     { "q: SET; ROLLBACK without BEGIN undoes the SET", Backend::OTHER, 0, -1, { { Q("SET TimeZone TO 'Europe/Paris'; ROLLBACK") }, SHOWS } },
-    // DEFAULT inside a DateStyle list is a value the backend reads as its own start value (final review I4).
+    // DEFAULT inside a DateStyle list is a value the backend reads as its own start value.
     { "DateStyle: SET = 'DEFAULT' on another client's backend", Backend::OTHER, 0, 0, { { C("SET DateStyle TO 'German'") }, { C("SET DateStyle = 'DEFAULT'") }, SHOWS } },
-    { "DateStyle: SET = 'DEFAULT', then a reader in the same frame (strict rule)", Backend::OTHER, 2, 2, { { C("SET DateStyle TO 'German'") }, { C("SET DateStyle = 'DEFAULT'"), C("SELECT now()::date::text") }, SHOWS } },
+    { "DateStyle: SET = 'DEFAULT', then a reader in the same frame (strict rule)", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET DateStyle TO 'German'") }, { C("SET DateStyle = 'DEFAULT'"), C("SELECT now()::date::text") }, SHOWS } },
     { "same-values backend: DateStyle: SET = 'DEFAULT', then a reader in the same frame", Backend::SAME, 0, 0, { { C("SET DateStyle TO 'German'") }, { C("SET DateStyle = 'DEFAULT'"), C("SELECT now()::date::text") }, SHOWS } },
-    // ================= Appendix B: extra patterns =================
+    // ================= More patterns: by bug of #6749 (Bn), by statement after a reset, by reset form =================
     // ---- extras, backend opened by another client ----
     { "B7 stack: duplicate names, ROLLBACK TO twice, RELEASE, outer", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("SET TimeZone TO 'America/New_York'") }, { C("SAVEPOINT a") }, { C("SET TimeZone TO 'Asia/Kolkata'") }, { C("ROLLBACK TO a") }, SH, { C("ROLLBACK TO a") }, SH, { C("RELEASE a") }, { C("ROLLBACK TO a") }, SH, { C("COMMIT") }, SHOWS } },
     // Separate frames, one statement each: the client copy after a failed COMMIT (D4) and D6's savepoint stack.
@@ -1226,7 +1083,7 @@ static const std::vector<Case> CASES = {
     { "B6 [SET, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SELECT 1/(random()*0)::int") }, SHOWS } },
     { "B6 [BEGIN, SET, error] then COMMIT", Backend::OTHER, 0, 0, { { C("BEGIN"), C("SET TimeZone TO 'Europe/Paris'"), C("SELECT 1/(random()*0)::int") }, { C("COMMIT") }, SHOWS } },
     { "B6 [SET a, BEGIN, COMMIT, SET b, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("BEGIN"), C("COMMIT"), C("SET TimeZone TO 'America/New_York'"), C("SELECT 1/(random()*0)::int") }, SHOWS } },
-    { "B6 [RESET, error]", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SELECT 1/(random()*0)::int") }, SHOWS } },
+    { "B6 [RESET, error]", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SELECT 1/(random()*0)::int") }, SHOWS } },
     // ---- B6: what the frame's implicit transaction undoes, and what it keeps ----
     { "B6 [SET critical x3, SET non-critical, error]", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public"), C("SET DateStyle TO 'German'"), C("SET enable_seqscan TO off"), C(EXT_ERROR) }, SHOWS } },
     { "same-values backend: B6 [SET critical x3, SET non-critical, error]", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'"), C("SET search_path TO public"), C("SET DateStyle TO 'German'"), C("SET enable_seqscan TO off"), C(EXT_ERROR) }, SHOWS } },
@@ -1260,18 +1117,18 @@ static const std::vector<Case> CASES = {
     // A reset form undone by the frame's error (not refused where the start values are the client's).
     { "same-values backend: B6 [RESET, error]", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C(EXT_ERROR) }, SHOWS } },
     // A refused frame is rolled back on the backend: a SET earlier in it is undone on both copies.
-    { "B6 [SET, RESET, reader] refused: the SET before the reset is undone", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SET search_path TO public"), C("RESET TimeZone"), C("SELECT 1") }, SHOWS } },
+    { "B6 [SET, RESET, reader] refused: the SET before the reset is undone", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("SET search_path TO public"), C("RESET TimeZone"), C("SELECT 1") }, SHOWS } },
     { "B8 bogus TimeZone", Backend::OTHER, 0, -1, { { C("SET TimeZone TO 'Bogus/Zone'") }, SHOWS } },
     // B8 edges. A DateStyle with only an order or only a format keeps the other part from the DateStyle the
     // backend holds: after a reset in the same frame that is the backend's start value, not the client's.
     // Extended mode refuses a value SET after such a reset (strict rule); the simple variant (one Query) runs it,
     // and the next statement's sync gives the backend the client's value.
-    { "B8 edge: [RESET DateStyle, SET DateStyle TO 'YMD']", Backend::OTHER, 1, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
-    { "B8 edge: [RESET DateStyle, SET DateStyle TO 'Postgres']", Backend::OTHER, 1, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'Postgres'") }, SHOWS } },
-    { "B8 edge: [SET DateStyle = 'DEFAULT', SET DateStyle TO 'YMD']", Backend::OTHER, 1, 0, { { C("SET DateStyle = 'DEFAULT'"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
-    { "B8 edge: [RESET ALL, SET DateStyle TO 'YMD']", Backend::OTHER, 1, 0, { { C("RESET ALL"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
-    { "B8 edge: [RESET DateStyle, SET DateStyle TO a whole value]", Backend::OTHER, 1, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'ISO, YMD'") }, SHOWS } },
-    { "B8 edge: [SET DateStyle TO 'SQL', RESET DateStyle, SET DateStyle TO 'YMD']", Backend::OTHER, 1, 0, { { C("SET DateStyle TO 'SQL'"), C("RESET DateStyle"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 edge: [RESET DateStyle, SET DateStyle TO 'YMD']", Backend::OTHER, { 1, 'I' }, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 edge: [RESET DateStyle, SET DateStyle TO 'Postgres']", Backend::OTHER, { 1, 'I' }, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'Postgres'") }, SHOWS } },
+    { "B8 edge: [SET DateStyle = 'DEFAULT', SET DateStyle TO 'YMD']", Backend::OTHER, { 1, 'I' }, 0, { { C("SET DateStyle = 'DEFAULT'"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 edge: [RESET ALL, SET DateStyle TO 'YMD']", Backend::OTHER, { 1, 'I' }, 0, { { C("RESET ALL"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
+    { "B8 edge: [RESET DateStyle, SET DateStyle TO a whole value]", Backend::OTHER, { 1, 'I' }, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'ISO, YMD'") }, SHOWS } },
+    { "B8 edge: [SET DateStyle TO 'SQL', RESET DateStyle, SET DateStyle TO 'YMD']", Backend::OTHER, { 1, 'I' }, 0, { { C("SET DateStyle TO 'SQL'"), C("RESET DateStyle"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
     { "same-values backend: B8 edge: [RESET DateStyle, SET DateStyle TO 'YMD']", Backend::SAME, 0, 0, { { C("RESET DateStyle"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
     // Each SET reads the setting the one before it left (the simple variant is one Query).
     { "B8 edge: [SET DateStyle TO 'SQL', SET DateStyle TO 'YMD']", Backend::OTHER, 0, 0, { { C("SET DateStyle TO 'SQL'"), C("SET DateStyle TO 'YMD'") }, SHOWS } },
@@ -1303,29 +1160,29 @@ static const std::vector<Case> CASES = {
     // One statement per frame: the simple variant is then one Query per statement, not a multi-statement Query.
     { "B2 one statement per frame", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SHOW enable_seqscan") }, SHOWS } },
     { "B2 one statement per frame, inside BEGIN", Backend::OTHER, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SHOW enable_seqscan") }, { C("COMMIT") }, SHOWS } },
-    { "encoding: RESET ALL then SET with a backslash", Backend::OTHER, 1, 0, { { C("RESET ALL"), C("SET search_path TO 'x\\y'") }, SHOWS } },
-    { "encoding: RESET ALL then SET with a non-ASCII value", Backend::OTHER, 1, 0, { { C("RESET ALL"), C("SET search_path TO 'schéma'") }, SHOWS } },
-    { "follower: SET search_path TO 'x'", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET search_path TO 'x'") }, SHOWS } },
-    { "follower: SET work_mem TO '1MB'", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET work_mem TO '1MB'") }, SHOWS } },
-    { "follower: SET ROLE NONE", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET ROLE NONE") }, SHOWS } },
-    { "follower: SET SESSION AUTHORIZATION DEFAULT", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET SESSION AUTHORIZATION DEFAULT") }, SHOWS } },
-    { "follower: CLOSE ALL", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("CLOSE ALL") }, SHOWS } },
-    { "follower: UNLISTEN *", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("UNLISTEN *") }, SHOWS } },
-    { "follower: DISCARD PLANS", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("DISCARD PLANS") }, SHOWS } },
-    { "follower: DISCARD SEQUENCES", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("DISCARD SEQUENCES") }, SHOWS } },
-    { "follower: DEALLOCATE ALL", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("DEALLOCATE ALL") }, SHOWS } },
-    { "follower: SELECT pg_advisory_unlock_all()", Backend::OTHER, 2, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SELECT pg_advisory_unlock_all()") }, SHOWS } },
-    { "follower: BEGIN", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("BEGIN") }, SHOWS } },
-    { "follower: START TRANSACTION", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("START TRANSACTION") }, SHOWS } },
-    { "follower: COMMIT", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("COMMIT") }, SHOWS } },
-    { "follower: END", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("END") }, SHOWS } },
-    { "follower: ROLLBACK", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("ROLLBACK") }, SHOWS } },
-    { "follower: ABORT", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("ABORT") }, SHOWS } },
-    { "follower: LISTEN srt_ch", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("LISTEN srt_ch") }, SHOWS } },
-    { "follower: NOTIFY srt_ch", Backend::OTHER, 2, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("NOTIFY srt_ch") }, SHOWS } },
-    { "follower: SELECT 1", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SELECT 1") }, SHOWS } },
-    { "follower: SHOW TimeZone", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SHOW TimeZone") }, SHOWS } },
-    { "follower: DISCARD ALL", Backend::OTHER, 2, 2, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("DISCARD ALL") }, SHOWS } },
+    { "encoding: RESET ALL then SET with a backslash", Backend::OTHER, { 1, 'I' }, 0, { { C("RESET ALL"), C("SET search_path TO 'x\\y'") }, SHOWS } },
+    { "encoding: RESET ALL then SET with a non-ASCII value", Backend::OTHER, { 1, 'I' }, 0, { { C("RESET ALL"), C("SET search_path TO 'schéma'") }, SHOWS } },
+    { "follower: SET search_path TO 'x'", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET search_path TO 'x'") }, SHOWS } },
+    { "follower: SET work_mem TO '1MB'", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET work_mem TO '1MB'") }, SHOWS } },
+    { "follower: SET ROLE NONE", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET ROLE NONE") }, SHOWS } },
+    { "follower: SET SESSION AUTHORIZATION DEFAULT", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET SESSION AUTHORIZATION DEFAULT") }, SHOWS } },
+    { "follower: CLOSE ALL", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("CLOSE ALL") }, SHOWS } },
+    { "follower: UNLISTEN *", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("UNLISTEN *") }, SHOWS } },
+    { "follower: DISCARD PLANS", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("DISCARD PLANS") }, SHOWS } },
+    { "follower: DISCARD SEQUENCES", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("DISCARD SEQUENCES") }, SHOWS } },
+    { "follower: DEALLOCATE ALL", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("DEALLOCATE ALL") }, SHOWS } },
+    { "follower: SELECT pg_advisory_unlock_all()", Backend::OTHER, { 2, 'I' }, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SELECT pg_advisory_unlock_all()") }, SHOWS } },
+    { "follower: BEGIN", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("BEGIN") }, SHOWS } },
+    { "follower: START TRANSACTION", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("START TRANSACTION") }, SHOWS } },
+    { "follower: COMMIT", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("COMMIT") }, SHOWS } },
+    { "follower: END", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("END") }, SHOWS } },
+    { "follower: ROLLBACK", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("ROLLBACK") }, SHOWS } },
+    { "follower: ABORT", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("ABORT") }, SHOWS } },
+    { "follower: LISTEN srt_ch", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("LISTEN srt_ch") }, SHOWS } },
+    { "follower: NOTIFY srt_ch", Backend::OTHER, { 2, 'I' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("NOTIFY srt_ch") }, SHOWS } },
+    { "follower: SELECT 1", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SELECT 1") }, SHOWS } },
+    { "follower: SHOW TimeZone", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SHOW TimeZone") }, SHOWS } },
+    { "follower: DISCARD ALL", Backend::OTHER, { 2, 'I' }, { 2, 'I' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("DISCARD ALL") }, SHOWS } },
     { "follower: RESET search_path", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("RESET search_path") }, SHOWS } },
     { "follower: RESET ALL", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("RESET ALL") }, SHOWS } },
     { "follower: SET search_path TO DEFAULT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET search_path TO DEFAULT") }, SHOWS } },
@@ -1334,13 +1191,13 @@ static const std::vector<Case> CASES = {
     { "follower: RESET TIME ZONE", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("RESET TIME ZONE") }, SHOWS } },
     { "follower: SET NAMES DEFAULT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET NAMES DEFAULT") }, SHOWS } },
     { "follower: SET DateStyle = DEFAULT", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET DateStyle = DEFAULT") }, SHOWS } },
-    { "follower in txn: SET LOCAL TimeZone TO 'UTC'", Backend::OTHER, 3, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("SET LOCAL TimeZone TO 'UTC'") }, { C("ROLLBACK") }, SHOWS } },
-    { "follower in txn: SAVEPOINT b", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("SAVEPOINT b") }, { C("ROLLBACK") }, SHOWS } },
-    { "follower in txn: RELEASE a", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("RELEASE a") }, { C("ROLLBACK") }, SHOWS } },
-    { "follower in txn: ROLLBACK TO a", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("ROLLBACK TO a") }, { C("ROLLBACK") }, SHOWS } },
-    { "follower in txn: COMMIT AND CHAIN", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("COMMIT AND CHAIN") }, { C("ROLLBACK") }, SHOWS } },
-    { "follower in txn: ROLLBACK AND CHAIN", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("ROLLBACK AND CHAIN") }, { C("ROLLBACK") }, SHOWS } },
-    { "follower in txn: PREPARE TRANSACTION 'srt_g'", Backend::OTHER, 3, 3, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("PREPARE TRANSACTION 'srt_g'") }, { C("ROLLBACK") }, SHOWS } },
+    { "follower in txn: SET LOCAL TimeZone TO 'UTC'", Backend::OTHER, { 3, 'E' }, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("SET LOCAL TimeZone TO 'UTC'") }, { C("ROLLBACK") }, SHOWS } },
+    { "follower in txn: SAVEPOINT b", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("SAVEPOINT b") }, { C("ROLLBACK") }, SHOWS } },
+    { "follower in txn: RELEASE a", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("RELEASE a") }, { C("ROLLBACK") }, SHOWS } },
+    { "follower in txn: ROLLBACK TO a", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("ROLLBACK TO a") }, { C("ROLLBACK") }, SHOWS } },
+    { "follower in txn: COMMIT AND CHAIN", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("COMMIT AND CHAIN") }, { C("ROLLBACK") }, SHOWS } },
+    { "follower in txn: ROLLBACK AND CHAIN", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("ROLLBACK AND CHAIN") }, { C("ROLLBACK") }, SHOWS } },
+    { "follower in txn: PREPARE TRANSACTION 'srt_g'", Backend::OTHER, { 3, 'E' }, { 3, 'E' }, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN"), C("SAVEPOINT a") }, { C("RESET TimeZone"), C("PREPARE TRANSACTION 'srt_g'") }, { C("ROLLBACK") }, SHOWS } },
     { "follower: Close of another statement", Backend::OTHER, 0, 0, { { PARSE("s_o", "SELECT 1") }, { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), CLOSES("s_o") }, SHOWS } },
     { "follower: Flush then Sync", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), FLUSH() }, SHOWS } },
     { "form: RESET TimeZone", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone") }, SHOWS } },
@@ -1398,8 +1255,8 @@ static const std::vector<Case> CASES = {
     { "same-values backend: B2 inside BEGIN", Backend::SAME, 0, 0, { { C("BEGIN"), C("SET enable_seqscan TO off"), C("RESET enable_seqscan"), C("SHOW enable_seqscan") }, { C("COMMIT") }, SHOWS } },
     { "same-values backend: B2 one statement per frame", Backend::SAME, 0, 0, { { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SHOW enable_seqscan") }, SHOWS } },
     { "same-values backend: B2 one statement per frame, inside BEGIN", Backend::SAME, 0, 0, { { C("BEGIN") }, { C("SET enable_seqscan TO off") }, { C("RESET enable_seqscan") }, { C("SHOW enable_seqscan") }, { C("COMMIT") }, SHOWS } },
-    { "same-values backend: encoding: RESET ALL then SET with a backslash", Backend::SAME, 1, 0, { { C("RESET ALL"), C("SET search_path TO 'x\\y'") }, SHOWS } },
-    { "same-values backend: encoding: RESET ALL then SET with a non-ASCII value", Backend::SAME, 1, 0, { { C("RESET ALL"), C("SET search_path TO 'schéma'") }, SHOWS } },
+    { "same-values backend: encoding: RESET ALL then SET with a backslash", Backend::SAME, { 1, 'I' }, 0, { { C("RESET ALL"), C("SET search_path TO 'x\\y'") }, SHOWS } },
+    { "same-values backend: encoding: RESET ALL then SET with a non-ASCII value", Backend::SAME, { 1, 'I' }, 0, { { C("RESET ALL"), C("SET search_path TO 'schéma'") }, SHOWS } },
     { "same-values backend: follower: SET search_path TO 'x'", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET search_path TO 'x'") }, SHOWS } },
     { "same-values backend: follower: SET work_mem TO '1MB'", Backend::SAME, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET work_mem TO '1MB'") }, SHOWS } },
     { "same-values backend: follower: SET ROLE NONE", Backend::SAME, 0, -1, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET TimeZone"), C("SET ROLE NONE") }, SHOWS } },
@@ -1472,7 +1329,7 @@ static const std::vector<Case> CASES = {
     { "same-values backend: form, named, twice: SET extra_float_digits TO DEFAULT", Backend::SAME, 0, 0, { { PARSE("s_f", "SET extra_float_digits TO DEFAULT"), C("SET extra_float_digits TO 1") }, { EXEC("s_f") }, { C("SET extra_float_digits TO 1") }, { EXEC("s_f") }, SHOWS } },
     { "same-values backend: form: RESET ALL", Backend::SAME, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET ALL") }, SHOWS } },
     { "same-values backend: form, named, twice: RESET ALL", Backend::SAME, 0, 0, { { PARSE("s_f", "RESET ALL"), C("SET TimeZone TO 'Europe/Paris'") }, { EXEC("s_f") }, { C("SET TimeZone TO 'Europe/Paris'") }, { EXEC("s_f") }, SHOWS } },
-    // ================= Appendix C: spellings of reset forms =================
+    // ================= Spellings of reset forms =================
     { "form spelling: lower case, trailing semicolon", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("reset timezone;") }, SHOWS } },
     { "form spelling: comment and extra spaces", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("/* x */ RESET   TimeZone") }, SHOWS } },
     { "form spelling: quoted name", Backend::OTHER, 0, 0, { { C("SET TimeZone TO 'Europe/Paris'") }, { C("RESET \"TimeZone\"") }, SHOWS } },
@@ -1501,19 +1358,13 @@ static const std::vector<Case> CASES = {
     { "unset loop: RESET ALL in txn, COMMIT keeps it", Backend::OTHER, 0, 0, { { C("SET enable_seqscan TO off"), C("SET enable_hashjoin TO off"), C("SET TimeZone TO 'Europe/Paris'") }, { C("BEGIN") }, { C("RESET ALL") }, { C("SELECT 1") }, { C("COMMIT") }, { C("SELECT 1") }, { C("SHOW enable_hashjoin") }, SHOWS } },
 };
 
-// Extended DISCARD PLANS: ProxySQL answers with CommandComplete tag "DISCARD", PostgreSQL with
-// "DISCARD PLANS". Pre-existing and reported separately, so only this case's extended frames
-// assertion is skipped; its frames still run and its next-client check stays. The simple variant
-// gets the right tag and is compared as usual.
-//
-// SET LOCAL locks the hostgroup, and locked sessions are deferred (spec section 4): in native mode the
-// ROLLBACK after it goes as a batch whose boundary does not see the statement, so the tracker keeps the
-// client copy. Its frames assertion is skipped in native mode only; libpq passes and keeps it.
+// A maintainer decision, the only frames assertion skipped: locked-hostgroup sessions are not tracked yet (deferred
+// in #6749). SET LOCAL locks the hostgroup; in native mode the ROLLBACK after it goes as a batch whose boundary does
+// not see the statement, so the client copy is kept. Native mode only: libpq passes and keeps the check. The frames
+// still run and the next-client check stays.
 static const std::vector<FramesException> EXCEPTIONS = {
-    { "same-values backend: follower: DISCARD PLANS",
-      "pre-existing: extended DISCARD PLANS CommandComplete tag (separate issue)" },
     { "same-values backend: follower in txn: SET LOCAL TimeZone TO 'UTC'",
-      "locked session (SET LOCAL locks the hostgroup): deferred, spec non-goal", "native" },
+      "locked-hostgroup sessions are not tracked yet (deferred in #6749); native mode only; libpq passes", "native" },
 };
 
 static const char* MODE = "";
@@ -1536,13 +1387,31 @@ static const int CHECKS_PER_MODE =
 	+ 2           // scenario_flush_segment_then_sync
 	+ 3 * 2       // scenario_reset_all_backend_death
 	+ 2 * 2       // scenario_locked_reset_all
-	              // scenario_set_config_after_abort: SET_CONFIG_CHECKS
 	+ 2 * 2       // scenario_rule_error_after_set
 	+ 2 * 2       // scenario_error_in_flush_segment
 	+ 2           // scenario_reset_error_in_flush_segment
 	+ 2           // scenario_pid_then_reset
-	+ 3           // scenario_comment_led_set_reset
-	+ 3 * 2;      // scenario_datestyle_after_txn_locks: DATESTYLE_AFTER_TXN_CASES x (frames, next client)
+	+ 3 * 2       // scenario_datestyle_after_txn_locks: DATESTYLE_AFTER_TXN_CASES x (frames, next client)
+	+ 3;          // scenario_comment_led_set_reset
+	              // scenario_set_config_after_abort: SET_CONFIG_CHECKS
+
+// A setup step of a scenario failed: each of its `n` checks fails.
+static void fail_checks(int n, const char* what) {
+	for (int i = 1; i <= n; i++) ok(false, "%s | %s (check %d of %d)", MODE, what, i, n);
+}
+
+// ProxySQL variables the cases rely on, set explicitly since defaults differ between tiers: the default SET parser
+// (3 also tracks set_config()), a session locked to its hostgroup by an untracked SET (the "locks" checks), the
+// client kept when its backend breaks in a transaction (B4), and digests on without their leading comment (the
+// tracker reads transaction statements from the digest). The last two scenarios of a mode change the parser and
+// keep_comment, so each mode's scenarios start here again.
+static bool set_case_vars(PGconn* admin) {
+	return pg_set_admin_var(admin, "pgsql-set_parser_algorithm", "2") &&
+	       pg_set_admin_var(admin, "pgsql-set_query_lock_on_hostgroup", "1") &&
+	       pg_set_admin_var(admin, "pgsql-preserve_client_on_broken_backend_in_tx", "true") &&
+	       pg_set_admin_var(admin, "pgsql-query_digests", "true") &&
+	       pg_set_admin_var(admin, "pgsql-query_digests_keep_comment", "false");
+}
 
 static std::string rows_of(const std::string& table) {
 	return backend_scalar("SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '') FROM " + table, "?");
@@ -1565,7 +1434,8 @@ static int locked_on_hostgroup(PgConnection& c, std::string& why) {
 	return j["locked_on_hostgroup"].get<int>();
 }
 
-// Task 2 (B1, D1). Table srt_b1(id int) made directly on PG. For form x protocol:
+// B1: a reset form inside a transaction must not lose its writes. Table srt_b1(id int) made directly on PG. For
+// form x protocol:
 //   BEGIN; INSERT INTO srt_b1 VALUES (1); SET enable_seqscan TO off; SELECT 1; <form>; INSERT INTO srt_b1 VALUES (2); COMMIT
 static void scenario_b1(Env& env) {
 	for (const char* form : { "RESET enable_seqscan", "SET enable_seqscan TO DEFAULT", "RESET ALL" }) {
@@ -1598,20 +1468,21 @@ static void scenario_b1(Env& env) {
 	}
 }
 
-// Task 3 (B8): one SET reaches the backend per extended SET. The Queries column of
-// stats_pgsql_connection_pool counts every statement ProxySQL sends the backend, its own sync SETs
-// included, and the pool is pinned to one connection that only this client uses. An extended SET that
-// changes TimeZone must cost exactly what one that leaves it as it is costs: the same messages, and no
-// sync SET before it or after it (a deferred sync would run before the SELECT 1 that follows each).
+// B8: one SET reaches the backend per extended SET. The Queries column of stats_pgsql_connection_pool counts every
+// statement ProxySQL sends the backend (Parse, Describe, Execute, simple Query), its own sync SETs included, and the
+// pool is pinned to one connection that only this client uses. A SET frame sends its Parse and its Execute: 2. The
+// SELECT 1 after it sends only its Execute (SELECT 1 is prepared on that backend already): 1. A sync SET sent with
+// the frame, or deferred to the statement after it, adds one. That holds for a SET to the login value (nothing to
+// sync) and for a SET that changes TimeZone alike.
 static long pool_queries(Env& env) {
-	const std::string v = adminScalar(env.admin,
+	const std::string v = pg_scalar(env.admin,
 		"SELECT COALESCE(SUM(Queries),0) FROM stats.stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(env.hg));
 	return v.empty() ? -1 : atol(v.c_str());
 }
 
 static void scenario_b8_one_set(Env& env) {
-	// Per window: the statements the first frame sends, then those the SELECT 1 after it sends.
-	std::pair<long, long> control = { -1, -1 }, unchanged = { -1, -1 }, changed = { -1, -1 };
+	// Per SET: the statements its frame sends, then those the SELECT 1 after it sends.
+	std::pair<long, long> unchanged = { -1, -1 }, changed = { -1, -1 };
 	std::string why;
 	try {
 		if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
@@ -1624,35 +1495,27 @@ static void scenario_b8_one_set(Env& env) {
 			run_frame(*p, { C("SELECT 1") }, n + 1);
 			return std::make_pair(q1 - q0, pool_queries(env) - q1);
 		};
-		// No SET: what the SELECT 1 costs. A SET frame itself costs more in native mode (one message at a
-		// time), so it is compared only with the other SET frame.
-		control = cost("SELECT 2", 2);
 		unchanged = cost("SET TimeZone TO 'UTC'", 4);   // the login value: nothing to sync either way
 		changed = cost("SET TimeZone TO 'Europe/Paris'", 6);
 	} catch (const std::exception& e) {
 		why += std::string(" exception: ") + e.what();
 	}
-	// A sync SET deferred to the next statement raises the SELECT 1 after the SET above the control's, even when
-	// it is sent in both SET windows alike. A frame that sends exactly one SET costs what the SELECT 2 frame costs
-	// in libpq mode, and one more in native mode (a SET goes one message at a time): an extra SET sent inside both
-	// SET frames shows there.
-	const long one_set = control.first + (strcmp(MODE, "native") == 0 ? 1 : 0);
-	const bool good = control.second > 0 && unchanged.second == control.second && changed.second == control.second &&
-		control.first > 0 && unchanged.first == one_set && changed.first == one_set;
+	const std::pair<long, long> one_set = { 2, 1 };
+	const bool good = unchanged == one_set && changed == one_set;
 	ok(good, "%s | B8 one SET reaches the backend per extended SET", MODE);
-	diag("    statements sent (frame, then SELECT 1): SELECT 2 %ld+%ld, SET to the same value %ld+%ld, SET to a new value %ld+%ld%s%s",
-		control.first, control.second, unchanged.first, unchanged.second, changed.first, changed.second,
-		good ? "" : ": ", good ? "" : why.c_str());
+	diag("    statements sent (frame, then SELECT 1), expected 2+1: SET to the same value %ld+%ld, SET to a new value %ld+%ld%s%s",
+		unchanged.first, unchanged.second, changed.first, changed.second, good ? "" : ": ", good ? "" : why.c_str());
 }
 
-// Task 5 (B11): only if max_prepared_transactions > 0 (skip otherwise); gid 'srt_b11'; ROLLBACK PREPARED at the end.
+// B11: only if max_prepared_transactions > 0 (skip otherwise); gid 'srt_b11'; ROLLBACK PREPARED at the end.
 static void scenario_b11_enabled(Env& env) {
-	const std::string mpt = backend_scalar("SHOW max_prepared_transactions", "0");
+	const std::string mpt = backend_scalar("SHOW max_prepared_transactions", "?");
 	if (mpt == "0") {
 		skip(2, "needs max_prepared_transactions > 0");
 		return;
 	}
-	backend_exec("ROLLBACK PREPARED 'srt_b11'");  // a leftover from an earlier run, if any
+	std::string none;
+	backend_exec("ROLLBACK PREPARED 'srt_b11'", &none);  // a leftover from an earlier run, if any: none expected
 	std::string show_tz_after_prepare = "?", show_tz_after_commit_prepared = "?", trace;
 	Reply prepare, commit_prepared;
 	try {
@@ -1674,7 +1537,7 @@ static void scenario_b11_enabled(Env& env) {
 	} catch (const std::exception& e) {
 		trace += std::string("exception: ") + e.what();
 	}
-	backend_exec("ROLLBACK PREPARED 'srt_b11'");
+	backend_exec("ROLLBACK PREPARED 'srt_b11'", &none);  // left by a failed COMMIT PREPARED only
 	// The SHOW after COMMIT PREPARED prints the same value whether it succeeded or not: its reply is checked too.
 	const bool prepared = prepare.first_error.empty() && tag_of(prepare) == "PREPARE TRANSACTION";
 	const bool committed = commit_prepared.first_error.empty() && tag_of(commit_prepared) == "COMMIT PREPARED";
@@ -1685,8 +1548,7 @@ static void scenario_b11_enabled(Env& env) {
 		     show_tz_after_commit_prepared.c_str(), trace.c_str());
 }
 
-// Task 7 (D2): a simple Query before the Sync of a group that holds a reset is refused, and the
-// group is rolled back.
+// A simple Query before the Sync of a group that holds a reset is refused, and the group is rolled back.
 static void scenario_q_mid_group(Env& env) {
 	for (const char* q : { "SET TimeZone TO 'UTC'", "SELECT 1" }) {
 		std::string err = "?", why;
@@ -1721,8 +1583,8 @@ static void scenario_q_mid_group(Env& env) {
 	}
 }
 
-// Task 7 (D2), Review Focus 1: after a refusal inside an explicit transaction nothing autocommits.
-// Task 8 (D7): ProxySQL ends that transaction itself, so its ROLLBACK reports the TimeZone of BEGIN.
+// After a refusal inside an explicit transaction nothing autocommits. ProxySQL ends that transaction itself, so
+// its ROLLBACK reports the TimeZone of BEGIN.
 static void scenario_poisoned_after_refusal(Env& env) {
 	std::string err1 = "?", err2 = "?", commit_tag = "?", rows_on_backend = "?", commit_tz = "(none)", trace;
 	try {
@@ -1752,7 +1614,7 @@ static void scenario_poisoned_after_refusal(Env& env) {
 		diag("    rows on the backend '%s': %s", rows_on_backend.c_str(), trace.c_str());
 }
 
-// Task 7 (D2), Review Focus 2: back-to-back Sync-terminated frames in one write (node-postgres
+// Back-to-back Sync-terminated frames in one write (node-postgres
 // pipeline:true, tokio-postgres). The sync must run between them.
 static void scenario_pipelined_frames_one_write(Env& env) {
 	std::string why;
@@ -1781,9 +1643,14 @@ static void scenario_pipelined_frames_one_write(Env& env) {
 	if (!why.empty()) diag("    %s", why.c_str());
 }
 
-// Task 7 (D2): PostgreSQL 18 reports search_path; the backend's start value must not reach the client.
+// PostgreSQL 18 reports search_path; the backend's start value must not reach the client.
 static void scenario_pg18_search_path(Env& env) {
-	const std::string ver = backend_scalar("SHOW server_version_num", "0");
+	const std::string ver = backend_scalar("SHOW server_version_num", "");
+	if (ver.empty()) {
+		ok(false, "%s | PG18: no S(search_path=sa) after RESET search_path", MODE);
+		diag("    cannot read server_version_num on PostgreSQL");
+		return;
+	}
 	if (atoi(ver.c_str()) < 180000) {
 		skip(1, "needs PostgreSQL 18 (server_version_num %s)", ver.c_str());
 		return;
@@ -1815,12 +1682,11 @@ static void scenario_pg18_search_path(Env& env) {
 	if (!no_start_value_reported) diag("    %s", trace.c_str());
 }
 
-// Task 9 (D8), Review Focus 4: a pool-reset query longer than query_digests_max_query_length.
+// A pool-reset query longer than query_digests_max_query_length: the reset form sits past the digest.
 static void scenario_long_reset_query(Env& env) {
 	std::string why;
 	try {
-		const std::string len = adminScalar(env.admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_max_query_length'");
+		const std::string len = pg_global_var(env.admin, "pgsql-query_digests_max_query_length");
 		const size_t max_len = len.empty() ? 65000 : (size_t)atol(len.c_str());
 		// The padding comes first, so the reset form sits past the digest limit.
 		const std::string q = "SELECT '" + std::string(max_len + 64, 'x') + "';\n"
@@ -1843,13 +1709,13 @@ static void scenario_long_reset_query(Env& env) {
 	if (!why.empty()) diag("    %s", why.c_str());
 }
 
-// D8, final review I1: the statements PostgreSQL ran must be the ones the split saw, or nothing can be
+// The statements PostgreSQL ran must be the ones the split of a multi-statement Query saw, or nothing can be
 // applied. Each query below locks the session instead: the backend is then authoritative, nothing is applied,
 // the client sees PostgreSQL's values, and the next client on that backend sees its own.
-// - A BEGIN ATOMIC body (Ruling 34): the split ends one by counting CASE and END words, which a body may use as
+// - A BEGIN ATOMIC body: the split ends one by counting CASE and END words, which a body may use as
 //   column labels. Here one body ends early ("AS end") and one late ("AS case"), so the split keeps
 //   PostgreSQL 16's count of 6 while it hides the RESET TimeZone. Nothing is applied, and it locks after its
-//   ReadyForQuery: PostgreSQL completed 6 statements (Ruling 35).
+//   ReadyForQuery: PostgreSQL completed 6 statements.
 // The count guard after the ReadyForQuery has no input left that reaches it (none is known that the split reads
 // with another count than PostgreSQL): pgsql_txn_state_unit-t checks it.
 // - 0x95 0x5C is one SJIS character (U+8868) that ends in a backslash byte, so byte for byte E'<it>' does
@@ -1905,16 +1771,16 @@ static void scenario_split_disagrees(Env& env) {
 	}
 }
 
-// Ruling 35: a query with a BEGIN ATOMIC body applies nothing, and after its ReadyForQuery locks unless it starts
+// A query with a BEGIN ATOMIC body applies nothing, and after its ReadyForQuery locks unless it starts
 // with CREATE and PostgreSQL completed at most 1 statement. Run inside BEGIN .. ROLLBACK, so the functions and
 // the SET never stay on the pooled backend.
-// - A CREATE FUNCTION alone (its "; END" makes D8 read it): no lock, the next statement runs, the session stays
+// - A CREATE FUNCTION alone (its "; END" makes the split read it): no lock, the next statement runs, the session stays
 //   unpinned.
 // - A SET after the body: PostgreSQL ran 2 statements, so it locks; the client sees PostgreSQL's values inside
 //   the transaction and after its ROLLBACK, and the next client on that backend sees its own.
-// Ruling 36: the switch to fast forward for a COPY .. FROM .. STDIN match (it also takes a column named copy and
-// a table aliased stdin; RE2 \b also splits `x$copy`) ends the request without its ReadyForQuery: a D8 query
-// locks there, the same way.
+// The switch to fast forward for a COPY .. FROM .. STDIN match (it also takes a column named copy and
+// a table aliased stdin; RE2 \b also splits `x$copy`) ends the request without its ReadyForQuery: a split
+// multi-statement query locks there, the same way.
 static void scenario_atomic_body(Env& env) {
 	{
 		int hg = -2;
@@ -1990,11 +1856,11 @@ static Reply run_copy_in(PgConnection& c, const std::string& q, const std::strin
 	}
 }
 
-// D8, final review I3 and M6: which multi-statement queries lock the hostgroup. COPY without a SET or reset
-// form goes on as before D8 (it never locked); with one it locks, as `RESET ..; COPY` did. An untracked SET
+// Which multi-statement queries lock the hostgroup. COPY without a SET or reset form goes on as before (it never
+// locked); with one it locks, as `RESET ..; COPY` did. An untracked SET
 // found only by the scan (the query does not start with SET) and a SET whose value the validator refuses lock
 // too: the backend then has the say.
-// Task 9 (D8), on a backend another client opened: an untracked SET after a reset in one Query still locks, and
+// On a backend another client opened: an untracked SET after a reset in one Query still locks, and
 // the Npgsql pool reset gives the login value and does not lock.
 static void scenario_d8_locks(Env& env) {
 	// tz: the SHOW TimeZone after the query, nullptr not checked. other: the backend is opened with OTHER_OPTS.
@@ -2005,7 +1871,7 @@ static void scenario_d8_locks(Env& env) {
 		{ "SET; COPY .. FROM STDIN locks", "SET TimeZone TO 'Europe/Paris'; COPY srt_copy FROM STDIN", true, true, "Europe/Paris", "" },
 		{ "SELECT 1; SET work_mem TO '1MB' locks (scan bit only)", "SELECT 1; SET work_mem TO '1MB'", false, true, "UTC", "" },
 		{ "SELECT 1; SET DateStyle TO 'bogus' locks (refused by the validator)", "SELECT 1; SET DateStyle TO 'bogus'", false, true, "UTC", "22023" },
-		// Ruling 35/36: COPY takes the session to fast forward, where the count after the ReadyForQuery is never read:
+		// COPY takes the session to fast forward, where the count after the ReadyForQuery is never read:
 		// it locks at the switch.
 		{ "CREATE FUNCTION .. BEGIN ATOMIC ..; COPY .. FROM STDIN locks", "CREATE OR REPLACE FUNCTION public.srt_c() RETURNS int "
 		  "LANGUAGE sql BEGIN ATOMIC SELECT 1; END; COPY srt_copy FROM STDIN", true, true, "UTC", "" },
@@ -2068,7 +1934,7 @@ static void scenario_copy_switch_refused(Env& env) {
 	if (!good) diag("    locked_on_hostgroup %d: %s", hg, why.c_str());
 }
 
-// Task 7 fix round 1 (D2: no reset, nothing refused). A segment the client ends with Flush can leave the
+// No reset, nothing refused. A segment the client ends with Flush can leave the
 // group open on no connection: ProxySQL answered it itself (the Parse of a statement already in the
 // global cache), or it only parsed and described and its connection went back to the pool. The next
 // segment's first message then runs on a pooled backend, and a setting that differs there is an ordinary
@@ -2242,11 +2108,16 @@ static void scenario_reset_all_backend_death(Env& env) {
 			}
 			// The frame must still be open there: the RESET ALL ran in its implicit transaction. The state is
 			// 'active', not 'idle in transaction': PostgreSQL goes idle only when it sends ReadyForQuery.
-			before_kill = backend_scalar("SELECT state || ', in a transaction: ' || (xact_start IS NOT NULL) "
-			                             "FROM pg_stat_activity WHERE pid = " + pid[0], "(gone)");
+			before_kill = backend_scalar("SELECT coalesce((SELECT state || ', in a transaction: ' || (xact_start IS NOT NULL) "
+			                             "FROM pg_stat_activity WHERE pid = " + pid[0] + "), '(gone)')", "?");
 			if (!backend_exec("SELECT pg_terminate_backend(" + pid[0] + ")")) throw PgException("cannot kill the backend");
-			for (int i = 0; i < 50 && backend_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = " + pid[0], "?") != "0"; i++)
-				usleep(100 * 1000);
+			// The Sync below must meet a backend PostgreSQL has already removed.
+			const auto gone = wait_for_cond<std::string>([&]() -> rc_t<std::string> {
+				const std::string n = backend_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid = " + pid[0], "?");
+				return { n == "0" ? 1 : 0, n };
+			}, 5 * 1000 * 1000, 100 * 1000);
+			if (gone.first != 0)
+				diag("    backend %s still in pg_stat_activity after 5 s (count '%s')", pid[0].c_str(), gone.second.c_str());
 			Reply after;
 			bool closed = false;
 			try {
@@ -2273,7 +2144,7 @@ static void scenario_reset_all_backend_death(Env& env) {
 //   and changes nothing.
 // - the client's own start values: it runs, and every reply has PostgreSQL's messages.
 // ParameterStatus is not compared: in libpq backend mode a locked session relays none (the SET is not tracked
-// there, so D7 has nothing to report). That predates this change; locked sessions are deferred (spec section 4).
+// there, so there is nothing to report). That predates #6749, which defers locked sessions.
 static void scenario_locked_reset_all(Env& env) {
 	auto msgs_diff = [](const std::vector<Reply>& ref, const std::vector<Reply>& px) -> std::string {
 		for (size_t i = 0; i < ref.size() || i < px.size(); i++)
@@ -2370,7 +2241,7 @@ static const int SET_CONFIG_CHECKS = 11 * 2 * 2;   // cases x (extended, simple)
 // A simple Query of more than one statement holding set_config() locks the session, in a failed transaction as
 // in a healthy one: ParserSQL cannot follow it. The backend is then authoritative: replies and SHOW values are
 // PostgreSQL's. A locked session keeps no tracked copy and, in libpq backend mode, relays no ParameterStatus
-// (locked sessions are deferred, spec section 4), so neither is compared.
+// (#6749 defers locked sessions), so neither is compared.
 static bool simple_set_config_multi(const Case& k) {
 	for (const auto& f : k.frames)
 		for (const auto& it : f)
@@ -2424,14 +2295,12 @@ static void scenario_datestyle_after_txn_locks(Env& env) {
 	if (n != DATESTYLE_AFTER_TXN_CASES) BAIL_OUT("%d \"B8 txn:\" cases, the plan counts %d", n, DATESTYLE_AFTER_TXN_CASES);
 }
 
+// Last of a mode's scenarios: it leaves set_parser_algorithm at 3, and the next mode sets it back (set_case_vars()).
+// keep_comment off, as for the differential cases: scenario_comment_led_set_reset(), just before, turns it on.
 static void scenario_set_config_after_abort(Env& env) {
-	std::string saved = adminScalar(env.admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
-	if (saved.empty()) saved = "2";
-	if (!execAdmin(env.admin, "SET pgsql-set_parser_algorithm=3") || !execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
-		// A SET that worked before a failed LOAD stays staged: the next mode would read it as the saved value.
-		execAdmin(env.admin, "SET pgsql-set_parser_algorithm=" + saved);
-		skip(SET_CONFIG_CHECKS, "cannot turn set_config() tracking on");
+	if (!pg_set_admin_var(env.admin, "pgsql-set_parser_algorithm", "3") ||
+	    !pg_set_admin_var(env.admin, "pgsql-query_digests_keep_comment", "false")) {
+		fail_checks(SET_CONFIG_CHECKS, "set_config cases: cannot turn set_config() tracking on");
 		return;
 	}
 	for (const Case& k : set_config_cases()) {
@@ -2444,8 +2313,6 @@ static void scenario_set_config_after_abort(Env& env) {
 			else run_case(env, v, MODE);
 		}
 	}
-	execAdmin(env.admin, "SET pgsql-set_parser_algorithm=" + saved);
-	execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 }
 
 // B6 when ProxySQL fails the frame itself: a query rule's error_msg refuses a statement after a SET in the same
@@ -2456,15 +2323,11 @@ static void scenario_set_config_after_abort(Env& env) {
 static void scenario_rule_error_after_set(Env& env) {
 	const std::string marker = "srt_b6_rule_blocked";
 	const std::string rule_id = "9661";
-	// A rule this test did not insert (the INSERT fails on its id) is never deleted.
-	if (!execAdmin(env.admin, "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +
-	        rule_id + ",1,'" + marker + "','blocked by rule',1)")) {
-		skip(4, "cannot add the query rule");
-		return;
-	}
-	if (!execAdmin(env.admin, "LOAD PGSQL QUERY RULES TO RUNTIME")) {
-		execAdmin(env.admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + rule_id);
-		skip(4, "cannot load the query rule");
+	// OR REPLACE: the rule is still there from the other backend mode (the harness reloads the rules per test file).
+	if (!pg_exec_ok(env.admin, "INSERT OR REPLACE INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) "
+	        "VALUES (" + rule_id + ",1,'" + marker + "','blocked by rule',1)") ||
+	    !pg_exec_ok(env.admin, "LOAD PGSQL QUERY RULES TO RUNTIME")) {
+		fail_checks(4, "B6 a query rule fails the frame after its SET: cannot add the query rule");
 		return;
 	}
 	const std::vector<Frame> tail = { { C("BEGIN") }, { C("SET TimeZone TO 'America/New_York'") }, { C("ROLLBACK") }, SHOWS };
@@ -2497,8 +2360,6 @@ static void scenario_rule_error_after_set(Env& env) {
 		ok(lwhy.empty(), "%s | B6 a query rule fails the frame after its SET, %s: the next client sees its own values", MODE, label);
 		if (!lwhy.empty()) diag("    %s", lwhy.c_str());
 	}
-	execAdmin(env.admin, "DELETE FROM pgsql_query_rules WHERE rule_id=" + rule_id);
-	execAdmin(env.admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
 }
 
 // B6 with the error in a Flush segment: the client sends [SET, error, Flush] and reads the error before it
@@ -2632,8 +2493,7 @@ static void scenario_pid_then_reset(Env& env) {
 	tz = "?", why.clear();
 	r = Reply{};
 	try {
-		const std::string len = adminScalar(env.admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_max_query_length'");
+		const std::string len = pg_global_var(env.admin, "pgsql-query_digests_max_query_length");
 		const size_t max_len = len.empty() ? 65000 : (size_t)atol(len.c_str());
 		// A quoted alias stays in the digest. PostgreSQL cuts it to 63 bytes, with a NOTICE the reply drops.
 		const std::string q = "SELECT pg_backend_pid() AS \"" + std::string(max_len + 64, 'x') + "\"; RESET TimeZone";
@@ -2654,12 +2514,10 @@ static void scenario_pid_then_reset(Env& env) {
 
 // pgsql-query_digests_keep_comment keeps a leading block comment in the digest: a SET or RESET behind one is
 // tracked as without it.
+// It leaves keep_comment on: only scenario_set_config_after_abort() runs after it, and sets it back off.
 static void scenario_comment_led_set_reset(Env& env) {
-	const std::string saved = adminScalar(env.admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-query_digests_keep_comment'");
 	// Without keep_comment on, the three checks below would pass without testing it.
-	const bool set_up = saved.empty() == false && execAdmin(env.admin, "SET pgsql-query_digests_keep_comment='true'") &&
-		execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+	const bool set_up = pg_set_admin_var(env.admin, "pgsql-query_digests_keep_comment", "true");
 	auto tracked_tz = [](PgConnection& c, std::string& why) {
 		nlohmann::json j;
 		if (!internal_session(c, j, why)) return std::string("?");
@@ -2683,12 +2541,6 @@ static void scenario_comment_led_set_reset(Env& env) {
 	} catch (const std::exception& e) {
 		why += std::string(" exception: ") + e.what();
 	}
-	if (!execAdmin(env.admin, "SET pgsql-query_digests_keep_comment='" + (saved.empty() ? std::string("false") : saved) + "'") ||
-	    !execAdmin(env.admin, "LOAD PGSQL VARIABLES TO RUNTIME")) {
-		// The later checks would run with keep_comment still on.
-		after_long = "?";
-		why += " | cannot restore pgsql-query_digests_keep_comment";
-	}
 	ok(norm(after_set) == "europe/paris", "%s | keep_comment: /* c */ SET TimeZone is tracked", MODE);
 	ok(after_reset == "UTC", "%s | keep_comment: /* c */ RESET TimeZone is tracked", MODE);
 	ok(after_long == "UTC", "%s | keep_comment: SELECT 1; /* long comment */ RESET TimeZone is tracked", MODE);
@@ -2708,31 +2560,18 @@ int main(int, char**) {
 	if (cl.getEnv()) return exit_status();
 	diag("%zu cases, %d runs per backend mode", CASES.size(), runs);
 
-	std::unique_ptr<PGconn, decltype(&PQfinish)> admin_owner(nullptr, &PQfinish);
-	{
-		std::stringstream ss;
-		ss << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-		   << " user=" << cl.admin_username << " password=" << cl.admin_password << " sslmode=disable";
-		admin_owner.reset(PQconnectdb(ss.str().c_str()));
-	}
-	if (!admin_owner || PQstatus(admin_owner.get()) != CONNECTION_OK)
-		BAIL_OUT("cannot proceed without an admin connection");
+	PGConnPtr admin_owner = pg_create_connection(cl, ADMIN);
+	if (!admin_owner) BAIL_OUT("cannot proceed without an admin connection");
 	PGconn* admin = admin_owner.get();
 	const bool native_supported = pgsql_native_supported(admin);
-	const std::string saved_native = adminScalar(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 
-	AuthMethodScope auth(admin);
 	Env env;
-	const bool env_ok = env.init(admin);
-	auto cleanup = [&]() {
-		if (native_supported && !saved_native.empty())
-			setNativeMode(admin, saved_native == "true" || saved_native == "1");
-		env.restore();
-		auth.restore();
-	};
-	if (!auth.ok) { cleanup(); BAIL_OUT("failed to force frontend cleartext auth"); }
-	if (!env_ok) { cleanup(); BAIL_OUT("cannot set up the backend pool"); }
+	if (!env.init(admin)) BAIL_OUT("cannot set up the backend pool");
+	// The reload before the next test keeps pooled connections, opened here in native mode: drain them at exit.
+	pg_pool_cleanup_t pool_cleanup(admin, { env.hg });
+	// pg_lite_client logs in with a cleartext password only.
+	if (!pg_set_admin_var(admin, "pgsql-authentication_method", "1")) BAIL_OUT("failed to force frontend cleartext auth");
+	if (!set_case_vars(admin)) BAIL_OUT("cannot set the ProxySQL variables the cases rely on");
 
 	// Fixtures on PostgreSQL itself: a TEMP table would pin the session. srt_du is for "COMMIT that fails
 	// (deferred unique)", the others for the scenarios.
@@ -2741,16 +2580,16 @@ int main(int, char**) {
 	    !backend_exec("DROP TABLE IF EXISTS srt_b1") || !backend_exec("CREATE TABLE srt_b1 (id int)") ||
 	    !backend_exec("DROP TABLE IF EXISTS srt_poison") || !backend_exec("CREATE TABLE srt_poison (id int)") ||
 	    !backend_exec("DROP TABLE IF EXISTS srt_copy") || !backend_exec("CREATE TABLE srt_copy (id int)")) {
-		cleanup();
 		BAIL_OUT("cannot create the fixture tables on the backend");
 	}
-	const std::string max_prepared = backend_scalar("SHOW max_prepared_transactions", "?");
+	const std::string max_prepared = backend_scalar("SHOW max_prepared_transactions", "");
+	if (max_prepared.empty()) BAIL_OUT("cannot read max_prepared_transactions on the backend");
 
-	if (native_supported && !setNativeMode(admin, false)) { cleanup(); BAIL_OUT("cannot set the backend protocol"); }
+	if (native_supported && !pg_set_native_mode(admin, false)) BAIL_OUT("cannot set the backend protocol");
 	self_check(env);
 
 	static const char* MODE_NAME[2] = { "libpq", "native" };
-	// A case or scenario catches its own errors; anything that still escapes must not skip the cleanup.
+	// A case or scenario catches its own errors; anything that still escapes stops the test.
 	try {
 	for (int mode = 0; mode < 2; mode++) {
 		const bool native = (mode == 1);
@@ -2758,9 +2597,9 @@ int main(int, char**) {
 			skip(2 * runs, "native backend protocol is unavailable");
 			continue;
 		}
-		if (native_supported && !setNativeMode(admin, native)) { cleanup(); BAIL_OUT("cannot set the backend protocol"); }
+		if (native_supported && !pg_set_native_mode(admin, native)) BAIL_OUT("cannot set the backend protocol");
 		// Pooled connections keep the protocol they were opened with.
-		if (!env.open_backend_fresh()) { cleanup(); BAIL_OUT("cannot flush the backend pool"); }
+		if (!env.open_backend_fresh()) BAIL_OUT("cannot flush the backend pool");
 		const time_t started = time(nullptr);
 		auto run = [&](const Case& k) {
 			if (needs_prepared_txn_off(k.name) && max_prepared != "0") {
@@ -2797,8 +2636,9 @@ int main(int, char**) {
 			skip(CHECKS_PER_MODE + SET_CONFIG_CHECKS, "native backend protocol is unavailable");
 			continue;
 		}
-		if (native_supported && !setNativeMode(admin, native)) { cleanup(); BAIL_OUT("cannot set the backend protocol"); }
-		if (!env.open_backend_fresh()) { cleanup(); BAIL_OUT("cannot flush the backend pool"); }
+		if (native_supported && !pg_set_native_mode(admin, native)) BAIL_OUT("cannot set the backend protocol");
+		if (!set_case_vars(admin)) BAIL_OUT("cannot set the ProxySQL variables the scenarios rely on");
+		if (!env.open_backend_fresh()) BAIL_OUT("cannot flush the backend pool");
 		MODE = MODE_NAME[mode];
 		scenario_b1(env);
 		scenario_b8_one_set(env);
@@ -2815,16 +2655,17 @@ int main(int, char**) {
 		scenario_flush_segment_then_sync(env);
 		scenario_reset_all_backend_death(env);
 		scenario_locked_reset_all(env);
-		scenario_set_config_after_abort(env);
 		scenario_rule_error_after_set(env);
 		scenario_error_in_flush_segment(env);
 		scenario_reset_error_in_flush_segment(env);
 		scenario_pid_then_reset(env);
-		scenario_comment_led_set_reset(env);
 		scenario_datestyle_after_txn_locks(env);
+		// Last: these two change ProxySQL variables the scenarios above rely on.
+		scenario_comment_led_set_reset(env);
+		scenario_set_config_after_abort(env);
 	}
 	} catch (const std::exception& e) {
-		cleanup();
+		pg_pool_drain(admin, env.hg);   // BAIL_OUT skips pool_cleanup
 		BAIL_OUT("unexpected exception: %s", e.what());
 	}
 
@@ -2835,6 +2676,5 @@ int main(int, char**) {
 	                          "DROP FUNCTION IF EXISTS public.srt_atomic1()", "DROP FUNCTION IF EXISTS public.srt_atomic2()",
 	                          "DROP FUNCTION IF EXISTS public.srt_rv_cp()" })
 		if (!backend_exec(drop)) diag("cleanup failed: %s", drop);
-	cleanup();
 	return exit_status();
 }

@@ -27,15 +27,9 @@ CommandLine cl;
 
 // The first column of the first row as a number; -1 on error or no row.
 long long admin_ll(MYSQL* admin, const string& q) {
-	if (mysql_query(admin, q.c_str())) {
-		diag("query failed: '%s': %s", q.c_str(), mysql_error(admin));
-		return -1;
-	}
-	MYSQL_RES* res = mysql_store_result(admin);
-	MYSQL_ROW row = res ? mysql_fetch_row(res) : nullptr;
-	const long long v = (row && row[0]) ? atoll(row[0]) : -1;
-	if (res) mysql_free_result(res);
-	return v;
+	const ext_val_t<int64_t> v = mysql_query_ext_val(admin, q, int64_t(-1));
+	if (v.err) diag("query failed: '%s': %s", q.c_str(), get_ext_val_err(admin, v).c_str());
+	return v.val;
 }
 
 // Sum of a Prometheus error counter over the series of hostgroup `hg` with error code `code`.
@@ -95,6 +89,12 @@ int main(int, char**) {
 	const string my_hg = std::to_string(admin_ll(admin,
 		string("SELECT default_hostgroup FROM runtime_mysql_users WHERE username='") + cl.username + "' LIMIT 1"));
 	if (pg_hg == "-1" || my_hg == "-1") BAIL_OUT("no default hostgroup for the test users (pgsql %s, mysql %s)", pg_hg.c_str(), my_hg.c_str());
+
+	// The loop switches pgsql-use_native_backend_protocol and the reload does not close pooled
+	// connections: drain the PgSQL hostgroup at exit, after every client session below is closed.
+	PGConnPtr pg_admin = pg_create_connection(cl, ADMIN);
+	if (!pg_admin) BAIL_OUT("cannot connect to the PgSQL admin interface");
+	pg_pool_cleanup_t pg_cleanup(pg_admin.get(), { std::stoi(pg_hg) });
 
 	// Users ProxySQL accepts and the backends do not know: every backend login fails.
 	MYSQL_QUERY_T(admin, "DELETE FROM pgsql_users WHERE username='reg6856_pg'");

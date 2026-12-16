@@ -37,6 +37,13 @@ int main(int, char**) {
 	const bool has_native = pg_scalar(admin.get(),
 		"SELECT COUNT(*) FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'") == "1";
 
+	// The bytes are counted on hg, the user's default hostgroup: with no active query rule every
+	// statement runs there.
+	if (!pg_exec_ok(admin.get(), "UPDATE pgsql_query_rules SET active=0")
+		|| !pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME")) {
+		BAIL_OUT("cannot deactivate the PgSQL query rules");
+	}
+
 	// The pool keeps connections in the mode they were opened with: drain it when the test ends.
 	pg_pool_cleanup_t cleanup(admin.get(), { hg });
 
@@ -45,9 +52,18 @@ int main(int, char**) {
 			skip(1, "pgsql-use_native_backend_protocol is not in this build");
 			continue;
 		}
-		if (has_native) pg_set_native_mode(admin.get(), native);
+		const char* const mode = native ? "native" : "libpq";
+		// Without the mode set or the pool drained, the check would run on a connection of the other mode.
+		if (has_native && !pg_set_native_mode(admin.get(), native)) {
+			ok(false, "%s mode: cannot set pgsql-use_native_backend_protocol", mode);
+			continue;
+		}
 		// A new backend connection, opened in this mode.
-		pg_pool_drain(admin.get(), hg);
+		const long long left = pg_pool_drain(admin.get(), hg);
+		if (left != 0) {
+			ok(false, "%s mode: hostgroup %d not drained before the check (pg_pool_drain returned %lld)", mode, hg, left);
+			continue;
+		}
 
 		PGConnPtr c = pg_connect_checked(pg_client_opts(cl).dbname(cl.pgsql_username));
 		if (!c) BAIL_OUT("cannot connect to ProxySQL's PgSQL port");
@@ -58,7 +74,7 @@ int main(int, char**) {
 		const long long after = pg_pool_sum(admin.get(), hg, "Bytes_data_recv");
 		pg_exec_ok(c.get(), "COMMIT");
 		ok(v == "1" && after - before == 66, "%s mode: Bytes_data_recv +66 for the reply to SELECT 1 (got %lld -> %lld, result '%s')",
-			native ? "native" : "libpq", before, after, v.c_str());
+			mode, before, after, v.c_str());
 	}
 
 	return exit_status();
