@@ -88,11 +88,71 @@ the test around one of them is fine; a new general-purpose helper goes in the sh
   the backend protocol or a server's `use_ssl` drains at the end (`pg_pool_cleanup_t`).
 - Send one statement per admin call. A multi-statement string can set the wrong variables.
 
+**Backends and multiplexing**
+- One client connection is not one backend connection. With multiplexing on (the
+  default), ProxySQL returns the backend connection to the pool after each statement,
+  and the next one can take another. It keeps the connection while a transaction or a
+  PgSQL extended-query batch (until Sync) is open, while it sees state that needs it
+  (an SQL lock, a temporary table, a user variable, ...), for
+  `*-connection_delay_multiplex_ms` (default 0) after each statement, and on MySQL up
+  to 10 s after an INSERT that generates an auto-increment id
+  (`mysql-auto_increment_delay_multiplex*`).
+  Otherwise an idle client holds none (it is not in `ConnUsed`), a backend id read by one
+  statement can belong to another client by the next, and untracked backend state can be
+  missing on the next statement and reach the next client. `fast_forward=1` users keep
+  one backend connection for the whole session, with no query rules.
+- A hostgroup can hold several servers, and query rules can send each statement to a
+  different hostgroup. When a check depends on which server runs a statement, set the
+  routing it needs (below); do not rely on the infra's rules, default hostgroups or
+  servers, which can change.
+- To pin one backend connection, run the case between `BEGIN` and `COMMIT` / `ROLLBACK`,
+  or turn multiplexing off (`*-multiplexing=false`, or a rule with `multiplex=0`, which
+  pins only from the first statement it matches). A pin does not choose the server:
+  ProxySQL still picks a random server of the hostgroup.
+  - Transaction: `transaction_persistent=1` (the `*_users` column default; set it when
+    the check depends on it) keeps every statement in the hostgroup where `BEGIN` ran by
+    ignoring the rules' destination hostgroup; other rule actions still apply (a
+    `cache_ttl` rule can answer from the cache). With 0, a statement routed elsewhere
+    runs outside the transaction. The pin ends when the transaction does: on MySQL also
+    by DDL, `LOCK TABLES`, `SET autocommit=1` or a second `BEGIN` (implicit commit) and
+    by a deadlock (rollback); on PgSQL only by `COMMIT` / `ROLLBACK` (DDL is
+    transactional, and an error leaves the transaction aborted but open).
+  - Multiplexing off: query rules still route each statement, so the session can hold
+    one connection per hostgroup.
+- An untracked `SET` pins too (`*-set_query_lock_on_hostgroup=1`, the default): a later
+  statement routed to another hostgroup fails with `connection is locked to hostgroup X
+  but trying to reach hostgroup Y`. Set only what the check needs.
+- When a check needs a known server (the primary for a direct-backend compare, per-server
+  stats) or spans several client connections, make that server the only one ProxySQL can
+  pick, before opening those connections. Offer the user both ways, with their pros and
+  cons, and recommend one:
+  - Own hostgroup: copy the server's row to an unused `hostgroup_id` (check
+    `runtime_*_servers`) with `INSERT ... SELECT`, so `use_ssl` and the rest match, and
+    route there. Nothing else drains or reassigns it and its pool starts empty, but
+    hostgroup settings and monitor roles do not apply. Best for data or connection checks
+    (direct-backend compare, replica lag, state leak, pool counts).
+  - `OFFLINE_SOFT` on the other servers, then LOAD. Keeps the real hostgroup and needs no
+    routing, but a drain of that hostgroup (`pg_pool_drain()`, the MySQL drain in State)
+    sets them back to `ONLINE`: drain first, then isolate. Best for checks of the
+    hostgroup's own behaviour.
+
+  A rule the test adds needs `apply=1` and the infra's rules deactivated (`active=0`),
+  then LOAD; check where statements ran (`hits` in `stats_*_query_rules`, `hostgroup` in
+  `stats_*_query_digest`). The harness reloads servers and rules per file: no restore
+  code. Say in a comment why the case is pinned or isolated.
+- A case that makes a server unreachable on purpose (a closed mock backend, a dead port)
+  can get that row SHUNNED for `*-shun_recovery_time_sec`, failing later cases on the
+  same hostgroup: give it a hostgroup no other case uses. Wrong credentials and bad
+  settings do not shun.
+
 **Timing**
 - Never use `sleep` to wait for something. Poll until a deadline (`wait_for_cond`).
   A dying backend connection can linger for a while: wait for the condition, do not fail
   on the first look. When a wait times out, `diag()` the last value seen (e.g. "pool still
   had 3 connections after 10s"), not just "timeout".
+- A read on a replica can miss a fresh write (replication lag): read from the primary, or
+  wait for the value (`wait_for_cond`) and check it in that same read, since the next
+  read can land on another replica that still lags.
 - Stats move with background work: check a before/after change, or wait until it holds.
 - Use `ORDER BY` in every check that reads more than one row.
 - Set what a check depends on explicitly: session settings (`TimeZone`, `client_encoding`,
@@ -107,6 +167,10 @@ the test around one of them is fine; a new general-purpose helper goes in the sh
   or the result of the same query run directly on the backend, bypassing ProxySQL:
   PgSQL `pg_connect_checked(pg_server_opts(cl))`; MySQL
   `init_mysql_conn(cl.mysql_host, cl.mysql_port, cl.mysql_username, cl.mysql_password)`.
+  That direct connection reaches one server, the primary (`cl.mysql_host`:`cl.mysql_port`,
+  `cl.pgsql_server_host`:`cl.pgsql_server_port`; match ProxySQL's rows by host and port).
+  When the result can differ between servers (fresh rows, `@@server_id`), first make it
+  the only server ProxySQL can pick (see Backends and multiplexing).
   A before/after check is fine: the expected change (e.g. +1) is a literal; the starting
   value read from ProxySQL is not an expected value.
 - Check exact values when the result is deterministic, not just "no error". Use a lower or
@@ -121,7 +185,10 @@ the test around one of them is fine; a new general-purpose helper goes in the sh
   a reason. A failed connection or broken infra is a failure (`BAIL_OUT`), never a skip.
 - A check that fails because of what looks like a real ProxySQL bug stays failing: report
   the bug with evidence. Never mark it `todo_start()` or skip it; only a maintainer decides.
-- Never probe with `SELECT pg_backend_pid()`: ProxySQL answers it locally, no backend.
+- Never probe the backend with `SELECT CONNECTION_ID()` (MySQL, that exact text) or
+  `SELECT pg_backend_pid()` (PgSQL, any query starting with it, aliases and comments
+  included): ProxySQL answers them with its own session id. Other spellings reach the
+  backend but read only the connection that ran that one statement.
 
 ## 4. Edge-case checklist
 
