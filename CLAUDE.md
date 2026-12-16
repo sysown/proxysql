@@ -135,6 +135,8 @@ pass the same environment the top-level Makefile would (`cd lib && OPTZ="${O0} -
 
 Tests use TAP (Test Anything Protocol) with Docker-based backend infrastructure.
 
+**Before writing or changing a TAP test, read `test/tap/tests/AGENTS.md`**: where a test goes, which shared helpers to use, and what "done" means.
+
 ### Running TAP tests — DO NOT manually set up Docker containers
 
 **ALWAYS use `run-tests-isolated.bash`**. It handles infrastructure setup, ProxySQL start, test execution, and cleanup. Never manually create Docker networks, start containers, or run init scripts — the runner does all of that.
@@ -177,9 +179,7 @@ Available TAP groups are defined in `test/tap/groups/groups.json`. Group names f
 
 ### Test file conventions
 
-Test files follow the naming pattern `test_*.cpp` or `*-t.cpp` in `test/tap/tests/`.
-
-Test binaries are built via a pattern rule in `test/tap/tests/Makefile`: `make <testname>-t` compiles `<testname>-t.cpp` into `<testname>-t`. No special Makefile target is needed for new tests — just add the `.cpp` file and register it in `groups.json`.
+Naming, Makefile lists, building one test and registering it in `groups.json`: see `test/tap/tests/AGENTS.md`, section 5.
 
 ### Reporting CI/test failures
 
