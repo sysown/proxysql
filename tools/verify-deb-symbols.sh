@@ -52,9 +52,10 @@ for elf in "${runtime_elfs[@]}"; do
         exit 1
     fi
     # Detached executables can retain a program header for the removed
-    # interpreter section. readelf emits a diagnostic for that header.
-    if ! debug_info=$(readelf --notes --sections --wide "$debug_file" 2>/dev/null); then
+    # interpreter section. Only show readelf's diagnostics when it fails.
+    if ! debug_info=$(readelf --notes --sections --wide "$debug_file" 2>"$scratch/readelf.stderr"); then
         echo "ERROR: could not read detached symbols from $debug_file" >&2
+        cat "$scratch/readelf.stderr" >&2
         exit 1
     fi
     if [[ $(awk '/Build ID:/ {print $NF}' <<< "$debug_info") != "$build_id" ]]; then
