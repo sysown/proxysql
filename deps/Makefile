@@ -86,7 +86,6 @@ endif
 
 ifeq ($(PROXYSQL40),1)
 	targets += protobuf
-	targets += duckdb
 endif
 
 ifeq ($(PROXYSQLCLICKHOUSE),1)
@@ -257,11 +256,6 @@ clickhouse-cpp/clickhouse-cpp/clickhouse/libclickhouse-cpp-lib.a:
 	cd clickhouse-cpp/clickhouse-cpp && CC=${CC} CXX=${CXX} ${MAKE}
 
 clickhouse-cpp: clickhouse-cpp/clickhouse-cpp/clickhouse/libclickhouse-cpp-lib.a
-
-
-include $(PROXYSQL_PATH)/deps/duckdb/build.mk
-
-duckdb: duckdb/duckdb/build/release/src/libduckdb_static.a
 
 
 libdaemon/libdaemon/libdaemon/.libs/libdaemon.a:
@@ -542,7 +536,6 @@ cleanall:
 	cd pcre && rm -rf pcre-8.45 || true
 	cd sqlite3 && rm -rf sqlite-amalgamation-*/ || true
 	cd clickhouse-cpp/ && rm -rf clickhouse-cpp-*/ || true
-	cd duckdb && rm -rf duckdb-*/ duckdb || true
 	cd lz4 && rm -rf lz4-*/ || true
 	cd libmicrohttpd && rm -rf libmicrohttpd-*/ || true
 	cd curl && rm -rf curl-*/ || true
