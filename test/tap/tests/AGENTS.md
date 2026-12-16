@@ -107,8 +107,9 @@ the test around one of them is fine; a new general-purpose helper goes in the sh
   servers, which can change.
 - To pin one backend connection, run the case between `BEGIN` and `COMMIT` / `ROLLBACK`,
   or turn multiplexing off (`*-multiplexing=false`, or a rule with `multiplex=0`, which
-  pins only from the first statement it matches). A pin does not choose the server:
-  ProxySQL still picks a random server of the hostgroup.
+  pins only from the first statement it matches: make it match the case's first
+  statement). A pin does not choose the server: ProxySQL still picks a random server of
+  the hostgroup.
   - Transaction: `transaction_persistent=1` (the `*_users` column default; set it when
     the check depends on it) keeps every statement in the hostgroup where `BEGIN` ran by
     ignoring the rules' destination hostgroup; other rule actions still apply (a
@@ -121,7 +122,8 @@ the test around one of them is fine; a new general-purpose helper goes in the sh
     one connection per hostgroup.
 - An untracked `SET` pins too (`*-set_query_lock_on_hostgroup=1`, the default): a later
   statement routed to another hostgroup fails with `connection is locked to hostgroup X
-  but trying to reach hostgroup Y`. Set only what the check needs.
+  but trying to reach hostgroup Y`. Set only what the check needs, or route the whole case
+  to one hostgroup.
 - When a check needs a known server (the primary for a direct-backend compare, per-server
   stats) or spans several client connections, make that server the only one ProxySQL can
   pick, before opening those connections. Offer the user both ways, with their pros and
