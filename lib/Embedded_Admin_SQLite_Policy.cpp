@@ -149,7 +149,7 @@ struct AdminSQLitePolicy::Guard final : OperationGuard {
     static int authorize(void* context, int action, const char* name, const char* value,
                          const char* schema, const char* source) noexcept {
         auto& g = *static_cast<Guard*>(context);
-        // STATS ordinary SQL forbids PRAGMA and ATTACH. Do not let read-only
+        // STATS ordinary SQL forbids PRAGMA, ATTACH, and DETACH. Do not let read-only
         // Admin disable the SQLite restriction for the current operation.
         if (!g.policy.is_admin_ && (action == SQLITE_PRAGMA || action == SQLITE_ATTACH || action == SQLITE_DETACH))
             return SQLITE_DENY;

@@ -441,6 +441,9 @@ bool MySQL_Protocol::generate_pkt_ERR(bool send, void **ptr, unsigned int *len, 
 #ifdef DEBUG
 	if (dump_pkt) { __dump_pkt(__func__,_ptr,size); }
 #endif
+	if (!send && !ptr) {
+		l_free(size, _ptr);
+	}
 	if (track)
 		if (*myds)
 			if ((*myds)->sess)
@@ -1661,9 +1664,11 @@ bool MySQL_Protocol::verify_user_pass(
 				ret=true;
 			}
 		} else if (auth_plugin_id == 1) { // mysql_clear_password
-			const size_t password_len = strlen(password);
-			ret = pass_len >= 0 && static_cast<size_t>(pass_len) == password_len &&
-				CRYPTO_memcmp(password, pass, password_len) == 0;
+			if (pass_len >= 0) {
+				const size_t response_len = static_cast<size_t>(pass_len);
+				ret = strnlen(password, response_len + 1) == response_len &&
+					CRYPTO_memcmp(password, pass, response_len) == 0;
+			}
 		} else if (auth_plugin_id == 2) { // caching_sha2_password
 			// Fail closed.
 			// - v3.1+ (PROXYSQL31): process_pkt_COM_CHANGE_USER never sends a

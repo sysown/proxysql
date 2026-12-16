@@ -1,6 +1,5 @@
 #include "Embedded_Plugin_Service.h"
 #include "../deps/json/json.hpp"
-#include <charconv>
 #include <atomic>
 using json = nlohmann::json;
 #define PROXYJSON
@@ -9608,6 +9607,17 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				// Reject before any of the setters below can change session state.
 				if (!set.empty() && reject_query_attributes_for_local_query(pkt)) return true;
 #endif
+				const auto charset_results = set.find("character_set_results");
+				if (charset_results != set.end() && !charset_results->second.empty()) {
+					const auto& value = charset_results->second.front();
+					// Forward before changing other variables in the same statement.
+					if (strcasecmp(value.c_str(), "NULL") != 0 &&
+						strcasecmp(value.c_str(), "binary") != 0 &&
+						!proxysql_find_charset_name(value.c_str())) {
+						unable_to_parse_set_statement(lock_hostgroup);
+						return false;
+					}
+				}
 				// Flag to be set if any variable within the 'SET' statement fails to be tracked,
 				// due to being unknown or because it's an user defined variable.
 				bool failed_to_parse_var = false;
@@ -9902,17 +9912,7 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 							}
 							if (mysql_variables.client_get_hash(this, idx) != var_value_int) {
 								const MARIADB_CHARSET_INFO *ci = NULL;
-								const bool numeric = !value1.empty() &&
-									std::all_of(value1.begin(), value1.end(), [](unsigned char c) { return isdigit(c); });
-								if (numeric) {
-									// The server also accepts a collation number for these
-									// variables, and selects that collation.
-									unsigned int collation = 0;
-									const auto parsed = std::from_chars(value1.data(), value1.data() + value1.size(), collation);
-									if (parsed.ec == std::errc{}) {
-										ci = proxysql_find_charset_nr(collation);
-									}
-								} else if (var == "character_set_results" || var == "character_set_connection" ||
+								if (var == "character_set_results" || var == "character_set_connection" ||
 										var == "character_set_client" || var == "character_set_database") {
 									ci = proxysql_find_charset_name(value1.c_str());
 								}
