@@ -526,7 +526,7 @@ void test_failures_do_not_fabricate() {
 	// A failed resolution must leave the pool alone: no idle connection is
 	// evicted for capacity and the acquisition is not counted as a successful
 	// get, although the backend is full (max_connections=1, one idle entry).
-	const uint32_t evict_hg = 9605;
+	const uint32_t evict_hg = 9630;
 	const char* evict_host = "raw-cache-miss-evict.invalid";
 	ok(add_mysql_server(evict_hg, evict_host, 33064, 1, 1) == 0,
 		"MySQL full-backend DNS-miss fixture server is created");
@@ -555,7 +555,7 @@ void test_failures_do_not_fabricate() {
 		ok(false, "MySQL full-backend DNS-miss fixture server is addressable");
 	}
 
-	const uint32_t pg_evict_hg = 9606;
+	const uint32_t pg_evict_hg = 9631;
 	ok(add_pgsql_server(pg_evict_hg, evict_host, 15434, 1, 1) == 0,
 		"PgSQL full-backend DNS-miss fixture server is created");
 	PgSQL_SrvC* pg_evict_server = find_pgsql_server(pg_evict_hg, evict_host);
