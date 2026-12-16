@@ -39,8 +39,8 @@ if [[ ${#runtime_elfs[@]} != "${#debug_files[@]}" ]]; then
 fi
 
 for elf in "${runtime_elfs[@]}"; do
-    notes=$(readelf --notes "$elf")
-    build_id=$(awk '/Build ID:/ {print $3}' <<< "$notes")
+    elf_info=$(readelf --notes --sections --wide "$elf")
+    build_id=$(awk '/Build ID:/ {print $NF}' <<< "$elf_info")
     if [[ ! "$build_id" =~ ^[0-9a-f]{2}([0-9a-f]{2})+$ ]]; then
         echo "ERROR: expected one ELF build ID in $elf" >&2
         exit 1
@@ -51,16 +51,19 @@ for elf in "${runtime_elfs[@]}"; do
         echo "ERROR: missing debug symbols for $elf (build ID $build_id)" >&2
         exit 1
     fi
-    debug_notes=$(readelf --notes "$debug_file")
-    if [[ $(awk '/Build ID:/ {print $3}' <<< "$debug_notes") != "$build_id" ]]; then
+    # Detached executables can retain a program header for the removed
+    # interpreter section. readelf emits a diagnostic for that header.
+    if ! debug_info=$(readelf --notes --sections --wide "$debug_file" 2>/dev/null); then
+        echo "ERROR: could not read detached symbols from $debug_file" >&2
+        exit 1
+    fi
+    if [[ $(awk '/Build ID:/ {print $NF}' <<< "$debug_info") != "$build_id" ]]; then
         echo "ERROR: build ID mismatch for $elf" >&2
         exit 1
     fi
 
-    sections=$(readelf --sections --wide "$elf")
-    debug_sections=$(readelf --sections --wide "$debug_file")
-    if grep -Eq '\.z?debug_[^[:space:]]+[[:space:]]' <<< "$sections" ||
-        ! grep -Eq '\.z?debug_info[[:space:]]' <<< "$debug_sections"; then
+    if grep -Eq '\.z?debug_[^[:space:]]+[[:space:]]' <<< "$elf_info" ||
+        ! grep -Eq '\.z?debug_info[[:space:]]' <<< "$debug_info"; then
         echo "ERROR: expected detached DWARF for $elf" >&2
         exit 1
     fi
