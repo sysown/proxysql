@@ -13,6 +13,7 @@ services:
       - CURVER
       - PKG_RELEASE
       - PROXYSQL_BUILD_TYPE
+      - PROXYSQL_SPLIT_DEBUG
       - WITHGCOV
       - NOJEMALLOC
       - WITHASAN
