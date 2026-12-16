@@ -196,18 +196,28 @@ jobs:
         gh api -X GET "$release" | jq -e --arg sha "$SHA" --arg tag "$BRANCH-head" \
           '.draft and .target_commitish == $sha and .tag_name == $tag' > /dev/null
 
-        assets=("$BIN_PKG")
+        sidecars=()
         if [[ -n "${SYMBOL_PKG:-}" ]]; then
-          assets=("$SYMBOL_PKG" "${BIN_PKG%.deb}.id-hash" "${assets[@]}")
+          sidecars=("$SYMBOL_PKG" "${BIN_PKG%.deb}.id-hash")
         fi
-        # A retry may have already uploaded these assets.
-        for asset in "${assets[@]}"; do
+
+        existing_ids=()
+        for asset in "$BIN_PKG" "${sidecars[@]}"; do
           name=$(basename "$asset")
           prior=$(gh api "$release/assets?per_page=100" --paginate | \
             jq -r --arg name "$name" '.[] | select(.name == $name) | .id')
           if [[ -n "$prior" ]]; then
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$prior"
+            existing_ids+=("$prior")
           fi
+        done
+
+        # Remove the old runtime package first and upload its replacement
+        # last so an interrupted retry cannot pair it with the wrong sidecars.
+        for id in "${existing_ids[@]}"; do
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
+        done
+        for asset in "${sidecars[@]}" "$BIN_PKG"; do
+          name=$(basename "$asset")
           encoded=$(jq -rn --arg name "$name" '$name | @uri')
           gh api -X POST "https://uploads.github.com/$release/assets?name=$encoded" \
             -H 'Content-Type: application/octet-stream' --input "$asset" --silent
