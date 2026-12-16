@@ -2067,6 +2067,7 @@ char* extract_tag_from_query(const char* query) {
 	constexpr size_t deallocate_all_len = sizeof("DEALLOCATE ALL") - 1;
 	constexpr size_t deallocate_prepare_all_len = sizeof("DEALLOCATE PREPARE ALL") - 1;
 	constexpr size_t discard_all_len = sizeof("DISCARD ALL") - 1;
+	constexpr size_t discard_plans_len = sizeof("DISCARD PLANS") - 1;
 
 	if (query == nullptr) {
 		return strdup("");
@@ -2080,6 +2081,9 @@ char* extract_tag_from_query(const char* query) {
 		return strdup("DEALLOCATE ALL");
 	} else if ((qtlen >= discard_all_len) && (strncasecmp(query, "DISCARD ALL", discard_all_len) == 0)) {
 		return strdup("DISCARD ALL");
+	} else if ((qtlen >= discard_plans_len) && (strncasecmp(query, "DISCARD PLANS", discard_plans_len) == 0)) {
+		// Answered locally (handle_DISCARD_command()): PostgreSQL's tag, not the first word
+		return strdup("DISCARD PLANS");
 	} else {
 		qtlen = strcspn(query, " \t\r\n");
 		std::string buf(query, qtlen);
