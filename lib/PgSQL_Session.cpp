@@ -1810,12 +1810,7 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 			break;
 		case -1:
 		case -2:
-			PgHGM->p_update_pgsql_error_counter(
-				p_pgsql_error_type::pgsql, 
-				myconn->parent->myhgc->hid, 
-				myconn->parent->address, 
-				myconn->parent->port, myconn->get_connect_error_code_str());
-
+			// The connection's failure or timeout state already counted the error.
 			if (myds->connect_retries_on_failure > 0) {
 				myds->connect_retries_on_failure--;
 
