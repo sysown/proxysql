@@ -59,9 +59,7 @@ int main(int, char**) {
 
 	// A quote in a username must not break its stats_*_users row.
 	{
-		pg_exec_ok(admin.get(), "DELETE FROM pgsql_users WHERE username='reg6858_o''brien'");
-		pg_exec_ok(admin.get(), "INSERT INTO pgsql_users (username,password,default_hostgroup) VALUES ('reg6858_o''brien','pw',0)");
-		pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+		pg_store_user(admin.get(), "reg6858_o'brien", "pw", 0);
 		const string n = pg_scalar(admin.get(), "SELECT COUNT(*) FROM stats_pgsql_users WHERE username='reg6858_o''brien'");
 		ok(n == "1", "stats_pgsql_users has the row of a username with a quote (rows: '%s')", n.c_str());
 
