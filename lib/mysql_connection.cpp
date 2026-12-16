@@ -3062,27 +3062,22 @@ bool MySQL_Connection::IsKeepMultiplexEnabledVariables(char *query_digest_text) 
 	} else {
 		return false;
 	}
-	//filter @@session., @@local. and @@
-	char *match=NULL;
-	char* last_pos=NULL;
-	const int at_session_offset = strlen("@@session.");
-	const int at_local_offset = strlen("@@local."); // Alias of session
-	const int double_at_offset = strlen("@@");
-	while (query_digest_text_filter_select && (match = strcasestr(query_digest_text_filter_select,"@@session."))) {
-		memmove(match, match + at_session_offset, strlen(match) - at_session_offset);
-		last_pos = match + strlen(match) - at_session_offset;
-		*last_pos = '\0';
+	// Compact the SELECT list in one pass so variable prefixes do not
+	// cause repeated scans and copies of the unprocessed suffix.
+	char* write = query_digest_text_filter_select;
+	for (const char* read = query_digest_text_filter_select; *read;) {
+		if (read[0] == '@' && read[1] == '@') {
+			read += 2;
+			if (strncasecmp(read, "session.", sizeof("session.") - 1) == 0) {
+				read += sizeof("session.") - 1;
+			} else if (strncasecmp(read, "local.", sizeof("local.") - 1) == 0) {
+				read += sizeof("local.") - 1;
+			}
+		} else {
+			*write++ = *read++;
+		}
 	}
-	while (query_digest_text_filter_select && (match = strcasestr(query_digest_text_filter_select, "@@local."))) {
-		memmove(match, match + at_local_offset, strlen(match) - at_local_offset);
-		last_pos = match + strlen(match) - at_local_offset;
-		*last_pos = '\0';
-	}
-	while (query_digest_text_filter_select && (match = strcasestr(query_digest_text_filter_select,"@@"))) {
-		memmove(match, match + double_at_offset, strlen(match) - double_at_offset);
-		last_pos = match + strlen(match) - double_at_offset;
-		*last_pos = '\0';
-	}
+	*write = '\0';
 
 	std::vector<char*>query_digest_text_filter_select_v;
 	char* query_digest_text_filter_select_tok = NULL;

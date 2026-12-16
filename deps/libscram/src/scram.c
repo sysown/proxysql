@@ -23,6 +23,7 @@
 #include "scram-internal.h"
 #include "scram.h"
 #include "scram_hmac_cached.h"
+#include "openssl/crypto.h"
 #include "openssl/rand.h"
 #include "common/base64.h"
 #include "common/saslprep.h"
@@ -831,7 +832,7 @@ bool verify_server_signature(ScramState *scram_state, const PgCredentials *crede
 	}
 
 	scram_fast_hmac_free(ctx);
-	return (memcmp(expected_ServerSignature, ServerSignature, SCRAM_KEY_LEN) == 0);
+	return (CRYPTO_memcmp(expected_ServerSignature, ServerSignature, SCRAM_KEY_LEN) == 0);
 
 failed:
 	scram_fast_hmac_free(ctx);
@@ -1385,7 +1386,7 @@ bool verify_client_proof(ScramState *state, const char *ClientProof)
 	}
 
 	scram_fast_hmac_free(ctx);
-	return (memcmp(client_StoredKey, state->StoredKey, SCRAM_KEY_LEN) == 0);
+	return (CRYPTO_memcmp(client_StoredKey, state->StoredKey, SCRAM_KEY_LEN) == 0);
 	
 failed:
 	scram_fast_hmac_free(ctx);
@@ -1453,7 +1454,7 @@ bool scram_verify_plain_password(const char *username, const char *password,
 	free(encoded_salt);
 	free(salt);
 	free(prep_password);
-	return (memcmp(computed_key, server_key, SCRAM_KEY_LEN) == 0);
+	return (CRYPTO_memcmp(computed_key, server_key, SCRAM_KEY_LEN) == 0);
 
 failed:
 	free(encoded_salt);

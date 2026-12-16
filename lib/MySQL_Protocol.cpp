@@ -1661,9 +1661,9 @@ bool MySQL_Protocol::verify_user_pass(
 				ret=true;
 			}
 		} else if (auth_plugin_id == 1) { // mysql_clear_password
-			if (strncmp(password,(char *)pass,strlen(password))==0) {
-				ret=true;
-			}
+			const size_t password_len = strlen(password);
+			ret = pass_len >= 0 && static_cast<size_t>(pass_len) == password_len &&
+				CRYPTO_memcmp(password, pass, password_len) == 0;
 		} else if (auth_plugin_id == 2) { // caching_sha2_password
 			// Fail closed.
 			// - v3.1+ (PROXYSQL31): process_pkt_COM_CHANGE_USER never sends a

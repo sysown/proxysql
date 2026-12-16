@@ -151,7 +151,7 @@ struct AdminSQLitePolicy::Guard final : OperationGuard {
         auto& g = *static_cast<Guard*>(context);
         // STATS ordinary SQL forbids PRAGMA and ATTACH. Do not let read-only
         // Admin disable the SQLite restriction for the current operation.
-        if (!g.policy.is_admin_ && (action == SQLITE_PRAGMA || action == SQLITE_ATTACH))
+        if (!g.policy.is_admin_ && (action == SQLITE_PRAGMA || action == SQLITE_ATTACH || action == SQLITE_DETACH))
             return SQLITE_DENY;
         if (action == SQLITE_PRAGMA && g.read_only && name && value &&
             strcasecmp(name, "query_only") == 0)

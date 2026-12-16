@@ -57,6 +57,10 @@ archive and delete both patches and their `deps/Makefile` entries. Any new
 parser change must be made in that PR first and then regenerated here, then
 re-verified with the same byte comparison.
 
+Apply `parse-bounds.patch` last. It bounds parser nesting, AST depth, token
+work, and arena memory for each statement. If the parser reaches a limit,
+it returns an error and ProxySQL uses the existing fallback.
+
 ## Upstream
 
 - Repository: **https://github.com/ProxySQL/ParserSQL**
