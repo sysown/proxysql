@@ -568,9 +568,9 @@ static void parsersql_native_digest(SQP_par_t* qp, const char* query,
     Emitter<D> emitter(parser.arena(), EmitMode::DIGEST);
     emitter.emit(parsed.ast);
     const StringRef normalized = emitter.result();
-    // AST allocation can succeed while the emitter exhausts the same arena.
+    // The emitter can enter the arena's overflow reserve and still return text.
     // Digest consumers require C strings, so embedded NUL also needs fallback.
-    if (!normalized.ptr || memchr(normalized.ptr, '\0', normalized.len)) {
+    if (parser.arena().exhausted() || !normalized.ptr || memchr(normalized.ptr, '\0', normalized.len)) {
         fallback();
         return;
     }
