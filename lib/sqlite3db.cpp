@@ -1296,12 +1296,12 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 				proxy_sqlite3_bind_parameter_name = reinterpret_cast<decltype(proxy_sqlite3_bind_parameter_name)>(dlsym(handle_sqlite3_plugin, "sqlite3_bind_parameter_name"));
 				dlerror();
 			}
+#endif
 			if (!proxy_sqlite3_set_authorizer) {
 				dlerror();
 				proxy_sqlite3_set_authorizer = reinterpret_cast<decltype(proxy_sqlite3_set_authorizer)>(dlsym(handle_sqlite3_plugin, "sqlite3_set_authorizer"));
 				dlerror();
 			}
-#endif
 		}
 		if (handle_sqlite3_plugin==NULL || dlsym_error) {
 			proxy_error("Unable to load SQLite3 plugin from %s\n", plugin_name);

@@ -830,13 +830,9 @@ bool ProxySQL_Admin::init(const bootstrap_info_t& bootstrap_info) {
 	statsdb=new SQLite3DB();
 	statsdb->open((char *)"file:mem_statsdb?mode=memory&cache=shared", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX);
 
-	/**
-	 * @brief Enable SQLite extension loading for stats database
-	 *
-	 * Allows loading SQLite extensions at runtime. This enables sqlite-vec to be
-	 * registered in the stats database for advanced analytics operations.
-	 */
-	(*proxy_sqlite3_enable_load_extension)(statsdb->get_db(),1);
+	// Stats users submit SQL on this handle. Built-in sqlite-vec is
+	// registered separately through sqlite3_auto_extension().
+	(*proxy_sqlite3_enable_load_extension)(statsdb->get_db(), 0);
 
 	// check if file exists , see #617
 	bool admindb_file_exists=Proxy_file_exists(GloVars.admindb);

@@ -1,5 +1,6 @@
 #include "Embedded_Plugin_Service.h"
 #include "../deps/json/json.hpp"
+#include <charconv>
 #include <atomic>
 using json = nlohmann::json;
 #define PROXYJSON
@@ -1385,6 +1386,13 @@ MySQL_Session::MySQL_Session() {
  * @brief Resets the MySQL session to its initial state.
  */
 void MySQL_Session::reset() {
+	// A disconnected client can leave before the probe completion handler.
+	if (passthrough_connect_in_flight) {
+		passthrough_connect_in_flight = false;
+		if (GloMyPTAuthCache) {
+			GloMyPTAuthCache->release_inflight();
+		}
+	}
 	const bool was_healthy = healthy;
 	// Registered embedded endpoints own native statements outside proxy metadata.
 	if (session_type == PROXYSQL_SESSION_DUCKDB
@@ -1459,7 +1467,6 @@ void MySQL_Session::reset() {
 	 * still ends up with it true via the natural code path.
 	 */
 	passthrough_credential = false;
-	passthrough_connect_in_flight = false;
 	passthrough_connect_failed = false;
 	passthrough_connect_fail_reason = NULL;
 	backend_closed_in_fast_forward = false;
@@ -10021,7 +10028,17 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 							}
 							if (mysql_variables.client_get_hash(this, idx) != var_value_int) {
 								const MARIADB_CHARSET_INFO *ci = NULL;
-								if (var == "character_set_results" || var == "character_set_connection" ||
+								const bool numeric = !value1.empty() &&
+									std::all_of(value1.begin(), value1.end(), [](unsigned char c) { return isdigit(c); });
+								if (numeric) {
+									// The server also accepts a collation number for these
+									// variables, and selects that collation.
+									unsigned int collation = 0;
+									const auto parsed = std::from_chars(value1.data(), value1.data() + value1.size(), collation);
+									if (parsed.ec == std::errc{}) {
+										ci = proxysql_find_charset_nr(collation);
+									}
+								} else if (var == "character_set_results" || var == "character_set_connection" ||
 										var == "character_set_client" || var == "character_set_database") {
 									ci = proxysql_find_charset_name(value1.c_str());
 								}
@@ -10039,10 +10056,10 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 												return false;
 											}
 										} else {
-											// LCOV_EXCL_START
-											proxy_error("Cannot find charset/collation [%s]\n", value1.c_str());
-											assert(0);
-											// LCOV_EXCL_STOP
+											// Not a known character set: let the backend validate the
+											// statement and answer.
+											unable_to_parse_set_statement(lock_hostgroup);
+											return false;
 										}
 									}
 								} else {

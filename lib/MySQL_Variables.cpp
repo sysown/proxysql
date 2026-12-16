@@ -829,8 +829,21 @@ bool MySQL_Variables::stage_set_variable(
 		}
 		if (idx == SQL_CHARACTER_SET_RESULTS || idx == SQL_CHARACTER_SET_CLIENT ||
 			idx == SQL_CHARACTER_SET_CONNECTION || idx == SQL_CHARACTER_SET_DATABASE || idx == SQL_COLLATION_CONNECTION) {
-			const auto* charset = idx == SQL_COLLATION_CONNECTION
-				? proxysql_find_charset_collate(input.c_str()) : proxysql_find_charset_name(input.c_str());
+			// A collation number selects that collation, as on the server.
+			const bool numeric = !input.empty() &&
+				std::all_of(input.begin(), input.end(), [](unsigned char c) { return isdigit(c); });
+			const MARIADB_CHARSET_INFO* charset = nullptr;
+			if (numeric) {
+				unsigned int collation = 0;
+				const auto parsed = std::from_chars(input.data(), input.data() + input.size(), collation);
+				if (parsed.ec == std::errc{}) {
+					charset = proxysql_find_charset_nr(collation);
+				}
+			} else if (idx == SQL_COLLATION_CONNECTION) {
+				charset = proxysql_find_charset_collate(input.c_str());
+			} else {
+				charset = proxysql_find_charset_name(input.c_str());
+			}
 			if (charset) {
 				value = std::to_string(charset->nr);
 				if (idx == SQL_CHARACTER_SET_CONNECTION) change.values.emplace_back(SQL_COLLATION_CONNECTION, value);
