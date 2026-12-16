@@ -130,6 +130,9 @@ class UploadPaginationTests(unittest.TestCase):
             'CI-package-amd64-ubuntu24-v31.yml': 'proxysql_3.1.14-ubuntu24_amd64.deb',
             'CI-package-amd64-ubuntu24-genai.yml': 'proxysql_4.0.14-ubuntu24_amd64.deb',
         }
+        missing = cls.split_package_names.keys() - {workflow.name for workflow in cls.workflows}
+        if missing:
+            raise AssertionError(f'missing split package workflows: {", ".join(sorted(missing))}')
 
     def run_upload(self, workflow, name, position=38, count=51, failure=None, extra_names=(),
                    sidecars=()):

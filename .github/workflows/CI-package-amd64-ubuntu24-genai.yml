@@ -147,6 +147,7 @@ jobs:
         # Remove the old DEB first and upload the new DEB last so an
         # interrupted replacement cannot pair it with the wrong sidecars.
         for id in "${existing_ids[@]}"; do
+          echo "Deleting existing release asset id=$id"
           gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$id"
         done
         for f in "${sidecars[@]}" "$BIN_PKG"; do
