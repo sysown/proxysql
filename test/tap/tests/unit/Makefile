@@ -205,7 +205,7 @@ ifeq ($(UNAME_S),Linux)
 MCP_CLIENT_LIBS += -ldl
 endif
 POSTGRESQL_STATIC_LIBS := $(POSTGRESQL_PATH)/interfaces/libpq/libpq.a \
-	$(POSTGRESQL_PATH)/common/libpgcommon.a \
+	$(POSTGRESQL_PATH)/common/libpgcommon_shlib.a \
 	$(POSTGRESQL_PATH)/port/libpgport.a
 
 ifeq ($(UNAME_S),Darwin)
@@ -230,7 +230,7 @@ LIBPROXYSQLAR_FULL := $(LIBPROXYSQLAR) \
 	$(MARIADB_LDIR)/libmariadbclient.a \
 	$(RE2_STATIC_LIBS) \
 	$(POSTGRESQL_PATH)/interfaces/libpq/libpq.a \
-	$(POSTGRESQL_PATH)/common/libpgcommon.a \
+	$(POSTGRESQL_PATH)/common/libpgcommon_shlib.a \
 	$(POSTGRESQL_PATH)/port/libpgport.a
 
 MYLIBS := $(OPENSSL_FORCE_LOAD_LIBS) -lpthread -lm -lz \

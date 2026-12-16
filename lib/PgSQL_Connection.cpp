@@ -1233,9 +1233,9 @@ handler_again:
 	return async_state_machine;
 }
 
-// libpq/pgcommon base64 (linked via libpgcommon.a) — used to encode the 32-byte SCRAM
+// libpq/pgcommon base64 (linked via libpgcommon_shlib.a) — used to encode the 32-byte SCRAM
 // keys into the conninfo string. Does not NUL-terminate; returns the encoded length.
-extern "C" int pg_b64_encode(const char *src, int len, char *dst, int dstlen);
+extern "C" int pg_b64_encode(const uint8_t *src, int len, char *dst, int dstlen);
 
 static void append_conninfo_param(std::ostringstream& conninfo, const char* key, char* val) {
 	if (!val) return;
@@ -1282,9 +1282,9 @@ bool pgsql_append_conninfo_credentials(std::ostringstream& conninfo, const char*
 		// PBKDF2 over.
 		char ck_b64[64] = { 0 };
 		char sk_b64[64] = { 0 };
-		int n1 = pg_b64_encode((const char*)scram_client_key, PGSQL_SCRAM_KEY_LEN,
+		int n1 = pg_b64_encode(scram_client_key, PGSQL_SCRAM_KEY_LEN,
 			ck_b64, (int)sizeof(ck_b64) - 1);
-		int n2 = pg_b64_encode((const char*)scram_server_key, PGSQL_SCRAM_KEY_LEN,
+		int n2 = pg_b64_encode(scram_server_key, PGSQL_SCRAM_KEY_LEN,
 			sk_b64, (int)sizeof(sk_b64) - 1);
 		const bool encoded = (n1 > 0 && n2 > 0);
 		if (encoded) {

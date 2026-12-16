@@ -1,16 +1,17 @@
-diff -ruN ../tmp/src/interfaces/libpq/fe-secure-openssl.c ./src/interfaces/libpq/fe-secure-openssl.c
---- ../tmp/src/interfaces/libpq/fe-secure-openssl.c	2025-08-11 21:06:43.000000000 +0000
-+++ ./src/interfaces/libpq/fe-secure-openssl.c	2026-04-03 00:00:00.000000000 +0000
-@@ -97,6 +97,8 @@
-
+diff --git src/interfaces/libpq/fe-secure-openssl.c src/interfaces/libpq/fe-secure-openssl.c
+index c7651c9..6257d75 100644
+--- src/interfaces/libpq/fe-secure-openssl.c
++++ src/interfaces/libpq/fe-secure-openssl.c
+@@ -89,6 +89,8 @@ static pthread_mutex_t ssl_config_mutex = PTHREAD_MUTEX_INITIALIZER;
  static PQsslKeyPassHook_OpenSSL_type PQsslKeyPassHook = NULL;
  static int	ssl_protocol_version_to_openssl(const char *protocol);
-+
-+static PQsslKeyLogCallback_type PQsslKeyLogCB = NULL;
 
++static PQsslKeyLogCallback_type PQsslKeyLogCB = NULL;
++
  /* ------------------------------------------------------------ */
  /*			 Procedures common to all secure sessions			*/
-@@ -972,6 +974,10 @@
+ /* ------------------------------------------------------------ */
+@@ -837,6 +839,10 @@ initialize_SSL(PGconn *conn)
  	/* Disable old protocol versions */
  	SSL_CTX_set_options(SSL_context, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
 
@@ -21,7 +22,7 @@ diff -ruN ../tmp/src/interfaces/libpq/fe-secure-openssl.c ./src/interfaces/libpq
  	/* Set the minimum and maximum protocol versions if necessary */
  	if (conn->ssl_min_protocol_version &&
  		strlen(conn->ssl_min_protocol_version) != 0)
-@@ -1758,6 +1764,24 @@
+@@ -1672,6 +1678,24 @@ PQsslStruct(PGconn *conn, const char *struct_name)
  	return NULL;
  }
 
@@ -46,12 +47,13 @@ diff -ruN ../tmp/src/interfaces/libpq/fe-secure-openssl.c ./src/interfaces/libpq
  const char *const *
  PQsslAttributeNames(PGconn *conn)
  {
-diff -ruN ../tmp/src/interfaces/libpq/libpq-fe.h ./src/interfaces/libpq/libpq-fe.h
---- ../tmp/src/interfaces/libpq/libpq-fe.h	2025-08-11 21:06:43.000000000 +0000
-+++ ./src/interfaces/libpq/libpq-fe.h	2026-04-03 00:00:00.000000000 +0000
-@@ -669,6 +669,11 @@
- extern void PQsetSSLKeyPassHook_OpenSSL(PQsslKeyPassHook_OpenSSL_type hook);
- extern int	PQdefaultSSLKeyPassHook_OpenSSL(char *buf, int size, PGconn *conn);
+diff --git src/interfaces/libpq/libpq-fe.h src/interfaces/libpq/libpq-fe.h
+index d427ec2..24d9595 100644
+--- src/interfaces/libpq/libpq-fe.h
++++ src/interfaces/libpq/libpq-fe.h
+@@ -890,6 +890,11 @@ extern const PGresult *PQgetResultFromPGconn(PGconn *conn);
+ /* ProxySQL special handler function */
+ extern int PShandleRowData(PGconn *conn, bool is_first_packet, PSresult* result);
 
 +/* Support for SSL key log callback (TLS traffic decryption) */
 +typedef void (*PQsslKeyLogCallback_type)(const void *ssl, const char *line);

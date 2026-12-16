@@ -1,21 +1,23 @@
-diff -ruN ../tmp/src/interfaces/libpq/fe-exec.c ./src/interfaces/libpq/fe-exec.c
---- ../tmp/src/interfaces/libpq/fe-exec.c	2026-02-06 13:03:06.060890335 +0000
-+++ ./src/interfaces/libpq/fe-exec.c	2026-02-06 13:05:13.935067795 +0000
-@@ -4545,3 +4545,9 @@
+diff --git src/interfaces/libpq/fe-exec.c src/interfaces/libpq/fe-exec.c
+index 1047ebf..1bf171e 100644
+--- src/interfaces/libpq/fe-exec.c
++++ src/interfaces/libpq/fe-exec.c
+@@ -4760,3 +4760,9 @@ PQgetResultFromPGconn(PGconn *conn)
         return conn->result;
  }
- 
+
 +int PShandleRowData(PGconn *conn, bool is_first_packet, PSresult* result) {
 +    if (!conn || !result)
 +		return 1;
 +    return psHandleRowData(conn, is_first_packet, result);
 +}
 +
-diff -ruN ../tmp/src/interfaces/libpq/fe-misc.c ./src/interfaces/libpq/fe-misc.c
---- ../tmp/src/interfaces/libpq/fe-misc.c	2025-08-11 21:06:43.000000000 +0000
-+++ ./src/interfaces/libpq/fe-misc.c	2026-02-06 13:05:13.936067804 +0000
-@@ -1367,3 +1367,39 @@
- 
+diff --git src/interfaces/libpq/fe-misc.c src/interfaces/libpq/fe-misc.c
+index 35811a0..6bc1264 100644
+--- src/interfaces/libpq/fe-misc.c
++++ src/interfaces/libpq/fe-misc.c
+@@ -1567,3 +1567,39 @@ libpq_append_conn_error(PGconn *conn, const char *fmt, ...)
+
  	appendPQExpBufferChar(&conn->errorMessage, '\n');
  }
 +
@@ -54,11 +56,12 @@ diff -ruN ../tmp/src/interfaces/libpq/fe-misc.c ./src/interfaces/libpq/fe-misc.c
 +	*result = (int) pg_ntoh32(tmp4);
 +	return 0;
 +}
-diff -ruN ../tmp/src/interfaces/libpq/fe-protocol3.c ./src/interfaces/libpq/fe-protocol3.c
---- ../tmp/src/interfaces/libpq/fe-protocol3.c	2025-08-11 21:06:43.000000000 +0000
-+++ ./src/interfaces/libpq/fe-protocol3.c	2026-02-06 13:05:13.936067804 +0000
-@@ -2299,3 +2299,109 @@
- 
+diff --git src/interfaces/libpq/fe-protocol3.c src/interfaces/libpq/fe-protocol3.c
+index a94f926..430b682 100644
+--- src/interfaces/libpq/fe-protocol3.c
++++ src/interfaces/libpq/fe-protocol3.c
+@@ -2521,3 +2521,109 @@ build_startup_packet(const PGconn *conn, char *packet,
+
  	return packet_len;
  }
 +
@@ -167,13 +170,20 @@ diff -ruN ../tmp/src/interfaces/libpq/fe-protocol3.c ./src/interfaces/libpq/fe-p
 +	return 1;
 +}
 +
-diff -ruN ../tmp/src/interfaces/libpq/libpq-fe.h ./src/interfaces/libpq/libpq-fe.h
---- ../tmp/src/interfaces/libpq/libpq-fe.h	2026-02-06 13:03:06.060890335 +0000
-+++ ./src/interfaces/libpq/libpq-fe.h	2026-02-06 13:05:13.936067804 +0000
-@@ -270,6 +270,18 @@
+diff --git src/interfaces/libpq/libpq-fe.h src/interfaces/libpq/libpq-fe.h
+index 0fe9f02..1efb775 100644
+--- src/interfaces/libpq/libpq-fe.h
++++ src/interfaces/libpq/libpq-fe.h
+@@ -23,3 +23,4 @@
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
+
+@@ -326,6 +327,18 @@ typedef struct pgresAttDesc
+ 	int			atttypmod;		/* type-specific modifier info */
  } PGresAttDesc;
- 
- /* ----------------
+
++/* ----------------
 + * PSresult -- 
 + * ----------------
 + */
@@ -185,46 +195,39 @@ diff -ruN ../tmp/src/interfaces/libpq/libpq-fe.h ./src/interfaces/libpq/libpq-fe
 +    //int		    fieldcount;
 +} PSresult;
 +
-+/* ----------------
+ /* ----------------
   * Exported functions of libpq
   * ----------------
-  */
-@@ -671,6 +683,9 @@
+@@ -873,6 +886,9 @@ extern int	PQdefaultSSLKeyPassHook_OpenSSL(char *buf, int size, PGconn *conn);
  /* Get PGresult directly from PGconn. WARNING: DO NOT RELEASE THIS RESULT */
  extern const PGresult *PQgetResultFromPGconn(PGconn *conn);
- 
+
 +/* ProxySQL special handler function */
 +extern int PShandleRowData(PGconn *conn, bool is_first_packet, PSresult* result);
 +
  #ifdef __cplusplus
  }
  #endif
-diff -ruN ../tmp/src/interfaces/libpq/libpq-int.h ./src/interfaces/libpq/libpq-int.h
---- ../tmp/src/interfaces/libpq/libpq-int.h	2025-08-11 21:06:43.000000000 +0000
-+++ ./src/interfaces/libpq/libpq-int.h	2026-02-06 13:05:13.936067804 +0000
-@@ -728,6 +728,11 @@
+diff --git src/interfaces/libpq/libpq-int.h src/interfaces/libpq/libpq-int.h
+index 750dfab..156bc45 100644
+--- src/interfaces/libpq/libpq-int.h
++++ src/interfaces/libpq/libpq-int.h
+@@ -786,6 +786,8 @@ extern PGresult *pqFunctionCall3(PGconn *conn, Oid fnid,
  								 int result_is_int,
  								 const PQArgBlock *args, int nargs);
- 
-+ /*
-+  * ProxySQL light weight routines
-+  */
-+extern int  psHandleRowData(PGconn *conn, bool is_first_packet, PSresult* result);								 
+
++extern int	psHandleRowData(PGconn *conn, bool is_first_packet, PSresult *result);
 +
- /* === in fe-misc.c === */
- 
-  /*
-@@ -757,6 +762,13 @@
+ /* === in fe-cancel.c === */
+
+ extern int	PQsendCancelRequest(PGconn *cancelConn);
+@@ -820,6 +822,9 @@ extern int	pqWaitTimed(int forRead, int forWrite, PGconn *conn,
  extern int	pqReadReady(PGconn *conn);
  extern int	pqWriteReady(PGconn *conn);
- 
-+ /*
-+  * ProxySQL light weight routines
-+  */
+
 +extern int	psGetInt16(int *result, PGconn *conn);
 +extern int	psGetInt32(int *result, PGconn *conn);
-+ 
 +
  /* === in fe-secure.c === */
- 
- extern int	pqsecure_initialize(PGconn *, bool, bool);
+
+ extern PostgresPollingStatusType pqsecure_open_client(PGconn *);
