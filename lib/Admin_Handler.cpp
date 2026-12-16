@@ -2725,20 +2725,9 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 		) {
 			proxy_info("Received %s command\n", query_no_space);
 			ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
-			//SPA->mysql_servers_wrlock();
-			// before save_proxysql_servers_runtime_to_database() we release
-			// sql_query_global_mutex to prevent a possible deadlock due to
-			// a race condition
-			// save_proxysql_servers_runtime_to_database() calls ProxySQL_Cluster::dump_table_proxysql_servers()
-			// that then holds a mutex
-			// The release window restores exactly the levels it released, because
-			// the mutex will be released by the calling function; see
-			// include/proxysql_admin_global_sql_lock.h.
-			{
-				proxysql_admin_global_sql_release_scope released(SPA->sql_query_global_mutex);
-				SPA->save_proxysql_servers_runtime_to_database(false);
-			}
-			//SPA->mysql_servers_wrunlock();
+			// save_proxysql_servers_runtime_to_database() releases
+			// sql_query_global_mutex only around its Cluster snapshot
+			SPA->save_proxysql_servers_runtime_to_database(false);
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "Saved ProxySQL servers from RUNTIME\n");
 			SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 			return false;
