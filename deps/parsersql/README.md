@@ -53,7 +53,7 @@ that is byte-identical to branch `fix/mysql-analytical-ast-admission` of
 head `edb64ee` adds only regenerated upstream PostgreSQL-compatibility baselines
 (`tests/pg_compat/*.jsonl`, `docs/compatibility/postgresql-18.md`) that this
 vendored build does not carry. When that PR is released, bump the
-archive and delete both patches and their `deps/Makefile` entries. Any new
+archive and remove the patches included upstream and their `deps/Makefile` entries. Any new
 parser change must be made in that PR first and then regenerated here, then
 re-verified with the same byte comparison.
 
@@ -84,7 +84,7 @@ rm parsersql && ln -s parsersql-X.Y.Z parsersql
 ```
 
 The Makefile auto-detects the version via `parsersql-*.tar.gz` and
-`ParserSQL-*/` glob patterns. Revalidate and, if needed, rebase both local patches against the new release
+`ParserSQL-*/` glob patterns. Revalidate and, if needed, rebase all remaining local patches against the new release
 and run their regression tests before rebuilding. Once upstream includes each
 change, remove its patch and its application and dependency from `deps/Makefile`
 instead of applying it again.

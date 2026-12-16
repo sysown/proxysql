@@ -1230,10 +1230,9 @@ index d830d94..f24b162 100644
          } while (take(","));
          root->add_child(result);
 diff --git a/include/sql_parser/pg_query_clauses.h b/include/sql_parser/pg_query_clauses.h
-index 90f2e23..bb945d4 100644
 --- a/include/sql_parser/pg_query_clauses.h
 +++ b/include/sql_parser/pg_query_clauses.h
-@@ -34,13 +34,18 @@ class PgQueryClauses {
+@@ -34,13 +34,18 @@
          }
      }
      static bool has_order(const AstNode* query) {
@@ -1259,7 +1258,7 @@ index 90f2e23..bb945d4 100644
      }
  public:
      PgQueryClauses(Tokenizer<D>& tok, Arena& arena, ExpressionParser<D>& expr)
-@@ -55,6 +60,7 @@ public:
+@@ -55,6 +60,7 @@
              !ExpressionParser<D>::starts_query(lookahead.peek().type) &&
              lookahead.peek().type != TokenType::TK_LPAREN) {
              tok_.skip();
@@ -1267,7 +1266,7 @@ index 90f2e23..bb945d4 100644
              while (true) {
                  auto key = tok_.peek();
                  if (!pg_column_name(key) && !pg_type_function_name(key) &&
-@@ -84,7 +90,7 @@ public:
+@@ -84,7 +90,7 @@
                      if (!arg) return expr_.syntax_error();
                      option->add_child(arg);
                  }
@@ -1276,7 +1275,7 @@ index 90f2e23..bb945d4 100644
                  if (tok_.peek().type != TokenType::TK_COMMA) break;
                  tok_.skip();
              }
-@@ -121,12 +127,13 @@ public:
+@@ -121,12 +127,13 @@
          auto token = tok_.next_token();
          if (!pg_column_name(token)) return expr_.syntax_error();
          unsigned parts = 0;
@@ -1291,7 +1290,7 @@ index 90f2e23..bb945d4 100644
              if (tok_.peek().type != TokenType::TK_DOT) break;
              tok_.skip(); token = tok_.next_token();
              if (!pg_column_label(token)) return expr_.syntax_error();
-@@ -144,6 +151,7 @@ public:
+@@ -144,6 +151,7 @@
          return true;
      }
      bool locking(AstNode* query) {
@@ -1299,7 +1298,7 @@ index 90f2e23..bb945d4 100644
          while (word("FOR")) {
              tok_.skip();
              StringRef strength;
-@@ -161,6 +169,7 @@ public:
+@@ -161,6 +169,7 @@
              if (!lock) { expr_.syntax_error(); return false; }
              if (word("OF")) {
                  tok_.skip();
@@ -1307,7 +1306,7 @@ index 90f2e23..bb945d4 100644
                  while (true) {
                      auto token = tok_.next_token();
                      if (!pg_column_name(token)) { expr_.syntax_error(); return false; }
-@@ -170,6 +179,7 @@ public:
+@@ -170,6 +179,7 @@
                      if (!rel || !part) { expr_.syntax_error(); return false; }
                      rel->add_child(part);
                      unsigned parts = 1;
@@ -1315,7 +1314,7 @@ index 90f2e23..bb945d4 100644
                      while (tok_.peek().type == TokenType::TK_DOT) {
                          if (++parts > 3) { expr_.syntax_error(); return false; }
                          tok_.skip(); token = tok_.next_token();
-@@ -177,9 +187,9 @@ public:
+@@ -177,9 +187,9 @@
                          part = make_node_from_token(arena_, NodeType::NODE_IDENTIFIER, token,
                  token.type == TokenType::TK_IDENTIFIER && token.source.ptr != token.text.ptr ? FLAG_IDENT_DELIMITED : 0);
                          if (!part) { expr_.syntax_error(); return false; }
@@ -1327,7 +1326,7 @@ index 90f2e23..bb945d4 100644
                      if (tok_.peek().type != TokenType::TK_COMMA) break;
                      tok_.skip();
                  }
-@@ -189,7 +199,7 @@ public:
+@@ -189,12 +199,14 @@
                  tok_.skip(); if (!word("LOCKED")) { expr_.syntax_error(); return false; }
                  tok_.skip(); lock->flags = 2;
              }
@@ -1336,7 +1335,14 @@ index 90f2e23..bb945d4 100644
          }
          return true;
      }
-@@ -219,10 +229,11 @@ public:
+ 
+     AstNode* grouping(bool nested = true) {
++        ParseDepthGuard<D> depth(tok_);
++        if (!depth) return expr_.syntax_error();
+         Token token = tok_.peek();
+         auto lookahead = tok_;
+         lookahead.skip();
+@@ -219,10 +231,11 @@
              sets ? StringRef{"GROUPING SETS", 13} : token.text);
          if (!node) return expr_.syntax_error();
          if (tok_.peek().type == TokenType::TK_RPAREN) return expr_.syntax_error();
