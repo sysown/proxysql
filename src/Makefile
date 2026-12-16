@@ -60,6 +60,11 @@ ifeq ($(UNAME_S),Darwin)
 	IDIRS += -I/usr/local/include -I/opt/homebrew/include
 	LDIRS += -L/usr/local/lib -L/opt/homebrew/lib
 endif
+ifeq ($(UNAME_S),FreeBSD)
+	# System packages (e.g. libuuid, gnutls) install under LOCALBASE.
+	IDIRS += -I/usr/local/include
+	LDIRS += -L/usr/local/lib
+endif
 
 
 ### handle clang issue https://bugs.llvm.org/show_bug.cgi?id=16404

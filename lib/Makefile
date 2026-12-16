@@ -37,6 +37,10 @@ ifeq ($(UNAME_S),Darwin)
 	IDIRS += -I/usr/local/include -I/opt/homebrew/include
 	LDIRS += -L/usr/local/lib -L/opt/homebrew/lib
 endif
+ifeq ($(UNAME_S),FreeBSD)
+	# System packages (e.g. libuuid's uuid/uuid.h) install under LOCALBASE.
+	IDIRS += -I/usr/local/include
+endif
 
 LDIRS :=	-L$(JEMALLOC_LDIR) \
 			-L$(RE2_LDIR) \
