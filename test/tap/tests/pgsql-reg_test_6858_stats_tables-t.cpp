@@ -2,7 +2,8 @@
  * @file pgsql-reg_test_6858_stats_tables-t.cpp
  * @brief Stats tables that showed less than happened (issue #6858), PgSQL and MySQL.
  *
- * - `Frontend_set_client_encoding` counts the client's SET client_encoding / SET NAMES.
+ * - `Frontend_set_client_encoding` counts the client's SET client_encoding / SET NAMES, the
+ *   TO DEFAULT forms included (simple and extended query), which are answered as a RESET.
  * - A username with a quote has its row in stats_pgsql_users / stats_mysql_users.
  * - stats_pgsql_errors records the errors that end a backend connect: ProxySQL's connect
  *   timeout (08001) and the backend's own login error (28P01).
@@ -21,7 +22,7 @@ using std::string;
 CommandLine cl;
 
 int main(int, char**) {
-	plan(6);
+	plan(7);
 	if (cl.getEnv()) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
@@ -43,6 +44,17 @@ int main(int, char**) {
 		const long long after = pg_stat_global(admin.get(), "Frontend_set_client_encoding");
 		ok(sets_ok && after - before == 2, "Frontend_set_client_encoding +2 after SET client_encoding and SET NAMES (got %lld -> %lld)",
 			before, after);
+
+		// The DEFAULT forms take the RESET path; they are SETs all the same. The third goes as an extended query.
+		const long long before_default = pg_stat_global(admin.get(), "Frontend_set_client_encoding");
+		bool defaults_ok = pg_exec_ok(c.get(), "SET client_encoding TO DEFAULT") && pg_exec_ok(c.get(), "SET NAMES DEFAULT");
+		PGresult* r = PQexecParams(c.get(), "SET client_encoding TO DEFAULT", 0, nullptr, nullptr, nullptr, nullptr, 0);
+		defaults_ok = defaults_ok && PQresultStatus(r) == PGRES_COMMAND_OK;
+		PQclear(r);
+		const long long after_default = pg_stat_global(admin.get(), "Frontend_set_client_encoding");
+		ok(defaults_ok && after_default - before_default == 3,
+			"Frontend_set_client_encoding +3 after SET client_encoding TO DEFAULT, SET NAMES DEFAULT and an extended "
+			"SET client_encoding TO DEFAULT (got %lld -> %lld)", before_default, after_default);
 	}
 
 	// A quote in a username must not break its stats_*_users row.
