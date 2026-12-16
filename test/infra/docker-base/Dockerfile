@@ -9,7 +9,7 @@ ARG ORCHESTRATOR_CLIENT_VERSION=4.32.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update -qq && \
+RUN apt-get -o Acquire::http::No-Cache=true -o APT::Update::Error-Mode=any update -qq && \
     apt-get install -y -qq --no-install-recommends \
     mysql-client \
     # mysql-server-core pulls in mysqlbinlog, which test_com_binlog_dump_enables_fast_forward-t
