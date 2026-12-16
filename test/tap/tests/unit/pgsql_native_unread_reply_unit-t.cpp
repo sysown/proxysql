@@ -28,6 +28,7 @@
 #include "proxysql.h"
 #include "PgSQL_Connection.h"
 #include "PgSQL_Protocol.h"
+#include "pgsql_native_drain_fixture.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -131,7 +132,10 @@ static void test_error_response_drains_to_ready_for_query() {
 	feed(c, backend_msg('E', std::string(e, sizeof(e))) + backend_msg('Z', "I"));
 	// Only what is already framed is drained, so the (dummy) socket is never read.
 	c->native_fetch_paused = true;
-	c->native_fetch_result_cont(0, nullptr);
+	{
+		PgSQL_Native_Drain_Scope scope(c);
+		c->native_fetch_result_cont(0, nullptr);
+	}
 	ok(c->is_error_present() && c->native_result_aborted == false && c->native_result_complete &&
 	   c->native_framer.empty(),
 	   "an ErrorResponse in the native drain is recorded, and the drain reaches its ReadyForQuery "
