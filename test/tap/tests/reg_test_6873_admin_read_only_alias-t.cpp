@@ -20,8 +20,10 @@
  * The Monitor connects to Admin on 127.0.0.1 with the configured
  * 'mysql-monitor_*' credential, which Admin accepts from local connections.
  *
- * The test restores Admin read-write and removes its servers and hostgroups
- * before exiting.
+ * The test uses hostgroups 6873 and 6874, which no other test uses. Before
+ * exiting it removes its servers and hostgroups and puts Admin back in the
+ * read-only state it found: read-only, or read-write (on v4.0 builds, under
+ * the control of the cluster leader election, the default).
  */
 
 #include <chrono>
@@ -140,7 +142,7 @@ int main() {
 		return EXIT_FAILURE;
 	}
 
-	plan(13);
+	plan(16);
 
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
@@ -148,12 +150,20 @@ int main() {
 		return EXIT_FAILURE;
 	}
 
+	const answer_t initial = run_query(admin, "SELECT @@global.read_only");
+	const bool initial_ro = initial.ok && initial.value == "1";
+
 	// --- Column name and value ------------------------------------------------
 	MYSQL_QUERY_T(admin, "PROXYSQL READWRITE");
 	check_answer(admin, "SELECT @@global.read_only", "@@global.read_only", "0");
 	check_answer(admin, "SELECT @@global.read_only read_only", "read_only", "0");
 	check_answer(admin, "SELECT @@global.read_only AS ro", "ro", "0");
 	check_answer(admin, "SELECT @@global.read_only `ro_quoted`", "ro_quoted", "0");
+	check_answer(admin, "SELECT @@global.read_only AS `read only`", "read only", "0");
+	// No alias after AS, and a quoted alias with an escaped quote: the column
+	// keeps its default name.
+	check_answer(admin, "SELECT @@global.read_only AS", "@@global.read_only", "0");
+	check_answer(admin, "SELECT @@global.read_only `a``b`", "@@global.read_only", "0");
 
 	MYSQL_QUERY_T(admin, "PROXYSQL READONLY");
 	check_answer(admin, "SELECT @@global.read_only", "@@global.read_only", "1");
@@ -191,14 +201,24 @@ int main() {
 	ok(back, "Admin read-write again: the Monitor moves the Admin endpoint back to the writer hostgroup %d", WRITER_HG);
 
 	// --- Restore --------------------------------------------------------------
-	int rc = mysql_query(admin, ("DELETE FROM mysql_servers WHERE hostgroup_id IN (" + hgs + ")").c_str());
-	if (rc == 0) {
-		rc = mysql_query(admin, ("DELETE FROM mysql_replication_hostgroups WHERE writer_hostgroup=" + std::to_string(WRITER_HG)).c_str());
+	// Every step runs, whatever the previous one returned.
+	bool restored = true;
+	const auto restore = [&](const string& q) {
+		if (mysql_query(admin, q.c_str())) {
+			diag("Restore query '%s' failed: %s", q.c_str(), mysql_error(admin));
+			restored = false;
+		}
+	};
+	restore("DELETE FROM mysql_servers WHERE hostgroup_id IN (" + hgs + ")");
+	restore("DELETE FROM mysql_replication_hostgroups WHERE writer_hostgroup=" + std::to_string(WRITER_HG));
+	restore("LOAD MYSQL SERVERS TO RUNTIME");
+	if (initial_ro) {
+		restore("PROXYSQL READONLY");
+	} else if (mysql_query(admin, "PROXYSQL READONLY AUTO")) {
+		// Not a v4.0 build: read-write is the plain read-write mode.
+		restore("PROXYSQL READWRITE");
 	}
-	if (rc == 0) {
-		rc = mysql_query(admin, "LOAD MYSQL SERVERS TO RUNTIME");
-	}
-	ok(rc == 0, "Servers and replication hostgroups removed");
+	ok(restored, "Servers and replication hostgroups removed, Admin read-only state restored   read_only:%d", initial_ro);
 
 	mysql_close(admin);
 	return exit_status();

@@ -125,6 +125,11 @@ extern "C" void __gcov_reset();
 // 'read_only' and treats a missing one as read_only=1.
 
 // Parses 'rest', the text after 'SELECT @@global.read_only', as '[AS] alias'.
+// The alias is an unquoted identifier (letters, digits, '_', '$') or a quoted
+// one ('`', '\'' or '"'), whose content is taken as is; a quoted alias that
+// contains its own quote character (an escape) is not decoded and is refused.
+// An alias longer than 64 bytes, MySQL's identifier length, is refused too: it
+// keeps the column definition length within one byte of the template.
 // Returns false when there is no alias, or when 'rest' is anything else; the
 // caller then sends the pre-built answer unchanged.
 static bool read_only_query_alias(const char* rest, std::string& alias) {
@@ -137,21 +142,38 @@ static bool read_only_query_alias(const char* rest, std::string& alias) {
 	}
 	size_t i = 0;
 	while (i < s.size() && isspace((unsigned char)s[i])) i++;
-	if (s.size() - i > 3 && strncasecmp(s.c_str() + i, "AS", 2) == 0 && isspace((unsigned char)s[i + 2])) {
+	if (s.size() - i >= 2 && strncasecmp(s.c_str() + i, "AS", 2) == 0
+		&& (s.size() - i == 2 || isspace((unsigned char)s[i + 2]))) {
 		i += 2;
 		while (i < s.size() && isspace((unsigned char)s[i])) i++;
 	}
 	std::string a = s.substr(i);
-	if (a.size() >= 2 && (a[0] == '`' || a[0] == '\'' || a[0] == '"') && a.back() == a[0]) {
-		a = a.substr(1, a.size() - 2);
-	}
-	if (a.empty() || a.size() > 64) {
+	if (a.empty()) {
 		return false;
 	}
-	for (const char c : a) {
-		if (!isalnum((unsigned char)c) && c != '_' && c != '$') {
+	const char q = a[0];
+	if (q == '`' || q == '\'' || q == '"') {
+		if (a.size() < 3 || a.back() != q) {
 			return false;
 		}
+		a = a.substr(1, a.size() - 2);
+		if (a.find(q) != std::string::npos) {
+			return false;
+		}
+		for (const char c : a) {
+			if (iscntrl((unsigned char)c)) {
+				return false;
+			}
+		}
+	} else {
+		for (const char c : a) {
+			if (!isalnum((unsigned char)c) && c != '_' && c != '$') {
+				return false;
+			}
+		}
+	}
+	if (a.size() > 64) {
+		return false;
 	}
 	alias = a;
 	return true;
