@@ -39,7 +39,8 @@ ifeq ($(UNAME_S),Darwin)
 endif
 ifeq ($(UNAME_S),FreeBSD)
 	# System packages (e.g. libuuid's uuid/uuid.h) install under LOCALBASE.
-	IDIRS += -I/usr/local/include
+	LOCALBASE ?= /usr/local
+	IDIRS += -I$(LOCALBASE)/include
 endif
 
 LDIRS :=	-L$(JEMALLOC_LDIR) \
