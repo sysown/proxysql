@@ -79,20 +79,21 @@ int main(int, char**) {
         BAIL_OUT("cannot select the libpq backend protocol");
     }
 
+    // Not BAIL_OUT once the pool is in play: it skips pool_cleanup's drain and leaves this test's libpq
+    // connections (session A's poisoned one included) pooled for the next test. Fail the checks left
+    // (plan 9) and return, so the destructors run: helper's close releases its lock before the drain.
+    const auto fail_rest = [](const char* why, int left) {
+        for (int i = 1; i <= left; i++) ok(false, "%s: check %d of the %d left not run", why, i, left);
+        return exit_status();
+    };
+
     // Start from an empty pool so the poisoned connection is the only one in
     // it: anything left over would serve the pickup instead.
     const bool flushed = pg_pool_drain(admin.get(), BACKEND_HG) == 0;
     ok(flushed, "hostgroup %d starts with no pooled connection (ConnFree=%lld)",
        BACKEND_HG, pg_pool_sum(admin.get(), BACKEND_HG, "ConnFree"));
     if (!flushed)
-        BAIL_OUT("cannot flush the backend pool");
-
-    // Not BAIL_OUT, which skips pool_cleanup's drain and leaves session A's connection pooled: fail the 7
-    // checks left (plan 9, 2 done) and return.
-    const auto fail_rest = [](const char* why) {
-        for (int i = 1; i <= 7; i++) ok(false, "%s: check %d of the 7 left not run", why, i);
-        return exit_status();
-    };
+        return fail_rest("cannot flush the backend pool", 7);
 
     // ---- session A: poison exactly one pooled connection -------------------
     // Its backend's PID, to see that session B gets this connection and not a new one. pg_catalog.: ProxySQL
@@ -101,19 +102,19 @@ int main(int, char**) {
     {
         auto a = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
         if (!a || PQstatus(a.get()) != CONNECTION_OK)
-            BAIL_OUT("session A: client connection failed");
+            return fail_rest("session A: client connection failed", 7);
         const bool poisoned =
             pg_exec_ok(a.get(), "SET bytea_output = 'escape'")
             && pg_exec_ok(a.get(), "DO $$ BEGIN EXECUTE format('CREATE TEMP TABLE stale_deadline_t_pad_%s AS SELECT 1', 1); END $$");
         if (!poisoned)
-            return fail_rest("session A: could not poison the connection");
+            return fail_rest("session A: could not poison the connection", 7);
         // Read before the 100 ms timeout is armed: a slow CI host could otherwise cancel this query.
         a_pid = pg_scalar(a.get(), "SELECT pg_catalog.pg_backend_pid()");
         if (a_pid.empty())
-            return fail_rest("session A: could not read its backend PID");
+            return fail_rest("session A: could not read its backend PID", 7);
         if (!pg_exec_ok(a.get(), "SELECT set_config('statement_timeout', '"
                 + std::to_string(RESET_STATEMENT_TIMEOUT_MS) + "', false)"))
-            return fail_rest("session A: could not set its statement_timeout");
+            return fail_rest("session A: could not set its statement_timeout", 7);
         // The disconnect returns the connection to the pool still carrying the
         // variable, the temp table and the timeout.
     }
@@ -123,7 +124,7 @@ int main(int, char**) {
     ok(poisoned_pooled == 1,
        "session A left exactly one poisoned connection in the pool (ConnFree=%lld)", poisoned_pooled);
     if (poisoned_pooled != 1)
-        BAIL_OUT("the poisoned connection was not pooled; the scenario cannot proceed");
+        return fail_rest("the poisoned connection was not pooled; the scenario cannot proceed", 6);
 
     // ---- helper: the catalog lock a DISCARD ALL reset would block on --------
     // Needs a role allowed to LOCK a system catalog; the harness's direct
@@ -144,11 +145,8 @@ int main(int, char**) {
            && lock_state.find("granted=t") != std::string::npos,
        "helper holds a share lock on pg_depend in the proxied database (got '%s')",
        lock_state.c_str());
-    if (!helper_locked) {
-        // BAIL_OUT exits without running destructors; the socket close rolls
-        // the helper's transaction back and releases the lock.
-        BAIL_OUT("cannot take the pg_depend share lock");
-    }
+    if (!helper_locked)
+        return fail_rest("cannot take the pg_depend share lock", 5);
 
     // ---- session B, query 1 (issue #6749): the pickup, with no connection reset
     // Session B does not have session A's bytea_output. That used to make the
@@ -168,7 +166,7 @@ int main(int, char**) {
     // still check the deadline armed while query 1 waited for its backend.
     auto b = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10).no_notices());
     if (!b || PQstatus(b.get()) != CONNECTION_OK)
-        BAIL_OUT("session B: client connection failed");
+        return fail_rest("session B: client connection failed", 5);
     // The pickup query reads what the pickup left itself: any other query before query 2 would clear a
     // deadline left armed, and query 2 would then test nothing.
     std::string b1_sqlstate, b1_msg, b1_bytea, b1_pid;
