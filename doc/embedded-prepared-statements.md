@@ -1,6 +1,6 @@
 # Embedded prepared execution
 
-The core C++17 framework serves native embedded-engine MySQL and PostgreSQL listeners. Trusted plugins can register through the [V1 public execution contract](embedded-execution-plugin-contract.md), exposed by PluginServices ABI 17. The complete #6298 acceptance scope remains unfinished. One adapter instance is bound to one engine connection and must outlive its session. The session is neither copyable nor thread-safe. Destroy it before the adapter or connection. It owns statement IDs and finalizes each acquired handle on close or destruction, including a handle supplied with a failed prepare or metadata description. Failed prepare does not consume statement capacity. IDs are never reused during a session. Metadata and values are owned copies; bind must not retain references. Rows returned by fetch are owned by the caller.
+The core C++17 framework provides shared prepared execution for the native MySQL and PostgreSQL listeners of embedded-engine plugins; no such plugin ships in the v3.0 tier. Trusted plugins (v4.0 tier) can register through the [V1 public execution contract](embedded-execution-plugin-contract.md), exposed by PluginServices ABI 17. The complete #6298 acceptance scope remains unfinished. One adapter instance is bound to one engine connection and must outlive its session. The session is neither copyable nor thread-safe. Destroy it before the adapter or connection. It owns statement IDs and finalizes each acquired handle on close or destruction, including a handle supplied with a failed prepare or metadata description. Failed prepare does not consume statement capacity. IDs are never reused during a session. Metadata and values are owned copies; bind must not retain references. Rows returned by fetch are owned by the caller.
 
 The endpoint policy is mandatory and must use the actual endpoint's authorization rules. It is called before native prepare and before every execute and fetch. The caller must arrange any required lock or guard across native operations and the complete lifetime of a live result; these callbacks do not supply one. The adapter and policy must enforce single-statement admission and reject unsupported SQL. Embedded NUL is rejected by the registry. Describing metadata must never execute SQL. Unknown and dynamic metadata are explicit; no wire type mapping is implied.
 
@@ -142,5 +142,7 @@ It reserves loopback ports, creates a private data directory, starts its own
 ProxySQL child and configures test-only users. It cleans up the child and
 directory on normal return and TAP bailout. `TAP_PROXYSQL_BINARY` overrides the
 compiled binary path; no listener credentials are required in the default
-owned-fixture mode. Set `TAP_EMBEDDED_PREPARED_EXTERNAL=1` with the endpoint's
-TAP variables to test existing dedicated endpoints instead.
+owned-fixture mode. For the MySQL and PostgreSQL clients, set
+`TAP_EMBEDDED_PREPARED_EXTERNAL=1` with the endpoint's TAP variables to test
+existing dedicated endpoints instead. The cluster client needs two ProxySQL
+processes it owns, so it bails out in external mode.

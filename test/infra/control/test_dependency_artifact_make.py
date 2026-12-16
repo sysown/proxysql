@@ -331,6 +331,7 @@ class PreparationTests(unittest.TestCase):
                                 universal_newlines=True, timeout=15)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertNotIn('protobuf', result.stdout.split())
+        self.assertNotIn('sqlite-vec', result.stdout.split())
 
     def test_missing_header_and_changed_flags_rebuild_source(self):
         self.prepare('source')
