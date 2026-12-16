@@ -30,7 +30,7 @@ The focused version test verifies three separate contracts for this pin:
 
 1. the OpenSSL header string is exactly `3.5.10`;
 2. the runtime version string has the prefix `OpenSSL 3.5.10`; and
-3. the runtime numeric version encodes major/minor/patch `3/5/9`.
+3. the runtime numeric version encodes major/minor/patch `3/5/10`.
 
 ## Verify a checkout
 

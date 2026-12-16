@@ -25,8 +25,8 @@ int main() {
 	ok((runtime_version_num >> 28) == 3, "embedded runtime major version is 3");
 	ok(((runtime_version_num & 0x0FF00000L) >> 20) == 5,
 		"embedded runtime minor version is 5");
-	ok(((runtime_version_num & 0x00000FF0L) >> 4) == 9,
-		"embedded runtime patch version is 9");
+	ok(((runtime_version_num & 0x00000FF0L) >> 4) == 10,
+		"embedded runtime patch version is 10");
 
 	return exit_status();
 }
