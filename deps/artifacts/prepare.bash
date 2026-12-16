@@ -38,12 +38,6 @@ case "$dependency" in
         archive_suffix=tar.gz
         tree="$repo_root/deps/libssl/openssl-$version"
         ;;
-    duckdb)
-        version=$(sed -n 's/^DUCKDB_VERSION *:= *//p' "$repo_root/deps/duckdb/build.mk")
-        directory=duckdb
-        archive_suffix=tar.xz
-        tree="$repo_root/deps/duckdb/duckdb"
-        ;;
     *) echo 'ERROR: unknown dependency' >&2; exit 1;;
 esac
 archive="$repo_root/deps/$directory/$dependency-$version.$archive_suffix"
@@ -51,7 +45,7 @@ archive="$repo_root/deps/$directory/$dependency-$version.$archive_suffix"
 bash "$repo_root/deps/$directory/verify-source.bash" "$archive"
 signature=$({
     printf '%s\n' "${CC:-cc}" "${CXX:-g++}" "${CFLAGS:-}" "${CPPFLAGS:-}" "${CXXFLAGS:-}" "${LDFLAGS:-}" \
-        "${OPENSSL_CONFIGURE_FLAGS:-}" "${DUCKDB_CMAKE_FLAGS:-}" "${WITHTSAN:-0}" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}"
+        "${OPENSSL_CONFIGURE_FLAGS:-}" "${WITHTSAN:-0}" "${SDKROOT:-}" "${MACOSX_DEPLOYMENT_TARGET:-}"
     cat "$repo_root/deps/artifacts/prepare.bash" "$repo_root/deps/$directory/build.mk" \
         "$repo_root/deps/$directory/verify-source.bash" "$archive.sha256"
     read -r -a compiler_command <<< "${CC:-cc}"
@@ -64,22 +58,9 @@ signature=$({
 # Paths are relative to the tree so source reuse also survives checkout moves.
 source_outputs() (
     cd "$tree"
-    if [[ "$dependency" == openssl ]]; then
-        printf '%s\n' libssl.a libcrypto.a apps/openssl.cnf
-        find include/openssl -type f -print
-        find providers -type f \( -name '*.so' -o -name '*.dylib' \) -print
-    else
-        printf '%s\n' build/release/DuckDBExports.cmake \
-            build/release/src/duckdb_static_extension_loader.c \
-            extension/loader/static_extension_autoregister.cpp
-        find src/include -type f -print
-        sh "$repo_root/deps/duckdb/list-static-archives.sh" build/release
-        for directory in third_party extension; do
-            if [[ -d "$directory" ]]; then
-                find "$directory" -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) -print
-            fi
-        done
-    fi
+    printf '%s\n' libssl.a libcrypto.a apps/openssl.cnf
+    find include/openssl -type f -print
+    find providers -type f \( -name '*.so' -o -name '*.dylib' \) -print
     for name in *; do
         case "$name" in
             [Ll][Ii][Cc][Ee][Nn][Ss][Ee]*|[Nn][Oo][Tt][Ii][Cc][Ee]*|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]*)
@@ -99,14 +80,9 @@ valid=0
 if [[ -f "$tree/.proxysql-source-signature" && -f "$tree/.proxysql-origin" &&
       "$(cat "$tree/.proxysql-origin")" == source &&
       "$(cat "$tree/.proxysql-source-signature")" == "$signature" ]] && outputs_present; then
-    if [[ "$dependency" == openssl ]]; then
-        if [[ -s "$tree/libssl.a" && -s "$tree/libcrypto.a" && -s "$tree/include/openssl/configuration.h" &&
-              -s "$tree/include/openssl/ssl.h" && -s "$tree/include/openssl/opensslv.h" &&
-              -f "$tree/.proxysql-build-complete" ]]; then valid=1; fi
-    elif [[ -s "$tree/src/include/duckdb.h" && -s "$tree/src/include/duckdb_static_extension.h" &&
-            -s "$tree/build/release/src/duckdb_static_extension_loader.c" &&
-            -s "$tree/extension/loader/static_extension_autoregister.cpp" ]] &&
-        sh "$repo_root/deps/duckdb/list-static-archives.sh" "$tree/build/release" >/dev/null; then valid=1; fi
+    if [[ -s "$tree/libssl.a" && -s "$tree/libcrypto.a" && -s "$tree/include/openssl/configuration.h" &&
+          -s "$tree/include/openssl/ssl.h" && -s "$tree/include/openssl/opensslv.h" &&
+          -f "$tree/.proxysql-build-complete" ]]; then valid=1; fi
 fi
 if [[ "$valid" == 0 ]]; then
     rm -rf "$tree"

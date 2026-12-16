@@ -4,7 +4,6 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
-import shlex
 import sys
 import tempfile
 import unittest
@@ -21,18 +20,14 @@ class IdentityTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.env = {'CC': 'cc', 'CXX': 'c++'}
-        for dep, directory, version in [('duckdb', 'duckdb', '2.0.0'),
-                                         ('openssl', 'libssl', '3.5.9')]:
-            d = self.root / 'deps' / directory
-            d.mkdir(parents=True)
-            source = d / (dep + '-' + version + ('.tar.xz' if dep == 'duckdb' else '.tar.gz'))
-            source.write_bytes(b'vendored source')
-            Path(str(source) + '.sha256').write_text(
-                hashlib.sha256(source.read_bytes()).hexdigest() + '  ' + source.name + '\n')
-            (d / 'build.mk').write_text(
-                'DUCKDB_VERSION := 2.0.0\nDUCKDB_CMAKE_FLAGS := -DCMAKE_BUILD_TYPE=Release\n'
-                if dep == 'duckdb' else 'OPENSSL_CONFIGURE_FLAGS := no-shared no-tests -fPIC\n')
-            (d / 'verify-source.bash').write_text('# verifier\n')
+        d = self.root / 'deps/libssl'
+        d.mkdir(parents=True)
+        source = d / 'openssl-3.5.9.tar.gz'
+        source.write_bytes(b'vendored source')
+        Path(str(source) + '.sha256').write_text(
+            hashlib.sha256(source.read_bytes()).hexdigest() + '  ' + source.name + '\n')
+        (d / 'build.mk').write_text('OPENSSL_CONFIGURE_FLAGS := no-shared no-tests -fPIC\n')
+        (d / 'verify-source.bash').write_text('# verifier\n')
         (self.root / 'common_mk').mkdir()
         (self.root / 'common_mk/openssl_flags.mk').write_text('OPENSSL_VERSION := 3.5.9\n')
         self.facts = {'os': 'Linux', 'arch': 'x86_64', 'distro': ['ubuntu', '24.04'],
@@ -43,12 +38,12 @@ class IdentityTests(unittest.TestCase):
         self.probe.start()
         self.addCleanup(self.probe.stop)
 
-    def identity(self, dep='duckdb'):
+    def identity(self, dep='openssl'):
         return self.api.build_identity(dep, self.root, self.env)
 
     def entry(self):
         identity = self.identity()
-        return {'dependency': 'duckdb', 'identity': identity,
+        return {'dependency': 'openssl', 'identity': identity,
                 'fingerprint': self.api.fingerprint(identity),
                 'url': 'https://github.com/sysown/proxysql/releases/download/deps-v1/a.tar.gz',
                 'sha256': 'a' * 64, 'size': 123, 'provenance': {'commit': 'b' * 40}}
@@ -72,7 +67,7 @@ class IdentityTests(unittest.TestCase):
 
     def test_source_recipe_toolchain_and_flags_invalidate(self):
         first = self.api.fingerprint(self.identity())
-        for key in ('CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LDFLAGS', 'DUCKDB_CMAKE_FLAGS'):
+        for key in ('CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LDFLAGS', 'OPENSSL_CONFIGURE_FLAGS'):
             with self.subTest(key=key):
                 self.env[key] = '-fPIC'
                 self.assertNotEqual(first, self.api.fingerprint(self.identity()))
@@ -81,7 +76,7 @@ class IdentityTests(unittest.TestCase):
             with self.subTest(key=key), patch.object(self.api, 'toolchain_identity',
                     return_value={**self.facts, key: 'different'}):
                 self.assertNotEqual(first, self.api.fingerprint(self.identity()))
-        recipe = self.root / 'deps/duckdb/build.mk'
+        recipe = self.root / 'deps/libssl/build.mk'
         recipe.write_text(recipe.read_text() + '# changed recipe\n')
         self.assertNotEqual(first, self.api.fingerprint(self.identity()))
 
@@ -93,26 +88,18 @@ class IdentityTests(unittest.TestCase):
         self.assertNotEqual(self.api.fingerprint(normal), self.api.fingerprint(tsan))
         for key in ('CFLAGS', 'CXXFLAGS', 'LDFLAGS'):
             self.assertIn('-fsanitize=thread', tsan['flags'][key])
-        self.assertIn('-DENABLE_THREAD_SANITIZER=ON', tsan['settings'])
-        self.assertIn('-DENABLE_JEMALLOC=OFF', tsan['settings'])
-
-    def test_tsan_duckdb_identity_preserves_the_effective_final_overrides(self):
-        self.env['WITHTSAN'] = '1'
-        self.env['DUCKDB_CMAKE_FLAGS'] = (
-            '-DENABLE_THREAD_SANITIZER=ON -DENABLE_THREAD_SANITIZER=OFF '
-            '-DENABLE_JEMALLOC=OFF -DENABLE_JEMALLOC=ON')
-        options = self.identity()['settings']
-        self.assertEqual(options[-2:], ['-DENABLE_THREAD_SANITIZER=ON',
-                                       '-DENABLE_JEMALLOC=OFF'])
 
     def test_actual_source_digest_is_checked(self):
-        (self.root / 'deps/duckdb/duckdb-2.0.0.tar.xz').write_bytes(b'corrupted')
+        (self.root / 'deps/libssl/openssl-3.5.9.tar.gz').write_bytes(b'corrupted')
         with self.assertRaisesRegex(ValueError, 'SHA-256'):
             self.identity()
 
     def test_other_dependency_and_root_makefile_do_not_invalidate(self):
         first = self.identity()
-        (self.root / 'deps/libssl/build.mk').write_text('unrelated')
+        # A recipe of any other vendored dependency is not an OpenSSL input.
+        other = self.root / 'deps/synthetic'
+        other.mkdir()
+        (other / 'build.mk').write_text('unrelated')
         (self.root / 'deps/Makefile').write_text('other dependency change')
         self.assertEqual(first, self.identity())
 
@@ -132,16 +119,12 @@ class IdentityTests(unittest.TestCase):
 
     def test_unprobed_dependency_compiler_and_cpu_overrides_are_ineligible(self):
         cases = [
-            ('duckdb', 'DUCKDB_CMAKE_FLAGS', '-DCMAKE_CXX_COMPILER=/custom/compiler'),
-            ('duckdb', 'DUCKDB_CMAKE_FLAGS', '-D CMAKE_C_COMPILER:FILEPATH=/custom/cc'),
-            ('duckdb', 'DUCKDB_CMAKE_FLAGS', '-DCMAKE_CXX_FLAGS=-march=native'),
-            ('duckdb', 'DUCKDB_CMAKE_FLAGS', '-DCMAKE_CXX_FLAGS:STRING=-O3'),
             ('openssl', 'OPENSSL_CONFIGURE_FLAGS', 'no-shared CC=/custom/cc'),
             ('openssl', 'OPENSSL_CONFIGURE_FLAGS', 'no-shared "CC=/custom/cc"'),
             ('openssl', 'OPENSSL_CONFIGURE_FLAGS', 'no-shared -mtune=native'),
             ('openssl', 'OPENSSL_CONFIGURE_FLAGS', '--cross-compile-prefix=/custom/'),
-            ('duckdb', 'CXXFLAGS', '-mcpu=native'),
-            ('duckdb', 'CMAKE_CXX_FLAGS', '-O3'),
+            ('openssl', 'CXXFLAGS', '-mcpu=native'),
+            ('openssl', 'CMAKE_CXX_FLAGS', '-O3'),
         ]
         for dependency, name, value in cases:
             with self.subTest(name=name, value=value):
@@ -149,7 +132,6 @@ class IdentityTests(unittest.TestCase):
                 self.assertFalse(self.identity(dependency)['eligible'])
                 del self.env[name]
         self.assertTrue(self.identity()['eligible'])
-        self.assertTrue(self.identity('openssl')['eligible'])
 
     def test_libc_is_running_version_independent_of_python_linkage(self):
         with patch.object(self.api.platform, 'system', return_value='Linux'), \
@@ -163,17 +145,6 @@ class IdentityTests(unittest.TestCase):
             with patch.object(self.api.os, 'confstr', side_effect=ValueError('unavailable')):
                 with self.assertRaises(self.api.ToolchainUnavailable):
                     self.actual_toolchain_identity(self.env)
-
-    def test_duckdb_native_arch_cmake_boolean_overrides_are_ineligible(self):
-        for value in ('ON', 'on', 'YES', 'TRUE', 'Y', '1', '2', 'custom', 'OFF '):
-            for option in ('-DNATIVE_ARCH=', '-DNATIVE_ARCH:BOOL=', '-D NATIVE_ARCH:BOOL='):
-                with self.subTest(option=option, value=value):
-                    self.env['DUCKDB_CMAKE_FLAGS'] = option + shlex.quote(value)
-                    self.assertFalse(self.identity()['eligible'])
-        for value in ('OFF', 'off', 'NO', 'FALSE', 'N', '0', '', 'IGNORE', 'NOTFOUND', 'cpu-NOTFOUND'):
-            with self.subTest(value=value):
-                self.env['DUCKDB_CMAKE_FLAGS'] = '-D NATIVE_ARCH:BOOL=' + value
-                self.assertTrue(self.identity()['eligible'])
 
     def test_registry_accepts_empty_or_exact_entry(self):
         self.assertEqual([], self.registry([])['artifacts'])

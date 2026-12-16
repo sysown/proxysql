@@ -15,7 +15,7 @@ import store
 
 def dependency_keys(root, environ):
     requested = environ.get('DEPS_ARTIFACT_DEPENDENCIES', '').split()
-    dependencies = requested or ['openssl'] + (['duckdb'] if environ.get('PROXYSQL40') == '1' else [])
+    dependencies = requested or ['openssl']
     if len(set(dependencies)) != len(dependencies) or any(d not in DEPENDENCIES for d in dependencies):
         raise ValueError('invalid requested dependency set')
     result = {}

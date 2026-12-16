@@ -5,7 +5,6 @@ on:
   pull_request:
     paths:
       - deps/artifacts/**
-      - deps/duckdb/**
       - deps/libssl/**
       - common_mk/openssl_flags.mk
       - common_mk/tsan_dependencies.mk
@@ -13,19 +12,15 @@ on:
       - test/deps/Makefile
       - docker/images/proxysql/deb-compliant/entrypoint/entrypoint.bash
       - Makefile
-      - plugins/duckdb/Makefile
       - docker-compose.yml
       - test/infra/control/test_dependency_artifact_*.py
       - test/infra/control/dependency-artifacts-smoke.bash
       - test/infra/control/test-vendored-openssl*.bash
-      - test/infra/control/test-duckdb-platform-archives.bash
-      - test/infra/control/test_duckdb_archives.py
       - .github/workflows/CI-dependency-artifacts*.yml
   push:
     branches: [v3.0]
     paths:
       - deps/artifacts/**
-      - deps/duckdb/**
       - deps/libssl/**
       - common_mk/openssl_flags.mk
       - common_mk/tsan_dependencies.mk
@@ -33,13 +28,10 @@ on:
       - test/deps/Makefile
       - docker/images/proxysql/deb-compliant/entrypoint/entrypoint.bash
       - Makefile
-      - plugins/duckdb/Makefile
       - docker-compose.yml
       - test/infra/control/test_dependency_artifact_*.py
       - test/infra/control/dependency-artifacts-smoke.bash
       - test/infra/control/test-vendored-openssl*.bash
-      - test/infra/control/test-duckdb-platform-archives.bash
-      - test/infra/control/test_duckdb_archives.py
       - .github/workflows/CI-dependency-artifacts*.yml
 
 permissions:
@@ -97,8 +89,6 @@ jobs:
       - name: Artifact behavior and existing build contracts
         run: |
           python3 -m unittest discover -s test/infra/control -p 'test_dependency_artifact_*.py' -v
-          python3 test/infra/control/test_duckdb_archives.py
-          bash test/infra/control/test-duckdb-platform-archives.bash
           bash test/infra/control/test-vendored-openssl-build-contract.bash
           bash test/infra/control/test-vendored-openssl-consumers.bash
       - name: Validate artifact shell syntax
@@ -115,7 +105,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dependency: [duckdb, openssl]
+        dependency: [openssl]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

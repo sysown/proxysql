@@ -134,7 +134,7 @@ def publish_batch(directory, repository, tag, expected_source_sha):
     lock.write_text(json.dumps(registry, indent=2, sort_keys=True) + '\n')
     run(['gh', 'release', 'create', tag, '--repo', repository, '--target', next(iter(commits)),
          '--draft', '--prerelease', '--latest=false', '--title', tag,
-         '--notes', 'Verified pinned DuckDB/OpenSSL dependency builds. Import lock-entries.json to enable reuse.'])
+         '--notes', 'Verified pinned OpenSSL dependency builds. Import lock-entries.json to enable reuse.'])
     assets = [str(directory / Path(urlsplit(entry['url']).path).name) for entry in registry['artifacts']]
     run(['gh', 'release', 'upload', tag, '--repo', repository] + assets + [str(lock)], timeout=600)
     run(['gh', 'release', 'edit', tag, '--repo', repository, '--draft=false', '--prerelease', '--latest=false'])

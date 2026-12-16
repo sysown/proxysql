@@ -31,7 +31,7 @@ class PreparationTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.env = dict(os.environ, CC='cc', CXX='c++', GIT_VERSION='3.0.0-test', DEPS_ARTIFACT_REMOTE='0')
         for key in ('CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LDFLAGS', 'MAKEFLAGS',
-                    'DUCKDB_CMAKE_FLAGS', 'OPENSSL_CONFIGURE_FLAGS', 'DEPS_MODE'):
+                    'OPENSSL_CONFIGURE_FLAGS', 'DEPS_MODE'):
             self.env.pop(key, None)
         shutil.copytree(ROOT / 'deps/artifacts', self.root / 'deps/artifacts',
                         ignore=shutil.ignore_patterns('__pycache__'))
@@ -323,44 +323,14 @@ class PreparationTests(unittest.TestCase):
                 self.api.download_artifact(entry, self.root / 'download-cache')
         self.assertFalse(list((self.root / 'download-cache').iterdir()))
 
-    def test_exported_cxxflags_match_dependency_then_plugin_preparation(self):
-        for name in ('makefiles_vars.mk', 'makefiles_paths.mk'):
-            (self.root / 'include').mkdir(exist_ok=True)
-            shutil.copy(ROOT / 'include' / name, self.root / 'include' / name)
-        archive = self.root / 'deps/duckdb/duckdb/build/release/src/libduckdb_static.a'
-        with (self.root / 'deps/Makefile').open('a') as stream:
-            stream.write('\n.PHONY: duckdb\nduckdb:\n\t@echo "$(CXXFLAGS)" >> ../dependency-flags\n'
-                         '\t@mkdir -p ' + str(archive.parent) + '\n\t@touch ' + str(archive) + '\n')
-        env = dict(self.env, CXXFLAGS='-O2')
-        result = self.make('duckdb', 'DEPS_MODE=prebuilt', env=env)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        result = subprocess.run(['make', '--no-print-directory', '-C', str(ROOT / 'plugins/duckdb'),
-                                 'PROXYSQL_PATH=' + str(self.root), str(archive), 'DEPS_MODE=prebuilt'],
-                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                universal_newlines=True, timeout=30)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        self.assertEqual(['-O2', '-O2'], (self.root / 'dependency-flags').read_text().splitlines())
-
-    def test_v3_target_set_does_not_include_duckdb(self):
+    def test_v3_target_set_does_not_include_v4_only_dependencies(self):
         result = subprocess.run(['make', '-s', '-C', str(ROOT / 'deps'), '-f', 'Makefile',
                                  '-f', '-', 'print-targets', 'PROXYSQL40=0'],
                                 input='print-targets:\n\t@echo "$(targets)"\n',
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 universal_newlines=True, timeout=15)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertNotIn('duckdb', result.stdout.split())
-
-    def test_direct_plugin_object_schedules_duckdb_preparation_before_compile(self):
-        target = ROOT / 'plugins/duckdb/obj/duckdb_engine.o'
-        result = subprocess.run(['make', '--no-print-directory', '-n', '-B', '-C',
-                                 str(ROOT / 'plugins/duckdb'), str(target),
-                                 'PROXYSQL40=1', 'MAKE=/bin/true'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                universal_newlines=True, timeout=15)
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertIn('DEPS_MODE=auto duckdb', result.stdout)
-        self.assertLess(result.stdout.index('DEPS_MODE=auto duckdb'),
-                        result.stdout.index('-c -o ' + str(target)))
+        self.assertNotIn('protobuf', result.stdout.split())
 
     def test_missing_header_and_changed_flags_rebuild_source(self):
         self.prepare('source')
@@ -515,42 +485,6 @@ class PreparationTests(unittest.TestCase):
                 result = self.make('libssl', 'DEPS_MODE=source', env=env)
                 self.assertEqual(0, result.returncode, result.stdout + result.stderr)
                 self.assertTrue((self.tree / name).is_file())
-                self.assertEqual(index, self.count())
-
-    def test_python_free_duckdb_inventory_includes_headers_archives_and_licenses(self):
-        directory = self.root / 'deps/duckdb'
-        directory.mkdir()
-        for name in ('build.mk', 'list-static-archives.sh'):
-            shutil.copy(ROOT / 'deps/duckdb' / name, directory / name)
-        (directory / 'verify-source.bash').write_text('# fixture verifier\n')
-        template, tree = self.root / 'duckdb-template', directory / 'duckdb'
-        fixture_tree(template, 'duckdb')
-        for name in ('src/include/duckdb.hpp', 'third_party/library/LICENSE'):
-            path = template / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('public output')
-        (directory / 'duckdb-2.0.0.tar.xz').write_bytes(b'fixture source')
-        (directory / 'duckdb-2.0.0.tar.xz.sha256').write_text('fixture checksum\n')
-        with (self.root / 'deps/Makefile').open('a') as stream:
-            stream.write('\n.PHONY: dependency-source-duckdb\ndependency-source-duckdb:\n'
-                         '\t@cp -R ' + str(template) + ' ' + str(tree) + '\n'
-                         '\t@echo built >> ../source-builds\n')
-        env = self.python_free_environment()
-        cli = ['bash', str(self.root / 'deps/artifacts/prepare.bash'),
-               'duckdb', str(self.root), 'source']
-        result = subprocess.run(cli, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                universal_newlines=True, timeout=30)
-        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        for index, name in enumerate(('src/include/duckdb.hpp', 'third_party/library/LICENSE',
-                                     'build/release/extension/parquet/libparquet_extension.a',
-                                     'build/release/src/duckdb_static_extension_loader.c',
-                                     'extension/loader/static_extension_autoregister.cpp'), 2):
-            with self.subTest(name=name):
-                (tree / name).unlink()
-                result = subprocess.run(cli, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        universal_newlines=True, timeout=30)
-                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-                self.assertTrue((tree / name).is_file())
                 self.assertEqual(index, self.count())
 
     def test_python_free_source_mode_is_incremental_and_rejects_prebuilt_origin(self):

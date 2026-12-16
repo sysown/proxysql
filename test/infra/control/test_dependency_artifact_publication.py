@@ -42,7 +42,10 @@ class PublicationTests(unittest.TestCase):
 
     def test_profile_matrix_uses_real_services_and_native_architectures(self):
         matrix = self.api.build_matrix('all', 'both')
-        self.assertEqual(18, len(matrix['include']))
+        self.assertEqual(9, len(matrix['include']))
+        # 'both' expands to every pinned dependency, one leg per profile each.
+        with patch.object(self.api, 'DEPENDENCIES', ('openssl', 'synthetic')):
+            self.assertEqual(18, len(self.api.build_matrix('all', 'both')['include']))
         for profile in matrix['include']:
             if profile['system'] == 'Linux':
                 self.assertIn(profile['service'] + ':', (ROOT / 'docker-compose.yml').read_text())
