@@ -1891,8 +1891,8 @@ __exit_handler_again___status_CONNECTING_SERVER_with_err:
 				const char txn_state = txn_state_for_local_error();
 				if (is_error_present) {
 					send_wait_error(myconn->error_info.message.c_str(), myconn->error_info.code, txn_state);
-					// labelled as the error counter above labels it: a libpq failure without a SQLSTATE
-					// (refused port, DNS, TLS) is 08006, not the P0001 the client gets
+					// labelled as the connection's error counter (PgSQL_Connection::handler()) labels it: a
+					// libpq failure without a SQLSTATE (refused port, DNS, TLS) is 08006, not the P0001 the client gets
 					record_wait_error(myconn->get_connect_error_code_str(), myconn->error_info.message.c_str(),
 						myconn->parent->address, myconn->parent->port);
 				} else {
@@ -5521,6 +5521,10 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 					uint32_t current_hash = pgsql_variables.client_get_hash(this, idx);
 					if ((time_zone_local || default_keyword) && extended_query_phase != EXTQ_PHASE_IDLE) {
 						// A reset form, forwarded as written (handle_special_commands() catches the usual spellings).
+						// Still a SET: counted as apply_tracked_variable() counts one.
+						if (idx == PGSQL_CLIENT_ENCODING) {
+							__sync_fetch_and_add(&PgHGM->status.frontend_set_client_encoding, 1);
+						}
 						extq_record_pending_reset(false, idx);
 						continue;
 					}
@@ -6323,6 +6327,10 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		if ((is_set || is_reset) &&
 			pgsql_classify_reset_form((const char*)CurrentQuery.QueryPointer, reset_all, reset_idx) &&
 			(reset_all || reset_idx != PGSQL_NAME_LAST_HIGH_WM)) {
+			// SET client_encoding / SET NAMES TO DEFAULT skips apply_tracked_variable(), which counts the other SETs.
+			if (is_set && reset_idx == PGSQL_CLIENT_ENCODING) {
+				__sync_fetch_and_add(&PgHGM->status.frontend_set_client_encoding, 1);
+			}
 			if (extended_query_phase == EXTQ_PHASE_IDLE) {
 				// Answered here as RESET is, SET NAMES and SET x TO DEFAULT included.
 				return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(stmt, lock_hostgroup, reset_all, reset_idx);
