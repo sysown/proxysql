@@ -10507,8 +10507,11 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		return true;
 	}
 
-	// handle case #1421 , about LAST_INSERT_ID
-	if (CurrentQuery.QueryParserArgs.digest_text) {
+	// An exact prepared read must use normal routing when fetching metadata.
+	// The text shortcut below can change the hostgroup of an active transaction.
+	if (CurrentQuery.QueryParserArgs.digest_text &&
+		(!(prepare_stmt_type & ps_type_prepare_stmt) ||
+		 !is_exact_last_insert_id_read(reinterpret_cast<const char*>(CurrentQuery.QueryPointer), CurrentQuery.QueryLength))) {
 		char *dig=CurrentQuery.QueryParserArgs.digest_text;
 		if (strcasestr(dig,"LAST_INSERT_ID") || strcasestr(dig,"@@IDENTITY")) {
 			// we need to try to execute it where the last write was successful
