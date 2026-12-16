@@ -244,7 +244,7 @@ TESTS_FILTER_DARWIN := test_wexecvp_syscall_failures-t
 TESTS_CPP_FILTER := $(if $(filter Darwin,$(UNAME_S)),$(TESTS_FILTER_DARWIN),)
 
 ifeq ($(PROXYSQL40_DETECTED),0)
-TESTS_CPP := $(filter-out test_mysqlx_% test_aws_iam_% test_duckdb_plugin_load-t test_duckdb_bench-t $(TESTS_CPP_FILTER),$(patsubst %.cpp,%,$(wildcard *-t.cpp)))
+TESTS_CPP := $(filter-out test_mysqlx_% test_aws_iam_% $(TESTS_CPP_FILTER),$(patsubst %.cpp,%,$(wildcard *-t.cpp)))
 else
 TESTS_CPP := $(filter-out $(TESTS_CPP_FILTER),$(patsubst %.cpp,%,$(wildcard *-t.cpp)))
 endif
@@ -299,24 +299,6 @@ kill_connection2_fixture-t: kill_connection2_fixture-t.cpp kill_connection2-t.cp
 unit/obj/tap.o unit/obj/tap_noise_stubs.o:
 	$(MAKE) -C unit $(patsubst unit/%,%,$@)
 
-test_embedded_prepared_schema_mysql-t: %: %.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(MARIADB_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
-		$(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
-
-# Standalone native DuckDB prepared-statement protocol clients.
-test_duckdb_prepared_mysql-t: %: %.cpp prepared_owned_fixture.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(MARIADB_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
-
-test_duckdb_prepared_pgsql-t: %: %.cpp prepared_owned_fixture.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
-
-# Owns an isolated ProxySQL child for real SIGKILL recovery testing.
-test_duckdb_replica_recovery-t test_duckdb_replica_bench-t test_duckdb_mysql_types-t: %: %.cpp duckdb_replica_test_utils.h $(TAP_LDIR)/libtap$(SHLIB_EXT) $(POSTGRESQL_STATIC_LIBS)
-	$(CXX) $< $(IDIRS) $(LDIRS) $(OPT) \
-		-DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' \
-		-DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' \
-		$(MYLIBS) $(STATIC_LIBS) -o $@
-
 %-t: %-t.cpp $(TAP_LDIR)/libtap$(SHLIB_EXT) $(POSTGRESQL_STATIC_LIBS)
 	$(CXX) $< $(IDIRS) $(LDIRS) $(OPT) $(MYLIBS) $(STATIC_LIBS) -o $@
 
@@ -353,66 +335,6 @@ $(MYSQLX_BRIDGE_TESTS): mysqlx-bridge-tests
 # test_mysqlx_listener_smoke-t was retired with the dormant MysqlxWorker
 # path in 98aee7db2. Listener-lifecycle coverage now lives in
 # mysqlx_thread_unit-t and mysqlx_robustness_unit-t under unit/.
-
-# test_duckdb_plugin_load-t.cpp (like the mysqlx bridge tests above) links
-# ProxySQL_PluginManager, which transitively needs symbols (GloVars, MyHGM,
-# mysql_thread___* variables, ...) that are normally only pulled into a link
-# via --whole-archive. unit/Makefile's own rule for this target already
-# builds it that way (via $(WHOLE_LIBPROXYSQL)) and depends on
-# duckdb_plugin_build to make sure the plugin .so exists first; this
-# top-level directory's generic `%-t: %-t.cpp $(TAP_LDIR)/libtap$(SHLIB_EXT)`
-# pattern rule does neither, so without this explicit (higher-precedence)
-# rule `make tests` falls through to the generic one and fails to link with
-# "undefined reference to `GloVars'" / `MyHGM` / `mysql_thread___ffto_max_
-# buffer_size` etc. -- the classic symptom of a static archive linked
-# without --whole-archive missing globals nothing else in the link
-# references. Mirrors the $(MYSQLX_BRIDGE_TESTS) rule above exactly.
-DUCKDB_BRIDGE_TESTS := test_duckdb_plugin_load-t
-
-.PHONY: duckdb-bridge-tests $(DUCKDB_BRIDGE_TESTS)
-duckdb-bridge-tests:
-	$(MAKE) -C unit $(DUCKDB_BRIDGE_TESTS)
-
-$(DUCKDB_BRIDGE_TESTS): duckdb-bridge-tests
-	ln -fs unit/$@ $@
-
-# test_duckdb_bench-t links the DuckDB C API (native baseline) plus the
-# existing TAP mysql/libpq clients. The generic %-t recipe cannot find
-# duckdb.h or the configured DuckDB static link set. libduckdb_static.a alone
-# does not satisfy DuckDB's symbols -- copy the DUCKDB_ARS pattern from
-# test/tap/tests/unit/Makefile and plugins/duckdb/Makefile.
-DUCKDB_AR := $(DUCKDB_LDIR)/libduckdb_static.a
-DUCKDB_ARS = $(shell find $(DUCKDB_PATH)/build/release -name '*.a' 2>/dev/null)
-DUCKDB_LINK_GROUP_START :=
-DUCKDB_LINK_GROUP_END :=
-ifneq ($(UNAME_S),Darwin)
-DUCKDB_LINK_GROUP_START := -Wl,--start-group
-DUCKDB_LINK_GROUP_END := -Wl,--end-group
-endif
-
-$(DUCKDB_AR):
-	$(MAKE) -C $(PROXYSQL_PATH)/deps PROXYSQL40=1 duckdb
-	@test -f $@ || { echo "ERROR: deps duckdb build did not produce $@" >&2; exit 1; }
-
-$(DUCKDB_STATIC_LOADER_SRCS): $(DUCKDB_AR)
-	@test -s $@ || { echo "ERROR: missing DuckDB static extension loader: $@; rebuild deps/duckdb" >&2; exit 1; }
-
-ifeq ($(PROXYSQL40),1)
-USE_DUCKDB_BENCH := 1
-endif
-ifneq ($(PROXYSQL40_DETECTED),0)
-USE_DUCKDB_BENCH := 1
-endif
-
-ifeq ($(USE_DUCKDB_BENCH),1)
-test_duckdb_bench-t: test_duckdb_bench-t.cpp $(TAP_LDIR)/libtap$(SHLIB_EXT) $(DUCKDB_AR) $(DUCKDB_STATIC_LOADER_SRCS)
-	$(CXX) $< $(IDIRS) -I$(DUCKDB_IDIR) $(LDIRS) $(OPT) \
-		$(DUCKDB_STATIC_LOADER_SRCS) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) \
-		$(MARIADB_LDIR)/libmariadbclient.a $(CUSTOMARGS) -lm -o $@
-else
-test_duckdb_bench-t:
-	@echo "ERROR: test_duckdb_bench-t is PROXYSQL40-only" >&2; exit 1
-endif
 
 sqlite3-t: sqlite3-t.cpp $(TAP_LDIR)/libtap$(SHLIB_EXT)
 ifneq ($(PROXYSQL40),)
@@ -715,40 +637,18 @@ pgsql-native_differential-t pgsql-native_extq-t pgsql-native_mock_backend-t pgsq
 pgsql-native_differential-t: pgsql-native_tracking.h
 pgsql-native_extq-t pgsql-native_mock_backend-t: pgsql_native_tier.h
 
-test_duckdb_prepared_pgsql_extended-t: test_duckdb_prepared_pgsql_extended-t.cpp pg_lite_client.cpp pg_lite_client.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< pg_lite_client.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) -I$(LIBSCRAM_IDIR) -I$(LIBUSUAL_IDIR) -I$(SSL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
-
-# Owned analytical mode acceptance through direct and ordinary routed listeners.
-test_duckdb_mysql_analytical-t: test_duckdb_mysql_analytical-t.cpp prepared_owned_fixture.h duckdb_replica_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(TAP_IDIR)/pgsql_utils.cpp $(TAP_IDIR)/pgsql_utils.h $(POSTGRESQL_STATIC_LIBS) $(MARIADB_LDIR)/libmariadbclient.a $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< $(TAP_IDIR)/pgsql_utils.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o \
-		-I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
-		$(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
-
-# Prepared acceptance clients use the same owned child and tier-4 plugin.
-test_duckdb_prepared_mysql-t test_duckdb_prepared_pgsql-t test_duckdb_prepared_pgsql_extended-t test_embedded_prepared_schema_mysql-t: prepared_owned_fixture.h duckdb_replica_test_utils.h
-
-# CI tier 4 acceptance tests launch their own plugin-enabled ProxySQL.
-ifeq ($(PROXYSQL40),1)
-.PHONY: prepared-duckdb-plugin
-prepared-duckdb-plugin:
-	$(MAKE) -C unit duckdb_plugin_build
-test_duckdb_mysql_analytical-t test_duckdb_prepared_mysql-t test_duckdb_prepared_pgsql-t test_duckdb_prepared_pgsql_extended-t test_embedded_prepared_schema_mysql-t: | prepared-duckdb-plugin
-endif
-
-test_duckdb_prepared_pgsql-t test_duckdb_prepared_pgsql_extended-t: $(MARIADB_LDIR)/libmariadbclient.a
-
-test_embedded_prepared_admin_pgsql-t: test_embedded_prepared_admin_pgsql-t.cpp pg_lite_client.cpp pg_lite_client.h prepared_owned_fixture.h duckdb_replica_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< pg_lite_client.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o \
+test_embedded_prepared_admin_pgsql-t: test_embedded_prepared_admin_pgsql-t.cpp pg_lite_client.cpp pg_lite_client.h prepared_owned_fixture.h embedded_prepared_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
+	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' $< pg_lite_client.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o \
 		-I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) -I$(LIBSCRAM_IDIR) -I$(LIBUSUAL_IDIR) -I$(SSL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
 		$(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a \
 		$(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
 
-test_embedded_prepared_admin_mysql-t: %: %.cpp prepared_owned_fixture.h duckdb_replica_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(MARIADB_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
+test_embedded_prepared_admin_mysql-t: %: %.cpp prepared_owned_fixture.h embedded_prepared_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
+	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' $< unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(MARIADB_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
 		$(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
 
-test_embedded_prepared_admin_cluster-t: test_embedded_prepared_admin_cluster-t.cpp prepared_owned_fixture.h duckdb_replica_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< unit/obj/tap.o unit/obj/tap_noise_stubs.o \
+test_embedded_prepared_admin_cluster-t: test_embedded_prepared_admin_cluster-t.cpp prepared_owned_fixture.h embedded_prepared_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
+	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' $< unit/obj/tap.o unit/obj/tap_noise_stubs.o \
 		-I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) -I$(LIBSCRAM_IDIR) -I$(LIBUSUAL_IDIR) -I$(SSL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
 		$(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a \
 		$(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
