@@ -106,11 +106,18 @@ struct Provider {
             proxysql_admin_global_sql_lock(admin->sql_query_global_mutex);
             g->locked = true;
         }
+        const bool uses_database = context.operation == Operation::prepare ||
+                                   context.operation == Operation::execute ||
+                                   context.operation == Operation::fetch;
+        if (uses_database) {
+            const SQLite3DB *wrapper = is_admin ? admin->admindb : admin->statsdb;
+            if (!wrapper || wrapper->get_db() != db)
+                return failure(ErrorKind::internal, "Admin database unavailable");
+        }
         if ((context.operation == Operation::prepare || context.operation == Operation::execute) &&
             (!proxy_sqlite3_get_autocommit || !proxy_sqlite3_get_autocommit(db)))
             return Error{ErrorKind::transaction, 0, "Admin connection is in a transaction", "25000"};
-        if (context.operation == Operation::prepare || context.operation == Operation::execute ||
-            context.operation == Operation::fetch) {
+        if (uses_database) {
             if (auto error = policy.guard(g->lease))
                 return error;
         }
