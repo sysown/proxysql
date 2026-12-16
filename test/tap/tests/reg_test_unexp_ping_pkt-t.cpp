@@ -4,6 +4,13 @@
  * @details The test sends invalid COM_PING packets after ProxySQL has started sending the resultset from a
  *   query to the client, and verifies that this COM_PING packets are being handled by ProxySQL. It exercises
  *   the previous flow for regular, SSL, compress and SSL + compress connections.
+ *
+ *   Each COM_PING ProxySQL answers is counted once, in one of two counters. It is counted as unexpected
+ *   when 'check_data_flow()' takes it out of the queue while the resultset is still being sent, and as an
+ *   ordinary COM_PING when the session handles it after the resultset, like any other command a client
+ *   sends ahead (#5930). Which one depends on timing: whether output is still queued when ProxySQL reads
+ *   the packet (encrypted output waiting in the TLS buffer does not count as queued). The test therefore
+ *   checks the sum of both counters, which is exact, and reports the split.
  */
 
 #include "ezOptionParser.hpp"
@@ -229,7 +236,25 @@ rc_t<MYSQL*> create_async_conn(const CommandLine& cl, uint64_t cflags) {
 	}
 }
 
-static bool read_ping_count(MYSQL* admin, double& value) {
+// The two counters that together count every COM_PING received from a MySQL client.
+static const char* const kUnexpectedPings = "proxysql_mysql_unexpected_frontend_com_ping_total";
+static const char* const kOrdinaryPings = "proxysql_com_frontend_ping_total";
+
+static bool sum_metric(const map<string, double>& metrics, const string& name, double& value) {
+	bool found = false;
+	value = 0;
+	for (const auto& metric : metrics) {
+		if (metric.first == name || metric.first.rfind(name + "{", 0) == 0) {
+			value += metric.second;
+			found = true;
+		}
+	}
+	if (!found) diag("Missing Prometheus counter %s", name.c_str());
+	return found;
+}
+
+// 'value' is the sum of both counters; 'unexpected' (if given) is the unexpected one alone.
+static bool read_ping_count(MYSQL* admin, double& value, double* unexpected = nullptr) {
 	if (mysql_query_t(admin, "SHOW PROMETHEUS METRICS\\G")) {
 		diag("Cannot query Prometheus metrics: %s", mysql_error(admin));
 		return false;
@@ -244,16 +269,11 @@ static bool read_ping_count(MYSQL* admin, double& value) {
 	const auto metrics = parse_prometheus_metrics(row[0]);
 	mysql_free_result(result);
 
-	const string name = "proxysql_mysql_unexpected_frontend_com_ping_total";
-	bool found = false;
-	value = 0;
-	for (const auto& metric : metrics) {
-		if (metric.first == name || metric.first.rfind(name + "{", 0) == 0) {
-			value += metric.second;
-			found = true;
-		}
-	}
-	if (!found) diag("Missing Prometheus counter %s", name.c_str());
+	double unexp = 0, ordinary = 0;
+	const bool found = sum_metric(metrics, kUnexpectedPings, unexp) &&
+		sum_metric(metrics, kOrdinaryPings, ordinary);
+	value = unexp + ordinary;
+	if (unexpected) *unexpected = unexp;
 	return found;
 }
 
@@ -536,17 +556,20 @@ int perfom_tests_with_cfgs(CommandLine& cl, MYSQL* admin, const cmd_opts_t& opts
 		rc_t<MYSQL*> rc_conn { cfg_conn.second(cl, admin) };
 
 		if (rc_conn.second) {
-			double before = 0, after = 0;
-			const bool baseline = read_ping_count(admin, before);
+			double before = 0, after = 0, settled = 0, unexp_before = 0, unexp_after = 0;
+			const bool baseline = read_ping_count(admin, before, &unexp_before);
 			const int rc = test_unex_com_ping(rc_conn.second, opts);
+			// Read once more for the split; the total must not have moved since.
 			const bool counted = baseline && rc == EXIT_SUCCESS &&
-				wait_for_ping_count(admin, before, opts.ping_count, after);
+				wait_for_ping_count(admin, before, opts.ping_count, after) &&
+				read_ping_count(admin, settled, &unexp_after) && settled == after;
 			mysql_close(rc_conn.second);
 			if (!counted) status = EXIT_FAILURE;
 
 			ok(rc == EXIT_SUCCESS, "Connection should be usable till close (no-disconnect)");
-			ok(counted, "%s: COM_PING counter should increase by %d (before=%.0f after=%.0f delta=%.0f)",
-				cfg_conn.first.c_str(), opts.ping_count, before, after, after - before);
+			ok(counted, "%s: COM_PING counters should increase by %d in total (before=%.0f after=%.0f delta=%.0f,"
+				" of which unexpected=%.0f)", cfg_conn.first.c_str(), opts.ping_count, before, after,
+				after - before, unexp_after - unexp_before);
 
 			if (rc) {
 				diag("Test config failed; aborting further testing   config=\"%s\"", cfg_conn.first.c_str());
