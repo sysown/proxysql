@@ -2,7 +2,7 @@
 
 ProxySQL builds against the OpenSSL version pinned by its mandatory vendored
 OpenSSL 3.5 LTS source archive.
-The current pin is OpenSSL 3.5.9. OpenSSL 3.5 is supported upstream through
+The current pin is OpenSSL 3.5.10. OpenSSL 3.5 is supported upstream through
 8 April 2030; moving to another release series requires a separately reviewed
 design rather than an incidental dependency update.
 
@@ -28,9 +28,9 @@ is not an operator override.
 
 The focused version test verifies three separate contracts for this pin:
 
-1. the OpenSSL header string is exactly `3.5.9`;
-2. the runtime version string has the prefix `OpenSSL 3.5.9`; and
-3. the runtime numeric version encodes major/minor/patch `3/5/9`.
+1. the OpenSSL header string is exactly `3.5.10`;
+2. the runtime version string has the prefix `OpenSSL 3.5.10`; and
+3. the runtime numeric version encodes major/minor/patch `3/5/10`.
 
 ## Verify a checkout
 
@@ -113,10 +113,10 @@ Make all version-dependent changes in one commit:
    `deps/libssl/README.md`, and the top-level `README.md`.
 
 Search for stale references before committing. Set `old_version` to the pin
-being replaced (for example, `3.5.7` when upgrading to `3.5.9`):
+being replaced (for example, `3.5.9` when upgrading to `3.5.10`):
 
 ```bash
-old_version=3.5.7
+old_version=3.5.9
 rg -n "$old_version|openssl-$old_version" \
   README.md common_mk deps doc test
 deps/libssl/verify-source.bash
@@ -148,7 +148,7 @@ test/infra/control/test-libusual-incremental.bash
 python3 test/infra/control/test_router_openssl_build.py
 ```
 
-Then perform clean Stable 3.0, Innovative 3.1, and Chassis 4.0 builds. Check the
+Then perform clean v3.0-, v3.1- and v4.0-tier builds. Check the
 executable and, for 4.0, both shared plugins:
 
 ```bash
@@ -205,7 +205,7 @@ and OpenSSL error-queue TAP groups. The release matrix must cover:
 - Debian packages, RHEL-family and SUSE RPMs, and the generic tarball;
 - macOS Intel and Apple Silicon, and FreeBSD;
 - release, debug, ASAN, TSAN, coverage, and cluster-simulator jobs; and
-- Stable 3.0, Innovative 3.1, and Chassis 4.0.
+- the v3.0, v3.1 and v4.0 tiers.
 
 Inspect each produced executable and plugin with the linkage checker or the
 platform-equivalent `readelf`, `ldd`, or `otool` evidence. Install packages in

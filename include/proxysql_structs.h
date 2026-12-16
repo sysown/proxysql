@@ -786,6 +786,14 @@ enum PROXYSQL_MYSQL_ERR {
 	ER_PROXYSQL_READONLY_TIMEOUT                      = 9021,
 	ER_PROXYSQL_FAST_FORWARD_CONN_CREATE              = 9022,
 	ER_PROXYSQL_REPL_LAG_TIMEOUT                      = 9023,
+#ifdef PROXYSQL31
+	// The query carries query attributes and the backend connection did not negotiate CLIENT_QUERY_ATTRIBUTES
+	ER_PROXYSQL_QUERY_ATTRIBUTES_BACKEND              = 9024,
+	// COM_STMT_EXECUTE with query attributes: not supported
+	ER_PROXYSQL_QUERY_ATTRIBUTES_STMT                 = 9025,
+	// An attributed COM_QUERY would be handled locally by ProxySQL
+	ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL                = 9026,
+#endif
 };
 
 enum proxysql_session_type {
@@ -809,7 +817,7 @@ enum proxysql_session_type {
  *   a row of the same name overwrote each other. That is the only reason the
  *   documentation states those users cannot also appear in mysql_users.
  *
- *   From the Innovative tier onward they get their own scope, removing the
+ *   From the v3.1 tier onward they get their own scope, removing the
  *   collision rather than policing it. This is an INCOMPATIBLE change (a
  *   colliding name currently resolves to one entry; afterwards the two are
  *   independent), so it is gated to PROXYSQL31. On the stable tier this is
@@ -1435,6 +1443,10 @@ __thread int mysql_thread___query_digests_grouping_limit;
 __thread int mysql_thread___query_digests_groups_grouping_limit;
 __thread bool mysql_thread___enable_client_deprecate_eof;
 __thread bool mysql_thread___enable_server_deprecate_eof;
+#ifdef PROXYSQL31
+__thread bool mysql_thread___enable_client_query_attributes;
+__thread bool mysql_thread___enable_server_query_attributes;
+#endif
 __thread bool mysql_thread___log_mysql_warnings_enabled;
 __thread bool mysql_thread___enable_load_data_local_infile;
 __thread int mysql_thread___client_host_cache_size;
@@ -1805,6 +1817,10 @@ extern __thread int mysql_thread___query_digests_grouping_limit;
 extern __thread int mysql_thread___query_digests_groups_grouping_limit;
 extern __thread bool mysql_thread___enable_client_deprecate_eof;
 extern __thread bool mysql_thread___enable_server_deprecate_eof;
+#ifdef PROXYSQL31
+extern __thread bool mysql_thread___enable_client_query_attributes;
+extern __thread bool mysql_thread___enable_server_query_attributes;
+#endif
 extern __thread bool mysql_thread___log_mysql_warnings_enabled;
 extern __thread bool mysql_thread___enable_load_data_local_infile;
 extern __thread int mysql_thread___client_host_cache_size;

@@ -9,7 +9,7 @@ core_unit_suite-t := \
 	config_validation_unit-t config_write_unit-t connection_max_age_unit-t \
 	connection_pool_unit-t connection_unhealthy_unit-t ed25519_unit-t \
 	embedded_mysql_prepared_unit-t embedded_mysql_result_unit-t embedded_pgsql_frontend_unit-t \
-	embedded_plugin_service_unit-t gen_utils_unit-t glovars_unit-t \
+	embedded_plugin_service_unit-t free_connections_pct_unit-t gen_utils_unit-t glovars_unit-t \
 	hgc_attribute_strings_unit-t hgm_mapping_commit_sentinel_unit-t hostgroup_routing_unit-t \
 	hostgroups_unit-t http_server_unit-t latency_awareness_selection_unit-t \
 	listen_validator_unit-t listeners_manager_identity_unit-t log_filename_variables_unit-t \
@@ -27,7 +27,8 @@ mysql_unit_suite-t := \
 	gtid_set_unit-t gtid_trxid_interval_unit-t gtid_wire_contract_unit-t \
 	gtid_writer_fallback_route_unit-t mysql_backend_auth_in_use_unit-t mysql_client_packet_size_unit-t \
 	mysql_compressed_output_ring_unit-t mysql_decompress_payload_unit-t mysql_encode_unit-t \
-	mysql_error_classifier_unit-t mysql_output_span_unit-t mysql_replication_pipeline_unit-t \
+	mysql_error_classifier_unit-t mysql_output_span_unit-t mysql_query_attributes_unit-t \
+	mysql_replication_pipeline_unit-t \
 	mysql_resultset_add_row2_unit-t mysql_resultset_framer_traffic_unit-t mysql_resultset_framer_unit-t \
 	mysql_server_version_by_interface_unit-t mysql_set_parser_jdbc_unit-t mysql_set_transaction_characteristics_unit-t \
 	mysql_set_variable_tracking_unit-t mysql_tls_write_retry_unit-t mysql_user_variables_unit-t \

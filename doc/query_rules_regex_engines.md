@@ -4,7 +4,7 @@
 engine used for the `match_digest`, `match_pattern` and `replace_pattern`
 columns of `mysql_query_rules` and `pgsql_query_rules`.
 
-| Value | Engine | v3.0 (Stable) | v3.1 (Innovative) | v4.0 |
+| Value | Engine | v3.0 | v3.1 | v4.0 |
 |---|---|---|---|---|
 | 1 | PCRE 8.45 (`pcrecpp`) | default | default | available |
 | 2 | RE2 | available | available | available |

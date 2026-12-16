@@ -16,7 +16,6 @@
  * transaction.
  */
 
-#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <functional>
@@ -30,55 +29,21 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 static const int HG = 0;
 static std::string tag;
 
-static PGConnPtr openConn(const char* host, int port, const char* user, const char* pass, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << user << " password=" << pass;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable";
-	return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
-static bool exec(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	const bool good = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return good;
-}
-static long execLong(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	long v = -1;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0)) v = atol(PQgetvalue(r, 0, 0));
-	PQclear(r);
-	return v;
-}
-
 // Switches the backend protocol and empties the pool: a pooled connection keeps the protocol it
 // was opened with.
 static void setMode(PGconn* admin, bool native) {
-	const std::string hg = std::to_string(HG);
-	if (!exec(admin, std::string("SET pgsql-use_native_backend_protocol='") + (native ? "true" : "false") + "'")
-	    || !exec(admin, "LOAD PGSQL VARIABLES TO RUNTIME")
-	    || !exec(admin, "UPDATE pgsql_servers SET status='OFFLINE_HARD' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
+	if (!pg_set_native_mode(admin, native))
 		BAIL_OUT("could not switch the backend protocol");
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-	long left = -1;
-	while (std::chrono::steady_clock::now() < deadline) {
-		left = execLong(admin, "SELECT COALESCE(SUM(ConnUsed+ConnFree),0) FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
-		if (left == 0) break;
-		usleep(100000);
-	}
-	if (left != 0) BAIL_OUT("the pool did not drain (%ld connections left)", left);
-	if (!exec(admin, "UPDATE pgsql_servers SET status='ONLINE' WHERE hostgroup_id=" + hg)
-	    || !exec(admin, "LOAD PGSQL SERVERS TO RUNTIME"))
-		BAIL_OUT("could not bring hostgroup %s back", hg.c_str());
+	const long long left = pg_pool_drain(admin, HG);
+	if (left < 0) BAIL_OUT("could not drain hostgroup %d", HG);
+	if (left != 0) BAIL_OUT("the pool did not drain (%lld connections left)", left);
 	usleep(200000);
 }
 
@@ -206,10 +171,9 @@ static void extq(PgConnection& c, const std::string& sql) {
 // pg_stat_activity within milliseconds, so one look that misses it is enough.
 static bool backendAlive(const std::string& pid) {
 	if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos) return false;
-	PGConnPtr pg = openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
-		cl.pgsql_server_password, cl.pgsql_username);
+	PGConnPtr pg = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	for (int i = 0; i < 10; i++) {
-		if (execLong(pg.get(), "SELECT count(*) FROM pg_stat_activity WHERE pid=" + pid) != 1) return false;
+		if (pg_scalar_ll(pg.get(), "SELECT count(*) FROM pg_stat_activity WHERE pid=" + pid) != 1) return false;
 		usleep(100000);
 	}
 	return true;
@@ -217,9 +181,8 @@ static bool backendAlive(const std::string& pid) {
 
 // NOTIFY sent straight to PostgreSQL, so it reaches a listener whichever way it connected.
 static void notifyDirect(const std::string& channel) {
-	PGConnPtr pg = openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
-		cl.pgsql_server_password, cl.pgsql_username);
-	exec(pg.get(), "NOTIFY " + channel + ", 'x'");
+	PGConnPtr pg = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	pg_exec_ok(pg.get(), "NOTIFY " + channel + ", 'x'");
 }
 
 // PostgreSQL's reply is the expected one: for statements whose answer varies between versions.
@@ -279,8 +242,9 @@ int main(int, char**) {
 	};
 	plan(14 + 7 + probes.size() + 2 * local_answers.size() + 2 * 2 + 2 * 6);
 
-	PGConnPtr admin = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
 	if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("cannot reach the admin interface");
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
 	for (int m = 0; m < 2; m++) {
 		const bool native = (m == 1);
@@ -345,11 +309,11 @@ int main(int, char**) {
 		{
 			const std::string ok_q = std::string("SELECT 21 AS okmsg_l21_") + tag + "_" + mode;
 			const std::string qc_q = std::string("SELECT 21 AS qc_l21_") + tag + "_" + mode;
-			exec(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, OK_msg, apply) VALUES "
+			pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, OK_msg, apply) VALUES "
 				"(7902, 1, 'okmsg_l21_" + tag + "', 'ok', 1)");
-			exec(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, cache_ttl, apply) VALUES "
+			pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, cache_ttl, apply) VALUES "
 				"(7903, 1, 'qc_l21_" + tag + "', 60000, 1)");
-			exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+			pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 			run([&](PgConnection& c) { return simple(c, qc_q); }, true);   // fills the cache
 
 			const std::string failed = "C Z(T) | E(22012) Z(E) | E(25P02) Z(E) | C Z(I)";
@@ -391,8 +355,8 @@ int main(int, char**) {
 					return out + " | " + simple(c, "ROLLBACK");
 				});
 			}
-			exec(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id IN (7902, 7903)");
-			exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+			pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id IN (7902, 7903)");
+			pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 		}
 		if (native == false) {
 			continue;
@@ -550,9 +514,9 @@ int main(int, char**) {
 		// L12: a query rule refuses a statement after buffered work in the same unit. ProxySQL only:
 		// PostgreSQL has no rules. The rows before it arrive, the transaction fails as for any error.
 		{
-			exec(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, error_msg, apply) VALUES "
+			pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_digest, error_msg, apply) VALUES "
 				"(7901, 1, 'refused_l12_" + tag + "', 'refused by rule', 1)");
-			exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+			pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 			checkProxy(mode, "L12 rule refusal after buffered work in a transaction",
 				"C Z(T) | C Z(T) | C Z(T) | 1 2 D=7 C E(42501) Z(E) | " + FAILED_TAIL, [&](PgConnection& c) {
 				return inTxn(c, "l12_" + tag, [&](PgConnection& c) {
@@ -563,14 +527,14 @@ int main(int, char**) {
 					c.sendSync();
 				});
 			});
-			exec(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=7901");
-			exec(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+			pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=7901");
+			pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 		}
 
 		// The statement ProxySQL sends to fail on purpose is not a backend error to report.
 		{
 			const std::string q = "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_errors WHERE sqlstate='42601'";
-			const long before = execLong(admin.get(), q);
+			const long before = pg_scalar_ll(admin.get(), q);
 			const std::string got = run([&](PgConnection& c) {
 				return inTxn(c, "lc_" + tag, [&](PgConnection& c) {
 					c.bindStatement("none_" + tag, "", {}, {}, false);
@@ -578,7 +542,7 @@ int main(int, char**) {
 					c.sendSync();
 				});
 			}, true);
-			const long after = execLong(admin.get(), q);
+			const long after = pg_scalar_ll(admin.get(), q);
 			ok(got.find("E(26000) Z(E)") != std::string::npos && before == after,
 			   "%s: the failing statement is not counted as a backend error [42601 count %ld -> %ld] [%s]",
 			   mode, before, after, got.c_str());
@@ -713,7 +677,5 @@ int main(int, char**) {
 		}
 	}
 
-	exec(admin.get(), "LOAD PGSQL VARIABLES FROM DISK");
-	exec(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	return exit_status();
 }

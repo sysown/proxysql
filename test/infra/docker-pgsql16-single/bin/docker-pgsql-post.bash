@@ -5,7 +5,7 @@ set -o pipefail
 
 CONTAINER="${COMPOSE_PROJECT}-pgdb1-1"
 # authtrust / authpw / authreject back the native backend-protocol auth matrix
-# (pgsql-native_auth_matrix-t): pg_hba.conf grants each of them exactly one
+# (pgsql-native_pool-t (auth matrix)): pg_hba.conf grants each of them exactly one
 # authentication METHOD (trust / password / reject) via a username-scoped rule
 # placed above the scram-sha-256 catch-alls, so the native path's
 # AuthenticationOk, AuthenticationCleartextPassword and ErrorResponse-during-auth

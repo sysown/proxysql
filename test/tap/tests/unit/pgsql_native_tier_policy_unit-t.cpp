@@ -1,4 +1,4 @@
-/** Verify native mode is unavailable in Stable and configurable in later tiers. */
+/** Verify native mode is unavailable in the v3.0 tier and configurable in later tiers. */
 #include <cstdlib>
 #include <cstring>
 #include "tap.h"

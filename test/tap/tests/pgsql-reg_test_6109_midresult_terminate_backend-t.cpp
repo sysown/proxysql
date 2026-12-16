@@ -21,24 +21,16 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 static const char* MARKER = "midresult_kill_marker";
-
-static PGConnPtr openConn(const char* h, int p, const char* u, const char* pw, const char* db) {
-    std::stringstream ss;
-    ss << "host=" << h << " port=" << p << " user=" << u << " password=" << pw;
-    if (db && *db) ss << " dbname=" << db;
-    ss << " sslmode=disable connect_timeout=10";
-    return PGConnPtr(PQconnectdb(ss.str().c_str()), &PQfinish);
-}
 
 int main(int, char**) {
     plan(4);
     if (cl.getEnv()) return exit_status();
 
-    auto victim = openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, cl.pgsql_username);
+    auto victim = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
     if (!victim || PQstatus(victim.get()) != CONNECTION_OK) BAIL_OUT("cannot open victim connection");
 
     // Large result so it is still streaming when we kill it.
@@ -71,7 +63,7 @@ int main(int, char**) {
     int matched = -1;
     int killed = -1;
     {
-        auto killer = openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, cl.pgsql_username);
+        auto killer = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
         if (!killer || PQstatus(killer.get()) != CONNECTION_OK) BAIL_OUT("cannot open killer connection");
         std::string k = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%" +
                         std::string(MARKER) + "%' AND query NOT LIKE '%pg_stat_activity%'";
@@ -146,7 +138,7 @@ int main(int, char**) {
     diag("victim client saw: %s", err.substr(0, err.find('\n')).c_str());
 
     // THE question: is ProxySQL still alive?
-    auto probe = openConn(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, cl.pgsql_password, cl.pgsql_username);
+    auto probe = pg_connect(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable").connect_timeout(10));
     bool alive = probe && PQstatus(probe.get()) == CONNECTION_OK;
     if (alive) {
         PGresult* r = PQexec(probe.get(), "SELECT 1");

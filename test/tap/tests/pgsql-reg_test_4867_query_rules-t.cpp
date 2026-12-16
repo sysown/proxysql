@@ -13,58 +13,9 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-		ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-    for (const auto& query : queries) {
-        diag("Running: %s", query.c_str());
-        PGresult* res = PQexec(conn, query.c_str());
-        bool success = PQresultStatus(res) == PGRES_COMMAND_OK ||
-            PQresultStatus(res) == PGRES_TUPLES_OK;
-        if (!success) {
-            diag("Failed to execute query '%s': %s",
-                query.c_str(), PQerrorMessage(conn));
-            PQclear(res);
-            return false;
-        }
-        PQclear(res);
-    }
-    return true;
-}
 
 typedef struct {
     int rule_id;
@@ -476,7 +427,7 @@ int main() {
     if (cl.getEnv())
         return exit_status();
 
-    PGConnPtr conn = createNewConnection(ConnType::ADMIN, "", false);
+    PGConnPtr conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
     if (!conn || PQstatus(conn.get()) != CONNECTION_OK) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
         return exit_status();
@@ -486,8 +437,8 @@ int main() {
     RuleData* rules = (RuleData*)malloc(num_tests * sizeof(RuleData));
     int* rule_ids = (int*)malloc(num_tests * sizeof(int));
 
-    if (!executeQueries(conn.get(), { "DELETE FROM pgsql_query_rules",
-                                      "LOAD PGSQL QUERY RULES TO RUNTIME" })) {
+    if (!pg_exec_all(conn.get(), { "DELETE FROM pgsql_query_rules",
+                                   "LOAD PGSQL QUERY RULES TO RUNTIME" })) {
         goto cleanup;
     }
 
@@ -507,7 +458,7 @@ int main() {
         free(query);
     }
 
-    if (!executeQueries(conn.get(), { "LOAD PGSQL QUERY RULES TO RUNTIME" })) {
+    if (!pg_exec_all(conn.get(), { "LOAD PGSQL QUERY RULES TO RUNTIME" })) {
         goto cleanup;
     }
 
@@ -526,9 +477,9 @@ int main() {
        ok(check_result(res, &rules[i], true), "Rule should match (%d)", rule_ids[i]);
     }
 
-    if (!executeQueries(conn.get(), { "DROP TABLE IF EXISTS pgsql_query_rules_4867",
-                                      "CREATE TABLE pgsql_query_rules_4867 AS SELECT * FROM disk.pgsql_query_rules",
-                                      "SAVE PGSQL QUERY RULES TO DISK" })) {
+    if (!pg_exec_all(conn.get(), { "DROP TABLE IF EXISTS pgsql_query_rules_4867",
+                                   "CREATE TABLE pgsql_query_rules_4867 AS SELECT * FROM disk.pgsql_query_rules",
+                                   "SAVE PGSQL QUERY RULES TO DISK" })) {
         goto cleanup;
     }
 
@@ -548,8 +499,8 @@ int main() {
     }
 
 restore_pgsql_query_rules:
-    if (!executeQueries(conn.get(), { "DELETE FROM disk.pgsql_query_rules",
-                                      "INSERT INTO disk.pgsql_query_rules SELECT * FROM pgsql_query_rules_4867" })) {
+    if (!pg_exec_all(conn.get(), { "DELETE FROM disk.pgsql_query_rules",
+                                   "INSERT INTO disk.pgsql_query_rules SELECT * FROM pgsql_query_rules_4867" })) {
         goto cleanup;
     }
 

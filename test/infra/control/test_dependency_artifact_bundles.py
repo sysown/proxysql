@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'deps/artifacts'))
 
 
-def fixture_tree(tree, dependency):
+def fixture_tree(tree, dependency, openssl_patch=9):
     files = {'LICENSE': b'license'}
     if dependency == 'duckdb':
         files.update({'src/include/duckdb.h': b'header',
@@ -34,8 +34,9 @@ def fixture_tree(tree, dependency):
                       'include/openssl/ssl.h': b'ssl header',
                       'include/openssl/crypto.h': b'crypto header',
                       'include/openssl/configuration.h': b'generated configuration',
-                      'include/openssl/opensslv.h': b'# define OPENSSL_VERSION_MAJOR 3\n'
-                      b'# define OPENSSL_VERSION_MINOR 5\n# define OPENSSL_VERSION_PATCH 9\n',
+                      'include/openssl/opensslv.h': (
+                          '# define OPENSSL_VERSION_MAJOR 3\n# define OPENSSL_VERSION_MINOR 5\n'
+                          f'# define OPENSSL_VERSION_PATCH {openssl_patch}\n').encode(),
                       'providers/legacy.so': b'provider', 'apps/openssl.cnf': b'configuration'})
     for relative, data in files.items():
         path = tree / relative

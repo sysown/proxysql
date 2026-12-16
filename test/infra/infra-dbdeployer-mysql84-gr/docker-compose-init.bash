@@ -131,7 +131,9 @@ fi
 # 6. Wait for dbdeployer entrypoint to finish MySQL deployment
 CONTAINER="${COMPOSE_PROJECT}-dbdeployer1-1"
 echo -n "Waiting for dbdeployer to finish deployment..."
-MAX_WAIT=600
+# dbdeployer starts three nodes serially before forming the group.
+# Reserve the rest of the 900s initializer budget for Compose and post-scripts.
+MAX_WAIT=750
 COUNT=0
 while ! docker exec "${CONTAINER}" test -f /tmp/dbdeployer_ready 2>/dev/null; do
     if [ $COUNT -ge $MAX_WAIT ]; then

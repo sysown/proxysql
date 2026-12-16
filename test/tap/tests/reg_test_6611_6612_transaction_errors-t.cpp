@@ -166,15 +166,28 @@ static bool configure(Fixture& f, const CommandLine& cl) {
 		checked(f.admin, "SELECT COUNT(*) FROM stats_mysql_query_digest_reset");
 }
 
-/** Check that a unique probe digest executed exactly once in the expected hostgroup. */
-static bool routed(MYSQL* admin, const std::string& sql, const std::string& hostgroup) {
-	return scalar(admin, "SELECT CAST(SUM(count_star) AS TEXT) FROM stats_mysql_query_digest WHERE digest_text=" +
-		quote(sql) + " AND hostgroup=" + hostgroup) == "1";
+/** Count statements actually sent to a hostgroup, independent of digest formatting. */
+static std::string hostgroup_queries(MYSQL* admin, const std::string& hostgroup) {
+	return scalar(admin, "SELECT IFNULL(SUM(Queries),0) FROM stats_mysql_connection_pool WHERE hostgroup=" + hostgroup);
 }
 
-/** Count statements actually sent to the writer backends. */
 static std::string writer_queries(Fixture& f) {
-	return scalar(f.admin, "SELECT IFNULL(SUM(Queries),0) FROM stats_mysql_connection_pool WHERE hostgroup=" + f.writer);
+	return hostgroup_queries(f.admin, f.writer);
+}
+
+/** Check the client value and the hostgroup that executed the read. */
+static bool routed_read(MYSQL* db, Fixture& f, const std::string& sql,
+	const std::string& expected, const std::string& hostgroup) {
+	const auto before = hostgroup_queries(f.admin, hostgroup);
+	const auto value = scalar(db, sql);
+	const auto after = hostgroup_queries(f.admin, hostgroup);
+	const bool matched = value == expected && !before.empty() &&
+		after == std::to_string(std::stoll(before) + 1);
+	if (!matched) {
+		diag("%s returned '%s' (expected '%s'), hostgroup %s queries moved from '%s' to '%s'",
+			sql.c_str(), value.c_str(), expected.c_str(), hostgroup.c_str(), before.c_str(), after.c_str());
+	}
+	return matched;
 }
 
 /** Verify that failed first DML retains routing until rollback for both protocols. */
@@ -190,12 +203,12 @@ static bool duplicate(const CommandLine& cl, Fixture& f, const std::string& tag,
 	} else rc = execute(db.get(), insert);
 	ok(rc == 1062, "%s: first DML fails with duplicate key", tag.c_str());
 	const std::string probe = "SELECT @@autocommit AS issue6611_" + tag;
-	ok(scalar(db.get(), probe) == "0" && routed(f.admin, probe, f.writer),
+	ok(routed_read(db.get(), f, probe, "0", f.writer),
 		"%s: failed first DML pins following read to writer with autocommit=0", tag.c_str());
 	if (!checked(db.get(), "ROLLBACK")) return false;
 	// The client keeps autocommit=0: the read reports the client's value.
 	const std::string after = "SELECT @@autocommit AS issue6611_after_" + tag;
-	ok(scalar(db.get(), after) == "0" && routed(f.admin, after, f.reader),
+	ok(routed_read(db.get(), f, after, "0", f.reader),
 		"%s: ROLLBACK releases transaction routing", tag.c_str());
 	return true;
 }
@@ -229,7 +242,7 @@ static bool characteristics(const CommandLine& cl, Fixture& f, const std::string
 		" WHERE v=" + std::to_string(value)) == (commit ? "1" : "0"),
 		"%s: transaction data is %s", tag.c_str(), commit ? "committed" : "rolled back");
 	const std::string after = "SELECT @@autocommit AS issue6612_after_" + tag;
-	ok(scalar(db.get(), after) == "1" && routed(f.admin, after, f.reader),
+	ok(routed_read(db.get(), f, after, "1", f.reader),
 		"%s: first read after transaction routes to reader", tag.c_str());
 	return true;
 }

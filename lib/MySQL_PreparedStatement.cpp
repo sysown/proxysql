@@ -195,7 +195,8 @@ MySQL_STMT_Global_info::MySQL_STMT_Global_info(uint64_t id,
                                                char *u, char *s, char *q,
                                                unsigned int ql,
                                                char *fc,
-                                               MYSQL_STMT *stmt, uint64_t _h) {
+                                               MYSQL_STMT *stmt, uint64_t _h)
+	: prepare_has_result_columns(stmt->field_count != 0) {
 	pthread_rwlock_init(&rwlock_, NULL);
 	total_mem_usage = 0;
 	statement_id = id;

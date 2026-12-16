@@ -69,6 +69,7 @@ class MySQL_STMT_Global_info {
 //		int delay;
 //	} properties;
 	bool is_select_NOT_for_update;
+	const bool prepare_has_result_columns; // Column metadata from COM_STMT_PREPARE, before any execute.
 #ifdef PROXYSQL31
 	// Conservative full-SQL guard for result caching, separate from routing.
 	bool has_cache_locking_tokens;

@@ -8,7 +8,7 @@
  * ReadyForQuery; the handler then ended the cycle on the recorded error. The
  * multi-statement variant returned that connection to the pool with the 'Z' still
  * framed and native_fetch_paused set, and the next client to get it was failed with
- * 08P01. The end-to-end cases live in pgsql-native_error_fetch_pause-t; this file
+ * 08P01. The end-to-end cases live in pgsql-native_extq-t (error fetch pause); this file
  * pins the two state rules behind them without a server:
  *   - is_connection_in_reusable_state() refuses a connection holding unread
  *     backend bytes or a paused fetch, except buffered bytes on a LISTEN-pinned

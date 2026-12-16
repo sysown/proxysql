@@ -862,6 +862,12 @@ class MySQL_Threads_Handler
 		bool update_gtid_from_ok;
 		bool enable_client_deprecate_eof;
 		bool enable_server_deprecate_eof;
+#ifdef PROXYSQL31
+		/** @brief Advertise CLIENT_QUERY_ATTRIBUTES to MySQL clients (#6762). */
+		bool enable_client_query_attributes;
+		/** @brief Request CLIENT_QUERY_ATTRIBUTES on backend connections (#6762). */
+		bool enable_server_query_attributes;
+#endif
 		bool enable_load_data_local_infile;
 		bool log_mysql_warnings_enabled;
 		int data_packets_history_size;

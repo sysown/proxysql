@@ -40,47 +40,15 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType { ADMIN, BACKEND };
 
 static int stray_replies = 0;
 
 static void count_stray(void*, const char* message) {
 	stray_replies++;
 	diag("libpq notice: %s", message);
-}
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "") {
-	const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-	int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-	const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-	const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-	std::stringstream ss;
-	ss << "host=" << host << " port=" << port << " user=" << username << " password=" << password << " sslmode=disable";
-	if (options.empty() == false) {
-		ss << " options='" << options << "'";
-	}
-
-	PGconn* conn = PQconnectdb(ss.str().c_str());
-	if (PQstatus(conn) != CONNECTION_OK) {
-		diag("Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-		PQfinish(conn);
-		return PGConnPtr(nullptr, &PQfinish);
-	}
-	return PGConnPtr(conn, &PQfinish);
-}
-
-static bool exec_ok(PGconn* conn, const std::string& q) {
-	PGresult* res = PQexec(conn, q.c_str());
-	const bool good = PQresultStatus(res) == PGRES_COMMAND_OK || PQresultStatus(res) == PGRES_TUPLES_OK;
-	if (!good) diag("'%s' failed: %s", q.c_str(), PQerrorMessage(conn));
-	PQclear(res);
-	return good;
 }
 
 static std::string single_value(PGresult* res) {
@@ -107,7 +75,7 @@ static std::string run_prepared(PGconn* conn, const std::string& name) {
 }
 
 static PGConnPtr probe_connection(const std::string& options = "") {
-	PGConnPtr conn = createNewConnection(BACKEND, options);
+	PGConnPtr conn = pg_create_connection(cl, BACKEND, options);
 	if (conn) PQsetNoticeProcessor(conn.get(), count_stray, nullptr);
 	return conn;
 }
@@ -268,52 +236,9 @@ static std::string run_unit(const std::function<void(PgConnection&)>& send, cons
 	return r;
 }
 
-// The servers of a hostgroup, each as SQL values ready for an INSERT into pgsql_servers.
-static std::vector<std::string> server_rows(PGconn* admin, const std::string& hg) {
-	std::vector<std::string> rows;
-	PGresult* res = PQexec(admin, ("SELECT hostgroup_id, hostname, port, status, weight, compression, max_connections, "
-		"max_replication_lag, use_ssl, max_latency_ms, comment FROM runtime_pgsql_servers WHERE hostgroup_id=" + hg).c_str());
-	for (int i = 0; PQresultStatus(res) == PGRES_TUPLES_OK && i < PQntuples(res); i++) {
-		std::string row;
-		for (int j = 0; j < PQnfields(res); j++) {
-			std::string v = PQgetvalue(res, i, j);
-			for (size_t p = v.find('\''); p != std::string::npos; p = v.find('\'', p + 2)) v.insert(p, "'");
-			row += (j ? "," : "") + (PQgetisnull(res, i, j) ? std::string("NULL") : "'" + v + "'");
-		}
-		rows.push_back(row);
-	}
-	PQclear(res);
-	return rows;
-}
-
-// Puts the hostgroup's servers back at runtime, with max_connections set to 'max_conn' when given.
-// Removing them first closes every backend pooled for them.
-static bool reload_servers(PGconn* admin, const std::string& hg, const std::vector<std::string>& rows,
-	const std::string& max_conn = "") {
-	if (!exec_ok(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg) ||
-		!exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME")) {
-		return false;
-	}
-	for (const auto& row : rows) {
-		if (!exec_ok(admin, "INSERT INTO pgsql_servers (hostgroup_id, hostname, port, status, weight, compression, "
-			"max_connections, max_replication_lag, use_ssl, max_latency_ms, comment) VALUES (" + row + ")")) {
-			return false;
-		}
-	}
-	if (max_conn.empty() == false &&
-		!exec_ok(admin, "UPDATE pgsql_servers SET max_connections=" + max_conn + " WHERE hostgroup_id=" + hg)) {
-		return false;
-	}
-	const bool loaded = exec_ok(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	std::this_thread::sleep_for(std::chrono::milliseconds(300));
-	return loaded;
-}
-
-static bool wait_free_connections(PGconn* admin, const std::string& hg, int at_least) {
+static bool wait_free_connections(PGconn* admin, int hg, int at_least) {
 	for (int i = 0; i < 50; i++) {
-		const std::string v = current_value(admin, "SELECT IFNULL(SUM(ConnFree),0) FROM stats_pgsql_connection_pool "
-			"WHERE hostgroup=" + hg);
-		if (v != "?" && atoi(v.c_str()) >= at_least) return true;
+		if (pg_pool_sum(admin, hg, "ConnFree") >= at_least) return true;
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
 	return false;
@@ -325,19 +250,21 @@ int main(int argc, char** argv) {
 
 	plan(75);
 
-	PGConnPtr admin = createNewConnection(ADMIN);
-	PGConnPtr setup = createNewConnection(BACKEND);
+	PGConnPtr admin = pg_create_connection(cl, ADMIN);
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
+	PGConnPtr setup = pg_create_connection(cl, BACKEND);
 	if (!admin || !setup) {
 		BAIL_OUT("Failed to connect");
 		return exit_status();
 	}
 
-	const bool native = current_value(admin.get(), "SELECT variable_value FROM runtime_global_variables "
-		"WHERE variable_name='pgsql-use_native_backend_protocol'") == "true";
+	const bool native = pg_runtime_global_var(admin.get(), "pgsql-use_native_backend_protocol") == "true";
 	diag("Backend protocol: %s", native ? "native" : "libpq");
 	const std::string hg = current_value(admin.get(), "SELECT default_hostgroup FROM runtime_pgsql_users "
 		"WHERE username='" + std::string(cl.pgsql_username) + "' LIMIT 1");
-	const std::vector<std::string> servers = server_rows(admin.get(), hg);
+	const int hg_id = atoi(hg.c_str());
+	// The servers of that hostgroup, as configured at runtime: the scenarios that empty its pool need some.
+	const long long n_servers = pg_scalar_ll(admin.get(), "SELECT COUNT(*) FROM runtime_pgsql_servers WHERE hostgroup_id=" + hg, 0);
 	std::fstream proxysql_log;
 	if (open_file_and_seek_end(get_env("REGULAR_INFRA_DATADIR") + "/proxysql.log", proxysql_log) != EXIT_SUCCESS) {
 		BAIL_OUT("Cannot open the ProxySQL log");
@@ -348,10 +275,10 @@ int main(int argc, char** argv) {
 	const int route_rule_id = 9734;
 	const std::string seq = "extq_rule_error_seq";
 	const std::string blocked = "SELECT nextval('" + seq + "')";
-	exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(rule_id) + "," +
+	pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(rule_id) + "," +
 		std::to_string(route_rule_id) + ")");
-	exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
-	if (!exec_ok(setup.get(), "DROP SEQUENCE IF EXISTS " + seq) || !exec_ok(setup.get(), "CREATE SEQUENCE " + seq)) {
+	pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+	if (!pg_exec_ok(setup.get(), "DROP SEQUENCE IF EXISTS " + seq) || !pg_exec_ok(setup.get(), "CREATE SEQUENCE " + seq)) {
 		BAIL_OUT("Failed to create the sequence");
 		return exit_status();
 	}
@@ -382,9 +309,9 @@ int main(int argc, char** argv) {
 			}
 		}
 
-		exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +
+		pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, error_msg, apply) VALUES (" +
 			std::to_string(rule_id) + ",1,'nextval\\(.extq_rule_error_seq','blocked by rule',1)");
-		exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 
 		strays = run_refused(conn1.get(), blocked, r, next);
 		ok(r.find("blocked by rule") != std::string::npos, "The rule blocks the Parse: '%s'", r.c_str());
@@ -478,24 +405,24 @@ int main(int argc, char** argv) {
 		ok(r == "12EZ(I)", "Failed unit, then a simple Query the rule refuses, and Sync: replies '%s' (expected 12EZ(I), "
 			"nothing after)", r.c_str());
 
-		exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(rule_id));
-		exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(rule_id));
+		pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 	}
 
 	{
 		// A session locked to its hostgroup (SET of a variable ProxySQL cannot track), then a query a rule
 		// routes elsewhere: refused before any backend is used.
 		PGConnPtr conn6 = probe_connection();
-		exec_ok(conn6.get(), "SET extq_test.lock_probe = 'on'");
-		exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) "
+		pg_exec_ok(conn6.get(), "SET extq_test.lock_probe = 'on'");
+		pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id, active, match_pattern, destination_hostgroup, apply) "
 			"VALUES (" + std::to_string(route_rule_id) + ",1,'locked_hg_probe',9999,1)");
-		exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 		strays = run_refused(conn6.get(), "SELECT 7 AS locked_hg_probe", r, next);
 		ok(r.find("locked to hostgroup") != std::string::npos, "Locked session routed elsewhere: refused: '%s'", r.c_str());
 		ok(strays == 0 && next == "1", "Locked session: nothing follows the error: %d stray replies, next query returned '%s'",
 			strays, next.c_str());
-		exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(route_rule_id));
-		exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
+		pg_exec_ok(admin.get(), "DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(route_rule_id));
+		pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME");
 	}
 
 	{
@@ -514,18 +441,18 @@ int main(int argc, char** argv) {
 		// has no savepoint left, and the temp table created in it is gone.
 		if (native) {
 			for (const char* refused : { "SET DateStyle = 'extq_bogus_style'", "RESET ALL" }) {
-				exec_ok(conn7.get(), "BEGIN");
-				exec_ok(conn7.get(), "CREATE TEMP TABLE extq_txn_probe (a int)");
-				exec_ok(conn7.get(), "SAVEPOINT extq_sp");
+				pg_exec_ok(conn7.get(), "BEGIN");
+				pg_exec_ok(conn7.get(), "CREATE TEMP TABLE extq_txn_probe (a int)");
+				pg_exec_ok(conn7.get(), "SAVEPOINT extq_sp");
 				r = run_extended(conn7.get(), refused);
 				const bool failed = PQtransactionStatus(conn7.get()) == PQTRANS_INERROR;
-				const bool recovered = exec_ok(conn7.get(), "ROLLBACK TO SAVEPOINT extq_sp");
+				const bool recovered = pg_exec_ok(conn7.get(), "ROLLBACK TO SAVEPOINT extq_sp");
 				const std::string rows = current_value(conn7.get(), "SELECT count(*) FROM extq_txn_probe");
 				ok(r.rfind("ERROR: ", 0) == 0 && failed && recovered && rows == "0",
 					"'%s' refused inside a transaction leaves it failed but intact: transaction %s, rolled back to "
 					"the savepoint: %s, temp table rows '%s'", refused, failed ? "failed" : "NOT failed",
 					recovered ? "yes" : "no", rows.c_str());
-				exec_ok(conn7.get(), "ROLLBACK");
+				pg_exec_ok(conn7.get(), "ROLLBACK");
 			}
 		} else {
 			skip(2, "libpq mode: an error ProxySQL gives itself inside a transaction still drops the transaction");
@@ -683,7 +610,12 @@ int main(int argc, char** argv) {
 		// goes out Flush-terminated there, and ProxySQL logs the Sync it adds, once per backend connection,
 		// so the pool is emptied first.
 		if (native) {
-			if (servers.empty() == false) reload_servers(admin.get(), hg, servers);
+			if (n_servers > 0) {
+				// `setup` is still open and its CREATE SEQUENCE pins its backend connection, which no other
+				// session is handed: the drain leaves that one to it.
+				pg_pool_drain(admin.get(), hg_id, 30000, 1);
+				std::this_thread::sleep_for(std::chrono::milliseconds(300));
+			}
 			// get_matching_lines() goes back to where it started when nothing matches, so the log
 			// stream is moved to its end directly: a line left by an earlier case must not count.
 			proxysql_log.clear();
@@ -721,10 +653,9 @@ int main(int argc, char** argv) {
 	}
 
 	// A Parse over max_allowed_packet. Runtime only: the harness reloads variables before the next test.
-	const std::string max_packet = current_value(admin.get(),
-		"SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-max_allowed_packet'");
-	exec_ok(admin.get(), "SET pgsql-max_allowed_packet=8192");
-	exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	const std::string max_packet = pg_runtime_global_var(admin.get(), "pgsql-max_allowed_packet");
+	pg_exec_ok(admin.get(), "SET pgsql-max_allowed_packet=8192");
+	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 	{
 		const std::string oversized = "SELECT 2 /* " + std::string(9000, 'x') + " */";
 		PGConnPtr conn3 = probe_connection();
@@ -740,8 +671,8 @@ int main(int argc, char** argv) {
 		ok(strays == 0 && next == "1", "Pipelined oversized Parse: nothing follows the error: %d stray replies, "
 			"next query returned '%s'", strays, next.c_str());
 	}
-	exec_ok(admin.get(), "SET pgsql-max_allowed_packet=" + max_packet);
-	exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
+	pg_exec_ok(admin.get(), "SET pgsql-max_allowed_packet=" + max_packet);
+	pg_exec_ok(admin.get(), "LOAD PGSQL VARIABLES TO RUNTIME");
 
 	{
 		// RESET on a locked session whose backend was started for another client with other settings: the
@@ -753,11 +684,15 @@ int main(int argc, char** argv) {
 		// only one. Each RESET case needs a fresh one: in libpq mode the refusal drops the backend it was
 		// given, and the next one is started with the defaults.
 		auto stale_backend = [&]() {
-			if (reload_servers(admin.get(), hg, servers, "1") == false) return false;
+			// One backend at a time, and none left from before: max_connections=1, then the pool drained.
+			if (!pg_exec_ok(admin.get(), "UPDATE pgsql_servers SET max_connections=1 WHERE hostgroup_id=" + hg)) return false;
+			const bool drained = pg_pool_drain(admin.get(), hg_id) == 0;
+			std::this_thread::sleep_for(std::chrono::milliseconds(300));
+			if (drained == false) return false;
 			pool = current_value(admin.get(), "SELECT GROUP_CONCAT(status || ' used=' || ConnUsed || "
 				"' free=' || ConnFree, '; ') FROM stats_pgsql_connection_pool WHERE hostgroup=" + hg);
 			{
-				PGConnPtr stale = createNewConnection(BACKEND, "-c DateStyle=SQL,\\\\ DMY");
+				PGConnPtr stale = pg_create_connection(cl, BACKEND, "-c DateStyle=SQL,\\\\ DMY");
 				if (stale) {
 					PGresult* res = PQexec(stale.get(), "SHOW DateStyle");
 					stale_datestyle = PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 ?
@@ -767,20 +702,20 @@ int main(int argc, char** argv) {
 					stale_datestyle = "no connection";
 				}
 			}
-			return stale_datestyle == "SQL, DMY" && wait_free_connections(admin.get(), hg, 1);
+			return stale_datestyle == "SQL, DMY" && wait_free_connections(admin.get(), hg_id, 1);
 		};
-		bool ready = servers.empty() == false && stale_backend();
+		bool ready = n_servers > 0 && stale_backend();
 		if (ready) {
 			PGConnPtr conn8 = probe_connection();
-			exec_ok(conn8.get(), "SET extq_test.lock_probe = 'on'");
+			pg_exec_ok(conn8.get(), "SET extq_test.lock_probe = 'on'");
 			strays = run_refused(conn8.get(), "RESET DateStyle", r, next);
 			ok(r.find("hostgroup is locked") != std::string::npos, "RESET on a locked session with other startup settings "
 				"is refused: '%s'", r.c_str());
 			ok(strays == 0 && next == "1", "RESET refused: nothing follows the error: %d stray replies, next query returned '%s'",
 				strays, next.c_str());
 		} else {
-			ok(false, "RESET on a locked session: setup failed (hostgroup '%s', %zu server(s), pool '%s', stale DateStyle '%s')",
-				hg.c_str(), servers.size(), pool.c_str(), stale_datestyle.c_str());
+			ok(false, "RESET on a locked session: setup failed (hostgroup '%s', %lld server(s), pool '%s', stale DateStyle '%s')",
+				hg.c_str(), n_servers, pool.c_str(), stale_datestyle.c_str());
 			ok(false, "RESET refused: not run");
 		}
 		for (const char* reset : { "RESET DateStyle", "RESET ALL" }) {
@@ -791,12 +726,9 @@ int main(int argc, char** argv) {
 					stale_datestyle.c_str());
 			}
 		}
-		if (servers.empty() == false) {
-			reload_servers(admin.get(), hg, servers);
-		}
 	}
 
-	setup = createNewConnection(BACKEND);
-	if (setup) exec_ok(setup.get(), "DROP SEQUENCE IF EXISTS " + seq);
+	setup = pg_create_connection(cl, BACKEND);
+	if (setup) pg_exec_ok(setup.get(), "DROP SEQUENCE IF EXISTS " + seq);
 	return exit_status();
 }

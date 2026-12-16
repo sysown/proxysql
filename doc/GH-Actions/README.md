@@ -44,14 +44,14 @@ ProxySQL CI uses a **two-tier, two-branch** workflow split:
 
 | Tier | Branch | Filename case | Role |
 |---|---|---|---|
-| **Caller** | `v3.0` (the default branch) | `CI-*.yml` (uppercase) | Thin `workflow_run`-triggered wrapper. Does nothing but delegate. |
+| **Caller** | the release branches; GitHub runs the copy on the default branch, `v3.1` | `CI-*.yml` (uppercase) | Thin `workflow_run`-triggered wrapper. Does nothing but delegate. |
 | **Reusable** | `GH-Actions` (a dedicated branch) | `ci-*.yml` (lowercase) | The actual job body: checkout, cache, docker, tests, cleanup. |
 
 Every test workflow you see in the GitHub Actions UI is a **pair** of files —
 one on each branch — that must be kept in sync.
 
 ```text
-branch: v3.0                                 branch: GH-Actions
+branch: v3.1 (default; same file on v3.0)    branch: GH-Actions
   .github/workflows/CI-legacy-g1.yml    ──►    .github/workflows/ci-legacy-g1.yml
                  ▲                                         ▲
                  │                                         │
@@ -62,11 +62,11 @@ branch: v3.0                                 branch: GH-Actions
 
 **Why two branches?** GitHub Actions only reads `workflow_run`-triggered
 workflow files from the **default branch**. Putting heavy test logic directly
-on `v3.0` would mean every CI tweak churns `v3.0` history. The split keeps
-`v3.0` commits focused on source code and lets CI iteration happen
-independently on `GH-Actions`.
+on the release branches would mean every CI tweak churns their history. The
+split keeps release-branch commits focused on source code and lets CI
+iteration happen independently on `GH-Actions`.
 
-**Case matters (by convention only).** Uppercase `CI-*` = caller on `v3.0`;
+**Case matters (by convention only).** Uppercase `CI-*` = caller on the release branches;
 lowercase `ci-*` = reusable on `GH-Actions`. GitHub itself is
 case-insensitive, but the naming lets you tell at a glance which branch a
 given filename belongs to.
@@ -82,15 +82,38 @@ GitHub's `workflow_run` trigger has a hard rule:
 > The workflow file that declares `on: workflow_run: ...` must live on the
 > **repository's default branch** for the trigger to fire at all.
 
-ProxySQL's default branch is `v3.0`. So the *thin caller files* that declare
-`workflow_run` must live on `v3.0`. But the *body* of each test job — Docker
-setup, TAP harness invocation, cleanup, artifact upload — is hundreds of lines
-of shell and YAML that would otherwise have to live on `v3.0` too, churning
-its commit history for every CI tweak.
+ProxySQL's default branch is `v3.1` (it was `v3.0` until December 2026). So
+the *thin caller files* that declare `workflow_run` must live on `v3.1`. But
+the *body* of each test job — Docker setup, TAP harness invocation, cleanup,
+artifact upload — is hundreds of lines of shell and YAML that would otherwise
+have to live on the release branches too, churning their commit history for
+every CI tweak.
 
-Reusable workflows (`workflow_call`) solve this cleanly: the caller on `v3.0`
-is a 20-line stub that says *"delegate to `ci-legacy-g1.yml` on the
+Reusable workflows (`workflow_call`) solve this cleanly: the caller on a
+release branch is a 20-line stub that says *"delegate to `ci-legacy-g1.yml` on the
 `GH-Actions` branch"*, and the `GH-Actions` branch owns all the heavy logic.
+
+### The default branch and the release branches
+
+`v3.0` and `v3.1` carry the same caller files (`v3.1` adds
+`CI-tsdb-sizing.yml`). Shared changes land on `v3.0` and reach `v3.1` through
+the regular merge of `v3.0` into `v3.1`. GitHub uses the
+default branch's copy for every event that does not come from a branch of its
+own, so a caller change merged into `v3.0` takes effect only once it is merged
+into `v3.1`:
+
+- `workflow_run`: every test workflow chained on `CI-trigger` or `CI-builds`.
+- `pull_request_target`: `CI-cancel-superseded` (see [Orchestration](#orchestration)).
+- `schedule`: the nightly `CI-codeql`, `CI-maketest`, `CI-pg-compat` and
+  `CI-tsdb-sizing` runs start from `v3.1`; `CI-codeql` and `CI-maketest`
+  build its HEAD.
+- `workflow_dispatch`: a workflow is listed for dispatch only once its file
+  is on `v3.1`, whatever `--ref` the run then builds.
+
+Push and PR workflows (`CI-trigger`, `CI-lint-groups-json`) use the file on
+the pushed branch or the PR's base, as before. Closing keywords such as
+`Fixes #N` close an issue only when the PR merges into the default branch, so
+an issue fixed by a PR merged into `v3.0` must be closed by hand.
 
 ### The caller shape
 
@@ -258,8 +281,8 @@ A few design choices that are not obvious from reading the YAML alone:
 Because a `workflow_run`-triggered workflow receives
 `github.event.workflow_run.head_sha` equal to the SHA of the workflow that
 triggered it — and `CI-builds` is itself `workflow_run`-triggered, meaning
-it always runs "on the default branch" with `head_sha` pointing at `v3.0`
-HEAD, not at the PR commit. Chaining test workflows off `CI-builds` was
+it always runs "on the default branch" with `head_sha` pointing at the
+default branch's HEAD (`v3.0` at the time), not at the PR commit. Chaining test workflows off `CI-builds` was
 tried once (commit `9671a414a3`) and immediately broken: every PR test run
 checked out `v3.0` code instead of PR code. It was reverted in
 `78b8f5ac6` ("ci: revert test workflows to listen on CI-trigger
@@ -363,8 +386,8 @@ not evidence that tests passed; branch-protection settings are unchanged.
 
 Rollout: merge these caller changes into `v3.0`, then update existing feature
 branches from `v3.0` before relying on the label. `workflow_run` callers come
-from the default branch, while push/PR workflows need the updated feature-branch
-files. No `GH-Actions` change is needed. Until both sides are updated, retain
+from the default branch (`v3.1`, after the merge of `v3.0` into it), while
+push/PR workflows need the updated feature-branch files. No `GH-Actions` change is needed. Until both sides are updated, retain
 `[skip ci]` in commits that must not start CI.
 
 ### Opt-in TAP ASAN
@@ -638,9 +661,12 @@ Cache entries expire after 7 days of inactivity (GitHub's default policy).
 
 ## PR-label-selected product tiers
 
-All standard TAP configurations build the same source revision. With no tier
-labels CI builds v4.0 (`PROXYSQL40=1`). `ci:v3.0` adds Stable (no tier flag),
-and `ci:v3.1` adds Innovative (`PROXYSQL31=1`). Both labels select all three.
+All standard TAP configurations build the same source revision. A pull
+request against `v3.0` and a push to `v3.0` build and test only the v3.0 tier
+(no tier flag), whatever the labels: that branch ships only v3.0. Elsewhere CI
+builds v4.0 (`PROXYSQL40=1`); `ci:v3.0` adds the v3.0 tier (it is ignored
+against `v3.1`), and `ci:v3.1` adds the v3.1 tier (`PROXYSQL31=1`). Pushes to
+other branches and manual dispatches build only v4.0.
 `ci:asan` selects ASAN for each selected tier instead of a second normal build.
 The independent unit ASAN/TSAN and cluster-simulator pipelines retain their scope.
 
@@ -890,7 +916,15 @@ older pushes. Producers and consumers also reject
 superseded PR work before registering checks or reading artifacts. Label-only
 changes do not trigger the sweep. Deploy the engine reusable before the caller.
 
-| Caller (v3.0) | Reusable (GH-Actions) | Trigger | Purpose | Status |
+GitHub blocks `pull_request_target` in public repositories by default (enforced
+since 2 December 2026; the run ends in `startup_failure`). A repository Actions
+policy (Settings → Actions → Policies, policy 31904) allows `pull_request_target`,
+`push` and `workflow_call` for `.github/workflows/CI-cancel-superseded.yml`
+only (#6843). Keep every other workflow off `pull_request_target`: GitHub's
+documentation does not say whether a policy limited to one file still blocks
+the event elsewhere. #6847 adds a lint test for this.
+
+| Caller (release branches) | Reusable (GH-Actions) | Trigger | Purpose | Status |
 |---|---|---|---|---|
 | `CI-trigger.yml` | `ci-trigger.yml` | `push`, `pull_request`, `workflow_dispatch` | Anchor PR `head_sha`, block on `CI-builds` | ✅ |
 | `CI-builds.yml` | `ci-builds.yml` | `workflow_run[in_progress]` on `CI-trigger` | Build the handoff, publish the artifact | ✅ |
@@ -997,7 +1031,7 @@ gh workflow run CI-package-arm64-tarball.yml --repo sysown/proxysql --ref v3.0
 ```
 
 > Note: `workflow_dispatch` workflows are only dispatchable once the file
-> exists on the repo's **default branch** (`v3.0`).
+> exists on the repo's **default branch** (`v3.1`).
 
 Each run's `build` job is a **matrix over the three feature tiers**, so one
 dispatch produces three tarballs per architecture (`CURVER` is bumped per
@@ -1024,7 +1058,7 @@ To build a tarball locally (the exact command the workflow runs — needs Docker
 and access to the AlmaLinux 9 packaging image; arch is taken from `uname -m`):
 
 ```bash
-make tarball-almalinux9                 # Stable (v3.0.x)
+make tarball-almalinux9                 # v3.0 tier (3.0.x)
 make tarball-almalinux9 PROXYSQL31=1    # v3.1.x (FFTO + TSDB)
 make tarball-almalinux9 PROXYSQL40=1    # v4.0.x (+ mysqlx/genai plugins)
 ```
@@ -1094,8 +1128,9 @@ sed "s/legacy-g4/mysql90-g1/g; s/ci-legacy-g4/ci-mysql90-g1/" CI-legacy-g4.yml >
 ### 5. Merge order
 
 **This matters.** `workflow_run`-triggered files are only read from the
-default branch, so the caller on `v3.0` will start resolving
-`ci-mysql90-g1.yml@GH-Actions` the moment it lands. If that file doesn't
+default branch, so the caller on `v3.1` will start resolving
+`ci-mysql90-g1.yml@GH-Actions` the moment it lands there (directly or through
+the merge of `v3.0` into `v3.1`). If that file doesn't
 yet exist on `GH-Actions`, the first run errors out with
 `Unable to resolve action`.
 
@@ -1504,9 +1539,9 @@ They will usually agree (same status), but they are not the same object.
 
 This is not standard GitHub Actions vocabulary — it is a convention
 ProxySQL uses to work around GitHub's rule that `workflow_run`-triggered
-workflows must live on the default branch (`v3.0`).
+workflows must live on the default branch (`v3.1`).
 
-- A **caller** is a `.github/workflows/CI-*.yml` file on `v3.0` (uppercase
+- A **caller** is a `.github/workflows/CI-*.yml` file on the release branches (uppercase
   `CI-`). Its only job body is `uses: …@GH-Actions`, delegating to a
   reusable on the other branch.
 - A **reusable** is a `.github/workflows/ci-*.yml` file on `GH-Actions`
@@ -1537,7 +1572,7 @@ fits into exactly one slot here:
 │  WORKFLOW                                                           │
 │  (the YAML file on disk, e.g. ci-maketest.yml)                      │
 │  name: CI-maketest                                                  │
-│  lives on a branch (v3.0 if caller, GH-Actions if reusable)         │
+│  lives on a branch (v3.x if caller, GH-Actions if reusable)         │
 │                                                                     │
 │    ┌───────────────────────────────────────────────────────────┐    │
 │    │  WORKFLOW RUN                                             │    │

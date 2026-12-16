@@ -17,38 +17,10 @@
 #include "noise_utils.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 #include "pgsql_native_tier.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl) {
-    
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
 
 bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
     auto fnResultType = [](const char* query) -> int {
@@ -486,7 +458,8 @@ std::vector<std::pair<std::string, void (*)(PGconn*, PGconn*)>> tests = {
  * - It runs for libpq and for native mode (when the build has it).
  * - It uses a role of its own, named after the run, so the backend lookups see only this test and no
  *   connection pooled by an earlier run can be handed to it.
- * - Variables are changed at runtime only and restored.
+ * - Only the runtime configuration is changed, and it is not put back: the harness reloads the
+ *   configuration before every test.
  */
 namespace teardown {
 
@@ -513,51 +486,6 @@ struct CopyKind {
 // Exit codes of the client process.
 static const int CHILD_COPY_ERROR = 3, CHILD_COPY_DONE = 4, CHILD_NO_COPY = 5;
 
-static void silenceNotices(void*, const char*) {}
-
-static std::string connInfo(const char* h, int p, const char* u, const char* pw, const char* db) {
-	std::stringstream ss;
-	ss << "host=" << h << " port=" << p << " user=" << u << " password=" << pw;
-	if (db && *db) ss << " dbname=" << db;
-	ss << " sslmode=disable connect_timeout=10";
-	return ss.str();
-}
-
-static PGConnPtr openConn(const char* h, int p, const char* u, const char* pw, const char* db) {
-	PGConnPtr c(PQconnectdb(connInfo(h, p, u, pw, db).c_str()), &PQfinish);
-	if (c) PQsetNoticeProcessor(c.get(), &silenceNotices, nullptr);
-	return c;
-}
-static PGConnPtr openAdmin()   { return openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, ""); }
-static PGConnPtr openBackend() { return openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username, cl.pgsql_server_password, "postgres"); }
-static PGConnPtr openClient()  { return openConn(cl.pgsql_host, cl.pgsql_port, USER.c_str(), PASS, "postgres"); }
-
-static bool execOk(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	const ExecStatusType st = PQresultStatus(r);
-	const bool good = (st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK);
-	if (!good) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return good;
-}
-
-static std::string scalar(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string out;
-	if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		out = PQgetvalue(r, 0, 0);
-	PQclear(r);
-	return out;
-}
-
-static bool setVar(PGconn* admin, const std::string& name, const std::string& value) {
-	return execOk(admin, "SET " + name + "='" + value + "'") && execOk(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-}
-
-static std::string runtimeVar(PGconn* admin, const std::string& name) {
-	return scalar(admin, "SELECT variable_value FROM runtime_global_variables WHERE variable_name='" + name + "'");
-}
-
 static bool waitFor(const std::function<bool()>& cond, int seconds) {
 	const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
 	while (std::chrono::steady_clock::now() < end) {
@@ -570,14 +498,14 @@ static bool waitFor(const std::function<bool()>& cond, int seconds) {
 // Whether the connection to backend `pid` shows up among the free connections within `seconds`.
 static bool pooledWithin(PGconn* admin, const std::string& pid, int seconds) {
 	const std::string q = "SELECT count(*) FROM stats_pgsql_free_connections WHERE pgsql_info LIKE '%\"backend_pid\":" + pid + ",%'";
-	const bool seen = waitFor([&]() { return scalar(admin, q) != "0"; }, seconds);
+	const bool seen = waitFor([&]() { return pg_scalar(admin, q) != "0"; }, seconds);
 	if (seen) diag("the connection to backend %s is in the pool as free", pid.c_str());
 	return seen;
 }
 
 // Backend protocol of this role's free connections, as ProxySQL records it.
 static std::string poolMode(PGconn* admin) {
-	const std::string info = scalar(admin, std::string("SELECT group_concat(pgsql_info) FROM stats_pgsql_free_connections WHERE user='") + USER + "'");
+	const std::string info = pg_scalar(admin, std::string("SELECT group_concat(pgsql_info) FROM stats_pgsql_free_connections WHERE user='") + USER + "'");
 	const bool native = info.find("\"native_mode\":true") != std::string::npos;
 	const bool libpq = info.find("\"native_mode\":false") != std::string::npos;
 	return native && !libpq ? "native" : libpq && !native ? "libpq" : "(" + info + ")";
@@ -586,12 +514,12 @@ static std::string poolMode(PGconn* admin) {
 // A query from a new session. With query retries off, a session handed the pooled connection fails
 // instead of quietly retrying on another one.
 static bool newQueryWorks() {
-	auto c = openClient();
+	auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, USER, PASS).dbname("postgres").sslmode("disable").connect_timeout(10).no_notices());
 	if (PQstatus(c.get()) != CONNECTION_OK) {
 		diag("new client connect failed: %s", PQerrorMessage(c.get()));
 		return false;
 	}
-	const std::string v = scalar(c.get(), "SELECT 1");
+	const std::string v = pg_scalar(c.get(), "SELECT 1");
 	if (v != "1") diag("new session's SELECT 1 failed: %s", PQerrorMessage(c.get()));
 	return v == "1";
 }
@@ -651,15 +579,15 @@ static int waitChild(pid_t child, int seconds) {
 
 // The backend running this role's COPY.
 static std::string copyBackendPid(PGconn* be) {
-	return scalar(be, std::string("SELECT pid FROM pg_stat_activity WHERE usename='") + USER
+	return pg_scalar(be, std::string("SELECT pid FROM pg_stat_activity WHERE usename='") + USER
 		+ "' AND query LIKE 'COPY%' AND state='active' ORDER BY backend_start DESC LIMIT 1");
 }
 
 // What the backend and ProxySQL show for this role, for a failure report.
 static void diagState(PGconn* admin, PGconn* be) {
-	diag("backend sees: %s", scalar(be, std::string("SELECT string_agg(pid || ' ' || state || ' ' || coalesce(wait_event, '-') || ' '"
+	diag("backend sees: %s", pg_scalar(be, std::string("SELECT string_agg(pid || ' ' || state || ' ' || coalesce(wait_event, '-') || ' '"
 		" || left(query, 40), '; ') FROM pg_stat_activity WHERE usename='") + USER + "'").c_str());
-	diag("ProxySQL sees: %s", scalar(admin, std::string("SELECT group_concat(SessionID || ' ' || command || ' ' || backend_pid || ' '"
+	diag("ProxySQL sees: %s", pg_scalar(admin, std::string("SELECT group_concat(SessionID || ' ' || command || ' ' || backend_pid || ' '"
 		" || coalesce(backend_state, '-'), '; ') FROM stats_pgsql_processlist WHERE user='") + USER + "'").c_str());
 }
 
@@ -670,7 +598,7 @@ static void diagState(PGconn* admin, PGconn* be) {
 static std::string startCopy(PGconn* admin, PGconn* be, const CopyKind& k, pid_t* child, int* early_rc) {
 	*early_rc = -2;
 	if (!waitFor([&]() { return copyBackendPid(be).empty(); }, 15)) diag("a COPY of an earlier case is still running on the backend");
-	*child = startCopyClient(connInfo(cl.pgsql_host, cl.pgsql_port, USER.c_str(), PASS, "postgres"), k);
+	*child = startCopyClient(pg_conninfo(pg_opts(cl.pgsql_host, cl.pgsql_port, USER, PASS).dbname("postgres").sslmode("disable").connect_timeout(10)), k);
 	std::string pid;
 	int status = 0;
 	if (*child > 0) waitFor([&]() {
@@ -686,41 +614,20 @@ static std::string startCopy(PGconn* admin, PGconn* be, const CopyKind& k, pid_t
 	return pid;
 }
 
-// A hostgroup no server is in, used to move the servers out of HG for a moment.
-static const int SPARE_HG = 9628;
-
-// Drops the hostgroup's free connections, so the next ones are opened in the backend mode now set.
-// A server taken out of the hostgroup has them dropped at once. OFFLINE_HARD would leave them to a
-// later maintenance pass, which skips the server once its status is back to ONLINE. Moving the rows
-// keeps every column as it was.
-static bool flushPool(PGconn* admin) {
-	const std::string hg = std::to_string(HG), spare = std::to_string(SPARE_HG);
-	const bool out = execOk(admin, "UPDATE pgsql_servers SET hostgroup_id=" + spare + " WHERE hostgroup_id=" + hg)
-		&& execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	// Moved back even if the step above failed, so the hostgroup is not left empty.
-	const bool back = execOk(admin, "UPDATE pgsql_servers SET hostgroup_id=" + hg + " WHERE hostgroup_id=" + spare)
-		&& execOk(admin, "LOAD PGSQL SERVERS TO RUNTIME");
-	usleep(300000);
-	return out && back;
-}
-
-static void cleanupRole(PGconn* admin, PGconn* be) {
-	execOk(admin, std::string("DELETE FROM pgsql_users WHERE username='") + USER + "'");
-	execOk(admin, "LOAD PGSQL USERS TO RUNTIME");
-	scalar(be, std::string("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename='") + USER + "'");
-	execOk(be, "DROP TABLE IF EXISTS " + SINK + ", " + SRC);
-	execOk(be, "DROP FUNCTION IF EXISTS " + SINK + "_drop()");
-	execOk(be, std::string("DROP ROLE IF EXISTS ") + USER);
+// The test's role, tables and function on PostgreSQL.
+static void cleanupRole(PGconn* be) {
+	pg_scalar(be, std::string("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename='") + USER + "'");
+	pg_exec_ok(be, "DROP TABLE IF EXISTS " + SINK + ", " + SRC);
+	pg_exec_ok(be, "DROP FUNCTION IF EXISTS " + SINK + "_drop()");
+	pg_exec_ok(be, std::string("DROP ROLE IF EXISTS ") + USER);
 }
 
 // Roles of earlier runs that did not get to clean up, found by their name.
-static void cleanupLeftovers(PGconn* admin, PGconn* be) {
-	execOk(admin, "DELETE FROM pgsql_users WHERE username LIKE 'copy\\_teardown\\_%' ESCAPE '\\'");
-	execOk(admin, "LOAD PGSQL USERS TO RUNTIME");
-	scalar(be, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename LIKE 'copy\\_teardown\\_%'");
-	execOk(be, "DO $$DECLARE r text; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE tablename LIKE 'copy\\_teardown\\_%' LOOP"
+static void cleanupLeftovers(PGconn* be) {
+	pg_scalar(be, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename LIKE 'copy\\_teardown\\_%'");
+	pg_exec_ok(be, "DO $$DECLARE r text; BEGIN FOR r IN SELECT tablename FROM pg_tables WHERE tablename LIKE 'copy\\_teardown\\_%' LOOP"
 		" EXECUTE format('DROP TABLE %I', r); END LOOP; END$$");
-	execOk(be, "DO $$DECLARE r text; BEGIN FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'copy\\_teardown\\_%' LOOP"
+	pg_exec_ok(be, "DO $$DECLARE r text; BEGIN FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'copy\\_teardown\\_%' LOOP"
 		" EXECUTE format('DROP ROLE %I', r); END LOOP; END$$");
 }
 
@@ -731,7 +638,7 @@ static void teardownCase(PGconn* admin, PGconn* be, const std::string& mode, con
 	int early_rc;
 	const std::string pid = startCopy(admin, be, k, &child, &early_rc);
 	if (kill_backend) {
-		const std::string terminated = pid.empty() ? "" : scalar(be, "SELECT pg_terminate_backend(" + pid + ")");
+		const std::string terminated = pid.empty() ? "" : pg_scalar(be, "SELECT pg_terminate_backend(" + pid + ")");
 		const int rc = early_rc != -2 ? early_rc : child > 0 ? waitChild(child, 15) : -1;
 		if (rc != CHILD_COPY_ERROR) {
 			diag("pg_terminate_backend(%s) returned '%s'; the client exited with %d (-1: still running after 15 s)",
@@ -751,7 +658,7 @@ static void teardownCase(PGconn* admin, PGconn* be, const std::string& mode, con
 			"%s: the connection whose backend is still in the COPY was not pooled (watched for 4 s)", what.c_str());
 	}
 	ok(newQueryWorks(), "%s: a new session's query right after works, with query retries off", what.c_str());
-	if (!pid.empty()) scalar(be, "SELECT pg_terminate_backend(" + pid + ")");  // it would run the whole COPY first
+	if (!pid.empty()) pg_scalar(be, "SELECT pg_terminate_backend(" + pid + ")");  // it would run the whole COPY first
 }
 
 static void runMode(PGconn* admin, PGconn* be, const std::string& mode) {
@@ -776,7 +683,7 @@ static void runMode(PGconn* admin, PGconn* be, const std::string& mode) {
 	// refuses a COPY at Parse, so it never switches to fast forward and no session can be torn down
 	// in the middle of one. This checks that the refusal holds and leaves nothing behind.
 	{
-		auto c = openClient();
+		auto c = pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, USER, PASS).dbname("postgres").sslmode("disable").connect_timeout(10).no_notices());
 		std::string sqlstate;
 		if (PQstatus(c.get()) == CONNECTION_OK) {
 			PGresult* r = PQexecParams(c.get(), COPY_SQL, 0, nullptr, nullptr, nullptr, nullptr, 0);
@@ -788,7 +695,7 @@ static void runMode(PGconn* admin, PGconn* be, const std::string& mode) {
 		}
 		ok(sqlstate == "0A000", "%s, extended query: ProxySQL refuses the COPY with 0A000 (got %s)", mode.c_str(), sqlstate.c_str());
 		ok(copyBackendPid(be).empty(), "%s, extended query: no backend runs the refused COPY", mode.c_str());
-		ok(scalar(c.get(), "SELECT 1") == "1", "%s, extended query: the session still works after the refusal", mode.c_str());
+		ok(pg_scalar(c.get(), "SELECT 1") == "1", "%s, extended query: the session still works after the refusal", mode.c_str());
 	}
 }
 
@@ -799,43 +706,38 @@ static const int TESTS_PER_MODE = 3 * 2 * 3 + 1 + 3;
 
 static void run(PGconn* admin, bool native_supported) {
 	diag(">>>> Running a COPY torn down mid-stream <<<<");
-	PGConnPtr be = openBackend();
+	PGConnPtr be = pg_connect(pg_server_opts(cl).dbname("postgres").sslmode("disable").connect_timeout(10).no_notices());
 	if (PQstatus(be.get()) != CONNECTION_OK) { BAIL_OUT("direct backend connect failed: %s", PQerrorMessage(be.get())); return; }
 
 	const std::vector<std::string> modes = native_supported ? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
-	const std::string saved_retries = runtimeVar(admin, "pgsql-query_retries_on_failure");
-	const std::string saved_native = runtimeVar(admin, "pgsql-use_native_backend_protocol");
-	const std::string servers = scalar(admin, "SELECT count(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG));
+	const std::string servers = pg_scalar(admin, "SELECT count(*) FROM pgsql_servers WHERE hostgroup_id=" + std::to_string(HG));
 	if (servers.empty() || servers == "0") { BAIL_OUT("no pgsql_servers rows in hostgroup %d", HG); return; }
 
-	cleanupLeftovers(admin, be.get());  // roles left by aborted runs
-	const bool role_ok = execOk(be.get(), std::string("CREATE ROLE ") + USER + " LOGIN PASSWORD '" + PASS + "'")
-		&& execOk(admin, std::string("INSERT INTO pgsql_users (username,password,active,default_hostgroup) VALUES ('")
-			+ USER + "','" + PASS + "',1," + std::to_string(HG) + ")")
-		&& execOk(admin, "LOAD PGSQL USERS TO RUNTIME")
-		&& setVar(admin, "pgsql-query_retries_on_failure", "0")
-		&& execOk(be.get(), "CREATE UNLOGGED TABLE " + SINK + " (a int, b text)")
+	cleanupLeftovers(be.get());  // roles left by aborted runs
+	const bool role_ok = pg_exec_ok(be.get(), std::string("CREATE ROLE ") + USER + " LOGIN PASSWORD '" + PASS + "'")
+		&& pg_store_user(admin, USER, PASS, HG)
+		&& pg_set_admin_var(admin, "pgsql-query_retries_on_failure", "0")
+		&& pg_exec_ok(be.get(), "CREATE UNLOGGED TABLE " + SINK + " (a int, b text)")
 		// The sink keeps nothing.
-		&& execOk(be.get(), "CREATE OR REPLACE FUNCTION " + SINK + "_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
-		&& execOk(be.get(), "CREATE TRIGGER " + SINK + "_drop BEFORE INSERT ON " + SINK + " FOR EACH ROW EXECUTE FUNCTION " + SINK + "_drop()")
-		&& execOk(be.get(), "CREATE UNLOGGED TABLE " + SRC + " AS SELECT g, repeat('x', 1000) AS b FROM generate_series(1, "
+		&& pg_exec_ok(be.get(), "CREATE OR REPLACE FUNCTION " + SINK + "_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
+		&& pg_exec_ok(be.get(), "CREATE TRIGGER " + SINK + "_drop BEFORE INSERT ON " + SINK + " FOR EACH ROW EXECUTE FUNCTION " + SINK + "_drop()")
+		&& pg_exec_ok(be.get(), "CREATE UNLOGGED TABLE " + SRC + " AS SELECT g, repeat('x', 1000) AS b FROM generate_series(1, "
 			+ std::to_string(SRC_ROWS) + ") g")
-		&& execOk(be.get(), "GRANT INSERT ON " + SINK + " TO " + USER)
-		&& execOk(be.get(), "GRANT SELECT ON " + SRC + " TO " + USER);
+		&& pg_exec_ok(be.get(), "GRANT INSERT ON " + SINK + " TO " + USER)
+		&& pg_exec_ok(be.get(), "GRANT SELECT ON " + SRC + " TO " + USER);
 	ok(role_ok, "test role %s, its tables created and query retries turned off", USER.c_str());
 
 	if (role_ok) {
 		for (const auto& mode : modes) {
-			if (native_supported) setVar(admin, "pgsql-use_native_backend_protocol", mode == "native" ? "true" : "false");
-			flushPool(admin);
+			if (native_supported) pg_set_native_mode(admin, mode == "native");
+			// Pooled connections keep their backend mode: the next ones are opened in the mode now set.
+			pg_pool_drain(admin, HG);
 			runMode(admin, be.get(), mode);
 		}
 	}
 
-	if (!saved_retries.empty()) setVar(admin, "pgsql-query_retries_on_failure", saved_retries);
-	if (native_supported && !saved_native.empty()) setVar(admin, "pgsql-use_native_backend_protocol", saved_native);
-	flushPool(admin);  // nothing of this test's role stays pooled
-	cleanupRole(admin, be.get());
+	pg_pool_drain(admin, HG);  // nothing of this test's role stays pooled
+	cleanupRole(be.get());
 	diag(">>>> Done <<<<");
 }
 
@@ -857,14 +759,6 @@ static const int PAR_SESSIONS = 8;
 static const int PAR_ROWS = 50000;
 // Per backend protocol: 2 digest + 1 parallel, and 1 with FFTO where the build has it.
 static const int TESTS_PER_PROTOCOL = 3;
-
-static std::string scalar(PGconn* c, const std::string& q) {
-    PGresult* r = PQexec(c, q.c_str());
-    std::string out;
-    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0)) out = PQgetvalue(r, 0, 0);
-    PQclear(r);
-    return out;
-}
 
 // Runs a COPY TO STDOUT. Returns "<rows> <bytes>", or "ERR ..." on failure.
 static std::string copy_out(PGconn* c, const std::string& sql) {
@@ -901,7 +795,7 @@ static std::string series_sql(int n) {
 }
 
 static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) {
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!c || !executeQueries(c.get(), { "DROP TABLE IF EXISTS " + SRC,
             "CREATE TABLE " + SRC + " AS SELECT g, md5(g::text) AS h FROM generate_series(1, " + std::to_string(SRC_ROWS) + ") g" })) {
         BAIL_OUT("could not create %s", SRC.c_str());
@@ -916,9 +810,9 @@ static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) 
     for (int i = 0; i < 3; i++) got += copy_out(c.get(), series_sql(100)) + ";";
     std::string table_n, series_n, table_rows;
     for (int i = 0; i < 30 && !(table_n == "2" && series_n == "3"); i++) {
-        table_n = scalar(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY " + SRC + " TO STDOUT'");
-        table_rows = scalar(admin, "SELECT COALESCE(SUM(sum_rows_sent),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY " + SRC + " TO STDOUT'");
-        series_n = scalar(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY (SELECT g,md5(%'"
+        table_n = pg_scalar(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY " + SRC + " TO STDOUT'");
+        table_rows = pg_scalar(admin, "SELECT COALESCE(SUM(sum_rows_sent),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY " + SRC + " TO STDOUT'");
+        series_n = pg_scalar(admin, "SELECT COALESCE(SUM(count_star),0) FROM stats_pgsql_query_digest WHERE digest_text LIKE 'COPY (SELECT g,md5(%'"
             " OR digest_text LIKE 'COPY (SELECT g, md5(%'");
         if (!(table_n == "2" && series_n == "3")) usleep(100000);
     }
@@ -933,10 +827,10 @@ static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) 
     std::vector<std::thread> threads;
     for (int t = 0; t < PAR_SESSIONS; t++) {
         threads.emplace_back([&, t]() {
-            PGConnPtr p = createNewConnection(ConnType::BACKEND, t % 2 == 1);
+            PGConnPtr p = pg_create_connection(cl, ConnType::BACKEND, "", t % 2 == 1);
             if (!p) { results[t] = "no connection"; return; }
             results[t] = copy_out(p.get(), t % 4 < 2 ? series_sql(PAR_ROWS) : table_sql);
-            after[t] = scalar(p.get(), "SELECT 1");
+            after[t] = pg_scalar(p.get(), "SELECT 1");
         });
     }
     for (auto& th : threads) th.join();
@@ -955,10 +849,10 @@ static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) 
         std::string ff;
         bool good = true;
         for (bool client_tls : { false, true }) {
-            PGConnPtr f = createNewConnection(ConnType::BACKEND, client_tls);
+            PGConnPtr f = pg_create_connection(cl, ConnType::BACKEND, "", client_tls);
             const std::string a = f ? copy_out(f.get(), table_sql) : "no connection";
             const std::string b = f ? copy_out(f.get(), series_sql(PAR_ROWS)) : "no connection";
-            const std::string v = f ? scalar(f.get(), "SELECT 1") : "";
+            const std::string v = f ? pg_scalar(f.get(), "SELECT 1") : "";
             good = good && a == expect_table && b == series_size(PAR_ROWS) && v == "1";
             ff += std::string(client_tls ? " TLS: " : " plain: ") + a + " / " + b + " / " + v + ";";
         }
@@ -973,7 +867,7 @@ static void run_protocol(PGconn* admin, const std::string& protocol, bool ffto) 
 
 void execute_tests(bool with_ssl, bool diff_conn) {
 
-    PGConnPtr admin_conn_1 = createNewConnection(ConnType::ADMIN, with_ssl);
+    PGConnPtr admin_conn_1 = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
 
     if (!executeQueries(admin_conn_1.get(), {
        "DELETE FROM pgsql_query_rules",
@@ -982,8 +876,8 @@ void execute_tests(bool with_ssl, bool diff_conn) {
         return;
 
     if (diff_conn == false) {
-        PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-        PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+        PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+        PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
         if (!admin_conn || !backend_conn) {
             BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -1002,8 +896,8 @@ void execute_tests(bool with_ssl, bool diff_conn) {
         for (const auto& test : tests) {
             diag(">>>> Running %s - Shared Connection: %s <<<<", test.first.c_str(), diff_conn ? "False" : "True");
 
-            PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-            PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+            PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+            PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
             if (!admin_conn || !backend_conn) {
                 BAIL_OUT("Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
@@ -1025,13 +919,14 @@ int main(int argc, char** argv) {
 	spawn_internal_noise(cl, internal_noise_prometheus_poller);
 	spawn_internal_noise(cl, internal_noise_rest_prometheus_poller, {{"enable_rest_api", "true"}});
 
-	PGConnPtr admin = createNewConnection(ConnType::ADMIN, false);
+	PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN, "", false);
 	if (!admin) { BAIL_OUT("Error: failed to connect to admin in file %s, line %d\n", __FILE__, __LINE__); return exit_status(); }
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 	const bool native_supported = pgsql_native_supported(admin.get());
 	const std::vector<std::string> protocols = native_supported
 		? std::vector<std::string> { "libpq", "native" } : std::vector<std::string> { "libpq" };
 	const int teardown_tests = 1 + (int)protocols.size() * teardown::TESTS_PER_MODE;
-	const bool ffto_supported = teardown::scalar(admin.get(),
+	const bool ffto_supported = pg_scalar(admin.get(),
 		"SELECT count(*) FROM global_variables WHERE variable_name='pgsql-ffto_enabled'") == "1";
 	const int per_protocol = 42 * 2 + more_to::TESTS_PER_PROTOCOL + (ffto_supported ? 1 : 0);
 
@@ -1041,24 +936,18 @@ int main(int argc, char** argv) {
 		plan((int)protocols.size() * per_protocol + teardown_tests);
 	}
 
-	const std::string saved_native = teardown::runtimeVar(admin.get(), "pgsql-use_native_backend_protocol");
 	for (const std::string& protocol : protocols) {
 		diag("==== backend protocol: %s ====", protocol.c_str());
-		// Dropping the servers drops their pooled connections, so the next ones use the protocol set here. The
-		// harness loads the config from disk before every test, so the disk copy is the one to put back.
-		if (native_supported && !executeQueries(admin.get(), {
-				"SET pgsql-use_native_backend_protocol='" + std::string(protocol == "native" ? "true" : "false") + "'",
-				"LOAD PGSQL VARIABLES TO RUNTIME", "DELETE FROM pgsql_servers", "LOAD PGSQL SERVERS TO RUNTIME",
-				"LOAD PGSQL SERVERS FROM DISK", "LOAD PGSQL SERVERS TO RUNTIME" }))
+		// Draining the pool drops the pooled connections, so the next ones use the protocol set here.
+		if (native_supported && !(pg_set_native_mode(admin.get(), protocol == "native")
+				&& pg_pool_drain(admin.get(), teardown::HG) == 0))
 			BAIL_OUT("could not switch the backend protocol to %s", protocol.c_str());
-		usleep(300000);
 		execute_tests(true, false);
 		execute_tests(false, false);
 		more_to::run_protocol(admin.get(), protocol, ffto_supported);
 	}
-	if (native_supported && !saved_native.empty()) teardown::setVar(admin.get(), "pgsql-use_native_backend_protocol", saved_native);
 
-    // Runs last: it changes query retries, the backend protocol and the server statuses, and restores them.
+    // Runs last: it changes query retries and the backend protocol, and drains the pool.
     teardown::run(admin.get(), native_supported);
 
     return exit_status();

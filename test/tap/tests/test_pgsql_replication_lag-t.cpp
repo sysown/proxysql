@@ -21,6 +21,7 @@
 #include "tap.h"
 #include "command_line.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 using std::string;
 using std::vector;
@@ -31,36 +32,10 @@ using std::vector;
 #define PG_QUERY_T(conn, query) \
 	do { \
 		diag("%s:%d: Executing query: %s", __func__, __LINE__, query); \
-		PGresult* res = PQexec(conn, query); \
-		if (PQresultStatus(res) != PGRES_COMMAND_OK && PQresultStatus(res) != PGRES_TUPLES_OK) { \
-			fprintf(stderr, "File %s, line %d, Error: %s\n", \
-					__FILE__, __LINE__, PQerrorMessage(conn)); \
-			PQclear(res); \
+		if (!pg_exec_ok(conn, query)) { \
 			return EXIT_FAILURE; \
 		} \
-		PQclear(res); \
 	} while(0)
-
-PGconn* create_new_conn(const CommandLine& cl, bool with_ssl) {
-	std::stringstream ss;
-
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port;
-	ss << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password;
-	ss << " sslmode=disable";
-	ss << " dbname=sysbench";
-
-	diag("Creating PostgreSQL connection   params=\"%s\"", ss.str().c_str());
-	PGconn* conn { PQconnectdb(ss.str().c_str()) };
-	const bool res = (conn && PQstatus(conn) == CONNECTION_OK);
-
-	if (res) {
-		return conn;
-	} else {
-		fprintf(stderr, "File %s, line %d, Error: Connection failed\n", __FILE__, __LINE__);
-		PQfinish(conn);
-		return nullptr;
-	}
-}
 
 const char* REPL_PORT { get_env_str("TAP_REPLICA_PORT", "15433") };
 const string TEST_DATADIR { get_env_str("TAP_WORKDIR", ".") + _S("/test_pgsql_replication_lag") };
@@ -286,7 +261,7 @@ int main(int argc, char** argv) {
 	MYSQL_QUERY_T(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 
 	// Create connection to PostgreSQL
-	PGconn* pgconn = create_new_conn(cl, false);
+	PGconn* pgconn = pg_connect_checked(pg_client_opts(cl).sslmode("disable").dbname("sysbench"), "ProxySQL").release();
 	if (pgconn == nullptr) {
 		return EXIT_FAILURE;
 	}

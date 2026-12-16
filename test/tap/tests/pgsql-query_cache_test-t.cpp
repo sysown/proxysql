@@ -17,13 +17,12 @@
 #include "noise_utils.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
 
 #define NUM_THREADS 3
 #define PGSLEEP_QUERY "SELECT PG_SLEEP(1)"
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 
 class TestMetrics {
 public:
@@ -63,50 +62,6 @@ public:
 private:
     std::chrono::time_point<std::chrono::high_resolution_clock> lastTime;
 };
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-// 'extra' is appended to the conninfo, e.g. "options='-c TimeZone=UTC'".
-PGConnPtr createNewConnection(ConnType conn_type, bool with_ssl, const char* extra = "") {
-    std::stringstream ss;
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_password : cl.admin_password;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-    ss << " " << extra;
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        diag("Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-    for (const auto& query : queries) {
-        diag("Running: %s", query.c_str());
-        PGresult* res = PQexec(conn, query.c_str());
-        bool success = PQresultStatus(res) == PGRES_COMMAND_OK ||
-            PQresultStatus(res) == PGRES_TUPLES_OK;
-        if (!success) {
-            diag("Failed to execute query '%s': %s",
-                query.c_str(), PQerrorMessage(conn));
-            PQclear(res);
-            return false;
-        }
-        PQclear(res);
-    }
-    return true;
-}
 
 bool prepareAndExec(PGconn* conn,
     const char* stmtName,
@@ -151,7 +106,7 @@ bool prepareAndExec(PGconn* conn,
 }
 
 void run_pgsleep_thread(double* timer_result) {
-    PGConnPtr pg_conn = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr pg_conn = pg_create_connection(cl, ConnType::BACKEND, "", false);
 
     if (!pg_conn) {
         *timer_result = -1.0;
@@ -167,7 +122,7 @@ void run_pgsleep_thread(double* timer_result) {
         usleep(1400000);  // Sleep for 1.4 seconds
 
         Timer stopwatch;
-        if (!executeQueries(pg_conn.get(), { PGSLEEP_QUERY })) {
+        if (!pg_exec_all(pg_conn.get(), { PGSLEEP_QUERY })) {
             *timer_result = -1.0;
             return;
         }
@@ -218,7 +173,7 @@ void execute_multi_threaded_test(PGconn* admin_conn, PGconn* conn) {
     double timer_results[NUM_THREADS];
     std::vector<std::thread> mythreads(NUM_THREADS);
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -227,7 +182,7 @@ void execute_multi_threaded_test(PGconn* admin_conn, PGconn* conn) {
         })) 
         return;
 
-    if (!executeQueries(conn, { PGSLEEP_QUERY }))
+    if (!pg_exec_all(conn, { PGSLEEP_QUERY }))
         return;
     
     for (unsigned int i = 0; i < NUM_THREADS; i++) {
@@ -256,7 +211,7 @@ void execute_multi_threaded_test(PGconn* admin_conn, PGconn* conn) {
         "3 clients should take 1 second to execute the query. "
         "Expected: '%d', Actual: '%d'", expected_num_slow_clients, num_slow_clients);
 
-    executeQueries(admin_conn, {
+    pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=256 WHERE variable_name='pgsql-query_cache_size_MB'",
@@ -268,7 +223,7 @@ void execute_multi_threaded_purge_test(PGconn* admin_conn, PGconn* conn) {
     double timer_results[NUM_THREADS];
     std::vector<std::thread> mythreads(NUM_THREADS);
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -278,7 +233,7 @@ void execute_multi_threaded_purge_test(PGconn* admin_conn, PGconn* conn) {
         }))
         return;
 
-    if (!executeQueries(conn, { PGSLEEP_QUERY }))
+    if (!pg_exec_all(conn, { PGSLEEP_QUERY }))
         return;
 
     usleep(5000000);
@@ -315,7 +270,7 @@ void execute_multi_threaded_purge_test(PGconn* admin_conn, PGconn* conn) {
     checkMetricDelta<>("Query_Cache_Purged", 9, std::equal_to<int>());
     checkMetricDelta<>("Query_Cache_Entries", 0, std::equal_to<int>());
 
-    executeQueries(admin_conn, {
+    pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=4194304 WHERE variable_name='pgsql-threshold_resultset_size'",
@@ -326,7 +281,7 @@ void execute_multi_threaded_purge_test(PGconn* admin_conn, PGconn* conn) {
 
 void execute_basic_test(PGconn* admin_conn, PGconn* conn) {
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -337,7 +292,7 @@ void execute_basic_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.before = getQueryCacheMetrics(admin_conn);
 
-    if (!executeQueries(conn, { "SELECT 1" }))
+    if (!pg_exec_all(conn, { "SELECT 1" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -356,7 +311,7 @@ void execute_basic_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    if (!executeQueries(conn, { "SELECT 1" }))
+    if (!pg_exec_all(conn, { "SELECT 1" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -376,7 +331,7 @@ void execute_basic_test(PGconn* admin_conn, PGconn* conn) {
 
 	usleep(4000000);
 
-    if (!executeQueries(conn, { "SELECT 1" }))
+    if (!pg_exec_all(conn, { "SELECT 1" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -394,7 +349,7 @@ void execute_basic_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "UPDATE global_variables SET variable_value=0 WHERE variable_name='pgsql-query_cache_size_MB'",
         "LOAD PGSQL VARIABLES TO RUNTIME"
         }))
@@ -415,7 +370,7 @@ void execute_basic_test(PGconn* admin_conn, PGconn* conn) {
     checkMetricDelta<>("Query_Cache_Purged", 2, std::equal_to<int>());
     checkMetricDelta<>("Query_Cache_Entries", 0, std::equal_to<int>());
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=256 WHERE variable_name='pgsql-query_cache_size_MB'",
@@ -427,7 +382,7 @@ void execute_basic_test(PGconn* admin_conn, PGconn* conn) {
 void execute_data_manipulation_test(PGconn* admin_conn, PGconn* conn) {
 
     // Create query rules for INSERT, DELETE, and UPDATE statements
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
 		"DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (3,1,'^INSERT',4000)",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (4,1,'^DELETE',4000)",
@@ -437,21 +392,21 @@ void execute_data_manipulation_test(PGconn* admin_conn, PGconn* conn) {
         return;
 
     // Create test table
-    if (!executeQueries(conn, { "CREATE TABLE IF NOT EXISTS test_table(id INT PRIMARY KEY, name TEXT);" }))
+    if (!pg_exec_all(conn, { "CREATE TABLE IF NOT EXISTS test_table(id INT PRIMARY KEY, name TEXT);" }))
         return;
 
     metrics.before = getQueryCacheMetrics(admin_conn);
 
     // INSERT
-    if (!executeQueries(conn, { "INSERT INTO test_table(id, name) VALUES (1, 'test')" }))
+    if (!pg_exec_all(conn, { "INSERT INTO test_table(id, name) VALUES (1, 'test')" }))
         return;
 
     // DELETE
-    if (!executeQueries(conn, { "DELETE FROM test_table WHERE id = 1" }))
+    if (!pg_exec_all(conn, { "DELETE FROM test_table WHERE id = 1" }))
         return;
 
     // UPDATE
-    if (!executeQueries(conn, { "UPDATE test_table SET name = 'updated' WHERE id = 1" }))
+    if (!pg_exec_all(conn, { "UPDATE test_table SET name = 'updated' WHERE id = 1" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -470,11 +425,11 @@ void execute_data_manipulation_test(PGconn* admin_conn, PGconn* conn) {
     checkMetricDelta<>("Query_Cache_Entries", 0, std::equal_to<int>());
 
     // Clean up test table
-    if (!executeQueries(conn, { "DROP TABLE IF EXISTS test_table;" }))
+    if (!pg_exec_all(conn, { "DROP TABLE IF EXISTS test_table;" }))
         return;
 
 	// Clean up query rules
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
        "DELETE FROM pgsql_query_rules",
        "LOAD PGSQL QUERY RULES TO RUNTIME"
         }))
@@ -483,7 +438,7 @@ void execute_data_manipulation_test(PGconn* admin_conn, PGconn* conn) {
 
 void execute_threshold_resultset_size_test(PGconn* admin_conn, PGconn* conn) {
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=1024 WHERE variable_name='pgsql-threshold_resultset_size'",
@@ -494,7 +449,7 @@ void execute_threshold_resultset_size_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.before = getQueryCacheMetrics(admin_conn);
 
-    if (!executeQueries(conn, { "SELECT REPEAT('X', 8197)" }))
+    if (!pg_exec_all(conn, { "SELECT REPEAT('X', 8197)" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -512,7 +467,7 @@ void execute_threshold_resultset_size_test(PGconn* admin_conn, PGconn* conn) {
     checkMetricDelta<>("Query_Cache_Entries", 0, std::equal_to<int>());
 
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME"
         }))
@@ -520,7 +475,7 @@ void execute_threshold_resultset_size_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    if (!executeQueries(conn, { "SELECT REPEAT('X', 8197)" }))
+    if (!pg_exec_all(conn, { "SELECT REPEAT('X', 8197)" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -539,7 +494,7 @@ void execute_threshold_resultset_size_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    if (!executeQueries(conn, { "SELECT REPEAT('X', 8197)" }))
+    if (!pg_exec_all(conn, { "SELECT REPEAT('X', 8197)" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -556,7 +511,7 @@ void execute_threshold_resultset_size_test(PGconn* admin_conn, PGconn* conn) {
     checkMetricDelta<>("Query_Cache_Purged", 0, std::equal_to<int>());
     checkMetricDelta<>("Query_Cache_Entries", 0, std::equal_to<int>());
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=4194304 WHERE variable_name='pgsql-threshold_resultset_size'",
@@ -568,7 +523,7 @@ void execute_threshold_resultset_size_test(PGconn* admin_conn, PGconn* conn) {
 
 void execute_multi_statement_test(PGconn* admin_conn, PGconn* conn) {
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -579,7 +534,7 @@ void execute_multi_statement_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.before = getQueryCacheMetrics(admin_conn);
 
-    if (!executeQueries(conn, { "SELECT 1; SELECT 2; SELECT 3;" }))
+    if (!pg_exec_all(conn, { "SELECT 1; SELECT 2; SELECT 3;" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -598,7 +553,7 @@ void execute_multi_statement_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    if (!executeQueries(conn, { "SELECT 1; SELECT 2; SELECT 3;" }))
+    if (!pg_exec_all(conn, { "SELECT 1; SELECT 2; SELECT 3;" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -614,7 +569,7 @@ void execute_multi_statement_test(PGconn* admin_conn, PGconn* conn) {
     checkMetricDelta<>("Query_Cache_Purged", 0, std::equal_to<int>());
     checkMetricDelta<>("Query_Cache_Entries", 0, std::equal_to<int>());
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=256 WHERE variable_name='pgsql-query_cache_size_MB'",
@@ -625,7 +580,7 @@ void execute_multi_statement_test(PGconn* admin_conn, PGconn* conn) {
 
 void execute_transaction_status_test(PGconn* admin_conn, PGconn* conn) {
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',10000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -636,7 +591,7 @@ void execute_transaction_status_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.before = getQueryCacheMetrics(admin_conn);
 
-    if (!executeQueries(conn, { "SELECT 1" }))
+    if (!pg_exec_all(conn, { "SELECT 1" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -654,7 +609,7 @@ void execute_transaction_status_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    if (!executeQueries(conn, { "SELECT 1" }))
+    if (!pg_exec_all(conn, { "SELECT 1" }))
         return;
     
     ok(PQtransactionStatus(conn) == PQTRANS_IDLE, "Connection is in IDLE state, Exp:%d : Act:%d", 
@@ -675,13 +630,13 @@ void execute_transaction_status_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    if (!executeQueries(conn, { "BEGIN" }))
+    if (!pg_exec_all(conn, { "BEGIN" }))
         return;
 
     ok(PQtransactionStatus(conn) == PQTRANS_INTRANS, "Connection is in TRANSACTION STATE BEFORE CACHE HIT, Exp:%d : Act:%d",
         PQTRANS_INTRANS, PQtransactionStatus(conn));
 
-    if (!executeQueries(conn, { "SELECT 1" }))
+    if (!pg_exec_all(conn, { "SELECT 1" }))
         return;
 
     ok(PQtransactionStatus(conn) == PQTRANS_INTRANS, "Connection is in TRANSACTION STATE AFTER CACHE HIT, Exp:%d : Act:%d",
@@ -700,10 +655,10 @@ void execute_transaction_status_test(PGconn* admin_conn, PGconn* conn) {
     checkMetricDelta<>("Query_Cache_Purged", 0, std::equal_to<int>());
     checkMetricDelta<>("Query_Cache_Entries", 0, std::equal_to<int>());
 
-    if (!executeQueries(conn, { "ROLLBACK" }))
+    if (!pg_exec_all(conn, { "ROLLBACK" }))
         return;
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=256 WHERE variable_name='pgsql-query_cache_size_MB'",
@@ -714,7 +669,7 @@ void execute_transaction_status_test(PGconn* admin_conn, PGconn* conn) {
 
 void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* conn) {
 
-	if (!executeQueries(admin_conn, {
+	if (!pg_exec_all(admin_conn, {
 		"DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl,cache_empty_result) VALUES (2,1,'^SELECT',4000,0)",
 		"LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -726,7 +681,7 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 
 	metrics.before = getQueryCacheMetrics(admin_conn);
 
-	if (!executeQueries(conn, {"SELECT 1 WHERE 1!=1"}))
+	if (!pg_exec_all(conn, {"SELECT 1 WHERE 1!=1"}))
 		return;
 
 	metrics.after = getQueryCacheMetrics(admin_conn);
@@ -744,14 +699,14 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 
     metrics.swap();
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl,cache_empty_result) VALUES (3,1,'^SELECT',4000,1)",
         "LOAD PGSQL QUERY RULES TO RUNTIME"
         }))
         return;
 
-	if (!executeQueries(conn, { "SELECT 1 WHERE 1!=1" }))
+	if (!pg_exec_all(conn, { "SELECT 1 WHERE 1!=1" }))
 		return;
 
 	metrics.after = getQueryCacheMetrics(admin_conn);
@@ -769,7 +724,7 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 
     metrics.swap();
 
-	if (!executeQueries(conn, { "SELECT 1 WHERE 1!=1" }))
+	if (!pg_exec_all(conn, { "SELECT 1 WHERE 1!=1" }))
 		return;
 
 	metrics.after = getQueryCacheMetrics(admin_conn);
@@ -787,7 +742,7 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 
     usleep(5000000);  // Sleep for 5 seconds
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (4,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME"
@@ -796,7 +751,7 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 
     metrics.before = getQueryCacheMetrics(admin_conn);
 
-    if (!executeQueries(conn, { "SELECT 1 WHERE 1!=1" }))
+    if (!pg_exec_all(conn, { "SELECT 1 WHERE 1!=1" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -814,13 +769,13 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 
     metrics.swap();
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "UPDATE global_variables SET variable_value=1 WHERE variable_name='pgsql-query_cache_stores_empty_result'",
         "LOAD PGSQL VARIABLES TO RUNTIME"
         }))
         return;
 
-    if (!executeQueries(conn, { "SELECT 1 WHERE 1!=1" }))
+    if (!pg_exec_all(conn, { "SELECT 1 WHERE 1!=1" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -838,7 +793,7 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 
 	metrics.swap();
 
-	if (!executeQueries(conn, { "SELECT 1 WHERE 1!=1" }))
+	if (!pg_exec_all(conn, { "SELECT 1 WHERE 1!=1" }))
 		return;
 
 	metrics.after = getQueryCacheMetrics(admin_conn);
@@ -855,7 +810,7 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 	checkMetricDelta<>("Query_Cache_Entries", 0, std::equal_to<int>());
 
 
-	if (!executeQueries(admin_conn, {
+	if (!pg_exec_all(admin_conn, {
 		"DELETE FROM pgsql_query_rules",
 		"LOAD PGSQL QUERY RULES TO RUNTIME",
 		}))
@@ -864,7 +819,7 @@ void execute_query_cache_store_empty_result_test(PGconn* admin_conn, PGconn* con
 
 void execute_query_cache_notice_test(PGconn* admin_conn, PGconn* conn) {
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -884,12 +839,12 @@ void execute_query_cache_notice_test(PGconn* admin_conn, PGconn* conn) {
         "END; "
         "$$ LANGUAGE plpgsql;";
 
-	if (!executeQueries(conn, { create_function_query }))
+	if (!pg_exec_all(conn, { create_function_query }))
 		return;
 
     metrics.before = getQueryCacheMetrics(admin_conn);
 
-    if (!executeQueries(conn, { "SELECT select_and_warn()" }))
+    if (!pg_exec_all(conn, { "SELECT select_and_warn()" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -908,7 +863,7 @@ void execute_query_cache_notice_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    if (!executeQueries(conn, { "SELECT select_and_warn()" }))
+    if (!pg_exec_all(conn, { "SELECT select_and_warn()" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -928,7 +883,7 @@ void execute_query_cache_notice_test(PGconn* admin_conn, PGconn* conn) {
 
     usleep(4000000);
 
-    if (!executeQueries(conn, { "SELECT select_and_warn()" }))
+    if (!pg_exec_all(conn, { "SELECT select_and_warn()" }))
         return;
 
     metrics.after = getQueryCacheMetrics(admin_conn);
@@ -945,9 +900,9 @@ void execute_query_cache_notice_test(PGconn* admin_conn, PGconn* conn) {
     checkMetricDelta<>("Query_Cache_Entries", 1, std::equal_to<int>());
 
 
-    executeQueries(conn, { "DROP FUNCTION IF EXISTS select_and_warn()" });
+    pg_exec_all(conn, { "DROP FUNCTION IF EXISTS select_and_warn()" });
 
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=256 WHERE variable_name='pgsql-query_cache_size_MB'",
@@ -970,7 +925,7 @@ void execute_prepared_test(PGconn* admin_conn, PGconn* conn) {
     };
     // 1) Simple SELECT caching is available on every tier; extended caching
     // requires PROXYSQL31. Determine the server tier, not the TAP build flags.
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -987,7 +942,7 @@ void execute_prepared_test(PGconn* admin_conn, PGconn* conn) {
     // the extended-protocol cache only on PROXYSQL31 builds.
     if (!prepareAndExec(conn, "ps_select_1", "SELECT 1")) {
         // attempt cleanup before returning
-        executeQueries(admin_conn, { "DELETE FROM pgsql_query_rules", "LOAD PGSQL QUERY RULES TO RUNTIME" });
+        pg_exec_all(admin_conn, { "DELETE FROM pgsql_query_rules", "LOAD PGSQL QUERY RULES TO RUNTIME" });
         return;
     }
 
@@ -1006,7 +961,7 @@ void execute_prepared_test(PGconn* admin_conn, PGconn* conn) {
 
     metrics.swap();
 
-    executeQueries(conn, { "DEALLOCATE ps_select_1" });
+    pg_exec_all(conn, { "DEALLOCATE ps_select_1" });
     // 3) Re-prepare and execute identical SQL: client statement lifecycle
     // does not change the result key, so this execution hits on PROXYSQL31.
     if (!prepareAndExec(conn, "ps_select_1", "SELECT 1")) {
@@ -1030,7 +985,7 @@ void execute_prepared_test(PGconn* admin_conn, PGconn* conn) {
     // 4) test that a simple (non-prepared) SELECT would create a cache entry here
     //    (verifies rule is active).
     
-    if (!executeQueries(conn, { "SELECT 1" }))
+    if (!pg_exec_all(conn, { "SELECT 1" }))
         return;
     metrics.after = getQueryCacheMetrics(admin_conn);
     printQueryCacheMetrics();
@@ -1039,7 +994,7 @@ void execute_prepared_test(PGconn* admin_conn, PGconn* conn) {
     
 
     // 5) Cleanup: remove rules and restore variables as in basic test
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=256 WHERE variable_name='pgsql-query_cache_size_MB'",
@@ -1049,7 +1004,7 @@ void execute_prepared_test(PGconn* admin_conn, PGconn* conn) {
     }
 
     // 6) Deallocate prepared statement on connection (best-effort; ignore failure)
-    executeQueries(conn, { "DEALLOCATE ps_select_1" });
+    pg_exec_all(conn, { "DEALLOCATE ps_select_1" });
 }
 
 // Escapes control and non-ASCII bytes, so a LATIN1 result does not reach the log raw.
@@ -1078,7 +1033,7 @@ static void check_setting_in_cache_key(PGconn* admin_conn, PGconn* conn, const c
     const char* set2, const char* query, const std::string& exp1, const std::string& exp2) {
     // A rejected SET would otherwise read as a cache failure in the checks below.
     const auto run = [&](const char* set) {
-        if (!executeQueries(conn, { set })) return std::string("<SET failed>");
+        if (!pg_exec_all(conn, { set })) return std::string("<SET failed>");
         return single_value(conn, query);
     };
 
@@ -1099,7 +1054,7 @@ static void check_setting_in_cache_key(PGconn* admin_conn, PGconn* conn, const c
 // The same SELECT text under two search_paths reads two different tables. The cache
 // key must include search_path, or the second read gets the first schema's row.
 void execute_search_path_test(PGconn* admin_conn, PGconn* conn) {
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -1108,7 +1063,7 @@ void execute_search_path_test(PGconn* admin_conn, PGconn* conn) {
         }))
         return;
 
-    if (!executeQueries(conn, {
+    if (!pg_exec_all(conn, {
         "DROP SCHEMA IF EXISTS qc_sp_a CASCADE",
         "DROP SCHEMA IF EXISTS qc_sp_b CASCADE",
         "CREATE SCHEMA qc_sp_a",
@@ -1123,12 +1078,12 @@ void execute_search_path_test(PGconn* admin_conn, PGconn* conn) {
     check_setting_in_cache_key(admin_conn, conn, "SET search_path TO qc_sp_a",
         "SET search_path TO qc_sp_b", "SELECT v FROM t", "a", "b");
 
-    executeQueries(conn, {
+    pg_exec_all(conn, {
         "SET search_path TO \"$user\", public",
         "DROP SCHEMA IF EXISTS qc_sp_a CASCADE",
         "DROP SCHEMA IF EXISTS qc_sp_b CASCADE"
         });
-    executeQueries(admin_conn, {
+    pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME"
         });
@@ -1137,7 +1092,7 @@ void execute_search_path_test(PGconn* admin_conn, PGconn* conn) {
 // Each setting below changes the bytes a SELECT returns, so each must be part of the
 // cache key. Every case ends on its first value, which is the PostgreSQL default.
 void execute_result_settings_test(PGconn* admin_conn, PGconn* conn) {
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -1168,7 +1123,7 @@ void execute_result_settings_test(PGconn* admin_conn, PGconn* conn) {
     for (const auto& c : cases)
         check_setting_in_cache_key(admin_conn, conn, c.set1, c.set2, c.query, c.exp1, c.exp2);
 
-    executeQueries(admin_conn, {
+    pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME"
         });
@@ -1189,7 +1144,7 @@ static void check_value_hits(PGconn* admin_conn, PGconn* conn, const char* query
 // setting goes back to its default, transactions, SET aliases, and clients that differ
 // from the start. Each case uses its own query text, so no case can hit another's entry.
 void execute_settings_edge_test(PGconn* admin_conn, PGconn*) {
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -1201,11 +1156,11 @@ void execute_settings_edge_test(PGconn* admin_conn, PGconn*) {
 
     const char* utc = "2026-11-05 10:00:00+00";
     const char* kol = "2026-11-05 15:30:00+05:30";
-    const char* kol_opt = "options='-c TimeZone=Asia/Kolkata'";
-    PGConnPtr plain = createNewConnection(ConnType::BACKEND, false);
-    PGConnPtr start = createNewConnection(ConnType::BACKEND, false, kol_opt);
-    PGConnPtr start2 = createNewConnection(ConnType::BACKEND, false, kol_opt);
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, false);
+    const char* kol_opt = "-c TimeZone=Asia/Kolkata";
+    PGConnPtr plain = pg_create_connection(cl, ConnType::BACKEND, "", false);
+    PGConnPtr start = pg_create_connection(cl, ConnType::BACKEND, kol_opt, false);
+    PGConnPtr start2 = pg_create_connection(cl, ConnType::BACKEND, kol_opt, false);
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!plain || !start || !start2 || !c)
         return;
 
@@ -1216,27 +1171,27 @@ void execute_settings_edge_test(PGconn* admin_conn, PGconn*) {
     check_value_hits(admin_conn, start2.get(), q1, kol, 1, "second client with the same connect-time TimeZone");
 
     // SET away from the connect-time value, then RESET back to it.
-    executeQueries(start.get(), { "SET TimeZone TO 'UTC'" });
+    pg_exec_all(start.get(), { "SET TimeZone TO 'UTC'" });
     check_value_hits(admin_conn, start.get(), q1, utc, 0, "SET away from the connect-time TimeZone");
-    executeQueries(start.get(), { "RESET TimeZone" });
+    pg_exec_all(start.get(), { "RESET TimeZone" });
     check_value_hits(admin_conn, start.get(), q1, kol, 1, "RESET back to the connect-time TimeZone");
 
     // Every way back to the default reaches the plain client's key again.
     const char* q3 = "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS e3";
     check_value_hits(admin_conn, plain.get(), q3, utc, 0, "plain client");
     for (const char* back : { "SET TimeZone TO DEFAULT", "RESET TimeZone", "RESET ALL", "DISCARD ALL" }) {
-        executeQueries(c.get(), { "SET TimeZone TO 'Asia/Kolkata'", back });
+        pg_exec_all(c.get(), { "SET TimeZone TO 'Asia/Kolkata'", back });
         check_value_hits(admin_conn, c.get(), q3, utc, 1, back);
     }
 
     // A SET undone by ROLLBACK or ROLLBACK TO SAVEPOINT takes the key back with it.
-    executeQueries(c.get(), { "BEGIN", "SET TimeZone TO 'Asia/Kolkata'", "ROLLBACK" });
+    pg_exec_all(c.get(), { "BEGIN", "SET TimeZone TO 'Asia/Kolkata'", "ROLLBACK" });
     check_value_hits(admin_conn, c.get(), q3, utc, 1, "SET then ROLLBACK");
     check_value_hits(admin_conn, c.get(), "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS rollback_uncached", utc, 0, "backend after ROLLBACK");
-    executeQueries(c.get(), { "BEGIN", "SAVEPOINT s", "SET TimeZone TO 'Asia/Kolkata'", "ROLLBACK TO SAVEPOINT s" });
+    pg_exec_all(c.get(), { "BEGIN", "SAVEPOINT s", "SET TimeZone TO 'Asia/Kolkata'", "ROLLBACK TO SAVEPOINT s" });
     check_value_hits(admin_conn, c.get(), q3, utc, 1, "SET then ROLLBACK TO SAVEPOINT, inside the transaction");
     check_value_hits(admin_conn, c.get(), "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS savepoint_uncached", utc, 0, "backend after ROLLBACK TO SAVEPOINT");
-    executeQueries(c.get(), { "COMMIT" });
+    pg_exec_all(c.get(), { "COMMIT" });
 
     // Other spellings of a tracked SET change the key too.
     const char* q5a = "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS e5a";
@@ -1246,24 +1201,24 @@ void execute_settings_edge_test(PGconn* admin_conn, PGconn*) {
     check_value_hits(admin_conn, plain.get(), q5b, utc, 0, "plain client");
     check_value_hits(admin_conn, plain.get(), q5c, "\xc3\xa9", 0, "plain client");
     {
-        PGConnPtr a1 = createNewConnection(ConnType::BACKEND, false);
-        PGConnPtr a2 = createNewConnection(ConnType::BACKEND, false);
-        PGConnPtr a3 = createNewConnection(ConnType::BACKEND, false);
-        executeQueries(a1.get(), { "SET TIME ZONE 'Asia/Kolkata'" });
+        PGConnPtr a1 = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        PGConnPtr a2 = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        PGConnPtr a3 = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        pg_exec_all(a1.get(), { "SET TIME ZONE 'Asia/Kolkata'" });
         check_value_hits(admin_conn, a1.get(), q5a, kol, 0, "SET TIME ZONE");
-        executeQueries(a2.get(), { "SET SESSION timezone = 'Asia/Kolkata'" });
+        pg_exec_all(a2.get(), { "SET SESSION timezone = 'Asia/Kolkata'" });
         check_value_hits(admin_conn, a2.get(), q5b, kol, 0, "SET SESSION timezone =");
-        executeQueries(a3.get(), { "SET NAMES 'LATIN1'" });
+        pg_exec_all(a3.get(), { "SET NAMES 'LATIN1'" });
         check_value_hits(admin_conn, a3.get(), q5c, "\xe9", 0, "SET NAMES");
     }
 
     // Two clients that differ from their first query on.
     const char* q6 = "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS e6";
     {
-        PGConnPtr ny = createNewConnection(ConnType::BACKEND, false);
-        PGConnPtr in = createNewConnection(ConnType::BACKEND, false);
-        executeQueries(ny.get(), { "SET TimeZone TO 'America/New_York'" });
-        executeQueries(in.get(), { "SET TimeZone TO 'Asia/Kolkata'" });
+        PGConnPtr ny = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        PGConnPtr in = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        pg_exec_all(ny.get(), { "SET TimeZone TO 'America/New_York'" });
+        pg_exec_all(in.get(), { "SET TimeZone TO 'Asia/Kolkata'" });
         check_value_hits(admin_conn, ny.get(), q6, "2026-11-05 05:00:00-05", 0, "New York client");
         check_value_hits(admin_conn, in.get(), q6, kol, 0, "Kolkata client");
         check_value_hits(admin_conn, plain.get(), q6, utc, 0, "plain client");
@@ -1278,8 +1233,8 @@ void execute_settings_edge_test(PGconn* admin_conn, PGconn*) {
     // A setting in the startup packet itself (the client_encoding conninfo keyword), not via options.
     const char* s1 = "SELECT chr(233) AS s1";
     {
-        PGConnPtr enc = createNewConnection(ConnType::BACKEND, false, "client_encoding=LATIN1");
-        PGConnPtr enc2 = createNewConnection(ConnType::BACKEND, false, "client_encoding=LATIN1");
+        PGConnPtr enc = pg_connect_checked(pg_client_opts(cl).sslmode("disable").extra("client_encoding=LATIN1"), "Backend");
+        PGConnPtr enc2 = pg_connect_checked(pg_client_opts(cl).sslmode("disable").extra("client_encoding=LATIN1"), "Backend");
         check_value_hits(admin_conn, plain.get(), s1, "\xc3\xa9", 0, "plain client");
         check_value_hits(admin_conn, enc.get(), s1, "\xe9", 0, "startup client_encoding=LATIN1");
         check_value_hits(admin_conn, plain.get(), s1, "\xc3\xa9", 1, "plain client again");
@@ -1290,8 +1245,8 @@ void execute_settings_edge_test(PGconn* admin_conn, PGconn*) {
     const char* s2a = "SELECT 'ab'::bytea AS s2a";
     const char* s2b = "SELECT 0.1::float8 + 0.2::float8 AS s2b";
     {
-        PGConnPtr bo = createNewConnection(ConnType::BACKEND, false, "options='-c bytea_output=escape'");
-        PGConnPtr fd = createNewConnection(ConnType::BACKEND, false, "options='-c extra_float_digits=0'");
+        PGConnPtr bo = pg_create_connection(cl, ConnType::BACKEND, "-c bytea_output=escape", false);
+        PGConnPtr fd = pg_create_connection(cl, ConnType::BACKEND, "-c extra_float_digits=0", false);
         check_value_hits(admin_conn, plain.get(), s2a, "\\x6162", 0, "plain client");
         check_value_hits(admin_conn, bo.get(), s2a, "ab", 0, "connect-time bytea_output=escape");
         check_value_hits(admin_conn, plain.get(), s2a, "\\x6162", 1, "plain client again");
@@ -1304,28 +1259,28 @@ void execute_settings_edge_test(PGconn* admin_conn, PGconn*) {
     // then RESET. RESET with no connect-time value makes it "never set" again: plain's entry.
     const char* s3 = "SELECT 'ab'::bytea AS s3";
     {
-        PGConnPtr x = createNewConnection(ConnType::BACKEND, false);
-        PGConnPtr y = createNewConnection(ConnType::BACKEND, false);
+        PGConnPtr x = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        PGConnPtr y = pg_create_connection(cl, ConnType::BACKEND, "", false);
         check_value_hits(admin_conn, plain.get(), s3, "\\x6162", 0, "plain client, bytea_output never set");
-        executeQueries(x.get(), { "SET bytea_output TO hex" });
+        pg_exec_all(x.get(), { "SET bytea_output TO hex" });
         check_value(x.get(), s3, "\\x6162", "bytea_output set to its default");
-        executeQueries(y.get(), { "SET bytea_output TO escape" });
+        pg_exec_all(y.get(), { "SET bytea_output TO escape" });
         check_value_hits(admin_conn, y.get(), s3, "ab", 0, "bytea_output set to escape");
-        executeQueries(y.get(), { "RESET bytea_output" });
+        pg_exec_all(y.get(), { "RESET bytea_output" });
         check_value_hits(admin_conn, y.get(), s3, "\\x6162", 1, "bytea_output RESET with no connect-time value");
     }
 
     // The same value given at connect time or set later: both correct.
     const char* s5 = "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS s5";
     {
-        PGConnPtr z = createNewConnection(ConnType::BACKEND, false, "options='-c TimeZone=Asia/Tokyo'");
-        PGConnPtr w = createNewConnection(ConnType::BACKEND, false);
-        executeQueries(w.get(), { "SET TimeZone TO 'Asia/Tokyo'" });
+        PGConnPtr z = pg_create_connection(cl, ConnType::BACKEND, "-c TimeZone=Asia/Tokyo", false);
+        PGConnPtr w = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        pg_exec_all(w.get(), { "SET TimeZone TO 'Asia/Tokyo'" });
         check_value(z.get(), s5, "2026-11-05 19:00:00+09", "connect-time TimeZone=Asia/Tokyo");
         check_value(w.get(), s5, "2026-11-05 19:00:00+09", "TimeZone set to Asia/Tokyo after connecting");
     }
 
-    executeQueries(admin_conn, {
+    pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME"
         });
@@ -1351,7 +1306,7 @@ static void check_locked_session(PGconn* admin_conn, PGconn* locked, PGconn* pla
 // A session locked on a hostgroup ran a change ProxySQL does not track, so the cache key does
 // not describe its settings. Its results must not be cached, and it must not get cached entries.
 void execute_locked_session_test(PGconn* admin_conn, PGconn*) {
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -1361,14 +1316,14 @@ void execute_locked_session_test(PGconn* admin_conn, PGconn*) {
         }))
         return;
 
-    PGConnPtr locked = createNewConnection(ConnType::BACKEND, false);
-    PGConnPtr plain = createNewConnection(ConnType::BACKEND, false);
-    PGConnPtr multi = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr locked = pg_create_connection(cl, ConnType::BACKEND, "", false);
+    PGConnPtr plain = pg_create_connection(cl, ConnType::BACKEND, "", false);
+    PGConnPtr multi = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (!locked || !plain || !multi)
         return;
 
     // SET SCHEMA is the search_path alias ProxySQL does not track: it locks the session.
-    if (!executeQueries(locked.get(), { "CREATE SCHEMA IF NOT EXISTS qc_lk", "SET SCHEMA 'qc_lk'" }))
+    if (!pg_exec_all(locked.get(), { "CREATE SCHEMA IF NOT EXISTS qc_lk", "SET SCHEMA 'qc_lk'" }))
         return;
     const char* q = "SELECT current_schema()";
 
@@ -1395,7 +1350,7 @@ void execute_locked_session_test(PGconn* admin_conn, PGconn*) {
 
     // A SET inside a multi-statement query is not tracked either and locks the session.
     const char* ts = "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00'";
-    executeQueries(multi.get(), { "SET TimeZone TO 'Asia/Kolkata'; SELECT 1" });
+    pg_exec_all(multi.get(), { "SET TimeZone TO 'Asia/Kolkata'; SELECT 1" });
     v = single_value(multi.get(), ts);
     ok(v == "2026-11-05 15:30:00+05:30", "Session with a multi-statement SET reads its own TimeZone. Expected '2026-11-05 15:30:00+05:30', got '%s'", v.c_str());
     v = single_value(plain.get(), ts);
@@ -1405,22 +1360,22 @@ void execute_locked_session_test(PGconn* admin_conn, PGconn*) {
     // unknown connect option. The last one is checked on the session's first query: the lock
     // is only applied after that query's cache lookup.
     {
-        PGConnPtr sl = createNewConnection(ConnType::BACKEND, false);
-        PGConnPtr us = createNewConnection(ConnType::BACKEND, false);
-        PGConnPtr uo = createNewConnection(ConnType::BACKEND, false, "options='-c work_mem=16MB'");
-        executeQueries(sl.get(), { "BEGIN", "SET LOCAL TimeZone TO 'Asia/Kolkata'" });
+        PGConnPtr sl = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        PGConnPtr us = pg_create_connection(cl, ConnType::BACKEND, "", false);
+        PGConnPtr uo = pg_create_connection(cl, ConnType::BACKEND, "-c work_mem=16MB", false);
+        pg_exec_all(sl.get(), { "BEGIN", "SET LOCAL TimeZone TO 'Asia/Kolkata'" });
         check_locked_session(admin_conn, sl.get(), plain.get(),
             "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS l1", "2026-11-05 15:30:00+05:30", "SET LOCAL");
-        executeQueries(sl.get(), { "COMMIT" });
-        executeQueries(us.get(), { "SET work_mem TO '8MB'" });
+        pg_exec_all(sl.get(), { "COMMIT" });
+        pg_exec_all(us.get(), { "SET work_mem TO '8MB'" });
         check_locked_session(admin_conn, us.get(), plain.get(),
             "SELECT current_setting('work_mem') AS l2", "8MB", "SET of an untracked setting");
         check_locked_session(admin_conn, uo.get(), plain.get(),
             "SELECT current_setting('work_mem') AS l3", "16MB", "unknown connect option");
     }
 
-    executeQueries(plain.get(), { "DROP SCHEMA IF EXISTS qc_lk" });
-    executeQueries(admin_conn, {
+    pg_exec_all(plain.get(), { "DROP SCHEMA IF EXISTS qc_lk" });
+    pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME"
         });
@@ -1434,7 +1389,7 @@ void execute_locked_session_test(PGconn* admin_conn, PGconn*) {
 void execute_set_config_test(PGconn* admin_conn, PGconn*) {
     const std::string saved_algo = single_value(admin_conn,
         "SELECT variable_value FROM global_variables WHERE variable_name='pgsql-set_parser_algorithm'");
-    if (!executeQueries(admin_conn, {
+    if (!pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "INSERT INTO pgsql_query_rules (rule_id,active,match_digest,cache_ttl) VALUES (2,1,'^SELECT',4000)",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -1447,11 +1402,11 @@ void execute_set_config_test(PGconn* admin_conn, PGconn*) {
 
     const char* utc = "2026-11-05 10:00:00+00";
     const char* q = "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS sc1";
-    PGConnPtr a = createNewConnection(ConnType::BACKEND, false);
-    PGConnPtr b = createNewConnection(ConnType::BACKEND, false);
-    PGConnPtr locked = createNewConnection(ConnType::BACKEND, false);
-    PGConnPtr c = createNewConnection(ConnType::BACKEND, false);
-    PGConnPtr d = createNewConnection(ConnType::BACKEND, false);
+    PGConnPtr a = pg_create_connection(cl, ConnType::BACKEND, "", false);
+    PGConnPtr b = pg_create_connection(cl, ConnType::BACKEND, "", false);
+    PGConnPtr locked = pg_create_connection(cl, ConnType::BACKEND, "", false);
+    PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND, "", false);
+    PGConnPtr d = pg_create_connection(cl, ConnType::BACKEND, "", false);
     if (a && b && locked && c && d) {
         // Recorded: C's later SELECTs key on the new DateStyle, so C reads and stores its own entry.
         const char* qd = "SELECT DATE '2026-11-05' AS sc3";
@@ -1481,12 +1436,12 @@ void execute_set_config_test(PGconn* admin_conn, PGconn*) {
         check_value_hits(admin_conn, b.get(), q, utc, 1, "set_config: client B keeps its own entry");
 
         // Not the bare call: the session is locked and must neither read nor store entries.
-        executeQueries(locked.get(), { "SELECT set_config('TimeZone','Asia/Kolkata',false), 1" });
+        pg_exec_all(locked.get(), { "SELECT set_config('TimeZone','Asia/Kolkata',false), 1" });
         check_locked_session(admin_conn, locked.get(), b.get(),
             "SELECT TIMESTAMPTZ '2026-11-05 10:00:00+00' AS sc2", "2026-11-05 15:30:00+05:30", "locked set_config");
     }
 
-    executeQueries(admin_conn, {
+    pg_exec_all(admin_conn, {
         "DELETE FROM pgsql_query_rules",
         "LOAD PGSQL QUERY RULES TO RUNTIME",
         "UPDATE global_variables SET variable_value=" + saved_algo + " WHERE variable_name='pgsql-set_parser_algorithm'",
@@ -1515,15 +1470,15 @@ std::vector<std::pair<std::string, void (*)(PGconn*, PGconn*)>> tests = {
 void execute_tests(bool with_ssl, bool diff_conn) {
 
     if (diff_conn == false) {
-        PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-        PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+        PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+        PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
         if (!admin_conn || !backend_conn) {
             fprintf(stderr, "Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
             return;
         }
 
-        if (!executeQueries(admin_conn.get(), { "PROXYSQL FLUSH PGSQL QUERY CACHE" }))
+        if (!pg_exec_all(admin_conn.get(), { "PROXYSQL FLUSH PGSQL QUERY CACHE" }))
             return;
 
 		for (const auto& test : tests) {
@@ -1533,15 +1488,15 @@ void execute_tests(bool with_ssl, bool diff_conn) {
 		}
     } else {
 
-        PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-        if (!executeQueries(admin_conn.get(), { "PROXYSQL FLUSH PGSQL QUERY CACHE" }))
+        PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+        if (!pg_exec_all(admin_conn.get(), { "PROXYSQL FLUSH PGSQL QUERY CACHE" }))
             return;
 
         for (const auto& test : tests) {
             diag(">>>> Running %s - Shared Connection: %s <<<<", test.first.c_str(), diff_conn ? "False" : "True");
 
-            PGConnPtr admin_conn = createNewConnection(ConnType::ADMIN, with_ssl);
-            PGConnPtr backend_conn = createNewConnection(ConnType::BACKEND, with_ssl);
+            PGConnPtr admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", with_ssl);
+            PGConnPtr backend_conn = pg_create_connection(cl, ConnType::BACKEND, "", with_ssl);
 
             if (!admin_conn || !backend_conn) {
                 fprintf(stderr, "Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);

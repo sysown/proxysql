@@ -46,7 +46,7 @@
 #include "utils.h"
 
 // A successful query on the default hostgroup cannot detect #6590. Duplicate
-// its backend into another hostgroup and check the digest's actual destination.
+// its backend into another hostgroup and count queries sent to each hostgroup.
 static bool test_schema_routing(const CommandLine& cl) {
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.admin_host, cl.admin_username, cl.admin_password,
@@ -145,6 +145,14 @@ static bool test_schema_routing(const CommandLine& cl) {
 		!exec("LOAD MYSQL QUERY RULES TO RUNTIME") ||
 		!exec("SET mysql-set_parser_algorithm=2") || !exec("SET mysql-set_query_lock_on_hostgroup=1")) return false;
 
+	// Measure backend execution independently of how the active parser formats digests.
+	auto hostgroup_queries = [&scalar](const std::string& hostgroup) {
+		return scalar("SELECT IFNULL(SUM(Queries),0) FROM stats_mysql_connection_pool WHERE hostgroup=" + hostgroup);
+	};
+	auto sent_one_query = [](const std::string& before, const std::string& after) {
+		return !before.empty() && after == std::to_string(std::stoll(before) + 1);
+	};
+
 	const char* queries[] = {
 		"SET STATEMENT max_statement_time=10 FOR SELECT 6590 AS issue6590_route",
 		"SET STATEMENT max_statement_time=10 FOR\n SELECT 6590 AS issue6590_route",
@@ -161,27 +169,25 @@ static bool test_schema_routing(const CommandLine& cl) {
 				mysql_close(client);
 				return false;
 			}
-			const std::string count_sql = "SELECT COALESCE(SUM(count_star),0) FROM stats_mysql_query_digest "
-				"WHERE hostgroup=" + destination + " AND digest_text LIKE '%issue6590_route%'";
-			const long long before = atoll(scalar(count_sql).c_str());
+			const std::string before = hostgroup_queries(destination);
 			int rc = mysql_query(client, query);
 			MYSQL_RES* res = rc == 0 ? mysql_store_result(client) : NULL;
 			MYSQL_ROW row = res ? mysql_fetch_row(res) : NULL;
 			ok(row && row[0] && strcmp(row[0], "6590") == 0,
 				"parser=%d: schema-routed SET STATEMENT returns backend result", mode);
 			if (res) mysql_free_result(res);
-			ok(atoll(scalar(count_sql).c_str()) == before + 1,
-				"parser=%d: SET STATEMENT reaches rule hostgroup %s instead of default %s",
-				mode, destination.c_str(), source.c_str());
-			const std::string followup_count_sql = "SELECT COALESCE(SUM(count_star),0) FROM stats_mysql_query_digest "
-				"WHERE hostgroup=" + source + " AND digest_text LIKE '%issue6590_followup%'";
-			const long long followup_before = atoll(scalar(followup_count_sql).c_str());
+			const std::string after = hostgroup_queries(destination);
+			ok(sent_one_query(before, after),
+				"parser=%d: SET STATEMENT reaches rule hostgroup %s (queries %s -> %s)",
+				mode, destination.c_str(), before.c_str(), after.c_str());
+			const std::string followup_before = hostgroup_queries(source);
 			rc = mysql_query(client, "SELECT 6591 AS issue6590_followup");
 			res = rc == 0 ? mysql_store_result(client) : NULL;
 			row = res ? mysql_fetch_row(res) : NULL;
-			ok(row && row[0] && strcmp(row[0], "6591") == 0 &&
-				atoll(scalar(followup_count_sql).c_str()) == followup_before + 1,
-				"parser=%d: follow-up query can route back to the default hostgroup", mode);
+			const std::string followup_after = hostgroup_queries(source);
+			ok(row && row[0] && strcmp(row[0], "6591") == 0 && sent_one_query(followup_before, followup_after),
+				"parser=%d: follow-up query reaches default hostgroup %s (queries %s -> %s)",
+				mode, source.c_str(), followup_before.c_str(), followup_after.c_str());
 			if (res) mysql_free_result(res);
 			mysql_close(client);
 		}

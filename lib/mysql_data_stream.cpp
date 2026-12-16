@@ -579,6 +579,11 @@ MySQL_Data_Stream::~MySQL_Data_Stream() {
 		}
 		if (ssl) SSL_free(ssl);
 	}
+	// Ciphertext that a closed session never got to send.
+	if (ssl_write_buf) {
+		free(ssl_write_buf);
+		ssl_write_buf = NULL;
+	}
 	if (multi_pkt.ptr) {
 		l_free(multi_pkt.size,multi_pkt.ptr);
 		multi_pkt.ptr=NULL;
@@ -824,8 +829,10 @@ int MySQL_Data_Stream::read_from_net() {
 					// PROXY protocol starts with "PROXY " (6 bytes), but we only have 4 bytes here
 					// If first 4 bytes are "PROX", don't interpret as MySQL header
 					if (strncmp((char *)queueIN.buffer, "PROX", 4) == 0) {
-						// PROXY protocol detected - read more data without MySQL header parsing
-						r += recv(fd, queue_w_ptr(queueIN)+4, s-4, 0);
+						// PROXY protocol detected - read more data without MySQL header parsing.
+						// The rest may not have arrived yet (-1, EAGAIN): only bytes read count.
+						const int more = recv(fd, queue_w_ptr(queueIN)+4, s-4, 0);
+						if (more > 0) r += more;
 					} else {
 						// let's try to read a whole packet
 						mysql_hdr Hdr;
@@ -840,7 +847,9 @@ int MySQL_Data_Stream::read_from_net() {
 							shut_soft();
 							return -1;
 						}
-						r += recv(fd, queue_w_ptr(queueIN)+4, Hdr.pkt_length, 0);
+						// The body may not have arrived yet (-1, EAGAIN): only bytes read count.
+						const int more = recv(fd, queue_w_ptr(queueIN)+4, Hdr.pkt_length, 0);
+						if (more > 0) r += more;
 					}
 				}
 			} else {
@@ -1509,6 +1518,15 @@ int MySQL_Data_Stream::buffer2array() {
 	} else {
 
 		if ((queueIN.pkt.size==0) && queue_data(queueIN)>=sizeof(mysql_hdr)) {
+			// The first bytes of a PROXY header, split by the network before the 8 bytes checked
+			// below: wait for the rest instead of reading "PROX" as a MySQL packet header. No
+			// first packet starts with "PROX": its sequence id would be 'X'.
+			if (
+				pkts_recv==0 && queueIN.tail == 0 && queueIN.head < 8
+				&& memcmp(queueIN.buffer, "PROXY ", std::min<size_t>(queueIN.head, 6)) == 0
+			) {
+				return 0;
+			}
 			// check if this is a PROXY protocol packet
 			if (
 				pkts_recv==0 && // checks if no packets have been received yet
@@ -1614,8 +1632,15 @@ int MySQL_Data_Stream::buffer2array() {
 					queueIN.pkt.size=0;
 					queueIN.pkt.ptr=NULL;
 					return b;
+				} else if (queue_data(queueIN) < PROXY_V1_MAX_HEADER_LEN) {
+					// No CRLF yet, but the line can still be a valid header: the network split
+					// it, and the rest arrives with the next read. The bytes stay in queueIN.
+					return 0;
 				} else {
-					// set the connection unhealthy , this will cause the session to be destroyed
+					// No CRLF within the longest valid header: not a PROXY header. Set the
+					// connection unhealthy, this will cause the session to be destroyed.
+					proxy_warning("PROXY header from IP %s has no CRLF within %zu bytes. Closing connection\n",
+						addr.addr ? addr.addr : "", PROXY_V1_MAX_HEADER_LEN);
 					if (sess) {
 						sess->set_unhealthy();
 					}
@@ -2316,6 +2341,9 @@ void MySQL_Data_Stream::get_client_myds_info_json(json& j) {
 		jc2["client_flag"]["client_multi_statements"] = (myconn->options.client_flag & CLIENT_MULTI_STATEMENTS ? 1 : 0);
 		jc2["client_flag"]["client_multi_results"] = (myconn->options.client_flag & CLIENT_MULTI_RESULTS ? 1 : 0);
 		jc2["client_flag"]["client_deprecate_eof"] = (myconn->options.client_flag & CLIENT_DEPRECATE_EOF ? 1 : 0);
+#ifdef PROXYSQL31
+		jc2["client_flag"]["client_query_attributes"] = (myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES ? 1 : 0);
+#endif
 		jc2["no_backslash_escapes"] = myconn->options.no_backslash_escapes;
 		jc2["status"]["compression"] = myconn->get_status(STATUS_MYSQL_CONNECTION_COMPRESSION);
 		std::map<uint32_t, uint64_t> client_stmt_to_global_ids;

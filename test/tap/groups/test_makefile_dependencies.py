@@ -139,7 +139,7 @@ class MakefileDependencyTest(unittest.TestCase):
                     result.stdout,
                 )
                 self.assertIn(
-                    "-DPROXYSQL_VENDORED_OPENSSL_VERSION=\\\"3.5.9\\\"",
+                    "-DPROXYSQL_VENDORED_OPENSSL_VERSION=\\\"3.5.10\\\"",
                     compile_line,
                     result.stdout,
                 )

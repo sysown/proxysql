@@ -1448,6 +1448,7 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 	bool stats_mysql_client_host_cache_reset=false;
 	bool stats_mysql_passthrough_auth_cache=false;
 	bool stats_mysql_passthrough_auth_metrics=false;
+	bool stats_mysql_passthrough_auth_lockouts=false;
 	bool stats_pgsql_client_host_cache = false;
 	bool stats_pgsql_client_host_cache_reset = false;
 	bool stats_tls_certificates=false;
@@ -1648,8 +1649,10 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 		{ stats_mysql_client_host_cache_reset=true; refresh=true; }
 	if (strstr(query_no_space,"stats_mysql_passthrough_auth_cache"))
 		{ stats_mysql_passthrough_auth_cache=true; refresh=true; }
-	if (strstr(query_no_space,"stats_mysql_passthrough_auth_metrics"))
+	if (strcasestr(query_no_space,"stats_mysql_passthrough_auth_metrics"))
 		{ stats_mysql_passthrough_auth_metrics=true; refresh=true; }
+	if (strcasestr(query_no_space,"stats_mysql_passthrough_auth_lockouts"))
+		{ stats_mysql_passthrough_auth_lockouts=true; refresh=true; }
 	if (strstr(query_no_space, "stats_pgsql_client_host_cache"))
 		{ stats_pgsql_client_host_cache = true; refresh = true; }
 	if (strstr(query_no_space, "stats_pgsql_client_host_cache_reset"))
@@ -1936,6 +1939,9 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 		}
 		if (stats_mysql_passthrough_auth_metrics) {
 			stats___mysql_passthrough_auth_metrics();
+		}
+		if (stats_mysql_passthrough_auth_lockouts) {
+			stats___mysql_passthrough_auth_lockouts();
 		}
 		if (stats_pgsql_client_host_cache) {
 			stats___pgsql_client_host_cache(false);
@@ -4691,7 +4697,7 @@ void ProxySQL_Admin::add_credentials(char *credentials, int hostgroup_id) {
 		if constexpr (pt == SERVER_TYPE_MYSQL) { 
 			if (GloMyAuth) { // this check if required if GloMyAuth doesn't exist yet
 				// ADMIN_CRED_SCOPE keeps these out of the mysql_users namespace from
-				// the Innovative tier onward; on the stable tier it is
+				// the v3.1 tier onward; on the v3.0 tier it is
 				// USERNAME_FRONTEND and behaviour is unchanged. See #5987.
 				GloMyAuth->add(user, pass, ADMIN_CRED_SCOPE, 0, hostgroup_id, (char*)"main", 0, 0, 0, 1000, (char*)"", (char*)"");
 			}
