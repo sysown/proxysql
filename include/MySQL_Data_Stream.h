@@ -155,6 +155,17 @@ class MySQL_Data_Stream
 	std::string frontend_server_version_;
 #endif
 	public:
+#ifdef PROXYSQL31
+	// Most plaintext bytes passed to SSL_write() per write_to_net() call. A borrowed
+	// output span can be a whole oversized packet (up to max_allowed_packet); encrypting
+	// it in one call buffers all of its ciphertext in ssl_write_buf before any is sent.
+	// Filling and draining that buffer costs more than linear time in its size: a
+	// realloc() per 8 KiB BIO_read(), and a memmove() of the rest after every short write().
+	// 1 MiB measured within noise of a single call for rows up to 2 MiB, cheaper above;
+	// much smaller chunks (32 KiB) cost 30-80% more CPU per byte for 256 KiB - 4 MiB rows.
+	// Stable has no borrowed spans: its output queue is QUEUE_T_DEFAULT_SIZE.
+	static constexpr int ssl_write_chunk = 1024 * 1024;
+#endif // PROXYSQL31
 	void * operator new(size_t);
 	void operator delete(void *);
 

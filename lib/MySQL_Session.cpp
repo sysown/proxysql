@@ -12,6 +12,7 @@ using json = nlohmann::json;
 #include "re2/re2.h"
 #include "re2/regexp.h"
 #include "mysqld_error.h"
+#include <errmsg.h>
 
 #include <openssl/crypto.h>
 
@@ -418,7 +419,12 @@ void* kill_query_thread(void *arg) {
 	//! Sets specific connection attributes such as program_name and _server_host using mysql_options4().
 	mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD, "program_name", "proxysql_killer");
 	mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD, "_server_host", ka->hostname);
-
+#ifdef PROXYSQL40
+	{
+		const my_bool native_password_sha1 = ka->native_password_sha1;
+		mysql_options(mysql, MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1, &native_password_sha1);
+	}
+#endif
 
 	//! If SSL is enabled and port information is available, it retrieves SSL parameters for the server from MyHGM and configures the MySQL connection accordingly.
 	if (ka->use_ssl && ka->port) {
@@ -3102,6 +3108,9 @@ void MySQL_Session::handler_again___new_thread_to_kill_connection() {
 					connection->mysql->thread_id, KILL_QUERY,
 					connection->parent->use_ssl, thread,
 					connection->connected_host_details.ip);
+#ifdef PROXYSQL40
+				ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
+#endif
 			}
 			pthread_attr_t attr;
 			pthread_attr_init(&attr);
@@ -4017,6 +4026,7 @@ bool MySQL_Session::handler_again___status_CHANGING_CHARSET(int *_rc) {
 }
 
 bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, const char *var_name, const char *var_value, bool no_quote, bool set_transaction) {
+	const bool optimizer_switch = var_name == mysql_tracked_variables[SQL_OPTIMIZER_SWITCH].set_variable_name;
 	bool ret = false;
 	assert(mybe->server_myds->myconn);
 	MySQL_Data_Stream *myds=mybe->server_myds;
@@ -4098,6 +4108,10 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 		query=NULL;
 	}
 	if (rc==0) {
+		if (optimizer_switch) {
+			mysql_variables.server_set_value(this, SQL_OPTIMIZER_SWITCH,
+				mysql_variables.client_get_value(this, SQL_OPTIMIZER_SWITCH));
+		}
 		myds->revents|=POLLOUT;	// we also set again POLLOUT to send a query immediately!
 		myds->DSS = STATE_MARIADB_GENERIC;
 		st=previous_status.top();
@@ -4143,7 +4157,7 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 				return ret;
 			} else {
 				proxy_warning("Error while setting %s to \"%s\" on %s:%d hg %d :  %d, %s\n", var_name, var_value, myconn->parent->address, myconn->parent->port, current_hostgroup, myerr, mysql_error(myconn->mysql));
-				if (
+				if (!optimizer_switch && (
 					(myerr == 1064) // You have an error in your SQL syntax
 					||
 					(myerr == 1193) // variable is not found
@@ -4155,7 +4169,7 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 					(myerr == 1651) // Query cache is disabled
 					||
 					(is_perm_track_err(myerr, var_name)) // Special permitted tracking errors (~= '1193')
-				) {
+				)) {
 					int idx = SQL_NAME_LAST_HIGH_WM;
 					for (int i=0; i<SQL_NAME_LAST_HIGH_WM; i++) {
 						if (strcasecmp(mysql_tracked_variables[i].set_variable_name, var_name) == 0) {
@@ -4755,7 +4769,10 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 						 || pt_errno == ER_HOST_NOT_PRIVILEGED);          /* 1130 */
 					if (credential_failure) {
 						GloMyPTAuthCache->record_failure(pt_user, pt_ip,
-							mysql_thread___passthrough_auth_failure_map_cap);
+							mysql_thread___passthrough_auth_failure_map_cap,
+							{ mysql_thread___passthrough_auth_max_failures_per_user,
+							  mysql_thread___passthrough_auth_max_failures_per_ip,
+							  static_cast<uint32_t>(mysql_thread___passthrough_auth_failure_window_s) });
 						GloMyPTAuthCache->bump_probes_failed_credentials();
 						passthrough_connect_fail_reason =
 							"backend rejected probe (credentials)";
@@ -4849,7 +4866,12 @@ __exit_handler_again___status_CONNECTING_SERVER_with_err:
 						char sqlstate[10];
 						errmsg = string(mysql_error(myconn->mysql));
 						snprintf(sqlstate, sizeof(sqlstate), "%s", mysql_sqlstate(myconn->mysql));
-						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,mysql_errno(myconn->mysql),sqlstate, errmsg.c_str(), true);
+						// Connector/C 3.4 rejects client error codes in server ERR packets.
+						// Report exhausted backend connection attempts as a ProxySQL error,
+						// keeping the original diagnostic and genuine server errors intact.
+						const int frontend_error = (IS_MYSQL_ERROR(myerr) || IS_MARIADB_ERROR(myerr))
+							? 9002 : myerr;
+						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,frontend_error,sqlstate, errmsg.c_str(), true);
 					} else {
 						errmsg = "Max connect failure while reaching hostgroup " + to_string(current_hostgroup);
 						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,9002,(char *)"HY000", errmsg.c_str(), true);
@@ -5282,14 +5304,16 @@ static void mysql_pkt_update_payload_length(PtrSize_t& pkt) {
 }
 #endif // PROXYSQL31
 
+static bool is_exact_last_insert_id_read(const char* query, size_t length) {
+	return query && (
+		(length == SELECT_LAST_INSERT_ID_LEN && strncasecmp(query, SELECT_LAST_INSERT_ID, length) == 0) ||
+		(length == SELECT_VARIABLE_IDENTITY_LEN && strncasecmp(query, SELECT_VARIABLE_IDENTITY, length) == 0));
+}
+
 // Serve the exact forms that can use the frontend's tracked insert ID.
 bool MySQL_Session::try_execute_local_last_insert_id(PtrSize_t& pkt, uint32_t client_stmt_id) {
 	auto* stmt = CurrentQuery.stmt_info;
-	const auto length = stmt->query_length;
-	const bool exact =
-		(length == SELECT_LAST_INSERT_ID_LEN && strncasecmp(stmt->query, SELECT_LAST_INSERT_ID, length) == 0) ||
-		(length == SELECT_VARIABLE_IDENTITY_LEN && strncasecmp(stmt->query, SELECT_VARIABLE_IDENTITY, length) == 0);
-	if (!exact) return false;
+	if (!is_exact_last_insert_id_read(stmt->query, stmt->query_length)) return false;
 
 	// This value is specific to the session, even when execution goes to MySQL.
 	qpo->cache_ttl = 0;
@@ -6419,12 +6443,39 @@ int MySQL_Session::GPFC_QueryRule_SwitchToFastForward(PtrSize_t& pkt) {
 		// returning 0 would make the caller fall through into
 		// find_or_create_backend() and touch freed state. See the reviewer
 		// discussion on the #6440 comment for the follow-up option.
+#ifdef PROXYSQL31
+		// An oversized packet is sent as a borrowed span, and TLS output is encrypted at most
+		// MySQL_Data_Stream::ssl_write_chunk bytes per write_to_net() call: a fixed number of calls
+		// can leave the error unsent behind an earlier response (pipelined client), and
+		// array2buffer_full() stages the error only once a borrowed span is fully sent. Keep
+		// flushing while the socket takes everything it is given; stop at the first call it does
+		// not fully accept.
+		for (;;) {
+			client_myds->array2buffer_full();
+			if (client_myds->queueOUT.head == client_myds->queueOUT.tail &&
+				!(client_myds->encrypted && client_myds->ssl_write_len)) {
+				break;
+			}
+			const uint64_t sent_before = client_myds->bytes_info.bytes_sent;
+			client_myds->write_to_net();
+			// Partly accepted: plaintext left in queueOUT, or ciphertext left in ssl_write_buf
+			// (with TLS, queueOUT may still hold the part of a span not yet encrypted).
+			if (client_myds->bytes_info.bytes_sent == sent_before ||
+				(client_myds->encrypted ? client_myds->ssl_write_len != 0 :
+					client_myds->queueOUT.head != client_myds->queueOUT.tail)) {
+				break;
+			}
+		}
+		if (client_myds->queueOUT.head != client_myds->queueOUT.tail ||
+			(client_myds->encrypted && client_myds->ssl_write_len)) {
+#else
 		client_myds->array2buffer_full();
 		for (int flush_attempt = 0; flush_attempt < 2 &&
 			client_myds->queueOUT.head != client_myds->queueOUT.tail; flush_attempt++) {
 			client_myds->write_to_net();
 		}
 		if (client_myds->queueOUT.head != client_myds->queueOUT.tail) {
+#endif // PROXYSQL31
 			static std::atomic<time_t> gpee_flush_ts{0};
 			const time_t flush_now = time(NULL);
 			if (flush_now - gpee_flush_ts.load(std::memory_order_relaxed) >= 10) {
@@ -8940,7 +8991,7 @@ void MySQL_Session::handler___status_CONNECTING_CLIENT___STATE_SERVER_HANDSHAKE(
 						// connection already went through that at login, and a compressed one
 						// would stay in STATE_CLIENT_AUTH_OK and reject the next command as an
 						// unexpected packet. Go straight to STATE_SLEEP, like the COM_CHANGE_USER
-						// path that needs no switch does. v3.1+ only; Stable keeps the old state.
+						// path that needs no switch does. v3.1+ only; the v3.0 tier keeps the old state.
 #ifdef PROXYSQL31
 						client_myds->DSS = switching_user ? STATE_SLEEP : STATE_CLIENT_AUTH_OK;
 #else
@@ -11243,6 +11294,7 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 			pool_stats = MyHGM->get_hostgroup_pool_stats(pool_stats_hid);
 		}
 		hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid);
+		if (mc) thread->waiter_lists.local_acquisition(pool_stats_hid);
 #endif
 		if (mc) {
 			mybe->server_myds->attach_connection(mc);
@@ -11702,6 +11754,9 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 #endif
 
 #ifdef PROXYSQL31
+	// A timeout or cancellation can dispatch a buffered command before
+	// control returns to the scheduler. Retire this request's turn first.
+	if (waiter_node.session) thread->leave_waiter(this);
 	hostgroup_pool_wait.finish(thread ? thread->curtime : monotonic_time());
 	query_attrs.clear(); // query attributes belong to the command that just ended (#6762)
 	query_attrs_fresh_conn_tried = false;
@@ -11719,7 +11774,11 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 	// original digest must not update backend flags or overwrite frontend SQL
 	// mode with the backend's still-deferred value.
 	if (qdt && myds && myds->myconn && !committing_tracked_set) {
-		myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe);
+		// Preparing this read does not evaluate @@IDENTITY. Treating the digest
+		// as an executed variable read would pin a backend just for preparing it.
+		const bool preparing_insert_id = status == PROCESSING_STMT_PREPARE &&
+			is_exact_last_insert_id_read(reinterpret_cast<const char*>(CurrentQuery.QueryPointer), CurrentQuery.QueryLength);
+		myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe || preparing_insert_id);
 	}
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;

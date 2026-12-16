@@ -110,6 +110,7 @@ src/*log*
 ci_infra_logs/
 src/coverage_reports/
 test/tap/tap/*.mri
+test/tap/tap/.mariadb-connector-selection
 test/tap/tests/test_cluster_sync_config/test_cluster_sync_withmonitor/cluster_sync_node_stderr.txt
 
 proxysql-2.0.0/
@@ -150,6 +151,7 @@ deps/libssl/openssl-openssl-*/
 deps/libssl/openssl-*/
 deps/lz4/lz4-*/
 deps/mariadb-client-library/mariadb-connector-c-*/
+deps/mariadb-client-library/.connector-*-flags
 deps/pcre/pcre-*/
 deps/prometheus-cpp/prometheus-cpp-*/
 deps/abseil/abseil-cpp-*/
@@ -269,6 +271,12 @@ test/scripts/deps/mysqlbinlog
 /test/tap/tests/unit/proxysql-*.pem
 /test/tap/tests/unit/file:*
 
+# superpowers scratch (SDD workspaces, review packages)
+.superpowers/
+
+# tsdb-lab capture.bash working dir: per-node datadirs/logs for the 3
+# ephemeral ProxySQL instances it spawns; never the committed fixture.
+test/tsdb-lab/.capture/
 # Temporary ASAN CI end-to-end validation trigger; this branch will not merge.
 
 # superpowers subagent-driven-development scratch (ledger, briefs, review packages)

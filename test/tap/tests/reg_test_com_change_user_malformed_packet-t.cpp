@@ -12,6 +12,7 @@
 
 #include "command_line.h"
 #include "tap.h"
+#include "tap_socket.h"
 
 namespace {
 
@@ -38,20 +39,6 @@ bool connect_client(MYSQL* conn, const CommandLine& cl, const char* label) {
 		label, cl.host, cl.port, cl.username, mysql_error(conn)
 	);
 	return false;
-}
-
-bool send_all(my_socket sock, const unsigned char* data, size_t len) {
-	size_t sent = 0;
-
-	while (sent < len) {
-		const ssize_t rc = send(sock, data + sent, len - sent, 0);
-		if (rc <= 0) {
-			return false;
-		}
-		sent += rc;
-	}
-
-	return true;
 }
 
 std::vector<unsigned char> build_malformed_change_user_packet(const CommandLine& cl) {
@@ -105,26 +92,24 @@ malformed_result_t send_malformed_change_user(MYSQL* conn, const CommandLine& cl
 		return malformed_result_t::send_failed;
 	}
 
-	timeval timeout {};
-	timeout.tv_sec = SOCKET_TIMEOUT_SEC;
-	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-
+	constexpr int timeout_ms = SOCKET_TIMEOUT_SEC * 1000;
 	const std::vector<unsigned char> packet = build_malformed_change_user_packet(cl);
-	if (!send_all(sock, packet.data(), packet.size())) {
+	if (!tap_socket::send_all(sock, packet.data(), packet.size(), timeout_ms)) {
+		diag("Socket write failed: %s", strerror(errno));
 		return malformed_result_t::send_failed;
 	}
 
 	unsigned char buf[256] {};
-	const ssize_t received = recv(sock, buf, sizeof(buf), 0);
+	const ssize_t received = tap_socket::recv_some(sock, buf, sizeof(buf), timeout_ms);
 
 	if (received == 0) {
 		return malformed_result_t::connection_closed;
 	}
-	if (received < 0) {
+	if (received < 0 || (received < 5 && !tap_socket::recv_all(sock, buf + received, 5 - received, timeout_ms))) {
+		diag("Socket read failed: %s", strerror(errno));
 		return malformed_result_t::unexpected_response;
 	}
-	if (received >= 5 && buf[4] == MYSQL_ERR_PACKET) {
+	if (buf[4] == MYSQL_ERR_PACKET) {
 		return malformed_result_t::error_packet;
 	}
 

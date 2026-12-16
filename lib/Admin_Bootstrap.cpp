@@ -74,6 +74,50 @@ using json = nlohmann::json;
 #include <sys/utsname.h>
 
 #include "platform.h"
+
+// The bundled libpq uses this builder for PQencryptPasswordConn(). It works
+// without a PGconn and applies PostgreSQL's password normalization and salting.
+extern "C" char* pg_fe_scram_build_secret(const char* password, int iterations, const char** errstr);
+
+static void admin_scram_sha_256(sqlite3_context* context, int argc, sqlite3_value** argv) {
+	constexpr int default_iterations = 4096;
+	// Bound the per-call cost while the Admin SQL mutex is held.
+	constexpr int max_iterations = 1000000;
+
+	if (sqlite3_value_type(argv[0]) != SQLITE_TEXT) {
+		sqlite3_result_error(context, "Invalid SCRAM password: expected non-empty text without NUL bytes", -1);
+		return;
+	}
+	const unsigned char* password = sqlite3_value_text(argv[0]);
+	if (!password) {
+		sqlite3_result_error_nomem(context);
+		return;
+	}
+	const int length = sqlite3_value_bytes(argv[0]);
+	if (length == 0 || memchr(password, '\0', length)) {
+		sqlite3_result_error(context, "Invalid SCRAM password: expected non-empty text without NUL bytes", -1);
+		return;
+	}
+
+	int iterations = default_iterations;
+	if (argc == 2) {
+		const sqlite3_int64 count = sqlite3_value_type(argv[1]) == SQLITE_INTEGER ? sqlite3_value_int64(argv[1]) : 0;
+		if (count < default_iterations || count > max_iterations) {
+			sqlite3_result_error(context, "Invalid SCRAM iteration count: expected an integer from 4096 to 1000000", -1);
+			return;
+		}
+		iterations = static_cast<int>(count);
+	}
+
+	const char* error = nullptr;
+	char* verifier = pg_fe_scram_build_secret(reinterpret_cast<const char*>(password), iterations, &error);
+	if (!verifier) {
+		sqlite3_result_error(context, error ? error : "Could not generate SCRAM-SHA-256 verifier", -1);
+		return;
+	}
+	sqlite3_result_text(context, verifier, -1, free);
+}
+
 /**
  * @brief SQLite-vec extension initialization function declaration
  *
@@ -737,6 +781,14 @@ bool ProxySQL_Admin::init(const bootstrap_info_t& bootstrap_info) {
 	 */
 	admindb->open((char *)"file:mem_admindb?mode=memory&cache=shared", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX);
 	admindb->execute("PRAGMA cache_size = -50000");
+	for (int arity : {1, 2}) {
+		const int rc = sqlite3_create_function_v2(admindb->get_db(), "scram_sha_256", arity,
+			SQLITE_UTF8 | SQLITE_DIRECTONLY, nullptr, admin_scram_sha_256, nullptr, nullptr, nullptr);
+		if (rc != SQLITE_OK) {
+			proxy_error("Could not register SCRAM_SHA_256 with Admin SQLite: %s\n", sqlite3_errstr(rc));
+			exit(EXIT_FAILURE);
+		}
+	}
 
 	/**
 	 * @brief Enable SQLite extension loading for admin database
@@ -1052,6 +1104,7 @@ bool ProxySQL_Admin::init(const bootstrap_info_t& bootstrap_info) {
 	insert_into_tables_defs(tables_defs_stats,"stats_mysql_client_host_cache_reset", STATS_SQLITE_TABLE_MYSQL_CLIENT_HOST_CACHE_RESET);
 	insert_into_tables_defs(tables_defs_stats,"stats_mysql_passthrough_auth_cache", STATS_SQLITE_TABLE_MYSQL_PASSTHROUGH_AUTH_CACHE);
 	insert_into_tables_defs(tables_defs_stats,"stats_mysql_passthrough_auth_metrics", STATS_SQLITE_TABLE_MYSQL_PASSTHROUGH_AUTH_METRICS);
+	insert_into_tables_defs(tables_defs_stats,"stats_mysql_passthrough_auth_lockouts", STATS_SQLITE_TABLE_MYSQL_PASSTHROUGH_AUTH_LOCKOUTS);
 	insert_into_tables_defs(tables_defs_stats,"stats_mysql_query_events", ADMIN_SQLITE_TABLE_STATS_MYSQL_QUERY_EVENTS);
 	insert_into_tables_defs(tables_defs_stats,"stats_tls_certificates", STATS_SQLITE_TABLE_TLS_CERTIFICATES);
 	insert_into_tables_defs(tables_defs_stats,"stats_proxysql_global", STATS_SQLITE_TABLE_GLOBAL);

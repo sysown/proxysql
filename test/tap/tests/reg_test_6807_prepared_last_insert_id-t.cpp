@@ -88,12 +88,19 @@ int main() {
 	ok(configured, "Set up isolated pools and transaction routing");
 
 	if (configured) {
-		for (const std::string sql : { "SELECT LAST_INSERT_ID()", "SELECT @@IDENTITY" }) {
+		// The unusual spelling gives @@IDENTITY its own prepared metadata cache entry.
+		for (const std::string sql : { "SELECT LAST_INSERT_ID()", "SeLeCt @@IdEnTiTy" }) {
 			auto setter = frontend();
 			const std::string backend = setter ? scalar(setter.get(), "SELECT CONNECTION_ID(), LAST_INSERT_ID(500)") : "";
 			setter.reset();
 			auto reader = frontend();
-			const bool reused = reader && !backend.empty() && scalar(reader.get(), "SELECT CONNECTION_ID()") == backend;
+			// A bare SELECT CONNECTION_ID() returns ProxySQL's frontend session ID.
+			// Ask MySQL for its connection ID and verify the seeded value is still there.
+			const std::string reused_backend = reader ? scalar(reader.get(),
+				"SELECT CONNECTION_ID() AS backend_id FROM DUAL WHERE LAST_INSERT_ID() = 500") : "";
+			const bool reused = !backend.empty() && reused_backend == backend;
+			diag("Seeded backend ID: %s, reused backend with seeded value: %s",
+				backend.c_str(), reused_backend.c_str());
 			ok(reused && prepared_id(reader.get(), sql, 0), "%s returns 0 after physical backend reuse", sql.c_str());
 		}
 

@@ -104,11 +104,25 @@ The test runner script will **verify** that all required containers are running 
 ```
 
 ### Step 4: Teardown
-Manual cleanup of all components.
+Destroy ProxySQL and the backends of the group, with `INFRA_ID` and `TAP_GROUP` still exported from Step 1:
 ```bash
-# Destroy backends for the current group
-./test/infra/control/stop-proxysql-isolated.bash
+./test/infra/control/destroy-infras.bash
 ```
+
+Destroying keeps the log and data directories under `ci_infra_logs/`, so they can still be read (CI uploads them as artifacts after this step). This is why Step 1 uses a new `INFRA_ID` for every run, as CI does. To reuse an `INFRA_ID` instead, remove its directories first. Do this only after the destroy printed no `WARNING` and `docker ps --filter "name=${INFRA_ID}"` lists no container: a backend that is still running keeps using them. Some files belong to container users, hence `sudo`:
+```bash
+[ -n "${INFRA_ID}" ] && {
+	sudo rm -rf "ci_infra_logs/${INFRA_ID}"
+	for infra in test/infra/*/; do sudo rm -rf "ci_infra_logs/$(basename "${infra}")-${INFRA_ID}"; done
+}
+```
+If you set `INFRA_LOGS_PATH`, the backends keep their `<infra>-${INFRA_ID}` directories there, so use it in place of `ci_infra_logs` in the loop; ProxySQL's own `${INFRA_ID}` directory stays under `ci_infra_logs/`.
+The `[ -n "${INFRA_ID}" ]` check matters: with an empty `INFRA_ID` the first command would remove all of `ci_infra_logs/`.
+The loop removes the per-backend directories by their exact names (`<infra>-${INFRA_ID}`, e.g. `docker-pgsql16-single-dev-alice`), so the directories of other runs are not touched, even when their `INFRA_ID` ends with yours.
+
+`infra-pgsql17-repl` also mounts `test/infra/infra-pgsql17-repl/log/pgsql1` and `log/pgsql2`, which every `INFRA_ID` shares. If one of them is reported as not empty, make sure no other run uses that infrastructure, then remove its contents with `sudo`.
+
+To move to a group that needs different backends, destroy the current group first, even with the same `INFRA_ID`: configuring a second set of backends into a ProxySQL that still has the first one fails, e.g. with `UNIQUE constraint failed: mysql_query_rules.rule_id`.
 
 ---
 
@@ -129,7 +143,7 @@ Every TAP test group (in `test/tap/groups/<group_name>`) defines its required ba
 The `docker-compose-init.bash` scripts implement a strict **non-destructive policy**:
 *   They will **refuse to start** if the target data or log directories on the host are not empty.
 *   This prevents accidental data loss or inconsistent test states.
-*   You must run `docker-compose-destroy.bash` within the infra folder or manually clean `ci_infra_logs/${INFRA_ID}/` before re-initializing.
+*   Destroying an infrastructure keeps these directories. Before re-initializing with the same `INFRA_ID`, remove them as described in [Step 4: Teardown](#step-4-teardown).
 
 ---
 
@@ -325,6 +339,6 @@ For more details, see `test/tap/NOISE_TESTING.md`.
 
 ## 11. Troubleshooting
 
-*   **"Directory Not Empty"**: Run `./test/infra/control/stop-proxysql-isolated.bash` with the same `INFRA_ID` to cleanup, or manually delete the folder in `ci_infra_logs/`.
+*   **"Directory Not Empty"**: The `INFRA_ID` still has the directories of an earlier run. Run `destroy-infras.bash`, then remove the run's directories as shown in [Step 4: Teardown](#step-4-teardown), or use a new `INFRA_ID`. If the reported path is under `test/infra/infra-pgsql17-repl/log/`, it is shared by every `INFRA_ID`; see the same step. `stop-proxysql-isolated.bash` does not remove them.
 *   **Permission Denied**: The system uses `sudo` for log directory management. Ensure your user has sudo privileges.
 *   **Container Crash**: Check logs in `ci_infra_logs/${INFRA_ID}/${COMPOSE_PROJECT}/${CONTAINER_NAME}/`.

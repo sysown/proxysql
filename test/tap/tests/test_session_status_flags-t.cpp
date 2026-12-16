@@ -232,49 +232,17 @@ int prepare_stmt_queries(const CommandLine& cl, const vector<query_t>& p_queries
 	return EXIT_SUCCESS;
 }
 
-int store_and_discard_stmt_res(MYSQL_STMT* stmt) {
-	/* Fetch result set meta information */
-	MYSQL_RES* prepare_meta_result = mysql_stmt_result_metadata(stmt);
-	if (!prepare_meta_result)
-	{
-		fprintf(stderr, " mysql_stmt_result_metadata(), returned no meta information\n");
-		fprintf(stderr, " %s\n", mysql_stmt_error(stmt));
+static int drain_stmt_result(MYSQL_STMT* stmt) {
+	// Fetch without result bindings because the test only checks session state.
+	int status;
+	do {
+		status = mysql_stmt_fetch(stmt);
+	} while (status == 0);
+
+	if (status != MYSQL_NO_DATA) {
+		diag("Fetching prepared statement results failed (%d): %s", status, mysql_stmt_error(stmt));
 		return EXIT_FAILURE;
 	}
-
-	/* Get total columns in the query */
-	uint32_t column_count = mysql_num_fields(prepare_meta_result);
-	MYSQL_FIELD* fields = mysql_fetch_fields(prepare_meta_result);
-
-	vector<MYSQL_BIND> res_binds(column_count, MYSQL_BIND {});
-	size_t res_idx = 0;
-
-	vector<char> is_null(column_count);
-	vector<unsigned long> length(column_count);
-	vector<string> res_bin_data {};
-
-	vector<vector<char>> data_buffs {};
-
-	for (uint32_t column = 0; column < column_count; column++) {
-		data_buffs.push_back(vector<char>(fields[column].length));
-	}
-
-	for (uint32_t column = 0; column < column_count; column++) {
-		res_binds[column].buffer_type = fields[column].type;
-		res_binds[column].buffer = static_cast<void*>(&data_buffs[column][0]);
-		res_binds[column].buffer_length = sizeof(int);
-		res_binds[column].is_null = &is_null[column];
-		res_binds[column].length = &length[column];
-	}
-
-	if (mysql_stmt_bind_result(stmt, &res_binds[0])) {
-		diag("'mysql_stmt_bind_result' at line %d failed: %s", __LINE__, mysql_stmt_error(stmt));
-		return EXIT_FAILURE;
-	}
-
-	mysql_free_result(prepare_meta_result);
-
-	while (!mysql_stmt_fetch(stmt)) {}
 
 	return EXIT_SUCCESS;
 }
@@ -371,12 +339,8 @@ int exec_stmt_queries(MYSQL* proxy_mysql, const vector<query_t>& test_queries) {
 					}
 				}
 
-				if (query.find("SELECT") != string::npos) {
-					my_err = store_and_discard_stmt_res(stmt);
-					if (my_err) {
-						diag("'get_stmt_result' at line %d failed", __LINE__);
-						return EXIT_FAILURE;
-					}
+				if (query.find("SELECT") != string::npos && drain_stmt_result(stmt) != EXIT_SUCCESS) {
+					return EXIT_FAILURE;
 				}
 			}
 

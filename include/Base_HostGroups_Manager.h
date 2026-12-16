@@ -21,6 +21,7 @@ class MetricsCollector;
 #include "GTID_Server_Data.h"
 #ifdef PROXYSQL31
 #include "HostgroupPoolStats.h"
+#include "PoolFairness.h"
 #include "Hostgroup_Strings.h"
 #endif
 #ifdef PROXYSQL40
@@ -96,6 +97,7 @@ class BaseHGC {	// MySQL Host Group Container
 	unsigned int hid;
 #ifdef PROXYSQL31
 	HostgroupPoolStats pool_stats;
+	PoolFairness pool_fairness;
 #endif
 	std::atomic<uint32_t> num_online_servers;
 #ifdef PROXYSQL31
@@ -172,6 +174,22 @@ class BaseHGC {	// MySQL Host Group Container
 	using TypeSess = typename std::conditional<
 		 std::is_same_v<HGC, MyHGC>, MySQL_Session, PgSQL_Session
 	>::type;
+#ifdef PROXYSQL31
+	// A wake offers a normal retry. Each worker still applies its own
+	// routing constraints when it tries to use this capacity.
+	bool has_pool_capacity() const {
+		for (unsigned i = 0; i < mysrvs->cnt(); ++i) {
+			const auto* server = mysrvs->idx(i);
+			const auto status = [&] {
+				if constexpr (std::is_same_v<HGC, MyHGC>) return server->get_status();
+				else return server->status;
+			}();
+			if (status == MYSQL_SERVER_STATUS_ONLINE && server->weight > 0 &&
+				server->ConnectionsUsed->conns_length() < server->max_connections) return true;
+		}
+		return false;
+	}
+#endif
 	TypeSess *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, TypeSess *sess);
 	void refresh_online_server_count();
 	void log_num_online_server_count_error();
@@ -206,6 +224,14 @@ class Base_HostGroups_Manager {
 	SQLite3_result * execute_query_under_lock(const char *query, char **error);
 #ifdef PROXYSQL31
 	HostgroupPoolStats * get_hostgroup_pool_stats(unsigned int hid);
+
+	// Only the owner unlinks a worker, including on local cache hits,
+	// timeouts and disconnects. Other workers inspect the queue under lock.
+	void cancel_pool_wait(PoolFairness::Waiter& waiter) {
+		wrlock();
+		waiter.cancel();
+		wrunlock();
+	}
 	SQLite3_result * SQL3_Hostgroup_Connection_Pool(bool reset);
 #endif
 

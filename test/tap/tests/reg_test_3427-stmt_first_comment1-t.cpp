@@ -181,9 +181,9 @@ int main(int argc, char** argv) {
 				//
 			}
 
+			int64_t data_param = 1;
 			if (param) {
 				MYSQL_BIND bind_params;
-				int64_t data_param = 1;
 
 				memset(&bind_params, 0, sizeof(MYSQL_BIND));
 				bind_params.buffer_type = MYSQL_TYPE_LONGLONG;

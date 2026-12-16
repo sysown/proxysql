@@ -61,6 +61,10 @@ run_check "Test interface TAP disk-safety validator" \
 	test/infra/control/test-interface-tap-disk-safety.bash
 run_check "Check pre-push lint hook contract" \
 	test/infra/control/test-pre-push-lint-hook.bash
+run_check "Check build version selection" \
+	bash test/infra/control/test-build-version.bash
+run_check "Check package tiers by release branch" \
+	python3 test/infra/control/test_ci_package_tiers.py
 run_check "Check package CI verification hook" \
 	test/infra/control/test-package-ci-verification.bash
 run_check "Check package release upload pagination" \
@@ -81,6 +85,8 @@ run_check "Check Router vendored OpenSSL headers" \
 	python3 test/infra/control/test_router_openssl_build.py
 run_check "Check MariaDB TLS option patch portability" \
 	python3 test/infra/control/test_mariadb_tls_patch.py
+run_check "Check MariaDB Connector/C tier selection" \
+	bash test/infra/control/test-mariadb-connector-selection.bash
 run_check "Check DuckDB platform archive completeness" \
 	test/infra/control/test-duckdb-platform-archives.bash
 run_check "Check libusual incremental patch dependency" \

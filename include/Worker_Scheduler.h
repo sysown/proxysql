@@ -14,6 +14,7 @@ template<class Worker, class Session, class Connection, class Pool>
 class Worker_Scheduler {
     Worker &worker;
     bool cleanup_needed = false;
+    bool refreshing_waiter_deadlines = false;
 
 public:
     Worker_Scheduler(Worker &w, Pool &) : worker(w) {
@@ -55,29 +56,21 @@ public:
                 continue;
             }
             auto *bds = waiting->mybe ? waiting->mybe->server_myds : nullptr;
-            if constexpr (std::is_same_v<Session, MySQL_Session>) {
-                if (retry_unavailable && worker.refreshing_waiter_deadlines) {
-                    if (!bds) worker.waiter_deadline_hint = 0;
-                    else if (bds->max_connect_time && worker.waiter_deadline_hint)
-                        worker.waiter_deadline_hint = std::min(worker.waiter_deadline_hint, bds->max_connect_time);
-                }
-            }
+            if (retry_unavailable && refreshing_waiter_deadlines)
+                worker.waiter_lists.observe_deadline(bds);
             const bool deadline_due = bds && bds->max_connect_time && worker.curtime >= bds->max_connect_time;
             // A failed ordinary checkout can stop further speculative retries,
             // but every expired waiter still needs its timeout state machine.
             if (retry_unavailable && !deadline_due && checkout_blocked) {
-                if constexpr (std::is_same_v<Session, MySQL_Session>) {
-                    // Admission only lowers this bound. Removed waiters leave
-                    // it conservatively early; unknown/expired bounds force
-                    // a complete traversal, including every expired tail.
-                    if (!worker.refreshing_waiter_deadlines && worker.waiter_deadline_hint &&
-                        worker.curtime < worker.waiter_deadline_hint) break;
-                }
+                // Removal can leave a conservatively early bound. Refresh
+                // unknown or expired bounds by visiting every blocked tail.
+                if (!refreshing_waiter_deadlines && worker.curtime < worker.waiter_lists.deadline_hint()) break;
                 node = next;
                 continue;
             }
-            if (waiting->pause_until > worker.curtime && !deadline_due) { node = next; continue; }
-            if (deadline_due) waiting->pause_until = 0;
+            if (waiting->pause_until > worker.curtime && !deadline_due &&
+                !worker.waiter_lists.wake_pending(hid, *node)) { node = next; continue; }
+            if (deadline_due || waiting->pause_until > worker.curtime) waiting->pause_until = 0;
             waiting->to_process = 1;
             const auto waiting_result = run_session(waiting, retry_unavailable
                 ? Pool_Acquire_Mode::Normal : Pool_Acquire_Mode::EstablishedOnly);
@@ -88,7 +81,13 @@ public:
                 node = next;
                 continue;
             }
-            if (waiting_result == Session_Run_Result::EstablishedUnavailable) break;
+            if (waiting_result == Session_Run_Result::EstablishedUnavailable) {
+                // An expired request can unlink itself and start a buffered
+                // command in the same step. It needs a normal checkout even
+                // when there is no more frontend I/O to schedule it.
+                if (!waiting->waiter_node.session) worker.queue_session_continuation(waiting);
+                break;
+            }
             const bool got = waiting->mybe && waiting->mybe->server_myds && waiting->mybe->server_myds->myconn;
             if (got) {
                 worker.leave_waiter(waiting);
@@ -128,15 +127,11 @@ public:
     __attribute__((always_inline)) inline void run_late(bool no_backend_loop_needed = false) {
         dispatch_released();
         // Recovery and expired deadlines still use ordinary pool acquisition.
-        if constexpr (std::is_same_v<Session, MySQL_Session>) {
-            worker.refreshing_waiter_deadlines = !worker.waiter_lists.empty() &&
-                (!worker.waiter_deadline_hint || worker.curtime >= worker.waiter_deadline_hint);
-            if (worker.refreshing_waiter_deadlines) worker.waiter_deadline_hint = ~0ULL;
-        }
+        refreshing_waiter_deadlines = worker.waiter_lists.begin_deadline_refresh(worker.curtime);
         worker.waiter_lists.for_each_hid([&](unsigned hid, PgSQL_Waiter_Node*, size_t count) {
             serve_waiters(hid, count, true);
         });
-        if constexpr (std::is_same_v<Session, MySQL_Session>) worker.refreshing_waiter_deadlines = false;
+        refreshing_waiter_deadlines = false;
         dispatch_released();
         if (no_backend_loop_needed || cleanup_needed) {
             cleanup_needed = false;

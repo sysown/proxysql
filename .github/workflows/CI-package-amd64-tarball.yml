@@ -80,14 +80,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - tier: v3.0
-            flags: ''
-          - tier: v3.1
-            flags: 'PROXYSQL31=1'
-          - tier: v4.0
-            flags: 'PROXYSQL40=1'
+        tier: ${{ fromJSON(github.ref == 'refs/heads/v3.0' && '["v3.0","v3.1","v4.0"]' || '["v3.1","v4.0"]') }}
     env:
+      PROXYSQL31: ${{ matrix.tier == 'v3.0' && '0' || '1' }}
+      PROXYSQL40: ${{ matrix.tier == 'v4.0' && '1' || '' }}
       ARCH: amd64
       DIST: tarball
       MAKE_TARGET: tarball-almalinux9
@@ -118,7 +114,7 @@ jobs:
 
     - name: Build package (${{ matrix.tier }})
       run: |
-        make ${{ env.MAKE_TARGET }} ${{ matrix.flags }}
+        make ${{ env.MAKE_TARGET }}
 
     - name: Test tarball runtime
       env:

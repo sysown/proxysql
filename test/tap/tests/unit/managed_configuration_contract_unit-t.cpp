@@ -9,6 +9,7 @@
 #include "ProxySQL_ConfigurationAccess.h"
 #include "Web_Interface.hpp"
 #include <cstddef>
+#include <type_traits>
 
 namespace {
 ManagedAuthResult verify(void*, const ManagedSignatureInput&) { return {}; }
@@ -26,10 +27,10 @@ struct ABI14Descriptor {
 };
 }
 int main() {
- plan(11); test_init_minimal();
- ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION == 17u, "current plugin layout is ABI17");
- ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) == 17u,
-    "ABI17 retains independent DEBUG tagging");
+ plan(14); test_init_minimal();
+ ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION == 19u, "abi19_debug_prefix_compatible: layout is ABI19");
+ ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) == 19u,
+    "ABI19 retains independent DEBUG tagging");
  ok(offsetof(ProxySQL_PluginDescriptor, managed_configuration_service) == sizeof(ABI14Descriptor),
     "ABI14 descriptor prefix remains byte-compatible");
  ok(offsetof(ProxySQL_PluginServices, lock_configuration) ==
@@ -39,6 +40,17 @@ int main() {
     offsetof(ProxySQL_PluginServices, destroy_managed_prepared_runtime) +
         sizeof(decltype(ProxySQL_PluginServices::destroy_managed_prepared_runtime)),
     "ABI17 appends the execution service after the complete ABI16 prefix");
+ ok(offsetof(ProxySQL_PluginServices, validate_listener_interfaces) ==
+    offsetof(ProxySQL_PluginServices, get_embedded_execution_service) +
+    sizeof(ProxySQL_PluginServices::get_embedded_execution_service),
+    "ABI18 tail starts exactly after the complete ABI17 service-table prefix");
+ ok(std::is_same<decltype(ProxySQL_PluginServices::validate_listener_interfaces),
+    bool (*)(const char*, const char*, std::string&)>::value,
+    "ABI18 listener validation service keeps the documented callback shape");
+ ok(offsetof(ProxySQL_PluginServices, get_raw_backend_service) ==
+    offsetof(ProxySQL_PluginServices, validate_listener_interfaces) +
+    sizeof(ProxySQL_PluginServices::validate_listener_interfaces),
+    "ABI19 raw-backend getter is the single pointer immediately after the frozen ABI18 validator");
  ProxySQL_ManagedConfigurationServiceV1 service {PROXYSQL_MANAGED_CONFIGURATION_ABI,
   sizeof(ProxySQL_ManagedConfigurationServiceV1), nullptr, verify, invoke, bootstrap, restore};
  std::string error;

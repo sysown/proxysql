@@ -1235,6 +1235,8 @@ void MySQL_Connection::connect_start() {
 			aws_iam_identity_->key.endpoint.c_str());
 		aws_iam_connector_secret_active_ = true;
 	}
+	const my_bool native_password_sha1 = auth_password && auth_password == userinfo->sha1_pass;
+	mysql_options(mysql, MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1, &native_password_sha1);
 #endif // PROXYSQL40
 	if (parent->port) {
 		char* host_ip = connect_start_DNS_lookup();
@@ -1307,6 +1309,10 @@ void MySQL_Connection::change_user_start() {
 	// https://github.com/sysown/proxysql/pull/3249#issuecomment-761887970
 	if (mysql->charset->nr >= 255)
 		mysql_options(mysql, MYSQL_SET_CHARSET_NAME, mysql->charset->csname);
+#ifdef PROXYSQL40
+	const my_bool native_password_sha1 = auth_password && auth_password == userinfo->sha1_pass;
+	mysql_options(mysql, MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1, &native_password_sha1);
+#endif
 	async_exit_status = mysql_change_user_start(&ret_bool,mysql,_ui->username, auth_password, _ui->schemaname);
 }
 

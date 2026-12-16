@@ -5,6 +5,7 @@
 #include "libpq-fe.h"
 #include "command_line.h"
 #include "tap.h"
+#include "pgsql_native_tier.h"
 #include "utils.h"
 #include "pgsql_utils.h"
 
@@ -98,16 +99,15 @@ int main(int argc, char** argv) {
     PGConnPtr admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
     pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
-    // Each run switches the backend protocol and drains the hostgroup's pool: a pooled connection
-    // keeps the protocol it was opened with, so without this the next run would reuse it. It fails
-    // if the pool did not empty, as the next run would then use the other protocol.
-    ok(pg_set_native_mode(admin.get(), true) && pg_pool_drain(admin.get(), 0) == 0 && portal_suspends_at_2(),
-       "native: extended-protocol portal suspends at maxRows=2");
-
-    // Outside the todo: if the pool kept a native connection, the libpq run below would use it and
-    // pass, as if the libpq gap were fixed.
-    ok(pg_set_native_mode(admin.get(), false) && pg_pool_drain(admin.get(), 0) == 0,
-       "switched to the libpq protocol with an empty pool");
+    if (pgsql_native_supported(admin.get())) {
+        // Drain the pool after switching so the next run cannot reuse the previous protocol.
+        ok(pg_set_native_mode(admin.get(), true) && pg_pool_drain(admin.get(), 0) == 0 && portal_suspends_at_2(),
+           "native: extended-protocol portal suspends at maxRows=2");
+        ok(pg_set_native_mode(admin.get(), false) && pg_pool_drain(admin.get(), 0) == 0,
+           "switched to the libpq protocol with an empty pool");
+    } else {
+        skip(2, "libpq-only tier has no native mode or protocol switch");
+    }
     todo_start("libpq backend protocol: a row limit cannot be passed through libpq, every row is returned (by design)");
     ok(portal_suspends_at_2(), "libpq: extended-protocol portal suspends at maxRows=2");
     todo_end();

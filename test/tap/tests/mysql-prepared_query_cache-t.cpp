@@ -13,6 +13,7 @@
 #include <vector>
 #include "mysql.h"
 #include "tap.h"
+#include "tap_socket.h"
 #include "command_line.h"
 
 namespace {
@@ -156,13 +157,13 @@ void malformed_execute(MYSQL* mysql, MYSQL_STMT* stmt, std::vector<unsigned char
 	uint32_t id = stmt->stmt_id;
 	memcpy(packet.data() + 5, &id, sizeof(id));
 	packet[10] = 1;
-	if (write(mysql->net.fd, packet.data(), packet.size()) != ssize_t(packet.size())) BAIL_OUT("Raw execute write failed");
+	if (!tap_socket::send_all(mysql->net.fd, packet.data(), packet.size())) BAIL_OUT("Raw execute write failed: %s", strerror(errno));
 	unsigned char header[4];
-	if (recv(mysql->net.fd, header, 4, MSG_WAITALL) != 4) BAIL_OUT("Raw execute header read failed");
+	if (!tap_socket::recv_all(mysql->net.fd, header, 4)) BAIL_OUT("Raw execute header read failed: %s", strerror(errno));
 	size_t size = header[0] | (size_t(header[1]) << 8) | (size_t(header[2]) << 16);
 	if (size < 3 || size > 1024) BAIL_OUT("Unexpected raw execute response length");
 	std::vector<unsigned char> response(size);
-	if (recv(mysql->net.fd, response.data(), size, MSG_WAITALL) != ssize_t(size)) BAIL_OUT("Raw execute response read failed");
+	if (!tap_socket::recv_all(mysql->net.fd, response.data(), size)) BAIL_OUT("Raw execute response read failed: %s", strerror(errno));
 	ok(response[0] == 0xff && (response[1] | (unsigned(response[2]) << 8)) == 1210, "%s: malformed execute rejected", label);
 }
 
