@@ -59,7 +59,7 @@ int main(int, char**) {
 
 	// A quote in a username must not break its stats_*_users row.
 	{
-		pg_store_user(admin.get(), "reg6858_o'brien", "pw", 0);
+		if (!pg_store_user(admin.get(), "reg6858_o'brien", "pw", 0)) BAIL_OUT("cannot add the PgSQL user reg6858_o'brien");
 		const string n = pg_scalar(admin.get(), "SELECT COUNT(*) FROM stats_pgsql_users WHERE username='reg6858_o''brien'");
 		ok(n == "1", "stats_pgsql_users has the row of a username with a quote (rows: '%s')", n.c_str());
 
@@ -76,7 +76,9 @@ int main(int, char**) {
 		pg_scalar(admin.get(), "SELECT COUNT(*) FROM stats_pgsql_errors_reset");
 
 		// The backend's login error: ProxySQL knows the user, the backend does not.
-		pg_store_user(admin.get(), "reg6858_nologin", "reg6858_pw", std::stoi(pg_hg));
+		if (!pg_store_user(admin.get(), "reg6858_nologin", "reg6858_pw", std::stoi(pg_hg))) {
+			BAIL_OUT("cannot add the PgSQL user reg6858_nologin");
+		}
 		PGConnPtr c2 = pg_connect_checked(pg_opts(cl.pgsql_host, cl.pgsql_port, "reg6858_nologin", "reg6858_pw").dbname(db));
 		if (!c2) BAIL_OUT("cannot log in to ProxySQL as reg6858_nologin");
 		string err;
@@ -89,8 +91,10 @@ int main(int, char**) {
 
 		// ProxySQL's own timeout: the user's hostgroup has no servers. After the login case, so the
 		// short timeout cannot end that one first.
-		pg_store_user(admin.get(), "reg6858_tmo", "reg6858_pw", 6858);
-		pg_set_admin_var(admin.get(), "pgsql-connect_timeout_server_max", "1000");
+		if (!pg_store_user(admin.get(), "reg6858_tmo", "reg6858_pw", 6858)) BAIL_OUT("cannot add the PgSQL user reg6858_tmo");
+		if (!pg_set_admin_var(admin.get(), "pgsql-connect_timeout_server_max", "1000")) {
+			BAIL_OUT("cannot set pgsql-connect_timeout_server_max");
+		}
 		PGConnPtr c = pg_connect_checked(pg_opts(cl.pgsql_host, cl.pgsql_port, "reg6858_tmo", "reg6858_pw").dbname(db));
 		if (!c) BAIL_OUT("cannot log in to ProxySQL as reg6858_tmo");
 		pg_exec_ok(c.get(), "SELECT 1", &err);

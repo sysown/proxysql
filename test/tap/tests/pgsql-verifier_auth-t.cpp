@@ -20,6 +20,7 @@
 #include "utils.h"
 #include "pgsql_utils.h"
 #include "pgsql_raw_client.h"
+#include "pgsql_native_tier.h"
 
 CommandLine cl;
 
@@ -271,10 +272,13 @@ int main(int, char**) {
 	pg_exec_ok(admin.get(), "DELETE FROM pgsql_users WHERE username='bad_verifier_user'");
 	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
 
-	// (10) SCRAM-SHA-256-PLUS (channel binding) for clients on TLS. ProxySQL offers it next to plain
+	// (10) SCRAM-SHA-256-PLUS (channel binding) for clients on TLS (#6889). ProxySQL offers it next to plain
 	// SCRAM on every TLS connection, as PostgreSQL does, and checks the binding against its own
 	// certificate. Every case below is on TLS, so client TLS is turned on explicitly.
-	{
+	// The PLUS offer and pgsql-use_native_backend_protocol are both v3.1-only: the variable marks the tier.
+	if (!pgsql_native_supported(admin.get())) {
+		skip(10, "SCRAM-SHA-256-PLUS needs the v3.1 tier");
+	} else {
 		if (!pg_set_admin_var(admin.get(), "pgsql-have_ssl", "true")) BAIL_OUT("could not enable pgsql-have_ssl");
 		auto be = pg_connect_checked(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
 		if (!be) BAIL_OUT("no direct backend connection");
@@ -287,8 +291,9 @@ int main(int, char**) {
 		if (V.rfind("SCRAM-SHA-256$", 0) != 0) BAIL_OUT("cb_scram is not stored as a SCRAM verifier: '%s'", V.c_str());
 
 		// cb_scram gets its own hostgroup holding only the server the role was created on (the
-		// direct backend, matched by host and port), so T5's backend login happens there and not
-		// wherever the infra's hostgroups or query rules would send it.
+		// direct backend, matched by host and port), and the infra's query rules are deactivated, so
+		// T5's backend login and SELECT current_user run there, cb_scram's default hostgroup, and not
+		// wherever the infra's hostgroups or query rules would send them.
 		const int CB_HG = 9271;
 		if (pg_scalar(admin.get(), "SELECT COUNT(*) FROM runtime_pgsql_servers WHERE hostgroup_id=" + std::to_string(CB_HG)) != "0")
 			BAIL_OUT("hostgroup %d is already in use", CB_HG);
@@ -299,6 +304,9 @@ int main(int, char**) {
 		    pg_scalar(admin.get(), "SELECT COUNT(*) FROM runtime_pgsql_servers WHERE hostgroup_id=" + std::to_string(CB_HG)) != "1")
 			BAIL_OUT("could not copy the %s:%d row to hostgroup %d", cl.pgsql_server_host, cl.pgsql_server_port, CB_HG);
 		if (!pg_store_user(admin.get(), "cb_scram", V, CB_HG)) BAIL_OUT("pg_store_user('cb_scram') failed");
+		if (!pg_exec_ok(admin.get(), "UPDATE pgsql_query_rules SET active=0")
+		    || !pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME"))
+			BAIL_OUT("could not deactivate the PgSQL query rules");
 		setFloor(admin.get(), "3");
 
 		// T1: a client that requires channel binding logs in. Fails if PLUS is not offered, or if
@@ -332,12 +340,12 @@ int main(int, char**) {
 		// T5: after a PLUS login, a NEW backend connection authenticates with the keys taken from the
 		// client's proof. The native and libpq backend paths pass those keys differently, so both run.
 		// Drain after each switch: pooled connections keep the mode they were opened with.
-		for (const char* native : { "true", "false" }) {
-			if (!pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native))
+		for (const bool on : { true, false }) {
+			const char* const native = on ? "true" : "false";
+			if (!pg_set_native_mode(admin.get(), on))
 				BAIL_OUT("could not set pgsql-use_native_backend_protocol=%s", native);
 			long long left = pg_pool_drain(admin.get(), CB_HG);
-			// ConnOK of CB_HG must grow by exactly 1: the login opened a new backend connection
-			// there, whatever query rules the infra has.
+			// ConnOK of CB_HG must grow by exactly 1: the login opened a new backend connection there.
 			const long long opened_before = pg_pool_sum(admin.get(), CB_HG, "ConnOK");
 			auto c = tlsConn("cb_scram", P, "require");
 			std::string who = (c && PQstatus(c.get()) == CONNECTION_OK) ? pg_scalar(c.get(), "SELECT current_user") : "";

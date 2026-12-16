@@ -602,9 +602,9 @@ bool test_set_then_query_pipeline() {
     return (cmd_count >= 2) && format_changed;
 }
 
-// Test: RESET ALL runs in pipeline mode, as on PostgreSQL, and puts the setting back to the login
-// value. It used to be refused with 0A000 "RESET ALL is not supported in pipeline mode" (bug B4 of
-// the SET/RESET tracking design): it now goes to the backend and the next statement's sync fixes it.
+// Test (#6749): RESET ALL runs in pipeline mode, as on PostgreSQL, and puts the setting back to the
+// login value. It used to be refused with 0A000 "RESET ALL is not supported in pipeline mode": it
+// now goes to the backend and the next statement's sync fixes it.
 bool test_reset_all_succeeds_pipeline() {
     diag("=== Test: RESET ALL succeeds in pipeline mode ===");
 
@@ -2629,7 +2629,7 @@ bool test_search_path_not_inherited_across_clients() {
     return all_ok && reused;
 }
 
-// A client that changes search_path is told the new value as PostgreSQL would tell it: only a
+// #6749: a client that changes search_path is told the new value as PostgreSQL would tell it: only a
 // server that reports search_path (PostgreSQL 18 and later) sends a ParameterStatus for it. On an
 // older one the client's view must stay as it was: ProxySQL does not invent the message. The two
 // tests above cover the reported settings every version has.
@@ -2661,7 +2661,17 @@ bool test_search_path_param_status_on_change() {
 
     const char* after_c = PQparameterStatus(conn.get(), "search_path");
     const std::string after = after_c ? after_c : "";
-    const bool reported = atoi(get_variable_simple(conn.get(), "server_version_num").c_str()) >= 180000;
+    // Read the version on the backend itself: a failed read must fail the case, not take the
+    // pre-18 branch, where "no ParameterStatus" passes.
+    PGConnPtr server = pg_connect_checked(pg_server_opts(cl));
+    if (!server) return false;
+    std::string ver_err;
+    const std::string ver = pg_scalar(server.get(), "SHOW server_version_num", &ver_err);
+    if (ver.empty()) {
+        diag("could not read server_version_num from the backend: %s", ver_err.empty() ? "empty value" : ver_err.c_str());
+        return false;
+    }
+    const bool reported = atoi(ver.c_str()) >= 180000;
     diag("search_path after SET: '%s' (want '%s')", after.c_str(), reported ? want.c_str() : before.c_str());
 
     return reported ? (after == want && after != before) : after == before;

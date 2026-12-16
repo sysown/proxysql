@@ -154,6 +154,10 @@ static inline SSL* raw_tls_connect(int sock, SSL_CTX** out_ctx) {
 	SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
 	if (ctx == nullptr) return nullptr;
 	SSL* tls = SSL_new(ctx);
+	if (tls == nullptr) {
+		SSL_CTX_free(ctx);
+		return nullptr;
+	}
 	SSL_set_fd(tls, sock);
 	if (SSL_connect(tls) != 1) {
 		SSL_free(tls);

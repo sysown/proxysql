@@ -1261,7 +1261,7 @@ static void case_G_local_error_keeps_session_state(const char* mode, PGconn* adm
 static const int CASE_H_CHECKS = 5;
 
 // --------------------------------------------------------------------------
-// Case I: a tracked SET made inside the killed transaction dies with it. The poisoned ROLLBACK
+// Case I (#6749): a tracked SET made inside the killed transaction dies with it. The poisoned ROLLBACK
 // puts back the value of BEGIN and reports it (ParameterStatus), as PostgreSQL's ROLLBACK does,
 // and the next backend gets that value. Run once per backend protocol.
 // --------------------------------------------------------------------------

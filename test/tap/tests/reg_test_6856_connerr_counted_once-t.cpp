@@ -20,6 +20,7 @@
 #include "tap.h"
 #include "utils.h"
 #include "pgsql_utils.h"
+#include "pgsql_native_tier.h"
 
 using std::string;
 
@@ -85,9 +86,9 @@ int main(int, char**) {
 	if (!admin) BAIL_OUT("cannot connect to the admin interface");
 
 	const string pg_hg = std::to_string(admin_ll(admin,
-		string("SELECT default_hostgroup FROM runtime_pgsql_users WHERE username='") + cl.pgsql_username + "' LIMIT 1"));
+		"SELECT default_hostgroup FROM runtime_pgsql_users WHERE username=" + sql_literal(cl.pgsql_username) + " LIMIT 1"));
 	const string my_hg = std::to_string(admin_ll(admin,
-		string("SELECT default_hostgroup FROM runtime_mysql_users WHERE username='") + cl.username + "' LIMIT 1"));
+		"SELECT default_hostgroup FROM runtime_mysql_users WHERE username=" + sql_literal(cl.username) + " LIMIT 1"));
 	if (pg_hg == "-1" || my_hg == "-1") BAIL_OUT("no default hostgroup for the test users (pgsql %s, mysql %s)", pg_hg.c_str(), my_hg.c_str());
 
 	// The loop switches pgsql-use_native_backend_protocol and the reload does not close pooled
@@ -97,32 +98,34 @@ int main(int, char**) {
 	pg_pool_cleanup_t pg_cleanup(pg_admin.get(), { std::stoi(pg_hg) });
 
 	// Users ProxySQL accepts and the backends do not know: every backend login fails.
-	MYSQL_QUERY_T(admin, "DELETE FROM pgsql_users WHERE username='reg6856_pg'");
-	MYSQL_QUERY_T(admin, ("INSERT INTO pgsql_users (username,password,default_hostgroup) VALUES ('reg6856_pg','reg6856_pw'," + pg_hg + ")").c_str());
-	MYSQL_QUERY_T(admin, "LOAD PGSQL USERS TO RUNTIME");
+	if (!pg_store_user(pg_admin.get(), "reg6856_pg", "reg6856_pw", std::stoi(pg_hg))) BAIL_OUT("cannot add the PgSQL user reg6856_pg");
 	MYSQL_QUERY_T(admin, "DELETE FROM mysql_users WHERE username='reg6856_my'");
 	MYSQL_QUERY_T(admin, ("INSERT INTO mysql_users (username,password,default_hostgroup) VALUES ('reg6856_my','reg6856_pw'," + my_hg + ")").c_str());
 	MYSQL_QUERY_T(admin, "LOAD MYSQL USERS TO RUNTIME");
-	MYSQL_QUERY_T(admin, "SET pgsql-connect_retries_on_failure=0");
 	MYSQL_QUERY_T(admin, "SET mysql-connect_retries_on_failure=0");
 	MYSQL_QUERY_T(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+	if (!pg_set_admin_var(pg_admin.get(), "pgsql-connect_retries_on_failure", "0")) BAIL_OUT("cannot set pgsql-connect_retries_on_failure");
 
 	// PgSQL, in both backend modes: the double run is in the connect path both share.
-	const bool has_native = admin_ll(admin,
-		"SELECT COUNT(*) FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'") == 1;
-	for (const char* native : { "false", "true" }) {
-		if (string(native) == "true" && !has_native) {
+	const bool has_native = pgsql_native_supported(pg_admin.get());
+	for (const bool on : { false, true }) {
+		const char* const native = on ? "true" : "false";
+		if (on && !has_native) {
 			skip(1, "pgsql-use_native_backend_protocol is not in this build");
 			continue;
 		}
-		if (has_native) {
-			MYSQL_QUERY_T(admin, (string("SET pgsql-use_native_backend_protocol='") + native + "'").c_str());
+		if (has_native && !pg_set_native_mode(pg_admin.get(), on)) {
+			ok(false, "PgSQL (native=%s): cannot set pgsql-use_native_backend_protocol", native);
+			continue;
 		}
-		MYSQL_QUERY_T(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 
 		const counters_t before = pg_counters(admin, pg_hg);
 		PGConnPtr c = pg_connect_checked(pg_opts(cl.pgsql_host, cl.pgsql_port, "reg6856_pg", "reg6856_pw").dbname(cl.pgsql_username));
-		if (!c) BAIL_OUT("cannot log in to ProxySQL as reg6856_pg");
+		// Not BAIL_OUT: it skips the pool cleanup, and the pool may hold this mode's connections.
+		if (!c) {
+			ok(false, "PgSQL (native=%s): cannot log in to ProxySQL as reg6856_pg", native);
+			continue;
+		}
 		string err;
 		pg_exec_ok(c.get(), "SELECT 1", &err);
 		diag("client error: %s", err.c_str());
@@ -135,13 +138,17 @@ int main(int, char**) {
 	{
 		const counters_t before = my_counters(admin, my_hg);
 		MYSQL* c = init_mysql_conn(cl.host, cl.port, (char*)"reg6856_my", (char*)"reg6856_pw");
-		if (!c) BAIL_OUT("cannot log in to ProxySQL as reg6856_my");
-		mysql_query(c, "SELECT 1");
-		diag("client error: %d %s", mysql_errno(c), mysql_error(c));
-		mysql_close(c);
-		const string d = deltas(before, my_counters(admin, my_hg));
-		ok(d == "1,1,1", "MySQL: one failed connect adds 1 to ConnERR, Server_Connections_aborted and "
-			"mysql_error_total (deltas: %s)", d.c_str());
+		// Not BAIL_OUT: it skips the PgSQL pool cleanup, and the pool may hold native-mode connections.
+		if (!c) {
+			ok(false, "MySQL: cannot log in to ProxySQL as reg6856_my");
+		} else {
+			mysql_query(c, "SELECT 1");
+			diag("client error: %d %s", mysql_errno(c), mysql_error(c));
+			mysql_close(c);
+			const string d = deltas(before, my_counters(admin, my_hg));
+			ok(d == "1,1,1", "MySQL: one failed connect adds 1 to ConnERR, Server_Connections_aborted and "
+				"mysql_error_total (deltas: %s)", d.c_str());
+		}
 	}
 
 	// ProxySQL still serves clients after the failed connects.
