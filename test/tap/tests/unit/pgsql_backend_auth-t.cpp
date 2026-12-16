@@ -667,7 +667,7 @@ int main(int, char**) {
 
         // U9, U10: full exchange. The client binds to blob A. The server expects A (U9) or a
         // different certificate's blob B (U10, what a man in the middle would produce).
-        const char* password = "cbind-passw0rd";
+        const char* password = "cbind-passw0rd"; // NOSONAR(cpp:S2068): test fixture credential, not a real secret
         unsigned char digest_a[32], digest_b[32];
         memset(digest_a, 0x11, sizeof(digest_a));
         memset(digest_b, 0x22, sizeof(digest_b));

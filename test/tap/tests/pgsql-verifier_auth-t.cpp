@@ -12,11 +12,14 @@
 #include <string>
 #include <sstream>
 #include <memory>
+#include <fstream>
+#include <openssl/evp.h>
 #include "libpq-fe.h"
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
 #include "pgsql_utils.h"
+#include "pgsql_raw_client.h"
 
 CommandLine cl;
 
@@ -35,6 +38,69 @@ static bool deniedLikeWrongPassword(PGconn* c, const char* user) {
 	const std::string e = PQerrorMessage(c);
 	const std::string prefix = std::string("ProxySQL Error: Access denied for user '") + user + "'@'";
 	return e.find(prefix) != std::string::npos && e.find("(using password: YES)") != std::string::npos;
+}
+
+// Raw-protocol SCRAM attempts for what libpq never sends: a wrong channel binding and a 'y' flag.
+static bool sendTyped(int sock, SSL* tls, char type, const std::string& payload) {
+	std::vector<uint8_t> m{ (uint8_t)type };
+	put_uint32(m, payload.size() + 4);
+	m.insert(m.end(), payload.begin(), payload.end());
+	return send_exact(sock, m.data(), m.size(), tls);
+}
+static std::string b64(const std::string& in) {
+	std::string out(4 * ((in.size() + 2) / 3) + 1, '\0');
+	int n = EVP_EncodeBlock((unsigned char*)&out[0], (const unsigned char*)in.data(), in.size());
+	out.resize(n);
+	return out;
+}
+// Over TLS: sends SASLInitialResponse(mech, client_first). When the server answers with its
+// server-first and `bad_final` is set, answers with a client-final whose c= binds to a different
+// certificate (32 zero bytes) and a dummy proof. Returns the first ErrorResponse's SQLSTATE and
+// message, or false when none came.
+static bool rawScram(const char* user, const char* mech, const std::string& client_first, bool bad_final,
+                     std::string& sqlstate, std::string& message) {
+	int sock = create_raw_connection(cl.pgsql_host, cl.pgsql_port);
+	if (sock < 0) return false;
+	SSL_CTX* ctx = nullptr;
+	SSL* tls = raw_tls_connect(sock, &ctx);
+	bool got_error = false;
+	if (tls) {
+		const std::vector<uint8_t> sp = startup_packet(196608, user, cl.pgsql_username);
+		bool sent = send_exact(sock, sp.data(), sp.size(), tls);
+		char type = 0;
+		std::vector<uint8_t> body;
+		while (sent && read_message(sock, type, body, tls)) {
+			if (type == 'E') {
+				sqlstate = error_field(body, 'C');
+				message = error_field(body, 'M');
+				got_error = true;
+				break;
+			}
+			if (type != 'R' || body.size() < 4) break;
+			const uint32_t auth = get_uint32(body, 0);
+			if (auth == 10) {  // AuthenticationSASL: answer with the chosen mechanism
+				std::string p = std::string(mech) + '\0';
+				std::vector<uint8_t> len;
+				put_uint32(len, client_first.size());
+				p.append(len.begin(), len.end());
+				p += client_first;
+				sent = sendTyped(sock, tls, 'p', p);
+			} else if (auth == 11 && bad_final) {  // server-first: reply with a mismatching binding
+				const std::string sf(body.begin() + 4, body.end());
+				const size_t r = sf.find("r="), end = sf.find(',', r);
+				const std::string nonce = (r == std::string::npos) ? "" : sf.substr(r + 2, end - r - 2);
+				const std::string other_cert = std::string("p=tls-server-end-point,,") + std::string(32, '\0');
+				sent = sendTyped(sock, tls, 'p',
+					"c=" + b64(other_cert) + ",r=" + nonce + ",p=" + b64(std::string(32, '\0')));
+			} else {
+				break;
+			}
+		}
+		SSL_free(tls);
+		SSL_CTX_free(ctx);
+	}
+	close(sock);
+	return got_error;
 }
 static bool addUser(PGconn* a, const char* user, const char* secret) {
 	std::stringstream q;
@@ -70,7 +136,7 @@ static std::string maskUser(std::string s) {
 }
 
 int main(int, char**) {
-	plan(19);
+	plan(21);
 	if (cl.getEnv()) return exit_status();
 
 	auto admin = pg_connect(pg_admin_opts(cl));
@@ -270,11 +336,15 @@ int main(int, char**) {
 			if (!pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native))
 				BAIL_OUT("could not set pgsql-use_native_backend_protocol=%s", native);
 			long long left = pg_pool_drain(admin.get(), CB_HG);
+			// ConnOK of CB_HG must grow by exactly 1: the login opened a new backend connection
+			// there, whatever query rules the infra has.
+			const long long opened_before = pg_pool_sum(admin.get(), CB_HG, "ConnOK");
 			auto c = tlsConn("cb_scram", P, "require");
 			std::string who = (c && PQstatus(c.get()) == CONNECTION_OK) ? pg_scalar(c.get(), "SELECT current_user") : "";
-			ok(left == 0 && who == "cb_scram",
-			   "PLUS login reaches PostgreSQL on a fresh backend connection, native=%s (drain left=%lld, current_user='%s', err='%s')",
-			   native, left, who.c_str(), c ? PQerrorMessage(c.get()) : "(null)");
+			const long long opened = pg_pool_sum(admin.get(), CB_HG, "ConnOK") - opened_before;
+			ok(left == 0 && who == "cb_scram" && opened == 1,
+			   "PLUS login reaches PostgreSQL on a fresh backend connection, native=%s (drain left=%lld, current_user='%s', new connections=%lld, err='%s')",
+			   native, left, who.c_str(), opened, c ? PQerrorMessage(c.get()) : "(null)");
 		}
 		// T6: an md5-stored user under a SCRAM floor, over TLS, takes the anti-enumeration mock path
 		// and must fail exactly like a wrong password, not early with a different error.
@@ -286,11 +356,35 @@ int main(int, char**) {
 			ok(deniedLikeWrongPassword(c.get(), "cb_md5"),
 			   "md5 secret under a SCRAM floor over TLS gets the generic denial (err='%s')", c ? PQerrorMessage(c.get()) : "(null)");
 		}
-		// The proxy is still serving after the failed logins (T3, T6).
+		// T7, T8: a rejected SCRAM message is logged with libscram's reason, so a binding mismatch
+		// (e.g. a TLS middlebox between client and ProxySQL) is visible in proxysql.log; the client
+		// still gets only the generic error. #6889
+		std::fstream proxysql_log;
+		if (open_file_and_seek_end(get_env("REGULAR_INFRA_DATADIR") + "/proxysql.log", proxysql_log) != EXIT_SUCCESS)
+			BAIL_OUT("cannot open proxysql.log");
+		// T7: PLUS with a binding to another certificate gets the wrong-password denial.
+		{
+			std::string code, msg;
+			bool got = rawScram("cb_scram", "SCRAM-SHA-256-PLUS", "p=tls-server-end-point,,n=,r=cbT7nonce", true, code, msg);
+			bool logged = wait_for_log_match(proxysql_log, "SCRAM client-final-message rejected: SCRAM channel binding check failed");
+			ok(got && code == "28P01" && msg.find("Access denied for user 'cb_scram'") != std::string::npos && logged,
+			   "binding to another certificate is denied (28P01) and logged (got=%d code='%s' msg='%s' logged=%d)",
+			   got, code.c_str(), msg.c_str(), logged);
+		}
+		// T8: flag 'y' while PLUS is offered is a downgrade and is refused at client-first.
+		{
+			std::string code, msg;
+			bool got = rawScram("cb_scram", "SCRAM-SHA-256", "y,,n=,r=cbT8nonce", false, code, msg);
+			bool logged = wait_for_log_match(proxysql_log, "SCRAM client-first-message rejected: SCRAM channel binding negotiation error");
+			ok(got && code == "08P01" && logged,
+			   "flag 'y' with PLUS offered is refused as a downgrade (08P01) and logged (got=%d code='%s' msg='%s' logged=%d)",
+			   got, code.c_str(), msg.c_str(), logged);
+		}
+		// The proxy is still serving after the failed logins (T3, T6, T7, T8).
 		{
 			auto c = frontendConn("cb_scram", P);
 			std::string one = c ? pg_scalar(c.get(), "SELECT 1") : "";
-			ok(one == "1", "proxy still serves after the failed PLUS and mock logins (SELECT 1 -> '%s')", one.c_str());
+			ok(one == "1", "proxy still serves after the failed PLUS, mock and raw logins (SELECT 1 -> '%s')", one.c_str());
 		}
 		// Backend roles are not reset between tests; ProxySQL users and servers are reloaded.
 		pg_exec_ok(be.get(), "DROP ROLE IF EXISTS cb_scram");

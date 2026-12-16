@@ -895,7 +895,8 @@ bool read_client_first_message(char *input,
 		if (cbind_type == NULL)
 			goto failed;
 		if (strcmp(cbind_type, "tls-server-end-point") != 0) {
-			snprintf(errorBuffer, MAX_ERROR_LENGTH, "unsupported SCRAM channel-binding type \"%.64s\"", cbind_type);
+			/* The type is client text and this message reaches the log: do not echo it. */
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "unsupported SCRAM channel-binding type");
 			goto failed;
 		}
 		break;

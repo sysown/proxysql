@@ -710,6 +710,7 @@ pgsql-reg_test_6805_large_parameter_description-t pgsql-backend_protocol_tier-t 
 pgsql-native_differential-t pgsql-native_extq-t pgsql-native_mock_backend-t pgsql-native_pool-t pgsql-native_notify-t: pgsql-native_transport.h
 pgsql-native_differential-t: pgsql-native_tracking.h
 pgsql-native_extq-t pgsql-native_mock_backend-t: pgsql_native_tier.h
+pgsql-direct_tls_unix_socket-t pgsql-native_differential-t pgsql-native_extq-t pgsql-native_mock_backend-t pgsql-native_pool-t pgsql-startup_protocol_negotiation-t pgsql-tls_negotiation-t pgsql-verifier_auth-t: pgsql_raw_client.h
 
 test_duckdb_prepared_pgsql_extended-t: test_duckdb_prepared_pgsql_extended-t.cpp pg_lite_client.cpp pg_lite_client.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
 	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< pg_lite_client.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) -I$(LIBSCRAM_IDIR) -I$(LIBUSUAL_IDIR) -I$(SSL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
