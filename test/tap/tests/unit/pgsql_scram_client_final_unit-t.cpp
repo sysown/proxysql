@@ -35,7 +35,7 @@ const char* const CLIENT_NONCE = "abcdefghijklmnop";
 std::string start_exchange(ScramState* st, const char* secret) {
 	std::string client_first = std::string("n,,n=u,r=") + CLIENT_NONCE;
 	if (!read_client_first_message(&client_first[0], &st->cbind_flag,
-			&st->client_first_message_bare, &st->client_nonce))
+			&st->client_first_message_bare, &st->client_nonce, false, false))
 		return "";
 	const char* server_first = build_server_first_message(st, "u", secret);
 	if (server_first == nullptr)
