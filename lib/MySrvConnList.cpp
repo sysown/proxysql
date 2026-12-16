@@ -56,15 +56,22 @@ void MySrvConnList::mark_connections_unhealthy() {
 	}
 }
 
-unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conns_used, unsigned int max_connections) {
+unsigned int calculate_eviction_count(unsigned int conns_free, unsigned int conns_used, int64_t max_connections) {
 	if (conns_free < 1) return 0;
-	unsigned int pct_max_connections = (3 * max_connections) / 4;
-	unsigned int total = conns_free + conns_used;
+	// floor(3 * max / 4), split so that the product cannot overflow
+	const int64_t pct_max_connections = max_connections <= 0 ? 0 : (max_connections / 4) * 3 + (max_connections % 4) * 3 / 4;
+	const int64_t total = (int64_t)conns_free + conns_used;
 	if (pct_max_connections <= total) {
-		unsigned int count = total - pct_max_connections;
-		return (count == 0) ? 1 : count;
+		const int64_t count = total - pct_max_connections;
+		return (count == 0) ? 1 : (unsigned int)count;
 	}
 	return 0;
+}
+
+int64_t calculate_free_connections_target(int free_connections_pct, int64_t max_connections) {
+	if (free_connections_pct <= 0 || max_connections <= 0) return 0;
+	// ceil(pct * max / 100), split so that the product cannot overflow
+	return (max_connections / 100) * free_connections_pct + ((max_connections % 100) * free_connections_pct + 99) / 100;
 }
 
 bool should_throttle_connection_creation(unsigned int new_connections_now, unsigned int throttle_connections_per_sec) {
@@ -74,7 +81,7 @@ bool should_throttle_connection_creation(unsigned int new_connections_now, unsig
 ConnectionPoolDecision evaluate_pool_state(
 	unsigned int conns_free,
 	unsigned int conns_used,
-	unsigned int max_connections,
+	int64_t max_connections,
 	unsigned int connection_quality_level,
 	bool connection_warming,
 	int free_connections_pct
@@ -84,7 +91,7 @@ ConnectionPoolDecision evaluate_pool_state(
 	// Check connection warming threshold first
 	if (connection_warming) {
 		unsigned int total = conns_free + conns_used;
-		unsigned int expected_warm = (unsigned int)(free_connections_pct) * max_connections / 100;
+		int64_t expected_warm = calculate_free_connections_target(free_connections_pct, max_connections);
 		if (total < expected_warm) {
 			decision.needs_warming = true;
 			decision.create_new_connection = true;
@@ -182,6 +189,25 @@ void MySrvConnList::get_random_MyConn_inner_search(unsigned int start, unsigned 
 
 
 
+// Whether creating a connection to hostgroup hgc now exceeds its throttle_connections_per_sec.
+// With count, this is an attempt and is counted; without, it only looks.
+static bool connection_creation_throttled(MyHGC* hgc, bool count) {
+	const unsigned long long curtime = monotonic_time() / 1000 / 1000; // seconds
+	if (curtime > hgc->current_time_now) {
+		hgc->current_time_now = curtime;
+		hgc->new_connections_now = 0;
+	}
+	if (count) {
+		hgc->new_connections_now++;
+	}
+	unsigned int throttle_connections_per_sec_to_hostgroup = (unsigned int) mysql_thread___throttle_connections_per_sec_to_hostgroup;
+	if (hgc->attributes.configured == true) {
+		// mysql_hostgroup_attributes takes priority
+		throttle_connections_per_sec_to_hostgroup = hgc->attributes.throttle_connections_per_sec;
+	}
+	return should_throttle_connection_creation(hgc->new_connections_now + (count ? 0 : 1), throttle_connections_per_sec_to_hostgroup);
+}
+
 MySQL_Connection * MySrvConnList::get_random_MyConn(
 	MySQL_Session *sess, bool ff, MySQLBackendAuthType requested_type
 #ifdef PROXYSQL31
@@ -212,7 +238,7 @@ MySQL_Connection * MySrvConnList::get_random_MyConn(
 	bool needs_warming = false;
 	if (connection_warming == true) {
 		unsigned int total_connections = conns_free + conns_used;
-		unsigned int expected_warm_connections = (unsigned int)free_connections_pct * mysrvc->max_connections / 100;
+		int64_t expected_warm_connections = calculate_free_connections_target(free_connections_pct, mysrvc->max_connections);
 		if (total_connections < expected_warm_connections) {
 			needs_warming = true;
 		}
@@ -235,6 +261,11 @@ MySQL_Connection * MySrvConnList::get_random_MyConn(
         return nullptr;
     }
 #endif
+	if (l && ff==false && needs_warming==true && connection_creation_throttled(mysrvc->myhgc, false)) {
+		// Warming wants a new connection, but creating one is throttled: the branch below would
+		// return NULL and make the query wait while a connection is idle here. Reuse it instead.
+		needs_warming = false;
+	}
 	if (l && ff==false && needs_warming==false) {
 		i=rand_fast()%l;
 		if (sess && sess->client_myds && sess->client_myds->myconn && sess->client_myds->myconn->userinfo) {
@@ -245,7 +276,7 @@ MySQL_Connection * MySrvConnList::get_random_MyConn(
 			}
 			// Evaluate pool state to determine create-vs-reuse and eviction (warming already handled above)
 			ConnectionPoolDecision decision = evaluate_pool_state(
-				conns_free, conns_used, (unsigned int)mysrvc->max_connections,
+				conns_free, conns_used, mysrvc->max_connections,
 				connection_quality_level, false, 0
 			);
 			// connection_quality_level:
@@ -309,20 +340,7 @@ MySQL_Connection * MySrvConnList::get_random_MyConn(
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning MySQL Connection %p, server %s:%d\n", conn, conn->parent->address, conn->parent->port);
 		return conn;
 	} else {
-		unsigned long long curtime = monotonic_time();
-		curtime = curtime / 1000 / 1000; // convert to second
-		MyHGC *_myhgc = mysrvc->myhgc;
-		if (curtime > _myhgc->current_time_now) {
-			_myhgc->current_time_now = curtime;
-			_myhgc->new_connections_now = 0;
-		}
-		_myhgc->new_connections_now++;
-		unsigned int throttle_connections_per_sec_to_hostgroup = (unsigned int) mysql_thread___throttle_connections_per_sec_to_hostgroup;
-		if (_myhgc->attributes.configured == true) {
-			// mysql_hostgroup_attributes takes priority
-			throttle_connections_per_sec_to_hostgroup = _myhgc->attributes.throttle_connections_per_sec;
-		}
-		if (should_throttle_connection_creation(_myhgc->new_connections_now, throttle_connections_per_sec_to_hostgroup)) {
+		if (connection_creation_throttled(mysrvc->myhgc, true)) {
 			__sync_fetch_and_add(&MyHGM->status.server_connections_delayed, 1);
 			return NULL;
 		} else {

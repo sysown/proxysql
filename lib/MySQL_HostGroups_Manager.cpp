@@ -3,6 +3,7 @@ using json = nlohmann::json;
 #define PROXYJSON
 
 #include "MySQL_HostGroups_Manager.h"
+#include "ConnectionPoolDecision.h"
 #ifdef PROXYSQL31
 #include "MonitorHealthDecision.h"
 #endif
@@ -3554,7 +3555,7 @@ void MySQL_HostGroups_Manager::drop_all_idle_connections() {
 				// mysql_hostgroup_attributes takes priority
 				free_connections_pct = mysrvc->myhgc->attributes.free_connections_pct;
 			}
-			while (mscl->conns_length() > free_connections_pct*mysrvc->max_connections/100) {
+			while (mscl->conns_length() > calculate_free_connections_target(free_connections_pct, mysrvc->max_connections)) {
 				MySQL_Connection *mc=mscl->remove(0);
 				delete mc;
 			}
