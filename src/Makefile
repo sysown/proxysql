@@ -63,8 +63,9 @@ ifeq ($(UNAME_S),Darwin)
 endif
 ifeq ($(UNAME_S),FreeBSD)
 	# System packages (e.g. libuuid, gnutls) install under LOCALBASE.
-	IDIRS += -I/usr/local/include
-	LDIRS += -L/usr/local/lib
+	LOCALBASE ?= /usr/local
+	IDIRS += -I$(LOCALBASE)/include
+	LDIRS += -L$(LOCALBASE)/lib
 endif
 
 
