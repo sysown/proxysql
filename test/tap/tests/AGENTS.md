@@ -253,8 +253,10 @@ For each behaviour the change touches, ask which of these could break it:
   existing behaviour has no change to remove: the mutation check shows each check can fail.
 - Mutation check: imagine small bugs in the changed code (wrong `if` branch, missing state
   update, default return value, skipped check for bad input): at least one check fails for each.
-- The final version passes 5 runs in a row locally (only the new or changed test; CI runs
-  it once). If one run takes over about 2 minutes, 3 runs are enough: say so in the report.
+- The final version passes 5 runs in a row locally, each through `run-tests-isolated.bash`
+  (it reloads the configuration before every run; running the binary directly does not).
+  Only the new or changed test; CI runs it once. If one run takes over about 2 minutes, 3
+  runs are enough: say so in the report.
 - It was run with `TEST_PY_TAP_INCL` = the full test name (matched as `^name$`) and
   `TAP_GROUP` = its group (`grep -n '"<name>-t"' test/tap/groups/groups.json`). The summary
   must show `PASS 1/...`, not a skip for every test (a partial name matches nothing).
