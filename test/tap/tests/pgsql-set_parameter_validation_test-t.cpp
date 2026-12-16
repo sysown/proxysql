@@ -12,6 +12,7 @@
 #include "libpq-fe.h"
 #include "command_line.h"
 #include "tap.h"
+#include "pgsql_native_tier.h"
 #include "utils.h"
 #include "pgsql_utils.h"
 #include "json.hpp"
@@ -1324,20 +1325,42 @@ static void sc_phase(PGconn* admin, int hg, bool native) {
     pg_set_admin_var(admin, "pgsql-query_processor_parser", qpp);
 }
 
+// A libpq-only server has no mode variable to save, switch or restore.
+static std::string saved_backend_mode(PGconn* admin) {
+    if (!pgsql_native_supported(admin)) return {};
+    const std::string mode = pg_global_var(admin, "pgsql-use_native_backend_protocol");
+    if (mode != "true" && mode != "false") BAIL_OUT("cannot read pgsql-use_native_backend_protocol");
+    return mode;
+}
+
+static bool select_backend_mode(PGconn* admin, const std::string& saved, bool native, int checks) {
+    if (saved.empty()) {
+        if (native) skip(checks, "native backend unavailable on this tier");
+        return !native;
+    }
+    if (!pg_set_native_mode(admin, native))
+        BAIL_OUT("cannot switch pgsql-use_native_backend_protocol");
+    return true;
+}
+
+static bool restore_backend_mode(PGconn* admin, const std::string& saved) {
+    return saved.empty() || pg_set_native_mode(admin, saved == "true");
+}
+
 static void test_set_config_tracking() {
     PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
     const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
-    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    const std::string saved_native = saved_backend_mode(admin.get());
     ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3"),
         "set_config: pgsql-set_parser_algorithm=3 (was %s), native mode was '%s'", saved_algo.c_str(), saved_native.c_str());
     for (const bool native : { true, false }) {
-        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+        if (!select_backend_mode(admin.get(), saved_native, native, SC_PHASE_TESTS)) continue;
         // Pooled connections keep the mode they were opened in.
         if (hg >= 0) uncapHostgroup(admin.get(), hg);
         sc_phase(admin.get(), hg, native);
     }
-    const bool restored = pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+    const bool restored = restore_backend_mode(admin.get(), saved_native) &&
         pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
         (hg < 0 || uncapHostgroup(admin.get(), hg));
     ok(restored, "set_config: variables and servers restored");
@@ -1497,15 +1520,15 @@ static void test_set_config_extended() {
     PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
     const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
-    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    const std::string saved_native = saved_backend_mode(admin.get());
     ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3"),
         "set_config extended: pgsql-set_parser_algorithm=3 (was %s)", saved_algo.c_str());
     for (const bool native : { true, false }) {
-        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+        if (!select_backend_mode(admin.get(), saved_native, native, SC_EXT_PHASE_TESTS)) continue;
         if (hg >= 0) uncapHostgroup(admin.get(), hg);
         sc_ext_phase(native);
     }
-    const bool restored = pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+    const bool restored = restore_backend_mode(admin.get(), saved_native) &&
         pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
         (hg < 0 || uncapHostgroup(admin.get(), hg));
     ok(restored, "set_config extended: variables and servers restored");
@@ -1569,15 +1592,15 @@ static void test_set_config_pipeline() {
     PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
     const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
-    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    const std::string saved_native = saved_backend_mode(admin.get());
     ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3"),
         "set_config pipeline: pgsql-set_parser_algorithm=3 (was %s)", saved_algo.c_str());
     for (const bool native : { true, false }) {
-        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+        if (!select_backend_mode(admin.get(), saved_native, native, SC_PIPE_PHASE_TESTS)) continue;
         if (hg >= 0) uncapHostgroup(admin.get(), hg);
         sc_pipe_phase(admin.get(), hg, native);
     }
-    const bool restored = pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+    const bool restored = restore_backend_mode(admin.get(), saved_native) &&
         pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
         (hg < 0 || uncapHostgroup(admin.get(), hg));
     ok(restored, "set_config pipeline: variables and servers restored");
@@ -1585,18 +1608,20 @@ static void test_set_config_pipeline() {
 
 // The four SET phases (empty search_path, quoted DEFAULT, stored form, empty DateStyle) in
 // every backend mode and protocol.
-static const int SET_MODES = 6;
+static const int SET_PROTOCOLS = 3; // simple, extended, pipeline
+static const int SET_PHASE_TESTS = SET_PROTOCOLS * (stored_form_cases.size() + 1 + all_default_cases().size() +
+    EXTENDED_EMPTY_DATESTYLE_TESTS + EMPTY_SEARCH_PATH_TESTS);
 
 static void test_set_phases_in_every_mode() {
     PGConnPtr admin = pg_create_connection(cl, ConnType::ADMIN);
     const int hg = rootDefaultHostgroup(admin.get());
-    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    const std::string saved_native = saved_backend_mode(admin.get());
     const char* proto_name[3] = { "simple", "extended", "pipeline" };
     for (const bool native : { true, false }) {
-        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+        if (!select_backend_mode(admin.get(), saved_native, native, SET_PHASE_TESTS)) continue;
         // Pooled connections keep the mode they were opened in.
         if (hg >= 0) uncapHostgroup(admin.get(), hg);
-        for (int p = 0; p < 3; p++) {
+        for (int p = 0; p < SET_PROTOCOLS; p++) {
             g_proto = (Proto)p;
             g_mode = std::string(native ? "native " : "libpq ") + proto_name[p];
             test_quoted_default_is_a_value();
@@ -1608,9 +1633,9 @@ static void test_set_phases_in_every_mode() {
         }
     }
     g_proto = Proto::SIMPLE;
-    const bool restored = pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+    const bool restored = restore_backend_mode(admin.get(), saved_native) &&
         (hg < 0 || uncapHostgroup(admin.get(), hg));
-    ok(restored, "SET phases: pgsql-use_native_backend_protocol restored to '%s'", saved_native.c_str());
+    ok(restored, "SET phases: backend mode and servers restored");
 }
 
 // Query rules that rewrite a statement into, out of, or within a set_config() call. The rewritten
@@ -1639,8 +1664,9 @@ static const ScRwConfig sc_rw_configs[] = {
     { "query_processor_parser=1", "2", "1", true },
     { "tracking off", "2", "0", false },
 };
-static const int SC_RW_TESTS = 1 /* setup */ + (int)std::size(sc_rw_configs) * SET_MODES * (int)std::size(sc_rw_cases) +
-    2 * 2 /* statement reuse, native and libpq */ + 1 /* restore */;
+static const int SC_RW_PHASE_TESTS = SET_PROTOCOLS * (int)std::size(sc_rw_cases);
+static const int SC_RW_TESTS = 2 /* setup, restore */ + 2 * ((int)std::size(sc_rw_configs) * SC_RW_PHASE_TESTS +
+    2 /* statement reuse */);
 
 static int sc_rw_seq = 0;
 // The same statement with a text no earlier statement had: a cached statement brings its own scan.
@@ -1693,7 +1719,7 @@ static void test_set_config_rewritten() {
     const int hg = rootDefaultHostgroup(admin.get());
     const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
     const std::string saved_qpp = pg_global_var(admin.get(), "pgsql-query_processor_parser");
-    const std::string saved_native = pg_global_var(admin.get(), "pgsql-use_native_backend_protocol");
+    const std::string saved_native = saved_backend_mode(admin.get());
     bool rules = admin && !saved_algo.empty() && !saved_qpp.empty();
     for (const auto& r : sc_rw_rules) {
         rules = rules && pg_exec_ok(admin.get(), "INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,replace_pattern,apply) "
@@ -1705,16 +1731,17 @@ static void test_set_config_rewritten() {
     for (const auto& cfg : sc_rw_configs) {
         pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", cfg.algo);
         pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", cfg.qpp);
+        const bool reuse = cfg.tracks && std::string(cfg.algo) == "3";
         for (const bool native : { true, false }) {
-            pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native ? "true" : "false");
+            if (!select_backend_mode(admin.get(), saved_native, native, SC_RW_PHASE_TESTS + (reuse ? 2 : 0))) continue;
             if (hg >= 0) uncapHostgroup(admin.get(), hg);
-            for (int p = 0; p < 3; p++) {
+            for (int p = 0; p < SET_PROTOCOLS; p++) {
                 g_proto = (Proto)p;
                 g_mode = std::string(native ? "native " : "libpq ") + proto_name[p];
                 for (const auto& k : sc_rw_cases) sc_rw_case(cfg, k);
             }
             g_proto = Proto::SIMPLE;
-            if (cfg.tracks && std::string(cfg.algo) == "3") {
+            if (reuse) {
                 g_mode = std::string(native ? "native" : "libpq") + " extended";
                 sc_rw_reuse_case(false);
                 sc_rw_reuse_case(true);
@@ -1728,7 +1755,7 @@ static void test_set_config_rewritten() {
     }
     // With tracking off the rewritten calls changed backends ProxySQL does not know about: drop them.
     restored = pg_exec_ok(admin.get(), "LOAD PGSQL QUERY RULES TO RUNTIME") &&
-        pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", saved_native) &&
+        restore_backend_mode(admin.get(), saved_native) &&
         pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", saved_qpp) &&
         pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", saved_algo) &&
         (hg < 0 || uncapHostgroup(admin.get(), hg)) && restored;
@@ -1741,8 +1768,7 @@ int main(int argc, char** argv) {
     total_tests += SC_EXT_TESTS;
     total_tests += SC_PIPE_TESTS;
     total_tests += SC_RW_TESTS;
-    total_tests += SET_MODES * (stored_form_cases.size() + 1 + all_default_cases().size() +
-        EXTENDED_EMPTY_DATESTYLE_TESTS + EMPTY_SEARCH_PATH_TESTS) + 1;
+    total_tests += 2 * SET_PHASE_TESTS + 1;
 
 	for (const auto& test_case : test_cases) {
 		total_tests += test_case.commands.size();

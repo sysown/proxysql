@@ -3,6 +3,7 @@ using json = nlohmann::json;
 #define PROXYJSON
 
 #include "MySQL_HostGroups_Manager.h"
+#include "ConnectionPoolDecision.h"
 #ifdef PROXYSQL31
 #include "MonitorHealthDecision.h"
 #endif
@@ -279,6 +280,10 @@ void * HGCU_thread_run() {
 				// https://github.com/sysown/proxysql/pull/3249#issuecomment-761887970
 				if (myconn->mysql->charset->nr >= 255)
 					mysql_options(myconn->mysql, MYSQL_SET_CHARSET_NAME, myconn->mysql->charset->csname);
+#ifdef PROXYSQL40
+				const my_bool native_password_sha1 = auth_password && auth_password == userinfo->sha1_pass;
+				mysql_options(myconn->mysql, MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1, &native_password_sha1);
+#endif
 				statuses[i]=mysql_change_user_start(&ret[i], myconn->mysql, myconn->userinfo->username, auth_password, myconn->userinfo->schemaname);
 				if (myconn->mysql->net.pvio==NULL || myconn->mysql->net.fd==0 || myconn->mysql->net.buff==NULL) {
 					statuses[i]=0; ret[i]=1;
@@ -3142,6 +3147,9 @@ void MySQL_HostGroups_Manager::destroy_MyConn_from_pool(MySQL_Connection *c, boo
 								}
 							}
 							ka = new KillArgs(ui->username, auth_password, c->parent->address, c->parent->port, c->parent->myhgc->hid, c->mysql->thread_id, KILL_CONNECTION, c->parent->use_ssl, NULL, c->connected_host_details.ip);
+#ifdef PROXYSQL40
+							ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
+#endif
 						}
 						pthread_attr_t attr;
 						pthread_attr_init(&attr);
@@ -3570,7 +3578,7 @@ void MySQL_HostGroups_Manager::drop_all_idle_connections() {
 				// mysql_hostgroup_attributes takes priority
 				free_connections_pct = mysrvc->myhgc->attributes.free_connections_pct;
 			}
-			while (mscl->conns_length() > free_connections_pct*mysrvc->max_connections/100) {
+			while (mscl->conns_length() > calculate_free_connections_target(free_connections_pct, mysrvc->max_connections)) {
 				MySQL_Connection *mc=mscl->remove(0);
 				delete mc;
 			}
@@ -6917,6 +6925,10 @@ void MySQL_HostGroups_Manager::add_mysql_errors(int hostgroup, char *hostname, i
 
 	std::unordered_map<uint64_t, void *>::iterator it;
 	pthread_mutex_lock(&mysql_errors_mutex);
+	struct ErrorsMutexUnlock {
+		pthread_mutex_t* mutex;
+		~ErrorsMutexUnlock() { pthread_mutex_unlock(mutex); }
+	} errors_mutex_unlock { &mysql_errors_mutex };
 
 	it=mysql_errors_umap.find(hash1);
 
@@ -6933,10 +6945,16 @@ void MySQL_HostGroups_Manager::add_mysql_errors(int hostgroup, char *hostname, i
 		}
 */
 	} else {
-		mes = new MySQL_Errors_stats(hostgroup, hostname, port, username, address, schemaname, err_no, last_error, tn);
-		mysql_errors_umap.insert(std::make_pair(hash1,(void *)mes));
+		// Own the newly allocated node until the map insertion commits.  A
+		// bad_alloc from either allocation unwinds the scoped unlock above and
+		// cannot leave the errors mutex locked or an orphan stats node behind.
+		std::unique_ptr<MySQL_Errors_stats> new_mes(
+			new MySQL_Errors_stats(hostgroup, hostname, port, username, address,
+				schemaname, err_no, last_error, tn));
+		const auto inserted = mysql_errors_umap.insert(
+			std::make_pair(hash1, (void *)new_mes.get()));
+		if (inserted.second) new_mes.release();
 	}
-	pthread_mutex_unlock(&mysql_errors_mutex);
 }
 
 SQLite3_result * MySQL_HostGroups_Manager::get_mysql_errors(bool reset) {

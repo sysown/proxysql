@@ -8,7 +8,7 @@
  * every query with an untyped parameter, node-postgres cursors page a portal with
  * Execute(n) + Flush, and libpq pipeline mode has PQsendFlushRequest().
  *
- * Every case runs in the three backend modes:
+ * Run each case in the available backend modes:
  *   - LIBPQ: pgsql-use_native_backend_protocol off;
  *   - NATIVE: on, so a group goes to the backend in batches;
  *   - NATIVE_UNBATCHED: on, but the client sets an untracked startup option, which keeps the
@@ -37,6 +37,7 @@
 #include "pg_lite_client.h"  // MUST precede utils.h (mysql.h clash)
 #include "command_line.h"
 #include "tap.h"
+#include "pgsql_native_tier.h"
 #include "utils.h"
 #include "pgsql_utils.h"
 
@@ -515,10 +516,24 @@ static void case_large_result(Mode m, bool) {
 	try {
 		c->prepareStatement("", uniq() + "SELECT g FROM generate_series(1,100000) g", false);
 		c->bindStatement("", "", {}, {}, false); c->executePortal("", 0, false); c->sendFlush();
-		for (const auto& msg : c->readUntilQuiet(1000)) {
-			if (msg.first == 'D') d++;
-			else if (msg.first == 'Z') z = true;
-			else last = tokens(Msgs{ msg });
+		auto count_reply = [&](char type, const std::vector<uint8_t>& payload) {
+			if (type == 'D') d++;
+			else if (type == 'Z') z = true;
+			else last = tokens(Msgs{ { type, payload } });
+		};
+		// Silence during a large Flush response does not imply completion.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		for (;;) {
+			if (std::chrono::steady_clock::now() >= deadline)
+				throw PgException("Large Flush result deadline exceeded");
+			char type;
+			std::vector<uint8_t> payload;
+			c->readMessage(type, payload);
+			count_reply(type, payload);
+			if (type == 'C' || type == 'E' || type == 'Z') break;
+		}
+		for (const auto& msg : c->readUntilQuiet(QUIET_MS)) {
+			count_reply(msg.first, msg.second);
 		}
 	} catch (const PgException& e) { last = std::string("CLOSED:") + e.what(); }
 	ok(d == 100000 && last == "C(SELECT 100000)" && !z, "large result [%s]: 100000 rows, CommandComplete, no ReadyForQuery (rows=%d, last='%s', Z=%d)",
@@ -529,6 +544,10 @@ static void case_large_result(Mode m, bool) {
 // Review focus: native mode switched on while a libpq connection holds a group.
 static void case_mode_flip_mid_group(Mode m, bool) {
 	if (m != Mode::LIBPQ) return;
+	if (!pgsql_native_supported(g_admin)) {
+		skip(3, "mode flip requires native backend support");
+		return;
+	}
 	auto c = client(m);
 	const std::string tag = tag_for("flip", m, false);
 	check(run(*c, [&] { c->prepareStatement("", uniq() + "INSERT INTO flush_t VALUES ('" + tag + "', 1)", false);
@@ -1536,29 +1555,34 @@ static const std::vector<Case> CASES = {
 	{ "local error one ready",        2,  2, false, case_local_error_one_ready },
 };
 
-static const Mode MODES[] = { Mode::LIBPQ, Mode::NATIVE, Mode::NATIVE_UNBATCHED };
-
 int main(int, char**) {
 	if (cl.getEnv()) return exit_status();
 
 	// Let socket writes raise the existing PgException/CLOSED failures so fixture cleanup can run.
 	if (std::signal(SIGPIPE, SIG_IGN) == SIG_ERR) BAIL_OUT("could not ignore SIGPIPE");
 
+	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
+	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
+	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
+
+	const bool supported = pgsql_native_supported(admin.get());
+	std::vector<Mode> modes { Mode::LIBPQ };
+	if (supported) {
+		modes.push_back(Mode::NATIVE);
+		modes.push_back(Mode::NATIVE_UNBATCHED);
+	}
+
 	// FLUSH_ONLY=<text> runs only the cases whose name contains it.
 	const char* only = getenv("FLUSH_ONLY");
 	auto selected = [only](const Case& k) { return only == nullptr || strstr(k.name, only) != nullptr; };
 	int total = 0;
-	for (const Mode m : MODES) {
+	for (const Mode m : modes) {
 		total += 1;  // the mode-switch check
 		for (const Case& k : CASES) {
 			if (selected(k)) total += (m == Mode::LIBPQ ? k.checks_libpq : k.checks) * (k.both_txn ? 2 : 1);
 		}
 	}
 	plan(total);
-
-	auto admin = pg_connect(pg_admin_opts(cl).sslmode("disable"));
-	if (!admin || PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("no admin connection");
-	pg_pool_cleanup_t pool_cleanup(admin.get(), { 0, 1 });  // final pool cleanup when main() returns
 
 	auto be = pg_connect(pg_server_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
 	if (!be || PQstatus(be.get()) != CONNECTION_OK) BAIL_OUT("no direct backend connection");
@@ -1570,8 +1594,8 @@ int main(int, char**) {
 	pg_exec_ok(g_be, std::string("GRANT ALL ON flush_t TO ") + cl.pgsql_username);
 
 	std::string prev_pid;
-	for (const Mode m : MODES) {
-		const bool switched = set_mode(admin.get(), m);
+	for (const Mode m : modes) {
+		const bool switched = supported ? set_mode(admin.get(), m) : pg_pool_drain(admin.get(), HG) == 0;
 		std::string pid;
 		{
 			auto c = client(m);

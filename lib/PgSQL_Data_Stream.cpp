@@ -672,7 +672,7 @@ int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
 					}
 					return 0; // the startup packet (or a direct TLS ClientHello) is read on the next POLLIN
 				}
-				// v3.1+ only: on the Stable tier these bytes still read as a packet and close the connection, as before.
+				// v3.1+ only: on the v3.0 tier these bytes still read as a packet and close the connection, as before.
 				// Direct TLS (PostgreSQL 17+ sslnegotiation=direct): the client opens with a TLS handshake record
 				// (0x16) instead of a startup packet. Spotted in this read, so no extra syscall: as PostgreSQL's
 				// raw_buf, the bytes already read are replayed into OpenSSL. EOF and EAGAIN are left to the code below.
@@ -969,7 +969,12 @@ int PgSQL_Data_Stream::write_to_net() {
 	//VALGRIND_DISABLE_ERROR_REPORTING;
 	// splitting the ternary operation in IF condition for better readability 
 	if (encrypted) {
+#ifdef PROXYSQL31
+		// A borrowed span can be a whole oversized packet: encrypt it in chunks (see ssl_write_chunk).
+		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), s > ssl_write_chunk ? ssl_write_chunk : s);
+#else
 		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), s);
+#endif // PROXYSQL31
 		//proxy_info("Used SSL_write to write %d bytes\n", bytes_io);
 		proxy_debug(PROXY_DEBUG_NET, 7, "Session=%p, Datastream=%p: SSL_write() wrote %d bytes . queueOUT before: %u\n", sess, this, bytes_io, queue_data(queueOUT));
 		if (ssl_write_len || BIO_number_written(wbio_ssl) > BIO_number_read(wbio_ssl)) {

@@ -1,0 +1,13 @@
+--- external/zlib/zutil.c
++++ external/zlib/zutil.c
+@@ -285,7 +285,9 @@
+ 
+ voidpf ZLIB_INTERNAL zcalloc(voidpf opaque, unsigned items, unsigned size) {
+     (void)opaque;
+-    return sizeof(uInt) > 2 ? (voidpf)malloc(items * size) :
++    if (size && (size_t)items > (size_t)-1 / size)
++        return Z_NULL;
++    return sizeof(uInt) > 2 ? (voidpf)malloc((size_t)items * size) :
+                               (voidpf)calloc(items, size);
+ }
+ 

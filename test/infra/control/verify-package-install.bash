@@ -57,15 +57,15 @@ fi
 
 # ---- Detect whether this package ships plugins ----
 # Check the package metadata for .so files under /usr/lib/proxysql/.
-HAS_PLUGINS=false
+# Check the listing command's result before looking for plugins.
 if [[ "$PKG_TYPE" == deb ]]; then
-    if dpkg -c "$PKG_PATH" 2>/dev/null | grep -q 'usr/lib/proxysql/.*\.so'; then
-        HAS_PLUGINS=true
-    fi
+    listing=$(dpkg -c "$PKG_PATH")
 else
-    if rpm -qpl "$PKG_PATH" 2>/dev/null | grep -q '/usr/lib/proxysql/.*\.so'; then
-        HAS_PLUGINS=true
-    fi
+    listing=$(rpm -qpl "$PKG_PATH")
+fi
+HAS_PLUGINS=false
+if grep -q '/usr/lib/proxysql/.*\.so' <<< "$listing"; then
+    HAS_PLUGINS=true
 fi
 
 # ---- Map distro name to a clean Docker image ----
@@ -193,7 +193,8 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> Starting clean container from $IMAGE ..."
-if ! docker run -d --name "$CID" "$IMAGE" sleep 120 >/dev/null 2>&1; then
+# Allow slow installs while bounding the lifetime if the EXIT trap cannot run.
+if ! docker run --rm -d --name "$CID" "$IMAGE" sleep 3600 >/dev/null 2>&1; then
     echo "ERROR: could not start container from $IMAGE" >&2
     exit 1
 fi

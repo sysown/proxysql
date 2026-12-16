@@ -18,7 +18,7 @@
  * libpq needs more input. A poll() that times out is a hang. It sweeps result
  * sizes, because whether the last record of a response is too large depends on
  * the exact byte count. Before the fix, these sweeps hung at several sizes on
- * both the Stable and the v3.1 tier.
+ * both the v3.0 and the v3.1 tier.
  */
 #include <poll.h>
 #include <memory>
@@ -46,8 +46,8 @@ struct Sweep {
 	int max_rows;
 };
 
-// 4 KiB rows: before the fix, sizes hung every ~16 KiB on Stable and at 15
-// sizes in 1..64 on v3.1. 1.5 KB rows: hung at 21, 32, 43, 54 (Stable) and 21,
+// 4 KiB rows: before the fix, sizes hung every ~16 KiB on the v3.0 tier and at 15
+// sizes in 1..64 on v3.1. 1.5 KB rows: hung at 21, 32, 43, 54 (v3.0 tier) and 21,
 // 42, 58 (v3.1). Both tiers fail somewhere in each range.
 static const std::vector<Sweep> SWEEPS = {
 	{ 4096, 1, 64 },

@@ -21,6 +21,7 @@
  */
 
 #include <cstring>
+#include <map>
 #include <vector>
 #include <tuple>
 #include <string>
@@ -187,6 +188,51 @@ int fetch_and_discard_results(MYSQL_RES* result, bool verbose) {
 	return j;
 }
 
+// The daemon exports its connector's catalog, which can differ from the
+// library linked into this TAP client. Compare the two views by collation ID.
+using Collations = std::map<std::string, std::pair<std::string, std::string>>;
+
+static bool read_collations(MYSQL* conn, bool show, Collations& rows) {
+	const char* sql = show ? "SHOW COLLATION" : "SELECT * FROM INFORMATION_SCHEMA.COLLATIONS";
+	if (mysql_query(conn, sql)) {
+		diag("%s failed: %s", sql, mysql_error(conn));
+		return false;
+	}
+	MYSQL_RES* result = mysql_store_result(conn);
+	if (!result) {
+		diag("%s returned no result: %s", sql, mysql_error(conn));
+		return false;
+	}
+	// SHOW returns Id, Collation, Charset. INFORMATION_SCHEMA puts Id last of these three.
+	bool valid = mysql_num_fields(result) >= 3;
+	while (valid) {
+		MYSQL_ROW row = mysql_fetch_row(result);
+		if (!row) break;
+		valid = row[0] && row[1] && row[2] &&
+			rows.emplace(row[show ? 0 : 2], std::make_pair(row[show ? 1 : 0], row[show ? 2 : 1])).second;
+	}
+	mysql_free_result(result);
+	return valid;
+}
+
+static void check_collations(MYSQL* conn) {
+	Collations schema, shown;
+	const Collations required {
+		{"8", {"latin1_swedish_ci", "latin1"}},
+		{"45", {"utf8mb4_general_ci", "utf8mb4"}},
+		{"63", {"binary", "binary"}}
+	};
+	bool valid = read_collations(conn, false, schema);
+	for (const auto& entry : required) {
+		const auto it = schema.find(entry.first);
+		valid = valid && it != schema.end() && it->second == entry.second;
+	}
+	ok(valid, "INFORMATION_SCHEMA.COLLATIONS contains required collations and unique IDs (%zu rows)", schema.size());
+	const bool read = read_collations(conn, true, shown);
+	ok(read && !shown.empty() && shown == schema, "SHOW COLLATION matches INFORMATION_SCHEMA (%zu vs %zu rows)",
+		shown.size(), schema.size());
+}
+
 /**
  * @brief Execute the supplied queries and check that the return codes are the
  *   ones specified.
@@ -316,8 +362,6 @@ std::vector<query_spec> queries_set3 {
 	std::make_tuple<std::string, int>("SHOW GLOBAL STATUS", 0, 6),
 	std::make_tuple<std::string, int>("SHOW ENGINES", 0, 1),
 	std::make_tuple<std::string, int>("SHOW VARIABLES LIKE 'lower_case_table_names'", 0, 1),
-	std::make_tuple<std::string, int>("SELECT * FROM INFORMATION_SCHEMA.COLLATIONS", 0, 375),
-	std::make_tuple<std::string, int>("SHOW COLLATION", 0, 375),
 	std::make_tuple<std::string, int>("SHOW CHARSET", 0, 42),
 	std::make_tuple<std::string, int>("SELECT * FROM INFORMATION_SCHEMA.CHARACTER_SETS", 0, 42),
 	std::make_tuple<std::string, int>("SELECT @@collation_server", 0, 1),
@@ -373,6 +417,7 @@ int main(int argc, char** argv) {
 		+ queries_set1.size()
 		+ queries_set2.size()
 		+ queries_set3.size()
+		+ 2 // collation catalog checks
 		+ admin_queries.size() + ch_intf_queries.size()
 		+ 1 /* Connect to new setup interface */
 	);
@@ -496,6 +541,7 @@ int main(int argc, char** argv) {
 		}
 
 		diag("Started performing queries set 3");
+		check_collations(proxysql_clickhouse);
 		if (execute_and_check_queries(proxysql_clickhouse, queries_set3)) {
 			return exit_status();
 		}

@@ -20,6 +20,8 @@
  * SCRAM support
  */
 
+#include "postgres_fe.h"
+
 #include "scram-internal.h"
 #include "scram.h"
 #include "scram_hmac_cached.h"
@@ -117,12 +119,12 @@ static char *build_scram_verifier(const ScramState *scram_state)
 	char *encoded_server = malloc(encoded_server_len + 1);
 	if (!encoded_stored || !encoded_server) goto failed;
 
-	encoded_stored_len = pg_b64_encode((const char *)scram_state->StoredKey,
+	encoded_stored_len = pg_b64_encode(scram_state->StoredKey,
 		SCRAM_KEY_LEN, encoded_stored, encoded_stored_len);
 	if (encoded_stored_len < 0) goto failed;
 	encoded_stored[encoded_stored_len] = '\0';
 
-	encoded_server_len = pg_b64_encode((const char *)scram_state->ServerKey,
+	encoded_server_len = pg_b64_encode(scram_state->ServerKey,
 		SCRAM_KEY_LEN, encoded_server, encoded_server_len);
 	if (encoded_server_len < 0) goto failed;
 	encoded_server[encoded_server_len] = '\0';
@@ -370,9 +372,9 @@ static bool parse_scram_secret(const char *secret, int *iterations, char **salt,
 	char *storedkey_str;
 	char *serverkey_str;
 	int decoded_len;
-	char *decoded_salt_buf;
-	char *decoded_stored_buf = NULL;
-	char *decoded_server_buf = NULL;
+	uint8_t *decoded_salt_buf;
+	uint8_t *decoded_stored_buf = NULL;
+	uint8_t *decoded_server_buf = NULL;
 
 	/*
 	 * The secret is of form:
@@ -497,7 +499,7 @@ char *build_client_first_message(ScramState *scram_state)
 	scram_state->client_nonce = malloc(encoded_len + 1);
 	if (scram_state->client_nonce == NULL)
 		goto failed;
-	encoded_len = pg_b64_encode((char *) raw_nonce, SCRAM_RAW_NONCE_LEN, scram_state->client_nonce, encoded_len);
+	encoded_len = pg_b64_encode(raw_nonce, SCRAM_RAW_NONCE_LEN, scram_state->client_nonce, encoded_len);
 	if (encoded_len < 0)
 		goto failed;
 	scram_state->client_nonce[encoded_len] = '\0';
@@ -564,7 +566,7 @@ char *build_client_final_message(ScramState *scram_state,
 		 * is written below -- so b64[128] has 7 bytes of headroom. The full
 		 * prefix "c=<b64>,r=<server_nonce>" easily fits in 512. */
 		char b64[128];
-		int blen = pg_b64_encode(scram_state->client_cbind_input,
+		int blen = pg_b64_encode((const uint8_t *)scram_state->client_cbind_input,
 					 scram_state->client_cbind_input_len,
 					 b64, sizeof(b64));
 		if (blen < 0)
@@ -586,7 +588,7 @@ char *build_client_final_message(ScramState *scram_state,
 
 	len = my_strlcat(buf, ",p=", sizeof(buf));
 	enclen = pg_b64_enc_len(sizeof(client_proof));
-	enclen = pg_b64_encode((char *) client_proof,
+	enclen = pg_b64_encode(client_proof,
 			       SCRAM_KEY_LEN,
 			       buf + len, enclen);
 	if (enclen < 0)
@@ -633,7 +635,7 @@ bool read_server_first_message(ScramState* scram_state, char *input,
 		goto failed;
 	saltlen = pg_b64_decode(encoded_salt,
 				strlen(encoded_salt),
-				salt, saltlen);
+				(uint8_t *)salt, saltlen);
 	if (saltlen < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (invalid salt)");
 		goto failed;
@@ -667,7 +669,7 @@ failed:
 bool read_server_final_message(char *input, char *ServerSignature)
 {
 	char *encoded_server_signature;
-	char *decoded_server_signature = NULL;
+	uint8_t *decoded_server_signature = NULL;
 	int server_signature_len;
 
 	if (*input == 'e') {
@@ -986,7 +988,7 @@ bool read_client_final_message(ScramState* scram_state, const uint8_t *raw_input
 	}
 	prooflen = pg_b64_decode(encoded_proof,
 				 strlen(encoded_proof),
-				 proof, prooflen);
+				 (uint8_t *)proof, prooflen);
 	if (prooflen != SCRAM_KEY_LEN) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (malformed proof in client-final-message)");
 		goto failed;
@@ -1020,7 +1022,7 @@ static bool build_adhoc_scram_secret(const char *plain_password, ScramState *scr
 	const char *password = NULL;
 	char *prep_password = NULL;
 	pg_saslprep_rc rc;
-	char saltbuf[SCRAM_DEFAULT_SALT_LEN];
+	uint8_t saltbuf[SCRAM_DEFAULT_SALT_LEN];
 	int encoded_len;
 	uint8_t salted_password[SCRAM_KEY_LEN];
 	const char* errstr = NULL;
@@ -1037,7 +1039,7 @@ static bool build_adhoc_scram_secret(const char *plain_password, ScramState *scr
 	else
 		password = plain_password;
 
-	if (get_random_bytes((uint8_t*)saltbuf, sizeof(saltbuf)) < 0) {
+	if (get_random_bytes(saltbuf, sizeof(saltbuf)) < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "could not generate random nonce");
 		goto failed;
 	}
@@ -1143,7 +1145,7 @@ static bool build_mock_scram_secret(const char *username, ScramState *scram_stat
 	scram_state->salt = malloc(encoded_len + 1);
 	if (!scram_state->salt)
 		goto failed;
-	encoded_len = pg_b64_encode((char *) saltbuf, sizeof(saltbuf), scram_state->salt, encoded_len);
+	encoded_len = pg_b64_encode(saltbuf, sizeof(saltbuf), scram_state->salt, encoded_len);
 	if (encoded_len < 0)
 		goto failed;
 	scram_state->salt[encoded_len] = '\0';
@@ -1216,7 +1218,7 @@ char *build_server_first_message(ScramState *scram_state, const char *username, 
 	scram_state->server_nonce = malloc(encoded_len + 1);
 	if (scram_state->server_nonce == NULL)
 		goto failed;
-	encoded_len = pg_b64_encode((char *) raw_nonce, SCRAM_RAW_NONCE_LEN, scram_state->server_nonce, encoded_len);
+	encoded_len = pg_b64_encode(raw_nonce, SCRAM_RAW_NONCE_LEN, scram_state->server_nonce, encoded_len);
 	if (encoded_len < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "could not encode random nonce");
 		goto failed;
@@ -1278,7 +1280,7 @@ static char *compute_server_signature(ScramState *state)
 	server_signature_base64 = malloc(siglen + 1);
 	if (!server_signature_base64)
 		goto failed;
-	siglen = pg_b64_encode((const char *) ServerSignature,
+	siglen = pg_b64_encode(ServerSignature,
 			       SCRAM_KEY_LEN, server_signature_base64, siglen);
 	if (siglen < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "could not encode server signature");
@@ -1424,7 +1426,7 @@ bool scram_verify_plain_password(const char *username, const char *password,
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "memory allocation failed for salt");
 		goto failed;
 	}
-	saltlen = pg_b64_decode(encoded_salt, strlen(encoded_salt), salt, saltlen);
+	saltlen = pg_b64_decode(encoded_salt, strlen(encoded_salt), (uint8_t *)salt, saltlen);
 	if (saltlen < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "invalid SCRAM secret for user \"%s\"", username);
 		goto failed;

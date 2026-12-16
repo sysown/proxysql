@@ -1086,7 +1086,12 @@ int MySQL_Data_Stream::write_to_net() {
 	//VALGRIND_DISABLE_ERROR_REPORTING;
 	// splitting the ternary operation in IF condition for better readability 
 	if (encrypted) {
+#ifdef PROXYSQL31
+		// A borrowed span can be a whole oversized packet: encrypt it in chunks (see ssl_write_chunk).
+		bytes_io = SSL_write (ssl, queue_r_ptr(queueOUT), s > ssl_write_chunk ? ssl_write_chunk : s);
+#else
 		bytes_io = SSL_write (ssl, queue_r_ptr(queueOUT), s);
+#endif // PROXYSQL31
 		//proxy_info("Used SSL_write to write %d bytes\n", bytes_io);
 		proxy_debug(PROXY_DEBUG_NET, 7, "Session=%p, Datastream=%p: SSL_write() wrote %d bytes . queueOUT before: %u\n", sess, this, bytes_io, queue_data(queueOUT));
 		if (ssl_write_len || BIO_number_written(wbio_ssl) > BIO_number_read(wbio_ssl)) {
