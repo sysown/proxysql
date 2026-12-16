@@ -12,6 +12,7 @@ using json = nlohmann::json;
 #include "re2/re2.h"
 #include "re2/regexp.h"
 #include "mysqld_error.h"
+#include <errmsg.h>
 
 #include <openssl/crypto.h>
 
@@ -418,7 +419,12 @@ void* kill_query_thread(void *arg) {
 	//! Sets specific connection attributes such as program_name and _server_host using mysql_options4().
 	mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD, "program_name", "proxysql_killer");
 	mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD, "_server_host", ka->hostname);
-
+#ifdef PROXYSQL40
+	{
+		const my_bool native_password_sha1 = ka->native_password_sha1;
+		mysql_options(mysql, MARIADB_OPT_PROXYSQL_NATIVE_PASSWORD_SHA1, &native_password_sha1);
+	}
+#endif
 
 	//! If SSL is enabled and port information is available, it retrieves SSL parameters for the server from MyHGM and configures the MySQL connection accordingly.
 	if (ka->use_ssl && ka->port) {
@@ -3102,6 +3108,9 @@ void MySQL_Session::handler_again___new_thread_to_kill_connection() {
 					connection->mysql->thread_id, KILL_QUERY,
 					connection->parent->use_ssl, thread,
 					connection->connected_host_details.ip);
+#ifdef PROXYSQL40
+				ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
+#endif
 			}
 			pthread_attr_t attr;
 			pthread_attr_init(&attr);
@@ -4857,7 +4866,12 @@ __exit_handler_again___status_CONNECTING_SERVER_with_err:
 						char sqlstate[10];
 						errmsg = string(mysql_error(myconn->mysql));
 						snprintf(sqlstate, sizeof(sqlstate), "%s", mysql_sqlstate(myconn->mysql));
-						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,mysql_errno(myconn->mysql),sqlstate, errmsg.c_str(), true);
+						// Connector/C 3.4 rejects client error codes in server ERR packets.
+						// Report exhausted backend connection attempts as a ProxySQL error,
+						// keeping the original diagnostic and genuine server errors intact.
+						const int frontend_error = (IS_MYSQL_ERROR(myerr) || IS_MARIADB_ERROR(myerr))
+							? 9002 : myerr;
+						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,frontend_error,sqlstate, errmsg.c_str(), true);
 					} else {
 						errmsg = "Max connect failure while reaching hostgroup " + to_string(current_hostgroup);
 						client_myds->myprot.generate_pkt_ERR(true,NULL,NULL,1,9002,(char *)"HY000", errmsg.c_str(), true);

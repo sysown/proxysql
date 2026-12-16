@@ -1,3 +1,5 @@
+#include <errmsg.h>
+#include <mysqld_error.h>
 #include "../deps/json/json.hpp"
 using json = nlohmann::json;
 #define PROXYJSON
@@ -401,6 +403,15 @@ bool MySQL_Protocol::generate_pkt_ERR(bool send, void **ptr, unsigned int *len, 
 	if ((*myds)->sess->mirror==true) {
 		return true;
 	}
+#ifdef PROXYSQL40
+	// Connector/C rejects its own error codes in server ERR packets.
+	// Keep the diagnostic and SQLSTATE while using a server error number.
+	if (error_code == CR_SERVER_LOST || error_code == CR_SERVER_GONE_ERROR) {
+		error_code = ER_NET_READ_ERROR;
+	} else if (IS_MYSQL_ERROR(error_code) || IS_MARIADB_ERROR(error_code)) {
+		error_code = ER_UNKNOWN_ERROR;
+	}
+#endif
 	mysql_hdr myhdr;
 	uint32_t sql_message_len=( sql_message ? strlen(sql_message) : 0 );
 	myhdr.pkt_id=sequence_id;
