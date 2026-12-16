@@ -35,6 +35,8 @@
 #include "c_tokenizer.h"
 
 #include <cerrno>
+#include <chrono>
+#include <ctime>
 #include <csignal>
 #include <cstring>
 #include <cstdlib>
@@ -76,7 +78,8 @@ static void setup_digest_defaults() {
 /**
  * @brief Convenience wrapper that digests a query using the explicit options API.
  *
- * Returns the digest as a std::string. Uses a stack buffer to avoid malloc.
+ * Returns the digest as a std::string. The output buffer is allocated on the heap, sized by
+ * pgsql_query_digest_buffer_size() for the query and options.
  */
 struct DigestOptions {
 	bool lowercase = true;
@@ -89,8 +92,6 @@ struct DigestOptions {
 };
 
 static std::string digest_query(const char* query, const DigestOptions& digest_options = DigestOptions{}) {
-	char buf[2048];
-	memset(buf, 0, sizeof(buf));
 	char* first_comment = nullptr;
 
 	options opts;
@@ -103,7 +104,10 @@ static std::string digest_query(const char* query, const DigestOptions& digest_o
 	opts.max_query_length = digest_options.max_query_length;
 
 	int q_len = (int)strlen(query);
-	char* result = pgsql_query_digest_and_first_comment(query, q_len, &first_comment, buf, &opts);
+	// The tokenizer writes up to max_query_length bytes plus the final NUL (more with keep_comment):
+	// a fixed buf[2048] overflows by one byte on a query longer than 2048 bytes.
+	std::vector<char> buf(pgsql_query_digest_buffer_size(q_len, &opts));
+	char* result = pgsql_query_digest_and_first_comment(query, q_len, &first_comment, buf.data(), &opts);
 
 	std::string ret(result);
 	if (first_comment) {
@@ -1340,11 +1344,194 @@ static void test_digest_unterminated_dollar_quote() {
 }
 
 // ============================================================================
+// 21. D8: a SET, reset form or transaction control after the first statement of a Simple
+//     Query (PGSQL_SCAN_SET_RESET), and the statements of such a query.
+// ============================================================================
+
+static bool later_set_reset(const char* query) {
+	return (pgsql_query_scan(digest_query(query).c_str(), query, PGSQL_SCAN_SET_RESET) & PGSQL_SCAN_SET_RESET) != 0;
+}
+
+static void test_scan_later_set_reset() {
+	ok(later_set_reset("SELECT pg_advisory_unlock_all(); CLOSE ALL; UNLISTEN *; RESET ALL;"),
+		"later SET/RESET: the asyncpg reset is flagged");
+	ok(later_set_reset("SELECT 1; SET TimeZone TO 'UTC'"), "later SET/RESET: a SET after a SELECT is flagged");
+	ok(!later_set_reset("RESET ALL"), "later SET/RESET: a first statement alone is not flagged");
+	ok(!later_set_reset("SELECT 'x; RESET ALL'"), "later SET/RESET: a ';' inside a literal");
+	ok(!later_set_reset("SELECT 1 -- ; RESET ALL"), "later SET/RESET: a ';' inside a line comment");
+	ok(!later_set_reset("SELECT $$; RESET ALL$$"), "later SET/RESET: a ';' inside a dollar-quoted string");
+	ok(!later_set_reset("UPDATE t SET a = 1"), "later SET/RESET: SET inside a statement");
+	// standard_conforming_strings (the default): 'C:\' ends at its quote. The digest reads \' as an escape.
+	ok(later_set_reset("SELECT 'C:\\'; RESET ALL") && later_set_reset("INSERT INTO t VALUES ('C:\\'); SET TimeZone TO 'UTC'"),
+		"later SET/RESET: a literal that ends in a backslash does not hide the statements after it");
+	ok(!later_set_reset("SELECT 'C:\\'") && !later_set_reset("SELECT E'a\\'b'"),
+		"later SET/RESET: a backslash with no later SET or reset flags nothing");
+	// Transaction control after the first statement (the tracker reads every statement).
+	ok(later_set_reset("BEGIN; SAVEPOINT a"), "later txn: a SAVEPOINT after BEGIN is flagged");
+	ok(later_set_reset("SELECT 1; COMMIT"), "later txn: a COMMIT after a SELECT is flagged");
+	ok(!later_set_reset("SELECT CASE WHEN x THEN 1 END"), "later txn: END inside a statement");
+	ok(!later_set_reset("SELECT 'x; COMMIT'"), "later txn: COMMIT inside a literal");
+	// keep_comment cuts a long comment, its "*/" too: the statement after the ';' cannot be read (fail-closed).
+	DigestOptions keep;
+	keep.keep_comment = true;
+	const std::string cut = "SELECT 1; /*" + std::string(FIRST_COMMENT_MAX_LENGTH + 76, 'x') + "*/ RESET ALL";
+	const std::string cut_digest = digest_query(cut.c_str(), keep);
+	ok(cut_digest.find("*/") == std::string::npos &&
+		(pgsql_query_scan(cut_digest.c_str(), cut.c_str(), PGSQL_SCAN_SET_RESET) & PGSQL_SCAN_SET_RESET) != 0,
+		"later SET/RESET: a RESET behind a kept comment cut short is flagged");
+	// Without a digest only the words a reset form or a savepoint end needs open the full digest.
+	ok((pgsql_query_scan(NULL, "SELECT 1; RESET ALL", PGSQL_SCAN_SET_RESET) & PGSQL_SCAN_SET_RESET) != 0,
+		"later SET/RESET, no digest: a trailing RESET is found");
+	ok(pgsql_query_scan(NULL, "UPDATE t SET a = DEFAULT; SELECT 1", PGSQL_SCAN_SET_RESET) == 0,
+		"later SET/RESET, no digest: a gate word in a statement that is no later SET/RESET");
+	// Past query_digests_max_query_length (2048 here) the digest is not trusted: the full digest is paid only
+	// when a ';' is followed by a keyword the scan looks for, so a long single statement pays nothing.
+	const std::string pad(2100, 'x');
+	const std::string ins = "INSERT INTO t (a, b, c) VALUES (DEFAULT, 'release notes: commit, rollback, reset', '" + pad + "')";
+	ok((pgsql_text_find_words(ins.c_str()) & PGSQL_SCAN_SET_RESET) == 0 && !later_set_reset(ins.c_str()),
+		"later SET/RESET, long query: one INSERT with DEFAULT and gate words opens no full digest");
+	const std::string ddl = "CREATE TABLE t (a int DEFAULT 0, b text DEFAULT 'local names savepoint', c text DEFAULT '" + pad + "')";
+	ok((pgsql_text_find_words(ddl.c_str()) & PGSQL_SCAN_SET_RESET) == 0 && !later_set_reset(ddl.c_str()),
+		"later SET/RESET, long query: DDL with DEFAULT opens no full digest");
+	const std::string in_literal = "SELECT 'a; commit', '" + pad + "'";
+	ok((pgsql_text_find_words(in_literal.c_str()) & PGSQL_SCAN_SET_RESET) != 0 && !later_set_reset(in_literal.c_str()),
+		"later SET/RESET, long query: a ';' inside a literal opens the full digest, which finds nothing");
+	for (const char* later : { "; BEGIN", "; START TRANSACTION", "; END", "; PREPARE TRANSACTION 'g'",
+		"; SET search_path TO 'v'", ";\n-- c\nRESET ALL", "; /* c */ SAVEPOINT a" }) {
+		const std::string q = "SELECT '" + pad + "'" + later;
+		ok(later_set_reset(q.c_str()), "later SET/RESET, long query: a later statement past the digest limit is flagged: %s", later);
+	}
+}
+
+// A ';' and a comment that runs to the end, repeated (residual finding R1): each ';' used to skip that comment
+// again, so 1 MB took minutes on the worker thread. Timed in a child that alarm() stops after 5 s.
+static void test_scan_later_linear() {
+	for (const char* unit : { ";--", ";/*" }) {
+		for (const bool whole : { false, true }) {
+			std::string out;
+			const bool done = run_time_limited([unit, whole]() {
+				std::string q = "SELECT 1";
+				while (q.size() < ((size_t)1 << 20)) q += unit;
+				// CPU time: a child the scheduler pauses is not slow. The alarm still stops a hung one.
+				const std::clock_t c0 = std::clock();
+				const bool flagged = whole ? later_set_reset(q.c_str()) : (pgsql_text_find_words(q.c_str()) & PGSQL_SCAN_SET_RESET) != 0;
+				const double s = double(std::clock() - c0) / CLOCKS_PER_SEC;
+				return std::to_string(s) + " s CPU" + (flagged ? ", flagged" : "");
+			}, out);
+			ok(done && strtod(out.c_str(), NULL) < 1.0 && (!whole || out.find("flagged") == std::string::npos),
+				"later SET/RESET: 1 MB of '%s' takes linear time in %s, no later statement (%s)", unit,
+				whole ? "the scan of a long query" : "the word walk", out.c_str());
+		}
+	}
+	// The walk stops at a ';' inside the comment after a ';': the full digest then tells.
+	const std::string pad(2100, 'x');
+	const std::string hidden = "SELECT '" + pad + "'; /* a; b */ RESET ALL";
+	ok(later_set_reset(hidden.c_str()), "later SET/RESET, long query: a RESET after a comment holding a ';' is flagged");
+	const std::string none = "SELECT '" + pad + "'; -- a; b\nSELECT 2";
+	ok(!later_set_reset(none.c_str()), "later SET/RESET, long query: a ';' in a comment after a ';', then a SELECT, is not");
+	ok(pgsql_text_find_words("SELECT 1; RESET ALL") == PGSQL_SCAN_SET_RESET &&
+		pgsql_text_find_words("SELECT 1; RESET ALL", SIZE_MAX, PGSQL_SCAN_ALL) == 0,
+		"find_words: the statements after a ';' are looked at only for PGSQL_SCAN_SET_RESET");
+}
+
+static void test_split_statements() {
+	const char* asyncpg = "SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;";
+	const auto a = pgsql_split_statements(asyncpg, strlen(asyncpg));
+	ok(a.size() == 4 && a[0] == "SELECT pg_advisory_unlock_all()" && a[1] == "CLOSE ALL" && a[3] == "RESET ALL",
+		"split: the asyncpg reset is 4 statements, leading space dropped (got %zu)", a.size());
+	ok(pgsql_split_statements("SELECT 'a;b'", 12).size() == 1, "split: a ';' inside a literal");
+	ok(pgsql_split_statements("SELECT 1;;SELECT 2", 18).size() == 2, "split: an empty statement is dropped");
+	const char* dollar = "DO $$ BEGIN; END $$; RESET ALL";
+	const auto d = pgsql_split_statements(dollar, strlen(dollar));
+	ok(d.size() == 2 && d[1] == "RESET ALL", "split: a ';' inside a dollar-quoted body (got %zu)", d.size());
+	const char* cmt = "/* a; */ SELECT 1 -- b;\n; SELECT \"c;d\"";
+	ok(pgsql_split_statements(cmt, strlen(cmt)).size() == 2, "split: ';' inside comments and a quoted name");
+
+	// Statement counts PostgreSQL 16 gives (psql -c, then SHOW search_path), so the split agrees with them.
+	auto count = [](const char* q, bool backslash_escapes = false) {
+		return pgsql_split_statements(q, strlen(q), backslash_escapes).size();
+	};
+	const char* bs = "SET search_path TO app; SELECT 'C:\\'; SET search_path TO other";
+	const auto av = pgsql_split_statements(bs, strlen(bs));
+	ok(av.size() == 3 && av[2] == "SET search_path TO other",
+		"split: standard_conforming_strings on, a backslash before the quote ends no literal (got %zu)", av.size());
+	ok(count("SET search_path TO app; SELECT 'C:\\'; SET search_path TO other'", true) == 2,
+		"split: standard_conforming_strings off, a backslash escapes the quote");
+	ok(count("SELECT E'C:\\''; SET search_path TO other") == 2, "split: a backslash escapes inside E''");
+	ok(count("SELECT e'\\'' ; RESET ALL") == 2, "split: a backslash escapes inside e''");
+	ok(count("SELECT time'x\\'; RESET ALL") == 2, "split: a name ending in e before a literal is no E''");
+	ok(count("SELECT E'a'\n  'b\\'; RESET ALL'") == 1, "split: an E'' literal continued on the next line keeps its escapes");
+	ok(count("SELECT 'a'\n'b\\'; RESET ALL") == 2, "split: a plain literal continued on the next line has none");
+	// PostgreSQL's {quotecontinue} (scan.l): spaces and "--" comments with at least one newline between the parts.
+	const char* repro = "SET TimeZone TO 'Europe/Paris'; SELECT E'a' -- c\n'b\\'; RESET TimeZone; SELECT '; "
+		"SET search_path TO other; SELECT 1";
+	const auto rv = pgsql_split_statements(repro, strlen(repro));
+	ok(rv.size() == 4 && rv[0] == "SET TimeZone TO 'Europe/Paris'" && rv[1] == "SELECT E'a' -- c\n'b\\'; RESET TimeZone; SELECT '" &&
+		rv[2] == "SET search_path TO other" && rv[3] == "SELECT 1",
+		"split: an E'' literal continued past a comment holds the RESET, as PostgreSQL runs it (got %zu)", rv.size());
+	ok(count("SELECT E'a' -- c\n'b\\'; RESET ALL'") == 1, "split: E'' continued, a comment before the newline");
+	ok(count("SELECT E'a'\n-- c\n'b\\'; RESET ALL'") == 1, "split: E'' continued, a comment after the newline");
+	ok(count("SELECT E'a' -- c\r-- d\n'b\\'; RESET ALL'") == 1, "split: E'' continued, comments ending at CR and LF");
+	ok(count("SELECT E'a'\n'b'\n-- c\n'c\\'; RESET ALL'") == 1, "split: E'' continued twice, the escapes go on");
+	ok(count("SELECT E'a' /* c */\n'b\\'; RESET ALL") == 2, "split: a block comment ends the continuation");
+	ok(count("SELECT E'a' 'b\\'; RESET ALL") == 2, "split: no newline, no continuation");
+	ok(count("SELECT 'a' -- c\n'b\\'; RESET ALL") == 2, "split: a plain literal continued past a comment has no escapes");
+	// PostgreSQL 17 counts \v as a space (16 rejects it there: a syntax error, nothing runs).
+	ok(count("SELECT E'a'\n\v'b\\'; RESET ALL'") == 1 && count("SELECT E'a'\v\n'b\\'; RESET ALL'") == 1 &&
+		count("SELECT E'a' -- c\n\v'b\\'; RESET ALL'") == 1, "split: E'' continued across \\v (PostgreSQL 17), before or after the newline");
+	const char* vt = "SET TimeZone TO 'Europe/Paris'; SELECT E'a'\n\v'b\\'; RESET TimeZone; SELECT '; SET search_path TO other; SELECT 1";
+	const auto vv = pgsql_split_statements(vt, strlen(vt));
+	ok(vv.size() == 4 && vv[2] == "SET search_path TO other", "split: the \\v repro holds no RESET statement (got %zu)", vv.size());
+	// A line comment ends at CR as well (scan.l: non_newline is [^\n\r]).
+	const char* lead = pgsql_stmt_skip_lead("-- c\rRESET ALL", NULL);
+	ok(lead != NULL && strcmp(lead, "RESET ALL") == 0, "skip_lead: a line comment ends at a carriage return");
+	const char* atomic = "BEGIN; SET search_path TO app; CREATE FUNCTION public.srt_f() RETURNS int LANGUAGE sql "
+		"BEGIN ATOMIC SELECT 1; END; ROLLBACK";
+	const auto bv = pgsql_split_statements(atomic, strlen(atomic));
+	ok(bv.size() == 4 && bv[3] == "ROLLBACK", "split: a BEGIN ATOMIC body is part of CREATE FUNCTION (got %zu)", bv.size());
+	ok(count("CREATE OR REPLACE PROCEDURE p() LANGUAGE sql BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; "
+		"SELECT 2; END; RESET ALL") == 2, "split: CASE .. END inside a BEGIN ATOMIC body of CREATE OR REPLACE PROCEDURE");
+	ok(count("CREATE FUNCTION begin() RETURNS int LANGUAGE sql RETURN 1; RESET ALL") == 2,
+		"split: a function named begin has no body to skip");
+	ok(count("BEGIN; RESET ALL; END") == 3, "split: BEGIN .. END outside CREATE FUNCTION is transaction control");
+	ok(count("SET search_path TO app; SELECT $\xc3\xa9$;$\xc3\xa9$; SET search_path TO other") == 3,
+		"split: a dollar-quote tag with a non-ASCII letter");
+	ok(count("CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO u VALUES (1); INSERT INTO u VALUES (2)); RESET ALL") == 2,
+		"split: a ';' inside parentheses (CREATE RULE with several actions)");
+	ok(count("SELECT 1 -- c\r; RESET ALL") == 2, "split: a line comment ends at a carriage return");
+	// The SJIS query of scenario_split_disagrees (pgsql-set_reset_differential-t): byte for byte (as a client-only
+	// encoding would be misread) the split finds PostgreSQL's count of 3, with SET TimeZone hidden inside the first
+	// statement.
+	{
+		const char* sj = "SELECT E'\x95\x5c'; SET TimeZone TO 'Asia/Tokyo' -- ' ; SELECT 2\n; SET search_path TO other";
+		const auto v = pgsql_split_statements(sj, strlen(sj));
+		ok(v.size() == 3 && v[1] == "SELECT 2" && v[2] == "SET search_path TO other",
+			"split: a misread SJIS backslash byte keeps the statement count and hides SET TimeZone (got %zu)", v.size());
+	}
+	// Ruling 34: a BEGIN ATOMIC body is reported, so the caller can lock instead of trusting the split.
+	auto atomic_seen = [](const char* q) {
+		bool seen = false;
+		pgsql_split_statements(q, strlen(q), false, &seen);
+		return seen;
+	};
+	ok(atomic_seen(atomic) && atomic_seen("SET TimeZone TO 'Europe/Paris'; CREATE OR REPLACE FUNCTION public.f() RETURNS int "
+		"LANGUAGE sql BEGIN ATOMIC SELECT 1 AS case; END; RESET TimeZone; SELECT 1 AS end"),
+		"split: a BEGIN ATOMIC body is reported (also one with a column labelled case)");
+	ok(!atomic_seen("BEGIN; RESET ALL; END") && !atomic_seen("CREATE FUNCTION begin() RETURNS int LANGUAGE sql RETURN 1; RESET ALL") &&
+		!atomic_seen("SELECT 'BEGIN ATOMIC'; RESET ALL") && !atomic_seen("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ BEGIN ATOMIC $$"),
+		"split: transaction control, a function named begin, BEGIN ATOMIC in a literal or a $$ body report no BEGIN ATOMIC body");
+	// The flag is written on every call, not only when a body is found: a reused one does not stay set.
+	bool reused = true;
+	pgsql_split_statements("SELECT 1", 8, false, &reused);
+	ok(reused == false, "split: atomic_body is cleared when the query has no BEGIN ATOMIC body");
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1 + 2);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -1466,6 +1653,11 @@ int main() {
 
 	// 20. Unterminated dollar-quoted strings (14 tests)
 	test_digest_unterminated_dollar_quote(); // 14
+
+	// 21. D8: later SET / RESET / transaction control, and the statements of a query (18 tests)
+	test_scan_later_set_reset();         // 26
+	test_scan_later_linear();            // 7
+	test_split_statements();             // 6
 
 	test_cleanup_minimal();
 	return exit_status();
