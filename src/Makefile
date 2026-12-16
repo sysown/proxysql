@@ -130,7 +130,7 @@ STATICMYLIBS := -Wl,-Bstatic \
 				-lscram \
 				-lusual \
 				-lpq \
-				-lpgcommon \
+				-lpgcommon_shlib \
 				-lpgport \
 				-lsqlparser \
 
@@ -182,7 +182,8 @@ endif
 	LIBPROXYSQLAR += $(LIBSCRAM_LDIR)/libscram.a
 	LIBPROXYSQLAR += $(LIBUSUAL_LDIR)/libusual.a
 	LIBPROXYSQLAR += $(POSTGRESQL_PATH)/interfaces/libpq/libpq.a
-	LIBPROXYSQLAR += $(POSTGRESQL_PATH)/common/libpgcommon.a
+# libpq 19 uses the public encoding symbols from this archive.
+	LIBPROXYSQLAR += $(POSTGRESQL_PATH)/common/libpgcommon_shlib.a
 	LIBPROXYSQLAR += $(POSTGRESQL_PATH)/port/libpgport.a
 endif
 LIBPROXYSQLAR += $(ZSTD_LDIR)/libzstd.a
