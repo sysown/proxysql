@@ -25,10 +25,10 @@
  *    counter under its SQLSTATE (it was labelled 9999), a P0001 from the backend included; the
  *    monitor's error numbers label its counts, and an error without a SQLSTATE is XXXXX.
  *
- * Session: a connect that fails without a backend error is counted by the connection and by the
- * session, both under the code the native protocol gives it: 08001 for a timeout (the session
- * labelled it XXXXX), 08006 for a refused port (libpq mode labelled it P0001). A connect that
- * fails with no error at all is labelled 08006 too.
+ * Session: a connect that fails without a backend error is counted once, by the connection (the
+ * session counted it again until #6856), under the code the native protocol gives it: 08001 for a
+ * timeout (the session labelled it XXXXX), 08006 for a refused port (libpq mode labelled it
+ * P0001). A connect that fails with no error at all is labelled 08006 too.
  *
  * Monitor: a server whose last pgsql-monitor_ping_max_failures pings all failed is shunned and
  * its connections killed. Only "password authentication failed" was left out of that count, so
@@ -387,8 +387,8 @@ static double error_count(const std::string& metric_id) {
 	return (it == errors.end()) ? 0 : it->second->Value();
 }
 
-// A connect that fails without a backend error. Both PgSQL_Connection::handler() and the session
-// count it, and both must label it as the native protocol does:
+// A connect that fails without a backend error. PgSQL_Connection::handler() counts it once (the
+// session no longer counts it again), labelled as the native protocol does:
 //  - a backend that takes the TCP connection and never answers times out: 08001 (a timeout leaves
 //    no error, and the session's count used to be XXXXX);
 //  - a port that refuses the connection: 08006 (libpq reports its own failures without a SQLSTATE,
@@ -473,8 +473,8 @@ static void check_session_connect_failure(PgSQL_Thread* thr, int hid, bool nativ
 	const double unlabelled = error_count(id + "XXXXX");
 	const double raise_exception = error_count(id + "P0001");
 	ok(gave_up, "%s session: the connect to %s and the session gives up", mode, what);
-	const bool right = labelled == 2 && unlabelled == 0 && raise_exception == 0;
-	ok(right, "%s session: %s, counted under code=%s by the connection and the session (%s=%.0f, XXXXX=%.0f, P0001=%.0f)",
+	const bool right = labelled == 1 && unlabelled == 0 && raise_exception == 0;
+	ok(right, "%s session: %s, counted once under code=%s, by the connection (%s=%.0f, XXXXX=%.0f, P0001=%.0f)",
 		mode, what, expected, expected, labelled, unlabelled, raise_exception);
 	if (!right) {
 		for (const auto& e : PgHGM->status.p_pgsql_errors_map) {
