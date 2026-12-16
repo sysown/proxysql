@@ -192,8 +192,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Keep the verification deadline in the container so this also works on
+# hosts without GNU timeout.
 echo "==> Starting clean container from $IMAGE ..."
-if ! docker run -d --name "$CID" "$IMAGE" sleep infinity >/dev/null 2>&1; then
+if ! docker run -d --name "$CID" "$IMAGE" sleep 600 >/dev/null 2>&1; then
     echo "ERROR: could not start container from $IMAGE" >&2
     exit 1
 fi
@@ -202,7 +204,7 @@ fi
 docker cp "$PKG_PATH" "$CID:/tmp/pkg.$PKG_TYPE"
 
 # Run the test script inside the container
-if timeout --kill-after=15s 10m docker exec -i "$CID" bash -s "$PKG_TYPE" "$HAS_PLUGINS" <<< "$TEST_SCRIPT"; then
+if docker exec -i "$CID" bash -s "$PKG_TYPE" "$HAS_PLUGINS" <<< "$TEST_SCRIPT"; then
     echo ""
     echo "==> Package verification PASSED for $PKG_FILE"
     exit 0

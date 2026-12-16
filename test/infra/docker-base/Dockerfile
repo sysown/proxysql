@@ -9,8 +9,11 @@ ARG ORCHESTRATOR_CLIENT_VERSION=4.32.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get -o Acquire::http::No-Cache=true -o APT::Update::Error-Mode=any update -qq && \
-    apt-get install -y -qq --no-install-recommends \
+# Refresh indexes again when a mirror changes between update and install.
+RUN for delay in 0 5 15; do \
+    sleep "$delay"; \
+    if apt-get -o Acquire::http::No-Cache=true -o Acquire::By-Hash=force -o APT::Update::Error-Mode=any update -qq && \
+    apt-get -o Acquire::http::No-Cache=true install -y -qq --no-install-recommends \
     mysql-client \
     # mysql-server-core pulls in mysqlbinlog, which test_com_binlog_dump_enables_fast_forward-t
     # shells out to at runtime. mysql-client does NOT (its core package only ships
@@ -45,7 +48,9 @@ RUN apt-get -o Acquire::http::No-Cache=true -o APT::Update::Error-Mode=any updat
     gdb \
     php-cli \
     php-mysql \
-    lcov \
+    lcov; then break; fi; \
+    [ "$delay" != 15 ] || exit 1; \
+    done \
     && pip3 install --break-system-packages fastcov \
         "psycopg[binary]==${PSYCOPG_VERSION}" \
         "mysql-connector-python==${MYSQL_CONNECTOR_PYTHON_VERSION}" \
