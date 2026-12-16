@@ -17,7 +17,7 @@ int main() {
 	const unsigned long runtime_version_num { OpenSSL_version_num() };
 
 	plan(6);
-	ok(expected_version == "3.5.9", "build pin is OpenSSL 3.5.9");
+	ok(expected_version == "3.5.10", "build pin is OpenSSL 3.5.10");
 	ok(header_version == expected_version,
 		"vendored headers report OpenSSL %s", expected_version.c_str());
 	ok(runtime_version.rfind(expected_runtime_prefix, 0) == 0,
