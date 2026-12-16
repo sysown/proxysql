@@ -4,9 +4,10 @@
  *        anti-enumeration.
  *
  * Drives a real libpq client through ProxySQL. Verifiers/hashes are generated at runtime
- * with PQencryptPasswordConn (nothing hardcoded). Verifies FRONTEND auth only (connect
- * succeeds/fails); no queries are run. Only LOAD ... TO RUNTIME is used (never SAVE ... TO
- * DISK), and runtime state is restored at the end.
+ * with PQencryptPasswordConn (nothing hardcoded). Mostly FRONTEND auth (connect
+ * succeeds/fails); the SCRAM-SHA-256-PLUS block (10) also runs queries to show the proxy
+ * still serves and that a PLUS login reaches PostgreSQL. Only LOAD ... TO RUNTIME is used
+ * (never SAVE ... TO DISK), and runtime state is restored at the end.
  */
 #include <string>
 #include <sstream>
@@ -21,6 +22,19 @@ CommandLine cl;
 
 static PGConnPtr frontendConn(const char* user, const char* pass) {
 	return pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, user, pass).dbname(cl.pgsql_username).sslmode("disable"));
+}
+// TLS connection with libpq's channel_binding set to `cb` (require / prefer / disable).
+static PGConnPtr tlsConn(const char* user, const char* pass, const char* cb) {
+	return pg_connect(pg_opts(cl.pgsql_host, cl.pgsql_port, user, pass).dbname(cl.pgsql_username)
+		.sslmode("require").extra(std::string("channel_binding=") + cb));
+}
+// The client-visible login failure must be ProxySQL's generic denial, the one a wrong
+// password gets, so an unknown or too-weak user cannot be told apart.
+static bool deniedLikeWrongPassword(PGconn* c, const char* user) {
+	if (c == nullptr || PQstatus(c) == CONNECTION_OK) return false;
+	const std::string e = PQerrorMessage(c);
+	const std::string prefix = std::string("ProxySQL Error: Access denied for user '") + user + "'@'";
+	return e.find(prefix) != std::string::npos && e.find("(using password: YES)") != std::string::npos;
 }
 static bool addUser(PGconn* a, const char* user, const char* secret) {
 	std::stringstream q;
@@ -56,7 +70,7 @@ static std::string maskUser(std::string s) {
 }
 
 int main(int, char**) {
-	plan(11);
+	plan(19);
 	if (cl.getEnv()) return exit_status();
 
 	auto admin = pg_connect(pg_admin_opts(cl));
@@ -190,6 +204,97 @@ int main(int, char**) {
 	}
 	pg_exec_ok(admin.get(), "DELETE FROM pgsql_users WHERE username='bad_verifier_user'");
 	pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+
+	// (10) SCRAM-SHA-256-PLUS (channel binding) for clients on TLS. ProxySQL offers it next to plain
+	// SCRAM on every TLS connection, as PostgreSQL does, and checks the binding against its own
+	// certificate. Every case below is on TLS, so client TLS is turned on explicitly.
+	{
+		if (!pg_set_admin_var(admin.get(), "pgsql-have_ssl", "true")) BAIL_OUT("could not enable pgsql-have_ssl");
+		auto be = pg_connect_checked(pg_server_opts(cl).dbname("postgres").sslmode("disable"));
+		if (!be) BAIL_OUT("no direct backend connection");
+		// Store the backend's exact verifier, so the backend login can reuse the client's keys.
+		if (!pg_exec_ok(be.get(), "SET password_encryption TO 'scram-sha-256'") ||
+		    !pg_exec_ok(be.get(), "DROP ROLE IF EXISTS cb_scram") ||
+		    !pg_exec_ok(be.get(), std::string("CREATE ROLE cb_scram LOGIN PASSWORD '") + P + "'"))
+			BAIL_OUT("could not create backend role cb_scram");
+		const std::string V = pg_scalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='cb_scram'");
+		if (V.rfind("SCRAM-SHA-256$", 0) != 0) BAIL_OUT("cb_scram is not stored as a SCRAM verifier: '%s'", V.c_str());
+
+		// cb_scram gets its own hostgroup holding only the server the role was created on (the
+		// direct backend, matched by host and port), so T5's backend login happens there and not
+		// wherever the infra's hostgroups or query rules would send it.
+		const int CB_HG = 9271;
+		if (pg_scalar(admin.get(), "SELECT COUNT(*) FROM runtime_pgsql_servers WHERE hostgroup_id=" + std::to_string(CB_HG)) != "0")
+			BAIL_OUT("hostgroup %d is already in use", CB_HG);
+		const std::string copy_row = "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,use_ssl) SELECT " +
+			std::to_string(CB_HG) + ",hostname,port,use_ssl FROM pgsql_servers WHERE hostname='" +
+			cl.pgsql_server_host + "' AND port=" + std::to_string(cl.pgsql_server_port) + " LIMIT 1";
+		if (!pg_exec_ok(admin.get(), copy_row) || !pg_exec_ok(admin.get(), "LOAD PGSQL SERVERS TO RUNTIME") ||
+		    pg_scalar(admin.get(), "SELECT COUNT(*) FROM runtime_pgsql_servers WHERE hostgroup_id=" + std::to_string(CB_HG)) != "1")
+			BAIL_OUT("could not copy the %s:%d row to hostgroup %d", cl.pgsql_server_host, cl.pgsql_server_port, CB_HG);
+		if (!pg_store_user(admin.get(), "cb_scram", V, CB_HG)) BAIL_OUT("pg_store_user('cb_scram') failed");
+		setFloor(admin.get(), "3");
+
+		// T1: a client that requires channel binding logs in. Fails if PLUS is not offered, or if
+		// ProxySQL hashes a different certificate than the one libpq saw.
+		{
+			auto c = tlsConn("cb_scram", P, "require");
+			ok(c && PQstatus(c.get()) == CONNECTION_OK,
+			   "channel_binding=require logs in over TLS (err='%s')", c ? PQerrorMessage(c.get()) : "(null)");
+		}
+		// T2: a client that refuses channel binding still gets plain SCRAM while PLUS is offered.
+		{
+			auto c = tlsConn("cb_scram", P, "disable");
+			ok(c && PQstatus(c.get()) == CONNECTION_OK,
+			   "channel_binding=disable logs in over TLS with plain SCRAM (err='%s')", c ? PQerrorMessage(c.get()) : "(null)");
+		}
+		// T3: an unknown user requiring channel binding fails exactly like a wrong password.
+		{
+			auto c = tlsConn("cb_nouser", P, "require");
+			ok(deniedLikeWrongPassword(c.get(), "cb_nouser"),
+			   "unknown user with channel_binding=require gets the generic denial (err='%s')", c ? PQerrorMessage(c.get()) : "(null)");
+		}
+		// T4: under a cleartext floor a SCRAM-verifier user is still challenged with SCRAM, so PLUS
+		// must still be offered. Fails if the offer depends on the floor instead of the method.
+		setFloor(admin.get(), "1");
+		{
+			auto c = tlsConn("cb_scram", P, "require");
+			ok(c && PQstatus(c.get()) == CONNECTION_OK,
+			   "channel_binding=require logs in under a cleartext floor (err='%s')", c ? PQerrorMessage(c.get()) : "(null)");
+		}
+		setFloor(admin.get(), "3");
+		// T5: after a PLUS login, a NEW backend connection authenticates with the keys taken from the
+		// client's proof. The native and libpq backend paths pass those keys differently, so both run.
+		// Drain after each switch: pooled connections keep the mode they were opened with.
+		for (const char* native : { "true", "false" }) {
+			if (!pg_set_admin_var(admin.get(), "pgsql-use_native_backend_protocol", native))
+				BAIL_OUT("could not set pgsql-use_native_backend_protocol=%s", native);
+			long long left = pg_pool_drain(admin.get(), CB_HG);
+			auto c = tlsConn("cb_scram", P, "require");
+			std::string who = (c && PQstatus(c.get()) == CONNECTION_OK) ? pg_scalar(c.get(), "SELECT current_user") : "";
+			ok(left == 0 && who == "cb_scram",
+			   "PLUS login reaches PostgreSQL on a fresh backend connection, native=%s (drain left=%lld, current_user='%s', err='%s')",
+			   native, left, who.c_str(), c ? PQerrorMessage(c.get()) : "(null)");
+		}
+		// T6: an md5-stored user under a SCRAM floor, over TLS, takes the anti-enumeration mock path
+		// and must fail exactly like a wrong password, not early with a different error.
+		{
+			char* md5s = PQencryptPasswordConn(admin.get(), P, "cb_md5", "md5");
+			if (!md5s || !pg_store_user(admin.get(), "cb_md5", md5s)) BAIL_OUT("could not store cb_md5");
+			PQfreemem(md5s);
+			auto c = tlsConn("cb_md5", P, "prefer");
+			ok(deniedLikeWrongPassword(c.get(), "cb_md5"),
+			   "md5 secret under a SCRAM floor over TLS gets the generic denial (err='%s')", c ? PQerrorMessage(c.get()) : "(null)");
+		}
+		// The proxy is still serving after the failed logins (T3, T6).
+		{
+			auto c = frontendConn("cb_scram", P);
+			std::string one = c ? pg_scalar(c.get(), "SELECT 1") : "";
+			ok(one == "1", "proxy still serves after the failed PLUS and mock logins (SELECT 1 -> '%s')", one.c_str());
+		}
+		// Backend roles are not reset between tests; ProxySQL users and servers are reloaded.
+		pg_exec_ok(be.get(), "DROP ROLE IF EXISTS cb_scram");
+	}
 
 	// Unconditional final restore: guarantee the suite-wide floor is left exactly as found,
 	// regardless of the scenario sequence above.

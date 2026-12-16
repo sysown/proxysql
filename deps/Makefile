@@ -502,7 +502,9 @@ libusual/libusual/.libs/libusual.a: $(OPENSSL_BUILD_STAMP) libusual/tls_free_nam
 libusual: libusual/libusual/.libs/libusual.a
 
 
-libscram/lib/libscram.a: postgresql/postgresql/src/interfaces/libpq/libpq.a $(OPENSSL_BUILD_STAMP)
+# libscram is vendored source edited in place: without its own files as prerequisites a stale
+# archive keeps linking after a C signature change, and the old body runs with the new arguments.
+libscram/lib/libscram.a: postgresql/postgresql/src/interfaces/libpq/libpq.a $(OPENSSL_BUILD_STAMP) $(wildcard libscram/src/*.c libscram/include/*.h)
 	cd libscram && rm -rf lib/* || true
 	cd libscram && CC=${CC} CXX=${CXX} ${MAKE} LIBOPENSSL_DIR="$(SSL_IDIR)" POSTGRESQL_DIR="$(shell pwd)/postgresql/postgresql/"
 

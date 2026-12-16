@@ -12,6 +12,7 @@
 #include "PgSQL_Data_Stream.h"
 #include "PgSQL_Protocol.h"
 #include "PgSQL_PreparedStatement.h"
+#include "PgSQL_Backend_Protocol.h" // pg_tls_cert_end_point, cbind input builder (SCRAM-SHA-256-PLUS)
 extern "C" {
 #include "usual/time.h"
 }
@@ -409,6 +410,18 @@ int pgsql_reconcile_auth_method(int floor, int stored, bool* reject) {
 	}
 }
 
+// SCRAM-SHA-256-PLUS binding data for a client connection: "p=tls-server-end-point,," followed
+// by the hash of the certificate ProxySQL presented on THIS connection (not the current SSL_CTX
+// one, which PROXYSQL RELOAD TLS may have replaced). Returns the length, or -1 when the
+// certificate cannot be hashed; PLUS is then not offered, since the client could never match it.
+static int pgsql_frontend_cbind_input(SSL* ssl, unsigned char* out, size_t out_cap) {
+	if (ssl == nullptr) return -1;
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	size_t digest_len = 0;
+	if (pg_tls_cert_end_point(SSL_get_certificate(ssl), digest, &digest_len) < 0) return -1;
+	return pg_scram_build_cbind_input_tls_server_end_point(digest, digest_len, out, out_cap);
+}
+
 bool PgSQL_Protocol::generate_pkt_initial_handshake(bool send, void** _ptr, unsigned int* len, uint32_t* _thread_id, bool deprecate_eof_active) {
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 7, "Generating handshake pkt\n");
 
@@ -458,6 +471,17 @@ bool PgSQL_Protocol::generate_pkt_initial_handshake(bool send, void** _ptr, unsi
 		}
 	}
 
+#ifdef PROXYSQL31
+	// Like PostgreSQL, offer SCRAM-SHA-256-PLUS next to SCRAM-SHA-256 on every TLS connection and
+	// let the client choose. Without it, a client set to channel_binding=require cannot log in.
+	// Depends only on TLS and the certificate, never on the user, so unknown users get the same offer.
+	if (selected == AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256 && (*myds)->encrypted && (*myds)->ssl) {
+		unsigned char cbind_input[88];
+		if (pgsql_frontend_cbind_input((*myds)->ssl, cbind_input, sizeof(cbind_input)) > 0)
+			selected = AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256_PLUS;
+	}
+#endif // PROXYSQL31
+
 	switch (selected) {
 
 	case AUTHENTICATION_METHOD::NO_PASSWORD:
@@ -478,7 +502,9 @@ bool PgSQL_Protocol::generate_pkt_initial_handshake(bool send, void** _ptr, unsi
 		pgpkt.write_generic(type, "iss", PG_PKT_AUTH_SASL, "SCRAM-SHA-256", "");
 		break;
 	case AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256_PLUS:
-		pgpkt.write_generic(type, "iss", PG_PKT_AUTH_SASL, "SCRAM-SHA-256-PLUS", "");
+		// Both mechanisms, PLUS first as PostgreSQL lists them: a client that does not bind
+		// (channel_binding=disable) must still find plain SCRAM.
+		pgpkt.write_generic(type, "isss", PG_PKT_AUTH_SASL, "SCRAM-SHA-256-PLUS", "SCRAM-SHA-256", "");
 		break;
 	default:
 		assert(0);
@@ -1245,7 +1271,10 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 	} else {
 		// Derive mock from the method already committed in generate_pkt_initial_handshake, a floor change between the 		     	     // challenge and this password packet must not flip a valid in-flight login into the mock-fail path. 
 		// The sole reject case is an md5 secret challenged under SCRAM (md5 too weak for a SCRAM floor).
-		mock = (*myds)->auth_method == AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256 &&
+		// SCRAM with PLUS offered is still SCRAM: without it here an md5 secret skips the mock and
+		// fails early with a different error than an unknown user, which reveals that the user exists.
+		mock = ((*myds)->auth_method == AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256 ||
+			(*myds)->auth_method == AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256_PLUS) &&
 			get_password_type(password) == PASSWORD_TYPE_MD5;
 	}
 
@@ -1323,6 +1352,7 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 			}
 		}
 		break;
+		case AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256_PLUS: // SCRAM with PLUS also offered: same exchange
 		case AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256:
 		{
 			const char* mech;
@@ -1353,11 +1383,27 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 				}
 
 				proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. Selected SASL mechanism: %s.\n", (*myds)->sess, (*myds), user, mech);
-				if (strcmp(mech, "SCRAM-SHA-256") != 0) {
+				// PLUS is accepted only when it was offered: on a plain connection there is no
+				// certificate to bind to.
+				const bool plus_offered = (*myds)->auth_method == AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256_PLUS;
+				const bool plus_selected = plus_offered && strcmp(mech, "SCRAM-SHA-256-PLUS") == 0;
+				if (!plus_selected && strcmp(mech, "SCRAM-SHA-256") != 0) {
 					proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. Client selected an invalid SASL authentication mechanism: %s.\n", (*myds)->sess, (*myds), user, mech);
-					generate_error_packet(true, false, "client selected an invalid SASL authentication mechanism", 
+					generate_error_packet(true, false, "client selected an invalid SASL authentication mechanism",
 						PGSQL_ERROR_CODES::ERRCODE_PROTOCOL_VIOLATION, true);
 					break;
+				}
+				if (plus_selected) {
+					// The binding data the client must prove it saw. Installed before client-first
+					// for every user, known or not, so the mock exchange checks it the same way.
+					unsigned char cbind_input[88];
+					int cbind_len = pgsql_frontend_cbind_input((*myds)->ssl, cbind_input, sizeof(cbind_input));
+					if (cbind_len < 0) {
+						proxy_debug(PROXY_DEBUG_MYSQL_AUTH, 5, "Session=%p , DS=%p , user='%s'. Could not hash the certificate for SCRAM-SHA-256-PLUS.\n", (*myds)->sess, (*myds), user);
+						generate_error_packet(true, false, "SASL authentication failed", PGSQL_ERROR_CODES::ERRCODE_PROTOCOL_VIOLATION, true);
+						break;
+					}
+					scram_state_set_cbind_input((*myds)->scram_state, (const char*)cbind_input, cbind_len);
 				}
 
 				if (!scram_handle_client_first((*myds)->scram_state, &stored_user_info, initial_response, length)) {
@@ -1908,7 +1954,9 @@ bool PgSQL_Protocol::scram_handle_client_first(ScramState* scram_state, PgCreden
 	if (!read_client_first_message(input,
 		&scram_state->cbind_flag,
 		&scram_state->client_first_message_bare,
-		&scram_state->client_nonce))
+		&scram_state->client_nonce,
+		(*myds)->auth_method == AUTHENTICATION_METHOD::SASL_SCRAM_SHA_256_PLUS, // PLUS offered
+		scram_state->client_cbind_input != NULL))                                // PLUS picked
 		goto failed;
 
 	if (!user->mock_auth) {
