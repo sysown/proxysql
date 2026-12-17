@@ -848,38 +848,63 @@ failed:
 bool read_client_first_message(char *input,
 			       char *cbind_flag_p,
 			       char **client_first_message_bare_p,
-			       char **client_nonce_p)
+			       char **client_nonce_p,
+			       bool cbind_offered,
+			       bool cbind_selected)
 {
 	char *client_first_message_bare = NULL;
 	char *client_nonce = NULL;
 	char *client_nonce_copy = NULL;
+	char *cbind_type;
 
+	/*
+	 * gs2 flag rules, as in PostgreSQL's auth-scram.c. cbind_offered: the server
+	 * listed SCRAM-SHA-256-PLUS. cbind_selected: the client picked it.
+	 */
 	*cbind_flag_p = *input;
 	switch (*input) {
 	case 'n':
-		/* Client does not support channel binding */
-		input++;
-		break;
 	case 'y':
-		/* Client supports channel binding, but we're not doing it today */
+		if (cbind_selected) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (The client selected SCRAM-SHA-256-PLUS, but the SCRAM message does not include channel binding data.)");
+			goto failed;
+		}
+		/*
+		 * 'y' says the client supports channel binding but thinks the server
+		 * does not. If the server offered it, someone removed it on the way.
+		 */
+		if (*input == 'y' && cbind_offered) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "SCRAM channel binding negotiation error (The client supports SCRAM channel binding but thinks the server does not. However, this server does support channel binding.)");
+			goto failed;
+		}
+		input++;
+		if (*input != ',') {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (comma expected, but found character \"%s\")",
+				   sanitize_char(*input));
+			goto failed;
+		}
 		input++;
 		break;
 	case 'p':
-		/* Client requires channel binding.  We don't support it. */
-		snprintf(errorBuffer, MAX_ERROR_LENGTH, "client requires SCRAM channel binding, but it is not supported");
-		goto failed;
+		if (!cbind_selected) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data.)");
+			goto failed;
+		}
+		/* read_attr_value also consumes the ',' that ends "p=<type>". */
+		cbind_type = read_attr_value(&input, 'p');
+		if (cbind_type == NULL)
+			goto failed;
+		if (strcmp(cbind_type, "tls-server-end-point") != 0) {
+			/* The type is client text and this message reaches the log: do not echo it. */
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "unsupported SCRAM channel-binding type");
+			goto failed;
+		}
+		break;
 	default:
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (unexpected channel-binding flag \"%s\")",
 			   sanitize_char(*input));
 		goto failed;
 	}
-
-	if (*input != ',') {
-		snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (comma expected, but found character \"%s\")",
-			   sanitize_char(*input));
-		goto failed;
-	}
-	input++;
 
 	if (*input == 'a') {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "client uses authorization identity, but it is not supported");
@@ -948,16 +973,38 @@ bool read_client_final_message(ScramState* scram_state, const uint8_t *raw_input
 	int prooflen;
 
 	/*
-	 * Read channel-binding.  We don't support channel binding, so
-	 * it's expected to always be "biws", which is "n,,",
-	 * base64-encoded, or "eSws", which is "y,,".  We also have to
-	 * check whether the flag is the same one that the client
-	 * originally sent.
+	 * Read channel-binding. With flag 'p' (SCRAM-SHA-256-PLUS) it must be
+	 * base64("p=tls-server-end-point,," || hash of our certificate), the
+	 * binding input the caller installed with scram_state_set_cbind_input().
+	 * A mismatch means the client saw a different certificate: a man in the
+	 * middle. Without binding it must be "biws" ("n,,") or "eSws" ("y,,"),
+	 * matching the flag the client sent in client-first.
 	 */
 	channel_binding = read_attr_value(&input, 'c');
 	if (channel_binding == NULL)
 		goto failed;
-	if (!(strcmp(channel_binding, "biws") == 0 && scram_state->cbind_flag == 'n') &&
+	if (scram_state->cbind_flag == 'p') {
+		/* Same sizing as build_client_final_message: 88-byte input, 120 chars. */
+		char expected[128];
+		int blen;
+
+		if (scram_state->client_cbind_input == NULL) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "SCRAM channel binding check failed");
+			goto failed;
+		}
+		blen = pg_b64_encode(scram_state->client_cbind_input,
+				     scram_state->client_cbind_input_len,
+				     expected, sizeof(expected));
+		if (blen < 0 || (size_t)blen >= sizeof(expected)) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "could not encode channel binding data");
+			goto failed;
+		}
+		expected[blen] = '\0';
+		if (strcmp(channel_binding, expected) != 0) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "SCRAM channel binding check failed");
+			goto failed;
+		}
+	} else if (!(strcmp(channel_binding, "biws") == 0 && scram_state->cbind_flag == 'n') &&
 	    !(strcmp(channel_binding, "eSws") == 0 && scram_state->cbind_flag == 'y')) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "unexpected SCRAM channel-binding attribute in client-final-message");
 		goto failed;

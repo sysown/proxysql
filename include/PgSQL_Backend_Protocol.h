@@ -89,6 +89,12 @@ bool pg_build_md5_from_secret(char out[36], const char* md5_secret, const unsign
 // out must have room for at least EVP_MAX_MD_SIZE (64) bytes.
 int pg_tls_server_end_point(SSL* ssl, unsigned char* out, size_t* out_len);
 
+// The same digest for any certificate. The client side of ProxySQL passes its own
+// certificate for the connection (SSL_get_certificate) to check SCRAM-SHA-256-PLUS.
+// Does not take ownership of cert. Returns the digest length, or -1 (NULL cert, or a
+// signature with no digest such as Ed25519).
+int pg_tls_cert_end_point(X509* cert, unsigned char* out, size_t* out_len);
+
 // Composes the channel-binding input buffer for SCRAM-SHA-256-PLUS with
 // tls-server-end-point. Writes "p=tls-server-end-point,," (24 bytes) || digest
 // into out. The caller sizes out_cap >= 24 + 64 = 88 to cover the largest
