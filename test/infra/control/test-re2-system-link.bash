@@ -78,4 +78,47 @@ with tempfile.TemporaryDirectory(prefix='re2-system-link-') as temp:
         assert 'libabsl' not in needed and 'libre2' not in needed, needed
         print('PASS: incoming ' + mode + ' mode retained; vendored archives static; realtime dependency dynamic')
     print('PASS: Darwin and FreeBSD flags unchanged')
+
+    # FreeBSD's Abseil pkg-config names system libraries by absolute path
+    # (absl_stacktrace: /usr/lib/libexecinfo.so). Inside the caller's
+    # -Bstatic block the linker rejects a shared object ("attempted static
+    # link of dynamic object"), so FreeBSD must wrap it in push/pop-state.
+    for name, source in {
+        'execinfo': 'int exec_feature(void) { return 40; }',
+        'absl_exec': 'extern int exec_feature(void); int absl_base(void) { return exec_feature(); }',
+    }.items():
+        (work / (name + '.c')).write_text(source + '\n')
+        run(cc + ['-fPIC', '-ffreestanding', '-fno-stack-protector', '-c', str(work / (name + '.c')), '-o', str(work / (name + '.o'))])
+    run(ar + ['rcs', str(work / 'libabsl_exec.a'), str(work / 'absl_exec.o')])
+    so_path = str(work / 'libexecinfo.so')
+    run(ld + ['-nostdlib', '-shared', '-soname', 'libexecinfo.so', '-o', so_path, str(work / 'execinfo.o')])
+    pc_so = work / 'pkgconfig-so'
+    pc_so.mkdir()
+    (pc_so / 'absl_base.pc').write_text('Name: absl_base\nDescription: Link fixture\nVersion: 1\nLibs: -L' + str(work) + ' -labsl_exec ' + so_path + ' -labsl_tail\n')
+    for package in packages:
+        name = 'absl_' + package
+        (pc_so / (name + '.pc')).write_text('Name: ' + name + '\nDescription: Link fixture\nVersion: 1\nRequires: absl_base\n')
+    def so_flags(platform):
+        value = run(['make', '--no-print-directory', '-s', '-f', str(makefile), 'PROXYSQL_PATH=' + str(root), 'ABSL_PKG_CONFIG_PATH=' + str(pc_so), 'RE2_STATIC_LIB=' + str(work / 'libre2.a'), 'UNAME_S=' + platform, 'print'])
+        return shlex.split(value)
+    freebsd_so = so_flags('FreeBSD')
+    index = freebsd_so.index(so_path)
+    assert freebsd_so.count(so_path) == 1, freebsd_so
+    assert freebsd_so[index - 1:index + 2] == ['-Wl,--push-state,-Bdynamic', so_path, '-Wl,--pop-state'], freebsd_so
+    for platform in ('Linux', 'Darwin'):
+        other = so_flags(platform)
+        assert so_path in other and not any('--push-state' in flag for flag in other), (platform, other)
+    def static_link(args, output):
+        return subprocess.run(ld + ['-nostdlib', '-shared', '--no-undefined', str(work / 'consumer.o'), '-rpath', str(work), '-Bstatic'] + linker_flags(args) + ['-lafter', '-Bdynamic', '-o', str(output)], text=True, capture_output=True)
+    unwrapped = static_link([flag for flag in freebsd_so if '-state' not in flag], work / 'unwrapped.so')
+    assert unwrapped.returncode != 0 and 'dynamic object' in unwrapped.stderr, unwrapped.stderr
+    output = work / 'freebsd-static.so'
+    wrapped = static_link(freebsd_so, output)
+    assert wrapped.returncode == 0, wrapped.stderr
+    result = run([sys.executable, '-c', 'import ctypes,sys; print(ctypes.CDLL(sys.argv[1]).answer())', str(output)])
+    assert int(result) == 42, result
+    needed = run(['readelf', '-d', str(output)])
+    assert 'Shared library: [libexecinfo.so]' in needed, needed
+    assert 'libabsl' not in needed and 'libafter' not in needed, needed
+    print('PASS: FreeBSD keeps absolute shared-library paths dynamic inside a static block')
 PY
