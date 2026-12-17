@@ -237,11 +237,11 @@ For each behaviour the change touches, ask which of these could break it:
 - Any test that includes a header-only helper from this folder (`pgsql_native_tier.h`,
   `pgsql_raw_client.h`, ...) goes on that header's dependency line in `Makefile` (add the
   line if the header has none), so it is rebuilt when the header changes.
-- Build one test with the same flags as `make build_tap_test_debug`. In a fresh tree build
-  libtap first: `cd test/tap && OPTZ="-O0 -ggdb -DDEBUG" PROXYSQL31=1 make tap` (use the
-  tree's tier flag).
+- Build one test with the same flags as `make build_tap_test_debug`, from the repo root. In a
+  fresh tree build libtap first (use the tree's tier flag).
   ```bash
-  cd test/tap/tests && make OPT='$(DEBUG_OPT)' <name>-t
+  OPTZ="-O0 -ggdb -DDEBUG" PROXYSQL31=1 make -C test/tap tap   # fresh tree only
+  make -C test/tap/tests OPT='$(DEBUG_OPT)' <name>-t
   ```
   In a v4.0 tree (from the repo root, `nm lib/libproxysql.a | grep -c
   invoke_register_schemas_phase` prints more than 0), put `PROXYSQL40=1` in front, or a
