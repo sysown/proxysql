@@ -230,33 +230,30 @@ bool pg_scram_verify_server_final(PgSQL_Scram_State* s, const char* server_final
     return verify_server_signature(s->st, &s->creds, ServerSignature);
 }
 
-int pg_tls_server_end_point(SSL* ssl, unsigned char* out, size_t* out_len) {
-    if (ssl == nullptr || out == nullptr || out_len == nullptr) return -1;
-    X509* cert = SSL_get_peer_certificate(ssl);
-    if (cert == nullptr) return -1;
+int pg_tls_cert_end_point(X509* cert, unsigned char* out, size_t* out_len) {
+    if (cert == nullptr || out == nullptr || out_len == nullptr) return -1;
     int mdnid = NID_undef, pknid = NID_undef, secbits = 0;
     uint32_t flags = 0;
-    if (X509_get_signature_info(cert, &mdnid, &pknid, &secbits, &flags) == 0) {
-        X509_free(cert);
-        return -1;
-    }
+    if (X509_get_signature_info(cert, &mdnid, &pknid, &secbits, &flags) == 0) return -1;
     // RFC 5929 §4.1: upgrade MD5 / SHA-1 to SHA-256.
     if (mdnid == NID_md5 || mdnid == NID_sha1) {
         mdnid = NID_sha256;
     }
     const EVP_MD* md = EVP_get_digestbynid(mdnid);
-    if (md == nullptr) {
-        X509_free(cert);
-        return -1;
-    }
+    if (md == nullptr) return -1;
     unsigned int len = 0;
-    if (X509_digest(cert, md, out, &len) == 0 || len == 0) {
-        X509_free(cert);
-        return -1;
-    }
+    if (X509_digest(cert, md, out, &len) == 0 || len == 0) return -1;
     *out_len = (size_t)len;
-    X509_free(cert);
     return (int)len;
+}
+
+int pg_tls_server_end_point(SSL* ssl, unsigned char* out, size_t* out_len) {
+    if (ssl == nullptr) return -1;
+    X509* cert = SSL_get_peer_certificate(ssl);
+    if (cert == nullptr) return -1;
+    int rc = pg_tls_cert_end_point(cert, out, out_len);
+    X509_free(cert);
+    return rc;
 }
 
 int pg_scram_build_cbind_input_tls_server_end_point(

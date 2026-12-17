@@ -20,6 +20,8 @@
  * SCRAM support
  */
 
+#include "postgres_fe.h"
+
 #include "scram-internal.h"
 #include "scram.h"
 #include "scram_hmac_cached.h"
@@ -117,12 +119,12 @@ static char *build_scram_verifier(const ScramState *scram_state)
 	char *encoded_server = malloc(encoded_server_len + 1);
 	if (!encoded_stored || !encoded_server) goto failed;
 
-	encoded_stored_len = pg_b64_encode((const char *)scram_state->StoredKey,
+	encoded_stored_len = pg_b64_encode(scram_state->StoredKey,
 		SCRAM_KEY_LEN, encoded_stored, encoded_stored_len);
 	if (encoded_stored_len < 0) goto failed;
 	encoded_stored[encoded_stored_len] = '\0';
 
-	encoded_server_len = pg_b64_encode((const char *)scram_state->ServerKey,
+	encoded_server_len = pg_b64_encode(scram_state->ServerKey,
 		SCRAM_KEY_LEN, encoded_server, encoded_server_len);
 	if (encoded_server_len < 0) goto failed;
 	encoded_server[encoded_server_len] = '\0';
@@ -370,9 +372,9 @@ static bool parse_scram_secret(const char *secret, int *iterations, char **salt,
 	char *storedkey_str;
 	char *serverkey_str;
 	int decoded_len;
-	char *decoded_salt_buf;
-	char *decoded_stored_buf = NULL;
-	char *decoded_server_buf = NULL;
+	uint8_t *decoded_salt_buf;
+	uint8_t *decoded_stored_buf = NULL;
+	uint8_t *decoded_server_buf = NULL;
 
 	/*
 	 * The secret is of form:
@@ -497,7 +499,7 @@ char *build_client_first_message(ScramState *scram_state)
 	scram_state->client_nonce = malloc(encoded_len + 1);
 	if (scram_state->client_nonce == NULL)
 		goto failed;
-	encoded_len = pg_b64_encode((char *) raw_nonce, SCRAM_RAW_NONCE_LEN, scram_state->client_nonce, encoded_len);
+	encoded_len = pg_b64_encode(raw_nonce, SCRAM_RAW_NONCE_LEN, scram_state->client_nonce, encoded_len);
 	if (encoded_len < 0)
 		goto failed;
 	scram_state->client_nonce[encoded_len] = '\0';
@@ -564,7 +566,7 @@ char *build_client_final_message(ScramState *scram_state,
 		 * is written below -- so b64[128] has 7 bytes of headroom. The full
 		 * prefix "c=<b64>,r=<server_nonce>" easily fits in 512. */
 		char b64[128];
-		int blen = pg_b64_encode(scram_state->client_cbind_input,
+		int blen = pg_b64_encode((const uint8_t *)scram_state->client_cbind_input,
 					 scram_state->client_cbind_input_len,
 					 b64, sizeof(b64));
 		if (blen < 0)
@@ -586,7 +588,7 @@ char *build_client_final_message(ScramState *scram_state,
 
 	len = my_strlcat(buf, ",p=", sizeof(buf));
 	enclen = pg_b64_enc_len(sizeof(client_proof));
-	enclen = pg_b64_encode((char *) client_proof,
+	enclen = pg_b64_encode(client_proof,
 			       SCRAM_KEY_LEN,
 			       buf + len, enclen);
 	if (enclen < 0)
@@ -633,7 +635,7 @@ bool read_server_first_message(ScramState* scram_state, char *input,
 		goto failed;
 	saltlen = pg_b64_decode(encoded_salt,
 				strlen(encoded_salt),
-				salt, saltlen);
+				(uint8_t *)salt, saltlen);
 	if (saltlen < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (invalid salt)");
 		goto failed;
@@ -667,7 +669,7 @@ failed:
 bool read_server_final_message(char *input, char *ServerSignature)
 {
 	char *encoded_server_signature;
-	char *decoded_server_signature = NULL;
+	uint8_t *decoded_server_signature = NULL;
 	int server_signature_len;
 
 	if (*input == 'e') {
@@ -846,38 +848,63 @@ failed:
 bool read_client_first_message(char *input,
 			       char *cbind_flag_p,
 			       char **client_first_message_bare_p,
-			       char **client_nonce_p)
+			       char **client_nonce_p,
+			       bool cbind_offered,
+			       bool cbind_selected)
 {
 	char *client_first_message_bare = NULL;
 	char *client_nonce = NULL;
 	char *client_nonce_copy = NULL;
+	char *cbind_type;
 
+	/*
+	 * gs2 flag rules, as in PostgreSQL's auth-scram.c. cbind_offered: the server
+	 * listed SCRAM-SHA-256-PLUS. cbind_selected: the client picked it.
+	 */
 	*cbind_flag_p = *input;
 	switch (*input) {
 	case 'n':
-		/* Client does not support channel binding */
-		input++;
-		break;
 	case 'y':
-		/* Client supports channel binding, but we're not doing it today */
+		if (cbind_selected) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (The client selected SCRAM-SHA-256-PLUS, but the SCRAM message does not include channel binding data.)");
+			goto failed;
+		}
+		/*
+		 * 'y' says the client supports channel binding but thinks the server
+		 * does not. If the server offered it, someone removed it on the way.
+		 */
+		if (*input == 'y' && cbind_offered) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "SCRAM channel binding negotiation error (The client supports SCRAM channel binding but thinks the server does not. However, this server does support channel binding.)");
+			goto failed;
+		}
+		input++;
+		if (*input != ',') {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (comma expected, but found character \"%s\")",
+				   sanitize_char(*input));
+			goto failed;
+		}
 		input++;
 		break;
 	case 'p':
-		/* Client requires channel binding.  We don't support it. */
-		snprintf(errorBuffer, MAX_ERROR_LENGTH, "client requires SCRAM channel binding, but it is not supported");
-		goto failed;
+		if (!cbind_selected) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (The client selected SCRAM-SHA-256 without channel binding, but the SCRAM message includes channel binding data.)");
+			goto failed;
+		}
+		/* read_attr_value also consumes the ',' that ends "p=<type>". */
+		cbind_type = read_attr_value(&input, 'p');
+		if (cbind_type == NULL)
+			goto failed;
+		if (strcmp(cbind_type, "tls-server-end-point") != 0) {
+			/* The type is client text and this message reaches the log: do not echo it. */
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "unsupported SCRAM channel-binding type");
+			goto failed;
+		}
+		break;
 	default:
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (unexpected channel-binding flag \"%s\")",
 			   sanitize_char(*input));
 		goto failed;
 	}
-
-	if (*input != ',') {
-		snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (comma expected, but found character \"%s\")",
-			   sanitize_char(*input));
-		goto failed;
-	}
-	input++;
 
 	if (*input == 'a') {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "client uses authorization identity, but it is not supported");
@@ -946,16 +973,38 @@ bool read_client_final_message(ScramState* scram_state, const uint8_t *raw_input
 	int prooflen;
 
 	/*
-	 * Read channel-binding.  We don't support channel binding, so
-	 * it's expected to always be "biws", which is "n,,",
-	 * base64-encoded, or "eSws", which is "y,,".  We also have to
-	 * check whether the flag is the same one that the client
-	 * originally sent.
+	 * Read channel-binding. With flag 'p' (SCRAM-SHA-256-PLUS) it must be
+	 * base64("p=tls-server-end-point,," || hash of our certificate), the
+	 * binding input the caller installed with scram_state_set_cbind_input().
+	 * A mismatch means the client saw a different certificate: a man in the
+	 * middle. Without binding it must be "biws" ("n,,") or "eSws" ("y,,"),
+	 * matching the flag the client sent in client-first.
 	 */
 	channel_binding = read_attr_value(&input, 'c');
 	if (channel_binding == NULL)
 		goto failed;
-	if (!(strcmp(channel_binding, "biws") == 0 && scram_state->cbind_flag == 'n') &&
+	if (scram_state->cbind_flag == 'p') {
+		/* Same sizing as build_client_final_message: 88-byte input, 120 chars. */
+		char expected[128];
+		int blen;
+
+		if (scram_state->client_cbind_input == NULL) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "SCRAM channel binding check failed");
+			goto failed;
+		}
+		blen = pg_b64_encode(scram_state->client_cbind_input,
+				     scram_state->client_cbind_input_len,
+				     expected, sizeof(expected));
+		if (blen < 0 || (size_t)blen >= sizeof(expected)) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "could not encode channel binding data");
+			goto failed;
+		}
+		expected[blen] = '\0';
+		if (strcmp(channel_binding, expected) != 0) {
+			snprintf(errorBuffer, MAX_ERROR_LENGTH, "SCRAM channel binding check failed");
+			goto failed;
+		}
+	} else if (!(strcmp(channel_binding, "biws") == 0 && scram_state->cbind_flag == 'n') &&
 	    !(strcmp(channel_binding, "eSws") == 0 && scram_state->cbind_flag == 'y')) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "unexpected SCRAM channel-binding attribute in client-final-message");
 		goto failed;
@@ -986,7 +1035,7 @@ bool read_client_final_message(ScramState* scram_state, const uint8_t *raw_input
 	}
 	prooflen = pg_b64_decode(encoded_proof,
 				 strlen(encoded_proof),
-				 proof, prooflen);
+				 (uint8_t *)proof, prooflen);
 	if (prooflen != SCRAM_KEY_LEN) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "malformed SCRAM message (malformed proof in client-final-message)");
 		goto failed;
@@ -1020,7 +1069,7 @@ static bool build_adhoc_scram_secret(const char *plain_password, ScramState *scr
 	const char *password = NULL;
 	char *prep_password = NULL;
 	pg_saslprep_rc rc;
-	char saltbuf[SCRAM_DEFAULT_SALT_LEN];
+	uint8_t saltbuf[SCRAM_DEFAULT_SALT_LEN];
 	int encoded_len;
 	uint8_t salted_password[SCRAM_KEY_LEN];
 	const char* errstr = NULL;
@@ -1037,7 +1086,7 @@ static bool build_adhoc_scram_secret(const char *plain_password, ScramState *scr
 	else
 		password = plain_password;
 
-	if (get_random_bytes((uint8_t*)saltbuf, sizeof(saltbuf)) < 0) {
+	if (get_random_bytes(saltbuf, sizeof(saltbuf)) < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "could not generate random nonce");
 		goto failed;
 	}
@@ -1143,7 +1192,7 @@ static bool build_mock_scram_secret(const char *username, ScramState *scram_stat
 	scram_state->salt = malloc(encoded_len + 1);
 	if (!scram_state->salt)
 		goto failed;
-	encoded_len = pg_b64_encode((char *) saltbuf, sizeof(saltbuf), scram_state->salt, encoded_len);
+	encoded_len = pg_b64_encode(saltbuf, sizeof(saltbuf), scram_state->salt, encoded_len);
 	if (encoded_len < 0)
 		goto failed;
 	scram_state->salt[encoded_len] = '\0';
@@ -1216,7 +1265,7 @@ char *build_server_first_message(ScramState *scram_state, const char *username, 
 	scram_state->server_nonce = malloc(encoded_len + 1);
 	if (scram_state->server_nonce == NULL)
 		goto failed;
-	encoded_len = pg_b64_encode((char *) raw_nonce, SCRAM_RAW_NONCE_LEN, scram_state->server_nonce, encoded_len);
+	encoded_len = pg_b64_encode(raw_nonce, SCRAM_RAW_NONCE_LEN, scram_state->server_nonce, encoded_len);
 	if (encoded_len < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "could not encode random nonce");
 		goto failed;
@@ -1278,7 +1327,7 @@ static char *compute_server_signature(ScramState *state)
 	server_signature_base64 = malloc(siglen + 1);
 	if (!server_signature_base64)
 		goto failed;
-	siglen = pg_b64_encode((const char *) ServerSignature,
+	siglen = pg_b64_encode(ServerSignature,
 			       SCRAM_KEY_LEN, server_signature_base64, siglen);
 	if (siglen < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "could not encode server signature");
@@ -1424,7 +1473,7 @@ bool scram_verify_plain_password(const char *username, const char *password,
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "memory allocation failed for salt");
 		goto failed;
 	}
-	saltlen = pg_b64_decode(encoded_salt, strlen(encoded_salt), salt, saltlen);
+	saltlen = pg_b64_decode(encoded_salt, strlen(encoded_salt), (uint8_t *)salt, saltlen);
 	if (saltlen < 0) {
 		snprintf(errorBuffer, MAX_ERROR_LENGTH, "invalid SCRAM secret for user \"%s\"", username);
 		goto failed;

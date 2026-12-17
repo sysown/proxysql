@@ -84,12 +84,14 @@ elif method == 'POST':
     name = parse_qs(parsed.query)['name'][0]
     if any(a['name'] == name for a in state['assets']):
         fail('HTTP 422 ReleaseAsset already_exists: ' + name)
-    if state.get('failure') == 'upload':
+    upload_number = sum(call['method'] == 'POST' for call in state['calls'])
+    if state.get('failure') == 'upload' or (
+            state.get('failure') == 'upload-second' and upload_number == 2):
         fail('simulated upload failure')
     if '--input' not in args:
         fail('upload did not select the local artifact')
     content = Path(args[args.index('--input') + 1]).read_text()
-    state['assets'].append({'id': 900001, 'name': name, 'size': len(content),
+    state['assets'].append({'id': 900000 + upload_number, 'name': name, 'size': len(content),
                             'state': 'uploaded', 'uploaded_content': content})
     save()
 else:
@@ -124,19 +126,30 @@ class UploadPaginationTests(unittest.TestCase):
             raise AssertionError('no producer workflows found')
         cls.package = directory / 'CI-package-amd64-debian12.yml'
         cls.tarball = directory / 'CI-package-amd64-tarball.yml'
+        cls.split_package_names = {
+            'CI-package-amd64-ubuntu24-v31.yml': 'proxysql_3.1.14-ubuntu24_amd64.deb',
+            'CI-package-amd64-ubuntu24-genai.yml': 'proxysql_4.0.14-ubuntu24_amd64.deb',
+        }
+        missing = cls.split_package_names.keys() - {workflow.name for workflow in cls.workflows}
+        if missing:
+            raise AssertionError(f'missing split package workflows: {", ".join(sorted(missing))}')
 
-    def run_upload(self, workflow, name, position=38, count=51, failure=None, extra_names=()):
+    def run_upload(self, workflow, name, position=38, count=51, failure=None, extra_names=(),
+                   sidecars=()):
         # Literal target position/ID expectations are independent of the upload code.
         assets = [{'id': i + 1, 'name': 'unrelated-%03d.deb' % i,
                    'size': 17, 'state': 'uploaded'} for i in range(count)]
         if position is not None:
-            assets[position] = {'id': 77739, 'name': name, 'size': 3, 'state': 'uploaded'}
+            for offset, artifact in enumerate((name, *sidecars)):
+                assets[position - offset] = {'id': 77739 + offset, 'name': artifact,
+                                             'size': 3, 'state': 'uploaded'}
         original = [a.copy() for a in assets]
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             binary_dir = directory / 'binaries'
             binary_dir.mkdir()
-            (binary_dir / name).write_text('replacement artifact')
+            for artifact in (name, *sidecars):
+                (binary_dir / artifact).write_text('replacement artifact')
             for extra in extra_names:
                 (binary_dir / extra).write_text('later artifact')
             fake_bin = directory / 'fake-bin'
@@ -150,6 +163,8 @@ class UploadPaginationTests(unittest.TestCase):
             environment.update({'PATH': str(fake_bin) + os.pathsep + os.defpath,
                                 'RELEASE_ID': '77', 'FAKE_GH_STATE': str(state_file),
                                 'FAKE_GH_JQ': self.jq})
+            if sidecars:
+                environment['BIN_PKG'] = f'binaries/{name}'
             body = upload_body(workflow)
             syntax = subprocess.run(['bash', '-n'], input=body, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, universal_newlines=True)
@@ -181,13 +196,52 @@ class UploadPaginationTests(unittest.TestCase):
         groups = {}
         for workflow in self.workflows:
             tarball = '-tarball.yml' in workflow.name
-            groups.setdefault((upload_body(workflow), tarball), []).append(workflow)
-        for (_, tarball), workflows in groups.items():
+            split = workflow.name in self.split_package_names
+            groups.setdefault((upload_body(workflow), tarball, split), []).append(workflow)
+        for (_, tarball, split), workflows in groups.items():
             with self.subTest(workflow=workflows[0].name, sharing=len(workflows),
                               producers=' '.join(w.name for w in workflows)):
                 name = ('proxysql-3.0.12-linux-amd64.tar.gz' if tarball
                         else 'proxysql_3.0.12-debian12_amd64.deb')
-                self.assert_replaced(*self.run_upload(workflows[0], name, position=238, count=251), name)
+                if split:
+                    name = self.split_package_names[workflows[0].name]
+                    self.assert_split_package_replaced(workflows[0], name)
+                else:
+                    self.assert_replaced(*self.run_upload(workflows[0], name, position=238, count=251), name)
+
+    def assert_split_package_replaced(self, workflow, name):
+        stem = name.removesuffix('.deb')
+        sidecars = (f'{stem}-symbols.tar.xz', f'{stem}.id-hash')
+        result, state, original = self.run_upload(workflow, name, position=238, count=251,
+                                                   sidecars=sidecars)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        replacements = state['assets'][-3:]
+        self.assertEqual([a['name'] for a in replacements], [*sidecars, name])
+        self.assertTrue(all(a['uploaded_content'] == 'replacement artifact' for a in replacements))
+        self.assertEqual(state['assets'][:-3],
+                         [a for a in original if a['name'] not in (name, *sidecars)])
+        self.assertEqual([call['method'] for call in state['calls']],
+                         ['GET'] * 3 + ['DELETE'] * 3 + ['POST'] * 3)
+        self.assertEqual([call['endpoint'].rsplit('/', 1)[1] for call in state['calls'][3:6]],
+                         ['77739', '77740', '77741'])
+
+    def test_split_package_sidecar_failure_leaves_no_runtime_package(self):
+        for workflow in self.workflows:
+            if workflow.name not in self.split_package_names:
+                continue
+            with self.subTest(workflow=workflow.name):
+                name = self.split_package_names[workflow.name]
+                stem = name.removesuffix('.deb')
+                sidecars = (f'{stem}-symbols.tar.xz', f'{stem}.id-hash')
+                result, state, original = self.run_upload(workflow, name, sidecars=sidecars,
+                                                           failure='upload-second')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('simulated upload failure', result.stderr)
+                self.assertEqual(state['assets'][:-1],
+                                 [a for a in original if a['name'] not in (name, *sidecars)])
+                self.assertEqual(state['assets'][-1]['name'], sidecars[0])
+                self.assertEqual([call['method'] for call in state['calls']],
+                                 ['GET'] * 3 + ['DELETE'] * 3 + ['POST'] * 2)
 
     def test_first_page_replacement_preserves_unrelated_assets(self):
         name = 'proxysql_3.0.12-debian12_amd64.deb'

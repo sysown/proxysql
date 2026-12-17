@@ -511,7 +511,7 @@ public:
 	struct pollfd* get_pollfd(unsigned int i);
 
 	/**
-	 * Process readiness in the poll scan on Stable. With PROXYSQL31, record it
+	 * Process readiness in the poll scan on the v3.0 tier. With PROXYSQL31, record it
 	 * for deferred consumption in the session handler. Returns false when the
 	 * scan must revisit a poll slot removed by migration or connection cleanup.
 	 */
@@ -1058,6 +1058,10 @@ public:
 		bool default_reconnect;
 		bool have_compress;
 		bool have_ssl;
+#ifdef PROXYSQL31
+		//! Ask TLS clients for a certificate and refuse one that fails verification.
+		bool ssl_verify_client;
+#endif
 		bool multiplexing;
 		//		bool stmt_multiplexing;
 		bool preserve_client_on_broken_backend_in_tx;

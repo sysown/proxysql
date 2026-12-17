@@ -120,10 +120,18 @@ extern "C" {
 	 * Functions for communicating as a server to the client
 	 */
 
+	/*
+	 * cbind_offered: the server listed SCRAM-SHA-256-PLUS.
+	 * cbind_selected: the client picked it; the caller must have installed the
+	 * expected binding input with scram_state_set_cbind_input() first.
+	 * Both false keeps the old behaviour: 'n' and 'y' accepted, 'p' refused.
+	 */
 	bool read_client_first_message(char *input,
 					   char *cbind_flag_p,
 					   char **client_first_message_bare_p,
-					   char **client_nonce_p);
+					   char **client_nonce_p,
+					   bool cbind_offered,
+					   bool cbind_selected);
 
 	bool read_client_final_message(ScramState* scram_state, const uint8_t *raw_input, char *input,
 					   const char **client_final_nonce_p,

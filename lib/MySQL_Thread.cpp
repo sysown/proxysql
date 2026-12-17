@@ -1848,11 +1848,11 @@ MySQLThreadsCommitResult MySQL_Threads_Handler::commit() {
 
 #ifndef PROXYSQL31
 	/**
-	 * @brief Tier gate: pass-through authentication is Innovative-tier only.
+	 * @brief Tier gate: pass-through authentication is v3.1-tier and later only.
 	 *
-	 * Pass-through authentication is a feature of the ProxySQL Innovative
-	 * tier (3.1.x) and AI/MCP tier (4.0.x); both define PROXYSQL31 (4.0
-	 * implies 3.1). On the Stable tier (3.0.x, PROXYSQL31 undefined) the
+	 * Pass-through authentication is a feature of the ProxySQL v3.1
+	 * tier (3.1.x) and v4.0 tier (4.0.x); both define PROXYSQL31 (4.0
+	 * implies 3.1). On the v3.0 tier (3.0.x, PROXYSQL31 undefined) the
 	 * code still ships, but the feature must not be arm-able.
 	 *
 	 * We enforce that here, at commit() time, because commit() runs once
@@ -1860,7 +1860,7 @@ MySQLThreadsCommitResult MySQL_Threads_Handler::commit() {
 	 * `variables` struct *before* the worker threads refresh their
 	 * per-thread `mysql_thread___passthrough_auth_enabled` copies from it.
 	 * Coercing the master flag to false here therefore guarantees the
-	 * runtime gate is never armed on a Stable build, no matter how the
+	 * runtime gate is never armed on a v3.0-tier build, no matter how the
 	 * value arrived (SET + LOAD, config file, a saved config carried over
 	 * from a 3.1.x/4.0.x install, or a ProxySQL Cluster sync push).
 	 *
@@ -1868,7 +1868,7 @@ MySQLThreadsCommitResult MySQL_Threads_Handler::commit() {
 	 * it is simply forced back to 'false' with a single log line, rather
 	 * than erroring the load. The coercion runs before the unknown_users
 	 * misconfig warning below, so that warning does not spuriously fire on
-	 * a Stable build where the feature is inert anyway.
+	 * a v3.0-tier build where the feature is inert anyway.
 	 */
 	if (variables.passthrough_auth_enabled) {
 		proxy_error(
@@ -3163,7 +3163,7 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_processor_first_comment_parsing"] = make_tuple(&variables.query_processor_first_comment_parsing, 0, 3, false);
 		// Engine 1 is PCRE (the semantics every released 3.x tag shipped),
 		// engine 2 is RE2; engine 3, PCRE2, is opt-in and unavailable on the
-		// Stable tier because the regex behaviour differences would change
+		// v3.0 tier because the regex behaviour differences would change
 		// matches silently (issue #6411).
 #ifdef PROXYSQL31
 		VariablesPointers_int["query_processor_regex"]           = make_tuple(&variables.query_processor_regex,            1,           3, false);

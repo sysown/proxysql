@@ -119,6 +119,89 @@ extern "C" void __gcov_reset();
 
 #define READ_ONLY_1 "\x01\x00\x00\x01\x01\x28\x00\x00\x02\x03\x64\x65\x66\x00\x00\x00\x12\x40\x40\x67\x6c\x6f\x62\x61\x6c\x2e\x72\x65\x61\x64\x5f\x6f\x6e\x6c\x79\x00\x0c\x3f\x00\x01\x00\x00\x00\x08\x80\x00\x00\x00\x00\x05\x00\x00\x03\xfe\x00\x00\x02\x00\x02\x00\x00\x04\x01\x31\x05\x00\x00\x05\xfe\x00\x00\x02\x00"
 
+// READ_ONLY_0 and READ_ONLY_1 name their column '@@global.read_only'. A query
+// that gives an alias, as the Monitor's 'SELECT @@global.read_only read_only'
+// does, must get a column with that name: the Monitor reads the column named
+// 'read_only' and treats a missing one as read_only=1.
+
+// Parses 'rest', the text after 'SELECT @@global.read_only', as '[AS] alias'.
+// The alias is an unquoted identifier (letters, digits, '_', '$') or a quoted
+// one ('`', '\'' or '"'), whose content is taken as is; a quoted alias that
+// contains its own quote character (an escape) is not decoded and is refused.
+// An alias longer than 64 bytes, MySQL's identifier length, is refused too: it
+// keeps the column definition length within one byte of the template.
+// Returns false when there is no alias, or when 'rest' is anything else; the
+// caller then sends the pre-built answer unchanged.
+static bool read_only_query_alias(const char* rest, std::string& alias) {
+	std::string s(rest);
+	while (!s.empty() && (isspace((unsigned char)s.back()) || s.back() == ';')) {
+		s.pop_back();
+	}
+	if (s.empty() || !isspace((unsigned char)s[0])) {
+		return false;
+	}
+	size_t i = 0;
+	while (i < s.size() && isspace((unsigned char)s[i])) i++;
+	if (s.size() - i >= 2 && strncasecmp(s.c_str() + i, "AS", 2) == 0
+		&& (s.size() - i == 2 || isspace((unsigned char)s[i + 2]))) {
+		i += 2;
+		while (i < s.size() && isspace((unsigned char)s[i])) i++;
+	}
+	std::string a = s.substr(i);
+	if (a.empty()) {
+		return false;
+	}
+	const char q = a[0];
+	if (q == '`' || q == '\'' || q == '"') {
+		if (a.size() < 3 || a.back() != q) {
+			return false;
+		}
+		a = a.substr(1, a.size() - 2);
+		if (a.find(q) != std::string::npos) {
+			return false;
+		}
+		for (const char c : a) {
+			if (iscntrl((unsigned char)c)) {
+				return false;
+			}
+		}
+	} else {
+		for (const char c : a) {
+			if (!isalnum((unsigned char)c) && c != '_' && c != '$') {
+				return false;
+			}
+		}
+	}
+	if (a.size() > 64) {
+		return false;
+	}
+	alias = a;
+	return true;
+}
+
+// Copies READ_ONLY_0 or READ_ONLY_1 ('tmpl') into 'pkt' with the column named
+// 'alias' (at most 64 bytes). Template layout, 73 bytes: column count packet
+// (5), column definition header (4), catalog 'def' and empty schema, table and
+// org_table (7), name length (1) and name (18), the rest of the column
+// definition (14), then the EOF, row and EOF packets (24).
+static void read_only_pkt_with_alias(const char* tmpl, const std::string& alias, PtrSize_t& pkt) {
+	const size_t tmpl_size = 73;
+	const size_t name_off = 16;
+	const size_t old_name_len = 18;
+	const size_t tail_off = name_off + 1 + old_name_len;
+	const size_t coldef_len = 0x28 - old_name_len + alias.size();
+	pkt.size = tmpl_size - old_name_len + alias.size();
+	pkt.ptr = l_alloc(pkt.size);
+	unsigned char* p = (unsigned char*)pkt.ptr;
+	memcpy(p, tmpl, name_off);
+	p[5] = coldef_len & 0xff;
+	p[6] = 0;
+	p[7] = 0;
+	p[name_off] = alias.size();
+	memcpy(p + name_off + 1, alias.data(), alias.size());
+	memcpy(p + name_off + 1 + alias.size(), tmpl + tail_off, tmpl_size - tail_off);
+}
+
 extern struct MHD_Daemon *Admin_HTTP_Server;
 
 extern ProxySQL_Statistics *GloProxyStats;
@@ -933,10 +1016,12 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 
 	if (query_no_space_length==sizeof("PROXYSQL RESTART") - 1 && !strncasecmp("PROXYSQL RESTART",query_no_space, query_no_space_length)) {
 		proxy_info("Received PROXYSQL RESTART command\n");
+#ifndef PROXYSQL40
 		// This function was introduced into 'prometheus::Registry' for being
 		// able to do a complete reset of all the 'prometheus counters'. It
 		// shall only be used during ProxySQL shutdown phases.
 		GloVars.prometheus_registry->ResetCounters();
+#endif /* !PROXYSQL40 */
 		__sync_bool_compare_and_swap(&glovars.shutdown,0,1);
 		glovars.reload=1;
 		return false;
@@ -977,9 +1062,11 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 		// ----- Common shutdown actions -----
 		glovars.reload = 2;
 
-		// Reset Prometheus counters
+#ifndef PROXYSQL40
+		// v4 resets after plugin and worker shutdown in phase 4.
 		if (GloVars.prometheus_registry)
 			GloVars.prometheus_registry->ResetCounters();
+#endif /* !PROXYSQL40 */
 
 		// Teardown drains this Admin client before deleting SPA. Acknowledge
 		// the request and return so the session can flush its reply and exit;
@@ -2721,20 +2808,9 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 		) {
 			proxy_info("Received %s command\n", query_no_space);
 			ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
-			//SPA->mysql_servers_wrlock();
-			// before save_proxysql_servers_runtime_to_database() we release
-			// sql_query_global_mutex to prevent a possible deadlock due to
-			// a race condition
-			// save_proxysql_servers_runtime_to_database() calls ProxySQL_Cluster::dump_table_proxysql_servers()
-			// that then holds a mutex
-			// The release window restores exactly the levels it released, because
-			// the mutex will be released by the calling function; see
-			// include/proxysql_admin_global_sql_lock.h.
-			{
-				proxysql_admin_global_sql_release_scope released(SPA->sql_query_global_mutex);
-				SPA->save_proxysql_servers_runtime_to_database(false);
-			}
-			//SPA->mysql_servers_wrunlock();
+			// save_proxysql_servers_runtime_to_database() releases
+			// sql_query_global_mutex only around its Cluster snapshot
+			SPA->save_proxysql_servers_runtime_to_database(false);
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "Saved ProxySQL servers from RUNTIME\n");
 			SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 			return false;
@@ -4065,7 +4141,10 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 #endif /* PROXYSQL40 */
 		//sprintf(query,q,( ro ? "ON" : "OFF"));
 		PtrSize_t pkt_2;
-		if (ro) {
+		std::string alias;
+		if (read_only_query_alias(query_no_space + sizeof("SELECT @@global.read_only") - 1, alias)) {
+			read_only_pkt_with_alias(ro ? READ_ONLY_1 : READ_ONLY_0, alias, pkt_2);
+		} else if (ro) {
 			pkt_2.size=73;
 			pkt_2.ptr=l_alloc(pkt_2.size);
 			memcpy(pkt_2.ptr,READ_ONLY_1,pkt_2.size);

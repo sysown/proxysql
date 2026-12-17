@@ -60,9 +60,28 @@ static bool pipeline_sees(PGconn* c, const char* expected) {
 	return false;
 }
 
-static long long seq_value(PGconn* c) {
-	const IcResult r = ic_query(c, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM ic_seq");
-	return r.ok ? atoll(r.value.c_str()) : -1;
+// init_connect that records each run in ic_runs: the backend, when that backend started, and
+// whether this session had already run it. It marks the session with ic.counted, which only a
+// reset (DISCARD ALL) clears.
+static const char* const kCountRuns =
+	"DO $$BEGIN INSERT INTO ic_runs SELECT pg_backend_pid(), backend_start, "
+	"coalesce(current_setting('ic.counted', true), '') = '1' FROM pg_stat_activity "
+	"WHERE pid = pg_backend_pid(); PERFORM set_config('ic.counted', '1', false); END$$";
+
+struct IcRuns {
+	long long fresh = -1;       // runs on a backend started at or after t0
+	long long repeated = -1;    // runs on a session that had already run it
+	long long reapplied = -1;   // runs on an older backend whose session a reset cleared
+};
+
+static IcRuns count_runs(PGconn* c, const std::string& t0) {
+	IcRuns n;
+	const std::string since = "'" + t0 + "'::timestamptz";
+	const IcResult r = ic_query(c, "SELECT count(*) FILTER (WHERE started >= " + since + ") || ',' || "
+		"count(*) FILTER (WHERE repeated) || ',' || "
+		"count(*) FILTER (WHERE started < " + since + " AND NOT repeated) FROM ic_runs");
+	if (r.ok) sscanf(r.value.c_str(), "%lld,%lld,%lld", &n.fresh, &n.repeated, &n.reapplied);
+	return n;
 }
 
 // A fresh client per case: a timed-out query leaves its connection busy.
@@ -186,23 +205,30 @@ static void run_mode(PGconn* admin, bool native) {
 	ok(pipeline_sees(c10.get(), "pipe"),
 	   "[native=%d] pipelined batch on a new connection sees init_connect", native);
 
-	// Sent once per backend connection: nextval() is not rolled back, so the sequence counts
-	// init_connect runs, and ConnOK counts backend connections opened meanwhile. Each pair is
-	// read sequence first, so a connection opened by the read itself lands in both.
+	// Sent once per backend connection: every backend opened after t0 runs init_connect once
+	// (ConnOK counts them), and no session runs it twice. A pooled connection that a reset
+	// returned to the pool runs it again, because DISCARD ALL undid it: that is expected, and
+	// it is not counted as a new connection. Each pair is read runs first, so a connection
+	// opened by the read itself lands in both.
 	// The DDL client may stay attached to its backend, so the counted queries use another.
 	PGConnPtr c11 = ic_connect_client(cl);
-	ic_query(c11.get(), "CREATE SEQUENCE IF NOT EXISTS ic_seq");
-	ic_set_global(admin, "DO $$BEGIN PERFORM nextval('ic_seq'); END$$");
-	const long long seq0 = seq_value(c11.get()), conn0 = pg_pool_sum(admin, -1, "ConnOK");
+	ic_query(c11.get(), "DROP TABLE IF EXISTS ic_runs; "
+		"CREATE TABLE ic_runs (pid int, started timestamptz, repeated bool)");
+	ic_set_global(admin, kCountRuns);
+	const std::string t0 = ic_query(c11.get(), "SELECT clock_timestamp()::text").value;
+	const long long conn0 = pg_pool_sum(admin, -1, "ConnOK");
 	PGConnPtr work = ic_connect_client(cl);
 	ic_query(work.get(), IC_MARKER);
 	for (int i = 0; i < 4; i++) ic_query(work.get(), "SELECT 1");
-	const long long seq1 = seq_value(c11.get()), conn1 = pg_pool_sum(admin, -1, "ConnOK");
-	ok(seq1 - seq0 == conn1 - conn0 && conn1 - conn0 >= 1 && conn1 - conn0 < 5,
-	   "[native=%d] sent once per backend connection (runs %lld-%lld, connections %lld-%lld)",
-	   native, seq1, seq0, conn1, conn0);
+	const IcRuns runs = count_runs(c11.get(), t0);
+	const long long conn1 = pg_pool_sum(admin, -1, "ConnOK");
+	ok(!t0.empty() && runs.fresh == conn1 - conn0 && runs.repeated == 0 &&
+	   conn1 - conn0 >= 1 && conn1 - conn0 < 5,
+	   "[native=%d] sent once per backend connection (new %lld, connections %lld-%lld, "
+	   "repeated %lld, re-applied after a reset %lld)",
+	   native, runs.fresh, conn1, conn0, runs.repeated, runs.reapplied);
 	ic_set_global(admin, "");
-	ic_query(c11.get(), "DROP SEQUENCE IF EXISTS ic_seq");
+	ic_query(c11.get(), "DROP TABLE IF EXISTS ic_runs");
 
 	// A connection held by a transaction keeps the init_connect it was opened with.
 	ic_set_global(admin, "SET ic.marker TO 'global'");

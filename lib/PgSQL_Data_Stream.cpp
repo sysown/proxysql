@@ -287,6 +287,12 @@ enum pgsql_sslstatus PgSQL_Data_Stream::do_ssl_handshake() {
 	}
 #ifdef PROXYSQL31
 	else if (status == PGSQL_SSLSTATUS_FAIL && myds_type == MYDS_FRONTEND) {
+		// A certificate refused by pgsql_client_verify_cb: only the client gets the alert, so log it.
+		// The verify result is kept on the SSL, get_sslstatus() clearing the error queue does not lose it.
+		const long rc = SSL_get_verify_result(ssl);
+		if (rc != X509_V_OK) {
+			proxy_error("Disconnecting %s:%d: X509 client SSL certificate verify error: (%ld:%s)\n", addr.addr, addr.port, rc, X509_verify_cert_error_string(rc));
+		}
 		flush_tls_output_on_failure();
 	}
 #endif
@@ -672,7 +678,7 @@ int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
 					}
 					return 0; // the startup packet (or a direct TLS ClientHello) is read on the next POLLIN
 				}
-				// v3.1+ only: on the Stable tier these bytes still read as a packet and close the connection, as before.
+				// v3.1+ only: on the v3.0 tier these bytes still read as a packet and close the connection, as before.
 				// Direct TLS (PostgreSQL 17+ sslnegotiation=direct): the client opens with a TLS handshake record
 				// (0x16) instead of a startup packet. Spotted in this read, so no extra syscall: as PostgreSQL's
 				// raw_buf, the bytes already read are replayed into OpenSSL. EOF and EAGAIN are left to the code below.
@@ -969,7 +975,12 @@ int PgSQL_Data_Stream::write_to_net() {
 	//VALGRIND_DISABLE_ERROR_REPORTING;
 	// splitting the ternary operation in IF condition for better readability 
 	if (encrypted) {
+#ifdef PROXYSQL31
+		// A borrowed span can be a whole oversized packet: encrypt it in chunks (see ssl_write_chunk).
+		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), s > ssl_write_chunk ? ssl_write_chunk : s);
+#else
 		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), s);
+#endif // PROXYSQL31
 		//proxy_info("Used SSL_write to write %d bytes\n", bytes_io);
 		proxy_debug(PROXY_DEBUG_NET, 7, "Session=%p, Datastream=%p: SSL_write() wrote %d bytes . queueOUT before: %u\n", sess, this, bytes_io, queue_data(queueOUT));
 		if (ssl_write_len || BIO_number_written(wbio_ssl) > BIO_number_read(wbio_ssl)) {
@@ -1892,6 +1903,12 @@ int PgSQL_Data_Stream::buffer2array() {
 }
 
 #ifdef PROXYSQL31
+// As PostgreSQL: a client certificate that fails verification ends the handshake.
+// The shared context's callback accepts any certificate, so each PgSQL client SSL gets this one.
+static int pgsql_client_verify_cb(int ok, X509_STORE_CTX*) {
+	return ok;
+}
+
 bool PgSQL_Data_Stream::start_client_tls() {
 	rbio_ssl = BIO_new(BIO_s_mem());
 	wbio_ssl = BIO_new(BIO_s_mem());
@@ -1911,6 +1928,10 @@ bool PgSQL_Data_Stream::start_client_tls() {
 	}
 	// Keep records within libpq's guaranteed read window. See PGSQL_TLS_MAX_SEND_FRAGMENT.
 	SSL_set_max_send_fragment(ssl, PGSQL_TLS_MAX_SEND_FRAGMENT);
+	// pgsql-ssl_verify_client=false: no certificate is asked for, as PostgreSQL without ssl_ca_file.
+	// A NULL callback would keep the shared context's one: SSL_set_verify() replaces it only when given.
+	SSL_set_verify(ssl, pgsql_thread___ssl_verify_client ? (SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE) : SSL_VERIFY_NONE,
+		pgsql_client_verify_cb);
 	DSS = STATE_SSL_INIT;
 #ifdef PROXYSQL31
 	tls13_handshake_complete = false;

@@ -1260,6 +1260,37 @@ static void case_G_local_error_keeps_session_state(const char* mode, PGconn* adm
 
 static const int CASE_H_CHECKS = 5;
 
+// --------------------------------------------------------------------------
+// Case I: a tracked SET made inside the killed transaction dies with it. The poisoned ROLLBACK
+// puts back the value of BEGIN and reports it (ParameterStatus), as PostgreSQL's ROLLBACK does,
+// and the next backend gets that value. Run once per backend protocol.
+// --------------------------------------------------------------------------
+
+static const int CASE_I_CHECKS = 1;
+
+static void case_I_set_undone_by_poisoned_rollback(const char* mode) {
+	PGconn* cli = open_proxy();
+	const bool ready = cli && pg_exec_ok(cli, "SET TimeZone TO 'Europe/Paris'") && pg_exec_ok(cli, "BEGIN") &&
+		pg_exec_ok(cli, "SET TimeZone TO 'America/New_York'");
+	bool kill = false;
+	std::string answer = "(not run)", reported = "(none)", shown = "(not run)";
+	if (ready) {
+		KillResult kr = run_poisoning_query(cli, nullptr);
+		kill = kr.kill_delivered;
+		answer = answer_sqlstate(kr.pgresult);
+		if (PQstatus(cli) == CONNECTION_OK && pg_exec_ok(cli, "ROLLBACK")) {
+			const char* s = PQparameterStatus(cli, "TimeZone");
+			reported = s ? s : "(none)";
+			shown = scalar(cli, "SHOW TimeZone");
+		}
+	}
+	ok(kill && answer == "25P02" && reported == "Europe/Paris" && shown == "Europe/Paris",
+	   "case I [%s] SET inside the killed transaction: the poisoned ROLLBACK puts back and reports the value of BEGIN "
+	   "(kill=%d, sqlstate=%s, S(TimeZone)=%s, SHOW TimeZone=%s)",
+	   mode, kill, answer.c_str(), reported.c_str(), shown.c_str());
+	if (cli) PQfinish(cli);
+}
+
 static void case_H_digest_unusable(const char* mode) {
 	// The digest settings are changed for this case only: the cases after it need them as they were.
 	std::string digests0, stats0, cap0;
@@ -1347,7 +1378,7 @@ static std::string backend_leg_tls() {
 // the proxy talks TLS to the backend or not. Each variant also checks, from PostgreSQL's side, that the
 // backend leg is what it was set to.
 static const int VARIANT_CHECKS = 1 + CASE_F_CHECKS + CASE_G_CHECKS;
-static const int PER_MODE_CHECKS = CASE_E_CHECKS + CASE_H_CHECKS + 4 * VARIANT_CHECKS;
+static const int PER_MODE_CHECKS = CASE_E_CHECKS + CASE_H_CHECKS + CASE_I_CHECKS + 4 * VARIANT_CHECKS;
 
 // Sets use_ssl of the backend rows as asked, then drains the pool: a pooled connection keeps the TLS
 // setting it was opened with.
@@ -1390,6 +1421,7 @@ static void cases_E_F_G_all_modes() {
 		}
 		case_E_unanswered_commit(mode);
 		case_H_digest_unusable(mode);
+		case_I_set_undone_by_poisoned_rollback(mode);
 		for (const bool client_tls : { false, true }) {
 			for (const bool backend_tls : { true, false }) {
 				const std::string variant = std::string(mode) + (client_tls ? ", client TLS" : ", client plain") +
@@ -1432,7 +1464,8 @@ int main(int /*argc*/, char** /*argv*/) {
 	// case F and G run in 4 TLS variants per backend protocol (libpq, native), each with
 	//   1 check of the backend leg + CASE_F_CHECKS + CASE_G_CHECKS: VARIANT_CHECKS
 	// case H: CASE_H_CHECKS per backend protocol
-	// PER_MODE_CHECKS = CASE_E_CHECKS + CASE_H_CHECKS + 4 * VARIANT_CHECKS
+	// case I: CASE_I_CHECKS per backend protocol
+	// PER_MODE_CHECKS = CASE_E_CHECKS + CASE_H_CHECKS + CASE_I_CHECKS + 4 * VARIANT_CHECKS
 	// Total = 17 + 2 * PER_MODE_CHECKS
 	plan(17 + 2 * PER_MODE_CHECKS);
 

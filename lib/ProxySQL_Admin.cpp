@@ -2017,16 +2017,9 @@ bool ProxySQL_Admin::GenericRefreshStatistics(const char *query_no_space, unsign
 				pgsql_thread___hostgroup_manager_verbose = old_hostgroup_manager_verbose;
 			}
 			if (runtime_proxysql_servers) {
-				//mysql_servers_wrlock();
-				// before save_proxysql_servers_runtime_to_database() we release
-				// sql_query_global_mutex to prevent a possible deadlock due to
-				// a race condition
-				// save_proxysql_servers_runtime_to_database() calls ProxySQL_Cluster::dump_table_proxysql_servers()
-				{
-					proxysql_admin_global_sql_release_scope released(SPA->sql_query_global_mutex);
-					save_proxysql_servers_runtime_to_database(true);
-				}
-				//mysql_servers_wrunlock();
+				// save_proxysql_servers_runtime_to_database() releases
+				// sql_query_global_mutex only around its Cluster snapshot
+				save_proxysql_servers_runtime_to_database(true);
 			}
 			if (runtime_mysql_users) {
 				save_mysql_users_runtime_to_database(true);
@@ -4747,7 +4740,7 @@ void ProxySQL_Admin::add_credentials(char *credentials, int hostgroup_id) {
 		if constexpr (pt == SERVER_TYPE_MYSQL) { 
 			if (GloMyAuth) { // this check if required if GloMyAuth doesn't exist yet
 				// ADMIN_CRED_SCOPE keeps these out of the mysql_users namespace from
-				// the Innovative tier onward; on the stable tier it is
+				// the v3.1 tier onward; on the v3.0 tier it is
 				// USERNAME_FRONTEND and behaviour is unchanged. See #5987.
 				GloMyAuth->add(user, pass, ADMIN_CRED_SCOPE, 0, hostgroup_id, (char*)"main", 0, 0, 0, 1000, (char*)"", (char*)"");
 			}
@@ -10704,10 +10697,22 @@ void ProxySQL_Admin::load_proxysql_servers_to_runtime(bool _lock, const std::str
 }
 
 void ProxySQL_Admin::save_proxysql_servers_runtime_to_database(bool _runtime) {
-	std::lock_guard<std::mutex> lock(proxysql_servers_mutex);
-	// make sure that the caller has called mysql_servers_wrlock()
-	char *query=NULL;
+	// The caller holds 'sql_query_global_mutex'. The Cluster snapshot is taken
+	// with it released: dump_table_proxysql_servers() takes
+	// 'ProxySQL_Cluster_Nodes::mutex', and a Cluster peer thread holds that
+	// mutex while its pulls take 'sql_query_global_mutex' (same deadlock as
+	// stats___proxysql_servers_checksums()). The writes below must run with
+	// the global mutex held again: another Admin session may be running its
+	// statement with 'PRAGMA query_only = ON' (admin-read_only=true) on the
+	// same admindb connection, and a write inside that window fails with
+	// SQLITE_READONLY and aborts on ASSERT_SQLITE_OK.
 	SQLite3_result *resultset=NULL;
+	{
+		proxysql_admin_global_sql_release_scope released(sql_query_global_mutex);
+		resultset=GloProxyCluster->dump_table_proxysql_servers();
+	}
+	std::lock_guard<std::mutex> lock(proxysql_servers_mutex);
+	char *query=NULL;
 	// dump proxysql_servers
 	if (_runtime) {
 		query=(char *)"DELETE FROM main.runtime_proxysql_servers";
@@ -10716,7 +10721,6 @@ void ProxySQL_Admin::save_proxysql_servers_runtime_to_database(bool _runtime) {
 	}
 	proxy_debug(PROXY_DEBUG_ADMIN, 4, "%s\n", query);
 	admindb->execute(query);
-	resultset=GloProxyCluster->dump_table_proxysql_servers();
 	if (resultset) {
 		int rc;
 		sqlite3_stmt *statement1=NULL;

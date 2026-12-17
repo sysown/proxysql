@@ -24,6 +24,7 @@
 #include "cpp.h"
 #include "PgSQL_Connection.h"
 #include "PgSQL_Protocol.h"
+#include "pgsql_native_drain_fixture.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -153,6 +154,7 @@ static std::string wire_A() {
 // Drain the framed bytes. native_fetch_paused makes the drain read only what is
 // already framed, so nothing touches the (dummy) socket.
 static void drain(PgSQL_Connection* c, const std::string& bytes) {
+	PgSQL_Native_Drain_Scope scope(c);
 	c->native_framer.feed((const unsigned char*)bytes.data(), bytes.size());
 	c->native_fetch_paused = true;
 	c->native_fetch_result_cont(0, nullptr);

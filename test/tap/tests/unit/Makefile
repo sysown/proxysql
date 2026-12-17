@@ -34,6 +34,7 @@ aws_public_provider_boundary-t:
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
+include $(PROXYSQL_PATH)/test/tap/connector_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk
 
 
@@ -65,7 +66,7 @@ IDIRS :=	-I$(TAP_IDIR) \
 			-I$(PROXYSQL_PATH)/include \
 			-I$(PROXYSQL_PATH)/test/tap/test_helpers
 
-ifdef PROXYSQL40
+ifeq ($(PROXYSQL40),1)
 IDIRS += -I$(PROXYSQL_PATH)/plugins/genai/include
 
 # ProxySQL vendors protobuf 3.21.12 under deps/protobuf/ and builds it
@@ -148,7 +149,7 @@ endif
 #
 # LDIRS still picks up PROTOBUF_LDIR for transitive deps that may use
 # pkg-config or autotools-driven search.
-ifdef PROXYSQL40
+ifeq ($(PROXYSQL40),1)
 LDIRS += -L$(PROTOBUF_LDIR)
 endif
 
@@ -163,13 +164,6 @@ CLICKHOUSE_CPP_LDIR := $(CLICKHOUSE_CPP_PATH)/clickhouse
 LZ4_LDIR := $(DEPS_PATH)/lz4/lz4/lib
 
 IDIRS += -I$(CLICKHOUSE_CPP_IDIR)
-
-# ===========================================================================
-# libproxysql.a — the core library under test
-# ===========================================================================
-
-LIBPROXYSQLAR := $(PROXYSQL_LDIR)/libproxysql.a
-
 
 # ===========================================================================
 # Static libraries required at link time
@@ -211,7 +205,7 @@ ifeq ($(UNAME_S),Linux)
 MCP_CLIENT_LIBS += -ldl
 endif
 POSTGRESQL_STATIC_LIBS := $(POSTGRESQL_PATH)/interfaces/libpq/libpq.a \
-	$(POSTGRESQL_PATH)/common/libpgcommon.a \
+	$(POSTGRESQL_PATH)/common/libpgcommon_shlib.a \
 	$(POSTGRESQL_PATH)/port/libpgport.a
 
 ifeq ($(UNAME_S),Darwin)
@@ -236,7 +230,7 @@ LIBPROXYSQLAR_FULL := $(LIBPROXYSQLAR) \
 	$(MARIADB_LDIR)/libmariadbclient.a \
 	$(RE2_STATIC_LIBS) \
 	$(POSTGRESQL_PATH)/interfaces/libpq/libpq.a \
-	$(POSTGRESQL_PATH)/common/libpgcommon.a \
+	$(POSTGRESQL_PATH)/common/libpgcommon_shlib.a \
 	$(POSTGRESQL_PATH)/port/libpgport.a
 
 MYLIBS := $(OPENSSL_FORCE_LOAD_LIBS) -lpthread -lm -lz \
@@ -354,17 +348,9 @@ ifneq ($(shell nm $(LIBPROXYSQLAR) 2>/dev/null | grep -c MySQLFFTO),0)
 endif
 endif
 
-# PROXYSQL40 — detected via a chassis-exclusive symbol that only exists
-# when libproxysql.a was built with -DPROXYSQL40 (the four-phase plugin
-# lifecycle). `invoke_register_schemas_phase` is the canonical probe.
 PSQL40 :=
 ifeq ($(PROXYSQL40),1)
 	PSQL40 := -DPROXYSQL40
-else
-ifneq ($(shell nm $(LIBPROXYSQLAR) 2>/dev/null | grep -c invoke_register_schemas_phase),0)
-	PROXYSQL40 := 1
-	PSQL40 := -DPROXYSQL40
-endif
 endif
 PSQLTSDB :=
 ifeq ($(PROXYSQLTSDB),1)
@@ -399,7 +385,7 @@ ifneq ($(shell nm $(LIBPROXYSQLAR) 2>/dev/null | grep -c SQL3_Hostgroup_Connecti
 endif
 endif
 
-ifneq ($(PROXYSQL40),)
+ifeq ($(PROXYSQL40),1)
 ifneq ($(wildcard $(SQLITE3_LDIR)/vec.o),)
 	STATIC_LIBS += $(SQLITE3_LDIR)/vec.o
 endif
@@ -704,7 +690,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	glovars_unit-t \
 	pgsql_servers_ssl_params_unit-t \
 	connection_unhealthy_unit-t \
-	connection_max_age_unit-t latency_awareness_selection_unit-t \
+	connection_max_age_unit-t free_connections_pct_unit-t latency_awareness_selection_unit-t \
 	cluster_sync_unit-t cluster_admin_lock_order_unit-t \
 	parsersql_unit-t parsersql_v30_flow_unit-t parsersql_digest_fallback_unit-t parsersql_first_comment_unit-t \
 	parsersql_set_transaction_digest_unit-t parsersql_command_type_unit-t \
@@ -786,6 +772,7 @@ UNIT_TESTS += \
 	plugin_config_unit-t \
 	plugin_dispatch_unit-t \
 	plugin_manager_unit-t \
+	plugin_raw_backend_unit-t \
 	plugin_secrets_unit-t \
 	plugin_registry_unit-t \
 	plugin_query_hook_unit-t \
@@ -801,6 +788,7 @@ UNIT_TESTS += \
 	aws_locality_selection_unit-t \
 	aws_locality_stats_unit-t \
 	plugin_listener_gate_unit-t \
+	plugin_listener_reservations_unit-t \
 	plugin_mysql_config_unit-t \
 	plugin_router_chassis_contract_unit-t \
 	mysql_router_plugin_load_unit-t \
@@ -922,6 +910,11 @@ pgsql_waiter_list_unit-t: pgsql_waiter_list_unit-t.cpp $(ODIR)/tap.o $(ODIR)/tap
 		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include \
 		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
 
+plugin_listener_reservations_unit-t: plugin_listener_reservations_unit-t.cpp $(PROXYSQL_PATH)/lib/ProxySQL_PluginListenerReservations.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+	$(CXX) $< $(PROXYSQL_PATH)/lib/ProxySQL_PluginListenerReservations.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		-DPROXYSQL40 -I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(TEST_HELPERS_DIR) \
+		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
+
 # Shared libpq helpers of the PostgreSQL TAP tests (tap/pgsql_utils.cpp); no server needed.
 pgsql_utils_unit-t: pgsql_utils_unit-t.cpp $(TAP_PATH)/pgsql_utils.cpp $(TAP_PATH)/pgsql_utils.h $(TAP_PATH)/sql_text.h $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS)
 	$(CXX) $< $(TAP_PATH)/pgsql_utils.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
@@ -943,6 +936,11 @@ plugin_manager_unit-t: plugin_manager_unit-t.cpp $(FAKE_PLUGIN_SO) $(FAKE_PLUGIN
 		-DPROXYSQL_FAKE_PLUGIN2_PATH=\"$(FAKE_PLUGIN2_SO)\" \
 		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
 		$(MYLIBS) -ldl $(ALLOW_MULTI_DEF) -o $@
+
+plugin_raw_backend_unit-t: plugin_raw_backend_unit-t.cpp $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
+	$(CXX) $< $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o \
+		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
+		$(MYLIBS) $(ALLOW_MULTI_DEF) -o $@
 
 managed_configuration_database_unit-t: managed_configuration_database_unit-t.cpp $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o $(LIBPROXYSQLAR)
 	$(CXX) $< $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o \
@@ -1355,9 +1353,14 @@ mysql_resolution_unit-t: mysql_resolution_unit-t.cpp $(ODIR)/tap.o $(ODIR)/tap_n
 		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include \
 		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) -lpthread -o $@
 
-mariadb_tls_server_name_unit-t: mariadb_tls_server_name_unit-t.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
+$(ODIR)/.mariadb-connector-selection: FORCE | $(ODIR)
+	@printf '%s\n' '$(MARIADB_SOURCE)' | cmp -s - "$@" || \
+		printf '%s\n' '$(MARIADB_SOURCE)' > "$@"
+
+mariadb_tls_server_name_unit-t: mariadb_tls_server_name_unit-t.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+		$(ODIR)/.mariadb-connector-selection $(MARIADB_LDIR)/libmariadbclient.a
 	$(CXX) $< $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(IDIRS) $(LDIRS) $(OPT) \
-		-Wl,-Bstatic -lmariadbclient -Wl,-Bdynamic -lssl -lcrypto -lz -lpthread -ldl \
+		$(MARIADB_LDIR)/libmariadbclient.a -lssl -lcrypto -lz -lpthread -ldl -lm \
 		$(LWGCOV) -o $@
 
 plugin_query_hook_unit-t: plugin_query_hook_unit-t.cpp $(FAKE_PLUGIN_SO) $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)

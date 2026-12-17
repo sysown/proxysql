@@ -42,7 +42,8 @@ struct TxnCmd {
         SAVEPOINT, 
         RELEASE, 
         ROLLBACK_TO,
-        ROLLBACK_AND_CHAIN
+        ROLLBACK_AND_CHAIN,
+        COMMIT_AND_CHAIN
     } type = Type::UNKNOWN;
     std::string savepoint; //< The name of the savepoint, if applicable.
 };
@@ -60,6 +61,11 @@ public:
     ~PgSQL_TxnCmdParser() noexcept = default;
 
     TxnCmd parse(std::string_view input) noexcept;
+
+    // Whether parse() reads `text` (one statement, NUL-terminated) as it reads its digest, so the digest can be
+    // skipped: no comment (the digest drops it) and no literal (the digest turns E'', $$ .. $$ or U&'' into the
+    // '?' parse() expects).
+    static bool reads_as_digest(const char* text) noexcept;
 
 private:
     std::vector<std::string_view> tokens;
@@ -100,9 +106,38 @@ public:
 	PgSQL_ExplicitTxnStateMgr(PgSQL_Session* sess);
 	~PgSQL_ExplicitTxnStateMgr();
 
+    // input: the statement's digest. raw: its own text, which savepoint names are read from (a digest
+    // can lowercase them or turn their digits into '?'); empty: the session's current statement
+    // (PgSQL_Session::current_statement_text()), and failing that input.
     bool handle_transaction(std::string_view input);
+    bool handle_transaction(std::string_view input, std::string_view raw);
 	int get_savepoint_count() const { return savepoint.size(); }
-    bool is_in_transaction() const { return !transaction_state.empty(); }
+    // An explicit transaction: BEGIN seen, or the backend reported one. Not the implicit snapshot.
+    bool is_in_transaction() const { return !transaction_state.empty() && implicit == false; }
+    // PostgreSQL runs an extended frame's statements in one implicit transaction: a later error in
+    // the frame rolls back a SET it ran. Taken when an extended SET is applied outside a transaction,
+    // so only frames that change a tracked setting pay for it. A BEGIN later in the frame makes it the
+    // transaction's own snapshot, as PostgreSQL makes the earlier statements part of that transaction;
+    // a COMMIT or ROLLBACK in the frame ends it, and the next SET takes a new one.
+    // No-op inside a transaction or while an implicit snapshot exists.
+    void begin_implicit();
+    bool has_implicit() const { return implicit; }
+    // Any snapshot, explicit or implicit: a statement can then put the settings back.
+    bool has_snapshot() const { return !transaction_state.empty(); }
+    // At the frame's end with the backend idle. failed: both copies go back to the snapshot.
+    void resolve_implicit(bool failed);
+    // At the frame's end with the backend in a transaction: it becomes that transaction's snapshot.
+    void adopt_implicit() { implicit = false; }
+    // The backend reported the transaction aborted ('E') at a cycle boundary. PostgreSQL answers a
+    // COMMIT, END or PREPARE TRANSACTION there with ROLLBACK, so the tracker rolls back instead.
+    // A successful ROLLBACK TO clears the aborted state, as in PostgreSQL.
+    // Entering it, both copies take the innermost snapshot, as PostgreSQL's abort puts the settings back.
+    void set_aborted(bool aborted) {
+        if (aborted && this->aborted == false) restore_innermost();
+        this->aborted = aborted;
+    }
+    // Cleared as soon as the backend runs a COMMIT, ROLLBACK or ROLLBACK TO, also mid-frame.
+    bool is_aborted() const { return aborted; }
     void reset_state();
     // Make the tracker agree with the backend's own transaction status, read at a
     // cycle boundary: end the tracked transaction when it is idle, open one the keywords
@@ -138,14 +173,24 @@ private:
 	PgSQL_Session* session;
 	std::vector<PgSQL_Variable_Snapshot> transaction_state;
 	std::vector<std::string> savepoint;
+	bool implicit = false; // transaction_state holds only the implicit snapshot (begin_implicit())
+	bool aborted = false;
 	PgSQL_TxnCmdParser tx_parser;
+	std::string_view savepoint_raw;   // handle_transaction(input, raw) only: raw, for handle_savepoint_cmd()
+	// handle_transaction(input, raw) only, a statement of a multi-statement query (D8): there `X; COMMIT` with no
+	// transaction in progress is valid (PostgreSQL warns the client), so ProxySQL logs it at debug level.
+	bool in_multi_stmt = false;
 
     void start_transaction();
     void commit();
     void rollback(bool rollback_and_chain);
+    void restore_snapshot(const PgSQL_Variable_Snapshot& var_snapshot);
+    void restore_innermost();
+    __attribute__((noinline)) bool handle_savepoint_cmd(TxnCmd& cmd);
     bool add_savepoint(std::string_view name);
     bool rollback_to_savepoint(std::string_view name);
     bool release_savepoint(std::string_view name);
+    int find_savepoint(std::string_view name) const;
 
 	static void reset_variable_snapshot(PgSQL_Variable_Snapshot& var_snapshot) noexcept;
 };

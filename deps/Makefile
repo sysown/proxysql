@@ -5,6 +5,7 @@ PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; don
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
 
 DEPS_PATH := $(PROXYSQL_PATH)/deps
+include $(PROXYSQL_PATH)/common_mk/mariadb_connector.mk
 include $(PROXYSQL_PATH)/common_mk/tsan_dependencies.mk
 NPROCS ?= 1
 ifeq ($(UNAME_S),Linux)
@@ -289,7 +290,7 @@ jemalloc: jemalloc/jemalloc/lib/libjemalloc.a
 
 
 mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch mariadb-client-library/query_attributes.patch
-	cd mariadb-client-library && rm -rf mariadb-connector-c-*/ || true
+	cd mariadb-client-library && rm -rf mariadb-connector-c-3.3.8-src
 	cd mariadb-client-library && tar -zxf mariadb-connector-c-3.3.8-src.tar.gz
 	cd mariadb-client-library/mariadb_client && patch -p0 < ../plugin_auth_CMakeLists.txt.patch
 ifeq ($(UNAME_S),Darwin)
@@ -354,7 +355,11 @@ endif
 	cd mariadb-client-library/mariadb_client && CC=${CC} CXX=${CXX} ${MAKE} mariadbclient VERBOSE=1
 #	cd mariadb-client-library/mariadb_client/include && make my_config.h
 
-mariadb_client: mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a
+ifeq ($(PROXYSQL40),1)
+include $(PROXYSQL_PATH)/deps/mariadb-client-library/build-3.4.mk
+endif
+
+mariadb_client: $(MARIADB_VENDOR_DIR)/$(MARIADB_SOURCE)/libmariadb/libmariadbclient.a
 
 
 # NOTE: When running Valgrind on ProxySQL, remove -DSQLITE_ENABLE_MEMORY_MANAGEMENT
@@ -461,14 +466,13 @@ pcre2/pcre2/.libs/libpcre2-8.a:
 
 pcre2: pcre2/pcre2/.libs/libpcre2-8.a
 postgresql/postgresql/src/interfaces/libpq/libpq.a: $(OPENSSL_BUILD_STAMP) \
-		postgresql/postgresql-16.16.tar.gz $(wildcard postgresql/*.patch)
+		postgresql/postgresql-19.0.tar.gz $(wildcard postgresql/*.patch)
 	cd postgresql && rm -rf postgresql-*/ postgres-*/ || true
-	cd postgresql && tar -zxf postgresql-*.tar.gz
+	cd postgresql && tar -zxf postgresql-19.0.tar.gz
 	cd postgresql/postgresql && patch -p0 < ../get_result_from_pgconn.patch
 	cd postgresql/postgresql && patch -p0 < ../handle_row_data.patch
 	cd postgresql/postgresql && patch -p0 < ../fmt_err_msg.patch
 	cd postgresql/postgresql && patch -p0 < ../bind_fmt_text.patch
-	cd postgresql/postgresql && patch -p0 < ../pqsendpipelinesync.patch
 	cd postgresql/postgresql && patch -p0 < ../sslkeylogfile.patch
 	cd postgresql/postgresql && patch -p0 < ../scram_verifier_auth.patch
 	cd postgresql/postgresql && patch -p0 < ../result_formats.patch
@@ -498,7 +502,9 @@ libusual/libusual/.libs/libusual.a: $(OPENSSL_BUILD_STAMP) libusual/tls_free_nam
 libusual: libusual/libusual/.libs/libusual.a
 
 
-libscram/lib/libscram.a: postgresql/postgresql/src/interfaces/libpq/libpq.a $(OPENSSL_BUILD_STAMP)
+# libscram is vendored source edited in place: without its own files as prerequisites a stale
+# archive keeps linking after a C signature change, and the old body runs with the new arguments.
+libscram/lib/libscram.a: postgresql/postgresql/src/interfaces/libpq/libpq.a $(OPENSSL_BUILD_STAMP) $(wildcard libscram/src/*.c libscram/include/*.h)
 	cd libscram && rm -rf lib/* || true
 	cd libscram && CC=${CC} CXX=${CXX} ${MAKE} LIBOPENSSL_DIR="$(SSL_IDIR)" POSTGRESQL_DIR="$(shell pwd)/postgresql/postgresql/"
 

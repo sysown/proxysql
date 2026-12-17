@@ -3,7 +3,7 @@ set -eu
 
 # CURVER, MAKE, MAKEOPT, PROXYSQL31/PROXYSQL40 are passed in from the outer
 # `make` via the docker-compose `_build` environment passthrough. CURVER
-# already reflects the tier (Stable 3.0.x, PROXYSQL31 -> 3.1.x, PROXYSQL40
+# already reflects the tier (v3.0: 3.0.x, PROXYSQL31 -> 3.1.x, PROXYSQL40
 # -> 4.0.x), so the three tier tarballs get distinct, self-describing names.
 ARCH=$(uname -m)
 REL_ARCH=$(echo "${ARCH}" | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')

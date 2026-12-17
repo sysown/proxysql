@@ -1,4 +1,4 @@
-/** Real-socket regressions for Stable poll scheduling and retryable sends (#6568). */
+/** Real-socket regressions for v3.0-tier poll scheduling and retryable sends (#6568). */
 #include "tap.h"
 #include "test_globals.h"
 #include "test_init.h"

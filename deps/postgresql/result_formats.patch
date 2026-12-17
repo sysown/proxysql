@@ -1,6 +1,8 @@
---- src/interfaces/libpq/fe-exec.c	2026-09-17 09:40:56.708269749 +0000
-+++ src/interfaces/libpq/fe-exec.c	2026-09-17 09:41:22.229884656 +0000
-@@ -72,7 +72,9 @@
+diff --git src/interfaces/libpq/fe-exec.c src/interfaces/libpq/fe-exec.c
+index 849227e..cb58a2e 100644
+--- src/interfaces/libpq/fe-exec.c
++++ src/interfaces/libpq/fe-exec.c
+@@ -74,7 +74,9 @@ static int	PQsendQueryGuts(PGconn *conn,
  							const char *const *paramValues,
  							const int *paramLengths,
  							const int *paramFormats,
@@ -11,7 +13,7 @@
  static void parseInput(PGconn *conn);
  static PGresult *getCopyResult(PGconn *conn, ExecStatusType copytype);
  static bool PQexecStart(PGconn *conn);
-@@ -1530,7 +1532,9 @@
+@@ -1539,7 +1541,9 @@ PQsendQueryParams(PGconn *conn,
  						   paramValues,
  						   paramLengths,
  						   paramFormats,
@@ -20,9 +22,9 @@
 +						   -1,	/* single resultFormat for all columns */
 +						   NULL);
  }
- 
+
  /*
-@@ -1670,7 +1674,62 @@
+@@ -1679,7 +1683,62 @@ PQsendQueryPrepared(PGconn *conn,
  						   paramValues,
  						   paramLengths,
  						   paramFormats,
@@ -84,9 +86,9 @@
 +						   nResultFormats,
 +						   resultFormats);
  }
- 
+
  /*
-@@ -1768,7 +1827,9 @@
+@@ -1779,7 +1838,9 @@ PQsendQueryGuts(PGconn *conn,
  				const char *const *paramValues,
  				const int *paramLengths,
  				const int *paramFormats,
@@ -97,7 +99,7 @@
  {
  	int			i;
  	PGcmdQueueEntry *entry;
-@@ -1876,8 +1937,19 @@
+@@ -1887,8 +1948,19 @@ PQsendQueryGuts(PGconn *conn,
  				goto sendFailed;
  		}
  	}
@@ -119,12 +121,14 @@
  		goto sendFailed;
  	if (pqPutMsgEnd(conn) < 0)
  		goto sendFailed;
---- src/interfaces/libpq/libpq-fe.h	2026-09-17 09:40:56.708717166 +0000
-+++ src/interfaces/libpq/libpq-fe.h	2026-09-17 09:41:14.654254968 +0000
-@@ -690,6 +690,14 @@
- 
- /* Send a pipeline sync message without flushing the send buffer */
- extern int	PQsendPipelineSync(PGconn *conn);
+diff --git src/interfaces/libpq/libpq-fe.h src/interfaces/libpq/libpq-fe.h
+index 24d9595..95f6e69 100644
+--- src/interfaces/libpq/libpq-fe.h
++++ src/interfaces/libpq/libpq-fe.h
+@@ -556,6 +556,14 @@ extern int	PQsendQueryPrepared(PGconn *conn,
+ 								const int *paramLengths,
+ 								const int *paramFormats,
+ 								int resultFormat);
 +extern int	PQsendQueryPreparedWithResultFormats(PGconn *conn,
 +												 const char *stmtName,
 +												 int nParams,
@@ -133,6 +137,6 @@
 +												 const int *paramFormats,
 +												 int nResultFormats,
 +												 const int *resultFormats);
- 
- /* Support for SSL key log callback (TLS traffic decryption) */
- typedef void (*PQsslKeyLogCallback_type)(const void *ssl, const char *line);
+ extern int	PQsetSingleRowMode(PGconn *conn);
+ extern int	PQsetChunkedRowsMode(PGconn *conn, int chunkSize);
+ extern PGresult *PQgetResult(PGconn *conn);
