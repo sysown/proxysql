@@ -150,6 +150,9 @@ deps/libmicrohttpd/libmicrohttpd
 deps/libssl/openssl-openssl-*/
 deps/libssl/openssl-*/
 deps/.proxysql-aws-lc
+deps/aws-lc/build/
+deps/aws-lc/install/
+deps/aws-lc/.proxysql-build-flags
 deps/lz4/lz4-*/
 deps/mariadb-client-library/mariadb-connector-c-*/
 deps/mariadb-client-library/.connector-*-flags

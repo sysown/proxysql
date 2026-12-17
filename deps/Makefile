@@ -108,20 +108,7 @@ include $(PROXYSQL_PATH)/common_mk/openssl_flags.mk
 
 
 ifeq ($(TLS_PROVIDER),aws-lc)
-OPENSSL_BUILD_STAMP := $(AWS_LC_BUILD_STAMP)
-
-$(AWS_LC_BUILD_STAMP): $(OPENSSL_STATIC_LIBS) $(SSL_IDIR)/openssl/base.h Makefile
-	@nm -g --defined-only $(OPENSSL_STATIC_LIBS) | awk '\
-		$$NF == "awslc_version_string" { crypto = 1 } \
-		$$NF == "SSL_set_renegotiate_mode" { ssl = 1 } \
-		END { exit !(crypto && ssl) }' || \
-		{ echo "Expected unprefixed AWS-LC static libraries in $(SSL_LDIR)" >&2; exit 1; }
-	@set -e; temp=$$(mktemp "$@.XXXXXX"); \
-		trap 'rm -f "$$temp"' EXIT; \
-		printf '%s\n' "$(SSL_PATH)" > "$$temp"; mv -f "$$temp" "$@"
-
-.PHONY: libssl
-libssl: $(AWS_LC_BUILD_STAMP)
+include $(PROXYSQL_PATH)/deps/aws-lc/build.mk
 else
 include $(PROXYSQL_PATH)/deps/libssl/build.mk
 endif
@@ -554,7 +541,11 @@ cleanpart:
 .PHONY: cleanpart
 
 cleanall:
+ifeq ($(TLS_PROVIDER),aws-lc)
+	rm -rf aws-lc/build aws-lc/install aws-lc/.proxysql-build-flags
+else
 	cd libssl && rm -rf openssl-$(OPENSSL_VERSION) || true
+endif
 	cd abseil && rm -rf abseil-cpp-*/ || true
 	cd libinjection && rm -rf libinjection-*/ || true
 	cd libhttpserver && rm -rf libhttpserver-*/ || true

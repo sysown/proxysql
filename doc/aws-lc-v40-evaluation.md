@@ -11,26 +11,19 @@ Use a fresh checkout of the `v3.1` branch with this change. The experimental
 provider requires `PROXYSQL40=1` and a Linux build toolchain. The default
 provider remains OpenSSL for standard builds and release packages.
 
-The first implementation was tested with Ubuntu 24.04 amd64 and
-[AWS-LC 5.18.0](https://github.com/aws/aws-lc/releases/tag/v5.18.0) at commit
-`aab3ef02096e74352532e22ed1664588d65aad90`. Install unprefixed, static,
-position-independent AWS-LC libraries and headers in a dedicated directory.
+The build was tested on Ubuntu 24.04 amd64 with
+[AWS-LC 5.18.0](https://github.com/aws/aws-lc/releases/tag/v5.18.0). Make
+verifies the vendored archive's SHA-256, builds position-independent static
+libraries with CMake, and installs them under `deps/aws-lc/install`. The
+build needs the normal Linux toolchain with CMake, Perl, and xz. See the
+[vendored source notes](../deps/aws-lc/README.md) for the exact revision.
 
 ```bash
-git clone --depth 1 --branch v5.18.0 https://github.com/aws/aws-lc.git /tmp/awslc-6898
-cmake -S /tmp/awslc-6898 -B /tmp/awslc-6898-build \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-    -DBUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF -DDISABLE_GO=ON \
-    -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX=/tmp/awslc-6898-install
-cmake --build /tmp/awslc-6898-build -j8
-cmake --install /tmp/awslc-6898-build
-
-make -j8 PROXYSQL40=1 TLS_PROVIDER=aws-lc AWS_LC_PREFIX=/tmp/awslc-6898-install
+make -j8 PROXYSQL40=1 TLS_PROVIDER=aws-lc
 bash test/infra/awslc/verify-build.bash
 ```
 
-Keep the same provider and absolute prefix for subsequent builds in that
-checkout. Use a separate checkout for an OpenSSL build. The verifier checks
+Use a separate checkout for each provider. The verifier checks
 for AWS-LC in the daemon, provider symbols in the in-tree plugins, and
 OpenSSL in the daemon and plugins' shared-library dependency trees. The
 startup log and the existing `OpenSSL_Version` status row report the runtime
@@ -55,12 +48,12 @@ provider and version.
 - The OpenSSL CA-loading performance threshold applies only to OpenSSL.
   The test checks the AWS-LC runtime version in an AWS-LC build.
 
-The standalone checks compile the TLS probe, Connector/C, libcurl, libpq,
-libscram and libusual in a scratch directory. The harness requires an `openssl`
+The standalone checks build AWS-LC, the TLS probe, Connector/C, libcurl,
+libpq, libscram and libusual in a scratch directory. The harness requires an `openssl`
 CLI to generate test certificates.
 
 ```bash
-PROXYSQL40=1 JOBS=8 bash test/infra/awslc/run.bash /tmp/awslc-6898-install
+PROXYSQL40=1 JOBS=8 bash test/infra/awslc/run.bash
 ```
 
 ## Linking, packaging and maintenance

@@ -2,26 +2,32 @@
 # Standalone checks for #6898. Uses a scratch build of the committed checkout.
 set -euo pipefail
 
-if [[ ${PROXYSQL40:-0} != 1 || $# != 1 ]]; then
-    printf 'Usage: PROXYSQL40=1 %s AWS_LC_INSTALL_PREFIX\n' "$0" >&2
+if [[ ${PROXYSQL40:-0} != 1 || $# != 0 ]]; then
+    printf 'Usage: PROXYSQL40=1 %s\n' "$0" >&2
     exit 2
 fi
 
 probe=$(cd "$(dirname "$0")" && pwd)
 repo=$(git -C "$probe" rev-parse --show-toplevel)
-prefix=$(cd "$1" && pwd)
-ssl=("$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a")
-if [[ ! -f $prefix/include/openssl/base.h || ! -f ${ssl[0]} || ! -f ${ssl[1]} ]]; then
-    printf 'An AWS-LC install with headers and static libraries in lib/ is required.\n' >&2
-    exit 2
-fi
-if ! grep -q '^#define OPENSSL_IS_AWSLC$' "$prefix/include/openssl/base.h"; then
-    printf 'The supplied headers are not from AWS-LC.\n' >&2
-    exit 2
-fi
-
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+
+revision=$(git -C "$repo" rev-parse HEAD)
+printf 'Building AWS-LC and TLS consumers at %s\n' "$revision"
+git -C "$repo" archive "$revision" common_mk include/makefiles_vars.mk src/proxysql_global.cpp \
+    deps/Makefile deps/aws-lc deps/duckdb/build.mk deps/postgresql deps/libscram \
+    deps/curl deps/mariadb-client-library deps/libusual \
+    test/tap/tap/tap.cpp test/tap/tap/tap.h test/tap/test_helpers/test_globals.h \
+    test/tap/test_helpers/test_init.h test/tap/tests/unit/pgsql_scram_client_final_unit-t.cpp |
+    tar -xf - -C "$scratch"
+
+jobs=${JOBS:-4}
+make -C "$scratch/deps" -j"$jobs" NPROCS="$jobs" PROXYSQL40=1 DEPS_MODE=source \
+    TLS_PROVIDER=aws-lc libssl postgresql libscram mariadb_client curl libusual >"$scratch/build.log" 2>&1 ||
+    { tail -100 "$scratch/build.log"; exit 1; }
+
+prefix="$scratch/deps/aws-lc/install"
+ssl=("$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a")
 compiler=${CXX:-c++}
 compile=(-std=c++17 -DPROXYSQL40=1 -pthread -I"$prefix/include")
 "$compiler" "${compile[@]}" "$probe/tls_probe.cpp" "${ssl[@]}" -ldl -o "$scratch/tls_probe"
@@ -29,21 +35,6 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -sha256 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost -keyout "$scratch/key.pem" -out "$scratch/cert.pem" \
     >"$scratch/certificate.log" 2>&1 || { cat "$scratch/certificate.log"; exit 1; }
 "$scratch/tls_probe" "$scratch/cert.pem" "$scratch/key.pem"
-
-revision=$(git -C "$repo" rev-parse HEAD)
-printf 'Building TLS consumers at %s\n' "$revision"
-git -C "$repo" archive "$revision" common_mk include/makefiles_vars.mk src/proxysql_global.cpp \
-    deps/Makefile deps/libssl/build.mk deps/duckdb/build.mk deps/postgresql deps/libscram \
-    deps/curl deps/mariadb-client-library deps/libusual \
-    test/tap/tap/tap.cpp test/tap/tap/tap.h test/tap/test_helpers/test_globals.h \
-    test/tap/test_helpers/test_init.h test/tap/tests/unit/pgsql_scram_client_final_unit-t.cpp |
-    tar -xf - -C "$scratch"
-
-build=(make -C "$scratch/deps" -j"${JOBS:-4}" PROXYSQL40=1 DEPS_MODE=source
-       TLS_PROVIDER=aws-lc AWS_LC_PREFIX="$prefix")
-"${build[@]}" \
-    postgresql libscram mariadb_client curl libusual >"$scratch/build.log" 2>&1 ||
-    { tail -100 "$scratch/build.log"; exit 1; }
 
 # TAP's standalone test support does not load the optional noise tools.
 cat > "$scratch/tap_stubs.cpp" <<'STUBS'
