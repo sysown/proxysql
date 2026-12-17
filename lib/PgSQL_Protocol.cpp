@@ -1776,8 +1776,10 @@ bool PgSQL_Protocol::welcome_client() {
 			continue;
 
 		const char* val = pgsql_variables.client_get_value(sess, idx);
-		if (val)
+		if (val) {
 			pgpkt.write_ParameterStatus(pgsql_tracked_variables[idx].set_variable_name, val);
+			sess->note_reported_setting(pgsql_tracked_variables[idx].set_variable_name, val);
+		}
 	}
 
 	if (pgsql_thread___server_version)
@@ -2102,6 +2104,7 @@ bool PgSQL_Protocol::generate_ok_packet(bool send, bool ready, const char* msg, 
 		pgpkt.put_uint32(4 + param_name.length() + 1 + param_value.length() + 1);
 		pgpkt.put_string(param_name.c_str());
 		pgpkt.put_string(param_value.c_str());
+		if (sess) sess->note_reported_setting(param_name.c_str(), param_value.c_str());
 	}
 
 	// Write ReadyForQuery
@@ -2944,7 +2947,7 @@ PgSQL_Query_Result::PgSQL_Query_Result() {
 	buffer_used = 0;
 	resultset_size = 0;
 	num_fields = 0;
-	native_command_count = 0;
+	command_count = 0;
 	num_rows = 0;
 	pkt_count = 0;
 	affected_rows = -1;
@@ -3066,6 +3069,7 @@ unsigned int PgSQL_Query_Result::add_error(const PGresult* result) {
 unsigned int PgSQL_Query_Result::add_empty_query_response(const PGresult* result) {
 	const unsigned int bytes = proto->copy_empty_query_response_to_PgSQL_Query_Result(false, this, result);
 	result_packet_type |= PGSQL_QUERY_RESULT_EMPTY;
+	command_count++;
 	return bytes;
 }
 
@@ -3093,7 +3097,13 @@ unsigned int PgSQL_Query_Result::add_native_data_rows(const unsigned char* wire,
 	return size;
 }
 
-unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const unsigned char* payload, uint32_t payload_len) {
+unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const unsigned char* payload, uint32_t payload_len, bool local) {
+	if (type == 'S' && local == false && conn && conn->myds && conn->myds->sess &&
+		conn->myds->sess->relay_backend_parameter_status(payload, payload_len) == false) {
+		// A reset's: the backend's start value. The session reports the client's own at ReadyForQuery.
+		conn->native_track_parameter_status(payload, payload_len);
+		return 0;
+	}
 	// Reconstruct the raw client-wire message: type(1) + be32 length(4) + payload.
 	// The length field is (payload_len + 4) per the PostgreSQL wire protocol (it
 	// counts itself but not the type byte).
@@ -3172,7 +3182,7 @@ unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const uns
 		// its own result, the last DML count of the batch wins; counts are not summed.
 		const bool had_tuple = stmt_had_tuple;
 		stmt_had_tuple = false;
-		native_command_count++;
+		command_count++;
 		result_packet_type |= PGSQL_QUERY_RESULT_COMMAND;
 		// Parse the trailing integer of the tag for affected rows. For INSERT the
 		// tag is "INSERT <oid> <rows>" (rows is the 2nd/last number); for UPDATE/
@@ -3198,7 +3208,7 @@ unsigned int PgSQL_Query_Result::add_native_backend_message(char type, const uns
 		break;
 	}
 	case 'I': // EmptyQueryResponse
-		native_command_count++;
+		command_count++;
 		result_packet_type |= PGSQL_QUERY_RESULT_EMPTY;
 		stmt_had_tuple = false; // ends the statement, as 'C' does
 		break;
@@ -3340,6 +3350,7 @@ unsigned long long PgSQL_Query_Result::current_size() {
 unsigned int PgSQL_Query_Result::add_command_completion(const PGresult* result, bool extract_affected_rows) {
 	const unsigned int bytes = proto->copy_command_completion_to_PgSQL_Query_Result(false, this, result, extract_affected_rows);
 	result_packet_type |= PGSQL_QUERY_RESULT_COMMAND;
+	command_count++;
 	/*if (affected_rows) {
 		myds->sess->CurrentQuery.have_affected_rows = true; // if affected rows is set, last_insert_id is set too
 		myds->sess->CurrentQuery.affected_rows = affected_rows;
@@ -3389,7 +3400,7 @@ unsigned char* PgSQL_Query_Result::buffer_reserve_space(unsigned int size) {
 void PgSQL_Query_Result::reset() {
 	resultset_size = 0;
 	num_fields = 0;
-	native_command_count = 0;
+	command_count = 0;
 	num_rows = 0;
 	pkt_count = 0;
 	affected_rows = -1;
