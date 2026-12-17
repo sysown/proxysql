@@ -287,11 +287,12 @@ int main(int, char**) {
     // SSL_get_peer_certificate actually returns the cert.
     // ------------------------------------------------------------------
     {
-        EVP_PKEY* pkey = EVP_PKEY_new();
+        EVP_PKEY* pkey = nullptr;
         EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
-        EVP_PKEY_keygen_init(pctx);
-        EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048);
-        EVP_PKEY_keygen(pctx, &pkey);
+        if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048) <= 0 || EVP_PKEY_keygen(pctx, &pkey) <= 0) {
+            BAIL_OUT("could not generate the channel-binding test key");
+        }
         EVP_PKEY_CTX_free(pctx);
 
         X509* cert = X509_new();
@@ -304,11 +305,12 @@ int main(int, char**) {
         X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
             (const unsigned char*)"test", -1, -1, 0);
         X509_set_issuer_name(cert, name);
-        X509_sign(cert, pkey, EVP_sha256());
+        if (X509_sign(cert, pkey, EVP_sha256()) <= 0) BAIL_OUT("could not sign the test certificate");
 
         // Expected digest: SHA-256(DER(cert)).
         unsigned char* der = nullptr;
         int der_len = i2d_X509(cert, &der);
+        if (der_len <= 0) BAIL_OUT("could not encode the test certificate");
         unsigned char expected[32];
         unsigned int expected_len = 0;
         EVP_MD_CTX* mctx = EVP_MD_CTX_new();
@@ -367,15 +369,16 @@ int main(int, char**) {
     }
 
     // ------------------------------------------------------------------
-    // (12) pg_tls_server_end_point: MD5-signed cert is upgraded to
-    // SHA-256 per RFC 5929 §4.1. Loopback handshake as in (11).
+    // (12) pg_tls_server_end_point: RFC 5929 §4.1 upgrades either
+    // legacy certificate digest to SHA-256. AWS-LC cannot sign X.509 with MD5.
     // ------------------------------------------------------------------
     {
-        EVP_PKEY* pkey = EVP_PKEY_new();
+        EVP_PKEY* pkey = nullptr;
         EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
-        EVP_PKEY_keygen_init(pctx);
-        EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048);
-        EVP_PKEY_keygen(pctx, &pkey);
+        if (!pctx || EVP_PKEY_keygen_init(pctx) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048) <= 0 || EVP_PKEY_keygen(pctx, &pkey) <= 0) {
+            BAIL_OUT("could not generate the channel-binding test key");
+        }
         EVP_PKEY_CTX_free(pctx);
 
         X509* cert = X509_new();
@@ -386,12 +389,18 @@ int main(int, char**) {
         X509_set_pubkey(cert, pkey);
         X509_NAME* name = X509_get_subject_name(cert);
         X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-            (const unsigned char*)"test-md5", -1, -1, 0);
+            (const unsigned char*)"test-legacy-digest", -1, -1, 0);
         X509_set_issuer_name(cert, name);
-        X509_sign(cert, pkey, EVP_md5());
+#ifdef OPENSSL_IS_AWSLC
+        const EVP_MD* legacy_digest = EVP_sha1();
+#else
+        const EVP_MD* legacy_digest = EVP_md5();
+#endif
+        if (X509_sign(cert, pkey, legacy_digest) <= 0) BAIL_OUT("could not sign the legacy test certificate");
 
         unsigned char* der = nullptr;
         int der_len = i2d_X509(cert, &der);
+        if (der_len <= 0) BAIL_OUT("could not encode the test certificate");
         unsigned char expected[32];
         unsigned int expected_len = 0;
         EVP_MD_CTX* mctx = EVP_MD_CTX_new();
@@ -436,7 +445,7 @@ int main(int, char**) {
             && rc >= 0
             && out_len == expected_len
             && memcmp(out, expected, expected_len) == 0;
-        ok(digest_ok, "pg_tls_server_end_point upgrades MD5-signed cert to SHA-256 (RFC 5929 §4.1) (handshake=%d)", rc_h);
+        ok(digest_ok, "pg_tls_server_end_point upgrades a legacy certificate digest to SHA-256 (RFC 5929 §4.1) (handshake=%d)", rc_h);
 
         SSL_free(server_ssl);
         SSL_free(client_ssl);
