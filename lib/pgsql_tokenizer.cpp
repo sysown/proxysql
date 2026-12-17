@@ -3640,26 +3640,91 @@ static inline bool pgsql_ident_char(char c) {
 static const struct { const char* word; uint32_t bit; } pgsql_scan_stmt_targets[] = {
 	{ "LISTEN", PGSQL_SCAN_LISTEN },
 	{ "DO", PGSQL_SCAN_DO },
+	{ "PREPARE", PGSQL_SCAN_PREPARE },
+	{ "CREATE", PGSQL_SCAN_TEMP_OBJECT | PGSQL_SCAN_SEQUENCE },   // either: pgsql_scan_create() tells which
 };
 // Keywords that begin a statement after the first, for PGSQL_SCAN_SET_RESET.
 static const char* const pgsql_scan_later_keywords[] = {
 	"SET", "RESET", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE",
 };
 // Whole words anywhere outside comments and literals (a quoted identifier equal to one counts).
-// `next` is the letter after the word's first '_': most '_' of a digest are let go on it.
+// `prev` and `next` are the letters around the word's first '_': most '_' of a digest (created_at, user_type) are
+// let go on them.
 // ponytail: a word target must contain '_' -- the digest walk only stops at '_' to look for
 // words. A target without one needs another stop character in pgsql_digest_scan().
-static const struct { const char* word; size_t len; char next; uint32_t bit; } pgsql_scan_word_targets[] = {
-	{ "set_config", 10, 'c', PGSQL_SCAN_SET_CONFIG },
-	{ "pg_settings", 11, 's', PGSQL_SCAN_PG_SETTINGS },
+static constexpr struct { const char* word; size_t len; char prev; char next; uint32_t bit; } pgsql_scan_word_targets[] = {
+	{ "set_config", 10, 't', 'c', PGSQL_SCAN_SET_CONFIG },
+	{ "pg_settings", 11, 'g', 's', PGSQL_SCAN_PG_SETTINGS },
+	{ "pg_advisory_lock", 16, 'g', 'a', PGSQL_SCAN_ADVISORY_LOCK },
+	{ "pg_advisory_lock_shared", 23, 'g', 'a', PGSQL_SCAN_ADVISORY_LOCK },
+	{ "pg_try_advisory_lock", 20, 'g', 't', PGSQL_SCAN_ADVISORY_LOCK },
+	{ "pg_try_advisory_lock_shared", 27, 'g', 't', PGSQL_SCAN_ADVISORY_LOCK },
 };
+
+// Two cheap tests settle most words and most '_' without going through the table.
+static constexpr size_t pgsql_scan_word_min_len = 10;
+static constexpr bool pgsql_scan_word_prev(char c) { return c == 'g' || c == 't'; }
+static constexpr bool pgsql_scan_word_targets_pass() {
+	for (const auto& t : pgsql_scan_word_targets) {
+		if (t.len < pgsql_scan_word_min_len || !pgsql_scan_word_prev(t.prev)) return false;
+	}
+	return true;
+}
+static_assert(pgsql_scan_word_targets_pass(), "a word target would be skipped: extend the two tests above");
 
 // Word targets equal to the word [w, w + len), any case.
 static uint32_t pgsql_scan_word(const char* w, size_t len) {
+	if (len < pgsql_scan_word_min_len) return 0;
 	uint32_t bits = 0;
 	for (const auto& t : pgsql_scan_word_targets) {
 		if (t.len == len && strncasecmp(w, t.word, len) == 0) bits |= t.bit;
 	}
+	return bits;
+}
+
+// Moves `s` past `word`, and past any whitespace and comments after it, when it stands there. For a digest and raw
+// query text alike. `s` is NULL at the end of the text.
+static bool pgsql_skip_word(const char*& s, const char* word) {
+	if (s == NULL || pgsql_stmt_first_keyword_is(s, word) == false) return false;
+	s = pgsql_stmt_skip_lead(s + strlen(word), NULL);
+	return true;
+}
+
+// CREATE [OR REPLACE] [LOCAL|GLOBAL] [TEMP|TEMPORARY] <object>: what it leaves on the connection.
+static uint32_t pgsql_scan_create(const char* s) {
+	if (pgsql_skip_word(s, "CREATE") == false) return 0;
+	if (pgsql_skip_word(s, "OR")) pgsql_skip_word(s, "REPLACE");
+	if (pgsql_skip_word(s, "LOCAL") == false) pgsql_skip_word(s, "GLOBAL");
+	const uint32_t temp = (pgsql_skip_word(s, "TEMP") || pgsql_skip_word(s, "TEMPORARY")) ? PGSQL_SCAN_TEMP_OBJECT : 0;
+	// A temporary sequence is both: DISCARD SEQUENCES clears its cached values, only DISCARD TEMP drops it.
+	return pgsql_skip_word(s, "SEQUENCE") ? temp | PGSQL_SCAN_SEQUENCE : temp;
+}
+
+// PREPARE TRANSACTION 'id' (two-phase commit) leaves no prepared statement. A statement can be named transaction
+// (PREPARE transaction AS ..), so the literal, '?' in a digest, tells.
+static bool pgsql_scan_prepare_transaction(const char* s) {
+	return pgsql_skip_word(s, "PREPARE") && pgsql_skip_word(s, "TRANSACTION") && s != NULL && (*s == '?' || *s == '\'');
+}
+
+uint32_t pgsql_released_state(const char* text, bool* alone) {
+	const char* s = pgsql_stmt_skip_lead(text, NULL);
+	uint32_t bits = 0;
+	if (pgsql_skip_word(s, "DISCARD")) {
+		if (pgsql_skip_word(s, "TEMP") || pgsql_skip_word(s, "TEMPORARY")) bits = PGSQL_SCAN_TEMP_OBJECT;
+		else if (pgsql_skip_word(s, "SEQUENCES")) bits = PGSQL_SCAN_SEQUENCE;
+	} else if (pgsql_skip_word(s, "SELECT")) {
+		if (pgsql_skip_word(s, "pg_catalog") && s != NULL && *s == '.') s = pgsql_stmt_skip_lead(s + 1, NULL);
+		if (pgsql_skip_word(s, "pg_advisory_unlock_all")) {
+			for (const char c : { '(', ')' }) {
+				if (s == NULL || *s != c) return 0;
+				s = pgsql_stmt_skip_lead(s + 1, NULL);
+			}
+			bits = PGSQL_SCAN_ADVISORY_LOCK;
+		}
+	}
+	// More words, such as a WHERE or a second column, make it another statement.
+	if (s != NULL && *s != ';') return 0;
+	*alone = s == NULL || pgsql_stmt_skip_lead(s + 1, NULL) == NULL;
 	return bits;
 }
 
@@ -3671,7 +3736,8 @@ static uint32_t pgsql_scan_stmt_start(const char* s) {
 	for (const auto& t : pgsql_scan_stmt_targets) {
 		if ((s[0] | 0x20) == (t.word[0] | 0x20) && pgsql_stmt_first_keyword_is(s, t.word)) bits |= t.bit;
 	}
-	return bits;
+	if (bits & PGSQL_SCAN_TEMP_OBJECT) return pgsql_scan_create(s);
+	return ((bits & PGSQL_SCAN_PREPARE) && pgsql_scan_prepare_transaction(s)) ? 0 : bits;
 }
 
 // PGSQL_SCAN_SET_RESET when the statement at `s`, not the first of its query, begins with one of
@@ -3685,12 +3751,11 @@ static uint32_t pgsql_scan_later_stmt(const char* s) {
 }
 
 // U&"..." is a name written with escapes: U&"set\005fconfig" is set_config. Its letters cannot
-// be compared, so it stands for every word target. `q` points at the '"'.
+// be compared, so it stands for both names. Not for the advisory lock functions: that bit keeps the
+// connection, and any U&"..." name would. `q` points at the '"'.
 static uint32_t pgsql_scan_unicode_name(const char* text, const char* q) {
 	if (q - text < 2 || q[-1] != '&' || (q[-2] | 0x20) != 'u') return 0;
-	uint32_t bits = 0;
-	for (const auto& t : pgsql_scan_word_targets) bits |= t.bit;
-	return bits;
+	return PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS;
 }
 
 uint32_t pgsql_text_find_words(const char* text, size_t len, uint32_t targets) {
@@ -3703,17 +3768,19 @@ uint32_t pgsql_text_find_words(const char* text, size_t len, uint32_t targets) {
 	// after a ';', on a pointer of its own: the walk goes on right after the ';' and still reads every word there.
 	// A ';' inside those comments counts too, and ends the lookahead: no lookahead reads past the next ';', so
 	// the walk stays linear (";--;--.." or ";/*;/*.." made every ';' skip to the end).
-	auto later_at = [&](const char* x) {
+	// PGSQL_SCAN_PREPARE is looked for the same way, and at the start of the text.
+	auto later_at = [&](const char* x) -> uint32_t {
+		const uint32_t any = PGSQL_SCAN_SET_RESET | PGSQL_SCAN_PREPARE;
 		while (more(x)) {
 			if (isspace((unsigned char)*x)) {
 				x++;
 			} else if (*x == '-' && more(x + 1) && x[1] == '-') {
 				for (; more(x) && *x != '\n' && *x != '\r'; x++) {
-					if (*x == ';') return true;
+					if (*x == ';') return any;
 				}
 			} else if (*x == '/' && more(x + 1) && x[1] == '*') {
 				for (int depth = 0; more(x);) {
-					if (*x == ';') return true;
+					if (*x == ';') return any;
 					if (*x == '/' && more(x + 1) && x[1] == '*') { depth++; x += 2; }
 					else if (*x == '*' && more(x + 1) && x[1] == '/') { x += 2; if (--depth == 0) break; }
 					else x++;
@@ -3725,14 +3792,29 @@ uint32_t pgsql_text_find_words(const char* text, size_t len, uint32_t targets) {
 		const char* w = x;
 		while (more(x) && pgsql_ident_char(*x)) x++;
 		for (const char* k : pgsql_scan_later_keywords) {
-			if ((size_t)(x - w) == strlen(k) && strncasecmp(w, k, x - w) == 0) return true;
+			if ((size_t)(x - w) == strlen(k) && strncasecmp(w, k, x - w) == 0)
+				return strcmp(k, "PREPARE") == 0 ? any : (uint32_t)PGSQL_SCAN_SET_RESET;
 		}
-		return false;
+		return 0;
 	};
-	const bool later = (targets & PGSQL_SCAN_SET_RESET) != 0;
+	// Whether the CREATE that ends at `x` can be one pgsql_scan_create() reports: the word alone is common in data.
+	// A comment between the words counts, and the full digest then tells.
+	auto creates_state = [&](const char* x) {
+		for (;;) {
+			while (more(x) && isspace((unsigned char)*x)) x++;
+			if (more(x) && more(x + 1) && ((x[0] == '/' && x[1] == '*') || (x[0] == '-' && x[1] == '-'))) return true;
+			const char* w = x;
+			while (more(x) && pgsql_ident_char(*x)) x++;
+			auto is = [&](const char* k) { return (size_t)(x - w) == strlen(k) && strncasecmp(w, k, x - w) == 0; };
+			if (is("TEMP") || is("TEMPORARY") || is("SEQUENCE")) return true;
+			if (!is("OR") && !is("REPLACE") && !is("LOCAL") && !is("GLOBAL")) return false;
+		}
+	};
+	const uint32_t later = targets & (PGSQL_SCAN_SET_RESET | PGSQL_SCAN_PREPARE);
+	if (targets & PGSQL_SCAN_PREPARE) bits |= later_at(text) & PGSQL_SCAN_PREPARE;
 	for (const char* p = text; more(p);) {
 		if (*p == ';') {
-			if (later && (bits & PGSQL_SCAN_SET_RESET) == 0 && later_at(p + 1)) bits |= PGSQL_SCAN_SET_RESET;
+			if (later & ~bits) bits |= later_at(p + 1);
 			p++;
 			continue;
 		}
@@ -3742,7 +3824,9 @@ uint32_t pgsql_text_find_words(const char* text, size_t len, uint32_t targets) {
 		while (more(p) && pgsql_ident_char(*p)) p++;
 		bits |= pgsql_scan_word(w, p - w);
 		for (const auto& t : pgsql_scan_stmt_targets) {
-			if ((size_t)(p - w) == strlen(t.word) && strncasecmp(w, t.word, p - w) == 0) bits |= t.bit;
+			if ((w[0] | 0x20) != (t.word[0] | 0x20) || t.bit == PGSQL_SCAN_PREPARE) continue;   // PREPARE: later_at()
+			if ((size_t)(p - w) == strlen(t.word) && strncasecmp(w, t.word, p - w) == 0 &&
+				((t.bit & PGSQL_SCAN_TEMP_OBJECT) == 0 || creates_state(p))) bits |= t.bit;
 		}
 	}
 	return bits & targets;
@@ -3764,9 +3848,11 @@ uint32_t pgsql_digest_scan(const char* digest) {
 			continue;
 		}
 		if (c == '_') {
+			const char prev = p > digest ? p[-1] | 0x20 : 0;
+			if (!pgsql_scan_word_prev(prev)) { p++; continue; }
 			const char next = p[1] | 0x20;
 			bool maybe = false;
-			for (const auto& t : pgsql_scan_word_targets) maybe |= (next == t.next);
+			for (const auto& t : pgsql_scan_word_targets) maybe |= (prev == t.prev && next == t.next);
 			if (!maybe) { p++; continue; }
 			const char* w = p;
 			while (w > digest && pgsql_ident_char(w[-1])) w--;
@@ -3798,6 +3884,7 @@ uint32_t pgsql_digest_scan(const char* digest) {
 	// From an unterminated comment or quote on, the statements cannot be told apart, so every
 	// target counts wherever it stands as a word -- inside that comment's own kept text as
 	// well, since `lost` points at its opening "/*". A false match is the safe side of being wrong.
+	if (lost != NULL && pgsql_text_has_word(lost, "PREPARE")) found |= PGSQL_SCAN_PREPARE;
 	return found | pgsql_text_find_words(lost);
 }
 
