@@ -286,6 +286,7 @@
   "pgsql-reg_test_6793_client_cert_verify-t" : [ "legacy-g4","@proxysql_min_version:3.1" ],
   "pgsql-reg_test_6805_large_parameter_description-t" : [ "legacy-g1" ],
   "pgsql-reg_test_6852_native_bytes_recv-t" : [ "legacy-g2" ],
+  "pgsql-reg_test_6858_stats_tables-t" : [ "legacy-g2" ],
   "pgsql-reg_test_oversized_length_prefix-t" : [ "legacy-g4" ],
   "pgsql-reg_test_sasl_initial_response_truncated-t" : [ "legacy-g4" ],
   "pgsql-retry_guard_in_txn_on_broken_backend-t" : [ "legacy-g2" ],

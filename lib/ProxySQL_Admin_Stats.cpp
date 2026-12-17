@@ -2470,21 +2470,25 @@ void ProxySQL_Admin::stats___mysql_users() {
 	int num_users=GloMyAuth->dump_all_users(&ads, false);
 	if (num_users==0) return;
 
-	const char q[] {
-		"INSERT INTO stats_mysql_users(username,frontend_connections,frontend_max_connections) VALUES ('%s',%d,%d)"
+	// The username is bound, not written into the SQL text: a ' in it would end the string
+	// literal, drop the row and run the rest of the name as SQL.
+	auto [rc1, stmt_unique] = statsdb->prepare_v2(
+		"INSERT INTO stats_mysql_users(username,frontend_connections,frontend_max_connections) VALUES (?1,?2,?3)");
+	ASSERT_SQLITE_OK(rc1, statsdb);
+	sqlite3_stmt* stmt = stmt_unique.get();
+	auto insert_user = [this, stmt](const char* username, int conns, int max_conns) {
+		int rc = (*proxy_sqlite3_bind_text)(stmt, 1, username, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, statsdb);
+		rc = (*proxy_sqlite3_bind_int64)(stmt, 2, conns); ASSERT_SQLITE_OK(rc, statsdb);
+		rc = (*proxy_sqlite3_bind_int64)(stmt, 3, max_conns); ASSERT_SQLITE_OK(rc, statsdb);
+		SAFE_SQLITE3_STEP2(stmt);
+		(*proxy_sqlite3_clear_bindings)(stmt);
+		(*proxy_sqlite3_reset)(stmt);
 	};
-	char buf[256] = { 0 };
 
 	for (int i=0; i<num_users; i++) {
 		account_details_t *ad=ads[i];
 		if (ad->default_hostgroup>= 0) { // only not admin/stats
-			cfmt_t q_fmt = cstr_format(buf, q, ad->username, ad->num_connections_used, ad->max_connections);
-
-			if (q_fmt.str.size()) {
-				statsdb->execute(q_fmt.str.c_str());
-			} else {
-				statsdb->execute(buf);
-			}
+			insert_user(ad->username, ad->num_connections_used, ad->max_connections);
 		}
 		free(ad->username);
 		free(ad);
@@ -2498,13 +2502,7 @@ void ProxySQL_Admin::stats___mysql_users() {
 			int f_conns = atoi(row->fields[LDAP_USER_FIELD_IDX::FRONTEND_CONNECTIONS]);
 			int f_max_conns = atoi(row->fields[LDAP_USER_FIELD_IDX::FRONTED_MAX_CONNECTIONS]);
 
-			cfmt_t q_fmt = cstr_format(buf, q, username, f_conns, f_max_conns);
-
-			if (q_fmt.str.size()) {
-				statsdb->execute(q_fmt.str.c_str());
-			} else {
-				statsdb->execute(buf);
-			}
+			insert_user(username, f_conns, f_max_conns);
 		}
 	}
 
@@ -2518,21 +2516,22 @@ void ProxySQL_Admin::stats___pgsql_users() {
 	int num_users = GloPgAuth->dump_all_users(&ads, false);
 	if (num_users == 0) return;
 
-	const char q[] = "INSERT INTO stats_pgsql_users(username,frontend_connections,frontend_max_connections) VALUES ('%s',%d,%d)";
-
-	char buf[256] = { 0 };
+	// The username is bound, not written into the SQL text: a ' in it would end the string
+	// literal, drop the row and run the rest of the name as SQL.
+	auto [rc1, stmt_unique] = statsdb->prepare_v2(
+		"INSERT INTO stats_pgsql_users(username,frontend_connections,frontend_max_connections) VALUES (?1,?2,?3)");
+	ASSERT_SQLITE_OK(rc1, statsdb);
+	sqlite3_stmt* stmt = stmt_unique.get();
 
 	for (int i = 0; i < num_users; i++) {
 		pgsql_account_details_t* ad = ads[i];
 		if (ad->default_hostgroup >= 0) { // only not admin/stats
-			cfmt_t q_fmt = cstr_format(buf, q, ad->username, ad->num_connections_used, ad->max_connections);
-
-			if (q_fmt.str.size()) {
-				statsdb->execute(q_fmt.str.c_str());
-			}
-			else {
-				statsdb->execute(buf);
-			}
+			int rc = (*proxy_sqlite3_bind_text)(stmt, 1, ad->username, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, statsdb);
+			rc = (*proxy_sqlite3_bind_int64)(stmt, 2, ad->num_connections_used); ASSERT_SQLITE_OK(rc, statsdb);
+			rc = (*proxy_sqlite3_bind_int64)(stmt, 3, ad->max_connections); ASSERT_SQLITE_OK(rc, statsdb);
+			SAFE_SQLITE3_STEP2(stmt);
+			(*proxy_sqlite3_clear_bindings)(stmt);
+			(*proxy_sqlite3_reset)(stmt);
 		}
 		free(ad->username);
 		free(ad);
