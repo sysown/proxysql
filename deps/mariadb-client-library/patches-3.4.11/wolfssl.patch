@@ -1,0 +1,27 @@
+--- libmariadb/secure/openssl.c
++++ libmariadb/secure/openssl.c
+@@ -47 +47 @@
+-#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)
++#if defined(PROXYSQL_WOLFSSL) || (OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER))
+@@ -55 +55 @@
+-#if OPENSSL_VERSION_NUMBER >= 0x10100000L || \
++#if defined(PROXYSQL_WOLFSSL) || OPENSSL_VERSION_NUMBER >= 0x10100000L || \
+--- libmariadb/secure/proxysql_default_ca.h
++++ libmariadb/secure/proxysql_default_ca.h
+@@ -7,0 +8,4 @@
++#ifdef PROXYSQL_WOLFSSL
++/* Load CA files into each context with wolfSSL's trust-store API. */
++void proxysql_ssl_ca_cache_clear(void) {}
++#else
+@@ -8,0 +13 @@
++#endif
+@@ -40,0 +46,3 @@
++#ifdef PROXYSQL_WOLFSSL
++  (void)allow_cache;
++#else
+@@ -42,0 +51 @@
++#endif
+@@ -53,0 +63 @@
++#ifndef PROXYSQL_WOLFSSL
+@@ -55,0 +66 @@
++#endif

@@ -119,8 +119,13 @@ static constexpr int MYSQLX_FRONTEND_TLS_ERR_PROTOCOL_MISMATCH   = 3158;
 
 // Forward decl for OpenSSL SSL* (avoids dragging openssl/ssl.h into
 // every includer of this header).
+#ifdef PROXYSQL_WOLFSSL
+struct WOLFSSL;
+typedef struct WOLFSSL SSL;
+#else
 struct ssl_st;
 typedef struct ssl_st SSL;
+#endif
 
 // Classify an SSL_do_handshake failure into MysqlxTlsErrorClass.
 // Inputs:

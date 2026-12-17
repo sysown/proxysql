@@ -1,0 +1,5 @@
+--- src/interfaces/libpq/fe-secure-openssl.c
++++ src/interfaces/libpq/fe-secure-openssl.c
+@@ -1620 +1620 @@
+-#ifdef SSL_AD_NO_APPLICATION_PROTOCOL
++#if defined(SSL_AD_NO_APPLICATION_PROTOCOL) && defined(SSL_AD_REASON_OFFSET)

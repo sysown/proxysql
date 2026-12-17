@@ -296,7 +296,7 @@ int main(int, char**) {
         EVP_PKEY_CTX_free(pctx);
 
         X509* cert = X509_new();
-        X509_set_version(cert, X509_VERSION_3);
+        X509_set_version(cert, 2);
         ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
         X509_gmtime_adj(X509_getm_notBefore(cert), 0);
         X509_gmtime_adj(X509_getm_notAfter(cert), 60 * 60 * 24);
@@ -329,6 +329,7 @@ int main(int, char**) {
         SSL* server_ssl = SSL_new(sctx);
         const SSL_METHOD* client_method = TLS_client_method();
         SSL_CTX* cctx = SSL_CTX_new(client_method);
+        SSL_CTX_set_verify(cctx, SSL_VERIFY_NONE, nullptr);
         SSL* client_ssl = SSL_new(cctx);
         BIO* sbio = BIO_new(BIO_s_mem());
         BIO* cbio = BIO_new(BIO_s_mem());
@@ -370,7 +371,7 @@ int main(int, char**) {
 
     // ------------------------------------------------------------------
     // (12) pg_tls_server_end_point: RFC 5929 §4.1 upgrades either
-    // legacy certificate digest to SHA-256. AWS-LC cannot sign X.509 with MD5.
+    // legacy certificate digest to SHA-256. AWS-LC and wolfSSL use SHA-1 for this fixture.
     // ------------------------------------------------------------------
     {
         EVP_PKEY* pkey = nullptr;
@@ -382,7 +383,7 @@ int main(int, char**) {
         EVP_PKEY_CTX_free(pctx);
 
         X509* cert = X509_new();
-        X509_set_version(cert, X509_VERSION_3);
+        X509_set_version(cert, 2);
         ASN1_INTEGER_set(X509_get_serialNumber(cert), 2);
         X509_gmtime_adj(X509_getm_notBefore(cert), 0);
         X509_gmtime_adj(X509_getm_notAfter(cert), 60 * 60 * 24);
@@ -391,7 +392,7 @@ int main(int, char**) {
         X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
             (const unsigned char*)"test-legacy-digest", -1, -1, 0);
         X509_set_issuer_name(cert, name);
-#ifdef OPENSSL_IS_AWSLC
+#if defined(OPENSSL_IS_AWSLC) || defined(PROXYSQL_WOLFSSL)
         const EVP_MD* legacy_digest = EVP_sha1();
 #else
         const EVP_MD* legacy_digest = EVP_md5();
@@ -417,6 +418,7 @@ int main(int, char**) {
         SSL* server_ssl = SSL_new(sctx);
         const SSL_METHOD* client_method = TLS_client_method();
         SSL_CTX* cctx = SSL_CTX_new(client_method);
+        SSL_CTX_set_verify(cctx, SSL_VERIFY_NONE, nullptr);
         SSL* client_ssl = SSL_new(cctx);
         BIO* sbio = BIO_new(BIO_s_mem());
         BIO* cbio = BIO_new(BIO_s_mem());

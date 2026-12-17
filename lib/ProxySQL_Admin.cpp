@@ -3689,7 +3689,12 @@ void ProxySQL_Admin::dump_ssl_ciphers() {
 	if (GloVars.global.ssl_ctx == NULL) {
 		return;
 	}
-	STACK_OF(SSL_CIPHER) *ciphers = SSL_CTX_get_ciphers(GloVars.global.ssl_ctx);
+#ifdef PROXYSQL_WOLFSSL
+	std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(GloVars.global.ssl_ctx), SSL_free);
+	STACK_OF(SSL_CIPHER)* ciphers = ssl ? SSL_get_ciphers(ssl.get()) : nullptr;
+#else
+	STACK_OF(SSL_CIPHER)* ciphers = SSL_CTX_get_ciphers(GloVars.global.ssl_ctx);
+#endif
 	if (ciphers == NULL) {
 		return;
 	}

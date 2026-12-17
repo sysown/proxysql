@@ -59,7 +59,7 @@ IDIRS :=	-I$(TAP_IDIR) \
 			-I$(POSTGRESQL_IDIR) \
 			-I$(LIBSCRAM_IDIR) \
 			-I$(LIBUSUAL_IDIR) \
-			-I$(SSL_IDIR) \
+			$(TLS_INCLUDE_FLAGS) \
 			-I$(ZSTD_IDIR) \
 			-I$(PARSERSQL_IDIR) \
 			-I$(PROXYSQL_PATH)/deps/lz4/lz4/lib \
@@ -1693,19 +1693,19 @@ embedded_sqlite_adapter_unit-t: embedded_sqlite_adapter_unit-t.cpp $(PROXYSQL_PA
 	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp \
 		$(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp \
 		$(SQLITE3_LDIR)/sqlite3.o $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
-		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) -I$(SSL_IDIR) \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) $(TLS_INCLUDE_FLAGS) \
 		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) $(SSL_LDIR)/libcrypto.a -ldl -lpthread -lm -o $@
 
 embedded_sqlite_pg_profile_unit-t: embedded_sqlite_pg_profile_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp $(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp $(PROXYSQL_PATH)/include/Embedded_Prepared.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(PROXYSQL_PATH)/include/Embedded_SQLite_Adapter.h $(PROXYSQL_PATH)/include/sqlite3db.h $(SQLITE3_LDIR)/sqlite3.o $(SSL_LDIR)/libcrypto.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
 	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp \
 		$(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp \
 		$(SQLITE3_LDIR)/sqlite3.o $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
-		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) -I$(SSL_IDIR) \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) $(TLS_INCLUDE_FLAGS) \
 		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) $(SSL_LDIR)/libcrypto.a -ldl -lpthread -lm -o $@
 
 embedded_parameter_positions_unit-t: embedded_parameter_positions_unit-t.cpp $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp $(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp $(PROXYSQL_PATH)/include/Embedded_Prepared.h $(PROXYSQL_PATH)/include/Embedded_Execution.h $(PROXYSQL_PATH)/include/Embedded_SQLite_Adapter.h $(PROXYSQL_PATH)/include/sqlite3db.h $(SQLITE3_LDIR)/sqlite3.o $(SSL_LDIR)/libcrypto.a $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o
 	$(CXX) $< $(PROXYSQL_PATH)/lib/Embedded_Prepared.cpp $(PROXYSQL_PATH)/lib/Embedded_Quota.cpp $(PROXYSQL_PATH)/lib/Embedded_SQLite_Adapter.cpp \
 		$(PROXYSQL_PATH)/lib/proxy_sqlite3_symbols.cpp $(PROXYSQL_PATH)/lib/sha256crypt.cpp \
 		$(SQLITE3_LDIR)/sqlite3.o $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
-		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) -I$(SSL_IDIR) \
+		-I$(TAP_IDIR) -I$(PROXYSQL_PATH)/include -I$(SQLITE3_IDIR) $(TLS_INCLUDE_FLAGS) \
 		$(STDCPP) -O0 -ggdb $(WGCOV) $(LWGCOV) $(WASAN) $(SSL_LDIR)/libcrypto.a -ldl -lpthread -lm -o $@

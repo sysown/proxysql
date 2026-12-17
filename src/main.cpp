@@ -387,7 +387,9 @@ static void init_locks(void) {
 
 
 static bool check_tls_version() {
-#ifdef OPENSSL_IS_AWSLC
+#if defined(PROXYSQL_WOLFSSL)
+	proxy_info("Using wolfSSL %s\n", wolfSSL_lib_version());
+#elif defined(OPENSSL_IS_AWSLC)
 	proxy_info("Using %s\n", OpenSSL_version(OPENSSL_VERSION));
 #else
 	unsigned long version = OpenSSL_version_num();
@@ -421,16 +423,19 @@ void ProxySQL_Main_init_SSL_module() {
 	SSL_load_error_strings();
 	//ssl_method = (SSL_METHOD *)TLSv1_server_method();
 	//ssl_method = (SSL_METHOD *)SSLv23_server_method();
+#ifdef PROXYSQL_WOLFSSL
+	ssl_method = (SSL_METHOD *)TLS_method();
+#else
 	ssl_method = (SSL_METHOD *)TLS_server_method();
+#endif
 	GloVars.global.ssl_ctx = SSL_CTX_new(ssl_method);
 	if (GloVars.global.ssl_ctx==NULL)	{
 		ERR_print_errors_fp(stderr);
 		proxy_error("Unable to initialize SSL. Shutting down...\n");
 		exit(EXIT_SUCCESS); // we exit gracefully to not be restarted
 	}
-#ifdef OPENSSL_IS_AWSLC
-	// AWS-LC permits TLS 1.0 and 1.1 when enabled explicitly. Preserve
-	// the minimum negotiated with the standard OpenSSL build.
+#if defined(OPENSSL_IS_AWSLC) || defined(PROXYSQL_WOLFSSL)
+	// Match the minimum negotiated with the standard OpenSSL build.
 	constexpr int min_tls_version = TLS1_2_VERSION;
 #else
 	constexpr int min_tls_version = TLS1_VERSION;

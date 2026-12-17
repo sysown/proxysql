@@ -25,6 +25,10 @@ MARIADB_V40_PATCHES += mariadb_stmt.c.patch mariadb_lib.c.patch \
 	empty_split_compress_packet.patch \
 	async_auth_reply_cleanup.patch query_attributes.patch proxysql_connection_recovery.patch
 
+ifeq ($(TLS_PROVIDER),wolfssl)
+MARIADB_V40_PATCHES += wolfssl.patch
+endif
+
 MARIADB_V40_CMAKE := -Wno-dev -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 	-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF \
 	-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DDEFAULT_CHARSET=latin1 \
@@ -33,6 +37,10 @@ MARIADB_V40_CMAKE := -Wno-dev -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 	-DOPENSSL_SSL_LIBRARY=$(LIB_SSL_PATH) -DOPENSSL_CRYPTO_LIBRARY=$(LIB_CRYPTO_PATH) \
 	-DCLIENT_PLUGIN_CLIENT_ED25519=STATIC -DCLIENT_PLUGIN_CACHING_SHA2_PASSWORD=STATIC \
 	-DCLIENT_PLUGIN_SHA256_PASSWORD=STATIC -DCLIENT_PLUGIN_MYSQL_CLEAR_PASSWORD=STATIC
+ifeq ($(TLS_PROVIDER),wolfssl)
+MARIADB_V40_CMAKE += -DCMAKE_C_FLAGS="$(CFLAGS) $(WOLFSSL_CPPFLAGS)" \
+	-DCMAKE_CXX_FLAGS="$(CXXFLAGS) $(WOLFSSL_CPPFLAGS)"
+endif
 ifeq ($(UNAME_S),Darwin)
 MARIADB_V40_CMAKE += -DICONV_LIBRARIES=$$(brew --prefix libiconv)/lib/libiconv.dylib \
 	-DICONV_INCLUDE_DIR=$$(brew --prefix libiconv)/include

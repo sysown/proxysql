@@ -209,7 +209,7 @@ enum pgsql_sslstatus PgSQL_Data_Stream::do_ssl_handshake() {
 		X509* cert;
 		cert = SSL_get_peer_certificate(ssl);
 		if (cert) {
-			GENERAL_NAMES* alt_names = (stack_st_GENERAL_NAME*)X509_get_ext_d2i((X509*)cert, NID_subject_alt_name, 0, 0);
+			GENERAL_NAMES* alt_names = static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, 0, 0));
 			int alt_name_count = sk_GENERAL_NAME_num(alt_names);
 
 			// Iterate all the SAN names, looking for SPIFFE identifier
@@ -971,7 +971,12 @@ int PgSQL_Data_Stream::write_to_net() {
 	if (encrypted) {
 #ifdef PROXYSQL31
 		// A borrowed span can be a whole oversized packet: encrypt it in chunks (see ssl_write_chunk).
-		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), s > ssl_write_chunk ? ssl_write_chunk : s);
+#ifdef PROXYSQL_WOLFSSL
+		// Keep each write within libpq's read window with wolfSSL.
+		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), std::min(s, PGSQL_TLS_MAX_SEND_FRAGMENT));
+#else
+		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), std::min(s, ssl_write_chunk));
+#endif
 #else
 		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), s);
 #endif // PROXYSQL31
@@ -1915,7 +1920,9 @@ bool PgSQL_Data_Stream::start_client_tls() {
 		return false;
 	}
 	// Keep records within libpq's guaranteed read window. See PGSQL_TLS_MAX_SEND_FRAGMENT.
+#ifndef PROXYSQL_WOLFSSL
 	SSL_set_max_send_fragment(ssl, PGSQL_TLS_MAX_SEND_FRAGMENT);
+#endif
 	DSS = STATE_SSL_INIT;
 #ifdef PROXYSQL31
 	tls13_handshake_complete = false;

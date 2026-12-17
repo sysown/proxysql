@@ -1,0 +1,57 @@
+--- configure
++++ configure
+@@ -13072,11 +13072,11 @@
+ #ifdef __cplusplus
+ extern "C"
+ #endif
+-char CRYPTO_new_ex_data ();
++char wolfSSL_EVP_DigestInit ();
+ int
+ main ()
+ {
+-return CRYPTO_new_ex_data ();
++return wolfSSL_EVP_DigestInit ();
+   ;
+   return 0;
+ }
+@@ -13119,11 +13119,11 @@
+ #ifdef __cplusplus
+ extern "C"
+ #endif
+-char SSL_new ();
++char wolfSSL_new ();
+ int
+ main ()
+ {
+-return SSL_new ();
++return wolfSSL_new ();
+   ;
+   return 0;
+ }
+@@ -13153,7 +13153,7 @@
+   # Functions introduced in OpenSSL 1.1.1.
+   for ac_func in SSL_CTX_set_ciphersuites
+ do :
+-  ac_fn_c_check_func "$LINENO" "SSL_CTX_set_ciphersuites" "ac_cv_func_SSL_CTX_set_ciphersuites"
++  ac_fn_c_check_func "$LINENO" "wolfSSL_CTX_set_cipher_list" "ac_cv_func_SSL_CTX_set_ciphersuites"
+ if test "x$ac_cv_func_SSL_CTX_set_ciphersuites" = xyes; then :
+   cat >>confdefs.h <<_ACEOF
+ #define HAVE_SSL_CTX_SET_CIPHERSUITES 1
+@@ -13167,7 +13167,7 @@
+   # Function introduced in OpenSSL 1.0.2, not in LibreSSL.
+   for ac_func in SSL_CTX_set_cert_cb
+ do :
+-  ac_fn_c_check_func "$LINENO" "SSL_CTX_set_cert_cb" "ac_cv_func_SSL_CTX_set_cert_cb"
++  ac_fn_c_check_func "$LINENO" "wolfSSL_CTX_set_cert_cb" "ac_cv_func_SSL_CTX_set_cert_cb"
+ if test "x$ac_cv_func_SSL_CTX_set_cert_cb" = xyes; then :
+   cat >>confdefs.h <<_ACEOF
+ #define HAVE_SSL_CTX_SET_CERT_CB 1
+@@ -13180,7 +13180,7 @@
+   for ac_func in X509_get_signature_info SSL_CTX_set_num_tickets SSL_CTX_set_keylog_callback SSL_CTX_set_client_hello_cb
+ do :
+   as_ac_var=`$as_echo "ac_cv_func_$ac_func" | $as_tr_sh`
+-ac_fn_c_check_func "$LINENO" "$ac_func" "$as_ac_var"
++ac_fn_c_check_func "$LINENO" "wolf$ac_func" "$as_ac_var"
+ if eval test \"x\$"$as_ac_var"\" = x"yes"; then :
+   cat >>confdefs.h <<_ACEOF
+ #define `$as_echo "HAVE_$ac_func" | $as_tr_cpp` 1
