@@ -288,10 +288,10 @@ int main(int, char**) {
     // ------------------------------------------------------------------
     {
         EVP_PKEY* pkey = EVP_PKEY_new();
-        EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
+        EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
         EVP_PKEY_keygen_init(pctx);
         EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048);
-        EVP_PKEY_generate(pctx, &pkey);
+        EVP_PKEY_keygen(pctx, &pkey);
         EVP_PKEY_CTX_free(pctx);
 
         X509* cert = X509_new();
@@ -372,10 +372,10 @@ int main(int, char**) {
     // ------------------------------------------------------------------
     {
         EVP_PKEY* pkey = EVP_PKEY_new();
-        EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
+        EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
         EVP_PKEY_keygen_init(pctx);
         EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048);
-        EVP_PKEY_generate(pctx, &pkey);
+        EVP_PKEY_keygen(pctx, &pkey);
         EVP_PKEY_CTX_free(pctx);
 
         X509* cert = X509_new();

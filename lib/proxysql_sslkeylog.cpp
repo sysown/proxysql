@@ -226,7 +226,7 @@ __exit:
  * @see proxysql_keylog_write_line_callback
  */
 void proxysql_keylog_attach_callback(SSL_CTX* ssl_ctx) {
-    if (ssl_ctx && (SSL_CTX_get_keylog_callback(ssl_ctx) == (SSL_CTX_keylog_cb_func)NULL)) {
+    if (ssl_ctx && SSL_CTX_get_keylog_callback(ssl_ctx) == nullptr) {
 	    SSL_CTX_set_keylog_callback(ssl_ctx, proxysql_keylog_write_line_callback);
     }
 }

@@ -107,7 +107,24 @@ default: $(targets)
 include $(PROXYSQL_PATH)/common_mk/openssl_flags.mk
 
 
+ifeq ($(TLS_PROVIDER),aws-lc)
+OPENSSL_BUILD_STAMP := $(AWS_LC_BUILD_STAMP)
+
+$(AWS_LC_BUILD_STAMP): $(OPENSSL_STATIC_LIBS) $(SSL_IDIR)/openssl/base.h Makefile
+	@nm -g --defined-only $(OPENSSL_STATIC_LIBS) | awk '\
+		$$NF == "awslc_version_string" { crypto = 1 } \
+		$$NF == "SSL_set_renegotiate_mode" { ssl = 1 } \
+		END { exit !(crypto && ssl) }' || \
+		{ echo "Expected unprefixed AWS-LC static libraries in $(SSL_LDIR)" >&2; exit 1; }
+	@set -e; temp=$$(mktemp "$@.XXXXXX"); \
+		trap 'rm -f "$$temp"' EXIT; \
+		printf '%s\n' "$(SSL_PATH)" > "$$temp"; mv -f "$$temp" "$@"
+
+.PHONY: libssl
+libssl: $(AWS_LC_BUILD_STAMP)
+else
 include $(PROXYSQL_PATH)/deps/libssl/build.mk
+endif
 
 libinjection/libinjection/src/libinjection.a:
 	cd libinjection && rm -rf libinjection-*/ || true
@@ -496,7 +513,12 @@ libusual/libusual/.libs/libusual.a: $(OPENSSL_BUILD_STAMP) libusual/tls_free_nam
 	cd libusual && tar -zxf libusual-*.tar.gz
 	cd libusual/libusual && patch -p1 < ../tls_free_namespace.patch
 	cd libusual/libusual && ./autogen.sh
+ifeq ($(TLS_PROVIDER),aws-lc)
+	# ProxySQL uses libusual's utility functions and has its own TLS layer.
+	cd libusual/libusual && $(LIBUSUAL_LIBS) ./configure --without-openssl --disable-shared
+else
 	cd libusual/libusual && CPPFLAGS="-I$(SSL_IDIR)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$(SSL_LDIR)" $(LIBUSUAL_LIBS) ./configure --with-openssl="$(SSL_PATH)" --disable-shared
+endif
 	cd libusual/libusual && CC=${CC} CXX=${CXX} ${MAKE}
 
 libusual: libusual/libusual/.libs/libusual.a

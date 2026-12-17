@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Standalone experiment for #6898. Uses a scratch build of the committed checkout.
+# Standalone checks for #6898. Uses a scratch build of the committed checkout.
 set -euo pipefail
 
 if [[ ${PROXYSQL40:-0} != 1 || $# != 1 ]]; then
@@ -39,12 +39,10 @@ git -C "$repo" archive "$revision" common_mk include/makefiles_vars.mk src/proxy
     test/tap/test_helpers/test_init.h test/tap/tests/unit/pgsql_scram_client_final_unit-t.cpp |
     tar -xf - -C "$scratch"
 
-# Supply all paths together so consumers use one set of headers and archives.
 build=(make -C "$scratch/deps" -j"${JOBS:-4}" PROXYSQL40=1 DEPS_MODE=source
-       OPENSSL_BUILD_STAMP= SSL_PATH="$prefix" SSL_IDIR="$prefix/include" SSL_LDIR="$prefix/lib"
-       LIB_SSL_PATH="${ssl[0]}" LIB_CRYPTO_PATH="${ssl[1]}")
+       TLS_PROVIDER=aws-lc AWS_LC_PREFIX="$prefix")
 "${build[@]}" \
-    postgresql libscram mariadb_client curl >"$scratch/build.log" 2>&1 ||
+    postgresql libscram mariadb_client curl libusual >"$scratch/build.log" 2>&1 ||
     { tail -100 "$scratch/build.log"; exit 1; }
 
 # TAP's standalone test support does not load the optional noise tools.
@@ -74,16 +72,10 @@ if [[ $curl_version != *AWS-LC/* ]]; then
     exit 1
 fi
 
-# Archive creation does not resolve references. Report the known link blockers
-# separately from the checks that can run with these archives today.
+# Catch the CA-cache error API mismatch before the full daemon link.
 connector=$(find "$scratch/deps/mariadb-client-library" -name libmariadbclient.a -print -quit)
-if nm -u "$connector" | awk '$NF == "ERR_raise" { found = 1 } END { exit !found }' &&
-   ! nm -g --defined-only "${ssl[@]}" | awk '$NF == "ERR_raise" { found = 1 } END { exit !found }'; then
-    printf 'Connector/C link blocker: ERR_raise is unresolved with AWS-LC.\n'
-fi
-if "${build[@]}" libusual >"$scratch/libusual.log" 2>&1; then
-    printf 'libusual compiled and linked.\n'
-else
-    grep -E 'multiple definition.*SSL_CTX_set_dh_auto|undefined reference.*X509_STORE_CTX_get_obj_by_subject' \
-        "$scratch/libusual.log" || { tail -100 "$scratch/libusual.log"; exit 1; }
+test -s "$connector"
+if nm -u "$connector" | awk '$NF == "ERR_raise" { found = 1 } END { exit !found }'; then
+    printf 'Connector/C still references the OpenSSL 3 error API.\n' >&2
+    exit 1
 fi
