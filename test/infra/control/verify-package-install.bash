@@ -120,7 +120,7 @@ is_elf() { [ "$(head -c4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454
 echo "==> Installing package: /tmp/pkg.$PKG_TYPE"
 case "$PKG_TYPE" in
     deb)
-        apt-get update -qq 2>/dev/null || true
+        apt-get -o Acquire::http::No-Cache=true -o APT::Update::Error-Mode=any update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/pkg.deb 2>&1
         ;;
     rpm)
@@ -192,8 +192,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Keep the verification deadline in the container so this also works on
+# hosts without GNU timeout.
 echo "==> Starting clean container from $IMAGE ..."
-if ! docker run -d --name "$CID" "$IMAGE" sleep 120 >/dev/null 2>&1; then
+if ! docker run -d --name "$CID" "$IMAGE" sleep 600 >/dev/null 2>&1; then
     echo "ERROR: could not start container from $IMAGE" >&2
     exit 1
 fi
