@@ -10,7 +10,7 @@ import subprocess
 from urllib.parse import urlsplit
 
 FORMAT_VERSION = 1
-DEPENDENCIES = ('duckdb', 'openssl')
+DEPENDENCIES = ('openssl',)
 FLAGS = ('CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LDFLAGS', 'MACOSX_DEPLOYMENT_TARGET',
          'SDKROOT', 'CMAKE_TOOLCHAIN_FILE', 'CMAKE_GENERATOR', 'CMAKE_PREFIX_PATH',
          'CMAKE_OSX_ARCHITECTURES', 'ARCHFLAGS', 'CROSS_COMPILE', 'KERNEL_BITS',
@@ -61,10 +61,7 @@ def assignment(path, name):
 
 def configuration(dependency, root):
     root = Path(root)
-    if dependency == 'duckdb':
-        directory, setting = 'duckdb', 'DUCKDB_CMAKE_FLAGS'
-        version = assignment(root / 'deps/duckdb/build.mk', 'DUCKDB_VERSION')
-    elif dependency == 'openssl':
+    if dependency == 'openssl':
         directory, setting = 'libssl', 'OPENSSL_CONFIGURE_FLAGS'
         version = assignment(root / 'common_mk/openssl_flags.mk', 'OPENSSL_VERSION')
     else:
@@ -73,9 +70,9 @@ def configuration(dependency, root):
         raise ValueError('invalid dependency version')
     base = root / 'deps' / directory
     return {'directory': directory, 'version': version, 'setting': setting,
-            'archive': base / (dependency + '-' + version + ('.tar.xz' if dependency == 'duckdb' else '.tar.gz')),
+            'archive': base / (dependency + '-' + version + '.tar.gz'),
             'recipe': base / 'build.mk',
-            'tree': base / ('duckdb' if dependency == 'duckdb' else 'openssl-' + version)}
+            'tree': base / ('openssl-' + version)}
 
 
 def command_output(args, environ, input_data=None):
@@ -171,12 +168,6 @@ def build_identity(dependency, root, environ):
     if environ.get('WITHTSAN') == '1' and policy.exists():
         helper[policy.name] = digest_file(policy)
     setting = environ.get(conf['setting'], assignment(conf['recipe'], conf['setting']))
-    if dependency == 'duckdb' and environ.get('WITHTSAN') == '1':
-        required = ['-DENABLE_THREAD_SANITIZER=ON', '-DENABLE_JEMALLOC=OFF']
-        # Match the source Make recipe's final overrides. Checking membership
-        # alone misses an earlier ON followed by a later conflicting OFF.
-        if shlex.split(setting)[-2:] != required:
-            setting += ' ' + ' '.join(required)
     flags = {key: environ.get(key, '') for key in FLAGS}
     # Custom toolchain files can include arbitrary other files. Source fallback
     # is safer than claiming that hashing the top-level file captures all inputs.
@@ -195,21 +186,7 @@ def build_identity(dependency, root, environ):
     native_cpu = re.search(r'-(?:march|mtune|mcpu)\s*=\s*native\b',
                            ' '.join([setting] + [environ.get(key, '') for key in
                                                 FLAGS + ('CC', 'CXX')]))
-    # DuckDB's NATIVE_ARCH option enables CPU-dependent compilation without
-    # adding a native flag to these inputs. CMake cache booleans treat every
-    # value other than a false constant as enabled when read as a variable.
-    native_arch = False
-    if dependency == 'duckdb':
-        tokens = iter(setting_tokens)
-        for token in tokens:
-            definition = next(tokens, '') if token == '-D' else token[2:] if token.startswith('-D') else ''
-            match = re.fullmatch(r'NATIVE_ARCH(?::[^=]+)?=(.*)', definition, re.S)
-            if match:
-                value = match.group(1).upper()
-                native_arch = native_arch or (value not in
-                    ('', '0', 'OFF', 'NO', 'FALSE', 'N', 'IGNORE', 'NOTFOUND')
-                    and not value.endswith('-NOTFOUND'))
-    eligible = eligible and not (unprobed_setting or native_cpu or native_arch or
+    eligible = eligible and not (unprobed_setting or native_cpu or
                                  flags['CMAKE_C_FLAGS'] or flags['CMAKE_CXX_FLAGS'] or
                                  flags['CMAKE_EXE_LINKER_FLAGS'] or flags['CROSS_COMPILE'])
     toolchain = toolchain_identity(environ)

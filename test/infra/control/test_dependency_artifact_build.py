@@ -37,7 +37,7 @@ class BuildProfileTests(unittest.TestCase):
     def build(self, profile, **compiler_env):
         env = dict(self.env, **compiler_env)
         return subprocess.run(['bash', str(self.root / 'deps/artifacts/build.bash'), profile,
-                               'duckdb', str(self.root / 'output'), 'sysown/proxysql',
+                               'openssl', str(self.root / 'output'), 'sysown/proxysql',
                                'dependency-artifacts-v1-1-1'], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               universal_newlines=True, timeout=15)

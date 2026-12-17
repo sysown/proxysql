@@ -7,7 +7,6 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
-import subprocess
 import tarfile
 import tempfile
 
@@ -18,8 +17,6 @@ ROOT = Path(__file__).resolve().parents[2]
 MAX_METADATA = 4 * 1024 * 1024
 MAX_UNPACKED = 4 * 1024 * 1024 * 1024
 MAX_FILES = 100000
-DUCKDB_STATIC_LOADER_FILES = ['build/release/src/duckdb_static_extension_loader.c',
-                             'extension/loader/static_extension_autoregister.cpp']
 
 
 def safe_path(name):
@@ -30,22 +27,9 @@ def safe_path(name):
     return name
 
 
-def duckdb_archives(tree):
-    result = subprocess.run(['sh', str(ROOT / 'deps/duckdb/list-static-archives.sh'),
-                             str(tree / 'build/release')], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
-    if result.returncode:
-        raise ValueError(result.stderr.strip())
-    return [Path(p).relative_to(tree).as_posix() for p in result.stdout.splitlines()]
-
-
 def validate_tree(dependency, tree, version=None):
     tree = Path(tree).resolve()
-    if dependency == 'duckdb':
-        required = ['src/include/duckdb.h', 'src/include/duckdb_static_extension.h',
-                    'build/release/DuckDBExports.cmake']
-        required += DUCKDB_STATIC_LOADER_FILES + duckdb_archives(tree)
-    elif dependency == 'openssl':
+    if dependency == 'openssl':
         required = ['libssl.a', 'libcrypto.a', 'include/openssl/ssl.h',
                     'include/openssl/crypto.h', 'include/openssl/opensslv.h',
                     'include/openssl/configuration.h', 'apps/openssl.cnf']
@@ -72,18 +56,12 @@ def validate_tree(dependency, tree, version=None):
 def collect_payload(dependency, tree, version=None):
     tree = Path(tree).resolve()
     validate_tree(dependency, tree, version)
-    if dependency == 'duckdb':
-        files = [p.relative_to(tree).as_posix() for p in (tree / 'src/include').rglob('*')
-                 if p.is_file() or p.is_symlink()]
-        files += ['build/release/DuckDBExports.cmake'] + DUCKDB_STATIC_LOADER_FILES + duckdb_archives(tree)
-        license_dirs = [tree, tree / 'third_party', tree / 'extension']
-    else:
-        files = [p.relative_to(tree).as_posix() for p in (tree / 'include/openssl').rglob('*')
-                 if p.is_file() or p.is_symlink()]
-        files += ['libssl.a', 'libcrypto.a', 'apps/openssl.cnf']
-        files += [p.relative_to(tree).as_posix() for p in (tree / 'providers').rglob('*')
-                  if p.is_file() and p.suffix in ('.so', '.dylib')]
-        license_dirs = [tree]
+    files = [p.relative_to(tree).as_posix() for p in (tree / 'include/openssl').rglob('*')
+             if p.is_file() or p.is_symlink()]
+    files += ['libssl.a', 'libcrypto.a', 'apps/openssl.cnf']
+    files += [p.relative_to(tree).as_posix() for p in (tree / 'providers').rglob('*')
+              if p.is_file() and p.suffix in ('.so', '.dylib')]
+    license_dirs = [tree]
     for directory in license_dirs:
         paths = directory.iterdir() if directory == tree else directory.rglob('*')
         files += [p.relative_to(tree).as_posix() for p in paths

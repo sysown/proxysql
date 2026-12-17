@@ -20,7 +20,7 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$r
 export GIT_VERSION=$(git describe --long --abbrev=7 --tags)
 jobs=${DEPS_BUILD_JOBS:-2}
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid DEPS_BUILD_JOBS' >&2; exit 1; }
-case "$dependency" in openssl) target=libssl;; duckdb) target=duckdb;; *) exit 1;; esac
+case "$dependency" in openssl) target=libssl;; *) exit 1;; esac
 for compiler_variable in CC CXX; do
     read -r -a compiler_command <<< "${!compiler_variable}"
     language=c

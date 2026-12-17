@@ -1,4 +1,4 @@
-"""Bundle safety and completeness, without compiling either dependency."""
+"""Bundle safety and completeness, without compiling the dependency."""
 import copy
 import hashlib
 import importlib
@@ -18,26 +18,16 @@ sys.path.insert(0, str(ROOT / 'deps/artifacts'))
 
 
 def fixture_tree(tree, dependency, openssl_patch=9):
-    files = {'LICENSE': b'license'}
-    if dependency == 'duckdb':
-        files.update({'src/include/duckdb.h': b'header',
-                      'src/include/duckdb_static_extension.h': b'static extension API',
-                      'build/release/src/duckdb_static_extension_loader.c': b'generated loader',
-                      'extension/loader/static_extension_autoregister.cpp': b'loader constructor',
-                      'build/release/src/libduckdb_static.a': b'!<arch>\n',
-                      'build/release/extension/parquet/libparquet_extension.a': b'!<arch>\n',
-                      'build/release/DuckDBExports.cmake': (
-                          b'  IMPORTED_LOCATION_RELEASE "/old/build/release/src/libduckdb_static.a"\n'
-                          b'  IMPORTED_LOCATION_RELEASE "/old/build/release/extension/parquet/libparquet_extension.a"\n')})
-    else:
-        files.update({'libssl.a': b'!<arch>\n', 'libcrypto.a': b'!<arch>\n',
-                      'include/openssl/ssl.h': b'ssl header',
-                      'include/openssl/crypto.h': b'crypto header',
-                      'include/openssl/configuration.h': b'generated configuration',
-                      'include/openssl/opensslv.h': (
-                          '# define OPENSSL_VERSION_MAJOR 3\n# define OPENSSL_VERSION_MINOR 5\n'
-                          f'# define OPENSSL_VERSION_PATCH {openssl_patch}\n').encode(),
-                      'providers/legacy.so': b'provider', 'apps/openssl.cnf': b'configuration'})
+    assert dependency == 'openssl'
+    files = {'LICENSE': b'license',
+             'libssl.a': b'!<arch>\n', 'libcrypto.a': b'!<arch>\n',
+             'include/openssl/ssl.h': b'ssl header',
+             'include/openssl/crypto.h': b'crypto header',
+             'include/openssl/configuration.h': b'generated configuration',
+             'include/openssl/opensslv.h': (
+                 '# define OPENSSL_VERSION_MAJOR 3\n# define OPENSSL_VERSION_MINOR 5\n'
+                 f'# define OPENSSL_VERSION_PATCH {openssl_patch}\n').encode(),
+             'providers/legacy.so': b'provider', 'apps/openssl.cnf': b'configuration'}
     for relative, data in files.items():
         path = tree / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,7 +37,7 @@ def fixture_tree(tree, dependency, openssl_patch=9):
 
 def fixture_identity(dependency):
     return {'format_version': 1, 'dependency': dependency, 'eligible': True,
-            'version': '2.0.0' if dependency == 'duckdb' else '3.5.9'}
+            'version': '3.5.9'}
 
 
 class BundleTests(unittest.TestCase):
@@ -58,9 +48,9 @@ class BundleTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.tree = self.root / 'original'
-        fixture_tree(self.tree, 'duckdb')
+        fixture_tree(self.tree, 'openssl')
 
-    def bundle(self, dep='duckdb', tree=None):
+    def bundle(self, dep='openssl', tree=None):
         output = self.root / (dep + '.tar.gz')
         entry = self.api.create_bundle(dep, tree or self.tree, fixture_identity(dep), output)
         entry.update(url='https://github.com/sysown/proxysql/releases/download/deps/a.tar.gz',
@@ -79,8 +69,8 @@ class BundleTests(unittest.TestCase):
         entry['sha256'] = hashlib.sha256(source.read_bytes()).hexdigest()
         entry['size'] = source.stat().st_size
 
-    def test_roundtrip_both_dependencies_and_deterministic_archives(self):
-        for dep in ('duckdb', 'openssl'):
+    def test_roundtrip_and_deterministic_archives(self):
+        for dep in ('openssl',):
             with self.subTest(dep=dep):
                 tree = self.root / dep
                 files = fixture_tree(tree, dep)
@@ -94,7 +84,7 @@ class BundleTests(unittest.TestCase):
                     self.assertEqual(data, (target / name).read_bytes())
 
     def test_restored_root_is_traversable_by_other_build_users(self):
-        for dep in ('duckdb', 'openssl'):
+        for dep in ('openssl',):
             with self.subTest(dep=dep):
                 tree = self.root / dep
                 fixture_tree(tree, dep)
@@ -109,15 +99,15 @@ class BundleTests(unittest.TestCase):
                     self.assertEqual(0o755, stat.S_IMODE(directory.stat().st_mode), str(directory))
 
     def test_missing_required_archive_or_generated_header_fails_packaging(self):
-        for dep, missing in [('duckdb', 'build/release/extension/parquet/libparquet_extension.a'),
-                              ('duckdb', 'src/include/duckdb_static_extension.h'),
-                              ('duckdb', 'build/release/src/duckdb_static_extension_loader.c'),
-                              ('duckdb', 'extension/loader/static_extension_autoregister.cpp'),
+        for dep, missing in [('openssl', 'libssl.a'),
+                              ('openssl', 'libcrypto.a'),
+                              ('openssl', 'include/openssl/ssl.h'),
+                              ('openssl', 'apps/openssl.cnf'),
                               ('openssl', 'include/openssl/configuration.h')]:
             tree = self.root / dep
             fixture_tree(tree, dep)
             (tree / missing).unlink()
-            with self.subTest(dep=dep), self.assertRaises(ValueError):
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
                 self.bundle(dep, tree)
 
     def test_wrong_openssl_headers_fail(self):
@@ -138,7 +128,7 @@ class BundleTests(unittest.TestCase):
         for name, kind in [('../escape', tarfile.REGTYPE), ('/absolute', tarfile.REGTYPE),
                            ('payload/link', tarfile.SYMTYPE), ('payload/device', tarfile.CHRTYPE),
                            ('payload/undeclared', tarfile.REGTYPE),
-                           ('payload/src/include/duckdb.h', tarfile.REGTYPE)]:
+                           ('payload/include/openssl/ssl.h', tarfile.REGTYPE)]:
             archive, entry = self.bundle()
             def add(members):
                 info = tarfile.TarInfo(name)
@@ -155,11 +145,11 @@ class BundleTests(unittest.TestCase):
             archive, entry = self.bundle()
             def change(members):
                 if mutation == 'missing':
-                    return [(m, d) for m, d in members if not m.name.endswith('duckdb.h')]
+                    return [(m, d) for m, d in members if not m.name.endswith('openssl/ssl.h')]
                 result = []
                 for member, data in members:
-                    if mutation == 'digest' and member.name.endswith('duckdb.h'):
-                        data = b'change'
+                    if mutation == 'digest' and member.name.endswith('openssl/ssl.h'):
+                        data = b'x' * len(data)  # same size: only the digest differs
                     if mutation == 'identity' and member.name == 'manifest.json':
                         manifest = json.loads(data)
                         manifest['identity']['version'] = '9.9.9'

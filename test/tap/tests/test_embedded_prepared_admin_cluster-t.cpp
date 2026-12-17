@@ -12,9 +12,9 @@
 
 namespace {
 using prepared_owned_fixture::Fixture;
-using duckdb_replica_test::cell;
-using duckdb_replica_test::query;
-using duckdb_replica_test::wait_for;
+using embedded_prepared_test::cell;
+using embedded_prepared_test::query;
+using embedded_prepared_test::wait_for;
 
 struct Traffic {
     std::atomic<bool> pause{false};
@@ -37,7 +37,7 @@ void mysql_traffic(int port, bool stats, Traffic &traffic, Client &client) {
     mysql_thread_init();
     const char *user = stats ? "fixture_stats" : "fixture_admin";
     std::unique_ptr<MYSQL, decltype(&mysql_close)> connection(
-        duckdb_replica_test::connect("127.0.0.1", port, user, user), mysql_close);
+        embedded_prepared_test::connect("127.0.0.1", port, user, user), mysql_close);
     std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> statement(
         connection ? mysql_stmt_init(connection.get()) : nullptr, mysql_stmt_close);
     if (!statement || mysql_stmt_prepare(statement.get(), "SELECT ?", 8)) {
@@ -150,8 +150,8 @@ int main() {
     if (getenv("TAP_EMBEDDED_PREPARED_EXTERNAL"))
         BAIL_OUT("Cluster test requires two owned ProxySQL processes");
     alarm(80);
-    Fixture a("native", false);
-    Fixture b("native", false);
+    Fixture a;
+    Fixture b;
 
     if (!cluster_credentials(a.admin) || !cluster_credentials(b.admin))
         BAIL_OUT("cannot configure private Cluster credentials");

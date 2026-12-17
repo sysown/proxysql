@@ -1,13 +1,13 @@
 #ifndef PREPARED_OWNED_FIXTURE_H
 #define PREPARED_OWNED_FIXTURE_H
 // Each acceptance client owns its ProxySQL process, listeners and private data.
-#include "duckdb_replica_test_utils.h"
+#include "embedded_prepared_test_utils.h"
 #undef PROTOCOL_VERSION
 #include <algorithm>
 #include <filesystem>
 #include <map>
 namespace prepared_owned_fixture {
-using namespace duckdb_replica_test;
+using namespace embedded_prepared_test;
 struct Fixture {
     inline static std::vector<Fixture *> active;
     static void exit_cleanup() {
@@ -17,12 +17,12 @@ struct Fixture {
             fixture->cleanup();
         }
     }
-    std::string dir, binary, plugin;
+    std::string dir, binary;
     pid_t pid = -1;
     MYSQL *admin = nullptr;
     std::vector<int> leases;
     std::map<std::string, std::pair<bool, std::string>> saved;
-    int a, ap, m, p, d, dp;
+    int a, ap, m, p;
     int port() {
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in addr{};
@@ -40,7 +40,7 @@ struct Fixture {
         saved[key] = {old != nullptr, old ? old : ""};
         setenv(key, value.c_str(), 1);
     }
-    bool config(bool load) {
+    bool config() {
         std::ofstream f(dir + "/proxysql.cnf");
         f << "admin_variables={admin_credentials=\"fixture_admin:fixture_admin\";stats_credentials="
              "\"fixture_stats:fixture_stats\";mysql_ifaces=\"127.0.0.1:"
@@ -51,18 +51,14 @@ struct Fixture {
              "default_hostgroup=0;})\n"
           << "pgsql_users=({username=\"fixture_client\";password=\"fixture_client\";active=1;"
              "default_hostgroup=0;})\n";
-        if (load)
-            f << "plugins=(" << config_string(plugin) << ")\n";
         return bool(f);
     }
-    bool start(bool load) {
-        if (!config(load))
+    bool start() {
+        if (!config())
             return false;
         for (size_t i = 0; i < leases.size(); ++i) {
-            if (load || i < 4) {
-                close(leases[i]);
-                leases[i] = -1;
-            }
+            close(leases[i]);
+            leases[i] = -1;
         }
         fflush(nullptr);
 #ifdef __linux__
@@ -92,14 +88,7 @@ struct Fixture {
             [&] {
                 if (!admin)
                     admin = connect("127.0.0.1", a, "fixture_admin", "fixture_admin");
-                if (!admin)
-                    return false;
-                if (!load)
-                    return true;
-                MYSQL *c = connect("127.0.0.1", d, "fixture_client", "fixture_client");
-                if (c)
-                    mysql_close(c);
-                return c != nullptr;
+                return admin != nullptr;
             },
             10);
         if (!ready)
@@ -132,13 +121,10 @@ struct Fixture {
         }
         return true;
     }
-    Fixture(const char *mysql_dialect = "native", bool with_duckdb = true) {
+    Fixture() {
         const char *external = getenv("TAP_EMBEDDED_PREPARED_EXTERNAL");
-        if (external && std::string(external) == "1") {
-            if (std::string(mysql_dialect) != "native")
-                BAIL_OUT("analytical tests require an owned fixture");
+        if (external && std::string(external) == "1")
             return;
-        }
         static const int cleanup_registered = std::atexit(exit_cleanup);
         if (cleanup_registered)
             BAIL_OUT("cannot register fixture cleanup");
@@ -156,40 +142,17 @@ struct Fixture {
             std::filesystem::absolute(getenv("TAP_PROXYSQL_BINARY") ? getenv("TAP_PROXYSQL_BINARY")
                                                                     : PROXYSQL_TEST_BINARY)
                 .string();
-        plugin = std::filesystem::absolute(getenv("TAP_DUCKDB_PLUGIN") ? getenv("TAP_DUCKDB_PLUGIN")
-                                                                       : DUCKDB_TEST_PLUGIN)
-                     .string();
         a = port();
         ap = port();
         m = port();
         p = port();
-        d = port();
-        dp = port();
-        if (access(binary.c_str(), X_OK) || (with_duckdb && access(plugin.c_str(), R_OK)) || !start(false)) {
+        if (access(binary.c_str(), X_OK) || !start()) {
             cleanup();
             BAIL_OUT("cannot start owned prepared fixture");
-        }
-        if (with_duckdb) {
-            bool configured = query(
-                admin, "INSERT OR REPLACE INTO disk.global_variables VALUES('duckdb-database_path'," +
-                           quote(dir + "/prepared.duckdb") + "),('duckdb-mysql_ifaces'," +
-                           quote("127.0.0.1:" + std::to_string(d)) + "),('duckdb-pgsql_ifaces'," +
-                           quote("127.0.0.1:" + std::to_string(dp)) + "),('duckdb-threads','2')," +
-                           "('duckdb-mysql_dialect'," + quote(mysql_dialect) + ")");
-            stop();
-            if (!configured || !start(true)) {
-                std::ifstream log(dir + "/proxysql.log");
-                std::string line;
-                while (std::getline(log, line)) diag("fixture log: %s", line.c_str());
-                cleanup();
-                BAIL_OUT("cannot initialize owned prepared fixture");
-            }
         }
         set("TAP_HOST", "127.0.0.1");
         set("TAP_USERNAME", "fixture_client");
         set("TAP_PASSWORD", "fixture_client");
-        set("TAP_DUCKDB_MYSQL_PORT", std::to_string(d));
-        set("TAP_DUCKDB_PGSQL_PORT", std::to_string(dp));
         set("TAP_ADMINPORT", std::to_string(a));
         set("TAP_ADMINUSERNAME", "fixture_admin");
         set("TAP_ADMINPASSWORD", "fixture_admin");
@@ -201,14 +164,6 @@ struct Fixture {
         set("TAP_PGSQL_ADMINPASSWORD", "fixture_admin");
         set("TAP_PGSQL_STATSUSERNAME", "fixture_stats");
         set("TAP_PGSQL_STATSPASSWORD", "fixture_stats");
-    }
-    bool reopen_read_only() {
-        if (dir.empty() || !admin)
-            return false;
-        const bool configured = query(admin,
-            "INSERT OR REPLACE INTO disk.global_variables VALUES('duckdb-read_only','true')");
-        stop();
-        return configured && start(true);
     }
     void cleanup() {
         stop();

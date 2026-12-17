@@ -45,7 +45,7 @@ static void check_wire_statement_ids(MYSQL* connection) {
     "COM_STMT_RESET returns 1243 for an unknown statement id");
  const bool close_sent =
      !ma_simple_command(connection, COM_STMT_CLOSE, unknown_id, sizeof(unknown_id), 1, nullptr);
- ok(close_sent && duckdb_replica_test::cell(connection, "SELECT 17") == "17",
+ ok(close_sent && embedded_prepared_test::cell(connection, "SELECT 17") == "17",
     "COM_STMT_CLOSE for an unknown statement id sends no response before the next query");
 }
 
@@ -139,7 +139,7 @@ struct Cleanup {
  }
 };
 int main(int argc, char** argv) {
-    prepared_owned_fixture::Fixture fixture("native", false);
+    prepared_owned_fixture::Fixture fixture;
  plan(NO_PLAN);
  const char* host = required("TAP_HOST");
  int port = std::atoi(required("TAP_ADMINPORT"));
@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
    ok(mysql_stmt_prepare(stmt, sql, sizeof(sql) - 1) != 0,
       "legacy MySQL Admin/STATS rejects parameterized prepare");
    mysql_stmt_close(stmt);
-   ok(duckdb_replica_test::cell(connection, "SELECT 17") == "17",
+   ok(embedded_prepared_test::cell(connection, "SELECT 17") == "17",
       "legacy MySQL Admin/STATS still accepts simple queries");
   }
   mysql_close(st);
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
   return exit_status();
  }
  if (fixture.admin) {
-  MYSQL* frontend = duckdb_replica_test::connect(host, fixture.m, "fixture_client", "fixture_client");
+  MYSQL* frontend = embedded_prepared_test::connect(host, fixture.m, "fixture_client", "fixture_client");
   ok(frontend && admin_login_denied(host, port, "fixture_client", "fixture_client"),
      "ordinary MySQL credentials work on the frontend and are denied on the Admin listener");
   if (frontend) mysql_close(frontend);
@@ -245,7 +245,7 @@ int main(int argc, char** argv) {
               std::to_string(hg) + ",'127.0.0.1',1)"), "read-only mode also denies ordinary INSERT");
  ok(query(a, "PROXYSQL READWRITE"), "restore read-write before executing INSERT");
  ok(insert && !mysql_stmt_execute(insert) && mysql_stmt_affected_rows(insert)==1 &&
-    duckdb_replica_test::cell(a,"SELECT COUNT(*) FROM mysql_servers WHERE "+where)=="1",
+    embedded_prepared_test::cell(a,"SELECT COUNT(*) FROM mysql_servers WHERE "+where)=="1",
     "bound Admin INSERT persists the row after read-write is restored");
  if (insert) mysql_stmt_close(insert);
  MYSQL_STMT* update = prepare(a, "UPDATE mysql_servers SET comment=? WHERE hostgroup_id=?");
@@ -255,28 +255,28 @@ int main(int argc, char** argv) {
  update_in[1].buffer_type=MYSQL_TYPE_LONGLONG; update_in[1].buffer=&hostgroup;
  ok(update && !mysql_stmt_bind_param(update,update_in) && !mysql_stmt_execute(update) &&
     mysql_stmt_affected_rows(update)==1 &&
-    duckdb_replica_test::cell(a,"SELECT comment FROM mysql_servers WHERE "+where)==comment,
+    embedded_prepared_test::cell(a,"SELECT comment FROM mysql_servers WHERE "+where)==comment,
     "bound Admin UPDATE changes the row");
  if (update) mysql_stmt_close(update);
  MYSQL_STMT* remove = prepare(a, "DELETE FROM mysql_servers WHERE hostgroup_id=?");
  MYSQL_BIND delete_in[1]{}; delete_in[0].buffer_type=MYSQL_TYPE_LONGLONG; delete_in[0].buffer=&hostgroup;
  ok(remove && !mysql_stmt_bind_param(remove,delete_in) && !mysql_stmt_execute(remove) &&
     mysql_stmt_affected_rows(remove)==1 &&
-    duckdb_replica_test::cell(a,"SELECT COUNT(*) FROM mysql_servers WHERE "+where)=="0",
+    embedded_prepared_test::cell(a,"SELECT COUNT(*) FROM mysql_servers WHERE "+where)=="0",
     "bound Admin DELETE removes the row");
  if (remove) mysql_stmt_close(remove);
  MYSQL_STMT* returning = prepare(a, "INSERT INTO mysql_servers(hostgroup_id,hostname,port) "
                                     "VALUES (?,'127.0.0.1',1) RETURNING hostgroup_id");
  ok(returning && !mysql_stmt_bind_param(returning, delete_in) && !mysql_stmt_execute(returning) &&
     !mysql_stmt_store_result(returning) && mysql_stmt_num_rows(returning)==1 &&
-    duckdb_replica_test::cell(a,"SELECT COUNT(*) FROM mysql_servers WHERE "+where)=="1",
+    embedded_prepared_test::cell(a,"SELECT COUNT(*) FROM mysql_servers WHERE "+where)=="1",
     "bound Admin INSERT RETURNING sends a row and commits once");
  if (returning) mysql_stmt_close(returning);
  ok(query(a,"DELETE FROM mysql_servers WHERE "+where), "clean up INSERT RETURNING row");
  MYSQL_STMT* quota_write = prepare(a, "INSERT INTO mysql_servers(hostgroup_id,hostname,port) "
                                       "VALUES (?,'127.0.0.1',1) RETURNING zeroblob(68157440)");
  ok(quota_write && !mysql_stmt_bind_param(quota_write, delete_in) && mysql_stmt_execute(quota_write) &&
-    duckdb_replica_test::cell(a,"SELECT COUNT(*) FROM mysql_servers WHERE "+where)=="0",
+    embedded_prepared_test::cell(a,"SELECT COUNT(*) FROM mysql_servers WHERE "+where)=="0",
     "Admin INSERT RETURNING rolls back on result quota failure");
  if (quota_write) mysql_stmt_close(quota_write);
  std::string stats_sql = "SELECT hostgroup FROM STATS_MYSQL_CONNECTION_POOL WHERE hostgroup=" + std::to_string(hg);

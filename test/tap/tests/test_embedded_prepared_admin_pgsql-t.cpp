@@ -266,7 +266,7 @@ static void libpq_checks(const char* host, const char* port, const char* user, c
 static void schema_checks(MYSQL* admin, const char* host, const char* port,
                           const char* user, const char* pass) {
     const std::string table = "admin_pgsql_prepared_shape_" + std::to_string(getpid());
-    using duckdb_replica_test::query;
+    using embedded_prepared_test::query;
     if (!query(admin, "CREATE TABLE " + table + " (id INTEGER)") ||
         !query(admin, "INSERT INTO " + table + " VALUES (7)"))
         BAIL_OUT("cannot create the owned Admin schema fixture");
@@ -409,7 +409,7 @@ static void wire_checks(const char* host, const char* port, const char* user, co
     }
 }
 int main(int argc, char** argv) {
-    prepared_owned_fixture::Fixture fixture("native", false);
+    prepared_owned_fixture::Fixture fixture;
     const char* host = env("TAP_PGSQL_ADMINHOST"), *port = env("TAP_PGSQL_ADMINPORT");
     const char* user = env("TAP_PGSQL_ADMINUSERNAME"), *pass = env("TAP_PGSQL_ADMINPASSWORD");
     if (!host || !port || !user || !pass) { diag("Set TAP_PGSQL_ADMINHOST/ADMINPORT/ADMINUSERNAME/ADMINPASSWORD"); return EXIT_FAILURE; }

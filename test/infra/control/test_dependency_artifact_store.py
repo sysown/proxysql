@@ -51,17 +51,28 @@ class AutomaticStoreTests(unittest.TestCase):
         self.assertEqual('prebuilt', self.prepare()['origin'])
         self.assertEqual(2, self.count())
 
-    def test_source_only_openssl_upgrade_preserves_duckdb_key(self):
-        base = self.root / 'deps/duckdb'
+    def test_source_only_openssl_upgrade_preserves_other_dependency_key(self):
+        # A synthetic second dependency stands in for any other pinned dependency:
+        # its identity must not cover OpenSSL's version, recipe or source.
+        base = self.root / 'deps/synthetic'
         base.mkdir()
-        for name in ('build.mk', 'verify-source.bash'):
-            shutil.copyfile(str(preparation_fixture.ROOT / 'deps/duckdb' / name), str(base / name))
-        archive = base / 'duckdb-2.0.0.tar.xz'
-        archive.write_bytes(b'independent DuckDB source fixture')
+        (base / 'build.mk').write_text('SYNTHETIC_FLAGS := --fixture\n')
+        (base / 'verify-source.bash').write_text('# fixture verifier\n')
+        archive = base / 'synthetic-1.0.0.tar.gz'
+        archive.write_bytes(b'independent source fixture')
         Path(str(archive) + '.sha256').write_text(self.identity.digest_file(archive) + '  ' + archive.name + '\n')
-        before = self.identity.build_identity('duckdb', self.root, self.env)
-        self.install_version('3.5.11')
-        self.assertEqual(before, self.identity.build_identity('duckdb', self.root, self.env))
+        real_configuration = self.identity.configuration
+
+        def configuration(dependency, root):
+            if dependency != 'synthetic':
+                return real_configuration(dependency, root)
+            return {'directory': 'synthetic', 'version': '1.0.0', 'setting': 'SYNTHETIC_FLAGS',
+                    'archive': archive, 'recipe': base / 'build.mk', 'tree': base / 'synthetic'}
+
+        with patch.object(self.identity, 'configuration', configuration):
+            before = self.identity.build_identity('synthetic', self.root, self.env)
+            self.install_version('3.5.11')
+            self.assertEqual(before, self.identity.build_identity('synthetic', self.root, self.env))
 
     def test_cold_miss_creates_bundle_and_clean_tree_reuses_it(self):
         result = self.prepare()
@@ -112,7 +123,7 @@ class AutomaticStoreTests(unittest.TestCase):
         store = importlib.import_module('store')
         identity = self.identity.build_identity('openssl', self.root, self.env)
         self.env['DEPS_ARTIFACT_REMOTE'] = '1'
-        for payload in (b'{', b'{}', b'{"dependency":"openssl","dependency":"duckdb"}'):
+        for payload in (b'{', b'{}', b'{"dependency":"openssl","dependency":"other"}'):
             with self.subTest(payload=payload), patch.object(store, 'urlopen') as fetch:
                 response = fetch.return_value.__enter__.return_value
                 response.geturl.return_value = store.entry_url('openssl', self.identity.fingerprint(identity))

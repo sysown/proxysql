@@ -69,11 +69,6 @@ mysqlx_session_unit_suite-t := \
 	mysqlx_session_unit-t mysqlx_thread_unit-t mysqlx_message_dispatch_unit-t \
 	mysqlx_concurrent_unit-t mysqlx_frontend_tls_unit-t mysqlx_compression_unit-t
 
-duckdb_engine_unit_suite-t := \
-	duckdb_engine_unit-t duckdb_result_unit-t duckdb_session_unit-t \
-	duckdb_replica_storage_unit-t \
-	duckdb_listener_unit-t duckdb_admin_schema_unit-t
-
 genai_g1_unit_suite-t := \
 	genai_config_query_unit-t genai_discovery_schema_unit-t genai_fts_string_unit-t \
 	genai_llm_clients_unit-t genai_mcp_endpoint_unit-t genai_mcp_thread_unit-t

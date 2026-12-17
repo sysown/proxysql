@@ -272,7 +272,7 @@ for name in selected:
         #   (a) the group exists in groups.json and every one of its tests is
         #       gated out by @proxysql_min_version against the binary under
         #       test. Legitimate on a downgrade tier -- ai-g2 runs on v3.1 (1
-        #       test) and has nothing at all on v3.0; mysqlx/duckdb are wholly
+        #       test) and has nothing at all on v3.0; mysqlx is wholly
         #       4.0-only. SKIP.
         #
         #   (b) the group name is not in groups.json at all -- a typo, a stale
@@ -436,19 +436,6 @@ docker run \
     -e DEFAULT_PGSQL_INFRA="${DEFAULT_PGSQL_INFRA}" \
     -e ROOT_PASSWORD="${ROOT_PASSWORD}" \
     -e TEST_PY_TAP_INCL="${TEST_PY_TAP_INCL}" \
-    -e RUN_DUCKDB_BENCH="${RUN_DUCKDB_BENCH:-}" \
-    -e RUN_DUCKDB_REPLICA_BENCH="${RUN_DUCKDB_REPLICA_BENCH:-}" \
-    -e REPLICA_BENCH_ROWS="${REPLICA_BENCH_ROWS:-}" \
-    -e REPLICA_BENCH_SECONDS="${REPLICA_BENCH_SECONDS:-}" \
-    -e REPLICA_BENCH_RATE="${REPLICA_BENCH_RATE:-}" \
-    -e REPLICA_BENCH_TXN_ROWS="${REPLICA_BENCH_TXN_ROWS:-}" \
-    -e REPLICA_BENCH_READERS="${REPLICA_BENCH_READERS:-}" \
-    -e REPLICA_BENCH_LARGE_TXN_ROWS="${REPLICA_BENCH_LARGE_TXN_ROWS:-}" \
-    -e REPLICA_BENCH_TIMEOUT="${REPLICA_BENCH_TIMEOUT:-}" \
-    -e BENCH_WARMUP="${BENCH_WARMUP:-}" \
-    -e BENCH_ITERS="${BENCH_ITERS:-}" \
-    -e BENCH_ROWS="${BENCH_ROWS:-}" \
-    -e BENCH_THREADS="${BENCH_THREADS:-}" \
     -e TAP_GROUP="${TAP_GROUP}" \
     -e SKIP_CLUSTER_START="${SKIP_CLUSTER_START}" \
     -e PROXYSQL_CLUSTER_NODES="${PROXYSQL_CLUSTER_NODES}" \

@@ -122,9 +122,9 @@ class DependencyArtifactCITests(unittest.TestCase):
     def test_push_and_pr_watch_all_dependency_integration_inputs(self):
         events = self.workflow.get('on', self.workflow.get(True))
         changes = (
-            'deps/artifacts/manage.py', 'deps/duckdb/build.mk', 'deps/libssl/build.mk',
+            'deps/artifacts/manage.py', 'deps/libssl/build.mk',
             'common_mk/openssl_flags.mk', 'deps/Makefile', 'Makefile',
-            'plugins/duckdb/Makefile', 'docker-compose.yml',
+            'docker-compose.yml',
             'test/infra/control/test_dependency_artifact_ci.py',
             'test/infra/control/dependency-artifacts-smoke.bash',
             'test/infra/control/test-vendored-openssl-build-contract.bash',

@@ -4,7 +4,7 @@
 
 Runtime discovery uses the tail accessor on `PluginServices` ABI 17, which returns a `ProxySQL_Embedded_ServiceV1` descriptor in the full runtime. Phase B exposes the same accessor with a null result. The manager supports plugin ABI versions 1 through 10, 13, 16, and 17; existing prefixes stay compatible and unsupported newer versions are rejected. No private lexer or frontend wire-protocol implementation is part of this contract.
 
-Every versioned descriptor starts with `abi_version` and `struct_size`; initialize them to `ProxySQL_Embedded_ABI_V1` and `sizeof(descriptor)`. Validate version and minimum size before reading any tail field. Reject unknown versions and truncated descriptors. A larger descriptor of the same version may have an ignored future tail; incompatible type or layout changes require a new version. Core copies the request and callback tables after validation, so their source storage may be released when registration returns. Opaque contexts and assets referenced by callbacks remain borrowed through successful unregister on the same owner thread. The plugin owns the native connection; finalize all statements before disconnecting it or unloading the plugin. An unregister on the wrong owner thread fails and leaves registration alive: the caller must retain the contexts and connection. The current DuckDB integration must guarantee owner-thread cleanup.
+Every versioned descriptor starts with `abi_version` and `struct_size`; initialize them to `ProxySQL_Embedded_ABI_V1` and `sizeof(descriptor)`. Validate version and minimum size before reading any tail field. Reject unknown versions and truncated descriptors. A larger descriptor of the same version may have an ignored future tail; incompatible type or layout changes require a new version. Core copies the request and callback tables after validation, so their source storage may be released when registration returns. Opaque contexts and assets referenced by callbacks remain borrowed through successful unregister on the same owner thread. The plugin owns the native connection; finalize all statements before disconnecting it or unloading the plugin. An unregister on the wrong owner thread fails and leaves registration alive: the caller must retain the contexts and connection. A provider must guarantee owner-thread cleanup.
 
 The service takes opaque `PROXYSQL_SESSION_DUCKDB` frontend session pointers supplied by trusted plugin code. The caller selects the correct protocol. Failed registration leaves no handles, registry entry, or borrowed contexts behind. No callback runs while the registry mutex is held. The policy and engine have independent contexts. Status is obtained via protocol-specific callbacks and their borrowed contexts.
 MySQL returns its server-status bits; PostgreSQL returns exactly `I`, `T` or `E`.
@@ -39,7 +39,7 @@ Statement RESET releases native results and bindings without ending the client
 transaction. SESSION_RESET is a separate operation: core closes every native
 statement while its guard is held, and guard leave may replace the borrowed native
 connection. A failed reset must fail closed rather than acknowledge a successful
-reset. The DuckDB provider replaces its connection after finalization, discarding
+reset. A provider that replaces its connection after finalization discards
 pending transactions, temporary tables and connection-local settings. Its listener
-marks the session unhealthy if replacement fails; core emits no reset/authentication
-success afterward.
+must mark the session unhealthy if replacement fails; core emits no
+reset/authentication success afterward.
