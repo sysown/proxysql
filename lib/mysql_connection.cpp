@@ -2468,12 +2468,18 @@ int MySQL_Connection::async_connect(short event) {
 		creation_time = monotonic_time();
 		return 0;
 	}
+	// The thread loop calls handler() directly for a connecting stream, so these final states
+	// may already have run: running them again counts the failure twice (ConnERR, shunning).
+	if (async_state_machine==ASYNC_CONNECT_FAILED) return -1;
+	if (async_state_machine==ASYNC_CONNECT_TIMEOUT) return -2;
 
 	// Abort if the server went offline or was marked unhealthy while waiting to connect.
 	// The server status can change (shunned by monitor, AWS BGD switchover, manual OFFLINE)
 	// or the connection can be marked unhealthy (AWS BGD drain) between server selection and
 	// connection completion.
 	if (IsServerOffline()) {
+		// Not a failure state of handler(), which counts those: count the abort here.
+		MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, parent->myhgc->hid, parent->address, parent->port, mysql_errno(mysql));
 		return -1;
 	}
 
