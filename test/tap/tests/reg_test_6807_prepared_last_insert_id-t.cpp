@@ -79,8 +79,15 @@ int main() {
 	const std::string source = admin ? scalar(admin.get(),
 		"SELECT default_hostgroup FROM runtime_mysql_users WHERE frontend=1 AND transaction_persistent=1 "
 		"AND username='" + user + "' LIMIT 1") : "";
+	// Rules with lower IDs would take the user's queries before rules 68 and 69: the
+	// mysql57 and mysql84 infras route testuser's SELECTs to their three-server reader
+	// hostgroup with rule 4. Disable such rules for the test, and restore them after it.
+	const std::string shadowing = admin ? scalar(admin.get(),
+		"SELECT GROUP_CONCAT(rule_id) FROM mysql_query_rules WHERE active=1 AND "
+		"(username IS NULL OR username='" + user + "')") : "";
 	const bool configured = !source.empty() && add_backend(pool_hg, source) && add_backend(transaction_hg, source) &&
 		run(admin.get(), "LOAD MYSQL SERVERS TO RUNTIME") &&
+		(shadowing.empty() || run(admin.get(), "UPDATE mysql_query_rules SET active=0 WHERE rule_id IN (" + shadowing + ")")) &&
 		run(admin.get(), "INSERT INTO mysql_query_rules(rule_id,active,username,match_pattern,destination_hostgroup,apply) "
 			"VALUES (68,1,'" + user + "','^START TRANSACTION'," + transaction_hg + ",1),"
 			"(69,1,'" + user + "',NULL," + pool_hg + ",1)") &&
@@ -124,6 +131,9 @@ int main() {
 
 	if (admin) {
 		run(admin.get(), "DELETE FROM mysql_query_rules WHERE rule_id IN (68,69) AND destination_hostgroup IN (68070,68071)");
+		if (!shadowing.empty()) {
+			run(admin.get(), "UPDATE mysql_query_rules SET active=1 WHERE rule_id IN (" + shadowing + ")");
+		}
 		run(admin.get(), "LOAD MYSQL QUERY RULES TO RUNTIME");
 		run(admin.get(), "DELETE FROM mysql_servers WHERE hostgroup_id IN (68070,68071)");
 		run(admin.get(), "LOAD MYSQL SERVERS TO RUNTIME");
