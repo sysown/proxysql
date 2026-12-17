@@ -10,6 +10,7 @@ concurrency:
 
 jobs:
   init_release:
+    if: github.ref != 'refs/heads/release/linux-tarballs-3.0.14'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -160,3 +161,55 @@ jobs:
         sha: ${{ github.sha }}
         conclusion: ${{ job.status }}
         details_url: 'https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+
+  release_linux_tarball:
+    name: ProxySQL 3.0.14 Linux tarball (${{ matrix.arch }})
+    if: github.ref == 'refs/heads/release/linux-tarballs-3.0.14'
+    runs-on: ubuntu-24.04${{ matrix.arch == 'arm64' && '-arm' || '' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    env:
+      ARCH: ${{ matrix.arch }}
+      PROXYSQL31: '0'
+      PROXYSQL40: ''
+      SOURCE_SHA: '663aed3cc86c06f29264ead28c62826cb1dc7777'
+      BUILD_VERSION: '3.0.14-247-g663aed3'
+      TARBALL: proxysql-3.0.14-linux-${{ matrix.arch }}.tar.gz
+
+    steps:
+    - name: Checkout the v3.0 release candidate
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: ${{ env.SOURCE_SHA }}
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Verify source and build the tarball
+      shell: bash
+      run: |
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(make -s print-build-version)" = "$BUILD_VERSION"
+        make tarball-almalinux9
+        cd binaries
+        sha256sum -- "$TARBALL" > "$TARBALL.sha256"
+        sha256sum --check "$TARBALL.sha256"
+
+    - name: Test tarball runtime
+      env:
+        TARBALL_TEST_IMAGES: almalinux:9 debian:12 ubuntu:22.04
+      run: tools/test-tarball-runtime.sh
+
+    - name: Upload the tested tarball and checksum
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: ${{ env.TARBALL }}
+        path: |
+          binaries/${{ env.TARBALL }}
+          binaries/${{ env.TARBALL }}.sha256
+        if-no-files-found: error
+        retention-days: 14
