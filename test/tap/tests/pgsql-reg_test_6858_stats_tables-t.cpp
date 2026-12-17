@@ -3,7 +3,8 @@
  * @brief Stats tables that showed less than happened (issue #6858), PgSQL and MySQL.
  *
  * - `Frontend_set_client_encoding` counts the client's SET client_encoding / SET NAMES, the
- *   TO DEFAULT forms included (simple and extended query), which are answered as a RESET.
+ *   TO DEFAULT forms included (simple and extended query), which are answered as a RESET,
+ *   and those in a query of several statements.
  * - A username with a quote has its row in stats_pgsql_users / stats_mysql_users.
  * - stats_pgsql_errors records the errors that end a backend connect: ProxySQL's connect
  *   timeout (08001) and the backend's own login error (28P01).
@@ -22,7 +23,7 @@ using std::string;
 CommandLine cl;
 
 int main(int, char**) {
-	plan(7);
+	plan(8);
 	if (cl.getEnv()) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
@@ -55,6 +56,13 @@ int main(int, char**) {
 		ok(defaults_ok && after_default - before_default == 3,
 			"Frontend_set_client_encoding +3 after SET client_encoding TO DEFAULT, SET NAMES DEFAULT and an extended "
 			"SET client_encoding TO DEFAULT (got %lld -> %lld)", before_default, after_default);
+
+		// In a query of several statements, wherever it stands.
+		const long long before_multi = pg_stat_global(admin.get(), "Frontend_set_client_encoding");
+		const bool multi_ok = pg_exec_ok(c.get(), "SET client_encoding TO 'LATIN1'; SELECT 1") && pg_exec_ok(c.get(), "SELECT 1; SET NAMES 'UTF8'");
+		const long long after_multi = pg_stat_global(admin.get(), "Frontend_set_client_encoding");
+		ok(multi_ok && after_multi - before_multi == 2,
+			"Frontend_set_client_encoding +2 after two queries that hold a SET and a SELECT (got %lld -> %lld)", before_multi, after_multi);
 	}
 
 	// A quote in a username must not break its stats_*_users row.

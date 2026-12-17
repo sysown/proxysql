@@ -10953,6 +10953,8 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 		const PgSQL_Multi_Stmt& m = multi_query.stmts[i];
 		switch (m.kind) {
 		case PgSQL_Multi_Stmt::SET:
+			// Counted as apply_tracked_variable() counts one sent alone.
+			if (m.idx == PGSQL_CLIENT_ENCODING) __sync_fetch_and_add(&PgHGM->status.frontend_set_client_encoding, 1);
 			extq_record_pending_set(m.idx, m.value.c_str(), m.datestyle_default);
 			extq_apply_pending_var();
 			break;
