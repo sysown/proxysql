@@ -110,6 +110,7 @@ static void test_retry(SSL_CTX *server_ctx, int version, bool full_socket) {
 	stream.ssl = SSL_new(server_ctx);
 	SSL_CTX *client_ctx = SSL_CTX_new(TLS_method());
 	require(stream.ssl && client_ctx, "allocate TLS endpoints");
+	SSL_CTX_set_verify(client_ctx, SSL_VERIFY_NONE, nullptr);
 	SSL *client = SSL_new(client_ctx);
 	require(client != nullptr, "allocate TLS client");
 	for (SSL *ssl : {stream.ssl, client}) {

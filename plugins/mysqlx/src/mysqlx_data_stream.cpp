@@ -193,7 +193,7 @@ void MysqlxDataStream::init_ssl_connect(SSL_CTX* ctx) {
 		ssl_failed_ = true;
 		return;
 	}
-#ifndef OPENSSL_IS_AWSLC
+#if !defined(OPENSSL_IS_AWSLC) && !defined(PROXYSQL_WOLFSSL)
 	// The shared core SSL_CTX is built with TLS_server_method(). Reuse it
 	// for every connection (no core lifecycle change), but switch this
 	// SSL object to the client method so SSL_do_handshake emits a

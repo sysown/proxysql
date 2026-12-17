@@ -135,7 +135,11 @@ static bool write_traditional_private_key(
 		return false;
 	}
 	std::unique_ptr<BIO, decltype(&BIO_free)> output(raw_output, &BIO_free);
+#ifdef PROXYSQL_WOLFSSL
+	const bool written = PEM_write_bio_PrivateKey(
+#else
 	const bool written = PEM_write_bio_PrivateKey_traditional(
+#endif
 		output.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr
 	) == 1;
 	return written && chmod(destination_path.c_str(), 0600) == 0;
@@ -209,7 +213,7 @@ static bool write_pkcs8_key_pair(
 		encrypted ? passphrase : nullptr,
 		encrypted ? static_cast<int>(sizeof(passphrase) - 1) : 0,
 		nullptr, nullptr
-	) != 1 || chmod(private_path.c_str(), 0600) != 0) {
+	) <= 0 || chmod(private_path.c_str(), 0600) != 0) {
 		return false;
 	}
 	BIO* raw_public = BIO_new_file(public_path.c_str(), "w");

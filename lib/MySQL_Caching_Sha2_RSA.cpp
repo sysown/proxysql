@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <openssl/bn.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -347,7 +348,7 @@ bool private_pem(EVP_PKEY* key, std::string& pem, std::string& error) {
 	std::unique_ptr<BIO, decltype(&BIO_free)> bio(raw_bio, &BIO_free);
 	if (PEM_write_bio_PKCS8PrivateKey(
 		bio.get(), key, nullptr, nullptr, 0, nullptr, nullptr
-	) != 1) {
+	) <= 0) {
 		error = "cannot serialize RSA private key";
 		return false;
 	}
@@ -383,6 +384,18 @@ bool validate_rsa_key(
 	const bool valid = rsa &&
 		(!private_key || (RSA_get0_p(rsa.get()) && RSA_get0_q(rsa.get()))) &&
 		RSA_check_fips(rsa.get()) == 1;
+#elif defined(PROXYSQL_WOLFSSL)
+	std::unique_ptr<RSA, decltype(&RSA_free)> rsa(EVP_PKEY_get1_RSA(key), &RSA_free);
+	const BIGNUM* modulus = nullptr;
+	const BIGNUM* exponent = nullptr;
+	if (rsa) {
+		RSA_get0_key(rsa.get(), &modulus, &exponent, nullptr);
+	}
+	const bool public_valid = modulus && exponent &&
+		!BN_is_negative(modulus) && !BN_is_negative(exponent) &&
+		BN_is_odd(modulus) && BN_is_odd(exponent) && BN_num_bits(exponent) > 16 &&
+		BN_cmp(modulus, exponent) > 0 && BN_is_prime_ex(modulus, 64, nullptr, nullptr) == 0;
+	const bool valid = public_valid && (!private_key || RSA_check_key(rsa.get()) == 1);
 #else
 	EVP_PKEY_CTX* raw_context = EVP_PKEY_CTX_new(key, nullptr);
 	if (raw_context == nullptr) {

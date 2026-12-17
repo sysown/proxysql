@@ -305,7 +305,7 @@ void MySQL_Protocol::init(MySQL_Data_Stream **__myds, MySQL_Connection_userinfo 
 #endif
 }
 
-static unsigned char protocol_version=10;
+static constexpr unsigned char mysql_protocol_version = 10;
 static uint16_t server_status=SERVER_STATUS_AUTOCOMMIT;
 
 bool MySQL_Protocol::generate_statistics_response(bool send, void **ptr, unsigned int *len) {
@@ -1300,7 +1300,7 @@ bool MySQL_Protocol::generate_pkt_initial_handshake(bool send, void **ptr, unsig
 	const size_t server_version_length = strlen(server_version);
 	const size_t auth_plugin_length = strlen(plugins[use_plugin_id]);
 	const size_t payload_length_without_strings =
-		sizeof(protocol_version)
+		sizeof(mysql_protocol_version)
 		+ 1  // server_version terminator
 		+ sizeof(uint32_t)  // thread_id
 		+ 8  // scramble1
@@ -1361,7 +1361,7 @@ bool MySQL_Protocol::generate_pkt_initial_handshake(bool send, void **ptr, unsig
 	}
 	(*myds)->myconn->scramble_buff[sizeof(scramble)] = '\0';
 
-  memcpy(_ptr+l, &protocol_version, sizeof(protocol_version)); l+=sizeof(protocol_version);
+  memcpy(_ptr+l, &mysql_protocol_version, sizeof(mysql_protocol_version)); l+=sizeof(mysql_protocol_version);
 	memcpy(_ptr+l, server_version, server_version_length); l+=server_version_length+1;
   memcpy(_ptr+l, &thread_id, sizeof(uint32_t)); l+=sizeof(uint32_t);
 

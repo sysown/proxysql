@@ -17,7 +17,7 @@ ODIR := $(PLUGIN_DIR)/obj
 PLUGIN_SO := $(PLUGIN_DIR)/proxysql_tcp_proxy.so
 
 IDIRS := -I$(PROXYSQL_IDIR) -I$(PLUGIN_DIR)/include -I$(SQLITE3_IDIR) \
-	-I$(PROMETHEUS_IDIR) -I$(JSON_IDIR) -I$(SSL_IDIR)
+	-I$(PROMETHEUS_IDIR) -I$(JSON_IDIR) $(TLS_INCLUDE_FLAGS)
 
 OPTZ ?= -O2 -ggdb
 
@@ -85,7 +85,7 @@ $(BUILDFLAGS_STAMP): FORCE | $(ODIR)
 	fi
 
 ifeq ($(UNAME_S),Linux)
-$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(PLUGIN_DIR)/Makefile \
+$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(TLS_BUILD_HEADERS) $(PLUGIN_DIR)/Makefile \
 		$(BUILDFLAGS_STAMP) | $(ODIR)
 	$(CXX) -c -o $@ $< $(CXXFLAGS) $(DEPFLAGS) $(IDIRS)
 

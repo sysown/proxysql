@@ -123,9 +123,16 @@ static ssize_t read_frame_with_timeout(int fd, uint8_t* buf, size_t buf_size, in
 	return static_cast<ssize_t>(total);
 }
 
+#ifdef PROXYSQL_WOLFSSL
+static int reject_client_cert_cb(int verified, X509_STORE_CTX* ctx) {
+	// wolfSSL invokes the callback even for an empty client certificate list.
+	return verified && ctx && ctx->totalCerts == 0;
+}
+#else
 static int reject_client_cert_cb(int, X509_STORE_CTX*) {
 	return 0;
 }
+#endif
 
 static int permissive_peer_verify_cb(int, X509_STORE_CTX*) {
 	// Mirrors src/proxy_tls.cpp::callback_ssl_verify_peer. The shared core
@@ -134,8 +141,12 @@ static int permissive_peer_verify_cb(int, X509_STORE_CTX*) {
 	return 1;
 }
 
-static SSL_CTX* create_test_ssl_ctx(const char* san = nullptr) {
+static SSL_CTX* create_test_ssl_ctx(const char* san_ip = nullptr) {
+#ifdef PROXYSQL_WOLFSSL
+	SSL_CTX* ctx = SSL_CTX_new(TLS_method());
+#else
 	SSL_CTX* ctx = SSL_CTX_new(TLS_server_method());
+#endif
 	if (!ctx) return nullptr;
 	SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
 
@@ -161,16 +172,21 @@ static SSL_CTX* create_test_ssl_ctx(const char* san = nullptr) {
 	X509_set_issuer_name(x509, name);
 	X509_NAME_free(name);
 
-	if (san != nullptr && *san != '\0') {
+	if (san_ip && *san_ip) {
+#ifdef PROXYSQL_WOLFSSL
+		wolfSSL_X509_add_altname(x509, san_ip, GEN_IPADD);
+#else
+		std::string san = std::string("IP:") + san_ip;
 		X509V3_CTX v3_ctx;
 		X509V3_set_ctx(&v3_ctx, x509, x509, nullptr, nullptr, 0);
 		X509_EXTENSION* ext = X509V3_EXT_conf_nid(
 			nullptr, &v3_ctx, NID_subject_alt_name,
-			const_cast<char*>(san));
+			san.data());
 		if (ext) {
 			X509_add_ext(x509, ext, -1);
 			X509_EXTENSION_free(ext);
 		}
+#endif
 	}
 
 	X509_sign(x509, pkey, EVP_sha256());
@@ -699,14 +715,14 @@ static bool observe_backend_auth_start(MysqlxSession& sess,
 
 static void test_mapped_plain_secret_selection() {
 	diag(">>> %s", __func__);
-	// Use TLS_server_method() contexts exactly like src/main.cpp /
-	// proxy_tls.cpp. The shared worker context carries the core permissive
+	// Use the same TLS methods as src/main.cpp and proxy_tls.cpp. The
+	// shared worker context carries the core permissive
 	// verify callback; the peer leaf has an IP SAN for the socketpair
 	// endpoint and is added to the shared trust store. The connection must
 	// be able to use the shared context as a client via the per-SSL method
 	// switch and still enforce peer identity for PLAIN.
-	SSL_CTX* shared_ctx = create_test_ssl_ctx("IP:127.0.0.1");
-	SSL_CTX* backend_server_ctx = create_test_ssl_ctx("IP:127.0.0.1");
+	SSL_CTX* shared_ctx = create_test_ssl_ctx("127.0.0.1");
+	SSL_CTX* backend_server_ctx = create_test_ssl_ctx("127.0.0.1");
 	if (!shared_ctx || !backend_server_ctx) {
 		ok(false, "mapped: TLS contexts created");
 		SSL_CTX_free(shared_ctx);
@@ -810,7 +826,7 @@ static void test_mapped_plain_secret_selection() {
 	// shared core context historically accepted permissively. The mapped
 	// backend must retain the historical MYSQL41 mechanism instead of
 	// switching to PLAIN and requiring strict backend trust.
-	SSL_CTX* untrusted_peer_ctx = create_test_ssl_ctx("IP:127.0.0.1");
+	SSL_CTX* untrusted_peer_ctx = create_test_ssl_ctx("127.0.0.1");
 	if (!untrusted_peer_ctx) {
 		ok(false, "mapped: cleartext legacy TLS peer context created");
 	} else {
@@ -894,8 +910,8 @@ static void test_mapped_plain_secret_selection() {
 // not MYSQL41 with the stored verifier.
 static void test_mapped_plain_empty_secret_selection() {
 	diag(">>> %s", __func__);
-	SSL_CTX* shared_ctx = create_test_ssl_ctx("IP:127.0.0.1");
-	SSL_CTX* backend_server_ctx = create_test_ssl_ctx("IP:127.0.0.1");
+	SSL_CTX* shared_ctx = create_test_ssl_ctx("127.0.0.1");
+	SSL_CTX* backend_server_ctx = create_test_ssl_ctx("127.0.0.1");
 	if (!shared_ctx || !backend_server_ctx) {
 		ok(false, "mapped-empty-secret: TLS contexts created");
 		SSL_CTX_free(shared_ctx);
@@ -1116,7 +1132,13 @@ static void backend_probe_thread(int listen_fd, SSL_CTX* server_ctx, BackendProb
 
 	SSL* ssl = SSL_new(server_ctx);
 	SSL_set_fd(ssl, fd);
-	bool ok = SSL_accept(ssl) == 1;
+	SSL_set_accept_state(ssl);
+	const int handshake = SSL_accept(ssl);
+	bool ok = handshake == 1;
+	if (!ok) {
+		diag("worker-progress: backend TLS accept failed (SSL error %d, library error %lu)",
+		     SSL_get_error(ssl, handshake), ERR_peek_error());
+	}
 
 	if (ok) {
 		if (ssl_read_frame(ssl, &type, &payload) &&
@@ -1233,8 +1255,8 @@ static void test_worker_progress_without_frontend_wakeups(bool terminal_response
 	// so this positive worker test also proves start_connect() carries the
 	// configured endpoint identity into the backend PLAIN peer check
 	// without any test-only set_address() call.
-	SSL_CTX* shared_ctx = create_test_ssl_ctx("IP:127.0.0.1");
-	SSL_CTX* peer_ctx = create_test_ssl_ctx("IP:127.0.0.1");
+	SSL_CTX* shared_ctx = create_test_ssl_ctx("127.0.0.1");
+	SSL_CTX* peer_ctx = create_test_ssl_ctx("127.0.0.1");
 	trust_peer_and_install_permissive_callback(shared_ctx, peer_ctx);
 	SSL_CTX* client_ctx = SSL_CTX_new(TLS_method());
 	if (client_ctx) {
@@ -1426,7 +1448,8 @@ static void test_worker_progress_without_frontend_wakeups(bool terminal_response
 	   "worker-progress: backend completed connect/TLS/auth/query");
 	ok(probe.mechanism == "PLAIN" &&
 	   probe.auth_data == std::string("\0", 1) + "testuser" + std::string("\0", 1) + "testpass",
-	   "worker-progress: backend saw mapped PLAIN credentials over TLS");
+	   "worker-progress: backend saw mapped PLAIN credentials over TLS (mechanism=%s)",
+	   probe.mechanism.c_str());
 
 	SSL_free(client_ssl);
 	close(cfd);

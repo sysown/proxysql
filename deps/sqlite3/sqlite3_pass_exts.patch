@@ -1,11 +1,13 @@
 --- sqlite3.c	2024-03-22 19:22:47.046093173 +0100
 +++ sqlite3-pass-exts.c	2024-03-22 19:24:09.557303716 +0100
-@@ -27442,6 +27442,250 @@
+@@ -27442,6 +27442,258 @@
    sqlite3_result_str(context, pRes, SQLITE_FINISH);
  }
  
 +#define DEF_SALT_SIZE 20
++#ifndef PROXYSQL_WOLFSSL
 +#define SHA_DIGEST_LENGTH 20
++#endif
 +
 +///                           Forward declarations
 +////////////////////////////////////////////////////////////////////////////////
@@ -17,10 +19,16 @@
 +char * sha256_crypt_r (const char *key, const char *salt, char *buffer, int buflen);
 +
 +// OpenSSL
++#ifdef PROXYSQL_WOLFSSL
++#include <openssl/err.h>
++#include <openssl/rand.h>
++#include <openssl/sha.h>
++#else
 +unsigned char *SHA1(const unsigned char *d, size_t n, unsigned char *md);
 +int RAND_bytes(unsigned char *buf, int num);
 +unsigned long ERR_get_error(void);
 +char *ERR_error_string(unsigned long e, char *buf);
++#endif
 +
 +////////////////////////////////////////////////////////////////////////////////
 +
@@ -251,7 +259,7 @@
  /*
  ** current_time()
  **
-@@ -137768,6 +138012,10 @@
+@@ -137768,6 +138020,10 @@
      FUNCTION(substr,             3, 0, 0, substrFunc       ),
      FUNCTION(substring,          2, 0, 0, substrFunc       ),
      FUNCTION(substring,          3, 0, 0, substrFunc       ),

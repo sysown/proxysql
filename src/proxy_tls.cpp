@@ -71,7 +71,6 @@ X509 * generate_x509(EVP_PKEY *pkey, const unsigned char *cn, uint32_t serial, i
 	X509 * x = NULL;
 	X509_NAME * name= NULL;
 	X509_EXTENSION* ext = NULL;
-	X509V3_CTX v3_ctx;
 	if ((x = X509_new()) == NULL) {
 		proxy_error("Unable to run X509_new()\n");
 		exit(EXIT_SUCCESS); // we exit gracefully to avoid being restarted
@@ -99,15 +98,28 @@ X509 * generate_x509(EVP_PKEY *pkey, const unsigned char *cn, uint32_t serial, i
 		exit(EXIT_SUCCESS); // we exit gracefully to avoid being restarted
 	}
 
-	// set the context
+#ifdef PROXYSQL_WOLFSSL
+	BASIC_CONSTRAINTS constraints {};
+	constraints.ca = ca_x509 == nullptr;
+	ext = X509V3_EXT_i2d(NID_basic_constraints, 1, &constraints);
+	if (ext) {
+		// wolfSSL 5.9.4 leaves the basic constraints object's NID unset.
+		ASN1_OBJECT* object = X509_EXTENSION_get_object(ext);
+		object->type = NID_basic_constraints;
+		object->nid = NID_basic_constraints;
+	}
+#else
+	X509V3_CTX v3_ctx;
 	X509V3_set_ctx(&v3_ctx, ca_x509 ? ca_x509 : x, x, NULL, NULL, 0);
 
+	char leaf_constraints[] = "critical, CA:FALSE";
+	char ca_constraints[] = "critical, CA:TRUE";
 	ext = X509V3_EXT_conf_nid(
-		NULL, &v3_ctx, NID_basic_constraints, ca_x509 ? "critical, CA:FALSE" : "critical, CA:TRUE");
-	if (ext) {
-		X509_add_ext(x, ext, -1);
-		X509_EXTENSION_free(ext);
-	} else {
+		NULL, &v3_ctx, NID_basic_constraints, ca_x509 ? leaf_constraints : ca_constraints);
+#endif
+	rc = ext ? X509_add_ext(x, ext, -1) : 0;
+	X509_EXTENSION_free(ext);
+	if (rc != 1) {
 		proxy_error("Unable to set certificate extensions: %s\n", ERR_error_string(ERR_get_error(),NULL));
 		exit(EXIT_SUCCESS); // we exit gracefully to avoid being restarted
 	}
@@ -294,7 +306,7 @@ int ssl_mkit(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int days, boo
 	if (bootstrap == true && nfiles == 0) {
 		proxy_info("No SSL keys/certificates found in datadir (%s). Generating new keys/certificates.\n", GloVars.datadir);
 		if ((pkeyp == NULL) || (*pkeyp == NULL)) {
-#ifdef OPENSSL_IS_AWSLC
+#if defined(OPENSSL_IS_AWSLC) || defined(PROXYSQL_WOLFSSL)
 			EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
 #else
 			EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "RSA", NULL);
@@ -363,9 +375,13 @@ int ssl_mkit(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int days, boo
 #endif
 	} else {
 		SSL_METHOD *ssl_method;
+#ifdef PROXYSQL_WOLFSSL
+		ssl_method = (SSL_METHOD *)TLS_method();
+#else
 		ssl_method = (SSL_METHOD *)TLS_server_method();
+#endif
 		GloVars.global.tmp_ssl_ctx = SSL_CTX_new(ssl_method);
-#ifdef OPENSSL_IS_AWSLC
+#if defined(OPENSSL_IS_AWSLC) || defined(PROXYSQL_WOLFSSL)
 		if (!GloVars.global.tmp_ssl_ctx ||
 			!SSL_CTX_set_min_proto_version(GloVars.global.tmp_ssl_ctx, TLS1_2_VERSION)) {
 			SSL_CTX_free(GloVars.global.tmp_ssl_ctx);
@@ -438,6 +454,9 @@ int ProxySQL_create_or_load_TLS(bool bootstrap, std::string& msg) {
 		// clients (MySQL > 8.0.29) attempt session reuses during reconnect operations.
 		SSL_CTX_set_options(GloVars.global.ssl_ctx, SSL_OP_NO_TICKET);
 		SSL_CTX_set_session_cache_mode(GloVars.global.ssl_ctx, SSL_SESS_CACHE_OFF);
+#ifdef PROXYSQL_WOLFSSL
+		SSL_CTX_set_num_tickets(GloVars.global.ssl_ctx, 0);
+#endif
 
 		// Store TLS file paths and tracking info for stats table
 		{
@@ -517,6 +536,9 @@ int ProxySQL_create_or_load_TLS(bool bootstrap, std::string& msg) {
 		// Completely disable session tickets and session-cache. See comment above.
 		SSL_CTX_set_options(GloVars.global.ssl_ctx, SSL_OP_NO_TICKET);
 		SSL_CTX_set_session_cache_mode(GloVars.global.ssl_ctx, SSL_SESS_CACHE_OFF);
+#ifdef PROXYSQL_WOLFSSL
+		SSL_CTX_set_num_tickets(GloVars.global.ssl_ctx, 0);
+#endif
 	} else if (!bootstrap) {
 		// Record reload failure in TLS tracking stats
 		std::lock_guard<std::mutex> lock(GloVars.global.ssl_mutex);

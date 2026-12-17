@@ -1,0 +1,8 @@
+--- clickhouse/client.h
++++ clickhouse/client.h
+@@ -28,0 +29,3 @@
++#ifdef PROXYSQL_WOLFSSL
++#include <openssl/ssl.h>
++#else
+@@ -29,0 +33 @@
++#endif

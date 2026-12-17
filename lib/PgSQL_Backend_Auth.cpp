@@ -8,6 +8,9 @@
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/ssl.h>
+#ifdef PROXYSQL_WOLFSSL
+#include <openssl/objects.h>
+#endif
 #include "scram.h"         // vendored libscram (same include used by PgSQL_Data_Stream.h)
 
 static void put_be32(unsigned char* p, uint32_t v) {
@@ -234,9 +237,15 @@ int pg_tls_server_end_point(SSL* ssl, unsigned char* out, size_t* out_len) {
     if (ssl == nullptr || out == nullptr || out_len == nullptr) return -1;
     X509* cert = SSL_get_peer_certificate(ssl);
     if (cert == nullptr) return -1;
-    int mdnid = NID_undef, pknid = NID_undef, secbits = 0;
+    int mdnid = NID_undef;
+#ifdef PROXYSQL_WOLFSSL
+    const bool found_digest = OBJ_find_sigid_algs(X509_get_signature_nid(cert), &mdnid, nullptr) == 1;
+#else
+    int pknid = NID_undef, secbits = 0;
     uint32_t flags = 0;
-    if (X509_get_signature_info(cert, &mdnid, &pknid, &secbits, &flags) == 0) {
+    const bool found_digest = X509_get_signature_info(cert, &mdnid, &pknid, &secbits, &flags) != 0;
+#endif
+    if (!found_digest) {
         X509_free(cert);
         return -1;
     }

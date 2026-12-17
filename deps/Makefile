@@ -109,6 +109,8 @@ include $(PROXYSQL_PATH)/common_mk/openssl_flags.mk
 
 ifeq ($(TLS_PROVIDER),aws-lc)
 include $(PROXYSQL_PATH)/deps/aws-lc/build.mk
+else ifeq ($(TLS_PROVIDER),wolfssl)
+include $(PROXYSQL_PATH)/deps/wolfssl/build.mk
 else
 include $(PROXYSQL_PATH)/deps/libssl/build.mk
 endif
@@ -170,15 +172,23 @@ coredumper/coredumper/src/libcoredumper.a:
 coredumper: coredumper/coredumper/src/libcoredumper.a
 
 
-curl/curl/lib/.libs/libcurl.a: $(OPENSSL_BUILD_STAMP) Makefile
+ifeq ($(TLS_PROVIDER),wolfssl)
+CURL_TLS_CONFIGURE := --with-wolfssl=$(SSL_PATH)
+CURL_TLS_INPUTS := Makefile
+TLS_DEP_PROBE_LIBS := -lm
+else
+CURL_TLS_CONFIGURE := --with-openssl=$(SSL_PATH)
+endif
+
+curl/curl/lib/.libs/libcurl.a: $(OPENSSL_BUILD_STAMP) $(CURL_TLS_INPUTS)
 	cd curl && rm -rf curl-*/ || true
 	cd curl && tar -zxf curl-*.tar.gz
 	cd curl/curl && autoreconf -fi
 ifeq ($(UNAME_S),Darwin)
 	cd curl/curl && sed -i '' 's/as_fn_error \$$? "one or more libs available at link-time are not available runtime/echo "Skipped check: one or more libs available at link-time are not available runtime/' configure
-	cd curl/curl && CFLAGS="$(CFLAGS) -fPIC" CPPFLAGS="-I$(SSL_IDIR)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$(SSL_LDIR)" LIBS="$(OPENSSL_STATIC_LIBS)" ./configure --disable-debug --disable-ftp --disable-ldap --disable-ldaps --disable-rtsp --disable-proxy --disable-dict --disable-telnet --disable-tftp --disable-pop3 --disable-imap --disable-smb --disable-smtp --disable-gopher --disable-manual --disable-ipv6 --disable-sspi --disable-ntlm --disable-tls-srp --without-nghttp2 --without-libidn2 --without-libssh2 --without-brotli --without-librtmp --without-libpsl --without-zstd --with-openssl=$(SSL_PATH) --disable-symbol-hiding --disable-shared --enable-static
+	cd curl/curl && CFLAGS="$(CFLAGS) -fPIC" CPPFLAGS="-I$(SSL_IDIR)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$(SSL_LDIR)" LIBS="$(OPENSSL_STATIC_LIBS) $(TLS_DEP_PROBE_LIBS)" ./configure --disable-debug --disable-ftp --disable-ldap --disable-ldaps --disable-rtsp --disable-proxy --disable-dict --disable-telnet --disable-tftp --disable-pop3 --disable-imap --disable-smb --disable-smtp --disable-gopher --disable-manual --disable-ipv6 --disable-sspi --disable-ntlm --disable-tls-srp --without-nghttp2 --without-libidn2 --without-libssh2 --without-brotli --without-librtmp --without-libpsl --without-zstd $(CURL_TLS_CONFIGURE) --disable-symbol-hiding --disable-shared --enable-static
 else
-	cd curl/curl && CFLAGS="$(CFLAGS) -fPIC" CPPFLAGS="-I$(SSL_IDIR)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$(SSL_LDIR)" LIBS="$(OPENSSL_STATIC_LIBS)" ./configure --disable-debug --disable-ftp --disable-ldap --disable-ldaps --disable-rtsp --disable-proxy --disable-dict --disable-telnet --disable-tftp --disable-pop3 --disable-imap --disable-smb --disable-smtp --disable-gopher --disable-manual --disable-ipv6 --disable-sspi --disable-ntlm --disable-tls-srp --without-nghttp2 --without-libidn2 --without-libssh2 --without-brotli --without-librtmp --without-libpsl --without-zstd --with-openssl=$(SSL_PATH) --disable-symbol-hiding --disable-shared --enable-static
+	cd curl/curl && CFLAGS="$(CFLAGS) -fPIC" CPPFLAGS="-I$(SSL_IDIR)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$(SSL_LDIR)" LIBS="$(OPENSSL_STATIC_LIBS) $(TLS_DEP_PROBE_LIBS)" ./configure --disable-debug --disable-ftp --disable-ldap --disable-ldaps --disable-rtsp --disable-proxy --disable-dict --disable-telnet --disable-tftp --disable-pop3 --disable-imap --disable-smb --disable-smtp --disable-gopher --disable-manual --disable-ipv6 --disable-sspi --disable-ntlm --disable-tls-srp --without-nghttp2 --without-libidn2 --without-libssh2 --without-brotli --without-librtmp --without-libpsl --without-zstd $(CURL_TLS_CONFIGURE) --disable-symbol-hiding --disable-shared --enable-static
 endif
 # libcurl.a is linked into the shared libtap, which on aarch64 fails with non-PIC
 # objects. -fPIC is appended to the caller's CFLAGS for configure, whose generated
@@ -255,10 +265,18 @@ $(PROTOBUF_LIB):
 protobuf: $(PROTOBUF_LIB)
 
 
-clickhouse-cpp/clickhouse-cpp/clickhouse/libclickhouse-cpp-lib.a:
+ifeq ($(TLS_PROVIDER),wolfssl)
+CLICKHOUSE_TLS_INPUTS := $(OPENSSL_BUILD_STAMP) clickhouse-cpp/wolfssl.patch
+CLICKHOUSE_TLS_CMAKE := -DCMAKE_CXX_FLAGS="$(CXXFLAGS) -I$(SSL_IDIR) $(WOLFSSL_CPPFLAGS)"
+endif
+
+clickhouse-cpp/clickhouse-cpp/clickhouse/libclickhouse-cpp-lib.a: $(CLICKHOUSE_TLS_INPUTS)
 	cd clickhouse-cpp && rm -rf clickhouse-cpp-*/ || true
 	cd clickhouse-cpp && tar -zxf clickhouse-cpp-*.tar.gz
-	cd clickhouse-cpp/clickhouse-cpp && cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo .
+ifeq ($(TLS_PROVIDER),wolfssl)
+	cd clickhouse-cpp/clickhouse-cpp && patch -p0 < ../wolfssl.patch
+endif
+	cd clickhouse-cpp/clickhouse-cpp && cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo $(CLICKHOUSE_TLS_CMAKE) .
 	cd clickhouse-cpp/clickhouse-cpp && CC=${CC} CXX=${CXX} ${MAKE}
 
 clickhouse-cpp: clickhouse-cpp/clickhouse-cpp/clickhouse/libclickhouse-cpp-lib.a
@@ -368,13 +386,17 @@ mariadb_client: $(MARIADB_VENDOR_DIR)/$(MARIADB_SOURCE)/libmariadb/libmariadbcli
 
 # NOTE: When running Valgrind on ProxySQL, remove -DSQLITE_ENABLE_MEMORY_MANAGEMENT
 # to avoid false positives in SQLite's internal memory allocator (pcache*, memjrnl*, etc.)
-sqlite3/sqlite3/sqlite3.o:
+ifeq ($(TLS_PROVIDER),wolfssl)
+SQLITE_TLS_INPUTS := $(OPENSSL_BUILD_STAMP) sqlite3/sqlite3_pass_exts.patch
+SQLITE_TLS_FLAGS := -I$(SSL_IDIR) $(WOLFSSL_CPPFLAGS)
+endif
+sqlite3/sqlite3/sqlite3.o: $(SQLITE_TLS_INPUTS)
 	cd sqlite3 && rm -rf sqlite-amalgamation-*/ || true
 	cd sqlite3 && tar -zxf sqlite-amalgamation-*.tar.gz
 	cd sqlite3/sqlite3 && patch -p0 < ../from_unixtime.patch
 	cd sqlite3/sqlite3 && patch -p0 < ../sqlite3_pass_exts.patch
 	cd sqlite3/sqlite3 && patch -p0 < ../throw.patch
-	cd sqlite3/sqlite3 && ${CC} ${MYCFLAGS} -fPIC -c -o sqlite3.o sqlite3.c -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_FTS5 -DSQLITE_DLL=1 -DSQLITE_ENABLE_MATH_FUNCTIONS
+	cd sqlite3/sqlite3 && ${CC} ${MYCFLAGS} -fPIC -c -o sqlite3.o sqlite3.c $(SQLITE_TLS_FLAGS) -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_FTS5 -DSQLITE_DLL=1 -DSQLITE_ENABLE_MATH_FUNCTIONS
 ifeq ($(UNAME_S),Darwin)
 	cd sqlite3/sqlite3 && ${CC} -dynamiclib -undefined dynamic_lookup -install_name @rpath/libsqlite3.so -o libsqlite3.so sqlite3.o
 else
@@ -480,10 +502,14 @@ postgresql/postgresql/src/interfaces/libpq/libpq.a: $(OPENSSL_BUILD_STAMP) \
 	cd postgresql/postgresql && patch -p0 < ../sslkeylogfile.patch
 	cd postgresql/postgresql && patch -p0 < ../scram_verifier_auth.patch
 	cd postgresql/postgresql && patch -p0 < ../result_formats.patch
+ifeq ($(TLS_PROVIDER),wolfssl)
+	cd postgresql/postgresql && patch -p0 < ../wolfssl-configure.patch
+	cd postgresql/postgresql && patch -p0 < ../wolfssl-errors.patch
+endif
 ifeq ($(UNAME_S),Darwin)
 	cd postgresql/postgresql && LIBS="$(OPENSSL_STATIC_LIBS)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$$(brew --prefix icu4c)/lib -L$(SSL_LDIR)" CPPFLAGS="-I$$(brew --prefix icu4c)/include" PKG_CONFIG_PATH="$$(brew --prefix icu4c)/lib/pkgconfig:$$PKG_CONFIG_PATH" ./configure --with-ssl=openssl --with-includes="$(SSL_IDIR)" --with-libraries="$(SSL_LDIR)" --without-readline --with-icu
 else
-	cd postgresql/postgresql && LIBS="$(OPENSSL_STATIC_LIBS)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$(SSL_LDIR)" ./configure --with-ssl=openssl --with-includes="$(SSL_IDIR)" --with-libraries="$(SSL_LDIR)" --without-readline
+	cd postgresql/postgresql && CPPFLAGS="$(CPPFLAGS) $(WOLFSSL_CPPFLAGS)" LIBS="$(OPENSSL_STATIC_LIBS) $(TLS_DEP_PROBE_LIBS)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$(SSL_LDIR)" ./configure --with-ssl=openssl --with-includes="$(SSL_IDIR)" --with-libraries="$(SSL_LDIR)" --without-readline
 endif
 	cd postgresql/postgresql/src/interfaces/libpq && CC=${CC} CXX=${CXX} ${MAKE} MAKELEVEL=0 libpq.a
 
@@ -500,7 +526,7 @@ libusual/libusual/.libs/libusual.a: $(OPENSSL_BUILD_STAMP) libusual/tls_free_nam
 	cd libusual && tar -zxf libusual-*.tar.gz
 	cd libusual/libusual && patch -p1 < ../tls_free_namespace.patch
 	cd libusual/libusual && ./autogen.sh
-ifeq ($(TLS_PROVIDER),aws-lc)
+ifneq ($(filter aws-lc wolfssl,$(TLS_PROVIDER)),)
 	# ProxySQL uses libusual's utility functions and has its own TLS layer.
 	cd libusual/libusual && $(LIBUSUAL_LIBS) ./configure --without-openssl --disable-shared
 else
@@ -513,7 +539,7 @@ libusual: libusual/libusual/.libs/libusual.a
 
 libscram/lib/libscram.a: postgresql/postgresql/src/interfaces/libpq/libpq.a $(OPENSSL_BUILD_STAMP)
 	cd libscram && rm -rf lib/* || true
-	cd libscram && CC=${CC} CXX=${CXX} ${MAKE} LIBOPENSSL_DIR="$(SSL_IDIR)" POSTGRESQL_DIR="$(shell pwd)/postgresql/postgresql/"
+	cd libscram && CC=${CC} CXX=${CXX} ${MAKE} LIBOPENSSL_DIR="$(SSL_IDIR)" POSTGRESQL_DIR="$(shell pwd)/postgresql/postgresql/" TLS_CPPFLAGS="$(WOLFSSL_CPPFLAGS)"
 
 libscram: libscram/lib/libscram.a
 
@@ -543,6 +569,8 @@ cleanpart:
 cleanall:
 ifeq ($(TLS_PROVIDER),aws-lc)
 	rm -rf aws-lc/build aws-lc/install aws-lc/.proxysql-build-flags
+else ifeq ($(TLS_PROVIDER),wolfssl)
+	rm -rf wolfssl/build wolfssl/install $(WOLFSSL_FLAGS_FILE)
 else
 	cd libssl && rm -rf openssl-$(OPENSSL_VERSION) || true
 endif

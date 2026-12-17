@@ -30,7 +30,7 @@ PLUGIN_SO := $(PLUGIN_DIR)/ProxySQL_DuckDB_Plugin.so
 # headers that Admin's REST API server declares inline. None of the
 # earlier plugin sources needed these, so they were not in IDIRS before.
 IDIRS := -I$(PROXYSQL_IDIR) -I$(PLUGIN_DIR)/include -I$(SQLITE3_IDIR) \
-	-I$(DUCKDB_IDIR) -I$(SSL_IDIR) -I$(PROMETHEUS_IDIR) -I$(LIBCONFIG_IDIR) \
+	-I$(DUCKDB_IDIR) $(TLS_INCLUDE_FLAGS) -I$(PROMETHEUS_IDIR) -I$(LIBCONFIG_IDIR) \
 	-I$(JEMALLOC_IDIR) -I$(MARIADB_IDIR) -I$(RE2_IDIR) -I$(ZSTD_IDIR) \
 	-I$(POSTGRESQL_IDIR) -I$(LIBUSUAL_IDIR) \
 	-I$(LIBHTTPSERVER_IDIR) -I$(MICROHTTPD_IDIR) -I$(CURL_IDIR) \
@@ -162,7 +162,7 @@ $(BUILDFLAGS_STAMP): FORCE | $(ODIR)
 # Recompile ParserSQL consumers when its headers and archive are rebuilt.
 $(addprefix $(ODIR)/,duckdb_mysql_set.o duckdb_mysql_select_compat.o): $(PARSERSQL_LDIR)/libsqlparser.a
 
-$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(DUCKDB_AR) $(BUILDFLAGS_STAMP) | $(ODIR)
+$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(TLS_BUILD_HEADERS) $(DUCKDB_AR) $(BUILDFLAGS_STAMP) | $(ODIR)
 	$(CXX) -c -o $@ $< $(CXXFLAGS) $(DEPFLAGS) $(IDIRS)
 
 -include $(DEPS)

@@ -29,7 +29,7 @@ IDIRS := $(PLUGIN_IDIRS) -I$(PROXYSQL_IDIR) -I$(PROMETHEUS_IDIR) \
          -I$(SQLITE3_IDIR) -I$(JSON_IDIR) \
          -I$(MARIADB_IDIR) -I$(LIBCONFIG_IDIR) -I$(LIBDAEMON_IDIR) \
          -I$(EV_IDIR) -I$(LIBSCRAM_IDIR) -I$(LIBUSUAL_IDIR) \
-         -I$(POSTGRESQL_IDIR) -I$(SSL_IDIR) -I$(JEMALLOC_IDIR) \
+         -I$(POSTGRESQL_IDIR) $(TLS_INCLUDE_FLAGS) -I$(JEMALLOC_IDIR) \
          -I$(MICROHTTPD_IDIR) -I$(LIBHTTPSERVER_IDIR) \
          -I$(CURL_IDIR) -I$(RE2_IDIR) -I$(PCRE2_IDIR) -I$(ZSTD_IDIR) -I$(PARSERSQL_IDIR)
 
@@ -117,7 +117,7 @@ $(ODIR):
 	mkdir -p $(ODIR)
 	mkdir -p $(ODIR)/tool_handlers
 
-$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) | $(ODIR)
+$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(TLS_BUILD_HEADERS) | $(ODIR)
 	@mkdir -p $(dir $@)
 	$(CXX) -c -o $@ $< $(CXXFLAGS) $(IDIRS)
 

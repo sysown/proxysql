@@ -150,6 +150,10 @@ deps/libmicrohttpd/libmicrohttpd
 deps/libssl/openssl-openssl-*/
 deps/libssl/openssl-*/
 deps/.proxysql-aws-lc
+deps/.proxysql-wolfssl
+deps/wolfssl/build/
+deps/wolfssl/install/
+deps/wolfssl/.proxysql-build-flags
 deps/aws-lc/build/
 deps/aws-lc/install/
 deps/aws-lc/.proxysql-build-flags

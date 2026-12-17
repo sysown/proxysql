@@ -300,7 +300,7 @@ void MySQL_Data_Stream::queue_encrypted_bytes(const char *buf, size_t len)	{
 	//proxy_info("New ssl_write_len size: %u\n", ssl_write_len);
 }
 
-static std::unique_ptr<char[]> extract_first_spiffe_uri(const GENERAL_NAMES* alt_names) {
+static std::unique_ptr<char[]> extract_first_spiffe_uri(GENERAL_NAMES* alt_names) {
 	static constexpr char SPIFFE_PREFIX[] = "spiffe";
 	const int alt_name_count = sk_GENERAL_NAME_num(alt_names);
 
@@ -337,7 +337,7 @@ enum sslstatus MySQL_Data_Stream::do_ssl_handshake() {
 		client_cert_verify_result = cert ? SSL_get_verify_result(ssl) : X509_V_OK;
 #endif
 		if (cert) {
-			GENERAL_NAMES *alt_names = (stack_st_GENERAL_NAME *)X509_get_ext_d2i((X509*)cert, NID_subject_alt_name, 0, 0);
+			auto* alt_names = static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
 			if (alt_names) {
 				x509_subject_alt_name = extract_first_spiffe_uri(alt_names);
 				sk_GENERAL_NAME_pop_free(alt_names, GENERAL_NAME_free);

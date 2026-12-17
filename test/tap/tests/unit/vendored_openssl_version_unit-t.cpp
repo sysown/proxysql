@@ -4,6 +4,8 @@
 #include <openssl/opensslv.h>
 #ifdef OPENSSL_IS_AWSLC
 #include <openssl/service_indicator.h>
+#elif defined(PROXYSQL_WOLFSSL)
+#include <wolfssl/version.h>
 #endif
 
 #include <string>
@@ -19,6 +21,11 @@ int main() {
 		"embedded runtime reports %s", AWSLC_VERSION_STRING);
 	ok(OpenSSL_version_num() == OPENSSL_VERSION_NUMBER,
 		"embedded runtime reports the AWS-LC header compatibility version");
+#elif defined(PROXYSQL_WOLFSSL)
+	plan(2);
+	ok(std::string(LIBWOLFSSL_VERSION_STRING) == "5.9.4", "vendored headers report wolfSSL 5.9.4");
+	ok(std::string(wolfSSL_lib_version()) == LIBWOLFSSL_VERSION_STRING,
+		"embedded runtime matches the wolfSSL header version");
 #else
 	const std::string expected_version { PROXYSQL_VENDORED_OPENSSL_VERSION };
 	const std::string expected_runtime_prefix { "OpenSSL " + expected_version };
