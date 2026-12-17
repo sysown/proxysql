@@ -49,12 +49,57 @@ provider and version.
   The test checks the AWS-LC runtime version in an AWS-LC build.
 
 The standalone checks build AWS-LC, the TLS probe, Connector/C, libcurl,
-libpq, libscram and libusual in a scratch directory. The harness requires an `openssl`
-CLI to generate test certificates.
+libpq, libscram and libusual in a scratch directory. The dependency builds
+and SCRAM test use the committed `HEAD` revision. The TLS probe source comes
+from the working tree. The harness uses the `openssl` CLI to generate test
+certificates.
 
 ```bash
 PROXYSQL40=1 JOBS=8 bash test/infra/awslc/run.bash
 ```
+
+## Ubuntu 24.04 amd64 measurements
+
+Both builds used ProxySQL revision `1d80ccf9b` and the same Ubuntu 24.04
+build image. OpenSSL 3.5.10 and AWS-LC 5.18.0 were the selected static TLS
+providers.
+
+### Connection throughput
+
+The loopback benchmark ran on an AMD Ryzen 9 5950X with four ProxySQL MySQL
+workers restricted to four physical cores. The same multithreaded AWS-LC client
+used a separate set of physical cores for both builds. Every client opened
+a TCP connection, completed a fresh, certificate-verified TLS 1.3 handshake
+with X25519 and `TLS_AES_128_GCM_SHA256`, authenticated with the MySQL native
+password challenge-response, and sent `COM_QUIT`. Both builds used the same
+RSA-2048 server certificate.
+
+Each cell is the median of three six-second measured trials after a
+two-second warmup. The throughput count includes connections that opened
+and closed inside the measured window.
+
+| Concurrent clients | OpenSSL connections/s | AWS-LC connections/s | AWS-LC gain | OpenSSL p95 | AWS-LC p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 5,023 | 6,039 | 20.2% | 26.9 ms | 28.4 ms |
+| 256 | 5,098 | 6,139 | 20.4% | 99.0 ms | 121.4 ms |
+| 1,024 | 4,976 | 6,086 | 22.3% | 233.3 ms | 242.5 ms |
+
+The 18 timed trials completed 601,020 authenticated connections with zero
+errors, SQL queries, or backend connections. At 1,024 clients, median
+latency was 201 ms with OpenSSL and 148 ms with AWS-LC. Median ProxySQL
+CPU time per connection was 779 µs with OpenSSL and 640 µs with AWS-LC.
+
+### Binary size
+
+The symbol split used the same `objcopy` steps as the Ubuntu package build.
+The DEB ELF total counts the daemon and the shipped MySQL X, GenAI and TCP
+Proxy plugins before package compression.
+
+| Build output | OpenSSL | AWS-LC | Reduction |
+| --- | ---: | ---: | ---: |
+| Daemon with debug symbols | 205.10 MiB | 201.60 MiB | 1.7% |
+| Daemon after separating debug symbols | 29.54 MiB | 26.01 MiB | 12.0% |
+| Ubuntu DEB ELF total after separating debug symbols | 36.89 MiB | 33.35 MiB | 9.6% |
 
 ## Linking, packaging and maintenance
 
