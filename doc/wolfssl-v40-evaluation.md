@@ -1,6 +1,6 @@
 # wolfSSL evaluation for ProxySQL 4.0
 
-The prototype starts from the 4.0 provider work in [PR #6899](https://github.com/sysown/proxysql/pull/6899). Build on Linux in a fresh checkout. The `PROXYSQL40=1` gate keeps the provider out of the 3.x builds.
+Build on Linux in a fresh checkout. `TLS_PROVIDER` selects one provider per executable. OpenSSL is the default, and `aws-lc` and `wolfssl` require `PROXYSQL40=1`. The wolfSSL port uses the provider selection introduced in the AWS-LC work. [PR #6899](https://github.com/sysown/proxysql/pull/6899)
 
 ```bash
 make -j8 PROXYSQL40=1 TLS_PROVIDER=wolfssl
@@ -8,7 +8,11 @@ make -j8 PROXYSQL40=1 TLS_PROVIDER=wolfssl
 
 The build checks the SHA-256 of the vendored [wolfSSL 5.9.4 source archive](https://github.com/wolfSSL/wolfssl/releases/tag/v5.9.4-stable), then builds and links `libwolfssl.a`. Connector/C, libpq, libscram, and curl use the same provider. The daemon exports its wolfSSL symbols to the in-tree plugins. The REST HTTPS listener uses GnuTLS. `OpenSSL_Version` reports the linked provider at runtime.
 
-The amd64 build enables AES-NI, Intel assembly, and the single-precision assembly for common RSA key sizes. Generic math remains available for other key sizes. [wolfSSL build options](https://www.wolfssl.com/documentation/manuals/wolfssl/chapter02.html)
+On amd64, `WOLFSSL_SP_ASM=1` is the default. It enables single-precision (SP) assembly for common RSA key sizes and keeps generic math available for other sizes. Set `WOLFSSL_SP_ASM=0` to reproduce the generic wolfSSL benchmark. Both amd64 modes enable AES-NI and wolfSSL's Intel assembly optimizations. Changing the setting rebuilds the provider and its consumers. [wolfSSL build options](https://www.wolfssl.com/documentation/manuals/wolfssl/chapter02.html)
+
+```bash
+make -j8 PROXYSQL40=1 TLS_PROVIDER=wolfssl WOLFSSL_SP_ASM=0
+```
 
 ## Compatibility
 

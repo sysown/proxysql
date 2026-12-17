@@ -3,7 +3,18 @@ WOLFSSL_ARCHIVE := wolfssl-$(WOLFSSL_VERSION).tar.gz
 WOLFSSL_SOURCE := wolfssl/build/wolfssl-$(WOLFSSL_VERSION)
 WOLFSSL_FLAGS_FILE := wolfssl/.proxysql-build-flags
 OPENSSL_BUILD_STAMP := $(SSL_PATH)/.proxysql-build-complete
-WOLFSSL_ARCH_FLAGS := $(if $(filter x86_64,$(UNAME_M)),--enable-aesni --enable-intelasm --enable-sp --enable-sp-asm)
+WOLFSSL_SP_ASM ?= $(if $(filter x86_64,$(UNAME_M)),1,0)
+WOLFSSL_ARCH_FLAGS := $(if $(filter x86_64,$(UNAME_M)),--enable-aesni --enable-intelasm)
+ifeq ($(WOLFSSL_SP_ASM),1)
+ifneq ($(UNAME_M),x86_64)
+$(error WOLFSSL_SP_ASM=1 is supported on x86_64 only)
+endif
+WOLFSSL_ARCH_FLAGS += --enable-sp --enable-sp-asm
+else ifeq ($(WOLFSSL_SP_ASM),0)
+WOLFSSL_ARCH_FLAGS += --disable-sp --disable-sp-asm
+else
+$(error WOLFSSL_SP_ASM must be 0 or 1)
+endif
 WOLFSSL_OUTPUTS := $(OPENSSL_STATIC_LIBS) $(LIB_SSL_PATH) $(LIB_CRYPTO_PATH) $(SSL_PATH)/include/wolfssl/options.h
 
 WOLFSSL_BUILD_FLAGS := $(CC) $(CXX) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) \
