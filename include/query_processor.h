@@ -411,6 +411,16 @@ class Query_Processor_Output {
 };
 
 /**
+ * @brief Describes a regex runtime failure found while evaluating a query rule (#6510).
+ */
+struct QP_regex_failure {
+	/** 0 when no failure, 1 for match_digest, 2 for match_pattern. */
+	int regex_index = 0;
+	/** true for a match/recursion/heap/depth limit, false for another match error. */
+	bool resource_limit = false;
+};
+
+/**
  * @brief Frees the supplied query rules and cleans the vector.
  */
 void __reset_rules(std::vector<QP_rule_t*>* qrs);
@@ -448,6 +458,12 @@ void __reset_rules(std::vector<QP_rule_t*>* qrs);
  *   callers holding the packet length pass it: match_pattern then sees the
  *   whole statement.
  * @param rewritten_length Byte length of @p rewritten_query, or std::string::npos.
+ * @param regex_failure Optional output. Filled when a regex runtime failure
+ *   (match/recursion/heap/depth limit or another match error) stopped the
+ *   evaluation, and left untouched otherwise. It tells which criterion failed
+ *   and whether a resource limit was hit. A failure returns false, which is not
+ *   the same as a completed no-match: the caller must reject the request
+ *   instead of continuing with other rules or the default route (#6510).
  * @return true when all rule criteria match, otherwise false.
  */
 bool rule_matches_query(
@@ -466,7 +482,8 @@ bool rule_matches_query(
 	const char* rewritten_query,
 	int query_processor_regex,
 	size_t query_length = std::string::npos,
-	size_t rewritten_length = std::string::npos
+	size_t rewritten_length = std::string::npos,
+	QP_regex_failure* regex_failure = nullptr
 );
 
 /**
