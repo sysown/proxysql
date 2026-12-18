@@ -50,7 +50,7 @@ case "$package" in
 esac
 
 if [[ "$package" != *.tar.gz ]]; then
-    (cd "$runtime/usr/bin" && sha1sum --check --strict "${package%.*}.id-hash")
+    (cd "$runtime/usr/bin" && sha256sum --check --strict "${package%.*}.id-hash")
 fi
 
 shopt -s nullglob

@@ -33,7 +33,7 @@ EOF
 done
 dpkg-deb --root-owner-group -Zxz --build runtime "$package"
 dpkg-deb --root-owner-group -Zxz --build symbols "$companion"
-(cd runtime/usr/bin && sha1sum proxysql) > "${package%.deb}.id-hash"
+(cd runtime/usr/bin && sha256sum proxysql) > "${package%.deb}.id-hash"
 bash "$root/tools/verify-package-symbols.sh" "$package"
 
 tarball="proxysql-${version}-linux-${arch}"
@@ -52,6 +52,12 @@ if bash "$root/tools/verify-package-symbols.sh" "$package"; then
     exit 1
 fi
 mv "$companion.missing" "$companion"
+printf '%064d  proxysql\n' 0 > "${package%.deb}.id-hash"
+if bash "$root/tools/verify-package-symbols.sh" "$package"; then
+    echo "Incorrect producer executable checksum was accepted" >&2
+    exit 1
+fi
+(cd runtime/usr/bin && sha256sum proxysql) > "${package%.deb}.id-hash"
 printf '%064d  %s\n' 0 "$tarball-symbols.tar.xz" > "$tarball-symbols.tar.xz.sha256"
 if bash "$root/tools/verify-package-symbols.sh" "$tarball.tar.gz"; then
     echo "Incorrect symbol checksum was accepted" >&2

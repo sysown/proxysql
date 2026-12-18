@@ -125,12 +125,12 @@ if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     cp "/root/rpmbuild/RPMS/${ARCH}/${SYMBOL_NAME}-${CURVER}-1.${ARCH}.rpm" "/opt/proxysql/binaries/${SYMBOL_PKG}"
 fi
 cp /root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm ./binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.rpm
-# get SHA1 of the packaged executable
+# get SHA256 of the packaged executable
 mkdir -p /opt/proxysql/pkgroot/tmp
 pushd /opt/proxysql/pkgroot
 rpm2cpio /root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm | cpio -iu --to-stdout ./usr/bin/proxysql > tmp/proxysql
-sha1sum tmp/proxysql | sed 's|tmp/||' | tee tmp/proxysql.sha1
-cp tmp/proxysql.sha1 ../binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.id-hash
+sha256sum tmp/proxysql | sed 's|tmp/||' | tee tmp/proxysql.sha256
+cp tmp/proxysql.sha256 ../binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.id-hash
 popd
 # Verify plugin .so files are present in the package
 if [[ "${PROXYSQL40:-}" == "1" ]]; then

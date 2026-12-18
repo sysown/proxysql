@@ -33,7 +33,7 @@ case "$mode" in
         if [[ "$runtime" == *.tar.gz ]]; then
             printf '%s\n' "$symbols.sha256" "$runtime.sha256"
         elif [[ "$mode" == --build ]]; then
-            # Release-kraken aggregates the per-build ID hashes into one release manifest.
+            # Per-build SHA-256 identifiers are verified before release signing.
             printf '%s\n' "${runtime%.*}.id-hash"
         fi
         printf '%s\n' "$runtime"

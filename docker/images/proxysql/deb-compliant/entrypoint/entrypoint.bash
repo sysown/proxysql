@@ -184,9 +184,9 @@ if ! ar t "${PKG}" | grep -q '^data\.tar\.xz$'; then
 	rm -rf "${REPACK_DIR}"
 fi
 
-# get SHA1 of the packaged executable (always xz after the repack above)
+# get SHA256 of the packaged executable (always xz after the repack above)
 ar -p "${PKG}" $(ar t "${PKG}" | grep '^data\.tar') | unxz -c - | tar xvf - ./usr/bin/proxysql -O > tmp/proxysql
-sha1sum tmp/proxysql | sed 's|tmp/||' | tee tmp/proxysql.sha1
+sha256sum tmp/proxysql | sed 's|tmp/||' | tee tmp/proxysql.sha256
 # Verify plugin .so files are present in the package
 if [[ "${PROXYSQL40:-}" == "1" ]]; then
     echo "==> Verifying plugin .so files in package"
@@ -237,7 +237,7 @@ fi
 if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     mv "${SYMBOL_PKG}" ../binaries/
 fi
-cp tmp/proxysql.sha1 "../binaries/${PKG_STEM}.id-hash"
+cp tmp/proxysql.sha256 "../binaries/${PKG_STEM}.id-hash"
 mv "${PKG}" "../binaries/${PKG_STEM}.deb"
 popd
 # Cleanup current build
