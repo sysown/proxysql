@@ -4666,9 +4666,9 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 				current_query_user_variable_safe = false;
 				current_query_user_variable_unsafe_fallback = false;
 				current_query_user_variable_context_change = false;
-				const unsigned int connect_errno = mysql_errno(myconn->mysql);
-				MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, myconn->parent->myhgc->hid, myconn->parent->address, myconn->parent->port, connect_errno);
+				// The connection already counted the error (its failure/timeout state, or the offline abort).
 #ifdef PROXYSQL40
+				const unsigned int connect_errno = mysql_errno(myconn->mysql);
 				if (myconn->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
 					record_aws_iam_backend_connection(false);
 					const AwsIamTokenKey failed_key = aws_iam_connect_token_key;

@@ -1058,6 +1058,10 @@ public:
 		bool default_reconnect;
 		bool have_compress;
 		bool have_ssl;
+#ifdef PROXYSQL31
+		//! Ask TLS clients for a certificate and refuse one that fails verification.
+		bool ssl_verify_client;
+#endif
 		bool multiplexing;
 		//		bool stmt_multiplexing;
 		bool preserve_client_on_broken_backend_in_tx;

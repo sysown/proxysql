@@ -149,9 +149,12 @@ std::map<std::string,std::vector<std::string>> PgSQL_Set_Stmt_Parser::parse1v2()
 		generateRE_parse1v2();
 	}
 
-	re2::RE2 re0("^\\s*SET\\s+", *parse1v2_opt2);
+	// Compiled once: building a RE2 costs far more than matching this short text. The options are
+	// parse1v2_opt2's (quiet, case-insensitive).
+	static const re2::RE2::Options opt = [] { re2::RE2::Options o(RE2::Quiet); o.set_case_sensitive(false); return o; }();
+	static const re2::RE2 re0("^\\s*SET\\s+", opt);
 	re2::RE2::Replace(&query, re0, "");
-	re2::RE2 re1("(\\s|;)+$", *parse1v2_opt2); // remove trailing spaces and semicolon
+	static const re2::RE2 re1("(\\s|;)+$", opt); // remove trailing spaces and semicolon
 	re2::RE2::Replace(&query, re1, "");
 
 #ifdef DEBUG

@@ -189,7 +189,7 @@ DEBUG_OPT += -Wl,-rpath,$(TAP_LDIR) -Wl,-rpath,$(POSTGRESQL_PATH)/interfaces/lib
 debug: OPT := $(DEBUG_OPT)
 debug: tests
 
-test_cacert_load_and_verify_duration-t: private OPT += -DPROXYSQL_VENDORED_OPENSSL_VERSION=\"$(OPENSSL_VERSION)\"
+test_cacert_load_and_verify_duration-t: private override OPT += -DPROXYSQL_VENDORED_OPENSSL_VERSION=\"$(OPENSSL_VERSION)\"
 
 tests: CUSTOMARGS += $(OPT)
 tests: tests-cpp \
@@ -581,6 +581,7 @@ PG_LITE_CLIENT_TESTS := \
 	pgsql-extq_implicit_prepare_refused-t \
 	pgsql-extq_rule_error_stops_batch-t \
 	pgsql-discard_all_txn_block-t \
+	pgsql-set_reset_differential-t \
 	pgsql-local_error_txn_state-t \
 	pgsql-reg_test_6521_cancel_idle_session_busy_poll-t \
 	pgsql-reg_test_6345_admin_extended_query_sync-t \
@@ -703,12 +704,16 @@ parsersql_digest_test-t: parsersql_digest_test
 
 # These tests query the target server capability or active backend mode.
 pgsql-server_side_cursors-t pgsql-extended_query_flush-t pgsql-set_parameter_validation_test-t: pgsql_native_tier.h
+pgsql-set_reset_differential-t: pgsql_native_tier.h
+pgsql-reg_test_6852_native_bytes_recv-t reg_test_6856_connerr_counted_once-t pgsql-verifier_auth-t: pgsql_native_tier.h
+pgsql-reg_test_6793_client_cert_verify-t: frontend_x509_test_utils.h
 pgsql-reg_test_6805_large_parameter_description-t pgsql-backend_protocol_tier-t pgsql-discard_all_txn_block-t pgsql-local_error_txn_state-t pgsql-unix_socket-t pgsql-backend_death_query_retry-t pgsql-listen_notify_contract-t pgsql-reg_test_6375_offline_retry-t pgsql-extended_query_protocol_test-t pgsql-unsupported_feature_test-t pgsql-idle_ping_dead_conns-t pgsql-stale_connect_deadline-t: pgsql_native_tier.h
 
 # The native-protocol tests share their transport loop and phase helpers.
 pgsql-native_differential-t pgsql-native_extq-t pgsql-native_mock_backend-t pgsql-native_pool-t pgsql-native_notify-t: pgsql-native_transport.h
 pgsql-native_differential-t: pgsql-native_tracking.h
 pgsql-native_extq-t pgsql-native_mock_backend-t: pgsql_native_tier.h
+pgsql-direct_tls_unix_socket-t pgsql-native_differential-t pgsql-native_extq-t pgsql-native_mock_backend-t pgsql-native_pool-t pgsql-startup_protocol_negotiation-t pgsql-tls_negotiation-t pgsql-verifier_auth-t: pgsql_raw_client.h
 
 test_duckdb_prepared_pgsql_extended-t: test_duckdb_prepared_pgsql_extended-t.cpp pg_lite_client.cpp pg_lite_client.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
 	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< pg_lite_client.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) -I$(LIBSCRAM_IDIR) -I$(LIBUSUAL_IDIR) -I$(SSL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
