@@ -1385,6 +1385,13 @@ MySQL_Session::MySQL_Session() {
  * @brief Resets the MySQL session to its initial state.
  */
 void MySQL_Session::reset() {
+	// A disconnected client can leave before the probe completion handler.
+	if (passthrough_connect_in_flight) {
+		passthrough_connect_in_flight = false;
+		if (GloMyPTAuthCache) {
+			GloMyPTAuthCache->release_inflight();
+		}
+	}
 	const bool was_healthy = healthy;
 	// Registered embedded endpoints own native statements outside proxy metadata.
 	if (session_type == PROXYSQL_SESSION_DUCKDB
@@ -1459,7 +1466,6 @@ void MySQL_Session::reset() {
 	 * still ends up with it true via the natural code path.
 	 */
 	passthrough_credential = false;
-	passthrough_connect_in_flight = false;
 	passthrough_connect_failed = false;
 	passthrough_connect_fail_reason = NULL;
 	backend_closed_in_fast_forward = false;
@@ -9727,6 +9733,17 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				// Reject before any of the setters below can change session state.
 				if (!set.empty() && reject_query_attributes_for_local_query(pkt)) return true;
 #endif
+				const auto charset_results = set.find("character_set_results");
+				if (charset_results != set.end() && !charset_results->second.empty()) {
+					const auto& value = charset_results->second.front();
+					// Forward before changing other variables in the same statement.
+					if (strcasecmp(value.c_str(), "NULL") != 0 &&
+						strcasecmp(value.c_str(), "binary") != 0 &&
+						!proxysql_find_charset_name(value.c_str())) {
+						unable_to_parse_set_statement(lock_hostgroup);
+						return false;
+					}
+				}
 				// Flag to be set if any variable within the 'SET' statement fails to be tracked,
 				// due to being unknown or because it's an user defined variable.
 				bool failed_to_parse_var = false;
@@ -10039,10 +10056,10 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 												return false;
 											}
 										} else {
-											// LCOV_EXCL_START
-											proxy_error("Cannot find charset/collation [%s]\n", value1.c_str());
-											assert(0);
-											// LCOV_EXCL_STOP
+											// Not a known character set: let the backend validate the
+											// statement and answer.
+											unable_to_parse_set_statement(lock_hostgroup);
+											return false;
 										}
 									}
 								} else {

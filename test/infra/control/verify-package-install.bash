@@ -120,7 +120,7 @@ is_elf() { [ "$(head -c4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454
 echo "==> Installing package: /tmp/pkg.$PKG_TYPE"
 case "$PKG_TYPE" in
     deb)
-        apt-get update -qq 2>/dev/null || true
+        apt-get -o Acquire::http::No-Cache=true -o APT::Update::Error-Mode=any update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/pkg.deb 2>&1
         ;;
     rpm)

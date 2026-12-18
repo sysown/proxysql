@@ -3506,6 +3506,7 @@ void ProxySQL_Admin::admin_shutdown() {
 //	do { usleep(50); } while (main_shutdown==0);
 	shutdown_threads();
 	delete admindb;
+	delete statsdb_reader;
 	delete statsdb;
 	delete configdb;
 	delete monitordb;

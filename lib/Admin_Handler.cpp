@@ -3321,6 +3321,61 @@ void admin_send_resultset(S* sess, SQLite3_result* resultset, char* error, int a
 	}
 }
 
+static int authorize_stats_action(int action) {
+	switch (action) {
+		case SQLITE_ATTACH:
+		case SQLITE_DETACH:
+		case SQLITE_TRANSACTION:
+		case SQLITE_SAVEPOINT:
+		case SQLITE_PRAGMA:
+			return SQLITE_DENY;
+		default:
+			return SQLITE_OK;
+	}
+}
+
+static int authorize_stats_sql(void*, int action, const char*, const char*, const char*, const char*) {
+	return authorize_stats_action(action);
+}
+
+static int authorize_stats_metadata(void*, int action, const char* name, const char*, const char*, const char*) {
+	if (action == SQLITE_PRAGMA && name &&
+		(!strcasecmp(name, "database_list") || !strcasecmp(name, "table_info"))) {
+		return SQLITE_OK;
+	}
+	return authorize_stats_action(action);
+}
+
+static void execute_stats_statement(SQLite3DB& stats, const char* query, bool metadata,
+	char** error, int* cols, int* affected_rows, SQLite3_result** resultset) {
+	sqlite3* db = stats.get_db();
+	// The Admin SQL mutex serializes this scope with prepared Admin operations.
+	if (!db || !proxy_sqlite3_set_authorizer || !stats.execute("PRAGMA query_only = ON")) {
+		*error = strdup("Could not establish Stats SQL restrictions");
+		return;
+	}
+
+	char* sql_error = nullptr;
+	SQLite3_result* rows = nullptr;
+	const auto authorize = metadata ? authorize_stats_metadata : authorize_stats_sql;
+	if (proxy_sqlite3_set_authorizer(db, authorize, nullptr) == SQLITE_OK) {
+		stats.execute_statement(query, &sql_error, cols, affected_rows, &rows);
+	} else {
+		sql_error = strdup("Could not install Stats SQL authorizer");
+	}
+	std::unique_ptr<SQLite3_result> result(rows);
+	std::unique_ptr<char, decltype(&free)> statement_error(sql_error, &free);
+
+	if (proxy_sqlite3_set_authorizer(db, nullptr, nullptr) != SQLITE_OK ||
+		!stats.execute("PRAGMA query_only = OFF")) {
+		stats.quarantine();
+		*error = strdup("Could not restore Stats database connection");
+		return;
+	}
+	*error = statement_error.release();
+	*resultset = result.release();
+}
+
 template<typename S>
 void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 
@@ -3339,6 +3394,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	char* query_no_space = NULL;
 	unsigned int query_no_space_length = 0;
 	bool transform_pg_attribute_result = false;
+	bool stats_metadata_pragma = false;
 
 	if constexpr (std::is_same_v<S,MySQL_Session>) {
 		// The packet must hold the command byte: 'query_length - 1' below underflowed
@@ -3515,6 +3571,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 				l_free(query_length, query);
 				query = l_strdup(buf);
 				query_length = strlen(query) + 1;
+				stats_metadata_pragma = true;
 				goto __run_query;
 			}
 		}
@@ -5027,6 +5084,11 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	}
 
 	if (!strncasecmp("SELECT CONFIG INTO OUTFILE", query_no_space, sizeof("SELECT CONFIG INTO OUTFILE") - 1)) {
+		if (sess->session_type != PROXYSQL_SESSION_ADMIN) {
+			SPA->send_error_msg_to_client(sess, "Command not allowed");
+			run_query = false;
+			goto __run_query;
+		}
 		std::string fileName = query_no_space + sizeof("SELECT CONFIG INTO OUTFILE") - 1;
 		fileName.erase(0, fileName.find_first_not_of("\t\n\v\f\r "));
 		fileName.erase(fileName.find_last_not_of("\t\n\v\f\r ") + 1);
@@ -5084,6 +5146,11 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	}
 
 	if (query_no_space_length==sizeof("SELECT CONFIG FILE") - 1 && !strncasecmp("SELECT CONFIG FILE", query_no_space, query_no_space_length)) {
+		if (sess->session_type != PROXYSQL_SESSION_ADMIN) {
+			SPA->send_error_msg_to_client(sess, "Command not allowed");
+			run_query = false;
+			goto __run_query;
+		}
 		std::string data;
 		data.reserve(100000);
 		data += config_header;
@@ -5136,6 +5203,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 				strcasestr(query_no_space, "FROM pg_database") != nullptr) {
 				l_free(query_length, query);
 				query = l_strdup("PRAGMA DATABASE_LIST");
+				stats_metadata_pragma = true;
 				query_length = strlen(query) + 1;
 				goto __run_query;
 			}
@@ -5336,6 +5404,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 					query = l_strdup(buf);
 					query_length = strlen(query) + 1;
 					transform_pg_attribute_result = true;
+					stats_metadata_pragma = true;
 					goto __run_query;
 				}
 
@@ -5744,6 +5813,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	) {
 		l_free(query_length,query);
 		query=l_strdup("PRAGMA DATABASE_LIST");
+		stats_metadata_pragma = true;
 		query_length=strlen(query)+1;
 		goto __run_query;
 	}
@@ -5822,7 +5892,7 @@ __end_show_commands:
 			(strncasecmp("ATTACH",query_no_space,6)==0)
 		) {
 			proxy_error("[WARNING]: Commands executed from stats interface in Admin Module: \"%s\"\n", query_no_space);
-			SPA->send_error_msg_to_client(sess, (char *)"Command not allowed");
+			SPA->send_error_msg_to_client(sess, "Command not allowed");
 			run_query=false;
 		}
 	}
@@ -5876,14 +5946,13 @@ __run_query:
 				SPA->vacuum_stats(true);
 			}
 		} else { // PROXYSQL_SESSION_STATS
-			SPA->statsdb->execute("PRAGMA query_only = ON");
 			std::string q = strip_schema_from_query(query, "stats");
 			l_free(query_length, query);
 			query = l_strdup(q.c_str());
 			query_length = strlen(query) + 1;
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "\nExecuting %s command in stats user session\n\n", query);
-			SPA->statsdb->execute_statement(query, &error, &cols, &affected_rows, &resultset);
-			SPA->statsdb->execute("PRAGMA query_only = OFF");
+			execute_stats_statement(*SPA->statsdb_reader, query, stats_metadata_pragma,
+				&error, &cols, &affected_rows, &resultset);
 			if (needs_vacuum) {
 				SPA->vacuum_stats(false);
 			}

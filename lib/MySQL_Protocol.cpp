@@ -452,6 +452,9 @@ bool MySQL_Protocol::generate_pkt_ERR(bool send, void **ptr, unsigned int *len, 
 #ifdef DEBUG
 	if (dump_pkt) { __dump_pkt(__func__,_ptr,size); }
 #endif
+	if (!send && !ptr) {
+		l_free(size, _ptr);
+	}
 	if (track)
 		if (*myds)
 			if ((*myds)->sess)
@@ -1672,8 +1675,10 @@ bool MySQL_Protocol::verify_user_pass(
 				ret=true;
 			}
 		} else if (auth_plugin_id == 1) { // mysql_clear_password
-			if (strncmp(password,(char *)pass,strlen(password))==0) {
-				ret=true;
+			if (pass_len >= 0) {
+				const size_t response_len = static_cast<size_t>(pass_len);
+				ret = strnlen(password, response_len + 1) == response_len &&
+					CRYPTO_memcmp(password, pass, response_len) == 0;
 			}
 		} else if (auth_plugin_id == 2) { // caching_sha2_password
 			// Fail closed.

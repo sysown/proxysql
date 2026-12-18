@@ -1,3 +1,4 @@
+#include <string_view>
 #include "../deps/json/json.hpp"
 using json = nlohmann::json;
 #define PROXYJSON
@@ -3065,43 +3066,34 @@ bool MySQL_Connection::MultiplexDisabled(bool check_delay_token) {
 bool MySQL_Connection::IsKeepMultiplexEnabledVariables(char *query_digest_text) {
 	if (query_digest_text==NULL) return true;
 
-	char *query_digest_text_filter_select = NULL;
-	unsigned long query_digest_text_len=strlen(query_digest_text);
-	if (strncasecmp(query_digest_text,"SELECT ",strlen("SELECT "))==0){
-		query_digest_text_filter_select=(char*)malloc(query_digest_text_len-7+1);
-		memcpy(query_digest_text_filter_select,&query_digest_text[7],query_digest_text_len-7);
-		query_digest_text_filter_select[query_digest_text_len-7]='\0';
-	} else {
+	constexpr char select_prefix[] = "SELECT ";
+	if (strncasecmp(query_digest_text, select_prefix, sizeof(select_prefix) - 1) != 0) {
 		return false;
 	}
-	//filter @@session., @@local. and @@
-	char *match=NULL;
-	char* last_pos=NULL;
-	const int at_session_offset = strlen("@@session.");
-	const int at_local_offset = strlen("@@local."); // Alias of session
-	const int double_at_offset = strlen("@@");
-	while (query_digest_text_filter_select && (match = strcasestr(query_digest_text_filter_select,"@@session."))) {
-		memmove(match, match + at_session_offset, strlen(match) - at_session_offset);
-		last_pos = match + strlen(match) - at_session_offset;
-		*last_pos = '\0';
-	}
-	while (query_digest_text_filter_select && (match = strcasestr(query_digest_text_filter_select, "@@local."))) {
-		memmove(match, match + at_local_offset, strlen(match) - at_local_offset);
-		last_pos = match + strlen(match) - at_local_offset;
-		*last_pos = '\0';
-	}
-	while (query_digest_text_filter_select && (match = strcasestr(query_digest_text_filter_select,"@@"))) {
-		memmove(match, match + double_at_offset, strlen(match) - double_at_offset);
-		last_pos = match + strlen(match) - double_at_offset;
-		*last_pos = '\0';
+	std::string_view input(query_digest_text + sizeof(select_prefix) - 1);
+	std::string select_list;
+	select_list.reserve(input.size());
+	while (!input.empty()) {
+		if (input.substr(0, 2) != "@@") {
+			select_list.push_back(input.front());
+			input.remove_prefix(1);
+			continue;
+		}
+		input.remove_prefix(2);
+		constexpr std::string_view session_scope = "session.";
+		constexpr std::string_view local_scope = "local.";
+		if (input.size() >= session_scope.size() &&
+			strncasecmp(input.data(), session_scope.data(), session_scope.size()) == 0) {
+			input.remove_prefix(session_scope.size());
+		} else if (input.size() >= local_scope.size() &&
+			strncasecmp(input.data(), local_scope.data(), local_scope.size()) == 0) {
+			input.remove_prefix(local_scope.size());
+		}
 	}
 
 	std::vector<char*>query_digest_text_filter_select_v;
-	char* query_digest_text_filter_select_tok = NULL;
-	char* save_query_digest_text_ptr = NULL;
-	if (query_digest_text_filter_select) {
-		query_digest_text_filter_select_tok = strtok_r(query_digest_text_filter_select, ",", &save_query_digest_text_ptr);
-	}
+	char* save_query_digest_text_ptr = nullptr;
+	char* query_digest_text_filter_select_tok = strtok_r(select_list.data(), ",", &save_query_digest_text_ptr);
 	while(query_digest_text_filter_select_tok){
 		//filter "as"/space/alias,such as select @@version as a, @@version b
 		while (1){
@@ -3148,12 +3140,10 @@ bool MySQL_Connection::IsKeepMultiplexEnabledVariables(char *query_digest_text) 
 			is_match=false;
 			continue;
 		}else{
-			free(query_digest_text_filter_select);
 			free(keep_multiplexing_variables_tmp);
 			return false;
 		}
 	}
-	free(query_digest_text_filter_select);
 	free(keep_multiplexing_variables_tmp);
 	return true;
 }
