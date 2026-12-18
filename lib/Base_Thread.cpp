@@ -213,6 +213,15 @@ S Base_Thread::create_new_session_and_client_data_stream(int _fd) {
 }
 
 
+#ifdef PROXYSQL31
+// A queued session's expired pause_until is not a timeout: Worker_Scheduler hands it a
+// backend connection in queue order. Waking it here only reran an I/O-only handler every loop.
+template<typename S>
+static inline bool pause_until_is_deadline(const S* sess) {
+	return sess->waiter_node.session == nullptr;
+}
+#endif // PROXYSQL31
+
 /**
  * @brief Checks for timing out session and marks them for processing.
  * 
@@ -238,7 +247,11 @@ void Base_Thread::check_timing_out_session(unsigned int n) {
 	// deadlines; skipping this boundary would fall back to the full poll
 	// interval and delay query cancellation (see #6385).
 	if ((_myds->wait_until && curtime >= _myds->wait_until) ||
-		(_sess->pause_until && curtime >= _sess->pause_until)) {
+		(_sess->pause_until && curtime >= _sess->pause_until
+#ifdef PROXYSQL31
+		 && pause_until_is_deadline(_sess)
+#endif // PROXYSQL31
+		)) {
 		_sess->to_process = 1;
 	}
 
