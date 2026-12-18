@@ -259,6 +259,20 @@ inline Reply read_quiet(PgConnection& c, int quiet_ms) {
 	return r;
 }
 
+// The same, adding to `r`: what arrived before the connection closed stays in `r` when the read that meets the
+// close throws.
+inline void read_quiet_into(PgConnection& c, int quiet_ms, Reply& r) {
+	std::vector<std::pair<char, std::vector<uint8_t>>> msgs;
+	std::exception_ptr closed;
+	try {
+		c.readUntilQuiet(quiet_ms, msgs);
+	} catch (...) {
+		closed = std::current_exception();
+	}
+	for (auto& m : msgs) add_message(r, m.first, m.second);
+	if (closed) std::rethrow_exception(closed);
+}
+
 // ------------------------------------------------------------------ frame runner
 
 // Writes the frame's messages (Sync last for an extended frame) and returns how many ReadyForQuery
@@ -1488,12 +1502,18 @@ static void scenario_b8_one_set(Env& env) {
 		if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
 		auto p = connect_to(true, LOGIN_OPTS);
 		run_frame(*p, { C("SELECT 1") }, 1);   // opens the backend and prepares SELECT 1 on it
+		// A SET that fails still sends its Parse and its Execute: its tag and the SELECT 1 row are checked too.
 		auto cost = [&](const std::string& first, int n) {
 			const long q0 = pool_queries(env);
-			why += "[" + fmt(run_frame(*p, { C(first) }, n)) + "] ";
+			const Reply set = run_frame(*p, { C(first) }, n);
+			why += "[" + fmt(set) + "] ";
 			const long q1 = pool_queries(env);
-			run_frame(*p, { C("SELECT 1") }, n + 1);
-			return std::make_pair(q1 - q0, pool_queries(env) - q1);
+			const Reply one = run_frame(*p, { C("SELECT 1") }, n + 1);
+			const long q2 = pool_queries(env);
+			if (!set.first_error.empty() || tag_of(set) != "SET") throw PgException("'" + first + "' did not succeed");
+			if (shows_values(one) != std::vector<std::string>{ "1" }) throw PgException("SELECT 1 after '" + first + "': " + fmt(one));
+			if (q0 < 0 || q1 < 0 || q2 < 0) throw PgException("cannot read stats_pgsql_connection_pool");
+			return std::make_pair(q1 - q0, q2 - q1);
 		};
 		unchanged = cost("SET TimeZone TO 'UTC'", 4);   // the login value: nothing to sync either way
 		changed = cost("SET TimeZone TO 'Europe/Paris'", 6);
@@ -1507,6 +1527,18 @@ static void scenario_b8_one_set(Env& env) {
 		unchanged.first, unchanged.second, changed.first, changed.second, good ? "" : ": ", good ? "" : why.c_str());
 }
 
+// ROLLBACK PREPARED of `gid` straight on PostgreSQL: true when it rolled one back or there was none (42704).
+static bool rollback_prepared(const std::string& gid) {
+	auto be = backend_conn();
+	if (!be) return false;
+	PGResultPtr r = pg_exec(be.get(), "ROLLBACK PREPARED '" + gid + "'");
+	if (pg_result_ok(r.get())) return true;
+	const char* st = PQresultErrorField(r.get(), PG_DIAG_SQLSTATE);
+	if (st && std::string(st) == "42704") return true;
+	diag("ROLLBACK PREPARED '%s' failed: %s", gid.c_str(), PQresultErrorMessage(r.get()));
+	return false;
+}
+
 // B11: only if max_prepared_transactions > 0 (skip otherwise); gid 'srt_b11'; ROLLBACK PREPARED at the end.
 static void scenario_b11_enabled(Env& env) {
 	const std::string mpt = backend_scalar("SHOW max_prepared_transactions", "?");
@@ -1514,8 +1546,8 @@ static void scenario_b11_enabled(Env& env) {
 		skip(2, "needs max_prepared_transactions > 0");
 		return;
 	}
-	std::string none;
-	backend_exec("ROLLBACK PREPARED 'srt_b11'", &none);  // a leftover from an earlier run, if any: none expected
+	// A leftover from an earlier run, if any: none expected. One that stays would make PREPARE TRANSACTION fail.
+	bool cleaned = rollback_prepared("srt_b11");
 	std::string show_tz_after_prepare = "?", show_tz_after_commit_prepared = "?", trace;
 	Reply prepare, commit_prepared;
 	try {
@@ -1537,12 +1569,13 @@ static void scenario_b11_enabled(Env& env) {
 	} catch (const std::exception& e) {
 		trace += std::string("exception: ") + e.what();
 	}
-	backend_exec("ROLLBACK PREPARED 'srt_b11'", &none);  // left by a failed COMMIT PREPARED only
+	cleaned = rollback_prepared("srt_b11") && cleaned;  // left by a failed COMMIT PREPARED only
 	// The SHOW after COMMIT PREPARED prints the same value whether it succeeded or not: its reply is checked too.
 	const bool prepared = prepare.first_error.empty() && tag_of(prepare) == "PREPARE TRANSACTION";
 	const bool committed = commit_prepared.first_error.empty() && tag_of(commit_prepared) == "COMMIT PREPARED";
 	ok(prepared && show_tz_after_prepare == "America/New_York", "%s | B11 PREPARE TRANSACTION outside an aborted txn keeps the SET", MODE);
-	ok(committed && show_tz_after_commit_prepared == "America/New_York", "%s | B11 COMMIT PREPARED changes no setting", MODE);
+	ok(committed && cleaned && show_tz_after_commit_prepared == "America/New_York", "%s | B11 COMMIT PREPARED changes no setting", MODE);
+	if (!cleaned) diag("    the prepared transaction 'srt_b11' could not be rolled back");
 	if (!prepared || !committed || show_tz_after_prepare != "America/New_York" || show_tz_after_commit_prepared != "America/New_York")
 		diag("    after PREPARE '%s', after COMMIT PREPARED '%s': %s", show_tz_after_prepare.c_str(),
 		     show_tz_after_commit_prepared.c_str(), trace.c_str());
@@ -1682,12 +1715,20 @@ static void scenario_pg18_search_path(Env& env) {
 	if (!no_start_value_reported) diag("    %s", trace.c_str());
 }
 
+// The runtime pgsql-query_digests_max_query_length. Throws when it cannot be read: padding built on a guess could
+// stay under the real limit, and the case would pass without the digest ever being cut.
+static size_t digest_max_len(Env& env) {
+	const std::string len = pg_global_var(env.admin, "pgsql-query_digests_max_query_length");
+	const long v = len.empty() ? 0 : atol(len.c_str());
+	if (v <= 0) throw PgException("cannot read pgsql-query_digests_max_query_length (got '" + len + "')");
+	return (size_t)v;
+}
+
 // A pool-reset query longer than query_digests_max_query_length: the reset form sits past the digest.
 static void scenario_long_reset_query(Env& env) {
 	std::string why;
 	try {
-		const std::string len = pg_global_var(env.admin, "pgsql-query_digests_max_query_length");
-		const size_t max_len = len.empty() ? 65000 : (size_t)atol(len.c_str());
+		const size_t max_len = digest_max_len(env);
 		// The padding comes first, so the reset form sits past the digest limit.
 		const std::string q = "SELECT '" + std::string(max_len + 64, 'x') + "';\n"
 			"SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;";
@@ -2117,13 +2158,18 @@ static void scenario_reset_all_backend_death(Env& env) {
 				return { n == "0" ? 1 : 0, n };
 			}, 5 * 1000 * 1000, 100 * 1000);
 			if (gone.first != 0)
-				diag("    backend %s still in pg_stat_activity after 5 s (count '%s')", pid[0].c_str(), gone.second.c_str());
+				throw PgException("backend " + pid[0] + " still in pg_stat_activity after 5 s (count '" + gone.second + "')");
+			// Everything the client gets after the kill, the reply to a statement sent after the Sync included.
 			Reply after;
 			bool closed = false;
 			try {
 				p->sendSync();
-				after = read_quiet(*p, 1500);
-				after = run_frame(*p, SH, 3);
+				read_quiet_into(*p, 1500, after);
+				p->beginBuffering();
+				emit_frame(*p, SH, 3);
+				p->endBuffering();
+				// As long as a reply may take: a close that comes late must still count.
+				read_quiet_into(*p, READ_TIMEOUT_MS, after);
 			} catch (const std::exception& e) {
 				closed = connection_closed(e);
 				if (!closed) why += std::string("not closed: ") + e.what() + ", ";
@@ -2292,7 +2338,9 @@ static void scenario_datestyle_after_txn_locks(Env& env) {
 		run_locked_case(env, v);
 		n++;
 	}
-	if (n != DATESTYLE_AFTER_TXN_CASES) BAIL_OUT("%d \"B8 txn:\" cases, the plan counts %d", n, DATESTYLE_AFTER_TXN_CASES);
+	// Thrown, not BAIL_OUT: main() still runs its cleanup.
+	if (n != DATESTYLE_AFTER_TXN_CASES)
+		throw PgException(std::to_string(n) + " \"B8 txn:\" cases, the plan counts " + std::to_string(DATESTYLE_AFTER_TXN_CASES));
 }
 
 // Last of a mode's scenarios: it leaves set_parser_algorithm at 3, and the next mode sets it back (set_case_vars()).
@@ -2493,8 +2541,7 @@ static void scenario_pid_then_reset(Env& env) {
 	tz = "?", why.clear();
 	r = Reply{};
 	try {
-		const std::string len = pg_global_var(env.admin, "pgsql-query_digests_max_query_length");
-		const size_t max_len = len.empty() ? 65000 : (size_t)atol(len.c_str());
+		const size_t max_len = digest_max_len(env);
 		// A quoted alias stays in the digest. PostgreSQL cuts it to 63 bytes, with a NOTICE the reply drops.
 		const std::string q = "SELECT pg_backend_pid() AS \"" + std::string(max_len + 64, 'x') + "\"; RESET TimeZone";
 		if (!env.open_backend_as(LOGIN_OPTS)) throw PgException("cannot open the backend");
@@ -2556,7 +2603,8 @@ int main(int, char**) {
 		runs += to_simple(k, v) ? 2 : 1;
 	}
 	// Differential: 3 for the self-check, 2 per case run in each backend mode. Scenarios: per backend mode.
-	plan(3 + 2 * runs * 2 + (CHECKS_PER_MODE + SET_CONFIG_CHECKS) * 2);
+	// 1 for the cleanup.
+	plan(3 + 2 * runs * 2 + (CHECKS_PER_MODE + SET_CONFIG_CHECKS) * 2 + 1);
 	if (cl.getEnv()) return exit_status();
 	diag("%zu cases, %d runs per backend mode", CASES.size(), runs);
 
@@ -2567,12 +2615,14 @@ int main(int, char**) {
 
 	Env env;
 	if (!env.init(admin)) BAIL_OUT("cannot set up the backend pool");
-	// The reload before the next test keeps pooled connections, opened here in native mode: drain them at exit.
-	pg_pool_cleanup_t pool_cleanup(admin, { env.hg });
 	// pg_lite_client logs in with a cleartext password only.
 	if (!pg_set_admin_var(admin, "pgsql-authentication_method", "1")) BAIL_OUT("failed to force frontend cleartext auth");
 	if (!set_case_vars(admin)) BAIL_OUT("cannot set the ProxySQL variables the cases rely on");
 
+	// From the fixtures on, the test holds state the harness does not reload: tables and functions on PostgreSQL,
+	// and pooled connections opened in the backend modes it switches. A failure stops the run here instead of a
+	// BAIL_OUT, which would skip the cleanup after it.
+	const std::string stopped = [&]() -> std::string {
 	// Fixtures on PostgreSQL itself: a TEMP table would pin the session. srt_du is for "COMMIT that fails
 	// (deferred unique)", the others for the scenarios.
 	if (!backend_exec("DROP TABLE IF EXISTS srt_du") ||
@@ -2580,12 +2630,12 @@ int main(int, char**) {
 	    !backend_exec("DROP TABLE IF EXISTS srt_b1") || !backend_exec("CREATE TABLE srt_b1 (id int)") ||
 	    !backend_exec("DROP TABLE IF EXISTS srt_poison") || !backend_exec("CREATE TABLE srt_poison (id int)") ||
 	    !backend_exec("DROP TABLE IF EXISTS srt_copy") || !backend_exec("CREATE TABLE srt_copy (id int)")) {
-		BAIL_OUT("cannot create the fixture tables on the backend");
+		return "cannot create the fixture tables on the backend";
 	}
 	const std::string max_prepared = backend_scalar("SHOW max_prepared_transactions", "");
-	if (max_prepared.empty()) BAIL_OUT("cannot read max_prepared_transactions on the backend");
+	if (max_prepared.empty()) return "cannot read max_prepared_transactions on the backend";
 
-	if (native_supported && !pg_set_native_mode(admin, false)) BAIL_OUT("cannot set the backend protocol");
+	if (native_supported && !pg_set_native_mode(admin, false)) return "cannot set the backend protocol";
 	self_check(env);
 
 	static const char* MODE_NAME[2] = { "libpq", "native" };
@@ -2597,9 +2647,9 @@ int main(int, char**) {
 			skip(2 * runs, "native backend protocol is unavailable");
 			continue;
 		}
-		if (native_supported && !pg_set_native_mode(admin, native)) BAIL_OUT("cannot set the backend protocol");
+		if (native_supported && !pg_set_native_mode(admin, native)) return "cannot set the backend protocol";
 		// Pooled connections keep the protocol they were opened with.
-		if (!env.open_backend_fresh()) BAIL_OUT("cannot flush the backend pool");
+		if (!env.open_backend_fresh()) return "cannot flush the backend pool";
 		const time_t started = time(nullptr);
 		auto run = [&](const Case& k) {
 			if (needs_prepared_txn_off(k.name) && max_prepared != "0") {
@@ -2636,9 +2686,9 @@ int main(int, char**) {
 			skip(CHECKS_PER_MODE + SET_CONFIG_CHECKS, "native backend protocol is unavailable");
 			continue;
 		}
-		if (native_supported && !pg_set_native_mode(admin, native)) BAIL_OUT("cannot set the backend protocol");
-		if (!set_case_vars(admin)) BAIL_OUT("cannot set the ProxySQL variables the scenarios rely on");
-		if (!env.open_backend_fresh()) BAIL_OUT("cannot flush the backend pool");
+		if (native_supported && !pg_set_native_mode(admin, native)) return "cannot set the backend protocol";
+		if (!set_case_vars(admin)) return "cannot set the ProxySQL variables the scenarios rely on";
+		if (!env.open_backend_fresh()) return "cannot flush the backend pool";
 		MODE = MODE_NAME[mode];
 		scenario_b1(env);
 		scenario_b8_one_set(env);
@@ -2665,16 +2715,30 @@ int main(int, char**) {
 		scenario_set_config_after_abort(env);
 	}
 	} catch (const std::exception& e) {
-		pg_pool_drain(admin, env.hg);   // BAIL_OUT skips pool_cleanup
-		BAIL_OUT("unexpected exception: %s", e.what());
+		return std::string("unexpected exception: ") + e.what();
 	}
+	return "";
+	}();
 
-	// A fixture left behind stays on the shared PostgreSQL: say so.
+	// One cleanup, however the run ended (each case closes its own clients). A fixture left behind stays on the
+	// shared PostgreSQL, and a pooled connection opened in the last backend mode would serve the next test.
+	bool cleaned = true;
 	for (const char* drop : { "DROP TABLE IF EXISTS srt_du", "DROP TABLE IF EXISTS srt_b1", "DROP TABLE IF EXISTS srt_poison",
 	                          "DROP TABLE IF EXISTS srt_copy", "DROP FUNCTION IF EXISTS public.srt_a()",
 	                          "DROP FUNCTION IF EXISTS public.srt_b()", "DROP FUNCTION IF EXISTS public.srt_c()",
 	                          "DROP FUNCTION IF EXISTS public.srt_atomic1()", "DROP FUNCTION IF EXISTS public.srt_atomic2()",
-	                          "DROP FUNCTION IF EXISTS public.srt_rv_cp()" })
-		if (!backend_exec(drop)) diag("cleanup failed: %s", drop);
+	                          "DROP FUNCTION IF EXISTS public.srt_rv_cp()" }) {
+		if (!backend_exec(drop)) {
+			diag("cleanup failed: %s", drop);
+			cleaned = false;
+		}
+	}
+	const long long left = pg_pool_drain(admin, env.hg);
+	if (left != 0) {
+		diag("cleanup: hostgroup %d not drained (pg_pool_drain returned %lld)", env.hg, left);
+		cleaned = false;
+	}
+	ok(cleaned, "cleanup: fixtures dropped on PostgreSQL and hostgroup %d drained", env.hg);
+	if (!stopped.empty()) BAIL_OUT("%s", stopped.c_str());
 	return exit_status();
 }
