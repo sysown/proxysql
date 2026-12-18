@@ -52,9 +52,18 @@ if bash "$root/tools/verify-package-symbols.sh" "$package"; then
     exit 1
 fi
 mv "$companion.missing" "$companion"
-printf 'incorrect checksum  %s\n' "$tarball-symbols.tar.xz" > "$tarball-symbols.tar.xz.sha256"
+printf '%064d  %s\n' 0 "$tarball-symbols.tar.xz" > "$tarball-symbols.tar.xz.sha256"
 if bash "$root/tools/verify-package-symbols.sh" "$tarball.tar.gz"; then
     echo "Incorrect symbol checksum was accepted" >&2
+    exit 1
+fi
+daemon_id=$(readelf --notes runtime/usr/bin/proxysql | awk '/Build ID:/ {print $NF}')
+plugin_id=$(readelf --notes runtime/usr/lib/proxysql/fixture.so | awk '/Build ID:/ {print $NF}')
+cp "symbols/usr/lib/debug/.build-id/${plugin_id:0:2}/${plugin_id:2}.debug" \
+    "symbols/usr/lib/debug/.build-id/${daemon_id:0:2}/${daemon_id:2}.debug"
+dpkg-deb --root-owner-group -Zxz --build symbols "$companion"
+if bash "$root/tools/verify-package-symbols.sh" "$package"; then
+    echo "Mismatched ELF build ID was accepted" >&2
     exit 1
 fi
 echo 'Native DEB and tarball symbol verification: PASS'

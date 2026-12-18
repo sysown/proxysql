@@ -53,16 +53,17 @@ if method == 'GET':
         sys.exit(0)
     if endpoint.split('?')[0] != 'repos/sysown/proxysql/releases/77/assets':
         fail('unexpected asset-list endpoint')
-    if '--jq' not in args:
-        fail('asset lookup must select the matching name and ID')
     page_size = int(parse_qs(urlparse(endpoint).query).get('per_page', ['30'])[0])
     pages = [state['assets'][i:i + page_size] for i in range(0, len(state['assets']), page_size)] or [[]]
     if '--paginate' not in args:
         pages = pages[:1]
-    query = args[args.index('--jq') + 1]
+    query = args[args.index('--jq') + 1] if '--jq' in args else None
     for index, page in enumerate(pages):
         if state.get('failure') == 'get-first' or (state.get('failure') == 'get-next' and index == 1):
             fail('simulated asset-list failure')
+        if query is None:
+            print(json.dumps(page), flush=True)
+            continue
         result = subprocess.run([os.environ['FAKE_GH_JQ'], '-r', query],
                                 input=json.dumps(page), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, universal_newlines=True)
@@ -267,6 +268,7 @@ class UploadPaginationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(state['assets'], original)
         self.assertEqual(state['calls'], [])
+        self.assertIn('Missing release artifact', result.stderr)
 
     def test_first_page_replacement_preserves_unrelated_assets(self):
         name = 'proxysql_3.0.12-debian12_amd64.deb'

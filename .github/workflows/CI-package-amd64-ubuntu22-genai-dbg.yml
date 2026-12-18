@@ -52,7 +52,7 @@ jobs:
         RELEASE_ID=""
         for attempt in 1 2 3 4 5 6; do
           IDS=$(gh api "repos/${REPO}/releases" --paginate \
-            --jq ".[] | select(.draft==true and .target_commitish==\"${SHA}\" and .tag_name==\"${TAG_NAME}\") | .id" \
+            --jq ".[] | select(.draft==true and .target_commitish==\"${SHA}\" and (.tag_name==\"${TAG_NAME}\" or (.name | startswith(\"${TAG_NAME} - \")))) | .id" \
             | sort -n)
           if [ -n "$IDS" ]; then
             RELEASE_ID=$(echo "$IDS" | head -1)
@@ -65,7 +65,7 @@ jobs:
             -f tag_name="${TAG_NAME}" \
             -f name="${RELEASE_NAME}" \
             -f target_commitish="${SHA}" \
-            -F draft=true -F prerelease=true >/dev/null 2>&1 || true
+            -F draft=true -F prerelease=true >/dev/null || true
           sleep $(( (RANDOM % 4) + 2 ))
         done
 
@@ -114,12 +114,18 @@ jobs:
         PROXYSQL40=1 make ${{ env.MAKE_TARGET }}
 
     - name: Verify package debug symbols
-      run: bash tools/verify-package-symbols-ci.sh "$(bash tools/package-artifacts.sh --runtime binaries)"
+      run: |
+        set -euo pipefail
+        package=$(bash tools/package-artifacts.sh --runtime binaries)
+        bash tools/verify-package-symbols-ci.sh "$package"
 
     - name: Upload to release
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: bash tools/upload-package-assets.sh "$RELEASE_ID" "$(bash tools/package-artifacts.sh --runtime binaries)"
+      run: |
+        set -euo pipefail
+        package=$(bash tools/package-artifacts.sh --runtime binaries)
+        bash tools/upload-package-assets.sh "$RELEASE_ID" "$package"
 
     - uses: LouisBrunner/checks-action@6b626ffbad7cc56fd58627f774b9067e6118af23 # v2.0.0
       if: always()

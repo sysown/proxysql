@@ -79,18 +79,22 @@ fi
 
 echo "==> Compressing Tarball"
 mkdir -p /opt/proxysql/binaries
-shopt -s nullglob
-PACKAGE_ELFS=("pkgroot/${DIR_NAME}/bin/proxysql.bin" "pkgroot/${DIR_NAME}/lib/proxysql/"*.so)
-bash tools/split-debug-symbols.sh pkgroot/symbols "${PACKAGE_ELFS[@]}"
-tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-    -cJf "binaries/${SYMBOL_FILE}" -C pkgroot/symbols usr
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    shopt -s nullglob
+    PACKAGE_ELFS=("pkgroot/${DIR_NAME}/bin/proxysql.bin" "pkgroot/${DIR_NAME}/lib/proxysql/"*.so)
+    bash tools/split-debug-symbols.sh pkgroot/symbols "${PACKAGE_ELFS[@]}"
+    tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+        -cJf "binaries/${SYMBOL_FILE}" -C pkgroot/symbols usr
+fi
 cd pkgroot
 tar -czf "../binaries/${TARBALL_FILE}" "${DIR_NAME}"
 
 # Generate SHA256 sum file
 cd ../binaries
 sha256sum "${TARBALL_FILE}" > "${TARBALL_FILE}.sha256"
-sha256sum "${SYMBOL_FILE}" > "${SYMBOL_FILE}.sha256"
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    sha256sum "${SYMBOL_FILE}" > "${SYMBOL_FILE}.sha256"
+fi
 
 # Clean up staging (the repo root is bind-mounted, so leftover root-owned
 # pkgroot/ would pollute the host git working tree).

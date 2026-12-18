@@ -20,7 +20,7 @@ fi
 existing_ids=()
 for file in "$runtime" "${files[@]:0:${#files[@]}-1}"; do
     name=${file##*/}
-    existing=$(gh api --paginate "$release/assets?per_page=100" --jq ".[] | select(.name==\"$name\") | .id")
+    existing=$(gh api --paginate "$release/assets?per_page=100" | jq -r --arg name "$name" '.[] | select(.name == $name) | .id')
     if [[ -n "$existing" ]]; then
         mapfile -t ids <<< "$existing"
         existing_ids+=("${ids[@]}")

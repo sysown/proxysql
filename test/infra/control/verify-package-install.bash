@@ -59,9 +59,9 @@ fi
 # Release packages have a companion built from the same staged ELF files.
 SYMBOL_PKG=$(bash "$TOOLS_DIR/package-artifacts.sh" --symbols "$PKG_PATH")
 HAS_SYMBOLS=false
-if [[ -f "$SYMBOL_PKG" ]]; then
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-0}" == 1 || -f "$SYMBOL_PKG" ]]; then
     if [[ ! -s "$SYMBOL_PKG" ]]; then
-        echo "ERROR: empty symbol package $SYMBOL_PKG" >&2
+        echo "ERROR: missing or empty symbol package $SYMBOL_PKG" >&2
         exit 1
     fi
     HAS_SYMBOLS=true

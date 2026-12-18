@@ -121,6 +121,11 @@ if [[ "$actual_zypper" != "$expected_zypper" ]]; then
 fi
 
 failure_package="$TMP_DIR/proxysql-3.1.11-1-opensuse16-clang.x86_64.rpm"
+if PATH="$FAKE_BIN:$PATH" PROXYSQL_PACKAGE_SYMBOLS=1 \
+    "$ROOT_DIR/test/infra/control/verify-package-install.bash" "$failure_package" >/dev/null 2>&1; then
+  echo 'a required symbol package must be present for install verification' >&2
+  exit 1
+fi
 printf 'fixture symbols' > "$TMP_DIR/proxysql-debuginfo-3.1.11-1-opensuse16-clang.x86_64.rpm"
 PATH="$FAKE_BIN:$PATH" "$ROOT_DIR/test/infra/control/verify-package-install.bash" "$failure_package" >/dev/null
 if [[ $(<"$ZYPPER_ARGS_LOG") != "$expected_zypper /tmp/symbols.rpm gdb" ]]; then
