@@ -490,9 +490,9 @@ static void check_session_connect_failure(PgSQL_Thread* thr, int hid, bool nativ
 	bool row = false;
 	for (const SQLite3_row* r : errs->rows) {
 		row = row || (std::to_string(hid) == r->fields[0] && want_host == r->fields[1] && want_port == r->fields[2]
-			&& std::string(expected) == r->fields[6]);
+			&& std::string(expected) == r->fields[6] && std::string("1") == r->fields[7]);
 	}
-	ok(row, "%s session: %s, recorded in stats_pgsql_errors as %s on '%s':%s", mode, what, expected,
+	ok(row, "%s session: %s, recorded once in stats_pgsql_errors as %s on '%s':%s", mode, what, expected,
 		want_host.c_str(), want_port.c_str());
 	close(client_sp[1]);
 	close(silent);

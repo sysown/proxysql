@@ -159,7 +159,7 @@ char* pgsql_query_digest_and_first_comment_one_it(char* s, int len, char** first
 // of CREATE [OR REPLACE] FUNCTION|PROCEDURE. A backslash escapes inside E'..' literals, and inside
 // every literal when `backslash_escapes` (the client's standard_conforming_strings is off). Empty
 // statements dropped. Each one starts past its leading whitespace and comments and ends before its
-// trailing whitespace. Reads at most `len` bytes and stops at a NUL. The bytes are read as they are:
+// trailing whitespace and comments. Reads at most `len` bytes and stops at a NUL. The bytes are read as they are:
 // in a client-only encoding (SJIS, BIG5, ...) a character can hold a backslash or ';' byte, so the
 // caller must not split such text. `atomic_body`, when given, is set when a BEGIN ATOMIC body was met:
 // psql's rule for its end (CASE and END words) misreads a body that uses them as labels (`AS end`).

@@ -1654,10 +1654,10 @@ int main() {
 	// 20. Unterminated dollar-quoted strings (14 tests)
 	test_digest_unterminated_dollar_quote(); // 14
 
-	// 21. D8: later SET / RESET / transaction control, and the statements of a query (18 tests)
+	// 21. D8: later SET / RESET / transaction control, and the statements of a query (67 tests)
 	test_scan_later_set_reset();         // 26
 	test_scan_later_linear();            // 7
-	test_split_statements();             // 6
+	test_split_statements();             // 34
 
 	test_cleanup_minimal();
 	return exit_status();
