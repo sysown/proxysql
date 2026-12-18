@@ -1,3 +1,29 @@
+/**
+ * @file reg_test_6807_prepared_last_insert_id-t.cpp
+ * @brief Regression test for #6807: a prepared LAST_INSERT_ID() / @@IDENTITY read must not return
+ *   another client's insert ID through a pooled backend connection.
+ *
+ * MySQL keeps LAST_INSERT_ID() per connection, and ProxySQL hands backend connections from one
+ * client to the next. Since the #6807 fix, ProxySQL answers an exact prepared
+ * `SELECT LAST_INSERT_ID()` or `SELECT @@IDENTITY` itself, from the insert ID it tracks for the
+ * client session (MySQL_Session::try_execute_local_last_insert_id()). PREPARE still goes to
+ * MySQL for the metadata; only EXECUTE is answered locally.
+ *
+ * The test therefore sets a trap, in a hostgroup it creates with one server and max_connections=1,
+ * so that every client gets the same physical backend connection:
+ *   1. a "setter" client runs LAST_INSERT_ID(500), which leaves 500 on that connection;
+ *   2. a "reader" client checks it landed on the same connection, with the 500 still there;
+ *   3. the reader runs the prepared read: answered locally (the fix) it gets 0, its own value;
+ *      forwarded to MySQL (the bug) it would get 500.
+ * Without step 2 the test could pass with the bug present, just by landing on a clean connection.
+ *
+ * Checks 4 and 5 cover the cases ProxySQL must still forward: a backend pinned to the session (its
+ * own insert, kept by a temporary table), and a transaction, routed to a second test hostgroup.
+ *
+ * The test's query rules 68 and 69 route its user's queries to these hostgroups. Active infra
+ * rules for the user would match first (the mysql57 and mysql84 infras use rule IDs 0-4, #6903),
+ * so the test disables them and restores them at the end (#6900).
+ */
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -62,8 +88,8 @@ int main() {
 	if (cl.getEnv()) return EXIT_FAILURE;
 	plan(5);
 
-	// Isolate the pool and make reuse of its sole connection observable. The second
-	// hostgroup points to the same server but has a separate pool for the transaction.
+	// The trap's hostgroup (pool_hg): one server, one connection, so every client reuses it. The second
+	// hostgroup points to the same server but has its own pool, whose connection never sees the insert.
 	auto admin = connect(cl.admin_host, cl.admin_username, cl.admin_password, cl.admin_port);
 	const std::string user = cl.username;
 	const std::string pool_hg = "68070";
