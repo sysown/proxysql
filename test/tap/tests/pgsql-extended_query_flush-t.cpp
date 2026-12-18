@@ -454,7 +454,7 @@ static void case_row12(Mode m, bool) {
 		"1 2 C(INSERT 0 1)", "row 12: P(INSERT) B E H", m, false);
 	check(run(*c, [&] { c->sendSync(); }), "Z(T)", "row 12: S keeps the transaction", m, false);
 	ok(rows(tag) == 0, "row 12 [%s]: not committed before COMMIT (rows=%ld)", mode_name(m), rows(tag));
-	check(run(*c, [&] { c->sendQuery("COMMIT"); }), "C(COMMIT) Z(I)", "row 12: COMMIT", m, false);
+	check(run_until_ready(*c, [&] { c->sendQuery("COMMIT"); }), "C(COMMIT) Z(I)", "row 12: COMMIT", m, false);
 	ok(rows(tag) == 1, "row 12 [%s]: committed by COMMIT (rows=%ld)", mode_name(m), rows(tag));
 }
 
