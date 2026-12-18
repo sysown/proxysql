@@ -169,7 +169,8 @@ jobs:
         fi
         PROXYSQL31="$tier31" PROXYSQL40='' make ${{ matrix.dist }}${{ matrix.type }}
         if [[ -x tools/package-artifacts.sh ]]; then
-          echo "BIN_PKG=$(bash tools/package-artifacts.sh --runtime binaries)" >> "$GITHUB_ENV"
+          BIN_PKG=$(bash tools/package-artifacts.sh --runtime binaries)
+          echo "BIN_PKG=$BIN_PKG" >> "$GITHUB_ENV"
           echo "NATIVE_SYMBOLS=1" >> "$GITHUB_ENV"
           exit 0
         fi
