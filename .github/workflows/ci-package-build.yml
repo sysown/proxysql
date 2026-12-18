@@ -43,7 +43,17 @@ jobs:
             esac
           done
         }
-        dists=$(package_targets amd64-packages | sed -E 's/-(dbg|clang)$//' | sort -u | jq -Rsc 'split("\n") | .[:-1]')
+        if [[ -x tools/package-artifacts.sh ]]; then
+          tier31=0
+          [[ "$BRANCH" == v3.1 ]] && tier31=1
+          dists=$(PROXYSQL31="$tier31" PROXYSQL40='' make -s amd64-pkglist | \
+            sed -E -e 's/^proxysql_[0-9]+\.[0-9]+\.[0-9]+-(dbg-)?([^_]+)_amd64\.deb$/\2/' \
+              -e 's/^proxysql-[0-9]+\.[0-9]+\.[0-9]+-1-(dbg-)?(.+)\.x86_64\.rpm$/\2/' \
+              -e 's/^proxysql-[0-9]+\.[0-9]+\.[0-9]+-linux-amd64\.tar\.gz$/tarball-almalinux9/' \
+              -e 's/-clang$//' | sort -u | jq -Rsc 'split("\n") | .[:-1]')
+        else
+          dists=$(package_targets amd64-packages | sed -E 's/-(dbg|clang)$//' | sort -u | jq -Rsc 'split("\n") | .[:-1]')
+        fi
         jq -e 'length > 0' <<< "$dists" > /dev/null
         echo "dists=$dists" >> "$GITHUB_OUTPUT"
 
@@ -153,11 +163,16 @@ jobs:
           tier31=1
         fi
         # Older source revisions do not opt in to split debug symbols.
-        if [[ "$BRANCH" == v3.1 && "$ARCH" == amd64 && "$DIST" == ubuntu24 && -z "$TYPE" &&
+        if [[ ! -x tools/package-artifacts.sh && "$BRANCH" == v3.1 && "$ARCH" == amd64 && "$DIST" == ubuntu24 && -z "$TYPE" &&
               -x tools/verify-deb-symbols.sh ]]; then
           export PROXYSQL_SPLIT_DEBUG=1
         fi
         PROXYSQL31="$tier31" PROXYSQL40='' make ${{ matrix.dist }}${{ matrix.type }}
+        if [[ -x tools/package-artifacts.sh ]]; then
+          echo "BIN_PKG=$(bash tools/package-artifacts.sh --runtime binaries)" >> "$GITHUB_ENV"
+          echo "NATIVE_SYMBOLS=1" >> "$GITHUB_ENV"
+          exit 0
+        fi
         shopt -s nullglob
         packages=(binaries/*.deb binaries/*.rpm binaries/*.tar.gz)
         if [[ ${#packages[@]} -ne 1 ]]; then
@@ -171,9 +186,13 @@ jobs:
         fi
 
     - name: Verify package debug symbols
-      if: env.SYMBOL_PKG != ''
+      if: env.NATIVE_SYMBOLS == '1' || env.SYMBOL_PKG != ''
       run: |
         set -euo pipefail
+        if [[ "${NATIVE_SYMBOLS:-}" == 1 ]]; then
+          bash tools/verify-package-symbols-ci.sh "$BIN_PKG"
+          exit 0
+        fi
         if ! command -v gdb >/dev/null; then
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gdb
@@ -195,6 +214,11 @@ jobs:
         release="repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
         gh api -X GET "$release" | jq -e --arg sha "$SHA" --arg tag "$BRANCH-head" \
           '.draft and .target_commitish == $sha and .tag_name == $tag' > /dev/null
+
+        if [[ "${NATIVE_SYMBOLS:-}" == 1 ]]; then
+          bash tools/upload-package-assets.sh "$RELEASE_ID" "$BIN_PKG"
+          exit 0
+        fi
 
         sidecars=()
         if [[ -n "${SYMBOL_PKG:-}" ]]; then
