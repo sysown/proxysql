@@ -57,9 +57,11 @@ archive and remove the patches included upstream and their `deps/Makefile` entri
 parser change must be made in that PR first and then regenerated here, then
 re-verified with the same byte comparison.
 
-Apply `parse-bounds.patch` last. It bounds parser nesting, AST depth, token
-work, and arena memory for each statement. If the parser reaches a limit,
-it returns an error and ProxySQL uses the existing fallback.
+Apply `parse-bounds.patch` last. It bounds parser nesting, AST depth, and token
+work for each statement, as well as total arena memory. If the parser reaches
+a limit, it returns an error and ProxySQL uses the existing fallback.
+Batch parsing shares the arena across statements so that the returned ASTs
+remain valid together. The arena memory limit therefore applies to the batch.
 
 ## Upstream
 
