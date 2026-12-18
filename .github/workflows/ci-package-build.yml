@@ -216,7 +216,7 @@ jobs:
           '.draft and .target_commitish == $sha and .tag_name == $tag' > /dev/null
 
         if [[ "${NATIVE_SYMBOLS:-}" == 1 ]]; then
-          bash tools/upload-package-assets.sh "$RELEASE_ID" "$BIN_PKG"
+          GITHUB_SHA="$SHA" bash tools/upload-package-assets.sh "$RELEASE_ID" "$BIN_PKG"
           exit 0
         fi
 
