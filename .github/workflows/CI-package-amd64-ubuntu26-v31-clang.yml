@@ -112,34 +112,13 @@ jobs:
       run: |
         PROXYSQL31=1 make ${{ env.MAKE_TARGET }}
 
+    - name: Verify package debug symbols
+      run: bash tools/verify-package-symbols-ci.sh "$(bash tools/package-artifacts.sh --runtime binaries)"
+
     - name: Upload to release
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        set -euo pipefail
-        shopt -s nullglob
-        uploaded=0
-        for f in binaries/*[mb] binaries/*.id-hash; do
-          FNAME=$(basename "$f")
-          EXISTING=$(gh api --paginate "repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?per_page=100" \
-            --jq ".[] | select(.name==\"${FNAME}\") | .id" | head -1)
-          if [ -n "$EXISTING" ]; then
-            echo "Replacing existing asset ${FNAME} (id=${EXISTING})"
-            gh api -X DELETE "repos/${{ github.repository }}/releases/assets/${EXISTING}"
-          fi
-          echo "Uploading ${FNAME}"
-          gh api --method POST \
-            "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${FNAME}" \
-            --header "Content-Type: application/octet-stream" \
-            --input "$f"
-          uploaded=$((uploaded+1))
-        done
-        if [ "$uploaded" -eq 0 ]; then
-          echo "ERROR: no package files matched binaries/*[mb] or binaries/*.id-hash" >&2
-          ls -la binaries/ || true
-          exit 1
-        fi
-        echo "Uploaded $uploaded asset(s) to release id=${RELEASE_ID}"
+      run: bash tools/upload-package-assets.sh "$RELEASE_ID" "$(bash tools/package-artifacts.sh --runtime binaries)"
 
     - uses: LouisBrunner/checks-action@6b626ffbad7cc56fd58627f774b9067e6118af23 # v2.0.0
       if: always()

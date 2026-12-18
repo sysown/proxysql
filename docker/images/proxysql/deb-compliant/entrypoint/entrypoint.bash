@@ -15,16 +15,18 @@ echo -e "==> C++ compiler: ${CXX} -> $(readlink -e $(type -p ${CXX}))\n$(${CXX} 
 #echo -e "==> linker version:\n$ ${LD} -> $(readlink -e $(type -p ${LD}))\n$(${LD} --version)"
 
 PKG_STEM="proxysql_${CURVER}-${PKG_RELEASE}_${ARCH}"
-if [[ "${PROXYSQL_SPLIT_DEBUG:-}" == 1 ]] &&
-    [[ "${DIST}" != ubuntu24 || "${PKG_RELEASE}" != ubuntu24 || "${ARCH}" != amd64 ]]; then
-    echo "ERROR: debug splitting requires the standard Ubuntu 24.04 amd64 build" >&2
-    exit 1
-fi
+SYMBOL_PKG="proxysql-dbgsym_${CURVER}-${PKG_RELEASE}_${ARCH}.deb"
+SYMBOL_NAME=proxysql-dbgsym
+case "$PKG_RELEASE" in
+    dbg-*) SYMBOL_NAME+=-dbg ;;
+    *-clang) SYMBOL_NAME+=-clang ;;
+esac
 
 echo "==> Cleaning"
 # Remove the previous artifacts and any incomplete package staging.
 rm -f "/opt/proxysql/binaries/${PKG_STEM}.deb" \
     "/opt/proxysql/binaries/${PKG_STEM}.id-hash" \
+    "/opt/proxysql/binaries/${SYMBOL_PKG}" \
     "/opt/proxysql/binaries/${PKG_STEM}-symbols.tar.xz"
 rm -rf /opt/proxysql/pkgroot
 rm -f /opt/proxysql/proxysql.ctl /opt/proxysql/proxysql || true
@@ -140,9 +142,25 @@ if grep -q '^PKG_PLUGIN_FILES_PLACEHOLDER$' ./proxysql.ctl; then
     echo "ERROR: PKG_PLUGIN_FILES_PLACEHOLDER not substituted in proxysql.ctl" >&2
     exit 1
 fi
-if [[ "${PROXYSQL_SPLIT_DEBUG:-}" == 1 ]]; then
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     echo "==> Separating debug symbols"
-    bash /opt/entrypoint/split-debug-symbols.bash "${PKG_STEM}-symbols.tar.xz" "${PACKAGE_ELFS[@]}"
+    bash ../tools/split-debug-symbols.sh symbols "${PACKAGE_ELFS[@]}"
+    mkdir -p symbols/DEBIAN "symbols/usr/share/doc/${SYMBOL_NAME}"
+    cp copyright "symbols/usr/share/doc/${SYMBOL_NAME}/copyright"
+    BUILD_IDS=$(find symbols/usr/lib/debug/.build-id -type f -name '*.debug' -printf '%P\n' | sed 's|/||;s/\.debug$//' | LC_ALL=C sort | paste -sd ' ')
+    cat > symbols/DEBIAN/control <<EOF
+Package: ${SYMBOL_NAME}
+Version: ${CURVER}
+Architecture: ${ARCH}
+Maintainer: ProxySQL LLC <info@proxysql.com>
+Section: debug
+Priority: optional
+Depends: proxysql (= ${CURVER})
+Auto-Built-Package: debug-symbols
+Build-Ids: ${BUILD_IDS}
+Description: Debug symbols for ProxySQL (${PKG_RELEASE})
+EOF
+    dpkg-deb --root-owner-group -Zxz --build symbols "${SYMBOL_PKG}"
 fi
 # The staged files already have their final contents. Keep equivs from
 # modifying them, including their build IDs and debug links.
@@ -216,8 +234,8 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
     fi
     echo "==> Plugin smoke test PASSED"
 fi
-if [[ "${PROXYSQL_SPLIT_DEBUG:-}" == 1 ]]; then
-    mv "${PKG_STEM}-symbols.tar.xz" ../binaries/
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    mv "${SYMBOL_PKG}" ../binaries/
 fi
 cp tmp/proxysql.sha1 "../binaries/${PKG_STEM}.id-hash"
 mv "${PKG}" "../binaries/${PKG_STEM}.deb"

@@ -10,6 +10,10 @@ WORKFLOWS = Path(__file__).resolve().parents[3] / ".github" / "workflows"
 
 
 class PackageTierTests(unittest.TestCase):
+    def test_almalinux8_tier_availability(self):
+        self.assertEqual(len(list(WORKFLOWS.glob('CI-package-*-almalinux8-v31*.yml'))), 4)
+        self.assertEqual(list(WORKFLOWS.glob('CI-package-*-almalinux8-genai*.yml')), [])
+
     def test_release_profiles(self):
         for pattern in ("CI-package-*-*.yml", "CI-build-macos-*.yml"):
             for path in sorted(WORKFLOWS.glob(pattern)):

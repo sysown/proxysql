@@ -110,54 +110,15 @@ jobs:
 
     - name: Build package
       run: |
-        PROXYSQL_SPLIT_DEBUG=1 PROXYSQL31=1 PROXYSQL40=1 make "${{ env.MAKE_TARGET }}"
+        PROXYSQL31=1 PROXYSQL40=1 make "${{ env.MAKE_TARGET }}"
 
     - name: Verify package debug symbols
-      run: |
-        set -euo pipefail
-        shopt -s nullglob
-        packages=(binaries/*-ubuntu24_amd64.deb)
-        if [[ ${#packages[@]} -ne 1 ]]; then
-          echo "ERROR: expected exactly one Ubuntu 24.04 amd64 DEB" >&2
-          exit 1
-        fi
-        if ! command -v gdb >/dev/null; then
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gdb
-        fi
-        tools/verify-deb-symbols.sh "${packages[0]}"
-        echo "BIN_PKG=${packages[0]}" >> "$GITHUB_ENV"
+      run: bash tools/verify-package-symbols-ci.sh "$(bash tools/package-artifacts.sh --runtime binaries)"
 
     - name: Upload to release
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        set -euo pipefail
-        sidecars=("${BIN_PKG%.deb}-symbols.tar.xz" "${BIN_PKG%.deb}.id-hash")
-        existing_ids=()
-        for f in "$BIN_PKG" "${sidecars[@]}"; do
-          FNAME=$(basename "$f")
-          EXISTING=$(gh api --paginate "repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?per_page=100" \
-            --jq ".[] | select(.name==\"${FNAME}\") | .id" | head -1)
-          if [ -n "$EXISTING" ]; then
-            existing_ids+=("$EXISTING")
-          fi
-        done
-
-        # Remove the old DEB first and upload the new DEB last so an
-        # interrupted replacement cannot pair it with the wrong sidecars.
-        for id in "${existing_ids[@]}"; do
-          echo "Deleting existing release asset id=$id"
-          gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$id"
-        done
-        for f in "${sidecars[@]}" "$BIN_PKG"; do
-          FNAME=$(basename "$f")
-          echo "Uploading ${FNAME}"
-          gh api --method POST \
-            "https://uploads.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?name=${FNAME}" \
-            --header "Content-Type: application/octet-stream" \
-            --input "$f"
-        done
+      run: bash tools/upload-package-assets.sh "$RELEASE_ID" "$(bash tools/package-artifacts.sh --runtime binaries)"
 
     - uses: LouisBrunner/checks-action@6b626ffbad7cc56fd58627f774b9067e6118af23 # v2.0.0
       if: always()

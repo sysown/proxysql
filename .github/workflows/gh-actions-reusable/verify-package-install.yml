@@ -25,7 +25,7 @@ jobs:
       id: locate
       run: |
         set -euo pipefail
-        PKG=$(ls binaries/*.deb binaries/*.rpm 2>/dev/null | head -1)
+        PKG=$(bash tools/package-artifacts.sh --runtime binaries)
         if [[ -z "$PKG" ]]; then
           echo "ERROR: no package file found in binaries/" >&2
           ls -la binaries/
