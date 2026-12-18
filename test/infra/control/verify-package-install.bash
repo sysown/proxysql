@@ -26,6 +26,7 @@ if [[ -z "$PKG_PATH" || ! -f "$PKG_PATH" ]]; then
 fi
 PKG_PATH="$(realpath "$PKG_PATH")"
 PKG_FILE="$(basename "$PKG_PATH")"
+TOOLS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../tools" && pwd)
 
 # ---- Detect package type and extract distro ----
 if [[ "$PKG_FILE" == *.deb ]]; then
@@ -53,6 +54,17 @@ if [[ -z "$DISTRO" ]]; then
     echo "ERROR: could not extract distro from filename: $PKG_FILE" >&2
     echo "  Expected: proxysql_<vers>-<distro>[-clang]_<arch>.deb or proxysql-<vers>-1-<distro>[-clang].<arch>.rpm" >&2
     exit 1
+fi
+
+# Release packages have a companion built from the same staged ELF files.
+SYMBOL_PKG=$(bash "$TOOLS_DIR/package-artifacts.sh" --symbols "$PKG_PATH")
+HAS_SYMBOLS=false
+if [[ -f "$SYMBOL_PKG" ]]; then
+    if [[ ! -s "$SYMBOL_PKG" ]]; then
+        echo "ERROR: empty symbol package $SYMBOL_PKG" >&2
+        exit 1
+    fi
+    HAS_SYMBOLS=true
 fi
 
 # ---- Detect whether this package ships plugins ----
@@ -112,6 +124,11 @@ IFS= read -r -d '' TEST_SCRIPT << 'SCRIPT_BODY' || true
 set -euo pipefail
 PKG_TYPE="$1"
 HAS_PLUGINS="$2"
+HAS_SYMBOLS="$3"
+install_args=("/tmp/pkg.$PKG_TYPE")
+if [[ "$HAS_SYMBOLS" == true ]]; then
+    install_args+=("/tmp/symbols.$PKG_TYPE" gdb)
+fi
 
 # Portable ELF check — minimal base images (debian-slim, etc.) may not ship
 # `file` or `which`, so validate the ELF magic bytes (7f 45 4c 46) directly.
@@ -121,18 +138,18 @@ echo "==> Installing package: /tmp/pkg.$PKG_TYPE"
 case "$PKG_TYPE" in
     deb)
         apt-get -o Acquire::http::No-Cache=true -o APT::Update::Error-Mode=any update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq /tmp/pkg.deb 2>&1
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${install_args[@]}" 2>&1
         ;;
     rpm)
         if command -v dnf &>/dev/null; then
-            dnf install -y -q /tmp/pkg.rpm 2>&1
+            dnf install -y -q "${install_args[@]}" 2>&1
         elif command -v yum &>/dev/null; then
-            yum install -y -q /tmp/pkg.rpm 2>&1
+            yum install -y -q "${install_args[@]}" 2>&1
         elif command -v zypper &>/dev/null; then
             # Release-build RPMs are intentionally unsigned until the
             # release-kraken signing step.  Keep dependency resolution and
             # installation strict while deferring only the signature gate.
-            zypper --non-interactive --no-gpg-checks install -y /tmp/pkg.rpm 2>&1
+            zypper --non-interactive --no-gpg-checks install -y "${install_args[@]}" 2>&1
         else
             echo "ERROR: no supported package manager (dnf/yum/zypper)" >&2
             exit 1
@@ -181,6 +198,21 @@ if [[ "$ALL_OK" != "0" ]]; then
     exit 1
 fi
 echo ""
+if [[ "$HAS_SYMBOLS" == true ]]; then
+    echo "==> Verifying installed debug symbols"
+    shopt -s nullglob
+    for elf in /usr/bin/proxysql /usr/lib/proxysql/*.so; do
+        symbol=proxysql_plugin_descriptor_v1
+        if [[ "$elf" == /usr/bin/proxysql ]]; then symbol=main; fi
+        source_line=$(DEBUGINFOD_URLS='' gdb -nx -batch -iex 'set auto-load off' \
+            -iex 'set debug-file-directory /usr/lib/debug' -ex "info line $symbol" "$elf")
+        if ! grep -Eq '^Line [0-9]+ of "[^"]+" starts at address' <<< "$source_line"; then
+            echo "ERROR: installed symbols did not resolve $symbol in $elf: $source_line" >&2
+            exit 1
+        fi
+        echo "$source_line"
+    done
+fi
 echo "==> Package verification PASSED"
 SCRIPT_BODY
 
@@ -201,9 +233,12 @@ fi
 
 # Copy package into container
 docker cp "$PKG_PATH" "$CID:/tmp/pkg.$PKG_TYPE"
+if [[ "$HAS_SYMBOLS" == true ]]; then
+    docker cp "$SYMBOL_PKG" "$CID:/tmp/symbols.$PKG_TYPE"
+fi
 
 # Run the test script inside the container
-if docker exec -i "$CID" bash -s "$PKG_TYPE" "$HAS_PLUGINS" <<< "$TEST_SCRIPT"; then
+if docker exec -i "$CID" bash -s "$PKG_TYPE" "$HAS_PLUGINS" "$HAS_SYMBOLS" <<< "$TEST_SCRIPT"; then
     echo ""
     echo "==> Package verification PASSED for $PKG_FILE"
     exit 0
