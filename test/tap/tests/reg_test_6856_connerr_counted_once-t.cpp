@@ -142,7 +142,9 @@ int main(int, char**) {
 		if (!c) {
 			ok(false, "MySQL: cannot log in to ProxySQL as reg6856_my");
 		} else {
-			mysql_query(c, "SELECT 1");
+			// A new connection, not a pooled one of another user given to reg6856_my with a change of user,
+			// which fails without a connect.
+			mysql_query(c, "/* create_new_connection=1 */ SELECT 1");
 			diag("client error: %d %s", mysql_errno(c), mysql_error(c));
 			mysql_close(c);
 			const string d = deltas(before, my_counters(admin, my_hg));

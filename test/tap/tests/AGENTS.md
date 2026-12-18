@@ -120,6 +120,8 @@ the test around one of them is fine; a new general-purpose helper goes in the sh
     transactional, and an error leaves the transaction aborted but open).
   - Multiplexing off: query rules still route each statement, so the session can hold
     one connection per hostgroup.
+- To run a statement on a new backend connection, not one from the pool, start it with
+  `/* create_new_connection=1 */`. ProxySQL reads it only with `*-query_digests=1` (the default).
 - An untracked `SET` pins too (`*-set_query_lock_on_hostgroup=1`, the default): a later
   statement routed to another hostgroup fails with `connection is locked to hostgroup X
   but trying to reach hostgroup Y`. Set only what the check needs, or route the whole case
