@@ -13,8 +13,10 @@ for file in "${files[@]}"; do
 done
 
 release="repos/$repo/releases/$release_id"
-if ! gh api "$release" | jq -e --arg sha "${GITHUB_SHA:?}" ' .draft and .target_commitish == $sha' >/dev/null; then
-    echo "Release $release_id is not the draft for $GITHUB_SHA" >&2
+tag="${PACKAGE_RELEASE_TAG:-${GITHUB_REF_NAME:?}-head}"
+if ! gh api "$release" | jq -e -L "$tools_dir" --arg sha "${GITHUB_SHA:?}" --arg tag "$tag" \
+    'include "package-release-match"; package_release_matches($sha; $tag)' >/dev/null; then
+    echo "Release $release_id does not match staging tag $tag and commit $GITHUB_SHA" >&2
     exit 1
 fi
 existing_ids=()
