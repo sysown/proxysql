@@ -5951,7 +5951,7 @@ __run_query:
 			query = l_strdup(q.c_str());
 			query_length = strlen(query) + 1;
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "\nExecuting %s command in stats user session\n\n", query);
-			execute_stats_statement(*SPA->statsdb, query, stats_metadata_pragma,
+			execute_stats_statement(*SPA->statsdb_reader, query, stats_metadata_pragma,
 				&error, &cols, &affected_rows, &resultset);
 			if (needs_vacuum) {
 				SPA->vacuum_stats(false);

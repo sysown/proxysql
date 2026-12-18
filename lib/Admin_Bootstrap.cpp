@@ -830,9 +830,13 @@ bool ProxySQL_Admin::init(const bootstrap_info_t& bootstrap_info) {
 	statsdb=new SQLite3DB();
 	statsdb->open((char *)"file:mem_statsdb?mode=memory&cache=shared", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX);
 
-	// Stats users submit SQL on this handle. Built-in sqlite-vec is
-	// registered separately through sqlite3_auto_extension().
+	// Disable extension loading on both Stats connections. Built-in sqlite-vec
+	// is registered separately through sqlite3_auto_extension().
 	(*proxy_sqlite3_enable_load_extension)(statsdb->get_db(), 0);
+	// Text queries have their own connection policy and share the writer's data.
+	statsdb_reader = new SQLite3DB();
+	statsdb_reader->open(statsdb->get_url(), SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX);
+	(*proxy_sqlite3_enable_load_extension)(statsdb_reader->get_db(), 0);
 
 	// check if file exists , see #617
 	bool admindb_file_exists=Proxy_file_exists(GloVars.admindb);
@@ -1210,8 +1214,10 @@ bool ProxySQL_Admin::init(const bootstrap_info_t& bootstrap_info) {
 	__attach_db(admindb, statsdb, (char *)"stats");
 	__attach_db(admindb, monitordb, (char *)"monitor");
 	__attach_db(statsdb, monitordb, (char *)"monitor");
+	__attach_db(statsdb_reader, monitordb, (char *)"monitor");
 	__attach_db(admindb, statsdb_disk, (char *)"stats_history");
 	__attach_db(statsdb, statsdb_disk, (char *)"stats_history");
+	__attach_db(statsdb_reader, statsdb_disk, (char *)"stats_history");
 
 	dump_mysql_collations();
 	dump_ssl_ciphers();

@@ -721,6 +721,7 @@ class ProxySQL_Admin {
 	// `GloAdmin->admindb` before use, which requires a defined value.
 	SQLite3DB *admindb {nullptr};	// in memory
 	SQLite3DB *statsdb {nullptr};	// in memory
+	SQLite3DB *statsdb_reader {nullptr}; // Stats text queries, isolated from refresh writes
 	SQLite3DB *configdb {nullptr}; // on disk
 	SQLite3DB *monitordb {nullptr};	// in memory
 	SQLite3DB *statsdb_disk {nullptr}; // on disk
