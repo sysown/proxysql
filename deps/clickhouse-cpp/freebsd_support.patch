@@ -1,0 +1,41 @@
+--- clickhouse/base/platform.h
++++ clickhouse/base/platform.h
+@@ -9,6 +9,8 @@
+ #   define _win32_
+ #elif defined(__APPLE__)
+ #   define _darwin_
++#elif defined(__FreeBSD__)
++#   define _freebsd_
+ #endif
+ 
+ #if defined(_win32_) || defined(_win64_)
+@@ -20,7 +22,7 @@
+ #   define WIN32_LEAN_AND_MEAN 1  // don't include too much header automatically
+ #endif
+ 
+-#if defined(_linux_) || defined (_darwin_)
++#if defined(_linux_) || defined (_darwin_) || defined(_freebsd_)
+ #   define _unix_
+ #endif
+ 
+--- clickhouse/base/socket.h
++++ clickhouse/base/socket.h
+@@ -13,6 +13,7 @@
+ #   include <winsock2.h>
+ #   include <ws2tcpip.h>
+ #else
++#   include <netinet/in.h>
+ #   include <arpa/inet.h>
+ #   include <sys/types.h>
+ #   include <sys/socket.h>
+--- clickhouse/base/socket.cpp
++++ clickhouse/base/socket.cpp
+@@ -355,7 +355,7 @@
+ 
+ #if defined(_unix_)
+     setsockopt(handle_, SOL_SOCKET, SO_KEEPALIVE, &val, sizeof(val));
+-#   if defined(_linux_)
++#   if defined(_linux_) || defined(_freebsd_)
+         setsockopt(handle_, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+ #   elif defined(_darwin_)
+         setsockopt(handle_, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
