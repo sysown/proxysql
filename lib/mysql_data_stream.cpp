@@ -1867,6 +1867,47 @@ void MySQL_Data_Stream::generate_compressed_packet() {
 }
 
 
+#ifdef PROXYSQL31
+// Keep the allocation and copy out of the hot single-slab staging path.
+__attribute__((noinline, cold)) static void coalesce_output_packets(MySQL_Data_Stream* stream) {
+	constexpr unsigned int limit = 8 * 1024;
+	queue_t& q = stream->queueOUT;
+	PtrSizeArray* packets = stream->PSarrayOUT;
+	// Only coalesce already-ready frontend replies at the start of staging.
+	// Preserve borrowed spans, compression, authentication, packet history and mirror handling.
+	if (stream->myds_type != MYDS_FRONTEND || q.buffer != q.storage || queue_data(q) != 0 || q.partial ||
+			stream->DSS == STATE_CLIENT_AUTH_OK || !stream->myconn ||
+			stream->myconn->get_status(STATUS_MYSQL_CONNECTION_COMPRESSION) ||
+			(stream->sess && stream->sess->mirror) || packets->index(0)->size >= limit ||
+			GloVars.global.data_packets_history_size) {
+		return;
+	}
+	unsigned int combined_size = 0;
+	unsigned int count = 0;
+	while (count < packets->len) {
+		const unsigned int size = packets->index(count)->size;
+		if (size > limit - combined_size) break;
+		combined_size += size;
+		++count;
+	}
+	if (count < 2 || combined_size <= q.capacity) return;
+	unsigned char* combined = static_cast<unsigned char*>(l_alloc(combined_size));
+	if (!combined) return;
+	unsigned int offset = 0;
+	for (unsigned int i = 0; i < count; ++i) {
+		PtrSize_t* packet = packets->index(i);
+		memcpy(combined + offset, packet->ptr, packet->size);
+		offset += packet->size;
+		l_free(packet->size, packet->ptr);
+	}
+	packets->index(0)->ptr = combined;
+	packets->index(0)->size = combined_size;
+	packets->remove_index_range(1, count - 1);
+	// The ordinary borrow counts the merged entry once.
+	stream->pkts_sent += count - 1;
+}
+#endif
+
 /*
  * Move packets from PSarrayOUT into the output send span.
  *
@@ -2109,6 +2150,11 @@ void MySQL_Data_Stream::buffer2resultset(unsigned char *ptr, unsigned int size) 
 };
 
 int MySQL_Data_Stream::array2buffer_full() {
+#ifdef PROXYSQL31
+	// Ordinary result construction already produces a single slab. Inspect
+	// multiple queued entries once, before the staging/draining loop.
+	if (unlikely(PSarrayOUT && PSarrayOUT->len > 1)) coalesce_output_packets(this);
+#endif
 	int rc=0;
 	int r=0;
 	while((r=array2buffer())) rc+=r;

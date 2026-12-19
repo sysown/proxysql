@@ -62,10 +62,12 @@ class MySQL_ResultSet {
 	 */
 	bool ps_out_params;
 	/**
-	 * @brief Index in PSarrayOUT of the EOF packet that ends the column definitions of a
-	 *   prepared statement result, or -1 if there is none.
+	 * @brief Location of the EOF that ends prepared statement column definitions.
+	 *   An index equal to PSarrayOUT.len refers to the current accumulation buffer.
+	 *   Once that buffer is queued the same index and offset identify its EOF.
 	 */
 	int stmt_metadata_eof_idx;
+	unsigned int stmt_metadata_eof_offset;
 	void set_stmt_metadata_eof_status(uint16_t status);
 	public:
 	bool transfer_started;
@@ -99,7 +101,7 @@ class MySQL_ResultSet {
 	unsigned int add_row(MYSQL_ROWS *rows);
 	unsigned int add_row(MYSQL_ROW row);
 	unsigned int add_row2(MYSQL_ROWS *row, unsigned char *offset);
-	void add_eof(bool suppress_warning_count=false);
+	void add_eof(bool suppress_warning_count=false, bool metadata=false);
 	void remove_last_eof();
 	void add_err(MySQL_Data_Stream *_myds);
 	void stream_resultset(PtrSizeArray *PSarrayFinal, const MySQL_STMT_Global_info *stmt_info);

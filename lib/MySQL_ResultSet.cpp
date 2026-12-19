@@ -52,6 +52,7 @@ MySQL_ResultSet::MySQL_ResultSet() {
 	buffer = NULL;
 	ps_out_params = false;
 	stmt_metadata_eof_idx = -1;
+	stmt_metadata_eof_offset = 0;
 	//reset_pid = true;
 }
 
@@ -70,6 +71,7 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	resultset_completed=false;
 	ps_out_params=false;
 	stmt_metadata_eof_idx=-1;
+	stmt_metadata_eof_offset=0;
 	myprot=_myprot;
 	mysql=_my;
 	stmt=_stmt;
@@ -141,20 +143,10 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 //		PSarrayOUT.add(pkt.ptr,pkt.size);
 //		resultset_size+=pkt.size;
 	//} else {
-		if (RESULTSET_BUFLEN <= (buffer_used + 9)) {
-			buffer_to_PSarrayOut();
-		}
 	if (!deprecate_eof_active && myds->com_field_list==false) {
-		// up to 2.2.0 we used to add an EOF here.
-		// due to bug #3547 we move the logic into add_eof() that can now handle also prepared statements
-		PROXY_TRACE2();
-		// if the backend server has CLIENT_DEPRECATE_EOF enabled, and the client does not support
-		// CLIENT_DEPRECATE_EOF, warning_count will be excluded from the intermediate EOF packet
-		add_eof(mysql->server_capabilities & CLIENT_DEPRECATE_EOF);
-		if (_stmt) {
-			// add_eof() queues the EOF as a packet of its own
-			stmt_metadata_eof_idx = PSarrayOUT.len - 1;
-		}
+		// If the backend uses CLIENT_DEPRECATE_EOF, suppress warnings in the
+		// intermediate EOF. Keep the metadata in the accumulation buffer.
+		add_eof(mysql->server_capabilities & CLIENT_DEPRECATE_EOF, true);
 	}
 	// Set after the EOF above, which takes the server status as it is: when the
 	// backend sent the EOF that ends the column definitions, SERVER_PS_OUT_PARAMS
@@ -174,13 +166,23 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
  * @param status The flags to set.
  */
 void MySQL_ResultSet::set_stmt_metadata_eof_status(uint16_t status) {
-	if (stmt_metadata_eof_idx < 0 || transfer_started || (unsigned int)stmt_metadata_eof_idx >= PSarrayOUT.len) {
+	if (stmt_metadata_eof_idx < 0 || transfer_started || (unsigned int)stmt_metadata_eof_idx > PSarrayOUT.len) {
 		return;
 	}
-	PtrSize_t* pkt = PSarrayOUT.index(stmt_metadata_eof_idx);
-	unsigned char* p = (unsigned char*)pkt->ptr;
+	// The EOF can still be in the accumulation buffer, or within a queued slab.
+	unsigned char* data = buffer;
+	unsigned int size = buffer_used;
+	if ((unsigned int)stmt_metadata_eof_idx < PSarrayOUT.len) {
+		const PtrSize_t* pkt = PSarrayOUT.index(stmt_metadata_eof_idx);
+		data = static_cast<unsigned char*>(pkt->ptr);
+		size = pkt->size;
+	}
+	if (stmt_metadata_eof_offset > size || size - stmt_metadata_eof_offset < 9) {
+		return;
+	}
+	unsigned char* p = data + stmt_metadata_eof_offset;
 	// 4 bytes header, 0xFE, 2 bytes warnings, 2 bytes status
-	if (pkt->size != 9 || p[4] != 0xFE) {
+	if (p[0] != 5 || p[1] != 0 || p[2] != 0 || p[4] != 0xFE) {
 		return;
 	}
 	const uint16_t flags = SERVER_MORE_RESULTS_EXIST | SERVER_PS_OUT_PARAMS;
@@ -191,23 +193,28 @@ void MySQL_ResultSet::set_stmt_metadata_eof_status(uint16_t status) {
 }
 
 
-// due to bug #3547 , in case of an error we remove the EOF
-// and replace it with an ERR
-// note that EOF is added on a packet on its own, instead of using a buffer,
-// so that can be removed using remove_last_eof()
+// Remove the queued final EOF so that an error can replace it. The EOF may
+// share the last output slab with the preceding rows.
 void MySQL_ResultSet::remove_last_eof() {
 	PROXY_TRACE2();
-	PtrSize_t pkt;
-	if (PSarrayOUT.len) {
-		unsigned int l = PSarrayOUT.len-1;
-		PtrSize_t * pktp = PSarrayOUT.index(l);
-		if (pktp->size == 9) {
-			PROXY_TRACE2();
-			PSarrayOUT.remove_index(l,&pkt);
-			l_free(pkt.size, pkt.ptr);
-			sid--;
-		}
+	if (!resultset_completed || deprecate_eof_active || PSarrayOUT.len == 0) {
+		return;
 	}
+	PtrSize_t* pkt = PSarrayOUT.index(PSarrayOUT.len - 1);
+	if (pkt->size < 9) return;
+	const unsigned char* eof = static_cast<const unsigned char*>(pkt->ptr) + pkt->size - 9;
+	if (eof[0] != 5 || eof[1] != 0 || eof[2] != 0 || eof[3] != uint8_t(sid - 1) || eof[4] != 0xFE) {
+		return;
+	}
+	if (pkt->size == 9) {
+		l_free(pkt->size, pkt->ptr);
+		PSarrayOUT.remove_index(PSarrayOUT.len - 1, nullptr);
+	} else {
+		pkt->size -= 9;
+	}
+	resultset_size -= 9;
+	sid--;
+	resultset_completed = false;
 }
 
 void MySQL_ResultSet::init_with_stmt(MySQL_Connection *myconn) {
@@ -225,7 +232,6 @@ void MySQL_ResultSet::init_with_stmt(MySQL_Connection *myconn) {
 		&& (mysql->server_status & (SERVER_MORE_RESULTS_EXIST | SERVER_PS_OUT_PARAMS))) {
 		set_stmt_metadata_eof_status(mysql->server_status | (ps_out_params ? SERVER_PS_OUT_PARAMS : 0));
 	}
-		buffer_to_PSarrayOut();
 		unsigned long long total_size=0;
 		MYSQL_ROWS *r=_stmt->result.data;
 		if (r) {
@@ -236,9 +242,13 @@ void MySQL_ResultSet::init_with_stmt(MySQL_Connection *myconn) {
 			}
 #define MAXBUFFSTMT 12*1024*1024  // hardcoded to LESS *very important* than 16MB
 			if (total_size < MAXBUFFSTMT) {
+				// Keep small binary results in the same slab as the column metadata
+				// and any buffered rows. Large results retain their aggregate allocation.
+				const bool fits_buffer = total_size <= RESULTSET_BUFLEN - buffer_used;
+				if (!fits_buffer) buffer_to_PSarrayOut();
 				PtrSize_t pkt;
 				pkt.size=total_size;
-				pkt.ptr=malloc(pkt.size);
+				pkt.ptr=fits_buffer ? buffer + buffer_used : malloc(pkt.size);
 				total_size=0;
 				r=_stmt->result.data;
 				add_row2(r,(unsigned char *)pkt.ptr);
@@ -248,7 +258,11 @@ void MySQL_ResultSet::init_with_stmt(MySQL_Connection *myconn) {
 					add_row2(r,(unsigned char *)pkt.ptr+total_size);
 					total_size+=mysql_framed_len(r->length);
 				}
-				PSarrayOUT.add(pkt.ptr,pkt.size);
+				if (fits_buffer) {
+					buffer_used += pkt.size;
+				} else {
+					PSarrayOUT.add(pkt.ptr,pkt.size);
+				}
 				if (resultset_size/PS_RESULTSET_HEARTBEAT_BYTES != ((resultset_size+pkt.size)/PS_RESULTSET_HEARTBEAT_BYTES)) {
 					// generate a heartbeat every 32 MiB
 					unsigned long long curtime=monotonic_time();
@@ -256,6 +270,7 @@ void MySQL_ResultSet::init_with_stmt(MySQL_Connection *myconn) {
 				}
 				resultset_size+=pkt.size;
 			} else { // this code fixes a bug: resultset larger than 4GB would cause a crash
+				buffer_to_PSarrayOut();
 				unsigned long long tmp_pkt_size = 0;
 				r=_stmt->result.data;
 				MYSQL_ROWS * r2 = NULL;
@@ -310,26 +325,8 @@ void MySQL_ResultSet::init_with_stmt(MySQL_Connection *myconn) {
 				}
 			}
 		}
-		// up to 2.2.0 we were always adding an EOF
-		// due to bug #3547 , in case of an error we remove the EOF
-		// and replace it with an ERR
-		// note that EOF is added on a packet on its own, instead of using a buffer,
-		// so that can be removed
-		//
-		// NOTE: After 2.4.5 previous behavior is modified in favor of the following:
-		//
-		// When CLIENT_DEPRECATE_EOF two EOF packets are two be expected in the response:
-		//   1. After the columns definitions (This is added directly by 'MySQL_ResultSet::init').
-		//   2. After the rows values, this can either be and EOF packet or a ERR packet in case of error.
-		//
-		// First EOF packet isn't optional, and it's just the second the one that is optionaly either an EOF
-		// or an ERR packet. The following code adds either the final EOF or ERR packet. This is equally valid
-		// for when CLIENT_DEPRECATE_EOF is enabled or not. If CLIENT_DEPRECATE_EOF is:
-		//   * DISABLED: The behavior is as described before.
-		//   * ENABLED: Code is identical for this case. The initial EOF packet is conditionally added by
-		//     'MySQL_ResultSet::init', thus, this packet should not be present if not needed at this point.
-		//     In case of error an ERR packet needs to be added, otherwise `add_eof` handles the generation of
-		//     the equivalent OK packet replacing the final EOF packet.
+		// The metadata EOF was emitted by init() for legacy clients. Complete
+		// the row stream with its final EOF/OK or an ERR packet.
 		int myerr = mysql_stmt_errno(_stmt);
 		if (myerr) {
 			PROXY_TRACE2();
@@ -445,7 +442,7 @@ unsigned int MySQL_ResultSet::add_row2(MYSQL_ROWS *row, unsigned char *offset) {
 	return length;
 }
 
-void MySQL_ResultSet::add_eof(bool suppress_warning_count) {
+void MySQL_ResultSet::add_eof(bool suppress_warning_count, bool metadata) {
 	if (myprot) {
 		unsigned int nTrx=myds->sess->NumActiveTransactions();
 		uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
@@ -480,24 +477,29 @@ void MySQL_ResultSet::add_eof(bool suppress_warning_count) {
 		const unsigned int warning_count = (_myconn && suppress_warning_count == false) ? _myconn->warning_count : 0;
 		if (deprecate_eof_active) {
 			PtrSize_t pkt;
-			buffer_to_PSarrayOut();
 			myprot->generate_pkt_OK(false, &pkt.ptr, &pkt.size, sid, 0, 0, setStatus, warning_count, NULL, true);
-			PSarrayOUT.add(pkt.ptr, pkt.size);
+			if (buffer_used && pkt.size <= RESULTSET_BUFLEN - buffer_used) {
+				memcpy(buffer + buffer_used, pkt.ptr, pkt.size);
+				buffer_used += pkt.size;
+				l_free(pkt.size, pkt.ptr);
+			} else {
+				buffer_to_PSarrayOut();
+				PSarrayOUT.add(pkt.ptr, pkt.size);
+			}
 			resultset_size += pkt.size;
-		}
-		else {
-			// due to bug #3547 , in case of an error we remove the EOF
-			// and replace it with an ERR
-			// note that EOF is added on a packet on its own, instead of using a buffer,
-			// so that can be removed using remove_last_eof()
-			buffer_to_PSarrayOut();
+		} else {
+			if (buffer_used > RESULTSET_BUFLEN - 9) buffer_to_PSarrayOut();
+			if (metadata && stmt) {
+				stmt_metadata_eof_idx = PSarrayOUT.len;
+				stmt_metadata_eof_offset = buffer_used;
+			}
 			myprot->generate_pkt_EOF(false, NULL, NULL, sid, warning_count, setStatus, this);
 			resultset_size += 9;
-			buffer_to_PSarrayOut();
 		}
+		if (!metadata) buffer_to_PSarrayOut();
 		sid++;
 	}
-	resultset_completed=true;
+	resultset_completed=!metadata;
 }
 
 void MySQL_ResultSet::add_err(MySQL_Data_Stream *_myds) {
@@ -547,7 +549,7 @@ bool MySQL_ResultSet::get_COM_FIELD_LIST_response(PtrSizeArray *PSarrayFinal) {
 */
 
 /**
- * @brief Queues a partial result when its column-definition EOF is ready.
+ * @brief Queues a partial result once its metadata is ready to send.
  * @param PSarrayFinal The frontend packet queue.
  * @param stmt_info The prepared statement, or null for a text query.
  */
@@ -564,7 +566,15 @@ void MySQL_ResultSet::stream_resultset(PtrSizeArray *PSarrayFinal, const MySQL_S
 		}
 		set_stmt_metadata_eof_status(SERVER_MORE_RESULTS_EXIST);
 	}
-	get_resultset(PSarrayFinal);
+	// Publish all ready metadata and rows on the first handoff, including a
+	// partial slab that follows queued metadata. Subsequent fetches keep
+	// accumulating rows into full slabs.
+	if (!transfer_started) {
+		buffer_to_PSarrayOut();
+	}
+	if (PSarrayOUT.len) {
+		get_resultset(PSarrayFinal);
+	}
 }
 
 bool MySQL_ResultSet::get_resultset(PtrSizeArray *PSarrayFinal) {
