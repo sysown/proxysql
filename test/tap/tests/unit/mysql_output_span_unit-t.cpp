@@ -27,12 +27,13 @@
 
 #include <cstring>
 #include <memory>
+#include <vector>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #ifdef PROXYSQL31
 int main() {
-	plan(15);
+	plan(21);
 
 	ok(test_init_minimal() == 0, "initialize test globals");
 
@@ -118,6 +119,40 @@ int main() {
 
 	// fds[0] belongs to the data stream; its destructor already closed it.
 	if (fds[1] >= 0) close(fds[1]);
+
+	// A ready response of several metadata entries larger than the ring
+	// should be sent together, with the original packet accounting preserved.
+	int combined_fds[2] = { -1, -1 };
+	ok(socketpair(AF_UNIX, SOCK_STREAM, 0, combined_fds) == 0, "create coalescing socket pair");
+	{
+		MySQL_Data_Stream stream;
+		stream.init(MYDS_FRONTEND, nullptr, combined_fds[0]);
+		stream.myconn = std::make_unique<MySQL_Connection>().release();
+		stream.DSS = STATE_SLEEP;
+		std::vector<char> expected;
+		for (unsigned int i = 0; i < 3; ++i) {
+			const unsigned int packet_size = 500;
+			void* packet = l_alloc(packet_size);
+			const char byte = 'a' + i;
+			memset(packet, byte, packet_size);
+			stream.PSarrayOUT->add(packet, packet_size);
+			expected.insert(expected.end(), packet_size, byte);
+		}
+		ok(stream.array2buffer_full() == static_cast<int>(expected.size()) &&
+			stream.queueOUT.buffer != stream.queueOUT.storage && stream.queueOUT.head == expected.size(),
+			"adjacent metadata entries form one borrowed span");
+		ok(stream.PSarrayOUT->len == 0 && stream.pkts_sent == 3,
+			"the original packets are consumed and counted once");
+		ok(stream.write_to_net() == static_cast<int>(expected.size()), "write the coalesced response in one call");
+		std::vector<char> received(expected.size());
+		ok(recv(combined_fds[1], received.data(), received.size(), MSG_DONTWAIT) ==
+			static_cast<ssize_t>(expected.size()) && received == expected,
+			"coalesced response keeps every byte in order");
+		ok(stream.queueOUT.capacity == QUEUE_OUT_DEFAULT_SIZE &&
+			stream.queueOUT.buffer == stream.queueOUT.storage && stream.queueOUT.pkt.ptr == nullptr,
+			"coalesced span is released and the ring remains small");
+	}
+	if (combined_fds[1] >= 0) close(combined_fds[1]);
 	test_cleanup_minimal();
 	return exit_status();
 }
