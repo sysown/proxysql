@@ -1349,8 +1349,10 @@ int PgSQL_Data_Stream::array2buffer() {
 	// staging, so the existing borrowed-span path can send them together.
 	// Limit the copy to one TLS fragment and leave larger result slabs alone.
 	// The fixed ring stays small and partial writes retain the combined span.
+	// Keep original queue entries when outgoing packet history is enabled.
 	if (queue_data(queueOUT) == 0 && queueOUT.partial == 0 &&
-			PSarrayOUT->len > 1 && PSarrayOUT->index(0)->size <= queueOUT.capacity) {
+			PSarrayOUT->len > 1 && PSarrayOUT->index(0)->size <= queueOUT.capacity &&
+			!GloVars.global.data_packets_history_size) {
 		unsigned int combined_size = 0;
 		unsigned int count = 0;
 		while (count < PSarrayOUT->len) {

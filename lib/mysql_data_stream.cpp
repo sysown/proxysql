@@ -1874,11 +1874,12 @@ __attribute__((noinline, cold)) static void coalesce_output_packets(MySQL_Data_S
 	queue_t& q = stream->queueOUT;
 	PtrSizeArray* packets = stream->PSarrayOUT;
 	// Only coalesce already-ready frontend replies at the start of staging.
-	// Preserve borrowed spans, compression, authentication and mirror handling.
+	// Preserve borrowed spans, compression, authentication, packet history and mirror handling.
 	if (stream->myds_type != MYDS_FRONTEND || q.buffer != q.storage || queue_data(q) != 0 || q.partial ||
 			stream->DSS == STATE_CLIENT_AUTH_OK || !stream->myconn ||
 			stream->myconn->get_status(STATUS_MYSQL_CONNECTION_COMPRESSION) ||
-			(stream->sess && stream->sess->mirror) || packets->index(0)->size >= limit) {
+			(stream->sess && stream->sess->mirror) || packets->index(0)->size >= limit ||
+			GloVars.global.data_packets_history_size) {
 		return;
 	}
 	unsigned int combined_size = 0;
