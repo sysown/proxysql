@@ -51,6 +51,13 @@ for image in "${images[@]}"; do
             check_runtime_linkage "${binary}"
 
             plugin_dir="${root_dir}/lib/proxysql"
+            case "$1" in
+                proxysql-4.*)
+                    for plugin in ProxySQL_MySQLX_Plugin.so ProxySQL_GenAI_Plugin.so proxysql_tcp_proxy.so; do
+                        [ -f "${plugin_dir}/${plugin}" ] || { echo "ERROR: missing tarball plugin ${plugin}" >&2; exit 1; }
+                    done
+                    ;;
+            esac
             if [ -d "${plugin_dir}" ]; then
                 for plugin in "${plugin_dir}"/*.so; do
                     [ -f "${plugin}" ] || continue

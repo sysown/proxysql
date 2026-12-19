@@ -41,3 +41,10 @@ jobs:
           fi
       - name: Run repository CI lint suite
         run: test/infra/control/run-ci-lint.bash
+      - name: Test native package symbol verification
+        run: |
+          if ! command -v gdb >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gdb
+          fi
+          bash test/infra/control/test-package-symbols.bash

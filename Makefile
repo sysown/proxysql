@@ -424,7 +424,7 @@ pkglist: $(REL_ARCH)-pkglist
 
 amd64-%: SYS_ARCH := x86_64
 amd64-packages: amd64-centos amd64-ubuntu amd64-debian amd64-fedora amd64-opensuse amd64-almalinux amd64-tarball
-amd64-almalinux: almalinux8 almalinux8-clang almalinux8-dbg almalinux9 almalinux9-clang almalinux9-dbg almalinux10 almalinux10-clang almalinux10-dbg
+amd64-almalinux: $(if $(filter 1,$(PROXYSQL40)),,almalinux8 almalinux8-clang almalinux8-dbg) almalinux9 almalinux9-clang almalinux9-dbg almalinux10 almalinux10-clang almalinux10-dbg
 amd64-centos: centos9 centos9-clang centos9-dbg centos10 centos10-clang centos10-dbg
 amd64-debian: debian12 debian12-clang debian12-dbg debian13 debian13-clang debian13-dbg
 amd64-fedora: fedora42 fedora42-clang fedora42-dbg fedora43 fedora43-clang fedora43-dbg fedora44 fedora44-clang fedora44-dbg
@@ -432,11 +432,11 @@ amd64-opensuse: opensuse16 opensuse16-clang opensuse16-dbg
 amd64-ubuntu: ubuntu22 ubuntu22-clang ubuntu22-dbg ubuntu24 ubuntu24-clang ubuntu24-dbg ubuntu26 ubuntu26-clang ubuntu26-dbg
 amd64-tarball: tarball-almalinux9
 amd64-pkglist:
-	@${MAKE} -nk amd64-packages 2>/dev/null | grep -Eo 'binaries/proxysql[^ ]*' | sed 's,^binaries/,,'
+	@${MAKE} -nk GITHUB_ACTIONS= amd64-packages 2>/dev/null | grep -Eo 'binaries/proxysql[^ ]*' | sed 's,^binaries/,,'
 
 arm64-%: SYS_ARCH := aarch64
 arm64-packages: arm64-centos arm64-debian arm64-ubuntu arm64-fedora arm64-opensuse arm64-almalinux arm64-tarball
-arm64-almalinux: almalinux8 almalinux9 almalinux10
+arm64-almalinux: $(if $(filter 1,$(PROXYSQL40)),,almalinux8) almalinux9 almalinux10
 arm64-centos: centos9 centos10
 arm64-debian: debian12 debian13
 arm64-fedora: fedora42 fedora43 fedora44
@@ -444,7 +444,14 @@ arm64-opensuse: opensuse16
 arm64-ubuntu: ubuntu22 ubuntu24 ubuntu26
 arm64-tarball: tarball-almalinux9
 arm64-pkglist:
-	@${MAKE} -nk arm64-packages 2>/dev/null | grep -Eo 'binaries/proxysql[^ ]*' | sed 's,^binaries/,,'
+	@${MAKE} -nk GITHUB_ACTIONS= arm64-packages 2>/dev/null | grep -Eo 'binaries/proxysql[^ ]*' | sed 's,^binaries/,,'
+
+# Include each runtime's native symbol package or symbol tarball and checksums.
+amd64-release-assets arm64-release-assets:
+	@set -e; packages=$$($(MAKE) -s $(patsubst %-release-assets,%-pkglist,$@)); \
+	test -n "$$packages"; for pkg in $$packages; do \
+		bash tools/package-artifacts.sh --release "$$pkg"; \
+	done
 
 almalinux%: build-almalinux% ;
 centos%: build-centos% ;
@@ -465,10 +472,12 @@ build-%: PKG_COMP=$(if $(filter $(shell echo $(BLD_NAME) | grep -Eo '\-clang'),-
 build-%: PKG_ARCH=$(if $(filter $(shell echo ${BLD_NAME} | grep -Eo '[a-z]+'),debian ubuntu),$(DEB_ARCH),$(if $(filter tarball,$(shell echo ${BLD_NAME} | grep -o 'tarball')),-$(REL_ARCH),$(RPM_ARCH)))
 build-%: PKG_KIND=$(if $(filter $(shell echo ${BLD_NAME} | grep -Eo '[a-z]+'),debian ubuntu),deb,$(if $(filter tarball,$(shell echo ${BLD_NAME} | grep -o 'tarball')),tar.gz,rpm))
 build-%: PKG_FILE=$(if $(filter tarball,$(shell echo ${BLD_NAME} | grep -o 'tarball')),binaries/proxysql-$(CURVER)$(PKG_TYPE)-linux$(PKG_ARCH).$(PKG_KIND),binaries/proxysql$(PKG_VERS)$(PKG_TYPE)-$(PKG_NAME)$(PKG_COMP)$(PKG_ARCH).$(PKG_KIND))
+build-%: PACKAGE_SYMBOLS=$(if $(or $(findstring -tap,$(BLD_NAME)),$(findstring -test,$(BLD_NAME)),$(filter 1,$(WITHASAN) $(WITHTSAN) $(WITHGCOV))),0,1)
 build-%:
+	$(if $(and $(filter 1,$(PROXYSQL40)),$(filter almalinux8%,$(BLD_NAME))),$(error AlmaLinux 8 is not a ProxySQL 4.0 package target))
 	@echo 'building $@'
-	@IMG_NAME=$(PKG_NAME) IMG_TYPE=$(subst -,_,$(PKG_TYPE)) IMG_COMP=$(subst -,_,$(PKG_COMP)) BLD_NAME=$(BLD_NAME) $(MAKE) $(PKG_FILE)
-	$(if $(filter 1,$(WITHASAN) $(WITHTSAN)),@:,$(if $(and $(filter true,$(GITHUB_ACTIONS)),$(filter-out tar.gz,$(PKG_KIND))),@test/infra/control/verify-package-install.bash "$(PKG_FILE)",@:))
+	@IMG_NAME=$(PKG_NAME) IMG_TYPE=$(subst -,_,$(PKG_TYPE)) IMG_COMP=$(subst -,_,$(PKG_COMP)) BLD_NAME=$(BLD_NAME) PROXYSQL_PACKAGE_SYMBOLS=$(PACKAGE_SYMBOLS) $(MAKE) $(PKG_FILE)
+	$(if $(filter 1,$(WITHASAN) $(WITHTSAN)),@:,$(if $(and $(filter true,$(GITHUB_ACTIONS)),$(filter-out tar.gz,$(PKG_KIND))),@PROXYSQL_PACKAGE_SYMBOLS=$(PACKAGE_SYMBOLS) test/infra/control/verify-package-install.bash "$(PKG_FILE)",@:))
 
 # Scope the compose project per build variant, not just per commit. On shared
 # self-hosted CI runners several matrix variants of the same commit build

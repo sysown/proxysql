@@ -67,6 +67,15 @@ cat >"$FAKE_BIN/od" <<'EOF'
 echo ' 7f 45 4c 46'
 EOF
 
+cat >"$FAKE_BIN/gdb" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${FAKE_GDB_FAILURE:-0} == 1 ]]; then
+  echo 'No line number information available.'
+else
+  echo 'Line 1 of "main.cpp" starts at address 0x1234.'
+fi
+EOF
+
 chmod +x "$FAKE_BIN"/*
 
 export DOCKER_PULL_LOG
@@ -112,6 +121,22 @@ if [[ "$actual_zypper" != "$expected_zypper" ]]; then
 fi
 
 failure_package="$TMP_DIR/proxysql-3.1.11-1-opensuse16-clang.x86_64.rpm"
+if PATH="$FAKE_BIN:$PATH" PROXYSQL_PACKAGE_SYMBOLS=1 \
+    "$ROOT_DIR/test/infra/control/verify-package-install.bash" "$failure_package" >/dev/null 2>&1; then
+  echo 'a required symbol package must be present for install verification' >&2
+  exit 1
+fi
+printf 'fixture symbols' > "$TMP_DIR/proxysql-debuginfo-3.1.11-1-opensuse16-clang.x86_64.rpm"
+PATH="$FAKE_BIN:$PATH" "$ROOT_DIR/test/infra/control/verify-package-install.bash" "$failure_package" >/dev/null
+if [[ $(<"$ZYPPER_ARGS_LOG") != "$expected_zypper /tmp/symbols.rpm gdb" ]]; then
+  echo 'native package verification must install runtime, symbols and GDB' >&2
+  exit 1
+fi
+if PATH="$FAKE_BIN:$PATH" FAKE_GDB_FAILURE=1 \
+    "$ROOT_DIR/test/infra/control/verify-package-install.bash" "$failure_package" >/dev/null 2>&1; then
+  echo 'missing source-line resolution must fail package verification' >&2
+  exit 1
+fi
 for failed_command in pull run; do
   if PATH="$FAKE_BIN:$PATH" FAKE_DOCKER_FAIL_COMMAND="$failed_command" \
     "$ROOT_DIR/test/infra/control/verify-package-install.bash" "$failure_package" \

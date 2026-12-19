@@ -1,15 +1,37 @@
 """Only the maintenance branch can package v3.0."""
 
+import os
 from pathlib import Path
+import subprocess
 import unittest
 
 import yaml
 
 
-WORKFLOWS = Path(__file__).resolve().parents[3] / ".github" / "workflows"
+ROOT = Path(__file__).resolve().parents[3]
+WORKFLOWS = ROOT / ".github" / "workflows"
 
 
 class PackageTierTests(unittest.TestCase):
+    def test_almalinux8_tier_availability(self):
+        self.assertEqual(len(list(WORKFLOWS.glob('CI-package-*-almalinux8-v31*.yml'))), 4)
+        self.assertEqual(list(WORKFLOWS.glob('CI-package-*-almalinux8-genai*.yml')), [])
+
+    def test_release_inventory_under_ci(self):
+        # The dry-run inventory must not include the clean-install command's
+        # second reference to the runtime filename or its trailing quote.
+        environment = dict(os.environ, GITHUB_ACTIONS="true", PROXYSQL40="1")
+        result = subprocess.run(
+            ["make", "-s", "amd64-release-assets", "arm64-release-assets"],
+            cwd=ROOT, env=environment, check=True, text=True, capture_output=True,
+        )
+        names = result.stdout.splitlines()
+        native_count = len(list(WORKFLOWS.glob("CI-package-*-genai*.yml")))
+        tarball_count = len(list(WORKFLOWS.glob("CI-package-*-tarball.yml")))
+        self.assertEqual(len(names), 2 * native_count + 4 * tarball_count)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertFalse(any('"' in name or "almalinux8" in name for name in names))
+
     def test_release_profiles(self):
         for pattern in ("CI-package-*-*.yml", "CI-build-macos-*.yml"):
             for path in sorted(WORKFLOWS.glob(pattern)):
