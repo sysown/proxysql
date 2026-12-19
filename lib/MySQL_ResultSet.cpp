@@ -549,7 +549,7 @@ bool MySQL_ResultSet::get_COM_FIELD_LIST_response(PtrSizeArray *PSarrayFinal) {
 */
 
 /**
- * @brief Queues a partial result when its column-definition EOF is ready.
+ * @brief Queues a partial result once its metadata is ready to send.
  * @param PSarrayFinal The frontend packet queue.
  * @param stmt_info The prepared statement, or null for a text query.
  */
@@ -566,12 +566,16 @@ void MySQL_ResultSet::stream_resultset(PtrSizeArray *PSarrayFinal, const MySQL_S
 		}
 		set_stmt_metadata_eof_status(SERVER_MORE_RESULTS_EXIST);
 	}
-	// If the metadata EOF is still buffered, publish it before marking the
-	// result as partially transferred so later status adjustments cannot miss it.
-	if (!transfer_started && stmt_metadata_eof_idx >= 0 && (unsigned int)stmt_metadata_eof_idx == PSarrayOUT.len) {
+	// Publish the first buffered prefix if no slab is queued, or if the
+	// prepared statement's metadata EOF is still in the accumulation buffer.
+	// Once transfer starts, keep accumulating rows into full slabs.
+	if (!transfer_started && (PSarrayOUT.len == 0 ||
+			(stmt_metadata_eof_idx >= 0 && (unsigned int)stmt_metadata_eof_idx == PSarrayOUT.len))) {
 		buffer_to_PSarrayOut();
 	}
-	get_resultset(PSarrayFinal);
+	if (PSarrayOUT.len) {
+		get_resultset(PSarrayFinal);
+	}
 }
 
 bool MySQL_ResultSet::get_resultset(PtrSizeArray *PSarrayFinal) {
