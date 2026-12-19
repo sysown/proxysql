@@ -566,11 +566,10 @@ void MySQL_ResultSet::stream_resultset(PtrSizeArray *PSarrayFinal, const MySQL_S
 		}
 		set_stmt_metadata_eof_status(SERVER_MORE_RESULTS_EXIST);
 	}
-	// Publish the first buffered prefix if no slab is queued, or if the
-	// prepared statement's metadata EOF is still in the accumulation buffer.
-	// Once transfer starts, keep accumulating rows into full slabs.
-	if (!transfer_started && (PSarrayOUT.len == 0 ||
-			(stmt_metadata_eof_idx >= 0 && (unsigned int)stmt_metadata_eof_idx == PSarrayOUT.len))) {
+	// Publish all ready metadata and rows on the first handoff, including a
+	// partial slab that follows queued metadata. Subsequent fetches keep
+	// accumulating rows into full slabs.
+	if (!transfer_started) {
 		buffer_to_PSarrayOut();
 	}
 	if (PSarrayOUT.len) {

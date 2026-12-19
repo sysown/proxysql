@@ -175,15 +175,28 @@ void test_init_with_stmt(size_t length, bool modern_eof = false, bool flush_meta
 	mysql_close(mysql);
 }
 
-void test_stream_text_result(bool modern_eof) {
+std::vector<unsigned char> output_bytes(PtrSizeArray& packets) {
+	std::vector<unsigned char> wire;
+	for (unsigned int i = 0; i < packets.len; ++i) {
+		const PtrSize_t* pkt = packets.index(i);
+		const auto* data = static_cast<const unsigned char*>(pkt->ptr);
+		wire.insert(wire.end(), data, data + pkt->size);
+	}
+	return wire;
+}
+
+void test_stream_text_result(bool modern_eof, bool multi_slab) {
 	// Legacy clients have a metadata EOF and a row buffered when the threshold
 	// is crossed. Modern clients can reach it with metadata alone, including
-	// the case where at most nine bytes remain in the result-set slab.
-	constexpr unsigned int threshold = 1024;
-	constexpr unsigned int metadata_target = RESULTSET_BUFLEN - 4;
+	// the case where at most nine bytes remain in the result-set slab. Also
+	// exercise wide results with a full metadata slab already queued.
 	constexpr unsigned int field_packet_size = 32; // 6-byte name, "def", empty schema/table/original names
 	constexpr unsigned int wide_count_size = 7; // 4-byte header, 3-byte column count
-	const unsigned int field_count = modern_eof ? (metadata_target - wide_count_size) / field_packet_size : 1;
+	constexpr unsigned int first_slab_size = wide_count_size +
+		(RESULTSET_BUFLEN - wide_count_size) / field_packet_size * field_packet_size;
+	const unsigned int metadata_target = (multi_slab ? first_slab_size : 0) + RESULTSET_BUFLEN - (modern_eof ? 4 : 16);
+	const bool wide_metadata = modern_eof || multi_slab;
+	const unsigned int field_count = wide_metadata ? (metadata_target - wide_count_size) / field_packet_size : 1;
 	char catalog[] = "def";
 	char empty[] = "";
 	std::string name = "column";
@@ -199,7 +212,7 @@ void test_stream_text_result(bool modern_eof) {
 		field.type = MYSQL_TYPE_VAR_STRING;
 		field.length = 1500;
 	}
-	if (modern_eof) {
+	if (wide_metadata) {
 		fields.back().name = last_name.data();
 		fields.back().name_length = last_name.size();
 	}
@@ -208,7 +221,7 @@ void test_stream_text_result(bool modern_eof) {
 	MYSQL_RES metadata {};
 	metadata.field_count = field_count;
 	metadata.fields = fields.data();
-	std::string value(modern_eof ? 1 : 1500, 'v');
+	std::string value(wide_metadata ? 1 : 1500, 'v');
 	std::vector<char*> row(field_count, value.data());
 	std::vector<unsigned long> row_lengths(field_count, value.size());
 	metadata.current_row = row.data();
@@ -230,39 +243,46 @@ void test_stream_text_result(bool modern_eof) {
 		client_connection.options.client_flag = CLIENT_DEPRECATE_EOF;
 		stream.myconn = &client_connection;
 	}
-	const char* mode = modern_eof ? "deprecate EOF" : "legacy EOF";
+	// Model the session's threshold decision using the same thread-local
+	// configuration variable, then exercise the result-set handoff directly.
+	const int previous_threshold = mysql_thread___threshold_resultset_size;
+	mysql_thread___threshold_resultset_size = 1024;
+	const std::string mode = std::string(modern_eof ? "deprecate EOF" : "legacy EOF") +
+		(multi_slab ? ", multiple slabs" : ", one slab");
 	{
 		MySQL_ResultSet rs;
 		PtrSizeArray frontend;
 		rs.init(&stream.myprot, &metadata, mysql);
-		if (!modern_eof) rs.add_row(row.data());
-		ok(!rs.transfer_started && !rs.resultset_completed && rs.PSarrayOUT.len == 0 &&
-			rs.resultset_size > threshold && rs.resultset_size == rs.buffer_used &&
-			(modern_eof ? rs.buffer_used == metadata_target && rs.num_rows == 0 : rs.num_rows == 1),
-			"%s: unfinished result exceeds the threshold with all bytes still in the accumulation buffer", mode);
-		const std::vector<unsigned char> prefix(rs.buffer, rs.buffer + rs.buffer_used);
-		rs.stream_resultset(&frontend, nullptr);
-		ok(rs.transfer_started && !rs.resultset_completed && rs.buffer_used == 0 && frontend.len == 1 &&
-			frontend.index(0)->size == prefix.size() &&
-			memcmp(frontend.index(0)->ptr, prefix.data(), prefix.size()) == 0,
-			"%s: first streaming handoff publishes the entire buffered prefix before marking transfer", mode);
+		if (!wide_metadata) rs.add_row(row.data());
+		const bool threshold_reached = rs.result && rs.resultset_size > static_cast<unsigned int>(mysql_thread___threshold_resultset_size);
+		ok(!rs.transfer_started && !rs.resultset_completed && rs.PSarrayOUT.len == (multi_slab ? 1u : 0u) &&
+			threshold_reached && rs.resultset_size == rs.PSarrayOUT.total_size() + rs.buffer_used && rs.buffer_used > 0 &&
+			(wide_metadata ? rs.resultset_size == metadata_target + (modern_eof ? 0u : 9u) && rs.num_rows == 0 : rs.num_rows == 1),
+			"%s: unfinished result exceeds the configured threshold with a buffered prefix", mode.c_str());
+		const unsigned int initial_entries = rs.PSarrayOUT.len + 1;
+		std::vector<unsigned char> prefix = output_bytes(rs.PSarrayOUT);
+		prefix.insert(prefix.end(), rs.buffer, rs.buffer + rs.buffer_used);
+		if (threshold_reached) rs.stream_resultset(&frontend, nullptr);
+		ok(rs.transfer_started && !rs.resultset_completed && rs.buffer_used == 0 && rs.PSarrayOUT.len == 0 &&
+			frontend.len == initial_entries && output_bytes(frontend) == prefix,
+			"%s: first streaming handoff publishes every ready slab before marking transfer", mode.c_str());
 
 		const uint8_t row_sid = rs.sid;
 		rs.add_row(row.data());
 		const std::vector<unsigned char> pending(rs.buffer, rs.buffer + rs.buffer_used);
 		rs.stream_resultset(&frontend, nullptr);
-		ok(rs.transfer_started && frontend.len == 1 && rs.PSarrayOUT.len == 0 &&
+		ok(rs.transfer_started && frontend.len == initial_entries && rs.PSarrayOUT.len == 0 &&
 			rs.buffer_used == pending.size(),
-			"%s: subsequent partial fetch retains the unfinished slab", mode);
+			"%s: subsequent partial fetch retains the unfinished slab", mode.c_str());
 		rs.add_eof();
 		const bool completed = rs.get_resultset(&frontend);
 		const unsigned int eof_size = modern_eof ? 11 : 9;
-		ok(completed && frontend.len == 2 && frontend.index(1)->size == pending.size() + eof_size &&
-			memcmp(frontend.index(1)->ptr, pending.data(), pending.size()) == 0 &&
-			static_cast<unsigned char*>(frontend.index(1)->ptr)[pending.size() + 3] == uint8_t(row_sid + 1) &&
-			static_cast<unsigned char*>(frontend.index(1)->ptr)[pending.size() + 4] == 0xFE &&
+		ok(completed && frontend.len == initial_entries + 1 && frontend.index(initial_entries)->size == pending.size() + eof_size &&
+			memcmp(frontend.index(initial_entries)->ptr, pending.data(), pending.size()) == 0 &&
+			static_cast<unsigned char*>(frontend.index(initial_entries)->ptr)[pending.size() + 3] == uint8_t(row_sid + 1) &&
+			static_cast<unsigned char*>(frontend.index(initial_entries)->ptr)[pending.size() + 4] == 0xFE &&
 			frontend.total_size() == rs.resultset_size,
-			"%s: completion publishes remaining rows and the terminator exactly once", mode);
+			"%s: completion publishes remaining rows and the terminator exactly once", mode.c_str());
 		while (frontend.len) {
 			PtrSize_t pkt;
 			frontend.remove_index_fast(0, &pkt);
@@ -272,18 +292,21 @@ void test_stream_text_result(bool modern_eof) {
 		// A field-list response with no matching fields has no prefix to publish.
 		stream.com_field_list = true;
 		mysql->field_count = 0;
+		metadata.field_count = 0;
+		metadata.current_field = 0;
 		rs.init(&stream.myprot, &metadata, mysql);
 		rs.stream_resultset(&frontend, nullptr);
 		ok(!rs.transfer_started && frontend.len == 0 && rs.buffer_used == 0,
-			"%s: an empty handoff leaves transfer unstarted", mode);
+			"%s: an empty handoff leaves transfer unstarted", mode.c_str());
 	}
+	mysql_thread___threshold_resultset_size = previous_threshold;
 	stream.myconn = nullptr;
 	mysql_close(mysql);
 }
 } // namespace
 
 int main() {
-	plan(5 * (sizeof(lengths) / sizeof(lengths[0])) + 1 + 8 + 3 + 10);
+	plan(5 * (sizeof(lengths) / sizeof(lengths[0])) + 1 + 8 + 3 + 20);
 	test_init_minimal();
 	for (size_t length : lengths) {
 		test_add_row2(length);
@@ -293,8 +316,10 @@ int main() {
 	test_init_with_stmt(1000, false, false, true); // EOF flags in the accumulation buffer
 	test_init_with_stmt(1000, false, true, true); // EOF flags after flushing the metadata
 	test_init_with_stmt(1000, false, false, false, true); // remove a combined EOF
-	test_stream_text_result(false);
-	test_stream_text_result(true);
+	test_stream_text_result(false, false);
+	test_stream_text_result(true, false);
+	test_stream_text_result(false, true);
+	test_stream_text_result(true, true);
 	test_cleanup_minimal();
 	return exit_status();
 }
