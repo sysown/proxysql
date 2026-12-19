@@ -1342,6 +1342,41 @@ int PgSQL_Data_Stream::array2buffer() {
 	if (queueOUT.buffer != queueOUT.storage) {
 		return 0;
 	}
+
+	// If local protocol replies precede a small result, staging them in the
+	// ring would split the already available response into two socket writes
+	// (and, with TLS, separate records). Coalesce the queued entries before
+	// staging, so the existing borrowed-span path can send them together.
+	// Limit the copy to one TLS fragment and leave larger result slabs alone.
+	// The fixed ring stays small and partial writes retain the combined span.
+	if (queue_data(queueOUT) == 0 && queueOUT.partial == 0 &&
+			PSarrayOUT->len > 1 && PSarrayOUT->index(0)->size <= queueOUT.capacity) {
+		unsigned int combined_size = 0;
+		unsigned int count = 0;
+		while (count < PSarrayOUT->len) {
+			const unsigned int size = PSarrayOUT->index(count)->size;
+			if (size > PGSQL_TLS_MAX_SEND_FRAGMENT - combined_size) break;
+			combined_size += size;
+			++count;
+		}
+		if (count > 1 && combined_size > queueOUT.capacity) {
+			unsigned char* combined = static_cast<unsigned char*>(l_alloc(combined_size));
+			if (combined) {
+				unsigned int offset = 0;
+				for (unsigned int i = 0; i < count; ++i) {
+					PtrSize_t* packet = PSarrayOUT->index(i);
+					memcpy(combined + offset, packet->ptr, packet->size);
+					offset += packet->size;
+					l_free(packet->size, packet->ptr);
+				}
+				PSarrayOUT->index(0)->ptr = combined;
+				PSarrayOUT->index(0)->size = combined_size;
+				PSarrayOUT->remove_index_range(1, count - 1);
+				// The ordinary borrow below counts the merged entry once.
+				pkts_sent += count - 1;
+			}
+		}
+	}
 #endif
 	while (cont) {
 		//VALGRIND_DISABLE_ERROR_REPORTING;

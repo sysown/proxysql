@@ -32,12 +32,13 @@
 #include "PgSQL_Data_Stream.h"
 
 #include <cstring>
+#include <vector>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #ifdef PROXYSQL31
 int main() {
-	plan(15);
+	plan(21);
 
 	ok(test_init_minimal() == 0, "initialize test globals");
 
@@ -123,6 +124,40 @@ int main() {
 
 	// fds[0] belongs to the data stream; its destructor already closed it.
 	if (fds[1] >= 0) close(fds[1]);
+
+	// A local BindComplete and a result that is just larger than the ring are
+	// already available at the same time. They should leave in one span.
+	int combined_fds[2] = { -1, -1 };
+	ok(socketpair(AF_UNIX, SOCK_STREAM, 0, combined_fds) == 0, "create coalescing socket pair");
+	{
+		PgSQL_Data_Stream stream;
+		stream.init(MYDS_FRONTEND, nullptr, combined_fds[0]);
+		const unsigned int ack_size = 5;
+		const unsigned int result_size = QUEUE_OUT_DEFAULT_SIZE + 64;
+		const unsigned int combined_size = ack_size + result_size;
+		void* ack = l_alloc(ack_size);
+		memset(ack, 'a', ack_size);
+		void* result = l_alloc(result_size);
+		memset(result, 'r', result_size);
+		stream.PSarrayOUT->add(ack, ack_size);
+		stream.PSarrayOUT->add(result, result_size);
+		ok(stream.array2buffer_full() == static_cast<int>(combined_size) &&
+			stream.queueOUT.buffer != stream.queueOUT.storage && stream.queueOUT.head == combined_size,
+			"simultaneous acknowledgement and result form one borrowed span");
+		ok(stream.PSarrayOUT->len == 0 && stream.pkts_sent == 2,
+			"both original packets are consumed and counted once");
+		ok(stream.write_to_net() == static_cast<int>(combined_size), "write the coalesced response in one call");
+		std::vector<char> received(combined_size);
+		std::vector<char> expected(combined_size, 'r');
+		memset(expected.data(), 'a', ack_size);
+		ok(recv(combined_fds[1], received.data(), received.size(), MSG_DONTWAIT) ==
+			static_cast<ssize_t>(combined_size) && received == expected,
+			"coalesced response keeps every byte in order");
+		ok(stream.queueOUT.capacity == QUEUE_OUT_DEFAULT_SIZE &&
+			stream.queueOUT.buffer == stream.queueOUT.storage && stream.queueOUT.pkt.ptr == nullptr,
+			"coalesced span is released and the ring remains small");
+	}
+	if (combined_fds[1] >= 0) close(combined_fds[1]);
 	test_cleanup_minimal();
 	return exit_status();
 }
