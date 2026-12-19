@@ -386,7 +386,10 @@ static void init_locks(void) {
 }
 
 
-static bool check_openssl_version() {
+static bool check_tls_version() {
+#ifdef OPENSSL_IS_AWSLC
+	proxy_info("Using %s\n", OpenSSL_version(OPENSSL_VERSION));
+#else
 	unsigned long version = OpenSSL_version_num();
 	const unsigned long OPENSSL_3_0_0 = 0x30000000L;
 	const unsigned long OPENSSL_3_2_0 = 0x30200000L;
@@ -402,6 +405,7 @@ static bool check_openssl_version() {
 		proxy_error("%s\n", "ProxySQL server required openssl version 3.0.0 or above");
 		return false;
 	}
+#endif
 	return true;
 }
 
@@ -424,7 +428,14 @@ void ProxySQL_Main_init_SSL_module() {
 		proxy_error("Unable to initialize SSL. Shutting down...\n");
 		exit(EXIT_SUCCESS); // we exit gracefully to not be restarted
 	}
-	if (!SSL_CTX_set_min_proto_version(GloVars.global.ssl_ctx,TLS1_VERSION)) {
+#ifdef OPENSSL_IS_AWSLC
+	// AWS-LC permits TLS 1.0 and 1.1 when enabled explicitly. Preserve
+	// the minimum negotiated with the standard OpenSSL build.
+	constexpr int min_tls_version = TLS1_2_VERSION;
+#else
+	constexpr int min_tls_version = TLS1_VERSION;
+#endif
+	if (!SSL_CTX_set_min_proto_version(GloVars.global.ssl_ctx, min_tls_version)) {
 		proxy_error("Unable to initialize SSL. SSL_set_min_proto_version failed. Shutting down...\n");
 		exit(EXIT_SUCCESS); // we exit gracefully to not be restarted
 	}
@@ -3071,7 +3082,7 @@ void watchdog_main_loop() {
  */
 int main(int argc, const char * argv[]) {
 
-	if (check_openssl_version() == false) {
+	if (check_tls_version() == false) {
 		exit(EXIT_FAILURE);
 	}
 

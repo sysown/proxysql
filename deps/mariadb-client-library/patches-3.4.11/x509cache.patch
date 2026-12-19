@@ -56,7 +56,7 @@
       (mysql->options.extension->ssl_crl || mysql->options.extension->ssl_crlpath))
 --- /dev/null
 +++ libmariadb/secure/proxysql_ca_cache.h
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,178 @@
 +#ifndef PROXYSQL_CA_CACHE_H
 +#define PROXYSQL_CA_CACHE_H
 +
@@ -66,6 +66,15 @@
 +#include <openssl/err.h>
 +#include <openssl/buffer.h>
 +#include <openssl/pem.h>
++
++static void proxysql_ca_cache_report_empty(void)
++{
++#ifdef OPENSSL_IS_AWSLC
++  OPENSSL_PUT_ERROR(X509, X509_R_NO_CERTIFICATE_OR_CRL_FOUND);
++#else
++  ERR_raise(ERR_LIB_X509, X509_R_NO_CERTIFICATE_OR_CRL_FOUND);
++#endif
++}
 +
 +/* One immutable CA-file snapshot per thread. Holding a context owns the store;
 + * each SSL connection takes its own reference and survives cache replacement.
@@ -158,7 +167,7 @@
 +    goto done;
 +  BIO_get_mem_ptr(snapshot, &contents);
 +  if (contents == NULL || contents->length == 0) {
-+    ERR_raise(ERR_LIB_X509, X509_R_NO_CERTIFICATE_OR_CRL_FOUND);
++    proxysql_ca_cache_report_empty();
 +    goto done;
 +  }
 +  if (EVP_Digest(contents->data, contents->length, digest, &digest_len,
@@ -197,7 +206,7 @@
 +    }
 +  }
 +  if (loaded == 0) {
-+    ERR_raise(ERR_LIB_X509, X509_R_NO_CERTIFICATE_OR_CRL_FOUND);
++    proxysql_ca_cache_report_empty();
 +    goto done;
 +  }
 +

@@ -16,6 +16,7 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/evp.h>
+#include <openssl/rsa.h>
 
 #include <cstdio>
 #include <cstring>
@@ -41,7 +42,12 @@ struct TestCertificate {
 	std::string ca_path;
 
 	explicit TestCertificate(const char* name) {
-		key = EVP_RSA_gen(2048);
+		EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+		if (!ctx) return;
+		const bool generated = EVP_PKEY_keygen_init(ctx) > 0 &&
+			EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 2048) > 0 && EVP_PKEY_keygen(ctx, &key) > 0;
+		EVP_PKEY_CTX_free(ctx);
+		if (!generated) return;
 		cert = X509_new();
 		if (!key || !cert) return;
 		X509_set_version(cert, 2);
