@@ -4899,26 +4899,21 @@ void PgSQL_Thread::unregister_session_connection_handler(int idx, bool _new) {
 }
 
 void PgSQL_Thread::listener_handle_new_connection(PgSQL_Data_Stream * myds, unsigned int n) {
-	int c;
-	union {
-		struct sockaddr_in in;
-		struct sockaddr_in6 in6;
-	} custom_sockaddr;
-	struct sockaddr* addr = (struct sockaddr*)malloc(sizeof(custom_sockaddr));
-	socklen_t addrlen = sizeof(custom_sockaddr);
-	memset(addr, 0, sizeof(custom_sockaddr));
-	if (GloPTH->num_threads > 1) {
-		// there are more than 1 thread . We pause for a little bit to avoid all connections to be handled by the same thread
-#ifdef SO_REUSEPORT
-		if (GloVars.global.reuseport == false) { // only if reuseport is not enabled
-			//usleep(10+rand()%50);
+	const iface_info* ifi = GloPTH->MLM_find_iface_from_fd(myds->fd);
+	const unsigned int accept_limit = listener_accept_batch_limit(GloPTH->num_threads, ifi);
+	for (unsigned int accepted = 0; accepted < accept_limit; ++accepted) {
+		union {
+			struct sockaddr_in in;
+			struct sockaddr_in6 in6;
+		} custom_sockaddr;
+		struct sockaddr* addr = (struct sockaddr*)malloc(sizeof(custom_sockaddr));
+		socklen_t addrlen = sizeof(custom_sockaddr);
+		memset(addr, 0, sizeof(custom_sockaddr));
+		const int c = accept(myds->fd, addr, &addrlen);
+		if (c < 0) {
+			free(addr);
+			break;
 		}
-#else
-		//usleep(10+rand()%50);
-#endif /* SO_REUSEPORT */
-	}
-	c = accept(myds->fd, addr, &addrlen);
-	if (c > -1) { // accept() succeeded
 		if (pgsql_thread___client_host_cache_size) {
 			PgSQL_Client_Host_Cache_Entry client_host_entry =
 				GloPTH->find_client_host_cache(addr);
@@ -4970,8 +4965,6 @@ void PgSQL_Thread::listener_handle_new_connection(PgSQL_Data_Stream * myds, unsi
 			break;
 		}
 
-		iface_info* ifi = NULL;
-		ifi = GloPTH->MLM_find_iface_from_fd(myds->fd); // here we try to get the info about the proxy bind address
 		if (ifi) {
 			sess->client_myds->proxy_addr.addr = strdup(ifi->address);
 			sess->client_myds->proxy_addr.port = ifi->port;
@@ -5009,11 +5002,6 @@ void PgSQL_Thread::listener_handle_new_connection(PgSQL_Data_Stream * myds, unsi
 		// this 'initial handshake', leading to invalid state in dataflow, since it will be
 		// data in both ends of the datastream. For more details see #3342.
 		//sess->writeout();
-	}
-	else {
-		free(addr);
-		// if we arrive here, accept() failed
-		// because multiple threads try to handle the same incoming connection, this is OK
 	}
 }
 

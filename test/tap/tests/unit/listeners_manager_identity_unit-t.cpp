@@ -179,7 +179,7 @@ template <typename Manager>
 void test_ipv6_reuseport(const char* label) {
 	const int port = reserve_port(AF_INET6, "::1");
 	if (port < 0) {
-		skip(11, "%s: IPv6 loopback is not available", label);
+		skip(12, "%s: IPv6 loopback is not available", label);
 		return;
 	}
 
@@ -194,6 +194,9 @@ void test_ipv6_reuseport(const char* label) {
 	int rc = manager.add(buffer.data(), kThreads, &perthrsocks);
 	ok(rc == 0, "%s: IPv6 add with SO_REUSEPORT succeeds", label);
 	ok(perthrsocks != nullptr, "%s: SO_REUSEPORT add publishes one fd per thread", label);
+	const iface_info* listener = perthrsocks ? manager.find_iface_from_fd(perthrsocks[0]) : nullptr;
+	ok(Base_Thread::listener_accept_batch_limit(kThreads, listener) == 32,
+		"%s: per-worker TCP listener allows a bounded accept batch", label);
 	free(perthrsocks);
 
 	ok(manager.find_idx(iface.c_str()) >= 0,
@@ -241,7 +244,7 @@ template <typename Manager>
 void test_ipv4(const char* label) {
 	const int port = reserve_port(AF_INET, "127.0.0.1");
 	if (port < 0) {
-		skip(7, "%s: IPv4 loopback is not available", label);
+		skip(8, "%s: IPv4 loopback is not available", label);
 		return;
 	}
 
@@ -267,6 +270,10 @@ void test_ipv4(const char* label) {
 	free(duplicate_socks);
 
 	const int fd = idx >= 0 ? manager.get_fd(idx) : -1;
+	const iface_info* listener = manager.find_iface_from_fd(fd);
+	ok(Base_Thread::listener_accept_batch_limit(1, listener) == 32 &&
+		Base_Thread::listener_accept_batch_limit(kThreads, listener) == 1,
+		"%s: common TCP listener batches with one worker and accepts singly with multiple workers", label);
 	if (idx >= 0) {
 		manager.del(idx);
 		ok(descriptor_closed(fd), "%s: del closes the IPv4 descriptor", label);
@@ -289,7 +296,7 @@ template <typename Manager>
 void test_unix(const char* label) {
 	char directory[] = "/tmp/proxysql-listeners-unit-XXXXXX";
 	if (mkdtemp(directory) == nullptr) {
-		skip(8, "%s: cannot create a temporary directory", label);
+		skip(9, "%s: cannot create a temporary directory", label);
 		return;
 	}
 
@@ -314,6 +321,12 @@ void test_unix(const char* label) {
 	free(duplicate_socks);
 
 	const int fd = idx >= 0 ? manager.get_fd(idx) : -1;
+	const iface_info* listener = manager.find_iface_from_fd(fd);
+	set_reuseport(true);
+	ok(Base_Thread::listener_accept_batch_limit(1, listener) == 32 &&
+		Base_Thread::listener_accept_batch_limit(kThreads, listener) == 1,
+		"%s: Unix listener remains shared even when SO_REUSEPORT is enabled", label);
+	set_reuseport(false);
 	if (idx >= 0) {
 		manager.del(idx);
 		ok(descriptor_closed(fd), "%s: del closes the Unix descriptor", label);
@@ -339,6 +352,9 @@ void test_unix(const char* label) {
 int main() {
 	plan(NO_PLAN);
 	test_init_minimal();
+
+	ok(Base_Thread::listener_accept_batch_limit(1, nullptr) == 1,
+		"Unrecognized listeners retain single-accept behavior");
 
 	diag("real MySQL_Listeners_Manager identity preservation");
 	test_ipv6_single<MySQL_Listeners_Manager>("MySQL");
