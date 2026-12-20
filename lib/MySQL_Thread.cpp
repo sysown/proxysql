@@ -5813,7 +5813,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 				}
 				mypolls.fds[n].revents=0;
 				free(addr);
-				return;
+				continue;
 			}
 		}
 #endif /* PROXYSQL40 */
@@ -5832,7 +5832,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 				close(c);
 				free(addr);
 				status_variables.stvar[st_var_client_host_error_killed_connections] += 1;
-				return;
+				continue;
 			}
 		}
 
@@ -5882,7 +5882,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 			assert(mysql_sessions->len != 0 && mysql_sessions->index(mysql_sessions->len - 1) == sess);
 			unregister_session(mysql_sessions->len - 1);
 			delete sess;
-			return;
+			continue;
 		}
 		ioctl_FIONBIO(sess->client_myds->fd, 1);
 
