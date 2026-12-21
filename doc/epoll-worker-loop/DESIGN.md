@@ -122,8 +122,9 @@ client connections, with hysteresis; the two are never mixed.** Backends are not
   then the new fd is added. Slot+generation tokens make late events of the old one harmless.
 - `*-worker_epoll_client_threshold` is runtime-changeable, default 1000. `0` means always
   epoll mode. `*-worker_event_engine=poll` means the thread never enters epoll mode.
-- If the kernel refuses an `ADD` (`ENOSPC` from `max_user_watches`, `ENOMEM`), the thread
-  returns to poll mode before its next wait.
+- If the kernel refuses an `ADD` for lack of resources (`ENOSPC` from `max_user_watches`,
+  `ENOMEM`), the thread returns to poll mode before its next wait. Any other refusal concerns
+  that fd only and is reported to its stream as poll() would (§4.0 rules).
 
 ### Hysteresis and switching
 - **Count band:** switch to epoll mode when clients ≥ threshold; back to poll mode when
@@ -187,9 +188,12 @@ public:
 - As a result, entering or leaving the waiter state, throttle toggles and slow-frontend toggles cost 0 syscalls unless an unwanted event actually fires.
 
 ### No fallbacks
-- There is no `ENOENT → ADD` and no `EEXIST → MOD`.
+- There is no `ENOENT → ADD` and no `EEXIST → MOD`. An `ADD` refused with `EEXIST` (the same
+  file still registered by a slot released without `DEL`) is the one exception: that stale
+  registration is deleted and the `ADD` repeated.
 - Owner-initiated closes remove the stream first (`unplug_backend`, `~DataStream`). The one socket change while registered (PgSQL connect failover) re-registers (§4.0).
-- If `ADD` fails (`ENOSPC` from `max_user_watches`, or `ENOMEM`), a counter is incremented and the thread returns to poll mode before its next wait.
+- If `ADD` fails (`ENOSPC` from `max_user_watches`, or `ENOMEM`), a counter is incremented and the thread returns to poll mode before its next wait. The warning names the fd and errno.
+- Any other `ADD` refusal concerns one fd and does not change the mode. poll() would report such an fd instead of failing the wait, so the entry is recorded in `Worker_Epoll_Set::bad` (its `eslot` is `-2 - index`) and reported to its stream at every wait: `POLLNVAL|POLLERR|POLLHUP` for a closed fd (`EBADF`), `POLLERR|POLLHUP` otherwise (`EPERM`, a file epoll does not support). The stream's error path then closes it. The wait returns at once only until the entry has been reported once. The record follows the entry through swap-removal and is dropped when the entry is removed or gets another fd.
 
 ### Other rules
 - **Bits:** a `static_assert` checks that `EPOLL{IN,PRI,OUT,ERR,HUP,RDHUP}` equal `POLL{…}`. A mask of 0 still reports `ERR|HUP`, as `poll()` does.
