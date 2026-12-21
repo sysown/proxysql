@@ -3376,6 +3376,106 @@ static void execute_stats_statement(SQLite3DB& stats, const char* query, bool me
 	*resultset = result.release();
 }
 
+// Return true if `query` contains a second non-empty statement after the
+// first statement terminator. Trailing whitespace, semicolons and comments
+// are allowed. Quoted strings/identifiers and comments are skipped using
+// SQLite lexical rules, matching what the admin SQLite backend parses.
+static bool admin_query_has_multiple_statements(const char *query) {
+	if (!query) {
+		return false;
+	}
+	const char *p = query;
+	auto skip_ws_and_comments = [&p](bool skip_semicolons) {
+		for (;;) {
+			while (*p && isspace((unsigned char)*p)) {
+				p++;
+			}
+			if (p[0] == '-' && p[1] == '-') {
+				p += 2;
+				while (*p && *p != '\n') {
+					p++;
+				}
+				continue;
+			}
+			if (p[0] == '/' && p[1] == '*') {
+				p += 2;
+				while (*p && !(p[0] == '*' && p[1] == '/')) {
+					p++;
+				}
+				if (*p) {
+					p += 2;
+				}
+				continue;
+			}
+			if (skip_semicolons && *p == ';') {
+				p++;
+				continue;
+			}
+			break;
+		}
+	};
+	// Skip leading whitespace, comments and empty statements.
+	skip_ws_and_comments(true);
+	if (*p == '\0') {
+		return false;
+	}
+	// Scan the first statement.
+	while (*p) {
+		const char c = *p;
+		if (c == '\'' || c == '"' || c == '`') {
+			const char quote = c;
+			p++;
+			while (*p) {
+				if (*p == quote) {
+					if (p[1] == quote) {
+						p += 2;
+						continue;
+					}
+					p++;
+					break;
+				}
+				p++;
+			}
+			continue;
+		}
+		if (c == '[') {
+			p++;
+			while (*p && *p != ']') {
+				p++;
+			}
+			if (*p) {
+				p++;
+			}
+			continue;
+		}
+		if (c == '-' && p[1] == '-') {
+			p += 2;
+			while (*p && *p != '\n') {
+				p++;
+			}
+			continue;
+		}
+		if (c == '/' && p[1] == '*') {
+			p += 2;
+			while (*p && !(p[0] == '*' && p[1] == '/')) {
+				p++;
+			}
+			if (*p) {
+				p += 2;
+			}
+			continue;
+		}
+		if (c == ';') {
+			p++;
+			break;
+		}
+		p++;
+	}
+	// After the first statement only whitespace, comments and semicolons are allowed.
+	skip_ws_and_comments(true);
+	return *p != '\0';
+}
+
 template<typename S>
 void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 
@@ -3469,6 +3569,13 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	if (query_no_space_length == 0) {
 		proxy_warning("Empty query\n");
 		SPA->send_error_msg_to_client(sess, "Empty query");
+		run_query = false;
+		goto __run_query;
+	}
+
+	if (admin_query_has_multiple_statements(query)) {
+		proxy_warning("Multiple statements in a single Admin query are not supported\n");
+		SPA->send_error_msg_to_client(sess, "Multiple statements are not supported in a single query");
 		run_query = false;
 		goto __run_query;
 	}
