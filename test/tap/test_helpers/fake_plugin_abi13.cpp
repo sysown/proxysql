@@ -238,7 +238,7 @@ bool init18(ProxySQL_PluginServices *services) {
 	if (frozen18 == nullptr || frozen18->validate_listener_interfaces == nullptr) return false;
 	std::string error = "stale";
 	// Empty interface list is always a valid zero-listener request; a live
-	// ABI-19 core still serves this old ABI-18 tail without reading past it.
+	// ABI-20 core still serves this old ABI-18 tail without reading past it.
 	abi18_tail_called = frozen18->validate_listener_interfaces(
 		"fake_plugin_abi18", "", error) && error.empty();
 	return abi18_tail_called;
@@ -258,7 +258,7 @@ const ProxySQL_PluginDescriptorAbi16 compatible_abi18_descriptor {
 };
 
 const ProxySQL_PluginDescriptor unsupported_descriptor {
-	"fake_plugin_abi20", 20u | frozen_debug_bit, &init, &start, &stop, &status_json, nullptr,
+	"fake_plugin_abi21", 21u | frozen_debug_bit, &init, &start, &stop, &status_json, nullptr,
 	nullptr, nullptr, nullptr
 };
 
@@ -299,7 +299,7 @@ extern "C" const frozen_abi13::ProxySQL_PluginDescriptor *proxysql_plugin_descri
 		return reinterpret_cast<const frozen_abi13::ProxySQL_PluginDescriptor *>(
 			&frozen_abi13::compatible_abi18_descriptor);
 	}
-	if (std::getenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI20") != nullptr) {
+	if (std::getenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI21") != nullptr) {
 		return &frozen_abi13::unsupported_descriptor;
 	}
 	const char *legacy = std::getenv("PROXYSQL_FAKE_PLUGIN_LEGACY_AWS_ABI");

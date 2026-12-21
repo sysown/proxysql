@@ -101,6 +101,15 @@ namespace prometheus { class Registry; }
 //   ABI 19: appends the raw TCP backend service getter after the ABI-18
 //          listener validator. Every ABI-18 service offset is unchanged, so
 //          generic layouts 1-10, 13, 16, 17, and 18 remain loadable.
+//   ABI 20: descriptor and services layouts are unchanged; the core object
+//          layout changes. On Linux, v4.0 Base_Session gains the event-driven
+//          worker's per-session state (Epoll_Session_State) as its last member,
+//          so every MySQL_Session/PgSQL_Session member declared after the
+//          Base_Session subobject moves, and Base_Thread/ProxySQL_Poll gain
+//          epoll-mode members (doc/epoll-worker-loop/DESIGN.md). Plugins that
+//          only use the descriptor and services remain loadable at layouts
+//          1-10, 13 and 16-19. The in-tree plugins that use session or thread
+//          objects directly ("duckdb", "genai") must be layout 20 or newer.
 //
 // DEBUG-tier tagging (do not remove -- see the certainty breakdown below):
 //
@@ -119,7 +128,7 @@ namespace prometheus { class Registry; }
 // A plugin built without -DDEBUG, loaded into a core built with
 // -DDEBUG (or vice versa), silently disagrees with the core about these
 // offsets while still reporting a numerically "compatible" abi_version
-// under the plain ABI 1..19 scheme above (e.g. a release plugin's
+// under the plain ABI 1..20 scheme above (e.g. a release plugin's
 // abi_version=18 is <= a debug core's max=19, so the ordinary
 // forward-compatibility range check does not catch it).
 //
@@ -162,23 +171,23 @@ namespace prometheus { class Registry; }
 //
 // PROXYSQL_PLUGIN_ABI_DEBUG_BIT reserves a high bit that is either set
 // (this build has -DDEBUG) or clear (it doesn't) in `abi_version`, kept
-// in a numeric space (bit 30) the plain layout-version numbers (1..19,
+// in a numeric space (bit 30) the plain layout-version numbers (1..20,
 // and unlikely to reach 2^30 for a long time) never touch, so a
 // DEBUG-tagged and a non-DEBUG-tagged abi_version can never compare as
 // "compatible" via ordinary integer range comparison -- the loader
 // checks this bit for an EXACT match, as a step separate from (and in
-// addition to) the ABI 1..19 forward-compatibility range check below.
+// addition to) the ABI 1..20 forward-compatibility range check below.
 constexpr unsigned int PROXYSQL_PLUGIN_ABI_DEBUG_BIT = 0x40000000u;
 
-constexpr unsigned int PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION = 19u;
-constexpr unsigned int PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX = 19u;
+constexpr unsigned int PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION = 20u;
+constexpr unsigned int PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX = 20u;
 
 #ifdef DEBUG
 constexpr unsigned int PROXYSQL_PLUGIN_ABI_VERSION = PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION | PROXYSQL_PLUGIN_ABI_DEBUG_BIT;
 #else
 constexpr unsigned int PROXYSQL_PLUGIN_ABI_VERSION = PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION;
 #endif
-// Layout-only ceiling used for the ABI 1..19 range check. Callers must mask
+// Layout-only ceiling used for the ABI 1..20 range check. Callers must mask
 // off PROXYSQL_PLUGIN_ABI_DEBUG_BIT before comparing a raw abi_version
 // against this constant -- see lib/ProxySQL_PluginManager.cpp.
 constexpr unsigned int PROXYSQL_PLUGIN_ABI_VERSION_MAX = PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX;

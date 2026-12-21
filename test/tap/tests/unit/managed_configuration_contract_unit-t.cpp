@@ -28,9 +28,9 @@ struct ABI14Descriptor {
 }
 int main() {
  plan(14); test_init_minimal();
- ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION == 19u, "abi19_debug_prefix_compatible: layout is ABI19");
- ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) == 19u,
-    "ABI19 retains independent DEBUG tagging");
+ ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION == 20u, "abi20_debug_prefix_compatible: layout is ABI20");
+ ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) == 20u,
+    "ABI20 retains independent DEBUG tagging");
  ok(offsetof(ProxySQL_PluginDescriptor, managed_configuration_service) == sizeof(ABI14Descriptor),
     "ABI14 descriptor prefix remains byte-compatible");
  ok(offsetof(ProxySQL_PluginServices, lock_configuration) ==

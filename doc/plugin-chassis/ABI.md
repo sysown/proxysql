@@ -63,13 +63,15 @@ The chassis (`lib/ProxySQL_PluginManager.cpp:324–383`) enforces:
 - The function returns non-null. Else: load fails.
 - `descriptor->name` is non-null and non-empty. Else: load fails.
 - `descriptor->abi_version` has its `PROXYSQL_PLUGIN_ABI_DEBUG_BIT` masked.
-  An ABI-19 core accepts generic plugin layouts 1–10, 13, 16, 17, 18, and 19. Layouts 11
+  An ABI-20 core accepts generic plugin layouts 1–10, 13, 16, 17, 18, 19, and 20. Layouts 11
   and 12 are reserved and rejected. Layouts 14 and 15 are rejected because
   their by-value discovery payload is incompatible with ABI 16. Otherwise,
   loading fails with "unsupported plugin ABI version".
 - The plugin named `aws` must use layout 16 or newer. Older AWS binaries used
   incompatible discovery payloads or conflicting service offsets and must be
   rebuilt before loading.
+- The plugins named `duckdb` and `genai` must use layout 20 or newer: they use
+  session and worker-thread objects directly, whose layouts changed in ABI 20.
 - The descriptor's DEBUG tag must exactly match the running core. A release
   plugin cannot load into a DEBUG core, or vice versa.
 - `descriptor->register_schemas`, if read at all, is read only when the
@@ -79,8 +81,8 @@ The chassis (`lib/ProxySQL_PluginManager.cpp:324–383`) enforces:
 
 ```cpp
 constexpr unsigned int PROXYSQL_PLUGIN_ABI_DEBUG_BIT = 0x40000000u;
-constexpr unsigned int PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION = 19u;
-constexpr unsigned int PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX = 19u;
+constexpr unsigned int PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION = 20u;
+constexpr unsigned int PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX = 20u;
 
 #ifdef DEBUG
 constexpr unsigned int PROXYSQL_PLUGIN_ABI_VERSION =
@@ -93,8 +95,8 @@ constexpr unsigned int PROXYSQL_PLUGIN_ABI_VERSION_MAX =
     PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX;
 ```
 
-`PROXYSQL_PLUGIN_ABI_VERSION` is therefore `19` in a release build and
-`0x40000013` in a DEBUG build. Plugins must use that constant rather than a
+`PROXYSQL_PLUGIN_ABI_VERSION` is therefore `20` in a release build and
+`0x40000014` in a DEBUG build. Plugins must use that constant rather than a
 literal so the loader can validate both the layout and build mode.
 
 ABI evolution so far:
@@ -176,6 +178,13 @@ ABI evolution so far:
   retry of that accepted stream. Join callers and destroy handles before stop
   returns. See [the raw service contract](../PLUGIN_API.md#raw-tcp-backend-service-abi-19)
   and `include/ProxySQL_PluginRawBackend.h` for the full frozen V2 signatures.
+- **ABI 19 → ABI 20:** no descriptor or services change. The core object layout
+  changes: on Linux, v4.0 `Base_Session` gains `Epoll_Session_State` as its last
+  member (moving every `MySQL_Session`/`PgSQL_Session` member after the base
+  subobject), and `Base_Thread`/`ProxySQL_Poll` gain epoll-mode members (see
+  `doc/epoll-worker-loop/DESIGN.md`). Descriptor-and-services-only plugins stay
+  loadable at older layouts; `duckdb` and `genai`, which use those objects
+  directly, must be layout 20.
 
 Future ABI versions append fields. The chassis bumps the layout/version
 constants and gates each new field's read on the masked layout version being
@@ -395,7 +404,7 @@ static bool my_stop(const ProxySQL_PluginServices* services) {
 
 static const ProxySQL_PluginDescriptor descriptor = {
     "my_plugin",                          // name
-    PROXYSQL_PLUGIN_ABI_VERSION,          // 19 release, 0x40000013 DEBUG
+    PROXYSQL_PLUGIN_ABI_VERSION,          // 20 release, 0x40000014 DEBUG
     my_init,                              // init   (Phase D)
     my_start,                             // start  (Phase E)
     my_stop,                              // stop

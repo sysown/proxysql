@@ -274,14 +274,14 @@ void test_abi13_fixture_and_invalid_registration() {
 	ok(abi13_fixture != nullptr && abi13_tail_called != nullptr &&
 		mgr.load(PROXYSQL_FAKE_PLUGIN_ABI13_PATH, err) && mgr.init_all(err) && mgr.start_all(err) &&
 		abi13_tail_called(),
-		"a frozen ABI-13 DSO calls its ABI-13 tail through ABI-19 loader/init lifecycle");
+		"a frozen ABI-13 DSO calls its ABI-13 tail through ABI-20 loader/init lifecycle");
 	ok(mgr.stop_all(), "ABI-13 fixture stops cleanly");
 	dlclose(abi13_fixture);
 	setenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI16", "1", 1);
 	ProxySQL_PluginManager abi16_manager;
 	const bool abi16_loaded = abi16_manager.load(PROXYSQL_FAKE_PLUGIN_ABI13_PATH, err);
 	ok(abi16_loaded && abi16_manager.init_all(err) && abi16_manager.start_all(err),
-		"an ABI-16 fixture remains compatible with the ABI-19 core");
+		"an ABI-16 fixture remains compatible with the ABI-20 core");
 	ok(abi16_loaded && !abi16_manager.check_managed_configuration_provider(err) &&
 		err.find("exactly one ABI15 management provider") != std::string::npos,
 		"an ABI-16 descriptor with a null managed accessor is not read past its tail");
@@ -306,13 +306,13 @@ void test_abi13_fixture_and_invalid_registration() {
 	ok(abi18_manager.stop_all(), "ABI-18 fixture stops cleanly");
 	dlclose(abi18_fixture);
 	unsetenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI18");
-	setenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI20", "1", 1);
+	setenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI21", "1", 1);
 	ProxySQL_PluginManager newer_abi_manager;
 	ok(!newer_abi_manager.load(PROXYSQL_FAKE_PLUGIN_ABI13_PATH, err),
-		"ABI-20 descriptor is rejected by the ABI-19 core");
+		"ABI-21 descriptor is rejected by the ABI-20 core");
 	ok(err.find("ABI") != std::string::npos && newer_abi_manager.size() == 0,
-		"ABI-20 rejection does not retain a plugin handle");
-	unsetenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI20");
+		"ABI-21 rejection does not retain a plugin handle");
+	unsetenv("PROXYSQL_FAKE_PLUGIN_ABI13_FORCE_ABI21");
 	for (const char *version : {"10", "11", "12", "13"}) {
 		setenv("PROXYSQL_FAKE_PLUGIN_LEGACY_AWS_ABI", version, 1);
 		ProxySQL_PluginManager legacy_aws_manager;

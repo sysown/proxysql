@@ -52,12 +52,12 @@ int main() {
 	// ABI-18 validator, which follows the frozen ABI-17 embedded execution
 	// getter, and every ABI-16 service slot keeps its exact offset.
 	// ------------------------------------------------------------------
-	ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION == 19u,
-		"ABI19: current layout version is 19");
-	ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX == 19u,
-		"ABI19: maximum accepted layout version is 19");
-	ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) == 19u,
-		"ABI19: DEBUG tag remains independent of the layout number");
+	ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION == 20u,
+		"ABI20: current layout version is 20");
+	ok(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION_MAX == 20u,
+		"ABI20: maximum accepted layout version is 20");
+	ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) == 20u,
+		"ABI20: DEBUG tag remains independent of the layout number");
 #ifdef DEBUG
 	ok(PROXYSQL_PLUGIN_ABI_VERSION ==
 		(PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION | PROXYSQL_PLUGIN_ABI_DEBUG_BIT),
