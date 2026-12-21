@@ -31,6 +31,7 @@
 #include "PgSQL_Data_Stream.h"
 #include "MySQL_Thread.h"
 #include "PgSQL_Thread.h"
+#include "Worker_Engine.h"
 
 #include <chrono>
 #include <cstring>
@@ -256,6 +257,11 @@ int main(int, char** argv) {
 	plan(12);
 	test_init_minimal();
 	GloVars.global.idle_threads = true;
+#ifdef PROXYSQL40
+	// Idle threads exist only with the poll engine (the epoll engine is the v4.0 default).
+	glo_mysql_worker_event_engine = WORKER_EVENT_ENGINE_POLL;
+	glo_pgsql_worker_event_engine = WORKER_EVENT_ENGINE_POLL;
+#endif
 	auto root = std::filesystem::canonical(argv[0]);
 	for (int i = 0; i < 5; ++i) root = root.parent_path();
 	const auto certs = root / "test/tap/tests/test_cluster_sync_config/test_cluster_sync_nomonitor";

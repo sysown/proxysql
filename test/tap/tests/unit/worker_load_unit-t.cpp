@@ -20,6 +20,7 @@
 #include "PgSQL_Data_Stream.h"
 #include "MySQL_Logger.hpp"
 #include "PgSQL_Logger.hpp"
+#include "Worker_Engine.h"
 
 extern MySQL_Logger *GloMyLogger;
 extern PgSQL_Logger *GloPgSQL_Logger;
@@ -135,6 +136,11 @@ int main() {
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0 || test_init_hostgroups() != 0)
 		BAIL_OUT("worker-load test initialization failed");
 	GloVars.global.idle_threads = true;
+#ifdef PROXYSQL40
+	// Idle threads exist only with the poll engine (the epoll engine is the v4.0 default).
+	glo_mysql_worker_event_engine = WORKER_EVENT_ENGINE_POLL;
+	glo_pgsql_worker_event_engine = WORKER_EVENT_ENGINE_POLL;
+#endif
 	GloMyLogger = new MySQL_Logger();
 	GloPgSQL_Logger = new PgSQL_Logger();
 	{
