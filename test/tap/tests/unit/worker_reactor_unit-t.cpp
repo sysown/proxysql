@@ -30,6 +30,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <chrono>
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <cstdio>
 
 namespace {
@@ -437,15 +440,32 @@ void test_poll_refused_fds() {
 		if (idx == 1 && (es.ready[k].revents & POLLERR) && !(es.ready[k].revents & POLLNVAL)) file_seen = true;
 	}
 	ok(socket_seen && file_seen, "the moved socket and the refused file are both reported at their new indexes");
-	// a stale kernel registration of a file (EEXIST) is replaced, not refused
 	int sv2[2];
 	make_pair(sv2);
-	epoll_event ev {};
-	ev.events = EPOLLIN;
-	ev.data.u64 = 0;
-	epoll_ctl(es.reactor.epoll_fd(), EPOLL_CTL_ADD, sv2[0], &ev);
-	p.add(POLLIN, sv2[0], nullptr, 0);
-	ok(p.eslot[2] >= 0 && es.bad.size() == 1, "an fd already in the epoll set (EEXIST) is registered again");
+	// Bookkeeping bugs abort the process: an fd already in the epoll set (EEXIST) and an
+	// fd still held by a live slot, each attached at a second index.
+	for (int which = 0; which < 2; which++) {
+		const pid_t pid = fork();
+		if (pid == 0) {
+			if (which == 0) {
+				epoll_event ev {};
+				ev.events = EPOLLIN;
+				epoll_ctl(es.reactor.epoll_fd(), EPOLL_CTL_ADD, sv2[0], &ev);
+				p.add(POLLIN, sv2[0], nullptr, 0);
+			} else {
+				p.add(POLLIN, sv[0], nullptr, 0);
+			}
+			_exit(0);
+		}
+		int st = 0;
+		waitpid(pid, &st, 0);
+		if (which == 0) {
+			// the epoll instance is shared with the child: drop its registration
+			epoll_ctl(es.reactor.epoll_fd(), EPOLL_CTL_DEL, sv2[0], nullptr);
+		}
+		ok(WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT, "%s aborts the process",
+			which == 0 ? "EEXIST on ADD" : "attaching an fd still held by a slot");
+	}
 	p.epoll_detach_all();
 	ok(es.bad.empty() && es.reactor.live_count() == 0, "leaving epoll mode clears every record");
 	fclose(tf);
@@ -457,7 +477,7 @@ void test_poll_refused_fds() {
 } // namespace
 
 int main() {
-	plan(81);
+	plan(82);
 	test_init_minimal();
 
 	test_add_remove_and_level_triggering();

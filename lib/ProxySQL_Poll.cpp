@@ -336,6 +336,15 @@ int ProxySQL_Poll<T>::find_index(int fd) {
 
 #ifdef PROXYSQL_EPOLL_ENGINE
 
+/**
+ * @brief Stops the process on a registration bookkeeping bug (the caller logged it first).
+ * @details Such a bug is serious: a crash and a core are wanted, in every build, rather than
+ *          running on. abort() is called directly so the stop does not depend on NDEBUG.
+ */
+[[noreturn]] static void epoll_bookkeeping_abort() {
+	abort();
+}
+
 template<class T>
 void ProxySQL_Poll<T>::epoll_attach(unsigned int idx) {
 	eslot[idx] = -1;
@@ -348,21 +357,24 @@ void ProxySQL_Poll<T>::epoll_attach(unsigned int idx) {
 		e.fd_slot.resize((size_t)fd + 1024, 0);
 	}
 	if (e.fd_slot[fd] != 0) {
-		// A live slot still names this fd number, so its file was closed without
-		// removing the entry first and the kernel already dropped it. Release that
-		// slot without a DEL, which would hit the registration made below.
-		e.reactor.forget(e.fd_slot[fd] - 1);
-		e.fd_slot[fd] = 0;
+		// A live slot still names this fd number. Owners remove a stream before closing
+		// its fd, and an fd sits at one index of a thread's poll set only, so this is a
+		// bookkeeping bug (double attach, attach without detach, close without remove).
+		const uint32_t old = e.fd_slot[fd] - 1;
+		const Reactor_Slot *rs = e.reactor.slot_at(old);
+		proxy_error("epoll engine: bookkeeping bug: fd %d attached at poll index %u while reactor slot %u "
+			"(owner poll index %ld, fd %d) still holds it\n", fd, idx, old,
+			rs ? (long)(uintptr_t)rs->owner : -1L, rs ? rs->fd : -1);
+		epoll_bookkeeping_abort();
 	}
-	uint32_t slot = e.reactor.add(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
-	int err = (slot == Worker_Reactor::INVALID_SLOT) ? errno : 0;
+	const uint32_t slot = e.reactor.add(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
+	const int err = (slot == Worker_Reactor::INVALID_SLOT) ? errno : 0;
 	if (err == EEXIST) {
-		// The file is still registered under this fd by a slot that was released without
-		// a DEL (its fd number was taken over while the old file stayed open elsewhere).
-		// That registration carries a stale token: replace it.
-		epoll_ctl(e.reactor.epoll_fd(), EPOLL_CTL_DEL, fd, nullptr);
-		slot = e.reactor.add(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
-		err = (slot == Worker_Reactor::INVALID_SLOT) ? errno : 0;
+		// The interest list is keyed by (file, fd number): the same open file is still
+		// registered under this number, so a DEL was never sent. A bookkeeping bug.
+		proxy_error("epoll engine: bookkeeping bug: fd %d attached at poll index %u is already in the "
+			"epoll set (EEXIST); no reactor slot holds it\n", fd, idx);
+		epoll_bookkeeping_abort();
 	}
 	if (slot == Worker_Reactor::INVALID_SLOT) {
 		e.attach_failures++;
@@ -413,7 +425,11 @@ void ProxySQL_Poll<T>::epoll_detach(unsigned int idx) {
 		e.fd_slot[fd] = 0;
 		e.reactor.remove((uint32_t)slot);
 	} else {
-		e.reactor.forget((uint32_t)slot);
+		// The fd guard no longer names this slot: since attach refuses an fd that is
+		// still held, this cannot happen without a bookkeeping bug.
+		proxy_error("epoll engine: bookkeeping bug: poll index %u detaches reactor slot %d (fd %d) "
+			"that the fd guard does not hold\n", idx, (int)slot, fd);
+		epoll_bookkeeping_abort();
 	}
 }
 

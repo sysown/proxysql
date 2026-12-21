@@ -149,12 +149,15 @@ client connections, with hysteresis; the two are never mixed.** Backends are not
 - Each `ProxySQL_Poll` entry gains a reactor slot (`eslot`, -1 if the entry has fd ≤ 0).
 - Swap-removal in `ProxySQL_Poll` carries it and hands the slot over to the new index.
 - The TOUCHED pass copies `fds[idx].events` into the reactor (`set_want`, lazy narrowing).
-- A per-fd guard (`fd_slot`) releases, without a `DEL`, a slot whose fd was closed behind our
-  back and whose number now belongs to a newer registration.
+- A per-fd guard (`fd_slot`) records which live slot holds each fd number. Attaching an fd
+  number that a live slot still holds is a bookkeeping bug that aborts (see No fallbacks),
+  never a reason to release the old slot.
 
 ### POLLNVAL
-Epoll does not report it. A library-closed fd stops producing events; the fd guard above
-keeps a reused number safe, and verifier V3 catches the case in TAP runs.
+Epoll does not report it. An `ADD` refused with `EBADF` (an fd already closed when it is
+attached) is reported to its stream as `POLLNVAL` (No fallbacks). An fd closed behind our back
+whose number is then attached again is a bookkeeping bug that the fd guard detects (abort); verifier V3
+catches a slot whose fd differs from its entry in TAP runs.
 
 ## 4. `Worker_Reactor` (`include/Worker_Reactor.h`, `lib/Worker_Reactor.cpp`)
 
@@ -188,9 +191,16 @@ public:
 - As a result, entering or leaving the waiter state, throttle toggles and slow-frontend toggles cost 0 syscalls unless an unwanted event actually fires.
 
 ### No fallbacks
-- There is no `ENOENT → ADD` and no `EEXIST → MOD`. An `ADD` refused with `EEXIST` (the same
-  file still registered by a slot released without `DEL`) is the one exception: that stale
-  registration is deleted and the `ADD` repeated.
+- There is no `ENOENT → ADD` and no `EEXIST → MOD`, and no retry. The interest list is keyed
+  by (file, fd number). `EEXIST` on `ADD` means the same open file is still registered under
+  that number, so a `DEL` was never sent; the fd guard naming a live slot for the number being
+  attached means the same. In a correct program neither happens: owners remove the stream
+  before closing it, and an fd sits at only one index of a thread's poll set. (The scheduler
+  `fork()` window leaves a stale (old file, fd) entry, but a reused number refers to a
+  different file, so it cannot cause `EEXIST`.) Both, and a detach whose slot the fd guard
+  does not hold, are serious bookkeeping bugs: a `proxy_error` names the fd, the poll index and
+  the old slot (its owner index and fd), then the process calls `abort()` in every build, for
+  a crash and a core rather than a silent fallback. The stop does not depend on `NDEBUG`.
 - Owner-initiated closes remove the stream first (`unplug_backend`, `~DataStream`). The one socket change while registered (PgSQL connect failover) re-registers (§4.0).
 - If `ADD` fails (`ENOSPC` from `max_user_watches`, or `ENOMEM`), a counter is incremented and the thread returns to poll mode before its next wait. The warning names the fd and errno.
 - Any other `ADD` refusal concerns one fd and does not change the mode. poll() would report such an fd instead of failing the wait, so the entry is recorded in `Worker_Epoll_Set::bad` (its `eslot` is `-2 - index`) and reported to its stream at every wait: `POLLNVAL|POLLERR|POLLHUP` for a closed fd (`EBADF`), `POLLERR|POLLHUP` otherwise (`EPERM`, a file epoll does not support). The stream's error path then closes it. The wait returns at once only until the entry has been reported once. The record follows the entry through swap-removal and is dropped when the entry is removed or gets another fd.
@@ -207,7 +217,7 @@ public:
 | Method | Hook |
 |---|---|
 | `add(ev, fd, myds, t)` | `reactor->add` if `fd > 0`. |
-| `remove_index_fast(i)` | Before the registry swap: `reactor->remove(slot)` (DEL), or `forget` if the fd guard shows the number was reused. |
+| `remove_index_fast(i)` | Before the registry swap: `reactor->remove(slot)` (DEL). A slot the fd guard does not hold is a bookkeeping bug and aborts (No fallbacks). |
 | `update_fd_at_index(idx, fd)` | The only caller is the PgSQL connect fd change (`PgSQL_Session.cpp:1821`): remove the old slot, add the new fd. |
 | mode switch | `epoll_attach_all` / `epoll_detach_all` (§4.0). |
 
@@ -526,7 +536,7 @@ A CI script normalizes the poll and epoll copies of the per-session body and of 
 |---|---|
 | A missed wake-up leaves a session hung | The §6 inventory; the ACTIVE sweep as backstop (same as today); V2; the sweep-rescue counter; the poll engine as runtime rollback. |
 | Interest is changed outside a touched session | `touch()` at every site; V1. |
-| An fd is closed or reused behind epoll's back | Slot+gen tokens; the fd guard; re-registration on connect failover; V3. |
+| An fd is closed or reused behind epoll's back | Slot+gen tokens; the fd guard detects it as a bookkeeping bug (error, then abort); re-registration on connect failover; V3. |
 | Spinning on past deadlines | Watermark, the async-state rule and the live re-check; V6. |
 | `epoll_ctl` cost | Backends never in epoll; lazy narrowing; measured. |
 | ADD/DEL per backend attachment | Local-cache handover as a follow-up (§4.0); measured. |
