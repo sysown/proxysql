@@ -715,7 +715,7 @@ UNIT_TESTS += startup_permissions_layout_unit-t admin_response_drain_unit-t idle
 UNIT_TESTS += worker_scheduler_cost_unit-t
 # Epoll engine building blocks (v4.0): the sources are PROXYSQL40-guarded and
 # the tests emit a TAP skip on lower tiers.
-UNIT_TESTS += worker_reactor_unit-t session_timer_heap_unit-t intrusive_list_unit-t
+UNIT_TESTS += worker_reactor_unit-t session_timer_heap_unit-t intrusive_list_unit-t epoll_thread_state_unit-t
 UNIT_TESTS += passthrough_auth_lockout_unit-t
 # Shared PostgreSQL helpers of the TAP tests (tap/pgsql_utils.cpp): no 3.1-only dependency.
 UNIT_TESTS += pgsql_utils_unit-t
