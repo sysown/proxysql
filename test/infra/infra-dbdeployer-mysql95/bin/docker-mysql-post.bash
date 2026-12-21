@@ -2,6 +2,7 @@
 set -e
 set -o pipefail
 [ -f .env ] && . .env
+. ../common/shared-node-tls.bash
 
 CONTAINER="${COMPOSE_PROJECT}-dbdeployer1-1"
 
@@ -31,6 +32,9 @@ for PORT in 3306 3307 3308; do
     echo " OK"
 done
 
+# One CA for all the nodes, so that the bundle collected below verifies each of them
+share_node_tls "${CONTAINER}" "${ROOT_PASSWORD}"
+
 # Verify replication is working on nodes 2 and 3
 for PORT in 3307 3308; do
     echo -n "Checking replication on port ${PORT}..."
@@ -44,19 +48,9 @@ for PORT in 3307 3308; do
     fi
 done
 
-# Collect SSL CA certs from ALL nodes (master, node1, node2)
-# dbdeployer generates separate SSL certs per node, so each has a different CA
-for NODE_DIR in master node1 node2; do
-    DATADIR=$(docker exec "${CONTAINER}" bash -c "ls -d /root/sandboxes/rsandbox_*/${NODE_DIR}/data" 2>/dev/null)
-    if [ -n "${DATADIR}" ]; then
-        if docker exec "${CONTAINER}" test -f "${DATADIR}/ca.pem"; then
-            echo "Collecting CA cert from ${NODE_DIR}..."
-            docker exec "${CONTAINER}" cat "${DATADIR}/ca.pem" | sudo tee -a "${DB_BUNDLE}" | sudo tee -a "${CA_BUNDLE}" > /dev/null
-        else
-            echo ">>> CA cert not found at ${DATADIR}/ca.pem. Skipping ${NODE_DIR}."
-        fi
-    fi
-done
+# Collect the CA cert shared by all the nodes
+echo "Collecting CA cert..."
+docker exec "${CONTAINER}" bash -c "cat /root/sandboxes/rsandbox_*/master/data/ca.pem" | sudo tee -a "${DB_BUNDLE}" | sudo tee -a "${CA_BUNDLE}" > /dev/null
 [ -f "${DB_BUNDLE}" ] && sudo chmod 666 "${DB_BUNDLE}" "${CA_BUNDLE}" || true
 
 echo "docker-mysql-post.bash complete."
