@@ -382,6 +382,30 @@ branch is published; validate the mode, handoff artifact names, representative
 consumer restoration, resolver failure behavior, and unchanged unit-ASAN
 trigger before treating this contract as externally verified.
 
+### Opt-in epoll worker engine TAP run
+
+The v4.0 epoll worker engine picks poll() or epoll() per worker thread by client
+count (`*-worker_epoll_client_threshold`, default 1000). Most TAP tests open few
+clients, so the normal v4.0 run exercises mostly poll mode.
+
+- Add the exact `ci:epoll` label to an internal PR, then push an empty commit.
+  On a `ci/pr-<N>` dispatch the label of PR N counts, as for the tier labels.
+- It adds a second run of every v4.0 TAP group next to the normal one, with
+  `CI_WORKER_ENGINE=epoll`: the harness starts ProxySQL with
+  `mysql-` and `pgsql-worker_epoll_client_threshold=0` and fails the group unless
+  every worker thread ended in epoll mode (`test/infra/README.md`, section 10.1).
+- It reuses the v4.0 build of the selected mode (normal or `ci:asan`): no extra
+  build. The extra checks have `epoll` in their name, e.g.
+  `CI-mysql84-g2 / tests (v4.0, mysql84, epoll, coverage)`, their own check key and
+  their own infrastructure ID (`ci-<group>-v40-epoll-<run>`).
+- Only the v4.0 tier has the engine. v3.0 and v3.1 legs are unchanged, and a PR
+  against `v3.0` ignores the label.
+- Groups that start no ProxySQL daemon (`unit-tests-g1`, `mysqlx-g1`,
+  `mysqlx-tsan-g1`) and suites that run no TAP group (basictests, selftests,
+  repltests, shuntest, MySQLX e2e, unit ASAN/TSAN) are not repeated. `ai-g1`, `ai-g2` and
+  `no-infra-g1` are repeated: they start ProxySQL.
+- Pushes and manual dispatches never add it.
+
 The flag injection is simple `sed` into `docker-compose.yml` before the
 build runs:
 
@@ -682,6 +706,8 @@ builds v4.0 (`PROXYSQL40=1`); `ci:v3.0` adds the v3.0 tier (it is ignored
 against `v3.1`), and `ci:v3.1` adds the v3.1 tier (`PROXYSQL31=1`). Pushes to
 other branches and manual dispatches build only v4.0.
 `ci:asan` selects ASAN for each selected tier instead of a second normal build.
+`ci:epoll` adds an epoll-forced run of the v4.0 TAP groups to the same build
+(see [Opt-in epoll worker engine TAP run](#opt-in-epoll-worker-engine-tap-run)).
 The independent unit ASAN/TSAN and cluster-simulator pipelines retain their scope.
 
 When switching product tiers in a local build tree, run `make clean` first:
