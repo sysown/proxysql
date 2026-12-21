@@ -210,7 +210,7 @@ static void test_waiter_close_release_cleanup() {
 }
 
 #ifdef __linux__
-struct DispatchEvent { MySQL_Session *session; Pool_Acquire_Mode mode; };
+struct DispatchEvent { const void *session; Pool_Acquire_Mode mode; };
 static std::vector<DispatchEvent> events;
 static MySQL_Session *report_pool_miss = nullptr;
 extern "C" Session_Run_Result __wrap__ZN13MySQL_Session8run_stepE23PgSQL_Pool_Acquire_Modeb(
@@ -220,6 +220,13 @@ extern "C" Session_Run_Result __wrap__ZN13MySQL_Session8run_stepE23PgSQL_Pool_Ac
     if (mode == Pool_Acquire_Mode::EstablishedOnly)
         return Session_Run_Result::EstablishedUnavailable;
     if (s == report_pool_miss) s->thread->note_pool_attempt(true);
+    s->to_process = 0;
+    return Session_Run_Result::WaitIO;
+}
+
+extern "C" Session_Run_Result __wrap__ZN13PgSQL_Session8run_stepE23PgSQL_Pool_Acquire_Modeb(
+    PgSQL_Session *s, Pool_Acquire_Mode mode, bool io_only) {
+    if (!io_only) events.push_back({s, mode});
     s->to_process = 0;
     return Session_Run_Result::WaitIO;
 }
@@ -284,22 +291,26 @@ static void test_dispatch_order() {
 }
 
 template<class Worker, class Session>
-static void test_paused_kill(const char *protocol) {
+static void test_killed_dispatch(const char *protocol) {
     Worker worker;
     if (!worker.init()) BAIL_OUT("worker init failed");
     worker.maintenance_loop = false;
     worker.curtime = 1000000;
-    auto *s = new Session();
-    s->connections_handler = true;
-    s->thread = &worker;
-    s->status = WAITING_CLIENT_DATA;
-    s->to_process = 1;
-    s->killed = true;
-    s->pause_until = worker.curtime + 1000000;
-    worker.mysql_sessions->add(s);
-    worker.process_all_sessions();
-    ok(worker.mysql_sessions->len == 0,
-       "%s: a killed ordinary session is removed even while its query is paused", protocol);
+    for (bool paused : {false, true}) {
+        auto *s = new Session();
+        s->connections_handler = true;
+        s->thread = &worker;
+        s->status = WAITING_CLIENT_DATA;
+        s->to_process = 1;
+        s->killed = true;
+        s->pause_until = paused ? worker.curtime + 1000000 : 0;
+        worker.mysql_sessions->add(s);
+        events.clear();
+        worker.process_all_sessions();
+        ok(worker.mysql_sessions->len == 0 && events.empty(),
+           "%s: killed %s backendless session closes without executing its handler",
+           protocol, paused ? "paused" : "ready");
+    }
 }
 
 static void test_cache_publication_scope() {
@@ -368,7 +379,7 @@ static void test_cache_publication_scope() {
 int main() {
 #ifdef PROXYSQL31
 #ifdef __linux__
-    plan(18);
+    plan(20);
 #else
     plan(10);
 #endif
@@ -383,8 +394,8 @@ int main() {
     test_waiter_close_release_cleanup();
 #ifdef __linux__
     test_dispatch_order();
-    test_paused_kill<MySQL_Thread, MySQL_Session>("MySQL");
-    test_paused_kill<PgSQL_Thread, PgSQL_Session>("PgSQL");
+    test_killed_dispatch<MySQL_Thread, MySQL_Session>("MySQL");
+    test_killed_dispatch<PgSQL_Thread, PgSQL_Session>("PgSQL");
     test_cache_publication_scope();
 #endif
     delete GloMyLogger;

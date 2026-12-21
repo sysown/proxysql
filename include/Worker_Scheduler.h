@@ -43,7 +43,9 @@ public:
             // A checkout earlier in this pass can create a waiter. Once
             // contention appears, defer new work for the rest of the pass.
             interleaved_dispatch = worker.waiter_lists.empty() && !worker.pool_has_waiters();
-            if (interleaved_dispatch) return false;
+            // Killed backendless sessions must reach the late-phase cleanup
+            // without executing any more client commands.
+            if (interleaved_dispatch && !sess->killed) return false;
         }
 #endif
         return !(sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn);
