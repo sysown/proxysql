@@ -10,6 +10,10 @@
 #include "MySQL_Data_Stream.h"
 #include "DataStreamOutputPending.h"
 #include "Session_Scheduler.h"
+#include "Worker_Engine.h"
+#ifdef PROXYSQL_EPOLL_ENGINE
+#include "Worker_Poll_Tiers.h"
+#endif // PROXYSQL_EPOLL_ENGINE
 
 
 // Explicitly instantiate the required template class and member functions
@@ -727,7 +731,13 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 	T* thr = static_cast<T*>(this);
 	bool check_if_move_to_idle_thread = false;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	bool idle_threads_on = false;
+	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+		idle_threads_on = pgsql_idle_threads_enabled();
+	} else {
+		idle_threads_on = mysql_idle_threads_enabled();
+	}
+	if (idle_threads_on) {
 
 		int session_idle_ms = 0;
 
@@ -806,3 +816,89 @@ void Base_Thread::run_SetAllSession_ToProcess0() {
 	}
 #endif // IDLE_THREADS
 }
+
+
+#ifdef PROXYSQL_EPOLL_ENGINE
+/*
+ * Epoll engine (doc/epoll-worker-loop/DESIGN.md). v4.0 on Linux only.
+ */
+
+template<typename T>
+bool Base_Thread::epoll_engine_start() {
+	T* thr = static_cast<T*>(this);
+	Worker_Poll_Tiers *t = new Worker_Poll_Tiers();
+	if (!t->init()) {
+		proxy_error("epoll engine: epoll_create1() failed (%s); this worker runs the poll engine\n", strerror(errno));
+		delete t;
+		return false;
+	}
+	epoll_tiers = t;
+	thr->mypolls.tiers_enable(t);
+	return true;
+}
+
+template<typename T>
+void Base_Thread::epoll_engine_stop() {
+	T* thr = static_cast<T*>(this);
+	if (epoll_tiers == nullptr) return;
+	// No per-fd syscalls: closing the epoll fd drops every registration.
+	thr->mypolls.tiers = nullptr;
+	delete epoll_tiers;
+	epoll_tiers = nullptr;
+}
+
+template<typename T>
+void Base_Thread::epoll_publish_all() {
+	T* thr = static_cast<T*>(this);
+	for (unsigned int i = 0; i < thr->mypolls.len; i++) {
+		thr->mypolls.tiers_publish(i);
+	}
+}
+
+template<typename T>
+void Base_Thread::epoll_promote_idle() {
+	T* thr = static_cast<T*>(this);
+	auto &mp = thr->mypolls;
+	Worker_Poll_Tiers &t = *epoll_tiers;
+	unsigned long long promote_us = 0;
+	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+		promote_us = (unsigned long long)pgsql_thread___worker_epoll_promote_ms * 1000;
+	} else {
+		promote_us = (unsigned long long)mysql_thread___worker_epoll_promote_ms * 1000;
+	}
+	const unsigned long long threshold = curtime > promote_us ? curtime - promote_us : 0;
+	// Backwards: a promotion swap-removes entry k with the last one, already visited.
+	for (size_t k = t.pset.size(); k-- > 1; ) {
+		const unsigned int idx = t.pset_owner[k];
+		auto *myds = mp.myds[idx];
+		bool eligible = false;
+		if (myds == nullptr) {
+			eligible = true; // the wake pipe
+		} else if (myds->myds_type == MYDS_LISTENER) {
+			eligible = true;
+		} else {
+			const unsigned long long last = std::max(mp.last_recv[idx], mp.last_sent[idx]);
+			if (last < threshold) {
+				if (myds->myds_type == MYDS_FRONTEND) {
+					eligible = true;
+				} else if (myds->myds_type == MYDS_BACKEND) {
+					// Never a connecting stream: its socket can change (DESIGN.md §4).
+					eligible = myds->myconn && myds->myconn->async_state_machine == ASYNC_IDLE;
+				}
+			}
+		}
+		if (eligible) {
+			mp.tiers_promote(idx);
+		}
+	}
+}
+
+template bool Base_Thread::epoll_engine_start<MySQL_Thread>();
+template bool Base_Thread::epoll_engine_start<PgSQL_Thread>();
+template void Base_Thread::epoll_engine_stop<MySQL_Thread>();
+template void Base_Thread::epoll_engine_stop<PgSQL_Thread>();
+template void Base_Thread::epoll_publish_all<MySQL_Thread>();
+template void Base_Thread::epoll_publish_all<PgSQL_Thread>();
+template void Base_Thread::epoll_promote_idle<MySQL_Thread>();
+template void Base_Thread::epoll_promote_idle<PgSQL_Thread>();
+#endif // PROXYSQL_EPOLL_ENGINE

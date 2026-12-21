@@ -1237,6 +1237,9 @@ __thread int pgsql_thread___set_query_lock_on_hostgroup;
 __thread bool pgsql_thread___verbose_query_error;
 __thread char* pgsql_thread___keep_multiplexing_variables;
 __thread int pgsql_thread___session_idle_ms;
+#ifdef PROXYSQL40
+__thread int pgsql_thread___worker_epoll_promote_ms;
+#endif // PROXYSQL40
 __thread int pgsql_thread___long_query_time;
 __thread int pgsql_thread___set_parser_algorithm;
 __thread bool pgsql_thread___parse_failure_logs_digest;
@@ -1441,6 +1444,9 @@ __thread int mysql_thread___query_digests_max_digest_length;
 __thread int mysql_thread___query_digests_max_query_length;
 __thread bool mysql_thread___parse_failure_logs_digest;
 __thread int mysql_thread___session_idle_ms;
+#ifdef PROXYSQL40
+__thread int mysql_thread___worker_epoll_promote_ms;
+#endif // PROXYSQL40
 __thread int mysql_thread___hostgroup_manager_verbose;
 __thread bool mysql_thread___default_reconnect;
 __thread bool mysql_thread___sessions_sort;
@@ -1620,6 +1626,9 @@ extern __thread int pgsql_thread___set_query_lock_on_hostgroup;
 extern __thread bool pgsql_thread___verbose_query_error;
 extern __thread char* pgsql_thread___keep_multiplexing_variables;
 extern __thread int pgsql_thread___session_idle_ms;
+#ifdef PROXYSQL40
+extern __thread int pgsql_thread___worker_epoll_promote_ms;
+#endif // PROXYSQL40
 extern __thread int pgsql_thread___long_query_time;
 extern __thread int pgsql_thread___set_parser_algorithm;
 extern __thread bool pgsql_thread___parse_failure_logs_digest;
@@ -1824,6 +1833,9 @@ extern __thread int mysql_thread___query_digests_max_digest_length;
 extern __thread int mysql_thread___query_digests_max_query_length;
 extern __thread bool mysql_thread___parse_failure_logs_digest;
 extern __thread int mysql_thread___session_idle_ms;
+#ifdef PROXYSQL40
+extern __thread int mysql_thread___worker_epoll_promote_ms;
+#endif // PROXYSQL40
 extern __thread int mysql_thread___hostgroup_manager_verbose;
 extern __thread bool mysql_thread___default_reconnect;
 extern __thread bool mysql_thread___sessions_sort;

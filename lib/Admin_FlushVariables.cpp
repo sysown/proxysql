@@ -411,6 +411,9 @@ void ProxySQL_Admin::flush_GENERIC_variables__checksum__database_to_runtime(cons
 	q="SELECT variable_name, variable_value FROM runtime_global_variables WHERE variable_name LIKE '" + modname + "-\%' ";
 	if (modname == "mysql") {
 		q += " AND variable_name NOT IN ('mysql-threads')";
+#ifdef PROXYSQL40
+		q += " AND variable_name NOT IN ('mysql-worker_event_engine')";
+#endif // PROXYSQL40
 		if (GloVars.cluster_sync_interfaces == false) {
 			q += " AND variable_name NOT IN " + string(CLUSTER_SYNC_INTERFACES_MYSQL);
 		}
@@ -419,6 +422,9 @@ void ProxySQL_Admin::flush_GENERIC_variables__checksum__database_to_runtime(cons
 			q += " AND variable_name NOT IN " + string(CLUSTER_SYNC_INTERFACES_ADMIN);
 		}
 	} else if (modname == "pgsql") {
+#ifdef PROXYSQL40
+		q += " AND variable_name NOT IN ('pgsql-worker_event_engine')";
+#endif // PROXYSQL40
 		if (GloVars.cluster_sync_interfaces == false) {
 			q += " AND variable_name NOT IN " + string(CLUSTER_SYNC_INTERFACES_PGSQL);
 		}

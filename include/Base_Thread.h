@@ -4,6 +4,7 @@
 #include "proxysql.h"
 #include "Hostgroup_Strings.h"
 #include "HostgroupPoolStats.h"
+#include "ProxySQL_Poll.h"
 
 typedef struct _thr_id_username_t {
 	uint32_t id;
@@ -41,6 +42,24 @@ class iface_info;
 
 class Base_Thread {
 public:
+#ifdef PROXYSQL_EPOLL_ENGINE
+	/**
+	 * @brief Readiness tiers of the epoll engine (DESIGN.md §4.0); nullptr when this
+	 *        thread runs the poll engine or never runs a worker loop.
+	 */
+	Worker_Poll_Tiers *epoll_tiers = nullptr;
+	/**
+	 * @brief Switches this worker's registry to the two-tier model.
+	 * @return false if epoll is unavailable; the thread then runs the poll engine.
+	 */
+	template<typename T> bool epoll_engine_start();
+	/** @brief Detaches the tiers without syscalls; call before sessions are destroyed. */
+	template<typename T> void epoll_engine_stop();
+	/** @brief Publishes every entry's `events` to its tier (phase-3 baseline: O(fds)). */
+	template<typename T> void epoll_publish_all();
+	/** @brief Moves tier-P entries idle for `*-worker_epoll_promote_ms` to tier E. */
+	template<typename T> void epoll_promote_idle();
+#endif // PROXYSQL_EPOLL_ENGINE
 #ifdef DEBUG 
 	// This block is only used for Watchdog unit tests:
 	// Specifically for PROXYSQLTEST cases 55 0 and 55 1.

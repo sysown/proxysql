@@ -56,6 +56,11 @@ extern PgSQL_Logger* GloPgSQL_Logger;
 
 
 #include "Worker_Scheduler.h"
+#include "Worker_Engine.h"
+
+#ifdef PROXYSQL40
+int glo_pgsql_worker_event_engine = WORKER_EVENT_ENGINE_DEFAULT;
+#endif // PROXYSQL40
 
 typedef struct pgsql_thr_st_vars {
 	enum PgSQL_Thread_status_variable v_idx;
@@ -486,6 +491,10 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"ffto_max_buffer_size",
 #ifdef PROXYSQLFFTO
 #endif
+#ifdef PROXYSQL40
+	(char *)"worker_event_engine",
+	(char *)"worker_epoll_promote_ms",
+#endif // PROXYSQL40
 	NULL
 };
 
@@ -1249,6 +1258,9 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.sessions_sort = true;
 #ifdef IDLE_THREADS
 	variables.session_idle_ms = 1;
+#ifdef PROXYSQL40
+	variables.worker_epoll_promote_ms = 1000;
+#endif // PROXYSQL40
 	variables.session_idle_show_processlist = true;
 #endif // IDLE_THREADS
 	variables.show_processlist_extended = 0;
@@ -1689,6 +1701,11 @@ char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public fu
 		// NOTE: Disabled until 'pt-heartbeat' supports PostgreSQL is fixed: https://perconadev.atlassian.net/browse/PT-2030
 		// if (!strcasecmp(name, "monitor_replication_lag_use_percona_heartbeat")) return strdup(variables.monitor_replication_lag_use_percona_heartbeat);
 	}
+	#ifdef PROXYSQL40
+	if (!strcasecmp(name,"worker_event_engine")) {
+		return strdup(worker_event_engine_name(glo_pgsql_worker_event_engine));
+	}
+#endif // PROXYSQL40
 	if (!strcasecmp(name, "threads")) {
 		snprintf(intbuf, sizeof(intbuf), "%d", (configured_num_threads ? configured_num_threads : (num_threads ? num_threads : DEFAULT_NUM_THREADS)));
 		return strdup(intbuf);
@@ -1727,6 +1744,9 @@ bool PgSQL_Threads_Handler::validate_variable(const char* name, const char* valu
  if (key == "data_packets_history_size") return number(0,INT_MAX-1);
  if (key == "stacksize") return number(256*1024,4*1024*1024);
  if (key == "threads") return number(1,255);
+#ifdef PROXYSQL40
+ if (key == "worker_event_engine") { int engine = 0; return worker_event_engine_parse(value, &engine); }
+#endif // PROXYSQL40
  if (key == "interfaces") return value[0] && (!variables.interfaces[0] || !strcmp(value,variables.interfaces));
  if (key == "server_encoding") return value[0] && PgSQL_Connection::char_to_encoding(value) != -1;
  if (key == "monitor_replication_lag_use_percona_heartbeat") {
@@ -2289,6 +2309,24 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 			return false;
 		}
 	}
+	#ifdef PROXYSQL40
+	// Latched: like "threads", the engine can only change before the worker threads exist.
+	// A rejected change is reset by Admin with a warning and applies after a restart.
+	if (!strcasecmp(name,"worker_event_engine")) {
+		int engine = WORKER_EVENT_ENGINE_POLL;
+		if (!worker_event_engine_parse(value, &engine)) {
+			return false;
+		}
+		if (engine == glo_pgsql_worker_event_engine) {
+			return true;
+		}
+		if (pgsql_threads == NULL) {
+			glo_pgsql_worker_event_engine = engine;
+			return true;
+		}
+		return false;
+	}
+#endif // PROXYSQL40
 	if (!strcasecmp(name, "threads")) {
 		unsigned int intv = atoi(value);
 		if ((num_threads == 0 || num_threads == intv || pgsql_threads == NULL) && intv > 0 && intv < 256) {
@@ -2546,6 +2584,9 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 
 #ifdef IDLE_THREADS
 		VariablesPointers_int["session_idle_ms"] = make_tuple(&variables.session_idle_ms, 1, 3600 * 1000, false);
+#ifdef PROXYSQL40
+		VariablesPointers_int["worker_epoll_promote_ms"] = make_tuple(&variables.worker_epoll_promote_ms, 1, 3600 * 1000, false);
+#endif // PROXYSQL40
 #endif // IDLE_THREADS
 		VariablesPointers_int["show_processlist_extended"] = make_tuple(&variables.show_processlist_extended, 0, 2, false);
 
@@ -2641,7 +2682,7 @@ void PgSQL_Threads_Handler::init(unsigned int num, size_t stack) {
 	assert(rc == 0);
 	pgsql_threads = (proxysql_pgsql_thread_t*)calloc(num_threads, sizeof(proxysql_pgsql_thread_t));
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (pgsql_idle_threads_enabled())
 		pgsql_threads_idles = (proxysql_pgsql_thread_t*)calloc(num_threads, sizeof(proxysql_pgsql_thread_t));
 #endif // IDLE_THREADS
 }
@@ -2664,7 +2705,7 @@ proxysql_pgsql_thread_t* PgSQL_Threads_Handler::create_thread(unsigned int tn, v
 #ifdef IDLE_THREADS
 	}
 	else {
-		if (GloVars.global.idle_threads) {
+		if (pgsql_idle_threads_enabled()) {
 			if (pthread_create(&pgsql_threads_idles[tn].thread_id, &attr, start_routine, &pgsql_threads_idles[tn]) != 0) {
 				// LCOV_EXCL_START
 				proxy_error("Thread creation\n");
@@ -2696,7 +2737,7 @@ void PgSQL_Threads_Handler::shutdown_threads() {
 			}
 		}
 #ifdef IDLE_THREADS
-		if (GloVars.global.idle_threads) {
+		if (pgsql_idle_threads_enabled()) {
 			for (i = 0; i < num_threads; i++) {
 				if (pgsql_threads_idles[i].worker) {
 					// the guard above tests the idle thread, so the lock must be
@@ -2715,7 +2756,7 @@ void PgSQL_Threads_Handler::shutdown_threads() {
 			if (pgsql_threads[i].worker)
 				pthread_join(pgsql_threads[i].thread_id, NULL);
 #ifdef IDLE_THREADS
-			if (GloVars.global.idle_threads) {
+			if (pgsql_idle_threads_enabled()) {
 				if (pgsql_threads_idles[i].worker)
 					pthread_join(pgsql_threads_idles[i].thread_id, NULL);
 			}
@@ -2997,7 +3038,7 @@ PgSQL_Threads_Handler::~PgSQL_Threads_Handler() {
 	free(pgsql_threads);
 	pgsql_threads = NULL;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (pgsql_idle_threads_enabled()) {
 		free(pgsql_threads_idles);
 		pgsql_threads_idles = NULL;
 	}
@@ -3007,6 +3048,10 @@ PgSQL_Threads_Handler::~PgSQL_Threads_Handler() {
 }
 
 PgSQL_Thread::~PgSQL_Thread() {
+#ifdef PROXYSQL_EPOLL_ENGINE
+	// Detach the readiness tiers before any session or listener is destroyed.
+	epoll_engine_stop<PgSQL_Thread>();
+#endif // PROXYSQL_EPOLL_ENGINE
 
 	if (mysql_sessions) {
 		while (mysql_sessions->len) {
@@ -3042,7 +3087,7 @@ PgSQL_Thread::~PgSQL_Thread() {
 	}
 
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (pgsql_idle_threads_enabled()) {
 		if (idle_mysql_sessions) {
 			while (idle_mysql_sessions->len) {
 				PgSQL_Session* sess = (PgSQL_Session*)idle_mysql_sessions->remove_index_fast(0);
@@ -3170,7 +3215,7 @@ bool PgSQL_Thread::init() {
 	assert(mysql_sessions);
 
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (pgsql_idle_threads_enabled()) {
 		idle_mysql_sessions = new PtrArray();
 		resume_mysql_sessions = new PtrArray();
 
@@ -3464,6 +3509,11 @@ void PgSQL_Thread::run() {
 	}
 #endif // IDLE_THREADS
 
+#ifdef PROXYSQL_EPOLL_ENGINE
+	if (epoll_thread == false && glo_pgsql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL && epoll_tiers == nullptr) {
+		epoll_engine_start<PgSQL_Thread>();
+	}
+#endif // PROXYSQL_EPOLL_ENGINE
 	curtime = monotonic_time();
 	atomic_curtime = curtime;
 
@@ -3498,7 +3548,7 @@ void PgSQL_Thread::run() {
 		ProcessAllMyDS_BeforePoll<PgSQL_Thread>();
 
 #ifdef IDLE_THREADS
-		if (GloVars.global.idle_threads) {
+		if (pgsql_idle_threads_enabled()) {
 			if (idle_maintenance_thread == false) {
 				int r = rand_fast() % (GloPTH->num_threads);
 				PgSQL_Thread* thr = GloPTH->pgsql_threads_idles[r].worker;
@@ -3547,7 +3597,7 @@ void PgSQL_Thread::run() {
 		int ttw = (mypolls.poll_timeout ? (mypolls.poll_timeout / 1000 < (unsigned int)pgsql_thread___poll_timeout ? mypolls.poll_timeout / 1000 : pgsql_thread___poll_timeout) : pgsql_thread___poll_timeout);
 #endif // PROXYSQL31
 #ifdef IDLE_THREADS
-		if (GloVars.global.idle_threads && idle_maintenance_thread) {
+		if (pgsql_idle_threads_enabled() && idle_maintenance_thread) {
 			memset(events, 0, sizeof(struct epoll_event) * MY_EPOLL_THREAD_MAXEVENTS); // let's make valgrind happy. It also seems that needs to be zeroed anyway
 			// we call epoll()
 			rc = epoll_wait(efd, events, MY_EPOLL_THREAD_MAXEVENTS, pgsql_thread___poll_timeout);
@@ -3597,6 +3647,12 @@ void PgSQL_Thread::run() {
 				});
 			}
 #endif // PROXYSQL31
+#ifdef PROXYSQL_EPOLL_ENGINE
+			if (epoll_tiers) {
+				epoll_publish_all<PgSQL_Thread>();
+				rc = mypolls.tiers_wait(ttw);
+			} else
+#endif // PROXYSQL_EPOLL_ENGINE
 			rc = poll(mypolls.fds, mypolls.len, ttw);
 			proxy_debug(PROXY_DEBUG_NET, 5, "%s\n", "Returning poll");
 #ifdef IDLE_THREADS
@@ -3671,6 +3727,11 @@ void PgSQL_Thread::run() {
 			run___cleanup_mirror_queue();
 			GloPgQPro->update_query_processor_stats();
 		}
+#ifdef PROXYSQL_EPOLL_ENGINE
+		if (maintenance_loop == true && epoll_tiers) {
+			epoll_promote_idle<PgSQL_Thread>();
+		}
+#endif // PROXYSQL_EPOLL_ENGINE
 
 		if (rc == -1 && errno == EINTR)
 			// poll() timeout, try again
@@ -3691,7 +3752,7 @@ void PgSQL_Thread::run() {
 
 #ifdef IDLE_THREADS
 		// here we handle epoll_wait()
-		if (GloVars.global.idle_threads && idle_maintenance_thread) {
+		if (pgsql_idle_threads_enabled() && idle_maintenance_thread) {
 			if (rc) {
 				int i;
 				for (i = 0; i < rc; i++) {
@@ -3746,7 +3807,7 @@ void PgSQL_Thread::run() {
 
 #ifdef IDLE_THREADS
 		__run_skip_2 :
-		if (GloVars.global.idle_threads && idle_maintenance_thread) {
+		if (pgsql_idle_threads_enabled() && idle_maintenance_thread) {
 			// this is an idle thread
 			unsigned int w = rand_fast() % (GloPTH->num_threads);
 			PgSQL_Thread* thr = GloPTH->pgsql_threads[w].worker;
@@ -4612,6 +4673,9 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___verbose_query_error = (bool)GloPTH->get_variable_int((char*)"verbose_query_error");
 #ifdef IDLE_THREADS
 	pgsql_thread___session_idle_ms = GloPTH->get_variable_int((char*)"session_idle_ms");
+#ifdef PROXYSQL40
+	pgsql_thread___worker_epoll_promote_ms = GloPTH->get_variable_int((char*)"worker_epoll_promote_ms");
+#endif // PROXYSQL40
 #endif // IDLE_THREADS
 	pgsql_thread___long_query_time = GloPTH->get_variable_int((char*)"long_query_time");
 	pgsql_thread___set_parser_algorithm = GloPTH->get_variable_int((char*)"set_parser_algorithm");
@@ -5440,7 +5504,7 @@ void PgSQL_Threads_Handler::Get_Memory_Stats() {
 	unsigned int j;
 	j = num_threads;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (pgsql_idle_threads_enabled()) {
 		j += num_threads;
 	}
 #endif // IDLE_THREADS
@@ -5451,7 +5515,7 @@ void PgSQL_Threads_Handler::Get_Memory_Stats() {
 #ifdef IDLE_THREADS
 		}
 		else {
-			if (GloVars.global.idle_threads && pgsql_threads_idles) {
+			if (pgsql_idle_threads_enabled() && pgsql_threads_idles) {
 				thr = (PgSQL_Thread*)pgsql_threads_idles[i - num_threads].worker;
 			}
 #endif // IDLE_THREADS
@@ -5753,7 +5817,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 	//	signal_all_threads(1);
 	i2 = num_threads;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (pgsql_idle_threads_enabled()) {
 		i2 += num_threads;
 	}
 #endif // IDLE_THREADS
@@ -5765,7 +5829,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 #ifdef IDLE_THREADS
 		}
 		else {
-			if (GloVars.global.idle_threads && args.show_idle_session && pgsql_threads_idles) {
+			if (pgsql_idle_threads_enabled() && args.show_idle_session && pgsql_threads_idles) {
 				thr = (PgSQL_Thread*)pgsql_threads_idles[i - num_threads].worker;
 			}
 #endif // IDLE_THREADS
@@ -6035,7 +6099,7 @@ void PgSQL_Threads_Handler::signal_all_threads(unsigned char _c) {
 		}
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (pgsql_idle_threads_enabled())
 		for (i = 0; i < num_threads; i++) {
 			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads_idles[i].worker;
 			if (thr == NULL) return; // quick exit, at least one thread is not ready
@@ -6067,7 +6131,7 @@ void PgSQL_Threads_Handler::kill_connection_or_query(uint32_t sess_thd_id, uint3
 
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (pgsql_idle_threads_enabled()) {
 		for (i = 0; i < num_threads; i++) {
 			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads_idles[i].worker;
 			pthread_mutex_lock(&thr->sess_intrpt_queue.m);
@@ -6098,7 +6162,7 @@ bool PgSQL_Threads_Handler::kill_session(uint32_t _thread_session_id) {
 		pthread_mutex_lock(&thr->thread_mutex);
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (pgsql_idle_threads_enabled())
 		for (i = 0; i < num_threads; i++) {
 			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads_idles[i].worker;
 			pthread_mutex_lock(&thr->thread_mutex);
@@ -6117,7 +6181,7 @@ bool PgSQL_Threads_Handler::kill_session(uint32_t _thread_session_id) {
 		}
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (pgsql_idle_threads_enabled())
 		for (i = 0; i < num_threads; i++) {
 			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads_idles[i].worker;
 			unsigned int j;
@@ -6137,7 +6201,7 @@ __exit_kill_session:
 		pthread_mutex_unlock(&thr->thread_mutex);
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (pgsql_idle_threads_enabled())
 		for (i = 0; i < num_threads; i++) {
 			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads_idles[i].worker;
 			pthread_mutex_unlock(&thr->thread_mutex);
@@ -6314,7 +6378,7 @@ unsigned long long PgSQL_Threads_Handler::get_pgsql_frontend_buffers_bytes() {
 		}
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (pgsql_idle_threads_enabled())
 		for (i = 0; i < num_threads; i++) {
 			if (pgsql_threads_idles) {
 				PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads_idles[i].worker;
@@ -6339,7 +6403,7 @@ unsigned long long PgSQL_Threads_Handler::get_pgsql_session_internal_bytes() {
 				q += __sync_fetch_and_add(&thr->status_variables.stvar[st_var_mysql_session_internal_bytes], 0);
 		}
 #ifdef IDLE_THREADS
-		if (GloVars.global.idle_threads)
+		if (pgsql_idle_threads_enabled())
 			if (pgsql_threads_idles) {
 				PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads_idles[i].worker;
 				if (thr)
@@ -6539,7 +6603,7 @@ void PgSQL_Thread::Scan_Sessions_to_Kill_All() {
 		Scan_Sessions_to_Kill(mysql_sessions);
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (pgsql_idle_threads_enabled()) {
 		if (!sess_intrpt_queue.conn_ids.empty() || !sess_intrpt_queue.query_ids.empty()) {
 			Scan_Sessions_to_Kill(idle_mysql_sessions);
 		}

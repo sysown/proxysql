@@ -20,6 +20,7 @@ using json = nlohmann::json;
 #include <fcntl.h>
 
 //#define PROXYSQL_EXTERN
+#include "Worker_Engine.h"
 #include "cpp.h"
 #include "proxysql_listen_validator.h"
 #include "ProxySQL_PluginListenerReservations.h"
@@ -1128,17 +1129,24 @@ void ProxySQL_Main_init_MySQL_Threads_Handler_module() {
 	load_ = 1;
 	load_ += GloMTH->num_threads;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		load_ += GloMTH->num_threads;
 	} else {
+#ifdef PROXYSQL40
+		if (glo_mysql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL) {
+			proxy_info("MySQL workers use the epoll event engine: idle threads are not used\n");
+		} else
+#endif // PROXYSQL40
+		{
 		proxy_warning("proxysql instance running without --idle-threads : most workloads benefit from this option\n");
 		proxy_warning("proxysql instance running without --idle-threads : enabling it can potentially improve performance\n");
+		}
 	}
 #endif // IDLE_THREADS
 	for (i=0; i<GloMTH->num_threads; i++) {
 		GloMTH->create_thread(i,mysql_worker_thread_func, false);
 #ifdef IDLE_THREADS
-		if (GloVars.global.idle_threads) {
+		if (mysql_idle_threads_enabled()) {
 			GloMTH->create_thread(i,mysql_worker_thread_func_idles, true);
 		}
 #endif // IDLE_THREADS
@@ -1151,18 +1159,25 @@ void ProxySQL_Main_init_PgSQL_Threads_Handler_module() {
 	//load_ = 1;
 	load_ += GloPTH->num_threads;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (pgsql_idle_threads_enabled()) {
 		load_ += GloPTH->num_threads;
 	}
 	else {
+#ifdef PROXYSQL40
+		if (glo_pgsql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL) {
+			proxy_info("PostgreSQL workers use the epoll event engine: idle threads are not used\n");
+		} else
+#endif // PROXYSQL40
+		{
 		proxy_warning("proxysql instance running without --idle-threads : most workloads benefit from this option\n");
 		proxy_warning("proxysql instance running without --idle-threads : enabling it can potentially improve performance\n");
+		}
 	}
 #endif // IDLE_THREADS
 	for (i = 0; i < GloPTH->num_threads; i++) {
 		GloPTH->create_thread(i, pgsql_worker_thread_func, false);
 #ifdef IDLE_THREADS
-		if (GloVars.global.idle_threads) {
+		if (pgsql_idle_threads_enabled()) {
 			GloPTH->create_thread(i, pgsql_worker_thread_func_idles, true);
 		}
 #endif // IDLE_THREADS
@@ -2980,7 +2995,7 @@ void watchdog_main_loop() {
 				MySQL_Threads_Handler* mth = static_cast<MySQL_Threads_Handler*>(group.thread_handler);
 				threads_missing_heartbeat += check_heartbeats(mth->mysql_threads, mth->num_threads, curtime, poll_timeout);
 #ifdef IDLE_THREADS
-				if (GloVars.global.idle_threads) {
+				if (mysql_idle_threads_enabled()) {
 					threads_missing_heartbeat += check_heartbeats(mth->mysql_threads_idles, mth->num_threads, curtime, poll_timeout);
 				}
 #endif
@@ -2991,7 +3006,7 @@ void watchdog_main_loop() {
 				PgSQL_Threads_Handler* pth = static_cast<PgSQL_Threads_Handler*>(group.thread_handler);
 				threads_missing_heartbeat += check_heartbeats(pth->pgsql_threads, pth->num_threads, curtime, poll_timeout);
 #ifdef IDLE_THREADS
-				if (GloVars.global.idle_threads) {
+				if (pgsql_idle_threads_enabled()) {
 					threads_missing_heartbeat += check_heartbeats(pth->pgsql_threads_idles, pth->num_threads, curtime, poll_timeout);
 				}
 #endif

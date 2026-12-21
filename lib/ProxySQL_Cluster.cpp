@@ -2994,6 +2994,9 @@ void ProxySQL_Cluster::pull_global_variables_from_peer(const string& var_type, c
 				if (var_type == "mysql") {
 					s_query += " AND variable_name NOT IN ('mysql-threads')";
 				}
+#ifdef PROXYSQL40
+				s_query += " AND variable_name NOT IN ('mysql-worker_event_engine', 'pgsql-worker_event_engine')";
+#endif // PROXYSQL40
 				if (GloVars.cluster_sync_interfaces == false) {
 					if (var_type == "admin") {
 						s_query += " AND variable_name NOT IN " + string(CLUSTER_SYNC_INTERFACES_ADMIN);
@@ -3030,6 +3033,9 @@ void ProxySQL_Cluster::pull_global_variables_from_peer(const string& var_type, c
 					if (var_type == "mysql") {
 						d_query += " AND variable_name NOT IN ('mysql-threads')";
 					}
+#ifdef PROXYSQL40
+					d_query += " AND variable_name NOT IN ('mysql-worker_event_engine', 'pgsql-worker_event_engine')";
+#endif // PROXYSQL40
 					if (GloVars.cluster_sync_interfaces == false) {
 						if (var_type == "admin") {
 							d_query += " AND variable_name NOT IN " + string(CLUSTER_SYNC_INTERFACES_ADMIN);

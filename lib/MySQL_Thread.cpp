@@ -19,6 +19,11 @@ using json = nlohmann::json;
 #include "proxysql.h"
 #include "cpp.h"
 #include "MySQL_Thread.h"
+#include "Worker_Engine.h"
+
+#ifdef PROXYSQL40
+int glo_mysql_worker_event_engine = WORKER_EVENT_ENGINE_DEFAULT;
+#endif // PROXYSQL40
 #include "proxysql_find_charset.h"
 #include <dirent.h>
 #include <libgen.h>
@@ -600,6 +605,10 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"ffto_enabled",
 	(char *)"ffto_max_buffer_size",
 #endif
+#ifdef PROXYSQL40
+	(char *)"worker_event_engine",
+	(char *)"worker_epoll_promote_ms",
+#endif // PROXYSQL40
 	NULL
 };
 
@@ -1559,6 +1568,9 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.sessions_sort=true;
 #ifdef IDLE_THREADS
 	variables.session_idle_ms=1;
+#ifdef PROXYSQL40
+	variables.worker_epoll_promote_ms=1000;
+#endif // PROXYSQL40
 	variables.session_idle_show_processlist=true;
 #endif // IDLE_THREADS
 	variables.show_processlist_extended = 0;
@@ -2297,6 +2309,11 @@ char * MySQL_Threads_Handler::get_variable(const char *name) {	// this is the pu
 		if (!strcasecmp(name,"monitor_password")) return strdup(variables.monitor_password);
 		if (!strcasecmp(name,"monitor_replication_lag_use_percona_heartbeat")) return strdup(variables.monitor_replication_lag_use_percona_heartbeat);
 	}
+	#ifdef PROXYSQL40
+	if (!strcasecmp(name,"worker_event_engine")) {
+		return strdup(worker_event_engine_name(glo_mysql_worker_event_engine));
+	}
+#endif // PROXYSQL40
 	if (!strcasecmp(name,"threads")) {
 		snprintf(intbuf, sizeof(intbuf), "%d", (configured_num_threads ? configured_num_threads : (num_threads ? num_threads : DEFAULT_NUM_THREADS)));
 		return strdup(intbuf);
@@ -2349,6 +2366,9 @@ bool MySQL_Threads_Handler::validate_variable(const char* name, const char* valu
  if (key == "server_capabilities") return number(11, UINT32_MAX);
  if (key == "stacksize") return number(256*1024, 4*1024*1024);
  if (key == "threads") return number(1, 255);
+#ifdef PROXYSQL40
+ if (key == "worker_event_engine") { int engine = 0; return worker_event_engine_parse(value, &engine); }
+#endif // PROXYSQL40
  if (key == "interfaces") return value[0] && (!variables.interfaces[0] || !strcmp(value, variables.interfaces));
  if (key == "default_session_track_gtids") return !strcasecmp(value,"OFF") || !strcasecmp(value,"OWN_GTID");
  if (key == "default_authentication_plugin") return !strcmp(value,"mysql_native_password") || !strcmp(value,"caching_sha2_password");
@@ -2967,6 +2987,24 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 			return false;
 		}
 	}
+	#ifdef PROXYSQL40
+	// Latched: like "threads", the engine can only change before the worker threads exist.
+	// A rejected change is reset by Admin with a warning and applies after a restart.
+	if (!strcasecmp(name,"worker_event_engine")) {
+		int engine = WORKER_EVENT_ENGINE_POLL;
+		if (!worker_event_engine_parse(value, &engine)) {
+			return false;
+		}
+		if (engine == glo_mysql_worker_event_engine) {
+			return true;
+		}
+		if (mysql_threads == NULL) {
+			glo_mysql_worker_event_engine = engine;
+			return true;
+		}
+		return false;
+	}
+#endif // PROXYSQL40
 	if (!strcasecmp(name,"threads")) {
 		unsigned int intv=atoi(value);
 		if ((num_threads==0 || num_threads==intv || mysql_threads==NULL) && intv > 0 && intv < 256) {
@@ -3265,6 +3303,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 
 #ifdef IDLE_THREADS
 		VariablesPointers_int["session_idle_ms"]           = make_tuple(&variables.session_idle_ms,              1,        3600*1000, false);
+#ifdef PROXYSQL40
+		VariablesPointers_int["worker_epoll_promote_ms"]   = make_tuple(&variables.worker_epoll_promote_ms,      1,        3600*1000, false);
+#endif // PROXYSQL40
 #endif // IDLE_THREADS
 		VariablesPointers_int["show_processlist_extended"] = make_tuple(&variables.show_processlist_extended,    0,                2, false);
 
@@ -3392,7 +3433,7 @@ void MySQL_Threads_Handler::init(unsigned int num, size_t stack) {
 	assert(rc==0);
 	mysql_threads=(proxysql_mysql_thread_t *)calloc(num_threads,sizeof(proxysql_mysql_thread_t));
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 		mysql_threads_idles=(proxysql_mysql_thread_t *)calloc(num_threads,sizeof(proxysql_mysql_thread_t));
 #endif // IDLE_THREADS
 }
@@ -3427,7 +3468,7 @@ proxysql_mysql_thread_t * MySQL_Threads_Handler::create_thread(unsigned int tn, 
 #endif // defined(__linux__) || defined(__FreeBSD__)
 #ifdef IDLE_THREADS
 	} else {
-		if (GloVars.global.idle_threads) {
+		if (mysql_idle_threads_enabled()) {
 			if (pthread_create(&mysql_threads_idles[tn].thread_id, &attr, start_routine , &mysql_threads_idles[tn]) != 0) {
 				// LCOV_EXCL_START
 				proxy_error("Thread creation\n");
@@ -3459,7 +3500,7 @@ void MySQL_Threads_Handler::shutdown_threads() {
 			}
 		}
 #ifdef IDLE_THREADS
-		if (GloVars.global.idle_threads) {
+		if (mysql_idle_threads_enabled()) {
 			for (i=0; i<num_threads; i++) {
 				if (mysql_threads_idles[i].worker) {
 					// the guard above tests the idle thread, so the lock must be
@@ -3478,7 +3519,7 @@ void MySQL_Threads_Handler::shutdown_threads() {
 			if (mysql_threads[i].worker)
 				pthread_join(mysql_threads[i].thread_id,NULL);
 #ifdef IDLE_THREADS
-			if (GloVars.global.idle_threads) {
+			if (mysql_idle_threads_enabled()) {
 				if (mysql_threads_idles[i].worker)
 					pthread_join(mysql_threads_idles[i].thread_id,NULL);
 			}
@@ -3776,7 +3817,7 @@ MySQL_Threads_Handler::~MySQL_Threads_Handler() {
 	free(mysql_threads);
 	mysql_threads=NULL;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		free(mysql_threads_idles);
 		mysql_threads_idles=NULL;
 	}
@@ -3786,6 +3827,10 @@ MySQL_Threads_Handler::~MySQL_Threads_Handler() {
 }
 
 MySQL_Thread::~MySQL_Thread() {
+#ifdef PROXYSQL_EPOLL_ENGINE
+	// Detach the readiness tiers before any session or listener is destroyed.
+	epoll_engine_stop<MySQL_Thread>();
+#endif // PROXYSQL_EPOLL_ENGINE
 #ifdef PROXYSQL40
 	// First sever every session-to-request association while the sessions and
 	// token source are still alive. Only then close the independently-held
@@ -3839,7 +3884,7 @@ MySQL_Thread::~MySQL_Thread() {
 	}
 
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		if (idle_mysql_sessions) {
 			while(idle_mysql_sessions->len) {
 				MySQL_Session *sess=(MySQL_Session *)idle_mysql_sessions->remove_index_fast(0);
@@ -3958,7 +4003,7 @@ bool MySQL_Thread::init() {
 	assert(mysql_sessions);
 
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		idle_mysql_sessions = new PtrArray();
 		resume_mysql_sessions = new PtrArray();
 
@@ -4255,7 +4300,7 @@ void MySQL_Thread::run___cleanup_mirror_queue() {
  * @param GloMTH Global MySQL thread handlers object.
  */
 void MySQL_Thread::run_MoveSessionsBetweenThreads() {
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		int r=rand_fast()%(GloMTH->num_threads);
 		MySQL_Thread *thr=GloMTH->mysql_threads_idles[r].worker;
 		worker_thread_assigns_sessions_to_idle_thread(thr);
@@ -4382,6 +4427,11 @@ void MySQL_Thread::run() {
 	}
 #endif // IDLE_THREADS
 
+#ifdef PROXYSQL_EPOLL_ENGINE
+	if (epoll_thread == false && glo_mysql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL && epoll_tiers == nullptr) {
+		epoll_engine_start<MySQL_Thread>();
+	}
+#endif // PROXYSQL_EPOLL_ENGINE
 	curtime=monotonic_time();
 	atomic_curtime=curtime;
 
@@ -4428,7 +4478,7 @@ __run_skip_1:
 		int ttw = run_ComputePollTimeout();
 
 #ifdef IDLE_THREADS
-		if (GloVars.global.idle_threads && idle_maintenance_thread) {
+		if (mysql_idle_threads_enabled() && idle_maintenance_thread) {
 			memset(events,0,sizeof(struct epoll_event)*MY_EPOLL_THREAD_MAXEVENTS); // let's make valgrind happy. It also seems that needs to be zeroed anyway
 			// we call epoll()
 			rc = epoll_wait (efd, events, MY_EPOLL_THREAD_MAXEVENTS, mysql_thread___poll_timeout);
@@ -4477,6 +4527,12 @@ __run_skip_1:
 			});
 		}
 #endif // PROXYSQL31
+#ifdef PROXYSQL_EPOLL_ENGINE
+		if (epoll_tiers) {
+			epoll_publish_all<MySQL_Thread>();
+			rc = mypolls.tiers_wait(ttw);
+		} else
+#endif // PROXYSQL_EPOLL_ENGINE
 		rc=poll(mypolls.fds,mypolls.len, ttw);
 		proxy_debug(PROXY_DEBUG_NET,5,"%s\n", "Returning poll");
 #ifdef IDLE_THREADS
@@ -4542,6 +4598,11 @@ __run_skip_1:
 			run___cleanup_mirror_queue();
 			GloMyQPro->update_query_processor_stats();
 		}
+#ifdef PROXYSQL_EPOLL_ENGINE
+		if (maintenance_loop == true && epoll_tiers) {
+			epoll_promote_idle<MySQL_Thread>();
+		}
+#endif // PROXYSQL_EPOLL_ENGINE
 
 			if (rc == -1 && errno == EINTR)
 				// poll() timeout, try again
@@ -4562,7 +4623,7 @@ __run_skip_1:
 
 #ifdef IDLE_THREADS
 		// here we handle epoll_wait()
-		if (GloVars.global.idle_threads && idle_maintenance_thread) {
+		if (mysql_idle_threads_enabled() && idle_maintenance_thread) {
 			run_Handle_epoll_wait(rc);
 			unsigned int w=rand_fast()%(GloMTH->num_threads);
 			MySQL_Thread *thr=GloMTH->mysql_threads[w].worker;
@@ -5518,6 +5579,9 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(select_version_forwarding);
 #ifdef IDLE_THREADS
 	REFRESH_VARIABLE_INT(session_idle_ms);
+#ifdef PROXYSQL40
+	REFRESH_VARIABLE_INT(worker_epoll_promote_ms);
+#endif // PROXYSQL40
 #endif // IDLE_THREADS
 	REFRESH_VARIABLE_INT(connect_retries_delay);
 
@@ -6304,7 +6368,7 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
  * to retrieve memory statistics using the `Get_Memory_Stats()` function for each thread.
  * 
  * It first determines the total number of threads to iterate based on the number of active worker threads (`num_threads`) and
- * whether idle threads are enabled (`GloVars.global.idle_threads`). If idle threads are enabled, it doubles the count to include
+ * whether idle threads are enabled (`mysql_idle_threads_enabled()`). If idle threads are enabled, it doubles the count to include
  * both active worker threads and idle maintenance threads.
  * 
  * For each thread, it acquires a lock on the thread mutex to safely retrieve memory statistics and then releases the lock.
@@ -6322,7 +6386,7 @@ void MySQL_Threads_Handler::Get_Memory_Stats() {
 	unsigned int j;
 	j=num_threads;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		j+=num_threads;
 	}
 #endif // IDLE_THREADS
@@ -6332,7 +6396,7 @@ void MySQL_Threads_Handler::Get_Memory_Stats() {
 			thr=(MySQL_Thread *)mysql_threads[i].worker;
 #ifdef IDLE_THREADS
 		} else {
-			if (GloVars.global.idle_threads && mysql_threads_idles) {
+			if (mysql_idle_threads_enabled() && mysql_threads_idles) {
 				thr=(MySQL_Thread *)mysql_threads_idles[i-num_threads].worker;
 			}
 #endif // IDLE_THREADS
@@ -6632,7 +6696,7 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 //	signal_all_threads(1);
 	i2=num_threads;
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		i2+=num_threads;
 	}
 #endif // IDLE_THREADS
@@ -6643,7 +6707,7 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 			thr=(MySQL_Thread *)mysql_threads[i].worker;
 #ifdef IDLE_THREADS
 		} else {
-			if (GloVars.global.idle_threads && args.show_idle_session && mysql_threads_idles) {
+			if (mysql_idle_threads_enabled() && args.show_idle_session && mysql_threads_idles) {
 				thr=(MySQL_Thread *)mysql_threads_idles[i-num_threads].worker;
 			}
 #endif // IDLE_THREADS
@@ -6919,7 +6983,7 @@ void MySQL_Threads_Handler::signal_all_threads(unsigned char _c) {
 		}
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 	for (i=0;i<num_threads;i++) {
 		MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
 		if (thr==NULL) return; // quick exit, at least one thread is not ready
@@ -6948,7 +7012,7 @@ void MySQL_Threads_Handler::kill_connection_or_query(uint32_t _thread_session_id
 
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		for (i=0;i<num_threads;i++) {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
 			thr_id_usr *tu = (thr_id_usr *)malloc(sizeof(thr_id_usr));
@@ -6976,7 +7040,7 @@ bool MySQL_Threads_Handler::kill_session(uint32_t _thread_session_id) {
 		pthread_mutex_lock(&thr->thread_mutex);
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 	for (i=0;i<num_threads;i++) {
 		MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
 		pthread_mutex_lock(&thr->thread_mutex);
@@ -6995,7 +7059,7 @@ bool MySQL_Threads_Handler::kill_session(uint32_t _thread_session_id) {
 		}
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 	for (i=0;i<num_threads;i++) {
 		MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
 		unsigned int j;
@@ -7015,7 +7079,7 @@ __exit_kill_session:
 		pthread_mutex_unlock(&thr->thread_mutex);
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 	for (i=0;i<num_threads;i++) {
 		MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
 		pthread_mutex_unlock(&thr->thread_mutex);
@@ -7057,7 +7121,7 @@ unsigned long long MySQL_Threads_Handler::get_status_variable(
 		}
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 	for (i=0;i<num_threads;i++) {
 		if (mysql_threads_idles) {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
@@ -7098,7 +7162,7 @@ unsigned long long MySQL_Threads_Handler::get_status_variable(
 		}
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 	for (i=0;i<num_threads;i++) {
 		if (mysql_threads_idles) {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
@@ -7184,7 +7248,7 @@ unsigned long long MySQL_Threads_Handler::get_mysql_frontend_buffers_bytes() {
 		}
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 	for (i=0;i<num_threads;i++) {
 		if (mysql_threads_idles) {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
@@ -7209,7 +7273,7 @@ unsigned long long MySQL_Threads_Handler::get_mysql_session_internal_bytes() {
 				q+=__sync_fetch_and_add(&thr->status_variables.stvar[st_var_mysql_session_internal_bytes],0);
 		}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads)
+	if (mysql_idle_threads_enabled())
 		if (mysql_threads_idles) {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads_idles[i].worker;
 			if (thr)
@@ -7679,7 +7743,7 @@ void MySQL_Thread::Scan_Sessions_to_Kill_All() {
 		Scan_Sessions_to_Kill(mysql_sessions);
 	}
 #ifdef IDLE_THREADS
-	if (GloVars.global.idle_threads) {
+	if (mysql_idle_threads_enabled()) {
 		if (kq.conn_ids.size() + kq.query_ids.size()) {
 			Scan_Sessions_to_Kill(idle_mysql_sessions);
 		}

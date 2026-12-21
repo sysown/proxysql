@@ -713,6 +713,9 @@ class MySQL_Threads_Handler
 #ifdef IDLE_THREADS
 		int session_idle_ms;
 #endif // IDLE_THREADS
+#ifdef PROXYSQL40
+		int worker_epoll_promote_ms;
+#endif // PROXYSQL40
 		bool sessions_sort;
 		char *default_schema;
 		char *interfaces;
