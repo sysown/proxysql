@@ -1215,6 +1215,9 @@ __thread int pgsql_thread___hostgroup_manager_verbose;
 __thread int pgsql_thread___default_max_latency_ms;
 __thread int pgsql_thread___unshun_algorithm;
 __thread int pgsql_thread___free_connections_pct;
+#ifdef PROXYSQL31
+__thread int pgsql_thread___local_cache_starvation_factor;
+#endif // PROXYSQL31
 __thread bool pgsql_thread___kill_backend_connection_when_disconnect;
 __thread bool pgsql_thread___use_native_backend_protocol;
 __thread int pgsql_thread___max_allowed_packet;
@@ -1384,6 +1387,9 @@ __thread int mysql_thread___default_query_delay;
 __thread int mysql_thread___default_query_timeout;
 __thread int mysql_thread___long_query_time;
 __thread int mysql_thread___free_connections_pct;
+#ifdef PROXYSQL31
+__thread int mysql_thread___local_cache_starvation_factor;
+#endif // PROXYSQL31
 __thread int mysql_thread___ping_interval_server_msec;
 __thread int mysql_thread___ping_timeout_server;
 __thread int mysql_thread___shun_on_failures;
@@ -1594,6 +1600,9 @@ extern __thread int pgsql_thread___hostgroup_manager_verbose;
 extern __thread int pgsql_thread___default_max_latency_ms;
 extern __thread int pgsql_thread___unshun_algorithm;
 extern __thread int pgsql_thread___free_connections_pct;
+#ifdef PROXYSQL31
+extern __thread int pgsql_thread___local_cache_starvation_factor;
+#endif // PROXYSQL31
 extern __thread bool pgsql_thread___kill_backend_connection_when_disconnect;
 extern __thread bool pgsql_thread___use_native_backend_protocol;
 extern __thread int pgsql_thread___max_allowed_packet;
@@ -1761,6 +1770,9 @@ extern __thread int mysql_thread___default_query_delay;
 extern __thread int mysql_thread___default_query_timeout;
 extern __thread int mysql_thread___long_query_time;
 extern __thread int mysql_thread___free_connections_pct;
+#ifdef PROXYSQL31
+extern __thread int mysql_thread___local_cache_starvation_factor;
+#endif // PROXYSQL31
 extern __thread int mysql_thread___ping_interval_server_msec;
 extern __thread int mysql_thread___ping_timeout_server;
 extern __thread int mysql_thread___shun_on_failures;
