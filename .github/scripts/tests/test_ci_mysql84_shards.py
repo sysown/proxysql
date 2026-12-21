@@ -1,5 +1,6 @@
 """Long MySQL 8.4 workloads use existing callers and distinct matrix cells."""
 import copy
+import itertools
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ from ci_tier_plan import consumer_matrix, make_plan, validate_manifest
 
 ROOT = Path(__file__).resolve().parents[3]
 PARTITIONS = {'mysql84-g1': 'mysql84-g10', 'mysql84-g4': 'mysql84-g11'}
+# An epoll run of a ci:epoll PR shares the tier and run of the normal one: keep its infrastructure apart.
+ENGINE_SUFFIX = "${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}"
 
 
 class Mysql84ShardWorkflowTests(unittest.TestCase):
@@ -121,9 +124,9 @@ class Mysql84ShardWorkflowTests(unittest.TestCase):
             self.assertEqual(len(phases), 3)
             test = next(step for step in phases if 'run-tests-isolated.bash' in step['run'])
             self.assertEqual(test['timeout-minutes'], 90)
-            for selected in ('', original, added):
+            for selected, engine in itertools.product(('', original, added), ('', 'epoll')):
                 for step in phases:
-                    with self.subTest(original=original, selected=selected, phase=step['name']), tempfile.TemporaryDirectory() as folder:
+                    with self.subTest(original=original, selected=selected, engine=engine, phase=step['name']), tempfile.TemporaryDirectory() as folder:
                         root = Path(folder)
                         scripts = root / 'proxysql/test/infra/control'
                         scripts.mkdir(parents=True)
@@ -138,6 +141,7 @@ class Mysql84ShardWorkflowTests(unittest.TestCase):
                             script.write_text('#!/bin/sh\nprintf "%s/%s\\n" "$TAP_GROUP" "$INFRA_ID"\n')
                             script.chmod(0o755)
                         body = step['run'].replace('${{ matrix.tap_group }}', selected)
+                        body = body.replace(ENGINE_SUFFIX, '-' + engine if engine else '')
                         body = body.replace('${{ matrix.tier }}', 'v31').replace('${{ github.run_id }}', '123')
                         result = subprocess.run(['bash', '-e', '-c', body], cwd=root, text=True,
                                                 capture_output=True, timeout=5,
@@ -145,8 +149,9 @@ class Mysql84ShardWorkflowTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         group = selected or original
                         self.assertTrue(result.stdout.strip())
-                        self.assertEqual(set(result.stdout.splitlines()), {group + '/ci-' + group + '-v31-123'})
-            identity = "ci-${{ matrix.tap_group || '" + original + "' }}-${{ matrix.tier }}-${{ github.run_id }}"
+                        suffix = '-' + engine if engine else ''
+                        self.assertEqual(set(result.stdout.splitlines()), {group + '/ci-' + group + '-v31' + suffix + '-123'})
+            identity = "ci-${{ matrix.tap_group || '" + original + "' }}-${{ matrix.tier }}" + ENGINE_SUFFIX + "-${{ github.run_id }}"
             capture = next(step for step in steps if step.get('with', {}).get('phase') == 'capture')
             self.assertEqual(capture['with']['infra-id'], identity)
             for step in steps:
