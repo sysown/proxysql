@@ -4059,7 +4059,7 @@ void PgSQL_Thread::run_epoll() {
 				PgSQL_Session *sess = static_cast<PgSQL_Session*>(e->self);
 				n = e->thread_sess_idx;
 				epoll_probe_begin<PgSQL_Session>(sess);
-		// BEGIN EPOLL-DUP pgsql_process_all_sessions_body copy sha=4cd939a187ca
+		// BEGIN EPOLL-DUP pgsql_process_all_sessions_body copy sha=d0d17692fc8b
 		if (sess->mirror == true) { // this is a mirror session
 			if (sess->status == WAITING_CLIENT_DATA) { // the mirror session has completed
 				ProcessAllSessions_CompletedMirrorSession(n, sess);

@@ -4866,7 +4866,7 @@ void MySQL_Thread::run_epoll() {
 				MySQL_Session *sess = static_cast<MySQL_Session*>(e->self);
 				n = e->thread_sess_idx;
 				epoll_probe_begin<MySQL_Session>(sess);
-		// BEGIN EPOLL-DUP mysql_process_all_sessions_body copy sha=e0552601ffc9
+		// BEGIN EPOLL-DUP mysql_process_all_sessions_body copy sha=9caf5ad37d70
 		if (sess->mirror==true) { // this is a mirror session
 			if (sess->status==WAITING_CLIENT_DATA) { // the mirror session has completed
 				ProcessAllSessions_CompletedMirrorSession(n, sess);
