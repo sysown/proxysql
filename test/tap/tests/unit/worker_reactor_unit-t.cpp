@@ -15,7 +15,12 @@
 #include "test_globals.h"
 #include "test_init.h"
 
+#include "proxysql.h"
+#include "cpp.h"
+#include "MySQL_Data_Stream.h"
+#include "ProxySQL_Poll.h"
 #include "Worker_Reactor.h"
+#include "Worker_Epoll_Set.h"
 
 #if defined(PROXYSQL40) && defined(__linux__)
 
@@ -24,6 +29,8 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <chrono>
+#include <cstdio>
 
 namespace {
 
@@ -379,10 +386,78 @@ void test_forget_keeps_newer_registration() {
 	close(sv[1]);
 }
 
+/**
+ * @brief ProxySQL_Poll in epoll mode with fds the kernel refuses: a closed fd is
+ *        reported to its entry as POLLNVAL (as poll() would) instead of making the
+ *        thread leave epoll mode; ENOSPC/ENOMEM alone set attach_failed.
+ */
+void test_poll_refused_fds() {
+	Worker_Epoll_Set es;
+	es.init();
+	ProxySQL_Poll<MySQL_Data_Stream> p;
+	p.epoll_attach_all(&es);
+	// a closed fd number (EBADF)
+	int pf[2];
+	if (pipe(pf) != 0) BAIL_OUT("pipe failed: errno %d", errno);
+	const int closed_fd = pf[0];
+	close(pf[0]);
+	p.add(POLLIN, closed_fd, nullptr, 0);
+	ok(p.eslot[0] == Worker_Epoll_Set::bad_code(0) && es.bad.size() == 1 && !es.attach_failed,
+		"a closed fd is recorded as refused; the thread stays in epoll mode");
+	const auto t0 = std::chrono::steady_clock::now();
+	int n = p.epoll_wait_ready(5000);
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+	ok(n == 1 && ms < 1000, "the wait returns at once for a refused fd not yet reported (%d entries, %lld ms)", n, (long long)ms);
+	ok(n == 1 && p.epoll_ready_index(0) == 0 && (es.ready[0].revents & POLLNVAL),
+		"the refused closed fd is reported to its entry with POLLNVAL");
+	n = p.epoll_wait_ready(0);
+	ok(n == 1 && p.epoll_ready_index(0) == 0, "it is reported again at the next wait, as poll() would");
+	// a file epoll does not support (EPERM): POLLERR, not POLLNVAL
+	FILE *tf = tmpfile();
+	if (tf == nullptr) BAIL_OUT("tmpfile failed: errno %d", errno);
+	p.add(POLLIN, fileno(tf), nullptr, 0);
+	ok(p.eslot[1] == Worker_Epoll_Set::bad_code(1) && es.bad.size() == 2,
+		"a regular file is recorded as refused");
+	// a working socket after them
+	int sv[2];
+	make_pair(sv);
+	p.add(POLLIN, sv[0], nullptr, 0);
+	ok(p.eslot[2] >= 0, "a socket is registered");
+	// remove the first refused entry: the socket moves to index 0
+	p.remove_index_fast(0);
+	ok(es.bad.size() == 1 && p.eslot[1] == Worker_Epoll_Set::bad_code(0) && es.bad[0].idx == 1,
+		"removing a refused entry drops its record and renumbers the other one");
+	ok(p.fds[0].fd == sv[0] && p.eslot[0] >= 0, "the socket moved into the freed index");
+	poke(sv[1]);
+	n = p.epoll_wait_ready(0);
+	bool socket_seen = false, file_seen = false;
+	for (int k = 0; k < n; k++) {
+		const int idx = p.epoll_ready_index(k);
+		if (idx == 0 && (es.ready[k].revents & POLLIN)) socket_seen = true;
+		if (idx == 1 && (es.ready[k].revents & POLLERR) && !(es.ready[k].revents & POLLNVAL)) file_seen = true;
+	}
+	ok(socket_seen && file_seen, "the moved socket and the refused file are both reported at their new indexes");
+	// a stale kernel registration of a file (EEXIST) is replaced, not refused
+	int sv2[2];
+	make_pair(sv2);
+	epoll_event ev {};
+	ev.events = EPOLLIN;
+	ev.data.u64 = 0;
+	epoll_ctl(es.reactor.epoll_fd(), EPOLL_CTL_ADD, sv2[0], &ev);
+	p.add(POLLIN, sv2[0], nullptr, 0);
+	ok(p.eslot[2] >= 0 && es.bad.size() == 1, "an fd already in the epoll set (EEXIST) is registered again");
+	p.epoll_detach_all();
+	ok(es.bad.empty() && es.reactor.live_count() == 0, "leaving epoll mode clears every record");
+	fclose(tf);
+	close(sv[0]); close(sv[1]);
+	close(sv2[0]); close(sv2[1]);
+	close(pf[1]);
+}
+
 } // namespace
 
 int main() {
-	plan(70);
+	plan(81);
 	test_init_minimal();
 
 	test_add_remove_and_level_triggering();
@@ -394,6 +469,7 @@ int main() {
 	test_handover();
 	test_remove_closed_fd();
 	test_forget_keeps_newer_registration();
+	test_poll_refused_fds();
 
 	test_cleanup_minimal();
 	return exit_status();

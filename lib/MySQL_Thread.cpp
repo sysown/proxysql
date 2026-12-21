@@ -4739,7 +4739,8 @@ void MySQL_Thread::run_epoll() {
 #endif // DEBUG
 		if (unlikely(epoll_set->attach_failed)) {
 			// An fd is not watched: leave epoll mode before waiting.
-			proxy_warning("epoll engine: epoll_ctl(ADD) failed; worker returns to poll mode\n");
+			proxy_warning("epoll engine: epoll_ctl(ADD) failed for fd %d: %s (errno %d); worker returns to poll mode\n",
+				epoll_set->attach_fd, strerror(epoll_set->attach_errno), epoll_set->attach_errno);
 			if (epoll_mode_update<MySQL_Thread>()) return;
 		}
 		const int epoll_ttw = epoll_compute_ttw<MySQL_Thread, MySQL_Session>(INT_MAX, last_maintenance_time);

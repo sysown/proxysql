@@ -30,7 +30,28 @@ struct Worker_Epoll_Set {
 	struct Ready_Entry {
 		uint64_t token;    ///< reactor token (slot + generation); resolved again at use
 		short revents;     ///< reported events, already filtered by the wanted mask
+		int32_t bad_idx;   ///< poll entry index for a refused fd (see bad), -1 for a kernel event
+		const void *bad_ds;///< data stream of that entry when collected, checked again at use
 	};
+
+	/**
+	 * @brief A poll entry whose fd the kernel refused to register for a reason of its own
+	 *        (EBADF, EPERM, ...), not for lack of resources.
+	 * @details poll() would report such an fd (POLLNVAL for a closed one) instead of failing
+	 *          the whole wait, so the entry is reported to its stream at every wait, until the
+	 *          stream's error path removes it or gives it another fd. Its `eslot` is
+	 *          bad_code(index in `bad`).
+	 */
+	struct Bad_Entry {
+		uint32_t idx;      ///< poll entry index, kept current when entries move
+		short revents;     ///< events reported for it
+		bool delivered;    ///< reported at least once: later waits need not return at once
+	};
+
+	/** @brief `eslot` value of the entry recorded as bad[b]. */
+	static int32_t bad_code(size_t b) { return -2 - (int32_t)b; }
+	/** @brief Index in `bad` of an `eslot` value <= -2. */
+	static size_t bad_index(int32_t code) { return (size_t)(-2 - code); }
 
 	Worker_Reactor reactor;            ///< the thread's epoll instance
 	std::vector<epoll_event> evs;      ///< event buffer
@@ -42,13 +63,17 @@ struct Worker_Epoll_Set {
 	 *          registration is never removed by mistake.
 	 */
 	std::vector<uint32_t> fd_slot;
+	std::vector<Bad_Entry> bad;        ///< entries whose fd the kernel refused (not ENOSPC/ENOMEM)
 	bool batch_full;                   ///< the last wait filled the buffer: do not block next time
-	bool attach_failed;                ///< an ADD was refused: the thread must leave epoll mode
+	bool attach_failed;                ///< an ADD failed for lack of resources: the thread must leave epoll mode
+	int attach_errno;                  ///< errno of that ADD
+	int attach_fd;                     ///< fd of that ADD
 
 	uint64_t waits;                    ///< epoll_wait() calls
-	uint64_t attach_failures;          ///< ADDs refused by the kernel
+	uint64_t attach_failures;          ///< ADDs refused by the kernel, for any reason
 
-	Worker_Epoll_Set() : batch_full(false), attach_failed(false), waits(0), attach_failures(0) {}
+	Worker_Epoll_Set() : batch_full(false), attach_failed(false), attach_errno(0), attach_fd(-1),
+		waits(0), attach_failures(0) {}
 
 	/**
 	 * @brief Creates the epoll instance.

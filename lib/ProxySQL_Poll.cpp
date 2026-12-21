@@ -292,6 +292,8 @@ void ProxySQL_Poll<T>::remove_index_fast(unsigned int i) {
 		eslot[i]=eslot[len-1];
 		if (epset && eslot[i] >= 0) {
 			epset->reactor.handover((uint32_t)eslot[i], (void *)(uintptr_t)i);
+		} else if (epset && eslot[i] <= -2) {
+			epset->bad[Worker_Epoll_Set::bad_index(eslot[i])].idx = i;
 		}
 #endif // PROXYSQL_EPOLL_ENGINE
 	}
@@ -352,12 +354,33 @@ void ProxySQL_Poll<T>::epoll_attach(unsigned int idx) {
 		e.reactor.forget(e.fd_slot[fd] - 1);
 		e.fd_slot[fd] = 0;
 	}
-	const uint32_t slot = e.reactor.add(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
+	uint32_t slot = e.reactor.add(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
+	int err = (slot == Worker_Reactor::INVALID_SLOT) ? errno : 0;
+	if (err == EEXIST) {
+		// The file is still registered under this fd by a slot that was released without
+		// a DEL (its fd number was taken over while the old file stayed open elsewhere).
+		// That registration carries a stale token: replace it.
+		epoll_ctl(e.reactor.epoll_fd(), EPOLL_CTL_DEL, fd, nullptr);
+		slot = e.reactor.add(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
+		err = (slot == Worker_Reactor::INVALID_SLOT) ? errno : 0;
+	}
 	if (slot == Worker_Reactor::INVALID_SLOT) {
-		// ENOSPC/ENOMEM: this fd is not watched. The thread leaves epoll mode
-		// before its next wait (see Worker_Epoll_Set::attach_failed).
 		e.attach_failures++;
-		e.attach_failed = true;
+		if (err == ENOSPC || err == ENOMEM) {
+			// A resource limit: this fd is not watched. The thread leaves epoll mode
+			// before its next wait (see Worker_Epoll_Set::attach_failed).
+			e.attach_failed = true;
+			e.attach_errno = err;
+			e.attach_fd = fd;
+			return;
+		}
+		// This fd only (a closed fd gives EBADF): report it to its stream as poll() would,
+		// and stay in epoll mode.
+		const short revents = (err == EBADF) ? (POLLNVAL | POLLERR | POLLHUP) : (POLLERR | POLLHUP);
+		proxy_warning("epoll engine: epoll_ctl(ADD) failed for fd %d: %s (errno %d); reporting %s to its stream\n",
+			fd, strerror(err), err, (err == EBADF) ? "POLLNVAL" : "POLLERR");
+		e.bad.push_back(Worker_Epoll_Set::Bad_Entry { idx, revents, false });
+		eslot[idx] = Worker_Epoll_Set::bad_code(e.bad.size() - 1);
 		return;
 	}
 	e.fd_slot[fd] = slot + 1;
@@ -368,6 +391,18 @@ template<class T>
 void ProxySQL_Poll<T>::epoll_detach(unsigned int idx) {
 	const int32_t slot = eslot[idx];
 	eslot[idx] = -1;
+	if (slot <= -2) {
+		// A refused fd: drop its record (swap-removal, as for the entries).
+		Worker_Epoll_Set &e = *epset;
+		const size_t b = Worker_Epoll_Set::bad_index(slot);
+		const size_t last = e.bad.size() - 1;
+		if (b != last) {
+			e.bad[b] = e.bad[last];
+			eslot[e.bad[b].idx] = Worker_Epoll_Set::bad_code(b);
+		}
+		e.bad.pop_back();
+		return;
+	}
 	if (slot < 0) {
 		return;
 	}
@@ -414,11 +449,20 @@ int ProxySQL_Poll<T>::epoll_wait_ready(int timeout_ms) {
 	if (e.batch_full) {
 		timeout_ms = 0;
 	}
+	for (const auto &b : e.bad) {
+		if (!b.delivered) {
+			timeout_ms = 0; // as poll() returns at once for an invalid fd
+			break;
+		}
+	}
 	e.batch_full = false;
 	e.waits++;
 	const int n = e.reactor.wait(e.evs.data(), Worker_Epoll_Set::MAX_EVENTS, timeout_ms);
 	if (n < 0) {
 		return -1;
+	}
+	for (const auto &b : e.bad) {
+		e.ready.push_back(Worker_Epoll_Set::Ready_Entry { 0, b.revents, (int32_t)b.idx, myds[b.idx] });
 	}
 	if (n == Worker_Epoll_Set::MAX_EVENTS) {
 		e.batch_full = true;
@@ -433,7 +477,7 @@ int ProxySQL_Poll<T>::epoll_wait_ready(int timeout_ms) {
 		if (ev == 0) {
 			continue;
 		}
-		e.ready.push_back(Worker_Epoll_Set::Ready_Entry { e.evs[k].data.u64, (short)ev });
+		e.ready.push_back(Worker_Epoll_Set::Ready_Entry { e.evs[k].data.u64, (short)ev, -1, nullptr });
 	}
 	return (int)e.ready.size();
 }
@@ -441,7 +485,17 @@ int ProxySQL_Poll<T>::epoll_wait_ready(int timeout_ms) {
 template<class T>
 int ProxySQL_Poll<T>::epoll_ready_index(size_t k) const {
 	Worker_Epoll_Set &e = *epset;
-	Reactor_Slot *s = e.reactor.resolve(e.ready[k].token);
+	const Worker_Epoll_Set::Ready_Entry &r = e.ready[k];
+	if (r.bad_idx >= 0) {
+		// A refused fd: still the same entry, still refused?
+		const unsigned int idx = (unsigned int)r.bad_idx;
+		if (idx >= len || eslot[idx] > -2 || (const void *)myds[idx] != r.bad_ds) {
+			return -1; // moved or gone since the wait: the next wait reports it again
+		}
+		e.bad[Worker_Epoll_Set::bad_index(eslot[idx])].delivered = true;
+		return (int)idx;
+	}
+	Reactor_Slot *s = e.reactor.resolve(r.token);
 	if (s == nullptr) {
 		return -1;
 	}
