@@ -3376,50 +3376,57 @@ static void execute_stats_statement(SQLite3DB& stats, const char* query, bool me
 	*resultset = result.release();
 }
 
-// Return true if `query` contains a second non-empty statement after the
-// first statement terminator. Trailing whitespace, semicolons and comments
-// are allowed. Quoted strings/identifiers and comments are skipped using
-// SQLite lexical rules, matching what the admin SQLite backend parses.
-static bool admin_query_has_multiple_statements(const char *query) {
+// Skip whitespace, empty statements and comments (--, # and /* */) starting at p.
+static const char *admin_skip_ws_comments_semicolons(const char *p, bool skip_semicolons) {
+	for (;;) {
+		while (*p && isspace((unsigned char)*p)) {
+			p++;
+		}
+		if (p[0] == '-' && p[1] == '-') {
+			p += 2;
+			while (*p && *p != '\n') {
+				p++;
+			}
+			continue;
+		}
+		if (p[0] == '#') {
+			p++;
+			while (*p && *p != '\n') {
+				p++;
+			}
+			continue;
+		}
+		if (p[0] == '/' && p[1] == '*') {
+			p += 2;
+			while (*p && !(p[0] == '*' && p[1] == '/')) {
+				p++;
+			}
+			if (*p) {
+				p += 2;
+			}
+			continue;
+		}
+		if (skip_semicolons && *p == ';') {
+			p++;
+			continue;
+		}
+		break;
+	}
+	return p;
+}
+
+// Fallback scanner for admin commands that are not valid SQLite statements
+// (LOAD/SAVE/SHOW/PROXYSQL/...). SQLite prepare with pzTail is authoritative
+// for actual SQL statements; this scanner handles quoted strings/identifiers,
+// SQLite parameter tokens and comments.
+static bool admin_query_scan_has_multiple_statements(const char *query) {
 	if (!query) {
 		return false;
 	}
-	const char *p = query;
-	auto skip_ws_and_comments = [&p](bool skip_semicolons) {
-		for (;;) {
-			while (*p && isspace((unsigned char)*p)) {
-				p++;
-			}
-			if (p[0] == '-' && p[1] == '-') {
-				p += 2;
-				while (*p && *p != '\n') {
-					p++;
-				}
-				continue;
-			}
-			if (p[0] == '/' && p[1] == '*') {
-				p += 2;
-				while (*p && !(p[0] == '*' && p[1] == '/')) {
-					p++;
-				}
-				if (*p) {
-					p += 2;
-				}
-				continue;
-			}
-			if (skip_semicolons && *p == ';') {
-				p++;
-				continue;
-			}
-			break;
-		}
-	};
-	// Skip leading whitespace, comments and empty statements.
-	skip_ws_and_comments(true);
+	const char *p = admin_skip_ws_comments_semicolons(query, true);
 	if (*p == '\0') {
 		return false;
 	}
-	// Scan the first statement.
 	while (*p) {
 		const char c = *p;
 		if (c == '\'' || c == '"' || c == '`') {
@@ -3455,6 +3462,13 @@ static bool admin_query_has_multiple_statements(const char *query) {
 			}
 			continue;
 		}
+		if (c == '#') {
+			p++;
+			while (*p && *p != '\n') {
+				p++;
+			}
+			continue;
+		}
 		if (c == '/' && p[1] == '*') {
 			p += 2;
 			while (*p && !(p[0] == '*' && p[1] == '/')) {
@@ -3465,15 +3479,57 @@ static bool admin_query_has_multiple_statements(const char *query) {
 			}
 			continue;
 		}
+		if (c == '?') {
+			p++;
+			while (isdigit((unsigned char)*p)) {
+				p++;
+			}
+			continue;
+		}
+		if (c == ':' || c == '@' || c == '$') {
+			const char kind = c;
+			p++;
+			while (isalnum((unsigned char)*p) || *p == '_' || *p == ':') {
+				p++;
+			}
+			if (kind == '$' && *p == '(') {
+				p++;
+				while (*p && *p != ')') {
+					p++;
+				}
+				if (*p) {
+					p++;
+				}
+			}
+			continue;
+		}
 		if (c == ';') {
 			p++;
 			break;
 		}
 		p++;
 	}
-	// After the first statement only whitespace, comments and semicolons are allowed.
-	skip_ws_and_comments(true);
+	p = admin_skip_ws_comments_semicolons(p, true);
 	return *p != '\0';
+}
+
+static bool admin_query_has_multiple_statements(SQLite3DB *db, const char *query) {
+	if (!query) {
+		return false;
+	}
+	sqlite3 *sqlite = db ? db->get_db() : nullptr;
+	if (sqlite) {
+		sqlite3_stmt *stmt = nullptr;
+		const char *tail = nullptr;
+		const int rc = proxy_sqlite3_prepare_v2(sqlite, query, -1, &stmt, &tail);
+		if (stmt) {
+			proxy_sqlite3_finalize(stmt);
+		}
+		if (rc == SQLITE_OK) {
+			return tail ? *admin_skip_ws_comments_semicolons(tail, true) != '\0' : false;
+		}
+	}
+	return admin_query_scan_has_multiple_statements(query);
 }
 
 template<typename S>
@@ -3573,13 +3629,6 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		goto __run_query;
 	}
 
-	if (admin_query_has_multiple_statements(query)) {
-		proxy_warning("Multiple statements in a single Admin query are not supported\n");
-		SPA->send_error_msg_to_client(sess, "Multiple statements are not supported in a single query");
-		run_query = false;
-		goto __run_query;
-	}
-
 	// add global mutex, see bug #1188. The depth counter records the
 	// per-thread ownership so every re-entrant door of the same mutex
 	// (plugin services reached from this statement) re-enters instead of
@@ -3604,6 +3653,22 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 #else
 	proxysql_admin_global_sql_lock(pa->sql_query_global_mutex);
 #endif /* PROXYSQL40 */
+
+	{
+		// The internal cluster handshake carries a semicolon-separated list of
+		// admin interfaces as its second argument.
+		const bool is_cluster_uuid_cmd =
+			strncasecmp(query_no_space, "PROXYSQL CLUSTER_NODE_UUID ",
+				sizeof("PROXYSQL CLUSTER_NODE_UUID ") - 1) == 0;
+		SQLite3DB *checkdb = (sess->session_type == PROXYSQL_SESSION_ADMIN)
+			? pa->admindb : pa->statsdb_reader;
+		if (!is_cluster_uuid_cmd && admin_query_has_multiple_statements(checkdb, query)) {
+			proxy_warning("Multiple statements in a single Admin query are not supported\n");
+			SPA->send_error_msg_to_client(sess, "Multiple statements are not supported in a single query");
+			run_query = false;
+			goto __run_query;
+		}
+	}
 
 		if (strcasestr(query_no_space, "INFORMATION_SCHEMA.TABLES") != nullptr) {
 			const char* info_table_name = "SELECT table_name FROM INFORMATION_SCHEMA.TABLES WHERE table_schema = DATABASE() AND table_name = '";
