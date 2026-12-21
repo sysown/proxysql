@@ -44,6 +44,29 @@ void test_touch_and_ready() {
 	ok(!unregistered.touched.linked() && !unregistered.ready.linked(), "an unregistered session is never linked");
 }
 
+/**
+ * @brief The TOUCHED pass queues a session for READY without touching it again.
+ * @details A finished mirror (or a session to close) is queued for READY on every visit
+ *          until the READY pass closes it: with mark_ready() the pass re-touched the
+ *          session it was evaluating and never ended.
+ */
+void test_enqueue_ready_no_touch() {
+	auto s = make_sessions();
+	Epoll_Thread_State st;
+	st.touch(s[0]);
+	st.touch(s[1]);
+	unsigned int visits = 0;
+	while (Epoll_Session_State *e = st.touched.pop_front()) {
+		if (++visits > 10) break;
+		st.enqueue_ready(*e);
+	}
+	ok(visits == 2, "a TOUCHED pass that queues every session for READY visits each once (%u visits)", visits);
+	ok(st.is_ready(s[0]) && st.is_ready(s[1]) && st.touched.empty(), "enqueue_ready() queues for READY and does not touch");
+	Epoll_Session_State unregistered;
+	st.enqueue_ready(unregistered);
+	ok(!unregistered.ready.linked(), "enqueue_ready() ignores an unregistered session");
+}
+
 void test_mark_ready_during_pass() {
 	auto s = make_sessions();
 	Epoll_Thread_State st;
@@ -129,10 +152,11 @@ void test_destructor_unlinks() {
 } // namespace
 
 int main() {
-	plan(23);
+	plan(26);
 	test_init_minimal();
 
 	test_touch_and_ready();
+	test_enqueue_ready_no_touch();
 	test_mark_ready_during_pass();
 	test_sweep_flag();
 	test_hash();

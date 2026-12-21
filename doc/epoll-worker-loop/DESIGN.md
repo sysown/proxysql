@@ -232,6 +232,7 @@ The lock windows match `run()`:
    d. If this is a mirror session in `WAITING_CLIENT_DATA`, call `mark_ready` so the body reaps it next pass. This matches the poll engine's next-iteration reap and keeps `mirror_sessions_current` correct.
    e. Update the deadline (§7).
    f. Classify the session as ACTIVE or PARKED.
+   In b–d the pass queues the session for READY without touching it again (`enqueue_ready`): `mark_ready` would put the session being evaluated back on the TOUCHED list, and a session that stays in a b–d state until the READY pass runs (a finished mirror, `healthy==0`, `killed`) would keep this pass from ending.
    g. Set `to_process = 0` unless the session is in READY.
 4. **Compute `ttw` while the mutex is still held**, so there is no data race with `kill_session` on READY.
    - `ttw = 0` if READY is non-empty, the previous epoll batch was full, or `tune_queued_work_poll_timeout` reports runnable work.

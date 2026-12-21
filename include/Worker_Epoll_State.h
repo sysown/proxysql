@@ -120,6 +120,19 @@ struct Epoll_Thread_State {
 	void mark_ready(Epoll_Session_State &e, bool from_sweep = false) {
 		if (e.thread_sess_idx == UINT32_MAX) return;
 		touch(e);
+		enqueue_ready(e, from_sweep);
+	}
+
+	/**
+	 * @brief Queues a session for a READY pass without touching it.
+	 * @details For the TOUCHED pass itself: the session it is evaluating must not be put
+	 *          back on the TOUCHED list, or the pass never ends (a session the READY pass
+	 *          must close stays in that state until the READY pass runs). Otherwise as
+	 *          mark_ready().
+	 * @param from_sweep true only for the ACTIVE maintenance sweep (sweep-rescue accounting).
+	 */
+	void enqueue_ready(Epoll_Session_State &e, bool from_sweep = false) {
+		if (e.thread_sess_idx == UINT32_MAX) return;
 		if (e.ready.linked()) {
 			if (!from_sweep) e.flags &= ~EPS_SWEEP_ONLY;
 			return;

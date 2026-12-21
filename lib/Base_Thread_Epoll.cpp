@@ -158,7 +158,7 @@ void Base_Thread::epoll_touched_pass() {
 			if ((e->flags & EPS_SHUT_SEEN) == 0) {
 				e->flags |= EPS_SHUT_SEEN;
 				sess->to_process = 1;
-				st.mark_ready(*e);
+				st.enqueue_ready(*e);
 			}
 		} else {
 			e->flags &= ~EPS_SHUT_SEEN;
@@ -173,15 +173,16 @@ void Base_Thread::epoll_touched_pass() {
 					(bds->myconn->async_state_machine != ASYNC_IDLE || sess->status == FAST_FORWARD)) {
 					e->flags |= EPS_CANCEL_SEEN;
 					sess->to_process = 1;
-					st.mark_ready(*e);
+					st.enqueue_ready(*e);
 				}
 			} else {
 				e->flags &= ~EPS_CANCEL_SEEN;
 			}
 		}
-		// (d) finished mirror, and sessions the body must close
+		// (d) finished mirror, and sessions the body must close. enqueue_ready(), not
+		// mark_ready(): re-touching the session evaluated here would never end this pass.
 		if ((sess->mirror && sess->status == WAITING_CLIENT_DATA) || sess->healthy == 0 || sess->killed) {
-			st.mark_ready(*e);
+			st.enqueue_ready(*e);
 		}
 		// kill hash: ids are assigned inside handlers, which touch their session.
 		if (e->hashed_id != sess->thread_session_id) {
