@@ -20,6 +20,7 @@
 
 #ifdef PROXYSQL_EPOLL_ENGINE
 
+#include <type_traits>
 #include <cstdint>
 #include <unordered_map>
 #include "Intrusive_List.h"
@@ -177,24 +178,47 @@ struct Epoll_Thread_State {
 	}
 };
 
-#define EPOLL_TOUCH(thr, sess) do { \
-	auto *_ep_thr = (thr); \
-	if (_ep_thr != nullptr && _ep_thr->epoll_state != nullptr) _ep_thr->epoll_state->touch((sess)->epoll); \
-} while (0)
+/**
+ * @brief Whether Thr and Sess carry the epoll-engine members.
+ * @details Mock types in unit tests (e.g. worker_scheduler_cost_unit-t) instantiate
+ *          Worker_Scheduler without them; the hooks then compile to nothing.
+ */
+template<typename Thr, typename Sess, typename = void>
+struct epoll_hookable : std::false_type {};
+template<typename Thr, typename Sess>
+struct epoll_hookable<Thr, Sess, std::void_t<
+	decltype(std::declval<Thr&>().epoll_state),
+	decltype(std::declval<Sess&>().epoll)>> : std::true_type {};
 
-#define EPOLL_MARK_READY(thr, sess, set_to_process) do { \
-	auto *_ep_thr = (thr); \
-	if (_ep_thr != nullptr && _ep_thr->epoll_state != nullptr) { \
-		if (set_to_process) (sess)->to_process = 1; \
-		_ep_thr->epoll_state->mark_ready((sess)->epoll); \
-	} \
-} while (0)
+/** @brief touch() hook; no-op without an epoll-mode state. */
+template<typename Thr, typename Sess>
+inline void epoll_hook_touch(Thr *thr, Sess *sess) {
+	if constexpr (epoll_hookable<Thr, Sess>::value) {
+		if (thr != nullptr && thr->epoll_state != nullptr) thr->epoll_state->touch(sess->epoll);
+	}
+}
+/** @brief mark_ready() hook; no-op without an epoll-mode state. */
+template<typename Thr, typename Sess>
+inline void epoll_hook_mark_ready(Thr *thr, Sess *sess, bool set_to_process) {
+	if constexpr (epoll_hookable<Thr, Sess>::value) {
+		if (thr != nullptr && thr->epoll_state != nullptr) {
+			if (set_to_process) sess->to_process = 1;
+			thr->epoll_state->mark_ready(sess->epoll);
+		}
+	}
+}
+/** @brief Session-id hash hook; no-op without an epoll-mode state. */
+template<typename Thr, typename Sess>
+inline void epoll_hook_hash_set(Thr *thr, Sess *sess) {
+	if constexpr (epoll_hookable<Thr, Sess>::value) {
+		if (thr != nullptr && thr->epoll_state != nullptr)
+			thr->epoll_state->hash_set(sess->epoll, sess->thread_session_id);
+	}
+}
 
-#define EPOLL_HASH_SET(thr, sess) do { \
-	auto *_ep_thr = (thr); \
-	if (_ep_thr != nullptr && _ep_thr->epoll_state != nullptr) \
-		_ep_thr->epoll_state->hash_set((sess)->epoll, (sess)->thread_session_id); \
-} while (0)
+#define EPOLL_TOUCH(thr, sess) epoll_hook_touch((thr), (sess))
+#define EPOLL_MARK_READY(thr, sess, set_to_process) epoll_hook_mark_ready((thr), (sess), (set_to_process))
+#define EPOLL_HASH_SET(thr, sess) epoll_hook_hash_set((thr), (sess))
 
 #else // PROXYSQL_EPOLL_ENGINE
 

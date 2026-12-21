@@ -24,6 +24,13 @@
 #include "Worker_Epoll_State.h"
 #include "Worker_Scheduler.h"
 
+#ifdef PROXYSQL_EPOLL_ENGINE
+// The hooks compile to nothing for types without the epoll members (unit-test mocks).
+// The real worker and session types must always be hookable.
+static_assert(epoll_hookable<MySQL_Thread, MySQL_Session>::value, "MySQL epoll hooks must be active");
+static_assert(epoll_hookable<PgSQL_Thread, PgSQL_Session>::value, "PgSQL epoll hooks must be active");
+#endif // PROXYSQL_EPOLL_ENGINE
+
 namespace {
 
 /** @brief Calls @p fn on every stream of a session: the client and every backend. */
