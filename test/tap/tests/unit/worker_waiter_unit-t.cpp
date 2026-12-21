@@ -1000,32 +1000,100 @@ static void test_buffered_pgsql_retry() {
 	close(peer);
 }
 
-static void test_pgsql_cache() {
-	PgSQL_Thread worker;
+template<class Worker, class Connection, class Pool, class Handler>
+static void test_local_cache(Pool *pool, Handler *handler, int& factor, const char *name) {
+	Worker worker;
 	if (!worker.init()) BAIL_OUT("worker init failed");
-	GloPTH->num_threads = 2;
-	PgSQL_srv_info_t info {"waiter-cache-unit", 5432, "unit"};
-	PgSQL_srv_opts_t opts {1, 100, 0};
-	PgHGM->wrlock();
-	int rc = PgHGM->create_new_server_in_hg(105, info, opts);
-	auto *hg = PgHGM->MyHGC_find(105);
-	PgHGM->wrunlock();
+	const auto saved_threads = handler->num_threads;
+	const int saved_factor = factor;
+	handler->num_threads = 2;
+	const unsigned hid = 105;
+	pool->wrlock();
+	int rc = pool->create_new_server_in_hg(hid, {"waiter-cache-unit", 1234, "unit"}, {1, 200, 0});
+	auto *hg = pool->MyHGC_find(hid);
+	pool->wrunlock();
 	if (rc || !hg || hg->mysrvs->cnt() != 1) BAIL_OUT("server init failed");
 	auto *server = hg->mysrvs->idx(0);
-	auto *conn = new PgSQL_Connection(false);
-	conn->parent = server;
-	conn->async_state_machine = ASYNC_IDLE;
-	conn->reusable = true;
-	conn->largest_query_length = 0;
-	server->ConnectionsUsed->add(conn);
+	auto release = [&](unsigned count, unsigned expected_local, const char *description) {
+		const unsigned free_before = server->ConnectionsFree->conns_length();
+		for (unsigned i = 0; i < count; ++i) {
+			Connection *conn;
+			if constexpr (std::is_same_v<Connection, MySQL_Connection>) {
+				conn = new MySQL_Connection();
+				conn->mysql = mysql_init(nullptr);
+				conn->ret_mysql = conn->mysql;
+				conn->mysql->charset = mariadb_get_charset_by_name("utf8mb4");
+				conn->healthy = true;
+			} else {
+				conn = new PgSQL_Connection(false);
+			}
+			conn->parent = server;
+			conn->async_state_machine = ASYNC_IDLE;
+			conn->reusable = true;
+			conn->largest_query_length = 0;
+			server->ConnectionsUsed->add(conn);
+			worker.push_MyConn_local(conn);
+		}
+		ok(server->ConnectionsUsed->conns_length() == expected_local &&
+			server->ConnectionsFree->conns_length() == free_before + count - expected_local,
+			"%s: %s (%u of %u retained)", name, description, expected_local, count);
+		worker.return_local_connections();
+		ok(server->ConnectionsUsed->conns_length() == 0 &&
+			server->ConnectionsFree->conns_length() == free_before + count,
+			"%s: unused releases are published at the end of the pass", name);
+	};
+
+	char variable[] = "local_cache_starvation_factor";
+	ok(handler->get_variable_int(variable) == 0, "%s: starvation retention defaults to zero", name);
+	ok(!handler->set_variable(variable, "-1") && !handler->set_variable(variable, "2147483648") &&
+		!handler->set_variable(variable, "4294967296") && !handler->set_variable(variable, "invalid"),
+		"%s: invalid starvation factors rejected", name);
+	ok(handler->set_variable(variable, "3"), "%s: starvation factor is configurable", name);
+	worker.refresh_variables();
+	ok(factor == 3, "%s: worker refresh receives starvation factor", name);
+	ok(handler->set_variable(variable, "0"), "%s: starvation retention can be disabled again", name);
+	worker.refresh_variables();
+
+	factor = 0;
+	release(6, 6, "all eligible releases retained without starvation");
 	PgSQL_Waiter_Node node;
-	node.hid = 105;
+	node.hid = hid;
 	worker.waiter_lists.push_back(node);
-	worker.push_MyConn_local(conn);
-	ok(server->ConnectionsUsed->conns_length() == 0 && server->ConnectionsFree->conns_length() == 1,
-		"PgSQL: queued waiter publishes releases when peer workers need access");
+	release(6, 0, "local waiter bypasses the cache by default");
 	worker.waiter_lists.unlink(node);
-	worker.return_local_connections();
+	worker.note_pool_attempt(true);
+	release(6, 0, "current pass checkout miss bypasses cache");
+	worker.update_partition_gate();
+	release(6, 0, "previous pass checkout miss bypasses cache");
+	worker.update_partition_gate();
+
+	HostgroupPoolWait peer_wait;
+	peer_wait.observe(&hg->pool_stats, 1000000, false, hid);
+	release(6, 0, "peer hostgroup waiter bypasses cache by default");
+	ok(worker.push_local_counter == 0, "%s: disabled retention and uncontended releases do not advance the counter", name);
+	factor = 3;
+	release(12, 2, "factor 3 retains one in six during starvation");
+	factor = 5;
+	// The counter continues across changes of the tuning variable.
+	release(20, 2, "factor 5 retains one in ten during starvation");
+	peer_wait.finish(1000001);
+	release(6, 6, "all releases retained again after starvation clears");
+	ok(worker.push_local_counter == 32, "%s: only releases during enabled starvation retention advance the counter", name);
+	handler->num_threads = 4;
+	factor = 3;
+	worker.waiter_lists.push_back(node);
+	release(24, 2, "four workers with factor 3 retain one in twelve during starvation");
+	worker.waiter_lists.unlink(node);
+	handler->num_threads = 1;
+	factor = 0;
+	worker.note_pool_attempt(true);
+	worker.waiter_lists.push_back(node);
+	peer_wait.observe(&hg->pool_stats, 1000002, false, hid);
+	release(6, 6, "single-worker caching stays enabled even with waiters");
+	peer_wait.cancel();
+	worker.waiter_lists.unlink(node);
+	handler->num_threads = saved_threads;
+	factor = saved_factor;
 }
 
 #else
@@ -1110,7 +1178,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(206);
+	plan(259);
 #else
 	plan(27);
 #endif
@@ -1149,7 +1217,8 @@ int main() {
 	test_cross_worker_wait<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, true>(PgHGM, "PgSQL");
 	test_mixed_waiters<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>(MyHGM, "MySQL");
 	test_mixed_waiters<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>(PgHGM, "PgSQL");
-	test_pgsql_cache();
+	test_local_cache<MySQL_Thread, MySQL_Connection>(MyHGM, GloMTH, mysql_thread___local_cache_starvation_factor, "MySQL");
+	test_local_cache<PgSQL_Thread, PgSQL_Connection>(PgHGM, GloPTH, pgsql_thread___local_cache_starvation_factor, "PgSQL");
 #else
 	test_stable_tier();
 #endif

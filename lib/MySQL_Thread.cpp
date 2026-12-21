@@ -409,6 +409,9 @@ static char * mysql_thread_variables_names[]= {
 	//(char *)"default_charset", // removed in 2.0.13 . Obsoleted previously using MySQL_Variables instead
 	(char *)"handle_unknown_charset",
 	(char *)"free_connections_pct",
+#ifdef PROXYSQL31
+	(char *)"local_cache_starvation_factor",
+#endif // PROXYSQL31
 	(char *)"connection_warming",
 #ifdef IDLE_THREADS
 	(char *)"session_idle_ms",
@@ -1380,6 +1383,9 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.connect_timeout_server=1000;
 	variables.connect_timeout_server_max=10000;
 	variables.free_connections_pct=10;
+#ifdef PROXYSQL31
+	variables.local_cache_starvation_factor = 0;
+#endif // PROXYSQL31
 	variables.connect_retries_delay=1;
 	variables.monitor_enabled=true;
 	variables.monitor_history=7200000; // changed in 2.6.0 : was 600000
@@ -2404,6 +2410,16 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 	// convert name to string, and lowercase
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c){ return std::tolower(c); });
+#ifdef PROXYSQL31
+	if (nameS == "local_cache_starvation_factor") {
+		char* end = nullptr;
+		errno = 0;
+		const long factor = strtol(value, &end, 10);
+		if (end == value || *end != '\0' || errno == ERANGE || factor < 0 || factor > INT_MAX) {
+			return false;
+		}
+	}
+#endif // PROXYSQL31
 	{
 		// integer variable ?
 		std::unordered_map<std::string, std::tuple<int *, int, int, bool>>::const_iterator it = VariablesPointers_int.find(nameS);
@@ -3192,6 +3208,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["connpoll_reset_queue_length"] = make_tuple(&variables.connpoll_reset_queue_length, 0,           10000, false);
 		VariablesPointers_int["default_max_latency_ms"]      = make_tuple(&variables.default_max_latency_ms,      0, 20*24*3600*1000, false);
 		VariablesPointers_int["free_connections_pct"]        = make_tuple(&variables.free_connections_pct,        0,             100, false);
+#ifdef PROXYSQL31
+		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
+#endif // PROXYSQL31
 		VariablesPointers_int["poll_timeout"]                = make_tuple(&variables.poll_timeout,               10,           20000, false);
 		VariablesPointers_int["poll_timeout_on_failure"]     = make_tuple(&variables.poll_timeout_on_failure,    10,           20000, false);
 		VariablesPointers_int["reset_connection_algorithm"]  = make_tuple(&variables.reset_connection_algorithm,  1,               2, false);
@@ -5488,6 +5507,9 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(connect_timeout_server);
 	REFRESH_VARIABLE_INT(connect_timeout_server_max);
 	REFRESH_VARIABLE_INT(free_connections_pct);
+#ifdef PROXYSQL31
+	REFRESH_VARIABLE_INT(local_cache_starvation_factor);
+#endif // PROXYSQL31
 	REFRESH_VARIABLE_INT(fast_forward_grace_close_ms);
 #ifdef PROXYSQLFFTO
 	REFRESH_VARIABLE_BOOL(ffto_enabled);
@@ -7576,41 +7598,31 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 		return;
 	}
 
-	// Bounded local cache: cache 1-in-N releases (N = mysql_threads), push the
-	// rest to the shared HGM pool so peer workers can pick them up.
-#ifdef PROXYSQL31
-	// At N=1 retain for the same worker, whose scheduler can use the local cache.
-	// With multiple workers, publish while local or pool waiters need capacity.
-#else
-	// At N=1 always cache (no sibling to share with).
-#endif // PROXYSQL31
-	// Rationale: avoids the connection-hoarding behavior that starved sibling
-	// workers at high client count, while preserving most of the lock-amortization
-	// benefit at lower client counts.
+	// Cache eligible releases until the end of the worker pass, subject to
+	// sharing capacity with waiting workers.
 	MySrvC *mysrvc=(MySrvC *)c->parent;
 	// reset insert_id #1093
 	c->mysql->insert_id = 0;
 	if (mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE) {
-        const unsigned n = (GloMTH && GloMTH->num_threads > 0) ? GloMTH->num_threads : 1;
+		const unsigned n = (GloMTH && GloMTH->num_threads > 0) ? GloMTH->num_threads : 1;
+		if (c->async_state_machine == ASYNC_IDLE) {
 #ifdef PROXYSQL31
-        if (c->async_state_machine == ASYNC_IDLE) {
-            if (releasing_session) releasing_session->note_backend_release(mysrvc->myhgc->hid);
-        }
-        if (c->async_state_machine == ASYNC_IDLE && (n == 1 || (!pool_has_waiters() && waiter_lists.empty()))) {
+			if (releasing_session) releasing_session->note_backend_release(mysrvc->myhgc->hid);
+			if (should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
+				mysql_thread___local_cache_starvation_factor, push_local_counter)) {
 #else
-        if (c->async_state_machine == ASYNC_IDLE) {
-#endif
-		if ((push_local_counter++ % n) == 0) {
+			if ((push_local_counter++ % n) == 0) {
+#endif // PROXYSQL31
 #ifdef PROXYSQL40
-			const size_t required_capacity = cached_connections->len + 1;
-			if (aws_locality_candidates.capacity() < required_capacity) {
-				const size_t grown_capacity = std::max<size_t>(
-					32, std::max(required_capacity,
-						aws_locality_candidates.capacity() * 2));
-				aws_locality_candidates.reserve(grown_capacity);
-			}
+				const size_t required_capacity = cached_connections->len + 1;
+				if (aws_locality_candidates.capacity() < required_capacity) {
+					const size_t grown_capacity = std::max<size_t>(
+						32, std::max(required_capacity,
+							aws_locality_candidates.capacity() * 2));
+					aws_locality_candidates.reserve(grown_capacity);
+				}
 #endif
-			cached_connections->add(c);
+				cached_connections->add(c);
 				return;
 			}
 		}

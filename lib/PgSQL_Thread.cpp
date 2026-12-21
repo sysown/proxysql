@@ -315,6 +315,9 @@ static char* pgsql_thread_variables_names[] = {
 	//(char *)"default_charset", // removed in 2.0.13 . Obsoleted previously using MySQL_Variables instead
 	(char*)"handle_unknown_charset",
 	(char*)"free_connections_pct",
+#ifdef PROXYSQL31
+	(char*)"local_cache_starvation_factor",
+#endif // PROXYSQL31
 	(char*)"connection_warming",
 #ifdef IDLE_THREADS
 	(char*)"session_idle_ms",
@@ -1078,6 +1081,9 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.connect_timeout_server = 1000;
 	variables.connect_timeout_server_max = 10000;
 	variables.free_connections_pct = 10;
+#ifdef PROXYSQL31
+	variables.local_cache_starvation_factor = 0;
+#endif // PROXYSQL31
 	variables.connect_retries_delay = 1;
 	variables.monitor_enabled = true;
 	variables.monitor_history = 7200000; // changed in 2.6.0 : was 600000
@@ -1785,6 +1791,16 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 	// convert name to string, and lowercase
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c) { return std::tolower(c); });
+#ifdef PROXYSQL31
+	if (nameS == "local_cache_starvation_factor") {
+		char* end = nullptr;
+		errno = 0;
+		const long factor = strtol(value, &end, 10);
+		if (end == value || *end != '\0' || errno == ERANGE || factor < 0 || factor > INT_MAX) {
+			return false;
+		}
+	}
+#endif // PROXYSQL31
 	{
 		// integer variable ?
 		std::unordered_map<std::string, std::tuple<int*, int, int, bool>>::const_iterator it = VariablesPointers_int.find(nameS);
@@ -2480,6 +2496,9 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		// backend management
 		VariablesPointers_int["default_max_latency_ms"] = make_tuple(&variables.default_max_latency_ms, 0, 20 * 24 * 3600 * 1000, false);
 		VariablesPointers_int["free_connections_pct"] = make_tuple(&variables.free_connections_pct, 0, 100, false);
+#ifdef PROXYSQL31
+		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
+#endif // PROXYSQL31
 		VariablesPointers_int["poll_timeout"] = make_tuple(&variables.poll_timeout, 10, 20000, false);
 		VariablesPointers_int["poll_timeout_on_failure"] = make_tuple(&variables.poll_timeout_on_failure, 10, 20000, false);
 		VariablesPointers_int["shun_on_failures"] = make_tuple(&variables.shun_on_failures, 0, 10000000, false);
@@ -4578,6 +4597,9 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___default_max_latency_ms = GloPTH->get_variable_int((char*)"default_max_latency_ms");
 	pgsql_thread___unshun_algorithm = GloPTH->get_variable_int((char*)"unshun_algorithm");
 	pgsql_thread___free_connections_pct = GloPTH->get_variable_int((char*)"free_connections_pct");
+#ifdef PROXYSQL31
+	pgsql_thread___local_cache_starvation_factor = GloPTH->get_variable_int((char*)"local_cache_starvation_factor");
+#endif // PROXYSQL31
 	pgsql_thread___kill_backend_connection_when_disconnect = (bool)GloPTH->get_variable_int((char*)"kill_backend_connection_when_disconnect");
 #ifdef PROXYSQL31
 	pgsql_thread___use_native_backend_protocol = (bool)GloPTH->get_variable_int((char*)"use_native_backend_protocol");
@@ -6481,12 +6503,8 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 }
 
 void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releasing_session) {
-	// Bounded local cache: cache 1-in-N releases (N = pgsql_threads), push the
-	// rest to the shared HGM pool so peer workers can pick them up.
-	// At N=1 always cache (no sibling to share with).
-	// Rationale: avoids the connection-hoarding behavior that starved sibling
-	// workers at high client count, while preserving most of the lock-amortization
-	// benefit at lower client counts.
+	// Cache eligible releases until the end of the worker pass, subject to
+	// sharing capacity with waiting workers.
 	PgSQL_SrvC* mysrvc = (PgSQL_SrvC*)c->parent;
 	if (mysrvc->status == MYSQL_SERVER_STATUS_ONLINE) {
 		if (c->async_state_machine == ASYNC_IDLE) {
@@ -6496,24 +6514,14 @@ void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releas
 #endif
 			unsigned int n = (GloPTH && GloPTH->num_threads > 0) ? GloPTH->num_threads : 1;
 #ifdef PROXYSQL31
-			// With multiple workers, bypass local caching when there are waiters.
-			// return_local_connections() only publishes the cache at the end
-			// of the pass, and a pass walks every session this worker owns --
-			// so the time a cached connection stays invisible to peer workers
-			// grows with client count, precisely when starvation is worst.
-			// The 1-in-N ratio below is fixed and does not scale with that.
-			if (n == 1 || (!pool_has_waiters() && waiter_lists.empty())) {
-				if ((push_local_counter++ % n) == 0) {
-					cached_connections->add(c);
-					return;
-				}
-			}
+			if (should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
+				pgsql_thread___local_cache_starvation_factor, push_local_counter)) {
 #else
 			if ((push_local_counter++ % n) == 0) {
+#endif // PROXYSQL31
 				cached_connections->add(c);
 				return;
 			}
-#endif // PROXYSQL31
 		}
 	}
 	PgHGM->push_MyConn_to_pool(c);

@@ -234,7 +234,11 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
     std::vector<unsigned> released_hostgroups;
     std::deque<MySQL_Session*> session_continuations;
 #endif
+#ifdef PROXYSQL31
+	uint64_t push_local_counter; // Counts eligible releases during starvation when retention is enabled.
+#else
     unsigned int push_local_counter;	// round-robin counter for bounded local caching: cache 1-in-N where N = mysql_threads
+#endif // PROXYSQL31
 #ifdef PROXYSQL31
 	std::shared_ptr<const MySQLServerVersionByInterfaceMap>
 		server_version_by_interface_snapshot_ {
@@ -703,6 +707,9 @@ class MySQL_Threads_Handler
 		int connect_timeout_server;
 		int connect_timeout_server_max;
 		int free_connections_pct;
+#ifdef PROXYSQL31
+		int local_cache_starvation_factor;
+#endif // PROXYSQL31
 #ifdef IDLE_THREADS
 		int session_idle_ms;
 #endif // IDLE_THREADS

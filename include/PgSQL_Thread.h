@@ -167,7 +167,11 @@ private:
 	//bool maintenance_loop;
 
 	PtrArray* cached_connections;
+#ifdef PROXYSQL31
+	uint64_t push_local_counter; // Counts eligible releases during starvation when retention is enabled.
+#else
 	unsigned int push_local_counter;	// round-robin counter for bounded local caching: cache 1-in-N where N = pgsql_threads
+#endif // PROXYSQL31
 #ifdef PROXYSQL31
 	bool collecting_releases = false;
 	std::vector<unsigned> released_hostgroups;
@@ -1034,6 +1038,9 @@ public:
 		int connect_timeout_server;
 		int connect_timeout_server_max;
 		int free_connections_pct;
+#ifdef PROXYSQL31
+		int local_cache_starvation_factor;
+#endif // PROXYSQL31
 #ifdef IDLE_THREADS
 		int session_idle_ms;
 #endif // IDLE_THREADS
