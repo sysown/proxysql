@@ -292,6 +292,13 @@ void MySQL_Connection_userinfo::clear_password() {
 }
 
 void MySQL_Connection::compute_unknown_transaction_status() {
+	// COM_STMT_PREPARE does not execute the statement and its response does not
+	// necessarily carry transaction status flags. Keep the existing uncertainty
+	// until an execution or another command supplies a transaction verdict.
+	if (async_state_machine == ASYNC_STMT_PREPARE_SUCCESSFUL ||
+		async_state_machine == ASYNC_STMT_PREPARE_FAILED) {
+		return;
+	}
 	if (mysql) {
 		int _myerrno=mysql_errno(mysql);
 		if (_myerrno == 0) {
