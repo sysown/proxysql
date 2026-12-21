@@ -3402,8 +3402,8 @@ void PgSQL_Thread::enter_waiter(PgSQL_Session *sess, unsigned hid) {
 }
 
 void PgSQL_Thread::leave_waiter(PgSQL_Session *sess, bool restore_client) {
-	EPOLL_TOUCH(this, sess);
 	if (!sess->waiter_node.session) return;
+	EPOLL_TOUCH(this, sess);
 	waiter_lists.unlink(sess->waiter_node, curtime);
 	sess->waiter_node = PgSQL_Waiter_Node{};
 	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
