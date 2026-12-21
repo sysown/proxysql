@@ -3,6 +3,7 @@
 
 #include "proxysql.h"
 #include "Hostgroup_Strings.h"
+#include "HostgroupPoolStats.h"
 
 typedef struct _thr_id_username_t {
 	uint32_t id;
@@ -111,6 +112,19 @@ public:
 	/// partition gate already maintains.
 	inline bool pool_has_waiters() const {
 		return partition_pool_nulls > 0 || partition_pool_nulls_prev > 0;
+	}
+
+	// Unused local connections are published at the end of the worker pass.
+	// Retain all releases when there is no demand from waiting sessions.
+	// During starvation, publish all releases by default, or retain one in
+	// workers * starvation_factor releases when explicitly enabled.
+	inline bool should_cache_released_connection(unsigned workers, bool has_local_waiters,
+		const HostgroupPoolStats& pool_stats, int starvation_factor, uint64_t& release_counter) const {
+		if (workers == 1 || (!has_local_waiters && !pool_has_waiters() && !pool_stats.has_waiters())) {
+			return true;
+		}
+		return starvation_factor > 0 &&
+			(release_counter++ % (static_cast<uint64_t>(workers) * starvation_factor)) == 0;
 	}
 #endif // PROXYSQL31
 
