@@ -305,7 +305,9 @@ class PoolFixture {
 	MYSQL* admin;
 	const string user;
 	const string original_hg;
+	const string original_runtime_hg;
 	const string original_rules;
+	const string original_runtime_rules;
 	struct Variable {
 		const char* name;
 		string memory;
@@ -322,7 +324,9 @@ public:
 	PoolFixture(MYSQL* conn, const CommandLine& cl)
 		: admin(conn), user(sql_literal(cl.username)),
 		  original_hg(std::to_string(read_integer(admin, "SELECT default_hostgroup FROM mysql_users WHERE frontend=1 AND username=" + user))),
-		  original_rules(read_scalar(admin, "SELECT COALESCE(GROUP_CONCAT(rule_id),'NULL') FROM mysql_query_rules WHERE active=1", string{})) {
+		  original_runtime_hg(std::to_string(read_integer(admin, "SELECT default_hostgroup FROM runtime_mysql_users WHERE frontend=1 AND username=" + user))),
+		  original_rules(read_scalar(admin, "SELECT COALESCE(GROUP_CONCAT(rule_id),'NULL') FROM mysql_query_rules WHERE active=1", string{})),
+		  original_runtime_rules(read_scalar(admin, "SELECT COALESCE(GROUP_CONCAT(rule_id),'NULL') FROM runtime_mysql_query_rules WHERE active=1", string{})) {
 		if (read_integer(admin, "SELECT COUNT(*) FROM mysql_servers WHERE hostgroup_id=69250") != 0) {
 			throw std::runtime_error("Test hostgroup 69250 is already in use");
 		}
@@ -337,7 +341,7 @@ public:
 		setup_started = true;
 		exec_sql(admin, "INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,max_connections) "
 			"SELECT 69250,hostname,port,use_ssl,2 FROM runtime_mysql_servers WHERE status='ONLINE' AND hostgroup_id="
-			+ original_hg + " ORDER BY hostname,port LIMIT 1");
+			+ original_runtime_hg + " ORDER BY hostname,port LIMIT 1");
 		if (mysql_affected_rows(admin) != 1) throw std::runtime_error("Expected one online server in the test user's default hostgroup");
 		exec_sql(admin, "LOAD MYSQL SERVERS TO RUNTIME");
 		exec_sql(admin, "UPDATE mysql_users SET default_hostgroup=69250 WHERE frontend=1 AND username=" + user);
@@ -360,11 +364,17 @@ public:
 				success = false;
 			}
 		};
-		run("UPDATE mysql_users SET default_hostgroup=" + original_hg + " WHERE frontend=1 AND username=" + user);
+		// Restore the live routing values first, then put back the originally
+		// staged values without loading them to runtime.
+		run("UPDATE mysql_users SET default_hostgroup=" + original_runtime_hg + " WHERE frontend=1 AND username=" + user);
 		run("LOAD MYSQL USERS TO RUNTIME");
+		run("UPDATE mysql_users SET default_hostgroup=" + original_hg + " WHERE frontend=1 AND username=" + user);
 		// IN (NULL) matches no rows when there were no active rules to restore.
-		run("UPDATE mysql_query_rules SET active=1 WHERE rule_id IN (" + original_rules + ")");
+		run("UPDATE mysql_query_rules SET active=0 WHERE active=1");
+		run("UPDATE mysql_query_rules SET active=1 WHERE rule_id IN (" + original_runtime_rules + ")");
 		run("LOAD MYSQL QUERY RULES TO RUNTIME");
+		run("UPDATE mysql_query_rules SET active=0 WHERE active=1");
+		run("UPDATE mysql_query_rules SET active=1 WHERE rule_id IN (" + original_rules + ")");
 		for (const auto& variable : variables) {
 			run("UPDATE global_variables SET variable_value=" + sql_literal(variable.runtime) +
 				" WHERE variable_name=" + sql_literal(variable.name));
