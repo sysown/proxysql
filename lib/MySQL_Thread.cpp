@@ -5787,29 +5787,22 @@ void MySQL_Thread::unregister_session_connection_handler(int idx, bool _new) {
 }
 
 void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsigned int n) {
-	int c;
-	union {
-		struct sockaddr_in in;
-		struct sockaddr_in6 in6;
-	} custom_sockaddr;
-	struct sockaddr *addr=(struct sockaddr *)malloc(sizeof(custom_sockaddr));
-	socklen_t addrlen=sizeof(custom_sockaddr);
-	memset(addr, 0, sizeof(custom_sockaddr));
-	if (GloMTH->num_threads > 1) {
-		// there are more than 1 thread . We pause for a little bit to avoid all connections to be handled by the same thread
-#ifdef SO_REUSEPORT
-		if (GloVars.global.reuseport==false) { // only if reuseport is not enabled
-			//usleep(10+rand()%50);
+	const iface_info* ifi = GloMTH->MLM_find_iface_from_fd(myds->fd);
+	const unsigned int accept_limit = listener_accept_batch_limit(GloMTH->num_threads, ifi);
+	for (unsigned int accepted = 0; accepted < accept_limit; ++accepted) {
+		union {
+			struct sockaddr_in in;
+			struct sockaddr_in6 in6;
+		} custom_sockaddr;
+		struct sockaddr *addr=(struct sockaddr *)malloc(sizeof(custom_sockaddr));
+		socklen_t addrlen=sizeof(custom_sockaddr);
+		memset(addr, 0, sizeof(custom_sockaddr));
+		const int c = accept(myds->fd, addr, &addrlen);
+		if (c < 0) {
+			free(addr);
+			break;
 		}
-#else
-		//usleep(10+rand()%50);
-#endif /* SO_REUSEPORT */
-	}
-	c=accept(myds->fd, addr, &addrlen);
-	if (c>-1) { // accept() succeeded
-		iface_info *ifi=NULL;
 #ifdef PROXYSQL40
-		ifi=GloMTH->MLM_find_iface_from_fd(myds->fd);
 		if (ifi != nullptr) {
 			const auto gate = proxysql_plugin_listener_gate_close_if_closed(
 				ifi->address, static_cast<uint16_t>(ifi->port), c, monotonic_time());
@@ -5820,7 +5813,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 				}
 				mypolls.fds[n].revents=0;
 				free(addr);
-				return;
+				continue;
 			}
 		}
 #endif /* PROXYSQL40 */
@@ -5839,7 +5832,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 				close(c);
 				free(addr);
 				status_variables.stvar[st_var_client_host_error_killed_connections] += 1;
-				return;
+				continue;
 			}
 		}
 
@@ -5875,7 +5868,6 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 				break;
 		}
 
-		ifi=GloMTH->MLM_find_iface_from_fd(myds->fd); // here we try to get the info about the proxy bind address
 		if (ifi) {
 			sess->client_myds->proxy_addr.addr=strdup(ifi->address);
 			sess->client_myds->proxy_addr.port=ifi->port;
@@ -5890,7 +5882,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 			assert(mysql_sessions->len != 0 && mysql_sessions->index(mysql_sessions->len - 1) == sess);
 			unregister_session(mysql_sessions->len - 1);
 			delete sess;
-			return;
+			continue;
 		}
 		ioctl_FIONBIO(sess->client_myds->fd, 1);
 
@@ -5921,10 +5913,6 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 		// this 'initial handshake', leading to invalid state in dataflow, since it will be
 		// data in both ends of the datastream. For more details see #3342.
 		sess->writeout();
-	} else {
-		free(addr);
-		// if we arrive here, accept() failed
-		// because multiple threads try to handle the same incoming connection, this is OK
 	}
 }
 
