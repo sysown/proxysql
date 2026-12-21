@@ -1042,7 +1042,9 @@ FlushVariableStats ProxySQL_Admin::flush_pgsql_variables___database_to_runtime(S
 					variables.pgsql_processlist.show_extended = atoi(value);
 #ifdef IDLE_THREADS
 				} else if (strcmp(r->fields[0], (char*)"session_idle_show_processlist") == 0) {
-					variables.pgsql_processlist.show_idle_session = atoi(value);
+					// The stored value is "true"/"false"; atoi() made it always false.
+					variables.pgsql_processlist.show_idle_session =
+						strcasecmp(value, "true") == 0 || strcasecmp(value, "1") == 0;
 #endif // IDLE_THREADS
 				} else if (strcmp(r->fields[0], (char*)"processlist_max_query_length") == 0) {
 					variables.pgsql_processlist.max_query_length = atoi(value);
