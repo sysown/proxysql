@@ -12,7 +12,7 @@
 #include "Session_Scheduler.h"
 #include "Worker_Engine.h"
 #ifdef PROXYSQL_EPOLL_ENGINE
-#include "Worker_Poll_Tiers.h"
+#include "Worker_Epoll_Set.h"
 #endif // PROXYSQL_EPOLL_ENGINE
 
 
@@ -826,79 +826,115 @@ void Base_Thread::run_SetAllSession_ToProcess0() {
 template<typename T>
 bool Base_Thread::epoll_engine_start() {
 	T* thr = static_cast<T*>(this);
-	Worker_Poll_Tiers *t = new Worker_Poll_Tiers();
-	if (!t->init()) {
-		proxy_error("epoll engine: epoll_create1() failed (%s); this worker runs the poll engine\n", strerror(errno));
-		delete t;
+	Worker_Epoll_Set *e = new Worker_Epoll_Set();
+	if (!e->init()) {
+		proxy_error("epoll engine: epoll_create1() failed (%s); this worker stays in poll mode\n", strerror(errno));
+		delete e;
 		return false;
 	}
-	epoll_tiers = t;
-	thr->mypolls.tiers_enable(t);
+	epoll_set = e;
+	thr->mypolls.epoll_attach_all(e);
 	return true;
 }
 
 template<typename T>
 void Base_Thread::epoll_engine_stop() {
 	T* thr = static_cast<T*>(this);
-	if (epoll_tiers == nullptr) return;
+	if (epoll_set == nullptr) return;
 	// No per-fd syscalls: closing the epoll fd drops every registration.
-	thr->mypolls.tiers = nullptr;
-	delete epoll_tiers;
-	epoll_tiers = nullptr;
+	thr->mypolls.epset = nullptr;
+	delete epoll_set;
+	epoll_set = nullptr;
 }
 
 template<typename T>
 void Base_Thread::epoll_publish_all() {
 	T* thr = static_cast<T*>(this);
 	for (unsigned int i = 0; i < thr->mypolls.len; i++) {
-		thr->mypolls.tiers_publish(i);
+		thr->mypolls.epoll_publish(i);
 	}
 }
 
 template<typename T>
-void Base_Thread::epoll_promote_idle() {
+void Base_Thread::epoll_engine_leave() {
 	T* thr = static_cast<T*>(this);
-	auto &mp = thr->mypolls;
-	Worker_Poll_Tiers &t = *epoll_tiers;
-	unsigned long long promote_us = 0;
-	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
-		promote_us = (unsigned long long)pgsql_thread___worker_epoll_promote_ms * 1000;
-	} else {
-		promote_us = (unsigned long long)mysql_thread___worker_epoll_promote_ms * 1000;
-	}
-	const unsigned long long threshold = curtime > promote_us ? curtime - promote_us : 0;
-	// Backwards: a promotion swap-removes entry k with the last one, already visited.
-	for (size_t k = t.pset.size(); k-- > 1; ) {
-		const unsigned int idx = t.pset_owner[k];
-		auto *myds = mp.myds[idx];
-		bool eligible = false;
-		if (myds == nullptr) {
-			eligible = true; // the wake pipe
-		} else if (myds->myds_type == MYDS_LISTENER) {
-			eligible = true;
-		} else {
-			const unsigned long long last = std::max(mp.last_recv[idx], mp.last_sent[idx]);
-			if (last < threshold) {
-				if (myds->myds_type == MYDS_FRONTEND) {
-					eligible = true;
-				} else if (myds->myds_type == MYDS_BACKEND) {
-					// Never a connecting stream: its socket can change (DESIGN.md §4).
-					eligible = myds->myconn && myds->myconn->async_state_machine == ASYNC_IDLE;
-				}
-			}
-		}
-		if (eligible) {
-			mp.tiers_promote(idx);
-		}
-	}
+	if (epoll_set == nullptr) return;
+	thr->mypolls.epoll_detach_all(); // one DEL per registered entry
+	delete epoll_set;
+	epoll_set = nullptr;
 }
 
+template<typename T>
+unsigned int Base_Thread::epoll_client_count() {
+	T* thr = static_cast<T*>(this);
+	unsigned int n = 0;
+	for (unsigned int i = 0; i < thr->mypolls.len; i++) {
+		auto *myds = thr->mypolls.myds[i];
+		if (myds && myds->myds_type == MYDS_FRONTEND) n++;
+	}
+	return n;
+}
+
+template<typename T>
+bool Base_Thread::epoll_mode_wanted() {
+	unsigned long long threshold = 0;
+	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+		if (glo_pgsql_worker_event_engine != WORKER_EVENT_ENGINE_EPOLL) return false;
+		threshold = (unsigned long long)pgsql_thread___worker_epoll_client_threshold;
+	} else {
+		if (glo_mysql_worker_event_engine != WORKER_EVENT_ENGINE_EPOLL) return false;
+		threshold = (unsigned long long)mysql_thread___worker_epoll_client_threshold;
+	}
+	if (epoll_thread) return false; // idle threads never run the epoll engine
+	if (epoll_set != nullptr && epoll_set->attach_failed) return false; // the kernel refused an ADD
+	if (threshold == 0) return true;
+	const unsigned long long clients = epoll_client_count<T>();
+	if (epoll_set == nullptr) {
+		return clients >= threshold;
+	}
+	return clients * 4 >= threshold * 3; // stay until clients < threshold * 3/4
+}
+
+template<typename T>
+bool Base_Thread::epoll_mode_update() {
+	const bool in_epoll = (epoll_set != nullptr);
+	const bool want = epoll_mode_wanted<T>();
+	if (want == in_epoll) return false;
+	unsigned long long interval_ms = 0;
+	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+		interval_ms = (unsigned long long)pgsql_thread___worker_epoll_switch_interval_ms;
+	} else {
+		interval_ms = (unsigned long long)mysql_thread___worker_epoll_switch_interval_ms;
+	}
+	const bool forced = in_epoll && epoll_set->attach_failed; // never wait with an unwatched fd
+	if (!forced && interval_ms && epoll_last_mode_switch &&
+		curtime < epoll_last_mode_switch + interval_ms * 1000) {
+		return false;
+	}
+	if (want) {
+		if (!epoll_engine_start<T>()) return false;
+		epoll_switches_to_epoll++;
+	} else {
+		epoll_engine_leave<T>();
+		epoll_switches_to_poll++;
+	}
+	epoll_last_mode_switch = curtime ? curtime : 1;
+	epoll_mode_active = want;
+	return true;
+}
+
+template bool Base_Thread::epoll_mode_update<MySQL_Thread>();
+template bool Base_Thread::epoll_mode_update<PgSQL_Thread>();
 template bool Base_Thread::epoll_engine_start<MySQL_Thread>();
 template bool Base_Thread::epoll_engine_start<PgSQL_Thread>();
 template void Base_Thread::epoll_engine_stop<MySQL_Thread>();
 template void Base_Thread::epoll_engine_stop<PgSQL_Thread>();
 template void Base_Thread::epoll_publish_all<MySQL_Thread>();
 template void Base_Thread::epoll_publish_all<PgSQL_Thread>();
-template void Base_Thread::epoll_promote_idle<MySQL_Thread>();
-template void Base_Thread::epoll_promote_idle<PgSQL_Thread>();
+template void Base_Thread::epoll_engine_leave<MySQL_Thread>();
+template void Base_Thread::epoll_engine_leave<PgSQL_Thread>();
+template unsigned int Base_Thread::epoll_client_count<MySQL_Thread>();
+template unsigned int Base_Thread::epoll_client_count<PgSQL_Thread>();
+template bool Base_Thread::epoll_mode_wanted<MySQL_Thread>();
+template bool Base_Thread::epoll_mode_wanted<PgSQL_Thread>();
 #endif // PROXYSQL_EPOLL_ENGINE

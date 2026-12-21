@@ -5,7 +5,8 @@
  * Exercises the reactor with socketpairs: registration and removal,
  * level-triggered re-reporting, ERR/HUP with an empty mask, generation tokens
  * across fd-number reuse, eager widen / lazy narrow, handover without
- * syscalls, and removal of an fd that is already closed.
+ * syscalls, removal of an fd that is already closed, and forget() of a slot
+ * whose fd number now belongs to a newer registration.
  *
  * See doc/epoll-worker-loop/DESIGN.md §4 and §11.
  */
@@ -340,10 +341,48 @@ void test_remove_closed_fd() {
 	close(sv[1]);
 }
 
+/**
+ * @brief forget() frees a slot without EPOLL_CTL_DEL, so a newer registration
+ *        of the same fd number keeps working (the fd guard of ProxySQL_Poll).
+ */
+void test_forget_keeps_newer_registration() {
+	Worker_Reactor r;
+	r.init();
+	int sv[2];
+	make_pair(sv);
+	const int num = sv[0];
+	const uint32_t s1 = r.add(sv[0], POLLIN, &owner_a);
+	close(sv[0]); // the kernel drops the registration; the slot is still live
+	int nv[2];
+	make_pair(nv);
+	if (nv[0] != num && dup2(nv[0], num) != num) {
+		BAIL_OUT("dup2 failed: errno %d", errno);
+	}
+	const uint32_t s2 = r.add(num, POLLIN, &owner_b);
+	ok(s2 != Worker_Reactor::INVALID_SLOT && s2 != s1, "the reused fd number is registered in a new slot");
+	const uint64_t ctl_before = r.counters().epoll_ctl_calls;
+	r.forget(s1);
+	ok(r.counters().epoll_ctl_calls == ctl_before, "forget() issues no epoll_ctl()");
+	ok(r.live_count() == 1, "forget() frees the old slot");
+	poke(nv[1]);
+	epoll_event evs[8];
+	const int n = poll_now(r, evs);
+	Reactor_Slot* rs = n == 1 ? r.resolve(evs[0].data.u64) : nullptr;
+	ok(rs != nullptr && rs->owner == &owner_b, "the newer registration still reports");
+	r.forget(s1);
+	r.forget(Worker_Reactor::INVALID_SLOT);
+	ok(r.live_count() == 1, "forget() of a free or unknown slot is a no-op");
+	r.remove(s2);
+	if (nv[0] != num) close(nv[0]);
+	close(num);
+	close(nv[1]);
+	close(sv[1]);
+}
+
 } // namespace
 
 int main() {
-	plan(65);
+	plan(70);
 	test_init_minimal();
 
 	test_add_remove_and_level_triggering();
@@ -354,6 +393,7 @@ int main() {
 	test_lazy_narrow_then_widen_rereports();
 	test_handover();
 	test_remove_closed_fd();
+	test_forget_keeps_newer_registration();
 
 	test_cleanup_minimal();
 	return exit_status();

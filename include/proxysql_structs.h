@@ -1238,7 +1238,8 @@ __thread bool pgsql_thread___verbose_query_error;
 __thread char* pgsql_thread___keep_multiplexing_variables;
 __thread int pgsql_thread___session_idle_ms;
 #ifdef PROXYSQL40
-__thread int pgsql_thread___worker_epoll_promote_ms;
+__thread int pgsql_thread___worker_epoll_client_threshold;
+__thread int pgsql_thread___worker_epoll_switch_interval_ms;
 #endif // PROXYSQL40
 __thread int pgsql_thread___long_query_time;
 __thread int pgsql_thread___set_parser_algorithm;
@@ -1445,7 +1446,8 @@ __thread int mysql_thread___query_digests_max_query_length;
 __thread bool mysql_thread___parse_failure_logs_digest;
 __thread int mysql_thread___session_idle_ms;
 #ifdef PROXYSQL40
-__thread int mysql_thread___worker_epoll_promote_ms;
+__thread int mysql_thread___worker_epoll_client_threshold;
+__thread int mysql_thread___worker_epoll_switch_interval_ms;
 #endif // PROXYSQL40
 __thread int mysql_thread___hostgroup_manager_verbose;
 __thread bool mysql_thread___default_reconnect;
@@ -1627,7 +1629,8 @@ extern __thread bool pgsql_thread___verbose_query_error;
 extern __thread char* pgsql_thread___keep_multiplexing_variables;
 extern __thread int pgsql_thread___session_idle_ms;
 #ifdef PROXYSQL40
-extern __thread int pgsql_thread___worker_epoll_promote_ms;
+extern __thread int pgsql_thread___worker_epoll_client_threshold;
+extern __thread int pgsql_thread___worker_epoll_switch_interval_ms;
 #endif // PROXYSQL40
 extern __thread int pgsql_thread___long_query_time;
 extern __thread int pgsql_thread___set_parser_algorithm;
@@ -1834,7 +1837,8 @@ extern __thread int mysql_thread___query_digests_max_query_length;
 extern __thread bool mysql_thread___parse_failure_logs_digest;
 extern __thread int mysql_thread___session_idle_ms;
 #ifdef PROXYSQL40
-extern __thread int mysql_thread___worker_epoll_promote_ms;
+extern __thread int mysql_thread___worker_epoll_client_threshold;
+extern __thread int mysql_thread___worker_epoll_switch_interval_ms;
 #endif // PROXYSQL40
 extern __thread int mysql_thread___hostgroup_manager_verbose;
 extern __thread bool mysql_thread___default_reconnect;

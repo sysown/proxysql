@@ -57,6 +57,7 @@ extern PgSQL_Logger* GloPgSQL_Logger;
 
 #include "Worker_Scheduler.h"
 #include "Worker_Engine.h"
+#include "Worker_Epoll_Set.h"
 
 #ifdef PROXYSQL40
 int glo_pgsql_worker_event_engine = WORKER_EVENT_ENGINE_DEFAULT;
@@ -493,7 +494,8 @@ static char* pgsql_thread_variables_names[] = {
 #endif
 #ifdef PROXYSQL40
 	(char *)"worker_event_engine",
-	(char *)"worker_epoll_promote_ms",
+	(char *)"worker_epoll_client_threshold",
+	(char *)"worker_epoll_switch_interval_ms",
 #endif // PROXYSQL40
 	NULL
 };
@@ -1259,7 +1261,8 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 #ifdef IDLE_THREADS
 	variables.session_idle_ms = 1;
 #ifdef PROXYSQL40
-	variables.worker_epoll_promote_ms = 1000;
+	variables.worker_epoll_client_threshold = 1000;
+	variables.worker_epoll_switch_interval_ms = 1000;
 #endif // PROXYSQL40
 	variables.session_idle_show_processlist = true;
 #endif // IDLE_THREADS
@@ -2585,7 +2588,8 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 #ifdef IDLE_THREADS
 		VariablesPointers_int["session_idle_ms"] = make_tuple(&variables.session_idle_ms, 1, 3600 * 1000, false);
 #ifdef PROXYSQL40
-		VariablesPointers_int["worker_epoll_promote_ms"] = make_tuple(&variables.worker_epoll_promote_ms, 1, 3600 * 1000, false);
+		VariablesPointers_int["worker_epoll_client_threshold"] = make_tuple(&variables.worker_epoll_client_threshold, 0, 10000000, false);
+		VariablesPointers_int["worker_epoll_switch_interval_ms"] = make_tuple(&variables.worker_epoll_switch_interval_ms, 0, 3600000, false);
 #endif // PROXYSQL40
 #endif // IDLE_THREADS
 		VariablesPointers_int["show_processlist_extended"] = make_tuple(&variables.show_processlist_extended, 0, 2, false);
@@ -3049,7 +3053,7 @@ PgSQL_Threads_Handler::~PgSQL_Threads_Handler() {
 
 PgSQL_Thread::~PgSQL_Thread() {
 #ifdef PROXYSQL_EPOLL_ENGINE
-	// Detach the readiness tiers before any session or listener is destroyed.
+	// Drop the epoll state before any session or listener is destroyed.
 	epoll_engine_stop<PgSQL_Thread>();
 #endif // PROXYSQL_EPOLL_ENGINE
 
@@ -3510,9 +3514,8 @@ void PgSQL_Thread::run() {
 #endif // IDLE_THREADS
 
 #ifdef PROXYSQL_EPOLL_ENGINE
-	if (epoll_thread == false && glo_pgsql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL && epoll_tiers == nullptr) {
-		epoll_engine_start<PgSQL_Thread>();
-	}
+	curtime=monotonic_time();
+	epoll_mode_update<PgSQL_Thread>();
 #endif // PROXYSQL_EPOLL_ENGINE
 	curtime = monotonic_time();
 	atomic_curtime = curtime;
@@ -3648,9 +3651,10 @@ void PgSQL_Thread::run() {
 			}
 #endif // PROXYSQL31
 #ifdef PROXYSQL_EPOLL_ENGINE
-			if (epoll_tiers) {
+			if (epoll_set) {
 				epoll_publish_all<PgSQL_Thread>();
-				rc = mypolls.tiers_wait(ttw);
+				rc = mypolls.epoll_wait_ready(ttw);
+			for (int k = 0; k < rc; k++) { mypolls.fds[epoll_set->ready[k].idx].revents = epoll_set->ready[k].revents; }
 			} else
 #endif // PROXYSQL_EPOLL_ENGINE
 			rc = poll(mypolls.fds, mypolls.len, ttw);
@@ -3728,8 +3732,9 @@ void PgSQL_Thread::run() {
 			GloPgQPro->update_query_processor_stats();
 		}
 #ifdef PROXYSQL_EPOLL_ENGINE
-		if (maintenance_loop == true && epoll_tiers) {
-			epoll_promote_idle<PgSQL_Thread>();
+		if (maintenance_loop == true) {
+			// Readiness mode by client count, with hysteresis (DESIGN.md §4.0).
+			epoll_mode_update<PgSQL_Thread>();
 		}
 #endif // PROXYSQL_EPOLL_ENGINE
 
@@ -4674,7 +4679,8 @@ void PgSQL_Thread::refresh_variables() {
 #ifdef IDLE_THREADS
 	pgsql_thread___session_idle_ms = GloPTH->get_variable_int((char*)"session_idle_ms");
 #ifdef PROXYSQL40
-	pgsql_thread___worker_epoll_promote_ms = GloPTH->get_variable_int((char*)"worker_epoll_promote_ms");
+	pgsql_thread___worker_epoll_client_threshold = GloPTH->get_variable_int((char*)"worker_epoll_client_threshold");
+	pgsql_thread___worker_epoll_switch_interval_ms = GloPTH->get_variable_int((char*)"worker_epoll_switch_interval_ms");
 #endif // PROXYSQL40
 #endif // IDLE_THREADS
 	pgsql_thread___long_query_time = GloPTH->get_variable_int((char*)"long_query_time");

@@ -64,7 +64,7 @@ struct Reactor_Slot {
 struct Worker_Reactor_Counters {
 	uint64_t epoll_ctl_calls;      ///< Every ADD, MOD and DEL issued, successful or not.
 	uint64_t stale_tokens_dropped; ///< Events rejected by resolve().
-	uint64_t add_failures;         ///< ADDs refused by the kernel (fd stays in tier P).
+	uint64_t add_failures;         ///< ADDs refused by the kernel.
 	uint64_t narrows;              ///< Lazy narrowing MODs issued by filter_event().
 	uint64_t ctl_errors;           ///< MOD/DEL failures other than the ignored ENOENT/EBADF on DEL.
 };
@@ -150,6 +150,17 @@ public:
 	 * @param slot The slot to free.
 	 */
 	void remove(uint32_t slot);
+
+	/**
+	 * @brief Free a slot without EPOLL_CTL_DEL.
+	 *
+	 * For a registration whose fd was already closed (the kernel dropped it)
+	 * and whose number may now belong to another registration, which a DEL
+	 * would wrongly remove. Unknown or free slots are ignored.
+	 *
+	 * @param slot The slot to free.
+	 */
+	void forget(uint32_t slot);
 
 	/**
 	 * @brief Transfer a live registration to a new owner (deferred DEL reuse).

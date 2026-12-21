@@ -122,6 +122,19 @@ void Worker_Reactor::remove(uint32_t slot) {
 	free_slots.push_back(slot);
 }
 
+void Worker_Reactor::forget(uint32_t slot) {
+	if (!is_live(slot)) {
+		return;
+	}
+	Reactor_Slot& s = slots[slot];
+	s.fd = -1;
+	s.owner = nullptr;
+	s.want = 0;
+	s.kernel = 0;
+	s.live = false;
+	free_slots.push_back(slot);
+}
+
 bool Worker_Reactor::handover(uint32_t slot, void* new_owner) {
 	if (!is_live(slot)) {
 		return false;

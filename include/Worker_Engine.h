@@ -21,7 +21,7 @@
 /** @brief Worker event-loop engines. */
 enum Worker_Event_Engine : int {
 	WORKER_EVENT_ENGINE_POLL = 0,  ///< classic poll() loop, with optional idle threads
-	WORKER_EVENT_ENGINE_EPOLL = 1, ///< event-driven two-tier ppoll()/epoll loop (v4.0, Linux)
+	WORKER_EVENT_ENGINE_EPOLL = 1, ///< event-driven epoll loop above a client threshold (v4.0, Linux)
 };
 
 #ifdef PROXYSQL40

@@ -20,6 +20,7 @@ using json = nlohmann::json;
 #include "cpp.h"
 #include "MySQL_Thread.h"
 #include "Worker_Engine.h"
+#include "Worker_Epoll_Set.h"
 
 #ifdef PROXYSQL40
 int glo_mysql_worker_event_engine = WORKER_EVENT_ENGINE_DEFAULT;
@@ -607,7 +608,8 @@ static char * mysql_thread_variables_names[]= {
 #endif
 #ifdef PROXYSQL40
 	(char *)"worker_event_engine",
-	(char *)"worker_epoll_promote_ms",
+	(char *)"worker_epoll_client_threshold",
+	(char *)"worker_epoll_switch_interval_ms",
 #endif // PROXYSQL40
 	NULL
 };
@@ -1569,7 +1571,8 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 #ifdef IDLE_THREADS
 	variables.session_idle_ms=1;
 #ifdef PROXYSQL40
-	variables.worker_epoll_promote_ms=1000;
+	variables.worker_epoll_client_threshold=1000;
+	variables.worker_epoll_switch_interval_ms=1000;
 #endif // PROXYSQL40
 	variables.session_idle_show_processlist=true;
 #endif // IDLE_THREADS
@@ -3304,7 +3307,8 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 #ifdef IDLE_THREADS
 		VariablesPointers_int["session_idle_ms"]           = make_tuple(&variables.session_idle_ms,              1,        3600*1000, false);
 #ifdef PROXYSQL40
-		VariablesPointers_int["worker_epoll_promote_ms"]   = make_tuple(&variables.worker_epoll_promote_ms,      1,        3600*1000, false);
+		VariablesPointers_int["worker_epoll_client_threshold"]   = make_tuple(&variables.worker_epoll_client_threshold,      0,        10000000, false);
+		VariablesPointers_int["worker_epoll_switch_interval_ms"] = make_tuple(&variables.worker_epoll_switch_interval_ms,    0,        3600000, false);
 #endif // PROXYSQL40
 #endif // IDLE_THREADS
 		VariablesPointers_int["show_processlist_extended"] = make_tuple(&variables.show_processlist_extended,    0,                2, false);
@@ -3828,7 +3832,7 @@ MySQL_Threads_Handler::~MySQL_Threads_Handler() {
 
 MySQL_Thread::~MySQL_Thread() {
 #ifdef PROXYSQL_EPOLL_ENGINE
-	// Detach the readiness tiers before any session or listener is destroyed.
+	// Drop the epoll state before any session or listener is destroyed.
 	epoll_engine_stop<MySQL_Thread>();
 #endif // PROXYSQL_EPOLL_ENGINE
 #ifdef PROXYSQL40
@@ -4428,9 +4432,8 @@ void MySQL_Thread::run() {
 #endif // IDLE_THREADS
 
 #ifdef PROXYSQL_EPOLL_ENGINE
-	if (epoll_thread == false && glo_mysql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL && epoll_tiers == nullptr) {
-		epoll_engine_start<MySQL_Thread>();
-	}
+	curtime=monotonic_time();
+	epoll_mode_update<MySQL_Thread>();
 #endif // PROXYSQL_EPOLL_ENGINE
 	curtime=monotonic_time();
 	atomic_curtime=curtime;
@@ -4528,9 +4531,10 @@ __run_skip_1:
 		}
 #endif // PROXYSQL31
 #ifdef PROXYSQL_EPOLL_ENGINE
-		if (epoll_tiers) {
+		if (epoll_set) {
 			epoll_publish_all<MySQL_Thread>();
-			rc = mypolls.tiers_wait(ttw);
+			rc = mypolls.epoll_wait_ready(ttw);
+			for (int k = 0; k < rc; k++) { mypolls.fds[epoll_set->ready[k].idx].revents = epoll_set->ready[k].revents; }
 		} else
 #endif // PROXYSQL_EPOLL_ENGINE
 		rc=poll(mypolls.fds,mypolls.len, ttw);
@@ -4599,8 +4603,9 @@ __run_skip_1:
 			GloMyQPro->update_query_processor_stats();
 		}
 #ifdef PROXYSQL_EPOLL_ENGINE
-		if (maintenance_loop == true && epoll_tiers) {
-			epoll_promote_idle<MySQL_Thread>();
+		if (maintenance_loop == true) {
+			// Readiness mode by client count, with hysteresis (DESIGN.md §4.0).
+			epoll_mode_update<MySQL_Thread>();
 		}
 #endif // PROXYSQL_EPOLL_ENGINE
 
@@ -5580,7 +5585,8 @@ void MySQL_Thread::refresh_variables() {
 #ifdef IDLE_THREADS
 	REFRESH_VARIABLE_INT(session_idle_ms);
 #ifdef PROXYSQL40
-	REFRESH_VARIABLE_INT(worker_epoll_promote_ms);
+	REFRESH_VARIABLE_INT(worker_epoll_client_threshold);
+	REFRESH_VARIABLE_INT(worker_epoll_switch_interval_ms);
 #endif // PROXYSQL40
 #endif // IDLE_THREADS
 	REFRESH_VARIABLE_INT(connect_retries_delay);

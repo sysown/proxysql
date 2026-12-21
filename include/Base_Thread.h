@@ -44,21 +44,43 @@ class Base_Thread {
 public:
 #ifdef PROXYSQL_EPOLL_ENGINE
 	/**
-	 * @brief Readiness tiers of the epoll engine (DESIGN.md §4.0); nullptr when this
-	 *        thread runs the poll engine or never runs a worker loop.
+	 * @brief Epoll registrations of this worker while it is in epoll mode (DESIGN.md §4.0);
+	 *        nullptr in poll mode and for thread objects that never run a worker loop.
 	 */
-	Worker_Poll_Tiers *epoll_tiers = nullptr;
+	Worker_Epoll_Set *epoll_set = nullptr;
 	/**
-	 * @brief Switches this worker's registry to the two-tier model.
-	 * @return false if epoll is unavailable; the thread then runs the poll engine.
+	 * @brief Enters epoll mode: registers every poll entry with a new epoll instance.
+	 * @return false if epoll is unavailable; the thread then stays in poll mode.
 	 */
 	template<typename T> bool epoll_engine_start();
-	/** @brief Detaches the tiers without syscalls; call before sessions are destroyed. */
+	/** @brief Drops the epoll state without syscalls; call before sessions are destroyed. */
 	template<typename T> void epoll_engine_stop();
+	/** @brief Leaves epoll mode at runtime: removes every registration (DEL), then drops the state. */
+	template<typename T> void epoll_engine_leave();
 	/** @brief Publishes every entry's `events` to its tier (phase-3 baseline: O(fds)). */
 	template<typename T> void epoll_publish_all();
-	/** @brief Moves tier-P entries idle for `*-worker_epoll_promote_ms` to tier E. */
-	template<typename T> void epoll_promote_idle();
+	/** @brief Number of client (frontend) streams registered in this thread's poll set. */
+	template<typename T> unsigned int epoll_client_count();
+	/**
+	 * @brief Epoll-mode decision with hysteresis (DESIGN.md §4.0).
+	 * @return true if the thread should run in epoll mode: clients >= threshold to
+	 *         enter, clients < threshold*3/4 to leave; threshold 0 means always.
+	 */
+	template<typename T> bool epoll_mode_wanted();
+	/**
+	 * @brief Applies the mode decision at the maintenance tick: count band plus time guard
+	 *        (`*-worker_epoll_switch_interval_ms` since the last switch, 0 = no guard).
+	 * @return true if the mode changed.
+	 */
+	template<typename T> bool epoll_mode_update();
+	/** @brief curtime of the last mode switch (0: never switched). */
+	unsigned long long epoll_last_mode_switch = 0;
+	/** @brief Switches from poll mode to epoll mode (read by the stats). */
+	std::atomic<unsigned long long> epoll_switches_to_epoll {0};
+	/** @brief Switches from epoll mode to poll mode (read by the stats). */
+	std::atomic<unsigned long long> epoll_switches_to_poll {0};
+	/** @brief Whether this thread is currently in epoll mode (read by the stats). */
+	std::atomic<bool> epoll_mode_active {false};
 #endif // PROXYSQL_EPOLL_ENGINE
 #ifdef DEBUG 
 	// This block is only used for Watchdog unit tests:

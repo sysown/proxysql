@@ -10,7 +10,7 @@
 #include "cpp.h"
 #ifdef PROXYSQL_EPOLL_ENGINE
 #include <errno.h>
-#include "Worker_Poll_Tiers.h"
+#include "Worker_Epoll_Set.h"
 #endif // PROXYSQL_EPOLL_ENGINE
 
 /**
@@ -99,7 +99,7 @@ void ProxySQL_Poll<T>::shrink() {
 	last_recv=(unsigned long long *)realloc(last_recv,new_size*sizeof(unsigned long long));
 	last_sent=(unsigned long long *)realloc(last_sent,new_size*sizeof(unsigned long long));
 #ifdef PROXYSQL_EPOLL_ENGINE
-	tref=(int32_t *)realloc(tref,new_size*sizeof(int32_t));
+	eslot=(int32_t *)realloc(eslot,new_size*sizeof(int32_t));
 #endif // PROXYSQL_EPOLL_ENGINE
 	size=new_size;
 }
@@ -124,7 +124,7 @@ void ProxySQL_Poll<T>::expand(unsigned int more) {
 		last_recv=(unsigned long long *)realloc(last_recv,new_size*sizeof(unsigned long long));
 		last_sent=(unsigned long long *)realloc(last_sent,new_size*sizeof(unsigned long long));
 #ifdef PROXYSQL_EPOLL_ENGINE
-		tref=(int32_t *)realloc(tref,new_size*sizeof(int32_t));
+		eslot=(int32_t *)realloc(eslot,new_size*sizeof(int32_t));
 #endif // PROXYSQL_EPOLL_ENGINE
 		size=new_size;
 	}
@@ -150,8 +150,8 @@ ProxySQL_Poll<T>::ProxySQL_Poll() {
 	last_recv=(unsigned long long *)malloc(size*sizeof(unsigned long long));
 	last_sent=(unsigned long long *)malloc(size*sizeof(unsigned long long));
 #ifdef PROXYSQL_EPOLL_ENGINE
-	tiers=nullptr;
-	tref=(int32_t *)malloc(size*sizeof(int32_t));
+	epset=nullptr;
+	eslot=(int32_t *)malloc(size*sizeof(int32_t));
 #endif // PROXYSQL_EPOLL_ENGINE
 }
 
@@ -175,7 +175,7 @@ ProxySQL_Poll<T>::~ProxySQL_Poll() {
 	free(last_recv);
 	free(last_sent);
 #ifdef PROXYSQL_EPOLL_ENGINE
-	free(tref);
+	free(eslot);
 #endif // PROXYSQL_EPOLL_ENGINE
 	delete loop_counters;
 }
@@ -219,9 +219,9 @@ void ProxySQL_Poll<T>::add(uint32_t _events, int _fd, T *_myds, unsigned long lo
 	last_recv[len]=monotonic_time();
 	last_sent[len]=sent_time;
 #ifdef PROXYSQL_EPOLL_ENGINE
-	tref[len]=-1;
-	if (tiers) {
-		tiers_attach_P(len);
+	eslot[len]=-1;
+	if (epset) {
+		epoll_attach(len);
 	}
 #endif // PROXYSQL_EPOLL_ENGINE
 	len++;
@@ -241,11 +241,12 @@ void ProxySQL_Poll<T>::update_fd_at_index(unsigned int idx, int _fd) {
 	if ((int)idx == -1 || idx >= len) return;
 	fds[idx].fd = _fd;
 #ifdef PROXYSQL_EPOLL_ENGINE
-	if (tiers) {
+	if (epset) {
 		// The socket behind this entry changed (PgSQL connect retries the next
-		// address). Re-attach it to tier P, where poll() watches fd numbers.
-		tiers_detach(idx);
-		tiers_attach_P(idx);
+		// address): drop the old registration and register the new socket. The
+		// slot+generation tokens make late events of the old one harmless.
+		epoll_detach(idx);
+		epoll_attach(idx);
 	}
 #endif // PROXYSQL_EPOLL_ENGINE
 }
@@ -275,8 +276,8 @@ void ProxySQL_Poll<T>::remove_index_fast(unsigned int i) {
 	if ((int)i==-1 || i >= len) return;
 	if (myds[i]) myds[i]->poll_fds_idx=-1;
 #ifdef PROXYSQL_EPOLL_ENGINE
-	if (tiers) {
-		tiers_detach(i);
+	if (epset) {
+		epoll_detach(i);
 	}
 #endif // PROXYSQL_EPOLL_ENGINE
 	if (i != (len-1)) {
@@ -288,9 +289,9 @@ void ProxySQL_Poll<T>::remove_index_fast(unsigned int i) {
 		last_recv[i]=last_recv[len-1];
 		last_sent[i]=last_sent[len-1];
 #ifdef PROXYSQL_EPOLL_ENGINE
-		tref[i]=tref[len-1];
-		if (tiers) {
-			tiers_moved(i);
+		eslot[i]=eslot[len-1];
+		if (epset && eslot[i] >= 0) {
+			epset->reactor.handover((uint32_t)eslot[i], (void *)(uintptr_t)i);
 		}
 #endif // PROXYSQL_EPOLL_ENGINE
 	}
@@ -334,153 +335,110 @@ int ProxySQL_Poll<T>::find_index(int fd) {
 #ifdef PROXYSQL_EPOLL_ENGINE
 
 template<class T>
-void ProxySQL_Poll<T>::tiers_attach_P(unsigned int idx) {
-	tref[idx] = -1;
-	if (fds[idx].fd <= 0) {
-		return; // sentinels and mirror clients are in no tier
+void ProxySQL_Poll<T>::epoll_attach(unsigned int idx) {
+	eslot[idx] = -1;
+	const int fd = fds[idx].fd;
+	if (fd <= 0) {
+		return; // sentinels and mirror clients are not registered
 	}
-	struct pollfd p;
-	p.fd = fds[idx].fd;
-	p.events = fds[idx].events;
-	p.revents = 0;
-	tiers->pset.push_back(p);
-	tiers->pset_owner.push_back(idx);
-	tref[idx] = (int32_t)(tiers->pset.size() - 1);
-}
-
-template<class T>
-void ProxySQL_Poll<T>::tiers_detach(unsigned int idx) {
-	const int32_t r = tref[idx];
-	tref[idx] = -1;
-	if (r > 0) {
-		const size_t last = tiers->pset.size() - 1;
-		if ((size_t)r != last) {
-			tiers->pset[r] = tiers->pset[last];
-			tiers->pset_owner[r] = tiers->pset_owner[last];
-			tref[tiers->pset_owner[r]] = r;
-		}
-		tiers->pset.pop_back();
-		tiers->pset_owner.pop_back();
-	} else if (r <= -2) {
-		tiers->reactor.remove((uint32_t)(-(r + 2)));
+	Worker_Epoll_Set &e = *epset;
+	if ((size_t)fd >= e.fd_slot.size()) {
+		e.fd_slot.resize((size_t)fd + 1024, 0);
 	}
-}
-
-template<class T>
-void ProxySQL_Poll<T>::tiers_moved(unsigned int idx) {
-	const int32_t r = tref[idx];
-	if (r > 0) {
-		tiers->pset_owner[r] = idx;
-	} else if (r <= -2) {
-		tiers->reactor.handover((uint32_t)(-(r + 2)), (void *)(uintptr_t)idx);
+	if (e.fd_slot[fd] != 0) {
+		// A live slot still names this fd number, so its file was closed without
+		// removing the entry first and the kernel already dropped it. Release that
+		// slot without a DEL, which would hit the registration made below.
+		e.reactor.forget(e.fd_slot[fd] - 1);
+		e.fd_slot[fd] = 0;
 	}
-}
-
-template<class T>
-void ProxySQL_Poll<T>::tiers_enable(Worker_Poll_Tiers *t) {
-	tiers = t;
-	for (unsigned int i = 0; i < len; i++) {
-		tiers_attach_P(i);
-	}
-}
-
-template<class T>
-void ProxySQL_Poll<T>::tiers_disable() {
-	if (tiers == nullptr) return;
-	for (unsigned int i = 0; i < len; i++) {
-		tiers_detach(i);
-	}
-	tiers = nullptr;
-}
-
-template<class T>
-void ProxySQL_Poll<T>::tiers_publish(unsigned int idx) {
-	const int32_t r = tref[idx];
-	if (r > 0) {
-		tiers->pset[r].events = fds[idx].events;
-	} else if (r <= -2) {
-		tiers->reactor.set_want((uint32_t)(-(r + 2)), (uint16_t)fds[idx].events);
-	}
-}
-
-template<class T>
-bool ProxySQL_Poll<T>::tiers_promote(unsigned int idx) {
-	const int32_t r = tref[idx];
-	if (r <= 0) {
-		return r <= -2;
-	}
-	const uint32_t slot = tiers->reactor.add(fds[idx].fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
+	const uint32_t slot = e.reactor.add(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
 	if (slot == Worker_Reactor::INVALID_SLOT) {
-		tiers->promotion_failures++;
-		return false; // stays in tier P, which always works
+		// ENOSPC/ENOMEM: this fd is not watched. The thread leaves epoll mode
+		// before its next wait (see Worker_Epoll_Set::attach_failed).
+		e.attach_failures++;
+		e.attach_failed = true;
+		return;
 	}
-	tiers_detach(idx);
-	tref[idx] = -(int32_t)slot - 2;
-	tiers->promotions++;
-	return true;
+	e.fd_slot[fd] = slot + 1;
+	eslot[idx] = (int32_t)slot;
 }
 
 template<class T>
-int ProxySQL_Poll<T>::tiers_wait(int timeout_ms) {
-	Worker_Poll_Tiers &t = *tiers;
-	int ready = 0;
-	bool check_E = false;
-	if (t.batch_full) {
-		timeout_ms = 0;
+void ProxySQL_Poll<T>::epoll_detach(unsigned int idx) {
+	const int32_t slot = eslot[idx];
+	eslot[idx] = -1;
+	if (slot < 0) {
+		return;
 	}
-	t.batch_full = false;
-	if (t.pset.size() <= 1) {
-		// Tier P is empty: one syscall.
-		t.waits_epoll++;
-		check_E = true;
+	Worker_Epoll_Set &e = *epset;
+	const Reactor_Slot *rs = e.reactor.slot_at((uint32_t)slot);
+	const int fd = rs ? rs->fd : -1;
+	if (fd > 0 && (size_t)fd < e.fd_slot.size() && e.fd_slot[fd] == (uint32_t)slot + 1) {
+		e.fd_slot[fd] = 0;
+		e.reactor.remove((uint32_t)slot);
 	} else {
-		t.waits_poll++;
-		t.pset[0].revents = 0;
-		int rc = poll(t.pset.data(), t.pset.size(), timeout_ms);
-		if (rc < 0) {
-			return -1;
-		}
-		if (rc > 0) {
-			for (size_t k = 1; k < t.pset.size(); k++) {
-				if (t.pset[k].revents) {
-					fds[t.pset_owner[k]].revents = t.pset[k].revents;
-					t.pset[k].revents = 0;
-					ready++;
-				}
-			}
-			check_E = (t.pset[0].revents != 0);
-		}
+		e.reactor.forget((uint32_t)slot);
+	}
+}
+
+template<class T>
+void ProxySQL_Poll<T>::epoll_attach_all(Worker_Epoll_Set *e) {
+	epset = e;
+	for (unsigned int i = 0; i < len; i++) {
+		epoll_attach(i);
+	}
+}
+
+template<class T>
+void ProxySQL_Poll<T>::epoll_detach_all() {
+	if (epset == nullptr) return;
+	for (unsigned int i = 0; i < len; i++) {
+		epoll_detach(i);
+	}
+	epset = nullptr;
+}
+
+template<class T>
+void ProxySQL_Poll<T>::epoll_publish(unsigned int idx) {
+	const int32_t slot = eslot[idx];
+	if (slot >= 0) {
+		epset->reactor.set_want((uint32_t)slot, (uint16_t)fds[idx].events);
+	}
+}
+
+template<class T>
+int ProxySQL_Poll<T>::epoll_wait_ready(int timeout_ms) {
+	Worker_Epoll_Set &e = *epset;
+	e.ready.clear();
+	if (e.batch_full) {
 		timeout_ms = 0;
 	}
-	if (check_E) {
-		int n = t.reactor.wait(t.evs.data(), Worker_Poll_Tiers::MAX_EVENTS, timeout_ms);
-		if (n < 0) {
-			if (errno == EINTR && ready > 0) {
-				return ready;
-			}
-			return ready > 0 ? ready : -1;
+	e.batch_full = false;
+	e.waits++;
+	const int n = e.reactor.wait(e.evs.data(), Worker_Epoll_Set::MAX_EVENTS, timeout_ms);
+	if (n < 0) {
+		return -1;
+	}
+	if (n == Worker_Epoll_Set::MAX_EVENTS) {
+		e.batch_full = true;
+	}
+	for (int k = 0; k < n; k++) {
+		Reactor_Slot *s = e.reactor.resolve(e.evs[k].data.u64);
+		if (s == nullptr) {
+			continue; // stale registration
 		}
-		if (n == Worker_Poll_Tiers::MAX_EVENTS) {
-			t.batch_full = true;
+		const uint32_t slot = Worker_Reactor::token_slot(e.evs[k].data.u64);
+		const uint32_t ev = e.reactor.filter_event(slot, e.evs[k].events);
+		if (ev == 0) {
+			continue;
 		}
-		for (int k = 0; k < n; k++) {
-			Reactor_Slot *s = t.reactor.resolve(t.evs[k].data.u64);
-			if (s == nullptr) {
-				continue; // stale registration
-			}
-			const uint32_t slot = Worker_Reactor::token_slot(t.evs[k].data.u64);
-			const uint32_t ev = t.reactor.filter_event(slot, t.evs[k].events);
-			if (ev == 0) {
-				continue;
-			}
-			const unsigned int idx = (unsigned int)(uintptr_t)s->owner;
-			if (idx < len) {
-				fds[idx].revents = (short)ev;
-				ready++;
-			}
+		const unsigned int idx = (unsigned int)(uintptr_t)s->owner;
+		if (idx < len) {
+			e.ready.push_back(Worker_Epoll_Set::Ready_Entry { (void *)myds[idx], idx, (short)ev });
 		}
 	}
-	return ready;
+	return (int)e.ready.size();
 }
 
 #endif // PROXYSQL_EPOLL_ENGINE
