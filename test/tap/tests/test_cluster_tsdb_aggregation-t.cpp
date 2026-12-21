@@ -292,20 +292,18 @@ int main(int argc, char** argv) {
 			ok(query_ok(a[i], "PROXYSQL READWRITE"), "node%d: PROXYSQL READWRITE", i + 1);
 		}
 		for (int i = 0; i < 3; i++) {
+			// FORCED_RW changes Admin write access, but leader election can
+			// still start aggregation. Stop it before enabling TSDB so no
+			// watermark advances while the synthetic history is being seeded.
 			bool vars_ok =
+				query_ok(a[i], "SET tsdb-cluster_aggregation='0'") &&
+				query_ok(a[i], "LOAD TSDB VARIABLES TO RUNTIME") &&
 				query_ok(a[i], "SET tsdb-enabled='1'") &&
 				query_ok(a[i], "SET tsdb-sample_interval='1'") &&
 				query_ok(a[i], "SET tsdb-cluster_interval='5'") &&
 				query_ok(a[i], "SET tsdb-cluster_batch_rows='1000'") &&
 				query_ok(a[i], ("SET tsdb-cluster_backfill_hours='" + std::to_string(BACKFILL_HOURS) + "'").c_str()) &&
-				query_ok(a[i], "LOAD TSDB VARIABLES TO RUNTIME") &&
-				// Persist to disk: node1 is later SIGKILLed and restarted
-				// *without* --initial, so it reloads config from its on-disk
-				// sqlite config db, not from node.cnf. Without this, it would
-				// come back with tsdb-enabled=0 (default), its aggregator
-				// would never restart, and the resume assertion below would
-				// pass trivially on an unchanged count.
-				query_ok(a[i], "SAVE TSDB VARIABLES TO DISK");
+				query_ok(a[i], "LOAD TSDB VARIABLES TO RUNTIME");
 			ok(vars_ok, "node%d: tsdb variables configured: %s", i + 1, mysql_error(a[i]));
 		}
 		for (int i = 0; i < 3; i++) {
@@ -324,9 +322,15 @@ int main(int argc, char** argv) {
 			ok(query_ok(a[i], sql.c_str()), "node%d: seed a group larger than the batch cap", i + 1);
 		}
 
-		// --- Release to election --- (3 + 1)
+		// --- Enable aggregation after all seeds are present, then release to election --- (3 + 1)
 		for (int i = 0; i < 3; i++) {
-			ok(query_ok(a[i], "PROXYSQL READONLY AUTO"), "node%d: PROXYSQL READONLY AUTO", i + 1);
+			// Persist the enabled aggregator for node1's later restart without
+			// --initial, so the resume check exercises a running aggregator.
+			const bool ready = query_ok(a[i], "SET tsdb-cluster_aggregation='1'") &&
+				query_ok(a[i], "LOAD TSDB VARIABLES TO RUNTIME") &&
+				query_ok(a[i], "SAVE TSDB VARIABLES TO DISK") &&
+				query_ok(a[i], "PROXYSQL READONLY AUTO");
+			ok(ready, "node%d: aggregation enabled and PROXYSQL READONLY AUTO", i + 1);
 		}
 		bool leader_ok = false;
 		for (int i = 0; i < 30; i++) {

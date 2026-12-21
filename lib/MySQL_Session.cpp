@@ -12174,7 +12174,8 @@ void MySQL_Session::finishQuery(MySQL_Data_Stream *myds, MySQL_Connection *mycon
 						}
 					} else {
 						myconn->multiplex_delayed=false;
-						myconn->compute_unknown_transaction_status();
+						// RequestEnd() has already processed the backend response before
+						// clearing its error and resetting the asynchronous state.
 						myconn->async_state_machine=ASYNC_IDLE;
 						myds->DSS=STATE_MARIADB_GENERIC;
 						if (transaction_persistent==true) {

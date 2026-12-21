@@ -409,6 +409,9 @@ static char * mysql_thread_variables_names[]= {
 	//(char *)"default_charset", // removed in 2.0.13 . Obsoleted previously using MySQL_Variables instead
 	(char *)"handle_unknown_charset",
 	(char *)"free_connections_pct",
+#ifdef PROXYSQL31
+	(char *)"local_cache_starvation_factor",
+#endif // PROXYSQL31
 	(char *)"connection_warming",
 #ifdef IDLE_THREADS
 	(char *)"session_idle_ms",
@@ -1380,6 +1383,9 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.connect_timeout_server=1000;
 	variables.connect_timeout_server_max=10000;
 	variables.free_connections_pct=10;
+#ifdef PROXYSQL31
+	variables.local_cache_starvation_factor = 0;
+#endif // PROXYSQL31
 	variables.connect_retries_delay=1;
 	variables.monitor_enabled=true;
 	variables.monitor_history=7200000; // changed in 2.6.0 : was 600000
@@ -2404,6 +2410,16 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 	// convert name to string, and lowercase
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c){ return std::tolower(c); });
+#ifdef PROXYSQL31
+	if (nameS == "local_cache_starvation_factor") {
+		char* end = nullptr;
+		errno = 0;
+		const long factor = strtol(value, &end, 10);
+		if (end == value || *end != '\0' || errno == ERANGE || factor < 0 || factor > INT_MAX) {
+			return false;
+		}
+	}
+#endif // PROXYSQL31
 	{
 		// integer variable ?
 		std::unordered_map<std::string, std::tuple<int *, int, int, bool>>::const_iterator it = VariablesPointers_int.find(nameS);
@@ -3192,6 +3208,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["connpoll_reset_queue_length"] = make_tuple(&variables.connpoll_reset_queue_length, 0,           10000, false);
 		VariablesPointers_int["default_max_latency_ms"]      = make_tuple(&variables.default_max_latency_ms,      0, 20*24*3600*1000, false);
 		VariablesPointers_int["free_connections_pct"]        = make_tuple(&variables.free_connections_pct,        0,             100, false);
+#ifdef PROXYSQL31
+		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
+#endif // PROXYSQL31
 		VariablesPointers_int["poll_timeout"]                = make_tuple(&variables.poll_timeout,               10,           20000, false);
 		VariablesPointers_int["poll_timeout_on_failure"]     = make_tuple(&variables.poll_timeout_on_failure,    10,           20000, false);
 		VariablesPointers_int["reset_connection_algorithm"]  = make_tuple(&variables.reset_connection_algorithm,  1,               2, false);
@@ -5361,7 +5380,7 @@ void MySQL_Thread::process_all_sessions() {
 				if (sess->pause_until <= curtime) {
 #ifdef PROXYSQL31
                     if (sess->continuation_queued) continue;
-                    if (!(sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn)) {
+                    if (scheduler.defer_backendless_session(sess)) {
                         no_backend_loop_needed = true;
                         continue;
                     }
@@ -5488,6 +5507,9 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(connect_timeout_server);
 	REFRESH_VARIABLE_INT(connect_timeout_server_max);
 	REFRESH_VARIABLE_INT(free_connections_pct);
+#ifdef PROXYSQL31
+	REFRESH_VARIABLE_INT(local_cache_starvation_factor);
+#endif // PROXYSQL31
 	REFRESH_VARIABLE_INT(fast_forward_grace_close_ms);
 #ifdef PROXYSQLFFTO
 	REFRESH_VARIABLE_BOOL(ffto_enabled);
@@ -5787,29 +5809,22 @@ void MySQL_Thread::unregister_session_connection_handler(int idx, bool _new) {
 }
 
 void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsigned int n) {
-	int c;
-	union {
-		struct sockaddr_in in;
-		struct sockaddr_in6 in6;
-	} custom_sockaddr;
-	struct sockaddr *addr=(struct sockaddr *)malloc(sizeof(custom_sockaddr));
-	socklen_t addrlen=sizeof(custom_sockaddr);
-	memset(addr, 0, sizeof(custom_sockaddr));
-	if (GloMTH->num_threads > 1) {
-		// there are more than 1 thread . We pause for a little bit to avoid all connections to be handled by the same thread
-#ifdef SO_REUSEPORT
-		if (GloVars.global.reuseport==false) { // only if reuseport is not enabled
-			//usleep(10+rand()%50);
+	const iface_info* ifi = GloMTH->MLM_find_iface_from_fd(myds->fd);
+	const unsigned int accept_limit = listener_accept_batch_limit(GloMTH->num_threads, ifi);
+	for (unsigned int accepted = 0; accepted < accept_limit; ++accepted) {
+		union {
+			struct sockaddr_in in;
+			struct sockaddr_in6 in6;
+		} custom_sockaddr;
+		struct sockaddr *addr=(struct sockaddr *)malloc(sizeof(custom_sockaddr));
+		socklen_t addrlen=sizeof(custom_sockaddr);
+		memset(addr, 0, sizeof(custom_sockaddr));
+		const int c = accept(myds->fd, addr, &addrlen);
+		if (c < 0) {
+			free(addr);
+			break;
 		}
-#else
-		//usleep(10+rand()%50);
-#endif /* SO_REUSEPORT */
-	}
-	c=accept(myds->fd, addr, &addrlen);
-	if (c>-1) { // accept() succeeded
-		iface_info *ifi=NULL;
 #ifdef PROXYSQL40
-		ifi=GloMTH->MLM_find_iface_from_fd(myds->fd);
 		if (ifi != nullptr) {
 			const auto gate = proxysql_plugin_listener_gate_close_if_closed(
 				ifi->address, static_cast<uint16_t>(ifi->port), c, monotonic_time());
@@ -5820,7 +5835,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 				}
 				mypolls.fds[n].revents=0;
 				free(addr);
-				return;
+				continue;
 			}
 		}
 #endif /* PROXYSQL40 */
@@ -5839,7 +5854,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 				close(c);
 				free(addr);
 				status_variables.stvar[st_var_client_host_error_killed_connections] += 1;
-				return;
+				continue;
 			}
 		}
 
@@ -5875,7 +5890,6 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 				break;
 		}
 
-		ifi=GloMTH->MLM_find_iface_from_fd(myds->fd); // here we try to get the info about the proxy bind address
 		if (ifi) {
 			sess->client_myds->proxy_addr.addr=strdup(ifi->address);
 			sess->client_myds->proxy_addr.port=ifi->port;
@@ -5890,7 +5904,7 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 			assert(mysql_sessions->len != 0 && mysql_sessions->index(mysql_sessions->len - 1) == sess);
 			unregister_session(mysql_sessions->len - 1);
 			delete sess;
-			return;
+			continue;
 		}
 		ioctl_FIONBIO(sess->client_myds->fd, 1);
 
@@ -5921,10 +5935,6 @@ void MySQL_Thread::listener_handle_new_connection(MySQL_Data_Stream *myds, unsig
 		// this 'initial handshake', leading to invalid state in dataflow, since it will be
 		// data in both ends of the datastream. For more details see #3342.
 		sess->writeout();
-	} else {
-		free(addr);
-		// if we arrive here, accept() failed
-		// because multiple threads try to handle the same incoming connection, this is OK
 	}
 }
 
@@ -7576,41 +7586,34 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 		return;
 	}
 
-	// Bounded local cache: cache 1-in-N releases (N = mysql_threads), push the
-	// rest to the shared HGM pool so peer workers can pick them up.
-#ifdef PROXYSQL31
-	// At N=1 retain for the same worker, whose scheduler can use the local cache.
-	// With multiple workers, publish while local or pool waiters need capacity.
-#else
-	// At N=1 always cache (no sibling to share with).
-#endif // PROXYSQL31
-	// Rationale: avoids the connection-hoarding behavior that starved sibling
-	// workers at high client count, while preserving most of the lock-amortization
-	// benefit at lower client counts.
+	// Cache eligible releases until the end of the worker pass, subject to
+	// sharing capacity with waiting workers.
 	MySrvC *mysrvc=(MySrvC *)c->parent;
 	// reset insert_id #1093
 	c->mysql->insert_id = 0;
 	if (mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE) {
-        const unsigned n = (GloMTH && GloMTH->num_threads > 0) ? GloMTH->num_threads : 1;
+		const unsigned n = (GloMTH && GloMTH->num_threads > 0) ? GloMTH->num_threads : 1;
+		if (c->async_state_machine == ASYNC_IDLE) {
 #ifdef PROXYSQL31
-        if (c->async_state_machine == ASYNC_IDLE) {
-            if (releasing_session) releasing_session->note_backend_release(mysrvc->myhgc->hid);
-        }
-        if (c->async_state_machine == ASYNC_IDLE && (n == 1 || (!pool_has_waiters() && waiter_lists.empty()))) {
+			if (releasing_session) releasing_session->note_backend_release(mysrvc->myhgc->hid);
+			// Oversized queries require the shared-pool retirement path even
+			// if the worker has enough capacity to cache every other release.
+			if (GloMTH && c->largest_query_length <= static_cast<unsigned int>(GloMTH->variables.threshold_query_length) &&
+				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
+				mysql_thread___local_cache_starvation_factor, push_local_counter)) {
 #else
-        if (c->async_state_machine == ASYNC_IDLE) {
-#endif
-		if ((push_local_counter++ % n) == 0) {
+			if ((push_local_counter++ % n) == 0) {
+#endif // PROXYSQL31
 #ifdef PROXYSQL40
-			const size_t required_capacity = cached_connections->len + 1;
-			if (aws_locality_candidates.capacity() < required_capacity) {
-				const size_t grown_capacity = std::max<size_t>(
-					32, std::max(required_capacity,
-						aws_locality_candidates.capacity() * 2));
-				aws_locality_candidates.reserve(grown_capacity);
-			}
+				const size_t required_capacity = cached_connections->len + 1;
+				if (aws_locality_candidates.capacity() < required_capacity) {
+					const size_t grown_capacity = std::max<size_t>(
+						32, std::max(required_capacity,
+							aws_locality_candidates.capacity() * 2));
+					aws_locality_candidates.reserve(grown_capacity);
+				}
 #endif
-			cached_connections->add(c);
+				cached_connections->add(c);
 				return;
 			}
 		}

@@ -17,6 +17,7 @@ class HostgroupPoolStats {
 public:
 	// Fairness only compares counter deltas. No other state is published here.
 	uint64_t acquisitions() const { return acquisitions_total_.load(std::memory_order_relaxed); }
+	bool has_waiters() const { return waiters_.load(std::memory_order_relaxed) != 0; }
 
 	void record_acquisition() {
 		acquisitions_total_.fetch_add(1);
