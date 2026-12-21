@@ -49,7 +49,7 @@ worker_engine_resolve() {
         return 0
     fi
     WORKER_ENGINE_EPOLL=1
-    echo ">>> CI_WORKER_ENGINE=epoll: worker threads run in epoll mode (worker_epoll_client_threshold=0)"
+    echo ">>> CI_WORKER_ENGINE=epoll: v4.0 binary; worker threads must run in epoll mode (worker_epoll_client_threshold=0)"
 }
 
 # Copies the ProxySQL config SRC to DST with both client thresholds set to 0.

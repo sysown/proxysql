@@ -22,7 +22,8 @@ class ClusterSizeTests(unittest.TestCase):
             control = root / 'test/infra/control'
             control.mkdir(parents=True)
             for name in ('start-proxysql-isolated.bash', 'env-isolated.bash',
-                         'asan-detection.bash', 'docker-fs-helper.bash', 'check_all_nodes.bash'):
+                         'asan-detection.bash', 'docker-fs-helper.bash', 'check_all_nodes.bash',
+                         'worker-engine.bash'):
                 shutil.copy2(CONTROL / name, control / name)
             for name in ('src/obj', 'lib/obj', 'bin', 'launched', 'polled', 'nodes'):
                 (root / name).mkdir(parents=True, exist_ok=True)
