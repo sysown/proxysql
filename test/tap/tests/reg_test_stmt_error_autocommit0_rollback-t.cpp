@@ -25,6 +25,7 @@
 
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <unistd.h>
 
@@ -148,15 +149,15 @@ int failing_insert(MYSQL* proxy, bool binary_protocol) {
 	return err;
 }
 
-static int prepare_and_close(MYSQL* proxy, const char* query) {
+static int prepare_and_close(MYSQL* proxy, std::string_view query) {
 	MYSQL_STMT* stmt = mysql_stmt_init(proxy);
 	if (!stmt) {
 		diag("mysql_stmt_init() failed: %s", mysql_error(proxy));
 		return -1;
 	}
-	const int rc = mysql_stmt_prepare(stmt, query, strlen(query));
+	const int rc = mysql_stmt_prepare(stmt, query.data(), query.size());
 	const int err = rc ? mysql_stmt_errno(stmt) : 0;
-	if (rc) diag("Preparing '%s' returned %d: %s", query, err, mysql_stmt_error(stmt));
+	if (rc) diag("Preparation returned %d: %s", err, mysql_stmt_error(stmt));
 	mysql_stmt_close(stmt);
 	return err;
 }
@@ -168,40 +169,7 @@ static bool same_backend(MYSQL* proxy, const backend_t& original) {
 		current.thread_id == original.thread_id;
 }
 
-int main(int argc, char** argv) {
-	CommandLine cl;
-
-	if (cl.getEnv()) {
-		diag("Failed to get the required environmental variables.");
-		return EXIT_FAILURE;
-	}
-
-	// Original regression (4 checks per protocol), a successful prepare (8),
-	// both a successful and a failed prepare (10), and idle/active prepares.
-	plan(2 * (4 + 8 + 10) + 2 * 3 * 2 + 2 + 4);
-
-	MYSQL* admin = mysql_init(NULL);
-	if (!mysql_real_connect(admin, cl.host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
-		diag("File %s, line %d, Error: %s", __FILE__, __LINE__, mysql_error(admin));
-		return EXIT_FAILURE;
-	}
-
-	MYSQL_QUERY(admin, "SET mysql-autocommit_false_is_transaction='false'");
-	MYSQL_QUERY(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-
-	MYSQL* setup = mysql_init(NULL);
-	if (!mysql_real_connect(setup, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
-		diag("File %s, line %d, Error: %s", __FILE__, __LINE__, mysql_error(setup));
-		return EXIT_FAILURE;
-	}
-	MYSQL_QUERY(setup, "CREATE DATABASE IF NOT EXISTS test");
-	MYSQL_QUERY(setup, (string("DROP TABLE IF EXISTS ") + TABLE).c_str());
-	MYSQL_QUERY(setup,
-		(string("CREATE TABLE ") + TABLE +
-		" (id BIGINT AUTO_INCREMENT PRIMARY KEY, u BIGINT NOT NULL, UNIQUE KEY uk_test_u (u)) ENGINE=InnoDB").c_str()
-	);
-	MYSQL_QUERY(setup, (string("INSERT INTO ") + TABLE + " (u) VALUES (1)").c_str());
-
+static int test_failed_executions(const CommandLine& cl, MYSQL* admin) {
 	enum class PrepareSequence { None, Success, SuccessAndFailure };
 	const std::pair<bool, PrepareSequence> cases[] {
 		{false, PrepareSequence::None}, {true, PrepareSequence::None},
@@ -234,7 +202,7 @@ int main(int argc, char** argv) {
 			// statement cache cannot answer the prepare locally.
 			const string prepare_query = string("COMMIT /* prepare-only-") + proto + "-" +
 				std::to_string(static_cast<int>(prepare_sequence)) + "-" + std::to_string(getpid()) + " */";
-			ok(prepare_and_close(proxy, prepare_query.c_str()) == 0,
+			ok(prepare_and_close(proxy, prepare_query) == 0,
 				"Protocol '%s': preparing COMMIT succeeds without executing it", proto);
 			ok(same_backend(proxy, backend),
 				"Protocol '%s': successful prepare retains the backend", proto);
@@ -268,7 +236,10 @@ int main(int argc, char** argv) {
 		MYSQL_QUERY(proxy, "SET autocommit=1");
 		mysql_close(proxy);
 	}
+	return EXIT_SUCCESS;
+}
 
+static int test_preparations(const CommandLine& cl) {
 	// Hold multiple idle sessions open after failed preparations. Each failure
 	// must leave the backend available for another frontend immediately.
 	MYSQL* idle[2] {};
@@ -313,6 +284,47 @@ int main(int argc, char** argv) {
 	ok(active_backends == 1 && backend_open_trxs(cl, backend) == 0,
 		"Explicit transaction rolled back on its original backend");
 	mysql_close(other);
+	return EXIT_SUCCESS;
+}
+
+int main(int argc, char** argv) {
+	CommandLine cl;
+
+	if (cl.getEnv()) {
+		diag("Failed to get the required environmental variables.");
+		return EXIT_FAILURE;
+	}
+
+	// Original regression (4 checks per protocol), a successful prepare (8),
+	// both a successful and a failed prepare (10), and idle/active prepares.
+	plan(2 * (4 + 8 + 10) + 2 * 3 * 2 + 2 + 4);
+
+	MYSQL* admin = mysql_init(NULL);
+	if (!mysql_real_connect(admin, cl.host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
+		diag("File %s, line %d, Error: %s", __FILE__, __LINE__, mysql_error(admin));
+		return EXIT_FAILURE;
+	}
+
+	MYSQL_QUERY(admin, "SET mysql-autocommit_false_is_transaction='false'");
+	MYSQL_QUERY(admin, "SET mysql-multiplexing='true'");
+	MYSQL_QUERY(admin, "SET mysql-connection_delay_multiplex_ms=0");
+	MYSQL_QUERY(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+
+	MYSQL* setup = mysql_init(NULL);
+	if (!mysql_real_connect(setup, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+		diag("File %s, line %d, Error: %s", __FILE__, __LINE__, mysql_error(setup));
+		return EXIT_FAILURE;
+	}
+	MYSQL_QUERY(setup, "CREATE DATABASE IF NOT EXISTS test");
+	MYSQL_QUERY(setup, (string("DROP TABLE IF EXISTS ") + TABLE).c_str());
+	MYSQL_QUERY(setup,
+		(string("CREATE TABLE ") + TABLE +
+		" (id BIGINT AUTO_INCREMENT PRIMARY KEY, u BIGINT NOT NULL, UNIQUE KEY uk_test_u (u)) ENGINE=InnoDB").c_str()
+	);
+	MYSQL_QUERY(setup, (string("INSERT INTO ") + TABLE + " (u) VALUES (1)").c_str());
+
+	if (test_failed_executions(cl, admin) != EXIT_SUCCESS ||
+		test_preparations(cl) != EXIT_SUCCESS) return EXIT_FAILURE;
 
 	// The table isn't dropped: without the fix, the stranded transaction holds a metadata lock on it
 	mysql_close(setup);
