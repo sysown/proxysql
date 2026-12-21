@@ -9,6 +9,7 @@ export WORKSPACE="${REPO_ROOT}"
 
 source "${SCRIPT_DIR}/docker-fs-helper.bash"
 source "${SCRIPT_DIR}/asan-detection.bash"
+source "${SCRIPT_DIR}/worker-engine.bash"
 
 PROXYSQL_SANITIZER_ENV=()
 if proxysql_binary_uses_asan "${WORKSPACE}/src/proxysql"; then
@@ -42,6 +43,17 @@ GENERIC_CONFIG="${SCRIPT_DIR}/proxysql-ci.cnf"
 if [ -n "${PROXYSQL_CONFIG_OVERRIDE:-}" ] && [ -f "${PROXYSQL_CONFIG_OVERRIDE}" ]; then
     GENERIC_CONFIG="${PROXYSQL_CONFIG_OVERRIDE}"
     echo ">>> Using per-group ProxySQL config override: ${GENERIC_CONFIG}"
+fi
+
+# CI_WORKER_ENGINE=epoll (v4.0 only): start from a copy of the config with the
+# worker epoll client thresholds at 0. See worker-engine.bash.
+worker_engine_resolve
+if [ "${WORKER_ENGINE_EPOLL}" = "1" ]; then
+    mkdir -p "${INFRA_LOGS_PATH}/${INFRA_ID}"
+    EPOLL_CONFIG="${INFRA_LOGS_PATH}/${INFRA_ID}/proxysql-epoll.cnf"
+    worker_engine_epoll_config "${GENERIC_CONFIG}" "${EPOLL_CONFIG}"
+    GENERIC_CONFIG="${EPOLL_CONFIG}"
+    echo ">>> Using ProxySQL config: ${GENERIC_CONFIG}"
 fi
 
 # Six peers plus the primary: seven processes, with explicit overrides retained.
@@ -313,6 +325,9 @@ while [ $COUNT -lt $MAX_WAIT ]; do
     COUNT=$((COUNT+1))
 done
 if [ $COUNT -ge $MAX_WAIT ]; then echo " TIMEOUT"; exit 1; fi
+if [ "${WORKER_ENGINE_EPOLL}" = "1" ]; then
+    worker_engine_verify_runtime
+fi
 
 # Wait for cluster nodes
 for ((i = 1; i <= NUM_NODES; i++)); do

@@ -160,6 +160,7 @@ The `docker-compose-init.bash` scripts implement a strict **non-destructive poli
 | `PROXY_DATA_DIR_HOST`| (dynamic) | Host path for ProxySQL persistent data. |
 | `COVERAGE` | `0` | Enable code coverage collection. |
 | `TAP_USE_NOISE` | `0` | Enable noise injection for race condition testing. |
+| `CI_WORKER_ENGINE` | (none) | `epoll`: run the group with every worker thread in epoll mode (v4.0 only). See [10.1](#101-epoll-worker-engine-runs-ci_worker_engineepoll). |
 
 ---
 
@@ -334,6 +335,44 @@ TAP_USE_NOISE=1 RUN_ID="noise-$(date +%s)" TAP_GROUPS="legacy-g1 legacy-g2" ./te
 ```
 
 For more details, see `test/tap/NOISE_TESTING.md`.
+
+---
+
+## 10.1. Epoll worker engine runs (`CI_WORKER_ENGINE=epoll`)
+
+The v4.0 tier chooses, per worker thread, between poll() and epoll() by client count
+(`mysql-worker_epoll_client_threshold` and `pgsql-worker_epoll_client_threshold`, default
+1000; see `doc/epoll-worker-loop/DESIGN.md`). Most TAP tests open few clients, so they
+run in poll mode. `CI_WORKER_ENGINE=epoll` runs a whole group in epoll mode. CI sets it on
+the extra v4.0 TAP run that the `ci:epoll` PR label adds.
+
+```bash
+export CI_WORKER_ENGINE=epoll
+WORKSPACE=$(pwd) INFRA_ID=epoll-$(date +%s) TAP_GROUP=mysql84-g1 test/infra/control/ensure-infras.bash
+WORKSPACE=$(pwd) INFRA_ID=<same> TAP_GROUP=mysql84-g1 test/infra/control/run-tests-isolated.bash
+```
+
+Export it for both scripts: `ensure-infras.bash` starts ProxySQL with the override,
+and `run-tests-isolated.bash` checks it. The logic is in `test/infra/control/worker-engine.bash`:
+
+- **Tier.** The tier comes from `src/ci-tier.json` (written by CI) or, without it, from
+  `src/proxysql --version`. On a v3.0 or v3.1 binary the harness prints that the variable is
+  ignored and changes nothing. Any value other than `epoll` is an error.
+- **Override.** `start-proxysql-isolated.bash` starts ProxySQL from a copy of its config
+  (`proxysql-ci.cnf`, or the group's `PROXYSQL_CONFIG_OVERRIDE`) with
+  `worker_epoll_client_threshold=0` in `mysql_variables` and `pgsql_variables`, written to
+  `ci_infra_logs/${INFRA_ID}/proxysql-epoll.cnf`. The shared config is not changed. The value
+  is on disk, so the reload before every test keeps it.
+- **Start check.** After ProxySQL starts, and again before the tests run, both runtime
+  thresholds must be 0. Otherwise the run fails. This also catches infrastructure that was
+  started without the variable.
+- **End check.** After the group, the harness reloads the variables from disk, as before
+  every test, and checks both thresholds again. Then, for MySQL and PgSQL, `stats_*_global` must show
+  `Worker_event_engine=epoll`, `Worker_threads_epoll_mode` equal to `*-threads`, and a non-zero
+  `Worker_mode_switches_to_epoll`. Otherwise a run whose tests passed fails, because it did not prove
+  that epoll was used.
+
+Without the variable, nothing changes.
 
 ---
 

@@ -365,6 +365,14 @@ sys.exit(0 if any('${TAP_GROUP}' in v for v in groups.values()) else 1)
     exit $?
 fi
 
+# CI_WORKER_ENGINE=epoll (v4.0 only): the group starts with every worker thread
+# in epoll mode, and must end having used it. See worker-engine.bash.
+source "${SCRIPT_DIR}/worker-engine.bash"
+worker_engine_resolve
+if [ "${WORKER_ENGINE_EPOLL}" = "1" ]; then
+    worker_engine_verify_runtime
+fi
+
 # Cleanup old test runner if exists
 docker rm -f "${TEST_CONTAINER}" >/dev/null 2>&1 || true
 
@@ -396,6 +404,11 @@ cleanup_test_runner() {
     local exit_code=$?
     trap - EXIT
     set +e
+
+    # Before the group's cleanup: a green epoll run must prove that epoll was used.
+    if [ "${WORKER_ENGINE_EPOLL}" = "1" ] && ! worker_engine_verify_used; then
+        [ "${exit_code}" -ne 0 ] || exit_code=1
+    fi
 
     # Run group cleanup on success, failure, interruption, or a crashed test
     # container. This hook operates from the host while ProxySQL and its
