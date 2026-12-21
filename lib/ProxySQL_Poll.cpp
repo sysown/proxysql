@@ -433,12 +433,23 @@ int ProxySQL_Poll<T>::epoll_wait_ready(int timeout_ms) {
 		if (ev == 0) {
 			continue;
 		}
-		const unsigned int idx = (unsigned int)(uintptr_t)s->owner;
-		if (idx < len) {
-			e.ready.push_back(Worker_Epoll_Set::Ready_Entry { (void *)myds[idx], idx, (short)ev });
-		}
+		e.ready.push_back(Worker_Epoll_Set::Ready_Entry { e.evs[k].data.u64, (short)ev });
 	}
 	return (int)e.ready.size();
+}
+
+template<class T>
+int ProxySQL_Poll<T>::epoll_ready_index(size_t k) const {
+	Worker_Epoll_Set &e = *epset;
+	Reactor_Slot *s = e.reactor.resolve(e.ready[k].token);
+	if (s == nullptr) {
+		return -1;
+	}
+	const unsigned int idx = (unsigned int)(uintptr_t)s->owner;
+	if (idx >= len || eslot[idx] != (int32_t)Worker_Reactor::token_slot(e.ready[k].token)) {
+		return -1;
+	}
+	return (int)idx;
 }
 
 #endif // PROXYSQL_EPOLL_ENGINE

@@ -21,6 +21,7 @@ using json = nlohmann::json;
 #include "MySQL_Thread.h"
 #include "Worker_Engine.h"
 #include "Worker_Epoll_Set.h"
+#include "Worker_Epoll_State.h"
 
 #ifdef PROXYSQL40
 int glo_mysql_worker_event_engine = WORKER_EVENT_ENGINE_DEFAULT;
@@ -4076,6 +4077,7 @@ void MySQL_Thread::drain_aws_iam_completions() {
 		if (session != nullptr) {
 			session->accept_aws_iam_completion(
 				completion.opaque_id, std::move(completion.result));
+			EPOLL_MARK_READY(this, session, false);
 		}
 	}
 }
@@ -4147,6 +4149,9 @@ void MySQL_Thread::poll_listener_del(int sock) {
 #ifdef PROXYSQL31
 void MySQL_Thread::drop_from_poll(MySQL_Data_Stream *ds) {
 	if (!ds) return;
+#ifdef PROXYSQL_EPOLL_ENGINE
+	if (ds->sess) EPOLL_TOUCH(this, ds->sess);
+#endif // PROXYSQL_EPOLL_ENGINE
 	const int idx = ds->poll_fds_idx;
 	if (idx >= 0 && static_cast<unsigned>(idx) < mypolls.len && mypolls.myds[idx] == ds) {
 		mypolls.remove_index_fast(idx);
@@ -4180,6 +4185,7 @@ void MySQL_Thread::close_scheduled_session(unsigned index) {
 }
 
 void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
+	EPOLL_TOUCH(this, sess);
 	waiter_lists.admit(sess);
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
@@ -4194,6 +4200,7 @@ void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
 }
 
 void MySQL_Thread::leave_waiter(MySQL_Session *sess, bool restore_client) {
+	EPOLL_TOUCH(this, sess);
 	if (!sess->waiter_node.session) return;
 	waiter_lists.unlink(sess->waiter_node, curtime);
 	sess->waiter_node = PgSQL_Waiter_Node{};
@@ -4217,6 +4224,10 @@ void MySQL_Thread::unregister_session(int idx) {
 #else
 	proxy_debug(PROXY_DEBUG_NET,1,"Thread=%p, Session=%p -- Unregistered session\n", this, mysql_sessions->index(idx));
 #endif // PROXYSQL31
+#ifdef PROXYSQL_EPOLL_ENGINE
+	// Last, after the calls above that touch the session: unlink it from every list.
+	if (epoll_state) epoll_on_unregister<MySQL_Thread, MySQL_Session>(idx);
+#endif // PROXYSQL_EPOLL_ENGINE
 	mysql_sessions->remove_index_fast(idx);
 }
 
@@ -4431,10 +4442,6 @@ void MySQL_Thread::run() {
 	}
 #endif // IDLE_THREADS
 
-#ifdef PROXYSQL_EPOLL_ENGINE
-	curtime=monotonic_time();
-	epoll_mode_update<MySQL_Thread>();
-#endif // PROXYSQL_EPOLL_ENGINE
 	curtime=monotonic_time();
 	atomic_curtime=curtime;
 
@@ -4530,13 +4537,6 @@ __run_skip_1:
 			});
 		}
 #endif // PROXYSQL31
-#ifdef PROXYSQL_EPOLL_ENGINE
-		if (epoll_set) {
-			epoll_publish_all<MySQL_Thread>();
-			rc = mypolls.epoll_wait_ready(ttw);
-			for (int k = 0; k < rc; k++) { mypolls.fds[epoll_set->ready[k].idx].revents = epoll_set->ready[k].revents; }
-		} else
-#endif // PROXYSQL_EPOLL_ENGINE
 		rc=poll(mypolls.fds,mypolls.len, ttw);
 		proxy_debug(PROXY_DEBUG_NET,5,"%s\n", "Returning poll");
 #ifdef IDLE_THREADS
@@ -4602,12 +4602,6 @@ __run_skip_1:
 			run___cleanup_mirror_queue();
 			GloMyQPro->update_query_processor_stats();
 		}
-#ifdef PROXYSQL_EPOLL_ENGINE
-		if (maintenance_loop == true) {
-			// Readiness mode by client count, with hysteresis (DESIGN.md §4.0).
-			epoll_mode_update<MySQL_Thread>();
-		}
-#endif // PROXYSQL_EPOLL_ENGINE
 
 			if (rc == -1 && errno == EINTR)
 				// poll() timeout, try again
@@ -4690,9 +4684,283 @@ __run_skip_1:
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		}
 #endif
+#ifdef PROXYSQL_EPOLL_ENGINE
+		// Readiness mode by client count (DESIGN.md §4.0): on a switch to epoll mode,
+		// return to run_worker() with thread_mutex held.
+		if (maintenance_loop && epoll_mode_update<MySQL_Thread>()) return;
+#endif // PROXYSQL_EPOLL_ENGINE
 	}
 }
 // end of ::run()
+
+#ifdef PROXYSQL_EPOLL_ENGINE
+void MySQL_Thread::run_worker() {
+	pthread_mutex_lock(&thread_mutex);
+	curtime=monotonic_time();
+	epoll_mode_update<MySQL_Thread>(); // threshold 0: epoll mode from the start
+	pthread_mutex_unlock(&thread_mutex);
+	for (;;) {
+		if (epoll_state) {
+			run_epoll();
+		} else {
+			run();
+		}
+		// Both loops return with thread_mutex held, as run() always did on shutdown.
+		if (shutdown) return;
+		pthread_mutex_unlock(&thread_mutex);
+	}
+}
+
+void MySQL_Thread::run_epoll() {
+	int rc;
+	curtime=monotonic_time();
+	atomic_curtime=curtime;
+
+	pthread_mutex_lock(&thread_mutex);
+	while (shutdown==0) {
+		// (1) as run(): idle backend pings and queued mirror sessions
+		int num_idles;
+		if (processing_idles==true &&	(last_processing_idles < curtime-mysql_thread___ping_timeout_server*1000)) {
+			processing_idles=false;
+		}
+		if (processing_idles==false &&  (last_processing_idles < curtime-mysql_thread___ping_interval_server_msec*1000) ) {
+			run___get_multiple_idle_connections(num_idles);
+		}
+		handle_mirror_queue_mysql_sessions();
+
+		// (2) TOUCHED pass, in place of ProcessAllMyDS_BeforePoll()
+		epoll_touched_pass<MySQL_Thread, MySQL_Session>();
+		epoll_stats.active_sessions.store(epoll_state->active.size(), std::memory_order_relaxed);
+		epoll_stats.registered_fds.store(epoll_set->size(), std::memory_order_relaxed);
+#ifdef DEBUG
+		if (maintenance_loop || (epoll_state->counters.iterations & 1023) == 0) {
+			epoll_verify<MySQL_Thread, MySQL_Session>("before wait");
+		}
+#endif // DEBUG
+		if (unlikely(epoll_set->attach_failed)) {
+			// An fd is not watched: leave epoll mode before waiting.
+			proxy_warning("epoll engine: epoll_ctl(ADD) failed; worker returns to poll mode\n");
+			if (epoll_mode_update<MySQL_Thread>()) return;
+		}
+		const int epoll_ttw = epoll_compute_ttw<MySQL_Thread, MySQL_Session>(INT_MAX, last_maintenance_time);
+
+		pthread_mutex_unlock(&thread_mutex);
+		run_BootstrapListener();
+
+		// flush mysql log file
+		GloMyLogger->flush();
+
+		int ttw = run_ComputePollTimeout();
+		// The v3.1 waiter read window (DESIGN.md §8)
+		const bool b_rearm = (curtime >= last_b_rearm_us + 50000);
+		if (b_rearm) {
+			last_b_rearm_us = curtime;
+			epoll_waiter_window<MySQL_Thread, MySQL_Session>(true);
+		}
+		if (epoll_ttw < ttw) ttw = epoll_ttw;
+		proxy_debug(PROXY_DEBUG_NET,5,"Calling epoll_wait with timeout %d\n", ttw );
+		rc = mypolls.epoll_wait_ready(ttw);
+		proxy_debug(PROXY_DEBUG_NET,5,"%s\n", "Returning epoll_wait");
+
+		if (unlikely(maintenance_loop == true)) {
+			if (unlikely(__sync_add_and_fetch(&mypolls.pending_listener_del,0))) {
+				run_StopListener();
+			}
+		}
+
+		pthread_mutex_lock(&thread_mutex);
+		if (shutdown == 1) { return; }
+		mypolls.poll_timeout=0;
+
+		curtime=monotonic_time();
+		atomic_curtime=curtime;
+
+		poll_timeout_bool = (curtime >= (pre_poll_time + ttw));
+		unsigned long long maintenance_interval = 1000000; // as run()
+		if (curtime > last_maintenance_time + maintenance_interval) {
+			last_maintenance_time=curtime;
+			maintenance_loop=true;
+			servers_table_version_previous = servers_table_version_current;
+			servers_table_version_current = MyHGM->get_servers_table_version();
+			retrieve_gtids_required = MyHGM->has_gtid_port;
+		} else {
+			maintenance_loop=false;
+		}
+		refresh_hostgroup_strings(MyHGM);
+
+		handle_kill_queues();
+
+		mypolls.loops++;
+		mypolls.loop_counters->incr(curtime/1000000);
+
+		if (maintenance_loop == true) {
+			run___cleanup_mirror_queue();
+			GloMyQPro->update_query_processor_stats();
+		}
+
+		if (rc == -1 && errno == EINTR)
+			continue;
+		if (rc == -1) {
+			// LCOV_EXCL_START
+			perror("epoll_wait()");
+			exit(EXIT_FAILURE);
+			// LCOV_EXCL_STOP
+		}
+
+		if (__sync_add_and_fetch(&__global_MySQL_Thread_Variables_version,0) > __thread_MySQL_Thread_Variables_version) {
+			refresh_variables();
+			epoll_touch_all<MySQL_Thread, MySQL_Session>(); // timeouts may have changed
+		}
+
+		// (3) dispatch: ProcessAllMyDS_AfterPoll() for the reported entries only. Only
+		// woken sessions get to_process, so run_SetAllSession_ToProcess0() is not needed.
+		for (size_t k = 0; k < epoll_set->ready.size(); k++) {
+			const int idx = mypolls.epoll_ready_index(k);
+			if (idx < 0) continue; // removed since the wait
+			const unsigned int n = (unsigned int)idx;
+			mypolls.fds[n].revents = epoll_set->ready[k].revents;
+			MySQL_Data_Stream *myds = mypolls.myds[n];
+			if (myds == NULL) {
+				if (mypolls.fds[n].fd == pipefd[0]) {
+					read_one_byte_from_pipe<MySQL_Thread>(n);
+				}
+				mypolls.fds[n].revents = 0;
+				continue;
+			}
+			if (myds->myds_type == MYDS_LISTENER) {
+				listener_handle_new_connection(myds, n);
+				mypolls.fds[n].revents = 0;
+				continue;
+			}
+			MySQL_Session *sess = myds->sess;
+			process_data_on_data_stream(myds, n);
+			if (sess) {
+				epoll_state->mark_ready(sess->epoll);
+			}
+		}
+		if (last_b_rearm_us == pre_poll_time) {
+			epoll_waiter_window<MySQL_Thread, MySQL_Session>(false);
+		}
+		// IAM providers only enqueue opaque completions; their sessions are marked READY.
+		drain_aws_iam_completions();
+
+		// (4) deadlines, (5) maintenance over the ACTIVE sessions only
+		epoll_timers<MySQL_Thread, MySQL_Session>();
+		if (maintenance_loop) {
+			unsigned int total_active_transactions_ = 0;
+			epoll_sweep<MySQL_Thread, MySQL_Session>(total_active_transactions_);
+			unsigned int total_active_transactions_tmp;
+			total_active_transactions_tmp=__sync_add_and_fetch(&status_variables.active_transactions,0);
+			__sync_bool_compare_and_swap(&status_variables.active_transactions,total_active_transactions_tmp,total_active_transactions_);
+		}
+
+		// (6) READY pass: process_all_sessions() for the READY sessions only
+		{
+			unsigned int n;
+			bool sess_sort=mysql_thread___sessions_sort;
+			const bool partition_wanted = update_partition_gate();
+			epoll_ready_begin<MySQL_Thread, MySQL_Session>(sess_sort && partition_wanted);
+			Worker_Scheduler<MySQL_Thread, MySQL_Session, MySQL_Connection, MySQL_HostGroups_Manager> scheduler(*this, *MyHGM);
+			bool no_backend_loop_needed = false;
+			while (Epoll_Session_State *e = epoll_ready_next()) {
+				MySQL_Session *sess = static_cast<MySQL_Session*>(e->self);
+				n = e->thread_sess_idx;
+				epoll_probe_begin<MySQL_Session>(sess);
+		// BEGIN EPOLL-DUP mysql_process_all_sessions_body copy sha=e0552601ffc9
+		if (sess->mirror==true) { // this is a mirror session
+			if (sess->status==WAITING_CLIENT_DATA) { // the mirror session has completed
+				ProcessAllSessions_CompletedMirrorSession(n, sess);
+				continue;
+			}
+		}
+		if (sess->status == CONNECTING_CLIENT) {
+			unsigned long long sess_time = sess->IdleTime();
+			if (sess_time/1000 > (unsigned long long)mysql_thread___connect_timeout_client) {
+				proxy_warning("Closing not established client connection %s:%d after %llums\n",sess->client_myds->addr.addr,sess->client_myds->addr.port, sess_time/1000);
+				sess->healthy = 0;
+				if (mysql_thread___client_host_cache_size) {
+					GloMTH->update_client_host_cache(sess->client_myds->client_addr, true);
+				}
+			}
+		}
+		// (the maintenance block runs in epoll_sweep() / epoll_timers())
+		if (unlikely(sess->healthy==0)) {
+			ProcessAllSessions_Healthy0(sess, n);
+		} else if (sess->waiter_node.session && sess->killed) {
+			// Cleanup must not depend on reaching this node in the checkout scan:
+			// an earlier vanilla miss can stop that scan for the hostgroup.
+			char location[1024];
+			snprintf(location, sizeof(location), "%s:%d:%s()", __FILE__, __LINE__, __func__);
+			GloMyLogger->log_audit_entry(PROXYSQL_MYSQL_AUTH_CLOSE, sess, NULL, location);
+			unregister_session(n);
+			--n;
+			delete sess;
+		} else if (sess->waiter_node.session) {
+			continue;
+		} else {
+			if (sess->to_process==1) {
+				if (sess->pause_until <= curtime) {
+                    if (sess->continuation_queued) continue;
+                    if (scheduler.defer_backendless_session(sess)) {
+                        no_backend_loop_needed = true;
+                        continue;
+                    }
+                    rc = scheduler.run_session(sess) == Session_Run_Result::Close ? -1 : 0;
+
+					if (rc==-1 || sess->killed==true) {
+						char _buf[1024];
+						if (sess->client_myds && sess->killed)
+							proxy_warning("Closing killed client connection %s:%d\n",sess->client_myds->addr.addr,sess->client_myds->addr.port);
+						snprintf(_buf, sizeof(_buf), "%s:%d:%s()", __FILE__, __LINE__, __func__);
+						GloMyLogger->log_audit_entry(PROXYSQL_MYSQL_AUTH_CLOSE, sess, NULL, _buf);
+						unregister_session(n);
+						n--;
+						delete sess;
+					}
+				}
+                else if (sess->killed) {
+                    no_backend_loop_needed = true;
+                }
+			} else {
+				if (unlikely(sess->killed==true)) {
+					// this is a special cause, if killed the session needs to be executed no matter if paused
+					sess->handler();
+					char _buf[1024];
+					if (sess->client_myds)
+						proxy_warning("Closing killed client connection %s:%d\n",sess->client_myds->addr.addr,sess->client_myds->addr.port);
+					snprintf(_buf, sizeof(_buf), "%s:%d:%s()", __FILE__, __LINE__, __func__);
+					GloMyLogger->log_audit_entry(PROXYSQL_MYSQL_AUTH_CLOSE, sess, NULL, _buf);
+					unregister_session(n);
+					n--;
+					delete sess;
+				}
+			}
+		}
+        scheduler.dispatch_released();
+		// END EPOLL-DUP mysql_process_all_sessions_body copy
+			}
+			epoll_probe_end<MySQL_Session>();
+			scheduler.run_late_epoll(no_backend_loop_needed);
+		}
+		return_local_connections();
+
+		if (maintenance_loop) {
+			epoll_publish_stats<MySQL_Thread>();
+			// Readiness mode by client count (DESIGN.md §4.0).
+			if (epoll_mode_update<MySQL_Thread>()) return;
+		}
+		epoll_state->counters.iterations++;
+
+#ifdef DEBUG
+		// This block is only used for Watchdog unit tests:
+		// Specifically for PROXYSQLTEST cases 55 0 and 55 1.
+		while (watchdog_test__simulated_delay_ms > 0) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+#endif
+	}
+}
+#endif // PROXYSQL_EPOLL_ENGINE
 
 #ifdef IDLE_THREADS
 
@@ -5380,6 +5648,7 @@ void MySQL_Thread::process_all_sessions() {
 			sess_stopat=sess;
 		}
 #endif
+		// BEGIN EPOLL-DUP mysql_process_all_sessions_body
 		if (sess->mirror==true) { // this is a mirror session
 			if (sess->status==WAITING_CLIENT_DATA) { // the mirror session has completed
 				ProcessAllSessions_CompletedMirrorSession(n, sess);
@@ -5491,6 +5760,7 @@ void MySQL_Thread::process_all_sessions() {
 #ifdef PROXYSQL31
         scheduler.dispatch_released();
 #endif
+		// END EPOLL-DUP mysql_process_all_sessions_body
     }
 #ifdef PROXYSQL31
     scheduler.run_late(no_backend_loop_needed);
@@ -5859,6 +6129,9 @@ void MySQL_Thread::register_session_connection_handler(MySQL_Session *_sess, boo
 	_sess->connections_handler=true;
 	assert(_new);
 	mysql_sessions->add(_sess);
+#ifdef PROXYSQL_EPOLL_ENGINE
+	if (epoll_state) epoll_registered(_sess->epoll);
+#endif // PROXYSQL_EPOLL_ENGINE
 }
 
 
@@ -5875,6 +6148,9 @@ void MySQL_Thread::register_session_connection_handler(MySQL_Session *_sess, boo
  */
 void MySQL_Thread::unregister_session_connection_handler(int idx, bool _new) {
 	assert(_new);
+#ifdef PROXYSQL_EPOLL_ENGINE
+	if (epoll_state) epoll_on_unregister<MySQL_Thread, MySQL_Session>(idx);
+#endif // PROXYSQL_EPOLL_ENGINE
 	mysql_sessions->remove_index_fast(idx);
 }
 
@@ -6105,6 +6381,20 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 		result->add_row(pta);
 	}
 #endif // IDLE_THREADS
+#ifdef PROXYSQL_EPOLL_ENGINE
+	if (mysql_threads) {
+		std::vector<Base_Thread*> thrs;
+		for (unsigned int i = 0; i < num_threads; i++) {
+			if (mysql_threads[i].worker) thrs.push_back(mysql_threads[i].worker);
+		}
+		for (const auto &kv : epoll_status_values(thrs, glo_mysql_worker_event_engine)) {
+			pta[0] = (char *)kv.first;
+			snprintf(buf, sizeof(buf), "%s", kv.second.c_str());
+			pta[1] = buf;
+			result->add_row(pta);
+		}
+	}
+#endif // PROXYSQL_EPOLL_ENGINE
 	{	// MySQL Backend buffers bytes
 		pta[0]=(char *)"mysql_backend_buffers_bytes";
 		snprintf(buf, sizeof(buf), "%llu",get_mysql_backend_buffers_bytes());
@@ -6723,6 +7013,15 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 		unsigned int j;
 		for (j=0; j<thr->mysql_sessions->len; j++) {
 			MySQL_Session *sess=(MySQL_Session *)thr->mysql_sessions->pdata[j];
+#if defined(PROXYSQL_EPOLL_ENGINE) && defined(IDLE_THREADS)
+			// Epoll mode has no idle threads: with session_idle_show_processlist=false the
+			// PARKED sessions idle for at least session_idle_ms are hidden, as idle threads did.
+			if (!args.show_idle_session && thr->epoll_state &&
+				!thr->epoll_state->active.contains(sess->epoll) && !thr->epoll_state->is_ready(sess->epoll) &&
+				sess->IdleTime() >= (unsigned long long)variables.session_idle_ms * 1000) {
+				continue;
+			}
+#endif // PROXYSQL_EPOLL_ENGINE && IDLE_THREADS
 			if (sess->client_myds) {
 				char buf[1024];
 				char **pta=(char **)malloc(sizeof(char *)*colnum);
@@ -7059,6 +7358,10 @@ bool MySQL_Threads_Handler::kill_session(uint32_t _thread_session_id) {
 			MySQL_Session *sess=(MySQL_Session *)thr->mysql_sessions->pdata[j];
 			if (sess->thread_session_id==_thread_session_id) {
 				sess->killed=true;
+#ifdef PROXYSQL_EPOLL_ENGINE
+				// The thread is woken by signal_all_threads() above.
+				if (thr->epoll_state) thr->epoll_state->mark_ready(sess->epoll);
+#endif // PROXYSQL_EPOLL_ENGINE
 				ret=true;
 				goto __exit_kill_session;
 			}
@@ -7216,8 +7519,15 @@ unsigned int MySQL_Threads_Handler::get_non_idle_client_connections() {
 	for (i=0;i<num_threads;i++) {
 		if (mysql_threads) {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads[i].worker;
-			if (thr)
+			if (thr) {
+#ifdef PROXYSQL_EPOLL_ENGINE
+				// In epoll mode only the sessions that are not PARKED count as non-idle.
+				if (thr->epoll_mode_active.load(std::memory_order_relaxed))
+					q += thr->epoll_stats.active_sessions.load(std::memory_order_relaxed);
+				else
+#endif // PROXYSQL_EPOLL_ENGINE
 				q+=__sync_fetch_and_add(&thr->mysql_sessions->len,0);
+			}
 		}
 	}
 	this->status_variables.p_gauge_array[p_th_gauge::client_connections_non_idle]->Set(q);
@@ -7745,6 +8055,27 @@ void MySQL_Thread::return_local_connections(unsigned int hostgroup) {
  * @see MySQL_Thread::Scan_Sessions_to_Kill
  */
 void MySQL_Thread::Scan_Sessions_to_Kill_All() {
+#ifdef PROXYSQL_EPOLL_ENGINE
+	if (epoll_state) {
+		// The id hash holds every session of this thread with an id: scan only the
+		// targets (the queues are sent to every thread). Idle threads are not in use.
+		PtrArray targets;
+		std::vector<uint32_t> ids;
+		for (thr_id_usr *t : kq.conn_ids) ids.push_back(t->id);
+		for (thr_id_usr *t : kq.query_ids) ids.push_back(t->id);
+		epoll_kill_candidates<MySQL_Thread, MySQL_Session>(targets, ids);
+		if (targets.len) {
+			Scan_Sessions_to_Kill(&targets);
+		}
+#ifdef DEBUG
+		for (unsigned int n = 0; n < mysql_sessions->len; n++) {
+			const uint32_t id = ((MySQL_Session *)mysql_sessions->index(n))->thread_session_id;
+			for (thr_id_usr *t : kq.conn_ids) assert(t->id != id);
+			for (thr_id_usr *t : kq.query_ids) assert(t->id != id);
+		}
+#endif // DEBUG
+	} else
+#endif // PROXYSQL_EPOLL_ENGINE
 	if (kq.conn_ids.size() + kq.query_ids.size()) {
 		Scan_Sessions_to_Kill(mysql_sessions);
 	}
@@ -7915,6 +8246,10 @@ void MySQL_Thread::handle_kill_queues() {
 	pthread_mutex_lock(&kq.m);
 	if (kq.conn_ids.size() + kq.query_ids.size()) {
 		Scan_Sessions_to_Kill_All();
+#ifdef PROXYSQL_EPOLL_ENGINE
+		// In epoll mode the targets were marked READY; no maintenance tick is forced.
+		if (epoll_state == nullptr)
+#endif // PROXYSQL_EPOLL_ENGINE
 		maintenance_loop=true;
 	}
 	pthread_mutex_unlock(&kq.m);

@@ -11,6 +11,8 @@
 #ifndef CLASS_BASE_SESSION_H
 #define CLASS_BASE_SESSION_H
 
+#include "Worker_Epoll_State.h"
+
 #ifndef PROXYJSON
 #define PROXYJSON
 #include "../deps/json/json_fwd.hpp"
@@ -158,6 +160,13 @@ class Base_Session {
 	 * @returns The hostgroup in which the connection was found, -1 in case no connection is found.
 	 */
 	int FindOneActiveTransaction(bool check_savepoint=false);
+#ifdef PROXYSQL_EPOLL_ENGINE
+	/**
+	 * @brief Bookkeeping of the event-driven worker loop (DESIGN.md §5). Kept as the last
+	 *        member so that the layout of every other member is unchanged.
+	 */
+	Epoll_Session_State epoll;
+#endif // PROXYSQL_EPOLL_ENGINE
 };
 
 #endif // CLASS_BASE_SESSION_H

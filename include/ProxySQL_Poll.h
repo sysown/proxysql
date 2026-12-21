@@ -11,6 +11,8 @@
  */
 #define PROXYSQL_EPOLL_ENGINE 1
 struct Worker_Epoll_Set;
+struct Epoll_Thread_State;
+struct Epoll_Session_State;
 #endif // PROXYSQL40 && __linux__
 
 class iface_info {
@@ -76,6 +78,13 @@ class ProxySQL_Poll {
 	 * @return the number of collected entries, 0 on timeout, -1 on error (errno set).
 	 */
 	int epoll_wait_ready(int timeout_ms);
+	/**
+	 * @brief Current index of the k-th entry collected by the last wait.
+	 * @details The entry may have moved (swap-removal) or gone since the wait:
+	 *          the token is resolved again.
+	 * @return the index, or -1 if the registration is gone.
+	 */
+	int epoll_ready_index(size_t k) const;
 	private:
 	void epoll_attach(unsigned int idx);
 	void epoll_detach(unsigned int idx);

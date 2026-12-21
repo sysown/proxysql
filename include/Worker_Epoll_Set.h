@@ -28,8 +28,7 @@ struct Worker_Epoll_Set {
 
 	/** @brief One entry reported ready by the last wait. */
 	struct Ready_Entry {
-		void *myds;        ///< data stream of the entry when collected (nullptr: wake pipe)
-		uint32_t idx;      ///< ProxySQL_Poll index when collected; re-derive from myds at use
+		uint64_t token;    ///< reactor token (slot + generation); resolved again at use
 		short revents;     ///< reported events, already filtered by the wanted mask
 	};
 

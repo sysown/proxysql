@@ -57,8 +57,6 @@ public:
 	template<typename T> void epoll_engine_stop();
 	/** @brief Leaves epoll mode at runtime: removes every registration (DEL), then drops the state. */
 	template<typename T> void epoll_engine_leave();
-	/** @brief Publishes every entry's `events` to its tier (phase-3 baseline: O(fds)). */
-	template<typename T> void epoll_publish_all();
 	/** @brief Number of client (frontend) streams registered in this thread's poll set. */
 	template<typename T> unsigned int epoll_client_count();
 	/**
@@ -81,6 +79,69 @@ public:
 	std::atomic<unsigned long long> epoll_switches_to_poll {0};
 	/** @brief Whether this thread is currently in epoll mode (read by the stats). */
 	std::atomic<bool> epoll_mode_active {false};
+
+	/**
+	 * @brief Session lists, deadline heap and id hash of the event-driven loop (DESIGN.md §5);
+	 *        non-null exactly while the thread is in epoll mode.
+	 */
+	Epoll_Thread_State *epoll_state = nullptr;
+	/** @brief Counters of the event-driven loop, readable by the stats from any thread. */
+	struct Epoll_Stats {
+		std::atomic<unsigned long long> registered_fds {0};  ///< fds in the epoll instance now
+		std::atomic<unsigned long long> active_sessions {0}; ///< sessions that are not PARKED now
+		std::atomic<unsigned long long> epoll_ctl_calls {0}; ///< total epoll_ctl() calls
+		std::atomic<unsigned long long> stale_tokens {0};    ///< total events dropped as stale
+		std::atomic<unsigned long long> attach_failures {0}; ///< total ADDs refused by the kernel
+		std::atomic<unsigned long long> sweep_rescues {0};   ///< total sessions that progressed only after a sweep
+	} epoll_stats;
+	/** @brief Totals of the epoll-mode periods that already ended (owner thread only). */
+	struct {
+		unsigned long long epoll_ctl_calls = 0, stale_tokens = 0, attach_failures = 0, sweep_rescues = 0;
+	} epoll_stats_base;
+
+	/** @brief Builds the session lists, heap and hash on entry to epoll mode (every session READY once). */
+	template<typename T, typename S> void epoll_state_build();
+	/** @brief Unlinks session @p idx of mysql_sessions before its removal, and fixes the moved index. */
+	template<typename T, typename S> void epoll_on_unregister(unsigned int idx);
+	/** @brief PARKED predicate (DESIGN.md §6.2). */
+	template<typename T, typename S> bool epoll_parked(S *sess);
+	/** @brief TOUCHED pass (DESIGN.md §5 step 2): interest, wake-ups, classification and deadlines. */
+	template<typename T, typename S> void epoll_touched_pass();
+	/** @brief Bounds the wait by READY work, the earliest deadline and the next maintenance tick. */
+	template<typename T, typename S> int epoll_compute_ttw(int ttw, unsigned long long last_maintenance);
+	/** @brief Opens (true) or closes (false) the 50 ms waiter read window (v3.1 rule, §8). */
+	template<typename T, typename S> void epoll_waiter_window(bool open);
+	/** @brief Pops due deadlines, re-checks each live and marks the due sessions READY (§7). */
+	template<typename T, typename S> void epoll_timers();
+	/** @brief Maintenance tick over the ACTIVE sessions only (§6.3). */
+	template<typename T, typename S> void epoll_sweep(unsigned int &total_active_transactions);
+	/** @brief Touches every session (after a variable refresh: deadlines are recomputed). */
+	template<typename T, typename S> void epoll_touch_all();
+	/** @brief Starts a READY pass: splits READY into the A/B/C partitions. */
+	template<typename T, typename S> void epoll_ready_begin(bool partition_wanted);
+	/** @brief Next session of the current READY pass; nullptr ends the pass. */
+	Epoll_Session_State *epoll_ready_next();
+	/** @brief Gives a session just appended to mysql_sessions its index, and touches it. */
+	void epoll_registered(Epoll_Session_State &e);
+	/** @brief Snapshots the TOUCHED list into the late list (run_late_epoll). */
+	void epoll_late_collect();
+	/** @brief Pops the next session of the late list; nullptr when empty. */
+	Epoll_Session_State *epoll_late_pop();
+	/** @brief Starts measuring whether a sweep-only wake-up made progress. */
+	template<typename S> void epoll_probe_begin(S *sess);
+	/** @brief Ends the measurement started by epoll_probe_begin(). */
+	template<typename S> void epoll_probe_end();
+	/** @brief Publishes the counters to epoll_stats. */
+	template<typename T> void epoll_publish_stats();
+	/**
+	 * @brief Kill queue lookup through the id hash (DESIGN.md §6.4).
+	 * @details Moves the matching sessions into @p out and marks them READY.
+	 */
+	template<typename T, typename S> void epoll_kill_candidates(PtrArray &out, const std::vector<uint32_t> &ids);
+#ifdef DEBUG
+	/** @brief Verifiers V1 (interest), V2 (oracle), V3 (fd identity) and V4 (index/hash); assert on failure. */
+	template<typename T, typename S> void epoll_verify(const char *where);
+#endif // DEBUG
 #endif // PROXYSQL_EPOLL_ENGINE
 #ifdef DEBUG 
 	// This block is only used for Watchdog unit tests:
@@ -262,5 +323,15 @@ public:
 };
 
 std::string proxysql_session_type_str(enum proxysql_session_type session_type);
+
+#ifdef PROXYSQL_EPOLL_ENGINE
+/**
+ * @brief Status rows of the worker readiness modes (DESIGN.md §9), summed over @p thrs.
+ * @param thrs the worker threads of one protocol.
+ * @param engine the configured `*-worker_event_engine`.
+ * @return (variable name, value) pairs; names are string literals.
+ */
+std::vector<std::pair<const char*, std::string>> epoll_status_values(const std::vector<Base_Thread*> &thrs, int engine);
+#endif // PROXYSQL_EPOLL_ENGINE
 
 #endif // CLASS_BASE_THREAD_H

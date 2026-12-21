@@ -13,6 +13,7 @@
 #include "Worker_Engine.h"
 #ifdef PROXYSQL_EPOLL_ENGINE
 #include "Worker_Epoll_Set.h"
+#include "Worker_Epoll_State.h"
 #endif // PROXYSQL_EPOLL_ENGINE
 
 
@@ -105,6 +106,11 @@ void Base_Thread::register_session(T thr, S _sess, bool up_start) {
 
 	if (up_start)
 		_sess->start_time=curtime;
+#ifdef PROXYSQL_EPOLL_ENGINE
+	if (epoll_state) {
+		epoll_registered(_sess->epoll);
+	}
+#endif // PROXYSQL_EPOLL_ENGINE
 	proxy_debug(PROXY_DEBUG_NET,1,"Thread=%p, Session=%p -- Registered new session\n", _sess->thread, _sess);
 }
 
@@ -842,23 +848,27 @@ void Base_Thread::epoll_engine_stop() {
 	T* thr = static_cast<T*>(this);
 	if (epoll_set == nullptr) return;
 	// No per-fd syscalls: closing the epoll fd drops every registration.
+	delete epoll_state; // leaves every session unlinked
+	epoll_state = nullptr;
 	thr->mypolls.epset = nullptr;
 	delete epoll_set;
 	epoll_set = nullptr;
 }
 
 template<typename T>
-void Base_Thread::epoll_publish_all() {
-	T* thr = static_cast<T*>(this);
-	for (unsigned int i = 0; i < thr->mypolls.len; i++) {
-		thr->mypolls.epoll_publish(i);
-	}
-}
-
-template<typename T>
 void Base_Thread::epoll_engine_leave() {
 	T* thr = static_cast<T*>(this);
 	if (epoll_set == nullptr) return;
+	if (epoll_state) {
+		epoll_publish_stats<T>();
+		epoll_stats_base.epoll_ctl_calls = epoll_stats.epoll_ctl_calls;
+		epoll_stats_base.stale_tokens = epoll_stats.stale_tokens;
+		epoll_stats_base.attach_failures = epoll_stats.attach_failures;
+		epoll_stats_base.sweep_rescues = epoll_stats.sweep_rescues;
+		// Lists, heap and hash first; then the registrations.
+		delete epoll_state;
+		epoll_state = nullptr;
+	}
 	thr->mypolls.epoll_detach_all(); // one DEL per registered entry
 	delete epoll_set;
 	epoll_set = nullptr;
@@ -913,6 +923,13 @@ bool Base_Thread::epoll_mode_update() {
 	}
 	if (want) {
 		if (!epoll_engine_start<T>()) return false;
+		// Every session is READY once: nothing the poll loop left pending is lost.
+		epoll_state = new Epoll_Thread_State();
+		if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+			epoll_state_build<T, PgSQL_Session>();
+		} else {
+			epoll_state_build<T, MySQL_Session>();
+		}
 		epoll_switches_to_epoll++;
 	} else {
 		epoll_engine_leave<T>();
@@ -920,6 +937,8 @@ bool Base_Thread::epoll_mode_update() {
 	}
 	epoll_last_mode_switch = curtime ? curtime : 1;
 	epoll_mode_active = want;
+	epoll_publish_stats<T>();
+	proxy_debug(PROXY_DEBUG_NET, 1, "Thread=%p -- worker readiness mode: %s\n", this, want ? "epoll" : "poll");
 	return true;
 }
 
@@ -929,8 +948,6 @@ template bool Base_Thread::epoll_engine_start<MySQL_Thread>();
 template bool Base_Thread::epoll_engine_start<PgSQL_Thread>();
 template void Base_Thread::epoll_engine_stop<MySQL_Thread>();
 template void Base_Thread::epoll_engine_stop<PgSQL_Thread>();
-template void Base_Thread::epoll_publish_all<MySQL_Thread>();
-template void Base_Thread::epoll_publish_all<PgSQL_Thread>();
 template void Base_Thread::epoll_engine_leave<MySQL_Thread>();
 template void Base_Thread::epoll_engine_leave<PgSQL_Thread>();
 template unsigned int Base_Thread::epoll_client_count<MySQL_Thread>();

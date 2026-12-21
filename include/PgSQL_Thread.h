@@ -442,6 +442,18 @@ public:
 	 *
 	 */
 	void run();
+#ifdef PROXYSQL_EPOLL_ENGINE
+	/**
+	 * @brief Worker entry point: runs run() in poll mode and run_epoll() in epoll mode,
+	 *        switching between them as the client count crosses the threshold (DESIGN.md §4.0).
+	 */
+	void run_worker();
+	/**
+	 * @brief Event-driven worker loop (DESIGN.md §5). Returns with thread_mutex held on
+	 *        shutdown or when the thread must return to poll mode.
+	 */
+	void run_epoll();
+#endif // PROXYSQL_EPOLL_ENGINE
 
 	/**
 	 * @brief Adds a new listener socket to the polling loop.

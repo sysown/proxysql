@@ -584,7 +584,11 @@ void * mysql_worker_thread_func(void *arg) {
 	unsigned int iter = 0;
 	do { sleep_iter(++iter); } while (load_);
 
+#ifdef PROXYSQL_EPOLL_ENGINE
+	worker->run_worker(); // poll or epoll mode by client count
+#else
 	worker->run();
+#endif // PROXYSQL_EPOLL_ENGINE
 	// worker and idle threads reach into each other's MySQL_Thread objects, so no
 	// MySQL_Thread may be destroyed until all of them have left run()
 	GloMTH->wait_for_all_threads_to_exit_run_loop();
@@ -661,7 +665,11 @@ void* pgsql_worker_thread_func(void* arg) {
 	unsigned int iter = 0;
 	do { sleep_iter(++iter); } while (load_);
 
+#ifdef PROXYSQL_EPOLL_ENGINE
+	worker->run_worker(); // poll or epoll mode by client count
+#else
 	worker->run();
+#endif // PROXYSQL_EPOLL_ENGINE
 	// worker and idle threads reach into each other's PgSQL_Thread objects, so no
 	// PgSQL_Thread may be destroyed until all of them have left run()
 	GloPTH->wait_for_all_threads_to_exit_run_loop();

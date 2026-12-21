@@ -8,6 +8,7 @@ using json = nlohmann::json;
 #include "MySQL_Data_Stream.h"
 #include "PgSQL_Data_Stream.h"
 #include "PgSQL_ExplicitTxnStateMgr.h"
+#include "Worker_Epoll_State.h"
 
 #define SELECT_DB_USER "select DATABASE(), USER() limit 1"
 #define SELECT_DB_USER_LEN 33
@@ -71,6 +72,9 @@ template bool Base_Session<PgSQL_Session, PgSQL_Data_Stream, PgSQL_Backend, PgSQ
 
 template<typename S, typename DS, typename B, typename T>
 Base_Session<S,DS,B,T>::Base_Session() {
+#ifdef PROXYSQL_EPOLL_ENGINE
+	epoll.self = static_cast<S*>(this);
+#endif // PROXYSQL_EPOLL_ENGINE
 };
 
 template<typename S, typename DS, typename B, typename T>
@@ -78,6 +82,16 @@ Base_Session<S,DS,B,T>::~Base_Session() {
 #ifdef PROXYSQL31
 	hostgroup_pool_wait.finish(monotonic_time());
 #endif
+#ifdef PROXYSQL_EPOLL_ENGINE
+	// Sessions are unregistered (and so unlinked) before deletion. Never leave a
+	// dangling entry in the worker's lists, heap or hash if one is not.
+	if (epoll.ready.linked() || epoll.touched.linked() || epoll.active.linked() ||
+		epoll.late.linked() || epoll.heap_idx >= 0 || epoll.hashed_id) {
+		proxy_error("epoll engine: session %p deleted while still linked\n", this);
+		if (thread && thread->epoll_state) thread->epoll_state->unlink(epoll);
+		assert(0);
+	}
+#endif // PROXYSQL_EPOLL_ENGINE
 };
 
 template<typename S, typename DS, typename B, typename T>

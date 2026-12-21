@@ -10,6 +10,7 @@
 #include <deque>
 #include <type_traits>
 #include "Session_Scheduler.h"
+#include "Worker_Epoll_State.h"
 
 // Definitions stay visible to the worker translation units. Each protocol
 // instantiates concrete types; there is no runtime protocol or callback dispatch.
@@ -60,6 +61,7 @@ public:
         }
         const auto result = sess->run_step(mode, io_only);
         if (result == Session_Run_Result::Runnable) worker.queue_session_continuation(sess);
+        EPOLL_TOUCH(&worker, sess);
         return result;
     }
 
@@ -148,6 +150,7 @@ public:
     // requests perform ordinary checkouts in this late phase.
     // Keep the phase inline in release builds, as it was before extraction.
     __attribute__((always_inline)) inline void run_late(bool no_backend_loop_needed = false) {
+        // BEGIN EPOLL-DUP run_late
         dispatch_released();
         // Recovery and expired deadlines still use ordinary pool acquisition.
         refreshing_waiter_deadlines = worker.waiter_lists.begin_deadline_refresh(worker.curtime);
@@ -204,7 +207,80 @@ public:
             }
             dispatch_released();
         }
+        // END EPOLL-DUP run_late
     }
+
+#ifdef PROXYSQL_EPOLL_ENGINE
+    /**
+     * @brief Event-driven twin of run_late() (DESIGN.md §5 step 9).
+     * @details The two session scans visit the sessions touched in this iteration (every
+     *          session whose to_process, health or kill state changed since the TOUCHED
+     *          pass) instead of all sessions. Sessions are closed by their maintained index.
+     */
+    void run_late_epoll(bool no_backend_loop_needed = false) {
+        // BEGIN EPOLL-DUP run_late copy sha=2584c2346ee1
+        dispatch_released();
+        // Recovery and expired deadlines still use ordinary pool acquisition.
+        refreshing_waiter_deadlines = worker.waiter_lists.begin_deadline_refresh(worker.curtime);
+        worker.waiter_lists.for_each_hid([&](unsigned hid, PgSQL_Waiter_Node*, size_t count) {
+            serve_waiters(hid, count, true);
+        });
+        refreshing_waiter_deadlines = false;
+        dispatch_released();
+        if (no_backend_loop_needed || cleanup_needed) {
+            cleanup_needed = false;
+            worker.epoll_late_collect();
+            while (Epoll_Session_State *e = worker.epoll_late_pop()) {
+                auto *sess = static_cast<Session*>(e->self);
+                if (!sess->healthy || sess->killed) {
+                    worker.close_scheduled_session(e->thread_sess_idx);
+                    continue;
+                }
+                if (sess->waiter_node.session || sess->continuation_queued) continue;
+                if (sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn) continue;
+                if (sess->to_process == 1 && sess->pause_until <= worker.curtime) {
+                    const auto result = run_session(sess);
+                    if (result == Session_Run_Result::Close) worker.close_scheduled_session(e->thread_sess_idx);
+                    dispatch_released();
+                }
+            }
+            dispatch_released();
+        }
+        // Only the starting snapshot is drained. Paused or newly queued work
+        // remains durable, without extending this worker pass indefinitely.
+        size_t remaining = worker.session_continuations.size();
+        while (remaining-- && !worker.session_continuations.empty()) {
+            auto *sess = worker.session_continuations.front();
+            worker.session_continuations.pop_front();
+            sess->continuation_queued = false;
+            EPOLL_TOUCH(&worker, sess);
+            if (sess->healthy && !sess->killed && sess->pause_until > worker.curtime) {
+                worker.queue_session_continuation(sess);
+                continue;
+            }
+            const auto result = (!sess->healthy || sess->killed) ? Session_Run_Result::Close : run_session(sess);
+            if (result == Session_Run_Result::Close) {
+                sess->healthy = 0;
+                cleanup_needed = true;
+            }
+            dispatch_released();
+        }
+        // A disconnect burst needs one cleanup traversal, rather than one
+        // index search per closing continuation. Deletion may release capacity;
+        // drain it and reap any waiters that terminate during that handoff too.
+        while (cleanup_needed) {
+            cleanup_needed = false;
+            worker.epoll_late_collect();
+            while (Epoll_Session_State *e = worker.epoll_late_pop()) {
+                auto *sess = static_cast<Session*>(e->self);
+                if (!sess->healthy || sess->killed)
+                    worker.close_scheduled_session(e->thread_sess_idx);
+            }
+            dispatch_released();
+        }
+        // END EPOLL-DUP run_late copy
+    }
+#endif // PROXYSQL_EPOLL_ENGINE
 };
 
 template<class Session>
