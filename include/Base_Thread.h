@@ -36,6 +36,7 @@ public:
 
 class MySQL_Thread;
 class PgSQL_Thread;
+class iface_info;
 
 class Base_Thread {
 public:
@@ -172,6 +173,7 @@ public:
 	void check_for_invalid_fd(unsigned int n);
 	template<typename S>
 	void ProcessAllSessions_Partition();
+	static unsigned int listener_accept_batch_limit(unsigned int num_threads, const iface_info* listener);
 	template<typename T>
 	void ProcessAllMyDS_AfterPoll();
 	template<typename T>
