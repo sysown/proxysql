@@ -7,6 +7,10 @@
  * MySQL_Thread::run_epoll() and PgSQL_Thread::run_epoll().
  */
 
+// The whole translation unit, includes too: below v4.0 it must not even add the
+// static initializers of the headers it includes (invariant I-2).
+#if defined(PROXYSQL40) && defined(__linux__)
+
 #include "Base_Thread.h"
 
 #include <algorithm>
@@ -654,3 +658,5 @@ template void Base_Thread::epoll_verify<PgSQL_Thread, PgSQL_Session>(const char*
 #endif // DEBUG
 
 #endif // PROXYSQL_EPOLL_ENGINE
+
+#endif // PROXYSQL40 && __linux__
