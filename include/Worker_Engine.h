@@ -84,10 +84,13 @@ static inline bool pgsql_idle_threads_enabled() {
 
 #else
 
+// Below v4.0 the accessors are macros, not inline functions: the code then reads the
+// global exactly as before, so v3.0/v3.1 code is compiled exactly as before (an inline
+// function call changed GCC's optimization of PgSQL_Thread::run() at -O2).
 /** @brief Whether MySQL idle threads are in use. */
-static inline bool mysql_idle_threads_enabled() { return GloVars.global.idle_threads; }
+#define mysql_idle_threads_enabled() (GloVars.global.idle_threads)
 /** @brief Whether PostgreSQL idle threads are in use. */
-static inline bool pgsql_idle_threads_enabled() { return GloVars.global.idle_threads; }
+#define pgsql_idle_threads_enabled() (GloVars.global.idle_threads)
 
 #endif // PROXYSQL40
 

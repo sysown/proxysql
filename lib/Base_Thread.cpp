@@ -737,6 +737,7 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 	T* thr = static_cast<T*>(this);
 	bool check_if_move_to_idle_thread = false;
 #ifdef IDLE_THREADS
+#ifdef PROXYSQL40
 	bool idle_threads_on = false;
 	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
 		idle_threads_on = pgsql_idle_threads_enabled();
@@ -744,6 +745,9 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 		idle_threads_on = mysql_idle_threads_enabled();
 	}
 	if (idle_threads_on) {
+#else
+	if (GloVars.global.idle_threads) {
+#endif // PROXYSQL40
 
 		int session_idle_ms = 0;
 
