@@ -57,10 +57,12 @@ struct CountedWorker {
     std::deque<CountedSession*> session_continuations;
     std::vector<unsigned> released_hostgroups;
     bool collecting_releases = false;
+    bool pool_miss = false;
     unsigned long long curtime = 1000000;
     size_t closed = 0;
     CountedSession *unpause_on_close = nullptr;
     struct { void add(int, int, CountedStream*, unsigned long long) {} } mypolls;
+    bool pool_has_waiters() const { return pool_miss; }
     void queue_session_continuation(CountedSession *s) {
         queue_session_work(session_continuations, s);
     }
@@ -87,6 +89,44 @@ struct CountedWorker {
     }
 };
 struct CountedPool {};
+
+static void test_dispatch_guard() {
+    CountedWorker worker;
+    CountedPool pool;
+    CountedSession frontend, backend, waiting;
+    CountedStream stream;
+    CountedBackend attached {&stream};
+    stream.myconn = &stream;
+    backend.mybe = &attached;
+
+    {
+        Worker_Scheduler<CountedWorker, CountedSession, void, CountedPool> scheduler(worker, pool);
+        ok(scheduler.defer_backendless_session(&frontend) == !PROXYSQL_INTERLEAVED_DISPATCH,
+           "the header switch controls dispatch while the pool has no waiters");
+        waiting.waiter_node.session = &waiting;
+        waiting.waiter_node.hid = 1;
+        worker.waiter_lists.push_back(waiting.waiter_node);
+        ok(scheduler.defer_backendless_session(&frontend) && !scheduler.defer_backendless_session(&backend),
+           "a waiter admitted during dispatch defers new work while existing backends progress");
+        worker.leave_waiter(&waiting);
+        ok(scheduler.defer_backendless_session(&frontend),
+           "once contention is observed the rest of the pass stays response-first");
+    }
+
+    worker.pool_miss = true;
+    {
+        Worker_Scheduler<CountedWorker, CountedSession, void, CountedPool> scheduler(worker, pool);
+        ok(scheduler.defer_backendless_session(&frontend),
+           "a recent pool miss defers new work even after the waiter list has drained");
+    }
+
+    worker.pool_miss = false;
+    {
+        Worker_Scheduler<CountedWorker, CountedSession, void, CountedPool> scheduler(worker, pool);
+        ok(scheduler.defer_backendless_session(&frontend) == !PROXYSQL_INTERLEAVED_DISPATCH,
+           "a new contention-free pass can interleave again");
+    }
+}
 
 static void test_idle_late_phase() {
     CountedWorker worker;
@@ -172,24 +212,27 @@ static void test_waiter_close_release_cleanup() {
 #ifdef __linux__
 struct DispatchEvent { MySQL_Session *session; Pool_Acquire_Mode mode; };
 static std::vector<DispatchEvent> events;
+static MySQL_Session *report_pool_miss = nullptr;
 extern "C" Session_Run_Result __wrap__ZN13MySQL_Session8run_stepE23PgSQL_Pool_Acquire_Modeb(
     MySQL_Session *s, Pool_Acquire_Mode mode, bool io_only) {
     if (io_only) return Session_Run_Result::WaitIO;
     events.push_back({s, mode});
     if (mode == Pool_Acquire_Mode::EstablishedOnly)
         return Session_Run_Result::EstablishedUnavailable;
+    if (s == report_pool_miss) s->thread->note_pool_attempt(true);
     s->to_process = 0;
     return Session_Run_Result::WaitIO;
 }
 
-static void test_response_first() {
+static void test_dispatch_order() {
     MySQL_Thread worker;
     if (!worker.init()) BAIL_OUT("worker init failed");
     worker.maintenance_loop = false;
     worker.curtime = 1000000;
     auto *frontend = new MySQL_Session();
+    auto *next_frontend = new MySQL_Session();
     auto *backend = new MySQL_Session();
-    for (auto *s : {frontend, backend}) {
+    for (auto *s : {frontend, next_frontend, backend}) {
         s->connections_handler = true;
         s->thread = &worker;
         s->status = WAITING_CLIENT_DATA;
@@ -199,13 +242,38 @@ static void test_response_first() {
     backend->mybe = backend->find_or_create_backend(991);
     auto *connection = new MySQL_Connection();
     backend->mybe->server_myds->myconn = connection;
-    events.clear();
-    worker.process_all_sessions();
-    ok(!events.empty() && events.front().session == backend,
-       "a ready backend response runs before a new frontend request");
-    ok(events.size() == 2 && events[0].mode == Pool_Acquire_Mode::Normal &&
-       events[1].mode == Pool_Acquire_Mode::Normal,
-       "a frontend request needs one normal handler visit rather than speculative and normal visits");
+    auto run_pass = [&] {
+        events.clear();
+        for (auto *s : {frontend, next_frontend, backend}) s->to_process = 1;
+        worker.process_all_sessions();
+    };
+    auto ordered = [&](MySQL_Session *first, MySQL_Session *second, MySQL_Session *third) {
+        return events.size() == 3 && events[0].session == first && events[1].session == second &&
+               events[2].session == third &&
+               std::all_of(events.begin(), events.end(), [](const DispatchEvent &event) {
+                   return event.mode == Pool_Acquire_Mode::Normal;
+               });
+    };
+    run_pass();
+    ok(PROXYSQL_INTERLEAVED_DISPATCH ? ordered(frontend, next_frontend, backend) :
+       ordered(backend, frontend, next_frontend),
+       "contention-free sessions follow the configured dispatch order with one normal visit each");
+
+    report_pool_miss = frontend;
+    run_pass();
+    report_pool_miss = nullptr;
+    ok(PROXYSQL_INTERLEAVED_DISPATCH ? ordered(frontend, backend, next_frontend) :
+       ordered(backend, frontend, next_frontend),
+       "a miss in the first frontend defers subsequent backendless sessions");
+
+    run_pass();
+    ok(ordered(backend, frontend, next_frontend),
+       "a miss in the previous pass preserves response-first order");
+
+    run_pass();
+    ok(PROXYSQL_INTERLEAVED_DISPATCH ? ordered(frontend, next_frontend, backend) :
+       ordered(backend, frontend, next_frontend),
+       "interleaved dispatch can resume after the miss has aged out");
     backend->mybe->server_myds->myconn = nullptr;
     delete connection;
     while (worker.mysql_sessions->len) {
@@ -300,20 +368,21 @@ static void test_cache_publication_scope() {
 int main() {
 #ifdef PROXYSQL31
 #ifdef __linux__
-    plan(11);
+    plan(18);
 #else
-    plan(5);
+    plan(10);
 #endif
     if (test_init_minimal() || test_init_auth() || test_init_query_processor() || test_init_hostgroups())
         BAIL_OUT("scheduler cost initialization failed");
     GloMyLogger = new MySQL_Logger();
     GloPgSQL_Logger = new PgSQL_Logger();
+    test_dispatch_guard();
     test_idle_late_phase();
     test_closing_continuations();
     test_close_release_cleanup();
     test_waiter_close_release_cleanup();
 #ifdef __linux__
-    test_response_first();
+    test_dispatch_order();
     test_paused_kill<MySQL_Thread, MySQL_Session>("MySQL");
     test_paused_kill<PgSQL_Thread, PgSQL_Session>("PgSQL");
     test_cache_publication_scope();

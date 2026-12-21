@@ -3,6 +3,9 @@
 
 #ifdef PROXYSQL31
 
+// Set to 0 to use response-first dispatch for every worker pass.
+#define PROXYSQL_INTERLEAVED_DISPATCH 1
+
 #include <algorithm>
 #include <deque>
 #include <type_traits>
@@ -15,11 +18,17 @@ class Worker_Scheduler {
     Worker &worker;
     bool cleanup_needed = false;
     bool refreshing_waiter_deadlines = false;
+#if PROXYSQL_INTERLEAVED_DISPATCH
+    bool interleaved_dispatch = false;
+#endif
 
 public:
     Worker_Scheduler(Worker &w, Pool &) : worker(w) {
         worker.released_hostgroups.clear();
         worker.collecting_releases = std::is_same_v<Session, PgSQL_Session>;
+#if PROXYSQL_INTERLEAVED_DISPATCH
+        interleaved_dispatch = worker.waiter_lists.empty() && !worker.pool_has_waiters();
+#endif
     }
     ~Worker_Scheduler() {
         worker.collecting_releases = false;
@@ -27,6 +36,18 @@ public:
     }
     Worker_Scheduler(const Worker_Scheduler&) = delete;
     Worker_Scheduler& operator=(const Worker_Scheduler&) = delete;
+
+    bool defer_backendless_session(const Session *sess) {
+#if PROXYSQL_INTERLEAVED_DISPATCH
+        if (interleaved_dispatch) {
+            // A checkout earlier in this pass can create a waiter. Once
+            // contention appears, defer new work for the rest of the pass.
+            interleaved_dispatch = worker.waiter_lists.empty() && !worker.pool_has_waiters();
+            if (interleaved_dispatch) return false;
+        }
+#endif
+        return !(sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn);
+    }
 
     Session_Run_Result run_session(Session *sess, Pool_Acquire_Mode mode = Pool_Acquire_Mode::Normal,
                                    bool io_only = false) {
@@ -121,8 +142,8 @@ public:
         worker.released_hostgroups.clear();
     }
 
-    // Backend responses run first. Released capacity goes to existing waiters;
-    // new frontend work needs only an ordinary checkout in this late phase.
+    // Released capacity goes to existing waiters before deferred frontend
+    // requests perform ordinary checkouts in this late phase.
     // Keep the phase inline in release builds, as it was before extraction.
     __attribute__((always_inline)) inline void run_late(bool no_backend_loop_needed = false) {
         dispatch_released();
