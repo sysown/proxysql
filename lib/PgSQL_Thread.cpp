@@ -4475,7 +4475,7 @@ void PgSQL_Thread::process_all_sessions() {
 			if (sess->to_process == 1) {
 				if (sess->pause_until <= curtime) {
 #ifdef PROXYSQL31
-					if (sess->continuation_queued || !(sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn)) {
+					if (sess->continuation_queued || scheduler.defer_backendless_session(sess)) {
 						if (!sess->continuation_queued) no_backend_loop_needed = true;
 						continue;
 					}
