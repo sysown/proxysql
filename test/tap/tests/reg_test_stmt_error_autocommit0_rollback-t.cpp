@@ -16,10 +16,16 @@
  *    2. Checks via 'PROXYSQL INTERNAL SESSION' that the backend is still attached to the session.
  *    3. Runs 'ROLLBACK' and checks that 'Com_rollback_filtered' did not increase.
  *    4. Checks directly on the backend that its connection has no open transaction left.
+ *
+ *   Repeat with a successful and a failed COM_STMT_PREPARE between the failed
+ *   execution and ROLLBACK. Neither preparation provides a new transaction
+ *   verdict. Also check that errors preparing statements on idle sessions do
+ *   not attach a backend, including MySQL's unsupported BEGIN preparation.
  */
 
 #include <cstring>
 #include <string>
+#include <utility>
 #include <unistd.h>
 
 #include "mysql.h"
@@ -142,6 +148,26 @@ int failing_insert(MYSQL* proxy, bool binary_protocol) {
 	return err;
 }
 
+static int prepare_and_close(MYSQL* proxy, const char* query) {
+	MYSQL_STMT* stmt = mysql_stmt_init(proxy);
+	if (!stmt) {
+		diag("mysql_stmt_init() failed: %s", mysql_error(proxy));
+		return -1;
+	}
+	const int rc = mysql_stmt_prepare(stmt, query, strlen(query));
+	const int err = rc ? mysql_stmt_errno(stmt) : 0;
+	if (rc) diag("Preparing '%s' returned %d: %s", query, err, mysql_stmt_error(stmt));
+	mysql_stmt_close(stmt);
+	return err;
+}
+
+static bool same_backend(MYSQL* proxy, const backend_t& original) {
+	backend_t current {};
+	return attached_backends(proxy, current) == 1 &&
+		current.host == original.host && current.port == original.port &&
+		current.thread_id == original.thread_id;
+}
+
 int main(int argc, char** argv) {
 	CommandLine cl;
 
@@ -150,7 +176,9 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	plan(2 * 4);
+	// Original regression (4 checks per protocol), a successful prepare (8),
+	// both a successful and a failed prepare (10), and idle/active prepares.
+	plan(2 * (4 + 8 + 10) + 2 * 3 * 2 + 2 + 4);
 
 	MYSQL* admin = mysql_init(NULL);
 	if (!mysql_real_connect(admin, cl.host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
@@ -174,7 +202,13 @@ int main(int argc, char** argv) {
 	);
 	MYSQL_QUERY(setup, (string("INSERT INTO ") + TABLE + " (u) VALUES (1)").c_str());
 
-	for (const bool binary_protocol : { false, true }) {
+	enum class PrepareSequence { None, Success, SuccessAndFailure };
+	const std::pair<bool, PrepareSequence> cases[] {
+		{false, PrepareSequence::None}, {true, PrepareSequence::None},
+		{false, PrepareSequence::Success}, {true, PrepareSequence::Success},
+		{false, PrepareSequence::SuccessAndFailure}, {true, PrepareSequence::SuccessAndFailure}
+	};
+	for (const auto& [binary_protocol, prepare_sequence] : cases) {
 		const char* proto = binary_protocol ? "binary" : "text";
 
 		MYSQL* proxy = mysql_init(NULL);
@@ -192,6 +226,27 @@ int main(int argc, char** argv) {
 		ok(backends == 1,
 			"Protocol '%s': backend stays attached after the failed 'INSERT'   backends=%zu backend=%s:%d thread_id=%lu",
 			proto, backends, backend.host.c_str(), backend.port, backend.thread_id);
+
+		if (prepare_sequence != PrepareSequence::None) {
+			ok(backends == 1 && backend_open_trxs(cl, backend) == 1,
+				"Protocol '%s': failed execution has an open backend transaction", proto);
+			// Use a distinct statement for each case so the global prepared
+			// statement cache cannot answer the prepare locally.
+			const string prepare_query = string("COMMIT /* prepare-only-") + proto + "-" +
+				std::to_string(static_cast<int>(prepare_sequence)) + "-" + std::to_string(getpid()) + " */";
+			ok(prepare_and_close(proxy, prepare_query.c_str()) == 0,
+				"Protocol '%s': preparing COMMIT succeeds without executing it", proto);
+			ok(same_backend(proxy, backend),
+				"Protocol '%s': successful prepare retains the backend", proto);
+			if (prepare_sequence == PrepareSequence::SuccessAndFailure) {
+				ok(prepare_and_close(proxy, "BEGIN") == ER_UNSUPPORTED_PS,
+					"Protocol '%s': unsupported prepare returns the server error", proto);
+				ok(same_backend(proxy, backend),
+					"Protocol '%s': failed prepare retains the same backend", proto);
+			}
+			ok(backends == 1 && backend_open_trxs(cl, backend) == 1,
+				"Protocol '%s': the transaction is still open after preparation", proto);
+		}
 
 		long long filtered_before = 0, filtered_after = 0;
 		if (get_stat(admin, "Com_rollback_filtered", filtered_before)) { return EXIT_FAILURE; }
@@ -213,6 +268,51 @@ int main(int argc, char** argv) {
 		MYSQL_QUERY(proxy, "SET autocommit=1");
 		mysql_close(proxy);
 	}
+
+	// Hold multiple idle sessions open after failed preparations. Each failure
+	// must leave the backend available for another frontend immediately.
+	MYSQL* idle[2] {};
+	for (MYSQL*& proxy : idle) {
+		proxy = mysql_init(NULL);
+		if (!mysql_real_connect(proxy, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+			BAIL_OUT("Failed to connect idle regression client: %s", mysql_error(proxy));
+		}
+		const std::pair<const char*, int> queries[] {
+			{"BEGIN", ER_UNSUPPORTED_PS},
+			{"START TRANSACTION", ER_UNSUPPORTED_PS},
+			{"SELECT FROM", ER_PARSE_ERROR}
+		};
+		for (const auto& query : queries) {
+			ok(prepare_and_close(proxy, query.first) == query.second,
+				"Idle prepare '%s' returns server error %d", query.first, query.second);
+			backend_t backend {};
+			ok(attached_backends(proxy, backend) == 0,
+				"Idle prepare '%s' releases the backend", query.first);
+		}
+	}
+
+	MYSQL* other = mysql_init(NULL);
+	if (!mysql_real_connect(other, cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+		BAIL_OUT("Failed to connect independent regression client: %s", mysql_error(other));
+	}
+	ok(prepare_and_close(other, "SELECT ? /* prepare-transaction-state */") == 0,
+		"An independent frontend can prepare a valid statement");
+	backend_t backend {};
+	ok(attached_backends(other, backend) == 0, "Valid parameterized prepare releases its backend");
+	for (MYSQL* proxy : idle) mysql_close(proxy);
+
+	MYSQL_QUERY(other, "BEGIN");
+	MYSQL_QUERY(other, (string("SELECT u FROM ") + TABLE + " WHERE u=1").c_str());
+	mysql_free_result(mysql_store_result(other));
+	const size_t active_backends = attached_backends(other, backend);
+	ok(active_backends == 1, "Explicit transaction has an attached backend");
+	ok(prepare_and_close(other, "BEGIN") == ER_UNSUPPORTED_PS,
+		"Unsupported prepare within explicit transaction returns server error");
+	ok(same_backend(other, backend), "Failed prepare preserves an active transaction's backend");
+	MYSQL_QUERY(other, "ROLLBACK");
+	ok(active_backends == 1 && backend_open_trxs(cl, backend) == 0,
+		"Explicit transaction rolled back on its original backend");
+	mysql_close(other);
 
 	// The table isn't dropped: without the fix, the stranded transaction holds a metadata lock on it
 	mysql_close(setup);
