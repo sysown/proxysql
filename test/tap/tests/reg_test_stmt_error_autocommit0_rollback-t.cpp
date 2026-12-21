@@ -23,11 +23,15 @@
  *   not attach a backend, including MySQL's unsupported BEGIN preparation.
  */
 
+#include <array>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include <unistd.h>
 
 #include "mysql.h"
@@ -50,22 +54,29 @@ struct backend_t {
 	unsigned long thread_id { 0 };
 };
 
+using MysqlPtr = std::unique_ptr<MYSQL, decltype(&mysql_close)>;
+
 static void exec_sql(MYSQL* conn, const string& query) {
 	if (mysql_query(conn, query.c_str())) {
-		BAIL_OUT("Query '%s' failed: %s", query.c_str(), mysql_error(conn));
+		throw std::runtime_error("Query '" + query + "' failed: " + mysql_error(conn));
 	}
 }
 
-static MYSQL* open_connection(char* host, int port, char* user, char* password) {
-	MYSQL* conn = init_mysql_conn(host, port, user, password);
-	if (!conn) BAIL_OUT("Unable to connect to %s:%d as %s", host, port, user);
+static MysqlPtr open_connection(char* host, int port, char* user, char* password) {
+	MysqlPtr conn(init_mysql_conn(host, port, user, password), mysql_close);
+	if (!conn) throw std::runtime_error("Unable to open test connection");
 	return conn;
 }
 
-static int64_t read_integer(MYSQL* admin, const string& query) {
-	const auto result = mysql_query_ext_val(admin, query, int64_t(-1));
-	if (result.err) BAIL_OUT("Failed to read '%s': %s", query.c_str(), get_ext_val_err(admin, result).c_str());
+template<class T>
+static T read_scalar(MYSQL* admin, const string& query, const T& default_value) {
+	const auto result = mysql_query_ext_val(admin, query, default_value);
+	if (result.err) throw std::runtime_error("Failed to read '" + query + "': " + get_ext_val_err(admin, result));
 	return result.val;
+}
+
+static int64_t read_integer(MYSQL* admin, const string& query) {
+	return read_scalar(admin, query, int64_t(-1));
 }
 
 static int64_t get_stat(MYSQL* admin, const char* name) {
@@ -162,7 +173,7 @@ int failing_insert(MYSQL* proxy, bool binary_protocol) {
 
 static int prepare_and_close(MYSQL* proxy, std::string_view query) {
 	MYSQL_STMT* stmt = mysql_stmt_init(proxy);
-	if (!stmt) BAIL_OUT("mysql_stmt_init() failed: %s", mysql_error(proxy));
+	if (!stmt) throw std::runtime_error(string("mysql_stmt_init() failed: ") + mysql_error(proxy));
 	const int rc = mysql_stmt_prepare(stmt, query.data(), query.size());
 	const int err = rc ? mysql_stmt_errno(stmt) : 0;
 	if (rc) diag("Preparation returned %d: %s", err, mysql_stmt_error(stmt));
@@ -187,7 +198,8 @@ static void test_failed_executions(const CommandLine& cl, MYSQL* admin) {
 	for (const auto& [binary_protocol, prepare_sequence] : cases) {
 		const char* proto = binary_protocol ? "binary" : "text";
 
-		MYSQL* proxy = open_connection(cl.host, cl.port, cl.username, cl.password);
+		auto client = open_connection(cl.host, cl.port, cl.username, cl.password);
+		MYSQL* proxy = client.get();
 		exec_sql(proxy, "SET autocommit=0");
 		const int err = failing_insert(proxy, binary_protocol);
 		ok(err == ER_DUP_ENTRY, "Protocol '%s': 'INSERT' failed with duplicate key   err=%d", proto, err);
@@ -197,7 +209,7 @@ static void test_failed_executions(const CommandLine& cl, MYSQL* admin) {
 		ok(backends == 1,
 			"Protocol '%s': backend stays attached after the failed 'INSERT'   backends=%d backend=%s:%d thread_id=%lu",
 			proto, backends, backend.host.c_str(), backend.port, backend.thread_id);
-		if (backends != 1) BAIL_OUT("Cannot identify the backend with the open transaction");
+		if (backends != 1) throw std::runtime_error("Cannot identify the backend with the open transaction");
 
 		if (prepare_sequence != PrepareSequence::None) {
 			ok(backend_open_trxs(cl, backend) == 1,
@@ -233,16 +245,16 @@ static void test_failed_executions(const CommandLine& cl, MYSQL* admin) {
 			proto, backend.thread_id, open_trxs);
 
 		exec_sql(proxy, "SET autocommit=1");
-		mysql_close(proxy);
 	}
 }
 
 static void test_preparations(const CommandLine& cl, MYSQL* admin) {
 	// Hold multiple idle sessions open after failed preparations. Each failure
 	// must leave the backend available for another frontend immediately.
-	MYSQL* idle[2] {};
+	std::vector<MysqlPtr> idle;
 	for (unsigned i = 0; i < 2; ++i) {
-		MYSQL* proxy = idle[i] = open_connection(cl.host, cl.port, cl.username, cl.password);
+		idle.push_back(open_connection(cl.host, cl.port, cl.username, cl.password));
+		MYSQL* proxy = idle.back().get();
 		const std::pair<const char*, int> queries[] {
 			{"BEGIN", ER_UNSUPPORTED_PS},
 			{"START TRANSACTION", ER_UNSUPPORTED_PS},
@@ -257,7 +269,8 @@ static void test_preparations(const CommandLine& cl, MYSQL* admin) {
 		}
 	}
 
-	MYSQL* other = open_connection(cl.host, cl.port, cl.username, cl.password);
+	auto independent = open_connection(cl.host, cl.port, cl.username, cl.password);
+	MYSQL* other = independent.get();
 	const string independent_query = "SELECT ? /* prepare-transaction-state-" + std::to_string(getpid()) + " */";
 	const string pool_queries = "SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=69250";
 	const auto queries_before = read_integer(admin, pool_queries);
@@ -269,60 +282,117 @@ static void test_preparations(const CommandLine& cl, MYSQL* admin) {
 		static_cast<long long>(queries_before), static_cast<long long>(queries_after));
 	backend_t backend {};
 	ok(attached_backends(other, backend) == 0, "Valid parameterized prepare releases its backend");
-	for (MYSQL* proxy : idle) mysql_close(proxy);
+	idle.clear();
 
 	exec_sql(other, "BEGIN");
 	exec_sql(other, string("SELECT u FROM ") + TABLE + " WHERE u=1");
 	mysql_free_result(mysql_store_result(other));
 	const int active_backends = attached_backends(other, backend);
 	ok(active_backends == 1, "Explicit transaction has an attached backend");
-	if (active_backends != 1) BAIL_OUT("Cannot identify the backend for the explicit transaction");
+	if (active_backends != 1) throw std::runtime_error("Cannot identify the backend for the explicit transaction");
 	ok(prepare_and_close(other, "BEGIN") == ER_UNSUPPORTED_PS,
 		"Unsupported prepare within explicit transaction returns server error");
 	ok(same_backend(other, backend), "Failed prepare preserves an active transaction's backend");
 	exec_sql(other, "ROLLBACK");
 	ok(backend_open_trxs(cl, backend) == 0,
 		"Explicit transaction rolled back on its original backend");
-	mysql_close(other);
 }
 
-// A single two-connection pool must serve every test client. Use an online
-// server from the test user's existing writer hostgroup and disable query
-// rules that could route COM_QUERY or COM_STMT_PREPARE elsewhere.
-static void configure_pool(MYSQL* admin, const CommandLine& cl) {
-	const string user = sql_literal(cl.username);
-	exec_sql(admin, "CREATE TEMPORARY TABLE reg6925_user AS SELECT username,default_hostgroup FROM mysql_users WHERE frontend=1 AND username=" + user);
-	exec_sql(admin, "CREATE TEMPORARY TABLE reg6925_rules AS SELECT rule_id FROM mysql_query_rules WHERE active=1");
-	exec_sql(admin, "CREATE TEMPORARY TABLE reg6925_variables AS SELECT variable_name,variable_value FROM global_variables WHERE variable_name IN ('mysql-autocommit_false_is_transaction','mysql-multiplexing','mysql-connection_delay_multiplex_ms')");
-	exec_sql(admin, "INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,max_connections) "
-		"SELECT 69250,hostname,port,use_ssl,2 FROM runtime_mysql_servers WHERE status='ONLINE' AND hostgroup_id="
-		"(SELECT default_hostgroup FROM reg6925_user) ORDER BY hostname,port LIMIT 1");
-	if (mysql_affected_rows(admin) != 1) BAIL_OUT("Expected one online server in the test user's default hostgroup");
-	exec_sql(admin, "LOAD MYSQL SERVERS TO RUNTIME");
-	exec_sql(admin, "UPDATE mysql_users SET default_hostgroup=69250 WHERE frontend=1 AND username=" + user);
-	exec_sql(admin, "LOAD MYSQL USERS TO RUNTIME");
-	exec_sql(admin, "UPDATE mysql_query_rules SET active=0 WHERE rule_id IN (SELECT rule_id FROM reg6925_rules)");
-	exec_sql(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
-	exec_sql(admin, "SET mysql-autocommit_false_is_transaction='false'");
-	exec_sql(admin, "SET mysql-multiplexing='true'");
-	exec_sql(admin, "SET mysql-connection_delay_multiplex_ms=0");
-	exec_sql(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-}
+// A single two-connection pool must serve every test client. Keep the
+// configuration snapshots in the test process so an unsuccessful test cannot
+// leave auxiliary tables on the persistent Admin SQLite connection.
+class PoolFixture {
+	MYSQL* admin;
+	const string user;
+	const string original_hg;
+	const string original_rules;
+	struct Variable {
+		const char* name;
+		string memory;
+		string runtime;
+	};
+	std::array<Variable, 3> variables {{
+		{"mysql-autocommit_false_is_transaction", {}, {}},
+		{"mysql-multiplexing", {}, {}},
+		{"mysql-connection_delay_multiplex_ms", {}, {}}
+	}};
+	bool setup_started = false;
 
-static void restore_pool(MYSQL* admin) {
-	exec_sql(admin, "UPDATE mysql_users SET default_hostgroup=(SELECT default_hostgroup FROM reg6925_user) "
-		"WHERE frontend=1 AND username IN (SELECT username FROM reg6925_user)");
-	exec_sql(admin, "LOAD MYSQL USERS TO RUNTIME");
-	exec_sql(admin, "UPDATE mysql_query_rules SET active=1 WHERE rule_id IN (SELECT rule_id FROM reg6925_rules)");
-	exec_sql(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
-	exec_sql(admin, "UPDATE global_variables SET variable_value=(SELECT variable_value FROM reg6925_variables WHERE reg6925_variables.variable_name=global_variables.variable_name) "
-		"WHERE variable_name IN (SELECT variable_name FROM reg6925_variables)");
-	exec_sql(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
-	exec_sql(admin, "DELETE FROM mysql_servers WHERE hostgroup_id=69250");
-	exec_sql(admin, "LOAD MYSQL SERVERS TO RUNTIME");
-	exec_sql(admin, "DROP TABLE reg6925_user");
-	exec_sql(admin, "DROP TABLE reg6925_rules");
-	exec_sql(admin, "DROP TABLE reg6925_variables");
+public:
+	PoolFixture(MYSQL* conn, const CommandLine& cl)
+		: admin(conn), user(sql_literal(cl.username)),
+		  original_hg(std::to_string(read_integer(admin, "SELECT default_hostgroup FROM mysql_users WHERE frontend=1 AND username=" + user))),
+		  original_rules(read_scalar(admin, "SELECT COALESCE(GROUP_CONCAT(rule_id),'NULL') FROM mysql_query_rules WHERE active=1", string{})) {
+		if (read_integer(admin, "SELECT COUNT(*) FROM mysql_servers WHERE hostgroup_id=69250") != 0) {
+			throw std::runtime_error("Test hostgroup 69250 is already in use");
+		}
+		for (auto& variable : variables) {
+			const string where = " WHERE variable_name=" + sql_literal(variable.name);
+			variable.memory = read_scalar(admin, "SELECT variable_value FROM global_variables" + where, string{});
+			variable.runtime = read_scalar(admin, "SELECT variable_value FROM runtime_global_variables" + where, string{});
+		}
+	}
+
+	void configure() {
+		setup_started = true;
+		exec_sql(admin, "INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,max_connections) "
+			"SELECT 69250,hostname,port,use_ssl,2 FROM runtime_mysql_servers WHERE status='ONLINE' AND hostgroup_id="
+			+ original_hg + " ORDER BY hostname,port LIMIT 1");
+		if (mysql_affected_rows(admin) != 1) throw std::runtime_error("Expected one online server in the test user's default hostgroup");
+		exec_sql(admin, "LOAD MYSQL SERVERS TO RUNTIME");
+		exec_sql(admin, "UPDATE mysql_users SET default_hostgroup=69250 WHERE frontend=1 AND username=" + user);
+		exec_sql(admin, "LOAD MYSQL USERS TO RUNTIME");
+		exec_sql(admin, "UPDATE mysql_query_rules SET active=0 WHERE active=1");
+		exec_sql(admin, "LOAD MYSQL QUERY RULES TO RUNTIME");
+		exec_sql(admin, "SET mysql-autocommit_false_is_transaction='false'");
+		exec_sql(admin, "SET mysql-multiplexing='true'");
+		exec_sql(admin, "SET mysql-connection_delay_multiplex_ms=0");
+		exec_sql(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+	}
+
+	bool restore() {
+		if (!setup_started) return true;
+		bool success = true;
+		// Attempt every restoration even if an earlier Admin command failed.
+		auto run = [&](const string& query) {
+			if (mysql_query(admin, query.c_str())) {
+				diag("Fixture restoration failed for '%s': %s", query.c_str(), mysql_error(admin));
+				success = false;
+			}
+		};
+		run("UPDATE mysql_users SET default_hostgroup=" + original_hg + " WHERE frontend=1 AND username=" + user);
+		run("LOAD MYSQL USERS TO RUNTIME");
+		// IN (NULL) matches no rows when there were no active rules to restore.
+		run("UPDATE mysql_query_rules SET active=1 WHERE rule_id IN (" + original_rules + ")");
+		run("LOAD MYSQL QUERY RULES TO RUNTIME");
+		for (const auto& variable : variables) {
+			run("UPDATE global_variables SET variable_value=" + sql_literal(variable.runtime) +
+				" WHERE variable_name=" + sql_literal(variable.name));
+		}
+		run("LOAD MYSQL VARIABLES TO RUNTIME");
+		// Restore staged Admin values as well, even when they had differed from runtime.
+		for (const auto& variable : variables) {
+			run("UPDATE global_variables SET variable_value=" + sql_literal(variable.memory) +
+				" WHERE variable_name=" + sql_literal(variable.name));
+		}
+		run("DELETE FROM mysql_servers WHERE hostgroup_id=69250");
+		run("LOAD MYSQL SERVERS TO RUNTIME");
+		return success;
+	}
+};
+
+static void run_tests(const CommandLine& cl, MYSQL* admin) {
+	{
+		auto setup = open_connection(cl.host, cl.port, cl.username, cl.password);
+		exec_sql(setup.get(), "CREATE DATABASE IF NOT EXISTS test");
+		exec_sql(setup.get(), string("DROP TABLE IF EXISTS ") + TABLE);
+		exec_sql(setup.get(), string("CREATE TABLE ") + TABLE +
+			" (id BIGINT AUTO_INCREMENT PRIMARY KEY, u BIGINT NOT NULL, UNIQUE KEY uk_test_u (u)) ENGINE=InnoDB");
+		exec_sql(setup.get(), string("INSERT INTO ") + TABLE + " (u) VALUES (1)");
+	}
+	test_failed_executions(cl, admin);
+	test_preparations(cl, admin);
+	// The table isn't dropped: without the fix, the stranded transaction holds a metadata lock on it.
 }
 
 int main(int argc, char** argv) {
@@ -333,22 +403,22 @@ int main(int argc, char** argv) {
 	// both a successful and a failed prepare (10), and idle/active prepares.
 	plan(2 * (4 + 8 + 10) + 2 * 3 * 2 + 3 + 4);
 
-	MYSQL* admin = open_connection(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
-	configure_pool(admin, cl);
-
-	MYSQL* setup = open_connection(cl.host, cl.port, cl.username, cl.password);
-	exec_sql(setup, "CREATE DATABASE IF NOT EXISTS test");
-	exec_sql(setup, string("DROP TABLE IF EXISTS ") + TABLE);
-	exec_sql(setup, string("CREATE TABLE ") + TABLE +
-		" (id BIGINT AUTO_INCREMENT PRIMARY KEY, u BIGINT NOT NULL, UNIQUE KEY uk_test_u (u)) ENGINE=InnoDB");
-	exec_sql(setup, string("INSERT INTO ") + TABLE + " (u) VALUES (1)");
-	mysql_close(setup);
-
-	test_failed_executions(cl, admin);
-	test_preparations(cl, admin);
-
-	// The table isn't dropped: without the fix, the stranded transaction holds a metadata lock on it.
-	restore_pool(admin);
-	mysql_close(admin);
+	try {
+		auto admin = open_connection(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
+		PoolFixture fixture(admin.get(), cl);
+		bool completed = false;
+		try {
+			fixture.configure();
+			run_tests(cl, admin.get());
+			completed = true;
+		} catch (const std::exception& e) {
+			diag("Test failed: %s", e.what());
+		}
+		const bool restored = fixture.restore();
+		if (!completed || !restored) return EXIT_FAILURE;
+	} catch (const std::exception& e) {
+		diag("Fixture failed: %s", e.what());
+		return EXIT_FAILURE;
+	}
 	return exit_status();
 }
