@@ -432,9 +432,10 @@ Then the session is marked ready if anything was due, and re-keyed.
   - They are not `GloMTH` members, because unit tests stub `GloMTH` and a member call would add a load to v3.x builds.
   - All protocol-specific readers use them: thread creation, the watchdog, `init()` allocations, the idle exchange, the BeforePoll move check, kill fan-out, processlist, status sums and `Get_Memory_Stats`.
   - `glovars.idle_threads` is recomputed after latching. The startup warning reads "idle threads not used: epoll engine".
-- **Processlist.** `session_idle_show_processlist=false` hides PARKED sessions with `IdleTime() ≥ session_idle_ms`. This matches when idle threads hide sessions today, and `reg_test_processlist_idle_boolean-t` still holds.
+- **Workers replace idle threads.** When idle threads are requested (`--idle-threads`) and the engine is epoll (`*_workers_replace_idle_threads()`), every worker, in poll mode as well as in epoll mode, treats as idle the sessions an idle thread would hold: `Base_Thread::session_idle_for_idle_threads()` is PARKED in epoll mode, and in poll mode the move conditions of `move_session_to_idle_mysql_sessions()` (frontend in `STATE_SLEEP`, `WAITING_CLIENT_DATA`, no continuation, no pending output, not paused, no backend). Without `--idle-threads` nothing is hidden, as before.
+- **Processlist.** `session_idle_show_processlist=false` hides those sessions once `IdleTime() ≥ session_idle_ms`. This matches when idle threads hide sessions today; `reg_test_processlist_idle_boolean-t` and `pgsql-reg_test_processlist_idle_boolean-t` check it. A visible idle session reports its worker as `ThreadID`, where an idle thread reported `num_threads + i`.
 - **Stats.**
-  - `Client_Connections_non_idle` is the ACTIVE count.
+  - `Client_Connections_non_idle`, when the workers replace idle threads: the ACTIVE count in epoll mode; in poll mode the sessions minus those found idle at the last maintenance tick (an O(sessions) count once per second, `epoll_stats.poll_idle_sessions`).
   - New status variables: effective engine, threads in epoll mode, mode switches to epoll and to poll, registered fds, `epoll_ctl` count, stale tokens dropped, ADD failures and sweep rescues.
   - Memory stats include the reactor slot table.
 - **Thread count.** v4.0 with `--idle-threads` runs N threads per protocol instead of 2N. This is documented.
@@ -600,7 +601,7 @@ The tier P/E resolutions below are historical: D7 (§4.0) replaced the two tiers
 | A fire must re-check every candidate kind | §7. |
 | Promotion failure | The fd stays in tier P. |
 | `ttw` race on READY | Computed under the mutex. |
-| Processlist hides sessions too early | Hides only PARKED sessions with `IdleTime() ≥ session_idle_ms`. |
+| Processlist hides sessions too early | Hides only sessions an idle thread would hold (PARKED in epoll mode) with `IdleTime() ≥ session_idle_ms`. |
 | Stale `revents` on the pipe/listener; uninitialized `c` | Zeroed at collection; the pipe is read only on a real event. |
 | TOUCHED pass must cover every backend | All of `mybes`. |
 | Wasted `fstat`; fd-indexed `regs` | Both dropped; the slot table is O(own fds). |

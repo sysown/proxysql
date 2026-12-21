@@ -93,6 +93,7 @@ public:
 		std::atomic<unsigned long long> stale_tokens {0};    ///< total events dropped as stale
 		std::atomic<unsigned long long> attach_failures {0}; ///< total ADDs refused by the kernel
 		std::atomic<unsigned long long> sweep_rescues {0};   ///< total sessions that progressed only after a sweep
+		std::atomic<unsigned long long> poll_idle_sessions {0}; ///< poll mode: sessions an idle thread would hold (last maintenance tick)
 	} epoll_stats;
 	/** @brief Totals of the epoll-mode periods that already ended (owner thread only). */
 	struct {
@@ -105,6 +106,19 @@ public:
 	template<typename T, typename S> void epoll_on_unregister(unsigned int idx);
 	/** @brief PARKED predicate (DESIGN.md §6.2). */
 	template<typename T, typename S> bool epoll_parked(S *sess);
+	/**
+	 * @brief Whether an idle thread would hold this session now, when the epoll engine
+	 *        replaces idle threads (*_workers_replace_idle_threads()).
+	 * @details Epoll mode: the session is PARKED. Poll mode: the conditions under which
+	 *          move_session_to_idle_mysql_sessions() moves a session, except its idle time,
+	 *          which the caller checks. Call on the owner thread or with thread_mutex held.
+	 */
+	template<typename T, typename S> bool session_idle_for_idle_threads(S *sess);
+	/**
+	 * @brief Poll mode, at the maintenance tick: publishes how many sessions an idle thread
+	 *        would hold (`epoll_stats.poll_idle_sessions`, for Client_Connections_non_idle).
+	 */
+	template<typename T, typename S> void poll_publish_idle_sessions();
 	/** @brief TOUCHED pass (DESIGN.md §5 step 2): interest, wake-ups, classification and deadlines. */
 	template<typename T, typename S> void epoll_touched_pass();
 	/** @brief Bounds the wait by READY work, the earliest deadline and the next maintenance tick. */

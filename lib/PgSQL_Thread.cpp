@@ -6193,11 +6193,12 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 		for (j = 0; j < thr->mysql_sessions->len; j++) {
 			PgSQL_Session* sess = (PgSQL_Session*)thr->mysql_sessions->pdata[j];
 #if defined(PROXYSQL_EPOLL_ENGINE) && defined(IDLE_THREADS)
-			// Epoll mode has no idle threads: with session_idle_show_processlist=false the
-			// PARKED sessions idle for at least session_idle_ms are hidden, as idle threads did.
-			if (!args.show_idle_session && thr->epoll_state &&
-				!thr->epoll_state->active.contains(sess->epoll) && !thr->epoll_state->is_ready(sess->epoll) &&
-				sess->IdleTime() >= (unsigned long long)variables.session_idle_ms * 1000) {
+			// The epoll engine replaces idle threads on every worker, in poll and in epoll mode:
+			// with session_idle_show_processlist=false the sessions an idle thread would hold
+			// (idle for at least session_idle_ms) are hidden, as idle threads did.
+			if (!args.show_idle_session && pgsql_workers_replace_idle_threads() &&
+				sess->IdleTime() >= (unsigned long long)variables.session_idle_ms * 1000 &&
+				thr->session_idle_for_idle_threads<PgSQL_Thread, PgSQL_Session>(sess)) {
 				continue;
 			}
 #endif // PROXYSQL_EPOLL_ENGINE && IDLE_THREADS
@@ -6707,10 +6708,18 @@ unsigned int PgSQL_Threads_Handler::get_non_idle_client_connections() {
 			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads[i].worker;
 			if (thr) {
 #ifdef PROXYSQL_EPOLL_ENGINE
-				// In epoll mode only the sessions that are not PARKED count as non-idle.
-				if (thr->epoll_mode_active.load(std::memory_order_relaxed))
-					q += thr->epoll_stats.active_sessions.load(std::memory_order_relaxed);
-				else
+				// When the epoll engine replaces idle threads, the sessions an idle thread would
+				// hold are not counted: in epoll mode only the sessions that are not PARKED
+				// count, in poll mode those found idle at the last maintenance tick are skipped.
+				if (pgsql_workers_replace_idle_threads()) {
+					if (thr->epoll_mode_active.load(std::memory_order_relaxed)) {
+						q += thr->epoll_stats.active_sessions.load(std::memory_order_relaxed);
+					} else {
+						const unsigned long long len = __sync_fetch_and_add(&thr->mysql_sessions->len, 0);
+						const unsigned long long idle = thr->epoll_stats.poll_idle_sessions.load(std::memory_order_relaxed);
+						q += len - std::min(len, idle);
+					}
+				} else
 #endif // PROXYSQL_EPOLL_ENGINE
 				q += __sync_fetch_and_add(&thr->mysql_sessions->len, 0);
 			}

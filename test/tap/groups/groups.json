@@ -290,6 +290,7 @@
   "pgsql-reg_test_6852_native_bytes_recv-t" : [ "legacy-g2" ],
   "pgsql-reg_test_6858_stats_tables-t" : [ "legacy-g2" ],
   "pgsql-reg_test_oversized_length_prefix-t" : [ "legacy-g4" ],
+  "pgsql-reg_test_processlist_idle_boolean-t" : [ "legacy-g4" ],
   "pgsql-reg_test_sasl_initial_response_truncated-t" : [ "legacy-g4" ],
   "pgsql-retry_guard_in_txn_on_broken_backend-t" : [ "legacy-g2" ],
   "pgsql-scram_cache_invalidation-t" : [ "legacy-g4","mysql-auto_increment_delay_multiplex=0-g4","mysql-multiplexing=false-g4","mysql-query_digests=0-g4","mysql-query_digests_keep_comment=1-g4" ],

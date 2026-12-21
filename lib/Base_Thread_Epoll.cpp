@@ -123,6 +123,41 @@ bool Base_Thread::epoll_parked(S *sess) {
 }
 
 template<typename T, typename S>
+bool Base_Thread::session_idle_for_idle_threads(S *sess) {
+	if (epoll_state) {
+		return !epoll_state->active.contains(sess->epoll) && !epoll_state->is_ready(sess->epoll);
+	}
+	T* thr = static_cast<T*>(this);
+	auto *c = sess->client_myds;
+	if (c == nullptr || !stream_in_poll(thr, c)) return false;
+	if (c->DSS != STATE_SLEEP || sess->status != WAITING_CLIENT_DATA) return false;
+	if (sess->continuation_queued) return false;
+	if (proxysql_stream_output_pending(*c) || sess->pause_until > curtime) return false;
+	return !sess->has_any_backend();
+}
+
+template<typename T, typename S>
+void Base_Thread::poll_publish_idle_sessions() {
+	bool replace = false;
+	unsigned long long idle_us = 0;
+	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+		replace = pgsql_workers_replace_idle_threads();
+		idle_us = (unsigned long long)pgsql_thread___session_idle_ms * 1000;
+	} else {
+		replace = mysql_workers_replace_idle_threads();
+		idle_us = (unsigned long long)mysql_thread___session_idle_ms * 1000;
+	}
+	unsigned long long n = 0;
+	if (replace) {
+		for (unsigned int i = 0; i < mysql_sessions->len; i++) {
+			S *sess = static_cast<S*>(mysql_sessions->index(i));
+			if (sess->IdleTime() >= idle_us && session_idle_for_idle_threads<T, S>(sess)) n++;
+		}
+	}
+	epoll_stats.poll_idle_sessions.store(n, std::memory_order_relaxed);
+}
+
+template<typename T, typename S>
 void Base_Thread::epoll_touched_pass() {
 	T* thr = static_cast<T*>(this);
 	Epoll_Thread_State &st = *epoll_state;
@@ -630,6 +665,10 @@ template void Base_Thread::epoll_on_unregister<MySQL_Thread, MySQL_Session>(unsi
 template void Base_Thread::epoll_on_unregister<PgSQL_Thread, PgSQL_Session>(unsigned int);
 template bool Base_Thread::epoll_parked<MySQL_Thread, MySQL_Session>(MySQL_Session*);
 template bool Base_Thread::epoll_parked<PgSQL_Thread, PgSQL_Session>(PgSQL_Session*);
+template bool Base_Thread::session_idle_for_idle_threads<MySQL_Thread, MySQL_Session>(MySQL_Session*);
+template bool Base_Thread::session_idle_for_idle_threads<PgSQL_Thread, PgSQL_Session>(PgSQL_Session*);
+template void Base_Thread::poll_publish_idle_sessions<MySQL_Thread, MySQL_Session>();
+template void Base_Thread::poll_publish_idle_sessions<PgSQL_Thread, PgSQL_Session>();
 template void Base_Thread::epoll_touched_pass<MySQL_Thread, MySQL_Session>();
 template void Base_Thread::epoll_touched_pass<PgSQL_Thread, PgSQL_Session>();
 template int Base_Thread::epoll_compute_ttw<MySQL_Thread, MySQL_Session>(int, unsigned long long);

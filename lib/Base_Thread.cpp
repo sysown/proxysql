@@ -912,6 +912,13 @@ bool Base_Thread::epoll_mode_wanted() {
 template<typename T>
 bool Base_Thread::epoll_mode_update() {
 	const bool in_epoll = (epoll_set != nullptr);
+	if (!in_epoll) {
+		if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+			poll_publish_idle_sessions<T, PgSQL_Session>();
+		} else {
+			poll_publish_idle_sessions<T, MySQL_Session>();
+		}
+	}
 	const bool want = epoll_mode_wanted<T>();
 	if (want == in_epoll) return false;
 	unsigned long long interval_ms = 0;
@@ -938,6 +945,11 @@ bool Base_Thread::epoll_mode_update() {
 	} else {
 		epoll_engine_leave<T>();
 		epoll_switches_to_poll++;
+		if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+			poll_publish_idle_sessions<T, PgSQL_Session>();
+		} else {
+			poll_publish_idle_sessions<T, MySQL_Session>();
+		}
 	}
 	epoll_last_mode_switch = curtime ? curtime : 1;
 	epoll_mode_active = want;

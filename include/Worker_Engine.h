@@ -81,6 +81,18 @@ static inline bool mysql_idle_threads_enabled() {
 static inline bool pgsql_idle_threads_enabled() {
 	return GloVars.global.idle_threads && glo_pgsql_worker_event_engine == WORKER_EVENT_ENGINE_POLL;
 }
+/**
+ * @brief Whether the MySQL workers stand in for idle threads: idle threads were requested
+ *        but the epoll engine replaces them. Every worker, in poll or in epoll mode, then
+ *        hides and counts idle sessions as idle threads did.
+ */
+static inline bool mysql_workers_replace_idle_threads() {
+	return GloVars.global.idle_threads && glo_mysql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL;
+}
+/** @brief PostgreSQL counterpart of mysql_workers_replace_idle_threads(). */
+static inline bool pgsql_workers_replace_idle_threads() {
+	return GloVars.global.idle_threads && glo_pgsql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL;
+}
 
 #else
 
