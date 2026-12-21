@@ -335,6 +335,7 @@ static void test_pgsql_warming_policy() {
     PgSQL_Data_Stream frontend;
     session.connections_handler = true;
     session.client_myds = &frontend;
+    frontend.init(MYDS_FRONTEND, &session, -1);
     frontend.myconn = new PgSQL_Connection(true);
     char user[] = "warming", password[] = "", database[] = "unit";
     frontend.myconn->userinfo->set(user, password, database, nullptr);
@@ -405,6 +406,7 @@ static void test_mysql_warming_policy() {
     MySQL_Data_Stream frontend;
     session.connections_handler = true;
     session.client_myds = &frontend;
+    frontend.init(MYDS_FRONTEND, &session, -1);
     frontend.myconn = new MySQL_Connection();
     char user[] = "warming", password[] = "", database[] = "unit";
     frontend.myconn->userinfo->set(user, password, database, nullptr);
