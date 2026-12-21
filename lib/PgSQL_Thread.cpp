@@ -6514,7 +6514,10 @@ void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releas
 #endif
 			unsigned int n = (GloPTH && GloPTH->num_threads > 0) ? GloPTH->num_threads : 1;
 #ifdef PROXYSQL31
-			if (should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
+			// Oversized queries require the shared-pool retirement path even
+			// if the worker has enough capacity to cache every other release.
+			if (GloPTH && c->largest_query_length <= static_cast<unsigned int>(GloPTH->variables.threshold_query_length) &&
+				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 				pgsql_thread___local_cache_starvation_factor, push_local_counter)) {
 #else
 			if ((push_local_counter++ % n) == 0) {

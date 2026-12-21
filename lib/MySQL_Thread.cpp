@@ -7608,7 +7608,10 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 		if (c->async_state_machine == ASYNC_IDLE) {
 #ifdef PROXYSQL31
 			if (releasing_session) releasing_session->note_backend_release(mysrvc->myhgc->hid);
-			if (should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
+			// Oversized queries require the shared-pool retirement path even
+			// if the worker has enough capacity to cache every other release.
+			if (GloMTH && c->largest_query_length <= static_cast<unsigned int>(GloMTH->variables.threshold_query_length) &&
+				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 				mysql_thread___local_cache_starvation_factor, push_local_counter)) {
 #else
 			if ((push_local_counter++ % n) == 0) {

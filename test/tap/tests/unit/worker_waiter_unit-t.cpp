@@ -1014,33 +1014,58 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	pool->wrunlock();
 	if (rc || !hg || hg->mysrvs->cnt() != 1) BAIL_OUT("server init failed");
 	auto *server = hg->mysrvs->idx(0);
-	auto release = [&](unsigned count, unsigned expected_local, const char *description) {
+	auto make_connection = [&](unsigned long largest_query_length) {
+		Connection *conn;
+		if constexpr (std::is_same_v<Connection, MySQL_Connection>) {
+			conn = new MySQL_Connection();
+			conn->mysql = mysql_init(nullptr);
+			conn->ret_mysql = conn->mysql;
+			conn->mysql->charset = mariadb_get_charset_by_name("utf8mb4");
+			conn->healthy = true;
+		} else {
+			conn = new PgSQL_Connection(false);
+		}
+		conn->parent = server;
+		conn->async_state_machine = ASYNC_IDLE;
+		conn->reusable = true;
+		conn->largest_query_length = largest_query_length;
+		server->ConnectionsUsed->add(conn);
+		return conn;
+	};
+	auto release = [&](unsigned count, unsigned expected_local, const char *description, unsigned long largest_query_length = 0) {
 		const unsigned free_before = server->ConnectionsFree->conns_length();
 		for (unsigned i = 0; i < count; ++i) {
-			Connection *conn;
-			if constexpr (std::is_same_v<Connection, MySQL_Connection>) {
-				conn = new MySQL_Connection();
-				conn->mysql = mysql_init(nullptr);
-				conn->ret_mysql = conn->mysql;
-				conn->mysql->charset = mariadb_get_charset_by_name("utf8mb4");
-				conn->healthy = true;
-			} else {
-				conn = new PgSQL_Connection(false);
-			}
-			conn->parent = server;
-			conn->async_state_machine = ASYNC_IDLE;
-			conn->reusable = true;
-			conn->largest_query_length = 0;
-			server->ConnectionsUsed->add(conn);
-			worker.push_MyConn_local(conn);
+			worker.push_MyConn_local(make_connection(largest_query_length));
 		}
-		ok(server->ConnectionsUsed->conns_length() == expected_local &&
-			server->ConnectionsFree->conns_length() == free_before + count - expected_local,
-			"%s: %s (%u of %u retained)", name, description, expected_local, count);
+		const unsigned used = server->ConnectionsUsed->conns_length();
+		const unsigned free = server->ConnectionsFree->conns_length();
+		const unsigned expected_free = free_before + count - expected_local;
+		const bool retained_as_expected = used == expected_local && free == expected_free;
+		ok(retained_as_expected, "%s: %s (%u of %u retained)", name, description, used, count);
+		if (!retained_as_expected) {
+			diag("Expected used/free %u/%u, observed %u/%u", expected_local, expected_free, used, free);
+		}
 		worker.return_local_connections();
-		ok(server->ConnectionsUsed->conns_length() == 0 &&
-			server->ConnectionsFree->conns_length() == free_before + count,
-			"%s: unused releases are published at the end of the pass", name);
+		const unsigned used_after = server->ConnectionsUsed->conns_length();
+		const unsigned free_after = server->ConnectionsFree->conns_length();
+		const bool published_as_expected = used_after == 0 && free_after == free_before + count;
+		ok(published_as_expected, "%s: %s; unused releases published at pass end", name, description);
+		if (!published_as_expected) {
+			diag("Expected used/free 0/%u, observed %u/%u", free_before + count, used_after, free_after);
+		}
+	};
+	auto retire_oversized = [&](const char *description) {
+		const unsigned saved_threshold = handler->variables.threshold_query_length;
+		handler->variables.threshold_query_length = 64;
+		const unsigned free_before = server->ConnectionsFree->conns_length();
+		const uint64_t counter_before = worker.push_local_counter;
+		worker.push_MyConn_local(make_connection(65));
+		const unsigned used = server->ConnectionsUsed->conns_length();
+		const unsigned free = server->ConnectionsFree->conns_length();
+		ok(used == 0 && free == free_before && worker.push_local_counter == counter_before,
+			"%s: oversized connection retired %s (used=%u, free=%u, expected free=%u)", name, description, used, free, free_before);
+		worker.return_local_connections();
+		handler->variables.threshold_query_length = saved_threshold;
 	};
 
 	char variable[] = "local_cache_starvation_factor";
@@ -1056,6 +1081,8 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 
 	factor = 0;
 	release(6, 6, "all eligible releases retained without starvation");
+	retire_oversized("without starvation");
+	release(1, 1, "query at the retirement threshold stays eligible", handler->variables.threshold_query_length);
 	PgSQL_Waiter_Node node;
 	node.hid = hid;
 	worker.waiter_lists.push_back(node);
@@ -1072,6 +1099,7 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	release(6, 0, "peer hostgroup waiter bypasses cache by default");
 	ok(worker.push_local_counter == 0, "%s: disabled retention and uncontended releases do not advance the counter", name);
 	factor = 3;
+	retire_oversized("during enabled starvation retention");
 	release(12, 2, "factor 3 retains one in six during starvation");
 	factor = 5;
 	// The counter continues across changes of the tuning variable.
@@ -1178,7 +1206,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(259);
+	plan(267);
 #else
 	plan(27);
 #endif
