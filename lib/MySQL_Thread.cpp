@@ -5361,7 +5361,7 @@ void MySQL_Thread::process_all_sessions() {
 				if (sess->pause_until <= curtime) {
 #ifdef PROXYSQL31
                     if (sess->continuation_queued) continue;
-                    if (!(sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn)) {
+                    if (scheduler.defer_backendless_session(sess)) {
                         no_backend_loop_needed = true;
                         continue;
                     }

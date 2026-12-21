@@ -1540,7 +1540,7 @@ worker_waiter_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=_ZN13PgSQL_Session7handlerEb
 else
 worker_waiter_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=_ZN13PgSQL_Session7handlerEv
 endif
-worker_scheduler_cost_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=_ZN13MySQL_Session8run_stepE23PgSQL_Pool_Acquire_Modeb
+worker_scheduler_cost_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=_ZN13MySQL_Session8run_stepE23PgSQL_Pool_Acquire_Modeb -Wl,--wrap=_ZN13PgSQL_Session8run_stepE23PgSQL_Pool_Acquire_Modeb
 
 pgsql_result_flush_allocation_unit-t: ALLOW_MULTI_DEF += -Wl,--wrap=free -Wl,--wrap=PQgetCopyData
 
