@@ -1279,6 +1279,10 @@ void MySQL_Connection::connect_start() {
 void MySQL_Connection::connect_cont(short event) {
 	proxy_debug(PROXY_DEBUG_MYSQL_PROTOCOL, 6,"event=%d\n", event);
 	async_exit_status = mysql_real_connect_cont(&ret_mysql, mysql, mysql_status(event, true));
+	// The library tries the addresses of a host one after the other, each on its own socket.
+	// It has none after a failure: fd then keeps the last one, for the error messages.
+	const int current_fd = mysql_get_socket(mysql);
+	if (current_fd > 0) fd = current_fd;
 #ifdef PROXYSQL40
 	if (aws_iam_connector_secret_active_) {
 		aws_iam_async_connect_pending_ = async_exit_status != 0;

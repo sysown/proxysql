@@ -5341,6 +5341,7 @@ bool MySQL_Thread::process_data_on_data_stream(MySQL_Data_Stream *myds, unsigned
 					} else {
 						if (mypolls.fds[n].revents) {
 							myds->myconn->handler(mypolls.fds[n].revents);
+							myds->sync_connecting_fd();
 						}
 					}
 					if ( (mypolls.fds[n].events & POLLOUT)
