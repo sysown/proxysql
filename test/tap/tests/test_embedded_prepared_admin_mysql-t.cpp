@@ -297,6 +297,10 @@ int main(int argc, char** argv) {
  MYSQL_STMT* pragma=prepare(st,"PRAGMA query_only=OFF");
  ok(!pragma, "STATS cannot change its connection permissions with a prepared PRAGMA");
  if (pragma) mysql_stmt_close(pragma);
+ // PRAGMA is not allowed on the Admin interface at all, for the admin role either.
+ MYSQL_STMT* admin_pragma=prepare(a,"PRAGMA query_only=ON");
+ ok(!admin_pragma, "ADMIN cannot prepare a PRAGMA either");
+ if (admin_pragma) mysql_stmt_close(admin_pragma);
  if (denied) mysql_stmt_close(denied);
  mysql_stmt_close(stats);
  check_lockout_stats_refresh(a);

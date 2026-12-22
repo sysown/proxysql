@@ -155,6 +155,10 @@ static void libpq_checks(const char* host, const char* port, const char* user, c
         PQclear(r);
     }
     if (!stats) {
+        // PRAGMA is not allowed on the Admin interface at all, for the admin role either.
+        r = PQprepare(c, "admin_pragma", "PRAGMA query_only=ON", 0, nullptr);
+        ok(PQresultStatus(r) == PGRES_FATAL_ERROR, "ADMIN cannot prepare a PRAGMA either");
+        PQclear(r);
         const std::string hg = std::to_string(1900000000 + (getpid() % 1000000));
         const std::string where = "hostgroup_id=" + hg + " AND hostname='127.0.0.1' AND port=1";
         Oid insert_types[] = {20, 25, 20};

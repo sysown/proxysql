@@ -188,6 +188,8 @@ struct bootstrap_info_t {};
  * MySQL field lengths are preserved when binding values to SQLite.
  */
 bool import_bootstrap_users(SQLite3DB* db, MYSQL_RES* users, std::string& error);
+/// Whether the statement a client sent to the Admin interface is a PRAGMA (see Admin_Handler.cpp).
+bool admin_statement_is_pragma(const char* query);
 
 // ProxySQL_Admin shared variables
 extern int admin__web_verbosity;
