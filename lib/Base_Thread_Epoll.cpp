@@ -631,8 +631,9 @@ std::vector<std::pair<const char*, std::string>> epoll_status_values(const std::
 		ctl += t->epoll_stats.epoll_ctl_calls.load(r);
 		stale += t->epoll_stats.stale_tokens.load(r);
 		addfail += t->epoll_stats.attach_failures.load(r);
-		// Before sweep_rescues, the reverse of the order they are published in.
-		resumes += t->epoll_stats.fetch_resumes.load(r);
+		// Before sweep_rescues, the reverse of the order they are published in, and with
+		// acquire: a count of resumes read here then comes with the rescues published before it.
+		resumes += t->epoll_stats.fetch_resumes.load(std::memory_order_acquire);
 		rescues += t->epoll_stats.sweep_rescues.load(r);
 	}
 	return {

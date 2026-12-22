@@ -350,7 +350,7 @@ void check_paused_fetch(const protocol_t& p) {
 	// Both counters are published at the maintenance tick, once a second.
 	const auto resumed = wait_for_cond<long long>([&]() -> rc_t<long long> {
 		const long long n = status_value(p, "Worker_epoll_fetch_resumes") - resumes;
-		return { ready && n >= 1 ? 1 : 0, n };
+		return { !ready ? -1 : (n >= 1 ? 1 : 0), n }; // nothing to wait for when the setup failed
 	}, WAIT_US, STEP_US);
 	const long long rescued = status_value(p, "Worker_epoll_sweep_rescues") - rescues;
 	ok(ready && complete == ROUNDS && resumes >= 0 && resumed.first == 0 && rescues >= 0 && rescued == 0,
