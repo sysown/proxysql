@@ -865,7 +865,6 @@ void Base_Thread::epoll_engine_leave() {
 	if (epoll_set == nullptr) return;
 	if (epoll_state) {
 		epoll_publish_stats<T>();
-		epoll_stats_base.epoll_ctl_calls = epoll_stats.epoll_ctl_calls;
 		epoll_stats_base.stale_tokens = epoll_stats.stale_tokens;
 		epoll_stats_base.attach_failures = epoll_stats.attach_failures;
 		epoll_stats_base.sweep_rescues = epoll_stats.sweep_rescues;
@@ -874,6 +873,8 @@ void Base_Thread::epoll_engine_leave() {
 		epoll_state = nullptr;
 	}
 	thr->mypolls.epoll_detach_all(); // one DEL per registered entry
+	epoll_stats_base.epoll_ctl_calls += epoll_set->reactor.counters().epoll_ctl_calls; // with those DELs
+	epoll_stats.epoll_ctl_calls = epoll_stats_base.epoll_ctl_calls;
 	delete epoll_set;
 	epoll_set = nullptr;
 }
@@ -889,6 +890,9 @@ unsigned int Base_Thread::epoll_client_count() {
 	return n;
 }
 
+/// How long a thread stays in poll mode after the kernel refused a registration.
+static constexpr unsigned long long EPOLL_ATTACH_BACKOFF_US = 60ULL * 1000 * 1000;
+
 template<typename T>
 bool Base_Thread::epoll_mode_wanted() {
 	unsigned long long threshold = 0;
@@ -901,6 +905,9 @@ bool Base_Thread::epoll_mode_wanted() {
 	}
 	if (epoll_thread) return false; // idle threads never run the epoll engine
 	if (epoll_set != nullptr && epoll_set->attach_failed) return false; // the kernel refused an ADD
+	// ... and would refuse it again: the limit that was hit (fs.epoll.max_user_watches, memory)
+	// does not go away in a second, and every attempt costs an ADD and a DEL per fd.
+	if (epoll_set == nullptr && curtime < epoll_attach_backoff_until) return false;
 	if (threshold == 0) return true;
 	const unsigned long long clients = epoll_client_count<T>();
 	if (epoll_set == nullptr) {
@@ -943,6 +950,9 @@ bool Base_Thread::epoll_mode_update() {
 		}
 		epoll_switches_to_epoll++;
 	} else {
+		if (forced) {
+			epoll_attach_backoff_until = curtime + EPOLL_ATTACH_BACKOFF_US;
+		}
 		epoll_engine_leave<T>();
 		epoll_switches_to_poll++;
 		if constexpr (std::is_same_v<T, PgSQL_Thread>) {

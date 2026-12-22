@@ -73,6 +73,8 @@ public:
 	template<typename T> bool epoll_mode_update();
 	/** @brief curtime of the last mode switch (0: never switched). */
 	unsigned long long epoll_last_mode_switch = 0;
+	/// The kernel refused a registration (ENOSPC, ENOMEM): no return to epoll mode before this time.
+	unsigned long long epoll_attach_backoff_until = 0;
 	/** @brief Switches from poll mode to epoll mode (read by the stats). */
 	std::atomic<unsigned long long> epoll_switches_to_epoll {0};
 	/** @brief Switches from epoll mode to poll mode (read by the stats). */

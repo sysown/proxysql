@@ -221,6 +221,7 @@ public:
   `consume_data_stream_readiness()`): it registers the current socket again, or leaves the entry
   unregistered when there is none.
 - If `ADD` fails (`ENOSPC` from `max_user_watches`, or `ENOMEM`), a counter is incremented and the thread returns to poll mode before its next wait. The warning names the fd and errno.
+  The thread then stays in poll mode for 60 s: the limit does not go away in a second, and each attempt costs an `ADD` and a `DEL` per fd.
 - Any other `ADD` refusal concerns one fd and does not change the mode. poll() would report such an fd instead of failing the wait, so the entry is recorded in `Worker_Epoll_Set::bad` (its `eslot` is `-2 - index`) and reported to its stream at every wait: `POLLNVAL|POLLERR|POLLHUP` for a closed fd (`EBADF`), `POLLERR|POLLHUP` otherwise (`EPERM`, a file epoll does not support). The stream's error path then closes it. The wait returns at once only until the entry has been reported once. The record follows the entry through swap-removal and is dropped when the entry is removed or gets another fd.
 
 ### Other rules
@@ -418,8 +419,18 @@ PARKED is a classification of the session. In epoll mode every stream is registe
 - **Pause:** `pause_until`.
 - **`CONNECTING_CLIENT`:** last activity + `connect_timeout_client` + 1 ms.
 - **PARKED:** last activity + `min(wait_timeout, sess->wait_timeout)` + 1 ms. For PgSQL, the global `wait_timeout`.
+  This candidate is compared with `sess->idle_watermark` instead (see below).
 
 The watermark is set to `curtime` whenever the session runs (for any reason) or a deadline fires. A value left in the past after it expired is therefore considered at most once, and there is no busy loop.
+A variable refresh resets it to 0, because a lowered timeout can put the deadline before the session's last run.
+
+The PARKED idle deadline has its own watermark, `idle_watermark`, which only a timer sets. The session handler acts on
+`wait_until` and `pause_until` when the session runs, so a run may cover them; nothing in a run evaluates the idle
+deadline. A session that runs after its idle deadline and parks afterwards would otherwise have no key and, being
+PARKED, no sweep: it would stay open until its client next acted. This happens in the first READY pass after a
+switch to epoll mode (every session runs once, at a time later than the last maintenance check of the poll loop),
+and after a lowered `wait_timeout`. An idle deadline in the past gets a key in the past: it fires in the next
+iteration, the live re-check closes the session, and the timer moves `idle_watermark`, so it does not fire twice.
 
 **Lazy re-keying.**
 - The heap key is updated only when the new deadline is **earlier** than the current key, or when there is no key.
@@ -490,6 +501,7 @@ They run every maintenance tick, and every N iterations (N is set by a debug var
 - **V1, interest.** For every stream not in a waiter window: save `fds[idx].events`, run `configure_pollout`, compare with the published `want` (the reactor slot), then restore. Skip streams in the middle of a TLS handshake. At a low rate, also check that the kernel mask, read from `/proc/self/fdinfo/<efd>`, is a superset of `want`.
 - **V2, oracle.** For every session that is neither READY nor running, assert that none of these holds:
   - an async-state `wait_until` or a `pause_until` is due and above the watermark, but the session has no heap entry;
+  - the session is PARKED and its idle deadline is above `idle_watermark`, but the session has no heap entry;
   - `killed`;
   - `healthy==0`;
   - mirror completed;
@@ -502,7 +514,7 @@ They run every maintenance tick, and every N iterations (N is set by a debug var
 - **Sweep-rescue counter (also in release).** Counts sessions woken only by the ACTIVE sweep whose handler then made progress. In DEBUG it also logs the session state. A PgSQL backend whose socket is already readable when its swept session runs is not counted: libpq reads without waiting for an event, and the next wait would have reported it.
 
 ### TAP
-- **Engine coverage.** The CI harness passes `--idle-threads`. Under v4.0 the epoll engine ignores it, so every v4.0 group runs on epoll.
+- **Engine coverage.** The CI harness passes `--idle-threads`, which the epoll engine ignores. Workers below the client threshold still use poll(), so most groups run mostly in poll mode. `CI_WORKER_ENGINE=epoll` sets both client thresholds to 0 and fails the group unless every worker ran in epoll mode (`test/infra/README.md`).
 - **Poll-engine coverage.** For one MySQL, one PgSQL and one legacy group, a group `env.sh` sets `PROXYSQL_CONFIG_OVERRIDE`: a copy of `proxysql-ci.cnf` with `*-worker_event_engine="poll"`, plus a fresh datadir. These run under the `ci:poll-engine` label and nightly, which needs workflow entries on the GH-Actions branch.
 - **Tests to adapt:**
   - `reg_test_4556-ssl_error_queue-t` and `reg_test_6421_parsersql_kill-t`, for their idle-thread assumptions;

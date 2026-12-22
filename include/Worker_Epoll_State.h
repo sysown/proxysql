@@ -47,6 +47,7 @@ struct Epoll_Session_State {
 	int32_t heap_idx = -1;                       ///< position in the deadline heap (-1: none)
 	uint64_t heap_key = 0;                       ///< deadline in the heap (monotonic µs)
 	uint64_t watermark = 0;                      ///< deadlines <= watermark are not considered (§7)
+	uint64_t idle_watermark = 0;                 ///< as watermark, for the PARKED idle deadline: only a timer moves it (§7)
 	uint64_t processed_pass = 0;                 ///< READY pass that last ran this session
 	uint64_t last_fired_key = 0;                 ///< V6: last deadline that fired
 	uint32_t hashed_id = 0;                      ///< id under which the session is in the hash (0: none)

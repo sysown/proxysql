@@ -84,6 +84,8 @@ void Base_Thread::epoll_state_build() {
 		S *sess = static_cast<S*>(mysql_sessions->index(i));
 		sess->epoll.thread_sess_idx = i;
 		sess->epoll.watermark = 0;
+		sess->epoll.idle_watermark = 0;
+		sess->epoll.last_fired_key = 0;
 		sess->epoll.flags = 0;
 		st.hash_set(sess->epoll, sess->thread_session_id);
 		// Every session is visited once by a READY pass, as a maintenance tick of the
@@ -260,7 +262,13 @@ void Base_Thread::epoll_touched_pass() {
 				if constexpr (std::is_same_v<T, MySQL_Thread>) {
 					wt = std::min(wt, (unsigned long long)sess->wait_timeout);
 				}
-				cand(last + (wt + 1) * 1000);
+				// The READY pass does not evaluate this deadline, so its watermark does not
+				// cover it: a session that ran after the deadline for another reason (the
+				// first pass after a switch to epoll mode, a lowered timeout) and parks
+				// only now must still be closed. Only a timer that evaluated the deadline
+				// moves idle_watermark; a deadline in the past fires in the next iteration.
+				const uint64_t idle_deadline = last + (wt + 1) * 1000;
+				if (idle_deadline > e->idle_watermark && idle_deadline < d) d = idle_deadline;
 			}
 		}
 		if (d != UINT64_MAX) {
@@ -347,6 +355,7 @@ void Base_Thread::epoll_timers() {
 #endif // DEBUG
 		e->last_fired_key = key;
 		e->watermark = curtime;
+		e->idle_watermark = curtime; // the idle deadline is evaluated below
 		// Live re-check of every candidate kind, with the poll engine's comparisons.
 		bool due = false;
 		for_each_stream(sess, [&](auto *ds) {
@@ -405,8 +414,13 @@ void Base_Thread::epoll_touch_all() {
 	Epoll_Thread_State &st = *epoll_state;
 	for (unsigned int i = 0; i < mysql_sessions->len; i++) {
 		S *sess = static_cast<S*>(mysql_sessions->index(i));
-		// A changed timeout can only move deadlines later: drop the old key.
+		// A changed timeout moves a deadline either way. Drop the old key, and the watermark
+		// with it: a lowered timeout can put the deadline before the session's last run, and
+		// it must still fire.
 		st.heap.remove(sess->epoll);
+		sess->epoll.watermark = 0;
+		sess->epoll.idle_watermark = 0;
+		sess->epoll.last_fired_key = 0;
 		st.touch(sess->epoll);
 	}
 }
@@ -453,6 +467,8 @@ Epoll_Session_State *Base_Thread::epoll_ready_next() {
 void Base_Thread::epoll_registered(Epoll_Session_State &e) {
 	e.thread_sess_idx = mysql_sessions->len - 1;
 	e.watermark = 0;
+	e.idle_watermark = 0;
+	e.last_fired_key = 0;
 	e.flags = 0;
 	epoll_state->touch(e); // the TOUCHED pass computes the rest, including the hash entry
 }
@@ -676,6 +692,19 @@ void Base_Thread::epoll_verify(const char *where) {
 			});
 			if (sess->pause_until && sess->pause_until > sess->epoll.watermark && !st.heap.contains(sess->epoll)) lost = true;
 			if (lost) why = "deadline without heap entry";
+		}
+		if (why == nullptr && !st.active.contains(sess->epoll)) {
+			// PARKED: nothing but its client and this deadline can wake the session.
+			const unsigned long long last = client_last_activity(thr, sess);
+			unsigned long long wt = 0;
+			if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+				wt = (unsigned long long)pgsql_thread___wait_timeout;
+			} else {
+				wt = std::min((unsigned long long)mysql_thread___wait_timeout, (unsigned long long)sess->wait_timeout);
+			}
+			if (last && last + (wt + 1) * 1000 > sess->epoll.idle_watermark && !st.heap.contains(sess->epoll)) {
+				why = "PARKED without idle deadline";
+			}
 		}
 		if (why) {
 			proxy_error("epoll engine V2 (%s): session %p (id %u, status %d) not ready: %s\n",
