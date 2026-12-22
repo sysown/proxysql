@@ -145,7 +145,7 @@ $(PROTOBUF_LIB):
 $(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(PROTOBUF_LIB) $(PLUGIN_FLAVOR_STAMP) | $(ODIR)
 	$(CXX) -c -o $@ $< $(CXXFLAGS) $(IDIRS)
 
-$(ODIR)/%.pb.o: $(PROTO_DIR)/%.pb.cc $(PROTOBUF_LIB) | $(ODIR)
+$(ODIR)/%.pb.o: $(PROTO_DIR)/%.pb.cc $(PROTOBUF_LIB) $(PLUGIN_FLAVOR_STAMP) | $(ODIR)
 	$(CXX) -c -o $@ $< $(CXXFLAGS) $(IDIRS) -w
 
 # X Protocol compression (zstd_stream / lz4_message) needs the static

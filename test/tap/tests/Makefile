@@ -3,6 +3,7 @@
 
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
+include $(PROXYSQL_PATH)/test/tap/build_version.mk
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
 include $(PROXYSQL_PATH)/test/tap/connector_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk

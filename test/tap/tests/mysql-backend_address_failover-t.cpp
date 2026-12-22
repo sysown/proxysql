@@ -49,20 +49,24 @@ int main() {
 	if (!admin) BAIL_OUT("no admin connection");
 
 	// An own hostgroup, so no other server, monitor role or pooled connection is involved:
-	// one above every hostgroup that holds a server or that a monitor table names.
-	const std::vector<std::pair<string, string>> hostgroup_columns {
-		{ "mysql_servers", "hostgroup_id" }, { "runtime_mysql_servers", "hostgroup_id" },
-		{ "runtime_mysql_hostgroup_attributes", "hostgroup_id" },
-		{ "runtime_mysql_replication_hostgroups", "writer_hostgroup" }, { "runtime_mysql_replication_hostgroups", "reader_hostgroup" },
-		{ "runtime_mysql_aws_aurora_hostgroups", "writer_hostgroup" }, { "runtime_mysql_aws_aurora_hostgroups", "reader_hostgroup" },
-		{ "runtime_mysql_group_replication_hostgroups", "writer_hostgroup" }, { "runtime_mysql_group_replication_hostgroups", "backup_writer_hostgroup" },
-		{ "runtime_mysql_group_replication_hostgroups", "reader_hostgroup" }, { "runtime_mysql_group_replication_hostgroups", "offline_hostgroup" },
-		{ "runtime_mysql_galera_hostgroups", "writer_hostgroup" }, { "runtime_mysql_galera_hostgroups", "backup_writer_hostgroup" },
-		{ "runtime_mysql_galera_hostgroups", "reader_hostgroup" }, { "runtime_mysql_galera_hostgroups", "offline_hostgroup" },
+	// one above every hostgroup that holds a server or that a monitor table names, in the
+	// configuration and at runtime.
+	const std::vector<std::pair<string, std::vector<string>>> hostgroup_columns {
+		{ "mysql_servers", { "hostgroup_id" } },
+		{ "mysql_hostgroup_attributes", { "hostgroup_id" } },
+		{ "mysql_replication_hostgroups", { "writer_hostgroup", "reader_hostgroup" } },
+		{ "mysql_aws_aurora_hostgroups", { "writer_hostgroup", "reader_hostgroup" } },
+		{ "mysql_aws_rds_bgd_hostgroups", { "writer_hostgroup", "reader_hostgroup", "green_writer_hostgroup", "green_reader_hostgroup" } },
+		{ "mysql_group_replication_hostgroups", { "writer_hostgroup", "backup_writer_hostgroup", "reader_hostgroup", "offline_hostgroup" } },
+		{ "mysql_galera_hostgroups", { "writer_hostgroup", "backup_writer_hostgroup", "reader_hostgroup", "offline_hostgroup" } },
 	};
 	string used;
 	for (const auto& tc : hostgroup_columns) {
-		used += (used.empty() ? "" : " UNION ALL ") + string("SELECT ") + tc.second + " AS hg FROM " + tc.first;
+		for (const string& column : tc.second) {
+			for (const char* scope : { "", "runtime_" }) {
+				used += (used.empty() ? "" : " UNION ALL ") + string("SELECT ") + column + " AS hg FROM " + scope + tc.first;
+			}
+		}
 	}
 	auto max_hg = mysql_query_ext_val(admin, "SELECT COALESCE(MAX(hg),0) FROM (" + used + ")", int64_t(-1));
 	if (max_hg.err || max_hg.val < 0) BAIL_OUT("cannot read the hostgroups in use: %s", mysql_error(admin));
@@ -76,6 +80,10 @@ int main() {
 		"LOAD MYSQL SERVERS TO RUNTIME",
 		// One failed attempt must fail the query: no retry may hide it.
 		"SET mysql-connect_retries_on_failure=0",
+		// What the 'hostgroup' and 'create_new_connection' hints of the queries below need:
+		// without these the queries would be routed by the rules, not to the server above.
+		"SET mysql-query_digests='true'",
+		"SET mysql-query_processor_first_comment_parsing=2",
 		"LOAD MYSQL VARIABLES TO RUNTIME",
 	};
 	for (const string& q : setup) {

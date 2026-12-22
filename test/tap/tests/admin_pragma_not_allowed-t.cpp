@@ -51,14 +51,11 @@ static const vector<std::pair<string, string>> FORMS {
 	{ "one that only reads",      "PRAGMA table_info('mysql_servers')" },
 };
 
+// The error text of a statement ("" when it worked), and the first value of its result.
 static string my_exec(MYSQL* c, const string& q, string* first_value = nullptr) {
-	if (mysql_real_query(c, q.data(), q.size())) return mysql_error(c);
-	MYSQL_RES* res = mysql_store_result(c);
-	if (res) {
-		MYSQL_ROW row = mysql_fetch_row(res);
-		if (first_value && row && row[0]) *first_value = row[0];
-		mysql_free_result(res);
-	}
+	const auto res = mysql_query_ext_rows(c, q);
+	if (res.first) return mysql_error(c);
+	if (first_value && !res.second.empty() && !res.second.front().empty()) *first_value = res.second.front().front();
 	return "";
 }
 

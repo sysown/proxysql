@@ -962,7 +962,7 @@ static void test_descriptor_call_is_logged() {
 	ok(loaded && read_log().find("fake_plugin:descriptor") != std::string::npos,
 	   "a plugin of this build loads, and its descriptor call is logged (err='%s')", err.c_str());
 
-	mgr.reset();
+	(void)proxysql_stop_configured_plugins(mgr, err);
 	unsetenv(LOG_DESCRIPTOR_CALL);
 }
 

@@ -7,7 +7,8 @@ other functionality by registering itself through a well-defined C++ ABI.
 ## Overview
 
 - Plugins are loaded at startup from paths specified in `proxysql.cnf`.
-- Each plugin is a shared library (`.so`) that exports a single C entry point.
+- Each plugin is a shared library (`.so`) that exports two C entry points: its
+  descriptor and its build identity.
 - ProxySQL calls the plugin's lifecycle hooks (`init`, `start`, `stop`) in order.
 - During `init`, the plugin receives a services struct with callbacks it can use
   to register tables, commands, access databases, and log messages.
@@ -231,7 +232,7 @@ Consequences:
   identity (`lib/ProxySQL_Build_Id.cpp`) and each plugin's are recompiled, then
   `proxysql` and the plugins are linked again. The unit tests carry the core's
   identity too and are linked again by their own target
-  (`PROXYSQL40=1 make build_tap_tests`, or `build_tap_test_debug`).
+  (`PROXYSQL40=1 make build_tap_tests`, or `PROXYSQL40=1 make build_tap_test_debug`).
 - `make` run inside a plugin's directory (`make -C plugins/tcp_proxy PROXYSQL40=1`)
   takes the version for the identity from the top-level Makefile
   (`plugins/plugin_build_id.mk`). The plugin then loads into the core built from
@@ -784,10 +785,11 @@ BUILD_ID = $(PROXYSQL_SRC)/plugins/plugin_build_id.cpp -DGITVERSION=\"$(GIT_VERS
 my_plugin.so: my_plugin.cpp .build_version
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $< $(BUILD_ID)
 
-# Rewritten only when the version string changes: the plugin is then built again,
-# so that it never keeps the identity of an earlier commit.
+# Rewritten only when the version string or the compiler flags change: the plugin is
+# then built again, so that it never keeps the identity of an earlier commit, or of a
+# release build after `-DDEBUG` was added.
 .build_version: FORCE
-	@printf '%s\n' '$(GIT_VERSION)' | cmp -s - $@ || printf '%s\n' '$(GIT_VERSION)' > $@
+	@printf '%s\n' '$(GIT_VERSION) $(CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(GIT_VERSION) $(CXXFLAGS)' > $@
 FORCE:
 
 clean:
