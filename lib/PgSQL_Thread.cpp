@@ -4576,6 +4576,9 @@ bool PgSQL_Thread::consume_data_stream_readiness(PgSQL_Data_Stream *myds) {
 #ifdef PROXYSQL31
 			if (ready) {
 				myds->myconn->handler(ready);
+#ifdef PROXYSQL_EPOLL_ENGINE
+				if (myds->mypolls) mypolls.epoll_connect_step(myds->poll_fds_idx, myds->myconn->fd);
+#endif // PROXYSQL_EPOLL_ENGINE
 #else
 			if (mypolls.fds[n].revents) {
 				myds->myconn->handler(mypolls.fds[n].revents);

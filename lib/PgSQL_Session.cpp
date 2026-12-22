@@ -1820,6 +1820,12 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 				myds->assign_fd_from_pgsql_conn();
 				thread->mypolls.update_fd_at_index(myds->poll_fds_idx, myds->fd);
 			}
+#ifdef PROXYSQL_EPOLL_ENGINE
+			else {
+				// The next address may have got the same fd number.
+				thread->mypolls.epoll_connect_step(myds->poll_fds_idx, myds->fd);
+			}
+#endif // PROXYSQL_EPOLL_ENGINE
 		}
 		switch (rc) {
 		case 0:

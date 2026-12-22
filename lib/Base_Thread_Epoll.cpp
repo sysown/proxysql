@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <vector>
+#include <sys/stat.h>
 
 #include "cpp.h"
 #include "PgSQL_Data_Stream.h"
@@ -68,7 +69,9 @@ inline unsigned long long client_last_activity(T *thr, S *sess) {
 /** @brief Whether a backend stream has an operation in flight (the handlers' predicate). */
 template<typename DS>
 inline bool async_in_flight(DS *ds) {
-	return ds->myds_type == MYDS_BACKEND && ds->myconn && ds->myconn->async_state_machine != ASYNC_IDLE;
+	// MYDS_BACKEND_NOT_CONNECTED: a backend still connecting, whose wait_until is the connect timeout.
+	return (ds->myds_type == MYDS_BACKEND || ds->myds_type == MYDS_BACKEND_NOT_CONNECTED) &&
+		ds->myconn && ds->myconn->async_state_machine != ASYNC_IDLE;
 }
 
 } // namespace
@@ -645,6 +648,15 @@ void Base_Thread::epoll_verify(const char *where) {
 		}
 		if (rs && rs->fd != thr->mypolls.fds[i].fd) {
 			proxy_error("epoll engine V3 (%s): slot fd %d, entry fd %d\n", where, rs->fd, thr->mypolls.fds[i].fd);
+			assert(0);
+		}
+		// V3: the fd is still the socket that was registered, not closed nor replaced by
+		// another one with the same number (the kernel drops the registration on close).
+		struct stat sb {};
+		const uint64_t ino = (rs && fstat(rs->fd, &sb) == 0) ? (uint64_t)sb.st_ino : 0;
+		if (rs && rs->installed && ((size_t)slot >= epoll_set->slot_ino.size() || epoll_set->slot_ino[slot] != ino)) {
+			proxy_error("epoll engine V3 (%s): fd %d type %d session %p status %d: the registered socket was closed or replaced\n",
+				where, rs->fd, (int)ds->myds_type, ds->sess, (int)ds->sess->status);
 			assert(0);
 		}
 	}

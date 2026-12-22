@@ -78,6 +78,18 @@ class ProxySQL_Poll {
 	 */
 	void epoll_flush_attach();
 	/**
+	 * @brief Follows the socket of a backend after each step of its asynchronous connect.
+	 * @details The client library closes its socket when the connect fails, and moves to a new
+	 *          one when the host has another address, usually under the same fd number. Closing
+	 *          a socket drops its registration without a trace, so the entry is registered
+	 *          again (one DEL and one ADD per iteration, only while connecting), or left
+	 *          unregistered if there is no socket: its number may be reused by another entry
+	 *          before the session runs and removes this one. No-op in poll mode.
+	 * @param idx The poll entry.
+	 * @param sock The library's current socket, <= 0 if it has none.
+	 */
+	void epoll_connect_step(unsigned int idx, int sock);
+	/**
 	 * @brief One epoll_wait(); the ready entries are collected in `epset->ready`.
 	 * @details `fds[].revents` is not written: the caller re-derives each entry's index
 	 *          from its data stream at use (DESIGN.md §5 step 6).

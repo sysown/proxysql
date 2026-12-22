@@ -10,6 +10,7 @@
 #include "cpp.h"
 #ifdef PROXYSQL_EPOLL_ENGINE
 #include <errno.h>
+#include <sys/stat.h>
 #include "Worker_Epoll_Set.h"
 #endif // PROXYSQL_EPOLL_ENGINE
 
@@ -382,6 +383,11 @@ void ProxySQL_Poll<T>::epoll_install(unsigned int idx) {
 	Worker_Epoll_Set &e = *epset;
 	const int fd = fds[idx].fd;
 	if (e.reactor.install((uint32_t)eslot[idx])) {
+#ifdef DEBUG
+		struct stat st {};
+		if ((size_t)eslot[idx] >= e.slot_ino.size()) e.slot_ino.resize((size_t)eslot[idx] + 1, 0);
+		e.slot_ino[eslot[idx]] = (fstat(fd, &st) == 0) ? (uint64_t)st.st_ino : 0;
+#endif // DEBUG
 		return;
 	}
 	const int err = errno;
@@ -457,6 +463,16 @@ void ProxySQL_Poll<T>::epoll_detach(unsigned int idx) {
 		proxy_error("epoll engine: bookkeeping bug: poll index %u detaches reactor slot %d (fd %d) "
 			"that the fd guard does not hold\n", idx, (int)slot, fd);
 		epoll_bookkeeping_abort();
+	}
+}
+
+template<class T>
+void ProxySQL_Poll<T>::epoll_connect_step(unsigned int idx, int sock) {
+	if (epset == nullptr || (int)idx == -1 || idx >= len) return;
+	epoll_detach(idx);
+	if (sock > 0) {
+		fds[idx].fd = sock;
+		epoll_attach(idx);
 	}
 }
 

@@ -213,7 +213,13 @@ public:
   does not hold, are serious bookkeeping bugs: a `proxy_error` names the fd, the poll index and
   the old slot (its owner index and fd), then the process calls `abort()` in every build, for
   a crash and a core rather than a silent fallback. The stop does not depend on `NDEBUG`.
-- Owner-initiated closes remove the stream first (`unplug_backend`, `~DataStream`). The one socket change while registered (PgSQL connect failover) re-registers (§4.0).
+- Owner-initiated closes remove the stream first (`unplug_backend`, `~DataStream`).
+- **Connecting backends** are the exception: the client library owns the socket. It closes it when
+  the connect fails, which the dispatch can see before the session runs, and moves to a new one when
+  the host has another address, usually under the same number. `epoll_connect_step()` runs after
+  every connect step (MySQL `sync_connecting_fd()`; PgSQL `CONNECTING_SERVER` and
+  `consume_data_stream_readiness()`): it registers the current socket again, or leaves the entry
+  unregistered when there is none.
 - If `ADD` fails (`ENOSPC` from `max_user_watches`, or `ENOMEM`), a counter is incremented and the thread returns to poll mode before its next wait. The warning names the fd and errno.
 - Any other `ADD` refusal concerns one fd and does not change the mode. poll() would report such an fd instead of failing the wait, so the entry is recorded in `Worker_Epoll_Set::bad` (its `eslot` is `-2 - index`) and reported to its stream at every wait: `POLLNVAL|POLLERR|POLLHUP` for a closed fd (`EBADF`), `POLLERR|POLLHUP` otherwise (`EPERM`, a file epoll does not support). The stream's error path then closes it. The wait returns at once only until the entry has been reported once. The record follows the entry through swap-removal and is dropped when the entry is removed or gets another fd.
 
@@ -405,6 +411,7 @@ PARKED is a classification of the session. In epoll mode every stream is registe
 
 `compute_deadline(sess)` is the minimum over candidates **strictly greater than `sess->watermark`**:
 - **Async `wait_until`:** each backend stream's `wait_until`, while `myconn && async_state_machine != ASYNC_IDLE`.
+  This includes a backend still connecting (`MYDS_BACKEND_NOT_CONNECTED`), for the connect timeout.
   - A multiplex-delay `wait_until` is set on idle connections, so it is excluded.
   - The ACTIVE sweep consumes it via `update_expired_conns`, with today's ≤1 s latency.
 - **Fast-forward grace:** the end of the grace period, if `backend_closed_in_fast_forward`.
@@ -488,7 +495,7 @@ They run every maintenance tick, and every N iterations (N is set by a debug var
   - mirror completed;
   - `PSarrayIN->len>0` while in `WAITING_CLIENT_DATA`;
   - continuation-queued but not in the deque.
-- **V3, fd identity.** Every live slot's fd is open and matches its owner's current `fds[idx].fd`.
+- **V3, fd identity.** Every live slot's fd matches its owner's current `fds[idx].fd` and is still the socket that was registered (same inode).
 - **V4, index integrity.** `pdata[thread_sess_idx] == sess`. The hash is consistent, and every registered session with a non-zero id is in it.
 - **V5, PARKED claim.** On a sample of PARKED sessions, run the handler with `to_process=1` and assert that no observable state changed.
 - **V6, fire-once.** The same session firing twice for the same deadline value is a bug.

@@ -70,6 +70,8 @@ struct Worker_Epoll_Set {
 	 */
 	std::vector<uint64_t> pending_attach;
 	std::vector<Bad_Entry> bad;        ///< entries whose fd the kernel refused (not ENOSPC/ENOMEM)
+	/** @brief Inode of the socket registered in each reactor slot (DEBUG builds: verifier V3). */
+	std::vector<uint64_t> slot_ino;
 	bool batch_full;                   ///< the last wait filled the buffer: do not block next time
 	bool attach_failed;                ///< an ADD failed for lack of resources: the thread must leave epoll mode
 	int attach_errno;                  ///< errno of that ADD
