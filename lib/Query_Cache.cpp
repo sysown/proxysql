@@ -206,9 +206,14 @@ void Query_Cache<QC_DERIVED>::KV_BtreeArray::purge_some(uint64_t QCnow_ms, bool 
 			if (drop_entry) {
 				const uint32_t length = entry_shared->length;
 				btree::btree_map<uint64_t,std::weak_ptr<QC_entry_t>>::iterator lookup;
-  				lookup = bt_map.find(entry_shared->key);
-     			if (lookup != bt_map.end()) {
-					bt_map.erase(lookup);
+				lookup = bt_map.find(entry_shared->key);
+				if (lookup != bt_map.end()) {
+					// replace() leaves the entry it replaced in entries, to be dropped
+					// here, and maps the key to the new entry: that mapping must stay.
+					const std::shared_ptr<QC_entry_t> mapped_entry = lookup->second.lock();
+					if (mapped_entry == nullptr || mapped_entry == entry_shared) {
+						bt_map.erase(lookup);
+					}
 				}
 				remove_from_entries_by_index(i);
 				freed_memory+=length;
@@ -274,6 +279,8 @@ std::weak_ptr<QC_entry_t> Query_Cache<QC_DERIVED>::KV_BtreeArray::lookup(uint64_
 
 template <typename QC_DERIVED>
 void Query_Cache<QC_DERIVED>::KV_BtreeArray::clear(bool release_entries) {
+	uint64_t released_entries = 0;
+	uint64_t released_memory = 0;
 
 	wrlock();
 	btree::btree_map<uint64_t,std::weak_ptr<QC_entry_t>>::iterator lookup;
@@ -286,10 +293,22 @@ void Query_Cache<QC_DERIVED>::KV_BtreeArray::clear(bool release_entries) {
 			bt_map.erase(lookup);
 		}
 	}
-	if (release_entries)
+	if (release_entries) {
+		released_entries = entries.size();
+		for (const std::shared_ptr<QC_entry_t>& entry_shared : entries) {
+			released_memory += entry_shared->length;
+		}
 		entries.clear();
-	
+	}
+
 	unlock();
+
+	// The entries are gone from the cache, also when a client still holds one of
+	// them: stop counting them, as purge_some() does for the entries it drops.
+	if (released_entries) {
+		__sync_fetch_and_sub(&Glo_num_entries, released_entries);
+		__sync_fetch_and_sub(&Glo_size_values, released_memory);
+	}
 }
 
 using metric_name = std::string;
@@ -499,10 +518,9 @@ qc_metrics_map_pgsql = std::make_tuple(
 
 template <typename QC_DERIVED>
 uint64_t Query_Cache<QC_DERIVED>::get_data_size_total() {
-    uint64_t total_size = 0;
-    for (int i = 0; i < SHARED_QUERY_CACHE_HASH_TABLES; i++) {
-        total_size += KVs[i]->get_data_size();
-    }
+    // KV_BtreeArray::get_data_size() already covers the entries of every hash
+    // table (Glo_num_entries is one counter for all of them): take it once.
+    uint64_t total_size = KVs[0]->get_data_size();
     total_size += __sync_fetch_and_add(&Glo_size_values, 0);
     return total_size;
 }
@@ -707,6 +725,13 @@ SQLite3_result* Query_Cache<QC_DERIVED>::SQL3_getStats() {
 
 template <typename QC_DERIVED>
 void Query_Cache<QC_DERIVED>::purgeHash(uint64_t max_memory_size) {
+	if (max_memory_size == 0) {
+		// A cache size of 0 holds nothing: set() stores nothing, and what was stored
+		// before the size became 0 is dropped as if it had expired. An entry a client
+		// is still reading is dropped by a later call.
+		purgeHash(std::numeric_limits<uint64_t>::max(), 100);
+		return;
+	}
 	const unsigned int curr_pct = current_used_memory_pct(max_memory_size);
 	if (curr_pct < purge_threshold_pct_min) return;
 	purgeHash((monotonic_time() / 1000ULL), curr_pct);
