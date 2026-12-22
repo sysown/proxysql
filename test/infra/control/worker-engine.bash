@@ -59,13 +59,13 @@ import re, sys
 src, dst = sys.argv[1], sys.argv[2]
 text = open(src).read()
 # A setting may appear only once in a libconfig group: drop any existing value.
-text = re.sub(r'(?m)^[ \t]*worker_epoll_client_threshold[ \t]*[=:].*\n', '', text)
+text = re.sub(r'\bworker_epoll_client_threshold[ \t]*[=:][ \t]*"?\d+"?[ \t]*[;,]?', '', text)
 for module in ('mysql', 'pgsql'):
-    line = '    worker_epoll_client_threshold=0\n'
-    text, found = re.subn(r'(?m)^(%s_variables[ \t]*[=:][ \t]*\n?[ \t]*\{[ \t]*\n)' % module,
+    line = '\n    worker_epoll_client_threshold=0\n'
+    text, found = re.subn(r'(?m)^([ \t]*%s_variables\s*[=:]\s*\{)' % module,
                           lambda m: m.group(1) + line, text, count=1)
     if not found:
-        text += '\n%s_variables=\n{\n%s}\n' % (module, line)
+        text += '\n%s_variables=\n{%s}\n' % (module, line)
 open(dst, 'w').write(text)
 PYEOF
 }

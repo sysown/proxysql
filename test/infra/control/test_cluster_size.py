@@ -63,11 +63,12 @@ a=sys.argv[1:]; port=a[a.index('-P')+1];sys.stdin.read()
                        PATH=str(root/'bin')+os.pathsep+os.environ['PATH'], INFRA_ID='cluster-size-test',
                        SKIP_CLUSTER_START='1' if skip else '0')
             env.pop('PROXYSQL_CLUSTER_NODES', None)
+            env.pop('CI_WORKER_ENGINE', None)  # the fixture has no real binary to force it on
             if override is not None:
                 env['PROXYSQL_CLUSTER_NODES'] = str(override)
             expected_peers = 0 if skip else (6 if override is None else override)
             result = subprocess.run(['bash', str(control/'start-proxysql-isolated.bash')],
-                                    env=env, capture_output=True, text=True, timeout=20)
+                                    env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
             self.assertEqual({int(p.name) for p in (root/'launched').iterdir()},
                              set(range(expected_peers+1)))

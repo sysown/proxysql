@@ -26,6 +26,10 @@
  *     must wake the session itself. `Worker_epoll_sweep_rescues` counts the sessions that only
  *     the 1 s maintenance sweep woke, which would be a missing wake-up.
  *
+ * Also in epoll mode:
+ *   - a `*-wait_timeout` lowered at runtime closes a client that is already idle for longer;
+ *   - several PostgreSQL cancel requests for one query, sent at once, cancel it.
+ *
  * Requires the v4.0 epoll engine (`*-worker_event_engine=epoll`, the default on Linux).
  */
 
@@ -66,8 +70,9 @@ constexpr uint32_t WAIT_US = 20 * 1000 * 1000;
 // A thread must NOT switch: watch it for this long, i.e. several maintenance ticks.
 constexpr uint32_t HOLD_US = 4 * 1000 * 1000;
 constexpr uint32_t STEP_US = 200 * 1000;
-constexpr int CHECKS_PER_PROTOCOL = 15;
-constexpr int CHECKS_CONNECT_FAULTS = 5;
+constexpr int CHECKS_PER_PROTOCOL = 16;
+constexpr int CHECKS_CONNECT_FAULTS = 6;
+constexpr int CHECKS_CANCELS = 1;
 
 /** One client connection, through either protocol. */
 struct client_t {
@@ -265,8 +270,39 @@ string threads_str(const std::set<int>& s) {
 	return r;
 }
 
-void run_protocol(const protocol_t& p) {
+/** The engine in use. A failed read is a broken proxy, not a missing engine. */
+string worker_engine(const protocol_t& p) {
 	const string engine = admin_value("SELECT variable_value FROM stats_" + p.name + "_global WHERE variable_name='Worker_event_engine'");
+	if (engine.empty()) {
+		BAIL_OUT("Cannot read Worker_event_engine from stats_%s_global", p.name.c_str());
+	}
+	return engine;
+}
+
+/** A client idle since before its thread entered epoll mode must obey a wait_timeout lowered later. */
+void check_lowered_wait_timeout(const protocol_t& p) {
+	const string var = "runtime_global_variables WHERE variable_name='" + p.name;
+	const string wait_timeout = admin_value("SELECT variable_value FROM " + var + "-wait_timeout'");
+	const int threads = atoi(admin_value("SELECT variable_value FROM " + var + "-threads'").c_str());
+	worker_mode_t m {};
+	bool ready = !wait_timeout.empty() && set_vars(p, { { "worker_epoll_client_threshold", "1000" } }) && wait_in_epoll(p, 0, m);
+	auto c = p.connect();
+	ready = ready && c && c->query(1);
+	usleep(3 * 1000 * 1000); // idle for longer than the timeout set below
+	ready = ready && set_vars(p, { { "worker_epoll_client_threshold", "0" } }) && wait_in_epoll(p, threads, m);
+	ready = ready && session_threads(p).count(c->session_id) == 1;
+	ready = ready && set_vars(p, { { "wait_timeout", "1000" } });
+	const auto closed = wait_for_cond<int>([&]() -> rc_t<int> {
+		const int listed = c ? session_threads(p).count(c->session_id) : 0;
+		return { listed == 0 ? 1 : 0, listed };
+	}, WAIT_US, STEP_US);
+	ok(ready && closed.first == 0, "%s: in epoll mode, lowering wait_timeout closes a client idle for longer", p.name.c_str());
+	if (c) c->close();
+	set_vars(p, { { "wait_timeout", wait_timeout } });
+}
+
+void run_protocol(const protocol_t& p) {
+	const string engine = worker_engine(p);
 	if (engine != "epoll") {
 		skip(CHECKS_PER_PROTOCOL, "%s: worker engine is '%s', not epoll", p.name.c_str(), engine.c_str());
 		return;
@@ -311,8 +347,8 @@ void run_protocol(const protocol_t& p) {
 	q += 1000;
 
 	// 4. 5 clients (below 3/4 of 8): they return to poll mode.
+	const worker_mode_t before_leave = mode(p); // a thread can leave as soon as its clients close
 	for (int t : e1) clients.trim(t, LEAVE);
-	const worker_mode_t before_leave = mode(p);
 	const bool left = wait_processlist(p, clients) && wait_in_epoll(p, 0, m);
 	ok(left, "%s: threads with %d clients return to poll mode", p.name.c_str(), LEAVE);
 	ok(m.to_poll - before_leave.to_poll == (long long)e1.size() && m.to_epoll == before_leave.to_epoll,
@@ -346,6 +382,45 @@ void run_protocol(const protocol_t& p) {
 		p.name.c_str(), clients.total());
 
 	clients.close_all();
+	check_lowered_wait_timeout(p);
+}
+
+/** Cancel requests for one query that reach its worker together: one is enough, the others are dropped. */
+void run_pgsql_cancels(const protocol_t& p) {
+	if (worker_engine(p) != "epoll") {
+		skip(CHECKS_CANCELS, "pgsql: the worker engine is not epoll");
+		return;
+	}
+	const int threads = atoi(admin_value("SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-threads'").c_str());
+	worker_mode_t m {};
+	const bool ready = set_vars(p, { { "worker_epoll_client_threshold", "0" }, { "worker_epoll_switch_interval_ms", "0" } })
+		&& wait_in_epoll(p, threads, m);
+	constexpr int ROUNDS = 10, REQUESTS = 16;
+	int cancelled = 0;
+	for (int i = 0; ready && i < ROUNDS; i++) {
+		// A new connection each round: a late request must not hit the next query.
+		auto conn = pg_create_connection(cl, BACKEND);
+		if (!conn || !PQsendQuery(conn.get(), "SELECT pg_sleep(30)")) break;
+		PQflush(conn.get());
+		usleep(200 * 1000); // let the query reach the backend
+		PGcancel* cancel = PQgetCancel(conn.get());
+		std::vector<std::thread> senders;
+		for (int r = 0; r < REQUESTS; r++) {
+			senders.emplace_back([cancel]() { char err[256]; PQcancel(cancel, err, sizeof(err)); });
+		}
+		for (auto& t : senders) t.join();
+		while (PGresult* res = PQgetResult(conn.get())) {
+			const char* state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			if (state && !strcmp(state, "57014")) cancelled++;
+			else diag("pgsql: round %d: %s", i, PQresultErrorMessage(res));
+			PQclear(res);
+		}
+		PQfreeCancel(cancel);
+	}
+	auto fresh = p.connect();
+	ok(cancelled == ROUNDS && fresh && fresh->query(1),
+		"pgsql: %d simultaneous cancel requests cancel the query (%d of %d rounds) and a new client is served", REQUESTS, cancelled, ROUNDS);
+	if (fresh) fresh->close();
 }
 
 /** The address of this host on the route to ProxySQL, or "" on error. */
@@ -364,7 +439,7 @@ string local_ip_towards(char* host, int port) {
 
 /** Backends that refuse the login or never answer, with every MySQL thread in epoll mode. */
 void run_mysql_connect_faults(const protocol_t& p) {
-	if (admin_value("SELECT variable_value FROM stats_mysql_global WHERE variable_name='Worker_event_engine'") != "epoll") {
+	if (worker_engine(p) != "epoll") {
 		skip(CHECKS_CONNECT_FAULTS, "mysql: the worker engine is not epoll");
 		return;
 	}
@@ -428,6 +503,9 @@ void run_mysql_connect_faults(const protocol_t& p) {
 	const long long rescued = status_value(p, "Worker_epoll_sweep_rescues") - rescues;
 	ok(rescues >= 0 && rescued == 0, "mysql: no session had to wait for the maintenance sweep (%lld did)", rescued);
 	ok(conn && mysql_query_ext_val(conn, "SELECT 1", -1).val == 1, "mysql: the same client still gets answers from a good backend");
+	auto fresh = p.connect();
+	ok(fresh && fresh->query(1), "mysql: a new client is served by a good backend");
+	if (fresh) fresh->close();
 	if (conn) mysql_close(conn);
 	if (lfd >= 0) close(lfd);
 }
@@ -439,7 +517,7 @@ int main(int argc, char** argv) {
 		diag("Failed to get the required environmental variables.");
 		return EXIT_FAILURE;
 	}
-	plan(2 * CHECKS_PER_PROTOCOL + CHECKS_CONNECT_FAULTS);
+	plan(2 * CHECKS_PER_PROTOCOL + CHECKS_CONNECT_FAULTS + CHECKS_CANCELS);
 
 	admin = init_mysql_conn(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
 	if (!admin) {
@@ -485,6 +563,7 @@ int main(int argc, char** argv) {
 	run_protocol(mysql_p);
 	run_protocol(pgsql_p);
 	run_mysql_connect_faults(mysql_p);
+	run_pgsql_cancels(pgsql_p);
 
 	mysql_close(admin);
 	return exit_status();
