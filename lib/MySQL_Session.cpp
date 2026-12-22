@@ -8407,6 +8407,33 @@ bool MySQL_Session::handler_again___status_SHOW_WARNINGS(MySQL_Data_Stream* myds
 		}
 
 		RequestEnd(myds, myerr);
+		if (rc == -1 && myerr >= 2000 && myerr < 3000) {
+			// A client library error (CR_SERVER_LOST, CR_SERVER_GONE_ERROR, ...): the library has
+			// closed its socket. finishQuery() would leave the connection with the session, with
+			// an entry in the poll set for a closed descriptor: poll() reports POLLNVAL for it and
+			// check_for_invalid_fd() stops the process. Destroy the connection, as every other
+			// handler does on such an error.
+			// The reply to the client's statement was already sent, and its warnings are lost with
+			// the connection: the session no longer needs the connection for them.
+			myconn->set_status(false, STATUS_MYSQL_CONNECTION_HAS_WARNINGS);
+			warning_in_hg = -1;
+			// A session that depends on this connection for anything else (a transaction, or state
+			// that disables multiplexing) cannot go on without it: close it, as for a backend
+			// connection found broken while idle.
+			const bool session_needs_conn = myconn->IsActiveTransaction() || myconn->MultiplexDisabled(false);
+			detected_broken_connection(__FILE__, __LINE__, __func__, "running SHOW WARNINGS", myconn, myerr, mysql_error(myconn->mysql), true);
+			myds->destroy_MySQL_Connection_From_Pool(false);
+			myds->fd = 0;
+			myds->wait_until = 0;
+			myds->DSS = STATE_NOT_INITIALIZED;
+			if (transaction_persistent == true) {
+				transaction_persistent_hostgroup = -1;
+			}
+			if (session_needs_conn) {
+				set_unhealthy();
+			}
+			return false;
+		}
 		finishQuery(myds,myconn,prepared_stmt_with_no_params);
 
 		return false;
