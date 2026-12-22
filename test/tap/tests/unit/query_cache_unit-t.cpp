@@ -35,6 +35,7 @@
 #include "proxysql.h"
 #include "MySQL_Query_Cache.h"
 #include "PgSQL_Query_Cache.h"
+#include <prometheus/registry.h>
 
 #include <cstring>
 #include <cstdlib>
@@ -631,12 +632,61 @@ static void test_pgsql_memory_accounting() {
 		(unsigned long)get_qc_stat(GloPgQC, "Query_Cache_Memory_bytes"));
 }
 
+/**
+ * @brief Value and type of proxysql_query_cache_entries_total{protocol="pgsql"} in the registry.
+ * @return false when the metric is not there.
+ */
+static bool pgsql_entries_metric(prometheus::MetricType &type, double &value) {
+	for (const prometheus::MetricFamily &family : GloVars.prometheus_registry->Collect()) {
+		if (family.name != "proxysql_query_cache_entries_total") continue;
+		for (const prometheus::ClientMetric &metric : family.metric) {
+			for (const prometheus::ClientMetric::Label &label : metric.label) {
+				if (label.name == "protocol" && label.value == "pgsql") {
+					type = family.type;
+					value = (family.type == prometheus::MetricType::Gauge) ? metric.gauge.value : metric.counter.value;
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * @brief The exported number of entries follows the cache down as well as up.
+ * @details It was a counter, which ignores a lower value: after a purge or a flush it kept
+ *          reporting the highest number of entries the cache had ever held.
+ */
+static void test_pgsql_entries_metric_follows_the_cache() {
+	GloPgQC->flush();
+	uint64_t t = now_ms();
+	const uint64_t N = 7;
+	for (uint64_t i = 0; i < N; i++) {
+		char keybuf[32];
+		snprintf(keybuf, sizeof(keybuf), "SELECT metric_%lu", (unsigned long)i);
+		GloPgQC->set(93000, (const unsigned char *)keybuf, strlen(keybuf), dup_fill(16, 'G'), 16, t, t, t + 60000);
+	}
+	prometheus::MetricType type = prometheus::MetricType::Untyped;
+	double value = -1;
+	GloPgQC->p_update_metrics();
+	const bool found = pgsql_entries_metric(type, value);
+	ok(found && type == prometheus::MetricType::Gauge,
+		"PgSQL QC: proxysql_query_cache_entries_total is exported as a gauge (found: %d, type: %d)", found, (int)type);
+	ok(value == (double)N, "PgSQL QC: the metric reports the stored entries. Expected: %lu, Actual: %.0f", (unsigned long)N, value);
+
+	GloPgQC->flush();
+	GloPgQC->p_update_metrics();
+	value = -1;
+	pgsql_entries_metric(type, value);
+	ok(value == 0, "PgSQL QC: the metric goes back to 0 after flush(). Actual: %.0f", value);
+}
+
 // ============================================================================
 // Main
 // ============================================================================
 
 int main() {
-	plan(46);
+	plan(49);
 
 	test_init_minimal();
 	test_init_query_cache();
@@ -659,7 +709,8 @@ int main() {
 	test_pgsql_purge_after_replace(10, "plain");      // 3 tests
 	test_size_zero_stores_nothing();    // 9 tests
 	test_pgsql_memory_accounting();     // 5 tests
-	// 4+1+2+2+1+1+2+2+2+3+3+1+2 + 3+3+9+5 = 46
+	test_pgsql_entries_metric_follows_the_cache(); // 3 tests
+	// 4+1+2+2+1+1+2+2+2+3+3+1+2 + 3+3+9+5 + 3 = 49
 
 	test_cleanup_query_cache();
 	test_cleanup_minimal();

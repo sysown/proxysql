@@ -22,7 +22,6 @@ struct p_qc_counter {
 		query_cache_bytes_in,
 		query_cache_bytes_out,
 		query_cache_purged,
-		query_cache_entries,
 		SIZE_
 	};
 };
@@ -30,6 +29,7 @@ struct p_qc_counter {
 struct p_qc_gauge {
 	enum metric : uint8_t {
 		query_cache_memory_bytes = 0,
+		query_cache_entries, ///< entries stored now: goes down on a purge or a flush, so not a counter
 		SIZE_
 	};
 };

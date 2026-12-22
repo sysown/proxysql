@@ -403,14 +403,6 @@ qc_metrics_map_mysql = std::make_tuple(
 			metric_tags {
 				{ "protocol", "mysql" }
 			}
-		),
-		std::make_tuple (
-			p_qc_counter::query_cache_entries,
-			"proxysql_query_cache_entries_total",
-			"Number of entries currently stored in the query cache.",
-			metric_tags {
-				{ "protocol", "mysql" }
-			}
 		)
 	},
 	qc_gauge_vector {
@@ -418,6 +410,16 @@ qc_metrics_map_mysql = std::make_tuple(
 			p_qc_gauge::query_cache_memory_bytes,
 			"proxysql_query_cache_memory_bytes",
 			"Memory currently used by the query cache.",
+			metric_tags {
+				{ "protocol", "mysql" }
+			}
+		),
+		// A gauge under the name it had as a counter: the number of stored entries goes down on
+		// a purge or a flush, and a counter never does, so it used to report the highest value seen.
+		std::make_tuple (
+			p_qc_gauge::query_cache_entries,
+			"proxysql_query_cache_entries_total",
+			"Number of entries currently stored in the query cache.",
 			metric_tags {
 				{ "protocol", "mysql" }
 			}
@@ -494,14 +496,6 @@ qc_metrics_map_pgsql = std::make_tuple(
 			metric_tags {
 				{ "protocol", "pgsql" }
 			}
-		),
-		std::make_tuple (
-			p_qc_counter::query_cache_entries,
-			"proxysql_query_cache_entries_total",
-			"Number of entries currently stored in the query cache.",
-			metric_tags {
-				{ "protocol", "pgsql" }
-			}
 		)
 	},
 	qc_gauge_vector {
@@ -509,6 +503,16 @@ qc_metrics_map_pgsql = std::make_tuple(
 			p_qc_gauge::query_cache_memory_bytes,
 			"proxysql_query_cache_memory_bytes",
 			"Memory currently used by the query cache.",
+			metric_tags {
+				{ "protocol", "pgsql" }
+			}
+		),
+		// A gauge under the name it had as a counter: the number of stored entries goes down on
+		// a purge or a flush, and a counter never does, so it used to report the highest value seen.
+		std::make_tuple (
+			p_qc_gauge::query_cache_entries,
+			"proxysql_query_cache_entries_total",
+			"Number of entries currently stored in the query cache.",
 			metric_tags {
 				{ "protocol", "pgsql" }
 			}
@@ -569,13 +573,13 @@ Query_Cache<QC_DERIVED>::Query_Cache() {
 template <typename QC_DERIVED>
 void Query_Cache<QC_DERIVED>::p_update_metrics() {
 	this->metrics.p_gauge_array[p_qc_gauge::query_cache_memory_bytes]->Set(get_data_size_total());
+	this->metrics.p_gauge_array[p_qc_gauge::query_cache_entries]->Set(Glo_num_entries);
 	p_update_counter(this->metrics.p_counter_array[p_qc_counter::query_cache_count_get], Glo_cntGet - Glo_cntGetOK);
 	p_update_counter(this->metrics.p_counter_array[p_qc_counter::query_cache_count_get_ok], Glo_cntGetOK);
 	p_update_counter(this->metrics.p_counter_array[p_qc_counter::query_cache_count_set], Glo_cntSet);
 	p_update_counter(this->metrics.p_counter_array[p_qc_counter::query_cache_bytes_in], Glo_dataIN);
 	p_update_counter(this->metrics.p_counter_array[p_qc_counter::query_cache_bytes_out], Glo_dataOUT);
 	p_update_counter(this->metrics.p_counter_array[p_qc_counter::query_cache_purged], Glo_cntPurge);
-	p_update_counter(this->metrics.p_counter_array[p_qc_counter::query_cache_entries], Glo_num_entries);
 }
 
 template <typename QC_DERIVED>
