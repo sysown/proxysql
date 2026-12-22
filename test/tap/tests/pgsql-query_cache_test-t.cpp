@@ -275,78 +275,90 @@ void execute_multi_threaded_purge_test(PGconn* admin_conn, PGconn* conn) {
     // clients miss the same query at the same time and each stores its result:
     // two of the three entries are replaced at once. The purge thread works on
     // a cache that is at least 3% full, hence the 1 MB cache and the 64 KB entry.
-    if (!pg_exec_all(admin_conn, {
-        "UPDATE pgsql_query_rules SET cache_ttl=60000 WHERE rule_id=2",
-        "LOAD PGSQL QUERY RULES TO RUNTIME",
-        "UPDATE global_variables SET variable_value=1 WHERE variable_name='pgsql-query_cache_size_MB'",
-        "LOAD PGSQL VARIABLES TO RUNTIME"
-        }))
-        return;
+    // A failed step ends the case; what follows it restores the configuration.
+    const auto replaced_key_case = [&]() -> bool {
+        if (!pg_exec_all(admin_conn, {
+            "UPDATE pgsql_query_rules SET cache_ttl=60000 WHERE rule_id=2",
+            "LOAD PGSQL QUERY RULES TO RUNTIME",
+            "UPDATE global_variables SET variable_value=1 WHERE variable_name='pgsql-query_cache_size_MB'",
+            "LOAD PGSQL VARIABLES TO RUNTIME"
+            }))
+            return false;
 
-    usleep(1000000);
-
-    const char* replaced_query = "SELECT PG_SLEEP(1), 'replaced'";
-    std::vector<PGConnPtr> clients;
-    for (unsigned int i = 0; i < NUM_THREADS; i++) {
-        clients.push_back(pg_create_connection(cl, ConnType::BACKEND, "", false));
-        if (!clients.back()) {
-            fprintf(stderr, "Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
-            return;
+        const char* replaced_query = "SELECT PG_SLEEP(1), 'replaced'";
+        std::vector<PGConnPtr> clients;
+        for (unsigned int i = 0; i < NUM_THREADS; i++) {
+            clients.push_back(pg_create_connection(cl, ConnType::BACKEND, "", false));
+            if (!clients.back()) {
+                fprintf(stderr, "Error: failed to connect to the database in file %s, line %d\n", __FILE__, __LINE__);
+                return false;
+            }
         }
-    }
 
-    if (!pg_exec_all(conn, { "SELECT REPEAT('x', 65536)" }))
-        return;
+        if (!pg_exec_all(conn, { "SELECT REPEAT('x', 65536)" }))
+            return false;
 
-    metrics.before = getQueryCacheMetrics(admin_conn);
+        metrics.before = getQueryCacheMetrics(admin_conn);
 
-    bool client_ok[NUM_THREADS];
-    for (unsigned int i = 0; i < NUM_THREADS; i++) {
-        mythreads[i] = std::thread([&clients, &client_ok, replaced_query, i]() {
-            client_ok[i] = pg_exec_all(clients[i].get(), { replaced_query });
-        });
-    }
-
-    for (auto& thread : mythreads) {
-        thread.join();
-    }
-
-    for (unsigned int i = 0; i < NUM_THREADS; i++) {
-        if (!client_ok[i]) {
-            fprintf(stderr, "Error: one or more threads finished with errors in file %s, line %d\n", __FILE__, __LINE__);
-            return;
+        bool client_ok[NUM_THREADS];
+        for (unsigned int i = 0; i < NUM_THREADS; i++) {
+            mythreads[i] = std::thread([&clients, &client_ok, replaced_query, i]() {
+                client_ok[i] = pg_exec_all(clients[i].get(), { replaced_query });
+            });
         }
+
+        for (auto& thread : mythreads) {
+            thread.join();
+        }
+
+        for (unsigned int i = 0; i < NUM_THREADS; i++) {
+            if (!client_ok[i]) {
+                fprintf(stderr, "Error: one or more threads finished with errors in file %s, line %d\n", __FILE__, __LINE__);
+                return false;
+            }
+        }
+
+        // The purge thread runs on its own schedule: wait for it to drop the two
+        // replaced entries. The checks below then show that it dropped no more.
+        const auto purged = wait_for_cond<int>([&]() -> rc_t<int> {
+            metrics.after = getQueryCacheMetrics(admin_conn);
+            if (metrics.after.find("Query_Cache_Purged") == metrics.after.end()) return { -1, 0 };
+            const int delta = metrics.after["Query_Cache_Purged"] - metrics.before["Query_Cache_Purged"];
+            return { delta >= 2 ? 1 : 0, delta };
+        }, 10 * 1000 * 1000, 100 * 1000);
+        if (purged.first != 0) {
+            diag("The purge dropped %d entries in 10s, 2 were expected", purged.second);
+        }
+
+        printQueryCacheMetrics();
+
+        checkMetricDelta<>("Query_Cache_count_GET", 3, std::equal_to<int>());
+        checkMetricDelta<>("Query_Cache_count_GET_OK", 0, std::equal_to<int>());
+        checkMetricDelta<>("Query_Cache_count_SET", 3, std::equal_to<int>());
+        checkMetricDelta<>("Query_Cache_Purged", 2, std::equal_to<int>());
+        checkMetricDelta<>("Query_Cache_Entries", 1, std::equal_to<int>());
+
+        metrics.swap();
+
+        // The entry that replaced the other two is still the one the key leads to.
+        Timer stopwatch;
+        if (!pg_exec_all(conn, { replaced_query }))
+            return false;
+        const double elapsed = stopwatch.elapsed();
+
+        metrics.after = getQueryCacheMetrics(admin_conn);
+
+        printQueryCacheMetrics();
+
+        checkMetricDelta<>("Query_Cache_count_GET", 1, std::equal_to<int>());
+        checkMetricDelta<>("Query_Cache_count_GET_OK", 1, std::equal_to<int>());
+        checkMetricDelta<>("Query_Cache_count_SET", 0, std::equal_to<int>());
+        ok(elapsed < 1.0, "The query is answered from the cache after the purge. Elapsed: %f", elapsed);
+        return true;
+    };
+    if (!replaced_key_case()) {
+        diag("The replaced key case did not run to its end");
     }
-
-    // several rounds of the purge thread
-    usleep(2000000);
-
-    metrics.after = getQueryCacheMetrics(admin_conn);
-
-    printQueryCacheMetrics();
-
-    checkMetricDelta<>("Query_Cache_count_GET", 3, std::equal_to<int>());
-    checkMetricDelta<>("Query_Cache_count_GET_OK", 0, std::equal_to<int>());
-    checkMetricDelta<>("Query_Cache_count_SET", 3, std::equal_to<int>());
-    checkMetricDelta<>("Query_Cache_Purged", 2, std::equal_to<int>());
-    checkMetricDelta<>("Query_Cache_Entries", 1, std::equal_to<int>());
-
-    metrics.swap();
-
-    // The entry that replaced the other two is still the one the key leads to.
-    Timer stopwatch;
-    if (!pg_exec_all(conn, { replaced_query }))
-        return;
-    const double elapsed = stopwatch.elapsed();
-
-    metrics.after = getQueryCacheMetrics(admin_conn);
-
-    printQueryCacheMetrics();
-
-    checkMetricDelta<>("Query_Cache_count_GET", 1, std::equal_to<int>());
-    checkMetricDelta<>("Query_Cache_count_GET_OK", 1, std::equal_to<int>());
-    checkMetricDelta<>("Query_Cache_count_SET", 0, std::equal_to<int>());
-    ok(elapsed < 1.0, "The query is answered from the cache after the purge. Elapsed: %f", elapsed);
 
     // Leave no 64 KB entry behind: the tests that follow count what is purged.
     pg_exec_all(admin_conn, {
