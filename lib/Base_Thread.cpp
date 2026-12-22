@@ -970,4 +970,7 @@ template unsigned int Base_Thread::epoll_client_count<MySQL_Thread>();
 template unsigned int Base_Thread::epoll_client_count<PgSQL_Thread>();
 template bool Base_Thread::epoll_mode_wanted<MySQL_Thread>();
 template bool Base_Thread::epoll_mode_wanted<PgSQL_Thread>();
+// Used by lib/Base_Thread_Epoll.cpp: at -O2 every use in this file is inlined and no copy is emitted.
+template void Base_Thread::configure_pollout<MySQL_Thread, MySQL_Data_Stream>(MySQL_Data_Stream*, unsigned int);
+template void Base_Thread::configure_pollout<PgSQL_Thread, PgSQL_Data_Stream>(PgSQL_Data_Stream*, unsigned int);
 #endif // PROXYSQL_EPOLL_ENGINE
