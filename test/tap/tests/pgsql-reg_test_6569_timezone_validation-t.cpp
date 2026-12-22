@@ -407,8 +407,10 @@ static std::string conn_used() {
 	return admin_value("SELECT IFNULL(SUM(ConnUsed),0) FROM stats_pgsql_connection_pool");
 }
 
-// How many backend connections a client's session holds: "1", "0", or "" when the session is not
-// listed. ProxySQL builds the processlist with each worker thread locked, so it shows a session as
+// How many backend connections a client's session holds: "1" or "0", and "" if the admin query
+// fails. A session that is not listed counts as "0": an idle session is on no thread's list while
+// it moves to the idle thread, and it holds no backend then.
+// ProxySQL builds the processlist with each worker thread locked, so it shows a session as
 // its worker left it after a pass: a connection released in the pass that answered a query is no
 // longer with the session. The pool's ConnUsed cannot tell this: a released connection stays
 // counted there until its worker ends that pass, which can be after the client has the answer.
@@ -417,7 +419,7 @@ static std::string session_backends(PGconn* conn) {
 	socklen_t len = sizeof(ss);
 	if (!conn || getsockname(PQsocket(conn), (sockaddr*)&ss, &len) != 0) return "";
 	const int port = ss.ss_family == AF_INET6 ? ntohs(((sockaddr_in6*)&ss)->sin6_port) : ntohs(((sockaddr_in*)&ss)->sin_port);
-	return admin_value("SELECT SUM(srv_host IS NOT NULL) FROM stats_pgsql_processlist WHERE cli_port=" + std::to_string(port));
+	return admin_value("SELECT COALESCE(SUM(srv_host IS NOT NULL),0) FROM stats_pgsql_processlist WHERE cli_port=" + std::to_string(port));
 }
 
 // INTERVAL time zones, as statements and as strings, on PostgreSQL and through ProxySQL. An
