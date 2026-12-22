@@ -592,6 +592,11 @@ Query_Cache<QC_DERIVED>::~Query_Cache() {
 	for (unsigned int i=0; i<SHARED_QUERY_CACHE_HASH_TABLES; i++) {
 		delete KVs[i];
 	}
+	// Only p_update_metrics() sets the gauges, and nothing calls it once the cache is
+	// gone (PROXYSQL STOP): without this they would keep their last value. Counters
+	// are reset at STOP by the registry; gauges are not.
+	this->metrics.p_gauge_array[p_qc_gauge::query_cache_memory_bytes]->Set(0);
+	this->metrics.p_gauge_array[p_qc_gauge::query_cache_entries]->Set(0);
 };
 
 template <typename QC_DERIVED>

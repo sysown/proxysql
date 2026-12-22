@@ -679,6 +679,24 @@ static void test_pgsql_entries_metric_follows_the_cache() {
 	value = -1;
 	pgsql_entries_metric(type, value);
 	ok(value == 0, "PgSQL QC: the metric goes back to 0 after flush(). Actual: %.0f", value);
+
+	// A cache that is destroyed (PROXYSQL STOP) stores nothing, and nothing updates its
+	// gauge afterwards: it must not keep the last value.
+	PgSQL_Query_Cache *stopped = new PgSQL_Query_Cache();
+	const uint64_t M = 3;
+	for (uint64_t i = 0; i < M; i++) {
+		char keybuf[32];
+		snprintf(keybuf, sizeof(keybuf), "SELECT stopped_%lu", (unsigned long)i);
+		stopped->set(93001, (const unsigned char *)keybuf, strlen(keybuf), dup_fill(16, 'S'), 16, t, t, t + 60000);
+	}
+	stopped->p_update_metrics();
+	value = -1;
+	pgsql_entries_metric(type, value);
+	ok(value == (double)M, "PgSQL QC: the metric reports the entries of a second cache. Expected: %lu, Actual: %.0f", (unsigned long)M, value);
+	delete stopped;
+	value = -1;
+	pgsql_entries_metric(type, value);
+	ok(value == 0, "PgSQL QC: the metric is 0 once the cache is destroyed. Actual: %.0f", value);
 }
 
 // ============================================================================
@@ -686,7 +704,7 @@ static void test_pgsql_entries_metric_follows_the_cache() {
 // ============================================================================
 
 int main() {
-	plan(49);
+	plan(51);
 
 	test_init_minimal();
 	test_init_query_cache();
@@ -709,8 +727,8 @@ int main() {
 	test_pgsql_purge_after_replace(10, "plain");      // 3 tests
 	test_size_zero_stores_nothing();    // 9 tests
 	test_pgsql_memory_accounting();     // 5 tests
-	test_pgsql_entries_metric_follows_the_cache(); // 3 tests
-	// 4+1+2+2+1+1+2+2+2+3+3+1+2 + 3+3+9+5 + 3 = 49
+	test_pgsql_entries_metric_follows_the_cache(); // 5 tests
+	// 4+1+2+2+1+1+2+2+2+3+3+1+2 + 3+3+9+5 + 5 = 51
 
 	test_cleanup_query_cache();
 	test_cleanup_minimal();
