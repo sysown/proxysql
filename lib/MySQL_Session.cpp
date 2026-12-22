@@ -8422,8 +8422,12 @@ bool MySQL_Session::handler_again___status_SHOW_WARNINGS(MySQL_Data_Stream* myds
 			// keeps the connection for a transaction, for state that disables multiplexing, when
 			// the connection is not reusable, and always when multiplexing is disabled globally:
 			// then the connection may carry state ProxySQL does not track.
+			// It also keeps it after a statement that generated an id, for LAST_INSERT_ID() in
+			// the statements that follow (mysql-auto_increment_delay_multiplex): finishQuery()
+			// takes one token and keeps the connection while any is left, so above 1 here.
 			const bool session_needs_conn = mysql_thread___multiplexing == false || myconn->reusable == false
-				|| myconn->IsActiveTransaction() || myconn->MultiplexDisabled(false);
+				|| myconn->IsActiveTransaction() || myconn->MultiplexDisabled(false)
+				|| myconn->auto_increment_delay_token > 1;
 			MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, myconn->parent->myhgc->hid,
 				myconn->parent->address, myconn->parent->port, myerr);
 			detected_broken_connection(__FILE__, __LINE__, __func__, "running SHOW WARNINGS", myconn, myerr, mysql_error(myconn->mysql), true);
