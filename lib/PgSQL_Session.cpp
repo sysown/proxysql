@@ -3639,6 +3639,8 @@ int PgSQL_Session::handler() try {
 	if (!healthy) return -1;
 	if (io_only) return 0;
 #endif
+	// Full passes only: an I/O-only pass must not drop the hold and re-arm POLLOUT.
+	client_output_held = false;
 	if (offline_fatal_pending) {
 		writeout();
 		// Include encrypted bytes retained after a short write. The normal poll
@@ -4654,6 +4656,7 @@ __exit_DSS__STATE_NOT_INITIALIZED:
 		}
 	}
 
+	client_output_held = in_pending_state;
 	if (!in_pending_state)
 		writeout();
 

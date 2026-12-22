@@ -864,6 +864,10 @@ public:
 	// The backend ended a COPY while client data it had started to receive was still being sent: its
 	// reply waits in the FAST_FORWARD case until that is out.
 	bool copy_end_pending = false;
+	// The last handler pass kept the client's replies back until the backend answers. Nothing is
+	// written to the client meanwhile, so polling it for POLLOUT would only wake the thread again
+	// and again until that answer comes.
+	bool client_output_held = false;
 #ifdef PROXYSQL31
 	PgSQL_Waiter_Node waiter_node;
 	PgSQL_Pool_Acquire_Mode pool_acquire_mode = PgSQL_Pool_Acquire_Mode::Normal;
