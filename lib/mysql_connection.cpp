@@ -1887,6 +1887,7 @@ handler_again:
 					buffered_data = myds->sess->client_myds->PSarrayOUT->len * RESULTSET_BUFLEN;
 					buffered_data += myds->sess->client_myds->resultset->len * RESULTSET_BUFLEN;
 					if (buffered_data > overflow_safe_multiply<8,unsigned int>(mysql_thread___threshold_resultset_size)) {
+						myds->sess->result_fetch_paused();
 						next_event(ASYNC_STMT_EXECUTE_STORE_RESULT_CONT); // we temporarily pause . See #1232
 						break;
 					}
@@ -1922,6 +1923,7 @@ handler_again:
 							||
 							( mysql_thread___throttle_ratio_server_to_client && mysql_thread___throttle_max_bytes_per_second_to_client && (processed_bytes > (unsigned long long)mysql_thread___throttle_max_bytes_per_second_to_client/10*(unsigned long long)mysql_thread___throttle_ratio_server_to_client) )
 						) {
+							if (myds && myds->sess) myds->sess->result_fetch_paused();
 							next_event(ASYNC_STMT_EXECUTE_STORE_RESULT_CONT); // we temporarily pause
 						} else {
 							NEXT_IMMEDIATE(ASYNC_STMT_EXECUTE_STORE_RESULT_CONT); // we continue looping
@@ -2101,6 +2103,7 @@ handler_again:
 					buffered_data = myds->sess->client_myds->PSarrayOUT->len * RESULTSET_BUFLEN;
 					buffered_data += myds->sess->client_myds->resultset->len * RESULTSET_BUFLEN;
 					if (buffered_data > overflow_safe_multiply<8,unsigned int>(mysql_thread___threshold_resultset_size)) {
+						myds->sess->result_fetch_paused();
 						next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause . See #1232
 						break;
 					}
@@ -2165,6 +2168,7 @@ handler_again:
 						||
 						( mysql_thread___throttle_ratio_server_to_client && mysql_thread___throttle_max_bytes_per_second_to_client && (processed_bytes > (unsigned long long)mysql_thread___throttle_max_bytes_per_second_to_client/10*(unsigned long long)mysql_thread___throttle_ratio_server_to_client) )
 					) {
+						if (myds && myds->sess) myds->sess->result_fetch_paused();
 						next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 					} else {
 						NEXT_IMMEDIATE(ASYNC_USE_RESULT_CONT); // we continue looping

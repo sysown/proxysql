@@ -267,6 +267,7 @@ The lock windows match `run()`:
    f. Classify the session as ACTIVE or PARKED.
    In b–d the pass queues the session for READY without touching it again (`enqueue_ready`): `mark_ready` would put the session being evaluated back on the TOUCHED list, and a session that stays in a b–d state until the READY pass runs (a finished mirror, `healthy==0`, `killed`) would keep this pass from ending.
    g. Set `to_process = 0` unless the session is in READY.
+   h. If a result fetch of the session paused in the run that touched it (`EPS_FETCH_PAUSED`, set by `Base_Session::result_fetch_paused()` at every "we temporarily pause" of the MySQL and PgSQL connection handlers), clear the flag and queue the session for the next READY pass with `to_process=1`, unless the client still has output to take or `pause_until` is in the future. What the connection read and did not process is in user space, where no event reports it. Pending client output brings the session back through `EPOLLOUT`, a throttle pause through its deadline; with neither, nothing would before the sweep.
 4. **Compute `ttw` while the mutex is still held**, so there is no data race with `kill_session` on READY.
    - `ttw = 0` if READY is non-empty, the previous epoll batch was full, or `tune_queued_work_poll_timeout` reports runnable work.
    - Otherwise it is the minimum of:
@@ -385,7 +386,7 @@ A session that was never linked anywhere is handled.
 | 15 | Direct `handler()` calls (ping, mirror, reset-connection) | Unchanged; `touch`. |
 | 16 | New client | `mypolls.add(POLLIN\|POLLOUT)` → `ADD` → the next `epoll_wait` reports `POLLOUT`, as `poll()` does today. |
 | 17 | Fast-forward grace close (events=0 during the window) | Heap deadline at the end of the grace period. |
-| 18 | MariaDB/libpq fetch paused with no wait events; TLS ciphertext left in the rbio while `queueIN` is full | The client's `POLLOUT` or the ACTIVE sweep, as today. The sweep-rescue counter shows whether these states need a deadline. |
+| 18 | MariaDB/libpq fetch paused with no wait events; TLS ciphertext left in the rbio while `queueIN` is full | Paused fetch: the client's `POLLOUT`, the `pause_until` deadline, or TOUCHED step 3h when neither applies. The poll engine resumes it when its wait times out (`poll_timeout`); here it is the next iteration. TLS ciphertext: the client's `POLLOUT` or the ACTIVE sweep, as today. |
 | 19 | Pipelined packets in `PSarrayIN` | Inside `handler()`, as today. |
 | 20 | `poll_timeout_on_failure` | In `ttw`. |
 | 21 | A relevant variable changes | `touch()` all (step 5). |
@@ -670,6 +671,7 @@ Where the implementation differs from the text above, and why.
 | Client count for the mode decision | An O(fds) count of frontend entries, once per maintenance tick. |
 | Status | Per protocol, summed over its workers: `Worker_event_engine`, `Worker_threads_epoll_mode`, `Worker_mode_switches_to_epoll`, `Worker_mode_switches_to_poll`, `Worker_epoll_registered_fds`, `Worker_epoll_active_sessions`, `Worker_epoll_ctl_calls`, `Worker_epoll_stale_events`, `Worker_epoll_add_failures`, `Worker_epoll_sweep_rescues`. |
 | Sweep rescues | Counted when a session woken only by the ACTIVE sweep changes a state signature (status, health, queue lengths, backend connection) while it runs. |
+| Paused result fetch | First left to the sweep (row 18 of §6.1). The first complete `ci:epoll` run of `legacy-g1` showed one sweep rescue for every fetch that paused with the rest of its result already read (`pgsql-copy_to_test-t`), up to a second late. TOUCHED step 3h resumes it in the next iteration; `EpollNet.tla` has the state and the invariant `FetchResumes`. |
 | Verifiers | V1 also checks V3 (slot fd equals entry fd). V2 checks killed, unhealthy and finished-mirror sessions, and deadlines without a heap entry; it does not check continuation-queue membership. V6 asserts that a deadline value never fires twice for a session. They run before the wait at every maintenance tick and every 1024 iterations. |
 | Sessions after unregister | Only registered sessions can be linked: touches of a session being destroyed are ignored, and `~Base_Session` unlinks and asserts if one is still linked. |
 | `pgsql-session_idle_show_processlist` | The admin copy was parsed with `atoi()`, so it was always false; with the epoll filter that hid every PARKED PostgreSQL session. Fixed upstream in every tier (#6932), together with the `Base_Session::thread = nullptr` initialization. |

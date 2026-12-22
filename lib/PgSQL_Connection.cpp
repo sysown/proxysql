@@ -581,6 +581,7 @@ handler_again:
 		if (myds->sess && myds->sess->client_myds && myds->sess->mirror == false) { // see issue#4072
 			const unsigned int buffered_data = myds->sess->client_myds->PSarrayOUT->len * PGSQL_RESULTSET_BUFLEN;
 			if (buffered_data > overflow_safe_multiply<8,unsigned int>(pgsql_thread___threshold_resultset_size)) {
+				myds->sess->result_fetch_paused();
 				next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause . See #1232
 				break;
 			}
@@ -613,6 +614,7 @@ handler_again:
 			// framed rest for the next entry; pausing on anything else would make that
 			// entry recv() first, and wait on a socket that has nothing left to send.
 			if (native_fetch_paused) {
+				if (myds && myds->sess) myds->sess->result_fetch_paused();
 				next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 				break;
 			}
@@ -713,6 +715,7 @@ handler_again:
 					break;
 				case PGRES_COPY_OUT:
 					if (handle_copy_out(result.get(), &processed_bytes) == false) {
+						if (myds && myds->sess) myds->sess->result_fetch_paused();
 						next_event(ASYNC_USE_RESULT_CONT);
 						return async_state_machine; // Threashold for result size reached. Pause temporarily
 					}
@@ -806,6 +809,7 @@ handler_again:
 					processed_bytes += bytes_recv;	// issue #527 : this variable will store the amount of bytes processed during this event
 					
 					if (suspend_resultset_fetch(processed_bytes)) {
+						if (myds && myds->sess) myds->sess->result_fetch_paused();
 						next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 						break;
 					} else {
@@ -824,6 +828,7 @@ handler_again:
 				processed_bytes += bytes_recv;	// issue #527 : this variable will store the amount of bytes processed during this event
 
 				if (suspend_resultset_fetch(processed_bytes)) {
+					if (myds && myds->sess) myds->sess->result_fetch_paused();
 					next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 					break;
 				} else {

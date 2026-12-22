@@ -18,6 +18,11 @@
 (* epoll mode recomputes the masks of a session only when it was touched,  *)
 (* and the kernel is level triggered.  The model has no maintenance sweep  *)
 (* on purpose: a wake-up that only the sweep would deliver is a violation. *)
+(*                                                                         *)
+(* A handler processes a bounded amount of result data per run (the limit  *)
+(* derived from threshold_resultset_size).  What it read from the backend  *)
+(* and did not process stays in user space, where no event reports it:     *)
+(* the TOUCHED pass runs such a session again (EPS_FETCH_PAUSED).          *)
 (***************************************************************************)
 EXTENDS Naturals, TLC
 
@@ -26,18 +31,21 @@ CONSTANTS
   MaxReq,      \* requests the client sends in a run
   QMax,        \* capacity of each queue in the model
   Thresh,      \* client output at which the backend is not read (frontend slow)
+  Limit,       \* result data a handler processes in one run
   PT,          \* length of a throttle pause
   Throttle,    \* TRUE: writing to the client can pause the session
-  Variant      \* "pr" | "event_stream_only" | "no_pause_timer"
+  Variant      \* "pr" | "event_stream_only" | "no_pause_timer" | "no_fetch_resume"
 
 VARIABLES
   now, pc, tWait,
   status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil,
+  bBuf,                               \* result data read from the backend, not processed yet
+  fp,                                 \* EPS_FETCH_PAUSED: the last run left data in bBuf
   cWant, bWant, cKern, bKern,         \* published masks, kernel masks
   cRev, bRev,                         \* revents of this iteration
   rdy, touched, toProc, heapKey, wm
 
-vars == <<now, pc, tWait, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil,
+vars == <<now, pc, tWait, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil, bBuf, fp,
           cWant, bWant, cKern, bKern, cRev, bRev, rdy, touched, toProc, heapKey, wm>>
 
 Min(a, b) == IF a < b THEN a ELSE b
@@ -65,7 +73,7 @@ KevB == (IF bIn > 0 THEN {"IN"} ELSE {}) \cap bKern
 Init ==
   /\ now = 0 /\ pc = "touched" /\ tWait = 0
   /\ status = "WCD" /\ sent = 0 /\ cIn = 0 /\ psIn = 0 /\ cOut = 0 /\ cW = TRUE
-  /\ bIn = 0 /\ bLeft = 0 /\ pauseUntil = 0
+  /\ bIn = 0 /\ bLeft = 0 /\ pauseUntil = 0 /\ bBuf = 0 /\ fp = FALSE
   /\ cWant = {} /\ bWant = {} /\ cKern = {} /\ bKern = {}
   /\ cRev = {} /\ bRev = {}
   /\ rdy = FALSE /\ touched = TRUE /\ toProc = 0 /\ heapKey = 0 /\ wm = 0
@@ -78,41 +86,45 @@ TouchedPass ==
               fb == IF Variant = "event_stream_only" /\ bRev = {} /\ cRev # {} THEN bWant ELSE FreshB
               k  == IF Variant = "no_pause_timer" THEN 0
                     ELSE IF pauseUntil # 0 /\ pauseUntil > wm THEN pauseUntil ELSE 0
-          IN /\ toProc' = IF rdy THEN toProc ELSE 0
+              \* (h) the fetch stopped with data already read, and neither client output
+              \* nor a pause will bring the session back: run it in the next iteration.
+              resume == fp /\ cOut = 0 /\ ~paused /\ Variant # "no_fetch_resume"
+          IN /\ toProc' = IF resume THEN 1 ELSE IF rdy THEN toProc ELSE 0
+             /\ rdy' = (rdy \/ resume) /\ fp' = FALSE
              /\ cWant' = fc /\ bWant' = fb
              /\ cKern' = IF fc \subseteq cKern THEN cKern ELSE fc       \* set_want(): MOD only to widen
              /\ bKern' = IF fb \subseteq bKern THEN bKern ELSE fb
              /\ heapKey' = IF k = 0 THEN heapKey
                            ELSE IF heapKey = 0 \/ k < heapKey THEN k ELSE heapKey
              /\ touched' = FALSE
-     ELSE UNCHANGED <<toProc, cWant, bWant, cKern, bKern, heapKey, touched>>
+     ELSE UNCHANGED <<toProc, cWant, bWant, cKern, bKern, heapKey, touched, rdy, fp>>
   /\ cRev' = {} /\ bRev' = {}
-  /\ UNCHANGED <<now, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil, rdy, wm>>
+  /\ UNCHANGED <<now, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, bBuf, pauseUntil, wm>>
 
 Quiet == KevC = {} /\ KevB = {} /\ ~rdy /\ ~(heapKey # 0 /\ heapKey <= now)
 
 Tick ==
   /\ pc = "wait" /\ Quiet /\ now < MaxTime
   /\ now' = now + 1
-  /\ UNCHANGED <<pc, tWait, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil,
+  /\ UNCHANGED <<pc, tWait, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil, bBuf, fp,
                  cWant, bWant, cKern, bKern, cRev, bRev, rdy, touched, toProc, heapKey, wm>>
 
 ClientSend ==
   /\ pc = "wait" /\ sent < MaxReq /\ cIn < QMax
   /\ cIn' = cIn + 1 /\ sent' = sent + 1
-  /\ UNCHANGED <<now, pc, tWait, status, psIn, cOut, cW, bIn, bLeft, pauseUntil,
+  /\ UNCHANGED <<now, pc, tWait, status, psIn, cOut, cW, bIn, bLeft, pauseUntil, bBuf, fp,
                  cWant, bWant, cKern, bKern, cRev, bRev, rdy, touched, toProc, heapKey, wm>>
 
 ClientReads ==            \* the client drains its socket: ours becomes writable again
   /\ pc = "wait" /\ ~cW
   /\ cW' = TRUE
-  /\ UNCHANGED <<now, pc, tWait, status, sent, cIn, psIn, cOut, bIn, bLeft, pauseUntil,
+  /\ UNCHANGED <<now, pc, tWait, status, sent, cIn, psIn, cOut, bIn, bLeft, pauseUntil, bBuf, fp,
                  cWant, bWant, cKern, bKern, cRev, bRev, rdy, touched, toProc, heapKey, wm>>
 
 BackendChunk ==
   /\ pc = "wait" /\ status = "PROC" /\ bLeft > 0 /\ bIn < QMax
   /\ bIn' = bIn + 1 /\ bLeft' = bLeft - 1
-  /\ UNCHANGED <<now, pc, tWait, status, sent, cIn, psIn, cOut, cW, pauseUntil,
+  /\ UNCHANGED <<now, pc, tWait, status, sent, cIn, psIn, cOut, cW, pauseUntil, bBuf, fp,
                  cWant, bWant, cKern, bKern, cRev, bRev, rdy, touched, toProc, heapKey, wm>>
 
 (* epoll_wait() returns; resolve + filter_event() for both streams.          *)
@@ -122,7 +134,7 @@ WaitReturn ==
   /\ cKern' = IF ~(KevC \subseteq cWant) THEN cWant ELSE cKern       \* lazy narrowing
   /\ bKern' = IF ~(KevB \subseteq bWant) THEN bWant ELSE bKern
   /\ pc' = "dispatch"
-  /\ UNCHANGED <<now, tWait, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil,
+  /\ UNCHANGED <<now, tWait, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil, bBuf, fp,
                  cWant, bWant, rdy, touched, toProc, heapKey, wm>>
 
 (* (3) dispatch: process_data_on_data_stream() then mark_ready().            *)
@@ -139,7 +151,7 @@ Dispatch ==
      THEN /\ toProc' = 1 /\ rdy' = TRUE
           /\ touched' = TRUE
      ELSE UNCHANGED <<toProc, rdy, touched>>
-  /\ UNCHANGED <<now, tWait, status, sent, bIn, bLeft, pauseUntil,
+  /\ UNCHANGED <<now, tWait, status, sent, bIn, bLeft, pauseUntil, bBuf, fp,
                  cWant, bWant, cKern, bKern, cRev, bRev, heapKey, wm>>
 
 (* (4) epoll_timers()                                                        *)
@@ -151,23 +163,28 @@ Timers ==
              THEN toProc' = 1 /\ rdy' = TRUE
              ELSE UNCHANGED <<toProc, rdy>>
      ELSE UNCHANGED <<heapKey, wm, touched, toProc, rdy>>
-  /\ UNCHANGED <<now, tWait, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil,
+  /\ UNCHANGED <<now, tWait, status, sent, cIn, psIn, cOut, cW, bIn, bLeft, pauseUntil, bBuf, fp,
                  cWant, bWant, cKern, bKern, cRev, bRev>>
 
 (* (6) READY pass: the session handler.                                      *)
-\* Result data read from the backend goes to the client queue.
-AfterBackend(st, bi, co) ==
-  IF st = "PROC" /\ "IN" \in bRev
-  THEN LET m == Min(bi, QMax - co) IN
-       [st |-> IF bi - m = 0 /\ bLeft = 0 THEN "WCD" ELSE "PROC", bi |-> bi - m, co |-> co + m]
-  ELSE [st |-> st, bi |-> bi, co |-> co]
+\* The client library reads what the backend socket holds when the socket was reported.
+\* The handler moves at most Limit of what is read to the client queue, whether or not an
+\* event came with this run; the rest stays in the library's buffer.
+AfterBackend(st, bi, bb, co) ==
+  IF st = "PROC" /\ ("IN" \in bRev \/ bb > 0)
+  THEN LET rd    == IF "IN" \in bRev THEN Min(bi, QMax - bb) ELSE 0
+           avail == bb + rd
+           m     == Min(Min(avail, Limit), QMax - co)
+       IN [st |-> IF avail - m = 0 /\ bi - rd = 0 /\ bLeft = 0 THEN "WCD" ELSE "PROC",
+           bi |-> bi - rd, bb |-> avail - m, co |-> co + m]
+  ELSE [st |-> st, bi |-> bi, bb |-> bb, co |-> co]
 
 Ready ==
   /\ pc = "ready" /\ pc' = "touched"
   /\ IF rdy
      THEN /\ rdy' = FALSE /\ wm' = now /\ touched' = TRUE
           /\ IF toProc = 1 /\ pauseUntil <= now
-             THEN LET a == AfterBackend(status, bIn, cOut) IN
+             THEN LET a == AfterBackend(status, bIn, bBuf, cOut) IN
                   \E nb \in 1..2, k \in 0..QMax, full \in BOOLEAN, pause \in BOOLEAN :
                     \* handler(): a deferred or new client packet starts the next command
                     LET start == a.st = "WCD" /\ psIn > 0
@@ -183,10 +200,11 @@ Ready ==
                        /\ psIn' = IF start THEN psIn - 1 ELSE psIn
                        /\ bLeft' = IF start THEN nb ELSE bLeft
                        /\ bIn' = a.bi /\ cOut' = co2
+                       /\ bBuf' = a.bb /\ fp' = (a.bb > 0)
                        /\ cW' = IF w = 0 THEN cW ELSE IF w < a.co THEN FALSE ELSE ~full
                        /\ pauseUntil' = IF pause THEN now + PT ELSE 0
-             ELSE UNCHANGED <<status, psIn, bLeft, bIn, cOut, cW, pauseUntil>>
-     ELSE UNCHANGED <<rdy, wm, touched, status, psIn, bLeft, bIn, cOut, cW, pauseUntil>>
+             ELSE UNCHANGED <<status, psIn, bLeft, bIn, cOut, cW, pauseUntil, bBuf, fp>>
+     ELSE UNCHANGED <<rdy, wm, touched, status, psIn, bLeft, bIn, cOut, cW, pauseUntil, bBuf, fp>>
   /\ UNCHANGED <<now, tWait, sent, cIn, cWant, bWant, cKern, bKern, cRev, bRev, toProc, heapKey>>
 
 Next == TouchedPass \/ Tick \/ ClientSend \/ ClientReads \/ BackendChunk \/ WaitReturn
@@ -219,6 +237,15 @@ NoStall == AtWait /\ Work => Wakes
 
 \* A client packet that can be executed is not left waiting for an event.
 NoStrandedPacket == AtWait /\ status = "WCD" /\ psIn > 0 /\ ~paused => rdy
+
+\* Result data that was read and not processed is not left waiting for an event that
+\* cannot come: the session is ready, or it waits for the client to take its output, or
+\* for the end of a pause that has a timer.
+FetchResumes ==
+  AtWait /\ bBuf > 0 =>
+    \/ rdy
+    \/ cOut > 0 /\ "OUT" \in cWant
+    \/ pauseUntil # 0 /\ heapKey # 0 /\ heapKey <= pauseUntil
 
 \* A pause in the future has a timer.
 PauseHasTimer == AtWait /\ paused => (heapKey # 0 /\ heapKey <= pauseUntil)

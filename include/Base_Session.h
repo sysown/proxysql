@@ -160,6 +160,19 @@ class Base_Session {
 	 * @returns The hostgroup in which the connection was found, -1 in case no connection is found.
 	 */
 	int FindOneActiveTransaction(bool check_savepoint=false);
+	/**
+	 * @brief A backend connection of this session stopped fetching a result before its end,
+	 *        to bound the work of one run or to let the client take what is queued.
+	 * @details What it has not processed may already be read from the socket, and then no
+	 *          event resumes the fetch. A worker in epoll mode runs the session again once
+	 *          nothing else will (DESIGN.md §7.1). A worker in poll mode comes back when its
+	 *          wait times out, as it always did: nothing to do here.
+	 */
+	inline void result_fetch_paused() {
+#ifdef PROXYSQL_EPOLL_ENGINE
+		epoll.flags |= EPS_FETCH_PAUSED;
+#endif // PROXYSQL_EPOLL_ENGINE
+	}
 #ifdef PROXYSQL_EPOLL_ENGINE
 	/**
 	 * @brief Bookkeeping of the event-driven worker loop (DESIGN.md §5). Kept as the last

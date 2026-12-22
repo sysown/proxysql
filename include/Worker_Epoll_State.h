@@ -31,6 +31,7 @@ enum Epoll_Session_Flags : uint8_t {
 	EPS_SWEEP_ONLY  = 0x01, ///< in READY only because of the ACTIVE maintenance sweep
 	EPS_SHUT_SEEN   = 0x02, ///< the client stream was seen shut (active==0) and woken once
 	EPS_CANCEL_SEEN = 0x04, ///< a PgSQL cancel_query was seen and woken once
+	EPS_FETCH_PAUSED = 0x08, ///< a result fetch stopped before the end of what it had read (Base_Session::result_fetch_paused())
 };
 
 /**

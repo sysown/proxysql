@@ -28,13 +28,18 @@
  *
  * Also in epoll mode:
  *   - a `*-wait_timeout` lowered at runtime closes a client that is already idle for longer;
- *   - several PostgreSQL cancel requests for one query, sent at once, cancel it.
+ *   - several PostgreSQL cancel requests for one query, sent at once, cancel it;
+ *   - a result fetch that pauses on its per-run limit (`*-threshold_resultset_size`) with the
+ *     rest of the result already read goes on in the next iteration. No event reports data
+ *     that is already in user space, so without a rule for it only the maintenance sweep
+ *     would resume the fetch, up to a second later.
  *
  * Requires the v4.0 epoll engine (`*-worker_event_engine=epoll`, the default on Linux).
  */
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -70,7 +75,7 @@ constexpr uint32_t WAIT_US = 20 * 1000 * 1000;
 // A thread must NOT switch: watch it for this long, i.e. several maintenance ticks.
 constexpr uint32_t HOLD_US = 4 * 1000 * 1000;
 constexpr uint32_t STEP_US = 200 * 1000;
-constexpr int CHECKS_PER_PROTOCOL = 16;
+constexpr int CHECKS_PER_PROTOCOL = 17;
 constexpr int CHECKS_CONNECT_FAULTS = 6;
 constexpr int CHECKS_CANCELS = 1;
 
@@ -78,6 +83,7 @@ constexpr int CHECKS_CANCELS = 1;
 struct client_t {
 	uint32_t session_id;
 	std::function<bool(int)> query; // runs SELECT <n> and checks that it returns n
+	std::function<long(const string&)> rows; // runs a query, returns its number of rows, or -1
 	std::function<void()> close;
 };
 
@@ -307,6 +313,44 @@ void check_lowered_wait_timeout(const protocol_t& p) {
 	set_vars(p, { { "wait_timeout", wait_timeout } });
 }
 
+/**
+ * A result fetch that stops on its per-run limit with the rest already read is not left to the sweep.
+ * With threshold_resultset_size at 1024 a handler stops after 8192 bytes. The 12 rows of
+ * 1000 bytes arrive together, so the connection has read all of them by then, and nothing
+ * more will come from the backend socket.
+ */
+void check_paused_fetch(const protocol_t& p) {
+	const string var = "runtime_global_variables WHERE variable_name='" + p.name;
+	const string threshold = admin_value("SELECT variable_value FROM " + var + "-threshold_resultset_size'");
+	const int threads = atoi(admin_value("SELECT variable_value FROM " + var + "-threads'").c_str());
+	worker_mode_t m {};
+	bool ready = !threshold.empty() && set_vars(p, { { "worker_epoll_client_threshold", "0" } }) && wait_in_epoll(p, threads, m)
+		&& set_vars(p, { { "threshold_resultset_size", "1024" } });
+	auto c = p.connect();
+	ready = ready && c && c->query(1);
+	const string q = p.name == "mysql"
+		? "SELECT REPEAT('x',1000) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6"
+			" UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9 UNION ALL SELECT 10 UNION ALL SELECT 11 UNION ALL SELECT 12) t"
+		: "SELECT REPEAT('x',1000) FROM generate_series(1,12)";
+	constexpr int ROUNDS = 6;
+	constexpr long LIMIT_MS = 100; // the sweep would resume it after anything up to 1000 ms
+	long worst = 0;
+	int complete = 0;
+	for (int i = 0; ready && i < ROUNDS; i++) {
+		const auto start = std::chrono::steady_clock::now();
+		const long rows = c->rows(q);
+		const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+		if (rows == 12) complete++;
+		if (ms > worst) worst = ms;
+		diag("%s: round %d: %ld rows in %ld ms", p.name.c_str(), i, rows, ms);
+	}
+	ok(ready && complete == ROUNDS && worst < LIMIT_MS,
+		"%s: in epoll mode, a fetch that pauses with the rest of its result already read goes on at once"
+		" (%d of %d results complete, slowest %ld ms, limit %ld ms)", p.name.c_str(), complete, ROUNDS, worst, LIMIT_MS);
+	if (c) c->close();
+	if (!threshold.empty()) set_vars(p, { { "threshold_resultset_size", threshold } });
+}
+
 void run_protocol(const protocol_t& p) {
 	const string engine = worker_engine(p);
 	if (engine != "epoll") {
@@ -389,6 +433,7 @@ void run_protocol(const protocol_t& p) {
 
 	clients.close_all();
 	check_lowered_wait_timeout(p);
+	check_paused_fetch(p);
 }
 
 /** Cancel requests for one query that reach its worker together: one is enough, the others are dropped. */
@@ -555,6 +600,16 @@ int main(int argc, char** argv) {
 			}
 			return true;
 		};
+		res->rows = [c](const string& q) -> long {
+			if (mysql_query(c, q.c_str())) {
+				diag("MySQL client %lu: '%s' failed: %s", mysql_thread_id(c), q.c_str(), mysql_error(c));
+				return -1;
+			}
+			MYSQL_RES* r = mysql_store_result(c);
+			const long n = r ? (long)mysql_num_rows(r) : -1;
+			mysql_free_result(r);
+			return n;
+		};
 		res->close = [c]() { mysql_close(c); };
 		return res;
 	} };
@@ -573,6 +628,14 @@ int main(int argc, char** argv) {
 				return false;
 			}
 			return true;
+		};
+		res->rows = [c](const string& q) -> long {
+			PGresult* r = PQexec(c, q.c_str());
+			long n = -1;
+			if (PQresultStatus(r) == PGRES_TUPLES_OK) n = PQntuples(r);
+			else diag("PgSQL client %d: '%s' failed: %s", PQbackendPID(c), q.c_str(), PQerrorMessage(c));
+			PQclear(r);
+			return n;
 		};
 		res->close = [c]() { PQfinish(c); };
 		return res;

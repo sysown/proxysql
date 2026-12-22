@@ -229,6 +229,19 @@ void Base_Thread::epoll_touched_pass() {
 		if ((sess->mirror && sess->status == WAITING_CLIENT_DATA) || sess->healthy == 0 || sess->killed) {
 			st.enqueue_ready(*e);
 		}
+		// (h) a result fetch stopped before the end of what its connection had read. No
+		// event reports data that is already in user space, so run the session again in
+		// the next iteration, unless something else brings it back: output the client has
+		// not taken yet (EPOLLOUT), or a throttle pause (its deadline). Evaluated here,
+		// after the handler wrote what the client socket would take.
+		if (e->flags & EPS_FETCH_PAUSED) {
+			e->flags &= ~EPS_FETCH_PAUSED;
+			auto *c = sess->client_myds;
+			if ((c == nullptr || !proxysql_stream_output_pending(*c)) && sess->pause_until <= curtime) {
+				sess->to_process = 1;
+				st.enqueue_ready(*e);
+			}
+		}
 		// kill hash: ids are assigned inside handlers, which touch their session.
 		if (e->hashed_id != sess->thread_session_id) {
 			st.hash_set(*e, sess->thread_session_id);

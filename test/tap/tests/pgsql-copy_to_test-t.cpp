@@ -337,11 +337,12 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
     {
         // A fetch paused by the threshold has already read the rest of the result, so no socket
         // event ends the pause. What does depends on how the worker waits:
-        //  - poll():  the session runs again when poll() times out, pgsql-poll_timeout later;
-        //  - epoll (v4.0): the maintenance sweep runs it, at most a second later, and counts it
-        //    in Worker_epoll_sweep_rescues. The duration is then anything below a second.
+        //  - poll():  the session runs again when poll() times out, pgsql-poll_timeout later.
+        //    That delay is how this check sees that the threshold was applied;
+        //  - epoll (v4.0): the worker runs the session again in its next iteration, so the
+        //    pause is not visible from here. What is checked is that it does not stall:
+        //    the maintenance sweep would resume the fetch after anything up to a second.
         const long long epollThreads = pgsqlStatusValue(admin_conn, "Worker_threads_epoll_mode");
-        const long long rescuesBefore = pgsqlStatusValue(admin_conn, "Worker_epoll_sweep_rescues");
         auto startTime = std::chrono::high_resolution_clock::now();
         if (!executeQueries(conn, { "COPY (SELECT REPEAT('X', 9999)) TO STDOUT" }))
             return;
@@ -349,18 +350,12 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
         size_t bytesRecv = recvCopyData(conn, NULL);
         auto endTime = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
-        long long rescued = 0;
-        if (duration < 2000 && rescuesBefore >= 0) {
-            // The worker publishes its counters once per loop: read until the rescue shows.
-            const auto counted = wait_for_cond<long long>([&]() -> rc_t<long long> {
-                const long long now = pgsqlStatusValue(admin_conn, "Worker_epoll_sweep_rescues");
-                return { now > rescuesBefore ? 1 : 0, now - rescuesBefore };
-            }, 5 * 1000 * 1000, 50 * 1000);
-            rescued = counted.second;
+        if (epollThreads > 0) {
+            ok(duration < 100, "Threshold pause should not stall a worker in epoll mode. Duration:%ld, Total Bytes Received:%ld, workers in epoll mode:%lld",
+                duration, bytesRecv, epollThreads);
+        } else {
+            ok(duration >= 2000, "Threshold check should be triggered. Duration:%ld, Total Bytes Received:%ld", duration, bytesRecv);
         }
-        ok(duration >= 2000 || rescued >= 1,
-            "Threshold check should be triggered. Duration:%ld, Total Bytes Received:%ld, workers in epoll mode:%lld, sweep rescues:%lld",
-            duration, bytesRecv, epollThreads, rescued);
     }
 }
 

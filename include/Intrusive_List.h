@@ -27,6 +27,12 @@
  */
 template <typename T>
 struct Intrusive_Link {
+	Intrusive_Link() = default;
+	/// Not copyable: a copy would claim the neighbours and the list of an element it is not.
+	/// An element that embeds a link is therefore not copyable either.
+	Intrusive_Link(const Intrusive_Link&) = delete;
+	Intrusive_Link& operator=(const Intrusive_Link&) = delete;
+
 	T* prev = nullptr;          ///< Previous element, nullptr at the head.
 	T* next = nullptr;          ///< Next element, nullptr at the tail.
 	const void* owner = nullptr; ///< List the element is in, nullptr when unlinked.
