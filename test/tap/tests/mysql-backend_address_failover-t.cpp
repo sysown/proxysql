@@ -17,6 +17,7 @@
 #include <atomic>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "mysql.h"
@@ -48,13 +49,23 @@ int main() {
 	if (!admin) BAIL_OUT("no admin connection");
 
 	// An own hostgroup, so no other server, monitor role or pooled connection is involved:
-	// one that neither the configuration nor the runtime uses.
-	auto max_hg = mysql_query_ext_val(admin,
-		"SELECT COALESCE(MAX(hostgroup_id),0) FROM (SELECT hostgroup_id FROM mysql_servers"
-		" UNION ALL SELECT hostgroup_id FROM runtime_mysql_servers)", int64_t(-1));
-	auto retries = mysql_query_ext_val(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-connect_retries_on_failure'", string(""));
-	if (max_hg.err || max_hg.val < 0 || retries.err || retries.val.empty()) BAIL_OUT("cannot read the configuration to build on");
+	// one above every hostgroup that holds a server or that a monitor table names.
+	const std::vector<std::pair<string, string>> hostgroup_columns {
+		{ "mysql_servers", "hostgroup_id" }, { "runtime_mysql_servers", "hostgroup_id" },
+		{ "runtime_mysql_hostgroup_attributes", "hostgroup_id" },
+		{ "runtime_mysql_replication_hostgroups", "writer_hostgroup" }, { "runtime_mysql_replication_hostgroups", "reader_hostgroup" },
+		{ "runtime_mysql_aws_aurora_hostgroups", "writer_hostgroup" }, { "runtime_mysql_aws_aurora_hostgroups", "reader_hostgroup" },
+		{ "runtime_mysql_group_replication_hostgroups", "writer_hostgroup" }, { "runtime_mysql_group_replication_hostgroups", "backup_writer_hostgroup" },
+		{ "runtime_mysql_group_replication_hostgroups", "reader_hostgroup" }, { "runtime_mysql_group_replication_hostgroups", "offline_hostgroup" },
+		{ "runtime_mysql_galera_hostgroups", "writer_hostgroup" }, { "runtime_mysql_galera_hostgroups", "backup_writer_hostgroup" },
+		{ "runtime_mysql_galera_hostgroups", "reader_hostgroup" }, { "runtime_mysql_galera_hostgroups", "offline_hostgroup" },
+	};
+	string used;
+	for (const auto& tc : hostgroup_columns) {
+		used += (used.empty() ? "" : " UNION ALL ") + string("SELECT ") + tc.second + " AS hg FROM " + tc.first;
+	}
+	auto max_hg = mysql_query_ext_val(admin, "SELECT COALESCE(MAX(hg),0) FROM (" + used + ")", int64_t(-1));
+	if (max_hg.err || max_hg.val < 0) BAIL_OUT("cannot read the hostgroups in use: %s", mysql_error(admin));
 	const string HG = std::to_string(max_hg.val + 100);
 	const string host = cl.mysql_host;
 	const string port = std::to_string(cl.mysql_port);
@@ -102,17 +113,7 @@ int main() {
 		"SELECT variable_value FROM stats_mysql_global WHERE variable_name='ProxySQL_Uptime'", int64_t(-1));
 	ok(uptime.err == 0 && uptime.val >= 0, "ProxySQL is still the same process: the admin session is alive");
 
-	// Leave the configuration as it was found.
-	const std::vector<string> cleanup {
-		"DELETE FROM mysql_servers WHERE hostgroup_id=" + HG,
-		"LOAD MYSQL SERVERS TO RUNTIME",
-		"SET mysql-connect_retries_on_failure=" + retries.val,
-		"LOAD MYSQL VARIABLES TO RUNTIME",
-	};
-	for (const string& q : cleanup) {
-		if (mysql_query(admin, q.c_str())) diag("cleanup failed: '%s': %s", q.c_str(), mysql_error(admin));
-	}
-
+	// No restore: the harness reloads servers and variables from disk before every test file.
 	mysql_close(admin);
 	return exit_status();
 }
