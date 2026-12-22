@@ -7179,6 +7179,7 @@ void PgSQL_Session::handle_transaction_state() {
 			if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.extended_query_info.stmt_info) {
 				digest_text = CurrentQuery.extended_query_info.stmt_info->digest_text;
 				if (!digest_text && CurrentQuery.extended_query_info.stmt_info->query) {
+					if (PgSQL_TxnCmdParser::may_be_txn_command(current_statement_text()) == false) return;
 					query_holder.assign(CurrentQuery.extended_query_info.stmt_info->query,
 						CurrentQuery.extended_query_info.stmt_info->query_length);
 					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str()));
@@ -7187,6 +7188,7 @@ void PgSQL_Session::handle_transaction_state() {
 			} else {
 				digest_text = CurrentQuery.get_digest_text();
 				if (!digest_text && CurrentQuery.QueryPointer && CurrentQuery.QueryLength > 0) {
+					if (PgSQL_TxnCmdParser::may_be_txn_command(current_statement_text()) == false) return;
 					query_holder.assign((const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
 					aux_digest.reset(pgsql_query_full_digest(query_holder.c_str()));
 					digest_text = aux_digest.get();
