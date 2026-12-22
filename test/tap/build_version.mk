@@ -18,8 +18,10 @@ ifeq ($(origin GIT_VERSION),undefined)
 # MAKELEVEL is reset: the top-level Makefile selects the series only at level 0.
 TAP_TOP_LEVEL_VERSION := $(shell MAKEFLAGS= MAKELEVEL=0 $(MAKE) -s --no-print-directory -C '$(PROXYSQL_PATH)' \
 	$(if $(filter 1,$(PROXYSQL40)),PROXYSQL40=1) print-build-version 2>/dev/null)
+# No answer (no top-level Makefile to ask, or MAKE replaced by a dry-run stand-in):
+# GIT_VERSION stays unset, and include/makefiles_vars.mk sets it as it always did.
 ifneq ($(TAP_TOP_LEVEL_VERSION),)
 GIT_VERSION := $(TAP_TOP_LEVEL_VERSION)
-endif
-endif
 export GIT_VERSION
+endif
+endif

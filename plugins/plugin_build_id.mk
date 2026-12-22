@@ -33,8 +33,9 @@ ifeq ($(origin GIT_VERSION),file)
 # MAKEFLAGS is cleared: the question needs none of this make's options or job slots.
 # MAKELEVEL is reset: the top-level Makefile selects the series only at level 0, and the
 # make it is asked through is deeper than that whenever another make started this one.
-PLUGIN_GIT_VERSION := $(shell MAKEFLAGS= MAKELEVEL=0 $(MAKE) -s --no-print-directory -C '$(PROXYSQL_PATH)' PROXYSQL40=1 \
-	$(if $(GIT_VERSION_BASE),GIT_VERSION_BASE='$(GIT_VERSION_BASE)') print-build-version 2>/dev/null)
+# Without an answer the plugin keeps GIT_VERSION.
+PLUGIN_GIT_VERSION := $(or $(shell MAKEFLAGS= MAKELEVEL=0 $(MAKE) -s --no-print-directory -C '$(PROXYSQL_PATH)' PROXYSQL40=1 \
+	$(if $(GIT_VERSION_BASE),GIT_VERSION_BASE='$(GIT_VERSION_BASE)') print-build-version 2>/dev/null),$(GIT_VERSION))
 else
 PLUGIN_GIT_VERSION := $(GIT_VERSION)
 endif
