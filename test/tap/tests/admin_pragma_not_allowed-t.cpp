@@ -72,8 +72,8 @@ static string pg_run(PGconn* c, const string& q, string* first_value = nullptr) 
 
 int main(int argc, char** argv) {
 	// 4 sessions per form; then 2 statements that must keep working on each of the 4
-	// sessions, and a third on the 2 admin sessions.
-	plan(static_cast<int>(FORMS.size()) * 4 + 2 * 4 + 2);
+	// sessions, and a third on the 2 admin sessions; then a new connection per protocol.
+	plan(static_cast<int>(FORMS.size()) * 4 + 2 * 4 + 2 + 2);
 
 	if (cl.getEnv()) {
 		BAIL_OUT("failed to get the required environmental variables");
@@ -145,6 +145,23 @@ int main(int argc, char** argv) {
 		err = run("SHOW DATABASES", val);
 		ok(err.empty() && !val.empty(), "%s: SHOW DATABASES, which ProxySQL answers with a PRAGMA of its own, returns rows ('%s', error '%s')",
 			s.name, val.c_str(), err.c_str());
+	}
+
+	// After the refusals the Admin interface still takes new clients.
+	{
+		string val;
+		MYSQL* fresh = init_mysql_conn(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
+		const string err = fresh ? my_exec(fresh, "SELECT 1", &val) : "cannot connect";
+		ok(fresh && err.empty() && val == "1", "MySQL Admin: a new connection runs SELECT 1 after the refusals ('%s', error '%s')",
+			val.c_str(), err.c_str());
+		if (fresh) mysql_close(fresh);
+	}
+	{
+		string val;
+		PGConnPtr fresh = pg_create_connection(cl, ADMIN);
+		const string err = fresh ? pg_run(fresh.get(), "SELECT 1", &val) : "cannot connect";
+		ok(fresh && err.empty() && val == "1", "PgSQL Admin: a new connection runs SELECT 1 after the refusals ('%s', error '%s')",
+			val.c_str(), err.c_str());
 	}
 
 	// Only matters when a check above failed: a PRAGMA that got through left the shared
