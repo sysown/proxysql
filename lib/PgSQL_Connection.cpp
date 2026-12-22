@@ -1658,9 +1658,9 @@ void PgSQL_Connection::connect_cont(short event) {
 // TLS is NOT handled here (sub-task 1.6b). Backends requiring SSL are assumed
 // non-SSL for now; a backend that rejects plaintext will surface as an error.
 
-// Build a one-byte-typed frontend message ('p' PasswordMessage / SASL response)
-// into native_outbuf: type byte, int32 big-endian length (= 4 + bodylen), body.
-static void pg_append_typed_msg(std::string& out, char type, const unsigned char* body, size_t bodylen) {
+// Header of a one-byte-typed frontend message whose body, of `bodylen` bytes, the caller
+// appends: type byte, int32 big-endian length (= 4 + bodylen).
+static void pg_append_typed_header(std::string& out, char type, size_t bodylen) {
 	uint32_t len = (uint32_t)(4 + bodylen);
 	unsigned char hdr[5];
 	hdr[0] = (unsigned char)type;
@@ -1669,6 +1669,12 @@ static void pg_append_typed_msg(std::string& out, char type, const unsigned char
 	hdr[3] = (len >> 8) & 0xff;
 	hdr[4] = len & 0xff;
 	out.append((const char*)hdr, 5);
+}
+
+// Build a one-byte-typed frontend message ('p' PasswordMessage / SASL response)
+// into native_outbuf: header and body.
+static void pg_append_typed_msg(std::string& out, char type, const unsigned char* body, size_t bodylen) {
+	pg_append_typed_header(out, type, bodylen);
 	if (bodylen) out.append((const char*)body, bodylen);
 }
 
@@ -3373,12 +3379,10 @@ void PgSQL_Connection::query_start() {
 		// client queries, which the backend rejects with 08P01 "invalid message
 		// format". Normalize by taking the SQL up to the first NUL (bounded by
 		// query.length) and appending a single terminator.
-		size_t sql_len = 0;
-		if (query.ptr) { while (sql_len < query.length && query.ptr[sql_len] != '\0') sql_len++; }
-		std::string qbody;
-		if (sql_len) qbody.assign(query.ptr, sql_len);
-		qbody.push_back('\0');
-		pg_append_typed_msg(native_outbuf, 'Q', (const unsigned char*)qbody.data(), qbody.size());
+		const size_t sql_len = query.ptr ? strnlen(query.ptr, query.length) : 0;
+		pg_append_typed_header(native_outbuf, 'Q', sql_len + 1);
+		if (sql_len) native_outbuf.append(query.ptr, sql_len);
+		native_outbuf.push_back('\0');
 		if (!native_send_or_buffer(PG_Native_Conn_St::DONE)) {
 			// native_send_or_buffer drives native_st for the connect handshake; in
 			// the query path we only care about the flush result. A false return

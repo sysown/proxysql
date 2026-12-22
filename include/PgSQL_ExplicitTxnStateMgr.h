@@ -67,6 +67,10 @@ public:
     // '?' parse() expects).
     static bool reads_as_digest(const char* text) noexcept;
 
+    // False when parse() of the digest of `text` is UNKNOWN for sure, told from the first word of the query alone:
+    // without a digest (query_digests off) it saves building one for each statement. Anything unclear is true.
+    static bool may_be_txn_command(std::string_view text) noexcept;
+
 private:
     std::vector<std::string_view> tokens;
 

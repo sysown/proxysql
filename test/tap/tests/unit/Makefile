@@ -676,6 +676,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	c_tokenizer_unit-t \
 	pgsql_tokenizer_unit-t \
 	pgsql_digest_bounds_unit-t \
+	digest_fast_path_unit-t \
 	ezoption_parser_unit-t \
 	gtid_trxid_interval_unit-t \
 	gtid_set_unit-t \
@@ -1567,7 +1568,11 @@ vendored_openssl_version_unit-t: private OPT += -DPROXYSQL_VENDORED_OPENSSL_VERS
 pgsql_query_cache_allocation_unit-t: $(PROXYSQL_PATH)/lib/PgSQL_Query_Cache.cpp
 
 # The bounds fixture exercises the production tokenizer's internal compression stages.
-pgsql_digest_bounds_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp
+pgsql_digest_bounds_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp $(PROXYSQL_PATH)/include/digest_fast_path.h
+
+# Compiles both tokenizers again, without their shortcuts, as the reference.
+digest_fast_path_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp $(PROXYSQL_PATH)/lib/c_tokenizer.cpp \
+	$(PROXYSQL_PATH)/include/digest_fast_path.h
 ifeq ($(UNAME_S),Linux)
 ifeq ($(WITHASAN),1)
 pgsql_digest_bounds_unit-t: private OPT += -fsanitize=pointer-compare,pointer-subtract
