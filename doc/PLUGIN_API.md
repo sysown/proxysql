@@ -224,14 +224,18 @@ ProxySQL does not start with a configured plugin it refuses.
 
 Consequences:
 
-- Core and plugins are built together, by the same `make` of the top-level
-  Makefile, and are installed and upgraded together.
-- After a new commit, rebuild both. `make` does so: the core's identity
-  (`lib/ProxySQL_Build_Id.cpp`) and each plugin's are recompiled, then
-  `proxysql`, the plugins and the unit tests are linked again.
-- Running `make` inside a plugin's directory takes the plain `git describe`
-  string as the version, which is not the one the top-level Makefile gives
-  the core. Build plugins through the top-level Makefile.
+- Core and plugins are built together, by the same `PROXYSQL40=1 make` of the
+  top-level Makefile, and are installed and upgraded together. A plain `make`
+  builds no plugin.
+- After a new commit, rebuild both. `PROXYSQL40=1 make` does so: the core's
+  identity (`lib/ProxySQL_Build_Id.cpp`) and each plugin's are recompiled, then
+  `proxysql` and the plugins are linked again. The unit tests carry the core's
+  identity too and are linked again by their own target
+  (`PROXYSQL40=1 make build_tap_tests`, or `build_tap_test_debug`).
+- `make` run inside a plugin's directory (`make -C plugins/tcp_proxy PROXYSQL40=1`)
+  takes the version for the identity from the top-level Makefile
+  (`plugins/plugin_build_id.mk`). The plugin then loads into the core built from
+  the top level at the same commit, when it gets the same debug/release flags.
 - The identity covers the commit and debug/release. It does not cover changes
   that are not committed: after editing a core header, rebuild the plugins.
 
@@ -777,11 +781,17 @@ INCLUDES = -I$(PROXYSQL_SRC)/include
 # The build identity of the ProxySQL this plugin is for: see "Build identity".
 BUILD_ID = $(PROXYSQL_SRC)/plugins/plugin_build_id.cpp -DGITVERSION=\"$(GIT_VERSION)\"
 
-my_plugin.so: my_plugin.cpp
+# Rewritten only when the version string changes: the plugin is then built again,
+# so that it never keeps the identity of an earlier commit.
+.build_version: FORCE
+	@printf '%s\n' '$(GIT_VERSION)' | cmp -s - $@ || printf '%s\n' '$(GIT_VERSION)' > $@
+FORCE:
+
+my_plugin.so: my_plugin.cpp .build_version
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $< $(BUILD_ID)
 
 clean:
-	rm -f my_plugin.so
+	rm -f my_plugin.so .build_version
 ```
 
 Build, from the source tree of the ProxySQL the plugin is for, at the same

@@ -32,13 +32,23 @@ rejected at load time.
 
 ## 2. The descriptor surface
 
-The plugin must export exactly one symbol:
+The plugin exports two symbols. The first is its build identity, which the
+loader checks before anything else. The plugin does not write it: it compiles
+`plugins/plugin_build_id.cpp` into its `.so` (see "Build identity" in
+[`../PLUGIN_API.md`](../PLUGIN_API.md)):
+
+```c
+extern "C" const char* proxysql_plugin_build_id_v1();
+```
+
+The second is the descriptor entry point, the one symbol the plugin's own code
+defines:
 
 ```c
 extern "C" const ProxySQL_PluginDescriptor* proxysql_plugin_descriptor_v1();
 ```
 
-The function's return value is a pointer to a static `ProxySQL_PluginDescriptor` whose lifetime is tied to the `.so`'s lifetime. The chassis dereferences this pointer immediately after `dlopen`.
+The function's return value is a pointer to a static `ProxySQL_PluginDescriptor` whose lifetime is tied to the `.so`'s lifetime. The chassis dereferences this pointer once the build identity has matched.
 
 ### `ProxySQL_PluginDescriptor` fields, in order
 
@@ -420,7 +430,10 @@ extern "C" const ProxySQL_PluginDescriptor* proxysql_plugin_descriptor_v1() {
 }
 ```
 
-That's the minimum a chassis-aware plugin needs. The mysqlx plugin is the reference for how this scales up — see [`REVIEW_GUIDE.md`](./REVIEW_GUIDE.md) §5 and [`FILE_CHANGES.md`](./FILE_CHANGES.md) areas A–L.
+That's the minimum source of a chassis-aware plugin. Its build also compiles
+`plugins/plugin_build_id.cpp` into the `.so`, as every plugin Makefile in the tree
+does by including `plugins/plugin_build_id.mk`: without it the loader refuses the
+plugin. The mysqlx plugin is the reference for how this scales up — see [`REVIEW_GUIDE.md`](./REVIEW_GUIDE.md) §5 and [`FILE_CHANGES.md`](./FILE_CHANGES.md) areas A–L.
 
 ---
 

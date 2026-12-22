@@ -947,22 +947,51 @@ static void test_core_build_id_is_commit_and_flavor() {
 	   id.c_str());
 }
 
+// The fake plugin logs a call of its descriptor entry point when asked to.
+static const char* const LOG_DESCRIPTOR_CALL = "PROXYSQL_FAKE_PLUGIN_LOG_DESCRIPTOR_CALL";
+
+// The marker the checks below rely on does appear when the loader reaches the descriptor.
+static void test_descriptor_call_is_logged() {
+	clear_log();
+	setenv(LOG_DESCRIPTOR_CALL, "1", 1);
+
+	std::unique_ptr<ProxySQL_PluginManager> mgr;
+	std::vector<std::string> paths { PROXYSQL_FAKE_PLUGIN_PATH };
+	std::string err;
+	const bool loaded = proxysql_load_configured_plugins(mgr, paths, err);
+	ok(loaded && read_log().find("fake_plugin:descriptor") != std::string::npos,
+	   "a plugin of this build loads, and its descriptor call is logged (err='%s')", err.c_str());
+
+	mgr.reset();
+	unsetenv(LOG_DESCRIPTOR_CALL);
+}
+
 static void refused_for_build_id(const char* what, const char* path, const std::string& plugin_says) {
 	clear_log();
+	setenv(LOG_DESCRIPTOR_CALL, "1", 1);
 
 	std::unique_ptr<ProxySQL_PluginManager> mgr;
 	std::vector<std::string> paths { path };
 	std::string err;
 	ok(!proxysql_load_configured_plugins(mgr, paths, err), "a plugin %s does not load", what);
-	const bool names_core = err.find(expected_core_build_id()) != std::string::npos;
+	// With the text around it: the core's identity alone is also the start of a debug
+	// plugin's identity.
+	const std::string core = expected_core_build_id();
+	const bool names_core = plugin_says.empty()
+		? err.find("ProxySQL, which is " + core + ". ") != std::string::npos
+		: err.find(", this is ProxySQL " + core + ". ") != std::string::npos;
 	const bool names_plugin = plugin_says.empty()
 		? err.find(PROXYSQL_PLUGIN_BUILD_ID_SYMBOL) != std::string::npos
 		: err.find("built with ProxySQL " + plugin_says + ",") != std::string::npos;
 	ok(names_core && names_plugin,
 	   "the error names this ProxySQL's build and %s (err='%s')",
 	   plugin_says.empty() ? "the missing symbol" : "the plugin's", err.c_str());
+	// The identity is checked before the descriptor is asked for: nothing of the
+	// plugin ran, its descriptor entry point included.
 	ok(read_log().find("fake_plugin:") == std::string::npos,
-	   "nothing of a plugin %s was called", what);
+	   "nothing of a plugin %s was called, its descriptor entry point included", what);
+
+	unsetenv(LOG_DESCRIPTOR_CALL);
 }
 
 static void test_other_commit_rejected() {
@@ -985,7 +1014,7 @@ static void test_no_build_id_rejected() {
 }
 
 int main() {
-	plan(110);
+	plan(111);
 
 	ok((PROXYSQL_PLUGIN_ABI_VERSION & ~PROXYSQL_PLUGIN_ABI_DEBUG_BIT) <=
 		PROXYSQL_PLUGIN_ABI_VERSION_MAX,
@@ -1023,6 +1052,7 @@ int main() {
 	test_bogus_abi_version_rejected();
 	test_debug_abi_mismatch_rejected();
 	test_core_build_id_is_commit_and_flavor();
+	test_descriptor_call_is_logged();
 	test_other_commit_rejected();
 	test_other_flavor_rejected();
 	test_no_build_id_rejected();
