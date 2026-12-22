@@ -18,9 +18,19 @@
  *     next maintenance tick once the interval is 0.
  * Every open client runs a query after each step, and its result is checked.
  *
+ * Then, with every MySQL thread in epoll mode, backends that never finish connecting:
+ *   - a backend that refuses the login: the client library closes the socket before the
+ *     session runs, and another session can get the same fd number. ProxySQL must neither
+ *     mix the two up nor abort;
+ *   - a backend that accepts the connection and never answers: `mysql-connect_timeout_server`
+ *     must wake the session itself. `Worker_epoll_sweep_rescues` counts the sessions that only
+ *     the 1 s maintenance sweep woke, which would be a missing wake-up.
+ *
  * Requires the v4.0 epoll engine (`*-worker_event_engine=epoll`, the default on Linux).
  */
 
+#include <arpa/inet.h>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -28,6 +38,8 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -55,6 +67,7 @@ constexpr uint32_t WAIT_US = 20 * 1000 * 1000;
 constexpr uint32_t HOLD_US = 4 * 1000 * 1000;
 constexpr uint32_t STEP_US = 200 * 1000;
 constexpr int CHECKS_PER_PROTOCOL = 15;
+constexpr int CHECKS_CONNECT_FAULTS = 5;
 
 /** One client connection, through either protocol. */
 struct client_t {
@@ -335,6 +348,90 @@ void run_protocol(const protocol_t& p) {
 	clients.close_all();
 }
 
+/** The address of this host on the route to ProxySQL, or "" on error. */
+string local_ip_towards(char* host, int port) {
+	MYSQL* c = init_mysql_conn(host, port, cl.username, cl.password);
+	if (!c) return "";
+	sockaddr_storage ss {};
+	socklen_t len = sizeof(ss);
+	char ip[INET6_ADDRSTRLEN] = "";
+	if (getsockname(mysql_get_socket(c), (sockaddr*)&ss, &len) == 0) {
+		if (ss.ss_family == AF_INET) inet_ntop(AF_INET, &((sockaddr_in*)&ss)->sin_addr, ip, sizeof(ip));
+	}
+	mysql_close(c);
+	return ip;
+}
+
+/** Backends that refuse the login or never answer, with every MySQL thread in epoll mode. */
+void run_mysql_connect_faults(const protocol_t& p) {
+	if (admin_value("SELECT variable_value FROM stats_mysql_global WHERE variable_name='Worker_event_engine'") != "epoll") {
+		skip(CHECKS_CONNECT_FAULTS, "mysql: the worker engine is not epoll");
+		return;
+	}
+	// Own hostgroups: no other server, monitor role or pooled connection is involved.
+	const string REFUSED_HG = "5938", SILENT_HG = "5939";
+	const int threads = atoi(admin_value("SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-threads'").c_str());
+	worker_mode_t m {};
+	const bool ready = set_vars(p, { { "worker_epoll_client_threshold", "0" }, { "worker_epoll_switch_interval_ms", "0" } })
+		&& wait_in_epoll(p, threads, m);
+	ok(ready, "mysql: with threshold 0 every thread is in epoll mode");
+
+	// A user the backend does not know.
+	bool configured = admin_exec("DELETE FROM mysql_servers WHERE hostgroup_id IN (" + REFUSED_HG + "," + SILENT_HG + ")")
+		&& admin_exec("INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, use_ssl) SELECT " + REFUSED_HG +
+			", hostname, port, 500, use_ssl FROM mysql_servers WHERE hostname='" + string(cl.mysql_host) + "' AND port=" +
+			std::to_string(cl.mysql_port) + " LIMIT 1")
+		&& admin_exec("LOAD MYSQL SERVERS TO RUNTIME")
+		&& admin_exec("INSERT OR REPLACE INTO mysql_users (username, password, default_hostgroup) VALUES ('epoll_refused', 'epoll_refused', " + REFUSED_HG + ")")
+		&& admin_exec("LOAD MYSQL USERS TO RUNTIME");
+	const long long rescues = status_value(p, "Worker_epoll_sweep_rescues");
+	constexpr int CLIENTS = 16, QUERIES = 20;
+	std::atomic<int> refused { 0 };
+	std::vector<std::thread> clients;
+	for (int c = 0; c < CLIENTS; c++) {
+		clients.emplace_back([&]() {
+			MYSQL* conn = init_mysql_conn(cl.host, cl.port, "epoll_refused", "epoll_refused");
+			if (!conn) return;
+			for (int i = 0; i < QUERIES; i++) {
+				if (mysql_query(conn, "SELECT 1") && mysql_errno(conn) == 1045) refused++;
+				else mysql_free_result(mysql_store_result(conn));
+			}
+			mysql_close(conn);
+		});
+	}
+	for (auto& t : clients) t.join();
+	ok(configured && refused == CLIENTS * QUERIES, "mysql: every query of a user the backend refuses fails with error 1045 (%d of %d)",
+		refused.load(), CLIENTS * QUERIES);
+
+	// A listener that never accepts: the kernel completes the TCP connection, nobody greets.
+	const string ip = local_ip_towards(cl.host, cl.port);
+	const int lfd = socket(AF_INET, SOCK_STREAM, 0);
+	sockaddr_in sa {};
+	sa.sin_family = AF_INET;
+	sa.sin_addr.s_addr = htonl(INADDR_ANY);
+	socklen_t len = sizeof(sa);
+	const bool listening = !ip.empty() && lfd >= 0 && bind(lfd, (sockaddr*)&sa, sizeof(sa)) == 0 && listen(lfd, 64) == 0 &&
+		getsockname(lfd, (sockaddr*)&sa, &len) == 0;
+	configured = listening
+		&& admin_exec("INSERT INTO mysql_servers (hostgroup_id, hostname, port) VALUES (" + SILENT_HG + ", '" + ip + "', " +
+			std::to_string(ntohs(sa.sin_port)) + ")")
+		&& admin_exec("LOAD MYSQL SERVERS TO RUNTIME")
+		&& set_vars(p, { { "connect_timeout_server", "300" }, { "connect_retries_on_failure", "0" }, { "shun_on_failures", "1000" } });
+	MYSQL* conn = init_mysql_conn(cl.host, cl.port, cl.username, cl.password);
+	int timeouts = 0;
+	const string q = "SELECT /* hostgroup=" + SILENT_HG + ";create_new_connection=1 */ 1";
+	for (int i = 0; conn && i < 5; i++) {
+		if (mysql_query(conn, q.c_str()) && mysql_errno(conn) == 9002) timeouts++;
+		else diag("mysql: attempt %d on the silent backend: %u %s", i, mysql_errno(conn), mysql_error(conn));
+	}
+	ok(configured && timeouts == 5, "mysql: every connect to a backend that never answers times out with error 9002 (%d of 5)", timeouts);
+	const long long rescued = status_value(p, "Worker_epoll_sweep_rescues") - rescues;
+	ok(rescues >= 0 && rescued == 0, "mysql: no session had to wait for the maintenance sweep (%lld did)", rescued);
+	ok(conn && mysql_query_ext_val(conn, "SELECT 1", -1).val == 1, "mysql: the same client still gets answers from a good backend");
+	if (conn) mysql_close(conn);
+	if (lfd >= 0) close(lfd);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -342,7 +439,7 @@ int main(int argc, char** argv) {
 		diag("Failed to get the required environmental variables.");
 		return EXIT_FAILURE;
 	}
-	plan(2 * CHECKS_PER_PROTOCOL);
+	plan(2 * CHECKS_PER_PROTOCOL + CHECKS_CONNECT_FAULTS);
 
 	admin = init_mysql_conn(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
 	if (!admin) {
@@ -387,6 +484,7 @@ int main(int argc, char** argv) {
 
 	run_protocol(mysql_p);
 	run_protocol(pgsql_p);
+	run_mysql_connect_faults(mysql_p);
 
 	mysql_close(admin);
 	return exit_status();
