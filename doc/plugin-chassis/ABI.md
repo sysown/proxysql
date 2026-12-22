@@ -13,9 +13,18 @@ The chassis exposes two ABI surfaces:
 1. **Descriptor surface** — what a plugin's `.so` exports. Defined in `include/ProxySQL_Plugin.h`. Stable across feature tiers. Tail-extensible.
 2. **Services surface** — what the chassis injects into the plugin (function pointers the plugin calls back through). Also defined in `include/ProxySQL_Plugin.h`. Also tail-extensible.
 
+**A plugin loads only into the ProxySQL it was built with: the same commit and
+the same choice of debug or release.** The loader checks this first, through
+the plugin's `proxysql_plugin_build_id_v1()` (see "Build identity" in
+[`../PLUGIN_API.md`](../PLUGIN_API.md)). There is no compatibility between
+builds, so the layout rules below never decide whether a plugin from another
+build loads: such a plugin does not reach them. They describe how the two
+structs are laid out and read within one build, and they are what a plugin
+of the same build is still checked against.
+
 A plugin compiled against an accepted ABI layout version N is loadable by a
-chassis that supports `PROXYSQL_PLUGIN_ABI_VERSION_MAX >= N` and was built with
-the same `-DDEBUG` setting. Reserved and incompatible layouts are rejected as
+chassis of the same build that supports `PROXYSQL_PLUGIN_ABI_VERSION_MAX >= N`
+and was built with the same `-DDEBUG` setting. Reserved and incompatible layouts are rejected as
 described below. The reverse — a future plugin against an older chassis — is
 rejected at load time.
 
@@ -59,6 +68,9 @@ The function's return value is a pointer to a static `ProxySQL_PluginDescriptor`
 
 The chassis (`lib/ProxySQL_PluginManager.cpp:324–383`) enforces:
 
+- `dlsym` resolves `proxysql_plugin_build_id_v1`, and the string it returns is
+  the core's own build identity (`proxysql_core_build_id()`). Else: load fails,
+  before anything else of the plugin is used. The error names both builds.
 - `dlsym` resolves `proxysql_plugin_descriptor_v1`. Else: load fails.
 - The function returns non-null. Else: load fails.
 - `descriptor->name` is non-null and non-empty. Else: load fails.

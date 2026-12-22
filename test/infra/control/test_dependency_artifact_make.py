@@ -328,6 +328,9 @@ class PreparationTests(unittest.TestCase):
             (self.root / 'include').mkdir(exist_ok=True)
             shutil.copy(ROOT / 'include' / name, self.root / 'include' / name)
         shutil.copy(ROOT / 'common_mk/mariadb_connector.mk', self.root / 'common_mk')
+        # Every plugin Makefile includes the build identity rules.
+        (self.root / 'plugins').mkdir(exist_ok=True)
+        shutil.copy(ROOT / 'plugins/plugin_build_id.mk', self.root / 'plugins')
         archive = self.root / 'deps/duckdb/duckdb/build/release/src/libduckdb_static.a'
         with (self.root / 'deps/Makefile').open('a') as stream:
             stream.write('\n.PHONY: duckdb\nduckdb:\n\t@echo "$(CXXFLAGS)" >> ../dependency-flags\n'

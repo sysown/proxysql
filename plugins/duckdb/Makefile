@@ -110,6 +110,10 @@ SRCS := $(PLUGIN_DIR)/src/duckdb_mysql_select_compat.cpp $(PLUGIN_DIR)/src/duckd
 HEADERS := $(wildcard $(PLUGIN_DIR)/include/*.h) $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
 OBJS := $(patsubst $(PLUGIN_DIR)/src/%.cpp,$(ODIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
+
+# The plugin's build identity: see plugins/plugin_build_id.mk.
+include $(PROXYSQL_PATH)/plugins/plugin_build_id.mk
+OBJS += $(PLUGIN_BUILD_ID_OBJ)
 DEPFLAGS := -MMD -MP
 
 $(ODIR):
