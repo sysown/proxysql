@@ -129,6 +129,8 @@ const vector<pair<unsigned char*, size_t>> srv_resps = {
 
 // Set by the fake server once the client closed its connection.
 static std::atomic<bool> srv_saw_client_close { false };
+// Set by the fake server once it listens: a client that connects earlier is refused.
+static std::atomic<bool> srv_listening { false };
 
 /**
  * @brief Creates a fake server with the specified port.
@@ -172,6 +174,7 @@ int fake_server(int port) {
 		exit(1);
 	}
 
+	srv_listening = true;
 	diag("Server started on port %d", port);
 
 	// Accept connection
@@ -244,6 +247,17 @@ void test_malformed_packet() {
 	const char* user { "foo" };
 	const char* pass { "bar" };
 	std::thread srv_th(fake_server, port);
+
+	// The server thread has to bind and listen before the client connects.
+	{
+		const auto listen_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (!srv_listening && std::chrono::steady_clock::now() < listen_deadline) {
+			usleep(1000);
+		}
+		if (!srv_listening) {
+			diag("The fake server is not listening on port %d after 10s", port);
+		}
+	}
 
 	MYSQL* conn = mysql_init(NULL);
 	mysql_options(conn, MYSQL_DEFAULT_AUTH, "mysql_native_password");
