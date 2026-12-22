@@ -392,7 +392,8 @@ static void test_stage_starts() {
 		{ "",                                  0,      0,                  0 },
 	};
 	for (const StartCase& c : cases) {
-		char buf[64];
+		char mem[64];
+		char* const buf = mem + 1; // the end of an empty text is the byte before it
 		strcpy(buf, c.text);
 		char* end = buf + strlen(buf) - 1;
 		const long s3 = digest_stage_3_start(buf, buf + c.from, end, 2) - buf;
