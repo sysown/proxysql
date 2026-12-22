@@ -255,8 +255,39 @@ static void test_healthy_control() {
 	destroy_conn(c);
 }
 
+// Case 6: the Query message as the backend receives it. Callers pass a length with or without the
+// terminator, and the message must hold the text up to its first NUL and exactly one NUL. All of them
+// go through one connection, as a pooled one: nothing of a query may stay for the next.
+struct WireCase { const char* name; const char* ptr; size_t length; const char* wire; size_t wire_len; };
+static const WireCase wire_cases[] = {
+	{ "length without the NUL", "SELECT 1", 8, "Q\0\0\0\x0dSELECT 1\0", 14 },
+	{ "length with the NUL", "SELECT 22", 10, "Q\0\0\0\x0eSELECT 22\0", 15 },
+	{ "length cuts the text", "SELECT 12345", 8, "Q\0\0\0\x0dSELECT 1\0", 14 },
+	{ "text after an embedded NUL", "SELECT 3\0DROP", 13, "Q\0\0\0\x0dSELECT 3\0", 14 },
+	{ "empty query", "", 1, "Q\0\0\0\x05\0", 6 },
+	{ "zero length", "SELECT 1", 0, "Q\0\0\0\x05\0", 6 },
+};
+static constexpr size_t n_wire_cases = sizeof(wire_cases) / sizeof(wire_cases[0]);
+
+static void test_query_message_on_the_wire() {
+	TcpPair p = make_tcp_pair();
+	if (p.client < 0) { BAIL_OUT("loopback pair failed"); }
+	PgSQL_Connection* c = make_native_conn(p.client);
+	for (const WireCase& w : wire_cases) {
+		c->set_query(w.ptr, w.length);
+		c->query_start();
+		char buf[64] = {0};
+		pollfd pfd{p.peer, POLLIN, 0};
+		const ssize_t n = (::poll(&pfd, 1, 1000) > 0) ? ::recv(p.peer, buf, sizeof(buf), 0) : -1;
+		ok(n == (ssize_t)w.wire_len && memcmp(buf, w.wire, w.wire_len) == 0,
+		   "Query message, %s: %zu bytes expected, got %zd", w.name, w.wire_len, n);
+	}
+	::close(p.peer);
+	destroy_conn(c);
+}
+
 int main() {
-	plan(5 + 4 + 5 + 4 + 4 + 3);
+	plan(5 + 4 + 5 + 4 + 4 + 3 + n_wire_cases);
 	// Same environment as ProxySQL, which ignores SIGPIPE process-wide (native send()
 	// also passes MSG_NOSIGNAL).
 	signal(SIGPIPE, SIG_IGN);
@@ -268,6 +299,7 @@ int main() {
 	test_rst_then_stmt_send();          // 4
 	test_rst_then_stmt_flush_cont();    // 4
 	test_healthy_control();             // 3
+	test_query_message_on_the_wire();   // n_wire_cases
 
 	test_cleanup_minimal();
 	return exit_status();
