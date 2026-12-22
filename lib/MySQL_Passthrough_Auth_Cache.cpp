@@ -617,6 +617,15 @@ bool MySQL_Passthrough_Auth_Cache::read_ephemeral_backend_credential(std::string
 	// set_ephemeral_backend_credential_file() are not blocked by it.
 	const std::lock_guard<std::mutex> reload_guard(eph_reload_lock);
 
+	// The path may have been changed while this thread waited for the
+	// reload lock: read the file that is configured now, not the one that
+	// was configured when the wait began.
+	{
+		const std::lock_guard<std::mutex> guard(eph_file_lock);
+		path = eph_file_path;
+	}
+	if (path.empty()) return false;
+
 	std::string value;
 	bool read_ok = false;
 	bool reuse = false;
@@ -635,6 +644,9 @@ bool MySQL_Passthrough_Auth_Cache::read_ephemeral_backend_credential(std::string
 			char *line = NULL;
 			size_t cap = 0;
 			const ssize_t n = getline(&line, &cap, f);
+			// -1 is both end-of-file (an empty file: remembered as empty) and
+			// a read error (not remembered, so the next call reads again).
+			const bool read_error = n < 0 && ferror(f) != 0;
 			if (n > 0) {
 				value.assign(line, static_cast<size_t>(n));
 				while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) {
@@ -645,7 +657,7 @@ bool MySQL_Passthrough_Auth_Cache::read_ephemeral_backend_credential(std::string
 				OPENSSL_cleanse(line, cap);
 				free(line);
 			}
-			read_ok = true;
+			read_ok = !read_error;
 		}
 	}
 	if (f) fclose(f);
