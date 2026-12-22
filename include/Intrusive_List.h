@@ -10,6 +10,10 @@
  * the list that owns it: remove() of an element that is not linked, or that
  * is linked into another list, is a no-op.
  *
+ * Lifetimes: an element must leave its lists before it is destroyed, since the
+ * list would keep pointing at it. A list may be destroyed while it still has
+ * elements: its destructor unlinks them, so none is left pointing into it.
+ *
  * Iterate with pop_front() (`while (T* e = list.pop_front()) ...`). Any other
  * element may then be removed from the list, or added to it, while the loop
  * runs. Removing the next element of a manual walk is not safe.
