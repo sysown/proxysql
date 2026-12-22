@@ -367,8 +367,27 @@ void ProxySQL_Poll<T>::epoll_attach(unsigned int idx) {
 			rs ? (long)(uintptr_t)rs->owner : -1L, rs ? rs->fd : -1);
 		epoll_bookkeeping_abort();
 	}
-	const uint32_t slot = e.reactor.add(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
-	const int err = (slot == Worker_Reactor::INVALID_SLOT) ? errno : 0;
+	// The ADD waits for epoll_flush_attach(): the mask is usually published once more
+	// before the wait (a backend is attached for writing and then only read from), and the
+	// entry may be gone by then.
+	const uint32_t slot = e.reactor.reserve(fd, (uint16_t)fds[idx].events, (void *)(uintptr_t)idx);
+	e.fd_slot[fd] = slot + 1;
+	eslot[idx] = (int32_t)slot;
+	e.pending_attach.push_back(e.reactor.token(slot));
+}
+
+/** @brief The ADD of one reserved entry, with the handling of every refusal. */
+template<class T>
+void ProxySQL_Poll<T>::epoll_install(unsigned int idx) {
+	Worker_Epoll_Set &e = *epset;
+	const int fd = fds[idx].fd;
+	if (e.reactor.install((uint32_t)eslot[idx])) {
+		return;
+	}
+	const int err = errno;
+	// install() freed the slot
+	eslot[idx] = -1;
+	e.fd_slot[fd] = 0;
 	if (err == EEXIST) {
 		// The interest list is keyed by (file, fd number): the same open file is still
 		// registered under this number, so a DEL was never sent. A bookkeeping bug.
@@ -376,27 +395,35 @@ void ProxySQL_Poll<T>::epoll_attach(unsigned int idx) {
 			"epoll set (EEXIST); no reactor slot holds it\n", fd, idx);
 		epoll_bookkeeping_abort();
 	}
-	if (slot == Worker_Reactor::INVALID_SLOT) {
-		e.attach_failures++;
-		if (err == ENOSPC || err == ENOMEM) {
-			// A resource limit: this fd is not watched. The thread leaves epoll mode
-			// before its next wait (see Worker_Epoll_Set::attach_failed).
-			e.attach_failed = true;
-			e.attach_errno = err;
-			e.attach_fd = fd;
-			return;
-		}
-		// This fd only (a closed fd gives EBADF): report it to its stream as poll() would,
-		// and stay in epoll mode.
-		const short revents = (err == EBADF) ? (POLLNVAL | POLLERR | POLLHUP) : (POLLERR | POLLHUP);
-		proxy_warning("epoll engine: epoll_ctl(ADD) failed for fd %d: %s (errno %d); reporting %s to its stream\n",
-			fd, strerror(err), err, (err == EBADF) ? "POLLNVAL" : "POLLERR");
-		e.bad.push_back(Worker_Epoll_Set::Bad_Entry { idx, revents, false });
-		eslot[idx] = Worker_Epoll_Set::bad_code(e.bad.size() - 1);
+	e.attach_failures++;
+	if (err == ENOSPC || err == ENOMEM) {
+		// A resource limit: this fd is not watched. The thread leaves epoll mode
+		// before its next wait (see Worker_Epoll_Set::attach_failed).
+		e.attach_failed = true;
+		e.attach_errno = err;
+		e.attach_fd = fd;
 		return;
 	}
-	e.fd_slot[fd] = slot + 1;
-	eslot[idx] = (int32_t)slot;
+	// This fd only (a closed fd gives EBADF): report it to its stream as poll() would,
+	// and stay in epoll mode.
+	const short revents = (err == EBADF) ? (POLLNVAL | POLLERR | POLLHUP) : (POLLERR | POLLHUP);
+	proxy_warning("epoll engine: epoll_ctl(ADD) failed for fd %d: %s (errno %d); reporting %s to its stream\n",
+		fd, strerror(err), err, (err == EBADF) ? "POLLNVAL" : "POLLERR");
+	e.bad.push_back(Worker_Epoll_Set::Bad_Entry { idx, revents, false });
+	eslot[idx] = Worker_Epoll_Set::bad_code(e.bad.size() - 1);
+}
+
+template<class T>
+void ProxySQL_Poll<T>::epoll_flush_attach() {
+	Worker_Epoll_Set &e = *epset;
+	for (const uint64_t token : e.pending_attach) {
+		const Reactor_Slot *rs = e.reactor.slot_at(Worker_Reactor::token_slot(token));
+		if (rs == nullptr || !rs->live || rs->installed || rs->gen != Worker_Reactor::token_gen(token)) {
+			continue; // removed before its first wait
+		}
+		epoll_install((unsigned int)(uintptr_t)rs->owner); // the owner is the entry's current index
+	}
+	e.pending_attach.clear();
 }
 
 template<class T>
@@ -439,6 +466,7 @@ void ProxySQL_Poll<T>::epoll_attach_all(Worker_Epoll_Set *e) {
 	for (unsigned int i = 0; i < len; i++) {
 		epoll_attach(i);
 	}
+	epoll_flush_attach();
 }
 
 template<class T>
@@ -447,6 +475,7 @@ void ProxySQL_Poll<T>::epoll_detach_all() {
 	for (unsigned int i = 0; i < len; i++) {
 		epoll_detach(i);
 	}
+	epset->pending_attach.clear();
 	epset = nullptr;
 }
 
@@ -462,8 +491,9 @@ template<class T>
 int ProxySQL_Poll<T>::epoll_wait_ready(int timeout_ms) {
 	Worker_Epoll_Set &e = *epset;
 	e.ready.clear();
-	if (e.batch_full) {
-		timeout_ms = 0;
+	epoll_flush_attach();
+	if (e.batch_full || e.attach_failed) {
+		timeout_ms = 0; // attach_failed: an fd is not watched, the thread must leave epoll mode
 	}
 	for (const auto &b : e.bad) {
 		if (!b.delivered) {

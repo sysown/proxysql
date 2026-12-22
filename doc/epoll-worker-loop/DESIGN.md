@@ -164,12 +164,14 @@ catches a slot whose fd differs from its entry in TAP runs.
 The reactor is standalone (no ProxySQL headers) and is unit-tested with socketpairs.
 
 ```cpp
-struct Reactor_Slot { int fd; void* owner; uint32_t gen; uint32_t want; uint32_t kernel; bool live; };
+struct Reactor_Slot { int fd; void* owner; uint32_t gen; uint32_t want; uint32_t kernel; bool live; bool installed; };
 class Worker_Reactor {
   int efd; std::vector<Reactor_Slot> slots; std::vector<uint32_t> free_slots;  // O(own fds)
 public:
   bool     init();                                      // epoll_create1(EPOLL_CLOEXEC)
-  uint32_t add(int fd, uint32_t want, void* owner);     // EPOLL_CTL_ADD, returns slot; new gen
+  uint32_t reserve(int fd, uint32_t want, void* owner); // takes a slot, no syscall; new gen
+  bool     install(uint32_t slot);                      // EPOLL_CTL_ADD with the current want
+  uint32_t add(int fd, uint32_t want, void* owner);     // reserve + install
   void     set_want(uint32_t slot, uint32_t want);      // widen → MOD now; narrow → lazy
   void     remove(uint32_t slot);                       // EPOLL_CTL_DEL, free the slot
   void     handover(uint32_t slot, void* new_owner);    // deferred-DEL reuse
@@ -189,6 +191,16 @@ public:
 - Narrowing only updates `want`. If an event later arrives with bits outside `want`, the reactor narrows the kernel mask with one `MOD` and drops those bits. Because epoll is level-triggered, nothing is lost: the condition is reported again after a later widen.
 - Consumers always filter by `want`. PgSQL `pending_poll_events` records `want`.
 - As a result, entering or leaving the waiter state, throttle toggles and slow-frontend toggles cost 0 syscalls unless an unwanted event actually fires.
+
+### Deferred ADD
+- `ProxySQL_Poll::add()` only reserves the slot. `epoll_flush_attach()` sends the `ADD`: at the
+  end of the TOUCHED pass, when every mask is published, and again right before the wait for
+  entries attached in between (waiter window, listeners).
+- A backend is attached while its query is being written and is only read from by the time of
+  the wait. Registering at `add()` put `EPOLLOUT` in the kernel mask, which fired at once and cost
+  a narrowing `MOD`: three `epoll_ctl` per multiplexed query. Deferred, it is one `ADD` and one `DEL`.
+- An entry attached and removed within one iteration costs no syscall.
+- The fd guard still acts at `add()`; `EEXIST` is detected at the `ADD`. Both abort.
 
 ### No fallbacks
 - There is no `ENOENT → ADD` and no `EEXIST → MOD`, and no retry. The interest list is keyed
@@ -216,7 +228,7 @@ public:
 
 | Method | Hook |
 |---|---|
-| `add(ev, fd, myds, t)` | `reactor->add` if `fd > 0`. |
+| `add(ev, fd, myds, t)` | `reactor->reserve` if `fd > 0`; the `ADD` is sent by `epoll_flush_attach()` (Deferred ADD). |
 | `remove_index_fast(i)` | Before the registry swap: `reactor->remove(slot)` (DEL). A slot the fd guard does not hold is a bookkeeping bug and aborts (No fallbacks). |
 | `update_fd_at_index(idx, fd)` | The only caller is the PgSQL connect fd change (`PgSQL_Session.cpp:1821`): remove the old slot, add the new fd. |
 | mode switch | `epoll_attach_all` / `epoll_detach_all` (§4.0). |
@@ -539,7 +551,7 @@ A CI script normalizes the poll and epoll copies of the per-session body and of 
 | Interest is changed outside a touched session | `touch()` at every site; V1. |
 | An fd is closed or reused behind epoll's back | Slot+gen tokens; the fd guard detects it as a bookkeeping bug (error, then abort); re-registration on connect failover; V3. |
 | Spinning on past deadlines | Watermark, the async-state rule and the live re-check; V6. |
-| `epoll_ctl` cost | Backends never in epoll; lazy narrowing; measured. |
+| `epoll_ctl` cost | Poll mode below the client threshold; deferred `ADD`; lazy narrowing; measured. |
 | ADD/DEL per backend attachment | Local-cache handover as a follow-up (§4.0); measured. |
 | Load skew across workers (D5) | Accepted. Made visible by the benchmark and per-thread counts. |
 | The duplicated body drifts | Markers and the CI lint. |

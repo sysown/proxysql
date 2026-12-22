@@ -37,7 +37,7 @@ int Worker_Reactor::ctl(int op, uint32_t slot_idx, uint32_t events) {
 	return epoll_ctl(efd, op, slots[slot_idx].fd, &ev);
 }
 
-uint32_t Worker_Reactor::add(int fd, uint32_t want, void* owner) {
+uint32_t Worker_Reactor::reserve(int fd, uint32_t want, void* owner) {
 	if (efd < 0 || fd <= 0) {
 		return INVALID_SLOT;
 	}
@@ -52,7 +52,7 @@ uint32_t Worker_Reactor::add(int fd, uint32_t want, void* owner) {
 			return INVALID_SLOT;
 		}
 		idx = static_cast<uint32_t>(slots.size());
-		slots.push_back(Reactor_Slot { -1, nullptr, 0, 0, 0, false });
+		slots.push_back(Reactor_Slot { -1, nullptr, 0, 0, 0, false, false });
 	}
 	Reactor_Slot& s = slots[idx];
 	// A new generation for every registration; 0 is never used, so a
@@ -61,25 +61,42 @@ uint32_t Worker_Reactor::add(int fd, uint32_t want, void* owner) {
 	if (s.gen == 0) {
 		s.gen = 1;
 	}
-	want &= MASK_BITS;
 	s.fd = fd;
 	s.owner = owner;
-	s.want = want;
-	s.kernel = want;
-	if (ctl(EPOLL_CTL_ADD, idx, want) != 0) {
+	s.want = want & MASK_BITS;
+	s.kernel = 0;
+	s.live = true;
+	s.installed = false;
+	return idx;
+}
+
+bool Worker_Reactor::install(uint32_t slot) {
+	if (!is_live(slot)) {
+		errno = ENOENT;
+		return false;
+	}
+	Reactor_Slot& s = slots[slot];
+	if (s.installed) {
+		return true;
+	}
+	if (ctl(EPOLL_CTL_ADD, slot, s.want) != 0) {
 		const int saved = errno;
 		stats.add_failures++;
-		s.fd = -1;
-		s.owner = nullptr;
-		s.want = 0;
-		s.kernel = 0;
-		s.live = false;
-		free_slots.push_back(idx);
+		forget(slot);
 		errno = saved;
+		return false;
+	}
+	s.kernel = s.want;
+	s.installed = true;
+	return true;
+}
+
+uint32_t Worker_Reactor::add(int fd, uint32_t want, void* owner) {
+	const uint32_t slot = reserve(fd, want, owner);
+	if (slot == INVALID_SLOT || !install(slot)) {
 		return INVALID_SLOT;
 	}
-	s.live = true;
-	return idx;
+	return slot;
 }
 
 bool Worker_Reactor::set_want(uint32_t slot, uint32_t want) {
@@ -89,7 +106,7 @@ bool Worker_Reactor::set_want(uint32_t slot, uint32_t want) {
 	Reactor_Slot& s = slots[slot];
 	want &= MASK_BITS;
 	// ERR/HUP are reported regardless of the mask, so they never need a MOD.
-	if ((want & ~s.kernel & ~ALWAYS_BITS) != 0) {
+	if (s.installed && (want & ~s.kernel & ~ALWAYS_BITS) != 0) {
 		if (ctl(EPOLL_CTL_MOD, slot, want) != 0) {
 			stats.ctl_errors++;
 			return false;
@@ -104,7 +121,7 @@ void Worker_Reactor::remove(uint32_t slot) {
 	if (!is_live(slot)) {
 		return;
 	}
-	if (ctl(EPOLL_CTL_DEL, slot, 0) != 0) {
+	if (slots[slot].installed && ctl(EPOLL_CTL_DEL, slot, 0) != 0) {
 		// ENOENT: the fd number now names another file. EBADF: already
 		// closed, and the kernel dropped the registration with the last
 		// reference. Either way nothing is left to remove here.
@@ -112,14 +129,7 @@ void Worker_Reactor::remove(uint32_t slot) {
 			stats.ctl_errors++;
 		}
 	}
-	Reactor_Slot& s = slots[slot];
-	s.fd = -1;
-	s.owner = nullptr;
-	s.want = 0;
-	s.kernel = 0;
-	s.live = false;
-	// s.gen is kept: the next add() increments it.
-	free_slots.push_back(slot);
+	forget(slot);
 }
 
 void Worker_Reactor::forget(uint32_t slot) {
@@ -132,6 +142,8 @@ void Worker_Reactor::forget(uint32_t slot) {
 	s.want = 0;
 	s.kernel = 0;
 	s.live = false;
+	s.installed = false;
+	// s.gen is kept: the next reserve() increments it.
 	free_slots.push_back(slot);
 }
 

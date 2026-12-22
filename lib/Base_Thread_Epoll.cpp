@@ -264,6 +264,9 @@ void Base_Thread::epoll_touched_pass() {
 			st.heap.update_if_earlier(*e, d); // lazy re-keying (§7)
 		}
 	}
+	// Every mask of this iteration is published: register the fds attached since the last
+	// wait. A refused ADD sets attach_failed, which the caller checks before waiting.
+	thr->mypolls.epoll_flush_attach();
 }
 
 template<typename T, typename S>

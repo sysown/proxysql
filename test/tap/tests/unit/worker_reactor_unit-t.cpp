@@ -405,6 +405,7 @@ void test_poll_refused_fds() {
 	const int closed_fd = pf[0];
 	close(pf[0]);
 	p.add(POLLIN, closed_fd, nullptr, 0);
+	p.epoll_flush_attach();
 	ok(p.eslot[0] == Worker_Epoll_Set::bad_code(0) && es.bad.size() == 1 && !es.attach_failed,
 		"a closed fd is recorded as refused; the thread stays in epoll mode");
 	const auto t0 = std::chrono::steady_clock::now();
@@ -419,6 +420,7 @@ void test_poll_refused_fds() {
 	FILE *tf = tmpfile();
 	if (tf == nullptr) BAIL_OUT("tmpfile failed: errno %d", errno);
 	p.add(POLLIN, fileno(tf), nullptr, 0);
+	p.epoll_flush_attach();
 	ok(p.eslot[1] == Worker_Epoll_Set::bad_code(1) && es.bad.size() == 2,
 		"a regular file is recorded as refused");
 	// a working socket after them
@@ -452,6 +454,7 @@ void test_poll_refused_fds() {
 				ev.events = EPOLLIN;
 				epoll_ctl(es.reactor.epoll_fd(), EPOLL_CTL_ADD, sv2[0], &ev);
 				p.add(POLLIN, sv2[0], nullptr, 0);
+				p.epoll_flush_attach();
 			} else {
 				p.add(POLLIN, sv[0], nullptr, 0);
 			}
@@ -474,10 +477,73 @@ void test_poll_refused_fds() {
 	close(pf[1]);
 }
 
+/**
+ * @brief The ADD of a new entry waits for epoll_flush_attach() (or the wait itself): it
+ *        carries the last published mask, and an entry removed before then costs nothing.
+ */
+void test_poll_deferred_attach() {
+	Worker_Epoll_Set es;
+	es.init();
+	ProxySQL_Poll<MySQL_Data_Stream> p;
+	p.epoll_attach_all(&es);
+	const auto calls = [&]() { return (unsigned long long)es.reactor.counters().epoll_ctl_calls; };
+	int a[2], b[2], c[2];
+	make_pair(a);
+	make_pair(b);
+	make_pair(c);
+
+	// A backend as a query uses it: attached for writing, only read from by the wait.
+	p.add(POLLIN | POLLOUT, a[0], nullptr, 0);
+	ok(calls() == 0 && p.eslot[0] >= 0, "add() reserves a slot without a syscall");
+	p.fds[0].events = POLLIN;
+	p.epoll_publish(0);
+	ok(calls() == 0, "publishing a mask before the first wait costs no syscall");
+	int n = p.epoll_wait_ready(0);
+	ok(n == 0 && calls() == 1, "the wait registers the fd with the last mask: one ADD, no POLLOUT (%d entries, %llu calls)", n, calls());
+	poke(a[1]);
+	n = p.epoll_wait_ready(1000);
+	ok(n == 1 && p.epoll_ready_index(0) == 0 && es.ready[0].revents == POLLIN, "its input is reported");
+	p.remove_index_fast(0);
+	ok(calls() == 2, "one ADD and one DEL for the whole attachment (%llu calls)", calls());
+
+	// Attached and removed between two waits.
+	p.add(POLLIN, a[0], nullptr, 0);
+	p.remove_index_fast(0);
+	p.epoll_flush_attach();
+	ok(calls() == 2 && es.reactor.live_count() == 0, "an entry removed before the wait costs no syscall");
+
+	// Removed and attached again under the same fd number, then moved by a swap-removal.
+	p.add(POLLIN, b[0], nullptr, 0);
+	p.add(POLLIN, a[0], nullptr, 0);
+	p.remove_index_fast(1);
+	p.add(POLLIN, a[0], nullptr, 0);
+	p.add(POLLIN, c[0], nullptr, 0);
+	p.remove_index_fast(0); // c moves to index 0
+	p.epoll_flush_attach();
+	ok(calls() == 4 && es.reactor.live_count() == 2 && es.pending_attach.empty(),
+		"one ADD for each of the two remaining entries (%llu calls)", calls());
+	drain(a[0]);
+	poke(c[1]);
+	n = p.epoll_wait_ready(1000);
+	ok(n == 1 && p.epoll_ready_index(0) == 0 && p.fds[0].fd == c[0],
+		"an entry moved before its ADD is reported at its new index");
+
+	// Entries still waiting for their ADD when the thread leaves epoll mode.
+	p.add(POLLIN, b[0], nullptr, 0);
+	const unsigned long long before = calls();
+	p.epoll_detach_all();
+	ok(calls() == before + 2 && es.reactor.live_count() == 0 && es.pending_attach.empty(),
+		"leaving epoll mode sends a DEL only for registered fds");
+	for (int *s : { a, b, c }) {
+		close(s[0]);
+		close(s[1]);
+	}
+}
+
 } // namespace
 
 int main() {
-	plan(82);
+	plan(91);
 	test_init_minimal();
 
 	test_add_remove_and_level_triggering();
@@ -490,6 +556,7 @@ int main() {
 	test_remove_closed_fd();
 	test_forget_keeps_newer_registration();
 	test_poll_refused_fds();
+	test_poll_deferred_attach();
 
 	test_cleanup_minimal();
 	return exit_status();

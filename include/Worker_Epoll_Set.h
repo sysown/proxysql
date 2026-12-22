@@ -63,6 +63,12 @@ struct Worker_Epoll_Set {
 	 *          registration is never removed by mistake.
 	 */
 	std::vector<uint32_t> fd_slot;
+	/**
+	 * @brief Tokens of the entries attached since the last wait, not in the kernel yet.
+	 * @details ProxySQL_Poll::epoll_flush_attach() installs them with the mask wanted by then.
+	 *          An entry removed in the meantime leaves a token that no longer resolves.
+	 */
+	std::vector<uint64_t> pending_attach;
 	std::vector<Bad_Entry> bad;        ///< entries whose fd the kernel refused (not ENOSPC/ENOMEM)
 	bool batch_full;                   ///< the last wait filled the buffer: do not block next time
 	bool attach_failed;                ///< an ADD failed for lack of resources: the thread must leave epoll mode

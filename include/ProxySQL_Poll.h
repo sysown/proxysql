@@ -71,6 +71,13 @@ class ProxySQL_Poll {
 	/** @brief Copies `fds[idx].events` to the entry's registration. */
 	void epoll_publish(unsigned int idx);
 	/**
+	 * @brief Registers (EPOLL_CTL_ADD) the entries attached since the last call.
+	 * @details Runs after the masks of this iteration are published and again right before
+	 *          the wait, so no entry is ever unwatched during a wait. An fd attached and
+	 *          removed between two calls costs no syscall.
+	 */
+	void epoll_flush_attach();
+	/**
 	 * @brief One epoll_wait(); the ready entries are collected in `epset->ready`.
 	 * @details `fds[].revents` is not written: the caller re-derives each entry's index
 	 *          from its data stream at use (DESIGN.md §5 step 6).
@@ -87,6 +94,7 @@ class ProxySQL_Poll {
 	int epoll_ready_index(size_t k) const;
 	private:
 	void epoll_attach(unsigned int idx);
+	void epoll_install(unsigned int idx);
 	void epoll_detach(unsigned int idx);
 	public:
 #endif // PROXYSQL_EPOLL_ENGINE

@@ -56,6 +56,7 @@ struct Reactor_Slot {
 	uint32_t want;   ///< Mask the consumer wants (user space).
 	uint32_t kernel; ///< Mask currently installed in the kernel.
 	bool live;       ///< True while the slot holds a registration.
+	bool installed;  ///< True once the kernel holds it (EPOLL_CTL_ADD done).
 };
 
 /**
@@ -126,12 +127,38 @@ public:
 	uint32_t add(int fd, uint32_t want, void* owner);
 
 	/**
+	 * @brief First half of add(): take a slot for @p fd without any syscall.
+	 *
+	 * The slot is live and has its token, but the kernel does not watch the fd until
+	 * install(). Until then set_want() only records the mask and remove() costs no
+	 * syscall, so a registration dropped before its first wait is free, and the ADD
+	 * carries the mask wanted at that wait instead of an earlier guess.
+	 *
+	 * @param fd As for add().
+	 * @param want As for add().
+	 * @param owner As for add().
+	 * @return The slot, or INVALID_SLOT if the reactor is not initialized or the fd
+	 *         is invalid.
+	 */
+	uint32_t reserve(int fd, uint32_t want, void* owner);
+
+	/**
+	 * @brief Second half of add(): EPOLL_CTL_ADD of a reserved slot with its current mask.
+	 *
+	 * @param slot A slot returned by reserve(). A slot already installed is left alone.
+	 * @return true on success. false if the slot is not live or the kernel refused the
+	 *         ADD: add_failures is incremented, the slot is freed and errno is set.
+	 */
+	bool install(uint32_t slot);
+
+	/**
 	 * @brief Change the wanted mask of a live slot.
 	 *
-	 * If @p want has a bit the kernel mask lacks, EPOLL_CTL_MOD installs
-	 * @p want immediately. Otherwise only @c want is updated (lazy
-	 * narrowing); filter_event() narrows the kernel mask later, and only if
-	 * an unwanted event fires.
+	 * A slot not installed yet only records @p want. For an installed one, if
+	 * @p want has a bit the kernel mask lacks, EPOLL_CTL_MOD installs @p want
+	 * immediately. Otherwise only @c want is updated (lazy narrowing);
+	 * filter_event() narrows the kernel mask later, and only if an unwanted
+	 * event fires.
 	 *
 	 * @param slot A live slot.
 	 * @param want New mask (bits outside MASK_BITS are dropped).
