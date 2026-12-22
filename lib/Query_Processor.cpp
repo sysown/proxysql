@@ -484,12 +484,18 @@ static inline bool pcre1_is_limit_error(int rc) {
 	return rc == PCRE_ERROR_RECURSIONLIMIT || rc == PCRE_ERROR_MATCHLIMIT;
 }
 
+// Any negative pcre_exec() code but NOMATCH is a failed evaluation, not a
+// no-match: a limit hit or another runtime error, e.g. nested recursion (#6510).
+static inline bool pcre1_is_match_error(int rc) {
+	return rc < 0 && rc != PCRE_ERROR_NOMATCH;
+}
+
 /**
  * @brief Matches @p subject the way pcrecpp's RE::PartialMatch() does.
- * @param out_rc Receives the pcre_exec() code, so a limit hit can be told
+ * @param out_rc Receives the pcre_exec() code, so an error can be told
  *   apart from "no match".
  * @return true on a match. An uncompilable regex never matches, as in
- *   pcrecpp; any pcre_exec() error is "no match", as in pcrecpp.
+ *   pcrecpp; a pcre_exec() error returns false, the caller checks out_rc.
  */
 static bool pcre1_partial_match(const re2_t* r, const char* subject, size_t len, int* out_rc) {
 	*out_rc = PCRE_ERROR_NOMATCH;
@@ -504,17 +510,17 @@ static bool pcre1_partial_match(const re2_t* r, const char* subject, size_t len,
 
 /**
  * @brief Runs the matches pcrecpp's RE::GlobalReplace() runs on @p subject,
- *   without rewriting, and reports the first limit hit.
+ *   without rewriting, and reports the first match error.
  *
  * GlobalReplace() stops at a failed match and keeps the rewrites done so far,
- * so a limit hit in the middle of a query would apply part of a rule. Running
+ * so an error in the middle of a query would apply part of a rule. Running
  * the same sequence first lets the caller leave the query unchanged instead.
  * The loop mirrors RE::GlobalReplace(): after an empty match it retries
  * anchored with PCRE_NOTEMPTY at the same offset, then advances one byte.
  * (The CRLF/UTF-8 advance in GlobalReplace() does not apply: rules are
  * compiled without newline or UTF-8 options.)
  *
- * @return 0, or the PCRE limit error that stopped a match.
+ * @return 0, or the PCRE error that stopped a match.
  */
 static int pcre1_global_replace_limit_check(const re2_t* r, const std::string& subject) {
 	if (r->pcre1 == nullptr) return 0;
@@ -528,7 +534,7 @@ static int pcre1_global_replace_limit_check(const re2_t* r, const std::string& s
 			rc = pcre_exec(r->pcre1, &r->pcre1_extra, subject.data(), len, start,
 				PCRE_ANCHORED | PCRE_NOTEMPTY, ovector, PCRE1_OVECTOR_SIZE);
 			if (rc < 0) {
-				if (pcre1_is_limit_error(rc)) return rc;
+				if (pcre1_is_match_error(rc)) return rc;
 				start++;
 				last_match_was_empty = false;
 				continue;
@@ -537,7 +543,7 @@ static int pcre1_global_replace_limit_check(const re2_t* r, const std::string& s
 			rc = pcre_exec(r->pcre1, &r->pcre1_extra, subject.data(), len, start,
 				0, ovector, PCRE1_OVECTOR_SIZE);
 			if (rc < 0) {
-				return pcre1_is_limit_error(rc) ? rc : 0;
+				return pcre1_is_match_error(rc) ? rc : 0;
 			}
 		}
 		start = ovector[1];
@@ -548,9 +554,9 @@ static int pcre1_global_replace_limit_check(const re2_t* r, const std::string& s
 
 /**
  * @brief Applies an engine 1 replace_pattern to @p query, as v3.0.11 did,
- *   unless a match of the rewrite hits a PCRE limit.
- * @param out_limit_rc Receives the PCRE limit error, or 0.
- * @return false when a limit was hit; @p query is then unchanged.
+ *   unless a match of the rewrite fails with a PCRE error.
+ * @param out_limit_rc Receives the PCRE error (a limit or another one), or 0.
+ * @return false on such an error; @p query is then unchanged.
  */
 static bool pcre1_rule_replace(const re2_t* r, const char* rewrite, bool global, std::string* query,
 	int* out_limit_rc) {
@@ -564,12 +570,12 @@ static bool pcre1_rule_replace(const re2_t* r, const char* rewrite, bool global,
 		r->re1->GlobalReplace(rewrite, query);
 	} else {
 		// Replace() leaves the query unchanged when its one match fails,
-		// for a limit hit too; the extra match only runs on that rare path,
-		// to tell a limit hit from "no match" for the log.
+		// for a match error too; the extra match only runs on that rare path,
+		// to tell an error from "no match".
 		if (r->re1->Replace(rewrite, query) == false && r->pcre1 != nullptr) {
 			int rc = PCRE_ERROR_NOMATCH;
 			pcre1_partial_match(r, query->data(), query->size(), &rc);
-			if (pcre1_is_limit_error(rc)) {
+			if (pcre1_is_match_error(rc)) {
 				*out_limit_rc = rc;
 				return false;
 			}
@@ -1241,28 +1247,33 @@ static bool rule_matches_regex(
 			}
 		} else if (compiled_regex->re1) {
 			// Same result as re1->PartialMatch(subject), which v3.0.11 used,
-			// except that a recursion/match limit hit is not a "no match":
+			// except that a limit hit or another error is not a "no match":
 			// the rule does not match, negated or not, as on engine 3 (#6466).
 			// The caller rejects the request (#6510).
 			int match_rc = PCRE_ERROR_NOMATCH;
 			rc = pcre1_partial_match(compiled_regex, subject, subject_length, &match_rc);
-			regex_is_valid = !pcre1_is_limit_error(match_rc);
+			regex_is_valid = !pcre1_is_match_error(match_rc);
 			if (!regex_is_valid) {
 				// A runtime failure, not a no-match: the caller rejects the request (#6510).
 				if (regex_failure) {
 					regex_failure->regex_index = regex_index;
-					regex_failure->resource_limit = true; // only limit errors reach here
+					regex_failure->resource_limit = pcre1_is_limit_error(match_rc);
 				}
 				static std::atomic<time_t> pcre1_match_limit_log_ts{0};
 				const time_t now = time(NULL);
 				time_t prev = pcre1_match_limit_log_ts.load(std::memory_order_relaxed);
 				if (now - prev >= 10 && pcre1_match_limit_log_ts.compare_exchange_strong(prev, now,
 					std::memory_order_relaxed)) {
-					proxy_warning("Query rule %d: %s matching stopped with PCRE error %d (%s limit %lu reached), the request is rejected; consider '[\\s\\S]*' or '(?s).*' instead of '(.|\\n)*'\n",
-						qr->rule_id, (regex_index==1 ? "match_digest" : "match_pattern"), match_rc,
-						(match_rc == PCRE_ERROR_RECURSIONLIMIT ? "recursion" : "match"),
-						(match_rc == PCRE_ERROR_RECURSIONLIMIT ? compiled_regex->pcre1_extra.match_limit_recursion :
-							compiled_regex->pcre1_extra.match_limit));
+					if (pcre1_is_limit_error(match_rc)) {
+						proxy_warning("Query rule %d: %s matching stopped with PCRE error %d (%s limit %lu reached), the request is rejected; consider '[\\s\\S]*' or '(?s).*' instead of '(.|\\n)*'\n",
+							qr->rule_id, (regex_index==1 ? "match_digest" : "match_pattern"), match_rc,
+							(match_rc == PCRE_ERROR_RECURSIONLIMIT ? "recursion" : "match"),
+							(match_rc == PCRE_ERROR_RECURSIONLIMIT ? compiled_regex->pcre1_extra.match_limit_recursion :
+								compiled_regex->pcre1_extra.match_limit));
+					} else {
+						proxy_warning("Query rule %d: %s matching failed with PCRE error %d, the request is rejected\n",
+							qr->rule_id, (regex_index==1 ? "match_digest" : "match_pattern"), match_rc);
+					}
 				}
 			}
 		}
@@ -3428,17 +3439,22 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 						if (pcre1_rule_replace(re2p, qr->replace_pattern,
 								(qr->re_modifiers & QP_RE_MOD_GLOBAL) == QP_RE_MOD_GLOBAL,
 								ret->new_query, &limit_rc) == false) {
-							reject_on_rule_failure(qr, "replace_pattern", true);
+							reject_on_rule_failure(qr, "replace_pattern", pcre1_is_limit_error(limit_rc));
 							static std::atomic<time_t> pcre1_replace_limit_log_ts{0};
 							const time_t now = time(NULL);
 							time_t prev = pcre1_replace_limit_log_ts.load(std::memory_order_relaxed);
 							if (now - prev >= 10 && pcre1_replace_limit_log_ts.compare_exchange_strong(prev, now,
 								std::memory_order_relaxed)) {
-								proxy_warning("Query rule %d: replace_pattern stopped with PCRE error %d (%s limit %lu reached), the request is rejected; consider '[\\s\\S]*' or '(?s).*' instead of '(.|\\n)*'\n",
-									qr->rule_id, limit_rc,
-									(limit_rc == PCRE_ERROR_RECURSIONLIMIT ? "recursion" : "match"),
-									(limit_rc == PCRE_ERROR_RECURSIONLIMIT ? re2p->pcre1_extra.match_limit_recursion :
-										re2p->pcre1_extra.match_limit));
+								if (pcre1_is_limit_error(limit_rc)) {
+									proxy_warning("Query rule %d: replace_pattern stopped with PCRE error %d (%s limit %lu reached), the request is rejected; consider '[\\s\\S]*' or '(?s).*' instead of '(.|\\n)*'\n",
+										qr->rule_id, limit_rc,
+										(limit_rc == PCRE_ERROR_RECURSIONLIMIT ? "recursion" : "match"),
+										(limit_rc == PCRE_ERROR_RECURSIONLIMIT ? re2p->pcre1_extra.match_limit_recursion :
+											re2p->pcre1_extra.match_limit));
+								} else {
+									proxy_warning("Query rule %d: replace_pattern failed with PCRE error %d, the request is rejected\n",
+										qr->rule_id, limit_rc);
+								}
 							}
 						}
 					} else if (re2p->pcre2_rewrite) {

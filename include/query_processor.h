@@ -416,7 +416,7 @@ class Query_Processor_Output {
 struct QP_regex_failure {
 	/** 0 when no failure, 1 for match_digest, 2 for match_pattern. */
 	int regex_index = 0;
-	/** true for a match/recursion/heap/depth limit, false for another match error. */
+	/** true for a match or recursion limit (PCRE2 also heap and depth), false for another match error. */
 	bool resource_limit = false;
 };
 
@@ -459,8 +459,8 @@ void __reset_rules(std::vector<QP_rule_t*>* qrs);
  *   whole statement.
  * @param rewritten_length Byte length of @p rewritten_query, or std::string::npos.
  * @param regex_failure Optional output. Filled when a regex runtime failure
- *   (match/recursion/heap/depth limit or another match error) stopped the
- *   evaluation, and left untouched otherwise. It tells which criterion failed
+ *   (match or recursion limit, on PCRE2 also heap or depth, or another match
+ *   error) stopped the evaluation, and left untouched otherwise. It tells which criterion failed
  *   and whether a resource limit was hit. A failure returns false, which is not
  *   the same as a completed no-match: the caller must reject the request
  *   instead of continuing with other rules or the default route (#6510).
