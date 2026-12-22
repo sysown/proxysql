@@ -2169,6 +2169,12 @@ int MySQL_Data_Stream::assign_fd_from_mysql_conn() {
 	return fd;
 }
 
+void MySQL_Data_Stream::sync_connecting_fd() {
+	if (myconn == NULL || mypolls == NULL || fd == myconn->fd) return;
+	assign_fd_from_mysql_conn();
+	mypolls->update_fd_at_index(poll_fds_idx, fd);
+}
+
 void MySQL_Data_Stream::unplug_backend() {
 	DSS=STATE_NOT_INITIALIZED;
 	myconn=NULL;

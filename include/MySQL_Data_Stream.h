@@ -334,6 +334,13 @@ class MySQL_Data_Stream
 
 	void check_data_flow();
 	int assign_fd_from_mysql_conn();
+	/**
+	 * @brief Follows the socket of a backend that is still connecting.
+	 * @details The client library moves to a new socket when an address refuses the connection
+	 *          and the host has another one: the old fd is closed, and the poll entry must
+	 *          name the new one. To be called after every step of an asynchronous connect.
+	 */
+	void sync_connecting_fd();
 
 	unsigned char * resultset2buffer(bool);
 	void buffer2resultset(unsigned char *, unsigned int);
