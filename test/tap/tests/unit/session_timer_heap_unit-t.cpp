@@ -243,8 +243,12 @@ void test_randomized() {
 	uint64_t prev = 0;
 	bool drained = true;
 	while (Item* t = h.pop()) {
-		drained = drained && t->heap_key >= prev && t->heap_key == ref.begin()->first;
-		ref.erase(ref.begin());
+		if (ref.empty()) {
+			drained = false; // the heap holds more than the reference: keep popping, compare nothing
+		} else {
+			drained = drained && t->heap_key >= prev && t->heap_key == ref.begin()->first;
+			ref.erase(ref.begin());
+		}
 		prev = t->heap_key;
 	}
 	ok(drained && ref.empty(), "draining yields the reference order");

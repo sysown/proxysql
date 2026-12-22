@@ -392,7 +392,8 @@ clients, so the normal v4.0 run exercises mostly poll mode.
   On a `ci/pr-<N>` dispatch the label of PR N counts, as for the tier labels.
 - It adds a second run of every v4.0 TAP group next to the normal one, with
   `CI_WORKER_ENGINE=epoll`: the harness starts ProxySQL with
-  `mysql-` and `pgsql-worker_epoll_client_threshold=0` and fails the group unless
+  `mysql-worker_epoll_client_threshold=0` and
+  `pgsql-worker_epoll_client_threshold=0`, and fails the group unless
   every worker thread ended in epoll mode (`test/infra/README.md`, section 10.1).
 - It reuses the v4.0 build of the selected mode (normal or `ci:asan`): no extra
   build. The extra checks have `epoll` in their name, e.g.
@@ -404,7 +405,7 @@ clients, so the normal v4.0 run exercises mostly poll mode.
   `mysqlx-tsan-g1`) and suites that run no TAP group (basictests, selftests,
   repltests, shuntest, MySQLX e2e, unit ASAN/TSAN) are not repeated. `ai-g1`, `ai-g2` and
   `no-infra-g1` are repeated: they start ProxySQL.
-- Pushes and manual dispatches never add it.
+- Pushes and manual dispatches other than `ci/pr-<N>` never add it.
 
 The flag injection is simple `sed` into `docker-compose.yml` before the
 build runs:

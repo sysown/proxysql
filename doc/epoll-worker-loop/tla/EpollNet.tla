@@ -28,7 +28,7 @@ CONSTANTS
   Thresh,      \* client output at which the backend is not read (frontend slow)
   PT,          \* length of a throttle pause
   Throttle,    \* TRUE: writing to the client can pause the session
-  Variant      \* "pr" | "no_touch_on_event" | "event_stream_only" | "no_pause_timer"
+  Variant      \* "pr" | "event_stream_only" | "no_pause_timer"
 
 VARIABLES
   now, pc, tWait,
@@ -137,7 +137,7 @@ Dispatch ==
            ELSE UNCHANGED <<cOut, cW>>
   /\ IF cRev # {} \/ bRev # {}
      THEN /\ toProc' = 1 /\ rdy' = TRUE
-          /\ touched' = (IF Variant = "no_touch_on_event" THEN touched ELSE TRUE)
+          /\ touched' = TRUE
      ELSE UNCHANGED <<toProc, rdy, touched>>
   /\ UNCHANGED <<now, tWait, status, sent, bIn, bLeft, pauseUntil,
                  cWant, bWant, cKern, bKern, cRev, bRev, heapKey, wm>>

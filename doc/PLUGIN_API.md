@@ -106,7 +106,7 @@ All types are defined in `include/ProxySQL_Plugin.h`:
 ```cpp
 struct ProxySQL_PluginDescriptor {
     const char *name;                         // Human-readable plugin name
-    uint32_t abi_version;                     // PROXYSQL_PLUGIN_ABI_VERSION (currently 16)
+    uint32_t abi_version;                     // PROXYSQL_PLUGIN_ABI_VERSION (currently 20)
     proxysql_plugin_init_cb init;             // bool (*)(ProxySQL_PluginServices *)
     proxysql_plugin_start_cb start;           // bool (*)()
     proxysql_plugin_stop_cb stop;             // bool (*)()
@@ -121,7 +121,7 @@ struct ProxySQL_PluginDescriptor {
 | Field              | Type          | Description                                               |
 |--------------------|---------------|-----------------------------------------------------------|
 | `name`             | `const char*` | Plugin identifier, used in logging.                        |
-| `abi_version`      | `uint32_t`    | Set from `PROXYSQL_PLUGIN_ABI_VERSION`. An ABI-19 core accepts generic plugin layouts 1–10, 13, 16, 17, 18, and 19. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15 are rejected because their by-value discovery payload is incompatible with ABI 16. The plugin's DEBUG tag must also match the core. See the ABI reference for the per-version matrix. |
+| `abi_version`      | `uint32_t`    | Set from `PROXYSQL_PLUGIN_ABI_VERSION`. An ABI-20 core accepts generic plugin layouts 1–10, 13, 16, 17, 18, 19, and 20; a plugin that uses session or worker-thread objects directly must be layout 20. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15 are rejected because their by-value discovery payload is incompatible with ABI 16. The plugin's DEBUG tag must also match the core. See the ABI reference for the per-version matrix. |
 | `init`             | callback      | Phase E — called with live services; register commands, hooks, and non-persistent tables here. Persistent `config_db` tables must have been declared through `register_schemas` in Phase B. |
 | `start`            | callback      | Phase F — start threads, open sockets, load config.        |
 | `stop`             | callback      | Called on shutdown.  Pairs with `init`, not `start`: if `init` returned true and `start` later failed, `stop` is still called so the plugin can release resources it allocated in `init`. |
@@ -151,11 +151,21 @@ therefore `20` in a release build and `0x40000014` in a DEBUG build.
 Plugins MUST assign `abi_version` from `PROXYSQL_PLUGIN_ABI_VERSION` rather
 than hard-coding either raw value. The loader first requires the DEBUG bit to
 match the running core exactly, because DEBUG-only fields change core object
-layouts. It then masks that bit. An ABI-19 core accepts generic plugin layouts
-1–10, 13, 16, 17, 18, and 19. Layouts 11 and 12 are reserved and rejected. Layouts 14 and
+layouts. It then masks that bit. An ABI-20 core accepts generic plugin layouts
+1–10, 13, 16, 17, 18, 19, and 20. Layouts 11 and 12 are reserved and rejected. Layouts 14 and
 15 are rejected because their by-value discovery payload is incompatible with
 ABI 16. A release plugin cannot load into a DEBUG core, or
-vice versa, even when both use layout version 19.
+vice versa, even when both use layout version 20.
+
+ABI 20 changes no descriptor or services layout. It marks a change of the
+core object layouts: on Linux, sessions and worker threads carry the state of
+the event-driven worker loop (`doc/epoll-worker-loop/DESIGN.md`), which moves
+the members declared after it. A plugin that only uses the descriptor and the
+services is not affected and still loads at an older accepted layout. A plugin
+that reads session or worker-thread objects directly must be rebuilt against
+the ABI-20 headers: the loader enforces this for the in-tree plugins that do
+so, `duckdb` and `genai`, and rejects them below layout 20. It cannot detect
+it for other plugins.
 
 The plugin named `aws` requires layout 16 or newer. Pre-integration AWS
 binaries used conflicting layouts 10, 11, and 12, and ABI-14/15 builds use an
@@ -835,8 +845,10 @@ void register_stats_table(ProxySQL_PluginServices& services,
 - **No dependency resolution**: Plugins are loaded in the order listed in
   `proxysql.cnf`. If one plugin depends on another, the dependency must be
   listed first.
-- **ABI compatibility**: An ABI-19 core accepts generic plugin layouts 1–10,
-  13, 16, 17, 18, and 19. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15
+- **ABI compatibility**: An ABI-20 core accepts generic plugin layouts 1–10,
+  13, 16, 17, 18, 19, and 20. A plugin that uses session or worker-thread
+  objects directly must be rebuilt at layout 20; the loader checks this only
+  for `duckdb` and `genai`. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15
   are rejected because their by-value discovery payload is incompatible with
   ABI 16. The core also requires the `PROXYSQL_PLUGIN_ABI_DEBUG_BIT` setting to
   match exactly. Newly built plugins must set

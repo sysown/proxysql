@@ -129,7 +129,7 @@ namespace prometheus { class Registry; }
 // -DDEBUG (or vice versa), silently disagrees with the core about these
 // offsets while still reporting a numerically "compatible" abi_version
 // under the plain ABI 1..20 scheme above (e.g. a release plugin's
-// abi_version=18 is <= a debug core's max=19, so the ordinary
+// abi_version=18 is <= a debug core's max=20, so the ordinary
 // forward-compatibility range check does not catch it).
 //
 // What is PROVEN (measured, both ways, against MySQL_Data_Stream.h):

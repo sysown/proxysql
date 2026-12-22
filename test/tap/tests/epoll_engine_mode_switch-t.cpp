@@ -183,9 +183,14 @@ struct clients_t {
  */
 bool open_clients(const protocol_t& p, int n, clients_t& clients) {
 	std::vector<std::unique_ptr<client_t>> fresh;
+	// client_t does not close its connection when destroyed: on failure, close those opened here.
+	const auto close_fresh = [&fresh]() { for (auto& c : fresh) c->close(); };
 	for (int i = 0; i < n; i++) {
 		auto c = p.connect();
-		if (!c) return false;
+		if (!c) {
+			close_fresh();
+			return false;
+		}
 		fresh.push_back(std::move(c));
 	}
 	std::map<uint32_t, int> where;
@@ -197,6 +202,7 @@ bool open_clients(const protocol_t& p, int n, clients_t& clients) {
 	}, WAIT_US, STEP_US);
 	if (listed.first) {
 		diag("%s: only %d of %d new clients are in the processlist", p.name.c_str(), listed.second, n);
+		close_fresh();
 		return false;
 	}
 	for (auto& c : fresh) {
@@ -402,7 +408,19 @@ void run_pgsql_cancels(const protocol_t& p) {
 		auto conn = pg_create_connection(cl, BACKEND);
 		if (!conn || !PQsendQuery(conn.get(), "SELECT pg_sleep(30)")) break;
 		PQflush(conn.get());
-		usleep(200 * 1000); // let the query reach the backend
+		// A cancel request is dropped unless the session is running its query on a backend.
+		const string sid = std::to_string(PQbackendPID(conn.get()));
+		const auto running = wait_for_cond<string>([&]() -> rc_t<string> {
+			const string n = admin_value("SELECT COUNT(*) FROM stats_pgsql_processlist WHERE SessionID=" + sid
+				+ " AND command='Query' AND backend_state='active'");
+			return { n == "1" ? 1 : 0, n };
+		}, WAIT_US, 20 * 1000);
+		if (running.first) {
+			diag("pgsql: round %d: session %s is not running its query after %u s: %s", i, sid.c_str(), WAIT_US / 1000000,
+				admin_value("SELECT COUNT(*) || ' row(s), command ' || IFNULL(MAX(command),'-') || ', backend ' || IFNULL(MAX(backend_state),'-')"
+					" FROM stats_pgsql_processlist WHERE SessionID=" + sid).c_str());
+			break;
+		}
 		PGcancel* cancel = PQgetCancel(conn.get());
 		std::vector<std::thread> senders;
 		for (int r = 0; r < REQUESTS; r++) {

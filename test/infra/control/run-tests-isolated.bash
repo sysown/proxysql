@@ -365,6 +365,10 @@ sys.exit(0 if any('${TAP_GROUP}' in v for v in groups.values()) else 1)
     exit $?
 fi
 
+# Cleanup old test runner if exists. Before the checks below, which can stop
+# the script: a runner left by an interrupted run must not outlive this one.
+docker rm -f "${TEST_CONTAINER}" >/dev/null 2>&1 || true
+
 # CI_WORKER_ENGINE=epoll (v4.0 only): the group starts with every worker thread
 # in epoll mode, and must end having used it. See worker-engine.bash.
 source "${SCRIPT_DIR}/worker-engine.bash"
@@ -372,9 +376,6 @@ worker_engine_resolve
 if [ "${WORKER_ENGINE_EPOLL}" = "1" ]; then
     worker_engine_verify_runtime
 fi
-
-# Cleanup old test runner if exists
-docker rm -f "${TEST_CONTAINER}" >/dev/null 2>&1 || true
 
 # Prepare logs path
 TESTS_LOGS_PATH_HOST="${INFRA_LOGS_PATH}/${INFRA_ID}/tests"

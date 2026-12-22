@@ -23,8 +23,9 @@ These configurations pass. Three more are expected to fail, and show what a rule
 | `EpollSched-bypass.cfg` | `FireOnce` | The idle deadline with no watermark at all: it fires in every iteration when the maintenance check declines to close the session. |
 | `EpollReg-gap.cfg` | `NoAbort` | A socket closed while its entry stays in the poll array: the next socket of this thread with the same number stops the process at `epoll_attach()`. Every owner must remove the entry before another socket can be attached. |
 
-`EpollReg` also has `HookMode`: with `"onchange"` or `"never"` instead of `"always"`, the
-socket a client library opened for the next address of a backend is not watched, which is why
+`EpollReg` also has `HookMode`: with `"never"` instead of `"always"`, the socket a client
+library opened for the next address of a backend is not watched; with `"onchange"` it is
+missed only when it got the fd number of the socket it replaces. This is why
 `epoll_connect_step()` runs after every connect step.
 
 The models bound time, queue sizes and the number of sockets; they show that the rules hold

@@ -58,9 +58,10 @@ struct Worker_Epoll_Set {
 	std::vector<Ready_Entry> ready;    ///< entries reported by the last wait
 	/**
 	 * @brief Reactor slot + 1 currently registered for each fd number (0: none).
-	 * @details Guards DEL: a slot whose fd was closed behind our back (and whose number was
-	 *          reused by a newer registration) is released without a DEL, so the newer
-	 *          registration is never removed by mistake.
+	 * @details The fd guard: an fd number names at most one live slot. epoll_attach() finds
+	 *          a slot still holding the number it is given, and epoll_detach() a slot the
+	 *          guard does not hold, only after a bookkeeping bug (an fd closed without its
+	 *          entry being removed, a double attach): both log it and abort, in every build.
 	 */
 	std::vector<uint32_t> fd_slot;
 	/**
