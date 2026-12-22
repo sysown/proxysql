@@ -129,20 +129,20 @@ const vector<pair<unsigned char*, size_t>> srv_resps = {
 
 // Set by the fake server once the client closed its connection.
 static std::atomic<bool> srv_saw_client_close { false };
-// Set by the fake server once it listens: a client that connects earlier is refused.
-static std::atomic<bool> srv_listening { false };
+// The port the fake server listens on, chosen by the system; 0 until it listens.
+static std::atomic<int> srv_port { 0 };
 
 /**
- * @brief Creates a fake server with the specified port.
+ * @brief Creates a fake server on a port chosen by the system, published in 'srv_port'.
  * @details For each client input, the server reads and discards it, and sends the next
  *  message specified in the list 'srv_resps'. For description see doc on 'srv_resps'.
- * @param port The port in which the server should listen.
  * @return 0 if the server shutdown succesfully, 1 otherwise.
  */
-int fake_server(int port) {
+int fake_server() {
 	int sockfd, clientfd;
 	struct sockaddr_in server_addr, client_addr;
 	socklen_t client_addr_len = sizeof(client_addr);
+	socklen_t server_addr_len = sizeof(server_addr);
 
 	// Create socket
 	sockfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -155,7 +155,7 @@ int fake_server(int port) {
 	memset(&server_addr, 0, sizeof(server_addr));
 	server_addr.sin_family = AF_INET;
 	server_addr.sin_addr.s_addr = INADDR_ANY;
-	server_addr.sin_port = htons(port);
+	server_addr.sin_port = htons(0); // any free port: nothing else can hold it
 
 	int opval = 1;
 	if (setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opval, sizeof(int)) < 0) {
@@ -174,8 +174,12 @@ int fake_server(int port) {
 		exit(1);
 	}
 
-	srv_listening = true;
-	diag("Server started on port %d", port);
+	if (getsockname(sockfd, (struct sockaddr *)&server_addr, &server_addr_len) == -1) {
+		perror("getsockname");
+		exit(1);
+	}
+	srv_port = ntohs(server_addr.sin_port);
+	diag("Server started on port %d", srv_port.load());
 
 	// Accept connection
 	clientfd = accept(sockfd, (struct sockaddr *)&client_addr, &client_addr_len);
@@ -243,21 +247,21 @@ int fake_server(int port) {
  *       receiving the malformed packet.
  */
 void test_malformed_packet() {
-	const uint16_t port { 9091 };
 	const char* user { "foo" };
 	const char* pass { "bar" };
-	std::thread srv_th(fake_server, port);
+	std::thread srv_th(fake_server);
 	MYSQL* conn = mysql_init(NULL);
 
 	// The server thread has to bind and listen before the client connects. Without a
 	// listening server there is nothing to test: the checks below are not run, and the
 	// test fails on its plan.
-	const auto listening = wait_for_cond<bool>(
-		[]() -> rc_t<bool> { return { srv_listening ? 1 : 0, srv_listening.load() }; },
+	const auto listening = wait_for_cond<int>(
+		[]() -> rc_t<int> { return { srv_port != 0 ? 1 : 0, srv_port.load() }; },
 		10 * 1000 * 1000, 1000
 	);
+	const int port = listening.second;
 	if (listening.first != 0) {
-		diag("The fake server is not listening on port %d after 10s", port);
+		diag("The fake server is not listening after 10s");
 		goto cleanup;
 	}
 
