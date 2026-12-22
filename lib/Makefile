@@ -4,6 +4,7 @@
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
+include $(PROXYSQL_PATH)/include/proxysql_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk
 
 IDIRS :=	-I$(PROXYSQL_IDIR) \
@@ -36,6 +37,11 @@ endif
 ifeq ($(UNAME_S),Darwin)
 	IDIRS += -I/usr/local/include -I/opt/homebrew/include
 	LDIRS += -L/usr/local/lib -L/opt/homebrew/lib
+endif
+ifeq ($(UNAME_S),FreeBSD)
+	# System packages (e.g. libuuid's uuid/uuid.h) install under LOCALBASE.
+	LOCALBASE ?= /usr/local
+	IDIRS += -I$(LOCALBASE)/include
 endif
 
 LDIRS :=	-L$(JEMALLOC_LDIR) \
@@ -144,7 +150,7 @@ default: libproxysql.a
 
 _OBJ_CXX := ProxySQL_GloVars.oo network.oo debug.oo configfile.oo Query_Cache.oo SpookyV2.oo MySQL_Authentication.oo MySQL_Backend_Auth.oo Aws_Iam_Provider.oo Aws_Locality_Manager.oo MySQL_Passthrough_Auth_Cache.oo gen_utils.oo sqlite3db.oo mysql_connection.oo MySQL_HostGroups_Manager.oo mysql_data_stream.oo MySQL_Thread.oo MySQL_Session.oo MySQL_Protocol.oo mysql_backend.oo Query_Processor.oo MySQL_Query_Processor.oo PgSQL_Query_Processor.oo  ProxySQL_Admin.oo ProxySQL_Config.oo ProxySQL_Restapi.oo MySQL_Monitor.oo MySQL_Logger.oo log_utils.oo thread.oo MySQL_PreparedStatement.oo ProxySQL_Cluster.oo ClickHouse_Authentication.oo ClickHouse_Server.oo ProxySQL_Statistics.oo Chart_bundle_js.oo ProxySQL_HTTP_Server.oo ProxySQL_RESTAPI_Server.oo font-awesome.min.css.oo main-bundle.min.css.oo MySQL_Variables.oo MySQL_User_Variables.oo c_tokenizer.oo proxysql_utils.oo proxysql_coredump.oo proxysql_sslkeylog.oo \
 	sha256crypt.oo \
-	ProxySQL_PluginManager.oo ProxySQL_PluginCLI.oo ProxySQL_PluginSecrets.oo ProxySQL_PluginListenerGate.oo ProxySQL_PluginConfig.oo ProxySQL_ManagedRuntime.oo \
+	ProxySQL_PluginManager.oo ProxySQL_PluginCLI.oo ProxySQL_PluginSecrets.oo ProxySQL_PluginListenerGate.oo ProxySQL_PluginListenerReservations.oo ProxySQL_PluginRawBackend.oo ProxySQL_PluginConfig.oo ProxySQL_ManagedRuntime.oo \
 	ProxySQL_ServerDiscovery.oo \
 	ProxySQL_StartupGate.oo \
 	ProxySQL_ClusterPluginHash.oo \
@@ -186,12 +192,20 @@ _OBJ_CXX += Embedded_SQLite_Adapter.oo Embedded_Admin_SQLite_Policy.oo Embedded_
 endif
 
 ifeq ($(PROXYSQL31),1)
-_OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo
+_OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo MySQL_Query_Attributes.oo
+endif
+
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += ProxySQL_Cluster_Leader.oo TSDB_Cluster_Aggregator.oo
 endif
 
 # TSDB object files
 ifeq ($(PROXYSQLTSDB),1)
+ifeq ($(PROXYSQL40),1)
+_OBJ_CXX += TSDB_Dashboard_v40_html.oo
+else
 _OBJ_CXX += TSDB_Dashboard_html.oo
+endif
 endif
 
 # FFTO object files
@@ -206,11 +220,15 @@ endif
 
 OBJ_CXX := $(patsubst %,$(ODIR)/%,$(_OBJ_CXX))
 HEADERS := ../include/*.h ../include/*.hpp
+# Recompile against changes to the selected Connector/C installation,
+# even when the tier flag and include path remain the same.
+MARIADB_BUILD_INPUTS := $(wildcard $(MARIADB_IDIR)/*.h $(MARIADB_IDIR)/mysql/*.h) \
+	$(wildcard $(MARIADB_LDIR)/libmariadbclient.a)
 
 %.ko: %.cpp $(HEADERS)
 	$(CXX) -fPIC -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS)
 
-$(ODIR)/proxy_sqlite3_symbols.oo: proxy_sqlite3_symbols.cpp $(HEADERS) $(BUILD_FLAGS_STAMP)
+$(ODIR)/proxy_sqlite3_symbols.oo: proxy_sqlite3_symbols.cpp $(HEADERS) $(MARIADB_BUILD_INPUTS) $(BUILD_FLAGS_STAMP)
 	$(CXX) -fPIC -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS) -DSQLITE_CORE -DSQLITE_VEC_STATIC
 
 # Keep the ABI-9 server-discovery registry object fresh when its public
@@ -221,7 +239,7 @@ $(ODIR)/ProxySQL_PluginManager.oo: ../include/ProxySQL_ServerDiscovery.h
 # ParserSQL header/ABI updates accompany its rebuilt archive.
 $(addprefix $(ODIR)/,Query_Processor_ParserSQL.oo): $(PARSERSQL_LDIR)/libsqlparser.a
 
-$(ODIR)/%.oo: %.cpp $(HEADERS) $(BUILD_FLAGS_STAMP)
+$(ODIR)/%.oo: %.cpp $(HEADERS) $(MARIADB_BUILD_INPUTS) $(BUILD_FLAGS_STAMP)
 	$(CXX) -fPIC -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS)
 
 # Recreate the archive from scratch: `ar rcs` replaces/inserts members but never

@@ -2,6 +2,7 @@
 #include "proxysql.h"
 #include "cpp.h"
 #include <zlib.h>
+#include <algorithm>
 #ifndef UNIX_PATH_MAX
 #define UNIX_PATH_MAX    108
 #endif 
@@ -286,6 +287,12 @@ enum pgsql_sslstatus PgSQL_Data_Stream::do_ssl_handshake() {
 	}
 #ifdef PROXYSQL31
 	else if (status == PGSQL_SSLSTATUS_FAIL && myds_type == MYDS_FRONTEND) {
+		// A certificate refused by pgsql_client_verify_cb: only the client gets the alert, so log it.
+		// The verify result is kept on the SSL, get_sslstatus() clearing the error queue does not lose it.
+		const long rc = SSL_get_verify_result(ssl);
+		if (rc != X509_V_OK) {
+			proxy_error("Disconnecting %s:%d: X509 client SSL certificate verify error: (%ld:%s)\n", addr.addr, addr.port, rc, X509_verify_cert_error_string(rc));
+		}
 		flush_tls_output_on_failure();
 	}
 #endif
@@ -394,6 +401,10 @@ PgSQL_Data_Stream::~PgSQL_Data_Stream() {
 		free(proxy_addr.addr);
 		proxy_addr.addr = NULL;
 	}
+#ifdef PROXYSQL31
+	delete PROXY_info;
+	PROXY_info = nullptr;
+#endif // PROXYSQL31
 
 	free_pgsql_real_query();
 
@@ -637,9 +648,37 @@ int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
 			if (queueIN.partial == 0) {
 				// we are reading the very first packet
 				// to avoid issue with SSL, we will only read the header and eventually the first packet
+#ifdef PROXYSQL31
+				// The rest of a PROXY header split by the network (see below).
+				if (proxy_header_len > 0) {
+					if (!read_proxy_protocol_header()) {
+						shut_soft();
+						return -1;
+					}
+					return 0; // the startup packet (or a direct TLS ClientHello) is read on the next POLLIN
+				}
+#endif // PROXYSQL31
 				r = recv(fd, queue_w_ptr(queueIN), 5, 0);
 #ifdef PROXYSQL31
-				// v3.1+ only: on the Stable tier these bytes still read as a packet and close the connection, as before.
+				// PROXY protocol v1 (pgsql-proxy_protocol_networks): a load balancer may send a text
+				// header before the startup packet. The bytes read here cannot start a valid first
+				// packet ('P' as the first byte of a length is far above the queue capacity), so this
+				// does not change how any PostgreSQL client is read. The header is consumed, never
+				// committed to queueIN, and the startup packet is then read as the first packet, as
+				// usual. A header split by the network, even within these 5 bytes, is completed on
+				// the next reads.
+				if (r > 0 && myds_type == MYDS_FRONTEND && !proxy_header_checked && !first_byte_checked
+					&& memcmp(queue_w_ptr(queueIN), "PROXY", std::min(r, 5)) == 0) {
+					memcpy(proxy_header_buf, queue_w_ptr(queueIN), r);
+					proxy_header_len = r;
+					bytes_info.bytes_recv += r;
+					if (!read_proxy_protocol_header()) {
+						shut_soft();
+						return -1;
+					}
+					return 0; // the startup packet (or a direct TLS ClientHello) is read on the next POLLIN
+				}
+				// v3.1+ only: on the v3.0 tier these bytes still read as a packet and close the connection, as before.
 				// Direct TLS (PostgreSQL 17+ sslnegotiation=direct): the client opens with a TLS handshake record
 				// (0x16) instead of a startup packet. Spotted in this read, so no extra syscall: as PostgreSQL's
 				// raw_buf, the bytes already read are replayed into OpenSSL. EOF and EAGAIN are left to the code below.
@@ -647,6 +686,7 @@ int PgSQL_Data_Stream::read_from_net(bool allow_recv) {
 				// where PostgreSQL answers 'N' (unchanged ProxySQL behaviour, outside direct TLS).
 				if (r > 0 && myds_type == MYDS_FRONTEND && !first_byte_checked) {
 					first_byte_checked = true;
+					proxy_header_checked = true; // the PROXY header can only come first
 					const unsigned char* first = (const unsigned char*)queue_w_ptr(queueIN);
 					if (first[0] == 0x16) {
 						const char* refusal = !pgsql_thread___have_ssl ? "pgsql-have_ssl is false" :
@@ -935,7 +975,12 @@ int PgSQL_Data_Stream::write_to_net() {
 	//VALGRIND_DISABLE_ERROR_REPORTING;
 	// splitting the ternary operation in IF condition for better readability 
 	if (encrypted) {
+#ifdef PROXYSQL31
+		// A borrowed span can be a whole oversized packet: encrypt it in chunks (see ssl_write_chunk).
+		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), s > ssl_write_chunk ? ssl_write_chunk : s);
+#else
 		bytes_io = SSL_write(ssl, queue_r_ptr(queueOUT), s);
+#endif // PROXYSQL31
 		//proxy_info("Used SSL_write to write %d bytes\n", bytes_io);
 		proxy_debug(PROXY_DEBUG_NET, 7, "Session=%p, Datastream=%p: SSL_write() wrote %d bytes . queueOUT before: %u\n", sess, this, bytes_io, queue_data(queueOUT));
 		if (ssl_write_len || BIO_number_written(wbio_ssl) > BIO_number_read(wbio_ssl)) {
@@ -1296,6 +1341,43 @@ int PgSQL_Data_Stream::array2buffer() {
 	// points at the packet, not at the owned ring.
 	if (queueOUT.buffer != queueOUT.storage) {
 		return 0;
+	}
+
+	// If local protocol replies precede a small result, staging them in the
+	// ring would split the already available response into two socket writes
+	// (and, with TLS, separate records). Coalesce the queued entries before
+	// staging, so the existing borrowed-span path can send them together.
+	// Limit the copy to one TLS fragment and leave larger result slabs alone.
+	// The fixed ring stays small and partial writes retain the combined span.
+	// Keep original queue entries when outgoing packet history is enabled.
+	if (queue_data(queueOUT) == 0 && queueOUT.partial == 0 &&
+			PSarrayOUT->len > 1 && PSarrayOUT->index(0)->size <= queueOUT.capacity &&
+			!GloVars.global.data_packets_history_size) {
+		unsigned int combined_size = 0;
+		unsigned int count = 0;
+		while (count < PSarrayOUT->len) {
+			const unsigned int size = PSarrayOUT->index(count)->size;
+			if (size > PGSQL_TLS_MAX_SEND_FRAGMENT - combined_size) break;
+			combined_size += size;
+			++count;
+		}
+		if (count > 1 && combined_size > queueOUT.capacity) {
+			unsigned char* combined = static_cast<unsigned char*>(l_alloc(combined_size));
+			if (combined) {
+				unsigned int offset = 0;
+				for (unsigned int i = 0; i < count; ++i) {
+					PtrSize_t* packet = PSarrayOUT->index(i);
+					memcpy(combined + offset, packet->ptr, packet->size);
+					offset += packet->size;
+					l_free(packet->size, packet->ptr);
+				}
+				PSarrayOUT->index(0)->ptr = combined;
+				PSarrayOUT->index(0)->size = combined_size;
+				PSarrayOUT->remove_index_range(1, count - 1);
+				// The ordinary borrow below counts the merged entry once.
+				pkts_sent += count - 1;
+			}
+		}
 	}
 #endif
 	while (cont) {
@@ -1858,6 +1940,12 @@ int PgSQL_Data_Stream::buffer2array() {
 }
 
 #ifdef PROXYSQL31
+// As PostgreSQL: a client certificate that fails verification ends the handshake.
+// The shared context's callback accepts any certificate, so each PgSQL client SSL gets this one.
+static int pgsql_client_verify_cb(int ok, X509_STORE_CTX*) {
+	return ok;
+}
+
 bool PgSQL_Data_Stream::start_client_tls() {
 	rbio_ssl = BIO_new(BIO_s_mem());
 	wbio_ssl = BIO_new(BIO_s_mem());
@@ -1877,6 +1965,10 @@ bool PgSQL_Data_Stream::start_client_tls() {
 	}
 	// Keep records within libpq's guaranteed read window. See PGSQL_TLS_MAX_SEND_FRAGMENT.
 	SSL_set_max_send_fragment(ssl, PGSQL_TLS_MAX_SEND_FRAGMENT);
+	// pgsql-ssl_verify_client=false: no certificate is asked for, as PostgreSQL without ssl_ca_file.
+	// A NULL callback would keep the shared context's one: SSL_set_verify() replaces it only when given.
+	SSL_set_verify(ssl, pgsql_thread___ssl_verify_client ? (SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE) : SSL_VERIFY_NONE,
+		pgsql_client_verify_cb);
 	DSS = STATE_SSL_INIT;
 #ifdef PROXYSQL31
 	tls13_handshake_complete = false;
@@ -1887,6 +1979,120 @@ bool PgSQL_Data_Stream::start_client_tls() {
 	SSL_set_bio(ssl, rbio_ssl, wbio_ssl);
 	encrypted = true; // the SSLRequest path has already set it, the direct TLS path has not
 	proxysql_keylog_attach_callback(GloVars.get_SSL_ctx());
+	return true;
+}
+
+bool PgSQL_Data_Stream::read_proxy_protocol_header() {
+	// The start of the connection must be "PROXY", or a prefix of it while fewer bytes arrived.
+	if (memcmp(proxy_header_buf, "PROXY", std::min<size_t>(proxy_header_len, 5)) != 0) {
+		proxy_warning("Connection from client %s:%d starts like a PROXY header but is not one. Closing connection\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
+	// Peek rather than read: the bytes after CRLF are the startup packet (or a TLS ClientHello),
+	// which must be left in the socket for the first-packet read.
+	const size_t room = PROXY_V1_MAX_HEADER_LEN - proxy_header_len;
+	const ssize_t n = recv(fd, proxy_header_buf + proxy_header_len, room, MSG_PEEK);
+	if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+		proxy_warning("Client %s:%d closed the connection before the end of its PROXY header\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
+	const size_t avail = proxy_header_len + (n > 0 ? (size_t)n : 0);
+	size_t len = 0; // header length including CRLF, 0 if no CRLF was found
+	for (size_t i = (proxy_header_len > 0 ? proxy_header_len - 1 : 0); i + 1 < avail; i++) {
+		if (proxy_header_buf[i] == '\r' && proxy_header_buf[i + 1] == '\n') {
+			len = i + 2;
+			break;
+		}
+	}
+	if (len == 0) {
+		if (avail >= PROXY_V1_MAX_HEADER_LEN) {
+			proxy_warning("PROXY header from client %s:%d has no CRLF within %zu bytes. Closing connection\n",
+				addr.addr ? addr.addr : "", addr.port, PROXY_V1_MAX_HEADER_LEN);
+			return false;
+		}
+		// The network split the header: everything that arrived belongs to it. Consume it, so
+		// poll() does not report the same bytes again, and wait for the rest.
+		if (n > 0 && recv(fd, proxy_header_buf + proxy_header_len, (size_t)n, 0) != n) {
+			proxy_warning("Unable to read PROXY header from client %s:%d. Closing connection\n",
+				addr.addr ? addr.addr : "", addr.port);
+			return false;
+		}
+		if (n > 0) {
+			bytes_info.bytes_recv += n;
+			proxy_header_len += (size_t)n;
+		}
+		if (memcmp(proxy_header_buf, "PROXY", std::min<size_t>(proxy_header_len, 5)) != 0) {
+			proxy_warning("Connection from client %s:%d starts like a PROXY header but is not one. Closing connection\n",
+				addr.addr ? addr.addr : "", addr.port);
+			return false;
+		}
+		return true;
+	}
+	const size_t rest = len - proxy_header_len;
+	if (recv(fd, proxy_header_buf + proxy_header_len, rest, 0) != (ssize_t)rest) {
+		proxy_warning("Unable to read PROXY header from client %s:%d. Closing connection\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
+	bytes_info.bytes_recv += rest;
+	proxy_header_buf[len] = '\0';
+	proxy_header_len = 0;
+	proxy_header_checked = true;
+	if (len < 5 || memcmp(proxy_header_buf, "PROXY", 5) != 0) {
+		proxy_warning("Connection from client %s:%d starts like a PROXY header but is not one. Closing connection\n",
+			addr.addr ? addr.addr : "", addr.port);
+		return false;
+	}
+	return apply_proxy_protocol_header(proxy_header_buf, len);
+}
+
+bool PgSQL_Data_Stream::apply_proxy_protocol_header(const char* header, size_t len) {
+	// Same rules as the MySQL listener (MySQL_Data_Stream::buffer2array()): '*' trusts every peer,
+	// otherwise the real TCP peer must be in one of the listed subnets.
+	const char* networks = pgsql_thread___proxy_protocol_networks ? pgsql_thread___proxy_protocol_networks : "";
+	ProxyProtocolInfo ppi;
+	bool accept_proxy = false;
+	if (strcmp(networks, "*") == 0) {
+		accept_proxy = true;
+	} else if (networks[0] != '\0' && client_addr && ppi.is_client_in_any_subnet(client_addr, networks)) {
+		accept_proxy = true;
+	}
+	if (accept_proxy == false) {
+		proxy_warning("Skipping PROXY header from IP %s because not matching pgsql-proxy_protocol_networks\n",
+			addr.addr ? addr.addr : "");
+		return true;
+	}
+	if (ppi.parseProxyProtocolHeader(header, len)) {
+		delete PROXY_info;
+		PROXY_info = new ProxyProtocolInfo(ppi);
+		// Keep the load balancer's address, then report the original client everywhere addr is used
+		// (processlist, query rules client_addr, events and audit logs).
+		if (addr.addr) {
+			snprintf(PROXY_info->proxy_address, sizeof(PROXY_info->proxy_address), "%s", addr.addr);
+			free(addr.addr);
+		}
+		PROXY_info->proxy_port = addr.port;
+		addr.addr = strdup(PROXY_info->source_address);
+		addr.port = PROXY_info->source_port;
+	} else if (ppi.header_was_unknown) {
+		// GHSA-gw94-85m2-x8v2: the addresses after PROXY UNKNOWN must be ignored; the real TCP peer
+		// stays the client address. The header is still recorded, for the session's JSON.
+		delete PROXY_info;
+		PROXY_info = new ProxyProtocolInfo(ppi);
+		if (addr.addr) {
+			snprintf(PROXY_info->proxy_address, sizeof(PROXY_info->proxy_address), "%s", addr.addr);
+			proxy_info("Ignoring PROXY UNKNOWN header from IP %s; using real TCP peer as client address\n", addr.addr);
+		}
+		PROXY_info->proxy_port = addr.port;
+	} else {
+		// A trusted peer sent a line that is not a valid PROXY header: the client it speaks for
+		// is unknown. The connection is closed, as the PROXY protocol requires and as the MySQL
+		// listener does, instead of going on as if the load balancer were the client.
+		proxy_warning("Malformed PROXY header from IP %s . Closing connection\n", addr.addr ? addr.addr : "");
+		return false;
+	}
 	return true;
 }
 

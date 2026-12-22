@@ -443,6 +443,11 @@ void __reset_rules(std::vector<QP_rule_t*>* qrs);
  * @param rewritten_query Rewritten query text produced by a previous rule, if any.
  * @param query_processor_regex Regex engine selector: PCRE (1), RE2 (2) or
  *   PCRE2 (3, available only when PROXYSQL31 is defined -- issue #6411).
+ * @param query_length Byte length of @p query_text, or std::string::npos to
+ *   use strlen(). A SQL text can contain NUL bytes inside string literals, so
+ *   callers holding the packet length pass it: match_pattern then sees the
+ *   whole statement.
+ * @param rewritten_length Byte length of @p rewritten_query, or std::string::npos.
  * @return true when all rule criteria match, otherwise false.
  */
 bool rule_matches_query(
@@ -459,7 +464,9 @@ bool rule_matches_query(
 	const char* digest_text,
 	const char* query_text,
 	const char* rewritten_query,
-	int query_processor_regex
+	int query_processor_regex,
+	size_t query_length = std::string::npos,
+	size_t rewritten_length = std::string::npos
 );
 
 /**

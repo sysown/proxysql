@@ -107,12 +107,14 @@ struct Fixture {
 			"INSERT INTO mysql_users SELECT * FROM temp.tx6611_users", "LOAD MYSQL USERS TO RUNTIME",
 			"DELETE FROM mysql_servers", "INSERT INTO mysql_servers SELECT * FROM temp.tx6611_servers",
 			"LOAD MYSQL SERVERS TO RUNTIME",
-			"UPDATE global_variables SET variable_value=(SELECT variable_value FROM temp.tx6611_vars v WHERE v.variable_name=global_variables.variable_name) WHERE variable_name IN (SELECT variable_name FROM temp.tx6611_vars)",
-			"LOAD MYSQL VARIABLES TO RUNTIME"
+			// The runtime values first, then the memory values, without loading them.
+			"UPDATE global_variables SET variable_value=(SELECT variable_value FROM temp.tx6611_rvars v WHERE v.variable_name=global_variables.variable_name) WHERE variable_name IN (SELECT variable_name FROM temp.tx6611_rvars)",
+			"LOAD MYSQL VARIABLES TO RUNTIME",
+			"UPDATE global_variables SET variable_value=(SELECT variable_value FROM temp.tx6611_vars v WHERE v.variable_name=global_variables.variable_name) WHERE variable_name IN (SELECT variable_name FROM temp.tx6611_vars)"
 		}) good = checked(admin, sql) && good;
 		if (good) {
 			saved = false;
-			for (const char* table : {"rules", "users", "servers", "vars"})
+			for (const char* table : {"rules", "users", "servers", "vars", "rvars"})
 				good = checked(admin, std::string("DROP TABLE temp.tx6611_") + table) && good;
 		}
 		return good;
@@ -126,13 +128,18 @@ struct Fixture {
 
 /** Snapshot transaction-related configuration and install the isolated routing fixture. */
 static bool configure(Fixture& f, const CommandLine& cl) {
-	for (const char* table : {"rules", "users", "servers", "vars"})
+	for (const char* table : {"rules", "users", "servers", "vars", "rvars"})
 		if (!checked(f.admin, std::string("DROP TABLE IF EXISTS temp.tx6611_") + table)) return false;
 	for (const char* table : {"rules", "users", "servers"})
 		if (!checked(f.admin, std::string("CREATE TEMP TABLE tx6611_") + table + " AS SELECT * FROM mysql_" + (std::string(table) == "rules" ? "query_rules" : table))) return false;
 	if (!checked(f.admin, "CREATE TEMP TABLE tx6611_vars AS SELECT * FROM global_variables WHERE variable_name IN "
 		"('mysql-query_processor_parser','mysql-set_parser_algorithm','mysql-query_digests','mysql-commands_stats',"
-		"'mysql-autocommit_false_is_transaction','mysql-enforce_autocommit_on_reads','mysql-auto_increment_delay_multiplex')")) return false;
+		"'mysql-autocommit_false_is_transaction','mysql-autocommit_false_not_reusable','mysql-enforce_autocommit_on_reads',"
+		"'mysql-auto_increment_delay_multiplex')")) return false;
+	// The runtime values can differ from the memory ones (a SET not loaded yet).
+	scalar(f.admin, "SELECT COUNT(*) FROM runtime_global_variables");
+	if (!checked(f.admin, "CREATE TEMP TABLE tx6611_rvars AS SELECT * FROM runtime_global_variables WHERE variable_name IN "
+		"(SELECT variable_name FROM temp.tx6611_vars)")) return false;
 	f.saved = true;
 	f.writer = scalar(f.admin, "SELECT default_hostgroup FROM runtime_mysql_users WHERE frontend=1 AND username=" + quote(cl.username));
 	f.reader = scalar(f.admin, "SELECT MAX(hostgroup_id)+1 FROM mysql_servers");
@@ -151,6 +158,7 @@ static bool configure(Fixture& f, const CommandLine& cl) {
 		checked(f.admin, "SET mysql-query_digests=1") &&
 		checked(f.admin, "SET mysql-commands_stats=1") &&
 		checked(f.admin, "SET mysql-autocommit_false_is_transaction=0") &&
+		checked(f.admin, "SET mysql-autocommit_false_not_reusable=0") &&
 		checked(f.admin, "SET mysql-enforce_autocommit_on_reads=0") &&
 		checked(f.admin, "SET mysql-auto_increment_delay_multiplex=0") &&
 		checked(f.admin, "LOAD MYSQL VARIABLES TO RUNTIME");
@@ -183,8 +191,9 @@ static bool duplicate(const CommandLine& cl, Fixture& f, const std::string& tag,
 	ok(scalar(db.get(), probe) == "0" && routed(f.admin, probe, f.writer),
 		"%s: failed first DML pins following read to writer with autocommit=0", tag.c_str());
 	if (!checked(db.get(), "ROLLBACK")) return false;
+	// The client keeps autocommit=0: the read reports the client's value.
 	const std::string after = "SELECT @@autocommit AS issue6611_after_" + tag;
-	ok(scalar(db.get(), after) == "1" && routed(f.admin, after, f.reader),
+	ok(scalar(db.get(), after) == "0" && routed(f.admin, after, f.reader),
 		"%s: ROLLBACK releases transaction routing", tag.c_str());
 	return true;
 }

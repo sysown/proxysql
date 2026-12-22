@@ -140,4 +140,32 @@ static inline std::string error_field(const std::vector<uint8_t>& body, char fie
 	return "";
 }
 
+/**
+ * Sends SSLRequest on `sock` and completes the TLS handshake when the server answers 'S'.
+ * Returns the TLS channel (its context in `*out_ctx`, free both), or nullptr on refusal or failure.
+ */
+static inline SSL* raw_tls_connect(int sock, SSL_CTX** out_ctx) {
+	std::vector<uint8_t> request;
+	put_uint32(request, 8);
+	put_uint32(request, 80877103);  // SSLRequest code
+	if (!send_exact(sock, request.data(), request.size())) return nullptr;
+	char answer = 0;
+	if (!recv_exact(sock, &answer, 1) || answer != 'S') return nullptr;
+	SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+	if (ctx == nullptr) return nullptr;
+	SSL* tls = SSL_new(ctx);
+	if (tls == nullptr) {
+		SSL_CTX_free(ctx);
+		return nullptr;
+	}
+	SSL_set_fd(tls, sock);
+	if (SSL_connect(tls) != 1) {
+		SSL_free(tls);
+		SSL_CTX_free(ctx);
+		return nullptr;
+	}
+	*out_ctx = ctx;
+	return tls;
+}
+
 #endif // PGSQL_RAW_CLIENT_H

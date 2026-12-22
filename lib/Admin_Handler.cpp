@@ -119,6 +119,89 @@ extern "C" void __gcov_reset();
 
 #define READ_ONLY_1 "\x01\x00\x00\x01\x01\x28\x00\x00\x02\x03\x64\x65\x66\x00\x00\x00\x12\x40\x40\x67\x6c\x6f\x62\x61\x6c\x2e\x72\x65\x61\x64\x5f\x6f\x6e\x6c\x79\x00\x0c\x3f\x00\x01\x00\x00\x00\x08\x80\x00\x00\x00\x00\x05\x00\x00\x03\xfe\x00\x00\x02\x00\x02\x00\x00\x04\x01\x31\x05\x00\x00\x05\xfe\x00\x00\x02\x00"
 
+// READ_ONLY_0 and READ_ONLY_1 name their column '@@global.read_only'. A query
+// that gives an alias, as the Monitor's 'SELECT @@global.read_only read_only'
+// does, must get a column with that name: the Monitor reads the column named
+// 'read_only' and treats a missing one as read_only=1.
+
+// Parses 'rest', the text after 'SELECT @@global.read_only', as '[AS] alias'.
+// The alias is an unquoted identifier (letters, digits, '_', '$') or a quoted
+// one ('`', '\'' or '"'), whose content is taken as is; a quoted alias that
+// contains its own quote character (an escape) is not decoded and is refused.
+// An alias longer than 64 bytes, MySQL's identifier length, is refused too: it
+// keeps the column definition length within one byte of the template.
+// Returns false when there is no alias, or when 'rest' is anything else; the
+// caller then sends the pre-built answer unchanged.
+static bool read_only_query_alias(const char* rest, std::string& alias) {
+	std::string s(rest);
+	while (!s.empty() && (isspace((unsigned char)s.back()) || s.back() == ';')) {
+		s.pop_back();
+	}
+	if (s.empty() || !isspace((unsigned char)s[0])) {
+		return false;
+	}
+	size_t i = 0;
+	while (i < s.size() && isspace((unsigned char)s[i])) i++;
+	if (s.size() - i >= 2 && strncasecmp(s.c_str() + i, "AS", 2) == 0
+		&& (s.size() - i == 2 || isspace((unsigned char)s[i + 2]))) {
+		i += 2;
+		while (i < s.size() && isspace((unsigned char)s[i])) i++;
+	}
+	std::string a = s.substr(i);
+	if (a.empty()) {
+		return false;
+	}
+	const char q = a[0];
+	if (q == '`' || q == '\'' || q == '"') {
+		if (a.size() < 3 || a.back() != q) {
+			return false;
+		}
+		a = a.substr(1, a.size() - 2);
+		if (a.find(q) != std::string::npos) {
+			return false;
+		}
+		for (const char c : a) {
+			if (iscntrl((unsigned char)c)) {
+				return false;
+			}
+		}
+	} else {
+		for (const char c : a) {
+			if (!isalnum((unsigned char)c) && c != '_' && c != '$') {
+				return false;
+			}
+		}
+	}
+	if (a.size() > 64) {
+		return false;
+	}
+	alias = a;
+	return true;
+}
+
+// Copies READ_ONLY_0 or READ_ONLY_1 ('tmpl') into 'pkt' with the column named
+// 'alias' (at most 64 bytes). Template layout, 73 bytes: column count packet
+// (5), column definition header (4), catalog 'def' and empty schema, table and
+// org_table (7), name length (1) and name (18), the rest of the column
+// definition (14), then the EOF, row and EOF packets (24).
+static void read_only_pkt_with_alias(const char* tmpl, const std::string& alias, PtrSize_t& pkt) {
+	const size_t tmpl_size = 73;
+	const size_t name_off = 16;
+	const size_t old_name_len = 18;
+	const size_t tail_off = name_off + 1 + old_name_len;
+	const size_t coldef_len = 0x28 - old_name_len + alias.size();
+	pkt.size = tmpl_size - old_name_len + alias.size();
+	pkt.ptr = l_alloc(pkt.size);
+	unsigned char* p = (unsigned char*)pkt.ptr;
+	memcpy(p, tmpl, name_off);
+	p[5] = coldef_len & 0xff;
+	p[6] = 0;
+	p[7] = 0;
+	p[name_off] = alias.size();
+	memcpy(p + name_off + 1, alias.data(), alias.size());
+	memcpy(p + name_off + 1 + alias.size(), tmpl + tail_off, tmpl_size - tail_off);
+}
+
 extern struct MHD_Daemon *Admin_HTTP_Server;
 
 extern ProxySQL_Statistics *GloProxyStats;
@@ -644,6 +727,96 @@ bool admin_handler_command_kill_mysql_connection(uint32_t session_thd_id, S* ses
 	return false;
 }
 
+namespace {
+constexpr std::string_view clear_lockout_command = "PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT";
+constexpr std::string_view lockout_whitespace = " \t\r\n\v\f";
+using LockoutScope = MySQL_Passthrough_Auth_Cache::lockout_scope;
+
+void trim_lockout_query(std::string_view& query) {
+	const size_t start = query.find_first_not_of(lockout_whitespace);
+	query.remove_prefix(start == std::string_view::npos ? query.size() : start);
+}
+
+bool consume_lockout_keyword(std::string_view& query, std::string_view token) {
+	trim_lockout_query(query);
+	if (query.size() < token.size() || strncasecmp(query.data(), token.data(), token.size()) != 0) return false;
+	if (query.size() > token.size() && query[token.size()] != ';' &&
+		lockout_whitespace.find(query[token.size()]) == std::string_view::npos) return false;
+	query.remove_prefix(token.size());
+	return true;
+}
+
+bool read_lockout_subject(std::string_view& query, std::string& subject) {
+	trim_lockout_query(query);
+	if (query.empty() || query.front() != '\'') return false;
+	query.remove_prefix(1);
+	for (;;) {
+		const size_t quote = query.find('\'');
+		if (quote == std::string_view::npos) return false;
+		subject.append(query.substr(0, quote));
+		query.remove_prefix(quote + 1);
+		if (query.empty() || query.front() != '\'') return !subject.empty();
+		subject.push_back('\'');
+		query.remove_prefix(1);
+	}
+}
+
+bool parse_clear_lockout(std::string_view query, LockoutScope& scope, bool& all, std::string& subject) {
+	// Use the original SQL so whitespace inside a quoted username is preserved.
+	if (query.find('\0') != std::string_view::npos || !consume_lockout_keyword(query, "PROXYSQL") ||
+		!consume_lockout_keyword(query, "CLEAR") || !consume_lockout_keyword(query, "PASSTHROUGH_AUTH_LOCKOUT")) return false;
+
+	all = consume_lockout_keyword(query, "ALL");
+	if (!all) {
+		if (!consume_lockout_keyword(query, "FOR")) return false;
+		if (consume_lockout_keyword(query, "IP")) {
+			scope = LockoutScope::IP;
+		} else if (!consume_lockout_keyword(query, "USER")) {
+			return false;
+		}
+		if (!read_lockout_subject(query, subject)) return false;
+	}
+
+	trim_lockout_query(query);
+	if (!query.empty() && query.front() == ';') {
+		query.remove_prefix(1);
+		trim_lockout_query(query);
+	}
+	return query.empty();
+}
+
+bool is_clear_lockout_command(std::string_view normalized_query) {
+	return consume_lockout_keyword(normalized_query, clear_lockout_command);
+}
+} // namespace
+
+template <typename S>
+void clear_passthrough_auth_lockout(std::string_view query, S* sess, ProxySQL_Admin *pa) {
+	if (pa->get_read_only()) {
+		pa->send_error_msg_to_client(sess, "ProxySQL admin is in read-only mode");
+		return;
+	}
+
+	LockoutScope scope = LockoutScope::USER;
+	bool all = false;
+	std::string subject;
+	if (!parse_clear_lockout(query, scope, all, subject)) {
+		pa->send_error_msg_to_client(sess,
+			"Expected PROXYSQL CLEAR PASSTHROUGH_AUTH_LOCKOUT ALL or FOR USER/IP '<value>'");
+		return;
+	}
+
+	size_t count = 0;
+	if (GloMyPTAuthCache) {
+		count = all ? GloMyPTAuthCache->clear_failures()
+			: GloMyPTAuthCache->clear_failures(scope, subject);
+	}
+	const char* scope_name = scope == LockoutScope::USER ? "USER" : "IP";
+	proxy_info("Cleared %zu passthrough authentication failure entries (scope %s)\n",
+		count, all ? "ALL" : scope_name);
+	pa->send_ok_msg_to_client(sess, nullptr, static_cast<int>(count), clear_lockout_command.data());
+}
+
 template <typename S>
 bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_space_length, S* sess, ProxySQL_Admin *pa) {
 
@@ -761,17 +934,41 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 	}
 	if (query_no_space_length==sizeof("PROXYSQL READONLY") - 1 && !strncasecmp("PROXYSQL READONLY",query_no_space, query_no_space_length)) {
 		// this command enables admin_read_only , so the admin module is in read_only mode
+#ifdef PROXYSQL40
+		proxy_info("Received PROXYSQL READONLY command: forcing read-only mode (FORCED_RO)\n");
+#else
 		proxy_info("Received PROXYSQL READONLY command\n");
+#endif /* PROXYSQL40 */
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+#ifdef PROXYSQL40
+		SPA->set_ro_mode(ADMIN_RO_MODE_FORCED_RO);
+#else
 		SPA->set_read_only(true);
+#endif /* PROXYSQL40 */
 		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 		return false;
 	}
 	if (query_no_space_length==sizeof("PROXYSQL READWRITE") - 1 && !strncasecmp("PROXYSQL READWRITE",query_no_space, query_no_space_length)) {
 		// this command disables admin_read_only , so the admin module won't be in read_only mode
+#ifdef PROXYSQL40
+		proxy_info("Received PROXYSQL WRITE command: forcing read-write mode (FORCED_RW)\n");
+#else
 		proxy_info("Received PROXYSQL WRITE command\n");
+#endif /* PROXYSQL40 */
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+#ifdef PROXYSQL40
+		SPA->set_ro_mode(ADMIN_RO_MODE_FORCED_RW);
+		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
+		return false;
+	}
+	if (query_no_space_length==strlen("PROXYSQL READONLY AUTO") && !strncasecmp("PROXYSQL READONLY AUTO",query_no_space, query_no_space_length)) {
+		// returns read-only control to the cluster leader election (AUTO mode)
+		proxy_info("Received PROXYSQL READONLY AUTO command\n");
+		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+		SPA->set_ro_mode(ADMIN_RO_MODE_AUTO);
+#else
 		SPA->set_read_only(false);
+#endif /* PROXYSQL40 */
 		SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 		return false;
 	}
@@ -819,10 +1016,12 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 
 	if (query_no_space_length==sizeof("PROXYSQL RESTART") - 1 && !strncasecmp("PROXYSQL RESTART",query_no_space, query_no_space_length)) {
 		proxy_info("Received PROXYSQL RESTART command\n");
+#ifndef PROXYSQL40
 		// This function was introduced into 'prometheus::Registry' for being
 		// able to do a complete reset of all the 'prometheus counters'. It
 		// shall only be used during ProxySQL shutdown phases.
 		GloVars.prometheus_registry->ResetCounters();
+#endif /* !PROXYSQL40 */
 		__sync_bool_compare_and_swap(&glovars.shutdown,0,1);
 		glovars.reload=1;
 		return false;
@@ -863,9 +1062,11 @@ bool admin_handler_command_proxysql(char *query_no_space, unsigned int query_no_
 		// ----- Common shutdown actions -----
 		glovars.reload = 2;
 
-		// Reset Prometheus counters
+#ifndef PROXYSQL40
+		// v4 resets after plugin and worker shutdown in phase 4.
 		if (GloVars.prometheus_registry)
 			GloVars.prometheus_registry->ResetCounters();
+#endif /* !PROXYSQL40 */
 
 		// Teardown drains this Admin client before deleting SPA. Acknowledge
 		// the request and return so the session can flush its reply and exit;
@@ -1542,6 +1743,12 @@ bool admin_handler_command_set(char *query_no_space, unsigned int query_no_space
 template <typename S>
 bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query_no_space_length, S* sess, ProxySQL_Admin *pa, char **q, unsigned int *ql) {
 	proxy_debug(PROXY_DEBUG_ADMIN, 5, "Received command %s\n", query_no_space);
+#ifdef PROXYSQL40
+	if (pa->effective_read_only()) {
+		pa->send_error_msg_to_client(sess, pa->read_only_command_error().c_str());
+		return false;
+	}
+#endif /* PROXYSQL40 */
 
 #ifdef DEBUG
 	if ((query_no_space_length>11) && ( (!strncasecmp("SAVE DEBUG ", query_no_space, 11)) || (!strncasecmp("LOAD DEBUG ", query_no_space, 11))) ) {
@@ -2601,20 +2808,9 @@ bool admin_handler_command_load_or_save(char *query_no_space, unsigned int query
 		) {
 			proxy_info("Received %s command\n", query_no_space);
 			ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
-			//SPA->mysql_servers_wrlock();
-			// before save_proxysql_servers_runtime_to_database() we release
-			// sql_query_global_mutex to prevent a possible deadlock due to
-			// a race condition
-			// save_proxysql_servers_runtime_to_database() calls ProxySQL_Cluster::dump_table_proxysql_servers()
-			// that then holds a mutex
-			// The release window restores exactly the levels it released, because
-			// the mutex will be released by the calling function; see
-			// include/proxysql_admin_global_sql_lock.h.
-			{
-				proxysql_admin_global_sql_release_scope released(SPA->sql_query_global_mutex);
-				SPA->save_proxysql_servers_runtime_to_database(false);
-			}
-			//SPA->mysql_servers_wrunlock();
+			// save_proxysql_servers_runtime_to_database() releases
+			// sql_query_global_mutex only around its Cluster snapshot
+			SPA->save_proxysql_servers_runtime_to_database(false);
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "Saved ProxySQL servers from RUNTIME\n");
 			SPA->send_ok_msg_to_client(sess, NULL, 0, query_no_space);
 			return false;
@@ -3125,6 +3321,61 @@ void admin_send_resultset(S* sess, SQLite3_result* resultset, char* error, int a
 	}
 }
 
+static int authorize_stats_action(int action) {
+	switch (action) {
+		case SQLITE_ATTACH:
+		case SQLITE_DETACH:
+		case SQLITE_TRANSACTION:
+		case SQLITE_SAVEPOINT:
+		case SQLITE_PRAGMA:
+			return SQLITE_DENY;
+		default:
+			return SQLITE_OK;
+	}
+}
+
+static int authorize_stats_sql(void*, int action, const char*, const char*, const char*, const char*) {
+	return authorize_stats_action(action);
+}
+
+static int authorize_stats_metadata(void*, int action, const char* name, const char*, const char*, const char*) {
+	if (action == SQLITE_PRAGMA && name &&
+		(!strcasecmp(name, "database_list") || !strcasecmp(name, "table_info"))) {
+		return SQLITE_OK;
+	}
+	return authorize_stats_action(action);
+}
+
+static void execute_stats_statement(SQLite3DB& stats, const char* query, bool metadata,
+	char** error, int* cols, int* affected_rows, SQLite3_result** resultset) {
+	sqlite3* db = stats.get_db();
+	// The Admin SQL mutex serializes this scope with prepared Admin operations.
+	if (!db || !proxy_sqlite3_set_authorizer || !stats.execute("PRAGMA query_only = ON")) {
+		*error = strdup("Could not establish Stats SQL restrictions");
+		return;
+	}
+
+	char* sql_error = nullptr;
+	SQLite3_result* rows = nullptr;
+	const auto authorize = metadata ? authorize_stats_metadata : authorize_stats_sql;
+	if (proxy_sqlite3_set_authorizer(db, authorize, nullptr) == SQLITE_OK) {
+		stats.execute_statement(query, &sql_error, cols, affected_rows, &rows);
+	} else {
+		sql_error = strdup("Could not install Stats SQL authorizer");
+	}
+	std::unique_ptr<SQLite3_result> result(rows);
+	std::unique_ptr<char, decltype(&free)> statement_error(sql_error, &free);
+
+	if (proxy_sqlite3_set_authorizer(db, nullptr, nullptr) != SQLITE_OK ||
+		!stats.execute("PRAGMA query_only = OFF")) {
+		stats.quarantine();
+		*error = strdup("Could not restore Stats database connection");
+		return;
+	}
+	*error = statement_error.release();
+	*resultset = result.release();
+}
+
 template<typename S>
 void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 
@@ -3143,6 +3394,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	char* query_no_space = NULL;
 	unsigned int query_no_space_length = 0;
 	bool transform_pg_attribute_result = false;
+	bool stats_metadata_pragma = false;
 
 	if constexpr (std::is_same_v<S,MySQL_Session>) {
 		// The packet must hold the command byte: 'query_length - 1' below underflowed
@@ -3319,6 +3571,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 				l_free(query_length, query);
 				query = l_strdup(buf);
 				query_length = strlen(query) + 1;
+				stats_metadata_pragma = true;
 				goto __run_query;
 			}
 		}
@@ -3909,7 +4162,11 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		query_length=strlen(q)+5;
 		query=(char *)l_alloc(query_length);
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+#ifdef PROXYSQL40
+		bool ro=SPA->effective_read_only();
+#else
 		bool ro=SPA->get_read_only();
+#endif /* PROXYSQL40 */
 		//sprintf(query,q,( ro ? "ON" : "OFF"));
 		PtrSize_t pkt_2;
 		if (ro) {
@@ -3934,10 +4191,17 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 		query_length=strlen(q)+5;
 		query=(char *)l_alloc(query_length);
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
+#ifdef PROXYSQL40
+		bool ro=SPA->effective_read_only();
+#else
 		bool ro=SPA->get_read_only();
+#endif /* PROXYSQL40 */
 		//sprintf(query,q,( ro ? "ON" : "OFF"));
 		PtrSize_t pkt_2;
-		if (ro) {
+		std::string alias;
+		if (read_only_query_alias(query_no_space + sizeof("SELECT @@global.read_only") - 1, alias)) {
+			read_only_pkt_with_alias(ro ? READ_ONLY_1 : READ_ONLY_0, alias, pkt_2);
+		} else if (ro) {
 			pkt_2.size=73;
 			pkt_2.ptr=l_alloc(pkt_2.size);
 			memcpy(pkt_2.ptr,READ_ONLY_1,pkt_2.size);
@@ -4009,6 +4273,41 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 			goto __run_query;
 		}
 
+
+#ifdef PROXYSQL40
+		if ((query_no_space_length == strlen("SELECT GLOBAL_UUID()")) && (!strncasecmp("SELECT GLOBAL_UUID()", query_no_space, strlen("SELECT GLOBAL_UUID()")))) {
+			const char *uuid_val = (GloVars.uuid ? GloVars.uuid : "");
+			uint16_t setStatus = 0;
+			auto *myds=sess->client_myds;
+			auto *myprot=&sess->client_myds->myprot;
+			myds->DSS=STATE_QUERY_SENT_DS;
+			int sid=1;
+			myprot->generate_pkt_column_count(true,NULL,NULL,sid,1); sid++;
+			myprot->generate_pkt_field(true,NULL,NULL,sid,(char *)"",(char *)"",(char *)"",(char *)"UUID",(char *)"",33,36,MYSQL_TYPE_VAR_STRING,0,0,false,0,NULL); sid++;
+			myds->DSS=STATE_COLUMN_DEFINITION;
+			myprot->generate_pkt_EOF(true,NULL,NULL,sid,0, setStatus); sid++;
+			char **p=(char **)malloc(sizeof(char*)*1);
+			unsigned long *l=(unsigned long *)malloc(sizeof(unsigned long)*1);
+			l[0]=strnlen(uuid_val, 64);
+			p[0]=(char *)uuid_val;
+			myprot->generate_pkt_row(true,NULL,NULL,sid,1,l,p); sid++;
+			myds->DSS=STATE_ROW;
+			myprot->generate_pkt_EOF(true,NULL,NULL,sid,0, setStatus); sid++;
+			myds->DSS=STATE_SLEEP;
+			run_query=false;
+			free(l);
+			free(p);
+			goto __run_query;
+		}
+
+
+#endif /* PROXYSQL40 */
+
+		if (is_clear_lockout_command(std::string_view(query_no_space, query_no_space_length))) {
+			clear_passthrough_auth_lockout(std::string_view(query, query_length - 1), sess, pa);
+			run_query = false;
+			goto __run_query;
+		}
 
 		if ((query_no_space_length>8) && (!strncasecmp("PROXYSQL ", query_no_space, 8))) {
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "Received PROXYSQL command\n");
@@ -4785,6 +5084,11 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	}
 
 	if (!strncasecmp("SELECT CONFIG INTO OUTFILE", query_no_space, sizeof("SELECT CONFIG INTO OUTFILE") - 1)) {
+		if (sess->session_type != PROXYSQL_SESSION_ADMIN) {
+			SPA->send_error_msg_to_client(sess, "Command not allowed");
+			run_query = false;
+			goto __run_query;
+		}
 		std::string fileName = query_no_space + sizeof("SELECT CONFIG INTO OUTFILE") - 1;
 		fileName.erase(0, fileName.find_first_not_of("\t\n\v\f\r "));
 		fileName.erase(fileName.find_last_not_of("\t\n\v\f\r ") + 1);
@@ -4842,6 +5146,11 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	}
 
 	if (query_no_space_length==sizeof("SELECT CONFIG FILE") - 1 && !strncasecmp("SELECT CONFIG FILE", query_no_space, query_no_space_length)) {
+		if (sess->session_type != PROXYSQL_SESSION_ADMIN) {
+			SPA->send_error_msg_to_client(sess, "Command not allowed");
+			run_query = false;
+			goto __run_query;
+		}
 		std::string data;
 		data.reserve(100000);
 		data += config_header;
@@ -4894,6 +5203,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 				strcasestr(query_no_space, "FROM pg_database") != nullptr) {
 				l_free(query_length, query);
 				query = l_strdup("PRAGMA DATABASE_LIST");
+				stats_metadata_pragma = true;
 				query_length = strlen(query) + 1;
 				goto __run_query;
 			}
@@ -5094,6 +5404,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 					query = l_strdup(buf);
 					query_length = strlen(query) + 1;
 					transform_pg_attribute_result = true;
+					stats_metadata_pragma = true;
 					goto __run_query;
 				}
 
@@ -5502,6 +5813,7 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 	) {
 		l_free(query_length,query);
 		query=l_strdup("PRAGMA DATABASE_LIST");
+		stats_metadata_pragma = true;
 		query_length=strlen(query)+1;
 		goto __run_query;
 	}
@@ -5580,7 +5892,7 @@ __end_show_commands:
 			(strncasecmp("ATTACH",query_no_space,6)==0)
 		) {
 			proxy_error("[WARNING]: Commands executed from stats interface in Admin Module: \"%s\"\n", query_no_space);
-			SPA->send_error_msg_to_client(sess, (char *)"Command not allowed");
+			SPA->send_error_msg_to_client(sess, "Command not allowed");
 			run_query=false;
 		}
 	}
@@ -5619,7 +5931,11 @@ __run_query:
 	if (run_query) {
 		ProxySQL_Admin *SPA=(ProxySQL_Admin *)pa;
 		if (sess->session_type == PROXYSQL_SESSION_ADMIN) { // no stats
+#ifdef PROXYSQL40
+			if (SPA->effective_read_only()) { // disable writes if the admin interface is in read_only mode
+#else
 			if (SPA->get_read_only()) { // disable writes if the admin interface is in read_only mode
+#endif /* PROXYSQL40 */
 				SPA->admindb->execute("PRAGMA query_only = ON");
 				SPA->admindb->execute_statement(query, &error , &cols , &affected_rows , &resultset);
 				SPA->admindb->execute("PRAGMA query_only = OFF");
@@ -5630,14 +5946,13 @@ __run_query:
 				SPA->vacuum_stats(true);
 			}
 		} else { // PROXYSQL_SESSION_STATS
-			SPA->statsdb->execute("PRAGMA query_only = ON");
 			std::string q = strip_schema_from_query(query, "stats");
 			l_free(query_length, query);
 			query = l_strdup(q.c_str());
 			query_length = strlen(query) + 1;
 			proxy_debug(PROXY_DEBUG_ADMIN, 4, "\nExecuting %s command in stats user session\n\n", query);
-			SPA->statsdb->execute_statement(query, &error, &cols, &affected_rows, &resultset);
-			SPA->statsdb->execute("PRAGMA query_only = OFF");
+			execute_stats_statement(*SPA->statsdb_reader, query, stats_metadata_pragma,
+				&error, &cols, &affected_rows, &resultset);
 			if (needs_vacuum) {
 				SPA->vacuum_stats(false);
 			}

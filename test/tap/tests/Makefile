@@ -4,6 +4,7 @@
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
+include $(PROXYSQL_PATH)/test/tap/connector_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk
 
 
@@ -77,7 +78,6 @@ LDIRS += -L$(PROTOBUF_LDIR)
 endif
 
 
-LIBPROXYSQLAR := $(PROXYSQL_LDIR)/libproxysql.a
 
 ODIR := $(PROXYSQL_PATH)/obj
 
@@ -89,7 +89,7 @@ OBJ := $(PROXYSQL_PATH)/src/obj/proxysql_global.o $(PROXYSQL_PATH)/src/obj/main.
 
 CURL_STATIC_LIB := $(CURL_LDIR)/libcurl.a
 POSTGRESQL_STATIC_LIBS := $(POSTGRESQL_PATH)/interfaces/libpq/libpq.a \
-	$(POSTGRESQL_PATH)/common/libpgcommon.a \
+	$(POSTGRESQL_PATH)/common/libpgcommon_shlib.a \
 	$(POSTGRESQL_PATH)/port/libpgport.a
 
 ifeq ($(UNAME_S),Darwin)
@@ -189,7 +189,7 @@ DEBUG_OPT += -Wl,-rpath,$(TAP_LDIR) -Wl,-rpath,$(POSTGRESQL_PATH)/interfaces/lib
 debug: OPT := $(DEBUG_OPT)
 debug: tests
 
-test_cacert_load_and_verify_duration-t: private OPT += -DPROXYSQL_VENDORED_OPENSSL_VERSION=\"$(OPENSSL_VERSION)\"
+test_cacert_load_and_verify_duration-t: private override OPT += -DPROXYSQL_VENDORED_OPENSSL_VERSION=\"$(OPENSSL_VERSION)\"
 
 tests: CUSTOMARGS += $(OPT)
 tests: tests-cpp \
@@ -220,28 +220,21 @@ tests: tests-cpp \
 	prepare_statement_err3024_async-t \
 	fast_forward_grace_close_libmysql-t \
 	mysql-zstd_compression_level_libmysql-t \
+	mysql_query_attributes_libmysql-t \
 	fast_forward_switch_replication_deprecate_eof_libmysql-t \
 	reg_test_mariadb_stmt_store_result_libmysql-t \
 	reg_test_mariadb_stmt_store_result_async-t \
-	reg_test_4618-change_user_caching_sha2_libmysql-t
+	reg_test_4618-change_user_caching_sha2_libmysql-t \
+	reg_test_6758_stmt_call_out_params_libmysql-t
 tests:
 	@echo "Removing empty .gcno files ..."
 	find -L . -type f -name '*.gcno' -empty -ls -delete
-
-# test_mysqlx_*-t.cpp reference chassis/plugin types (ProxySQL_PluginServices,
-# mysqlx_config_store.h from plugins/mysqlx/include) that only exist when
-# libproxysql.a was built with -DPROXYSQL40.  Autodetect the flag via a
-# chassis-exclusive symbol in the static lib; under !PROXYSQL40 filter
-# these tests out of the wildcard glob so plain v3.0/v3.1 `make debug`
-# doesn't try to compile them.
-LIBPROXYSQLAR := $(PROXYSQL_LDIR)/libproxysql.a
-PROXYSQL40_DETECTED := $(shell nm $(LIBPROXYSQLAR) 2>/dev/null | grep -c invoke_register_schemas_phase)
 
 # Tests that use GNU ld --wrap (unsupported on macOS)
 TESTS_FILTER_DARWIN := test_wexecvp_syscall_failures-t
 TESTS_CPP_FILTER := $(if $(filter Darwin,$(UNAME_S)),$(TESTS_FILTER_DARWIN),)
 
-ifeq ($(PROXYSQL40_DETECTED),0)
+ifneq ($(PROXYSQL40),1)
 TESTS_CPP := $(filter-out test_mysqlx_% test_aws_iam_% test_duckdb_plugin_load-t test_duckdb_bench-t $(TESTS_CPP_FILTER),$(patsubst %.cpp,%,$(wildcard *-t.cpp)))
 else
 TESTS_CPP := $(filter-out $(TESTS_CPP_FILTER),$(patsubst %.cpp,%,$(wildcard *-t.cpp)))
@@ -287,6 +280,10 @@ sh-%:
 	chmod +x $(patsubst sh-%.sh,%,$@)
 
  test_com_register_slave_enables_fast_forward-t: binlog_rpl.h
+mysql-query_attributes_malformed-t: mysql_variables_snapshot.h
+mysql-prepared_query_cache-t reg_test_stmt_inv_param_offset-t \
+reg_test_com_change_user_malformed_packet-t reg_test_5930_mysql_client_pipelining-t \
+reg_test_5930_mysql_client_no_read_backpressure-t: tap_socket.h
 
 # The lifecycle regression includes the real fixture implementation.
 kill_connection2_fixture-t: kill_connection2_fixture-t.cpp kill_connection2-t.cpp
@@ -313,6 +310,13 @@ test_duckdb_replica_recovery-t test_duckdb_replica_bench-t test_duckdb_mysql_typ
 		-DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' \
 		-DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' \
 		$(MYLIBS) $(STATIC_LIBS) -o $@
+
+ifeq ($(PROXYSQL40),1)
+CLUSTER_LEADER_TEST_PLUGIN := $(PROXYSQL_PATH)/test/tap/test_helpers/libproxysql_fake_plugin.so
+test_cluster_leader_election-t: $(CLUSTER_LEADER_TEST_PLUGIN)
+$(CLUSTER_LEADER_TEST_PLUGIN): $(PROXYSQL_PATH)/test/tap/test_helpers/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
+	$(MAKE) -C unit $@
+endif
 
 %-t: %-t.cpp $(TAP_LDIR)/libtap$(SHLIB_EXT) $(POSTGRESQL_STATIC_LIBS)
 	$(CXX) $< $(IDIRS) $(LDIRS) $(OPT) $(MYLIBS) $(STATIC_LIBS) -o $@
@@ -395,13 +399,6 @@ $(DUCKDB_STATIC_LOADER_SRCS): $(DUCKDB_AR)
 	@test -s $@ || { echo "ERROR: missing DuckDB static extension loader: $@; rebuild deps/duckdb" >&2; exit 1; }
 
 ifeq ($(PROXYSQL40),1)
-USE_DUCKDB_BENCH := 1
-endif
-ifneq ($(PROXYSQL40_DETECTED),0)
-USE_DUCKDB_BENCH := 1
-endif
-
-ifeq ($(USE_DUCKDB_BENCH),1)
 test_duckdb_bench-t: test_duckdb_bench-t.cpp $(TAP_LDIR)/libtap$(SHLIB_EXT) $(DUCKDB_AR) $(DUCKDB_STATIC_LOADER_SRCS)
 	$(CXX) $< $(IDIRS) -I$(DUCKDB_IDIR) $(LDIRS) $(OPT) \
 		$(DUCKDB_STATIC_LOADER_SRCS) $(DUCKDB_LINK_GROUP_START) $(DUCKDB_ARS) $(DUCKDB_LINK_GROUP_END) \
@@ -495,6 +492,9 @@ mysql_reconnect_libmysql-t: mysql_reconnect.cpp $(TAP_LDIR)/libtap_mysql8.a
 reg_test_4618-change_user_caching_sha2_libmysql-t: reg_test_4618-change_user_caching_sha2.cpp $(TAP_LDIR)/libtap_mysql8.a
 	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
 
+mysql_query_attributes_libmysql-t: mysql_query_attributes.cpp mysql_variables_snapshot.h $(TAP_LDIR)/libtap_mysql8.a
+	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
+
 mysql-zstd_compression_level_libmysql-t: mysql-zstd_compression_level-t.cpp $(TAP_LDIR)/libtap_mysql8.a
 	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
 
@@ -502,6 +502,9 @@ fast_forward_grace_close_libmysql-t: fast_forward_grace_close.cpp $(TAP_LDIR)/li
 	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
 
 test_match_eof_conn_cap_libmysql-t: test_match_eof_conn_cap.cpp $(TAP_LDIR)/libtap_mysql8.a
+	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
+
+reg_test_6758_stmt_call_out_params_libmysql-t: reg_test_6758_stmt_call_out_params-t.cpp $(TAP_LDIR)/libtap_mysql8.a
 	$(CXX) -DLIBMYSQL_HELPER8 -DDISABLE_WARNING_COUNT_LOGGING $< -I$(TEST_MYSQL8_IDIR) -I$(TEST_MYSQL8_EDIR) -L$(TEST_MYSQL8_LDIR) -lmysqlclient -ltap_mysql8 $(RESOLV_LIB) $(CUSTOMARGS) -o $@
 
 test_match_eof_conn_cap_libmariadb-t: test_match_eof_conn_cap.cpp $(TAP_LDIR)/libtap_mysql8.a
@@ -571,16 +574,14 @@ PG_LITE_CLIENT_TESTS := \
 	pgsql-scram_reload_midhandshake-t \
 	pgsql-scram_user_removed_midhandshake-t \
 	pgsql-scram_rotate_midhandshake_backend-t \
-	pgsql-native_portals-t \
-	pgsql-native_portal_backend_kill-t \
-	pgsql-native_portal_close_after_cache_hit-t \
-	pgsql-native_extq_orphaned_sync-t \
-	pgsql-native_extq_batch-t \
-	pgsql-native_extq_named_portals-t \
+	pgsql-native_differential-t \
+	pgsql-native_extq-t \
+	pgsql-native_pool-t \
 	pgsql-extq_local_error_in_txn-t \
 	pgsql-extq_implicit_prepare_refused-t \
 	pgsql-extq_rule_error_stops_batch-t \
 	pgsql-discard_all_txn_block-t \
+	pgsql-set_reset_differential-t \
 	pgsql-local_error_txn_state-t \
 	pgsql-reg_test_6521_cancel_idle_session_busy_poll-t \
 	pgsql-reg_test_6345_admin_extended_query_sync-t \
@@ -605,10 +606,7 @@ PGSQL_MOCK_BACKEND_TESTS := \
 	pgsql-reg_test_6110_invalid_reply_sequence-t \
 	pgsql-backend_death_query_retry-t \
 	pgsql-reg_test_6375_offline_retry-t \
-	pgsql-native_hostile_backend-t \
-	pgsql-native_scram_mechanism-t \
 	pgsql-native_notify-t \
-	pgsql-native_send_failure_pool-t \
 	pgsql-idle_ping_dead_conns-t \
 	pgsql-init_connect_mock-t
 
@@ -617,7 +615,7 @@ $(PGSQL_MOCK_BACKEND_TESTS): %: %.cpp pgsql_mock_backend.cpp pgsql_mock_backend.
 
 # Tests that drive the mock backend with raw extended-query messages need both.
 PG_LITE_CLIENT_MOCK_BACKEND_TESTS := \
-	pgsql-native_extq_named_portals_mock-t
+	pgsql-native_mock_backend-t
 
 $(PG_LITE_CLIENT_MOCK_BACKEND_TESTS): %: %.cpp pg_lite_client.cpp pg_lite_client.h pgsql_mock_backend.cpp pgsql_mock_backend.h $(TAP_LDIR)/libtap$(SHLIB_EXT)
 	$(CXX) $< pg_lite_client.cpp pgsql_mock_backend.cpp $(IDIRS) $(LDIRS) $(OPT) $(MYLIBS) $(STATIC_LIBS) -lscram -lusual $(ALLOW_MULTI_DEF) -o $@
@@ -705,14 +703,24 @@ parsersql_digest_test-t: parsersql_digest_test
 	ln -fs parsersql_digest_test parsersql_digest_test-t
 
 # These tests query the target server capability or active backend mode.
-pgsql-backend_protocol_tier-t pgsql-discard_all_txn_block-t pgsql-local_error_txn_state-t pgsql-unix_socket-t pgsql-backend_death_query_retry-t pgsql-listen_notify_contract-t pgsql-reg_test_6375_offline_retry-t pgsql-extended_query_protocol_test-t pgsql-unsupported_feature_test-t pgsql-idle_ping_dead_conns-t pgsql-stale_connect_deadline-t: pgsql_native_tier.h
+pgsql-server_side_cursors-t pgsql-extended_query_flush-t pgsql-set_parameter_validation_test-t: pgsql_native_tier.h
+pgsql-set_reset_differential-t: pgsql_native_tier.h
+pgsql-reg_test_6852_native_bytes_recv-t reg_test_6856_connerr_counted_once-t pgsql-verifier_auth-t: pgsql_native_tier.h
+pgsql-reg_test_6793_client_cert_verify-t: frontend_x509_test_utils.h
+pgsql-reg_test_6805_large_parameter_description-t pgsql-backend_protocol_tier-t pgsql-discard_all_txn_block-t pgsql-local_error_txn_state-t pgsql-unix_socket-t pgsql-backend_death_query_retry-t pgsql-listen_notify_contract-t pgsql-reg_test_6375_offline_retry-t pgsql-extended_query_protocol_test-t pgsql-unsupported_feature_test-t pgsql-idle_ping_dead_conns-t pgsql-stale_connect_deadline-t: pgsql_native_tier.h
+
+# The native-protocol tests share their transport loop and phase helpers.
+pgsql-native_differential-t pgsql-native_extq-t pgsql-native_mock_backend-t pgsql-native_pool-t pgsql-native_notify-t: pgsql-native_transport.h
+pgsql-native_differential-t: pgsql-native_tracking.h
+pgsql-native_extq-t pgsql-native_mock_backend-t: pgsql_native_tier.h
+pgsql-direct_tls_unix_socket-t pgsql-native_differential-t pgsql-native_extq-t pgsql-native_mock_backend-t pgsql-native_pool-t pgsql-startup_protocol_negotiation-t pgsql-tls_negotiation-t pgsql-verifier_auth-t: pgsql_raw_client.h
 
 test_duckdb_prepared_pgsql_extended-t: test_duckdb_prepared_pgsql_extended-t.cpp pg_lite_client.cpp pg_lite_client.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
 	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< pg_lite_client.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o -I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) -I$(LIBSCRAM_IDIR) -I$(LIBUSUAL_IDIR) -I$(SSL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) $(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
 
 # Owned analytical mode acceptance through direct and ordinary routed listeners.
-test_duckdb_mysql_analytical-t: test_duckdb_mysql_analytical-t.cpp prepared_owned_fixture.h duckdb_replica_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(POSTGRESQL_STATIC_LIBS) $(MARIADB_LDIR)/libmariadbclient.a $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
-	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< unit/obj/tap.o unit/obj/tap_noise_stubs.o \
+test_duckdb_mysql_analytical-t: test_duckdb_mysql_analytical-t.cpp prepared_owned_fixture.h duckdb_replica_test_utils.h unit/obj/tap.o unit/obj/tap_noise_stubs.o $(TAP_IDIR)/pgsql_utils.cpp $(TAP_IDIR)/pgsql_utils.h $(POSTGRESQL_STATIC_LIBS) $(MARIADB_LDIR)/libmariadbclient.a $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a
+	$(CXX) -I$(MARIADB_IDIR) -I$(PROXYSQL_PATH)/test/tap/tap -DPROXYSQL_TEST_BINARY='"$(PROXYSQL_PATH)/src/proxysql"' -DDUCKDB_TEST_PLUGIN='"$(PROXYSQL_PATH)/plugins/duckdb/ProxySQL_DuckDB_Plugin.so"' $< $(TAP_IDIR)/pgsql_utils.cpp unit/obj/tap.o unit/obj/tap_noise_stubs.o \
 		-I$(TAP_IDIR) -I$(POSTGRESQL_IDIR) $(STDCPP) -O0 -ggdb $(WGCOV) $(WASAN) \
 		$(POSTGRESQL_STATIC_LIBS) $(LIBSCRAM_LDIR)/libscram.a $(LIBUSUAL_LDIR)/libusual.a $(MARIADB_LDIR)/libmariadbclient.a $(SSL_LDIR)/libssl.a $(SSL_LDIR)/libcrypto.a -lz -ldl -lpthread -lm $(LWGCOV) -o $@
 

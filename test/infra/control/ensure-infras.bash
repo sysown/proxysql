@@ -7,6 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 export WORKSPACE="${REPO_ROOT}"
 source "${SCRIPT_DIR}/readiness.bash"
+source "${WORKSPACE}/test/infra/common/mysql-query-attributes.bash"
 
 # Default INFRA_ID if not provided
 export INFRA_ID="${INFRA_ID:-dev-$USER}"
@@ -153,6 +154,7 @@ for INFRA_NAME in ${INFRAS}; do
             )
         fi
     fi
+    ensure_mysql_query_attributes "${INFRA_NAME}" "${COMPOSE_PROJECT}"
 done
 
 echo ">>> All required infrastructures for '${TAP_GROUP}' are READY (INFRA_ID: ${INFRA_ID})."

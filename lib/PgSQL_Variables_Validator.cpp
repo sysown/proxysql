@@ -3,7 +3,10 @@
 #include "PgSQL_Session.h"
 #include "PgSQL_Data_Stream.h"
 #include "cpp.h"
+#include <algorithm>
+#include <climits>
 #include <cmath>
+#include <iterator>
 #include <string_view>
 
 /**
@@ -682,4 +685,45 @@ const pgsql_variable_validator pgsql_variable_validator_integer = {
 	.type = VARIABLE_TYPE_INT,
 	.validate = &pgsql_variable_validate_integer,
 	.params = {}
+};
+
+static bool pgsql_variable_validate_keepalives_seconds(const char* value, const params_t* params,
+	PgSQL_Session*, char** transformed_value) {
+	if (transformed_value) *transformed_value = nullptr;
+	double seconds = 0;
+	const char* rest = nullptr;
+	if (!pg_parse_number(value, &seconds, &rest)) return false;
+
+	if (*rest != '\0') {
+		static constexpr struct { std::string_view name; double seconds; } units[] = {
+			{ "d", 86400 }, { "h", 3600 }, { "min", 60 }, { "s", 1 }, { "ms", 0.001 }, { "us", 0.000001 },
+		};
+		std::string_view unit(rest);
+		while (!unit.empty() && fast_isspace((unsigned char)unit.back())) unit.remove_suffix(1);
+		const auto match = std::find_if(std::begin(units), std::end(units),
+			[unit](const auto& candidate) { return candidate.name == unit; });
+		if (match == std::end(units)) return false;
+		seconds *= match->seconds;
+		// PostgreSQL rounds a fractional value to the next smaller unit before rounding to seconds.
+		if (match + 1 != std::end(units)) {
+			const double smaller_unit = (match + 1)->seconds;
+			seconds = rint(seconds / smaller_unit) * smaller_unit;
+		}
+	}
+	seconds = rint(seconds);
+	if (seconds < params->int_range.min || seconds > params->int_range.max) return false;
+	if (transformed_value) *transformed_value = strdup(std::to_string((int)seconds).c_str());
+	return true;
+}
+
+const pgsql_variable_validator pgsql_variable_validator_tcp_keepalives_count = {
+	.type = VARIABLE_TYPE_INT,
+	.validate = &pgsql_variable_validate_integer,
+	.params = { .int_range = { .min = 0, .max = INT_MAX } }
+};
+
+const pgsql_variable_validator pgsql_variable_validator_tcp_keepalives_seconds = {
+	.type = VARIABLE_TYPE_INT,
+	.validate = &pgsql_variable_validate_keepalives_seconds,
+	.params = { .int_range = { .min = 0, .max = INT_MAX } }
 };

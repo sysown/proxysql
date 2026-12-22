@@ -6,6 +6,7 @@
 
 #include "PgSQL_Protocol.h"
 #include "scram.h"
+#include "proxy_protocol_info.h"
 
 #ifndef uchar
 typedef unsigned char uchar;
@@ -151,6 +152,17 @@ private:
 #endif
 	void queue_encrypted_bytes(const char* buf, size_t len);
 public:
+#ifdef PROXYSQL31
+	// Most plaintext bytes passed to SSL_write() per write_to_net() call. A borrowed
+	// output span can be a whole oversized message; encrypting it in one call buffers all
+	// of its ciphertext in ssl_write_buf before any is sent. Filling and draining that
+	// buffer costs more than linear time in its size: a realloc() per 8 KiB BIO_read(),
+	// and a memmove() of the rest after every short write(). PGSQL_TLS_MAX_SEND_FRAGMENT
+	// limits the record size only, not how much one SSL_write() call encrypts. 1 MiB
+	// measured within noise of a single call for rows up to 2 MiB, cheaper above.
+	// Stable has no borrowed spans: its output queue is QUEUE_T_DEFAULT_SIZE.
+	static constexpr int ssl_write_chunk = 1024 * 1024;
+#endif // PROXYSQL31
 	void* operator new(size_t);
 	void operator delete(void*);
 
@@ -227,6 +239,14 @@ public:
 	bool startup_gss_done = false;
 	// The first byte of a client connection is checked once, to spot a direct TLS ClientHello.
 	bool first_byte_checked = false;
+	// A PROXY protocol v1 header is accepted once, before the first packet (pgsql-proxy_protocol_networks).
+	bool proxy_header_checked = false;
+	// The part of a PROXY header read so far, when the network split it: the rest is read on the
+	// next POLLIN. Never committed to queueIN.
+	char proxy_header_buf[PROXY_V1_MAX_HEADER_LEN + 1] = {};
+	size_t proxy_header_len = 0;
+	// Set when a PROXY header was accepted from a trusted network; owned by this stream.
+	ProxyProtocolInfo* PROXY_info = nullptr;
 	// TLS started on a ClientHello with no SSLRequest first; ALPN postgresql is then required.
 	bool direct_tls = false;
 #endif
@@ -296,6 +316,26 @@ public:
 	 * holds no SSL object or BIOs and is not marked encrypted, and the caller must close it.
 	 */
 	bool start_client_tls();
+	/**
+	 * @brief Consumes a PROXY protocol v1 header from a client stream, possibly over several reads.
+	 * Call when proxy_header_buf holds the start of the connection, which is a prefix of "PROXY"
+	 * or starts with it. The rest of the line is read up to CRLF, and no further, so the startup
+	 * packet that follows is read as usual. What arrived without CRLF is kept in proxy_header_buf
+	 * and the header is completed on a later call. Once complete, when the peer matches
+	 * pgsql-proxy_protocol_networks, addr is set to the source address in the header, except for
+	 * "PROXY UNKNOWN", which carries no usable address: addr then keeps the socket peer. A header
+	 * from any other peer is dropped with a warning.
+	 * @return false when the peer closed before the end of the header, when it is longer than
+	 *   PROXY v1 allows, does not start with "PROXY", or is malformed and sent by a trusted peer;
+	 *   the caller must close the stream. true when it was consumed, or more bytes are needed
+	 *   (proxy_header_len is then non zero).
+	 */
+	bool read_proxy_protocol_header();
+	/**
+	 * @brief Applies a PROXY header: accepts it only from pgsql-proxy_protocol_networks.
+	 * @return false when a trusted peer sent a malformed header; the caller must close the stream.
+	 */
+	bool apply_proxy_protocol_header(const char* header, size_t len);
 #endif
 	void shut_soft();
 	void shut_hard();

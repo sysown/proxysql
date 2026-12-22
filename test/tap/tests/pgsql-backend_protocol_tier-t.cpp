@@ -5,16 +5,10 @@
 #include <string>
 #include "command_line.h"
 #include "pgsql_native_tier.h"
-
-static bool exec(PGconn* admin, const std::string& sql) {
-	PGresult* result = PQexec(admin, sql.c_str());
-	const bool good = PQresultStatus(result) == PGRES_COMMAND_OK;
-	PQclear(result);
-	return good;
-}
+#include "pgsql_utils.h"
 
 static void require_exec(PGconn* admin, const std::string& sql) {
-	if (!exec(admin, sql)) BAIL_OUT("admin command failed: %s: %s", sql.c_str(), PQerrorMessage(admin));
+	if (!pg_exec_expect(admin, sql, PGRES_COMMAND_OK)) BAIL_OUT("admin command failed: %s: %s", sql.c_str(), PQerrorMessage(admin));
 }
 
 static std::string scalar(PGconn* admin, const std::string& sql) {
@@ -37,10 +31,7 @@ static std::string value(PGconn* admin, const char* table) {
 int main() {
 	CommandLine cl;
 	if (cl.getEnv()) return EXIT_FAILURE;
-	std::ostringstream conninfo;
-	conninfo << "host=" << cl.pgsql_admin_host << " port=" << cl.pgsql_admin_port
-		<< " user=" << cl.admin_username << " password=" << cl.admin_password;
-	std::unique_ptr<PGconn, decltype(&PQfinish)> admin(PQconnectdb(conninfo.str().c_str()), PQfinish);
+	PGConnPtr admin = pg_connect(pg_admin_opts(cl));
 	if (PQstatus(admin.get()) != CONNECTION_OK) BAIL_OUT("admin connection failed");
 	const std::string version = scalar(admin.get(),
 		"SELECT variable_value FROM global_variables WHERE variable_name='admin-version'");
@@ -52,7 +43,7 @@ int main() {
 	ok(pgsql_native_supported(admin.get()) == supported, "native setting visibility matches the server tier");
 	if (!supported) {
 		for (const char* input : {"true", "false"}) {
-			ok(!exec(admin.get(), std::string("SET pgsql-use_native_backend_protocol='") + input + "'"),
+			ok(!pg_exec_expect(admin.get(), std::string("SET pgsql-use_native_backend_protocol='") + input + "'", PGRES_COMMAND_OK),
 				"Stable rejects SET for the unregistered native setting (%s)", input);
 		}
 		// Direct table writes (including restored configuration) must not bypass registration.

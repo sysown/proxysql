@@ -6,7 +6,6 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <string>
-#include <thread>
 #include <chrono>
 #include "mysql.h"
 #include "mysqld_error.h"
@@ -68,30 +67,29 @@ int main(int argc, char** argv) {
 		MYSQL_QUERY(proxysql, "INSERT INTO test.tmp(text1, text2, time) SELECT text1, text2, time FROM test.tmp");
 	}
 
-	std::this_thread::sleep_for(std::chrono::seconds(2));
-
-	MYSQL_QUERY(proxysql, "SELECT COUNT(*) FROM test.tmp a JOIN test.tmp b JOIN test.tmp c");
-
-	auto mysql_result = mysql_use_result(proxysql);
-
-	if (!mysql_result) {
-		fprintf(stderr, "File %s, line %d, Error: %s\n", __FILE__, __LINE__, mysql_error(proxysql));
+	// The SELECT below goes to the readers. Wait until every reader has the 128 rows: on a slow
+	// runner a fixed 2 s sleep was not enough, and a replica that had no rows yet returned 0 (#6801).
+	const ext_val_t<int> rhg { mysql_query_ext_val(proxysql_admin,
+		std::string("SELECT reader_hostgroup FROM mysql_replication_hostgroups WHERE writer_hostgroup="
+			"(SELECT default_hostgroup FROM mysql_users WHERE username='") + cl.username + "')", -1) };
+	if (rhg.err || rhg.val < 0) {
+		diag("No reader hostgroup found for user '%s'", cl.username);
 		return exit_status();
 	}
-	
-	auto row = mysql_fetch_row(mysql_result);
-	unsigned long add_row_count = strtoul(row[0], NULL, 0);
-
-	if (mysql_result) {
-		mysql_free_result(mysql_result);
-		mysql_result = NULL;
+	if (wait_for_replication(proxysql, proxysql_admin,
+			"SELECT IF(COUNT(*)=128,'TRUE','FALSE') FROM test.tmp", 60, rhg.val) != EXIT_SUCCESS) {
+		diag("The readers of hostgroup %d did not all have the 128 rows of test.tmp within 60s", rhg.val);
+		return exit_status();
 	}
 
-	diag("Done... Total rows to fetch:'%lu'", add_row_count);
+	// 1 row doubled 7 times = 128 rows; the 3-way join returns 128^3 rows.
+	const unsigned long add_row_count = 128UL * 128UL * 128UL;
+
 	diag("Fetching all rows...");
 	MYSQL_QUERY(proxysql, "SELECT a.* FROM test.tmp a JOIN test.tmp b JOIN test.tmp c WHERE 1/0 OR 1=1");
 
-	mysql_result = mysql_use_result(proxysql);
+	MYSQL_RES* mysql_result = mysql_use_result(proxysql);
+	MYSQL_ROW row = nullptr;
 		
 	if (!mysql_result) {
 		fprintf(stderr, "File %s, line %d, Error: %s\n", __FILE__, __LINE__, mysql_error(proxysql));

@@ -9,10 +9,12 @@
  * Every marker query carries create_new_connection=1, because a pooled connection keeps
  * the init_connect it was opened with.
  *
- * State touched (restored on exit): 'pgsql-init_connect', 'pgsql-use_native_backend_protocol'.
+ * State touched (runtime only, not put back: the harness reloads the configuration before every
+ * test): 'pgsql-init_connect', 'pgsql-use_native_backend_protocol'.
  */
 
 #include "pgsql_init_connect_common.h"
+#include "pgsql_utils.h"
 
 #include <fstream>
 #include <string>
@@ -58,13 +60,28 @@ static bool pipeline_sees(PGconn* c, const char* expected) {
 	return false;
 }
 
-static long long seq_value(PGconn* c) {
-	const IcResult r = ic_query(c, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM ic_seq");
-	return r.ok ? atoll(r.value.c_str()) : -1;
-}
+// init_connect that records each run in ic_runs: the backend, when that backend started, and
+// whether this session had already run it. It marks the session with ic.counted, which only a
+// reset (DISCARD ALL) clears.
+static const char* const kCountRuns =
+	"DO $$BEGIN INSERT INTO ic_runs SELECT pg_backend_pid(), backend_start, "
+	"coalesce(current_setting('ic.counted', true), '') = '1' FROM pg_stat_activity "
+	"WHERE pid = pg_backend_pid(); PERFORM set_config('ic.counted', '1', false); END$$";
 
-static long long conn_ok(PGconn* admin) {
-	return atoll(ic_admin_value(admin, "SELECT SUM(ConnOK) FROM stats_pgsql_connection_pool").c_str());
+struct IcRuns {
+	long long fresh = -1;       // runs on a backend started at or after t0
+	long long repeated = -1;    // runs on a session that had already run it
+	long long reapplied = -1;   // runs on an older backend whose session a reset cleared
+};
+
+static IcRuns count_runs(PGconn* c, const std::string& t0) {
+	IcRuns n;
+	const std::string since = "'" + t0 + "'::timestamptz";
+	const IcResult r = ic_query(c, "SELECT count(*) FILTER (WHERE started >= " + since + ") || ',' || "
+		"count(*) FILTER (WHERE repeated) || ',' || "
+		"count(*) FILTER (WHERE started < " + since + " AND NOT repeated) FROM ic_runs");
+	if (r.ok) sscanf(r.value.c_str(), "%lld,%lld,%lld", &n.fresh, &n.repeated, &n.reapplied);
+	return n;
 }
 
 // A fresh client per case: a timed-out query leaves its connection busy.
@@ -127,9 +144,9 @@ static void run_mode(PGconn* admin, bool native) {
 	// retried: every new connection would end the same way. The client gets it, and keeps its session.
 	ic_set_global(admin, "DO $$BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); END$$");
 	PGConnPtr ck = ic_connect_client(cl);
-	const long long kill_conn0 = atoll(ic_admin_value(admin, "SELECT SUM(ConnOK) FROM stats_pgsql_connection_pool").c_str());
+	const long long kill_conn0 = pg_pool_sum(admin, -1, "ConnOK");
 	r = ic_query(ck.get(), IC_MARKER);
-	const long long kill_conns = atoll(ic_admin_value(admin, "SELECT SUM(ConnOK) FROM stats_pgsql_connection_pool").c_str()) - kill_conn0;
+	const long long kill_conns = pg_pool_sum(admin, -1, "ConnOK") - kill_conn0;
 	ok(!r.timed_out && r.sqlstate == "57P01" && kill_conns == 1,
 	   "[native=%d] a backend that ends its own session is reported, not retried (sqlstate '%s', %lld connections)",
 	   native, r.sqlstate.c_str(), kill_conns);
@@ -188,23 +205,30 @@ static void run_mode(PGconn* admin, bool native) {
 	ok(pipeline_sees(c10.get(), "pipe"),
 	   "[native=%d] pipelined batch on a new connection sees init_connect", native);
 
-	// Sent once per backend connection: nextval() is not rolled back, so the sequence counts
-	// init_connect runs, and ConnOK counts backend connections opened meanwhile. Each pair is
-	// read sequence first, so a connection opened by the read itself lands in both.
+	// Sent once per backend connection: every backend opened after t0 runs init_connect once
+	// (ConnOK counts them), and no session runs it twice. A pooled connection that a reset
+	// returned to the pool runs it again, because DISCARD ALL undid it: that is expected, and
+	// it is not counted as a new connection. Each pair is read runs first, so a connection
+	// opened by the read itself lands in both.
 	// The DDL client may stay attached to its backend, so the counted queries use another.
 	PGConnPtr c11 = ic_connect_client(cl);
-	ic_query(c11.get(), "CREATE SEQUENCE IF NOT EXISTS ic_seq");
-	ic_set_global(admin, "DO $$BEGIN PERFORM nextval('ic_seq'); END$$");
-	const long long seq0 = seq_value(c11.get()), conn0 = conn_ok(admin);
+	ic_query(c11.get(), "DROP TABLE IF EXISTS ic_runs; "
+		"CREATE TABLE ic_runs (pid int, started timestamptz, repeated bool)");
+	ic_set_global(admin, kCountRuns);
+	const std::string t0 = ic_query(c11.get(), "SELECT clock_timestamp()::text").value;
+	const long long conn0 = pg_pool_sum(admin, -1, "ConnOK");
 	PGConnPtr work = ic_connect_client(cl);
 	ic_query(work.get(), IC_MARKER);
 	for (int i = 0; i < 4; i++) ic_query(work.get(), "SELECT 1");
-	const long long seq1 = seq_value(c11.get()), conn1 = conn_ok(admin);
-	ok(seq1 - seq0 == conn1 - conn0 && conn1 - conn0 >= 1 && conn1 - conn0 < 5,
-	   "[native=%d] sent once per backend connection (runs %lld-%lld, connections %lld-%lld)",
-	   native, seq1, seq0, conn1, conn0);
+	const IcRuns runs = count_runs(c11.get(), t0);
+	const long long conn1 = pg_pool_sum(admin, -1, "ConnOK");
+	ok(!t0.empty() && runs.fresh == conn1 - conn0 && runs.repeated == 0 &&
+	   conn1 - conn0 >= 1 && conn1 - conn0 < 5,
+	   "[native=%d] sent once per backend connection (new %lld, connections %lld-%lld, "
+	   "repeated %lld, re-applied after a reset %lld)",
+	   native, runs.fresh, conn1, conn0, runs.repeated, runs.reapplied);
 	ic_set_global(admin, "");
-	ic_query(c11.get(), "DROP SEQUENCE IF EXISTS ic_seq");
+	ic_query(c11.get(), "DROP TABLE IF EXISTS ic_runs");
 
 	// A connection held by a transaction keeps the init_connect it was opened with.
 	ic_set_global(admin, "SET ic.marker TO 'global'");
@@ -248,30 +272,21 @@ int main(int, char**) {
 	PGConnPtr admin_conn = ic_connect_admin(cl);
 	PGconn* admin = admin_conn.get();
 	if (PQstatus(admin) != CONNECTION_OK) return exit_status();
+	pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 });  // final pool cleanup when main() returns
 
 	const bool v31 = ic_is_v31(admin);
 	plan(2 * kPerMode + kStableCases);
-
-	const std::string orig_ic = ic_admin_value(admin,
-		"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-init_connect'");
 
 	if (!v31) {
 		skip(2 * kPerMode, "init_connect needs ProxySQL v3.1+");
 		run_stable(admin);
 	} else {
 		skip(kStableCases, "v3.0 only");
-		const std::string orig_native = ic_admin_value(admin,
-			"SELECT variable_value FROM global_variables WHERE variable_name='pgsql-use_native_backend_protocol'");
 		for (bool native : {true, false}) {
-			ic_admin(admin, std::string("UPDATE global_variables SET variable_value='") +
-				(native ? "true" : "false") + "' WHERE variable_name='pgsql-use_native_backend_protocol'");
-			ic_admin(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+			pg_set_native_mode(admin, native);
 			run_mode(admin, native);
 		}
-		ic_admin(admin, "UPDATE global_variables SET variable_value=" + ic_literal(orig_native) +
-			" WHERE variable_name='pgsql-use_native_backend_protocol'");
 	}
 
-	ic_set_global(admin, orig_ic);
 	return exit_status();
 }

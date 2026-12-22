@@ -48,6 +48,14 @@ using namespace sql_parser;
 
 // Per-thread parser instances. Arena memory is reused across parses via reset(),
 // so there is no per-query allocation overhead.
+//
+// Every parse is bounded by ParserSQL (nesting depth, tree depth, work and arena
+// memory per statement): a statement beyond a bound is refused with
+// ParseResult::ERROR. Each caller below treats ERROR as "not parsed" and takes the
+// path query_processor_parser=0 takes: the legacy digest and command type, the
+// legacy "unable to parse SET" handling, or the conservative user-variable
+// fallback. The tree depth bound also bounds the recursive AST walks in this
+// file, which run on the worker thread's stack.
 static thread_local Parser<Dialect::MySQL> tl_mysql_parser;
 static thread_local Parser<Dialect::PostgreSQL> tl_pgsql_parser;
 
@@ -560,9 +568,9 @@ static void parsersql_native_digest(SQP_par_t* qp, const char* query,
     Emitter<D> emitter(parser.arena(), EmitMode::DIGEST);
     emitter.emit(parsed.ast);
     const StringRef normalized = emitter.result();
-    // AST allocation can succeed while the emitter exhausts the same arena.
+    // The emitter can enter the arena's overflow reserve and still return text.
     // Digest consumers require C strings, so embedded NUL also needs fallback.
-    if (!normalized.ptr || memchr(normalized.ptr, '\0', normalized.len)) {
+    if (parser.arena().exhausted() || !normalized.ptr || memchr(normalized.ptr, '\0', normalized.len)) {
         fallback();
         return;
     }
@@ -1306,18 +1314,34 @@ static std::map<std::string, std::vector<std::string>> walk_set_stmt(
 // Keep the tokenizer's error state available to the session tracker. The
 // general ParserSQL 1.0.11 entry point can report OK after dropping a malformed
 // SET assignment, including a GLOBAL assignment with a missing RHS.
+//
+// This drives SetParser directly, so it applies the bounds Parser::parse()
+// applies to every other statement: a work budget, the arena's memory limit and
+// the tree depth limit (the walker and emitter below recurse once per level).
 static ParseResult parse_mysql_set_for_session(const std::string& query) {
     ParseResult result;
+    tl_mysql_parser.reset();
+    Arena& arena = tl_mysql_parser.arena();
+    ParseBudget budget;
+    budget.tokens_left = ParseBudget::token_limit(query.size());
+    budget.memory_exhausted = arena.exhausted_flag();
     Tokenizer<Dialect::MySQL> tokenizer;
+    tokenizer.set_budget(&budget);
     tokenizer.reset(query.data(), query.size());
     if (tokenizer.next_token().type != TokenType::TK_SET) return result;
 
-    SetParser<Dialect::MySQL> parser(tokenizer, tl_mysql_parser.arena());
+    SetParser<Dialect::MySQL> parser(tokenizer, arena);
     parser.set_subquery_callback(&parse_subquery_select<Dialect::MySQL>);
     result.ast = parser.parse();
     if (tokenizer.peek().type == TokenType::TK_SEMICOLON) tokenizer.skip();
     result.full_input = tokenizer.peek().type == TokenType::TK_EOF;
     result.status = tokenizer.has_error() ? ParseResult::ERROR : ParseResult::OK;
+    if (tokenizer.limit_hit() != ParseLimit::NONE || arena.exhausted() ||
+        !ast_depth_within(result.ast, kMaxAstDepth)) {
+        result.status = ParseResult::ERROR;
+        result.full_input = false;
+        result.ast = nullptr;
+    }
     return result;
 }
 

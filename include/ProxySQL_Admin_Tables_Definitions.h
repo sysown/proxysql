@@ -204,6 +204,7 @@ inline constexpr const char *STATS_SQLITE_TABLE_MYSQL_CLIENT_HOST_CACHE_RESET = 
 inline constexpr const char *STATS_SQLITE_TABLE_MYSQL_PASSTHROUGH_AUTH_CACHE = "CREATE TABLE stats_mysql_passthrough_auth_cache (username VARCHAR NOT NULL PRIMARY KEY , learned_at BIGINT NOT NULL , age_s INT NOT NULL , hostgroup_probed INT NOT NULL)";
 
 inline constexpr const char *STATS_SQLITE_TABLE_MYSQL_PASSTHROUGH_AUTH_METRICS = "CREATE TABLE stats_mysql_passthrough_auth_metrics (metric_name VARCHAR NOT NULL PRIMARY KEY , metric_value BIGINT NOT NULL)";
+inline constexpr const char *STATS_SQLITE_TABLE_MYSQL_PASSTHROUGH_AUTH_LOCKOUTS = "CREATE TABLE stats_mysql_passthrough_auth_lockouts (scope VARCHAR NOT NULL, subject VARCHAR NOT NULL, failure_count BIGINT NOT NULL, remaining_us BIGINT NOT NULL, PRIMARY KEY (scope, subject))";
 
 inline constexpr const char *STATS_SQLITE_TABLE_TLS_CERTIFICATES = "CREATE TABLE stats_tls_certificates (cert_type VARCHAR NOT NULL PRIMARY KEY , file_path VARCHAR NOT NULL , subject_cn VARCHAR , issuer_cn VARCHAR , serial_number VARCHAR , not_before VARCHAR , not_after VARCHAR , days_until_expiry INT , sha256_fingerprint VARCHAR , loaded_at INT NOT NULL DEFAULT 0)";
 
@@ -292,7 +293,11 @@ inline constexpr const char *ADMIN_SQLITE_TABLE_RUNTIME_PROXYSQL_SERVERS = "CREA
 
 inline constexpr const char *STATS_SQLITE_TABLE_PROXYSQL_SERVERS_CLIENTS_STATUS = "CREATE TABLE stats_proxysql_servers_clients_status (uuid VARCHAR NOT NULL , hostname VARCHAR NOT NULL , port INT NOT NULL , admin_mysql_ifaces VARCHAR NOT NULL , last_seen_at INT NOT NULL , PRIMARY KEY (uuid, hostname, port) )";
 
+#ifdef PROXYSQL40
+inline constexpr const char *STATS_SQLITE_TABLE_PROXYSQL_SERVERS_STATUS = "CREATE TABLE stats_proxysql_servers_status (hostname VARCHAR NOT NULL , port INT NOT NULL DEFAULT 6032 , weight INT CHECK (weight >= 0) NOT NULL DEFAULT 0 , master VARCHAR NOT NULL , global_version INT NOT NULL , check_age_us INT NOT NULL , ping_time_us INT NOT NULL, checks_OK INT NOT NULL , checks_ERR INT NOT NULL , uuid VARCHAR NOT NULL DEFAULT '' , PRIMARY KEY (hostname, port) )";
+#else
 inline constexpr const char *STATS_SQLITE_TABLE_PROXYSQL_SERVERS_STATUS = "CREATE TABLE stats_proxysql_servers_status (hostname VARCHAR NOT NULL , port INT NOT NULL DEFAULT 6032 , weight INT CHECK (weight >= 0) NOT NULL DEFAULT 0 , master VARCHAR NOT NULL , global_version INT NOT NULL , check_age_us INT NOT NULL , ping_time_us INT NOT NULL, checks_OK INT NOT NULL , checks_ERR INT NOT NULL , PRIMARY KEY (hostname, port) )";
+#endif /* PROXYSQL40 */
 
 inline constexpr const char *STATS_SQLITE_TABLE_PROXYSQL_SERVERS_METRICS = "CREATE TABLE stats_proxysql_servers_metrics (hostname VARCHAR NOT NULL , port INT NOT NULL DEFAULT 6032 , weight INT CHECK (weight >= 0) NOT NULL DEFAULT 0 , comment VARCHAR NOT NULL DEFAULT '' , response_time_ms INT NOT NULL , Uptime_s INT NOT NULL , last_check_ms INT NOT NULL , Queries INT NOT NULL , Client_Connections_connected INT NOT NULL , Client_Connections_created INT NOT NULL , PRIMARY KEY (hostname, port) )";
 

@@ -862,11 +862,16 @@ void PgConnection::sendFlush() {
 
 std::vector<std::pair<char, std::vector<uint8_t>>> PgConnection::readUntilQuiet(int quiet_ms) {
     std::vector<std::pair<char, std::vector<uint8_t>>> msgs;
+    readUntilQuiet(quiet_ms, msgs);
+    return msgs;
+}
+
+void PgConnection::readUntilQuiet(int quiet_ms, std::vector<std::pair<char, std::vector<uint8_t>>>& msgs) {
     if (sock_ < 0) throw PgException("Not connected");
     for (;;) {
         struct pollfd p = { sock_, POLLIN, 0 };
         const int r = poll(&p, 1, quiet_ms);
-        if (r == 0) return msgs;
+        if (r == 0) return;
         if (r < 0) throw PgException("poll() failed while reading");
         // Readable, hung up or failed: readMessage() throws on a closed socket.
         char type = 0;

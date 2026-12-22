@@ -47,7 +47,7 @@
  * TLS from there on, with a self-signed certificate made in memory. TLS record
  * boundaries have nothing to do with message boundaries, so the malformed-framing
  * cases behave differently once they arrive through SSL_read. The happy path against
- * the real server stays in pgsql-native_tls-t.
+ * the real server stays in pgsql-native_differential-t (tls).
  */
 #ifndef PGSQL_MOCK_BACKEND_H
 #define PGSQL_MOCK_BACKEND_H

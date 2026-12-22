@@ -10,21 +10,9 @@
  *   - scram_server_key : base64 of the 32-byte SCRAM ServerKey (verifier pass-through)
  *   - md5_secret       : the stored "md5"+32hex secret (reused for md5 backend auth)
  *
- * What the patch actually validates (read from the patch + built fe-auth-scram.c / fe-auth.c):
- *   * build_client_first_message(): require BOTH ClientKey and ServerKey, or NEITHER
- *     (has_ck != has_sk  ->  return NULL  ->  the connection cannot authenticate). This is the
- *     mutual-auth guard: a lone key can never silently skip server verification.
- *   * calculate_client_proof(): pg_b64_decode(scram_client_key) MUST yield exactly key_length (32)
- *     bytes, else errstr "invalid scram_client_key" and auth fails. StoredKey = SHA256(ClientKey).
- *   * verify_server_signature(): pg_b64_decode(scram_server_key) MUST yield exactly 32 bytes, else
- *     "invalid scram_server_key".
- *   * fe-auth.c: with scram_client_key injected, an empty password no longer aborts with
- *     "no password supplied" (the keys stand in for the password) -- but a SCRAM *verifier* string
- *     handed in via password= is still treated as a plaintext password (run through SASLprep+PBKDF2)
- *     and therefore does NOT authenticate.
- *
- * This test is also the CANARY that the vendored libpq is the PATCHED build: an unpatched libpq
- * rejects these keywords with "invalid connection option".
+ * PostgreSQL validates both keys as base64-encoded 32-byte values and uses
+ * them in place of a password. ProxySQL requires the keys as a pair and
+ * retains the md5_secret option for MD5 authentication.
  *
  * The valid ClientKey/ServerKey pair is derived exactly the way ProxySQL derives it
  * (lib/PgSQL_Connection.cpp connect_start + lib/PgSQL_Protocol.cpp harvest): from the role's real
@@ -54,13 +42,13 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 // libpq's own base64 (from libpgcommon) -- ProxySQL uses these exact functions to (de)serialise the
 // key material, so we mirror them rather than OpenSSL base64 (which pads differently on odd inputs).
-extern "C" int pg_b64_encode(const char* src, int len, char* dst, int dstlen);
-extern "C" int pg_b64_decode(const char* src, int len, char* dst, int dstlen);
+extern "C" int pg_b64_encode(const unsigned char* src, int len, char* dst, int dstlen);
+extern "C" int pg_b64_decode(const char* src, int len, unsigned char* dst, int dstlen);
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 // Direct backend connection with an arbitrary trailing param string (no implicit password: the
@@ -76,20 +64,6 @@ static PGConnPtr connBEsuper() {
 	std::stringstream ss;
 	ss << "user='" << cl.pgsql_server_username << "' password='" << cl.pgsql_server_password << "'";
 	return connBE(ss.str());
-}
-static bool execOk_local(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	bool okk = (PQresultStatus(r) == PGRES_COMMAND_OK || PQresultStatus(r) == PGRES_TUPLES_OK);
-	if (!okk) diag("query failed: %s -- %s", q.c_str(), PQerrorMessage(c));
-	PQclear(r);
-	return okk;
-}
-static std::string execScalar_local(PGconn* c, const std::string& q) {
-	PGresult* r = PQexec(c, q.c_str());
-	std::string v = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0 && !PQgetisnull(r, 0, 0))
-		? PQgetvalue(r, 0, 0) : "";
-	PQclear(r);
-	return v;
 }
 
 // Parse "SCRAM-SHA-256$<iter>:<b64salt>$<b64storedkey>:<b64serverkey>".
@@ -113,7 +87,7 @@ static bool parseVerifier(const std::string& v, int& iters, std::string& saltb64
 // b64-encode a 32-byte key with libpq's pg_b64_encode (NUL-terminated).
 static std::string b64key(const unsigned char* key) {
 	char buf[128] = {0};
-	int n = pg_b64_encode((const char*)key, 32, buf, (int)sizeof(buf) - 1);
+	int n = pg_b64_encode(key, 32, buf, (int)sizeof(buf) - 1);
 	if (n <= 0) return "";
 	buf[n] = '\0';
 	return std::string(buf);
@@ -130,7 +104,7 @@ static bool deriveScramKeys(const std::string& verifier, const std::string& pass
 		return false;
 	}
 	unsigned char salt[256];
-	int saltlen = pg_b64_decode(saltb64.c_str(), (int)saltb64.size(), (char*)salt, (int)sizeof(salt));
+	int saltlen = pg_b64_decode(saltb64.c_str(), (int)saltb64.size(), salt, (int)sizeof(salt));
 	if (saltlen <= 0) { diag("salt b64 decode failed"); return false; }
 
 	unsigned char SaltedPassword[32];
@@ -161,17 +135,7 @@ static bool connOk(const PGConnPtr& c) { return c && PQstatus(c.get()) == CONNEC
 // A negative case is only meaningful if the connection was refused for the REASON under test.
 // Asserting !CONNECTION_OK alone also passes when the backend is down, the role is missing, or
 // pg_hba denies the host -- the assertion would survive the patch being reverted entirely. Each
-// case below therefore pins its own diagnostic; the four are distinct and deterministic:
-//
-//   (2) "out of memory"                    -- ck without sk trips the mutual-auth guard, which
-//                                             makes scram_init() return NULL, and upstream
-//                                             fe-auth.c treats that as `goto oom_error`. The
-//                                             rejection is right; only the message misleads.
-//   (3) "fe_sendauth: no password supplied" -- sk without ck never reaches scram_init: the
-//                                             password gate fires first because scram_client_key
-//                                             is unset.
-//   (4) "invalid scram_client_key"          -- the patch's own base64 decode check.
-//   (5) "password authentication failed"    -- the SERVER rejects the PBKDF2-over-verifier proof.
+// case below therefore pins the diagnostic for its expected failure.
 static bool errHas(const PGConnPtr& c, const char* needle) {
 	return c && strstr(PQerrorMessage(c.get()), needle) != nullptr;
 }
@@ -180,23 +144,15 @@ int main(int, char**) {
 	plan(6);
 	if (cl.getEnv()) return exit_status();
 
-	// (0) CANARY: the patched libpq must RECOGNISE all three new keywords. Empty values are inert
-	//     (has_ck==has_sk==false, md5_secret ignored), so this connects normally as the superuser.
-	//     An UNPATCHED libpq returns CONNECTION_BAD with "invalid connection option".
+	// (0) Empty key and verifier options allow a normal password connection.
 	{
 		std::stringstream p;
 		p << "user='" << cl.pgsql_server_username << "' password='" << cl.pgsql_server_password
 		  << "' scram_client_key='' scram_server_key='' md5_secret=''";
 		auto c = connBE(p.str());
-		std::string e = c ? PQerrorMessage(c.get()) : "(null conn)";
-		bool recognised = (e.find("invalid connection option") == std::string::npos);
-		ok(recognised,
-		   "patched libpq RECOGNISES scram_client_key/scram_server_key/md5_secret (else deps libpq is UNPATCHED). status=%s msg=%s",
-		   connOk(c) ? "OK" : "not-OK", e.c_str());
-		if (!recognised) {
-			diag("The vendored libpq is not the #5865 patched build -- rebuild the postgresql dep. Bailing.");
-			return exit_status();
-		}
+		ok(connOk(c), "empty SCRAM and MD5 options allow password authentication: %s",
+		   c ? PQerrorMessage(c.get()) : "(null conn)");
+
 	}
 
 	// Setup: create a scram-sha-256 backend role we control, read its real verifier, derive the pair.
@@ -204,13 +160,12 @@ int main(int, char**) {
 	if (!connOk(be)) BAIL_OUT("no superuser backend connection: %s", be ? PQerrorMessage(be.get()) : "(null)");
 	const std::string ROLE = "lp_scram";
 	const std::string PW   = "libpqparam_pw";
-	execOk_local(be.get(), "SET password_encryption TO 'scram-sha-256'");
-	execOk_local(be.get(), "DROP ROLE IF EXISTS " + ROLE);
-	if (!execOk_local(be.get(), "CREATE ROLE " + ROLE + " LOGIN PASSWORD '" + PW + "'"))
+	pg_exec_ok(be.get(), "SET password_encryption TO 'scram-sha-256'");
+	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS " + ROLE);
+	if (!pg_exec_ok(be.get(), "CREATE ROLE " + ROLE + " LOGIN PASSWORD '" + PW + "'"))
 		BAIL_OUT("could not create backend role %s", ROLE.c_str());
 
-	std::string verifier = execScalar_local(be.get(),
-		"SELECT rolpassword FROM pg_authid WHERE rolname='" + ROLE + "'");
+	std::string verifier = pg_scalar(be.get(), "SELECT rolpassword FROM pg_authid WHERE rolname='" + ROLE + "'");
 	diag("stored verifier for %s: %s", ROLE.c_str(), verifier.c_str());
 
 	std::string ck_b64, sk_b64, skMatch;
@@ -226,45 +181,43 @@ int main(int, char**) {
 	{
 		std::string params = "user='" + ROLE + "' scram_client_key='" + ck_b64 + "' scram_server_key='" + sk_b64 + "'";
 		auto c = connBE(params);
-		bool authed = connOk(c) && (execScalar_local(c.get(), "SELECT 1") == "1");
+		bool authed = connOk(c) && (pg_scalar(c.get(), "SELECT 1") == "1");
 		if (!authed) diag("valid-pair connect/SELECT failed: %s", c ? PQerrorMessage(c.get()) : "(null)");
 		ok(authed, "valid scram_client_key+scram_server_key pair authenticates and SELECT 1 works (no password sent)");
 	}
 
-	// (2) client key WITHOUT server key -> rejected (mutual-auth guard: has_ck != has_sk -> NULL).
+	// (2) Client key without server key is rejected.
 	{
 		std::string params = "user='" + ROLE + "' scram_client_key='" + ck_b64 + "'";
 		auto c = connBE(params);
 		bool rejected = !connOk(c);
 		diag("(2) scram_client_key alone -> %s : %s", rejected ? "rejected" : "ACCEPTED",
 		     c ? PQerrorMessage(c.get()) : "(null)");
-		ok(rejected && errHas(c, "out of memory"),
-		   "scram_client_key without scram_server_key trips the mutual-auth guard "
-		   "(scram_init -> NULL -> upstream oom_error)");
+		ok(rejected && errHas(c, "SCRAM client and server keys must be supplied together"),
+		   "SCRAM client key without server key is rejected by the key-pair check");
 	}
 
-	// (3) server key WITHOUT client key -> rejected (guard, or 'no password'/auth failure -- any clean reject).
+	// (3) Server key without client key is rejected.
 	{
 		std::string params = "user='" + ROLE + "' scram_server_key='" + sk_b64 + "'";
 		auto c = connBE(params);
 		bool rejected = !connOk(c);
 		diag("(3) scram_server_key alone -> %s : %s", rejected ? "rejected" : "ACCEPTED",
 		     c ? PQerrorMessage(c.get()) : "(null)");
-		ok(rejected && errHas(c, "no password supplied"),
-		   "scram_server_key without scram_client_key is rejected at the password gate");
+		ok(rejected && errHas(c, "SCRAM client and server keys must be supplied together"),
+		   "SCRAM server key without client key is rejected by the key-pair check");
 	}
 
-	// (4) malformed base64 key material -> rejected cleanly ("invalid scram_client_key"), not a crash.
+	// (4) malformed base64 key material -> rejected cleanly ("invalid SCRAM client key"), not a crash.
 	{
 		std::string params = "user='" + ROLE + "' scram_client_key='@@@notbase64@@@' scram_server_key='@@@notbase64@@@'";
 		auto c = connBE(params);
 		bool rejected = !connOk(c);
 		diag("(4) malformed base64 keys -> %s : %s", rejected ? "rejected" : "ACCEPTED",
 		     c ? PQerrorMessage(c.get()) : "(null)");
-		// This case exists to prove the PATCH reports the decode failure, so the diagnostic IS the
-		// signal: without it any unrelated connect failure would satisfy the assertion.
-		ok(rejected && errHas(c, "invalid scram_client_key"),
-		   "invalid base64 SCRAM key material is rejected with 'invalid scram_client_key' (no crash/UB)");
+		// Pin the decode failure diagnostic so an unrelated failure cannot satisfy the assertion.
+		ok(rejected && errHas(c, "invalid SCRAM client key"),
+		   "invalid base64 SCRAM key material is rejected with 'invalid SCRAM client key' (no crash/UB)");
 	}
 
 	// (5) SECURITY: the raw SCRAM verifier string handed in via password= is NOT a plaintext password.
@@ -281,6 +234,6 @@ int main(int, char**) {
 	}
 
 	// Cleanup: all ROLE connections above are closed (scoped); drop the role.
-	execOk_local(be.get(), "DROP ROLE IF EXISTS " + ROLE);
+	pg_exec_ok(be.get(), "DROP ROLE IF EXISTS " + ROLE);
 	return exit_status();
 }

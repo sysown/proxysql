@@ -18,7 +18,7 @@
  * libpq needs more input. A poll() that times out is a hang. It sweeps result
  * sizes, because whether the last record of a response is too large depends on
  * the exact byte count. Before the fix, these sweeps hung at several sizes on
- * both the Stable and the v3.1 tier.
+ * both the v3.0 and the v3.1 tier.
  */
 #include <poll.h>
 #include <memory>
@@ -32,8 +32,8 @@
 #include "command_line.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
 CommandLine cl;
 
 // A response that has not progressed in this long is treated as a hang. A
@@ -46,8 +46,8 @@ struct Sweep {
 	int max_rows;
 };
 
-// 4 KiB rows: before the fix, sizes hung every ~16 KiB on Stable and at 15
-// sizes in 1..64 on v3.1. 1.5 KB rows: hung at 21, 32, 43, 54 (Stable) and 21,
+// 4 KiB rows: before the fix, sizes hung every ~16 KiB on the v3.0 tier and at 15
+// sizes in 1..64 on v3.1. 1.5 KB rows: hung at 21, 32, 43, 54 (v3.0 tier) and 21,
 // 42, 58 (v3.1). Both tiers fail somewhere in each range.
 static const std::vector<Sweep> SWEEPS = {
 	{ 4096, 1, 64 },
@@ -55,15 +55,10 @@ static const std::vector<Sweep> SWEEPS = {
 };
 
 static PGConnPtr open_tls_conn() {
-	std::stringstream ss;
-	ss << "host=" << cl.pgsql_host << " port=" << cl.pgsql_port
-	   << " user=" << cl.pgsql_username << " password=" << cl.pgsql_password
-	   << " dbname=" << cl.pgsql_username
-	   << " sslmode=require connect_timeout=10";
-	PGConnPtr conn(PQconnectdb(ss.str().c_str()), &PQfinish);
-	if (PQstatus(conn.get()) != CONNECTION_OK) {
-		diag("TLS connection to ProxySQL failed: %s", PQerrorMessage(conn.get()));
-		return PGConnPtr(nullptr, &PQfinish);
+	PGConnPtr conn = pg_connect_checked(
+		pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("require").connect_timeout(10), "TLS ProxySQL");
+	if (!conn) {
+		return conn;
 	}
 	if (PQsetnonblocking(conn.get(), 1) != 0) {
 		diag("PQsetnonblocking failed: %s", PQerrorMessage(conn.get()));

@@ -5,6 +5,7 @@
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
+include $(PROXYSQL_PATH)/include/proxysql_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk
 
 
@@ -59,6 +60,12 @@ endif
 ifeq ($(UNAME_S),Darwin)
 	IDIRS += -I/usr/local/include -I/opt/homebrew/include
 	LDIRS += -L/usr/local/lib -L/opt/homebrew/lib
+endif
+ifeq ($(UNAME_S),FreeBSD)
+	# System packages (e.g. libuuid, gnutls) install under LOCALBASE.
+	LOCALBASE ?= /usr/local
+	IDIRS += -I$(LOCALBASE)/include
+	LDIRS += -L$(LOCALBASE)/lib
 endif
 
 
@@ -129,7 +136,7 @@ STATICMYLIBS := -Wl,-Bstatic \
 				-lscram \
 				-lusual \
 				-lpq \
-				-lpgcommon \
+				-lpgcommon_shlib \
 				-lpgport \
 				-lsqlparser \
 
@@ -181,7 +188,8 @@ endif
 	LIBPROXYSQLAR += $(LIBSCRAM_LDIR)/libscram.a
 	LIBPROXYSQLAR += $(LIBUSUAL_LDIR)/libusual.a
 	LIBPROXYSQLAR += $(POSTGRESQL_PATH)/interfaces/libpq/libpq.a
-	LIBPROXYSQLAR += $(POSTGRESQL_PATH)/common/libpgcommon.a
+# libpq 19 uses the public encoding symbols from this archive.
+	LIBPROXYSQLAR += $(POSTGRESQL_PATH)/common/libpgcommon_shlib.a
 	LIBPROXYSQLAR += $(POSTGRESQL_PATH)/port/libpgport.a
 endif
 LIBPROXYSQLAR += $(ZSTD_LDIR)/libzstd.a
@@ -201,6 +209,10 @@ _OBJ := main.o proxysql_global.o SQLite3_Server.o proxy_tls.o
 OBJ := $(patsubst %,$(ODIR)/%,$(_OBJ))
 
 HEADERS := ../include/*.h ../include/*.hpp
+# Recompile against changes to the selected Connector/C installation,
+# even when the tier flag and include path remain the same.
+MARIADB_BUILD_INPUTS := $(wildcard $(MARIADB_IDIR)/*.h $(MARIADB_IDIR)/mysql/*.h) \
+	$(wildcard $(MARIADB_LDIR)/libmariadbclient.a)
 
 # Same guard as lib/Makefile, for the same reason: the top-level Makefile passes
 # these flags as environment variables on the recursive make command line, so a
@@ -228,10 +240,10 @@ $(BUILD_FLAGS_STAMP): FORCE | $(ODIR)
 .PHONY: FORCE
 FORCE:
 
-$(ODIR)/%.o: %.cpp $(HEADERS) $(BUILD_FLAGS_STAMP)
+$(ODIR)/%.o: %.cpp $(HEADERS) $(MARIADB_BUILD_INPUTS) $(BUILD_FLAGS_STAMP)
 	$(CXX) -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS) -Wall
 
-$(EXECUTABLE): $(ODIR) $(OBJ) $(LIBPROXYSQLAR) $(CURL_AR) $(LIB_SSL_PATH) $(LIB_CRYPTO_PATH)
+$(EXECUTABLE): $(ODIR) $(OBJ) $(LIBPROXYSQLAR) $(MARIADB_LDIR)/libmariadbclient.a $(CURL_AR) $(LIB_SSL_PATH) $(LIB_CRYPTO_PATH)
 ifeq ($(UNAME_S),Darwin)
 	$(CXX) -o $@ $(OBJ) $(CLANGFIX) -force_load $(PROXYSQL_LDIR)/libproxysql.a $(filter-out $(PROXYSQL_LDIR)/libproxysql.a,$(LIBPROXYSQLAR)) $(MYCXXFLAGS) $(CXXFLAGS) $(LDIRS) $(LIBS) $(MYLIBS)
 else

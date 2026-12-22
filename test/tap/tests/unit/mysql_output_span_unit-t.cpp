@@ -16,6 +16,9 @@
  *      does not consume the next packet.
  *   5. After send() accepts the whole span, the queue returns to its owned ring
  *      and stages the packet that was waiting.
+ *
+ *   Coalescing combines ready entries up to 8 KiB. Packet history retains
+ *   the original queue entries when enabled.
  */
 
 #include "tap.h"
@@ -27,12 +30,13 @@
 
 #include <cstring>
 #include <memory>
+#include <vector>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #ifdef PROXYSQL31
 int main() {
-	plan(15);
+	plan(41);
 
 	ok(test_init_minimal() == 0, "initialize test globals");
 
@@ -118,6 +122,117 @@ int main() {
 
 	// fds[0] belongs to the data stream; its destructor already closed it.
 	if (fds[1] >= 0) close(fds[1]);
+
+	// Exercise both a small coalesced response and the exact coalescing limit.
+	const unsigned int limit = 8 * 1024;
+	for (bool at_limit : {false, true}) {
+		int combined_fds[2] = { -1, -1 };
+		ok(socketpair(AF_UNIX, SOCK_STREAM, 0, combined_fds) == 0, "create coalescing socket pair");
+		{
+			MySQL_Data_Stream stream;
+			stream.init(MYDS_FRONTEND, nullptr, combined_fds[0]);
+			stream.myconn = std::make_unique<MySQL_Connection>().release();
+			stream.DSS = STATE_SLEEP;
+			std::vector<char> expected;
+			for (unsigned int i = 0; i < 3; ++i) {
+				const unsigned int packet_size = at_limit && i == 2 ? limit - 1000 : 500;
+				void* packet = l_alloc(packet_size);
+				const char byte = 'a' + i;
+				memset(packet, byte, packet_size);
+				stream.PSarrayOUT->add(packet, packet_size);
+				expected.insert(expected.end(), packet_size, byte);
+			}
+			const unsigned int following_size = 100;
+			const unsigned int large_size = limit + 1;
+			void* following = nullptr;
+			void* large = nullptr;
+			if (at_limit) {
+				// The next entry would exceed the limit. A larger slab follows it.
+				following = l_alloc(following_size);
+				memset(following, 'f', following_size);
+				stream.PSarrayOUT->add(following, following_size);
+				large = l_alloc(large_size);
+				memset(large, 'l', large_size);
+				stream.PSarrayOUT->add(large, large_size);
+			}
+			ok(stream.array2buffer_full() == static_cast<int>(expected.size()) &&
+				stream.queueOUT.buffer != stream.queueOUT.storage && stream.queueOUT.head == expected.size(),
+				"ready entries form one borrowed span (%zu bytes)", expected.size());
+			ok(stream.PSarrayOUT->len == (at_limit ? 2 : 0) && stream.pkts_sent == 3,
+				"only the original coalesced entries are consumed and counted once");
+			ok(stream.write_to_net() == static_cast<int>(expected.size()), "write the coalesced response in one call");
+			std::vector<char> received(expected.size());
+			ok(recv(combined_fds[1], received.data(), received.size(), MSG_DONTWAIT) ==
+				static_cast<ssize_t>(expected.size()) && received == expected,
+				"coalesced response keeps every byte in order");
+			ok(stream.queueOUT.capacity == QUEUE_OUT_DEFAULT_SIZE &&
+				stream.queueOUT.buffer == stream.queueOUT.storage && stream.queueOUT.pkt.ptr == nullptr,
+				"coalesced span is released and the ring remains small");
+
+			if (at_limit) {
+				ok(stream.PSarrayOUT->len == 2 &&
+					stream.PSarrayOUT->index(0)->ptr == following && stream.PSarrayOUT->index(0)->size == following_size &&
+					stream.PSarrayOUT->index(1)->ptr == large && stream.PSarrayOUT->index(1)->size == large_size,
+					"entries beyond the coalescing limit remain queued in order");
+				ok(stream.array2buffer_full() == static_cast<int>(following_size) &&
+					stream.queueOUT.buffer == stream.queueOUT.storage && stream.PSarrayOUT->len == 1,
+					"stage the first remaining entry before borrowing the large slab");
+				ok(stream.write_to_net() == static_cast<int>(following_size), "write the remaining small entry");
+				ok(stream.array2buffer_full() == static_cast<int>(large_size) && stream.queueOUT.buffer == large &&
+					stream.PSarrayOUT->len == 0 && stream.pkts_sent == 5,
+					"large slab is borrowed in place and counted once");
+				ok(stream.write_to_net() == static_cast<int>(large_size), "write the remaining large slab");
+				expected.assign(following_size, 'f');
+				expected.insert(expected.end(), large_size, 'l');
+				received.resize(expected.size());
+				ok(recv(combined_fds[1], received.data(), received.size(), MSG_DONTWAIT) ==
+					static_cast<ssize_t>(expected.size()) && received == expected,
+					"remaining entries are sent in order without losing bytes");
+			}
+		}
+		if (combined_fds[1] >= 0) close(combined_fds[1]);
+	}
+
+	// With history enabled, preserve ownership and ordering of the original entries.
+	int history_fds[2] = { -1, -1 };
+	ok(socketpair(AF_UNIX, SOCK_STREAM, 0, history_fds) == 0, "create packet history socket pair");
+	const int previous_history_size = GloVars.global.data_packets_history_size;
+	{
+		MySQL_Data_Stream stream;
+		stream.init(MYDS_FRONTEND, nullptr, history_fds[0]);
+		stream.myconn = std::make_unique<MySQL_Connection>().release();
+		stream.DSS = STATE_SLEEP;
+		const unsigned int small_size = 500;
+		const unsigned int large_size = QUEUE_OUT_DEFAULT_SIZE + 64;
+		void* small = l_alloc(small_size);
+		memset(small, 's', small_size);
+		void* large = l_alloc(large_size);
+		memset(large, 'l', large_size);
+		stream.PSarrayOUT->add(small, small_size);
+		stream.PSarrayOUT->add(large, large_size);
+		GloVars.global.data_packets_history_size = 4;
+		ok(stream.array2buffer_full() == static_cast<int>(small_size) &&
+			stream.queueOUT.buffer == stream.queueOUT.storage && stream.PSarrayOUT->len == 1,
+			"history disables coalescing of ready entries");
+		const FixedSizeQueue& history = stream.data_packets_history_OUT;
+		ok(history.size() == 1 && history.front().data == small && history.front().len == small_size,
+			"history retains the original first entry");
+		ok(stream.write_to_net() == static_cast<int>(small_size), "write the first history entry");
+		ok(stream.array2buffer_full() == static_cast<int>(large_size) && stream.queueOUT.buffer == large,
+			"borrow the original second entry");
+		ok(stream.write_to_net() == static_cast<int>(large_size), "write the second history entry");
+		ok(history.size() == 2 && history.front().data == small && history.front().len == small_size &&
+			history.back().data == large && history.back().len == large_size && stream.pkts_sent == 2,
+			"history preserves both original entries in order and counted once");
+		std::vector<char> expected(small_size, 's');
+		expected.insert(expected.end(), large_size, 'l');
+		std::vector<char> received(expected.size());
+		ok(recv(history_fds[1], received.data(), received.size(), MSG_DONTWAIT) ==
+			static_cast<ssize_t>(expected.size()) && received == expected,
+			"history-enabled output preserves the wire bytes");
+	}
+	GloVars.global.data_packets_history_size = previous_history_size;
+	if (history_fds[1] >= 0) close(history_fds[1]);
 	test_cleanup_minimal();
 	return exit_status();
 }

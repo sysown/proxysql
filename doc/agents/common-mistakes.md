@@ -111,13 +111,15 @@ PR mergeability state. A merge commit alone is not a defect.
 
 ---
 
-## 7. Modified Existing Test Files Instead of Creating New Ones
+## 7. Test Added to the Wrong File
 
-**Symptom:** Agent adds tests to an existing test file instead of creating a new one for the new feature.
+**Symptom:** One of two things:
+- The agent creates a new test file for a module or feature that an existing test already covers. Every new file must be built, registered in `groups.json` and run, so it costs disk and CI time.
+- The agent adds the cases to a file for a different component that only looks related, so the module's tests end up split across files.
 
-**Root cause:** Agent sees a test file for a related component and assumes new tests belong there.
+**Root cause:** The agent did not search for the test that already covers the module before choosing where to write.
 
-**Prevention:** Specify the exact test file name in the issue: "Create `test/tap/tests/unit/my_feature_unit-t.cpp`."
+**Prevention:** Search `test/tap/tests/` for the test that already covers the module before choosing a file, and add to it by default. The full rule (when a new file is allowed, regression-test names) is in `test/tap/tests/AGENTS.md`, section 1. Change it there only.
 
 ---
 
@@ -341,7 +343,7 @@ gh pr diff <PR> | grep "^+++ b/" | grep -v "<expected_files_pattern>"
 
 ## 19. Changing a Contract Under a `fix(...)` Label
 
-**Symptom:** A commit titled `fix(...)` changes what a user-visible operation does: it can now fail when it could not before, it replies differently, it becomes conditional on plugin state, or it behaves differently on the Stable tier. Reviewers apply fix-level scrutiny, and the change ships.
+**Symptom:** A commit titled `fix(...)` changes what a user-visible operation does: it can now fail when it could not before, it replies differently, it becomes conditional on plugin state, or it behaves differently on a lower tier (for example the v3.0 tier). Reviewers apply fix-level scrutiny, and the change ships.
 
 **Root cause:** The agent is solving a local problem ("make installs transactional") and does not see that the local solution changes a product contract. The contracts were never written down, so nothing told it otherwise.
 

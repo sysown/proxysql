@@ -424,6 +424,20 @@ void Base_Thread::ProcessAllSessions_Partition() {
 	}
 }
 
+// Bound the amount of listener work before returning to established sessions.
+unsigned int Base_Thread::listener_accept_batch_limit(unsigned int num_threads, const iface_info* listener) {
+	constexpr unsigned int max_batch = 32;
+	if (listener == nullptr) return 1;
+	if (num_threads <= 1) return max_batch;
+#ifdef SO_REUSEPORT
+	// Each TCP SO_REUSEPORT listener has its own accept queue. Unix sockets
+	// and TCP listeners shared by multiple workers retain single-accept
+	// behavior so one worker cannot drain their common queue.
+	if (GloVars.global.reuseport && listener->port > 0) return max_batch;
+#endif
+	return 1;
+}
+
 // this function was inline in MySQL_Thread::run()
 /**
  * @brief Processes all MySQL Data Streams after polling.

@@ -167,7 +167,11 @@ private:
 	//bool maintenance_loop;
 
 	PtrArray* cached_connections;
+#ifdef PROXYSQL31
+	uint64_t push_local_counter; // Counts eligible releases during starvation when retention is enabled.
+#else
 	unsigned int push_local_counter;	// round-robin counter for bounded local caching: cache 1-in-N where N = pgsql_threads
+#endif // PROXYSQL31
 #ifdef PROXYSQL31
 	bool collecting_releases = false;
 	std::vector<unsigned> released_hostgroups;
@@ -511,7 +515,7 @@ public:
 	struct pollfd* get_pollfd(unsigned int i);
 
 	/**
-	 * Process readiness in the poll scan on Stable. With PROXYSQL31, record it
+	 * Process readiness in the poll scan on the v3.0 tier. With PROXYSQL31, record it
 	 * for deferred consumption in the session handler. Returns false when the
 	 * scan must revisit a poll slot removed by migration or connection cleanup.
 	 */
@@ -1034,6 +1038,9 @@ public:
 		int connect_timeout_server;
 		int connect_timeout_server_max;
 		int free_connections_pct;
+#ifdef PROXYSQL31
+		int local_cache_starvation_factor;
+#endif // PROXYSQL31
 #ifdef IDLE_THREADS
 		int session_idle_ms;
 #endif // IDLE_THREADS
@@ -1058,6 +1065,10 @@ public:
 		bool default_reconnect;
 		bool have_compress;
 		bool have_ssl;
+#ifdef PROXYSQL31
+		//! Ask TLS clients for a certificate and refuse one that fails verification.
+		bool ssl_verify_client;
+#endif
 		bool multiplexing;
 		//		bool stmt_multiplexing;
 		bool preserve_client_on_broken_backend_in_tx;
@@ -1113,6 +1124,9 @@ public:
 		char* add_ldap_user_comment;
 		char* default_variables[PGSQL_NAME_LAST_LOW_WM];
 		char* firewall_whitelist_errormsg;
+#ifdef PROXYSQL31
+		char* proxy_protocol_networks; // PROXY protocol v1 trusted networks
+#endif
 #ifdef DEBUG
 		bool session_debug;
 #endif /* DEBUG */

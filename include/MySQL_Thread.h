@@ -231,11 +231,14 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 	template<class, class, class, class> friend class Worker_Scheduler;
 #ifdef PROXYSQL31
     bool collecting_releases = false;
-    bool refreshing_waiter_deadlines = false;
     std::vector<unsigned> released_hostgroups;
     std::deque<MySQL_Session*> session_continuations;
 #endif
+#ifdef PROXYSQL31
+	uint64_t push_local_counter; // Counts eligible releases during starvation when retention is enabled.
+#else
     unsigned int push_local_counter;	// round-robin counter for bounded local caching: cache 1-in-N where N = mysql_threads
+#endif // PROXYSQL31
 #ifdef PROXYSQL31
 	std::shared_ptr<const MySQLServerVersionByInterfaceMap>
 		server_version_by_interface_snapshot_ {
@@ -302,8 +305,6 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 	ProxySQL_Poll<MySQL_Data_Stream> mypolls;
 #ifdef PROXYSQL31
 	PgSQL_Waiter_Lists waiter_lists;
-	// Conservative lower bound: zero is unknown, ~0ULL means no deadline.
-	unsigned long long waiter_deadline_hint { 0 };
 	unsigned long long last_b_rearm_us = 0;
 #endif // PROXYSQL31
 	pthread_t thread_id;
@@ -706,6 +707,9 @@ class MySQL_Threads_Handler
 		int connect_timeout_server;
 		int connect_timeout_server_max;
 		int free_connections_pct;
+#ifdef PROXYSQL31
+		int local_cache_starvation_factor;
+#endif // PROXYSQL31
 #ifdef IDLE_THREADS
 		int session_idle_ms;
 #endif // IDLE_THREADS
@@ -864,6 +868,12 @@ class MySQL_Threads_Handler
 		bool update_gtid_from_ok;
 		bool enable_client_deprecate_eof;
 		bool enable_server_deprecate_eof;
+#ifdef PROXYSQL31
+		/** @brief Advertise CLIENT_QUERY_ATTRIBUTES to MySQL clients (#6762). */
+		bool enable_client_query_attributes;
+		/** @brief Request CLIENT_QUERY_ATTRIBUTES on backend connections (#6762). */
+		bool enable_server_query_attributes;
+#endif
 		bool enable_load_data_local_infile;
 		bool log_mysql_warnings_enabled;
 		int data_packets_history_size;

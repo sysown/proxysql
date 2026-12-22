@@ -48,79 +48,9 @@
 #include "noise_utils.h"
 #include "tap.h"
 #include "utils.h"
+#include "pgsql_utils.h"
 
 CommandLine cl;
-
-using PGConnPtr = std::unique_ptr<PGconn, decltype(&PQfinish)>;
-
-enum ConnType {
-    ADMIN,
-    BACKEND
-};
-
-PGConnPtr createNewConnection(ConnType conn_type, const std::string& options = "", bool with_ssl = false) {
-
-    const char* host = (conn_type == BACKEND) ? cl.pgsql_host : cl.pgsql_admin_host;
-    int port = (conn_type == BACKEND) ? cl.pgsql_port : cl.pgsql_admin_port;
-    const char* username = (conn_type == BACKEND) ? cl.pgsql_root_username : cl.admin_username;
-    const char* password = (conn_type == BACKEND) ? cl.pgsql_root_password : cl.admin_password;
-
-    std::stringstream ss;
-
-    ss << "host=" << host << " port=" << port;
-    ss << " user=" << username << " password=" << password;
-    ss << (with_ssl ? " sslmode=require" : " sslmode=disable");
-
-    if (options.empty() == false) {
-        ss << " options='" << options << "'";
-    }
-
-    PGconn* conn = PQconnectdb(ss.str().c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-        fprintf(stderr, "Connection failed to '%s': %s", (conn_type == BACKEND ? "Backend" : "Admin"), PQerrorMessage(conn));
-        PQfinish(conn);
-        return PGConnPtr(nullptr, &PQfinish);
-    }
-    return PGConnPtr(conn, &PQfinish);
-}
-
-bool executeQueries(PGconn* conn, const std::vector<std::string>& queries) {
-    auto fnResultType = [](const char* query) -> int {
-        const char* fs = strchr(query, ' ');
-        // NOSONAR: strlen is safe here as we control the input
-        size_t qtlen = strlen(query); // NOSONAR
-        if (fs != NULL) {
-            qtlen = (fs - query) + 1;
-        }
-        char buf[qtlen];
-        memcpy(buf, query, qtlen - 1);
-        buf[qtlen - 1] = 0;
-
-        if (strncasecmp(buf, "SELECT", sizeof("SELECT") - 1) == 0) {
-            return PGRES_TUPLES_OK;
-        }
-        else if (strncasecmp(buf, "COPY", sizeof("COPY") - 1) == 0) {
-            return PGRES_COPY_OUT;
-        }
-
-        return PGRES_COMMAND_OK;
-        };
-
-
-    for (const auto& query : queries) {
-        diag("Running: %s", query.c_str());
-        PGresult* res = PQexec(conn, query.c_str());
-        bool success = PQresultStatus(res) == fnResultType(query.c_str());
-        if (!success) {
-            fprintf(stderr, "Failed to execute query '%s': %s\n",
-                query.c_str(), PQerrorMessage(conn));
-            PQclear(res);
-            return false;
-        }
-        PQclear(res);
-    }
-    return true;
-}
 
 std::shared_ptr<PgConnection> create_pglite_connection() {
     auto conn = std::make_shared<PgConnection>(5000);
@@ -312,7 +242,7 @@ int main(int argc, char** argv) {
 		plan(2);
 	}
 
-    auto admin_conn = createNewConnection(ConnType::ADMIN, "", false);
+    auto admin_conn = pg_create_connection(cl, ConnType::ADMIN, "", false);
 
     if (!admin_conn || PQstatus(admin_conn.get()) != CONNECTION_OK) {
         BAIL_OUT("Error: failed to connect to the database in file %s, line %d", __FILE__, __LINE__);
@@ -326,7 +256,7 @@ int main(int argc, char** argv) {
     diag("Setting pgsql-threshold_resultset_size=1024 (LOW threshold to trigger bug)");
     diag("With 5000 Close responses, PSarrayOUT will exceed this threshold");
 
-    if (executeQueries(admin_conn.get(), {
+    if (pg_exec_all(admin_conn.get(), {
         "SET pgsql-authentication_method=1",
         "SET pgsql-threshold_resultset_size=1024",  // LOW threshold to trigger deadlock
         "LOAD PGSQL VARIABLES TO RUNTIME"

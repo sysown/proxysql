@@ -6,6 +6,9 @@ using json = nlohmann::json;
 #include "cpp.h"
 #include <zlib.h>
 #include <zstd.h>
+#include <algorithm>
+#include <utility>
+#include <vector>
 #ifndef UNIX_PATH_MAX
 #define UNIX_PATH_MAX    108
 #endif 
@@ -821,8 +824,10 @@ int MySQL_Data_Stream::read_from_net() {
 					// PROXY protocol starts with "PROXY " (6 bytes), but we only have 4 bytes here
 					// If first 4 bytes are "PROX", don't interpret as MySQL header
 					if (strncmp((char *)queueIN.buffer, "PROX", 4) == 0) {
-						// PROXY protocol detected - read more data without MySQL header parsing
-						r += recv(fd, queue_w_ptr(queueIN)+4, s-4, 0);
+						// PROXY protocol detected - read more data without MySQL header parsing.
+						// The rest may not have arrived yet (-1, EAGAIN): only bytes read count.
+						const int more = recv(fd, queue_w_ptr(queueIN)+4, s-4, 0);
+						if (more > 0) r += more;
 					} else {
 						// let's try to read a whole packet
 						mysql_hdr Hdr;
@@ -837,7 +842,9 @@ int MySQL_Data_Stream::read_from_net() {
 							shut_soft();
 							return -1;
 						}
-						r += recv(fd, queue_w_ptr(queueIN)+4, Hdr.pkt_length, 0);
+						// The body may not have arrived yet (-1, EAGAIN): only bytes read count.
+						const int more = recv(fd, queue_w_ptr(queueIN)+4, Hdr.pkt_length, 0);
+						if (more > 0) r += more;
 					}
 				}
 			} else {
@@ -1079,7 +1086,12 @@ int MySQL_Data_Stream::write_to_net() {
 	//VALGRIND_DISABLE_ERROR_REPORTING;
 	// splitting the ternary operation in IF condition for better readability 
 	if (encrypted) {
+#ifdef PROXYSQL31
+		// A borrowed span can be a whole oversized packet: encrypt it in chunks (see ssl_write_chunk).
+		bytes_io = SSL_write (ssl, queue_r_ptr(queueOUT), s > ssl_write_chunk ? ssl_write_chunk : s);
+#else
 		bytes_io = SSL_write (ssl, queue_r_ptr(queueOUT), s);
+#endif // PROXYSQL31
 		//proxy_info("Used SSL_write to write %d bytes\n", bytes_io);
 		proxy_debug(PROXY_DEBUG_NET, 7, "Session=%p, Datastream=%p: SSL_write() wrote %d bytes . queueOUT before: %u\n", sess, this, bytes_io, queue_data(queueOUT));
 		if (ssl_write_len || BIO_number_written(wbio_ssl) > BIO_number_read(wbio_ssl)) {
@@ -1506,6 +1518,15 @@ int MySQL_Data_Stream::buffer2array() {
 	} else {
 
 		if ((queueIN.pkt.size==0) && queue_data(queueIN)>=sizeof(mysql_hdr)) {
+			// The first bytes of a PROXY header, split by the network before the 8 bytes checked
+			// below: wait for the rest instead of reading "PROX" as a MySQL packet header. No
+			// first packet starts with "PROX": its sequence id would be 'X'.
+			if (
+				pkts_recv==0 && queueIN.tail == 0 && queueIN.head < 8
+				&& memcmp(queueIN.buffer, "PROXY ", std::min<size_t>(queueIN.head, 6)) == 0
+			) {
+				return 0;
+			}
 			// check if this is a PROXY protocol packet
 			if (
 				pkts_recv==0 && // checks if no packets have been received yet
@@ -1589,9 +1610,16 @@ int MySQL_Data_Stream::buffer2array() {
 								proxy_info("Ignoring PROXY UNKNOWN header from IP %s; using real TCP peer as client address\n", addr.addr);
 							}
 						} else {
-							if (addr.addr) {
-								proxy_warning("Unable to parse PROXY header from IP %s . Skipping PROXY header\n", addr.addr);
+							// A trusted peer sent a line that is not a valid PROXY header: the client
+							// it speaks for is unknown. The connection is closed, as the PROXY protocol
+							// requires, instead of going on as if the load balancer were the client:
+							// client_addr rules, logs and auditing would all see the wrong address.
+							proxy_warning("Malformed PROXY header from IP %s . Closing connection\n", addr.addr ? addr.addr : "");
+							if (sess) {
+								sess->set_unhealthy();
 							}
+							// Nothing that follows the header in the buffer is turned into a packet.
+							return 0;
 						}
 					} else { // the PROXY header was not accepted
 						if (addr.addr) {
@@ -1604,8 +1632,15 @@ int MySQL_Data_Stream::buffer2array() {
 					queueIN.pkt.size=0;
 					queueIN.pkt.ptr=NULL;
 					return b;
+				} else if (queue_data(queueIN) < PROXY_V1_MAX_HEADER_LEN) {
+					// No CRLF yet, but the line can still be a valid header: the network split
+					// it, and the rest arrives with the next read. The bytes stay in queueIN.
+					return 0;
 				} else {
-					// set the connection unhealthy , this will cause the session to be destroyed
+					// No CRLF within the longest valid header: not a PROXY header. Set the
+					// connection unhealthy, this will cause the session to be destroyed.
+					proxy_warning("PROXY header from IP %s has no CRLF within %zu bytes. Closing connection\n",
+						addr.addr ? addr.addr : "", PROXY_V1_MAX_HEADER_LEN);
 					if (sess) {
 						sess->set_unhealthy();
 					}
@@ -1792,50 +1827,86 @@ void MySQL_Data_Stream::generate_compressed_packet() {
 		memcpy((unsigned char *)queueOUT.pkt.ptr+7,dest,destLen);
 		free(dest);
 	} else {
-		// if we reach here, it means we have one single packet larger than MAX_COMPRESSED_PACKET_SIZE
+		// if we reach here, it means we have one single packet larger than MAX_COMPRESSED_PACKET_SIZE.
+		// A slab can hold several MySQL packets (e.g. a binary row larger than
+		// 16MB), so it can be of any size. Both lengths in a compressed packet
+		// header are 3 bytes: split the slab in chunks of at most
+		// MAX_COMPRESSED_PACKET_SIZE bytes, each sent as its own compressed packet.
 		PtrSize_t p2;
 		PSarrayOUT->remove_index(0,&p2);
 
-		unsigned int len1=MAX_COMPRESSED_PACKET_SIZE/2;
-		unsigned int len2=p2.size-len1;
-		size_t destLen1;
-		size_t destLen2;
-		Bytef *dest1;
-		Bytef *dest2;
+		std::vector<std::pair<Bytef *, size_t>> frames;
+		size_t frames_size=0;
+		for (size_t offset=0; offset<p2.size; ) {
+			const size_t len=std::min<size_t>(p2.size-offset, MAX_COMPRESSED_PACKET_SIZE);
+			size_t destLen=use_zstd_compression(myconn) ? ZSTD_compressBound(len) : len*120/100+12;
+			Bytef *dest=(Bytef *)malloc(destLen+7);
+			const bool compressed = compress_mysql_payload(myconn, dest+7, destLen, (const unsigned char *)p2.ptr+offset, len);
+			assert(compressed);
+			mysql_hdr hdr;
+			hdr.pkt_length=destLen;
+			hdr.pkt_id=++myconn->compression_pkt_id;
+			memcpy(dest,&hdr,sizeof(mysql_hdr));
+			hdr.pkt_length=len;
+			memcpy((char *)dest+sizeof(mysql_hdr),&hdr,3);
+			frames.emplace_back(dest, destLen+7);
+			frames_size+=destLen+7;
+			offset+=len;
+		}
 
-		mysql_hdr hdr;
-
-		destLen1=use_zstd_compression(myconn) ? ZSTD_compressBound(len1) : len1*120/100+12;
-		dest1=(Bytef *)malloc(destLen1+7);
-		destLen2=use_zstd_compression(myconn) ? ZSTD_compressBound(len2) : len2*120/100+12;
-		dest2=(Bytef *)malloc(destLen2+7);
-		const bool compressed1 = compress_mysql_payload(myconn, dest1+7, destLen1, (const unsigned char *)p2.ptr, len1);
-		assert(compressed1);
-		const bool compressed2 = compress_mysql_payload(myconn, dest2+7, destLen2, (const unsigned char *)p2.ptr+len1, len2);
-		assert(compressed2);
-
-		hdr.pkt_length=destLen1;
-		hdr.pkt_id=++myconn->compression_pkt_id;
-		memcpy(dest1,&hdr,sizeof(mysql_hdr));
-		hdr.pkt_length=len1;
-		memcpy((char *)dest1+sizeof(mysql_hdr),&hdr,3);
-
-		hdr.pkt_length=destLen2;
-		hdr.pkt_id=++myconn->compression_pkt_id;
-		memcpy(dest2,&hdr,sizeof(mysql_hdr));
-		hdr.pkt_length=len2;
-		memcpy((char *)dest2+sizeof(mysql_hdr),&hdr,3);
-
-		queueOUT.pkt.size=destLen1+destLen2+7+7;
+		queueOUT.pkt.size=frames_size;
 		queueOUT.pkt.ptr=l_alloc(queueOUT.pkt.size);
-		memcpy((char *)queueOUT.pkt.ptr,dest1,destLen1+7);
-		memcpy((char *)queueOUT.pkt.ptr+destLen1+7,dest2,destLen2+7);
-		free(dest1);
-		free(dest2);
+		size_t copied=0;
+		for (const auto& frame : frames) {
+			memcpy((char *)queueOUT.pkt.ptr+copied,frame.first,frame.second);
+			copied+=frame.second;
+			free(frame.first);
+		}
 		l_free(p2.size,p2.ptr);
 	}
 }
 
+
+#ifdef PROXYSQL31
+// Keep the allocation and copy out of the hot single-slab staging path.
+__attribute__((noinline, cold)) static void coalesce_output_packets(MySQL_Data_Stream* stream) {
+	constexpr unsigned int limit = 8 * 1024;
+	queue_t& q = stream->queueOUT;
+	PtrSizeArray* packets = stream->PSarrayOUT;
+	// Only coalesce already-ready frontend replies at the start of staging.
+	// Preserve borrowed spans, compression, authentication, packet history and mirror handling.
+	if (stream->myds_type != MYDS_FRONTEND || q.buffer != q.storage || queue_data(q) != 0 || q.partial ||
+			stream->DSS == STATE_CLIENT_AUTH_OK || !stream->myconn ||
+			stream->myconn->get_status(STATUS_MYSQL_CONNECTION_COMPRESSION) ||
+			(stream->sess && stream->sess->mirror) || packets->index(0)->size >= limit ||
+			GloVars.global.data_packets_history_size) {
+		return;
+	}
+	unsigned int combined_size = 0;
+	unsigned int count = 0;
+	while (count < packets->len) {
+		const unsigned int size = packets->index(count)->size;
+		if (size > limit - combined_size) break;
+		combined_size += size;
+		++count;
+	}
+	if (count < 2 || combined_size <= q.capacity) return;
+	unsigned char* combined = static_cast<unsigned char*>(l_alloc(combined_size));
+	if (!combined) return;
+	unsigned int offset = 0;
+	for (unsigned int i = 0; i < count; ++i) {
+		PtrSize_t* packet = packets->index(i);
+		memcpy(combined + offset, packet->ptr, packet->size);
+		offset += packet->size;
+		l_free(packet->size, packet->ptr);
+	}
+	packets->index(0)->ptr = combined;
+	packets->index(0)->size = combined_size;
+	packets->remove_index_range(1, count - 1);
+	// The ordinary borrow counts the merged entry once.
+	stream->pkts_sent += count - 1;
+}
+#endif
 
 /*
  * Move packets from PSarrayOUT into the output send span.
@@ -2079,6 +2150,11 @@ void MySQL_Data_Stream::buffer2resultset(unsigned char *ptr, unsigned int size) 
 };
 
 int MySQL_Data_Stream::array2buffer_full() {
+#ifdef PROXYSQL31
+	// Ordinary result construction already produces a single slab. Inspect
+	// multiple queued entries once, before the staging/draining loop.
+	if (unlikely(PSarrayOUT && PSarrayOUT->len > 1)) coalesce_output_packets(this);
+#endif
 	int rc=0;
 	int r=0;
 	while((r=array2buffer())) rc+=r;
@@ -2311,6 +2387,9 @@ void MySQL_Data_Stream::get_client_myds_info_json(json& j) {
 		jc2["client_flag"]["client_multi_statements"] = (myconn->options.client_flag & CLIENT_MULTI_STATEMENTS ? 1 : 0);
 		jc2["client_flag"]["client_multi_results"] = (myconn->options.client_flag & CLIENT_MULTI_RESULTS ? 1 : 0);
 		jc2["client_flag"]["client_deprecate_eof"] = (myconn->options.client_flag & CLIENT_DEPRECATE_EOF ? 1 : 0);
+#ifdef PROXYSQL31
+		jc2["client_flag"]["client_query_attributes"] = (myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES ? 1 : 0);
+#endif
 		jc2["no_backslash_escapes"] = myconn->options.no_backslash_escapes;
 		jc2["status"]["compression"] = myconn->get_status(STATUS_MYSQL_CONNECTION_COMPRESSION);
 		std::map<uint32_t, uint64_t> client_stmt_to_global_ids;

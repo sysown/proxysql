@@ -1,4 +1,4 @@
-# we don't want separate debuginfo packages
+# Debug information is split by the packaging entry point; disable RPM automatic splitting.
 %global        _enable_debug_package 0
 %define        debug_package %{nil}
 # do not strip binaries

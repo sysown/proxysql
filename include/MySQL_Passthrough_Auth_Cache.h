@@ -1,11 +1,12 @@
 #ifndef PROXYSQL_MYSQL_PASSTHROUGH_AUTH_CACHE_H
 #define PROXYSQL_MYSQL_PASSTHROUGH_AUTH_CACHE_H
 
-#include <pthread.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -47,7 +48,7 @@ class MySQL_Passthrough_Auth_Cache {
 			entry_t(entry_t&&) = delete;
 			entry_t& operator=(entry_t&&) = delete;
 		};
-		mutable pthread_rwlock_t lock;
+		mutable std::shared_mutex lock;
 		std::unordered_map<std::string, entry_t> entries;
 		std::atomic<int> inflight_probes;
 
@@ -76,7 +77,7 @@ class MySQL_Passthrough_Auth_Cache {
 		// per-source-IP. Mutated only behind failure_lock — a separate
 		// mutex from `lock` since these are write-mostly and accessed on
 		// every probe.
-		mutable pthread_mutex_t failure_lock;
+		mutable std::mutex failure_lock;
 		mutable std::unordered_map<std::string, std::deque<uint64_t>> failures_by_user;
 		mutable std::unordered_map<std::string, std::deque<uint64_t>> failures_by_ip;
 
@@ -90,7 +91,7 @@ class MySQL_Passthrough_Auth_Cache {
 		 * we hit the compiled form. A pattern change (admin SET, reload)
 		 * triggers a re-compile under the write lock.
 		 *
-		 * @c pattern_lock is a pthread_rwlock so the COMMON case
+		 * @c pattern_lock is a shared mutex so the COMMON case
 		 * (steady-state pattern, every probe takes the read lock for
 		 * FullMatch) doesn't serialize through a single mutex. The write
 		 * lock is taken only when the pattern STRING changes, which
@@ -102,16 +103,16 @@ class MySQL_Passthrough_Auth_Cache {
 		 * Holds a raw pointer (forward-declared above) rather than
 		 * unique_ptr so we don't need to drag re2/re2.h into this header.
 		 */
-		mutable pthread_rwlock_t pattern_lock;
-		mutable std::string compiled_pattern_str;
-		mutable re2::RE2 *compiled_pattern;
+		std::shared_mutex pattern_lock;
+		std::string compiled_pattern_str;
+		re2::RE2 *compiled_pattern;
 
 		/**
 		 * @brief Compiled mysql-passthrough_auth_ephemeral_pattern, cached the
 		 * same way as @c compiled_pattern (its own lock: the two patterns
 		 * change independently).
 		 */
-		mutable pthread_rwlock_t ephemeral_pattern_lock;
+		mutable std::shared_mutex ephemeral_pattern_lock;
 		mutable std::string ephemeral_compiled_pattern_str;
 		mutable re2::RE2 *ephemeral_compiled_pattern;
 
@@ -157,8 +158,28 @@ class MySQL_Passthrough_Auth_Cache {
 		// timestamps are dropped lazily on check.
 		bool would_lockout_user(const std::string& username, int max_failures, uint32_t window_s) const;
 		bool would_lockout_ip(const std::string& ip, int max_failures, uint32_t window_s) const;
+
+		struct failure_policy {
+			int max_user;
+			int max_ip;
+			uint32_t window_s;
+		};
+
+		enum class lockout_scope { USER, IP };
+
+		struct lockout_entry {
+			lockout_scope scope;
+			std::string subject;
+			size_t failure_count;
+			uint64_t remaining_us;
+		};
+
+		std::vector<lockout_entry> lockouts_snapshot(failure_policy policy) const;
+		size_t clear_failures(lockout_scope scope, const std::string& subject);
+		size_t clear_failures();
+
 		/**
-		 * @brief Record a probe failure against (username, ip) deques.
+		 * @brief Record a probe failure for the enabled limit scopes.
 		 *
 		 * @param max_keys Operator-tunable cap on the size of each
 		 *                 failure map (failures_by_user, failures_by_ip).
@@ -168,7 +189,8 @@ class MySQL_Passthrough_Auth_Cache {
 		 *                 username/IP churn that would otherwise grow
 		 *                 the maps unbounded).
 		 */
-		void record_failure(const std::string& username, const std::string& ip, int max_keys);
+		void record_failure(const std::string& username, const std::string& ip, int max_keys,
+			failure_policy policy);
 
 		/**
 		 * @brief Observability counters (B7 follow-up).
@@ -199,7 +221,7 @@ class MySQL_Passthrough_Auth_Cache {
 			std::string name;
 			uint64_t value;
 		};
-		std::vector<metric_kv> metrics_snapshot() const;
+		std::vector<metric_kv> metrics_snapshot(failure_policy policy) const;
 
 		/**
 		 * @brief Check whether @p username matches the configured allowlist

@@ -56,13 +56,14 @@ static const uint8_t RFC7677_SERVER_KEY[32] = {
 // owned by `srv` (build_server_first_message stores it as server_first_message and
 // free_scram_state releases it) -- the caller must NOT free it. read_client_first_message
 // mutates its input and hands back buffers the ScramState takes ownership of, so it gets a
-// private copy.
-static char* server_first_for(ScramState* srv, const char* client_first, const char* stored_secret) {
+// private copy. `offered` / `selected` say whether SCRAM-SHA-256-PLUS was offered and picked.
+static char* server_first_for(ScramState* srv, const char* client_first, const char* stored_secret,
+                              bool offered = false, bool selected = false) {
     std::string copy(client_first);
     char cbind_flag = 0;
     char* cfmb = nullptr;
     char* cnonce = nullptr;
-    if (!read_client_first_message(&copy[0], &cbind_flag, &cfmb, &cnonce)) return nullptr;
+    if (!read_client_first_message(&copy[0], &cbind_flag, &cfmb, &cnonce, offered, selected)) return nullptr;
     srv->cbind_flag = cbind_flag;
     srv->client_first_message_bare = cfmb;   // ownership transferred to srv
     srv->client_nonce = cnonce;
@@ -85,8 +86,29 @@ static bool server_accepts(ScramState* srv, const char* client_final) {
     return accepted;
 }
 
+// Parses one client-first-message on the server side and reports the gs2 flag and the bare
+// message it saw. Returns false when libscram refuses the message (reason in scram_error()).
+static bool parse_first(const char* msg, bool offered, bool selected, char* flag_out, std::string* bare_out) {
+    std::string copy(msg);
+    char flag = 0;
+    char* bare = nullptr;
+    char* nonce = nullptr;
+    scram_reset_error();
+    bool parsed = read_client_first_message(&copy[0], &flag, &bare, &nonce, offered, selected);
+    if (flag_out) *flag_out = flag;
+    if (bare_out) *bare_out = bare ? bare : "";
+    free(bare);
+    free(nonce);
+    return parsed;
+}
+
+static bool error_has(const char* text) {
+    const char* err = scram_error();
+    return err != nullptr && strstr(err, text) != nullptr;
+}
+
 int main(int, char**) {
-    plan(29);
+    plan(40);
 
     // SSLRequest is a fixed 8 bytes: length=8, code=80877103 (0x04d2162f).
     unsigned char ssl[8];
@@ -236,7 +258,7 @@ int main(int, char**) {
         char cbind_flag = 0;
         char* cfmb = nullptr;
         char* cnonce = nullptr;
-        bool parsed = read_client_first_message(&cf_copy[0], &cbind_flag, &cfmb, &cnonce);
+        bool parsed = read_client_first_message(&cf_copy[0], &cbind_flag, &cfmb, &cnonce, false, false);
         server->cbind_flag = cbind_flag;
         server->client_first_message_bare = cfmb;   // ownership transferred to server state
         server->client_nonce = cnonce;
@@ -358,6 +380,14 @@ int main(int, char**) {
             && memcmp(out, expected, expected_len) == 0;
         ok(digest_ok, "pg_tls_server_end_point returns SHA-256 digest for a SHA-256-signed cert (handshake=%d)", rc_h);
 
+        // The client side of ProxySQL hashes its OWN certificate for the connection, the one
+        // SSL_get_certificate() returns on the accepting end, for SCRAM-SHA-256-PLUS.
+        unsigned char local_out[EVP_MAX_MD_SIZE];
+        size_t local_len = 0;
+        int local_rc = pg_tls_cert_end_point(SSL_get_certificate(server_ssl), local_out, &local_len);
+        ok(local_rc == 32 && local_len == expected_len && memcmp(local_out, expected, expected_len) == 0,
+           "local certificate hash equals the expected SHA-256 digest (rc=%d)", local_rc);
+
         SSL_free(server_ssl);
         SSL_free(client_ssl);
         SSL_CTX_free(sctx);
@@ -454,6 +484,34 @@ int main(int, char**) {
         size_t out_len = 0;
         int rc = pg_tls_server_end_point(nullptr, out, &out_len);
         ok(rc == -1, "pg_tls_server_end_point with NULL ssl returns -1");
+    }
+
+    // ------------------------------------------------------------------
+    // (13b) An Ed25519 certificate's signature has no separate digest, so
+    // tls-server-end-point is undefined for it. The hash must fail, and
+    // ProxySQL then offers plain SCRAM only instead of a PLUS it cannot check.
+    // ------------------------------------------------------------------
+    {
+        EVP_PKEY* pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519");
+        X509* cert = X509_new();
+        X509_set_version(cert, X509_VERSION_3);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+        X509_gmtime_adj(X509_getm_notBefore(cert), 0);
+        X509_gmtime_adj(X509_getm_notAfter(cert), 60 * 60 * 24);
+        X509_set_pubkey(cert, pkey);
+        X509_NAME* name = X509_get_subject_name(cert);
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char*)"test", -1, -1, 0);
+        X509_set_issuer_name(cert, name);
+        int signed_len = X509_sign(cert, pkey, nullptr);
+
+        unsigned char out[EVP_MAX_MD_SIZE];
+        size_t out_len = 0;
+        int rc = pg_tls_cert_end_point(cert, out, &out_len);
+        ok(signed_len > 0 && rc == -1,
+           "Ed25519 certificate has no digest: -1, so PLUS is not offered (signed=%d rc=%d)", signed_len, rc);
+
+        X509_free(cert);
+        EVP_PKEY_free(pkey);
     }
 
     // ------------------------------------------------------------------
@@ -555,42 +613,95 @@ int main(int, char**) {
     }
 
     // ------------------------------------------------------------------
-    // (15) libscram cbind patch: read_client_first_message on the server
-    // side rejects the 'p' gs2 flag (libscram server-side does not
-    // support SCRAM-PLUS; a real backend that accepts -PLUS is the
-    // e2e test, deferred to 1b-B). This test confirms the client
-    // produces a message the server CORRECTLY RECOGNIZES as 'p' (not 'n'
-    // or 'y') and rejects with the expected error.
+    // (15) Server side of SCRAM-SHA-256-PLUS for clients connecting to ProxySQL.
+    // The gs2 flag rules are PostgreSQL's (auth-scram.c read_client_first_message):
+    // "offered" = ProxySQL listed SCRAM-SHA-256-PLUS, "selected" = the client picked it.
     // ------------------------------------------------------------------
     {
-        ScramState* client = scram_state_init();
-        const char* cbind = "p=tls-server-end-point,,0123456789abcdef";
-        scram_state_set_cbind_input(client, cbind, 38);
-        char* first = build_client_first_message(client);
+        char flag = 0;
+        std::string bare;
 
-        scram_reset_error();
-        ScramState* server = scram_state_init();
-        std::string cf_copy(first ? first : "");
-        char cbind_flag = 0;
-        char* cfmb = nullptr;
-        char* cnonce = nullptr;
-        bool parsed = read_client_first_message(&cf_copy[0], &cbind_flag, &cfmb, &cnonce);
-        const char* err = scram_error();
-        bool recognized_as_p = !parsed
-            && err != nullptr
-            && strstr(err, "client requires SCRAM channel binding") != nullptr
-            && first != nullptr
-            && strncmp(first, "p=tls-server-end-point,,", 24) == 0;
-        ok(recognized_as_p,
-           "server recognizes cbind client-first as 'p' gs2 flag (rejects as expected)");
+        // U1: a channel-bound client-first parses, and the bare message starts after "p=...,,".
+        bool parsed = parse_first("p=tls-server-end-point,,n=,r=abc123", true, true, &flag, &bare);
+        ok(parsed && flag == 'p' && bare == "n=,r=abc123",
+           "PLUS picked: 'p=tls-server-end-point' accepted, bare message is 'n=,r=abc123' (parsed=%d flag=%c bare='%s' err='%s')",
+           parsed, flag ? flag : '-', bare.c_str(), parsed ? "" : scram_error());
 
-        if (parsed) {
-            free(cfmb);
-            free(cnonce);
+        // U2, U3: the client picked PLUS but its message carries no binding data.
+        parsed = parse_first("n,,n=,r=abc123", true, true, &flag, nullptr);
+        ok(!parsed && error_has("does not include channel binding data"),
+           "PLUS picked but flag 'n': refused (err='%s')", scram_error());
+        parsed = parse_first("y,,n=,r=abc123", true, true, &flag, nullptr);
+        ok(!parsed && error_has("does not include channel binding data"),
+           "PLUS picked but flag 'y': refused (err='%s')", scram_error());
+
+        // U4: 'y' means "I support binding but you don't offer it". PLUS was offered, so this
+        // is a downgrade and must be refused. No TLS client in the test kit can send it.
+        parsed = parse_first("y,,n=,r=abc123", true, false, &flag, nullptr);
+        ok(!parsed && error_has("SCRAM channel binding negotiation error"),
+           "PLUS offered, plain picked, flag 'y': refused as a downgrade (err='%s')", scram_error());
+
+        // U5: a client that does not bind may still pick plain SCRAM while PLUS is offered.
+        parsed = parse_first("n,,n=,r=abc123", true, false, &flag, nullptr);
+        ok(parsed && flag == 'n',
+           "PLUS offered, plain picked, flag 'n': accepted (err='%s')", parsed ? "" : scram_error());
+
+        // U6: binding data on a mechanism without binding.
+        parsed = parse_first("p=tls-server-end-point,,n=,r=abc123", true, false, &flag, nullptr);
+        ok(!parsed && error_has("includes channel binding data"),
+           "plain picked but flag 'p': refused (err='%s')", scram_error());
+
+        // U7: only tls-server-end-point is supported, as in PostgreSQL.
+        parsed = parse_first("p=tls-unique,,n=,r=abc123", true, true, &flag, nullptr);
+        ok(!parsed && error_has("unsupported SCRAM channel-binding type"),
+           "PLUS picked with binding type 'tls-unique': refused (err='%s')", scram_error());
+
+        // U8: nothing offered, nothing picked: every Stable build and every plain connection.
+        // Behaviour must match the parser before PLUS support: 'n' and 'y' accepted, 'p' refused.
+        bool n_ok = parse_first("n,,n=,r=abc123", false, false, &flag, nullptr);
+        bool y_ok = parse_first("y,,n=,r=abc123", false, false, &flag, nullptr);
+        bool p_ok = parse_first("p=tls-server-end-point,,n=,r=abc123", false, false, &flag, nullptr);
+        ok(n_ok && y_ok && !p_ok,
+           "Stable path unchanged: nothing offered -> 'n' accepted (%d), 'y' accepted (%d), 'p' refused (%d)",
+           n_ok, y_ok, !p_ok);
+
+        // U9, U10: full exchange. The client binds to blob A. The server expects A (U9) or a
+        // different certificate's blob B (U10, what a man in the middle would produce).
+        const char* password = "cbind-passw0rd"; // NOSONAR(cpp:S2068): test fixture credential, not a real secret
+        unsigned char digest_a[32], digest_b[32];
+        memset(digest_a, 0x11, sizeof(digest_a));
+        memset(digest_b, 0x22, sizeof(digest_b));
+        unsigned char blob_a[88], blob_b[88];
+        int len_a = pg_scram_build_cbind_input_tls_server_end_point(digest_a, 32, blob_a, sizeof(blob_a));
+        int len_b = pg_scram_build_cbind_input_tls_server_end_point(digest_b, 32, blob_b, sizeof(blob_b));
+
+        for (int expect_match = 1; expect_match >= 0; --expect_match) {
+            PgSQL_Scram_State* client = pg_scram_new();
+            pg_scram_set_cbind(client, (const char*)blob_a, len_a);
+            const char* client_first = pg_scram_client_first(client, /*channel_binding=*/true);
+
+            ScramState* server = scram_state_init();
+            if (expect_match)
+                scram_state_set_cbind_input(server, (const char*)blob_a, len_a);
+            else
+                scram_state_set_cbind_input(server, (const char*)blob_b, len_b);
+            char* server_first = client_first
+                ? server_first_for(server, client_first, password, true, true) : nullptr;
+            const char* client_final = server_first
+                ? pg_scram_client_final(client, password, server_first, strlen(server_first)) : nullptr;
+
+            scram_reset_error();
+            bool accepted = client_final && server_accepts(server, client_final);
+            if (expect_match) {
+                ok(accepted, "PLUS round trip: binding to the same certificate is accepted (err='%s')",
+                   accepted ? "" : scram_error());
+            } else {
+                ok(client_final && !accepted && error_has("SCRAM channel binding check failed"),
+                   "PLUS round trip: binding to a different certificate is refused (err='%s')", scram_error());
+            }
+            free_scram_state(server);
+            pg_scram_free(client);
         }
-        free(first);
-        free_scram_state(server);
-        free_scram_state(client);
     }
 
     // ------------------------------------------------------------------

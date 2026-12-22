@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__FreeBSD__)
 #include <xlocale.h>
 #endif
 
@@ -434,9 +434,12 @@ Status decode_float_text(const unsigned char* data, size_t length,
         return fail(ErrorKind::invalid_parameter, "22P02",
                     "invalid floating-point text for parameter type");
     }
-#if defined(__APPLE__) || defined(EMBEDDED_PGSQL_TEST_C_LOCALE_FLOAT)
-    // Apple libc++ does not provide floating-point from_chars on all supported
-    // versions. Use a private C locale, leaving the process locale untouched.
+#if defined(__APPLE__) || defined(EMBEDDED_PGSQL_TEST_C_LOCALE_FLOAT) || \
+    (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000) || \
+    (defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE < 11)
+    // Apple libc++, libc++ before LLVM 20 (e.g. FreeBSD 14 base) and
+    // libstdc++ before GCC 11 lack floating-point from_chars. Use a private
+    // C locale without changing the process locale.
     const size_t number_begin = begin - (hexadecimal ? 2 : 0);
     const std::string number(reinterpret_cast<const char*>(data + number_begin),
                              end - number_begin);

@@ -4,10 +4,18 @@
  * @details The test sends invalid COM_PING packets after ProxySQL has started sending the resultset from a
  *   query to the client, and verifies that this COM_PING packets are being handled by ProxySQL. It exercises
  *   the previous flow for regular, SSL, compress and SSL + compress connections.
+ *
+ *   Each COM_PING ProxySQL answers is counted once, in one of two counters. It is counted as unexpected
+ *   when 'check_data_flow()' takes it out of the queue while the resultset is still being sent, and as an
+ *   ordinary COM_PING when the session handles it after the resultset, like any other command a client
+ *   sends ahead (#5930). Which one depends on timing: whether output is still queued when ProxySQL reads
+ *   the packet (encrypted output waiting in the TLS buffer does not count as queued). The test therefore
+ *   checks the sum of both counters, which is exact, and reports the split.
  */
 
 #include "ezOptionParser.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <poll.h>
@@ -27,6 +35,7 @@
 #include <map>
 #include <vector>
 #include <utility>
+#include <thread>
 
 using std::map;
 using std::function;
@@ -192,7 +201,7 @@ rc_t<MYSQL*> create_async_conn(const CommandLine& cl, uint64_t cflags) {
 	mysql_options(proxy, MYSQL_OPT_CONNECT_TIMEOUT, &MYSQL_DEF_TO);
 	mysql_options(proxy, MYSQL_OPT_WRITE_TIMEOUT, &MYSQL_DEF_TO);
 
-	if (cflags | CLIENT_SSL) {
+	if (cflags & CLIENT_SSL) {
 		mysql_ssl_set(proxy, NULL, NULL, NULL, NULL, NULL);
 	}
 	cflags |= CLIENT_MULTI_STATEMENTS;
@@ -227,43 +236,63 @@ rc_t<MYSQL*> create_async_conn(const CommandLine& cl, uint64_t cflags) {
 	}
 }
 
-rc_t<map<string,double>> get_prometheus_metrics(MYSQL* admin) {
-	int rc = mysql_query_t(admin, "SHOW PROMETHEUS METRICS\\G");
-	if (rc) { return { static_cast<int>(mysql_errno(admin)), {} }; }
+// The two counters that together count every COM_PING received from a MySQL client.
+static const char* const kUnexpectedPings = "proxysql_mysql_unexpected_frontend_com_ping_total";
+static const char* const kOrdinaryPings = "proxysql_com_frontend_ping_total";
 
-	MYSQL_RES* p_resulset = mysql_store_result(admin);
-	MYSQL_ROW data_row = mysql_fetch_row(p_resulset);
-
-	std::string row_value {};
-	if (data_row[0]) {
-		row_value = data_row[0];
-	} else {
-		row_value = "NULL";
-	}
-
-	mysql_free_result(p_resulset);
-
-	return { 0, parse_prometheus_metrics(row_value) };
-}
-
-double get_metric_value_by_prefix(
-	const map<string, double>& metrics, const string& metric_name, size_t* match_count = nullptr
-) {
-	double metric_value { 0 };
-	size_t matches { 0 };
-
+static bool sum_metric(const map<string, double>& metrics, const string& name, double& value) {
+	bool found = false;
+	value = 0;
 	for (const auto& metric : metrics) {
-		if (metric.first == metric_name || metric.first.rfind(metric_name + "{", 0) == 0) {
-			metric_value += metric.second;
-			matches += 1;
+		if (metric.first == name || metric.first.rfind(name + "{", 0) == 0) {
+			value += metric.second;
+			found = true;
 		}
 	}
+	if (!found) diag("Missing Prometheus counter %s", name.c_str());
+	return found;
+}
 
-	if (match_count) {
-		*match_count = matches;
+// 'value' is the sum of both counters; 'unexpected' (if given) is the unexpected one alone.
+static bool read_ping_count(MYSQL* admin, double& value, double* unexpected = nullptr) {
+	if (mysql_query_t(admin, "SHOW PROMETHEUS METRICS\\G")) {
+		diag("Cannot query Prometheus metrics: %s", mysql_error(admin));
+		return false;
 	}
+	MYSQL_RES* result = mysql_store_result(admin);
+	MYSQL_ROW row = result ? mysql_fetch_row(result) : nullptr;
+	if (!row || !row[0]) {
+		diag("No Prometheus metrics returned: %s", mysql_error(admin));
+		if (result) mysql_free_result(result);
+		return false;
+	}
+	const auto metrics = parse_prometheus_metrics(row[0]);
+	mysql_free_result(result);
 
-	return metric_value;
+	double unexp = 0, ordinary = 0;
+	const bool found = sum_metric(metrics, kUnexpectedPings, unexp) &&
+		sum_metric(metrics, kOrdinaryPings, ordinary);
+	value = unexp + ordinary;
+	if (unexpected) *unexpected = unexp;
+	return found;
+}
+
+// A busy worker can account for the last PINGs after the client reads the
+// result. Keep this connection open until its exact delta is visible, before
+// taking the next configuration's baseline. Never retry a reset or overshoot.
+static bool wait_for_ping_count(MYSQL* admin, double before, int expected, double& after) {
+	using Clock = std::chrono::steady_clock;
+	const auto deadline = Clock::now() + std::chrono::seconds(10);
+	double previous = before;
+	do {
+		if (!read_ping_count(admin, after) || after < previous) return false;
+		const double delta = after - before;
+		if (delta == expected) return true;
+		if (delta > expected) return false;
+		previous = after;
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	} while (Clock::now() < deadline);
+	return false;
 }
 
 int exec_config_queries(MYSQL* admin, const vector<string>& cfg_queries) {
@@ -458,17 +487,6 @@ int test_unex_com_ping(MYSQL* proxy, const cmd_opts_t& opts) {
 	}
 	/////////////////////////////////////////////////////////////////////////////////////////////////
 
-	{
-		// fix-leaks due to 'mysql_init_override'
-		if (proxy->unused_0) {
-			delete static_cast<string*>(proxy->unused_0);
-			proxy->unused_0 = nullptr;
-		}
-
-		diag("Closing MySQL connection");
-		mysql_close(proxy);
-	}
-
 	return EXIT_SUCCESS;
 }
 
@@ -532,41 +550,26 @@ const vector<pair<string,function<rc_t<MYSQL*>(const CommandLine&, MYSQL*)>>> te
 };
 
 int perfom_tests_with_cfgs(CommandLine& cl, MYSQL* admin, const cmd_opts_t& opts) {
+	int status = EXIT_SUCCESS;
 	for (const auto& cfg_conn : test_cfgs) {
 		diag("Starting new unexpected COM_PING test   config=\"%s\"", cfg_conn.first.c_str());
 		rc_t<MYSQL*> rc_conn { cfg_conn.second(cl, admin) };
 
 		if (rc_conn.second) {
-			auto pre_metrics { get_prometheus_metrics(admin) };
-			int rc { test_unex_com_ping(rc_conn.second, opts) };
-			auto post_metrics { get_prometheus_metrics(admin) };
-
-			size_t pre_matches { 0 };
-			size_t post_matches { 0 };
-			const auto pre_val {
-				get_metric_value_by_prefix(
-					pre_metrics.second, "proxysql_mysql_unexpected_frontend_com_ping_total", &pre_matches
-				)
-			};
-			const auto post_val {
-				get_metric_value_by_prefix(
-					post_metrics.second, "proxysql_mysql_unexpected_frontend_com_ping_total", &post_matches
-				)
-			};
-			const auto diff { post_val - pre_val };
-
-			diag(
-				"Unexpected COM_PING metric lookup   pre_matches=%zu post_matches=%zu pre_val=%lf post_val=%lf diff=%lf",
-				pre_matches, post_matches, pre_val, post_val, diff
-			);
+			double before = 0, after = 0, settled = 0, unexp_before = 0, unexp_after = 0;
+			const bool baseline = read_ping_count(admin, before, &unexp_before);
+			const int rc = test_unex_com_ping(rc_conn.second, opts);
+			// Read once more for the split; the total must not have moved since.
+			const bool counted = baseline && rc == EXIT_SUCCESS &&
+				wait_for_ping_count(admin, before, opts.ping_count, after) &&
+				read_ping_count(admin, settled, &unexp_after) && settled == after;
+			mysql_close(rc_conn.second);
+			if (!counted) status = EXIT_FAILURE;
 
 			ok(rc == EXIT_SUCCESS, "Connection should be usable till close (no-disconnect)");
-
-			ok(
-				pre_matches > 0 && post_matches > 0 && diff == opts.ping_count,
-				"Metrics diff should match sent COM_PING packets   sent=%d pre_val=%lf post_val=%lf diff=%lf",
-				opts.ping_count, pre_val, post_val, diff
-			);
+			ok(counted, "%s: COM_PING counters should increase by %d in total (before=%.0f after=%.0f delta=%.0f,"
+				" of which unexpected=%.0f)", cfg_conn.first.c_str(), opts.ping_count, before, after,
+				after - before, unexp_after - unexp_before);
 
 			if (rc) {
 				diag("Test config failed; aborting further testing   config=\"%s\"", cfg_conn.first.c_str());
@@ -578,7 +581,7 @@ int perfom_tests_with_cfgs(CommandLine& cl, MYSQL* admin, const cmd_opts_t& opts
 		}
 	}
 
-	return EXIT_SUCCESS;
+	return status;
 }
 
 int main(int argc, const char* argv[]) {

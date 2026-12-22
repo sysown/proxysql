@@ -241,6 +241,9 @@ static Test various[] = {
   { "SET @@sql_safe_updates = ON", { Expected("sql_safe_updates",  {"ON"}) } },
   { "SET optimizer_switch=`index_merge=OFF`" , { Expected("optimizer_switch",  {"index_merge=OFF"}) } },
   { "SET optimizer_switch='index_merge=on,index_merge_union=off,index_merge_sort_union=on'" , { Expected("optimizer_switch",  {"index_merge=on,index_merge_union=off,index_merge_sort_union=on"}) } },
+  // 'default' resets all the flags first, wherever it is (#6815)
+  { "SET optimizer_switch='default,index_merge=off'" , { Expected("optimizer_switch",  {"default,index_merge=off"}) } },
+  { "SET optimizer_switch='index_merge=default,mrr=off,default'" , { Expected("optimizer_switch",  {"index_merge=default,mrr=off,default"}) } },
 };
 
 static Test multiple[] = {

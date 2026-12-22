@@ -14,10 +14,21 @@ echo -e "==> C compiler: ${CC} -> $(readlink -e $(type -p ${CC}))\n$(${CC} --ver
 echo -e "==> C++ compiler: ${CXX} -> $(readlink -e $(type -p ${CXX}))\n$(${CXX} --version)"
 #echo -e "==> linker version:\n$ ${LD} -> $(readlink -e $(type -p ${LD}))\n$(${LD} --version)"
 
+PKG_STEM="proxysql_${CURVER}-${PKG_RELEASE}_${ARCH}"
+SYMBOL_PKG="proxysql-dbgsym_${CURVER}-${PKG_RELEASE}_${ARCH}.deb"
+SYMBOL_NAME=proxysql-dbgsym
+case "$PKG_RELEASE" in
+    dbg-*) SYMBOL_NAME+=-dbg ;;
+    *-clang) SYMBOL_NAME+=-clang ;;
+esac
+
 echo "==> Cleaning"
-# Delete package if exists
-rm -f /opt/proxysql/binaries/proxysql_${CURVER}-${PKG_RELEASE}_${ARCH}.deb || true
-# Cleanup relic directories from a previously failed build
+# Remove the previous artifacts and any incomplete package staging.
+rm -f "/opt/proxysql/binaries/${PKG_STEM}.deb" \
+    "/opt/proxysql/binaries/${PKG_STEM}.id-hash" \
+    "/opt/proxysql/binaries/${SYMBOL_PKG}" \
+    "/opt/proxysql/binaries/${PKG_STEM}-symbols.tar.xz"
+rm -rf /opt/proxysql/pkgroot
 rm -f /opt/proxysql/proxysql.ctl /opt/proxysql/proxysql || true
 
 # Clean and build dependancies and source
@@ -89,12 +100,14 @@ cp -r ../systemd ./systemd
 # v3.x deb packaging stays unchanged.
 mkdir -p ./plugins
 PLUGIN_FILES_BLOCK=""
+PACKAGE_ELFS=(./proxysql)
 add_plugin_to_pkg() {
     # $1 = source path under ../plugins/, $2 = file basename to ship
     local src="$1"
     local basename="$2"
     if [[ -f "${src}" ]]; then
         cp "${src}" "./plugins/${basename}"
+        PACKAGE_ELFS+=("./plugins/${basename}")
         # Build the equivs `Files:` line for this plugin.  Each line
         # starts with a single literal space (equivs continuation
         # marker) and a real newline terminator.  Avoid string escapes
@@ -105,6 +118,7 @@ add_plugin_to_pkg() {
 if [[ "${PROXYSQL40:-}" == "1" ]]; then
     add_plugin_to_pkg "../plugins/mysqlx/ProxySQL_MySQLX_Plugin.so" "ProxySQL_MySQLX_Plugin.so"
     add_plugin_to_pkg "../plugins/genai/ProxySQL_GenAI_Plugin.so" "ProxySQL_GenAI_Plugin.so"
+    add_plugin_to_pkg "../plugins/tcp_proxy/proxysql_tcp_proxy.so" "proxysql_tcp_proxy.so"
 fi
 
 # Replace the PKG_PLUGIN_FILES_PLACEHOLDER line with the assembled
@@ -128,6 +142,28 @@ if grep -q '^PKG_PLUGIN_FILES_PLACEHOLDER$' ./proxysql.ctl; then
     echo "ERROR: PKG_PLUGIN_FILES_PLACEHOLDER not substituted in proxysql.ctl" >&2
     exit 1
 fi
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    echo "==> Separating debug symbols"
+    bash ../tools/split-debug-symbols.sh symbols "${PACKAGE_ELFS[@]}"
+    mkdir -p symbols/DEBIAN "symbols/usr/share/doc/${SYMBOL_NAME}"
+    cp copyright "symbols/usr/share/doc/${SYMBOL_NAME}/copyright"
+    BUILD_IDS=$(find symbols/usr/lib/debug/.build-id -type f -name '*.debug' -printf '%P\n' | sed 's|/||;s/\.debug$//' | LC_ALL=C sort | paste -sd ' ')
+    cat > symbols/DEBIAN/control <<EOF
+Package: ${SYMBOL_NAME}
+Version: ${CURVER}
+Architecture: ${ARCH}
+Maintainer: ProxySQL LLC <info@proxysql.com>
+Section: debug
+Priority: optional
+Depends: proxysql (= ${CURVER})
+Auto-Built-Package: debug-symbols
+Build-Ids: ${BUILD_IDS}
+Description: Debug symbols for ProxySQL (${PKG_RELEASE})
+EOF
+    dpkg-deb --root-owner-group -Zxz --build symbols "${SYMBOL_PKG}"
+fi
+# The staged files already have their final contents. Keep equivs from
+# modifying them, including their build IDs and debug links.
 DEB_BUILD_OPTIONS=nostrip equivs-build proxysql.ctl
 
 # Force xz compression for the data tarball.  Ubuntu 22/24's dpkg-deb
@@ -148,15 +184,13 @@ if ! ar t "${PKG}" | grep -q '^data\.tar\.xz$'; then
 	rm -rf "${REPACK_DIR}"
 fi
 
-cp "./${PKG}" "../binaries/proxysql_${CURVER}-${PKG_RELEASE}_${ARCH}.deb"
-# get SHA1 of the packaged executable (always xz after the repack above)
+# get SHA256 of the packaged executable (always xz after the repack above)
 ar -p "${PKG}" $(ar t "${PKG}" | grep '^data\.tar') | unxz -c - | tar xvf - ./usr/bin/proxysql -O > tmp/proxysql
-sha1sum tmp/proxysql | sed 's|tmp/||' | tee tmp/proxysql.sha1
-cp tmp/proxysql.sha1 ../binaries/proxysql_${CURVER}-${PKG_RELEASE}_${ARCH}.id-hash
+sha256sum tmp/proxysql | sed 's|tmp/||' | tee tmp/proxysql.sha256
 # Verify plugin .so files are present in the package
 if [[ "${PROXYSQL40:-}" == "1" ]]; then
     echo "==> Verifying plugin .so files in package"
-    for plugin in ProxySQL_MySQLX_Plugin.so ProxySQL_GenAI_Plugin.so; do
+    for plugin in ProxySQL_MySQLX_Plugin.so ProxySQL_GenAI_Plugin.so proxysql_tcp_proxy.so; do
         if dpkg -c "${PKG}" 2>/dev/null | grep -q "/usr/lib/proxysql/${plugin}"; then
             echo "  OK   ${plugin}"
         else
@@ -173,7 +207,7 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
     SMOKE_DIR=$(mktemp -d)
     dpkg-deb -R "${PKG}" "${SMOKE_DIR}"
     ALL_OK=0
-    for plugin in ProxySQL_MySQLX_Plugin.so ProxySQL_GenAI_Plugin.so; do
+    for plugin in ProxySQL_MySQLX_Plugin.so ProxySQL_GenAI_Plugin.so proxysql_tcp_proxy.so; do
         plugin_path="${SMOKE_DIR}/usr/lib/proxysql/${plugin}"
         if [[ -f "${plugin_path}" ]]; then
             if file "${plugin_path}" | grep -q 'ELF 64-bit.*shared object'; then
@@ -200,6 +234,11 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
     fi
     echo "==> Plugin smoke test PASSED"
 fi
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    mv "${SYMBOL_PKG}" ../binaries/
+fi
+cp tmp/proxysql.sha256 "../binaries/${PKG_STEM}.id-hash"
+mv "${PKG}" "../binaries/${PKG_STEM}.deb"
 popd
 # Cleanup current build
 rm -rf /opt/proxysql/pkgroot

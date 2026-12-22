@@ -13,9 +13,7 @@ DEPS_PATH := $(PROXYSQL_PATH)/deps
 include $(PROXYSQL_PATH)/common_mk/openssl_flags.mk
 
 
-MARIADB_PATH := $(DEPS_PATH)/mariadb-client-library/mariadb_client
-MARIADB_IDIR := $(MARIADB_PATH)/include
-MARIADB_LDIR := $(MARIADB_PATH)/libmariadb
+include $(PROXYSQL_PATH)/common_mk/mariadb_connector.mk
 
 LIBDAEMON_PATH := $(DEPS_PATH)/libdaemon/libdaemon
 LIBDAEMON_IDIR := $(LIBDAEMON_PATH)
@@ -53,6 +51,14 @@ ifeq ($(UNAME_S),Linux)
 # Restore the caller's mode for subsequent archives and standalone consumers.
 RE2_RT_DYNAMIC_FLAGS := -Wl,--push-state,-Bdynamic -lrt -Wl,--pop-state
 RE2_ABSL_LIBS = $(foreach flag,$(RE2_ABSL_PKG_LIBS),$(if $(filter -lrt,$(flag)),$(RE2_RT_DYNAMIC_FLAGS),$(flag)))
+endif
+ifeq ($(UNAME_S),FreeBSD)
+# Abseil's pkg-config names system libraries by full path (for example
+# /usr/lib/libexecinfo.so from absl_stacktrace). Keep those dynamic even inside
+# the caller's -Bstatic block, then restore the caller's mode.
+RE2_DYNAMIC_PUSH := -Wl,--push-state,-Bdynamic
+RE2_DYNAMIC_POP := -Wl,--pop-state
+RE2_ABSL_LIBS = $(foreach flag,$(RE2_ABSL_PKG_LIBS),$(if $(filter %.so,$(flag)),$(RE2_DYNAMIC_PUSH) $(flag) $(RE2_DYNAMIC_POP),$(flag)))
 endif
 # Abseil's timezone implementation uses CoreFoundation on Apple platforms;
 # its static pkg-config metadata does not include that framework dependency.

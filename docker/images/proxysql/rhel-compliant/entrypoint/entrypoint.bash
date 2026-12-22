@@ -25,7 +25,14 @@ fi
 
 echo "==> Cleaning"
 # Delete package if exists
-rm -f /opt/proxysql/binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.rpm || true
+SYMBOL_PKG="proxysql-debuginfo-${CURVER}-1-${PKG_RELEASE}.${ARCH}.rpm"
+SYMBOL_NAME=proxysql-debuginfo
+case "$PKG_RELEASE" in
+    dbg-*) SYMBOL_NAME+=-dbg ;;
+    *-clang) SYMBOL_NAME+=-clang ;;
+esac
+rm -f /opt/proxysql/binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.rpm \
+    "/opt/proxysql/binaries/${SYMBOL_PKG}" || true
 # Cleanup relic directories from a previously failed build
 rm -fr /root/.pki /root/rpmbuild/{BUILDROOT,RPMS,SRPMS,BUILD,SOURCES,tmp} /opt/proxysql/proxysql /opt/proxysql/proxysql-${CURVER} || true
 
@@ -89,6 +96,10 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
     if [[ -f plugins/genai/ProxySQL_GenAI_Plugin.so ]]; then
         cp plugins/genai/ProxySQL_GenAI_Plugin.so proxysql/usr/lib/proxysql/
     fi
+    # tcp_proxy plugin
+    if [[ -f plugins/tcp_proxy/proxysql_tcp_proxy.so ]]; then
+        cp plugins/tcp_proxy/proxysql_tcp_proxy.so proxysql/usr/lib/proxysql/
+    fi
 fi
 
 # Belt-and-braces: the spec gates `/usr/lib/proxysql/*.so` under
@@ -97,6 +108,13 @@ fi
 # happen if a plugin build silently produced no artefact (link
 # failure that returned 0, etc.).  Only set with_plugins=1 when at
 # least one .so actually made it to the staging directory.
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    rm -rf pkgroot/symbols
+    shopt -s nullglob
+    PACKAGE_ELFS=("proxysql/usr/bin/proxysql" "proxysql/usr/lib/proxysql/"*.so)
+    bash tools/split-debug-symbols.sh pkgroot/symbols "${PACKAGE_ELFS[@]}"
+fi
+
 RPMBUILD_WITH_PLUGINS=0
 if compgen -G "proxysql/usr/lib/proxysql/*.so" >/dev/null 2>&1; then
     RPMBUILD_WITH_PLUGINS=1
@@ -114,19 +132,25 @@ if [[ "${RPMBUILD_WITH_PLUGINS}" == "1" ]]; then
     RPMBUILD_DEFINES+=( --define "with_plugins 1" )
 fi
 cd /root/rpmbuild && rpmbuild -ba SPECS/proxysql.spec "${RPMBUILD_DEFINES[@]}"
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    tar -czf "/root/rpmbuild/SOURCES/${SYMBOL_NAME}-${CURVER}.tar.gz" -C /opt/proxysql/pkgroot symbols
+    rpmbuild -bb /opt/proxysql/tools/proxysql-debuginfo.spec \
+        --define "version ${CURVER}" --define "symbol_name ${SYMBOL_NAME}"
+    cp "/root/rpmbuild/RPMS/${ARCH}/${SYMBOL_NAME}-${CURVER}-1.${ARCH}.rpm" "/opt/proxysql/binaries/${SYMBOL_PKG}"
+fi
 cp "/root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm" "/opt/proxysql/binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.rpm"
-# get SHA1 of the packaged executable
+# get SHA256 of the packaged executable
 mkdir -p /opt/proxysql/pkgroot/tmp
 pushd /opt/proxysql/pkgroot
 rpm2cpio /root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm | cpio -iu --to-stdout ./usr/bin/proxysql > tmp/proxysql
-sha1sum tmp/proxysql | sed 's|tmp/||' | tee tmp/proxysql.sha1
-cp tmp/proxysql.sha1 ../binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.id-hash
+sha256sum tmp/proxysql | sed 's|tmp/||' | tee tmp/proxysql.sha256
+cp tmp/proxysql.sha256 ../binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.id-hash
 popd
 # Verify plugin .so files are present in the package
 if [[ "${PROXYSQL40:-}" == "1" ]]; then
     echo "==> Verifying plugin .so files in package"
     PKG_PATH="/root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm"
-    for plugin in ProxySQL_MySQLX_Plugin.so ProxySQL_GenAI_Plugin.so; do
+    for plugin in ProxySQL_MySQLX_Plugin.so ProxySQL_GenAI_Plugin.so proxysql_tcp_proxy.so; do
         if rpm -qpl "${PKG_PATH}" 2>/dev/null | grep -q "/usr/lib/proxysql/${plugin}"; then
             echo "  OK   ${plugin}"
         else
@@ -144,7 +168,7 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
     pushd "${SMOKE_DIR}" >/dev/null
     rpm2cpio /root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm | cpio -idm 2>/dev/null
     ALL_OK=0
-    for plugin in usr/lib/proxysql/ProxySQL_MySQLX_Plugin.so usr/lib/proxysql/ProxySQL_GenAI_Plugin.so; do
+    for plugin in usr/lib/proxysql/ProxySQL_MySQLX_Plugin.so usr/lib/proxysql/ProxySQL_GenAI_Plugin.so usr/lib/proxysql/proxysql_tcp_proxy.so; do
         if [[ -f "${plugin}" ]]; then
             if file "${plugin}" | grep -q 'ELF 64-bit.*shared object'; then
                 echo "  OK   ${plugin} (valid ELF shared library)"

@@ -8,7 +8,7 @@
  * ReadyForQuery; the handler then ended the cycle on the recorded error. The
  * multi-statement variant returned that connection to the pool with the 'Z' still
  * framed and native_fetch_paused set, and the next client to get it was failed with
- * 08P01. The end-to-end cases live in pgsql-native_error_fetch_pause-t; this file
+ * 08P01. The end-to-end cases live in pgsql-native_extq-t (error fetch pause); this file
  * pins the two state rules behind them without a server:
  *   - is_connection_in_reusable_state() refuses a connection holding unread
  *     backend bytes or a paused fetch, except buffered bytes on a LISTEN-pinned
@@ -28,6 +28,7 @@
 #include "proxysql.h"
 #include "PgSQL_Connection.h"
 #include "PgSQL_Protocol.h"
+#include "pgsql_native_drain_fixture.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -131,7 +132,10 @@ static void test_error_response_drains_to_ready_for_query() {
 	feed(c, backend_msg('E', std::string(e, sizeof(e))) + backend_msg('Z', "I"));
 	// Only what is already framed is drained, so the (dummy) socket is never read.
 	c->native_fetch_paused = true;
-	c->native_fetch_result_cont(0, nullptr);
+	{
+		PgSQL_Native_Drain_Scope scope(c);
+		c->native_fetch_result_cont(0, nullptr);
+	}
 	ok(c->is_error_present() && c->native_result_aborted == false && c->native_result_complete &&
 	   c->native_framer.empty(),
 	   "an ErrorResponse in the native drain is recorded, and the drain reaches its ReadyForQuery "

@@ -3,6 +3,14 @@
  * @brief This test tries the PROXY protocol
  * @details The test performs authentication using the PROXY protocol , then
  *   verifies PROXYSQL INTERNAL SESSION
+ *
+ *   Each header has a code:
+ *   - 2: valid. From a trusted peer the session reports PROXY_V1; from an untrusted peer
+ *        the header is skipped and the connection works without PROXY_V1.
+ *   - 1: a complete line that is not a valid header. From an untrusted peer it is skipped
+ *        like any other header. From a trusted peer the connection is closed: the client
+ *        the peer speaks for is unknown.
+ *   - 0: no CRLF. The connection is always closed.
  * @date 2024-08-07
  */
 
@@ -106,7 +114,7 @@ int main(int argc, char** argv) {
 	// - with mysql-proxy_protocol_networks='*'
 	p += Headers.size();
 	for (const auto& pair : Headers) {
-		p += ( pair.first ? 2 : 0); // perform either 2 checks, or 0
+		p += ( pair.first == 2 ? 2 : 0); // 2 checks for a valid header, none when the connection is closed
 	}
 	plan(p);
 
@@ -142,8 +150,11 @@ int main(int argc, char** argv) {
 	for (const auto& pair : Headers) {
 		const std::string& hdr = pair.second;
 		diag("Testing connection with header: %s", hdr.c_str());
-		int ret = connect_and_run_query(cl, pair.first, hdr.c_str());
-		int expected = pair.first ? 2 : 0;
+		// A malformed header from a trusted peer closes the connection, as a header
+		// without CRLF does: no check runs inside connect_and_run_query().
+		const int tests = pair.first == 2 ? 2 : 0;
+		int ret = connect_and_run_query(cl, tests, hdr.c_str());
+		int expected = pair.first == 2 ? 2 : 0;
 		ok(ret == expected , "Expected successes: %d , returned successes: %d", expected, ret);
 	}
 

@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <climits>
+#include <memory>
 #include <string_view>
 
 #ifdef DEBUG
@@ -388,6 +389,7 @@ bool SQLite3DB::execute_statement(const char *str, char **error, int *cols, int 
 	int rc;
 	sqlite3_stmt *statement=NULL;
 	bool ret=false;
+	std::unique_ptr<SQLite3_result> rows;
 	VALGRIND_DISABLE_ERROR_REPORTING;
 	do {
 		rc = (*proxy_sqlite3_prepare_v2)(db, str, -1, &statement, 0);
@@ -431,11 +433,20 @@ bool SQLite3DB::execute_statement(const char *str, char **error, int *cols, int 
 		}
 	} else {
 		*affected_rows=0;
-		*resultset=new SQLite3_result(statement);
+		rows = std::make_unique<SQLite3_result>(statement);
 		ret=true;
 	}
 __exit_execute_statement:
-	(*proxy_sqlite3_reset)(statement);
+	// The result constructor stops on any non-row status. Reset reports the
+	// final step error, so a failed SELECT cannot appear to return partial rows.
+	rc = (*proxy_sqlite3_reset)(statement);
+	if (ret && rc != SQLITE_OK) {
+		*error = strdup((*proxy_sqlite3_errmsg)(db));
+		ret = false;
+	}
+	if (ret) {
+		*resultset = rows.release();
+	}
 	(*proxy_sqlite3_finalize)(statement);
 	return ret;
 }
@@ -1285,12 +1296,12 @@ void SQLite3DB::LoadPlugin(const char *plugin_name) {
 				proxy_sqlite3_bind_parameter_name = reinterpret_cast<decltype(proxy_sqlite3_bind_parameter_name)>(dlsym(handle_sqlite3_plugin, "sqlite3_bind_parameter_name"));
 				dlerror();
 			}
+#endif
 			if (!proxy_sqlite3_set_authorizer) {
 				dlerror();
 				proxy_sqlite3_set_authorizer = reinterpret_cast<decltype(proxy_sqlite3_set_authorizer)>(dlsym(handle_sqlite3_plugin, "sqlite3_set_authorizer"));
 				dlerror();
 			}
-#endif
 		}
 		if (handle_sqlite3_plugin==NULL || dlsym_error) {
 			proxy_error("Unable to load SQLite3 plugin from %s\n", plugin_name);

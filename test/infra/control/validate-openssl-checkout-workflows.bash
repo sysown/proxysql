@@ -84,14 +84,18 @@ checkout_steps_have_required_settings() {
 				if (!has_no_persisted_credentials) missing_no_persisted_credentials++
 			}
 		}
-		/^    - / {
+		/^ +steps:[[:space:]]*$/ {
+			in_steps = 1
+			next
+		}
+		in_steps && /^ +-[[:space:]]/ && (!step_indent || leading_spaces($0) == step_indent) {
 			finish_step()
 			is_checkout = 0
 			has_lfs = 0
 			has_no_persisted_credentials = 0
 			in_step = 1
 			in_with = 0
-			step_indent = 4
+			step_indent = leading_spaces($0)
 			line = $0
 			sub(/^[[:space:]]*-[[:space:]]*/, "", line)
 			if (line ~ /^uses:[[:space:]]*actions\/checkout@/) is_checkout = 1
@@ -172,8 +176,10 @@ amd64_package_workflows=("${workflow_dir}"/CI-package-amd64-*.yml)
 arm64_package_workflows=("${workflow_dir}"/CI-package-arm64-*.yml)
 macos_workflows=("${workflow_dir}"/CI-build-macos-*.yml)
 
-validate_workflow_count 'amd64 package' 118 "${amd64_package_workflows[@]}"
-validate_workflow_count 'arm64 package' 40 "${arm64_package_workflows[@]}"
+# Maintenance and 3.1 retain AlmaLinux 8; 4.0 excludes its three AMD64
+# variants and the single ARM64 variant. Both architectures have one tarball workflow.
+validate_workflow_count 'amd64 package' 124 "${amd64_package_workflows[@]}"
+validate_workflow_count 'arm64 package' 42 "${arm64_package_workflows[@]}"
 validate_workflow_count 'macOS build' 6 "${macos_workflows[@]}"
 
 for workflow in "${amd64_package_workflows[@]}" "${arm64_package_workflows[@]}"; do

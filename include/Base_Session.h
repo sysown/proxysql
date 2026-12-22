@@ -42,7 +42,9 @@ class Base_Session {
 	unsigned long long idle_since;
 	unsigned long long transaction_started_at;
 
-	T * thread;
+	// nullptr until the session is registered with a worker. Sessions created
+	// outside a worker (admin test helpers) never set it, and the destructor tests it.
+	T * thread = nullptr;
 #ifdef PROXYSQL31
 	HostgroupPoolWait hostgroup_pool_wait;
 #endif

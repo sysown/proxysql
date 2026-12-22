@@ -82,7 +82,7 @@ tests:
 CURL_STATIC_LIB := $(CURL_LDIR)/libcurl.a
 TEST_MARIADB_STATIC_LIB := $(TEST_MARIADB_LDIR)/libmariadbclient.a
 POSTGRESQL_STATIC_LIBS := $(POSTGRESQL_PATH)/interfaces/libpq/libpq.a \
-	$(POSTGRESQL_PATH)/common/libpgcommon.a \
+	$(POSTGRESQL_PATH)/common/libpgcommon_shlib.a \
 	$(POSTGRESQL_PATH)/port/libpgport.a
 
 COMMON_LINK_PREFIX = $(OPT) -Wl,-rpath,$(RE2_LDIR) -Wl,--export-dynamic \

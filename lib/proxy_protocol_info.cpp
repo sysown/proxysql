@@ -10,9 +10,94 @@
 
 static bool DEBUG_ProxyProtocolInfo = false;
 
-#define PROXY_PROTOCOL_STRINGIFY_HELPER(x) #x
-#define PROXY_PROTOCOL_STRINGIFY(x) PROXY_PROTOCOL_STRINGIFY_HELPER(x)
-#define PROXY_PROTOCOL_ADDR_SCAN_FMT "%" PROXY_PROTOCOL_STRINGIFY(INET6_ADDRSTRLEN) "s"
+
+namespace {
+
+/**
+ * @brief Reads an address literal of @p family at @p p, up to the next space.
+ * @param p Advanced past the address on success.
+ * @param out Receives the address text, NUL terminated.
+ * @return false if the token is empty, does not fit an address literal, contains a NUL byte,
+ *   or is not a valid address of @p family.
+ */
+bool parse_address_field(const char*& p, const char* end, int family, char* out, size_t out_size) {
+	const char* start = p;
+	while (p < end && *p != ' ' && *p != '\r' && *p != '\n') p++;
+	const size_t len = static_cast<size_t>(p - start);
+	if (len == 0 || len >= out_size || len > INET6_ADDRSTRLEN) return false;
+	// inet_pton() stops at a NUL: "192.0.2.10\0junk" would pass as 192.0.2.10.
+	if (memchr(start, '\0', len) != nullptr) return false;
+	memcpy(out, start, len);
+	out[len] = '\0';
+	unsigned char bin[sizeof(struct in6_addr)];
+	return inet_pton(family, out, bin) == 1;
+}
+
+/**
+ * @brief Reads a decimal TCP port (0-65535) at @p p: digits only, at most five, and, as the
+ *   PROXY protocol specifies, no leading zero ("0" itself is valid).
+ */
+bool parse_port_field(const char*& p, const char* end, uint16_t& port) {
+	unsigned int value = 0;
+	int digits = 0;
+	if (end - p >= 2 && p[0] == '0' && p[1] >= '0' && p[1] <= '9') return false;
+	while (p < end && *p >= '0' && *p <= '9') {
+		if (++digits > 5) return false;
+		value = value * 10 + static_cast<unsigned int>(*p - '0');
+		p++;
+	}
+	if (digits == 0 || value > 65535) return false;
+	port = static_cast<uint16_t>(value);
+	return true;
+}
+
+/**
+ * @brief Parses one "address/prefix" subnet.
+ *
+ * Every length is bounded before anything is copied, and the prefix is a decimal number
+ * within the range of the address family: 0-32 for IPv4, 0-128 for IPv6. The previous
+ * sscanf("%[^/]/%hhu") copied the address into a 46-byte buffer without a limit, let a
+ * prefix such as 256 wrap to 0 (trusting every address), and accepted IPv4 prefixes above
+ * 32, for which the mask was then computed with an out-of-range shift.
+ *
+ * Spaces and tabs around the prefix are tolerated, as before; anything else after it is not.
+ *
+ * @param subnet The token, NUL terminated.
+ * @param family Set to AF_INET or AF_INET6.
+ * @param addr Receives the address bytes: 4 for IPv4, 16 for IPv6.
+ * @param prefix Set to the prefix length.
+ */
+bool parse_subnet(const char* subnet, int& family, unsigned char addr[16], unsigned int& prefix) {
+	if (subnet == nullptr) return false;
+	const char* slash = strchr(subnet, '/');
+	if (slash == nullptr) return false;
+	const size_t addr_len = static_cast<size_t>(slash - subnet);
+	char addr_str[INET6_ADDRSTRLEN + 1];
+	if (addr_len == 0 || addr_len > INET6_ADDRSTRLEN) return false;
+	memcpy(addr_str, subnet, addr_len);
+	addr_str[addr_len] = '\0';
+
+	const char* p = slash + 1;
+	while (*p == ' ' || *p == '\t') p++;
+	unsigned int value = 0;
+	int digits = 0;
+	while (*p >= '0' && *p <= '9') {
+		if (++digits > 3) return false;
+		value = value * 10 + static_cast<unsigned int>(*p - '0');
+		p++;
+	}
+	while (*p == ' ' || *p == '\t') p++;
+	if (digits == 0 || *p != '\0') return false;
+
+	family = strchr(addr_str, ':') != nullptr ? AF_INET6 : AF_INET;
+	if (value > (family == AF_INET ? 32u : 128u)) return false;
+	memset(addr, 0, 16);
+	if (inet_pton(family, addr_str, addr) != 1) return false;
+	prefix = value;
+	return true;
+}
+
+} // namespace
 
 // Function to parse the PROXY protocol header
 bool ProxyProtocolInfo::parseProxyProtocolHeader(const char* packet, size_t packet_length) {
@@ -100,13 +185,32 @@ bool ProxyProtocolInfo::parseProxyProtocolHeader(const char* packet, size_t pack
 		return false;
 	}
 
-	int result = sscanf(
-		temp_buffer.data(),
-		"PROXY %*s " PROXY_PROTOCOL_ADDR_SCAN_FMT " " PROXY_PROTOCOL_ADDR_SCAN_FMT " %hu %hu\r\n",
-		source_address, destination_address,
-		&source_port, &destination_port
-	);
-	return (result == 4);
+	// The rest of the line is "<src> <dst> <sport> <dport>\r\n", fields separated by exactly
+	// one space (HAProxy PROXY protocol v1). Each field is checked: the addresses must be
+	// literals of the announced family and the ports decimal numbers up to 65535. sscanf()
+	// was used here before: it accepted any token as an address (so "not-an-ip" became the
+	// client address), wrapped out-of-range ports, and ignored anything after the last field.
+	const int family = is_tcp4 ? AF_INET : AF_INET6;
+	const char* p = protocol + 5;
+	const char* const end = temp_buffer.data() + packet_length;
+	char src[INET6_ADDRSTRLEN + 1];
+	char dst[INET6_ADDRSTRLEN + 1];
+	uint16_t sport = 0;
+	uint16_t dport = 0;
+	if (!parse_address_field(p, end, family, src, sizeof(src)) || p >= end || *p != ' ') return false;
+	p++;
+	if (!parse_address_field(p, end, family, dst, sizeof(dst)) || p >= end || *p != ' ') return false;
+	p++;
+	if (!parse_port_field(p, end, sport) || p >= end || *p != ' ') return false;
+	p++;
+	if (!parse_port_field(p, end, dport)) return false;
+	if (end - p < 2 || p[0] != '\r' || p[1] != '\n') return false;
+
+	snprintf(source_address, sizeof(source_address), "%s", src);
+	snprintf(destination_address, sizeof(destination_address), "%s", dst);
+	source_port = sport;
+	destination_port = dport;
+	return true;
 }
 
 /**
@@ -117,144 +221,33 @@ bool ProxyProtocolInfo::parseProxyProtocolHeader(const char* packet, size_t pack
  * @return True if the client address is within the specified subnet, otherwise false.
  */
 bool ProxyProtocolInfo::is_in_network(const struct sockaddr* client_addr, const std::string& subnet_mask) {
-	// Determine address family (IPv4 or IPv6)
-	int family = client_addr->sa_family;
+	if (client_addr == nullptr) return false;
+	int family = 0;
+	unsigned char subnet[16];
+	unsigned int prefix = 0;
+	// A subnet that does not parse matches nothing: the list is validated when the variable
+	// is set, so this only guards against a caller that skipped is_valid_subnet_list().
+	if (!parse_subnet(subnet_mask.c_str(), family, subnet, prefix)) return false;
+	// The subnet must be of the client's address family, as before.
+	if (client_addr->sa_family != family) return false;
 
-	// Parse the subnet and mask
-	union {
-		struct in_addr v4;
-		struct in6_addr v6;
-	} subnet_addr;
-
-	uint8_t mask = 0;
-	char addr_str[INET6_ADDRSTRLEN];
-
+	const unsigned char* client = nullptr;
 	if (family == AF_INET) {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Parsing IPv4 subnet mask" << std::endl;
-		// Parse the IPv4 subnet mask using sscanf
-		if (sscanf(subnet_mask.c_str(), "%[^/]/%hhu", addr_str, &mask) != 2) {
-			if (DEBUG_ProxyProtocolInfo==true)
-				std::cout << "Invalid subnet/mask format" << std::endl;
-			return false; // Invalid subnet/mask format
-		}
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Subnet: " << addr_str << ", Mask: " << (int)mask << std::endl;
-		// Convert the parsed subnet address to binary format
-		if (inet_pton(AF_INET, addr_str, &subnet_addr.v4) != 1) {
-			if (DEBUG_ProxyProtocolInfo==true)
-				std::cout << "Invalid IPv4 address" << std::endl;
-			return false; // Invalid IPv4 address
-		}
-	} else if (family == AF_INET6) {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Parsing IPv6 subnet mask" << std::endl;
-		// Parse the IPv6 subnet mask using sscanf
-		if (sscanf(subnet_mask.c_str(), "%[^/]/%hhu", addr_str, &mask) != 2) {
-			if (DEBUG_ProxyProtocolInfo==true)
-				std::cout << "Invalid subnet/mask format" << std::endl;
-			return false; // Invalid subnet/mask format
-		}
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Subnet: " << addr_str << ", Mask: " << (int)mask << std::endl;
-		// Convert the parsed subnet address to binary format
-		if (inet_pton(AF_INET6, addr_str, &subnet_addr.v6) != 1) {
-			if (DEBUG_ProxyProtocolInfo==true)
-				std::cout << "Invalid IPv6 address" << std::endl;
-			return false; // Invalid IPv6 address
-		}
+		client = reinterpret_cast<const unsigned char*>(&(reinterpret_cast<const struct sockaddr_in*>(client_addr))->sin_addr);
 	} else {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Unsupported address family" << std::endl;
-		return false; // Unsupported address family
+		client = reinterpret_cast<const unsigned char*>(&(reinterpret_cast<const struct sockaddr_in6*>(client_addr))->sin6_addr);
 	}
 
-	uint8_t network_addr[16] = {0};
-	if (family == AF_INET) {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Calculating network address for IPv4" << std::endl;
-		// Calculate the network address for IPv4
-		uint32_t subnet = ntohl(subnet_addr.v4.s_addr) & (0xFFFFFFFF << (32 - mask));
-		subnet = htonl(subnet);
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Subnet address (masked): " << inet_ntoa(*(struct in_addr*)&subnet) << std::endl;
-		// Copy the masked subnet address into the network_addr array
-		memcpy(network_addr, &subnet, sizeof(subnet));
-	} else if (family == AF_INET6) {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Calculating network address for IPv6" << std::endl;
-		// Calculate the network address for IPv6
-		uint8_t* addr = subnet_addr.v6.s6_addr;
-		int bits_left = mask;
-		for (int i = 0; i < 16; ++i) {
-			if (bits_left >= 8) {
-				network_addr[i] = addr[i];
-				bits_left -= 8;
-			} else if (bits_left > 0) {
-				network_addr[i] = addr[i] & (0xFF << (8 - bits_left));
-				bits_left = 0;
-			} else {
-				network_addr[i] = 0;
-			}
-		}
-		if (DEBUG_ProxyProtocolInfo==true) {
-			char network_addr_str[INET6_ADDRSTRLEN];
-			inet_ntop(AF_INET6, network_addr, network_addr_str, INET6_ADDRSTRLEN);
-			std::cout << "Subnet address (masked): " << network_addr_str << std::endl;
-		}
-	}
-
-	uint8_t client_addr_int[16] = {0};
-	if (family == AF_INET) {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Extracting client address for IPv4" << std::endl;
-		// Extract the client address for IPv4
-		uint32_t client = ntohl(((struct sockaddr_in*)client_addr)->sin_addr.s_addr);
-		client = htonl(client);
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Client address: " << inet_ntoa(*(struct in_addr*)&client) << std::endl;
-		// Copy the client address into the client_addr_int array
-		memcpy(client_addr_int, &client, sizeof(client));
-	} else if (family == AF_INET6) {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Extracting client address for IPv6" << std::endl;
-		// Copy the client address into the client_addr_int array
-		memcpy(client_addr_int, ((struct sockaddr_in6*)client_addr)->sin6_addr.s6_addr, 16);
-		if (DEBUG_ProxyProtocolInfo==true) {
-			char client_addr_str[INET6_ADDRSTRLEN];
-			inet_ntop(AF_INET6, client_addr_int, client_addr_str, INET6_ADDRSTRLEN);
-			std::cout << "Client address: " << client_addr_str << std::endl;
-		}
-	}
-
-	// Calculate the number of bytes to compare based on the mask
-	int bytes_to_compare = mask / 8;
-	int remaining_bits = mask % 8;
-
-	if (DEBUG_ProxyProtocolInfo==true)
-		std::cout << "Comparing full bytes covered by the mask" << std::endl;
-	// Compare the full bytes covered by the mask
-	if (memcmp(network_addr, client_addr_int, bytes_to_compare) != 0) {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Address does not match in full byte comparison" << std::endl;
-		return false;
-	}
-
+	// Compare the first 'prefix' bits, most significant first. A prefix of 0 compares
+	// nothing and matches every address of the family.
+	const unsigned int full_bytes = prefix / 8;
+	const unsigned int remaining_bits = prefix % 8;
+	if (full_bytes > 0 && memcmp(subnet, client, full_bytes) != 0) return false;
 	if (remaining_bits > 0) {
-		if (DEBUG_ProxyProtocolInfo==true)
-			std::cout << "Comparing remaining bits" << std::endl;
-		// Compare the remaining bits covered by the mask
-		uint8_t mask_byte = 0xFF << (8 - remaining_bits);
-		if ((network_addr[bytes_to_compare] & mask_byte) != (client_addr_int[bytes_to_compare] & mask_byte)) {
-			if (DEBUG_ProxyProtocolInfo==true)
-				std::cout << "Address does not match in remaining bits comparison" << std::endl;
-			return false; // Addresses don't match in remaining bits comparison
-		}
+		const unsigned char mask = static_cast<unsigned char>(0xFF << (8 - remaining_bits));
+		if ((subnet[full_bytes] & mask) != (client[full_bytes] & mask)) return false;
 	}
-
-	if (DEBUG_ProxyProtocolInfo==true)
-		std::cout << "Client address is within the subnet" << std::endl;
-	return true; // Client address is within the subnet
+	return true;
 }
 
 bool ProxyProtocolInfo::is_client_in_any_subnet(const struct sockaddr* client_addr, const char* subnet_list) {
@@ -385,52 +378,8 @@ bool ProxyProtocolInfo::is_valid_subnet_list(const char* subnet_list) {
 
 // Helper function to verify a single subnet
 bool ProxyProtocolInfo::is_valid_subnet(const char* subnet) {
-	// Check if the subnet is empty
-	if (subnet == NULL || *subnet == '\0') {
-		return false; // Empty subnet is not valid
-	}
-
-	// Check if the subnet contains a '/' character (CIDR notation)
-	if (strchr(subnet, '/') == NULL) {
-		return false; // Missing '/' character in subnet
-	}
-
-	// Check if the subnet is a valid IPv4 or IPv6 address
-	int family = AF_INET; // Default to IPv4
-	if (strchr(subnet, ':') != NULL) {
-		family = AF_INET6; // IPv6 if a colon is found
-	}
-
-	char addr_str[INET6_ADDRSTRLEN];
-	uint8_t mask = 0;
-
-	if (family == AF_INET) {
-		// Parse IPv4 subnet using sscanf
-		if (sscanf(subnet, "%[^/]/%hhu", addr_str, &mask) != 2) {
-			return false; // Invalid IPv4 subnet format
-		} 
-	} else if (family == AF_INET6) {
-		// Parse IPv6 subnet using sscanf
-		if (sscanf(subnet, "%[^/]/%hhu", addr_str, &mask) != 2) {
-			return false; // Invalid IPv6 subnet format
-		}
-	} else {
-		return false; // Unsupported address family
-	}
-
-	// Validate the mask value
-	if (mask < 0 || mask > 128) {
-		return false; // Invalid mask value
-	}
-
-	// Check if the address is valid using inet_pton
-	union {
-		struct in_addr v4;
-		struct in6_addr v6;
-	} addr; // Create a union to hold both IPv4 and IPv6 addresses
-	if (inet_pton(family, addr_str, &addr) != 1) { 
-		return false; // Invalid IP address
-	}
-
-	return true; // Valid subnet
+	int family = 0;
+	unsigned char addr[16];
+	unsigned int prefix = 0;
+	return parse_subnet(subnet, family, addr, prefix);
 }

@@ -56,6 +56,7 @@ class MySQL_STMT_Global_info {
 	int ref_count_client;
 	int ref_count_server;
 	uint64_t statement_id;
+	time_t metadata_warning_time = 0; // last "Updating metadata" message, see update_metadata()
 	uint16_t num_columns;
 	uint16_t num_params;
 	uint16_t warning_count;
@@ -68,11 +69,11 @@ class MySQL_STMT_Global_info {
 //		int delay;
 //	} properties;
 	bool is_select_NOT_for_update;
+	const bool prepare_has_result_columns; // Column metadata from COM_STMT_PREPARE, before any execute.
 #ifdef PROXYSQL31
 	// Conservative full-SQL guard for result caching, separate from routing.
 	bool has_cache_locking_tokens;
 #endif
-	MYSQL_BIND **params; // seems unused (?)
 	MySQL_STMT_Global_info(uint64_t id, char *u, char *s, char *q, unsigned int ql, char *fc, MYSQL_STMT *stmt, uint64_t _h);
 	void update_metadata(MYSQL_STMT *stmt);
 	~MySQL_STMT_Global_info();

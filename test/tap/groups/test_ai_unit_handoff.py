@@ -50,12 +50,14 @@ class AIUnitHandoffTests(unittest.TestCase):
             name
             for name, memberships in cls.groups.items()
             if name.startswith("genai_")
-            and name.endswith("_unit-t")
+            and name.endswith(("_unit-t", "_unit_suite-t"))
             and ({"ai-g1", "ai-g2"} & set(memberships))
         }
 
-    def test_group_contract_contains_exactly_eleven_genai_units(self):
-        self.assertEqual(len(self.expected), 11)
+    def test_group_contract_contains_two_suites_and_the_thread_test(self):
+        self.assertEqual(self.expected, {
+            "genai_g1_unit_suite-t", "genai_g2_unit_suite-t", "genai_thread_unit-t",
+        })
 
     def test_unit_makefile_build_contract_matches_group_declarations(self):
         self.assertIn("include $(PROXYSQL_PATH)/test/tap/ai_genai_unit_tests.mk", self.unit_makefile)

@@ -3,14 +3,17 @@
  * @brief Tests the column count integrity check for libmariadb.
  * @details Two different tests are performed:
  *  - Isolated Test: A malformed packet (based on packet that generated the original crash report) is sent by
- *    a fake server to a client. The client should be able to read the packet and continue operations without
- *    presenting memory or internal state issues.
+ *    a fake server to a client. The client must detect it without memory or internal state issues. With
+ *    Connector/C 3.3.8 it then reads through the rest of the response and continues on the same connection;
+ *    3.4.11 closes the connection instead, as the position of the next packet is unknown.
  *  - Integration Test: To exercise this column-count packet check, queries that generates different column
  *    numbers are executed through ProxySQL. Numbers should go below and above '251', to test different
  *    integer values encoding in the 'column-count' packet. See:
  *    https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_basic_dt_integers.html
  */
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <vector>
 #include <string>
@@ -20,6 +23,7 @@
 #include <utility>
 
 #include "mysql.h"
+#include "errmsg.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -123,6 +127,9 @@ const vector<pair<unsigned char*, size_t>> srv_resps = {
 	{ srv_resp_select_1, sizeof(srv_resp_select_1) }
 };
 
+// Set by the fake server once the client closed its connection.
+static std::atomic<bool> srv_saw_client_close { false };
+
 /**
  * @brief Creates a fake server with the specified port.
  * @details For each client input, the server reads and discards it, and sends the next
@@ -206,6 +213,7 @@ int fake_server(int port) {
 
 			if (n == 0) {
 				diag("Client disconnected");
+				srv_saw_client_close = true;
 				break;
 			} else if (n < 0) {
 				perror("recv");
@@ -257,14 +265,36 @@ void test_malformed_packet() {
 		mysql_free_result(mysql_store_result(conn));
 	}
 
-	// Should be able to read through malformed packet to the healthy one
-	{
+	// Connector/C 3.4.11 (v4.0) marks the connection broken after a malformed packet: where the
+	// next packet starts is unknown, so it must not be used again. 3.3.8 (v3.0, v3.1) leaves it
+	// open, and the client reads through the rest of the malformed resultset.
+	if (mysql_get_client_version() >= 30400) {
+		const int rc = mysql_query(conn, "SELECT 1");
+		const unsigned int err = mysql_errno(conn);
+		ok(
+			rc && (err == CR_SERVER_GONE_ERROR || err == CR_SERVER_LOST),
+			"After the malformed packet the connection is reported gone   rc=%d errno=%d error='%s'",
+			rc, err, mysql_error(conn)
+		);
+
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (!srv_saw_client_close && std::chrono::steady_clock::now() < deadline) {
+			usleep(10 * 1000);
+		}
+		ok(srv_saw_client_close, "The client closed its socket to the server");
+	} else {
 		int rc = 0;
+		int attempts = 0;
 		while ((rc = mysql_query(conn, "SELECT 1"))) {
+			const unsigned int err = mysql_errno(conn);
 			diag(
 				"Client: Still reading malformed packet...   rc=%d errno=%d error='%s'",
-				rc, mysql_errno(conn), mysql_error(conn)
+				rc, err, mysql_error(conn)
 			);
+			// A closed connection cannot recover; stop instead of retrying until the timeout.
+			if (err == CR_SERVER_GONE_ERROR || err == CR_SERVER_LOST || ++attempts >= 1000) {
+				break;
+			}
 		}
 
 		diag("Client: Integrity checks allowed to continue reading");
@@ -275,13 +305,15 @@ void test_malformed_packet() {
 			rc, mysql_errno(conn), mysql_error(conn)
 		);
 
-		MYSQL_RES* myres = mysql_store_result(conn);
-		MYSQL_ROW myrow = mysql_fetch_row(myres);
+		MYSQL_RES* myres = rc == 0 ? mysql_store_result(conn) : nullptr;
+		MYSQL_ROW myrow = myres ? mysql_fetch_row(myres) : nullptr;
+		const bool well_formed = myres && myrow && myrow[0] && myres->field_count == 1 && myrow[0][0] == 49;
 
 		ok(
-			myres->field_count == 1 && myrow[0][0] == 49,
+			well_formed,
 			"Fetched resulset should be well-formed   fields=%d data=%d",
-			myres->field_count, myrow[0][0]
+			myres ? static_cast<int>(myres->field_count) : -1,
+			myrow && myrow[0] ? myrow[0][0] : -1
 		);
 
 		mysql_free_result(myres);

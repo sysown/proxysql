@@ -24,6 +24,7 @@ const std::unordered_set<std::string> refresh_tables = {
  "stats_mysql_gtid_executed",
  "stats_mysql_hostgroup_connection_pool",
  "stats_mysql_passthrough_auth_cache",
+ "stats_mysql_passthrough_auth_lockouts",
  "stats_mysql_passthrough_auth_metrics",
  "stats_mysql_prepared_statements_info",
  "stats_mysql_processlist",
@@ -148,9 +149,9 @@ struct AdminSQLitePolicy::Guard final : OperationGuard {
     static int authorize(void* context, int action, const char* name, const char* value,
                          const char* schema, const char* source) noexcept {
         auto& g = *static_cast<Guard*>(context);
-        // STATS ordinary SQL forbids PRAGMA and ATTACH. Do not let read-only
+        // STATS ordinary SQL forbids PRAGMA, ATTACH, and DETACH. Do not let read-only
         // Admin disable the SQLite restriction for the current operation.
-        if (!g.policy.is_admin_ && (action == SQLITE_PRAGMA || action == SQLITE_ATTACH))
+        if (!g.policy.is_admin_ && (action == SQLITE_PRAGMA || action == SQLITE_ATTACH || action == SQLITE_DETACH))
             return SQLITE_DENY;
         if (action == SQLITE_PRAGMA && g.read_only && name && value &&
             strcasecmp(name, "query_only") == 0)
@@ -175,7 +176,9 @@ struct AdminSQLitePolicy::Guard final : OperationGuard {
                 case SQLITE_DELETE: g.policy.command_ = Command::delete_; break;
             }
         }
-        if (action == SQLITE_READ && name && schema && strcasecmp(schema, "main") == 0) {
+        // Admin reads the statistics database through its trusted attachment.
+        if (action == SQLITE_READ && name && schema &&
+            (strcasecmp(schema, "main") == 0 || strcasecmp(schema, "stats") == 0)) {
             try {
                 std::string relation(name);
                 for (char& ch : relation)

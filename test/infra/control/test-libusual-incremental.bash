@@ -28,9 +28,10 @@ echo 'libusual incremental patch rebuild passed'
 target=mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a
 mkdir -p "$temporary/mariadb-client-library/mariadb_client/libmariadb"
 touch -t 200001010000 "$temporary/mariadb-client-library/x509cache.patch" \
-    "$temporary/mariadb-client-library/mariadb_rpl_rows.patch"
+    "$temporary/mariadb-client-library/mariadb_rpl_rows.patch" \
+    "$temporary/mariadb-client-library/query_attributes.patch"
 touch -t 200001020000 "$temporary/$target"
-for patch_name in x509cache.patch mariadb_rpl_rows.patch; do
+for patch_name in x509cache.patch mariadb_rpl_rows.patch query_attributes.patch; do
     changed=$(make -C "$temporary" -f "$repo_root/deps/Makefile" \
         PROXYSQL_PATH="$repo_root" --no-print-directory -n "$target" \
         MAKE=true -o libssl/openssl/.proxysql-build-complete \

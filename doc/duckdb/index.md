@@ -11,7 +11,7 @@ linking DuckDB into each client application.
 
 ## Availability
 
-The plugin is part of the ProxySQL v4.0 Plugin Chassis tier and is built only
+The plugin is part of the ProxySQL v4.0 tier and is built only
 with `PROXYSQL40=1`. It is not compiled into the ProxySQL core executable. A
 shared object is loaded at ProxySQL startup and owns its DuckDB engine and two
 independent listener endpoints.

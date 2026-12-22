@@ -3,18 +3,20 @@ set -eu
 
 # CURVER, MAKE, MAKEOPT, PROXYSQL31/PROXYSQL40 are passed in from the outer
 # `make` via the docker-compose `_build` environment passthrough. CURVER
-# already reflects the tier (Stable 3.0.x, PROXYSQL31 -> 3.1.x, PROXYSQL40
+# already reflects the tier (v3.0: 3.0.x, PROXYSQL31 -> 3.1.x, PROXYSQL40
 # -> 4.0.x), so the three tier tarballs get distinct, self-describing names.
 ARCH=$(uname -m)
 REL_ARCH=$(echo "${ARCH}" | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
 DIR_NAME="proxysql-${CURVER}-linux-${REL_ARCH}"
 TARBALL_FILE="proxysql-${CURVER}-linux-${REL_ARCH}.tar.gz"
+SYMBOL_FILE="proxysql-${CURVER}-linux-${REL_ARCH}-symbols.tar.xz"
 
 echo "==> Build environment (tier-relevant):"
 env | grep -E '^(CURVER|PROXYSQL(31|40|FFTO|TSDB|_BUILD_TYPE)|MAKE|MAKEOPT)=' || true
 
 echo "==> Cleaning staging directories"
-rm -rf "/opt/proxysql/binaries/${TARBALL_FILE}" "/opt/proxysql/pkgroot" || true
+rm -rf "/opt/proxysql/binaries/${TARBALL_FILE}" "/opt/proxysql/binaries/${TARBALL_FILE}.sha256" \
+    "/opt/proxysql/binaries/${SYMBOL_FILE}" "/opt/proxysql/binaries/${SYMBOL_FILE}.sha256" "/opt/proxysql/pkgroot" || true
 
 echo "==> Building ProxySQL"
 cd /opt/proxysql
@@ -66,7 +68,7 @@ cp LICENSE README.md "pkgroot/${DIR_NAME}/"
 # rather than ship an incomplete tarball.
 if [[ "${PROXYSQL40:-}" == "1" ]]; then
     mkdir -p "pkgroot/${DIR_NAME}/lib/proxysql"
-    for plugin in plugins/mysqlx/ProxySQL_MySQLX_Plugin.so plugins/genai/ProxySQL_GenAI_Plugin.so; do
+    for plugin in plugins/mysqlx/ProxySQL_MySQLX_Plugin.so plugins/genai/ProxySQL_GenAI_Plugin.so plugins/tcp_proxy/proxysql_tcp_proxy.so; do
         if [[ ! -f "${plugin}" ]]; then
             echo "ERROR: PROXYSQL40=1 build but '${plugin}' is missing" >&2
             exit 1
@@ -77,12 +79,22 @@ fi
 
 echo "==> Compressing Tarball"
 mkdir -p /opt/proxysql/binaries
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    shopt -s nullglob
+    PACKAGE_ELFS=("pkgroot/${DIR_NAME}/bin/proxysql.bin" "pkgroot/${DIR_NAME}/lib/proxysql/"*.so)
+    bash tools/split-debug-symbols.sh pkgroot/symbols "${PACKAGE_ELFS[@]}"
+    tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+        -cJf "binaries/${SYMBOL_FILE}" -C pkgroot/symbols usr
+fi
 cd pkgroot
 tar -czf "../binaries/${TARBALL_FILE}" "${DIR_NAME}"
 
 # Generate SHA256 sum file
 cd ../binaries
 sha256sum "${TARBALL_FILE}" > "${TARBALL_FILE}.sha256"
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    sha256sum "${SYMBOL_FILE}" > "${SYMBOL_FILE}.sha256"
+fi
 
 # Clean up staging (the repo root is bind-mounted, so leftover root-owned
 # pkgroot/ would pollute the host git working tree).

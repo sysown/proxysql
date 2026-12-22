@@ -19,7 +19,7 @@ static void free_parser_result(SQP_par_t& qp) {
 
 static void test_digest_storage(const char* dialect,
 	void (*initialize)(SQP_par_t*, const char*, int)) {
-	// Stable uses the native ParserSQL emitter for this complete SELECT;
+	// The v3.0 tier uses the native ParserSQL emitter for this complete SELECT;
 	// newer tiers use the legacy tokenizer, which removes comma spacing.
 	std::string long_query = "SELECT ";
 	std::string long_digest = "SELECT ";

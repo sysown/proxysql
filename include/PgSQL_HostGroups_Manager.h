@@ -188,6 +188,9 @@ class PgSQL_SrvC {	// MySQL Server Container
 	enum MySerStatus status;
 	unsigned int compression;
 	int64_t max_connections;
+#ifdef PROXYSQL31
+	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
+#endif
 	unsigned int aws_aurora_current_lag_us;
 	unsigned int max_replication_lag;
 	unsigned int max_connections_used; // The maximum number of connections that has been opened
@@ -257,7 +260,7 @@ class PgSQL_SrvList: public BaseSrvList<PgSQL_HGC> {
 class PgSQL_HGC: public BaseHGC<PgSQL_HGC> {
 	public:
 	PgSQL_HGC(int _hid) : BaseHGC<PgSQL_HGC>(_hid) {}
-	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess);
+	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess, bool respect_priority = false);
 };
 
 struct PgSQL_p_hg_counter {
