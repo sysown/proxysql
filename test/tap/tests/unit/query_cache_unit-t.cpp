@@ -13,6 +13,9 @@
  *   - Global stats counter accuracy
  *   - Memory tracking via get_data_size_total()
  *   - Multiple entries across hash buckets
+ *   - A replaced entry: the purge keeps the entry that replaced it
+ *   - A cache size of 0 stores nothing
+ *   - Reported memory and entries, also after flush()
  *
  * PgSQL_Query_Cache is used for most tests because its set()/get()
  * API is simpler (no MySQL protocol parsing). The underlying
@@ -32,6 +35,7 @@
 #include "proxysql.h"
 #include "MySQL_Query_Cache.h"
 #include "PgSQL_Query_Cache.h"
+#include <prometheus/registry.h>
 
 #include <cstring>
 #include <cstdlib>
@@ -481,11 +485,226 @@ static void test_pgsql_many_entries() {
 }
 
 // ============================================================================
+// 11. Purge after a replace
+// ============================================================================
+
+static bool holds_value(const std::shared_ptr<PgSQL_QC_entry_t>& entry, const char *text) {
+	return entry != nullptr && entry->length == value_len(text) && memcmp(entry->value, text, value_len(text)) == 0;
+}
+
+/**
+ * @brief An entry that replaced an older one is still served after the purge
+ *        dropped the older one.
+ *
+ * replace() leaves the replaced entry in the table, marked to be dropped. The
+ * purge must drop only that entry: the key now belongs to the newer one.
+ *
+ * @param max_memory_pct_of_used 0 runs the purge in its "cache is full" mode,
+ *        any other value sizes the cache so that the plain mode runs.
+ */
+static void test_pgsql_purge_after_replace(unsigned int max_memory_pct_of_used, const char *mode) {
+	GloPgQC->flush();
+	uint64_t t = now_ms();
+	const unsigned char *key = (const unsigned char *)"SELECT refreshed";
+	const uint32_t kl = 16;
+
+	for (int i = 0; i < 5; i++) {
+		char keybuf[32];
+		snprintf(keybuf, sizeof(keybuf), "SELECT other_%d", i);
+		GloPgQC->set(90000, (const unsigned char *)keybuf, strlen(keybuf),
+			dup_value("other"), value_len("other"), t, t, t + 60000);
+	}
+	GloPgQC->set(90000, key, kl, dup_value("first"), value_len("first"), t, t, t + 60000);
+	GloPgQC->set(90000, key, kl, dup_value("second"), value_len("second"), t, t, t + 60000);
+
+	const uint64_t purged_before = get_qc_stat(GloPgQC, "Query_Cache_Purged");
+	const uint64_t used = get_qc_stat(GloPgQC, "Query_Cache_Memory_bytes");
+	GloPgQC->purgeHash(max_memory_pct_of_used ? used * 100 / max_memory_pct_of_used : 1);
+
+	ok(get_qc_stat(GloPgQC, "Query_Cache_Purged") == purged_before + 1,
+		"PgSQL QC: %s purge drops the replaced entry and nothing else", mode);
+	ok(holds_value(GloPgQC->get(90000, key, kl, now_ms(), 60000), "second"),
+		"PgSQL QC: the entry that replaced it is still served after a %s purge", mode);
+	ok(get_qc_stat(GloPgQC, "Query_Cache_Entries") == 6,
+		"PgSQL QC: 6 entries left after a %s purge", mode);
+
+	GloPgQC->flush();
+}
+
+// ============================================================================
+// 12. Cache size 0
+// ============================================================================
+
+/**
+ * @brief With a cache size of 0 nothing is stored: no entry, no counter moves.
+ */
+static void test_size_zero_stores_nothing() {
+	GloPgQC->flush();
+	GloMyQC->flush();
+	uint64_t t = now_ms();
+	const unsigned char *key = (const unsigned char *)"SELECT size_zero";
+	const uint32_t kl = 16;
+
+	const int pgsql_saved = pgsql_thread___query_cache_size_MB;
+	const int mysql_saved = mysql_thread___query_cache_size_MB;
+	pgsql_thread___query_cache_size_MB = 0;
+	mysql_thread___query_cache_size_MB = 0;
+
+	const uint64_t set_before = get_qc_stat(GloPgQC, "Query_Cache_count_SET");
+	const uint64_t in_before = get_qc_stat(GloPgQC, "Query_Cache_bytes_IN");
+	const bool stored = GloPgQC->set(91000, key, kl, dup_value("zero"), value_len("zero"), t, t, t + 60000);
+	ok(stored == false, "PgSQL QC: set() returns false with a cache size of 0");
+	ok(GloPgQC->get(91000, key, kl, now_ms(), 60000) == nullptr,
+		"PgSQL QC: nothing is served with a cache size of 0");
+	ok(get_qc_stat(GloPgQC, "Query_Cache_Entries") == 0 && get_qc_stat(GloPgQC, "Query_Cache_Memory_bytes") == 0,
+		"PgSQL QC: no entry and no memory in use with a cache size of 0");
+	ok(get_qc_stat(GloPgQC, "Query_Cache_count_SET") == set_before && get_qc_stat(GloPgQC, "Query_Cache_bytes_IN") == in_before,
+		"PgSQL QC: SET and bytes_IN counters do not move with a cache size of 0");
+
+	// MySQL refuses before it looks at the value, so any bytes will do here.
+	const bool mysql_stored = GloMyQC->set(91000, key, kl, dup_value("zero"), value_len("zero"),
+		t, t, t + 60000, false, 1);
+	ok(mysql_stored == false && GloMyQC->flush() == 0, "MySQL QC: set() stores nothing with a cache size of 0");
+
+	pgsql_thread___query_cache_size_MB = pgsql_saved;
+	mysql_thread___query_cache_size_MB = mysql_saved;
+
+	ok(GloPgQC->set(91000, key, kl, dup_value("zero"), value_len("zero"), t, t, t + 60000) == true
+		&& holds_value(GloPgQC->get(91000, key, kl, now_ms(), 60000), "zero"),
+		"PgSQL QC: the same entry is stored and served once the size is not 0");
+
+	// Entries stored before the size became 0 do not stay until their TTL:
+	// the purge drops them, all with the same access time and none expired.
+	for (int i = 0; i < 5; i++) {
+		char keybuf[32];
+		snprintf(keybuf, sizeof(keybuf), "SELECT size_zero_%d", i);
+		GloPgQC->set(91000, (const unsigned char *)keybuf, strlen(keybuf),
+			dup_value("kept"), value_len("kept"), t, t, t + 60000);
+	}
+	const uint64_t purged_before = get_qc_stat(GloPgQC, "Query_Cache_Purged");
+	GloPgQC->purgeHash(0);
+	ok(get_qc_stat(GloPgQC, "Query_Cache_Purged") == purged_before + 6,
+		"PgSQL QC: a purge with a cache size of 0 drops all 6 stored entries");
+	ok(GloPgQC->get(91000, key, kl, now_ms(), 60000) == nullptr,
+		"PgSQL QC: an entry stored before the size became 0 is no longer served");
+	ok(get_qc_stat(GloPgQC, "Query_Cache_Entries") == 0 && get_qc_stat(GloPgQC, "Query_Cache_Memory_bytes") == 0,
+		"PgSQL QC: no entry and no memory in use after a purge with a cache size of 0");
+
+	GloPgQC->flush();
+}
+
+// ============================================================================
+// 13. Memory accounting
+// ============================================================================
+
+/**
+ * @brief The reported memory is the stored values plus one overhead per entry,
+ *        and flush() gives all of it back.
+ */
+static void test_pgsql_memory_accounting() {
+	GloPgQC->flush();
+	ok(get_qc_stat(GloPgQC, "Query_Cache_Entries") == 0 && get_qc_stat(GloPgQC, "Query_Cache_Memory_bytes") == 0,
+		"PgSQL QC: no entry and no memory reported after flush()");
+
+	uint64_t t = now_ms();
+	const uint64_t N = 10;
+	const uint64_t value_size = 64;
+	for (uint64_t i = 0; i < N; i++) {
+		char keybuf[32];
+		snprintf(keybuf, sizeof(keybuf), "SELECT accounting_%lu", (unsigned long)i);
+		GloPgQC->set(92000, (const unsigned char *)keybuf, strlen(keybuf),
+			dup_fill(value_size, 'M'), value_size, t, t, t + 60000);
+	}
+
+	// The same per-entry overhead Query_Cache charges: the entry, two pointers
+	// and two 64-bit integers.
+	const uint64_t per_entry = sizeof(PgSQL_QC_entry_t) + sizeof(void *) * 2 + sizeof(uint64_t) * 2;
+	const uint64_t reported = get_qc_stat(GloPgQC, "Query_Cache_Memory_bytes");
+	ok(get_qc_stat(GloPgQC, "Query_Cache_Entries") == N, "PgSQL QC: %lu entries reported", (unsigned long)N);
+	ok(reported == N * (value_size + per_entry),
+		"PgSQL QC: memory is values plus one overhead per entry. Expected: %lu, Actual: %lu",
+		(unsigned long)(N * (value_size + per_entry)), (unsigned long)reported);
+
+	ok(GloPgQC->flush() == N, "PgSQL QC: flush() returns %lu", (unsigned long)N);
+	ok(get_qc_stat(GloPgQC, "Query_Cache_Entries") == 0 && get_qc_stat(GloPgQC, "Query_Cache_Memory_bytes") == 0,
+		"PgSQL QC: flush() gives back every entry and all the memory. Entries: %lu, Memory: %lu",
+		(unsigned long)get_qc_stat(GloPgQC, "Query_Cache_Entries"),
+		(unsigned long)get_qc_stat(GloPgQC, "Query_Cache_Memory_bytes"));
+}
+
+/**
+ * @brief Value and type of proxysql_query_cache_entries_total{protocol="pgsql"} in the registry.
+ * @return false when the metric is not there.
+ */
+static bool pgsql_entries_metric(prometheus::MetricType &type, double &value) {
+	for (const prometheus::MetricFamily &family : GloVars.prometheus_registry->Collect()) {
+		if (family.name != "proxysql_query_cache_entries_total") continue;
+		for (const prometheus::ClientMetric &metric : family.metric) {
+			for (const prometheus::ClientMetric::Label &label : metric.label) {
+				if (label.name == "protocol" && label.value == "pgsql") {
+					type = family.type;
+					value = (family.type == prometheus::MetricType::Gauge) ? metric.gauge.value : metric.counter.value;
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+/**
+ * @brief The exported number of entries follows the cache down as well as up.
+ * @details It was a counter, which ignores a lower value: after a purge or a flush it kept
+ *          reporting the highest number of entries the cache had ever held.
+ */
+static void test_pgsql_entries_metric_follows_the_cache() {
+	GloPgQC->flush();
+	uint64_t t = now_ms();
+	const uint64_t N = 7;
+	for (uint64_t i = 0; i < N; i++) {
+		char keybuf[32];
+		snprintf(keybuf, sizeof(keybuf), "SELECT metric_%lu", (unsigned long)i);
+		GloPgQC->set(93000, (const unsigned char *)keybuf, strlen(keybuf), dup_fill(16, 'G'), 16, t, t, t + 60000);
+	}
+	prometheus::MetricType type = prometheus::MetricType::Untyped;
+	double value = -1;
+	GloPgQC->p_update_metrics();
+	const bool found = pgsql_entries_metric(type, value);
+	ok(found && type == prometheus::MetricType::Gauge,
+		"PgSQL QC: proxysql_query_cache_entries_total is exported as a gauge (found: %d, type: %d)", found, (int)type);
+	ok(value == (double)N, "PgSQL QC: the metric reports the stored entries. Expected: %lu, Actual: %.0f", (unsigned long)N, value);
+
+	GloPgQC->flush();
+	GloPgQC->p_update_metrics();
+	value = -1;
+	pgsql_entries_metric(type, value);
+	ok(value == 0, "PgSQL QC: the metric goes back to 0 after flush(). Actual: %.0f", value);
+
+	// A cache that is destroyed (PROXYSQL STOP) stores nothing, and nothing updates its
+	// gauge afterwards: it must not keep the last value.
+	PgSQL_Query_Cache *stopped = new PgSQL_Query_Cache();
+	const uint64_t M = 3;
+	for (uint64_t i = 0; i < M; i++) {
+		char keybuf[32];
+		snprintf(keybuf, sizeof(keybuf), "SELECT stopped_%lu", (unsigned long)i);
+		stopped->set(93001, (const unsigned char *)keybuf, strlen(keybuf), dup_fill(16, 'S'), 16, t, t, t + 60000);
+	}
+	stopped->p_update_metrics();
+	value = -1;
+	pgsql_entries_metric(type, value);
+	ok(value == (double)M, "PgSQL QC: the metric reports the entries of a second cache. Expected: %lu, Actual: %.0f", (unsigned long)M, value);
+	delete stopped;
+	value = -1;
+	pgsql_entries_metric(type, value);
+	ok(value == 0, "PgSQL QC: the metric is 0 once the cache is destroyed. Actual: %.0f", value);
+}
+
+// ============================================================================
 // Main
 // ============================================================================
 
 int main() {
-	plan(26);
+	plan(51);
 
 	test_init_minimal();
 	test_init_query_cache();
@@ -504,8 +723,12 @@ int main() {
 	test_mysql_construction_and_flush();// 3 tests
 	test_pgsql_purge_expired();         // 1 test
 	test_pgsql_many_entries();          // 2 tests
-	// Total: 26 ... let me recount
-	// 4+1+2+2+1+1+2+2+2+3+3+1+2 = 26
+	test_pgsql_purge_after_replace(0, "full-cache");  // 3 tests
+	test_pgsql_purge_after_replace(10, "plain");      // 3 tests
+	test_size_zero_stores_nothing();    // 9 tests
+	test_pgsql_memory_accounting();     // 5 tests
+	test_pgsql_entries_metric_follows_the_cache(); // 5 tests
+	// 4+1+2+2+1+1+2+2+2+3+3+1+2 + 3+3+9+5 + 5 = 51
 
 	test_cleanup_query_cache();
 	test_cleanup_minimal();
