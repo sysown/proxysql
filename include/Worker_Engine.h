@@ -73,6 +73,7 @@ static inline int worker_event_engine_effective(int engine) {
 #define WORKER_EVENT_ENGINE_DEFAULT WORKER_EVENT_ENGINE_POLL
 #endif
 
+#ifdef IDLE_THREADS
 /** @brief Whether MySQL idle threads are in use (only with the poll engine). */
 static inline bool mysql_idle_threads_enabled() {
 	return GloVars.global.idle_threads && glo_mysql_worker_event_engine == WORKER_EVENT_ENGINE_POLL;
@@ -93,6 +94,13 @@ static inline bool mysql_workers_replace_idle_threads() {
 static inline bool pgsql_workers_replace_idle_threads() {
 	return GloVars.global.idle_threads && glo_pgsql_worker_event_engine == WORKER_EVENT_ENGINE_EPOLL;
 }
+#else
+// This platform has no idle threads.
+static inline bool mysql_idle_threads_enabled() { return false; }
+static inline bool pgsql_idle_threads_enabled() { return false; }
+static inline bool mysql_workers_replace_idle_threads() { return false; }
+static inline bool pgsql_workers_replace_idle_threads() { return false; }
+#endif // IDLE_THREADS
 
 #else
 

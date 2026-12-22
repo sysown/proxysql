@@ -1259,12 +1259,12 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.use_native_backend_protocol = false;
 #endif
 	variables.sessions_sort = true;
-#ifdef IDLE_THREADS
-	variables.session_idle_ms = 1;
 #ifdef PROXYSQL40
 	variables.worker_epoll_client_threshold = 1000;
 	variables.worker_epoll_switch_interval_ms = 1000;
 #endif // PROXYSQL40
+#ifdef IDLE_THREADS
+	variables.session_idle_ms = 1;
 	variables.session_idle_show_processlist = true;
 #endif // IDLE_THREADS
 	variables.show_processlist_extended = 0;
@@ -2586,12 +2586,12 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_cache_soft_ttl_pct"] = make_tuple(&variables.query_cache_soft_ttl_pct, 0, 100, false);
 		VariablesPointers_int["query_cache_handle_warnings"] = make_tuple(&variables.query_cache_handle_warnings, 0, 1, false);
 
-#ifdef IDLE_THREADS
-		VariablesPointers_int["session_idle_ms"] = make_tuple(&variables.session_idle_ms, 1, 3600 * 1000, false);
 #ifdef PROXYSQL40
 		VariablesPointers_int["worker_epoll_client_threshold"] = make_tuple(&variables.worker_epoll_client_threshold, 0, 10000000, false);
 		VariablesPointers_int["worker_epoll_switch_interval_ms"] = make_tuple(&variables.worker_epoll_switch_interval_ms, 0, 3600000, false);
 #endif // PROXYSQL40
+#ifdef IDLE_THREADS
+		VariablesPointers_int["session_idle_ms"] = make_tuple(&variables.session_idle_ms, 1, 3600 * 1000, false);
 #endif // IDLE_THREADS
 		VariablesPointers_int["show_processlist_extended"] = make_tuple(&variables.show_processlist_extended, 0, 2, false);
 
@@ -5008,11 +5008,11 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___verbose_query_error = (bool)GloPTH->get_variable_int((char*)"verbose_query_error");
 #ifdef IDLE_THREADS
 	pgsql_thread___session_idle_ms = GloPTH->get_variable_int((char*)"session_idle_ms");
+#endif // IDLE_THREADS
 #ifdef PROXYSQL40
 	pgsql_thread___worker_epoll_client_threshold = GloPTH->get_variable_int((char*)"worker_epoll_client_threshold");
 	pgsql_thread___worker_epoll_switch_interval_ms = GloPTH->get_variable_int((char*)"worker_epoll_switch_interval_ms");
 #endif // PROXYSQL40
-#endif // IDLE_THREADS
 	pgsql_thread___long_query_time = GloPTH->get_variable_int((char*)"long_query_time");
 	pgsql_thread___set_parser_algorithm = GloPTH->get_variable_int((char*)"set_parser_algorithm");
 	pgsql_thread___parse_failure_logs_digest = (bool)GloPTH->get_variable_int((char*)"parse_failure_logs_digest");
@@ -6997,8 +6997,11 @@ void PgSQL_Thread::Scan_Sessions_to_Kill_All() {
 			Scan_Sessions_to_Kill(&targets);
 		}
 #ifdef DEBUG
+		// A scan consumes one request per target: a second one for the same session is dropped below.
 		for (unsigned int n = 0; n < mysql_sessions->len; n++) {
-			const uint32_t id = ((PgSQL_Session *)mysql_sessions->index(n))->thread_session_id;
+			PgSQL_Session *sess = (PgSQL_Session *)mysql_sessions->index(n);
+			if (std::find(targets.pdata, targets.pdata + targets.len, (void *)sess) != targets.pdata + targets.len) continue;
+			const uint32_t id = sess->thread_session_id;
 			for (const auto &t : sess_intrpt_queue.conn_ids) assert(t.thread_id != id);
 			for (const auto &t : sess_intrpt_queue.query_ids) assert(t.thread_id != id);
 		}

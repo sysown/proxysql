@@ -1569,12 +1569,12 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.client_session_track_gtid=true;
 	variables.update_gtid_from_ok=false;
 	variables.sessions_sort=true;
-#ifdef IDLE_THREADS
-	variables.session_idle_ms=1;
 #ifdef PROXYSQL40
 	variables.worker_epoll_client_threshold=1000;
 	variables.worker_epoll_switch_interval_ms=1000;
 #endif // PROXYSQL40
+#ifdef IDLE_THREADS
+	variables.session_idle_ms=1;
 	variables.session_idle_show_processlist=true;
 #endif // IDLE_THREADS
 	variables.show_processlist_extended = 0;
@@ -3305,12 +3305,12 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_cache_soft_ttl_pct"]  = make_tuple(&variables.query_cache_soft_ttl_pct,      0,              100, false);
 		VariablesPointers_int["query_cache_handle_warnings"] = make_tuple(&variables.query_cache_handle_warnings, 0,                1, false);
 
-#ifdef IDLE_THREADS
-		VariablesPointers_int["session_idle_ms"]           = make_tuple(&variables.session_idle_ms,              1,        3600*1000, false);
 #ifdef PROXYSQL40
 		VariablesPointers_int["worker_epoll_client_threshold"]   = make_tuple(&variables.worker_epoll_client_threshold,      0,        10000000, false);
 		VariablesPointers_int["worker_epoll_switch_interval_ms"] = make_tuple(&variables.worker_epoll_switch_interval_ms,    0,        3600000, false);
 #endif // PROXYSQL40
+#ifdef IDLE_THREADS
+		VariablesPointers_int["session_idle_ms"]           = make_tuple(&variables.session_idle_ms,              1,        3600*1000, false);
 #endif // IDLE_THREADS
 		VariablesPointers_int["show_processlist_extended"] = make_tuple(&variables.show_processlist_extended,    0,                2, false);
 
@@ -5854,12 +5854,12 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(ffto_max_buffer_size);
 #endif
 	REFRESH_VARIABLE_INT(select_version_forwarding);
-#ifdef IDLE_THREADS
-	REFRESH_VARIABLE_INT(session_idle_ms);
 #ifdef PROXYSQL40
 	REFRESH_VARIABLE_INT(worker_epoll_client_threshold);
 	REFRESH_VARIABLE_INT(worker_epoll_switch_interval_ms);
 #endif // PROXYSQL40
+#ifdef IDLE_THREADS
+	REFRESH_VARIABLE_INT(session_idle_ms);
 #endif // IDLE_THREADS
 	REFRESH_VARIABLE_INT(connect_retries_delay);
 
@@ -8079,8 +8079,11 @@ void MySQL_Thread::Scan_Sessions_to_Kill_All() {
 			Scan_Sessions_to_Kill(&targets);
 		}
 #ifdef DEBUG
+		// A scan consumes one request per target: a second one for the same session is dropped below.
 		for (unsigned int n = 0; n < mysql_sessions->len; n++) {
-			const uint32_t id = ((MySQL_Session *)mysql_sessions->index(n))->thread_session_id;
+			MySQL_Session *sess = (MySQL_Session *)mysql_sessions->index(n);
+			if (std::find(targets.pdata, targets.pdata + targets.len, (void *)sess) != targets.pdata + targets.len) continue;
+			const uint32_t id = sess->thread_session_id;
 			for (thr_id_usr *t : kq.conn_ids) assert(t->id != id);
 			for (thr_id_usr *t : kq.query_ids) assert(t->id != id);
 		}
