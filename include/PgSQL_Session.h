@@ -279,6 +279,10 @@ public:
 	SQP_par_t QueryParserArgs;
 	int QueryLength;
 	enum PGSQL_QUERY_command PgQueryCmd;
+	// Set just before end() for a Parse, Describe, Bind or Close that succeeded: the digest and command
+	// counters count a statement when it runs, so those add to them only when they fail. begin() and
+	// end() clear it.
+	bool skip_counters {};
 
 	bool have_affected_rows;
 
