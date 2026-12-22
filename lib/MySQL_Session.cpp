@@ -4558,6 +4558,8 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 			if (mirror) {
 				PROXY_TRACE();
 			}
+		} else {
+			myds->sync_connecting_fd();
 		}
 		switch (rc) {
 			case 0:
@@ -4570,6 +4572,10 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 				}
 #endif // PROXYSQL40
 				myds->myds_type=MYDS_BACKEND;
+				// The thread loop flags the stream when the socket of a refused address reports
+				// POLLERR/POLLHUP. The connection is now up on another one: a stale flag would
+				// stop a fast_forward session from writing to it (as in PgSQL_Session).
+				myds->net_failure=false;
 				myds->DSS=STATE_MARIADB_GENERIC;
 				status=WAITING_CLIENT_DATA;
 				st=previous_status.top();
