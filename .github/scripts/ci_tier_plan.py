@@ -8,6 +8,11 @@ import re
 
 TIERS = {'v40': 'v4.0', 'v30': 'v3.0', 'v31': 'v3.1'}
 UNIT_GROUPS = {'unit-tests-g1','ai-g1','ai-g2','mysqlx-g1','mysqlx-tsan-g1','no-infra-g1'}
+# TAP groups whose tests do not run against a ProxySQL daemon. `ci:epoll` repeats only the groups
+# that start one; the other UNIT_GROUPS (ai-g1, ai-g2, no-infra-g1) do.
+NO_DAEMON_GROUPS = {'unit-tests-g1','mysqlx-g1','mysqlx-tsan-g1'}
+# `ci:epoll` repeats the TAP groups of these tiers with the worker engine forced to epoll.
+EPOLL_TIERS = {'v40'}
 
 # Branch a maintainer pushes a reviewed fork PR commit to, then dispatches CI-builds on
 # (doc/GH-Actions/README.md, "Full CI for a fork pull request").
@@ -25,6 +30,8 @@ def select_for_pr(result, number, fetch_pr):
     if base == 'v3.0':
         result['tiers'] = ['v30']
         return result
+    # Only v4.0 has the epoll worker engine; a v3.0 PR, handled above, never selects it.
+    result['epoll'] = 'ci:epoll' in labels
     # A retargeted PR can retain the maintenance label.
     if base == 'v3.1':
         labels.discard('ci:v3.0')
@@ -32,7 +39,7 @@ def select_for_pr(result, number, fetch_pr):
     return result
 
 def resolve_selection(context, trusted, fetch_pr):
-    result = {'tiers': ['v40'], 'mode': 'normal', 'pr_number': None}
+    result = {'tiers': ['v40'], 'mode': 'normal', 'epoll': False, 'pr_number': None}
     if not trusted:
         return result
     if context.get('event') == 'push':
@@ -75,6 +82,8 @@ def make_plan(context, selection, catalogue):
             raise ValueError('invalid ' + field)
     if selection['mode'] not in ('normal', 'asan') or not selection['tiers'] or len(set(selection['tiers'])) != len(selection['tiers']):
         raise ValueError('invalid tier selection')
+    if not isinstance(selection.get('epoll', False), bool):
+        raise ValueError('invalid epoll selection')
     eid = 't{trigger_id}-a{trigger_attempt}-b{build_id}-a{build_attempt}'.format(**context)
     plan = dict(context, schema=1, execution_id=eid, selection=selection, legs=[], checks=[])
     for tier in selection['tiers']:
@@ -107,13 +116,21 @@ def make_plan(context, selection, catalogue):
                     if not isinstance(group_axis, str) or not isinstance(cell.get(group_axis), str) or not cell[group_axis]:
                         raise ValueError('consumer group_axis requires a nonempty group in every cell')
                     groups = [cell[group_axis]]
-                info = ', '.join(str(v) for k,v in cell.items() if k not in ('testdist','ci_instance'))
-                middle = (info + ', ') if info else ''
                 needs_unit = any(g in UNIT_GROUPS for g in groups)
-                plan['checks'].append(dict(key=check_key(consumer['workflow'],consumer['job'],tier,cell),
-                    workflow=consumer['workflow'],job=consumer['job'],tier=tier,mode=mode,cell=cell,
-                    groups=groups,required=True,applicable=True,needs_unit_binaries=needs_unit,
-                    name=f"{consumer['workflow']} / {consumer['job']} ({TIERS[tier]}, {middle}{mode_label(tier,mode)})"))
+                variants = [cell]
+                # ci:epoll repeats a job that runs TAP groups against a daemon, on the same build.
+                # worker_engine sets CI_WORKER_ENGINE in the job and keeps its check name and key
+                # apart from the normal run. Applicability groups are not executed: they do not count.
+                executed = groups if group_axis is not None else consumer['groups']
+                if selection.get('epoll') and tier in EPOLL_TIERS and executed and not set(executed) <= NO_DAEMON_GROUPS:
+                    variants.append(dict(cell, worker_engine='epoll'))
+                for variant in variants:
+                    info = ', '.join(str(v) for k,v in variant.items() if k not in ('testdist','ci_instance'))
+                    middle = (info + ', ') if info else ''
+                    plan['checks'].append(dict(key=check_key(consumer['workflow'],consumer['job'],tier,variant),
+                        workflow=consumer['workflow'],job=consumer['job'],tier=tier,mode=mode,cell=variant,
+                        groups=groups,required=True,applicable=True,needs_unit_binaries=needs_unit,
+                        name=f"{consumer['workflow']} / {consumer['job']} ({TIERS[tier]}, {middle}{mode_label(tier,mode)})"))
     return plan
 
 def validate_manifest(plan):

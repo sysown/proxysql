@@ -1,3 +1,4 @@
+import re
 import itertools
 import json
 import sys
@@ -5,7 +6,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ci_tier_plan import resolve_selection, make_plan, consumer_matrix, validate_manifest, applicable_tests
+import yaml
+from ci_tier_plan import resolve_selection, make_plan, consumer_matrix, validate_manifest, applicable_tests, NO_DAEMON_GROUPS
+CATALOGUE=Path(__file__).resolve().parents[2]/'ci-tier-consumers.json'
+WORKFLOWS=Path(__file__).resolve().parents[2]/'workflows'
 
 class SelectionTests(unittest.TestCase):
     def context(self):
@@ -21,6 +25,96 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(got['tiers'],['v40']+(['v30'] if v30 else [])+(['v31'] if v31 else []))
             self.assertEqual(got['mode'],'asan' if asan else 'normal')
             fetch.assert_called_once_with(42)
+
+    def test_epoll_label_combinations(self):
+        for epoll,v31,asan in itertools.product([False,True], repeat=3):
+            labels=[n for n,b in [('ci:epoll',epoll),('ci:v3.1',v31),('ci:asan',asan)] if b]
+            with self.subTest(labels=labels):
+                got=resolve_selection(self.context(),True,Mock(return_value={'labels':[{'name':n} for n in labels]}))
+                self.assertEqual((got['tiers'],got['mode'],got['epoll']),
+                                 (['v40']+(['v31'] if v31 else []),'asan' if asan else 'normal',epoll))
+        fetch=Mock(return_value={'labels':[{'name':n} for n in ['ci:epoll-extra','ci:epol','epoll']]})
+        self.assertFalse(resolve_selection(self.context(),True,fetch)['epoll'])
+
+    def test_epoll_label_is_ignored_where_v40_is_not_built(self):
+        pr={'base':{'ref':'v3.0'},'labels':[{'name':'ci:epoll'},{'name':'ci:asan'}]}
+        got=resolve_selection(self.context(),True,lambda number:pr)
+        self.assertEqual((got['tiers'],got['mode'],got['epoll']),(['v30'],'asan',False))
+        for event,trusted,branch in [('push',True,'v3.1'),('push',True,'v3.0'),('workflow_dispatch',True,'v3.1'),('pull_request',False,None)]:
+            with self.subTest(event=event,trusted=trusted,branch=branch):
+                c=self.context();c['event']=event;c['branch']=branch
+                self.assertFalse(resolve_selection(c,trusted,Mock(side_effect=AssertionError('must not query')))['epoll'])
+
+    def test_epoll_label_on_fork_pr_run_branch(self):
+        for base,expected,epoll in [('v3.1',['v40'],True),('GH-Actions',['v40'],True),('v3.0',['v30'],False)]:
+            with self.subTest(base=base):
+                c=self.context();c['event']='workflow_dispatch';c['branch']='ci/pr-6781';c['pull_requests']=[]
+                fetch=Mock(return_value={'base':{'ref':base},'labels':[{'name':'ci:epoll'}]})
+                got=resolve_selection(c,True,fetch)
+                self.assertEqual((got['tiers'],got['epoll'],got['pr_number']),(expected,epoll,6781))
+
+    def test_epoll_plan_repeats_daemon_tap_groups_on_the_v40_build(self):
+        rows=[dict(workflow='CI-g',file='ci-g.yml',job='tests',automatic=True,tiers=['v40','v30','v31'],groups=['g1'],cells=[{'infradb':'mysql84'}]),
+              dict(workflow='CI-axis',file='ci-axis.yml',job='tests',automatic=True,tiers=['v40','v31'],groups=['a1'],cells=[],
+                   axes={'infradb':['mysql84'],'tap_group':['a1','a2']},group_axis='tap_group'),
+              dict(workflow='CI-unit',file='ci-unit.yml',job='tests',automatic=True,tiers=['v40'],groups=['unit-tests-g1'],cells=[{}]),
+              dict(workflow='CI-e2e',file='ci-e2e.yml',job='e2e',automatic=True,tiers=['v40'],groups=[],applicability_groups=['g1'],cells=[{}]),
+              dict(workflow='CI-basic',file='ci-basic.yml',job='tests',automatic=True,tiers=['v40'],groups=[],cells=[{'infradb':'mysql57'}])]
+        for mode,label in [('normal','coverage'),('asan','asan+gcov')]:
+            with self.subTest(mode=mode):
+                normal=make_plan(self.context(),dict(tiers=['v40','v31'],mode=mode,epoll=False,pr_number=42),{'consumers':rows})
+                plan=make_plan(self.context(),dict(tiers=['v40','v31'],mode=mode,epoll=True,pr_number=42),{'consumers':rows})
+                validate_manifest(plan)
+                # No extra build: the same legs, and every normal check is unchanged.
+                self.assertEqual(plan['legs'],normal['legs'])
+                self.assertEqual([c for c in plan['checks'] if 'worker_engine' not in c['cell']],normal['checks'])
+                epoll=[c for c in plan['checks'] if 'worker_engine' in c['cell']]
+                self.assertEqual(sorted(c['name'] for c in epoll),
+                                 [f'CI-axis / tests (v4.0, mysql84, a1, epoll, {label})',
+                                  f'CI-axis / tests (v4.0, mysql84, a2, epoll, {label})',
+                                  f'CI-g / tests (v4.0, mysql84, epoll, {label})'])
+                self.assertTrue(all(c['tier']=='v40' and c['cell']['worker_engine']=='epoll' for c in epoll))
+                self.assertFalse({c['key'] for c in epoll}&{c['key'] for c in normal['checks']})
+                self.assertFalse({c['name'] for c in epoll}&{c['name'] for c in normal['checks']})
+                cells=consumer_matrix(plan,'CI-g','tests')
+                self.assertEqual(sorted((c['tier'],c.get('worker_engine','')) for c in cells),
+                                 [('v31',''),('v40',''),('v40','epoll')])
+                v40=next(l['artifact_name'] for l in plan['legs'] if l['tier']=='v40')
+                self.assertEqual({c['artifact_name'] for c in cells if c['tier']=='v40'},{v40})
+                for workflow,job in [('CI-unit','tests'),('CI-e2e','e2e'),('CI-basic','tests')]:
+                    cells=consumer_matrix(plan,workflow,job)
+                    self.assertTrue(cells and all('worker_engine' not in c for c in cells))
+        # Manifests written before ci:epoll have no epoll selection.
+        old=make_plan(self.context(),dict(tiers=['v40'],mode='normal',pr_number=42),{'consumers':rows})
+        self.assertFalse(any('worker_engine' in c['cell'] for c in old['checks']))
+        with self.assertRaises(ValueError):
+            make_plan(self.context(),dict(tiers=['v40'],mode='normal',epoll='yes',pr_number=42),{'consumers':rows})
+
+    def test_epoll_cells_reach_the_harness_on_their_own_infrastructure(self):
+        catalogue=json.loads(CATALOGUE.read_text())
+        plan=make_plan(self.context(),dict(tiers=['v40','v30','v31'],mode='normal',epoll=True,pr_number=42),catalogue)
+        epoll={(c['workflow'],c['job']) for c in plan['checks'] if 'worker_engine' in c['cell']}
+        self.assertIn(('CI-mysql84-g1','tests'),epoll)
+        self.assertIn(('CI-ai-g1','tests'),epoll)
+        self.assertNotIn(('CI-unit-tests-tsan','unit-tests-tsan'),epoll)
+        self.assertNotIn(('CI-mysqlx-g1','tests'),epoll)
+        self.assertNotIn(('CI-mysqlx','e2e-tests'),epoll)
+        self.assertNotIn(('CI-basictests','tests'),epoll)
+        for check in plan['checks']:
+            if 'worker_engine' in check['cell']:
+                self.assertFalse(set(check['groups'])<=NO_DAEMON_GROUPS)
+        files={row['workflow']:row['file'] for row in catalogue['consumers']}
+        for workflow,job in sorted(epoll):
+            with self.subTest(workflow=workflow,job=job):
+                text=(WORKFLOWS/files[workflow]).read_text()
+                body=yaml.safe_load(text)['jobs'][job]
+                self.assertEqual(body['env']['CI_WORKER_ENGINE'],'${{ matrix.worker_engine }}')
+                # The normal and epoll runs of one tier share a run ID; their infrastructure must not.
+                self.assertNotIn('${{ matrix.tier }}-${{ github.run_id }}',yaml.safe_dump(body,width=10**6))
+                ids=re.findall(r'^\s*(?:export INFRA_ID=|infra-id: )(.*)$',text,re.M)
+                self.assertTrue(ids)
+                for infra_id in ids:
+                    self.assertIn('matrix.worker_engine',infra_id)
 
     def test_v31_pr_cannot_request_a_v30_build(self):
         for base,expected in [('v3.0',['v30']),('v3.1',['v40','v31'])]:

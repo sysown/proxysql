@@ -23,7 +23,7 @@ def register(plan,api,origin=True):
     path=f"repos/{reporting_repository(plan)}/check-runs"
     payload={'name':plan.get('reporting',{}).get('name','CI / selected tiers'),'head_sha':plan.get('reporting',{}).get('sha',plan['sha']),'status':'in_progress',
              'external_id':scope(plan)+':summary','details_url':url(plan),
-             'output':{'title':'Selected product tiers','summary':', '.join(plan['selection']['tiers'])+' / '+plan['selection']['mode']}}
+             'output':{'title':'Selected product tiers','summary':', '.join(plan['selection']['tiers'])+' / '+plan['selection']['mode']+(' + epoll' if plan['selection'].get('epoll') else '')}}
     plan['summary_check_id']=api.request(path,'POST',payload)['id']
     for check in plan['checks']:
         payload=dict(name=check['name'],head_sha=plan.get('reporting',{}).get('sha',plan['sha']),status='queued',

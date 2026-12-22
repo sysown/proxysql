@@ -58,6 +58,7 @@ jobs:
       CI_BINDING: ${{ needs.tier-context.outputs.binding }}
       CI_LEG: ${{ toJson(matrix) }}
       TIER: ${{ matrix.tier }}
+      CI_WORKER_ENGINE: ${{ matrix.worker_engine }}
       COVERAGE: ${{ matrix.coverage && '1' || '0' }}
     steps:
 
@@ -169,7 +170,7 @@ jobs:
       timeout-minutes: 20
       run: |
         cd proxysql
-        export INFRA_ID="ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}"
+        export INFRA_ID="ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}"
         export TAP_GROUP="mariadb10-galera-g8"
         export SKIP_CLUSTER_START=1
         test/infra/control/ensure-infras.bash
@@ -178,7 +179,7 @@ jobs:
       timeout-minutes: 90
       run: |
         cd proxysql
-        export INFRA_ID="ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}"
+        export INFRA_ID="ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}"
         export TAP_GROUP="mariadb10-galera-g8"
         export SKIP_CLUSTER_START=1
         export COVERAGE="${COVERAGE}"
@@ -192,7 +193,7 @@ jobs:
       with:
         phase: capture
         artifact-key: ${{ matrix.check_key || strategy.job-index }}
-        infra-id: ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}
+        infra-id: ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}
 
     - name: Cleanup
       timeout-minutes: 2
@@ -204,9 +205,9 @@ jobs:
           exit 0
         fi
         cd proxysql
-        export INFRA_ID="ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}"
+        export INFRA_ID="ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}"
         export TAP_GROUP="mariadb10-galera-g8"
-        docker logs proxysql.ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }} 2>&1 | tail -50 || true
+        docker logs proxysql.ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }} 2>&1 | tail -50 || true
         test/infra/control/stop-proxysql-isolated.bash || true
         test/infra/control/destroy-infras.bash || true
 
@@ -238,7 +239,7 @@ jobs:
       with:
         name: ${{ github.workflow }}-${{ env.SHA }}-coverage-run#${{ github.run_number }}-${{ matrix.check_key }}-attempt${{ github.run_attempt }}
         path: |
-          proxysql/ci_infra_logs/ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}/coverage-report/
+          proxysql/ci_infra_logs/ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}/coverage-report/
         if-no-files-found: ignore
 
     - name: Report missing coverage file
@@ -271,7 +272,7 @@ jobs:
       with:
         codecov_yml_path: ${{ github.workspace }}/proxysql/codecov.yml
         override_commit: ${{ env.SHA }}
-        files: proxysql/ci_infra_logs/ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}/coverage-report/ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}.info
+        files: proxysql/ci_infra_logs/ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}/coverage-report/ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}.info
         flags: integration-tests
         name: tap-mariadb10-galera-g8-coverage
         use_oidc: true
@@ -310,7 +311,7 @@ jobs:
       with:
         codecov_yml_path: ${{ github.workspace }}/proxysql/codecov.yml
         override_commit: ${{ env.SHA }}
-        files: proxysql/ci_infra_logs/ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}/coverage-report/ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}.info
+        files: proxysql/ci_infra_logs/ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}/coverage-report/ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}.info
         flags: integration-tests
         name: tap-mariadb10-galera-g8-coverage
         use_oidc: true
@@ -335,7 +336,7 @@ jobs:
       with:
         codecov_yml_path: ${{ github.workspace }}/proxysql/codecov.yml
         override_commit: ${{ env.SHA }}
-        files: proxysql/ci_infra_logs/ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}/coverage-report/ci-mariadb10-galera-g8-${{ matrix.tier }}-${{ github.run_id }}.info
+        files: proxysql/ci_infra_logs/ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}/coverage-report/ci-mariadb10-galera-g8-${{ matrix.tier }}${{ matrix.worker_engine && format('-{0}', matrix.worker_engine) || '' }}-${{ github.run_id }}.info
         flags: integration-tests
         name: tap-mariadb10-galera-g8-coverage
         use_oidc: true
