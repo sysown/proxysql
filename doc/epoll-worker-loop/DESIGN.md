@@ -424,7 +424,10 @@ PARKED is a classification of the session. In epoll mode every stream is registe
 The watermark is set to `curtime` whenever the session runs (for any reason) or a deadline fires. A value left in the past after it expired is therefore considered at most once, and there is no busy loop.
 A variable refresh resets it to 0, because a lowered timeout can put the deadline before the session's last run.
 
-The PARKED idle deadline has its own watermark, `idle_watermark`, which only a timer sets. The session handler acts on
+The PARKED idle deadline has its own watermark, `idle_watermark`, which only a timer that found the session PARKED
+sets: that is the only place where the idle deadline is evaluated. A key left in the heap can fire while the session is
+ACTIVE; that fire evaluates nothing about idleness and leaves `idle_watermark` alone, otherwise a session that parks
+later with the same last activity would have its idle deadline excluded for good. The session handler acts on
 `wait_until` and `pause_until` when the session runs, so a run may cover them; nothing in a run evaluates the idle
 deadline. A session that runs after its idle deadline and parks afterwards would otherwise have no key and, being
 PARKED, no sweep: it would stay open until its client next acted. This happens in the first READY pass after a
@@ -510,7 +513,7 @@ They run every maintenance tick, and every N iterations (N is set by a debug var
 - **V3, fd identity.** Every live slot's fd matches its owner's current `fds[idx].fd` and is still the socket that was registered (same inode).
 - **V4, index integrity.** `pdata[thread_sess_idx] == sess`. The hash is consistent, and every registered session with a non-zero id is in it.
 - **V5, PARKED claim.** On a sample of PARKED sessions, run the handler with `to_process=1` and assert that no observable state changed.
-- **V6, fire-once.** The same session firing twice for the same deadline value is a bug.
+- **V6, fire-once.** The same session firing twice for the same deadline value is a bug. One sequence is not a repeat: the value fired while the session was ACTIVE, which did not evaluate the idle deadline, and fires once more after the session parked.
 - **Sweep-rescue counter (also in release).** Counts sessions woken only by the ACTIVE sweep whose handler then made progress. In DEBUG it also logs the session state. A PgSQL backend whose socket is already readable when its swept session runs is not counted: libpq reads without waiting for an event, and the next wait would have reported it.
 
 ### TAP

@@ -86,6 +86,7 @@ void Base_Thread::epoll_state_build() {
 		sess->epoll.watermark = 0;
 		sess->epoll.idle_watermark = 0;
 		sess->epoll.last_fired_key = 0;
+		sess->epoll.last_fired_parked = false;
 		sess->epoll.flags = 0;
 		st.hash_set(sess->epoll, sess->thread_session_id);
 		// Every session is visited once by a READY pass, as a maintenance tick of the
@@ -346,16 +347,27 @@ void Base_Thread::epoll_timers() {
 		Epoll_Session_State *e = st.heap.pop();
 		S *sess = static_cast<S*>(e->self);
 		st.counters.timer_fires++;
+		// The PARKED idle deadline is evaluated below, and only for a PARKED session.
+		const bool parked = !st.active.contains(*e);
 #ifdef DEBUG
-		// V6: a deadline value fires at most once per session (the watermark excludes it).
-		if (e->last_fired_key == key) {
+		// V6: a deadline value fires at most once per session (the watermarks exclude it).
+		// One case is not a repeat: the value fired while the session was ACTIVE, which
+		// did not evaluate the idle deadline, and fires again now that it is PARKED.
+		if (e->last_fired_key == key && (e->last_fired_parked || !parked)) {
 			proxy_error("epoll engine V6: session %p fired twice for deadline %llu\n", sess, (unsigned long long)key);
-			assert(e->last_fired_key != key);
+			assert(0);
 		}
 #endif // DEBUG
 		e->last_fired_key = key;
+		e->last_fired_parked = parked;
 		e->watermark = curtime;
-		e->idle_watermark = curtime; // the idle deadline is evaluated below
+		// Only a fire that evaluates the idle deadline moves its watermark. A key left in
+		// the heap can fire while the session is ACTIVE: if that moved idle_watermark, a
+		// session that parks later with the same last activity would have its idle deadline
+		// excluded, and nothing would close it.
+		if (parked) {
+			e->idle_watermark = curtime;
+		}
 		// Live re-check of every candidate kind, with the poll engine's comparisons.
 		bool due = false;
 		for_each_stream(sess, [&](auto *ds) {
@@ -373,7 +385,7 @@ void Base_Thread::epoll_timers() {
 			sess->IdleTime() / 1000 > connect_timeout_client) {
 			check = true; // the READY body closes it, as process_all_sessions() does
 		}
-		if (!st.active.contains(*e)) {
+		if (parked) {
 			// PARKED idle deadline: the maintenance check that the sweep skips.
 			const unsigned long long sess_time = sess->IdleTime();
 			unsigned long long wt = global_wait_timeout;
@@ -421,6 +433,7 @@ void Base_Thread::epoll_touch_all() {
 		sess->epoll.watermark = 0;
 		sess->epoll.idle_watermark = 0;
 		sess->epoll.last_fired_key = 0;
+		sess->epoll.last_fired_parked = false;
 		st.touch(sess->epoll);
 	}
 }
@@ -469,6 +482,7 @@ void Base_Thread::epoll_registered(Epoll_Session_State &e) {
 	e.watermark = 0;
 	e.idle_watermark = 0;
 	e.last_fired_key = 0;
+	e.last_fired_parked = false;
 	e.flags = 0;
 	epoll_state->touch(e); // the TOUCHED pass computes the rest, including the hash entry
 }

@@ -52,6 +52,7 @@ struct Epoll_Session_State {
 	uint64_t last_fired_key = 0;                 ///< V6: last deadline that fired
 	uint32_t hashed_id = 0;                      ///< id under which the session is in the hash (0: none)
 	uint8_t flags = 0;                           ///< Epoll_Session_Flags
+	bool last_fired_parked = false;              ///< V6: that fire found the session PARKED, so it evaluated the idle deadline
 };
 
 /** @brief Release-build counters of the event-driven loop of one thread. */

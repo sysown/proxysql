@@ -34,19 +34,22 @@ CONSTANTS
   FixRefresh,  \* TRUE: epoll_touch_all() also resets the watermark
   IdleFix,     \* "none": PR code; "bypass": idle deadline ignores the watermark;
                \* "idlewm": idle deadline has its own watermark, moved only by a timer fire
-  StaleTrx     \* TRUE: the maintenance check declines to kill (active_transactions > 0)
+  StaleTrx,    \* TRUE: the maintenance check declines to kill (active_transactions > 0)
+  FireFix      \* TRUE: a timer fire moves the idle watermark only if it found the session PARKED;
+               \* FALSE: every fire moves it, also one that did not evaluate the idle deadline
 
 VARIABLES
   now, pc, lastMaint, maint, pipe, wakeAt,
   Tg, Tw, dirty, nch,                       \* global value, worker copy, version changed
   open, status, hasBe, inflight, waitUntil, pauseUntil, last, inBuf, toProc, killed,
   sockIn, beIn,                             \* unread bytes on the client / backend socket
-  rdy, touched, active, heapKey, wm, wmI, lastFired,
+  rdy, touched, active, heapKey, wm, wmI, lastFired, lfIdle,
+  ev,                                       \* ghost: the `last` for which a fire evaluated the PARKED idle deadline
   fires,                                    \* ghost: timer fires since time last advanced
   v6                                        \* ghost: a deadline value fired twice (verifier V6)
 
 sess  == <<open, status, hasBe, inflight, waitUntil, pauseUntil, last, inBuf, toProc, killed>>
-eng   == <<rdy, touched, active, heapKey, wm, wmI, lastFired, v6, fires>>
+eng   == <<rdy, touched, active, heapKey, wm, wmI, lastFired, lfIdle, ev, v6, fires>>
 conf  == <<Tg, Tw, dirty, nch>>
 loop  == <<lastMaint, maint, pipe, wakeAt>>
 socks == <<sockIn, beIn>>
@@ -83,7 +86,7 @@ Init ==
         /\ pauseUntil \in (C0 + 1)..(C0 + PT)
         /\ last = C0
   /\ rdy = TRUE /\ touched = TRUE /\ toProc = 1
-  /\ active = FALSE /\ heapKey = 0 /\ wm = 0 /\ wmI = 0 /\ lastFired = 0 /\ v6 = FALSE /\ fires = 0
+  /\ active = FALSE /\ heapKey = 0 /\ wm = 0 /\ wmI = 0 /\ ev = 99 /\ lastFired = 0 /\ lfIdle = FALSE /\ v6 = FALSE /\ fires = 0
 
 -----------------------------------------------------------------------------
 (* (2) TOUCHED pass, then epoll_compute_ttw()                               *)
@@ -110,14 +113,14 @@ TouchedPass ==
   /\ wakeAt' = IF rdy' THEN now
                ELSE Min({lastMaint + SW + 1} \cup (IF heapKey' # 0 THEN {heapKey'} ELSE {}))
   /\ pc' = "wait"
-  /\ UNCHANGED <<now, lastMaint, maint, pipe, conf, socks, wm, wmI, lastFired, v6, fires,
+  /\ UNCHANGED <<now, lastMaint, maint, pipe, conf, socks, wm, wmI, ev, lastFired, lfIdle, v6, fires,
                  open, status, hasBe, inflight, waitUntil, pauseUntil, last, inBuf, killed>>
 
 (* While the thread waits: time passes and the outside world acts.          *)
 Tick ==
   /\ pc = "wait" /\ now < wakeAt /\ ~(sockIn \/ beIn \/ pipe)
   /\ now' = now + 1 /\ fires' = 0
-  /\ UNCHANGED <<pc, loop, conf, sess, socks, rdy, touched, active, heapKey, wm, wmI, lastFired, v6>>
+  /\ UNCHANGED <<pc, loop, conf, sess, socks, rdy, touched, active, heapKey, wm, wmI, ev, lastFired, lfIdle, v6>>
 
 ClientSend ==
   /\ pc = "wait" /\ open /\ status = "WCD" /\ ~sockIn /\ ~inBuf
@@ -140,7 +143,7 @@ AdminKill ==              \* kill_session(): pipe byte, then mark_ready() under 
   /\ killed' = TRUE /\ rdy' = TRUE /\ touched' = TRUE /\ pipe' = TRUE
   /\ UNCHANGED <<now, pc, lastMaint, maint, wakeAt, conf, socks,
                  open, status, hasBe, inflight, waitUntil, pauseUntil, last, inBuf, toProc,
-                 active, heapKey, wm, wmI, lastFired, v6, fires>>
+                 active, heapKey, wm, wmI, ev, lastFired, lfIdle, v6, fires>>
 
 WaitReturn ==
   /\ pc = "wait" /\ (now >= wakeAt \/ sockIn \/ beIn \/ pipe)
@@ -149,7 +152,7 @@ WaitReturn ==
        /\ maint' = (now' > lastMaint + SW)
        /\ lastMaint' = IF maint' THEN now' ELSE lastMaint
   /\ pc' = "refresh"
-  /\ UNCHANGED <<pipe, wakeAt, conf, sess, socks, rdy, touched, active, heapKey, wm, wmI, lastFired, v6>>
+  /\ UNCHANGED <<pipe, wakeAt, conf, sess, socks, rdy, touched, active, heapKey, wm, wmI, ev, lastFired, lfIdle, v6>>
 
 (* refresh_variables() + epoll_touch_all()                                  *)
 Refresh ==
@@ -158,10 +161,10 @@ Refresh ==
      THEN /\ Tw' = Tg /\ dirty' = FALSE
           /\ IF open
              THEN /\ heapKey' = 0 /\ touched' = TRUE
-                  /\ IF FixRefresh THEN wm' = 0 /\ wmI' = 0 /\ lastFired' = 0
-                                   ELSE UNCHANGED <<wm, wmI, lastFired>>
-             ELSE UNCHANGED <<heapKey, touched, wm, wmI, lastFired>>
-     ELSE UNCHANGED <<Tw, dirty, heapKey, touched, wm, wmI, lastFired>>
+                  /\ IF FixRefresh THEN wm' = 0 /\ wmI' = 0 /\ ev' = 99 /\ lastFired' = 0 /\ lfIdle' = FALSE
+                                   ELSE UNCHANGED <<wm, wmI, ev, lastFired, lfIdle>>
+             ELSE UNCHANGED <<heapKey, touched, wm, wmI, ev, lastFired, lfIdle>>
+     ELSE UNCHANGED <<Tw, dirty, heapKey, touched, wm, wmI, ev, lastFired, lfIdle>>
   /\ UNCHANGED <<now, loop, Tg, nch, sess, socks, rdy, active, v6, fires>>
 
 (* (3) dispatch of the reported entries                                     *)
@@ -174,7 +177,7 @@ Dispatch ==
      ELSE UNCHANGED <<toProc, rdy, touched, sockIn, inBuf, last>>
   /\ UNCHANGED <<now, lastMaint, maint, wakeAt, conf, beIn,
                  open, status, hasBe, inflight, waitUntil, pauseUntil, killed,
-                 active, heapKey, wm, wmI, lastFired, v6, fires>>
+                 active, heapKey, wm, wmI, ev, lastFired, lfIdle, v6, fires>>
 
 (* (4) epoll_timers()                                                       *)
 Timers ==
@@ -184,14 +187,18 @@ Timers ==
                        \/ (pauseUntil # 0 /\ now >= pauseUntil)
               idleX == ~active /\ IdleTime > Tw       \* PARKED idle deadline
               due   == dueT \/ idleX
-          IN /\ v6' = (v6 \/ lastFired = heapKey)
-             /\ lastFired' = heapKey /\ wm' = now /\ wmI' = now /\ heapKey' = 0
+          \* V6: a value fires once. Not a repeat: it fired while ACTIVE, which did not
+          \* evaluate the idle deadline, and fires again now that the session is PARKED.
+          IN /\ v6' = (v6 \/ (lastFired = heapKey /\ (lfIdle \/ active)))
+             /\ lastFired' = heapKey /\ lfIdle' = ~active /\ wm' = now /\ heapKey' = 0
+             /\ wmI' = (IF active /\ FireFix THEN wmI ELSE now)
+             /\ ev' = (IF active THEN ev ELSE last)
              /\ fires' = fires + 1
              /\ killed' = (killed \/ (idleX /\ ~StaleTrx))
              /\ toProc' = IF due THEN 1 ELSE toProc
              /\ rdy' = (rdy \/ due)
              /\ touched' = TRUE
-     ELSE UNCHANGED <<v6, lastFired, wm, wmI, fires, heapKey, killed, toProc, rdy, touched>>
+     ELSE UNCHANGED <<v6, lastFired, lfIdle, wm, wmI, ev, fires, heapKey, killed, toProc, rdy, touched>>
   /\ UNCHANGED <<now, loop, conf, socks, active,
                  open, status, hasBe, inflight, waitUntil, pauseUntil, last, inBuf>>
 
@@ -202,7 +209,7 @@ Sweep ==
      THEN /\ killed' = (killed \/ (IdleTime > Tw /\ ~StaleTrx))
           /\ toProc' = 1 /\ rdy' = TRUE /\ touched' = TRUE
      ELSE UNCHANGED <<killed, toProc, rdy, touched>>
-  /\ UNCHANGED <<now, loop, conf, socks, active, heapKey, wm, wmI, lastFired, v6, fires,
+  /\ UNCHANGED <<now, loop, conf, socks, active, heapKey, wm, wmI, ev, lastFired, lfIdle, v6, fires,
                  open, status, hasBe, inflight, waitUntil, pauseUntil, last, inBuf>>
 
 -----------------------------------------------------------------------------
@@ -248,7 +255,7 @@ Close ==
   /\ waitUntil' = 0 /\ pauseUntil' = 0 /\ last' = 0 /\ inBuf' = FALSE /\ toProc' = 0
   /\ killed' = FALSE /\ sockIn' = FALSE /\ beIn' = FALSE
   /\ rdy' = FALSE /\ touched' = FALSE /\ active' = FALSE /\ heapKey' = 0
-  /\ wm' = 0 /\ wmI' = 0 /\ lastFired' = 0 /\ fires' = 0
+  /\ wm' = 0 /\ wmI' = 0 /\ ev' = 99 /\ lastFired' = 0 /\ lfIdle' = FALSE /\ fires' = 0
 
 (* (6) READY pass: epoll_ready_next() and the per-session body              *)
 Ready ==
@@ -257,7 +264,7 @@ Ready ==
      THEN IF killed
           THEN Close /\ UNCHANGED v6
           ELSE /\ rdy' = FALSE /\ wm' = now /\ touched' = TRUE
-               /\ UNCHANGED <<open, toProc, sockIn, active, heapKey, wmI, lastFired, v6, fires>>
+               /\ UNCHANGED <<open, toProc, sockIn, active, heapKey, wmI, ev, lastFired, lfIdle, v6, fires>>
                /\ IF toProc = 1 /\ pauseUntil <= now
                   THEN Handler \/ Pause
                   ELSE UNCHANGED <<status, hasBe, inflight, waitUntil, pauseUntil, last,
@@ -280,6 +287,9 @@ Covered(D) == rdy \/ (heapKey # 0 /\ (heapKey <= D \/ heapKey <= now))
 
 \* A PARKED session is not swept: its wait_timeout needs a heap key.
 IdleCovered  == AtWait /\ Parked(rdy, toProc) /\ ~StaleTrx => Covered(last + Tw + 1)
+\* The same without the exception for a declined close: a PARKED session whose idle deadline
+\* no fire has evaluated for its current `last` still has that deadline ahead of it.
+IdleEvaluated == AtWait /\ Parked(rdy, toProc) /\ ev # last => Covered(last + Tw + 1)
 PauseCovered == AtWait /\ pauseUntil # 0 => Covered(pauseUntil)
 QueryCovered == AtWait /\ inflight /\ waitUntil # 0 => Covered(waitUntil)
 \* A session that is not PARKED must be on the ACTIVE list, which the sweep visits.
