@@ -8417,10 +8417,15 @@ bool MySQL_Session::handler_again___status_SHOW_WARNINGS(MySQL_Data_Stream* myds
 			// the connection: the session no longer needs the connection for them.
 			myconn->set_status(false, STATUS_MYSQL_CONNECTION_HAS_WARNINGS);
 			warning_in_hg = -1;
-			// A session that depends on this connection for anything else (a transaction, or state
-			// that disables multiplexing) cannot go on without it: close it, as for a backend
-			// connection found broken while idle.
-			const bool session_needs_conn = myconn->IsActiveTransaction() || myconn->MultiplexDisabled(false);
+			// A session that would have kept this connection after the statement cannot go on
+			// without it: close it, as for a backend connection found broken while idle. It
+			// keeps the connection for a transaction, for state that disables multiplexing, when
+			// the connection is not reusable, and always when multiplexing is disabled globally:
+			// then the connection may carry state ProxySQL does not track.
+			const bool session_needs_conn = mysql_thread___multiplexing == false || myconn->reusable == false
+				|| myconn->IsActiveTransaction() || myconn->MultiplexDisabled(false);
+			MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, myconn->parent->myhgc->hid,
+				myconn->parent->address, myconn->parent->port, myerr);
 			detected_broken_connection(__FILE__, __LINE__, __func__, "running SHOW WARNINGS", myconn, myerr, mysql_error(myconn->mysql), true);
 			myds->destroy_MySQL_Connection_From_Pool(false);
 			myds->fd = 0;

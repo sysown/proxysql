@@ -221,18 +221,34 @@ static bool admin_exec(MYSQL* admin, const string& q) {
 	return false;
 }
 
-/** Waits until no session uses a connection of the scripted backend; the pool state seen last. */
+/**
+ * Waits until no session uses a connection of the scripted backend; the pool state seen last.
+ * If the pool cannot be read, the state returned has ConnUsed and ConnFree at UINT32_MAX, which
+ * no check accepts: a failed admin query must not read as an empty pool.
+ */
 static hg_pool_st_t wait_unused(MYSQL* admin, closing_backend_t& backend, int show_warnings) {
 	hg_pool_st_t st {};
-	wait_for_cond<int>([&]() -> rc_t<int> {
-		st = get_conn_pool_hg_stats(admin, FAKE_HG).val;
+	const rc_t<int> waited = wait_for_cond<int>([&]() -> rc_t<int> {
+		const auto read = get_conn_pool_hg_stats(admin, FAKE_HG);
+		if (read.err != 0) return { -1, read.err };
+		st = read.val;
 		return { backend.show_warnings >= show_warnings && st.conn_used == 0 ? 1 : 0, 0 };
 	}, 10 * 1000 * 1000, 50 * 1000);
+	if (waited.first != 0) {
+		if (waited.second != 0) {
+			diag("the pool of hostgroup %d could not be read (error %d)", FAKE_HG, waited.second);
+			st.conn_used = UINT32_MAX;
+			st.conn_free = UINT32_MAX;
+		} else {
+			diag("after 10s: %d SHOW WARNINGS (%d expected), ConnUsed %u, ConnFree %u",
+				backend.show_warnings.load(), show_warnings, st.conn_used, st.conn_free);
+		}
+	}
 	return st;
 }
 
 int main(int argc, char** argv) {
-	plan(11);
+	plan(13);
 
 	if (cl.getEnv()) {
 		BAIL_OUT("failed to get the required environmental variables");
@@ -339,6 +355,27 @@ int main(int argc, char** argv) {
 	mysql_close(tmp);
 	conns.clear();
 
+	// Multiplexing disabled for all sessions: every session keeps its connection, so this one cannot
+	// go on without it either. Nothing ProxySQL tracks says so: no transaction, no session state.
+	const bool mux_off = admin_exec(admin, "SET mysql-multiplexing='false'") && admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
+	open_clients(1);
+	MYSQL* nomux = conns[0];
+	const bool nomux_warned = mux_off && mysql_query(nomux, WARN_STMT.c_str()) == 0;
+	if (!nomux_warned) diag("multiplexing disabled: (%d) %s", mysql_errno(nomux), mysql_error(nomux));
+	st = wait_unused(admin, backend, 11);
+	ok(nomux_warned && backend.show_warnings == 11 && st.conn_used == 0,
+		"multiplexing disabled: the connection leaves the session: 11 SHOW WARNINGS (%d), ConnUsed 0 (%u)",
+		backend.show_warnings.load(), st.conn_used);
+	const int nomux_rc = mysql_query(nomux, PLAIN_STMT.c_str());
+	const unsigned int nomux_err = mysql_errno(nomux);
+	ok(nomux_rc != 0 && (nomux_err == CR_SERVER_LOST || nomux_err == CR_SERVER_GONE_ERROR),
+		"multiplexing disabled: the session is closed: the next statement fails with 2013 or 2006 (rc %d, errno %u)", nomux_rc, nomux_err);
+	mysql_close(nomux);
+	conns.clear();
+	if (!(admin_exec(admin, "SET mysql-multiplexing='true'") && admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME"))) {
+		BAIL_OUT("cannot enable multiplexing again");
+	}
+
 	// Prepared statement: the session goes on, and the statement is prepared again on the new connection.
 	open_clients(1);
 	MYSQL* psc = conns[0];
@@ -346,15 +383,15 @@ int main(int argc, char** argv) {
 	const bool prepared = stmt && mysql_stmt_prepare(stmt, WARN_STMT.c_str(), WARN_STMT.size()) == 0;
 	const bool executed = prepared && mysql_stmt_execute(stmt) == 0;
 	if (!executed) diag("prepared statement: (%d) %s", stmt ? mysql_stmt_errno(stmt) : mysql_errno(psc), stmt ? mysql_stmt_error(stmt) : mysql_error(psc));
-	st = wait_unused(admin, backend, 11);
-	ok(executed && backend.show_warnings == 11 && st.conn_used == 0 && st.conn_free == 0,
-		"prepared statement: the execution is answered and the connection is not kept: 11 SHOW WARNINGS (%d), ConnUsed 0 (%u), ConnFree 0 (%u)",
+	st = wait_unused(admin, backend, 12);
+	ok(executed && backend.show_warnings == 12 && st.conn_used == 0 && st.conn_free == 0,
+		"prepared statement: the execution is answered and the connection is not kept: 12 SHOW WARNINGS (%d), ConnUsed 0 (%u), ConnFree 0 (%u)",
 		backend.show_warnings.load(), st.conn_used, st.conn_free);
 	const bool executed_again = prepared && mysql_stmt_execute(stmt) == 0;
 	if (!executed_again) diag("prepared statement, second execution: (%d) %s", stmt ? mysql_stmt_errno(stmt) : 0, stmt ? mysql_stmt_error(stmt) : "");
-	st = wait_unused(admin, backend, 12);
-	ok(executed_again && backend.show_warnings == 12 && st.conn_used == 0,
-		"prepared statement: the second execution is answered on a new connection: 12 SHOW WARNINGS (%d), ConnUsed 0 (%u)",
+	st = wait_unused(admin, backend, 13);
+	ok(executed_again && backend.show_warnings == 13 && st.conn_used == 0,
+		"prepared statement: the second execution is answered on a new connection: 13 SHOW WARNINGS (%d), ConnUsed 0 (%u)",
 		backend.show_warnings.load(), st.conn_used);
 	const int plain_rc = mysql_query(psc, PLAIN_STMT.c_str());
 	ok(plain_rc == 0, "prepared statement: the session is still open: a statement is answered (rc %d, errno %u)", plain_rc, mysql_errno(psc));
