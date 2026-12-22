@@ -16,7 +16,6 @@
 #ifdef PROXYSQL40
 
 #include <cstdint>
-#include <random>
 #include <set>
 #include <utility>
 #include <vector>
@@ -138,7 +137,14 @@ void test_remove_arbitrary() {
 void test_randomized() {
 	const size_t N = 1000;
 	const int OPS = 100000;
-	std::mt19937_64 rng(0x5e55100eULL);
+	// A fixed sequence (xorshift64): every run does the same operations.
+	uint64_t rng_state = 0x5e55100eULL;
+	const auto rng = [&rng_state]() -> uint64_t {
+		rng_state ^= rng_state << 13;
+		rng_state ^= rng_state >> 7;
+		rng_state ^= rng_state << 17;
+		return rng_state;
+	};
 	std::vector<Item> items(N);
 	for (size_t i = 0; i < N; i++) {
 		items[i].id = static_cast<int>(i);

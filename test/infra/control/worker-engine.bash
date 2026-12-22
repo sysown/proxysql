@@ -58,8 +58,9 @@ worker_engine_epoll_config() {
 import re, sys
 src, dst = sys.argv[1], sys.argv[2]
 text = open(src).read()
-# A setting may appear only once in a libconfig group: drop any existing value.
-text = re.sub(r'\bworker_epoll_client_threshold[ \t]*[=:][ \t]*"?\d+"?[ \t]*[;,]?', '', text)
+# A setting may appear only once in a libconfig group: drop any existing one, whole:
+# with or without the module prefix ("mysql-..."), whatever the form of its value.
+text = re.sub(r'(?:\b(?:mysql|pgsql)-)?\bworker_epoll_client_threshold[ \t]*[=:][ \t]*(?:"[^"\n]*"|[^\s;,}]+)[ \t]*[;,]?', '', text)
 for module in ('mysql', 'pgsql'):
     line = '\n    worker_epoll_client_threshold=0\n'
     text, found = re.subn(r'(?m)^([ \t]*%s_variables\s*[=:]\s*\{)' % module,

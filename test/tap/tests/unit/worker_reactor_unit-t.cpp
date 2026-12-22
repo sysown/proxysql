@@ -136,12 +136,11 @@ void test_add_rejections() {
 		"invalid fds cost no syscall and are not kernel failures");
 
 	// epoll refuses regular files (EPERM): the caller would keep it in tier P.
-	char path[] = "/tmp/worker_reactor_unit_XXXXXX";
-	const int file_fd = mkstemp(path);
+	// This test's own executable is a regular file that is always there.
+	const int file_fd = open("/proc/self/exe", O_RDONLY);
 	if (file_fd < 0) {
-		BAIL_OUT("mkstemp failed: errno %d", errno);
+		BAIL_OUT("cannot open /proc/self/exe: errno %d", errno);
 	}
-	unlink(path);
 	const uint32_t bad = r.add(file_fd, POLLIN, nullptr);
 	ok(bad == Worker_Reactor::INVALID_SLOT && errno == EPERM, "a kernel refusal returns INVALID_SLOT with errno");
 	ok(r.counters().add_failures == 1 && r.live_count() == 0, "a kernel refusal counts and leaves no live slot");
