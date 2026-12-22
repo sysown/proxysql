@@ -353,6 +353,8 @@ class Query_Processor_Output {
 	
 	bool create_new_conn;
 	std::string *new_query;
+	/** A rule regex failed at runtime: the request is answered with error_msg (#6510). */
+	bool rule_eval_failed;
 	void * operator new(size_t size) {
 		return l_alloc(size);
 	}
@@ -384,6 +386,7 @@ class Query_Processor_Output {
 		max_lag_ms=-1;
 		log=-1;
 		new_query=NULL;
+		rule_eval_failed=false;
 		error_msg=NULL;
 		OK_msg=NULL;
 		attributes=NULL;

@@ -6463,7 +6463,9 @@ __get_pkts_from_client:
 									// initial baseline)".
 									assert(qpo);	// GloMyQPro->process_mysql_query() should always return a qpo
 
-									{
+									// The USE shortcut answers OK without reading error_msg: skip it
+									// when a rule failed, so the request is rejected below (#6510).
+									if (qpo->rule_eval_failed == false) {
 										bool need_break = GPFC_QueryUSE(pkt, handler_ret);
 										if (handler_ret == -1) {
 											return handler_ret;
