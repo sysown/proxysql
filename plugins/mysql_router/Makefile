@@ -37,7 +37,7 @@ PSQLTSDB := $(if $(filter 1,$(PROXYSQLTSDB)),-DPROXYSQLTSDB)
 
 CXXFLAGS := $(STDCPP) -fPIC -fvisibility=hidden -fvisibility-inlines-hidden \
 	$(OPTZ) $(WGCOV) $(WASAN) -pthread -fstack-protector-strong \
-	$(PSQLCH) $(PSQL40) $(PSQL31) $(PSQLFFTO) $(PSQLTSDB) -DGITVERSION=\"$(GIT_VERSION)\"
+	$(PSQLCH) $(PSQL40) $(PSQL31) $(PSQLFFTO) $(PSQLTSDB)
 CXXFLAGS += -DMYSQL_ROUTER_CONNECTOR_C
 
 ifeq ($(WASAN),)
@@ -82,6 +82,9 @@ OBJS := $(patsubst $(PLUGIN_DIR)/src/%.cpp,$(ODIR)/%.o,$(SRCS))
 # The plugin's build identity: see plugins/plugin_build_id.mk.
 include $(PROXYSQL_PATH)/plugins/plugin_build_id.mk
 OBJS += $(PLUGIN_BUILD_ID_OBJ)
+# The Router metadata reports the version of the ProxySQL the plugin is for: the one in
+# its build identity, also when make runs in this directory.
+CXXFLAGS += -DGITVERSION=\"$(PLUGIN_GIT_VERSION)\"
 
 .DEFAULT_GOAL := all
 
@@ -90,6 +93,9 @@ $(ODIR):
 
 $(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(PLUGIN_DIR)/Makefile $(PLUGIN_FLAVOR_STAMP) | $(ODIR)
 	$(CXX) -c -o $@ $< $(CXXFLAGS) $(IDIRS)
+
+# The one source that carries the version: rebuilt at every new commit, like the identity.
+$(ODIR)/router_registration.o: $(PLUGIN_COMMIT_STAMP)
 
 $(PLUGIN_SO): $(OBJS)
 	$(CXX) -shared -o $@ $^ $(CXXFLAGS) $(PLUGIN_LDFLAGS)

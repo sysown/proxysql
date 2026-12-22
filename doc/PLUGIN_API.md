@@ -781,14 +781,14 @@ INCLUDES = -I$(PROXYSQL_SRC)/include
 # The build identity of the ProxySQL this plugin is for: see "Build identity".
 BUILD_ID = $(PROXYSQL_SRC)/plugins/plugin_build_id.cpp -DGITVERSION=\"$(GIT_VERSION)\"
 
+my_plugin.so: my_plugin.cpp .build_version
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $< $(BUILD_ID)
+
 # Rewritten only when the version string changes: the plugin is then built again,
 # so that it never keeps the identity of an earlier commit.
 .build_version: FORCE
 	@printf '%s\n' '$(GIT_VERSION)' | cmp -s - $@ || printf '%s\n' '$(GIT_VERSION)' > $@
 FORCE:
-
-my_plugin.so: my_plugin.cpp .build_version
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $< $(BUILD_ID)
 
 clean:
 	rm -f my_plugin.so .build_version
