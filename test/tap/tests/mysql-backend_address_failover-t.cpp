@@ -47,12 +47,18 @@ int main() {
 	MYSQL* admin = init_mysql_conn(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
 	if (!admin) BAIL_OUT("no admin connection");
 
-	// An own hostgroup, so no other server, monitor role or pooled connection is involved.
-	const string HG = "5937";
+	// An own hostgroup, so no other server, monitor role or pooled connection is involved:
+	// one that neither the configuration nor the runtime uses.
+	auto max_hg = mysql_query_ext_val(admin,
+		"SELECT COALESCE(MAX(hostgroup_id),0) FROM (SELECT hostgroup_id FROM mysql_servers"
+		" UNION ALL SELECT hostgroup_id FROM runtime_mysql_servers)", int64_t(-1));
+	auto retries = mysql_query_ext_val(admin,
+		"SELECT variable_value FROM global_variables WHERE variable_name='mysql-connect_retries_on_failure'", string(""));
+	if (max_hg.err || max_hg.val < 0 || retries.err || retries.val.empty()) BAIL_OUT("cannot read the configuration to build on");
+	const string HG = std::to_string(max_hg.val + 100);
 	const string host = cl.mysql_host;
 	const string port = std::to_string(cl.mysql_port);
 	const std::vector<string> setup {
-		"DELETE FROM mysql_servers WHERE hostgroup_id=" + HG,
 		"INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, use_ssl)"
 			" SELECT " + HG + ", '127.0.0.2,' || hostname, port, 200, use_ssl FROM mysql_servers"
 			" WHERE hostname='" + host + "' AND port=" + port + " LIMIT 1",
@@ -95,6 +101,17 @@ int main() {
 	auto uptime = mysql_query_ext_val(admin,
 		"SELECT variable_value FROM stats_mysql_global WHERE variable_name='ProxySQL_Uptime'", int64_t(-1));
 	ok(uptime.err == 0 && uptime.val >= 0, "ProxySQL is still the same process: the admin session is alive");
+
+	// Leave the configuration as it was found.
+	const std::vector<string> cleanup {
+		"DELETE FROM mysql_servers WHERE hostgroup_id=" + HG,
+		"LOAD MYSQL SERVERS TO RUNTIME",
+		"SET mysql-connect_retries_on_failure=" + retries.val,
+		"LOAD MYSQL VARIABLES TO RUNTIME",
+	};
+	for (const string& q : cleanup) {
+		if (mysql_query(admin, q.c_str())) diag("cleanup failed: '%s': %s", q.c_str(), mysql_error(admin));
+	}
 
 	mysql_close(admin);
 	return exit_status();
