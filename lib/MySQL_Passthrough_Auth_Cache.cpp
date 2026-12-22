@@ -24,10 +24,10 @@ void cleanse_string(std::string& value) {
 // Standing backend credential for ephemeral sessions. File-scope state (not
 // members) so the static accessors work from any thread and regardless of
 // the cache object's lifetime.
-pthread_mutex_t eph_file_lock = PTHREAD_MUTEX_INITIALIZER;
+std::mutex eph_file_lock;
 // Serializes re-reads of the credential file, so a slower reader can never
 // publish older content over a newer one. Taken before eph_file_lock.
-pthread_mutex_t eph_reload_lock = PTHREAD_MUTEX_INITIALIZER;
+std::mutex eph_reload_lock;
 std::string eph_file_path;
 std::string eph_file_value;
 bool eph_file_loaded = false;
@@ -578,49 +578,44 @@ bool MySQL_Passthrough_Auth_Cache::credential_is_ephemeral(
 
 void MySQL_Passthrough_Auth_Cache::set_ephemeral_backend_credential_file(const char *path) {
 	const std::string np(path ? path : "");
-	pthread_mutex_lock(&eph_file_lock);
+	const std::lock_guard<std::mutex> guard(eph_file_lock);
 	if (np != eph_file_path) {
 		eph_file_path = np;
 		cleanse_string(eph_file_value);
 		eph_file_loaded = false;
 	}
-	pthread_mutex_unlock(&eph_file_lock);
 }
 
 bool MySQL_Passthrough_Auth_Cache::ephemeral_backend_credential_configured() {
-	pthread_mutex_lock(&eph_file_lock);
-	const bool ret = !eph_file_path.empty();
-	pthread_mutex_unlock(&eph_file_lock);
-	return ret;
+	const std::lock_guard<std::mutex> guard(eph_file_lock);
+	return !eph_file_path.empty();
 }
 
 bool MySQL_Passthrough_Auth_Cache::read_ephemeral_backend_credential(std::string& out) {
 	cleanse_string(out);
 
 	std::string path;
-	pthread_mutex_lock(&eph_file_lock);
-	path = eph_file_path;
-	pthread_mutex_unlock(&eph_file_lock);
+	{
+		const std::lock_guard<std::mutex> guard(eph_file_lock);
+		path = eph_file_path;
+	}
 	if (path.empty()) return false;
 
 	// Fast path: the file is unchanged. The cached value is returned only if
 	// it was read from exactly the file state this stat() describes.
 	struct stat st;
 	if (stat(path.c_str(), &st) == 0) {
-		bool hit = false;
-		pthread_mutex_lock(&eph_file_lock);
+		const std::lock_guard<std::mutex> guard(eph_file_lock);
 		if (eph_cache_matches(path, st)) {
 			out = eph_file_value;
-			hit = true;
+			return !out.empty();
 		}
-		pthread_mutex_unlock(&eph_file_lock);
-		if (hit) return !out.empty();
 	}
 
 	// Slow path: (re)read the file. Re-reads are serialized; the file I/O
 	// happens outside eph_file_lock, so unrelated fast-path readers and
 	// set_ephemeral_backend_credential_file() are not blocked by it.
-	pthread_mutex_lock(&eph_reload_lock);
+	const std::lock_guard<std::mutex> reload_guard(eph_reload_lock);
 
 	std::string value;
 	bool read_ok = false;
@@ -629,12 +624,13 @@ bool MySQL_Passthrough_Auth_Cache::read_ephemeral_backend_credential(std::string
 	FILE *f = fopen(path.c_str(), "r");
 	if (f && fstat(fileno(f), &fst) == 0) {
 		// Another reader may have just loaded this very file state.
-		pthread_mutex_lock(&eph_file_lock);
-		if (eph_cache_matches(path, fst)) {
-			out = eph_file_value;
-			reuse = true;
+		{
+			const std::lock_guard<std::mutex> guard(eph_file_lock);
+			if (eph_cache_matches(path, fst)) {
+				out = eph_file_value;
+				reuse = true;
+			}
 		}
-		pthread_mutex_unlock(&eph_file_lock);
 		if (!reuse) {
 			char *line = NULL;
 			size_t cap = 0;
@@ -657,24 +653,24 @@ bool MySQL_Passthrough_Auth_Cache::read_ephemeral_backend_credential(std::string
 	if (!reuse) {
 		// Publish what was read together with the metadata of the file it was
 		// read from (fstat on the open descriptor, not a separate stat()).
-		pthread_mutex_lock(&eph_file_lock);
-		if (eph_file_path == path) {
-			cleanse_string(eph_file_value);
-			eph_file_loaded = read_ok;
-			if (read_ok) {
-				eph_file_value = value;
-				eph_file_mtime = fst.st_mtim;
-				eph_file_ctime = fst.st_ctim;
-				eph_file_size = fst.st_size;
-				eph_file_ino = fst.st_ino;
+		{
+			const std::lock_guard<std::mutex> guard(eph_file_lock);
+			if (eph_file_path == path) {
+				cleanse_string(eph_file_value);
+				eph_file_loaded = read_ok;
+				if (read_ok) {
+					eph_file_value = value;
+					eph_file_mtime = fst.st_mtim;
+					eph_file_ctime = fst.st_ctim;
+					eph_file_size = fst.st_size;
+					eph_file_ino = fst.st_ino;
+				}
 			}
 		}
-		pthread_mutex_unlock(&eph_file_lock);
 		if (read_ok) out = value;
 		cleanse_string(value);
 	}
 
-	pthread_mutex_unlock(&eph_reload_lock);
 	return !out.empty();
 }
 
