@@ -300,6 +300,21 @@ void testTransactionStatus(PGconn* admin_conn, PGconn* conn) {
         return;
 }
 
+/**
+ * @brief Value of a stats_pgsql_global variable.
+ * @return The value, or -1 when the build has no such variable or the read fails.
+ */
+static long long pgsqlStatusValue(PGconn* admin_conn, const char* name) {
+    const std::string query = std::string("SELECT variable_value FROM stats_pgsql_global WHERE variable_name='") + name + "'";
+    PGresult* res = PQexec(admin_conn, query.c_str());
+    long long value = -1;
+    if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1) {
+        value = atoll(PQgetvalue(res, 0, 0));
+    }
+    PQclear(res);
+    return value;
+}
+
 void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
 
     if (!executeQueries(admin_conn, {
@@ -320,6 +335,13 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
         ok(duration < 10, "Threshold check should not be triggered. Duration:%ld, Total Bytes Received:%ld", duration, bytesRecv);
     }
     {
+        // A fetch paused by the threshold has already read the rest of the result, so no socket
+        // event ends the pause. What does depends on how the worker waits:
+        //  - poll():  the session runs again when poll() times out, pgsql-poll_timeout later;
+        //  - epoll (v4.0): the maintenance sweep runs it, at most a second later, and counts it
+        //    in Worker_epoll_sweep_rescues. The duration is then anything below a second.
+        const long long epollThreads = pgsqlStatusValue(admin_conn, "Worker_threads_epoll_mode");
+        const long long rescuesBefore = pgsqlStatusValue(admin_conn, "Worker_epoll_sweep_rescues");
         auto startTime = std::chrono::high_resolution_clock::now();
         if (!executeQueries(conn, { "COPY (SELECT REPEAT('X', 9999)) TO STDOUT" }))
             return;
@@ -327,7 +349,18 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
         size_t bytesRecv = recvCopyData(conn, NULL);
         auto endTime = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
-        ok(duration >= 2000, "Threshold check should be triggered. Duration:%ld, Total Bytes Received:%ld", duration, bytesRecv);
+        long long rescued = 0;
+        if (duration < 2000 && rescuesBefore >= 0) {
+            // The worker publishes its counters once per loop: read until the rescue shows.
+            const auto counted = wait_for_cond<long long>([&]() -> rc_t<long long> {
+                const long long now = pgsqlStatusValue(admin_conn, "Worker_epoll_sweep_rescues");
+                return { now > rescuesBefore ? 1 : 0, now - rescuesBefore };
+            }, 5 * 1000 * 1000, 50 * 1000);
+            rescued = counted.second;
+        }
+        ok(duration >= 2000 || rescued >= 1,
+            "Threshold check should be triggered. Duration:%ld, Total Bytes Received:%ld, workers in epoll mode:%lld, sweep rescues:%lld",
+            duration, bytesRecv, epollThreads, rescued);
     }
 }
 
