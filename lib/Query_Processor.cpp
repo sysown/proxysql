@@ -3263,6 +3263,7 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 		// OK_msg is answered before error_msg: drop one set by an earlier rule.
 		if (ret->OK_msg) { free(ret->OK_msg); ret->OK_msg = NULL; }
 		ret->error_msg = strdup(emsg);
+		ret->rule_eval_failed = true;
 		rule_eval_error = true;
 		iterate_rules = false;
 	};
