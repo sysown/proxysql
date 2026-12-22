@@ -247,19 +247,20 @@ void test_malformed_packet() {
 	const char* user { "foo" };
 	const char* pass { "bar" };
 	std::thread srv_th(fake_server, port);
+	MYSQL* conn = mysql_init(NULL);
 
-	// The server thread has to bind and listen before the client connects.
-	{
-		const auto listen_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-		while (!srv_listening && std::chrono::steady_clock::now() < listen_deadline) {
-			usleep(1000);
-		}
-		if (!srv_listening) {
-			diag("The fake server is not listening on port %d after 10s", port);
-		}
+	// The server thread has to bind and listen before the client connects. Without a
+	// listening server there is nothing to test: the checks below are not run, and the
+	// test fails on its plan.
+	const auto listening = wait_for_cond<bool>(
+		[]() -> rc_t<bool> { return { srv_listening ? 1 : 0, srv_listening.load() }; },
+		10 * 1000 * 1000, 1000
+	);
+	if (listening.first != 0) {
+		diag("The fake server is not listening on port %d after 10s", port);
+		goto cleanup;
 	}
 
-	MYSQL* conn = mysql_init(NULL);
 	mysql_options(conn, MYSQL_DEFAULT_AUTH, "mysql_native_password");
 	conn->options.client_flag |= CLIENT_DEPRECATE_EOF;
 
