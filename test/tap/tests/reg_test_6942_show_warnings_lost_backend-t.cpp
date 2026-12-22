@@ -10,8 +10,9 @@
  *  A scripted backend that closes the connection on 'SHOW WARNINGS' shows both cases:
  *   - no transaction: the connection is destroyed and the session goes on with a new one;
  *   - prepared statement: the same, and the statement is prepared again on the new connection;
- *   - transaction, or other state held on the connection (a temporary table): the connection is
- *     destroyed and the session, which cannot go on without that state, is closed.
+ *   - transaction, or other state held on the connection (a temporary table, an id generated
+ *     for LAST_INSERT_ID()): the connection is destroyed and the session, which cannot go on
+ *     without that state, is closed.
  */
 
 #include <arpa/inet.h>
@@ -104,9 +105,14 @@ private:
 		return send(fd, pkt.data(), pkt.size(), MSG_NOSIGNAL) == (ssize_t)pkt.size();
 	}
 
-	/** OK packet; status bit 0x0001 is SERVER_STATUS_IN_TRANS, 0x0002 SERVER_STATUS_AUTOCOMMIT. */
-	static string ok_packet(bool in_trans, int warnings) {
-		string p("\x00\x00\x00", 3); // header, affected rows, last insert id
+	/**
+	 * OK packet; status bit 0x0001 is SERVER_STATUS_IN_TRANS, 0x0002 SERVER_STATUS_AUTOCOMMIT.
+	 * With 'generated', one row was affected and INSERT_ID was generated for it.
+	 */
+	static string ok_packet(bool in_trans, int warnings, bool generated = false) {
+		string p(1, '\0'); // header
+		p.push_back(generated ? 1 : 0);         // affected rows
+		p.push_back(generated ? INSERT_ID : 0); // last insert id
 		p.push_back(in_trans ? 0x03 : 0x02);
 		p.push_back(0x00);
 		p.push_back(warnings);
@@ -173,7 +179,8 @@ private:
 			}
 			if (query.find("BEGIN") != string::npos) in_trans = true;
 			if (query.find("COMMIT") != string::npos || query.find("ROLLBACK") != string::npos) in_trans = false;
-			up = send_packet(fd, 1, ok_packet(in_trans, query.find(WARNING_MARK) != string::npos ? 1 : 0));
+			up = send_packet(fd, 1, ok_packet(in_trans, query.find(WARNING_MARK) != string::npos ? 1 : 0,
+				query.find(GENERATED_ID_MARK) != string::npos));
 		}
 		std::lock_guard<std::mutex> lock(mtx);
 		for (int& f : open_fds) {
@@ -185,6 +192,9 @@ private:
 public:
 	/** A statement that contains this text gets one warning. */
 	static constexpr const char* WARNING_MARK = "sw_lost_warn";
+	/** A statement that contains this text affects one row and generates INSERT_ID. */
+	static constexpr const char* GENERATED_ID_MARK = "sw_lost_warn_id";
+	static constexpr int INSERT_ID = 5;
 
 private:
 	int lfd = -1;
@@ -198,6 +208,8 @@ private:
 static const string WARN_STMT  = "UPDATE sw_lost_warn SET a=1";
 static const string PLAIN_STMT = "UPDATE sw_lost_plain SET a=1";
 static const string TEMP_STMT  = "CREATE TEMPORARY TABLE sw_lost_tmp (a INT)";
+// Its table name carries both marks of the scripted backend: one warning, one generated id.
+static const string GENERATED_ID_STMT = "INSERT INTO sw_lost_warn_id VALUES (NULL)";
 static constexpr uint32_t FAKE_HG = 6941;
 static char USER[] = "sw_lost_user";
 
@@ -248,7 +260,7 @@ static hg_pool_st_t wait_unused(MYSQL* admin, closing_backend_t& backend, int sh
 }
 
 int main(int argc, char** argv) {
-	plan(13);
+	plan(15);
 
 	if (cl.getEnv()) {
 		BAIL_OUT("failed to get the required environmental variables");
@@ -270,6 +282,8 @@ int main(int argc, char** argv) {
 		admin_exec(admin, "SET mysql-log_mysql_warnings_enabled='true'")
 		&& admin_exec(admin, "SET mysql-multiplexing='true'")
 		&& admin_exec(admin, "SET mysql-connection_delay_multiplex_ms=0")
+		// After a generated id the session keeps the connection for the next 5 statements.
+		&& admin_exec(admin, "SET mysql-auto_increment_delay_multiplex=5")
 		// Nothing but the session may find out that a pooled connection is dead.
 		&& admin_exec(admin, "SET mysql-ping_interval_server_msec=3600000")
 		&& admin_exec(admin, "LOAD MYSQL VARIABLES TO RUNTIME")
@@ -376,6 +390,25 @@ int main(int argc, char** argv) {
 		BAIL_OUT("cannot enable multiplexing again");
 	}
 
+	// A generated id: the session keeps the connection for the statements that follow, so that
+	// LAST_INSERT_ID() is asked where the id was generated. Without the connection, a statement
+	// such as SELECT LAST_INSERT_ID()+0 would be answered by another one: the session is closed.
+	open_clients(1);
+	MYSQL* gen = conns[0];
+	const bool generated = mysql_query(gen, GENERATED_ID_STMT.c_str()) == 0;
+	const unsigned long long gen_id = mysql_insert_id(gen);
+	if (!generated) diag("generated id: (%d) %s", mysql_errno(gen), mysql_error(gen));
+	st = wait_unused(admin, backend, 12);
+	ok(generated && gen_id == (unsigned long long)closing_backend_t::INSERT_ID && backend.show_warnings == 12 && st.conn_used == 0,
+		"generated id: the client gets its id (%llu), and the connection leaves the session: 12 SHOW WARNINGS (%d), ConnUsed 0 (%u)",
+		gen_id, backend.show_warnings.load(), st.conn_used);
+	const int gen_rc = mysql_query(gen, PLAIN_STMT.c_str());
+	const unsigned int gen_err = mysql_errno(gen);
+	ok(gen_rc != 0 && (gen_err == CR_SERVER_LOST || gen_err == CR_SERVER_GONE_ERROR),
+		"generated id: the session is closed: the next statement fails with 2013 or 2006 (rc %d, errno %u)", gen_rc, gen_err);
+	mysql_close(gen);
+	conns.clear();
+
 	// Prepared statement: the session goes on, and the statement is prepared again on the new connection.
 	open_clients(1);
 	MYSQL* psc = conns[0];
@@ -383,15 +416,15 @@ int main(int argc, char** argv) {
 	const bool prepared = stmt && mysql_stmt_prepare(stmt, WARN_STMT.c_str(), WARN_STMT.size()) == 0;
 	const bool executed = prepared && mysql_stmt_execute(stmt) == 0;
 	if (!executed) diag("prepared statement: (%d) %s", stmt ? mysql_stmt_errno(stmt) : mysql_errno(psc), stmt ? mysql_stmt_error(stmt) : mysql_error(psc));
-	st = wait_unused(admin, backend, 12);
-	ok(executed && backend.show_warnings == 12 && st.conn_used == 0 && st.conn_free == 0,
-		"prepared statement: the execution is answered and the connection is not kept: 12 SHOW WARNINGS (%d), ConnUsed 0 (%u), ConnFree 0 (%u)",
+	st = wait_unused(admin, backend, 13);
+	ok(executed && backend.show_warnings == 13 && st.conn_used == 0 && st.conn_free == 0,
+		"prepared statement: the execution is answered and the connection is not kept: 13 SHOW WARNINGS (%d), ConnUsed 0 (%u), ConnFree 0 (%u)",
 		backend.show_warnings.load(), st.conn_used, st.conn_free);
 	const bool executed_again = prepared && mysql_stmt_execute(stmt) == 0;
 	if (!executed_again) diag("prepared statement, second execution: (%d) %s", stmt ? mysql_stmt_errno(stmt) : 0, stmt ? mysql_stmt_error(stmt) : "");
-	st = wait_unused(admin, backend, 13);
-	ok(executed_again && backend.show_warnings == 13 && st.conn_used == 0,
-		"prepared statement: the second execution is answered on a new connection: 13 SHOW WARNINGS (%d), ConnUsed 0 (%u)",
+	st = wait_unused(admin, backend, 14);
+	ok(executed_again && backend.show_warnings == 14 && st.conn_used == 0,
+		"prepared statement: the second execution is answered on a new connection: 14 SHOW WARNINGS (%d), ConnUsed 0 (%u)",
 		backend.show_warnings.load(), st.conn_used);
 	const int plain_rc = mysql_query(psc, PLAIN_STMT.c_str());
 	ok(plain_rc == 0, "prepared statement: the session is still open: a statement is answered (rc %d, errno %u)", plain_rc, mysql_errno(psc));
