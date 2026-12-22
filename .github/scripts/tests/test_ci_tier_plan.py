@@ -1,3 +1,4 @@
+import re
 import itertools
 import json
 import sys
@@ -110,6 +111,10 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(body['env']['CI_WORKER_ENGINE'],'${{ matrix.worker_engine }}')
                 # The normal and epoll runs of one tier share a run ID; their infrastructure must not.
                 self.assertNotIn('${{ matrix.tier }}-${{ github.run_id }}',yaml.safe_dump(body,width=10**6))
+                ids=re.findall(r'^\s*(?:export INFRA_ID=|infra-id: )(.*)$',text,re.M)
+                self.assertTrue(ids)
+                for infra_id in ids:
+                    self.assertIn('matrix.worker_engine',infra_id)
 
     def test_v31_pr_cannot_request_a_v30_build(self):
         for base,expected in [('v3.0',['v30']),('v3.1',['v40','v31'])]:
