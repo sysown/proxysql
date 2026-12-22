@@ -161,6 +161,13 @@ static void libpq_checks(const char* host, const char* port, const char* user, c
         ok(state(r, "42000") && strstr(PQresultErrorMessage(r), "PRAGMA is not allowed"),
            "ADMIN cannot prepare a PRAGMA either (SQLSTATE %s)", pragma_state ? pragma_state : "none");
         PQclear(r);
+        PGconn* after_pragma = connect_user(host, port, user, pass);
+        r = PQexec(after_pragma, "SELECT 1");
+        ok(PQstatus(after_pragma) == CONNECTION_OK && PQresultStatus(r) == PGRES_TUPLES_OK &&
+           PQntuples(r) == 1 && !strcmp(PQgetvalue(r, 0, 0), "1"),
+           "a new ADMIN connection runs SELECT 1 after the refused PRAGMA");
+        PQclear(r);
+        PQfinish(after_pragma);
         const std::string hg = std::to_string(1900000000 + (getpid() % 1000000));
         const std::string where = "hostgroup_id=" + hg + " AND hostname='127.0.0.1' AND port=1";
         Oid insert_types[] = {20, 25, 20};

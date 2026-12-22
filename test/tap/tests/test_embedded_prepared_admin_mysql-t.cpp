@@ -306,6 +306,11 @@ int main(int argc, char** argv) {
     "ADMIN cannot prepare a PRAGMA either (errno %u, '%s')",
     admin_pragma ? mysql_stmt_errno(admin_pragma) : 0, admin_pragma ? mysql_stmt_error(admin_pragma) : "no statement");
  if (admin_pragma) mysql_stmt_close(admin_pragma);
+ MYSQL* after_pragma=mysql_init(nullptr);
+ ok(after_pragma && mysql_real_connect(after_pragma, host, au, ap, nullptr, port, nullptr, 0) &&
+    duckdb_replica_test::cell(after_pragma, "SELECT 1") == "1",
+    "a new ADMIN connection runs SELECT 1 after the refused PRAGMA");
+ if (after_pragma) mysql_close(after_pragma);
  if (denied) mysql_stmt_close(denied);
  mysql_stmt_close(stats);
  check_lockout_stats_refresh(a);
