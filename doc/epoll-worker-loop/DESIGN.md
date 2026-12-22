@@ -492,7 +492,7 @@ They run every maintenance tick, and every N iterations (N is set by a debug var
 - **V4, index integrity.** `pdata[thread_sess_idx] == sess`. The hash is consistent, and every registered session with a non-zero id is in it.
 - **V5, PARKED claim.** On a sample of PARKED sessions, run the handler with `to_process=1` and assert that no observable state changed.
 - **V6, fire-once.** The same session firing twice for the same deadline value is a bug.
-- **Sweep-rescue counter (also in release).** Counts sessions woken only by the ACTIVE sweep whose handler then made progress. In DEBUG it also logs the session state.
+- **Sweep-rescue counter (also in release).** Counts sessions woken only by the ACTIVE sweep whose handler then made progress. In DEBUG it also logs the session state. A PgSQL backend whose socket is already readable when its swept session runs is not counted: libpq reads without waiting for an event, and the next wait would have reported it.
 
 ### TAP
 - **Engine coverage.** The CI harness passes `--idle-threads`. Under v4.0 the epoll engine ignores it, so every v4.0 group runs on epoll.

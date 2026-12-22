@@ -500,6 +500,18 @@ void Base_Thread::epoll_probe_begin(S *sess) {
 	if ((sess->epoll.flags & EPS_SWEEP_ONLY) == 0) return;
 	sess->epoll.flags &= ~EPS_SWEEP_ONLY;
 	if (sess->killed || sess->healthy == 0) return; // a maintenance kill is not a rescue
+	if constexpr (std::is_same_v<S, PgSQL_Session>) {
+		// libpq reads its socket whether or not an event was reported, so a reply that
+		// arrived after the last wait lets a swept session progress. The next wait would
+		// have reported it: the sweep rescued nothing. (The MySQL client library only acts
+		// on reported events.) One poll() per swept backend in use, once per second.
+		auto *b = sess->mybe ? sess->mybe->server_myds : nullptr;
+		if (b && b->mypolls && b->poll_fds_idx >= 0) {
+			pollfd p = b->mypolls->fds[b->poll_fds_idx];
+			p.revents = 0;
+			if (p.fd > 0 && poll(&p, 1, 0) > 0) return;
+		}
+	}
 	st.probe = &sess->epoll;
 	st.probe_closed = false;
 	st.probe_sig = progress_signature(sess);
