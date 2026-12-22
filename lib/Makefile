@@ -196,7 +196,7 @@ _OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo MySQL
 endif
 
 ifeq ($(PROXYSQL40),1)
-_OBJ_CXX += ProxySQL_Cluster_Leader.oo TSDB_Cluster_Aggregator.oo
+_OBJ_CXX += ProxySQL_Cluster_Leader.oo TSDB_Cluster_Aggregator.oo ProxySQL_Build_Id.oo
 endif
 
 # TSDB object files
@@ -235,6 +235,16 @@ $(ODIR)/proxy_sqlite3_symbols.oo: proxy_sqlite3_symbols.cpp $(HEADERS) $(MARIADB
 # contract changes; this is intentionally explicit despite $(HEADERS), as
 # external plugin builds consume this header directly.
 $(ODIR)/ProxySQL_PluginManager.oo: ../include/ProxySQL_ServerDiscovery.h
+
+# The build identity the plugin loader compares with a plugin's (see
+# ../include/ProxySQL_Build_Id.h) must be the one of the current commit. The
+# flag stamp above leaves -DGITVERSION out on purpose, so this object alone
+# follows a stamp of GIT_VERSION, and is the one object rebuilt at every commit.
+GIT_VERSION_STAMP := $(ODIR)/.git_version
+$(GIT_VERSION_STAMP): FORCE | $(ODIR)
+	@printf '%s\n' '$(GIT_VERSION)' | cmp -s - $@ || printf '%s\n' '$(GIT_VERSION)' > $@
+
+$(ODIR)/ProxySQL_Build_Id.oo: $(GIT_VERSION_STAMP)
 
 # ParserSQL header/ABI updates accompany its rebuilt archive.
 $(addprefix $(ODIR)/,Query_Processor_ParserSQL.oo): $(PARSERSQL_LDIR)/libsqlparser.a

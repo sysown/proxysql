@@ -117,6 +117,10 @@ HEADERS := $(wildcard $(PLUGIN_DIR)/include/*.h) \
 	$(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
 OBJS := $(patsubst $(PLUGIN_DIR)/src/%.cpp,$(ODIR)/%.o,$(SRCS))
 
+# The plugin's build identity: see plugins/plugin_build_id.mk.
+include $(PROXYSQL_PATH)/plugins/plugin_build_id.mk
+OBJS += $(PLUGIN_BUILD_ID_OBJ)
+
 $(ODIR):
 	mkdir -p $(ODIR)
 
@@ -138,7 +142,7 @@ $(PROTOBUF_LIB):
 # 3.21.x (e.g. Ubuntu 24.04 or 22.04 with backports) because the
 # compile resolved everything from /usr/include/. CI runs on a clean
 # ubuntu-22.04 with no system libprotobuf installed and exposes it.
-$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(PROTOBUF_LIB) | $(ODIR)
+$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(PROTOBUF_LIB) $(PLUGIN_FLAVOR_STAMP) | $(ODIR)
 	$(CXX) -c -o $@ $< $(CXXFLAGS) $(IDIRS)
 
 $(ODIR)/%.pb.o: $(PROTO_DIR)/%.pb.cc $(PROTOBUF_LIB) | $(ODIR)
