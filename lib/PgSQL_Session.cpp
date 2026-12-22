@@ -285,6 +285,7 @@ void PgSQL_Query_Info::begin(unsigned char *_p, int len, bool header, const PgSQ
 	QueryLength=0;
 	simple_cache_seed = 0;
 	scan_found = 0;
+	skip_counters = false;
 	memset(&QueryParserArgs, 0, sizeof(QueryParserArgs));
 	start_time=sess->thread->curtime;
 	init(_p, len, header);
@@ -314,6 +315,7 @@ void PgSQL_Query_Info::begin(unsigned char *_p, int len, bool header, const PgSQ
 
 void PgSQL_Query_Info::end() {
 	query_parser_update_counters();
+	skip_counters = false;
 	query_parser_free();
 	if ((end_time-start_time) > (unsigned int)pgsql_thread___long_query_time *1000) {
 		__sync_add_and_fetch(&sess->thread->status_variables.stvar[st_var_queries_slow],1);
@@ -337,6 +339,7 @@ void PgSQL_Query_Info::swap(PgSQL_Query_Info& o) noexcept {
 	std::swap(QueryPointer, o.QueryPointer);
 	std::swap(QueryLength, o.QueryLength);
 	std::swap(PgQueryCmd, o.PgQueryCmd);
+	std::swap(skip_counters, o.skip_counters);
 	std::swap(have_affected_rows, o.have_affected_rows);
 	// A short digest lives in the struct's own buffer, which the swap copies: its pointer has to
 	// follow the copy.
@@ -393,7 +396,8 @@ unsigned long long PgSQL_Query_Info::query_parser_update_counters() {
 	}
 	if (PgQueryCmd==PGSQL_QUERY___NONE) return 0; // this means that it was never initialized
 	if (PgQueryCmd==PGSQL_QUERY__UNINITIALIZED) return 0; // this means that it was never initialized
-	unsigned long long ret=GloPgQPro->query_parser_update_counters(sess, PgQueryCmd, &QueryParserArgs, end_time-start_time);
+	unsigned long long ret = skip_counters ? 0 :
+		GloPgQPro->query_parser_update_counters(sess, PgQueryCmd, &QueryParserArgs, end_time-start_time);
 	PgQueryCmd=PGSQL_QUERY___NONE;
 	QueryPointer=NULL;
 	QueryLength=0;
@@ -7307,6 +7311,12 @@ __cleanup:
 		if (CurrentQuery.extended_query_info.flags & PGSQL_EXTENDED_QUERY_FLAG_IMPLICIT_PREPARE) {
 			while (previous_status.empty() == false) previous_status.pop();
 		}
+		// A Parse, Describe, Bind or Close the backend answered ran no statement: counted only when it fails.
+		// An implicit Parse ends here with the status of the Execute it was for, which is counted.
+		if (called_on_failure == false && (status == PROCESSING_STMT_PREPARE || status == PROCESSING_STMT_DESCRIBE ||
+			status == PROCESSING_STMT_BIND || status == PROCESSING_STMT_CLOSE)) {
+			CurrentQuery.skip_counters = true;
+		}
 		// reset status of the session
 		status = WAITING_CLIENT_DATA;
 		if (client_myds) {
@@ -8176,6 +8186,7 @@ bool PgSQL_Session::poisoned_flush() {
 				local_stmts->client_insert(stmt_info, std::string(d.stmt_name),
 					it != local_stmts->stmt_name_to_global_info.end() ? &it->second : nullptr);
 				client_myds->myprot.generate_parse_completion_packet(true, false, 'E');
+				CurrentQuery.skip_counters = true;
 				RequestEnd(NULL, false);
 			} else if constexpr (std::is_same_v<T, std::unique_ptr<PgSQL_Describe_Message>>) {
 				PG_pkt pgpkt{};
@@ -8642,6 +8653,7 @@ int PgSQL_Session::handle_post_sync_parse_message(PgSQL_Parse_Message* parse_msg
 			char txn_state = NumActiveTransactions() > 0 ? 'T' : 'I';
 			bool send_ready_packet = local_reply_gets_ready();
 			client_myds->myprot.generate_parse_completion_packet(true, send_ready_packet, txn_state);
+			CurrentQuery.skip_counters = true;
 			RequestEnd(NULL, false);
 			l_free(parse_pkt.size, parse_pkt.ptr);
 			return 0;
@@ -8675,6 +8687,7 @@ int PgSQL_Session::handle_post_sync_parse_message(PgSQL_Parse_Message* parse_msg
 		char txn_state = NumActiveTransactions() > 0 ? 'T' : 'I';
 		bool send_ready_packet = local_reply_gets_ready();
 		client_myds->myprot.generate_parse_completion_packet(true, send_ready_packet, txn_state);
+		CurrentQuery.skip_counters = true;
 		RequestEnd(NULL, false);
 		l_free(parse_pkt.size, parse_pkt.ptr);
 		return 0;
@@ -10280,6 +10293,8 @@ void PgSQL_Session::extq_log(PgSQL_Extq_Entry& e, const Extq_Event& ev, PgSQL_Da
 	if (failed == false) {
 		std::swap(later_error, myconn->error_info);
 	}
+	// Only an Execute runs the statement: a Parse, Bind, Describe or Close counts only when it fails.
+	if (e.type != 'E' && failed == false) CurrentQuery.skip_counters = true;
 	CurrentQuery.end();
 	status = saved_status;
 	qpo->log = saved_log;
