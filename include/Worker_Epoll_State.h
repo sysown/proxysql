@@ -61,6 +61,7 @@ struct Epoll_Thread_Counters {
 	uint64_t iterations = 0;     ///< loop iterations in epoll mode
 	uint64_t timer_fires = 0;    ///< deadlines popped from the heap
 	uint64_t sweep_rescues = 0;  ///< sessions woken only by the ACTIVE sweep that then made progress
+	uint64_t fetch_resumes = 0;  ///< paused result fetches the TOUCHED pass queued for the next iteration
 };
 
 /**

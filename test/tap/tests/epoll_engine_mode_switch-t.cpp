@@ -333,7 +333,8 @@ void check_paused_fetch(const protocol_t& p) {
 			" UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9 UNION ALL SELECT 10 UNION ALL SELECT 11 UNION ALL SELECT 12) t"
 		: "SELECT REPEAT('x',1000) FROM generate_series(1,12)";
 	constexpr int ROUNDS = 6;
-	constexpr long LIMIT_MS = 100; // the sweep would resume it after anything up to 1000 ms
+	const long long resumes = status_value(p, "Worker_epoll_fetch_resumes");
+	const long long rescues = status_value(p, "Worker_epoll_sweep_rescues");
 	long worst = 0;
 	int complete = 0;
 	for (int i = 0; ready && i < ROUNDS; i++) {
@@ -344,9 +345,18 @@ void check_paused_fetch(const protocol_t& p) {
 		if (ms > worst) worst = ms;
 		diag("%s: round %d: %ld rows in %ld ms", p.name.c_str(), i, rows, ms);
 	}
-	ok(ready && complete == ROUNDS && worst < LIMIT_MS,
-		"%s: in epoll mode, a fetch that pauses with the rest of its result already read goes on at once"
-		" (%d of %d results complete, slowest %ld ms, limit %ld ms)", p.name.c_str(), complete, ROUNDS, worst, LIMIT_MS);
+	// Counters, not the clock: the engine must have resumed a paused fetch, and the sweep
+	// none. Left to the sweep, each result above takes up to 1000 ms and counts as a rescue.
+	// Both counters are published at the maintenance tick, once a second.
+	const auto resumed = wait_for_cond<long long>([&]() -> rc_t<long long> {
+		const long long n = status_value(p, "Worker_epoll_fetch_resumes") - resumes;
+		return { ready && n >= 1 ? 1 : 0, n };
+	}, WAIT_US, STEP_US);
+	const long long rescued = status_value(p, "Worker_epoll_sweep_rescues") - rescues;
+	ok(ready && complete == ROUNDS && resumes >= 0 && resumed.first == 0 && rescues >= 0 && rescued == 0,
+		"%s: in epoll mode, a fetch that pauses with the rest of its result already read is resumed by the engine,"
+		" not by the sweep (%d of %d results complete, %lld resumes, %lld sweep rescues, slowest %ld ms)",
+		p.name.c_str(), complete, ROUNDS, resumed.second, rescued, worst);
 	if (c) c->close();
 	if (!threshold.empty()) set_vars(p, { { "threshold_resultset_size", threshold } });
 }

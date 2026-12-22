@@ -340,9 +340,13 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
         //  - poll():  the session runs again when poll() times out, pgsql-poll_timeout later.
         //    That delay is how this check sees that the threshold was applied;
         //  - epoll (v4.0): the worker runs the session again in its next iteration, so the
-        //    pause is not visible from here. What is checked is that it does not stall:
-        //    the maintenance sweep would resume the fetch after anything up to a second.
+        //    pause is not visible from the clock. The worker counts each fetch it resumes
+        //    this way (Worker_epoll_fetch_resumes), which shows that the threshold was
+        //    applied, and each session that only its maintenance sweep brought back
+        //    (Worker_epoll_sweep_rescues), up to a second late, which must not happen here.
         const long long epollThreads = pgsqlStatusValue(admin_conn, "Worker_threads_epoll_mode");
+        const long long resumesBefore = pgsqlStatusValue(admin_conn, "Worker_epoll_fetch_resumes");
+        const long long rescuesBefore = pgsqlStatusValue(admin_conn, "Worker_epoll_sweep_rescues");
         auto startTime = std::chrono::high_resolution_clock::now();
         if (!executeQueries(conn, { "COPY (SELECT REPEAT('X', 9999)) TO STDOUT" }))
             return;
@@ -351,8 +355,16 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
         auto endTime = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
         if (epollThreads > 0) {
-            ok(duration < 100, "Threshold pause should not stall a worker in epoll mode. Duration:%ld, Total Bytes Received:%ld, workers in epoll mode:%lld",
-                duration, bytesRecv, epollThreads);
+            // A worker publishes its counters at its maintenance tick, once a second.
+            const auto resumed = wait_for_cond<long long>([&]() -> rc_t<long long> {
+                const long long n = pgsqlStatusValue(admin_conn, "Worker_epoll_fetch_resumes") - resumesBefore;
+                return { resumesBefore >= 0 && n >= 1 ? 1 : 0, n };
+            }, 10 * 1000 * 1000, 100 * 1000);
+            const long long rescued = pgsqlStatusValue(admin_conn, "Worker_epoll_sweep_rescues") - rescuesBefore;
+            ok(resumed.first == 0 && rescuesBefore >= 0 && rescued == 0,
+                "Threshold check should be triggered, and the worker in epoll mode should resume the fetch itself."
+                " Fetch resumes:%lld, sweep rescues:%lld, Duration:%ld, Total Bytes Received:%ld, workers in epoll mode:%lld",
+                resumed.second, rescued, duration, bytesRecv, epollThreads);
         } else {
             ok(duration >= 2000, "Threshold check should be triggered. Duration:%ld, Total Bytes Received:%ld", duration, bytesRecv);
         }

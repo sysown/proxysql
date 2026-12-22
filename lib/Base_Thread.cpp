@@ -868,6 +868,7 @@ void Base_Thread::epoll_engine_leave() {
 		epoll_stats_base.stale_tokens = epoll_stats.stale_tokens;
 		epoll_stats_base.attach_failures = epoll_stats.attach_failures;
 		epoll_stats_base.sweep_rescues = epoll_stats.sweep_rescues;
+		epoll_stats_base.fetch_resumes = epoll_stats.fetch_resumes;
 		// Lists, heap and hash first; then the registrations.
 		delete epoll_state;
 		epoll_state = nullptr;

@@ -95,11 +95,12 @@ public:
 		std::atomic<unsigned long long> stale_tokens {0};    ///< total events dropped as stale
 		std::atomic<unsigned long long> attach_failures {0}; ///< total ADDs refused by the kernel
 		std::atomic<unsigned long long> sweep_rescues {0};   ///< total sessions that progressed only after a sweep
+		std::atomic<unsigned long long> fetch_resumes {0};   ///< total paused result fetches resumed in the next iteration
 		std::atomic<unsigned long long> poll_idle_sessions {0}; ///< poll mode: sessions an idle thread would hold (last maintenance tick)
 	} epoll_stats;
 	/** @brief Totals of the epoll-mode periods that already ended (owner thread only). */
 	struct {
-		unsigned long long epoll_ctl_calls = 0, stale_tokens = 0, attach_failures = 0, sweep_rescues = 0;
+		unsigned long long epoll_ctl_calls = 0, stale_tokens = 0, attach_failures = 0, sweep_rescues = 0, fetch_resumes = 0;
 	} epoll_stats_base;
 
 	/** @brief Builds the session lists, heap and hash on entry to epoll mode (every session READY once). */

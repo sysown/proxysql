@@ -240,6 +240,7 @@ void Base_Thread::epoll_touched_pass() {
 			if ((c == nullptr || !proxysql_stream_output_pending(*c)) && sess->pause_until <= curtime) {
 				sess->to_process = 1;
 				st.enqueue_ready(*e);
+				st.counters.fetch_resumes++;
 			}
 		}
 		// kill hash: ids are assigned inside handlers, which touch their session.
@@ -613,11 +614,13 @@ void Base_Thread::epoll_publish_stats() {
 	epoll_stats.stale_tokens = epoll_stats_base.stale_tokens + c.stale_tokens_dropped;
 	epoll_stats.attach_failures = epoll_stats_base.attach_failures + epoll_set->attach_failures;
 	epoll_stats.sweep_rescues = epoll_stats_base.sweep_rescues + epoll_state->counters.sweep_rescues;
+	// After sweep_rescues: a reader that sees a new count of resumes also sees the rescues up to it.
+	epoll_stats.fetch_resumes = epoll_stats_base.fetch_resumes + epoll_state->counters.fetch_resumes;
 }
 
 std::vector<std::pair<const char*, std::string>> epoll_status_values(const std::vector<Base_Thread*> &thrs, int engine) {
 	unsigned long long in_epoll = 0, to_epoll = 0, to_poll = 0, fds = 0, active = 0;
-	unsigned long long ctl = 0, stale = 0, addfail = 0, rescues = 0;
+	unsigned long long ctl = 0, stale = 0, addfail = 0, rescues = 0, resumes = 0;
 	for (Base_Thread *t : thrs) {
 		const auto r = std::memory_order_relaxed;
 		in_epoll += t->epoll_mode_active.load(r) ? 1 : 0;
@@ -628,6 +631,8 @@ std::vector<std::pair<const char*, std::string>> epoll_status_values(const std::
 		ctl += t->epoll_stats.epoll_ctl_calls.load(r);
 		stale += t->epoll_stats.stale_tokens.load(r);
 		addfail += t->epoll_stats.attach_failures.load(r);
+		// Before sweep_rescues, the reverse of the order they are published in.
+		resumes += t->epoll_stats.fetch_resumes.load(r);
 		rescues += t->epoll_stats.sweep_rescues.load(r);
 	}
 	return {
@@ -641,6 +646,7 @@ std::vector<std::pair<const char*, std::string>> epoll_status_values(const std::
 		{ "Worker_epoll_stale_events", std::to_string(stale) },
 		{ "Worker_epoll_add_failures", std::to_string(addfail) },
 		{ "Worker_epoll_sweep_rescues", std::to_string(rescues) },
+		{ "Worker_epoll_fetch_resumes", std::to_string(resumes) },
 	};
 }
 
