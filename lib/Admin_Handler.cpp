@@ -3513,6 +3513,63 @@ static bool admin_query_scan_has_multiple_statements(const char *query) {
 	return *p != '\0';
 }
 
+// What SQLite skips before a keyword: whitespace, comments, and a UTF-8 byte order mark,
+// which its tokenizer treats as whitespace wherever it stands. Empty statements too when
+// 'skip_semicolons' is set.
+static const char *admin_skip_to_keyword(const char *p, bool skip_semicolons) {
+	for (;;) {
+		p = admin_skip_ws_comments_semicolons(p, skip_semicolons);
+		if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+			p += 3;
+			continue;
+		}
+		return p;
+	}
+}
+
+// The text after the keyword 'kw' when 'p' starts with it, in any case, as a whole word;
+// nullptr otherwise.
+static const char *admin_after_keyword(const char *p, const char *kw) {
+	const size_t len = strlen(kw);
+	if (strncasecmp(p, kw, len) != 0) {
+		return nullptr;
+	}
+	const unsigned char next = p[len];
+	if (isalnum(next) || next == '_' || next == '$' || next >= 0x80) {
+		return nullptr; // a longer identifier, such as pragma_table_info
+	}
+	return p + len;
+}
+
+/**
+ * @brief Whether the statement a client sent is a PRAGMA.
+ * @details PRAGMA is not allowed on the Admin interface, for admin and stats users alike:
+ *  several PRAGMAs change the SQLite connection, or the whole process, and SQLite applies
+ *  some of them when the statement is prepared, before it is run. The statement must
+ *  therefore be refused before SQLite sees it.
+ *
+ *  Only the first statement of the text can reach SQLite, and a PRAGMA can only be that
+ *  statement itself or the statement that EXPLAIN describes. The table-valued functions
+ *  (SELECT ... FROM pragma_table_info('t')) are ordinary SELECTs: SQLite offers them only
+ *  for PRAGMAs that return rows and change nothing.
+ */
+bool admin_statement_is_pragma(const char *query) {
+	if (!query) {
+		return false;
+	}
+	const char *p = admin_skip_to_keyword(query, true);
+	if (const char *after = admin_after_keyword(p, "EXPLAIN")) {
+		p = admin_skip_to_keyword(after, false);
+		if (const char *plan = admin_after_keyword(p, "QUERY")) {
+			plan = admin_skip_to_keyword(plan, false);
+			if ((plan = admin_after_keyword(plan, "PLAN"))) {
+				p = admin_skip_to_keyword(plan, false);
+			}
+		}
+	}
+	return admin_after_keyword(p, "PRAGMA") != nullptr;
+}
+
 static bool admin_query_has_multiple_statements(SQLite3DB *db, const char *query) {
 	if (!query) {
 		return false;
@@ -3653,6 +3710,14 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 #else
 	proxysql_admin_global_sql_lock(pa->sql_query_global_mutex);
 #endif /* PROXYSQL40 */
+
+	// Before anything prepares the client's text: SQLite applies some PRAGMAs at prepare.
+	if (admin_statement_is_pragma(query)) {
+		proxy_warning("PRAGMA is not allowed on the Admin interface: \"%s\"\n", query_no_space);
+		SPA->send_error_msg_to_client(sess, "PRAGMA is not allowed");
+		run_query = false;
+		goto __run_query;
+	}
 
 	{
 		// The internal cluster handshake carries a semicolon-separated list of

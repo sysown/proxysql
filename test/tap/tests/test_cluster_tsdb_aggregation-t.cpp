@@ -438,8 +438,9 @@ int main(int argc, char** argv) {
 		// Storage sizing diagnostic (spec: defaults are placeholders until sized)
 		{
 			long long rows = single_ll(a[0], "SELECT COUNT(*) FROM stats_history.tsdb_metrics_cluster", -1);
-			long long pc = single_ll(a[0], "PRAGMA stats_history.page_count", -1);
-			long long ps = single_ll(a[0], "PRAGMA stats_history.page_size", -1);
+			// The table-valued functions: PRAGMA itself is not allowed on the Admin interface.
+			long long pc = single_ll(a[0], "SELECT page_count FROM pragma_page_count('stats_history')", -1);
+			long long ps = single_ll(a[0], "SELECT page_size FROM pragma_page_size('stats_history')", -1);
 			diag("SIZING: tsdb_metrics_cluster rows=%lld stats_db_bytes=%lld", rows, (pc > 0 && ps > 0) ? pc * ps : -1);
 		}
 

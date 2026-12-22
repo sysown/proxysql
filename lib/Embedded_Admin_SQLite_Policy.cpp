@@ -215,6 +215,14 @@ Status AdminSQLitePolicy::guard(std::unique_ptr<OperationGuard>& out) {
     return {};
 }
 
+// PRAGMA is not allowed on the Admin interface, prepared or not: SQLite applies some
+// PRAGMAs when the statement is prepared, so it is refused before SQLite sees it.
+Status AdminSQLitePolicy::authorize_prepare(const std::string& sql) {
+    if (admin_statement_is_pragma(sql.c_str()))
+        return Error{ErrorKind::policy, 0, "PRAGMA is not allowed", "42000"};
+    return {};
+}
+
 Status AdminSQLitePolicy::authorize_execute(const std::string& sql, const std::vector<Value>&) {
     auto& g = *active_;
     command_ = Command::unknown;
