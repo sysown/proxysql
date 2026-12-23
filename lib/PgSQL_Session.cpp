@@ -4012,6 +4012,14 @@ handler_again:
 					// here on the unit goes out in one batch. A libpq connection cannot carry one (a
 					// Unix-socket server, or a connection pooled before the native protocol was turned on):
 					// a pooled one is swapped for a native one, otherwise the unit runs one message at a time.
+					// The unit's only message for the backend is also its last: the one-message path sends it
+					// with the Sync in the same write, so a batch would add only its bookkeeping.
+					if (extq_allowed && extq_buffering == false && extended_query_frame.empty() &&
+						extq_flush_segment == false && myconn->native_mode && (status == PROCESSING_STMT_PREPARE ||
+						status == PROCESSING_STMT_DESCRIBE || status == PROCESSING_STMT_EXECUTE ||
+						status == PROCESSING_STMT_BIND || status == PROCESSING_STMT_CLOSE)) {
+						extq_allowed = false;
+					}
 					if (extq_allowed && extq_buffering == false && (status == PROCESSING_STMT_PREPARE ||
 						status == PROCESSING_STMT_DESCRIBE || status == PROCESSING_STMT_EXECUTE ||
 						status == PROCESSING_STMT_BIND || status == PROCESSING_STMT_CLOSE)) {
