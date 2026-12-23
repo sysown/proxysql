@@ -3381,6 +3381,10 @@ void ProxySQL_Admin::init_pgsql_variables() {
 
 #ifdef PROXYSQLTSDB
 void ProxySQL_Admin::init_tsdb_variables() {
+	// Admin serves sessions already, and a query on global_variables rewrites the same
+	// runtime rows: interleaved with the DELETE + INSERT done here, the second INSERT of a
+	// row fails and aborts the process.
+	proxysql_admin_global_sql_guard guard(sql_query_global_mutex);
 	flush_tsdb_variables___runtime_to_database(configdb, false, false, false, false);
 	flush_tsdb_variables___runtime_to_database(admindb, false, true, false, false);
 	load_tsdb_variables_to_runtime();
