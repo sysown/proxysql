@@ -1141,6 +1141,7 @@ MySQL_Monitor::MySQL_Monitor() {
 
 	pthread_mutex_init(&group_replication_mutex,NULL);
 	Group_Replication_Hosts_resultset=NULL;
+	Group_Replication_Hosts_resultset_version = 0;
 
 	pthread_mutex_init(&galera_mutex,NULL);
 	Galera_Hosts_resultset=NULL;
@@ -1151,7 +1152,7 @@ MySQL_Monitor::MySQL_Monitor() {
 	pthread_mutex_init(&mysql_servers_mutex,NULL);
 	pthread_mutex_init(&proxysql_servers_mutex, NULL);
 	AWS_Aurora_Hosts_resultset=NULL;
-	AWS_Aurora_Hosts_resultset_checksum = 0;
+	AWS_Aurora_Hosts_resultset_version = 0;
 	AWS_RDS_BGD_Hosts_resultset.reset();
 	AWS_RDS_BGD_Hosts_checksum = 0;
 	AWS_RDS_BGD_Cluster_checksum.clear();
@@ -4371,22 +4372,24 @@ unique_ptr<MySQL_Thread> init_mysql_thread_struct() {
 
 /**
  * @brief A monitoring thread of a cluster, and its argument.
- * @details 'hosts_checksum' is the checksum of the hosts resultset the thread is started for. The
+ * @details 'hosts_version' is the version of the hosts resultset the thread is started for. The
  *   thread must exit when the current one differs. It cannot read the initial value by itself: a
  *   change that arrives before it does would be taken for the configuration it was started with,
- *   and it would never exit. The launcher waits for all its threads, so no cluster would be
- *   monitored until the next change.
+ *   and it would never exit. The launcher waits for all its threads, so the clusters whose threads
+ *   did exit would not be monitored until the next change.
  */
 struct mon_thread_info_t {
 	pthread_t pthread;
 	uint32_t writer_hg;
-	uint64_t hosts_checksum;
+	uint64_t hosts_version;
 };
 
 void* monitor_GR_thread_HG(void *arg) {
-	uint32_t wr_hg = static_cast<const mon_thread_info_t*>(arg)->writer_hg;
+	// Owned by this thread: the launcher does not wait for it when the Monitor is stopped
+	const unique_ptr<const mon_thread_info_t> thread_info { static_cast<const mon_thread_info_t*>(arg) };
+	const uint32_t wr_hg = thread_info->writer_hg;
 	// This thread must exit on any config change since it was launched
-	const uint64_t initial_raw_checksum = static_cast<const mon_thread_info_t*>(arg)->hosts_checksum;
+	const uint64_t initial_version = thread_info->hosts_version;
 	set_thread_name("MonitorGRwrHG", GloVars.set_thread_name);
 	proxy_info("Started Monitor thread for Group Replication writer HG %u\n", wr_hg);
 
@@ -4419,10 +4422,10 @@ void* monitor_GR_thread_HG(void *arg) {
 		// Config check; Exit if config has been altered
 		{
 			pthread_mutex_lock(&GloMyMon->group_replication_mutex);
-			uint64_t current_raw_checksum = GloMyMon->Group_Replication_Hosts_resultset->raw_checksum();
+			uint64_t current_version = GloMyMon->Group_Replication_Hosts_resultset_version;
 			pthread_mutex_unlock(&GloMyMon->group_replication_mutex);
 
-			if (current_raw_checksum != initial_raw_checksum) {
+			if (current_version != initial_version) {
 				break;
 			}
 		}
@@ -4540,23 +4543,25 @@ void* monitor_GR_thread_HG(void *arg) {
 /**
  * @brief Creates a monitoring thread for each 'GroupReplication' cluster determined by writer hostgroups.
  * @param writer_hgs The writer hostgroups to use when creating the threads.
- * @param hosts_checksum Checksum of the hosts resultset 'writer_hgs' was extracted from.
+ * @param hosts_version Version of the hosts resultset 'writer_hgs' was extracted from.
  * @return A vector of 'mon_thread_info_t' holding info of the created threads.
  */
 vector<mon_thread_info_t> create_group_replication_worker_threads(
-	const set<uint32_t>& writer_hgs, uint64_t hosts_checksum
+	const set<uint32_t>& writer_hgs, uint64_t hosts_version
 ) {
 	proxy_info("Activating Monitoring of %lu Group Replication clusters\n", writer_hgs.size());
 
 	vector<mon_thread_info_t> threads_info {};
 
 	for (const uint32_t writer_hg : writer_hgs) {
-		threads_info.push_back({pthread_t {}, writer_hg, hosts_checksum});
+		threads_info.push_back({pthread_t {}, writer_hg, hosts_version});
 	}
 
 	for (mon_thread_info_t& thread_info : threads_info) {
 		proxy_info("Starting Monitor thread for Group Replication writer HG %u\n", thread_info.writer_hg);
-		int err = pthread_create(&thread_info.pthread, NULL, monitor_GR_thread_HG, &thread_info);
+		int err = pthread_create(
+			&thread_info.pthread, NULL, monitor_GR_thread_HG, new mon_thread_info_t { thread_info }
+		);
 
 		if (err) {
 			proxy_error("Thread creation failed with error '%s'\n", strerror(err));
@@ -4569,7 +4574,7 @@ vector<mon_thread_info_t> create_group_replication_worker_threads(
 
 
 void* MySQL_Monitor::monitor_group_replication_2() {
-	uint64_t last_raw_checksum = 0;
+	uint64_t last_version = 0;
 
 	// Quick exit during shutdown/restart
 	if (!GloMTH) return NULL;
@@ -4597,13 +4602,11 @@ void* MySQL_Monitor::monitor_group_replication_2() {
 
 		// Config check; Wait for all threads to stop before relaunch in case servers or options changed
 		pthread_mutex_lock(&group_replication_mutex);
-		uint64_t new_raw_checksum = Group_Replication_Hosts_resultset->raw_checksum();
+		uint64_t new_version = Group_Replication_Hosts_resultset_version;
 		pthread_mutex_unlock(&group_replication_mutex);
 
-		if (new_raw_checksum != last_raw_checksum) {
+		if (new_version != last_version) {
 			proxy_info("Detected new/changed definition for Group Replication monitoring\n");
-			// Update the new checksum
-			last_raw_checksum = new_raw_checksum;
 
 			// Wait for the threads to terminate; Threads should exit on config change
 			if (threads_info.empty() == false) {
@@ -4616,8 +4619,8 @@ void* MySQL_Monitor::monitor_group_replication_2() {
 			pthread_mutex_lock(&group_replication_mutex);
 			set<uint32_t> wr_hgs_set = extract_writer_hgs(Group_Replication_Hosts_resultset);
 			// The configuration may have changed again while waiting for the threads
-			last_raw_checksum = Group_Replication_Hosts_resultset->raw_checksum();
-			threads_info = create_group_replication_worker_threads(wr_hgs_set, last_raw_checksum);
+			last_version = Group_Replication_Hosts_resultset_version;
+			threads_info = create_group_replication_worker_threads(wr_hgs_set, last_version);
 			pthread_mutex_unlock(&group_replication_mutex);
 		}
 
@@ -6118,7 +6121,7 @@ static void shuffle_hosts(host_def_t *array, size_t n) {
 void * monitor_AWS_Aurora_thread_HG(void *arg) {
 	unsigned int wHG = static_cast<const mon_thread_info_t*>(arg)->writer_hg;
 	// This thread must exit on any config change since it was launched
-	const uint64_t initial_raw_checksum = static_cast<const mon_thread_info_t*>(arg)->hosts_checksum;
+	const uint64_t initial_version = static_cast<const mon_thread_info_t*>(arg)->hosts_version;
 	unsigned int rHG = 0;
 	unsigned int num_hosts = 0;
 	unsigned int cur_host_idx = 0;
@@ -6211,7 +6214,7 @@ void * monitor_AWS_Aurora_thread_HG(void *arg) {
 
 	bool crc = false;
 
-	uint64_t current_raw_checksum = 0;
+	uint64_t current_version = 0;
 	size_t rnd;
 	bool found_pingable_host = false;
 	bool rc_ping = false;
@@ -6243,10 +6246,10 @@ void * monitor_AWS_Aurora_thread_HG(void *arg) {
 		}
 
 		pthread_mutex_lock(&GloMyMon->aws_aurora_mutex);
-		current_raw_checksum = GloMyMon->AWS_Aurora_Hosts_resultset_checksum;
+		current_version = GloMyMon->AWS_Aurora_Hosts_resultset_version;
 		pthread_mutex_unlock(&GloMyMon->aws_aurora_mutex);
 
-		if (current_raw_checksum != initial_raw_checksum) {
+		if (current_version != initial_version) {
 			// the content of AWS_Aurora_Hosts_resultset has changed. Exit
 			exit_now=true;
 			break;
@@ -6638,7 +6641,7 @@ void * MySQL_Monitor::monitor_aws_aurora() {
 	MySQL_Monitor__thread_MySQL_Thread_Variables_version=GloMTH->get_global_version();
 	mysql_thr->refresh_variables();
 
-	uint64_t last_raw_checksum = 0;
+	uint64_t last_version = 0;
 
 	// ADD here an unordered map , Writer HG => next time at
 	// when empty, a new map is populated
@@ -6662,11 +6665,10 @@ void * MySQL_Monitor::monitor_aws_aurora() {
 
 		// if list of servers or HG or options has changed, triggers new checks
 		pthread_mutex_lock(&aws_aurora_mutex);
-		uint64_t new_raw_checksum = AWS_Aurora_Hosts_resultset->raw_checksum();
+		uint64_t new_version = AWS_Aurora_Hosts_resultset_version;
 		pthread_mutex_unlock(&aws_aurora_mutex);
-		if (new_raw_checksum != last_raw_checksum) {
+		if (new_version != last_version) {
 			proxy_info("Detected new/changed definition for AWS Aurora monitoring\n");
-			last_raw_checksum = new_raw_checksum;
 			if (threads_info) {
 				// wait all threads to terminate
 				for (unsigned int i=0; i < hgs_num; i++) {
@@ -6679,7 +6681,7 @@ void * MySQL_Monitor::monitor_aws_aurora() {
 			hgs_num = 0;
 			pthread_mutex_lock(&aws_aurora_mutex);
 			// The configuration may have changed again while waiting for the threads
-			last_raw_checksum = AWS_Aurora_Hosts_resultset->raw_checksum();
+			last_version = AWS_Aurora_Hosts_resultset_version;
 			// scan all the writer HGs
 			unsigned int num_rows = AWS_Aurora_Hosts_resultset->rows_count;
 			if (num_rows) {
@@ -6704,7 +6706,7 @@ void * MySQL_Monitor::monitor_aws_aurora() {
 				threads_info = (mon_thread_info_t *)malloc(sizeof(mon_thread_info_t)*hgs_num);
 				for (unsigned int i=0; i < hgs_num; i++) {
 					threads_info[i].writer_hg = tmp_hgs_array[i];
-					threads_info[i].hosts_checksum = last_raw_checksum;
+					threads_info[i].hosts_version = last_version;
 					proxy_info("Starting Monitor thread for AWS Aurora writer HG %u\n", threads_info[i].writer_hg);
 					if (pthread_create(&threads_info[i].pthread, NULL, monitor_AWS_Aurora_thread_HG, &threads_info[i]) != 0) {
 						// LCOV_EXCL_START
