@@ -220,6 +220,18 @@ static bool cluster_fetch_peer_uuid(MYSQL *conn, char *hostname, uint16_t port) 
 }
 
 #endif /* PROXYSQL40 */
+
+/**
+ * @brief Sleeps for the specified time, or until the shutdown starts.
+ */
+static void cluster_monitor_sleep_ms(unsigned long ms) {
+	while (ms > 0 && glovars.shutdown == 0) {
+		const unsigned long step = std::min(ms, 100UL);
+		usleep(step * 1000);
+		ms -= step;
+	}
+}
+
 void * ProxySQL_Cluster_Monitor_thread(void *args) {
 	pthread_attr_t thread_attr;
 	size_t tmp_stack_size=0;
@@ -353,7 +365,7 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 						conn = mysql_init(NULL);
 						int exit_after_N_seconds = 30; // hardcoded sleep time
 						while (glovars.shutdown == 0 && exit_after_N_seconds) {
-							sleep(1);
+							cluster_monitor_sleep_ms(1000);
 							exit_after_N_seconds--;
 						}
 						rc_query = 1;
@@ -489,7 +501,7 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 						unsigned long long e_ms = elapsed_time / 1000;
 						int ci = __sync_fetch_and_add(&GloProxyCluster->cluster_check_interval_ms,0);
 						if ((unsigned) ci > e_ms) {
-							usleep((ci-e_ms)*1000); // remember, usleep is in us
+							cluster_monitor_sleep_ms(ci-e_ms);
 						}
 					}
 				}
@@ -500,7 +512,7 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 					mysql_close(conn);
 					conn = NULL;
 					int ci = __sync_fetch_and_add(&GloProxyCluster->cluster_check_interval_ms,0);
-					usleep(ci*1000); // remember, usleep is in us
+					cluster_monitor_sleep_ms(ci);
 				}
 			} else {
 				proxy_warning("Cluster: unable to connect to peer %s:%d . Error: %s\n", node->hostname, node->port, mysql_error(conn));
@@ -511,11 +523,11 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 				mysql_close(conn);
 				conn = mysql_init(NULL);
 				int ci = __sync_fetch_and_add(&GloProxyCluster->cluster_check_interval_ms,0);
-				usleep(ci*1000); // remember, usleep is in us
-				sleep(1); // sleep for longer
+				cluster_monitor_sleep_ms(ci);
+				cluster_monitor_sleep_ms(1000); // sleep for longer
 			}
 		} else {
-			sleep(1);	// do not monitor if the username is empty
+			cluster_monitor_sleep_ms(1000);	// do not monitor if the username is empty
 		}
 		rc_bool = GloProxyCluster->Update_Node_Metrics(node->hostname, node->port, NULL, 0); // added extra check, see #1323
 	}
@@ -528,6 +540,8 @@ __exit_monitor_thread:
 	mysql_thread_end();
 
 	__sync_fetch_and_sub(&GloVars.statuses.stack_memory_cluster_threads,tmp_stack_size);
+	// Must be last: after this the shutdown can destroy the modules
+	ProxySQL_Cluster::monitor_threads_active.fetch_sub(1);
 
 	return NULL;
 }
@@ -4399,6 +4413,7 @@ void ProxySQL_Cluster_Nodes::load_servers_list(SQLite3_result *resultset, bool _
 			pthread_attr_t attr;
 			pthread_attr_init(&attr);
 			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+			ProxySQL_Cluster::monitor_threads_active.fetch_add(1);
 			if (pthread_create(&a->thrid, &attr, ProxySQL_Cluster_Monitor_thread, (void *)a) != 0) {
 				// LCOV_EXCL_START
 				proxy_error("Thread creation\n");
@@ -6068,6 +6083,17 @@ cluster_metrics_map = std::make_tuple(
 	cluster_gauge_vector {}
 #endif /* PROXYSQL40 */
 );
+
+bool ProxySQL_Cluster::wait_monitor_threads(unsigned int timeout_ms) {
+	const unsigned long long deadline = monotonic_time() + timeout_ms * 1000ULL;
+	while (monitor_threads_active.load() != 0) {
+		if (monotonic_time() > deadline) {
+			return false;
+		}
+		usleep(10000);
+	}
+	return true;
+}
 
 ProxySQL_Cluster::ProxySQL_Cluster() : proxysql_servers_to_monitor(NULL) {
 	pthread_mutex_init(&mutex,NULL);
