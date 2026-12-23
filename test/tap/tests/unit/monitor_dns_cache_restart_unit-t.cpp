@@ -19,6 +19,7 @@
 #include "PgSQL_Monitor.hpp"
 
 #include <arpa/inet.h>
+#include <memory>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -47,43 +48,60 @@ static int connect_to_loopback() {
 }
 
 int main() {
-	plan(6);
+	plan(7);
 	test_init_minimal();
 	test_init_hostgroups();
 
-	GloMyMon = new MySQL_Monitor();
-	GloPgMon = new PgSQL_Monitor();
-	GloMyMon->dns_cache->add("db.example", { "10.0.0.1" });
-	GloPgMon->dns_cache->add("db.example", { "10.0.0.1" });
-	ok(MySQL_Monitor::dns_lookup("db.example", false) == "10.0.0.1", "MySQL: lookup in the first Monitor");
-	ok(PgSQL_Monitor::dns_lookup("db.example", false) == "10.0.0.1", "PgSQL: lookup in the first Monitor");
+	const std::string old_ip { "10.0.0.1" };
+	const std::string new_ip { "10.0.0.2" };
+	const std::string loopback { "127.0.0.1" };
+
+	const auto my_old = std::make_unique<MySQL_Monitor>();
+	const auto pg_old = std::make_unique<PgSQL_Monitor>();
+	GloMyMon = my_old.get();
+	GloPgMon = pg_old.get();
+	GloMyMon->dns_cache->add("db.example", { old_ip });
+	GloPgMon->dns_cache->add("db.example", { old_ip });
+	ok(MySQL_Monitor::dns_lookup("db.example", false) == old_ip, "MySQL: lookup in the first Monitor");
+	ok(PgSQL_Monitor::dns_lookup("db.example", false) == old_ip, "PgSQL: lookup in the first Monitor");
 
 	const int fd = connect_to_loopback();
+	char first_host[] = "first.example";
+	char second_host[] = "second.example";
 	MYSQL conn {};
-	conn.host = const_cast<char*>("first.example");
+	conn.host = first_host;
 	conn.port = 3306;
 	conn.net.fd = fd;
 	MySQL_Monitor::update_dns_cache_from_mysql_conn(&conn);
-	PgSQL_Monitor::update_dns_cache_from_socket("first.example", fd);
+	PgSQL_Monitor::update_dns_cache_from_socket(first_host, fd);
 
 	// Same as PROXYSQL RESTART
-	GloMyMon = new MySQL_Monitor();
-	GloPgMon = new PgSQL_Monitor();
-	GloMyMon->dns_cache->add("db.example", { "10.0.0.2" });
-	GloPgMon->dns_cache->add("db.example", { "10.0.0.2" });
+	auto my_new = std::make_unique<MySQL_Monitor>();
+	const auto pg_new = std::make_unique<PgSQL_Monitor>();
+	GloMyMon = my_new.get();
+	GloPgMon = pg_new.get();
+	GloMyMon->dns_cache->add("db.example", { new_ip });
+	GloPgMon->dns_cache->add("db.example", { new_ip });
 	std::string ip = MySQL_Monitor::dns_lookup("db.example", false);
-	ok(ip == "10.0.0.2", "MySQL: after the restart the lookup uses the new Monitor. Found: '%s'", ip.c_str());
+	ok(ip == new_ip, "MySQL: after the restart the lookup uses the new Monitor. Found: '%s'", ip.c_str());
 	ip = PgSQL_Monitor::dns_lookup("db.example", false);
-	ok(ip == "10.0.0.2", "PgSQL: after the restart the lookup uses the new Monitor. Found: '%s'", ip.c_str());
+	ok(ip == new_ip, "PgSQL: after the restart the lookup uses the new Monitor. Found: '%s'", ip.c_str());
 
-	conn.host = const_cast<char*>("second.example");
+	conn.host = second_host;
 	MySQL_Monitor::update_dns_cache_from_mysql_conn(&conn);
-	PgSQL_Monitor::update_dns_cache_from_socket("second.example", fd);
+	PgSQL_Monitor::update_dns_cache_from_socket(second_host, fd);
 	close(fd);
-	ip = GloMyMon->dns_cache->lookup("second.example", nullptr);
-	ok(ip == "127.0.0.1", "MySQL: after the restart the update goes to the new Monitor. Found: '%s'", ip.c_str());
-	ip = GloPgMon->dns_cache->lookup("second.example", nullptr);
-	ok(ip == "127.0.0.1", "PgSQL: after the restart the update goes to the new Monitor. Found: '%s'", ip.c_str());
+	ip = GloMyMon->dns_cache->lookup(second_host, nullptr);
+	ok(ip == loopback, "MySQL: after the restart the update goes to the new Monitor. Found: '%s'", ip.c_str());
+	ip = GloPgMon->dns_cache->lookup(second_host, nullptr);
+	ok(ip == loopback, "PgSQL: after the restart the update goes to the new Monitor. Found: '%s'", ip.c_str());
+
+	// During a restart there is no Monitor between the old one and the new one
+	GloMyMon = nullptr;
+	GloPgMon = nullptr;
+	my_new.reset();
+	ip = MySQL_Monitor::dns_lookup("db.example", false);
+	ok(ip.empty(), "MySQL: no lookup in a deleted Monitor. Found: '%s'", ip.c_str());
 
 	return exit_status();
 }

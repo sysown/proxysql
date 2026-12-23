@@ -1235,6 +1235,10 @@ MySQL_Monitor::MySQL_Monitor() {
 };
 
 MySQL_Monitor::~MySQL_Monitor() {
+	// This is the pointer private to this file, not the global one that main.cpp sets to NULL
+	if (GloMyMon == this) {
+		GloMyMon = nullptr;
+	}
 	drop_tables_defs(tables_defs_monitor);
 	delete tables_defs_monitor;
 	drop_tables_defs(tables_defs_monitor_internal);

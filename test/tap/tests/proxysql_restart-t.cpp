@@ -10,6 +10,7 @@
  * Nothing listens on the port of the peers, so their threads are always sleeping before the next attempt. The
  * peers have a hostname, not an IP, to use the DNS cache.
  */
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -60,11 +61,10 @@ int main(int, char**) {
 
 	plan(3);
 
-	const fs::path dir { fs::path { cl.workdir } / "proxysql_restart_data" };
+	string datadir { string { cl.workdir } + "proxysql_restart_XXXXXX" };
+	if (mkdtemp(&datadir[0]) == nullptr) BAIL_OUT("Failed to create '%s': %s", datadir.c_str(), strerror(errno));
+	const fs::path dir { datadir };
 	const string cfg { (dir / "proxysql.cfg").string() };
-	const string datadir { dir.string() };
-	fs::remove_all(dir);
-	fs::create_directories(dir);
 	std::ofstream { cfg } << "datadir=\"" << datadir << "\"\n" << CONFIG;
 
 	to_opts_t opts {};
@@ -74,7 +74,7 @@ int main(int, char**) {
 	opts.sigkill_to_us = 3000 * 1000;
 	int rc = -1;
 	string out, log;
-	std::thread proxysql([&] {
+	std::thread proxysql([&rc, &out, &log, &opts, &cfg, &datadir, workspace] {
 		rc = wexecvp(string(workspace) + "/src/proxysql", { "-f", "-M", "-c", cfg.c_str(), "-D", datadir.c_str() },
 			opts, out, log);
 	});

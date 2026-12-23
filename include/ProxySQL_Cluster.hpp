@@ -686,7 +686,9 @@ public:
 	static inline std::atomic<unsigned int> monitor_threads_active { 0 };
 	/**
 	 * @brief Waits for the exit of all the monitoring threads. 'glovars.shutdown' must be already set.
-	 * @param timeout_ms Max time to wait: a peer that accepts a query and never replies can hold its thread.
+	 * @details After 2 seconds the connections to the peers are interrupted: a peer that never replies would
+	 *   hold its thread forever.
+	 * @param timeout_ms Max time to wait.
 	 * @return True if all the threads exited, false if the timeout expired.
 	 */
 	static bool wait_monitor_threads(unsigned int timeout_ms);
