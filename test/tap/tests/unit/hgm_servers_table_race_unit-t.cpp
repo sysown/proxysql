@@ -164,6 +164,24 @@ void check_removed_server(const char* name, int first_hg, int last_hg, const ste
 }
 
 /**
+ * @brief When a Galera cluster has no writer left, a server that the Monitor still sees as healthy is taken as
+ *   writer: never one that a LOAD removed.
+ */
+void check_last_writer_candidate() {
+	install_config();
+	install_config(false);
+	auto node = std::make_unique<Galera_monitor_node>(str("x1"), 3306, 30);
+	// Healthy and writable. The time is in the future to be always recent.
+	node->add_entry(monotonic_time() + 60000000, 0, 0, true, false, 4, false, false, false, false, nullptr);
+	GloMyMon->Galera_Hosts_Map["x1:3306"] = node.get();
+	MyHGM->update_galera_set_offline(str("x2"), 3306, 30, str("test"));
+	GloMyMon->Galera_Hosts_Map.clear();
+	const string cluster = online_servers(30, 33);
+	ok(cluster == "33:x2", "Galera, last writer: a server removed by a LOAD stays removed. Expected '33:x2',"
+		" found '%s'", cluster.c_str());
+}
+
+/**
  * @brief The writer is also a reader, and a LOAD removes it from the readers: the next check must add it again,
  *   also if the removed row is still in 'mysql_servers'.
  */
@@ -180,7 +198,7 @@ void check_reader_added_again(const char* name, int first_hg, int last_hg, const
 } // namespace
 
 int main() {
-	plan(20);
+	plan(21);
 	test_init_minimal();
 	test_init_query_processor();
 	test_init_hostgroups();
@@ -229,6 +247,7 @@ int main() {
 		[] { MyHGM->update_galera_set_read_only(str("x1"), 3306, 30, str("test")); }, "32:x2" });
 	check_removed_server("Galera, offline", 30, 33, {
 		[] { MyHGM->update_galera_set_offline(str("x1"), 3306, 30, str("test")); }, "32:x2" });
+	check_last_writer_candidate();
 	check_reader_added_again("Group Replication", 20, 23, { gr_writer, "20:g1 22:g1 22:g2" });
 	check_reader_added_again("Galera", 30, 33, { galera_writer, "30:x1 32:x1 32:x2" });
 
