@@ -121,10 +121,12 @@ void run_case(const char* name, int first_hg, int last_hg, const vector<step_t>&
 			step.action();
 			const string cluster = online_servers(first_hg, last_hg);
 			const string other = online_servers(90, 90);
-			if (cluster != step.expected && bad_cluster++ == 0) {
+			if (cluster != step.expected) {
+				bad_cluster++;
 				diag("%s round %d: expected '%s', found '%s'", name, round, step.expected, cluster.c_str());
 			}
-			if (other != "90:other1 90:other2 90:other3" && bad_other++ == 0) {
+			if (other != "90:other1 90:other2 90:other3") {
+				bad_other++;
 				diag("%s round %d: hostgroup 90 changed to '%s'", name, round, other.c_str());
 			}
 		}
@@ -143,7 +145,7 @@ char* str(const char* value) { return const_cast<char*>(value); }
 } // namespace
 
 int main() {
-	plan(10);
+	plan(12);
 	test_init_minimal();
 	test_init_query_processor();
 	test_init_hostgroups();
@@ -173,6 +175,10 @@ int main() {
 	});
 	run_case("Galera, read_only", 30, 33, {
 		{ [] { MyHGM->update_galera_set_read_only(str("x1"), 3306, 30, str("test")); }, "32:x1 32:x2" },
+		{ [] { MyHGM->update_galera_set_writer(str("x1"), 3306, 30); }, "30:x1 32:x2" }
+	});
+	run_case("Galera, offline", 30, 33, {
+		{ [] { MyHGM->update_galera_set_offline(str("x1"), 3306, 30, str("test")); }, "32:x2 33:x1" },
 		{ [] { MyHGM->update_galera_set_writer(str("x1"), 3306, 30); }, "30:x1 32:x2" }
 	});
 

@@ -7981,6 +7981,8 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 		return resultset;
 	};
 
+	// Before reading the configuration of the cluster: a reload can change it
+	const ScopedMySQLServersActionLock lock_servers(this);
 	int writer_is_also_reader=0;
 	int new_reader_weight = 1;
 	bool found_writer=false;
@@ -8020,7 +8022,6 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 		}
 	};
 
-	const ScopedMySQLServersActionLock lock_servers(this);
 	resultset = execute(
 		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_aws_aurora_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=reader_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3 AND hostgroup_id IN (?3, ?4)",
 		[&](sqlite3_stmt *statement) {
@@ -8280,6 +8281,8 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_reader(int _whid, int _rhid
 		}
 		return resultset;
 	};
+	// Before reading the configuration of the cluster: a reload can change it
+	const ScopedMySQLServersActionLock lock_servers(this);
 	int _writer_hostgroup = _whid;
 	int aurora_port = 3306;
 	int new_reader_weight = 0;
@@ -8303,7 +8306,6 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_reader(int _whid, int _rhid
 	// NOTE: Aurora hostnames are built by concatenating the server_id and the domain_name.
 	string full_hostname { string { _server_id } + string { domain_name } };
 
-	const ScopedMySQLServersActionLock lock_servers(this);
 	resultset = execute(
 		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_aws_aurora_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=reader_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3 AND hostgroup_id IN (?3,?4)",
 		[&](sqlite3_stmt *statement) {
