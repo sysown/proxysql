@@ -271,6 +271,10 @@ public:
 
 	int fd; // file descriptor
 	int poll_fds_idx;
+#ifdef PROXYSQL31
+	// The socket its worker's hang-up watcher watches for it, or -1 (PgSQL_Thread::watch_hangup()).
+	int hangup_watched_fd = -1;
+#endif // PROXYSQL31
 
 
 	int active_transaction; // 1 if there is an active transaction

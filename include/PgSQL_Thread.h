@@ -21,6 +21,8 @@
 #include "PgSQL_Set_Stmt_Parser.h"
 #ifdef PROXYSQL31
 #include "PgSQL_Waiter_List.h"
+#include "Hangup_Watcher.h"
+#include <unordered_map>
 #endif // PROXYSQL31
 
 enum class AUTHENTICATION_METHOD {
@@ -411,6 +413,16 @@ public:
 	void process_poll_housekeeping();
 	std::vector<PgSQL_Data_Stream*> ready_listeners;
 	bool notification_pipe_ready = false;
+	// The client sockets of queued sessions are out of poll(): this watcher sees those clients hang
+	// up. hangup_streams matches a reported socket to its stream.
+	Hangup_Watcher hangup_watcher;
+	std::unordered_map<int, PgSQL_Data_Stream*> hangup_streams;
+	std::vector<int> hangup_fds;
+	bool watch_hangup(PgSQL_Data_Stream* ds);
+	void unwatch_hangup(PgSQL_Data_Stream* ds);
+	void process_hangups();
+	void rearm_waiter_reads();
+	void end_waiter_reads();
 #endif
 
 	/**

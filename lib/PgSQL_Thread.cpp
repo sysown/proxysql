@@ -3176,6 +3176,9 @@ bool PgSQL_Thread::init() {
 	ioctl_FIONBIO(pipefd[1], 1);
 	mypolls.add(POLLIN, pipefd[0], NULL, 0);
 	assert(i == 0);
+#ifdef PROXYSQL31
+	if (hangup_watcher.fd() >= 0) mypolls.add(POLLIN, hangup_watcher.fd(), NULL, 0);
+#endif
 
 	thr_SetParser = new PgSQL_Set_Stmt_Parser("");
 	match_regexes = (Session_Regex**)malloc(sizeof(Session_Regex*) * 2);
@@ -3281,6 +3284,7 @@ void PgSQL_Thread::unregister_session(int idx) {
 	PgSQL_Session* sess = (PgSQL_Session*)mysql_sessions->index(idx);
 	cancel_session_continuation(sess);
 	leave_waiter(sess, false);
+	unwatch_hangup(sess->client_myds);
 	drop_from_poll(sess->client_myds);
 	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
 	proxy_debug(PROXY_DEBUG_NET, 1, "Thread=%p, Session=%p -- Unregistered session\n", this, sess);
@@ -3315,7 +3319,12 @@ void PgSQL_Thread::enter_waiter(PgSQL_Session *sess, unsigned hid) {
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
-	if (sess->client_myds && sess->client_myds->fd >= 0) {
+	// A queued client leaves poll() and the hang-up watcher sees it go away: with most clients
+	// queued, polling each of them on every pass costs more than the poll does. Without a watcher it
+	// stays polled, for terminal events only.
+	if (watch_hangup(sess->client_myds)) {
+		drop_from_poll(sess->client_myds);
+	} else if (sess->client_myds && sess->client_myds->fd >= 0) {
 		const int idx = sess->client_myds->poll_fds_idx;
 		if (idx < 0) mypolls.add(waiter_client_poll_events(), sess->client_myds->fd, sess->client_myds, curtime);
 		else mypolls.fds[idx].events = waiter_client_poll_events();
@@ -3332,6 +3341,69 @@ void PgSQL_Thread::leave_waiter(PgSQL_Session *sess, bool restore_client) {
 		const int idx = sess->client_myds->poll_fds_idx;
 		if (idx < 0) mypolls.add(POLLIN | POLLOUT, sess->client_myds->fd, sess->client_myds, curtime);
 		else mypolls.fds[idx].events = POLLIN | POLLOUT;
+	}
+}
+
+// Every 50 ms, one pass polls every waiter for input as well as for terminal events. That pass also
+// finds a client socket the watcher cannot report, such as a descriptor closed under the session.
+void PgSQL_Thread::rearm_waiter_reads() {
+	waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t) {
+		for (auto *n = head; n; n = n->next) {
+			auto *ds = static_cast<PgSQL_Session*>(n->session)->client_myds;
+			if (ds == nullptr || ds->fd < 0) continue;
+			const short events = POLLIN | waiter_client_poll_events();
+			if (ds->poll_fds_idx < 0) mypolls.add(events, ds->fd, ds, curtime);
+			else mypolls.fds[ds->poll_fds_idx].events = events;
+		}
+	});
+}
+
+// Ends the read pass; its readiness is already kept on each stream. A watched client leaves poll()
+// again, one without a watcher keeps polling for terminal events only.
+void PgSQL_Thread::end_waiter_reads() {
+	waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t) {
+		for (auto *n = head; n; n = n->next) {
+			auto *ds = static_cast<PgSQL_Session*>(n->session)->client_myds;
+			if (ds == nullptr) continue;
+			if (ds->hangup_watched_fd >= 0 && ds->hangup_watched_fd == ds->fd) drop_from_poll(ds);
+			else if (ds->poll_fds_idx >= 0) mypolls.fds[ds->poll_fds_idx].events = waiter_client_poll_events();
+		}
+	});
+}
+
+// Watched once per connection: the registration lasts until unwatch_hangup() or the socket closes.
+bool PgSQL_Thread::watch_hangup(PgSQL_Data_Stream* ds) {
+	if (!ds || ds->fd < 0) return false;
+	if (ds->hangup_watched_fd == ds->fd) return true;
+	if (!hangup_watcher.watch(ds->fd)) return false;
+	ds->hangup_watched_fd = ds->fd;
+	hangup_streams[ds->fd] = ds;
+	return true;
+}
+
+void PgSQL_Thread::unwatch_hangup(PgSQL_Data_Stream* ds) {
+	if (!ds || ds->hangup_watched_fd < 0) return;
+	const int wfd = ds->hangup_watched_fd;
+	ds->hangup_watched_fd = -1;
+	auto it = hangup_streams.find(wfd);
+	if (it == hangup_streams.end() || it->second != ds) return;
+	hangup_streams.erase(it);
+	// Still open: the session may go on in another thread.
+	if (ds->fd == wfd) hangup_watcher.unwatch(wfd);
+}
+
+// The same handling as a terminal poll event on a queued client (process_data_on_data_stream()).
+// A client that is not queued is in poll(), which sees its hang-up.
+void PgSQL_Thread::process_hangups() {
+	hangup_fds.clear();
+	hangup_watcher.collect(hangup_fds);
+	for (const int fd : hangup_fds) {
+		auto it = hangup_streams.find(fd);
+		if (it == hangup_streams.end()) continue;
+		PgSQL_Data_Stream* ds = it->second;
+		if (ds->fd != fd || ds->sess == nullptr || ds->sess->waiter_node.session == nullptr) continue;
+		ds->shut_soft();
+		ds->sess->set_unhealthy();
 	}
 }
 #endif // PROXYSQL31
@@ -3559,23 +3631,9 @@ void PgSQL_Thread::run() {
 	 */
 	// poll is called with a timeout of mypolls.poll_timeout if set , or pgsql_thread___poll_timeout
 #ifdef PROXYSQL31
-			const bool b_rearm = (curtime >= last_b_rearm_us + 50000);
-			if (b_rearm) {
+			if (curtime >= last_b_rearm_us + 50000) {
 				last_b_rearm_us = curtime;
-				waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
-					// Periodically allow input reads for every waiter. Between
-					// these windows only terminal events should wake the worker.
-					for (auto *n = head; n; n = n->next) {
-						auto *sess = static_cast<PgSQL_Session*>(n->session);
-						if (sess->client_myds && sess->client_myds->fd >= 0) {
-							const int idx = sess->client_myds->poll_fds_idx;
-							const short events = POLLIN | waiter_client_poll_events();
-							if (idx < 0) mypolls.add(events, sess->client_myds->fd, sess->client_myds, curtime);
-							else mypolls.fds[idx].events = events;
-						}
-					}
-					(void)waiter_count;
-				});
+				rearm_waiter_reads();
 			}
 #endif // PROXYSQL31
 			rc = poll(mypolls.fds, mypolls.len, ttw);
@@ -3712,17 +3770,7 @@ void PgSQL_Thread::run() {
 		ProcessAllMyDS_AfterPoll<PgSQL_Thread>();
 #endif
 #ifdef PROXYSQL31
-		if (last_b_rearm_us == pre_poll_time) {
-			waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
-				// End the read window without losing the disconnect watch.
-				for (auto *n = head; n; n = n->next) {
-					auto *sess = static_cast<PgSQL_Session*>(n->session);
-					if (sess->client_myds && sess->client_myds->poll_fds_idx >= 0)
-						mypolls.fds[sess->client_myds->poll_fds_idx].events = waiter_client_poll_events();
-				}
-				(void)waiter_count;
-			});
-		}
+		if (last_b_rearm_us == pre_poll_time) end_waiter_reads();
 #endif // PROXYSQL31
 
 #ifdef IDLE_THREADS
@@ -3934,11 +3982,14 @@ void PgSQL_Thread::ProcessAllMyDS_AfterPoll() {
 	// Capture every stream's readiness before a handler can mutate the poll set.
 	ready_listeners.clear();
 	notification_pipe_ready = false;
+	bool hangups_ready = false;
 	for (unsigned n = 0; n < mypolls.len; ++n) {
 		auto *ds = mypolls.myds[n];
 		if (!ds) {
 			if (mypolls.fds[n].fd == pipefd[0] && mypolls.fds[n].revents)
 				notification_pipe_ready = true;
+			else if (hangup_watcher.fd() >= 0 && mypolls.fds[n].fd == hangup_watcher.fd() && mypolls.fds[n].revents)
+				hangups_ready = true;
 			continue;
 		}
 		if (!mypolls.fds[n].revents) {
@@ -3952,6 +4003,8 @@ void PgSQL_Thread::ProcessAllMyDS_AfterPoll() {
 		}
 		if (!process_data_on_data_stream(ds, n)) --n;
 	}
+	// Marks the sessions unhealthy, as a terminal event does above: the poll set stays as captured.
+	if (hangups_ready) process_hangups();
 }
 
 void PgSQL_Thread::process_poll_housekeeping() {
@@ -5964,7 +6017,15 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 					// Pool waiters can be outside poll; their session age remains available.
 					unsigned long long last_time = sess->start_time;
 					auto& polls = sess->thread->mypolls;
-					if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
+					bool queued = false;
+#ifdef PROXYSQL31
+					// A queued client is out of poll(), or back in it for a read pass with fresh
+					// timestamps: count from the query it waits to run.
+					queued = sess->waiter_node.session && sess->CurrentQuery.start_time;
+#endif // PROXYSQL31
+					if (queued) {
+						last_time = sess->CurrentQuery.start_time;
+					} else if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
 						polls.myds[idx] == sess->client_myds) {
 						last_time = std::max(polls.last_sent[idx], polls.last_recv[idx]);
 					}

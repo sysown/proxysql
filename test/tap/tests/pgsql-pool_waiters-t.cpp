@@ -211,12 +211,21 @@ static bool wait_scalar(MYSQL* admin, const std::string& query, const std::strin
 
 int main(int argc, char** argv) {
 	if (cl.getEnv()) return exit_status();
-	plan(14);
+	plan(17);
 
 	MYSQL* admin = admin_connect();
 	ok(admin != nullptr, "admin connected");
 	if (admin == nullptr) {
 		return exit_status();
+	}
+	// Stays idle until the waiter checks below: its session is seconds older than its query.
+	// ProxySQL answers SELECT pg_backend_pid() itself, with the SessionID of stats_pgsql_processlist.
+	PGConnPtr idle_client = mk("idle-client", 0);
+	std::string idle_session;
+	if (idle_client && PQstatus(idle_client.get()) == CONNECTION_OK) {
+		PGresult* r = PQexec(idle_client.get(), "SELECT pg_backend_pid()");
+		if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1) idle_session = PQgetvalue(r, 0, 0);
+		PQclear(r);
 	}
 
 	const std::string hostgroup = admin_scalar(admin,
@@ -419,14 +428,71 @@ int main(int argc, char** argv) {
 		}
 		const bool queued = saturated && wait_scalar(admin, waiters_query, "40");
 		ok(queued, "all 40 waiters were queued before aborting any frontend");
+		// A queued client can be outside poll(): its processlist time must still count from its
+		// query instead of staying near 0. time_ms follows the clock, so the check is a lower bound.
+		const std::string min_time_query =
+			"SELECT MIN(time_ms) FROM stats_pgsql_processlist WHERE hostgroup=" + hostgroup +
+			" AND user=" + sql_literal(cl.pgsql_username) + " AND command='Connect'";
+		std::string min_time;
+		const bool time_counts = queued && wait_until([&] {
+			min_time = admin_scalar(admin, min_time_query.c_str());
+			return std::atoll(min_time.c_str()) >= 1000;
+		});
+		if (queued && !time_counts) diag("queued sessions' MIN(time_ms) was still %s after 5 s", min_time.c_str());
+		ok(time_counts, "queued sessions report their waiting time in stats_pgsql_processlist (min time_ms=%s)",
+			min_time.c_str());
 		abort_waiters.store(true);
 		const bool closed = saturated && wait_until([&] { return aborted.load() == 20; });
 		const bool survivors_queued = queued && closed && wait_scalar(admin, waiters_query, "20");
 		ok(survivors_queued, "20 survivors remained queued after 20 frontends aborted");
+		// The client idle since the test started now sends an extended-protocol query that waits. Its
+		// own row must count from that query: at least 1000 ms once it has waited a second, and no more
+		// than the time since the client sent it (+500 ms for the worker's clock), not the session's age.
+		const auto sent_at = std::chrono::steady_clock::now();
+		const bool idle_sent = survivors_queued && !idle_session.empty() &&
+			PQsendQueryParams(idle_client.get(), query.c_str(), 0, nullptr, nullptr, nullptr, nullptr, 0) &&
+			PQflush(idle_client.get()) == 0;
+		const std::string idle_time_query = "SELECT time_ms FROM stats_pgsql_processlist WHERE SessionID=" +
+			(idle_session.empty() ? std::string("0") : idle_session) + " AND command='Connect'";
+		std::string idle_time;
+		const bool idle_waited = idle_sent && wait_until([&] {
+			idle_time = admin_scalar(admin, idle_time_query.c_str());
+			return std::atoll(idle_time.c_str()) >= 1000;
+		});
+		const long long since_sent = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now() - sent_at).count();
+		if (idle_sent && !idle_waited) diag("idle client's queued extended query still had time_ms=%s after 5 s", idle_time.c_str());
+		ok(idle_waited && std::atoll(idle_time.c_str()) <= since_sent + 500,
+			"a client idle before its queued extended query reports the time since that query "
+			"(session=%s time_ms=%s ms_since_sent=%lld)", idle_session.c_str(), idle_time.c_str(), since_sent);
 		// Always release and join clients, including when a synchronization assertion fails.
 		release_holders.store(true);
 		for (auto& t : holders) t.join();
 		for (auto& t : waiters) t.join();
+		// The extended query is answered once the holders release.
+		bool idle_done = false;
+		if (idle_sent) {
+			PGconn* c = idle_client.get();
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+			bool failed = false;
+			while (std::chrono::steady_clock::now() < deadline && PQconsumeInput(c)) {
+				if (PQisBusy(c)) {
+					pollfd fd{PQsocket(c), POLLIN, 0};
+					poll(&fd, 1, 50);
+					continue;
+				}
+				PGresult* r = PQgetResult(c);
+				if (!r) break;
+				if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1 && std::string(PQgetvalue(r, 0, 0)) == "1")
+					idle_done = true;
+				else
+					failed = true;
+				PQclear(r);
+			}
+			idle_done = idle_done && !failed;
+		}
+		idle_client.reset();
+		ok(idle_done, "the idle client's queued extended query completes after the holders release");
 		ok(holder_ok.load() == holder_count, "%d holders released their transactions (ok=%d)",
 			holder_count, holder_ok.load());
 		ok(waiter_ok.load() == 20 && waiter_err.load() == 0,

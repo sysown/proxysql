@@ -165,6 +165,46 @@ Session *new_waiter(Worker& worker, int& peer, unsigned hid = 1, unsigned long l
 }
 
 #ifdef PROXYSQL31
+// A queued PgSQL client leaves the poll set and is watched for a hang-up instead
+// (PgSQL_Thread::watch_hangup()); a queued MySQL client stays polled.
+template<class Worker, class Stream>
+static bool hangup_watched(Worker& worker, Stream *ds) {
+	if constexpr (std::is_same_v<Worker, PgSQL_Thread>) {
+		auto it = worker.hangup_streams.find(ds->fd);
+		return ds->fd >= 0 && ds->hangup_watched_fd == ds->fd && it != worker.hangup_streams.end() && it->second == ds;
+	} else {
+		return false;
+	}
+}
+
+template<class Worker, class Stream>
+static bool client_watched(Worker& worker, Stream *ds) {
+	return ds->poll_fds_idx >= 0 || hangup_watched(worker, ds);
+}
+
+// Live clients watched outside the poll set: with the poll entries, one watch per live client.
+template<class Worker, class Session>
+static unsigned off_poll_watches(Worker& worker) {
+	unsigned n = 0;
+	for (unsigned i = 0; i < worker.mysql_sessions->len; i++) {
+		auto *s = static_cast<Session*>(worker.mysql_sessions->index(i));
+		if (s->client_myds && s->client_myds->poll_fds_idx < 0 && hangup_watched(worker, s->client_myds)) n++;
+	}
+	return n;
+}
+
+template<class Worker>
+static bool has_hangup_watcher(Worker& worker) {
+	if constexpr (std::is_same_v<Worker, PgSQL_Thread>) return worker.hangup_watcher.fd() >= 0;
+	else return false;
+}
+
+template<class Worker>
+static bool no_hangup_entries(Worker& worker) {
+	if constexpr (std::is_same_v<Worker, PgSQL_Thread>) return worker.hangup_streams.empty();
+	else return true;
+}
+
 template<class Worker, class Session, class Stream>
 void test_protocol(const char *name) {
 	Worker worker;
@@ -182,7 +222,8 @@ void test_protocol(const char *name) {
 		const bool waiting = expected == Outcome::wait;
 		ok(worker.waiter_lists.empty() != waiting, "%s: outcome %d retains only active checkout waiters", name, int(expected));
 		ok(worker.mysql_sessions->len == (terminal ? 0u : 1u), "%s: outcome %d disposes only terminal sessions", name, int(expected));
-		ok(worker.mypolls.len == baseline_polls + (terminal ? 0u : 1u), "%s: outcome %d retains polling for every live client", name, int(expected));
+		ok(worker.mypolls.len + off_poll_watches<Worker, Session>(worker) == baseline_polls + (terminal ? 0u : 1u),
+			"%s: outcome %d retains polling for every live client", name, int(expected));
 		while (worker.mysql_sessions->len) {
 			auto *s = static_cast<Session*>(worker.mysql_sessions->index(0));
 			worker.unregister_session(0);
@@ -267,7 +308,8 @@ void test_protocol(const char *name) {
 	auto *sess = new_waiter<Worker, Session, Stream>(worker, peer);
 	worker.mysql_sessions->remove_index_fast(0);
 	delete sess;
-	ok(worker.mypolls.len == baseline_polls && worker.waiter_lists.empty(), "%s: direct waiter destruction leaves no dangling poll entry", name);
+	ok(worker.mypolls.len == baseline_polls && worker.waiter_lists.empty() && no_hangup_entries(worker),
+		"%s: direct waiter destruction leaves no dangling poll entry", name);
 	close(peer);
 }
 
@@ -288,8 +330,14 @@ void test_waiter_disconnect_poll_unix(const char *name) {
 		tail->pause_until = worker.curtime + 10000000;
 		if (send(head_peer, "h", 1, 0) != 1 || (buffered && send(tail_peer, "t", 1, 0) != 1)) BAIL_OUT("queued frontend input failed");
 		worker.template ProcessAllMyDS_BeforePoll<Worker>();
-		ok(head->client_myds->poll_fds_idx >= 0 && tail->client_myds->poll_fds_idx >= 0,
+		ok(client_watched(worker, head->client_myds) && client_watched(worker, tail->client_myds),
 			"%s: waiters retain disconnect watches between read rearms (buffered=%d)", name, buffered);
+		// Where the system has a hang-up watcher, a queued PgSQL client leaves the poll set for it; a
+		// queued MySQL client keeps its terminal-only poll entry.
+		const bool off_poll = has_hangup_watcher(worker);
+		ok(off_poll ? head->client_myds->poll_fds_idx < 0 && hangup_watched(worker, head->client_myds)
+			: head->client_myds->poll_fds_idx >= 0,
+			"%s: a queued client is %s (buffered=%d)", name, off_poll ? "watched outside poll()" : "kept in poll()", buffered);
 		ok(poll(worker.mypolls.fds, worker.mypolls.len, 0) == 0,
 			"%s: queued waiter input does not wake the disconnect-only poll (buffered=%d)", name, buffered);
 		close(tail_peer);
@@ -300,7 +348,7 @@ void test_waiter_disconnect_poll_unix(const char *name) {
 		else worker.template ProcessAllMyDS_AfterPoll<Worker>();
 		worker.process_all_sessions();
 		ok(worker.mysql_sessions->len == 1 && worker.waiter_lists.head(1) == &head->waiter_node &&
-			worker.mypolls.len == baseline + 1,
+			worker.mypolls.len + off_poll_watches<Worker, Session>(worker) == baseline + 1,
 			"%s: a paused disconnected tail is reaped behind a still-starved head (buffered=%d)", name, buffered);
 		char byte = 0;
 		ok(recv(head->client_myds->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 1 && byte == 'h',
@@ -363,6 +411,9 @@ void test_waiter_invalid_fd(const char *name) {
 	auto *sess = new_waiter<Worker, Session, Stream>(worker, peer);
 	sess->pause_until = worker.curtime + 10000000;
 	close(sess->client_myds->fd);
+	// Closing a PgSQL waiter's socket drops it from the hang-up watcher silently: the next read pass,
+	// which polls every waiter, finds it.
+	if constexpr (std::is_same_v<Worker, PgSQL_Thread>) worker.rearm_waiter_reads();
 	ok(poll(worker.mypolls.fds, worker.mypolls.len, 0) > 0,
 		"%s: an invalid waiter descriptor wakes poll", name);
 	worker.template run_SetAllSession_ToProcess0<Worker, Session>();
@@ -1110,7 +1161,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(206);
+	plan(210);
 #else
 	plan(27);
 #endif

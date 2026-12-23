@@ -449,6 +449,10 @@ PgSQL_Data_Stream::~PgSQL_Data_Stream() {
 	 *       for efficient removal without requiring find_index() lookup.
 	 */
 	if (mypolls) mypolls->remove_index_fast(poll_fds_idx);
+#ifdef PROXYSQL31
+	// Deleted without unregister_session(), as at worker shutdown: the worker must not keep it.
+	if (hangup_watched_fd >= 0 && sess && sess->thread) sess->thread->unwatch_hangup(this);
+#endif // PROXYSQL31
 
 	if (fd > 0) {
 		//	// Changing logic here. The socket should be closed only if it is not a backend
