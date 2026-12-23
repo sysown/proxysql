@@ -654,6 +654,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	transaction_state_unit-t \
 	pgsql_error_classifier_unit-t \
 	pgsql_monitor_unit-t \
+	monitor_dns_cache_restart_unit-t \
 	mysql_error_classifier_unit-t \
 	backend_sync_unit-t \
 	mysql_encode_unit-t \

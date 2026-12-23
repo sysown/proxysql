@@ -8498,20 +8498,18 @@ void MySQL_Monitor::evaluate_aws_aurora_results(unsigned int wHG, unsigned int r
 }
 
 std::string MySQL_Monitor::dns_lookup(const std::string& hostname, bool return_hostname_if_lookup_fails, size_t* ip_count) {
-	
-	static thread_local std::shared_ptr<DNS_Cache> dns_cache_thread;
-
 	// if IP was provided, no need to do lookup
 	if (hostname.empty() || validate_ip(hostname))
 		return hostname;
 
-	if (!dns_cache_thread && GloMyMon)
-		dns_cache_thread = GloMyMon->dns_cache;
+	// Do not keep the cache in the thread: its counters belong to GloMyMon, and PROXYSQL RESTART
+	// replaces GloMyMon while the main thread stays the same.
+	const std::shared_ptr<DNS_Cache> dns_cache = GloMyMon ? GloMyMon->dns_cache : nullptr;
 
 	std::string ip;
 
-	if (dns_cache_thread) {
-		ip = dns_cache_thread->lookup(trim(hostname), ip_count) ;
+	if (dns_cache) {
+		ip = dns_cache->lookup(trim(hostname), ip_count) ;
 
 		if (ip.empty() && return_hostname_if_lookup_fails) {
 			ip = hostname;
@@ -8569,17 +8567,14 @@ bool MySQL_Monitor::update_dns_cache_from_mysql_conn(const MYSQL* mysql)
 }
 
 bool MySQL_Monitor::_dns_cache_update(const std::string &hostname, std::vector<std::string>&& ip_address) {
-	static thread_local std::shared_ptr<DNS_Cache> dns_cache_thread;
+	const std::shared_ptr<DNS_Cache> dns_cache = GloMyMon ? GloMyMon->dns_cache : nullptr; // see dns_lookup()
 
-	if (!dns_cache_thread && GloMyMon)
-		dns_cache_thread = GloMyMon->dns_cache;
-
-	if (dns_cache_thread) {
+	if (dns_cache) {
 		// Render the IP list for the debug log BEFORE moving the vector
 		// into add_if_not_exist; reading the moved-from vector would yield
 		// "valid but unspecified" content (typically empty).
 		const std::string ip_list_for_log = debug_iplisttostring(ip_address);
-		if (dns_cache_thread->add_if_not_exist(trim(hostname), std::move(ip_address))) {
+		if (dns_cache->add_if_not_exist(trim(hostname), std::move(ip_address))) {
 			proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Direct DNS cache update. (Hostname:[%s] IP:[%s])\n", hostname.c_str(), ip_list_for_log.c_str());
 			return true;
 		}
