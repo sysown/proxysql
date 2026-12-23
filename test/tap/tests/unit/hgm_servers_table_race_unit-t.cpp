@@ -57,22 +57,30 @@ vector<string> server(const char* hg, const char* host) {
 	return { hg, host, "3306", "0", "ONLINE", "1", "0", "100", "0", "0", "0", "" };
 }
 
-void install_config() {
+/**
+ * @brief Same as LOAD MYSQL SERVERS TO RUNTIME.
+ * @param with_writers If false, the configuration does not have the writers 'g1' and 'x1'.
+ * @param writer_is_also_reader Value for the Group Replication and Galera clusters.
+ */
+void install_config(bool with_writers = true, const char* writer_is_also_reader = "0") {
 	// Hostgroup 90 belongs to no cluster: no action below may change it.
-	auto servers = make_rows({
-		server("10", "a1.aurora"), server("11", "a2.aurora"),
-		server("20", "g1"), server("22", "g2"),
-		server("30", "x1"), server("32", "x2"),
+	vector<vector<string>> rows {
+		server("10", "a1.aurora"), server("11", "a2.aurora"), server("22", "g2"), server("32", "x2"),
 		server("90", "other1"), server("90", "other2"), server("90", "other3")
-	});
+	};
+	if (with_writers) {
+		rows.push_back(server("20", "g1"));
+		rows.push_back(server("30", "x1"));
+	}
+	auto servers = make_rows(rows);
 	MyHGM->save_incoming_mysql_table(make_rows({
 		{ "10", "11", "1", "3306", ".aurora", "600000", "1000", "800", "0", "1", "0", "0", "1", "3", "" }
 	}).release(), "mysql_aws_aurora_hostgroups");
 	MyHGM->save_incoming_mysql_table(make_rows({
-		{ "20", "21", "22", "23", "1", "1", "0", "0", "" }
+		{ "20", "21", "22", "23", "1", "1", writer_is_also_reader, "0", "" }
 	}).release(), "mysql_group_replication_hostgroups");
 	MyHGM->save_incoming_mysql_table(make_rows({
-		{ "30", "31", "32", "33", "1", "1", "0", "0", "" }
+		{ "30", "31", "32", "33", "1", "1", writer_is_also_reader, "0", "" }
 	}).release(), "mysql_galera_hostgroups");
 	MyHGM->servers_add(servers.get());
 	MyHGM->commit({}, {}, false);
@@ -142,10 +150,37 @@ void run_case(const char* name, int first_hg, int last_hg, const vector<step_t>&
 
 char* str(const char* value) { return const_cast<char*>(value); }
 
+/**
+ * @brief A check in progress during a LOAD can report a server that the LOAD removed: it must stay removed.
+ *   Until the next purge its row is still in 'mysql_servers', as OFFLINE_HARD.
+ */
+void check_removed_server(const char* name, int first_hg, int last_hg, const step_t& step) {
+	install_config();
+	install_config(false);
+	step.action();
+	const string cluster = online_servers(first_hg, last_hg);
+	ok(cluster == step.expected, "%s: a server removed by a LOAD stays removed. Expected '%s', found '%s'", name,
+		step.expected, cluster.c_str());
+}
+
+/**
+ * @brief The writer is also a reader, and a LOAD removes it from the readers: the next check must add it again,
+ *   also if the removed row is still in 'mysql_servers'.
+ */
+void check_reader_added_again(const char* name, int first_hg, int last_hg, const step_t& step) {
+	install_config(true, "1");
+	step.action();
+	install_config(true, "1");
+	step.action();
+	const string cluster = online_servers(first_hg, last_hg);
+	ok(cluster == step.expected, "%s: the writer is again a reader after a LOAD. Expected '%s', found '%s'", name,
+		step.expected, cluster.c_str());
+}
+
 } // namespace
 
 int main() {
-	plan(12);
+	plan(20);
 	test_init_minimal();
 	test_init_query_processor();
 	test_init_hostgroups();
@@ -181,6 +216,21 @@ int main() {
 		{ [] { MyHGM->update_galera_set_offline(str("x1"), 3306, 30, str("test")); }, "32:x2 33:x1" },
 		{ [] { MyHGM->update_galera_set_writer(str("x1"), 3306, 30); }, "30:x1 32:x2" }
 	});
+
+	const auto gr_writer = [] { MyHGM->update_group_replication_set_writer(str("g1"), 3306, 20); };
+	const auto galera_writer = [] { MyHGM->update_galera_set_writer(str("x1"), 3306, 30); };
+	check_removed_server("Group Replication, writer", 20, 23, { gr_writer, "22:g2" });
+	check_removed_server("Group Replication, read_only", 20, 23, {
+		[] { MyHGM->update_group_replication_set_read_only(str("g1"), 3306, 20, str("test")); }, "22:g2" });
+	check_removed_server("Group Replication, offline", 20, 23, {
+		[] { MyHGM->update_group_replication_set_offline(str("g1"), 3306, 20, str("test")); }, "22:g2" });
+	check_removed_server("Galera, writer", 30, 33, { galera_writer, "32:x2" });
+	check_removed_server("Galera, read_only", 30, 33, {
+		[] { MyHGM->update_galera_set_read_only(str("x1"), 3306, 30, str("test")); }, "32:x2" });
+	check_removed_server("Galera, offline", 30, 33, {
+		[] { MyHGM->update_galera_set_offline(str("x1"), 3306, 30, str("test")); }, "32:x2" });
+	check_reader_added_again("Group Replication", 20, 23, { gr_writer, "20:g1 22:g1 22:g2" });
+	check_reader_added_again("Galera", 30, 33, { galera_writer, "30:x1 32:x1 32:x2" });
 
 	return exit_status();
 }

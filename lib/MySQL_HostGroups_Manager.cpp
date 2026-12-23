@@ -5891,18 +5891,21 @@ void MySQL_HostGroups_Manager::update_galera_set_offline(char *_hostname, int _p
 		return resultset;
 	};
 	const ScopedMySQLServersActionLock lock_servers(this);
+	// One row per state of the server: '1' if ONLINE outside of the offline hostgroup, '0' otherwise. No row if the
+	// server is not configured: a removed server is in the table as OFFLINE_HARD until the next purge.
 	SQLite3_result *resultset = execute(
-		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=reader_hostgroup WHERE hostname=?1 AND port=?2 AND status=0",
+		"SELECT DISTINCT (status=0 AND hostgroup_id<>offline_hostgroup) FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=reader_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
 			int rc = (*proxy_sqlite3_bind_text)(statement, 1, _hostname, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, mydb);
 			rc = (*proxy_sqlite3_bind_int64)(statement, 2, _port); ASSERT_SQLITE_OK(rc, mydb);
 		}
 	);
 	if (resultset) {
-		if (resultset->rows_count) {
+		for (const SQLite3_row* row : resultset->rows) {
 			// the server was found. It needs to be set offline
-			set_offline = true;
-		} else { // the server is already offline, but we check if needs to be taken back online because there are no other writers
+			if (atoi(row->fields[0]) == 1) set_offline = true;
+		}
+		if (resultset->rows_count && set_offline == false) { // the server is already offline, but we check if needs to be taken back online because there are no other writers
 			// we search for writers
 			SQLite3_result *numw_result = execute(
 				"SELECT 1 FROM mysql_servers WHERE hostgroup_id=?1 AND status=0",
@@ -6084,7 +6087,7 @@ void MySQL_HostGroups_Manager::update_galera_set_read_only(char *_hostname, int 
 	};
 	const ScopedMySQLServersActionLock lock_servers(this);
 	SQLite3_result *resultset = execute(
-		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2",
+		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
 			int rc = (*proxy_sqlite3_bind_text)(statement, 1, _hostname, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, mydb);
 			rc = (*proxy_sqlite3_bind_int64)(statement, 2, _port); ASSERT_SQLITE_OK(rc, mydb);
@@ -6199,7 +6202,7 @@ void MySQL_HostGroups_Manager::update_galera_set_writer(char *_hostname, int _po
 	};
 	const ScopedMySQLServersActionLock lock_servers(this);
 	SQLite3_result *resultset = execute(
-		"SELECT hostgroup_id,status FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=reader_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2",
+		"SELECT hostgroup_id,status FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=reader_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
 			int rc = (*proxy_sqlite3_bind_text)(statement, 1, _hostname, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, mydb);
 			rc = (*proxy_sqlite3_bind_int64)(statement, 2, _port); ASSERT_SQLITE_OK(rc, mydb);
