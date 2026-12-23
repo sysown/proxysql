@@ -2551,7 +2551,7 @@ __implicit_flush:
 							extended_query_phase = EXTQ_PHASE_IDLE;
 							extq_backend_used = false;
 							// A simple Query destroys the unnamed portal, suspended or not.
-							named_portals.erase("");
+							if (named_portals.empty() == false) named_portals.erase("");
 							__sync_add_and_fetch(&thread->status_variables.stvar[st_var_queries], 1);
 							if (session_type == PROXYSQL_SESSION_PGSQL) {
 								bool rc_break = false;
@@ -3941,7 +3941,9 @@ handler_again:
 				thread->mypolls.add(POLLIN | POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 			}
 			if (default_hostgroup >= 0) {
-				if (handler_again___verify_backend_user_db()) {
+				// The handler passes here again each time the backend sends part of the reply; the connection
+				// was checked before the statement was sent, and nothing can change it while one runs.
+				if (myconn->async_state_machine == ASYNC_IDLE && handler_again___verify_backend_user_db()) {
 					goto handler_again;
 				}
 				if (mirror == false) { // do not care about autocommit and charset if mirror
@@ -9239,7 +9241,7 @@ int PgSQL_Session::handle_post_sync_bind_message(PgSQL_Bind_Message* bind_msg) {
 	}
 
 	// A new unnamed Bind replaces the unnamed portal: the old one no longer exists for the client.
-	named_portals.erase("");
+	if (named_portals.empty() == false) named_portals.erase("");
 	if (extq_buffering) {
 		// Also for the rest of the unit, and an Execute earlier in it must not record its portal on settle.
 		extq_portals[""] = nullptr;

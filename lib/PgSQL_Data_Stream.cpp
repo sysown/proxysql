@@ -1662,6 +1662,13 @@ void PgSQL_Data_Stream::refuse_reuse_on_stranded_tls() {
 // libpq keeps writing into our buffers and the next query never reaches the
 // backend, in this session or in whichever one gets the connection next.
 void PgSQL_Data_Stream::release_backend_tls() {
+	if (backend_tls_adopted == false && ssl == NULL) {
+		// Nothing borrowed and no TLS claimed: the common plain-backend case, called after every query.
+#ifdef PROXYSQL31
+		if (tls13_handshake_complete) tls13_handshake_complete = false;
+#endif
+		return;
+	}
 #ifdef PROXYSQL31
 	tls13_handshake_complete = false;
 #endif
