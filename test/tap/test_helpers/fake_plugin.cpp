@@ -765,6 +765,10 @@ const ProxySQL_PluginDescriptor fake_descriptor_bogus_abi = {
 } // namespace
 
 extern "C" const ProxySQL_PluginDescriptor *proxysql_plugin_descriptor_v1() {
+	// On request only: tests compare whole logs, and most do not expect this line.
+	if (env("LOG_DESCRIPTOR_CALL") != nullptr) {
+		fake_log_event("descriptor");
+	}
 	if (env("FORCE_BOGUS_ABI") != nullptr) {
 		return &fake_descriptor_bogus_abi;
 	}

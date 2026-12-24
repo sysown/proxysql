@@ -17,6 +17,7 @@
 #include <atomic>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "mysql.h"
@@ -47,18 +48,42 @@ int main() {
 	MYSQL* admin = init_mysql_conn(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
 	if (!admin) BAIL_OUT("no admin connection");
 
-	// An own hostgroup, so no other server, monitor role or pooled connection is involved.
-	const string HG = "5937";
+	// An own hostgroup, so no other server, monitor role or pooled connection is involved:
+	// one above every hostgroup that holds a server or that a monitor table names, in the
+	// configuration and at runtime.
+	const std::vector<std::pair<string, std::vector<string>>> hostgroup_columns {
+		{ "mysql_servers", { "hostgroup_id" } },
+		{ "mysql_hostgroup_attributes", { "hostgroup_id" } },
+		{ "mysql_replication_hostgroups", { "writer_hostgroup", "reader_hostgroup" } },
+		{ "mysql_aws_aurora_hostgroups", { "writer_hostgroup", "reader_hostgroup" } },
+		{ "mysql_aws_rds_bgd_hostgroups", { "writer_hostgroup", "reader_hostgroup", "green_writer_hostgroup", "green_reader_hostgroup" } },
+		{ "mysql_group_replication_hostgroups", { "writer_hostgroup", "backup_writer_hostgroup", "reader_hostgroup", "offline_hostgroup" } },
+		{ "mysql_galera_hostgroups", { "writer_hostgroup", "backup_writer_hostgroup", "reader_hostgroup", "offline_hostgroup" } },
+	};
+	string used;
+	for (const auto& tc : hostgroup_columns) {
+		for (const string& column : tc.second) {
+			for (const char* scope : { "", "runtime_" }) {
+				used += (used.empty() ? "" : " UNION ALL ") + string("SELECT ") + column + " AS hg FROM " + scope + tc.first;
+			}
+		}
+	}
+	auto max_hg = mysql_query_ext_val(admin, "SELECT COALESCE(MAX(hg),0) FROM (" + used + ")", int64_t(-1));
+	if (max_hg.err || max_hg.val < 0) BAIL_OUT("cannot read the hostgroups in use: %s", mysql_error(admin));
+	const string HG = std::to_string(max_hg.val + 100);
 	const string host = cl.mysql_host;
 	const string port = std::to_string(cl.mysql_port);
 	const std::vector<string> setup {
-		"DELETE FROM mysql_servers WHERE hostgroup_id=" + HG,
 		"INSERT INTO mysql_servers (hostgroup_id, hostname, port, max_connections, use_ssl)"
 			" SELECT " + HG + ", '127.0.0.2,' || hostname, port, 200, use_ssl FROM mysql_servers"
 			" WHERE hostname='" + host + "' AND port=" + port + " LIMIT 1",
 		"LOAD MYSQL SERVERS TO RUNTIME",
 		// One failed attempt must fail the query: no retry may hide it.
 		"SET mysql-connect_retries_on_failure=0",
+		// What the 'hostgroup' and 'create_new_connection' hints of the queries below need:
+		// without these the queries would be routed by the rules, not to the server above.
+		"SET mysql-query_digests='true'",
+		"SET mysql-query_processor_first_comment_parsing=2",
 		"LOAD MYSQL VARIABLES TO RUNTIME",
 	};
 	for (const string& q : setup) {
@@ -96,6 +121,7 @@ int main() {
 		"SELECT variable_value FROM stats_mysql_global WHERE variable_name='ProxySQL_Uptime'", int64_t(-1));
 	ok(uptime.err == 0 && uptime.val >= 0, "ProxySQL is still the same process: the admin session is alive");
 
+	// No restore: the harness reloads servers and variables from disk before every test file.
 	mysql_close(admin);
 	return exit_status();
 }

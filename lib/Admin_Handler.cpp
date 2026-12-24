@@ -3376,6 +3376,219 @@ static void execute_stats_statement(SQLite3DB& stats, const char* query, bool me
 	*resultset = result.release();
 }
 
+// Skip whitespace, empty statements and comments (--, # and /* */) starting at p.
+static const char *admin_skip_ws_comments_semicolons(const char *p, bool skip_semicolons) {
+	for (;;) {
+		while (*p && isspace((unsigned char)*p)) {
+			p++;
+		}
+		if (p[0] == '-' && p[1] == '-') {
+			p += 2;
+			while (*p && *p != '\n') {
+				p++;
+			}
+			continue;
+		}
+		if (p[0] == '#') {
+			p++;
+			while (*p && *p != '\n') {
+				p++;
+			}
+			continue;
+		}
+		if (p[0] == '/' && p[1] == '*') {
+			p += 2;
+			while (*p && !(p[0] == '*' && p[1] == '/')) {
+				p++;
+			}
+			if (*p) {
+				p += 2;
+			}
+			continue;
+		}
+		if (skip_semicolons && *p == ';') {
+			p++;
+			continue;
+		}
+		break;
+	}
+	return p;
+}
+
+// Fallback scanner for admin commands that are not valid SQLite statements
+// (LOAD/SAVE/SHOW/PROXYSQL/...). SQLite prepare with pzTail is authoritative
+// for actual SQL statements; this scanner handles quoted strings/identifiers,
+// SQLite parameter tokens and comments.
+static bool admin_query_scan_has_multiple_statements(const char *query) {
+	if (!query) {
+		return false;
+	}
+	const char *p = admin_skip_ws_comments_semicolons(query, true);
+	if (*p == '\0') {
+		return false;
+	}
+	while (*p) {
+		const char c = *p;
+		if (c == '\'' || c == '"' || c == '`') {
+			const char quote = c;
+			p++;
+			while (*p) {
+				if (*p == quote) {
+					if (p[1] == quote) {
+						p += 2;
+						continue;
+					}
+					p++;
+					break;
+				}
+				p++;
+			}
+			continue;
+		}
+		if (c == '[') {
+			p++;
+			while (*p && *p != ']') {
+				p++;
+			}
+			if (*p) {
+				p++;
+			}
+			continue;
+		}
+		if (c == '-' && p[1] == '-') {
+			p += 2;
+			while (*p && *p != '\n') {
+				p++;
+			}
+			continue;
+		}
+		if (c == '#') {
+			p++;
+			while (*p && *p != '\n') {
+				p++;
+			}
+			continue;
+		}
+		if (c == '/' && p[1] == '*') {
+			p += 2;
+			while (*p && !(p[0] == '*' && p[1] == '/')) {
+				p++;
+			}
+			if (*p) {
+				p += 2;
+			}
+			continue;
+		}
+		if (c == '?') {
+			p++;
+			while (isdigit((unsigned char)*p)) {
+				p++;
+			}
+			continue;
+		}
+		if (c == ':' || c == '@' || c == '$') {
+			const char kind = c;
+			p++;
+			while (isalnum((unsigned char)*p) || *p == '_' || *p == ':') {
+				p++;
+			}
+			if (kind == '$' && *p == '(') {
+				p++;
+				while (*p && *p != ')') {
+					p++;
+				}
+				if (*p) {
+					p++;
+				}
+			}
+			continue;
+		}
+		if (c == ';') {
+			p++;
+			break;
+		}
+		p++;
+	}
+	p = admin_skip_ws_comments_semicolons(p, true);
+	return *p != '\0';
+}
+
+// What SQLite skips before a keyword: whitespace, comments, and a UTF-8 byte order mark,
+// which its tokenizer treats as whitespace wherever it stands. Empty statements too when
+// 'skip_semicolons' is set.
+static const char *admin_skip_to_keyword(const char *p, bool skip_semicolons) {
+	for (;;) {
+		p = admin_skip_ws_comments_semicolons(p, skip_semicolons);
+		if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF) {
+			p += 3;
+			continue;
+		}
+		return p;
+	}
+}
+
+// The text after the keyword 'kw' when 'p' starts with it, in any case, as a whole word;
+// nullptr otherwise.
+static const char *admin_after_keyword(const char *p, const char *kw) {
+	const size_t len = strlen(kw);
+	if (strncasecmp(p, kw, len) != 0) {
+		return nullptr;
+	}
+	const unsigned char next = p[len];
+	if (isalnum(next) || next == '_' || next == '$' || next >= 0x80) {
+		return nullptr; // a longer identifier, such as pragma_table_info
+	}
+	return p + len;
+}
+
+/**
+ * @brief Whether the statement a client sent is a PRAGMA.
+ * @details PRAGMA is not allowed on the Admin interface, for admin and stats users alike:
+ *  several PRAGMAs change the SQLite connection, or the whole process, and SQLite applies
+ *  some of them when the statement is prepared, before it is run. The statement must
+ *  therefore be refused before SQLite sees it.
+ *
+ *  Only the first statement of the text can reach SQLite, and a PRAGMA can only be that
+ *  statement itself or the statement that EXPLAIN describes. The table-valued functions
+ *  (SELECT ... FROM pragma_table_info('t')) are ordinary SELECTs: SQLite offers them only
+ *  for PRAGMAs that return rows and change nothing.
+ */
+bool admin_statement_is_pragma(const char *query) {
+	if (!query) {
+		return false;
+	}
+	const char *p = admin_skip_to_keyword(query, true);
+	if (const char *after = admin_after_keyword(p, "EXPLAIN")) {
+		p = admin_skip_to_keyword(after, false);
+		if (const char *plan = admin_after_keyword(p, "QUERY")) {
+			plan = admin_skip_to_keyword(plan, false);
+			if ((plan = admin_after_keyword(plan, "PLAN"))) {
+				p = admin_skip_to_keyword(plan, false);
+			}
+		}
+	}
+	return admin_after_keyword(p, "PRAGMA") != nullptr;
+}
+
+static bool admin_query_has_multiple_statements(SQLite3DB *db, const char *query) {
+	if (!query) {
+		return false;
+	}
+	sqlite3 *sqlite = db ? db->get_db() : nullptr;
+	if (sqlite) {
+		sqlite3_stmt *stmt = nullptr;
+		const char *tail = nullptr;
+		const int rc = proxy_sqlite3_prepare_v2(sqlite, query, -1, &stmt, &tail);
+		if (stmt) {
+			proxy_sqlite3_finalize(stmt);
+		}
+		if (rc == SQLITE_OK) {
+			return tail ? *admin_skip_ws_comments_semicolons(tail, true) != '\0' : false;
+		}
+	}
+	return admin_query_scan_has_multiple_statements(query);
+}
+
 template<typename S>
 void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 
@@ -3497,6 +3710,30 @@ void admin_session_handler(S* sess, void *_pa, PtrSize_t *pkt) {
 #else
 	proxysql_admin_global_sql_lock(pa->sql_query_global_mutex);
 #endif /* PROXYSQL40 */
+
+	// Before anything prepares the client's text: SQLite applies some PRAGMAs at prepare.
+	if (admin_statement_is_pragma(query)) {
+		proxy_warning("PRAGMA is not allowed on the Admin interface: \"%s\"\n", query_no_space);
+		SPA->send_error_msg_to_client(sess, "PRAGMA is not allowed");
+		run_query = false;
+		goto __run_query;
+	}
+
+	{
+		// The internal cluster handshake carries a semicolon-separated list of
+		// admin interfaces as its second argument.
+		const bool is_cluster_uuid_cmd =
+			strncasecmp(query_no_space, "PROXYSQL CLUSTER_NODE_UUID ",
+				sizeof("PROXYSQL CLUSTER_NODE_UUID ") - 1) == 0;
+		SQLite3DB *checkdb = (sess->session_type == PROXYSQL_SESSION_ADMIN)
+			? pa->admindb : pa->statsdb_reader;
+		if (!is_cluster_uuid_cmd && admin_query_has_multiple_statements(checkdb, query)) {
+			proxy_warning("Multiple statements in a single Admin query are not supported\n");
+			SPA->send_error_msg_to_client(sess, "Multiple statements are not supported in a single query");
+			run_query = false;
+			goto __run_query;
+		}
+	}
 
 		if (strcasestr(query_no_space, "INFORMATION_SCHEMA.TABLES") != nullptr) {
 			const char* info_table_name = "SELECT table_name FROM INFORMATION_SCHEMA.TABLES WHERE table_schema = DATABASE() AND table_name = '";

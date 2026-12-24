@@ -33,6 +33,7 @@ aws_public_provider_boundary-t:
 
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
+include $(PROXYSQL_PATH)/test/tap/build_version.mk
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
 include $(PROXYSQL_PATH)/test/tap/connector_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk
@@ -455,6 +456,22 @@ FAKE_PLUGIN_ABI13_SO := $(TEST_HELPERS_DIR)/libproxysql_fake_plugin_abi13.so
 ROUTER_CONTRACT_FAKE_SO := $(TEST_HELPERS_DIR)/proxysql_router_contract_fake.so
 PROXYSQL_BINARY := $(PROXYSQL_PATH)/src/proxysql
 FAKE_PLUGIN_DEBUG_MISMATCH_SO := $(TEST_HELPERS_DIR)/libproxysql_fake_plugin_debug_mismatch.so
+FAKE_PLUGIN_OTHER_COMMIT_SO := $(TEST_HELPERS_DIR)/libproxysql_fake_plugin_other_commit.so
+FAKE_PLUGIN_OTHER_FLAVOR_SO := $(TEST_HELPERS_DIR)/libproxysql_fake_plugin_other_flavor.so
+FAKE_PLUGIN_NO_BUILD_ID_SO := $(TEST_HELPERS_DIR)/libproxysql_fake_plugin_no_build_id.so
+
+# A plugin loads only into the ProxySQL it was built with (same commit, same
+# debug/release): the loader compares the plugin's build identity with its own and
+# refuses a plugin that has none. So every test plugin is built as a real one is
+# (plugins/plugin_build_id.mk): with plugins/plugin_build_id.cpp and this build's
+# GIT_VERSION. The stamp makes them follow the commit and the DEBUG setting.
+PLUGIN_BUILD_ID_SRC := $(PROXYSQL_PATH)/plugins/plugin_build_id.cpp
+PLUGIN_BUILD_ID_STAMP := $(TEST_HELPERS_DIR)/.plugin_build_id
+PLUGIN_BUILD_ID_DEPS := $(PLUGIN_BUILD_ID_SRC) $(PROXYSQL_PATH)/include/ProxySQL_Build_Id.h $(PLUGIN_BUILD_ID_STAMP)
+PLUGIN_BUILD_ID := $(PLUGIN_BUILD_ID_SRC) -DGITVERSION=\"$(GIT_VERSION)\"
+
+$(PLUGIN_BUILD_ID_STAMP): FORCE | $(TEST_HELPERS_DIR)
+	@printf '%s\n' '$(GIT_VERSION) $(PSQLDEBUG)' | cmp -s - $@ || printf '%s\n' '$(GIT_VERSION) $(PSQLDEBUG)' > $@
 MYSQLX_PLUGIN_SO := $(PROXYSQL_PATH)/plugins/mysqlx/ProxySQL_MySQLX_Plugin.so
 MYSQL_ROUTER_PLUGIN_SO := $(PROXYSQL_PATH)/plugins/mysql_router/proxysql_mysql_router.so
 MYSQLX_PLUGIN_OPTZ := -O0 -ggdb $(filter -DDEBUG,$(OPT))
@@ -503,14 +520,30 @@ startup_tls_ownership_unit-t: startup_tls_ownership_unit-t.cpp $(STARTUP_TLS_BIN
 # via kFakeAbiDebugBit when -DDEBUG is defined here, so this .so must be
 # compiled with the same DEBUG setting as $(LIBPROXYSQLAR)/the test binary
 # or the loader will reject it.
-$(FAKE_PLUGIN_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h | $(TEST_HELPERS_DIR)
-	$(CXX) -shared -fPIC -o $@ $< $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl
+$(FAKE_PLUGIN_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_DEPS) | $(TEST_HELPERS_DIR)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID) $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl
 
 # Deliberately advertises the opposite DEBUG ABI tag while retaining the
 # current build's layout, so the loader rejection path can be tested safely.
-$(FAKE_PLUGIN_DEBUG_MISMATCH_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h | $(TEST_HELPERS_DIR)
-	$(CXX) -shared -fPIC -o $@ $< $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl \
+$(FAKE_PLUGIN_DEBUG_MISMATCH_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_DEPS) | $(TEST_HELPERS_DIR)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID) $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl \
 		-DPROXYSQL_FAKE_PLUGIN_FORCE_DEBUG_MISMATCH
+
+# Three plugins the loader must refuse for their build identity alone. Each is the
+# plugin above, which loads, with one difference.
+# Built at another commit:
+$(FAKE_PLUGIN_OTHER_COMMIT_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_DEPS) | $(TEST_HELPERS_DIR)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID_SRC) -DGITVERSION=\"0.0.0-0-g0000000\" \
+		$(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl
+
+# Built at this commit, as release if this build is debug and as debug if it is release:
+$(FAKE_PLUGIN_OTHER_FLAVOR_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_DEPS) | $(TEST_HELPERS_DIR)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID) $(STDCPP) $(PSQL40) \
+		$(if $(PSQLDEBUG),-UDEBUG,-DDEBUG) $(IDIRS) -ldl
+
+# Built from sources that had no build identity yet:
+$(FAKE_PLUGIN_NO_BUILD_ID_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_STAMP) | $(TEST_HELPERS_DIR)
+	$(CXX) -shared -fPIC -o $@ $< $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl
 
 .PHONY: mysqlx_plugin_build
 mysqlx_plugin_build:
@@ -542,16 +575,16 @@ duckdb_plugin_build:
 # Same source compiled with different macros to produce a second plugin .so
 # with a distinct plugin name and env-var prefix.  Used by multi-plugin tests.
 # Same $(PSQLDEBUG) requirement as $(FAKE_PLUGIN_SO) above.
-$(FAKE_PLUGIN2_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h | $(TEST_HELPERS_DIR)
-	$(CXX) -shared -fPIC -o $@ $< $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl \
+$(FAKE_PLUGIN2_SO): $(TEST_HELPERS_DIR)/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_DEPS) | $(TEST_HELPERS_DIR)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID) $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl \
 		-DFAKE_PLUGIN_NAME=\"fake_plugin2\" \
 		-DFAKE_PLUGIN_ENV_PREFIX=\"PROXYSQL_FAKE_PLUGIN2_\"
 
-$(FAKE_PLUGIN_ABI13_SO): $(TEST_HELPERS_DIR)/fake_plugin_abi13.cpp | $(TEST_HELPERS_DIR)
-	$(CXX) -shared -fPIC -o $@ $< $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl
+$(FAKE_PLUGIN_ABI13_SO): $(TEST_HELPERS_DIR)/fake_plugin_abi13.cpp $(PLUGIN_BUILD_ID_DEPS) | $(TEST_HELPERS_DIR)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID) $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) -ldl
 
-$(ROUTER_CONTRACT_FAKE_SO): plugin_router_chassis_contract_unit-t.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h | $(TEST_HELPERS_DIR)
-	$(CXX) -shared -fPIC -o $@ $< $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) \
+$(ROUTER_CONTRACT_FAKE_SO): plugin_router_chassis_contract_unit-t.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_DEPS) | $(TEST_HELPERS_DIR)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID) $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) \
 		-DPROXYSQL_ROUTER_CONTRACT_FAKE
 
 # Keep on-demand unit-test library rebuilds aligned with the default top-level
@@ -676,6 +709,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	c_tokenizer_unit-t \
 	pgsql_tokenizer_unit-t \
 	pgsql_digest_bounds_unit-t \
+	digest_fast_path_unit-t \
 	ezoption_parser_unit-t \
 	gtid_trxid_interval_unit-t \
 	gtid_set_unit-t \
@@ -1378,11 +1412,14 @@ plugin_prometheus_unit-t: plugin_prometheus_unit-t.cpp $(FAKE_PLUGIN_SO) $(ODIR)
 		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
 		$(MYLIBS) -ldl $(ALLOW_MULTI_DEF) -o $@
 
-plugin_lifecycle_unit-t: plugin_lifecycle_unit-t.cpp $(FAKE_PLUGIN_SO) $(FAKE_PLUGIN2_SO) $(FAKE_PLUGIN_DEBUG_MISMATCH_SO) $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
+plugin_lifecycle_unit-t: plugin_lifecycle_unit-t.cpp $(FAKE_PLUGIN_SO) $(FAKE_PLUGIN2_SO) $(FAKE_PLUGIN_DEBUG_MISMATCH_SO) $(FAKE_PLUGIN_OTHER_COMMIT_SO) $(FAKE_PLUGIN_OTHER_FLAVOR_SO) $(FAKE_PLUGIN_NO_BUILD_ID_SO) $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)
 	$(CXX) $< $(ODIR)/tap.o $(ODIR)/test_globals.o $(ODIR)/test_init.o \
 		-DPROXYSQL_FAKE_PLUGIN_PATH=\"$(FAKE_PLUGIN_SO)\" \
 		-DPROXYSQL_FAKE_PLUGIN2_PATH=\"$(FAKE_PLUGIN2_SO)\" \
 		-DPROXYSQL_FAKE_PLUGIN_DEBUG_MISMATCH_PATH=\"$(FAKE_PLUGIN_DEBUG_MISMATCH_SO)\" \
+		-DPROXYSQL_FAKE_PLUGIN_OTHER_COMMIT_PATH=\"$(FAKE_PLUGIN_OTHER_COMMIT_SO)\" \
+		-DPROXYSQL_FAKE_PLUGIN_OTHER_FLAVOR_PATH=\"$(FAKE_PLUGIN_OTHER_FLAVOR_SO)\" \
+		-DPROXYSQL_FAKE_PLUGIN_NO_BUILD_ID_PATH=\"$(FAKE_PLUGIN_NO_BUILD_ID_SO)\" \
 		$(IDIRS) $(LDIRS) $(OPT) $(WHOLE_LIBPROXYSQL) $(STATIC_LIBS) \
 		$(MYLIBS) -ldl $(ALLOW_MULTI_DEF) -o $@
 
@@ -1570,7 +1607,11 @@ vendored_openssl_version_unit-t: private OPT += -DPROXYSQL_VENDORED_OPENSSL_VERS
 pgsql_query_cache_allocation_unit-t: $(PROXYSQL_PATH)/lib/PgSQL_Query_Cache.cpp
 
 # The bounds fixture exercises the production tokenizer's internal compression stages.
-pgsql_digest_bounds_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp
+pgsql_digest_bounds_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp $(PROXYSQL_PATH)/include/digest_fast_path.h
+
+# Compiles both tokenizers again, without their shortcuts, as the reference.
+digest_fast_path_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp $(PROXYSQL_PATH)/lib/c_tokenizer.cpp \
+	$(PROXYSQL_PATH)/include/digest_fast_path.h
 ifeq ($(UNAME_S),Linux)
 ifeq ($(WITHASAN),1)
 pgsql_digest_bounds_unit-t: private OPT += -fsanitize=pointer-compare,pointer-subtract
@@ -1630,17 +1671,18 @@ ai_genai_unit_tests:
 clean:
 	rm -rf $(ODIR)
 	rm -f $(MANAGED_FAKE_PROVIDER_SO) $(MANAGED_FAKE_PROVIDER2_SO) *-t *_unit_suite-t.tmp $(FAKE_PLUGIN_SO) $(FAKE_PLUGIN2_SO) $(ROUTER_CONTRACT_FAKE_SO) $(FAKE_PLUGIN_DEBUG_MISMATCH_SO) \
-		$(FAKE_PLUGIN_ABI13_SO)
+		$(FAKE_PLUGIN_ABI13_SO) $(FAKE_PLUGIN_OTHER_COMMIT_SO) $(FAKE_PLUGIN_OTHER_FLAVOR_SO) \
+		$(FAKE_PLUGIN_NO_BUILD_ID_SO) $(PLUGIN_BUILD_ID_STAMP)
 	rm -f $(STAGED_LIBPROXYSQLSO) $(addsuffix .tmp,$(STAGED_LIBPROXYSQLSO))
 	rm -f $(PROXYSQL_LDIR)/libproxysql.so
 
 MANAGED_FAKE_PROVIDER2_SO := $(TEST_HELPERS_DIR)/libproxysql_fake_managed_configuration2.so
 MANAGED_FAKE_PROVIDER_SO := $(TEST_HELPERS_DIR)/libproxysql_fake_managed_configuration.so
-$(MANAGED_FAKE_PROVIDER_SO): $(TEST_HELPERS_DIR)/fake_managed_configuration_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
-	$(CXX) -shared -fPIC -o $@ $< $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS)
+$(MANAGED_FAKE_PROVIDER_SO): $(TEST_HELPERS_DIR)/fake_managed_configuration_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_DEPS)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID) $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS)
 
-$(MANAGED_FAKE_PROVIDER2_SO): $(TEST_HELPERS_DIR)/fake_managed_configuration_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
-	$(CXX) -shared -fPIC -o $@ $< $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) \
+$(MANAGED_FAKE_PROVIDER2_SO): $(TEST_HELPERS_DIR)/fake_managed_configuration_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h $(PLUGIN_BUILD_ID_DEPS)
+	$(CXX) -shared -fPIC -o $@ $< $(PLUGIN_BUILD_ID) $(STDCPP) $(PSQL40) $(PSQLDEBUG) $(IDIRS) \
 		-DPROXYSQL_MANAGED_FAKE_NAME=\"fake_managed2\"
 
 managed_configuration_lifecycle_unit-t: managed_configuration_lifecycle_unit-t.cpp $(MANAGED_FAKE_PROVIDER_SO) $(MANAGED_FAKE_PROVIDER2_SO) $(FAKE_PLUGIN_ABI13_SO) $(TEST_HELPERS_OBJ) $(LIBPROXYSQLAR) $(STAGED_LIBPROXYSQLSO)

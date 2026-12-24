@@ -8413,6 +8413,42 @@ bool MySQL_Session::handler_again___status_SHOW_WARNINGS(MySQL_Data_Stream* myds
 		}
 
 		RequestEnd(myds, myerr);
+		if (rc == -1 && myerr >= 2000 && myerr < 3000) {
+			// A client library error (CR_SERVER_LOST, CR_SERVER_GONE_ERROR, ...): the library has
+			// closed its socket. finishQuery() would leave the connection with the session, with
+			// an entry in the poll set for a closed descriptor: poll() reports POLLNVAL for it and
+			// check_for_invalid_fd() stops the process. Destroy the connection, as every other
+			// handler does on such an error.
+			// The reply to the client's statement was already sent, and its warnings are lost with
+			// the connection: the session no longer needs the connection for them.
+			myconn->set_status(false, STATUS_MYSQL_CONNECTION_HAS_WARNINGS);
+			warning_in_hg = -1;
+			// A session that would have kept this connection after the statement cannot go on
+			// without it: close it, as for a backend connection found broken while idle. It
+			// keeps the connection for a transaction, for state that disables multiplexing, when
+			// the connection is not reusable, and always when multiplexing is disabled globally:
+			// then the connection may carry state ProxySQL does not track.
+			// It also keeps it after a statement that generated an id, for LAST_INSERT_ID() in
+			// the statements that follow (mysql-auto_increment_delay_multiplex): finishQuery()
+			// takes one token and keeps the connection while any is left, so above 1 here.
+			const bool session_needs_conn = mysql_thread___multiplexing == false || myconn->reusable == false
+				|| myconn->IsActiveTransaction() || myconn->MultiplexDisabled(false)
+				|| myconn->auto_increment_delay_token > 1;
+			MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, myconn->parent->myhgc->hid,
+				myconn->parent->address, myconn->parent->port, myerr);
+			detected_broken_connection(__FILE__, __LINE__, __func__, "running SHOW WARNINGS", myconn, myerr, mysql_error(myconn->mysql), true);
+			myds->destroy_MySQL_Connection_From_Pool(false);
+			myds->fd = 0;
+			myds->wait_until = 0;
+			myds->DSS = STATE_NOT_INITIALIZED;
+			if (transaction_persistent == true) {
+				transaction_persistent_hostgroup = -1;
+			}
+			if (session_needs_conn) {
+				set_unhealthy();
+			}
+			return false;
+		}
 		finishQuery(myds,myconn,prepared_stmt_with_no_params);
 
 		return false;

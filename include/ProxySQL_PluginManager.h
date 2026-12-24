@@ -44,6 +44,14 @@ void proxysql_reject_queued_server_desired_sets(
 	ProxySQL_ServerProtocol protocol, const void* controller_identity);
 void proxysql_shutdown_server_desired_sets();
 
+/**
+ * @brief The build identity of this ProxySQL: its commit, and `_DEBUG` for a debug build.
+ *
+ * ProxySQL_PluginManager::load() refuses a plugin whose proxysql_plugin_build_id_v1()
+ * returns anything else (include/ProxySQL_Build_Id.h).
+ */
+const char *proxysql_core_build_id();
+
 class ProxySQL_PluginManager {
 public:
 	ProxySQL_PluginManager();

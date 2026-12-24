@@ -8,6 +8,13 @@ bool PgSQL_Query_Cache::set(uint64_t user_hash, const unsigned char* kp, uint32_
 	uint32_t vl, uint64_t create_ms, uint64_t curtime_ms, uint64_t expire_ms,
 	uint64_t rows_sent, uint64_t affected_rows) {
 
+	// A cache size of 0 holds nothing, not even the metadata of one entry.
+	// set() takes ownership of the value also when it does not store it.
+	if (pgsql_thread___query_cache_size_MB == 0) {
+		free(vp);
+		return false;
+	}
+
 	PgSQL_QC_entry_t* entry = (PgSQL_QC_entry_t*)malloc(sizeof(PgSQL_QC_entry_t)); 
 	if (entry == nullptr) {
 		// set() takes ownership of the value even when admission fails.

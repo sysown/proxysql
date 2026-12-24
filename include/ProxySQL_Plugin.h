@@ -700,6 +700,29 @@ struct ProxySQL_PluginDescriptor {
 using proxysql_plugin_descriptor_v1_t = const ProxySQL_PluginDescriptor *(*)();
 
 // ---------------------------------------------------------------------------
+// Build identity: a plugin loads only into the ProxySQL it was built with.
+//
+// Besides proxysql_plugin_descriptor_v1, a plugin exports
+//
+//     extern "C" const char *proxysql_plugin_build_id_v1();
+//
+// which returns the build identity it was compiled with: the version string
+// of the commit, with `_DEBUG` appended for a debug build
+// (include/ProxySQL_Build_Id.h). The loader calls it first, before the
+// descriptor, and refuses the plugin when the symbol is missing or the string
+// is not its own. The headers a plugin compiles against (this one, and the
+// core classes behind the services) change between commits and between debug
+// and release, and a plugin built against other ones reads them at the wrong
+// offsets.
+//
+// A plugin does not write this function: its Makefile includes
+// plugins/plugin_build_id.mk, which compiles plugins/plugin_build_id.cpp into
+// it. See doc/PLUGIN_API.md, "Build identity".
+// ---------------------------------------------------------------------------
+#define PROXYSQL_PLUGIN_BUILD_ID_SYMBOL "proxysql_plugin_build_id_v1"
+using proxysql_plugin_build_id_v1_t = const char *(*)();
+
+// ---------------------------------------------------------------------------
 // ABI guidance: separation of duties between Admin and the plugin module.
 //
 // Admin owns the editable, persistent configuration tables (e.g.

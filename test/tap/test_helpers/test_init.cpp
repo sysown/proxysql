@@ -95,6 +95,11 @@ int test_init_query_cache() {
 	GloMyQC = new MySQL_Query_Cache();
 	GloPgQC = new PgSQL_Query_Cache();
 
+	// A cache size of 0 stores nothing. The calling thread never loaded the
+	// thread variables, so give it the default size.
+	mysql_thread___query_cache_size_MB = 256;
+	pgsql_thread___query_cache_size_MB = 256;
+
 	// NOTE: We intentionally do NOT start the purge thread here.
 	// Unit tests should call purgeHash() explicitly for deterministic
 	// behavior.
