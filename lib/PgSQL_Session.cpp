@@ -1411,6 +1411,23 @@ bool PgSQL_Session::handler_again___status_SETTING_INIT_CONNECT(int* _rc) {
 	}
 	int rc = myconn->async_send_simple_command(myds->revents, myconn->options.init_connect, strlen(myconn->options.init_connect));
 	if (rc == 0) {
+#ifdef PROXYSQL_EPOLL_ENGINE
+		if (thread->epoll_state && myds->cancel_query && session_fast_forward == SESSION_FORWARD_TYPE_NONE && !mirror) {
+			// The client statement has not been sent. A backend CancelRequest could
+			// reach it before the statement starts. Abort locally and discard the
+			// fresh connection, which may hold a transaction opened by init_connect.
+			myds->cancel_query = false;
+			myds->kill_type = 0;
+			while (previous_status.size()) previous_status.pop();
+			myds->destroy_MySQL_Connection_From_Pool(false);
+			myds->fd = 0;
+			client_myds->myprot.generate_error_packet(true, true, "canceling statement due to user request",
+				PGSQL_ERROR_CODES::ERRCODE_QUERY_CANCELED, false, true, NULL, txn_state_for_local_error(true));
+			reset_extended_query_frame();
+			RequestEnd(myds, true);
+			return true;
+		}
+#endif // PROXYSQL_EPOLL_ENGINE
 		myds->revents |= POLLOUT;	// we also set again POLLOUT to send a query immediately!
 		//myds->free_mysql_real_query();
 		myds->DSS = STATE_MARIADB_GENERIC;

@@ -261,7 +261,7 @@ The lock windows match `run()`:
       - run `configure_pollout<T>(myds, idx)`, except for waiter clients while the window is open;
       - publish the mask with `reactor->set_want`.
    b. If `configure_pollout` caused `shut_soft()` (a TLS handshake failure inside `set_pollout`), call `mark_ready(sess)`.
-   c. If PgSQL `cancel_query` is set and the connection has become active, call `mark_ready(sess, TO_PROCESS)`. This replaces the 1 ms busy-wake; the handler consumes the flag.
+   c. If PgSQL `cancel_query` is set, queue the session once the client statement is active or the session is in fast forward. When `init_connect` finishes with a cancellation pending, report the error before sending the client statement.
    d. If this is a mirror session in `WAITING_CLIENT_DATA`, call `mark_ready` so the body reaps it next pass. This matches the poll engine's next-iteration reap and keeps `mirror_sessions_current` correct.
    e. Update the deadline (§7).
    f. Classify the session as ACTIVE or PARKED.
@@ -398,14 +398,16 @@ A session that was never linked anywhere is handled.
 A session is PARKED after a TOUCHED pass if and only if all of the following hold:
 - its client stream is in `mypolls`;
 - `DSS == STATE_SLEEP` and `status == WAITING_CLIENT_DATA`;
-- `!has_any_backend()`;
+- `!has_any_backend()` and `active_transactions == 0`;
 - no output is pending and `!data_in_rbio()`;
 - `PSarrayIN->len == 0`;
 - PgSQL: `pending_poll_revents == 0`;
 - `pause_until <= curtime` and `to_process == 0`;
 - it is not a mirror session, it is healthy, not killed, not a waiter, not continuation-queued, and not in READY.
 
-Skipping the 1 s handler call for these sessions is safe. For an idle `WAITING_CLIENT_DATA` session with an empty `PSarrayIN`, the handlers only run `writeout()`/`set_pollout()`. Housekeeping needs `hgs_expired_conns`, which needs a backend (`MySQL_Session.cpp:7781-7796`, `:7525`; `PgSQL_Session.cpp:3552`). Of the maintenance checks, only wait_timeout applies without a backend, and that becomes the idle deadline. The DEBUG build checks this claim continuously (V5).
+Skipping the 1 s handler call for these sessions is safe. For an idle `WAITING_CLIENT_DATA` session with an empty `PSarrayIN`, the handlers only run `writeout()`/`set_pollout()`. Housekeeping needs `hgs_expired_conns`, which needs a backend (`MySQL_Session.cpp:7781-7796`, `:7525`; `PgSQL_Session.cpp:3552`). Only `wait_timeout` applies to a parked session. A PostgreSQL session can release its backend after an error while still carrying transaction state, so it remains on the maintenance sweep. The DEBUG build checks this claim continuously (V5).
+
+After a full epoll batch, check the frontend of a client about to expire. Pending input can still be queued for the next batch, even when the idle deadline is due. Clients with no pending events still expire in the current pass.
 
 PARKED is a classification of the session. In epoll mode every stream is registered, whether its session is PARKED or ACTIVE (§4.0).
 

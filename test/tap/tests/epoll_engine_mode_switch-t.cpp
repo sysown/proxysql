@@ -45,6 +45,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <poll.h>
 #include <set>
 #include <string>
 #include <sys/socket.h>
@@ -78,6 +79,7 @@ constexpr uint32_t STEP_US = 200 * 1000;
 constexpr int CHECKS_PER_PROTOCOL = 17;
 constexpr int CHECKS_CONNECT_FAULTS = 6;
 constexpr int CHECKS_CANCELS = 1;
+constexpr int CHECKS_PGSQL_DEADLINES = 2;
 
 /** One client connection, through either protocol. */
 struct client_t {
@@ -315,9 +317,8 @@ void check_lowered_wait_timeout(const protocol_t& p) {
 
 /**
  * A result fetch that stops on its per-run limit with the rest already read is not left to the sweep.
- * With threshold_resultset_size at 1024 a handler stops after 8192 bytes. The 12 rows of
- * 1000 bytes arrive together, so the connection has read all of them by then, and nothing
- * more will come from the backend socket.
+ * Use enough rows to exceed the per-run fetch limit even when the native PgSQL
+ * framer reads the result in multiple chunks.
  */
 void check_paused_fetch(const protocol_t& p) {
 	const string var = "runtime_global_variables WHERE variable_name='" + p.name;
@@ -328,10 +329,12 @@ void check_paused_fetch(const protocol_t& p) {
 		&& set_vars(p, { { "threshold_resultset_size", "1024" } });
 	auto c = p.connect();
 	ready = ready && c && c->query(1);
-	const string q = p.name == "mysql"
+	const bool mysql = p.name == "mysql";
+	const long expected_rows = mysql ? 12 : 64;
+	const string q = mysql
 		? "SELECT REPEAT('x',1000) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6"
 			" UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9 UNION ALL SELECT 10 UNION ALL SELECT 11 UNION ALL SELECT 12) t"
-		: "SELECT REPEAT('x',1000) FROM generate_series(1,12)";
+		: "SELECT REPEAT('x',1000) FROM generate_series(1," + std::to_string(expected_rows) + ")";
 	constexpr int ROUNDS = 6;
 	const long long resumes = status_value(p, "Worker_epoll_fetch_resumes");
 	const long long rescues = status_value(p, "Worker_epoll_sweep_rescues");
@@ -341,7 +344,7 @@ void check_paused_fetch(const protocol_t& p) {
 		const auto start = std::chrono::steady_clock::now();
 		const long rows = c->rows(q);
 		const long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-		if (rows == 12) complete++;
+		if (rows == expected_rows) complete++;
 		if (ms > worst) worst = ms;
 		diag("%s: round %d: %ld rows in %ld ms", p.name.c_str(), i, rows, ms);
 	}
@@ -456,24 +459,22 @@ void run_pgsql_cancels(const protocol_t& p) {
 	worker_mode_t m {};
 	const bool ready = set_vars(p, { { "worker_epoll_client_threshold", "0" }, { "worker_epoll_switch_interval_ms", "0" } })
 		&& wait_in_epoll(p, threads, m);
+	auto backend = pg_connect(pg_server_opts(cl).dbname("postgres").connect_timeout(5));
 	constexpr int ROUNDS = 10, REQUESTS = 16;
 	int cancelled = 0;
-	for (int i = 0; ready && i < ROUNDS; i++) {
-		// A new connection each round: a late request must not hit the next query.
+	for (int i = 0; ready && backend && i < ROUNDS; i++) {
+		// A new frontend and a distinct query identify this round even on a shared backend.
 		auto conn = pg_create_connection(cl, BACKEND);
-		if (!conn || !PQsendQuery(conn.get(), "SELECT pg_sleep(30)")) break;
-		PQflush(conn.get());
-		// A cancel request is dropped unless the session is running its query on a backend.
-		const string sid = std::to_string(PQbackendPID(conn.get()));
+		const string query = "SELECT pg_sleep(30) AS epoll_cancel_" + std::to_string(getpid()) + "_" + std::to_string(i);
+		if (!conn || !PQsendQuery(conn.get(), query.c_str())) break;
+		// The proxy can report an active backend before PostgreSQL starts the statement.
 		const auto running = wait_for_cond<string>([&]() -> rc_t<string> {
-			const string n = admin_value("SELECT COUNT(*) FROM stats_pgsql_processlist WHERE SessionID=" + sid
-				+ " AND command='Query' AND backend_state='active'");
+			const string n = pg_scalar(backend.get(), "SELECT count(*) FROM pg_stat_activity WHERE query='" + query
+				+ "' AND state='active' AND wait_event='PgSleep'");
 			return { n == "1" ? 1 : 0, n };
 		}, WAIT_US, 20 * 1000);
 		if (running.first) {
-			diag("pgsql: round %d: session %s is not running its query after %u s: %s", i, sid.c_str(), WAIT_US / 1000000,
-				admin_value("SELECT COUNT(*) || ' row(s), command ' || IFNULL(MAX(command),'-') || ', backend ' || IFNULL(MAX(backend_state),'-')"
-					" FROM stats_pgsql_processlist WHERE SessionID=" + sid).c_str());
+			diag("pgsql: round %d: the backend did not enter pg_sleep", i);
 			break;
 		}
 		PGcancel* cancel = PQgetCancel(conn.get());
@@ -494,6 +495,85 @@ void run_pgsql_cancels(const protocol_t& p) {
 	ok(cancelled == ROUNDS && fresh && fresh->query(1),
 		"pgsql: %d simultaneous cancel requests cancel the query (%d of %d rounds) and a new client is served", REQUESTS, cancelled, ROUNDS);
 	if (fresh) fresh->close();
+}
+
+/** An autocommit SQL error must not make an idle client escape expiry. */
+void check_pgsql_error_idle_timeout(const protocol_t& p) {
+	const string prefix = "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-";
+	const string wait = admin_value(prefix + "wait_timeout'");
+	const string trx = admin_value(prefix + "max_transaction_idle_time'");
+	const bool configured = !wait.empty() && !trx.empty() &&
+		set_vars(p, { { "wait_timeout", "1000" }, { "max_transaction_idle_time", "3000" } });
+	auto conn = configured ? pg_create_connection(cl, BACKEND) : PGConnPtr { nullptr, PQfinish };
+	bool query_failed = false;
+	bool disconnected = false;
+	if (conn) {
+		PGresult* result = PQexec(conn.get(), "SELECT 1/0");
+		const char* state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+		query_failed = state && std::strcmp(state, "22012") == 0;
+		PQclear(result);
+		if (query_failed) {
+			pollfd fd { PQsocket(conn.get()), POLLIN, 0 };
+			// A processlist can hide idle sessions. Verify that the socket was closed.
+			disconnected = poll(&fd, 1, 7000) > 0 && PQconsumeInput(conn.get()) == 0;
+		}
+	}
+	ok(configured && query_failed && disconnected, "pgsql: an autocommit SQL error does not prevent idle expiry");
+	if (configured) set_vars(p, { { "wait_timeout", wait }, { "max_transaction_idle_time", trx } });
+}
+
+/** A cancel received during backend setup must still reach the client statement. */
+void check_pgsql_cancel_during_init(const protocol_t& p) {
+	const string init = admin_value("SELECT COALESCE(MAX(variable_value),'') FROM runtime_global_variables WHERE variable_name='pgsql-init_connect'");
+	const bool configured = set_vars(p, { { "init_connect", "DO $$ BEGIN PERFORM pg_sleep(0.75); END $$" } });
+	constexpr int ROUNDS = 6;
+	int cancelled = 0;
+	for (int i = 0; configured && i < ROUNDS; ++i) {
+		auto conn = pg_create_connection(cl, BACKEND);
+		if (!conn || PQsendQuery(conn.get(), "SELECT /* create_new_connection=1 */ pg_sleep(0.12)") != 1) break;
+		const string sid = std::to_string(PQbackendPID(conn.get()));
+		const auto initializing = wait_for_cond<string>([&]() -> rc_t<string> {
+			const string n = admin_value("SELECT count(*) FROM stats_pgsql_processlist WHERE SessionID=" + sid
+				+ " AND command='Setting init connect' AND backend_state='active'");
+			return { n == "1" ? 1 : 0, n };
+		}, 5 * 1000 * 1000, 10 * 1000);
+		if (initializing.first != 0) break;
+		PGcancel* cancel = PQgetCancel(conn.get());
+		char error[256] {};
+		const bool sent = cancel && PQcancel(cancel, error, sizeof(error)) == 1;
+		PQfreeCancel(cancel);
+		if (!sent) break;
+		bool query_cancelled = false;
+		while (PGresult* result = PQgetResult(conn.get())) {
+			const char* state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+			query_cancelled |= state && std::strcmp(state, "57014") == 0;
+			PQclear(result);
+		}
+		if (query_cancelled && pg_scalar(conn.get(), "SELECT 42") == "42") ++cancelled;
+	}
+	ok(cancelled == ROUNDS, "pgsql: cancel during init_connect cancels the client statement and the next query succeeds (%d/%d)",
+		cancelled, ROUNDS);
+	string escaped;
+	for (char ch : init) {
+		escaped += ch;
+		if (ch == '\'') escaped += ch;
+	}
+	set_vars(p, { { "init_connect", escaped } });
+}
+
+void run_pgsql_deadlines(const protocol_t& p) {
+	if (worker_engine(p) != "epoll") {
+		skip(CHECKS_PGSQL_DEADLINES, "pgsql: the worker engine is not epoll");
+		return;
+	}
+	worker_mode_t m {};
+	const int threads = atoi(admin_value("SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-threads'").c_str());
+	if (!set_vars(p, { { "worker_epoll_client_threshold", "0" } }) || !wait_in_epoll(p, threads, m)) {
+		for (int i = 0; i < CHECKS_PGSQL_DEADLINES; ++i) ok(false, "pgsql: could not enter epoll mode");
+		return;
+	}
+	check_pgsql_error_idle_timeout(p);
+	check_pgsql_cancel_during_init(p);
 }
 
 /** The address of this host on the route to ProxySQL, or "" on error. */
@@ -590,7 +670,7 @@ int main(int argc, char** argv) {
 		diag("Failed to get the required environmental variables.");
 		return EXIT_FAILURE;
 	}
-	plan(2 * CHECKS_PER_PROTOCOL + CHECKS_CONNECT_FAULTS + CHECKS_CANCELS);
+	plan(2 * CHECKS_PER_PROTOCOL + CHECKS_CONNECT_FAULTS + CHECKS_CANCELS + CHECKS_PGSQL_DEADLINES);
 
 	admin = init_mysql_conn(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
 	if (!admin) {
@@ -655,6 +735,7 @@ int main(int argc, char** argv) {
 	run_protocol(pgsql_p);
 	run_mysql_connect_faults(mysql_p);
 	run_pgsql_cancels(pgsql_p);
+	run_pgsql_deadlines(pgsql_p);
 
 	mysql_close(admin);
 	return exit_status();

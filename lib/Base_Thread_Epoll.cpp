@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <vector>
+#include <poll.h>
 #include <sys/stat.h>
 
 #include "cpp.h"
@@ -74,6 +75,41 @@ inline bool async_in_flight(DS *ds) {
 		ds->myconn && ds->myconn->async_state_machine != ASYNC_IDLE;
 }
 
+/** @brief Dispatches a frontend event that may still be queued after a full epoll batch. */
+template<typename T, typename DS>
+bool dispatch_expiring_frontend(T *thr, DS *ds) {
+	if (ds == nullptr || !stream_in_poll(thr, ds)) return false;
+	const unsigned int idx = ds->poll_fds_idx;
+	pollfd p = thr->mypolls.fds[idx];
+	int rc;
+	do {
+		rc = poll(&p, 1, 0);
+	} while (rc < 0 && errno == EINTR);
+	if (rc <= 0) return false;
+	thr->mypolls.fds[idx].revents = p.revents;
+	thr->process_data_on_data_stream(ds, idx);
+	return true;
+}
+
+/** @brief Whether the PgSQL handler can act on a cancel in this state. */
+bool pgsql_cancel_ready(const PgSQL_Session *sess, const PgSQL_Data_Stream *ds) {
+	if (ds->myconn == nullptr) return false;
+	switch (sess->status) {
+	case FAST_FORWARD:
+		return true;
+	case PROCESSING_STMT_PREPARE:
+	case PROCESSING_STMT_EXECUTE:
+	case PROCESSING_STMT_DESCRIBE:
+	case PROCESSING_STMT_BIND:
+	case PROCESSING_STMT_CLOSE:
+	case PROCESSING_EXTQ_BATCH:
+	case PROCESSING_QUERY:
+		return ds->myconn->async_state_machine != ASYNC_IDLE;
+	default:
+		return false;
+	}
+}
+
 } // namespace
 
 template<typename T, typename S>
@@ -119,7 +155,9 @@ bool Base_Thread::epoll_parked(S *sess) {
 	if (sess->waiter_node.session || sess->continuation_queued) return false;
 	if (epoll_state->is_ready(sess->epoll)) return false;
 	if (sess->pause_until > curtime || sess->to_process) return false;
-	if (sess->has_any_backend()) return false;
+	// A PgSQL error can release its backend before clearing active_transactions.
+	// Keep transaction timeout checks in the maintenance sweep.
+	if (sess->active_transactions || sess->has_any_backend()) return false;
 	if (c->PSarrayIN && c->PSarrayIN->len) return false;
 	if (proxysql_stream_output_pending(*c) || c->data_in_rbio()) return false;
 	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
@@ -211,11 +249,10 @@ void Base_Thread::epoll_touched_pass() {
 		// (c) PgSQL cancel: wake the session once the connection is active.
 		if constexpr (std::is_same_v<T, PgSQL_Thread>) {
 			auto *bds = sess->mybe ? sess->mybe->server_myds : nullptr;
-			if (bds && bds->cancel_query) {
-				// The handler acts on it once the connection is active (or in fast forward):
-				// wake once then, instead of the poll loop's 1 ms wake-ups (DESIGN.md §6.5).
-				if ((e->flags & EPS_CANCEL_SEEN) == 0 && bds->myconn &&
-					(bds->myconn->async_state_machine != ASYNC_IDLE || sess->status == FAST_FORWARD)) {
+			if (bds && bds->cancel_query && pgsql_cancel_ready(sess, bds)) {
+				// Setup commands can be active without being able to consume the cancel.
+				// Wake once when the client statement can act on it.
+				if ((e->flags & EPS_CANCEL_SEEN) == 0) {
 					e->flags |= EPS_CANCEL_SEEN;
 					sess->to_process = 1;
 					st.enqueue_ready(*e);
@@ -394,23 +431,23 @@ void Base_Thread::epoll_timers() {
 				due = true;
 			}
 		}
-		bool check = false;
-		if (sess->status == CONNECTING_CLIENT &&
-			sess->IdleTime() / 1000 > connect_timeout_client) {
-			check = true; // the READY body closes it, as process_all_sessions() does
+		const unsigned long long sess_time = (parked || sess->status == CONNECTING_CLIENT) ? sess->IdleTime() : 0;
+		const bool check = sess->status == CONNECTING_CLIENT && sess_time / 1000 > connect_timeout_client;
+		unsigned long long wt = global_wait_timeout;
+		if constexpr (std::is_same_v<T, MySQL_Thread>) {
+			wt = std::min(wt, (unsigned long long)sess->wait_timeout);
 		}
-		if (parked) {
-			// PARKED idle deadline: the maintenance check that the sweep skips.
-			const unsigned long long sess_time = sess->IdleTime();
-			unsigned long long wt = global_wait_timeout;
-			if constexpr (std::is_same_v<T, MySQL_Thread>) {
-				wt = std::min(wt, (unsigned long long)sess->wait_timeout);
-			}
-			if (sess_time / 1000 > wt) {
-				unsigned int unused_total = 0;
-				thr->ProcessAllSessions_MaintenanceLoop(sess, sess_time, unused_total);
-				due = true;
-			}
+		const bool idle_due = parked && sess_time / 1000 > wt;
+		// The next batch may contain input from this client. Check only clients
+		// about to expire so idle deadlines still fire under continuous load.
+		if ((check || idle_due) && epoll_set->batch_full && dispatch_expiring_frontend(thr, sess->client_myds)) {
+			st.mark_ready(*e);
+			continue;
+		}
+		if (idle_due) {
+			unsigned int unused_total = 0;
+			thr->ProcessAllSessions_MaintenanceLoop(sess, sess_time, unused_total);
+			due = true;
 		}
 		if (due) {
 			sess->to_process = 1;
