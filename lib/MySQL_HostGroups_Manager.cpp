@@ -2590,6 +2590,19 @@ void MySQL_HostGroups_Manager::generate_mysql_group_replication_hostgroups_table
 	pthread_mutex_unlock(&Group_Replication_Info_mutex);
 }
 
+/**
+ * @brief Replaces a hosts resultset of the Monitor, and increments its version if the content changed.
+ * @details The mutex that protects the resultset must be held.
+ */
+static void replace_monitor_hosts_resultset(SQLite3_result*& current, uint64_t& version, SQLite3_result* resultset) {
+	const uint64_t current_checksum = current ? current->raw_checksum() : 0;
+	if (resultset->raw_checksum() != current_checksum) {
+		version++;
+	}
+	delete current;
+	current = resultset;
+}
+
 void MySQL_HostGroups_Manager::generate_mysql_group_replication_hostgroups_monitor_resultset() {
 	pthread_mutex_lock(&GloMyMon->group_replication_mutex);
 	{
@@ -2602,10 +2615,9 @@ void MySQL_HostGroups_Manager::generate_mysql_group_replication_hostgroups_monit
 			" hostgroup_id=reader_hostgroup OR hostgroup_id=offline_hostgroup WHERE active=1 GROUP BY hostname, port";
 		mydb->execute_statement(query, &error , &cols , &affected_rows , &resultset);
 		if (resultset) {
-			if (GloMyMon->Group_Replication_Hosts_resultset) {
-				delete GloMyMon->Group_Replication_Hosts_resultset;
-			}
-			GloMyMon->Group_Replication_Hosts_resultset=resultset;
+			replace_monitor_hosts_resultset(
+				GloMyMon->Group_Replication_Hosts_resultset, GloMyMon->Group_Replication_Hosts_resultset_version, resultset
+			);
 		}
 	}
 	pthread_mutex_unlock(&GloMyMon->group_replication_mutex);
@@ -8453,11 +8465,9 @@ void MySQL_HostGroups_Manager::update_aws_aurora_hosts_monitor_resultset(bool lo
 	}
 
 	if (resultset) {
-		if (GloMyMon->AWS_Aurora_Hosts_resultset) {
-			delete GloMyMon->AWS_Aurora_Hosts_resultset;
-		}
-		GloMyMon->AWS_Aurora_Hosts_resultset=resultset;
-		GloMyMon->AWS_Aurora_Hosts_resultset_checksum=resultset->raw_checksum();
+		replace_monitor_hosts_resultset(
+			GloMyMon->AWS_Aurora_Hosts_resultset, GloMyMon->AWS_Aurora_Hosts_resultset_version, resultset
+		);
 	}
 
 	if (lock) {

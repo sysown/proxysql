@@ -937,7 +937,6 @@ class ProxySQL_Admin {
 
 #ifdef PROXYSQLTSDB
 	// TSDB
-	void init_tsdb_variables();
 	void flush_tsdb_variables___runtime_to_database(SQLite3DB *db, bool replace, bool del, bool onlyifempty, bool runtime=false);
 	FlushVariableStats flush_tsdb_variables___database_to_runtime(SQLite3DB *db, bool replace);
 	void load_tsdb_variables_to_runtime() { flush_tsdb_variables___database_to_runtime(admindb, true); }

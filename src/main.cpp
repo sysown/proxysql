@@ -2036,10 +2036,6 @@ bool ProxySQL_Main_init_phase3___start_all() {
 		GloAdmin->init_ldap_variables();
 	}
 
-#ifdef PROXYSQLTSDB
-	GloAdmin->init_tsdb_variables();
-#endif
-
 // init_genai_variables() / init_mcp_variables() moved to the genai
 // plugin's start() callback (Steps 4.C, 4.F, 5).  Core no longer
 // reaches into the runtime via init_*_variables; the plugin pulls

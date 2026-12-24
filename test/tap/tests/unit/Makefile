@@ -357,7 +357,7 @@ PSQLTSDB :=
 ifeq ($(PROXYSQLTSDB),1)
 	PSQLTSDB := -DPROXYSQLTSDB
 else
-ifneq ($(shell nm $(LIBPROXYSQLAR) 2>/dev/null | grep -c init_tsdb_variables),0)
+ifneq ($(shell nm $(LIBPROXYSQLAR) 2>/dev/null | grep -c flush_tsdb_variables___runtime_to_database),0)
 	PROXYSQLTSDB := 1
 	PSQLTSDB := -DPROXYSQLTSDB
 endif

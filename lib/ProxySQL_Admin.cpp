@@ -3380,12 +3380,6 @@ void ProxySQL_Admin::init_pgsql_variables() {
 }
 
 #ifdef PROXYSQLTSDB
-void ProxySQL_Admin::init_tsdb_variables() {
-	flush_tsdb_variables___runtime_to_database(configdb, false, false, false, false);
-	flush_tsdb_variables___runtime_to_database(admindb, false, true, false, false);
-	load_tsdb_variables_to_runtime();
-}
-
 void ProxySQL_Admin::flush_tsdb_variables___runtime_to_database(SQLite3DB *db, bool replace, bool del, bool onlyifempty, bool runtime) {
 	if (onlyifempty) {
 		char *error=NULL;
