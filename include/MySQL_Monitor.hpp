@@ -652,11 +652,18 @@ class MySQL_Monitor {
 	//std::map<char *, MyGR_monitor_node *, cmp_str> Group_Replication_Hosts_Map;
 	std::map<std::string, MyGR_monitor_node *> Group_Replication_Hosts_Map;
 	SQLite3_result *Group_Replication_Hosts_resultset;
+	/**
+	 * @brief Incremented when the content of 'Group_Replication_Hosts_resultset' changes. The monitoring
+	 *   threads exit when it is not the one they were started for. A checksum does not serve: after a
+	 *   change and its reverse it is the same again, and a thread that saw neither would not exit.
+	 */
+	uint64_t Group_Replication_Hosts_resultset_version;
 	std::map<std::string, Galera_monitor_node *> Galera_Hosts_Map;
 	SQLite3_result *Galera_Hosts_resultset;
 	std::map<std::string, AWS_Aurora_monitor_node *> AWS_Aurora_Hosts_Map;
 	SQLite3_result *AWS_Aurora_Hosts_resultset;
-	uint64_t AWS_Aurora_Hosts_resultset_checksum;
+	/// Like 'Group_Replication_Hosts_resultset_version', for 'AWS_Aurora_Hosts_resultset'.
+	uint64_t AWS_Aurora_Hosts_resultset_version;
 	std::unordered_map<std::string, AWS_RDS_BGD_Server_Status> aws_rds_bgd_server_status;
 	std::shared_ptr<SQLite3_result> AWS_RDS_BGD_Hosts_resultset;
 	uint64_t AWS_RDS_BGD_Hosts_checksum;

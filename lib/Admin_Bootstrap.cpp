@@ -1269,6 +1269,11 @@ bool ProxySQL_Admin::init(const bootstrap_info_t& bootstrap_info) {
 	flush_pgsql_variables___runtime_to_database(configdb, false, false, false);
 	flush_pgsql_variables___runtime_to_database(admindb, false, true, false);
 
+#ifdef PROXYSQLTSDB
+	flush_tsdb_variables___runtime_to_database(configdb, false, false, false);
+	flush_tsdb_variables___runtime_to_database(admindb, false, true, false);
+#endif
+
 	load_or_update_global_settings(configdb);
 
 	// Insert or update the configuration from 'disk'
