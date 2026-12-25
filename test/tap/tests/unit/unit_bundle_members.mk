@@ -43,7 +43,7 @@ pgsql_unit_suite-t := \
 	pgsql_midbatch_reset_refused_unit-t pgsql_monitor_unit-t pgsql_named_portal_teardown_unit-t \
 	pgsql_output_span_unit-t pgsql_parser_command_type_unit-t pgsql_poison_rollback_cancel_unit-t \
 	pgsql_query_processor_unit-t pgsql_reconcile_unit-t pgsql_response_framer_traffic_unit-t \
-	pgsql_response_framer_unit-t pgsql_sasl_initial_response_unit-t pgsql_scheduler_contract_unit-t \
+	pgsql_response_framer_unit-t pgsql_sasl_initial_response_unit-t pgsql_scheduler_contract_unit-t pgsql_pooling_mode_unit-t \
 	pgsql_scram_client_final_unit-t pgsql_servers_ssl_params_unit-t pgsql_set_tracked_vars_regexp_unit-t \
 	pgsql_set_transaction_regexp_unit-t pgsql_stable_io_unit-t pgsql_start_client_tls_unit-t \
 	pgsql_startup_options_escape_unit-t pgsql_tokenizer_unit-t pgsql_txn_end_classifier_unit-t \
