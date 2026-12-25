@@ -25,6 +25,138 @@ extern PgSQL_Logger* GloPgSQL_Logger;
 extern MySQL_Logger* GloMyLogger;
 #ifdef PROXYSQL31
 
+#if PROXYSQL_WORKER_EPOLL
+template<class Thread, class Session, class Stream>
+static void test_worker_epoll(const char *protocol) {
+	Thread worker;
+	if (!worker.init()) BAIL_OUT("worker initialization failed");
+	worker.curtime = monotonic_time();
+	worker.maintenance_loop = false;
+	auto& engine = worker.frontend_epoll;
+	ok(!engine.want(127, worker.curtime) && engine.want(128, worker.curtime),
+		"%s enters epoll at the high watermark", protocol);
+	engine.start(worker.curtime);
+	ok(engine.want(1, worker.curtime + 999999) && engine.want(96, worker.curtime + 1000000) &&
+		!engine.want(95, worker.curtime + 1000000), "%s enforces cooldown and hysteresis", protocol);
+	if (!worker.frontend_epoll.enabled()) BAIL_OUT("epoll initialization failed");
+	int fds[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) BAIL_OUT("socketpair failed");
+	auto *s = new Session();
+	s->thread = &worker;
+	s->connections_handler = true;
+	s->client_authenticated = true;
+	s->status = WAITING_CLIENT_DATA;
+	auto *front = s->client_myds = new Stream();
+	front->init(MYDS_FRONTEND, s, fds[0]);
+	if constexpr (std::is_same_v<Thread, MySQL_Thread>)
+		front->myconn = new MySQL_Connection();
+	else
+		front->myconn = new PgSQL_Connection(true);
+	front->DSS = STATE_SLEEP;
+	worker.mysql_sessions->add(s);
+	worker.mypolls.add(POLLIN, fds[0], front, worker.curtime);
+	auto park = [&] {
+		worker.curtime += 2000;
+		worker.template park_idle_frontends<Thread, Session>(1);
+	};
+	auto resume = [&] { worker.template resume_frontends<Thread, Session>(1000); };
+	auto poll_once = [&](int timeout) {
+		for (unsigned i = 0; i < worker.mypolls.len; ++i) worker.mypolls.fds[i].revents = 0;
+		if (engine.enabled()) engine.prepare(worker.mypolls);
+		return engine.wait(worker.mypolls, timeout);
+	};
+	front->queueOUT.partial = 1;
+	park();
+	ok(front->poll_fds_idx >= 0, "%s keeps partial output active", protocol);
+	front->queueOUT.partial = 0;
+	park();
+	ok(!worker.session_count(false) && worker.session_count() == 1 && worker.session_at(0) == s &&
+		front->poll_fds_idx < 0 && s->IdleTime() >= 1000, "%s idle session leaves active scans and stays visible", protocol);
+	if (write(fds[1], "Q", 1) != 1) BAIL_OUT("write failed");
+	ok(poll_once(100) > 0, "%s idle input wakes poll through epoll", protocol);
+	resume();
+	ok(worker.session_count(false) == 1 && !worker.frontend_epoll.idle.len &&
+		front->poll_fds_idx >= 0 && (worker.mypolls.fds[front->poll_fds_idx].revents & POLLIN),
+		"%s idle input is dispatched in the same pass", protocol);
+	char ch;
+	if (read(fds[0], &ch, 1) != 1) BAIL_OUT("read failed");
+	const auto token = s->frontend_watch.id;
+	if (write(fds[1], "AB", 2) != 2) BAIL_OUT("write failed");
+	for (unsigned i = 0; i < 2; ++i) {
+		ok(poll_once(100) > 0 && engine.ready() && s->frontend_watch.id == token,
+			"%s active client keeps its registration across partial reads", protocol);
+		resume();
+		if (read(fds[0], &ch, 1) != 1) BAIL_OUT("read failed");
+	}
+	park();
+	worker.template switch_frontends<Thread, Session>(false);
+	ok(!engine.enabled() && !engine.idle.len && worker.session_count() == 1 &&
+		front->poll_fds_idx >= 0 && !s->frontend_watch.id,
+		"%s falling below the watermark restores idle poll coverage", protocol);
+	worker.template switch_frontends<Thread, Session>(true);
+	park();
+	worker.maintenance_loop = true;
+	worker.curtime += 2000000;
+	resume();
+	ok(s->killed && front->poll_fds_idx >= 0, "%s idle expiration restores the session for cleanup", protocol);
+	s->killed = false;
+	worker.maintenance_loop = false;
+	s->status = CONNECTING_SERVER;
+	worker.enter_waiter(s, 815);
+	if (write(fds[1], "Q", 1) != 1) BAIL_OUT("write failed");
+	ok(front->poll_fds_idx < 0 && poll_once(100) > 0, "%s queued input is detected once", protocol);
+	resume();
+	ok(poll_once(0) == 0, "%s queued input stays quiet until checkout", protocol);
+	worker.template switch_frontends<Thread, Session>(false);
+	ok(front->poll_fds_idx >= 0 && worker.waiter_lists.head(815) == &s->waiter_node,
+		"%s fallback restores poll without changing waiter order", protocol);
+	worker.drop_from_poll(front);
+	worker.template switch_frontends<Thread, Session>(true);
+	ok(s->frontend_watch.id && poll_once(0) == 0, "%s switch covers an already parked waiter", protocol);
+	ok(engine.covers_waiter(s->frontend_watch, front->fd) &&
+		!engine.covers_waiter(s->frontend_watch, fds[1]) && waiter_frontend_alive(*s),
+		"%s only trusts a disconnect watch on the current socket", protocol);
+
+	// Saturate one collection with unrelated input. A FIN may be waiting
+	// behind these events, so the checkout probe must still be available.
+	struct Input {
+		struct StreamStub { int fd; } stream;
+		StreamStub *client_myds = &stream;
+		Worker_Epoll::Watch frontend_watch;
+	};
+	Input inputs[256];
+	int peers[256];
+	for (unsigned i = 0; i < 256; ++i) {
+		int pair[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) BAIL_OUT("socketpair failed");
+		inputs[i].stream.fd = pair[0];
+		peers[i] = pair[1];
+		if (!engine.watch(&inputs[i], POLLIN) || write(peers[i], "X", 1) != 1)
+			BAIL_OUT("failed to fill the epoll batch");
+	}
+	unsigned ready = 0;
+	engine.template collect<Input>([&](Input *, uint32_t) { ++ready; });
+	ok(ready == 256 && !engine.covers_waiter(s->frontend_watch, front->fd),
+		"%s retains checkout probes after a full epoll batch", protocol);
+	for (unsigned i = 0; i < 256; ++i) {
+		engine.forget(&inputs[i]);
+		close(inputs[i].stream.fd);
+		close(peers[i]);
+	}
+	ok(poll_once(0) == 0 && engine.covers_waiter(s->frontend_watch, front->fd),
+		"%s resumes epoll coverage once the backlog clears", protocol);
+	if (shutdown(fds[1], SHUT_WR)) BAIL_OUT("shutdown failed");
+	ok(poll_once(100) > 0, "%s queued half-close wakes poll behind unread input", protocol);
+	resume();
+	ok(!s->healthy && !waiter_frontend_alive(*s), "%s disconnected waiter becomes ineligible for checkout", protocol);
+	s->client_authenticated = false;
+	worker.unregister_session(0);
+	ok(!s->frontend_watch.id && worker.waiter_lists.empty(), "%s teardown removes the watch and waiter", protocol);
+	delete s;
+	close(fds[1]);
+}
+#endif
+
 static PgSQL_Session* new_pgsql_client(PgSQL_Thread& worker, int (&fds)[2], int hid) {
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) BAIL_OUT("socketpair failed");
 	auto* sess = new PgSQL_Session();
@@ -42,6 +174,43 @@ static PgSQL_Session* new_pgsql_client(PgSQL_Thread& worker, int (&fds)[2], int 
 	worker.mypolls.add(POLLIN, fds[0], client, worker.curtime);
 	return sess;
 }
+
+
+static void test_checkout_progress() {
+	PgSQL_Thread worker;
+	if (!worker.init()) BAIL_OUT("worker initialization failed");
+	worker.curtime = monotonic_time();
+	worker.status_variables.stvar[st_var_ConnPool_get_conn_success] = 2000;
+	worker.partition_pool_nulls = 1;
+	pgsql_thread___poll_timeout = 2000;
+	ok(worker.run_ComputePollTimeout() == 2000, "unrelated checkout activity does not trigger short polling");
+}
+
+#if PROXYSQL_PGSQL_READY_SESSIONS
+static void test_ready_snapshot() {
+	PgSQL_Thread worker;
+	if (!worker.init()) BAIL_OUT("worker initialization failed");
+	worker.curtime = monotonic_time();
+	int fds[2];
+	auto* sess = new_pgsql_client(worker, fds, 816);
+	if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0) BAIL_OUT("cannot make frontend nonblocking");
+	sess->client_myds->pkts_recv = 1; // Startup already completed.
+	const auto idx = sess->client_myds->poll_fds_idx;
+	sess->to_process = 1;
+	const unsigned char terminate[] = {'X', 0, 0, 0, 4};
+	if (write(fds[1], terminate, sizeof(terminate)) != sizeof(terminate)) BAIL_OUT("cannot send Terminate");
+	worker.mypolls.fds[idx].revents = POLLIN;
+	PgSQL_Thread::ReadySessions ready;
+	ready.complete = true;
+	worker.ProcessAllMyDS_AfterPoll(&ready);
+	ok(ready.complete && ready.clients.size() == 1 && ready.clients.front() == sess,
+		"a previous runnable flag does not hide a new socket event");
+	worker.process_ready_sessions(ready);
+	ok(worker.mysql_sessions->len == 0 && worker.session_continuations.empty(),
+		"ready dispatch drains the command and removes the closing session");
+	close(fds[1]);
+}
+#endif
 
 static void test_speculative_miss() {
 	PgSQL_Thread worker;
@@ -302,8 +471,6 @@ static void test_paused_buffered_work() {
 	ok(worker.mysql_sessions->len == 1,
 		"queued next command does not execute before its pause expires");
 	worker.curtime += 100000;
-    worker.apt_bucket_start = 0;
-    worker.apt_last_queries = 0;
     worker.status_variables.stvar[st_var_queries] = 17;
 	ok(worker.run_ComputePollTimeout() == 0,
 		"buffered work is runnable at its deadline without fresh socket input");
@@ -311,10 +478,7 @@ static void test_paused_buffered_work() {
 	ok(worker.mysql_sessions->len == 0 && worker.run_ComputePollTimeout() == 2000,
 		"normal handler consumes queued Terminate and removes its runnable entry");
     worker.mypolls.poll_timeout = 500;
-    worker.apt_bucket_start = 0;
-    worker.apt_last_queries = 0;
-    ok(worker.run_ComputePollTimeout() == 0 && worker.apt_bucket_start == worker.curtime && worker.apt_last_queries == 17,
-       "an unqueued sub-millisecond timeout still samples the adaptive window");
+	ok(worker.run_ComputePollTimeout() == 0, "an unqueued sub-millisecond timeout is preserved");
 	close(fds[1]);
 }
 
@@ -592,12 +756,24 @@ static void test_mysql_paused_buffered_work() {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(48);
+	int tests = 48;
+#if PROXYSQL_WORKER_EPOLL
+	tests += 40;
+#endif
+	++tests;
+#if PROXYSQL_PGSQL_READY_SESSIONS
+	tests += 2;
+#endif
+	plan(tests);
 	if (test_init_minimal() || test_init_auth() || test_init_query_processor() || test_init_hostgroups())
 		BAIL_OUT("scheduler test initialization failed");
 	GloPgSQL_Logger = new PgSQL_Logger();
 	GloMyLogger = new MySQL_Logger();
 	pgsql_thread___connect_retries_delay = 1;
+#if PROXYSQL_WORKER_EPOLL
+	test_worker_epoll<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>("MySQL");
+	test_worker_epoll<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>("PostgreSQL");
+#endif
 	test_speculative_miss();
 	test_buffered_timeout_retry();
 	test_mysql_speculative_miss();
@@ -608,6 +784,10 @@ int main() {
 	test_mysql_completion_output();
 	test_paused_buffered_work();
 	test_mysql_paused_buffered_work();
+	test_checkout_progress();
+#if PROXYSQL_PGSQL_READY_SESSIONS
+	test_ready_snapshot();
+#endif
 	delete GloMyLogger; GloMyLogger = nullptr;
 	delete GloPgSQL_Logger;
 	GloPgSQL_Logger = nullptr;
