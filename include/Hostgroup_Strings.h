@@ -1,11 +1,12 @@
 #ifndef __CLASS_HOSTGROUP_STRINGS_H
 #define __CLASS_HOSTGROUP_STRINGS_H
 
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 
 /**
- * @brief Per-hostgroup attribute strings that worker threads read when they
+ * @brief Per-hostgroup attributes that worker threads read when they
  *   open backend connections.
  * @details LOAD ... SERVERS TO RUNTIME frees and replaces these strings in the
  *   hostgroup (under the Hostgroup Manager lock). Worker threads never read
@@ -15,6 +16,7 @@
  */
 struct HostgroupStrings {
 	std::string init_connect;
+	uint64_t configured_connections { 0 };
 #ifdef PROXYSQL40
 	std::string aws_iam_region;
 #endif // PROXYSQL40

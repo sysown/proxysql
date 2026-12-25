@@ -17,6 +17,10 @@ using json = nlohmann::json;
 #include "proxysql.h"
 #include "cpp.h"
 #include "PgSQL_Thread.h"
+#ifdef PROXYSQL31
+#include "AdaptiveLocalCache.h"
+#include "DataStreamOutputPending.h"
+#endif
 #include <dirent.h>
 #include <libgen.h>
 #include "re2/re2.h"
@@ -3008,6 +3012,13 @@ PgSQL_Threads_Handler::~PgSQL_Threads_Handler() {
 
 PgSQL_Thread::~PgSQL_Thread() {
 
+#if PROXYSQL_WORKER_EPOLL
+	while (frontend_epoll.idle.len) {
+		auto *s = static_cast<PgSQL_Session*>(frontend_epoll.idle.index(frontend_epoll.idle.len - 1));
+		frontend_epoll.forget(s);
+		delete s;
+	}
+#endif
 	if (mysql_sessions) {
 		while (mysql_sessions->len) {
 			PgSQL_Session* sess = (PgSQL_Session*)mysql_sessions->remove_index_fast(0);
@@ -3300,6 +3311,9 @@ void PgSQL_Thread::unregister_session(int idx) {
 	PgSQL_Session* sess = (PgSQL_Session*)mysql_sessions->index(idx);
 	cancel_session_continuation(sess);
 	leave_waiter(sess, false);
+#if PROXYSQL_WORKER_EPOLL
+	frontend_epoll.forget(sess);
+#endif
 	drop_from_poll(sess->client_myds);
 	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
 	proxy_debug(PROXY_DEBUG_NET, 1, "Thread=%p, Session=%p -- Unregistered session\n", this, sess);
@@ -3329,23 +3343,35 @@ void PgSQL_Thread::close_scheduled_session(unsigned index) {
     delete sess;
 }
 
+static inline bool park_waiting_frontend(PgSQL_Session *sess) {
+#if PROXYSQL_WORKER_EPOLL
+	if (sess->thread->frontend_epoll.enabled())
+		return sess->thread->frontend_epoll.watch_waiter(sess);
+#endif
+	return false;
+}
+
 void PgSQL_Thread::enter_waiter(PgSQL_Session *sess, unsigned hid) {
 	waiter_lists.admit(sess);
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
 	if (sess->client_myds && sess->client_myds->fd >= 0) {
-		const int idx = sess->client_myds->poll_fds_idx;
-		if (idx < 0) mypolls.add(waiter_client_poll_events(), sess->client_myds->fd, sess->client_myds, curtime);
-		else mypolls.fds[idx].events = waiter_client_poll_events();
+		if (park_waiting_frontend(sess)) {
+			drop_from_poll(sess->client_myds);
+		} else {
+			const int idx = sess->client_myds->poll_fds_idx;
+			if (idx < 0) mypolls.add(waiter_client_poll_events(), sess->client_myds->fd, sess->client_myds, curtime);
+			else mypolls.fds[idx].events = waiter_client_poll_events();
+		}
 	}
 	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
-	waiter_lists.push_back(sess->waiter_node, &sess->hostgroup_pool_wait);
+	waiter_lists.push_back(sess->waiter_node);
 }
 
 void PgSQL_Thread::leave_waiter(PgSQL_Session *sess, bool restore_client) {
 	if (!sess->waiter_node.session) return;
-	waiter_lists.unlink(sess->waiter_node, curtime);
+	waiter_lists.unlink(sess->waiter_node);
 	sess->waiter_node = PgSQL_Waiter_Node{};
 	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
 		const int idx = sess->client_myds->poll_fds_idx;
@@ -3411,27 +3437,6 @@ int PgSQL_Thread::run_ComputePollTimeout() {
 	// sleep until its deadline, but never block with eligible work queued.
 	if (tune_queued_work_poll_timeout(session_continuations, curtime, ttw)) return 0;
 
-	// Adaptive poll timeout. partition_pool_nulls holds the count from the
-	// process_all_sessions() pass that just ran: update_partition_gate()
-	// consumes the previous tick's value at the top of that function, so
-	// what is left here is this iteration's. A non-zero value means a
-	// session in this worker wanted a backend connection and did not get
-	// one, and the connection that unblocks it may be freed by a peer
-	// worker without ever touching this worker's fds. See the rationale
-	// on APT_* in PgSQL_Thread.h.
-	//
-	// The window check is the CPU guard: without demonstrated throughput
-	// there is no evidence a connection is about to be returned, so the
-	// full timeout is kept rather than spinning.
-	apt_update_window();
-	if (
-		(partition_pool_nulls > 0 || !waiter_lists.empty())
-		&& apt_window_total >= APT_MIN_QUERIES
-		&& ttw > APT_SHORT_TTW_MS
-	) {
-		ttw = APT_SHORT_TTW_MS;
-	}
-
 	if (!waiter_lists.empty()) {
 		// Waiters cannot republish their backend timeout on a client-only
 		// wake. Preserve the configured retry interval and input read rearm.
@@ -3443,10 +3448,26 @@ int PgSQL_Thread::run_ComputePollTimeout() {
 }
 #endif // PROXYSQL31
 
+// Independent of the transaction-pooling POC. Set to 0 at build time
+// to restore unconditional publication at the end of each pass.
+#ifndef PROXYSQL_PGSQL_ADAPTIVE_CACHE
+#define PROXYSQL_PGSQL_ADAPTIVE_CACHE 1
+#endif
+
 // main loop
 void PgSQL_Thread::run() {
 	unsigned int n;
 	int rc;
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_ADAPTIVE_CACHE
+	AdaptiveLocalCache<PgSQL_Connection> activity;
+#endif
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_READY_SESSIONS
+	// Worker-local storage. Never carry borrowed session pointers into a
+	// subsequent dispatch. Full passes also cover non-socket work.
+	ReadySessions ready;
+	unsigned long long last_full_scan = 0;
+	unsigned ready_passes = 0;
+#endif
 
 #ifdef IDLE_THREADS
 	bool idle_maintenance_thread = epoll_thread;
@@ -3543,6 +3564,13 @@ void PgSQL_Thread::run() {
 		pre_poll_time = curtime;
 #ifdef PROXYSQL31
 		int ttw = run_ComputePollTimeout();
+		const bool waiting = !waiter_lists.empty();
+		if (waiting) ttw = waiter_lists.prepare_poll(curtime, ttw);
+#if PROXYSQL_PGSQL_ADAPTIVE_CACHE
+		// Never lengthen a shorter scheduler deadline or a nonblocking poll.
+		const bool holding = cached_connections->len != 0;
+		if (holding) ttw = std::min(ttw, decltype(activity)::idle_ms);
+#endif
 #else
 		int ttw = (mypolls.poll_timeout ? (mypolls.poll_timeout / 1000 < (unsigned int)pgsql_thread___poll_timeout ? mypolls.poll_timeout / 1000 : pgsql_thread___poll_timeout) : pgsql_thread___poll_timeout);
 #endif // PROXYSQL31
@@ -3578,12 +3606,16 @@ void PgSQL_Thread::run() {
 	 */
 	// poll is called with a timeout of mypolls.poll_timeout if set , or pgsql_thread___poll_timeout
 #ifdef PROXYSQL31
-			const bool b_rearm = (curtime >= last_b_rearm_us + 50000);
+			const bool b_rearm =
+#if PROXYSQL_WORKER_EPOLL
+				!frontend_epoll.enabled() &&
+#endif
+				(curtime >= last_b_rearm_us + 50000);
 			if (b_rearm) {
 				last_b_rearm_us = curtime;
 				waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
-					// Periodically allow input reads for every waiter. Between
-					// these windows only terminal events should wake the worker.
+					// Temporarily rearm parked clients too, so disconnects and
+					// buffered input are noticed even without backend progress.
 					for (auto *n = head; n; n = n->next) {
 						auto *sess = static_cast<PgSQL_Session*>(n->session);
 						if (sess->client_myds && sess->client_myds->fd >= 0) {
@@ -3597,12 +3629,19 @@ void PgSQL_Thread::run() {
 				});
 			}
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+			rc = frontend_epoll.wait(mypolls, ttw);
+#else
 			rc = poll(mypolls.fds, mypolls.len, ttw);
+#endif
 			proxy_debug(PROXY_DEBUG_NET, 5, "%s\n", "Returning poll");
 #ifdef IDLE_THREADS
 		}
 #endif // IDLE_THREADS
 
+#ifdef PROXYSQL31
+		if (waiting) waiter_lists.finish_poll();
+#endif
 		if (unlikely(maintenance_loop == true)) {
 			while ((n = __sync_add_and_fetch(&mypolls.pending_listener_del, 0))) {	// spin here
 				if (static_cast<int>(n) == -1) {
@@ -3649,6 +3688,15 @@ void PgSQL_Thread::run() {
 		else {
 			maintenance_loop = false;
 		}
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_ADAPTIVE_CACHE
+		if (holding && activity.should_flush(*cached_connections, curtime,
+			maintenance_loop || (rc == 0 && ttw == decltype(activity)::idle_ms) ||
+			PgHGM->servers_table_version_relaxed() != hostgroup_strings_version,
+			pgsql_thread___connection_max_age_ms)) {
+			activity = {};
+			return_local_connections();
+		}
+#endif
 		// Sessions read init_connect from this thread's copy; refresh it if
 		// LOAD PGSQL SERVERS TO RUNTIME changed it.
 		refresh_hostgroup_strings(PgHGM);
@@ -3687,7 +3735,21 @@ void PgSQL_Thread::run() {
 			refresh_variables();
 		}
 
-		run_SetAllSession_ToProcess0<PgSQL_Thread,PgSQL_Session>();
+#if PROXYSQL_WORKER_EPOLL
+		[[maybe_unused]] const bool force_cleanup = resume_frontends<PgSQL_Thread, PgSQL_Session>(pgsql_thread___wait_timeout);
+#endif
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_READY_SESSIONS
+		ready.complete = !maintenance_loop && !waiter_lists.empty() &&
+#if PROXYSQL_WORKER_EPOLL
+			!force_cleanup &&
+#endif
+			mysql_sessions->len >= 64 && ready_passes < 63 &&
+			curtime - last_full_scan < 5000 && !mirror_queue_mysql_sessions->len;
+		// run_step clears to_process. Only entries observed in this pass
+		// are dispatched directly, and buffered work owns a continuation.
+		if (!ready.complete)
+#endif
+			run_SetAllSession_ToProcess0<PgSQL_Thread,PgSQL_Session>();
 
 #ifdef IDLE_THREADS
 		// here we handle epoll_wait()
@@ -3724,7 +3786,12 @@ void PgSQL_Thread::run() {
 
 #ifdef PROXYSQL31
 		{
+#if PROXYSQL_PGSQL_READY_SESSIONS
+			ProcessAllMyDS_AfterPoll(ready.complete ? &ready : nullptr);
+			if (notification_pipe_ready || !ready_listeners.empty()) ready.complete = false;
+#else
 			ProcessAllMyDS_AfterPoll();
+#endif
 			process_poll_housekeeping();
 		}
 #else
@@ -3733,11 +3800,14 @@ void PgSQL_Thread::run() {
 #ifdef PROXYSQL31
 		if (last_b_rearm_us == pre_poll_time) {
 			waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
-				// End the read window without losing the disconnect watch.
+				// Readiness is recorded before removing any descriptors. Removal
+				// updates the index of the swapped stream, including other waiters.
 				for (auto *n = head; n; n = n->next) {
 					auto *sess = static_cast<PgSQL_Session*>(n->session);
-					if (sess->client_myds && sess->client_myds->poll_fds_idx >= 0)
-						mypolls.fds[sess->client_myds->poll_fds_idx].events = waiter_client_poll_events();
+					auto *front = sess->client_myds;
+					if (!front || front->poll_fds_idx < 0) continue;
+					if (park_waiting_frontend(sess)) drop_from_poll(front);
+					else mypolls.fds[front->poll_fds_idx].events = waiter_client_poll_events();
 				}
 				(void)waiter_count;
 			});
@@ -3778,9 +3848,37 @@ void PgSQL_Thread::run() {
 		else {
 #endif // IDLE_THREADS
 			// iterate through all sessions and process the session logic
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_ADAPTIVE_CACHE
+			const auto before = status_variables.stvar[st_var_ConnPool_get_conn_success];
+#endif
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_READY_SESSIONS
+			if (ready.complete) {
+				++ready_passes;
+				process_ready_sessions(ready);
+			} else {
+				last_full_scan = curtime;
+				ready_passes = 0;
+				process_all_sessions();
+			}
+#else
 			process_all_sessions();
+#endif
 
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_ADAPTIVE_CACHE
+			// Leave immediate handoff within this pass to the scheduler. No
+			// worker, including a lone worker, carries capacity through pressure.
+			if (!waiter_lists.empty() || pool_has_waiters() || !mysql_sessions->len || maintenance_loop) {
+				activity = {};
+			} else {
+				activity.observe(curtime, status_variables.stvar[st_var_ConnPool_get_conn_success] != before);
+			}
+			if (cached_connections->len) {
+				if (activity.active) activity.retain(*cached_connections, PgHGM, curtime, pgsql_thread___connection_max_age_ms);
+				else return_local_connections();
+			}
+#else
 			return_local_connections();
+#endif
 #ifdef IDLE_THREADS
 		}
 #endif // IDLE_THREADS
@@ -3948,7 +4046,13 @@ void PgSQL_Thread::worker_thread_gets_sessions_from_idle_thread() {
 
 
 #ifdef PROXYSQL31
-void PgSQL_Thread::ProcessAllMyDS_AfterPoll() {
+void PgSQL_Thread::ProcessAllMyDS_AfterPoll(ReadySessions *ready) {
+#if PROXYSQL_PGSQL_READY_SESSIONS
+	if (ready) {
+		ready->priority.clear();
+		ready->clients.clear();
+	}
+#endif
 	// Do not accept, read, decrypt, frame packets or relay notifications here.
 	// Capture every stream's readiness before a handler can mutate the poll set.
 	ready_listeners.clear();
@@ -3961,7 +4065,19 @@ void PgSQL_Thread::ProcessAllMyDS_AfterPoll() {
 			continue;
 		}
 		if (!mypolls.fds[n].revents) {
-			if (poll_timeout_bool) check_timing_out_session<PgSQL_Thread>(n);
+			if (poll_timeout_bool) {
+				check_timing_out_session<PgSQL_Thread>(n);
+#if PROXYSQL_PGSQL_READY_SESSIONS
+				// A second, idle stream can belong to a session already
+				// captured above. Only a due timer or a pending cancel
+				// requires full dispatch. run_late retries pool waiters.
+				auto *sess = ds->sess;
+				if (ready && sess && sess->to_process &&
+					((ds->wait_until && ds->wait_until <= curtime) || ds->cancel_query ||
+					(sess->pause_until && sess->pause_until <= curtime && !sess->waiter_node.session)))
+					ready->complete = false;
+#endif
+			}
 			continue;
 		}
 		check_for_invalid_fd<PgSQL_Thread>(n);
@@ -3969,6 +4085,21 @@ void PgSQL_Thread::ProcessAllMyDS_AfterPoll() {
 			ready_listeners.push_back(ds);
 			continue;
 		}
+#if PROXYSQL_PGSQL_READY_SESSIONS
+		if (ready && ready->complete) {
+			auto *sess = ds->sess;
+			if (!sess || sess->killed || !sess->healthy || sess->mirror ||
+				sess->status == CONNECTING_CLIENT || (mypolls.fds[n].revents & ~(POLLIN | POLLOUT))) {
+				ready->complete = false;
+			} else {
+				// to_process can carry over from a previous pass. Record each
+				// event. The first run_step consumes all streams and clears it.
+				const bool priority = ds->myds_type == MYDS_BACKEND || sess->waiter_node.session ||
+					(sess->mybe && sess->mybe->server_myds && sess->mybe->server_myds->myconn);
+				(priority ? ready->priority : ready->clients).push_back(sess);
+			}
+		}
+#endif
 		if (!process_data_on_data_stream(ds, n)) --n;
 	}
 }
@@ -4339,40 +4470,37 @@ void PgSQL_Thread::ProcessAllSessions_MaintenanceLoop(PgSQL_Session * sess, unsi
 	}
 }
 
-#ifdef PROXYSQL31
-void PgSQL_Thread::apt_update_window() {
-	const unsigned long long q = status_variables.stvar[st_var_queries];
-	// Cumulative counter; only the delta since the last iteration is new work.
-	const unsigned long long delta = (q >= apt_last_queries) ? (q - apt_last_queries) : 0;
-	apt_last_queries = q;
-
-	if (apt_bucket_start == 0) {
-		apt_bucket_start = curtime;
-	}
-
-	const unsigned long long elapsed = (curtime > apt_bucket_start) ? (curtime - apt_bucket_start) : 0;
-	if (elapsed >= APT_BUCKET_US * APT_BUCKETS) {
-		// Idle longer than the whole window: everything in it is stale, and
-		// advancing bucket by bucket would be a pointless loop.
-		memset(apt_buckets, 0, sizeof(apt_buckets));
-		apt_window_total = 0;
-		apt_idx = 0;
-		apt_bucket_start = curtime;
-	} else {
-		unsigned long long advance = elapsed / APT_BUCKET_US;
-		while (advance--) {
-			apt_idx = (apt_idx + 1) % APT_BUCKETS;
-			apt_window_total -= apt_buckets[apt_idx];
-			apt_buckets[apt_idx] = 0;
-			apt_bucket_start += APT_BUCKET_US;
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_READY_SESSIONS
+void PgSQL_Thread::process_ready_sessions(const ReadySessions& ready) {
+	update_partition_gate();
+	Worker_Scheduler<PgSQL_Thread, PgSQL_Session, PgSQL_Connection, PgSQL_HostGroups_Manager> scheduler(*this, *PgHGM);
+	bool cleanup = false;
+	auto visit = [&](PgSQL_Session *sess) {
+		if (!sess->healthy || sess->killed) {
+			cleanup = true;
+			return;
 		}
-	}
-
-	apt_buckets[apt_idx] += delta;
-	apt_window_total += delta;
+		// A release may already have handed this session a backend.
+		if (!sess->to_process) return;
+		const bool io_only = sess->waiter_node.session || sess->pause_until > curtime;
+		if (!io_only) {
+			if (sess->continuation_queued) return;
+			if (scheduler.defer_backendless_session(sess)) {
+				queue_session_continuation(sess);
+				return;
+			}
+		}
+		if (scheduler.run_session(sess, PgSQL_Pool_Acquire_Mode::Normal, io_only) == PgSQL_Session_Run_Result::Close)
+			cleanup = true;
+		scheduler.dispatch_released();
+	};
+	for (auto *sess : ready.priority) visit(sess);
+	for (auto *sess : ready.clients) visit(sess);
+	// No deletion until both snapshots are consumed. Keep normal waiter
+	// recovery, deadline expiry and buffered command handling in one place.
+	scheduler.run_late(cleanup);
 }
-
-#endif // PROXYSQL31
+#endif
 
 void PgSQL_Thread::process_all_sessions() {
 	unsigned int n;
@@ -4444,8 +4572,8 @@ void PgSQL_Thread::process_all_sessions() {
 			//sess->active_transactions = -1;
 		}
 #ifdef PROXYSQL31
-		// A query pause still drains recorded socket readiness. Pool waiters
-		// watch disconnects continuously and rearm input reads periodically;
+		// A query pause still drains recorded socket readiness. Waiting clients
+		// can have input recorded during a periodic rearm. Always
 		// consume those reads without executing another client command.
 		if (sess->healthy && !sess->killed && sess->to_process &&
 			(sess->pause_until > curtime || sess->waiter_node.session)) {
@@ -4543,7 +4671,7 @@ void PgSQL_Thread::process_all_sessions() {
 #endif
 	}
 #ifdef PROXYSQL31
-		scheduler.run_late(no_backend_loop_needed);
+		scheduler.run_late(no_backend_loop_needed, maintenance_loop);
 
 #endif // PROXYSQL31
 	if (maintenance_loop) {
@@ -4912,6 +5040,10 @@ void PgSQL_Thread::register_session_connection_handler(PgSQL_Session * _sess, bo
 	_sess->thread = this;
 	_sess->connections_handler = true;
 	assert(_new);
+	#ifdef PROXYSQL31
+	if (_sess->mybe && _sess->mybe->server_myds)
+		_sess->mybe->server_myds->account_backend_attachment();
+#endif
 	mysql_sessions->add(_sess);
 }
 
@@ -5773,8 +5905,8 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 		if (thr == NULL) break; // quick exit, at least one thread is not ready
 		pthread_mutex_lock(&thr->thread_mutex);
 		unsigned int j;
-		for (j = 0; j < thr->mysql_sessions->len; j++) {
-			PgSQL_Session* sess = (PgSQL_Session*)thr->mysql_sessions->pdata[j];
+		for (j = 0; j < thr->session_count(args.show_idle_session); j++) {
+			PgSQL_Session* sess = (PgSQL_Session*)thr->session_at(j);
 			if (sess->client_myds) {
 				char buf[1024];
 				char** pta = (char**)malloc(sizeof(char*) * colnum);
@@ -5973,6 +6105,9 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 					int idx = sess->client_myds->poll_fds_idx;
 					// Pool waiters can be outside poll; their session age remains available.
 					unsigned long long last_time = sess->start_time;
+#if PROXYSQL_WORKER_EPOLL
+					if (sess->frontend_watch.idle_index >= 0) last_time = sess->idle_since;
+#endif
 					auto& polls = sess->thread->mypolls;
 					if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
 						polls.myds[idx] == sess->client_myds) {
@@ -6107,10 +6242,18 @@ bool PgSQL_Threads_Handler::kill_session(uint32_t _thread_session_id) {
 	for (i = 0; i < num_threads; i++) {
 		PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads[i].worker;
 		unsigned int j;
-		for (j = 0; j < thr->mysql_sessions->len; j++) {
-			PgSQL_Session* sess = (PgSQL_Session*)thr->mysql_sessions->pdata[j];
+		for (j = 0; j < thr->session_count(); j++) {
+			PgSQL_Session* sess = (PgSQL_Session*)thr->session_at(j);
 			if (sess->thread_session_id == _thread_session_id) {
 				sess->killed = true;
+#if PROXYSQL_WORKER_EPOLL
+				if (sess->frontend_watch.idle_index >= 0) {
+					thr->frontend_epoll.check_kills = true;
+					const unsigned char wake = 0;
+					if (write(thr->pipefd[1], &wake, 1) < 0 && errno != EAGAIN)
+						proxy_error("Failed to wake worker for idle session kill\n");
+				}
+#endif
 				ret = true;
 				goto __exit_kill_session;
 			}
@@ -6408,8 +6551,8 @@ void PgSQL_Thread::Get_Memory_Stats() {
 	if (mysql_sessions) {
 		status_variables.stvar[st_var_mysql_session_internal_bytes] += (mysql_sessions->size) * sizeof(PgSQL_Session*);
 		if (epoll_thread == false) {
-			for (i = 0; i < mysql_sessions->len; i++) {
-				PgSQL_Session* sess = (PgSQL_Session*)mysql_sessions->index(i);
+			for (i = 0; i < session_count(); i++) {
+				PgSQL_Session* sess = (PgSQL_Session*)session_at(i);
 				sess->Memory_Stats();
 			}
 		}
@@ -6490,6 +6633,13 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 	return NULL;
 }
 
+#ifdef PROXYSQL31
+bool PgSQL_Thread::has_local_capacity(unsigned int hid) const {
+	const uint64_t threshold = capacity_threshold(hid, GloPTH->num_threads);
+	return threshold && owned_backends<PgSQL_Connection>(hid, cached_connections) >= threshold;
+}
+#endif
+
 void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releasing_session) {
 	// Cache eligible releases until the end of the worker pass, subject to
 	// sharing capacity with waiting workers.
@@ -6505,12 +6655,18 @@ void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releas
 			// Oversized queries require the shared-pool retirement path even
 			// if the worker has enough capacity to cache every other release.
 			if (GloPTH && c->largest_query_length <= static_cast<unsigned int>(GloPTH->variables.threshold_query_length) &&
+				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
+					capacity_threshold(mysrvc->myhgc->hid, n) >
+						owned_backends<PgSQL_Connection>(mysrvc->myhgc->hid, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
-				pgsql_thread___local_cache_starvation_factor, push_local_counter)) {
+					pgsql_thread___local_cache_starvation_factor, push_local_counter))) {
 #else
 			if ((push_local_counter++ % n) == 0) {
 #endif // PROXYSQL31
 				cached_connections->add(c);
+#ifdef PROXYSQL31
+				if (!waiter_lists.empty()) waiter_lists.local_release(mysrvc->myhgc->hid);
+#endif
 				return;
 			}
 		}
@@ -6538,6 +6694,12 @@ void PgSQL_Thread::Scan_Sessions_to_Kill_All() {
 	if (!sess_intrpt_queue.conn_ids.empty() || !sess_intrpt_queue.query_ids.empty()) {
 		Scan_Sessions_to_Kill(mysql_sessions);
 	}
+#if PROXYSQL_WORKER_EPOLL
+	if (frontend_epoll.idle.len) {
+		Scan_Sessions_to_Kill(&frontend_epoll.idle);
+		frontend_epoll.check_kills = true;
+	}
+#endif
 #ifdef IDLE_THREADS
 	if (GloVars.global.idle_threads) {
 		if (!sess_intrpt_queue.conn_ids.empty() || !sess_intrpt_queue.query_ids.empty()) {

@@ -11,20 +11,15 @@
 #include <cstddef>
 #include "HostgroupPoolStats.h"
 
-// One queue per hostgroup. Only workers that have stopped making progress
-// while peers acquire connections join it. All links are protected by the
-// existing hostgroup manager lock. No worker calls into a peer's sessions.
+// One FIFO entry per worker and hostgroup, protected by the manager lock.
+// Peers only publish readiness. Session ownership stays with the worker.
 class PoolFairness {
-	static constexpr uint64_t max_stall_us = 500000;
 	static constexpr uint64_t grace_us = 3000;
 
 public:
-	struct Request {
-		uint64_t admission = 0;
-	};
+	// Stable identity of the eligible local head, never dereferenced by peers.
+	struct Request {};
 
-	// Owned by a worker's local hostgroup waiter list. The owner alone
-	// changes queue membership and samples local progress.
 	class Waiter {
 		friend class PoolFairness;
 		PoolFairness *queue = nullptr;
@@ -32,10 +27,8 @@ public:
 		const Request *request = nullptr;
 		int wake_fd = -1;
 		std::atomic<bool> notified{false};
-		uint64_t since = 0;
+		std::atomic<bool> *armed = nullptr;
 		uint64_t deadline = 0;
-		uint64_t checkpoint = 0;
-		uint64_t drain_through = 0;
 	public:
 		Waiter() = default;
 		Waiter(const Waiter&) = delete;
@@ -43,21 +36,7 @@ public:
 		~Waiter() { assert(!queue); }
 		bool queued() const { return queue != nullptr; }
 
-		// Discount this worker's contribution to the shared acquisition
-		// counter without allocating a counter per worker in the pool.
-		void local_acquisition() {
-			if (request) ++checkpoint;
-		}
-
 		bool wake_pending() const { return notified.load(); }
-
-		// Record peer progress from the first wait, even if the retry
-		// delay leaves only one retry before the connect deadline.
-		void start(const Request& candidate, uint64_t acquisitions, uint64_t now) {
-			request = &candidate;
-			since = now;
-			checkpoint = acquisitions;
-		}
 
 		void cancel() { unlink(wake_pending()); }
 
@@ -76,67 +55,47 @@ public:
 			notified.store(false);
 		}
 
-	public:
-		// The oldest local request left. Do not let an unrelated checkout
-		// by this worker hide repeated overtaking of the same head.
-		void advance() {
-			assert(!queue);
-			request = nullptr;
-		}
 	};
 
-	void observe_miss(Waiter& w, const Request& request, const HostgroupPoolStats& stats,
-		uint64_t now, uint64_t started, uint64_t deadline, std::size_t depth,
-		uint64_t last_admission, int wake_fd) {
-		assert(depth);
-		w.deadline = deadline;
-		if (w.queued()) {
-			// A normal retry consumed the wakeup but lost the slot.
-			w.notified.store(false);
+	// Check and subscribe under the same lock as publication. A return
+	// before registration is visible to this normal checkout. A later one
+	// finds the subscription. Never require prior progress by another worker.
+	void subscribe(Waiter& w, const Request& request, uint64_t now, uint64_t deadline,
+		int wake_fd, std::atomic<bool>& armed) {
+		if (deadline && now >= deadline) {
+			w.cancel();
 			return;
 		}
-		if (!started || (deadline && now >= deadline)) return;
-		// A successor outside the rescued backlog must show a fresh stall.
-		if (w.request != &request) w.start(request, stats.acquisitions(), now);
-		if (request.admission > w.drain_through) {
-			// Limit the stall interval by the time left to serve the local
-			// backlog. A long but steadily advancing queue stays local.
-			uint64_t threshold = max_stall_us;
-			if (deadline) threshold = std::min(threshold, (deadline - now) / (2 * depth));
-			if (now < w.since + threshold) return;
-			// Two successful peer checkouts while this head cannot advance
-			// distinguish starvation from an unavailable hostgroup.
-			if (stats.acquisitions() - w.checkpoint < 2) return;
-			// Rescue only the backlog present at detection. Once it drains,
-			// new requests must establish starvation again.
-			// Worker timestamps are shared by all arrivals in a pass.
-			w.drain_through = last_admission;
+		w.deadline = deadline;
+		if (w.queued()) {
+			assert(w.queue == this && w.request == &request);
+			// A signaled head unable to use the offer goes to the back.
+			// Do not circulate a stale wake indefinitely between workers.
+			if (!w.wake_pending()) return;
+			w.unlink(false);
 		}
-
-		// Order the affected workers by their oldest request, so that a
-		// worker with a deeper queue can catch up.
-		w.since = started;
+		w.request = &request;
 		w.queue = this;
 		w.wake_fd = wake_fd;
-		auto *prev = tail;
-		while (prev && prev->since > started) prev = prev->prev;
-		w.prev = prev;
-		w.next = prev ? prev->next : head;
-		if (prev) prev->next = &w;
+		w.armed = &armed;
+		w.prev = tail;
+		w.next = nullptr;
+		if (tail) tail->next = &w;
 		else {
 			head = &w;
 			next_turn();
-			if (w.next && w.next->wake_pending()) notify();
 		}
-		if (w.next) w.next->prev = &w;
-		else tail = &w;
+		tail = &w;
 	}
 
 	// The worker's nonblocking control pipe remains open until its waiters
 	// are unlinked under the same manager lock. A full pipe already wakes
 	// the poll loop. Coalesce releases until the owner retries.
 	void notify() {
-		if (!head || head->wake_fd < 0 || head->notified.exchange(true)) return;
+		if (!head || head->notified.exchange(true)) return;
+		// Pair with prepare_poll: either it sees readiness, or we see the
+		// armed worker. One pipe byte covers all of its ready hostgroups.
+		if (!head->armed->exchange(false) || head->wake_fd < 0) return;
 		const unsigned char wake = 0;
 		while (::write(head->wake_fd, &wake, 1) < 0 && errno == EINTR) {}
 	}
@@ -154,6 +113,16 @@ public:
 	}
 
 	bool empty() const { return !head; }
+
+	// Start the reservation on publication, even if the worker has been
+	// descheduled. Extra slots remain freely available. The filter also
+	// covers capacity that appears without a return (e.g. configuration).
+	template<class Server, class Clock>
+	void released(Server *server, Clock now) {
+		if (!head || server->ConnectionsUsed->conns_length() >= server->max_connections) return;
+		defer(nullptr, server, now);
+		notify();
+	}
 
 	// Bound the delay even if the preferred worker is paused or unable
 	// to use the selected server. Never reserve another server's slot.

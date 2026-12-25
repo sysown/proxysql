@@ -1179,6 +1179,9 @@ unsigned int MySQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 	for (unsigned int i = 0; i < MyHostGroups->len; i++) {
 		const MyHGC *myhgc = (const MyHGC *)MyHostGroups->index(i);
 		HostgroupStrings strings;
+#ifdef PROXYSQL31
+		strings.configured_connections = myhgc->configured_connections;
+#endif
 		if (myhgc->attributes.init_connect != NULL) {
 			strings.init_connect = myhgc->attributes.init_connect;
 		}
@@ -1189,7 +1192,7 @@ unsigned int MySQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 			any = any || !strings.aws_iam_region.empty();
 		}
 #endif // PROXYSQL40
-		if (any) {
+		if (any || strings.configured_connections) {
 			out.emplace(myhgc->hid, std::move(strings));
 		}
 	}
@@ -2050,6 +2053,10 @@ bool MySQL_HostGroups_Manager::commit_locked(
 
 	ev_async_send(gtid_ev_loop, gtid_ev_async);
 
+#ifdef PROXYSQL31
+	for (unsigned i = 0; i < MyHostGroups->len; ++i)
+		static_cast<MyHGC*>(MyHostGroups->index(i))->refresh_configured_connections();
+#endif
 	__sync_fetch_and_add(&status.servers_table_version,1);
 
 	// We completely reset read_only_set1. It will generated (completely) again in read_only_action()
@@ -2857,9 +2864,6 @@ void MySQL_HostGroups_Manager::push_MyConn_to_pool(MySQL_Connection *c, bool _lo
 
 	// Remove the connection from the list of used connections for the parent server
 	mysrvc->ConnectionsUsed->remove(c);
-#ifdef PROXYSQL31
-	mysrvc->myhgc->pool_fairness.notify();
-#endif
 
 	// If the global thread handler (GloMTH) is not available, skip further processing
 	if (GloMTH == nullptr) {
@@ -2906,6 +2910,10 @@ void MySQL_HostGroups_Manager::push_MyConn_to_pool(MySQL_Connection *c, bool _lo
 
 // Exit point for releasing the lock
 __exit_push_MyConn_to_pool:
+#ifdef PROXYSQL31
+	if (mysrvc->myhgc && !mysrvc->myhgc->pool_fairness.empty() && mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE && mysrvc->weight)
+		mysrvc->myhgc->pool_fairness.released(mysrvc, monotonic_time);
+#endif
 	if (_lock)
 		wrunlock(); // Release the lock if acquired
 }
@@ -3065,7 +3073,8 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 	if (mysrvc)
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type, mode);
 	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
-		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
+		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness,
+			sess->thread->has_local_capacity(_hid));
 #else
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type);
 #endif
@@ -3187,6 +3196,10 @@ void MySQL_HostGroups_Manager::destroy_MyConn_from_pool(MySQL_Connection *c, boo
 		}
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Destroying MySQL_Connection %p, server %s:%d\n", c, mysrvc->address, mysrvc->port);
 		mysrvc->ConnectionsUsed->remove(c);
+#ifdef PROXYSQL31
+		if (mysrvc->myhgc && !mysrvc->myhgc->pool_fairness.empty() && mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE && mysrvc->weight)
+			mysrvc->myhgc->pool_fairness.released(mysrvc, monotonic_time);
+#endif
 		status.myconnpoll_destroy++;
                 if (_lock) {
 			wrunlock();

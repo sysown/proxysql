@@ -19,6 +19,9 @@ using json = nlohmann::json;
 #include "proxysql.h"
 #include "cpp.h"
 #include "MySQL_Thread.h"
+#ifdef PROXYSQL31
+#include "AdaptiveLocalCache.h"
+#endif
 #include "proxysql_find_charset.h"
 #include <dirent.h>
 #include <libgen.h>
@@ -3805,6 +3808,13 @@ MySQL_Thread::~MySQL_Thread() {
 	}
 #endif // PROXYSQL40
 
+#if PROXYSQL_WORKER_EPOLL
+	while (frontend_epoll.idle.len) {
+		auto *s = static_cast<MySQL_Session*>(frontend_epoll.idle.index(frontend_epoll.idle.len - 1));
+		frontend_epoll.forget(s);
+		delete s;
+	}
+#endif
 	if (mysql_sessions) {
 		while(mysql_sessions->len) {
 			MySQL_Session *sess=(MySQL_Session *)mysql_sessions->remove_index_fast(0);
@@ -4136,17 +4146,24 @@ void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
 	if (sess->client_myds && sess->client_myds->fd >= 0) {
-		const int idx = sess->client_myds->poll_fds_idx;
-		if (idx < 0) mypolls.add(waiter_client_poll_events(), sess->client_myds->fd, sess->client_myds, curtime);
-		else mypolls.fds[idx].events = waiter_client_poll_events();
+#if PROXYSQL_WORKER_EPOLL
+		if (frontend_epoll.watch_waiter(sess)) {
+			drop_from_poll(sess->client_myds);
+		} else
+#endif
+		{
+			const int idx = sess->client_myds->poll_fds_idx;
+			if (idx < 0) mypolls.add(waiter_client_poll_events(), sess->client_myds->fd, sess->client_myds, curtime);
+			else mypolls.fds[idx].events = waiter_client_poll_events();
+		}
 	}
 	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
-	waiter_lists.push_back(sess->waiter_node, &sess->hostgroup_pool_wait);
+	waiter_lists.push_back(sess->waiter_node);
 }
 
 void MySQL_Thread::leave_waiter(MySQL_Session *sess, bool restore_client) {
 	if (!sess->waiter_node.session) return;
-	waiter_lists.unlink(sess->waiter_node, curtime);
+	waiter_lists.unlink(sess->waiter_node);
 	sess->waiter_node = PgSQL_Waiter_Node{};
 	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
 		const int idx = sess->client_myds->poll_fds_idx;
@@ -4162,6 +4179,9 @@ void MySQL_Thread::unregister_session(int idx) {
 	MySQL_Session *sess=(MySQL_Session *)mysql_sessions->index(idx);
     cancel_session_continuation(sess);
 	leave_waiter(sess, false);
+#if PROXYSQL_WORKER_EPOLL
+	frontend_epoll.forget(sess);
+#endif
 	drop_from_poll(sess->client_myds);
 	if (sess->mybe) drop_from_poll(sess->mybe->server_myds);
 	proxy_debug(PROXY_DEBUG_NET,1,"Thread=%p, Session=%p -- Unregistered session\n", this, sess);
@@ -4363,8 +4383,17 @@ void MySQL_Thread::run_StopListener() {
  * 
  * @note This method assumes that relevant variables, mutexes, and objects have been properly initialized.
  */
+// Independent of the transaction-pooling POC. Set to 0 at build time
+// to restore unconditional publication at the end of each pass.
+#ifndef PROXYSQL_MYSQL_ADAPTIVE_CACHE
+#define PROXYSQL_MYSQL_ADAPTIVE_CACHE 1
+#endif
+
 void MySQL_Thread::run() {
 	int rc;
+#if defined(PROXYSQL31) && PROXYSQL_MYSQL_ADAPTIVE_CACHE
+	AdaptiveLocalCache<MySQL_Connection> activity;
+#endif
 
 #ifdef IDLE_THREADS
 	bool idle_maintenance_thread=epoll_thread;
@@ -4426,6 +4455,15 @@ __run_skip_1:
 		GloMyLogger->flush();
 
 		int ttw = run_ComputePollTimeout();
+#ifdef PROXYSQL31
+		const bool waiting = !waiter_lists.empty();
+		if (waiting) ttw = waiter_lists.prepare_poll(curtime, ttw);
+#endif
+#if defined(PROXYSQL31) && PROXYSQL_MYSQL_ADAPTIVE_CACHE
+		// Never lengthen a shorter scheduler deadline or a nonblocking poll.
+		const bool holding = cached_connections->len != 0;
+		if (holding) ttw = std::min(ttw, decltype(activity)::idle_ms);
+#endif
 
 #ifdef IDLE_THREADS
 		if (GloVars.global.idle_threads && idle_maintenance_thread) {
@@ -4458,7 +4496,11 @@ __run_skip_1:
 	 * Purpose: Enables efficient I/O multiplexing across all connections
 	 */
 #ifdef PROXYSQL31
-		const bool b_rearm = (curtime >= last_b_rearm_us + 50000);
+		const bool b_rearm =
+#if PROXYSQL_WORKER_EPOLL
+			!frontend_epoll.enabled() &&
+#endif
+			(curtime >= last_b_rearm_us + 50000);
 		if (b_rearm) {
 			last_b_rearm_us = curtime;
 			waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
@@ -4477,12 +4519,19 @@ __run_skip_1:
 			});
 		}
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+		rc = frontend_epoll.wait(mypolls, ttw);
+#else
 		rc=poll(mypolls.fds,mypolls.len, ttw);
+#endif
 		proxy_debug(PROXY_DEBUG_NET,5,"%s\n", "Returning poll");
 #ifdef IDLE_THREADS
 		}
 #endif // IDLE_THREADS
 
+#ifdef PROXYSQL31
+		if (waiting) waiter_lists.finish_poll();
+#endif
 		if (unlikely(maintenance_loop == true)) {
 			if (unlikely(__sync_add_and_fetch(&mypolls.pending_listener_del,0))) {
 				run_StopListener();
@@ -4520,6 +4569,15 @@ __run_skip_1:
 		} else {
 			maintenance_loop=false;
 		}
+#if defined(PROXYSQL31) && PROXYSQL_MYSQL_ADAPTIVE_CACHE
+		if (holding && activity.should_flush(*cached_connections, curtime,
+			maintenance_loop || (rc == 0 && ttw == decltype(activity)::idle_ms) ||
+			MyHGM->servers_table_version_relaxed() != hostgroup_strings_version,
+			mysql_thread___connection_max_age_ms)) {
+			activity = {};
+			return_local_connections();
+		}
+#endif
 		// Sessions read init_connect (and aws_iam_region) from this thread's
 		// copy; refresh it if LOAD MYSQL SERVERS TO RUNTIME changed them.
 		refresh_hostgroup_strings(MyHGM);
@@ -4558,6 +4616,9 @@ __run_skip_1:
 			refresh_variables();
 		}
 
+#if PROXYSQL_WORKER_EPOLL
+		resume_frontends<MySQL_Thread, MySQL_Session>(mysql_thread___wait_timeout);
+#endif
 		run_SetAllSession_ToProcess0<MySQL_Thread,MySQL_Session>();
 
 #ifdef IDLE_THREADS
@@ -4598,8 +4659,13 @@ __run_skip_1:
 					// End the read window without losing the disconnect watch.
 					for (auto *n = head; n; n = n->next) {
 						auto *sess = static_cast<MySQL_Session*>(n->session);
-						if (sess->client_myds && sess->client_myds->poll_fds_idx >= 0)
-							mypolls.fds[sess->client_myds->poll_fds_idx].events = waiter_client_poll_events();
+						auto *front = sess->client_myds;
+						if (!front || front->poll_fds_idx < 0) continue;
+#if PROXYSQL_WORKER_EPOLL
+						if (frontend_epoll.watch_waiter(sess)) drop_from_poll(front);
+						else
+#endif
+							mypolls.fds[front->poll_fds_idx].events = waiter_client_poll_events();
 					}
 					(void)waiter_count;
 				});
@@ -4611,8 +4677,26 @@ __run_skip_1:
 			drain_aws_iam_completions();
 #endif // PROXYSQL40
 			// iterate through all sessions and process the session logic
+#if defined(PROXYSQL31) && PROXYSQL_MYSQL_ADAPTIVE_CACHE
+			const auto before = status_variables.stvar[st_var_ConnPool_get_conn_success];
+#endif
 			process_all_sessions();
+
+#if defined(PROXYSQL31) && PROXYSQL_MYSQL_ADAPTIVE_CACHE
+			// Leave immediate handoff within this pass to the scheduler. No
+			// worker, including a lone worker, carries capacity through pressure.
+			if (!waiter_lists.empty() || pool_has_waiters() || !mysql_sessions->len || maintenance_loop) {
+				activity = {};
+			} else {
+				activity.observe(curtime, status_variables.stvar[st_var_ConnPool_get_conn_success] != before);
+			}
+			if (cached_connections->len) {
+				if (activity.active) activity.retain(*cached_connections, MyHGM, curtime, mysql_thread___connection_max_age_ms);
+				else return_local_connections();
+			}
+#else
 			return_local_connections();
+#endif
 #ifdef IDLE_THREADS
 		}
 #endif // IDLE_THREADS
@@ -5428,7 +5512,7 @@ void MySQL_Thread::process_all_sessions() {
 #endif
     }
 #ifdef PROXYSQL31
-    scheduler.run_late(no_backend_loop_needed);
+    scheduler.run_late(no_backend_loop_needed, maintenance_loop);
 #endif // PROXYSQL31
 	if (maintenance_loop) {
 		unsigned int total_active_transactions_tmp;
@@ -5789,6 +5873,10 @@ void MySQL_Thread::register_session_connection_handler(MySQL_Session *_sess, boo
 	_sess->thread=this;
 	_sess->connections_handler=true;
 	assert(_new);
+	#ifdef PROXYSQL31
+	if (_sess->mybe && _sess->mybe->server_myds)
+		_sess->mybe->server_myds->account_backend_attachment();
+#endif
 	mysql_sessions->add(_sess);
 }
 
@@ -6652,8 +6740,8 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 		if (thr==NULL) break; // quick exit, at least one thread is not ready
 		pthread_mutex_lock(&thr->thread_mutex);
 		unsigned int j;
-		for (j=0; j<thr->mysql_sessions->len; j++) {
-			MySQL_Session *sess=(MySQL_Session *)thr->mysql_sessions->pdata[j];
+		for (j=0; j<thr->session_count(args.show_idle_session); j++) {
+			MySQL_Session *sess=(MySQL_Session *)thr->session_at(j);
 			if (sess->client_myds) {
 				char buf[1024];
 				char **pta=(char **)malloc(sizeof(char *)*colnum);
@@ -6858,6 +6946,9 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 					int idx = sess->client_myds->poll_fds_idx;
 					// Pool waiters can be outside poll; their session age remains available.
 					unsigned long long last_time = sess->start_time;
+#if PROXYSQL_WORKER_EPOLL
+					if (sess->frontend_watch.idle_index >= 0) last_time = sess->idle_since;
+#endif
 					auto& polls = sess->thread->mypolls;
 					if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
 						polls.myds[idx] == sess->client_myds) {
@@ -6986,10 +7077,18 @@ bool MySQL_Threads_Handler::kill_session(uint32_t _thread_session_id) {
 	for (i=0;i<num_threads;i++) {
 		MySQL_Thread *thr=(MySQL_Thread *)mysql_threads[i].worker;
 		unsigned int j;
-		for (j=0; j<thr->mysql_sessions->len; j++) {
-			MySQL_Session *sess=(MySQL_Session *)thr->mysql_sessions->pdata[j];
+		for (j=0; j<thr->session_count(); j++) {
+			MySQL_Session *sess=(MySQL_Session *)thr->session_at(j);
 			if (sess->thread_session_id==_thread_session_id) {
 				sess->killed=true;
+#if PROXYSQL_WORKER_EPOLL
+				if (sess->frontend_watch.idle_index >= 0) {
+					thr->frontend_epoll.check_kills = true;
+					const unsigned char wake = 0;
+					if (write(thr->pipefd[1], &wake, 1) < 0 && errno != EAGAIN)
+						proxy_error("Failed to wake worker for idle session kill\n");
+				}
+#endif
 				ret=true;
 				goto __exit_kill_session;
 			}
@@ -7285,8 +7384,8 @@ void MySQL_Thread::Get_Memory_Stats() {
 	if (mysql_sessions) {
 		status_variables.stvar[st_var_mysql_session_internal_bytes]+=(mysql_sessions->size)*sizeof(MySQL_Session *);
 		if (epoll_thread==false) {
-			for (i=0; i<mysql_sessions->len; i++) {
-				MySQL_Session *sess=(MySQL_Session *)mysql_sessions->index(i);
+			for (i=0; i<session_count(); i++) {
+				MySQL_Session *sess=(MySQL_Session *)session_at(i);
 				sess->Memory_Stats();
 			}
 		} else {
@@ -7577,6 +7676,13 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
  * 
  * @param c Pointer to the MySQL_Connection object to be pushed to the local connection pool.
  */
+#ifdef PROXYSQL31
+bool MySQL_Thread::has_local_capacity(unsigned int hid) const {
+	const uint64_t threshold = capacity_threshold(hid, GloMTH->num_threads);
+	return threshold && owned_backends<MySQL_Connection>(hid, cached_connections) >= threshold;
+}
+#endif
+
 void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 #ifdef PROXYSQL31
     , MySQL_Session *releasing_session
@@ -7600,8 +7706,11 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 			// Oversized queries require the shared-pool retirement path even
 			// if the worker has enough capacity to cache every other release.
 			if (GloMTH && c->largest_query_length <= static_cast<unsigned int>(GloMTH->variables.threshold_query_length) &&
+				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
+					capacity_threshold(mysrvc->myhgc->hid, n) >
+						owned_backends<MySQL_Connection>(mysrvc->myhgc->hid, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
-				mysql_thread___local_cache_starvation_factor, push_local_counter)) {
+					mysql_thread___local_cache_starvation_factor, push_local_counter))) {
 #else
 			if ((push_local_counter++ % n) == 0) {
 #endif // PROXYSQL31
@@ -7615,6 +7724,9 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 				}
 #endif
 				cached_connections->add(c);
+#ifdef PROXYSQL31
+				if (!waiter_lists.empty()) waiter_lists.local_release(mysrvc->myhgc->hid);
+#endif
 				return;
 			}
 		}
@@ -7679,6 +7791,12 @@ void MySQL_Thread::Scan_Sessions_to_Kill_All() {
 	if (kq.conn_ids.size() + kq.query_ids.size()) {
 		Scan_Sessions_to_Kill(mysql_sessions);
 	}
+#if PROXYSQL_WORKER_EPOLL
+	if (frontend_epoll.idle.len) {
+		Scan_Sessions_to_Kill(&frontend_epoll.idle);
+		frontend_epoll.check_kills = true;
+	}
+#endif
 #ifdef IDLE_THREADS
 	if (GloVars.global.idle_threads) {
 		if (kq.conn_ids.size() + kq.query_ids.size()) {

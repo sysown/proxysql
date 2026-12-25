@@ -1127,11 +1127,14 @@ unsigned int PgSQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 	for (unsigned int i = 0; i < MyHostGroups->len; i++) {
 		const PgSQL_HGC *myhgc = (const PgSQL_HGC *)MyHostGroups->index(i);
 		HostgroupStrings strings;
+#ifdef PROXYSQL31
+		strings.configured_connections = myhgc->configured_connections;
+#endif
 		if (myhgc->attributes.init_connect != NULL) {
 			strings.init_connect = myhgc->attributes.init_connect;
 		}
 		bool any = !strings.init_connect.empty();
-		if (any) {
+		if (any || strings.configured_connections) {
 			out.emplace(myhgc->hid, std::move(strings));
 		}
 	}
@@ -1870,6 +1873,10 @@ bool PgSQL_HostGroups_Manager::commit_locked(
 	// fill Hostgroup_Manager_Mapping with latest records
 	update_hostgroup_manager_mappings();
 
+#ifdef PROXYSQL31
+	for (unsigned i = 0; i < MyHostGroups->len; ++i)
+		static_cast<PgSQL_HGC*>(MyHostGroups->index(i))->refresh_configured_connections();
+#endif
 	__sync_fetch_and_add(&status.servers_table_version,1);
 
 	// We completely reset read_only_set1. It will generated (completely) again in read_only_action()
@@ -2224,9 +2231,6 @@ void PgSQL_HostGroups_Manager::push_MyConn_to_pool(PgSQL_Connection *c, bool _lo
 	mysrvc=(PgSQL_SrvC *)c->parent;
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning PgSQL_Connection %p, server %s:%d with status %d\n", c, mysrvc->address, mysrvc->port, mysrvc->status);
 	mysrvc->ConnectionsUsed->remove(c);
-#ifdef PROXYSQL31
-	mysrvc->myhgc->pool_fairness.notify();
-#endif
 	if (GloPTH == NULL) { goto __exit_push_MyConn_to_pool; }
 	if (c->largest_query_length > (unsigned int)GloPTH->variables.threshold_query_length) {
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Destroying PgSQL_Connection %p, server %s:%d with status %d . largest_query_length = %lu\n", c, mysrvc->address, mysrvc->port, mysrvc->status, c->largest_query_length);
@@ -2253,6 +2257,10 @@ void PgSQL_HostGroups_Manager::push_MyConn_to_pool(PgSQL_Connection *c, bool _lo
 		delete c;
 	}
 __exit_push_MyConn_to_pool:
+#ifdef PROXYSQL31
+	if (mysrvc->myhgc && !mysrvc->myhgc->pool_fairness.empty() && mysrvc->status == MYSQL_SERVER_STATUS_ONLINE && mysrvc->weight)
+		mysrvc->myhgc->pool_fairness.released(mysrvc, monotonic_time);
+#endif
 	if (_lock)
 		wrunlock();
 }
@@ -2977,7 +2985,8 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 	if (mysrvc)
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
 	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
-		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
+		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness,
+			sess->thread->has_local_capacity(_hid));
 #else
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
 #endif
@@ -3045,6 +3054,10 @@ void PgSQL_HostGroups_Manager::destroy_MyConn_from_pool(PgSQL_Connection *c, boo
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Destroying PgSQL_Connection %p, server %s:%d Error %s\n", c, mysrvc->address, mysrvc->port,
 			c->get_error_code_with_message().c_str());
 		mysrvc->ConnectionsUsed->remove(c);
+#ifdef PROXYSQL31
+		if (mysrvc->myhgc && !mysrvc->myhgc->pool_fairness.empty() && mysrvc->status == MYSQL_SERVER_STATUS_ONLINE && mysrvc->weight)
+			mysrvc->myhgc->pool_fairness.released(mysrvc, monotonic_time);
+#endif
 		status.pgconnpoll_destroy++;
         if (_lock) {
 			wrunlock();

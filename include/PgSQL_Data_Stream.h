@@ -378,6 +378,11 @@ public:
 	void release_backend_tls();
 	void refuse_reuse_on_stranded_tls();
 
+#ifdef PROXYSQL31
+	bool backend_attachment_accounted { false };
+	void account_backend_attachment();
+	void account_backend_detachment();
+#endif
 	// safe way to attach a PgSQL Connection
 	void attach_connection(PgSQL_Connection* mc) {
 #ifdef PROXYSQL31
@@ -387,6 +392,9 @@ public:
 		myconn = mc;
 		myconn->statuses.pgconnpoll_get++;
 		mc->myds = this;
+#ifdef PROXYSQL31
+		account_backend_attachment();
+#endif
 		encrypted = false; // this is the default
 		// PMC-10005
 		// we handle encryption for backend
@@ -410,6 +418,9 @@ public:
 		pending_poll_revents = pending_poll_events = 0;
 #endif
 		assert(myconn);
+#ifdef PROXYSQL31
+		account_backend_detachment();
+#endif
 		myconn->statuses.pgconnpoll_put++;
 		statuses.pgconnpoll_put++;
 		// Give the TLS back while we still hold the connection, fast forward flag or

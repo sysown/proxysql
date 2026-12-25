@@ -1716,6 +1716,21 @@ int PgSQL_Data_Stream::assign_fd_from_pgsql_conn() {
 	return fd;
 }
 
+#ifdef PROXYSQL31
+void PgSQL_Data_Stream::account_backend_attachment() {
+	if (backend_attachment_accounted || !myconn || !myconn->parent || !sess || !sess->thread) return;
+	sess->thread->account_backend_attach(myconn->parent->myhgc->hid);
+	backend_attachment_accounted = true;
+}
+
+void PgSQL_Data_Stream::account_backend_detachment() {
+	if (!backend_attachment_accounted) return;
+	assert(sess && sess->thread && myconn && myconn->parent);
+	sess->thread->account_backend_detach(myconn->parent->myhgc->hid);
+	backend_attachment_accounted = false;
+}
+#endif
+
 void PgSQL_Data_Stream::unplug_backend() {
 	DSS = STATE_NOT_INITIALIZED;
 	myconn = NULL;

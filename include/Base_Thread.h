@@ -4,6 +4,7 @@
 #include "proxysql.h"
 #include "Hostgroup_Strings.h"
 #include "HostgroupPoolStats.h"
+#include "Worker_Epoll.h"
 
 typedef struct _thr_id_username_t {
 	uint32_t id;
@@ -114,13 +115,40 @@ public:
 		return partition_pool_nulls > 0 || partition_pool_nulls_prev > 0;
 	}
 
+	// Worker-owned backend streams, including connections still being established.
+	// Idle cached connections are counted separately on a miss; never scan sessions.
+	std::unordered_map<unsigned int, unsigned int> attached_backends;
+	void account_backend_attach(unsigned int hid) {
+		++attached_backends[hid];
+	}
+	void account_backend_detach(unsigned int hid) {
+		auto it = attached_backends.find(hid);
+		assert(it != attached_backends.end() && it->second);
+		--it->second;
+	}
+	uint64_t capacity_threshold(unsigned int hid, unsigned workers) const {
+		const auto* config = hostgroup_strings_for(hid);
+		return config && workers > 1 ? config->configured_connections / workers : 0;
+	}
+	template<class Connection>
+	uint64_t owned_backends(unsigned int hid, PtrArray* cache) const {
+		const auto it = attached_backends.find(hid);
+		uint64_t owned = it == attached_backends.end() ? 0 : it->second;
+		if (cache) {
+			for (unsigned i = 0; i < cache->len; ++i)
+				if (static_cast<Connection*>(cache->index(i))->parent->myhgc->hid == hid)
+					++owned;
+		}
+		return owned;
+	}
+
 	// Unused local connections are published at the end of the worker pass.
 	// Retain all releases when there is no demand from waiting sessions.
 	// During starvation, publish all releases by default, or retain one in
 	// workers * starvation_factor releases when explicitly enabled.
 	inline bool should_cache_released_connection(unsigned workers, bool has_local_waiters,
 		const HostgroupPoolStats& pool_stats, int starvation_factor, uint64_t& release_counter) const {
-		if (workers == 1 || (!has_local_waiters && !pool_has_waiters() && !pool_stats.has_waiters())) {
+		if (workers == 1 || (!has_local_waiters && !pool_has_waiters() && !pool_stats.has_global_waiters())) {
 			return true;
 		}
 		return starvation_factor > 0 &&
@@ -139,6 +167,16 @@ public:
 	bool epoll_thread;
 	int shutdown;
 	PtrArray *mysql_sessions;
+#if PROXYSQL_WORKER_EPOLL
+	Worker_Epoll frontend_epoll;
+	template<class T, class S> void switch_frontends(bool enable);
+	template<class T, class S> void park_idle_frontends(unsigned idle_ms);
+	template<class T, class S> bool resume_frontends(unsigned wait_ms);
+#endif
+	// Called under the worker mutex. Includes parked sessions by default.
+	unsigned session_count(bool include_idle = true) const;
+	void *session_at(unsigned i) const;
+
 #if defined(PROXYSQL31) && defined(IDLE_THREADS)
 	// Active sessions at the last worker loop, plus queued resumptions.
 	// Writers hold myexchange.mutex_resumes so a worker snapshot cannot

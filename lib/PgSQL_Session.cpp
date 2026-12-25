@@ -20,6 +20,7 @@ using json = nlohmann::json;
 #include "PgSQL_Data_Stream.h"
 #include "MySQL_Data_Stream.h"
 #include "DataStreamOutputPending.h"
+#include "Session_Scheduler.h"
 #include "PgSQL_Query_Processor.h"
 #include "PgSQL_PreparedStatement.h"
 #include "Query_Processor_ParserSQL.h"
@@ -560,6 +561,9 @@ PgSQL_Session::~PgSQL_Session() {
 	if (thread) {
 		thread->cancel_session_continuation(this);
 		thread->leave_waiter(this);
+#if PROXYSQL_WORKER_EPOLL
+		thread->frontend_epoll.forget(this);
+#endif
 	}
 #endif // PROXYSQL31
 	if (locked_on_hostgroup >= 0) {
@@ -1753,7 +1757,14 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 			return false;
 		}
 #endif
-		pause_until = thread->curtime + pgsql_thread___connect_retries_delay * 1000;
+#ifdef PROXYSQL31
+		// Exhaustion is not a network failure. The first normal retry
+		// atomically checks for capacity and subscribes the local head.
+		if (scheduler_managed && waiter_node.eligible)
+			pause_until = 0;
+		else
+#endif
+			pause_until = thread->curtime + pgsql_thread___connect_retries_delay * 1000;
 		*_rc = 1;
 		return false;
 	}
@@ -3569,6 +3580,9 @@ static bool can_hold_client_output(bool extended_query, PgSQL_Data_Stream* clien
 
 #ifdef PROXYSQL31
 PgSQL_Session_Run_Result PgSQL_Session::run_step(PgSQL_Pool_Acquire_Mode mode, bool io_only) {
+#if PROXYSQL_WORKER_EPOLL
+	if (!io_only && !waiter_frontend_alive(*this)) return PgSQL_Session_Run_Result::Close;
+#endif
 	pool_acquire_mode = mode;
 	established_checkout_unavailable = false;
 	scheduler_managed = true;
@@ -6648,11 +6662,11 @@ __exit_set_destination_hostgroup:
 void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED__get_connection() {
 	// Get a MySQL Connection
 
-	const auto acquire_mode =
 #ifdef PROXYSQL31
-		pool_acquire_mode;
+	HostgroupPoolStats *queued_stats = nullptr;
+	const auto acquire_mode = pool_acquire_mode;
 #else
-		PgSQL_Pool_Acquire_Mode::Normal;
+	const auto acquire_mode = PgSQL_Pool_Acquire_Mode::Normal;
 #endif
 	PgSQL_Connection* mc = NULL;
 	char uuid[64];
@@ -6704,8 +6718,11 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				last_pool_ff = (session_fast_forward || qpo->create_new_conn);
 				last_pool_gtid = false;
 				last_pool_max_lag_ms = (int)qpo->max_lag_ms;
+				if (acquire_mode == Pool_Acquire_Mode::Normal)
+					queued_stats = thread->waiter_lists.ready_queue(mybe->hostgroup_id, this);
+				if (!queued_stats)
 #endif // PROXYSQL31
-				mc = PgHGM->get_MyConn_from_pool(mybe->hostgroup_id, this, (session_fast_forward || qpo->create_new_conn), NULL, 0, (int)qpo->max_lag_ms, acquire_mode);
+					mc = PgHGM->get_MyConn_from_pool(mybe->hostgroup_id, this, (session_fast_forward || qpo->create_new_conn), NULL, 0, (int)qpo->max_lag_ms, acquire_mode);
 			}
 #ifdef PROXYSQL31
 			if (!mc && acquire_mode == PgSQL_Pool_Acquire_Mode::EstablishedOnly) {
@@ -6741,12 +6758,13 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 	const unsigned int pool_stats_hid = mc ? mc->parent->myhgc->hid : mybe->hostgroup_id;
 	HostgroupPoolStats *pool_stats = mc
 		? &mc->parent->myhgc->pool_stats
-		: hostgroup_pool_wait.active_stats(pool_stats_hid);
+		: queued_stats ? queued_stats : hostgroup_pool_wait.active_stats(pool_stats_hid);
 	if (!pool_stats) {
 		pool_stats = PgHGM->get_hostgroup_pool_stats(pool_stats_hid);
 	}
-	hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid);
-	if (mc) thread->waiter_lists.local_acquisition(pool_stats_hid);
+	const bool waits_globally = mc || !vanilla_pool_checkout(last_pool_ff, last_pool_gtid ? "" : nullptr,
+		last_pool_max_lag_ms) || !thread->has_local_capacity(pool_stats_hid);
+	hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid, waits_globally);
 #endif
 	if (mc) {
 		mybe->server_myds->attach_connection(mc);
@@ -7121,6 +7139,10 @@ unsigned long long PgSQL_Session::IdleTime() {
 	if (client_myds == 0) return 0;
 	if (status != WAITING_CLIENT_DATA && status != CONNECTING_CLIENT) return 0;
 	int idx = client_myds->poll_fds_idx;
+
+#if PROXYSQL_WORKER_EPOLL
+	if (frontend_watch.idle_index >= 0) return thread->curtime > idle_since ? thread->curtime - idle_since : 0;
+#endif
 	// An off-poll frontend has no poll-based idle timestamp.
 	if (idx < 0 || static_cast<unsigned int>(idx) >= thread->mypolls.len ||
 		thread->mypolls.myds[idx] != client_myds) return 0;
