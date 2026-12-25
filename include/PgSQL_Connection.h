@@ -5,6 +5,7 @@
 #include "cpp.h"
 #include "PgSQL_Error_Helper.h"
 #include "PgSQL_Backend_Protocol.h"
+#include "Hostgroup_Strings.h"
 #include <sys/socket.h>
 #include <map>
 #include <string>
@@ -272,6 +273,7 @@ class PgSQL_Connection_userinfo {
 class PgSQL_Connection {
 public:
 	explicit PgSQL_Connection(bool is_client_conn);
+	uint64_t pooling_policy { 0 }; // assigned once when acquired from a hostgroup
 	~PgSQL_Connection();
 
 	PG_ASYNC_ST handler(short event);

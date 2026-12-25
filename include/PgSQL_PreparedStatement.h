@@ -161,7 +161,7 @@ public:
 	 * @return A computed hash value representing the prepared statement.
 	 */
 	static uint64_t compute_hash(const char* user, const char* database, const char* query, 
-		unsigned int query_length, const Parse_Param_Types& param_types, uint32_t search_path_hash);
+		unsigned int query_length, const Parse_Param_Types& param_types, uint32_t search_path_hash, uint8_t pooling_mode = 0);
 
 private:
 	// this map associate client_stmt_id to global_stmt_info : this is used only for client connections

@@ -4058,7 +4058,7 @@ bool PgSQL_Thread::process_data_on_data_stream(PgSQL_Data_Stream * myds, unsigne
 	return true;
 }
 
-bool PgSQL_Thread::consume_data_stream_readiness(PgSQL_Data_Stream *myds) {
+bool PgSQL_Thread::consume_data_stream_readiness(PgSQL_Data_Stream *myds, bool defer_framing) {
 	const short ready = myds->pending_poll_revents;
 	if (!ready) return true;
 	const short requested = myds->pending_poll_events;
@@ -4122,7 +4122,11 @@ bool PgSQL_Thread::consume_data_stream_readiness(PgSQL_Data_Stream *myds) {
 				if (rb > 0 && myds->myds_type == MYDS_FRONTEND) {
 					status_variables.stvar[st_var_queries_frontends_bytes_recv] += rb;
 				}
-				myds->read_pkts();
+#ifdef PROXYSQL31
+				// Only a single plaintext read can be handed to the relay.
+				if (!defer_framing || myds->encrypted)
+#endif
+					myds->read_pkts();
 
 				if (rb > 0 && myds->myds_type == MYDS_BACKEND) {
 					if (myds->sess->session_fast_forward) {
@@ -6445,6 +6449,9 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 	PgSQL_Connection* c = NULL;
 	for (i = 0; i < cached_connections->len; i++) {
 		c = (PgSQL_Connection*)cached_connections->index(i);
+		if (c->pooling_policy != c->parent->myhgc->pooling_policy.load(std::memory_order_acquire) ||
+			pgsql_pooling_mode(c->pooling_policy) != sess->pooling_mode)
+			continue;
 		if (c->parent->myhgc->hid == _hid && sess->client_myds->myconn->has_same_connection_options(c)) { // options are all identical
 			if (
 				(gtid_uuid == NULL) || // gtid_uuid is not used
@@ -6494,6 +6501,10 @@ void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releas
 	// Cache eligible releases until the end of the worker pass, subject to
 	// sharing capacity with waiting workers.
 	PgSQL_SrvC* mysrvc = (PgSQL_SrvC*)c->parent;
+	if (c->pooling_policy != mysrvc->myhgc->pooling_policy.load(std::memory_order_acquire)) {
+		PgHGM->push_MyConn_to_pool(c);
+		return;
+	}
 	if (mysrvc->status == MYSQL_SERVER_STATUS_ONLINE) {
 		if (c->async_state_machine == ASYNC_IDLE) {
 #ifdef PROXYSQL31

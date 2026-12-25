@@ -15,7 +15,7 @@ const int PS_GLOBAL_STATUS_FIELD_NUM = 8;
 
 static uint64_t stmt_compute_hash(const char *user,
 	const char *database, const char *query, unsigned int query_length, const Parse_Param_Types& param_types,
-	uint32_t search_path_hash) {
+	uint32_t search_path_hash, uint8_t pooling_mode) {
 	// two random seperators
 	static const char DELIM1[] = "-ZiODNjvcNHTFaARXoqqSPDqQe-";
 	static const char DELIM2[] = "-aSfpWDoswfuRsJXqZKfcelzCL-";
@@ -56,7 +56,7 @@ static uint64_t stmt_compute_hash(const char *user,
 		memcpy(buf + l, param_types.data(), size * sizeof(uint32_t)); l += (size * sizeof(uint32_t)); // write each parameter type
 	}
 	// The search_path goes in as the seed: it is already a hash, and this keeps it out of the buffer.
-	uint64_t hash = SpookyHash::Hash64(buf, l, search_path_hash);
+	uint64_t hash = SpookyHash::Hash64(buf, l, search_path_hash | (static_cast<uint64_t>(pooling_mode) << 32));
 	return hash;
 }
 
@@ -230,8 +230,8 @@ uint32_t PgSQL_STMT_Local::find_backend_stmt_id_from_global_id(uint64_t global_i
 
 uint64_t PgSQL_STMT_Local::compute_hash(const char *user,
 	const char *database, const char *query, unsigned int query_length, const Parse_Param_Types& param_types,
-	uint32_t search_path_hash) {
-	uint64_t hash = stmt_compute_hash(user, database, query, query_length, param_types, search_path_hash);
+	uint32_t search_path_hash, uint8_t pooling_mode) {
+	uint64_t hash = stmt_compute_hash(user, database, query, query_length, param_types, search_path_hash, pooling_mode);
 	return hash;
 }
 

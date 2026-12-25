@@ -1787,6 +1787,7 @@ __exit_process_pkt_handshake_response:
 }
 
 bool PgSQL_Protocol::welcome_client() {
+	sess->resolve_pooling_mode();
 	PG_pkt pgpkt(128);
 
 	pgpkt.set_multi_pkt_mode(true);

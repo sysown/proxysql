@@ -260,6 +260,10 @@ class PgSQL_SrvList: public BaseSrvList<PgSQL_HGC> {
 class PgSQL_HGC: public BaseHGC<PgSQL_HGC> {
 	public:
 	PgSQL_HGC(int _hid) : BaseHGC<PgSQL_HGC>(_hid) {}
+	// Low two bits encode the mode; the remaining bits identify the generation.
+	// Changing mode retires all earlier connections, even after switching back.
+	std::atomic<uint64_t> pooling_policy { 0 };
+	void set_pooling_mode(PgSQL_Pooling_Mode mode);
 	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess, bool respect_priority = false);
 };
 

@@ -18,6 +18,7 @@
 #include "PgSQL_Variables_Validator.h"
 #include "PgSQL_Extq_Batch.h"
 #include "PgSQL_Scheduler.h"
+#include "Hostgroup_Strings.h"
 #ifdef PROXYSQL31
 #include "PgSQL_Waiter_List.h"
 #endif // PROXYSQL31
@@ -332,6 +333,10 @@ class TrafficObserver;
 
 class PgSQL_Session : public Base_Session<PgSQL_Session, PgSQL_Data_Stream, PgSQL_Backend, PgSQL_Thread> {
 private:
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_DIRECT_RELAY
+	bool try_direct_relay();
+	bool relay_complete_batch(PgSQL_Data_Stream *src, PgSQL_Data_Stream *dst);
+#endif
 	using PktType = std::variant<std::unique_ptr<PgSQL_Parse_Message>,std::unique_ptr<PgSQL_Describe_Message>,
 		std::unique_ptr<PgSQL_Close_Message>, std::unique_ptr<PgSQL_Bind_Message>, std::unique_ptr<PgSQL_Execute_Message>>;
 
@@ -356,6 +361,20 @@ private:
 	bool extq_segment_effects { false };
 	// A simple Query went to the connection holding the group's work: it runs in the group's
 	// transaction and ends it, and the group with it once the Query is over (RequestEnd).
+#if PROXYSQL_PGSQL_PGBOUNCER_POC
+	void end_poc_request();
+	bool release_poc_backend(PgSQL_Data_Stream *server);
+	bool attach_poc_local_backend();
+	bool poc_can_start_relay();
+	bool poc_checkout_pending { false };
+	void poc_track_parameter_status(const unsigned char* payload, uint32_t len);
+	void finish_poc_ready(char ready);
+	// Query cycles ('Q' simple queries and 'S' Syncs) sent on the raw
+	// fast-forward path whose ReadyForQuery has not arrived yet.
+	uint32_t poc_ff_pending_queries { 0 };
+	// Select the POC pool-return policy while finishing a raw query cycle.
+	bool poc_ff_exiting { false };
+#endif
 	bool extq_query_ends_group { false };
 	// An error ended the group before the client's Sync. PostgreSQL ignores everything up to that
 	// Sync, then answers it with one ReadyForQuery; extq_discard_status is its transaction state.
@@ -737,6 +756,21 @@ private:
 	void switch_fast_forward_to_normal_mode();
 
 public:
+	PgSQL_Pooling_Mode pooling_mode { PgSQL_Pooling_Mode::Normal };
+	unsigned int pooling_config_version { 0 };
+	bool transaction_pooling() const {
+#if PROXYSQL_PGSQL_PGBOUNCER_POC
+		return pooling_mode != PgSQL_Pooling_Mode::Normal;
+#else
+		return false;
+#endif
+	}
+	bool untracked_transaction_pooling() const {
+		return transaction_pooling() && pooling_mode == PgSQL_Pooling_Mode::Transaction;
+	}
+	bool pooling_mode_matches_hostgroup(unsigned int hid) const;
+	void resolve_pooling_mode();
+
 	void handle_transaction_state();
 
 	// Called when a backend connection is severed from this session. Named portals live
@@ -751,6 +785,10 @@ public:
 	inline uint8_t get_extended_query_phase() const {
 		return extended_query_phase;
 	}
+
+#if PROXYSQL_PGSQL_PGBOUNCER_POC
+	inline bool is_poc_ff_exiting() const { return poc_ff_exiting; }
+#endif
 
 	inline bool is_extended_query_ready_for_query() const {
 		return extended_query_frame.empty() && extq_flush_segment == false;

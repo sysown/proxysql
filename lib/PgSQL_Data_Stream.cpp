@@ -1747,6 +1747,18 @@ void PgSQL_Data_Stream::setDSS_STATE_QUERY_SENT_NET() {
 void PgSQL_Data_Stream::return_MySQL_Connection_To_Pool() {
 	PgSQL_Connection* mc = myconn;
 	mc->last_time_used = sess->thread->curtime;
+#if PROXYSQL_PGSQL_PGBOUNCER_POC
+	if (sess && sess->is_poc_ff_exiting()) {
+		detach_connection();
+		unplug_backend();
+#ifdef STRESSTEST_POOL
+		PgHGM->push_MyConn_to_pool(mc);
+#else
+		sess->thread->push_MyConn_local(mc, sess);
+#endif
+		return;
+	}
+#endif
 	// before detaching, check if last_HG_affected_rows matches . if yes, set it back to -1
 	if (mybe) {
 		if (mybe->hostgroup_id == sess->last_HG_affected_rows) {
@@ -1858,6 +1870,51 @@ static constexpr uint32_t PGSQL_MAX_MESSAGE_SIZE = 0x40000000; // PostgreSQL's 1
 int PgSQL_Data_Stream::buffer2array() {
 	int ret = 0;
 	unsigned char header[5];
+
+#if PROXYSQL_PGSQL_PGBOUNCER_POC
+	// Fast-forward POC: batch all complete messages currently in the input
+	// queue into one allocation instead of one allocation per protocol
+	// message. Incomplete trailing bytes stay in queueIN (the generic path
+	// below accumulates them in queueIN.pkt when needed).
+	if (sess && sess->session_fast_forward == SESSION_FORWARD_TYPE_PGSQL_POC && myds_type != MYDS_FRONTEND && queueIN.pkt.size == 0) {
+		const unsigned long s = queue_data(queueIN);
+		if (s >= 5) {
+			const unsigned char* base = queue_r_ptr(queueIN);
+			unsigned long off = 0;
+			unsigned int batch = 0;
+			unsigned int msgs = 0;
+			const uint32_t max_pkgsize = (myds_type == MYDS_FRONTEND) ? PGSQL_MAX_MESSAGE_SIZE : UINT32_MAX;
+			while (off + 5 <= s) {
+				const unsigned char type8 = base[off];
+				if (type8 == 0) break; // startup-style packet: use the generic path
+				const uint32_t len = (static_cast<uint32_t>(base[off + 1]) << 24) |
+					(static_cast<uint32_t>(base[off + 2]) << 16) |
+					(static_cast<uint32_t>(base[off + 3]) << 8) |
+					static_cast<uint32_t>(base[off + 4]);
+				const uint32_t pkgsize = 1 + len;
+				if (pkgsize < 5 || pkgsize > max_pkgsize) break; // let the generic path report it
+				if (off + pkgsize > s) break; // incomplete message: leave it queued
+				if (msgs > 0 && batch + pkgsize > QUEUE_T_DEFAULT_SIZE) break;
+				batch += pkgsize;
+				off += pkgsize;
+				msgs++;
+			}
+			if (msgs > 0) {
+				unsigned char* buf = (unsigned char*)l_alloc(batch);
+				if (buf == NULL) {
+					proxy_error("Failed to allocate %u bytes for fast-forward batch received from %s:%d\n", batch, addr.addr ? addr.addr : "", addr.port);
+					shut_soft();
+					return 0;
+				}
+				memcpy(buf, base, batch);
+				queue_r(queueIN, batch);
+				PSarrayIN->add(buf, batch);
+				pkts_recv += msgs;
+				return batch;
+			}
+		}
+	}
+#endif
 
 	{
 		unsigned long s = queue_data(queueIN);
