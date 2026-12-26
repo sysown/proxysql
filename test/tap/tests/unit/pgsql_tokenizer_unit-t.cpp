@@ -1000,6 +1000,30 @@ static void test_scan_targets() {
 		// U&"..." spells a name with escapes, U&"set\005fconfig" is set_config: any one counts.
 		{ "select u&\"set\\005fconfig\"(?,?,?)", PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS },
 		{ "select \"a&\"", 0 },
+		// The session-level advisory lock functions, anywhere in a statement.
+		{ "select pg_catalog.pg_advisory_lock(?)", PGSQL_SCAN_ADVISORY_LOCK },
+		{ "with x as (select PG_ADVISORY_LOCK_SHARED(?)) select * from x", PGSQL_SCAN_ADVISORY_LOCK },
+		{ "select ?, pg_try_advisory_lock(?)", PGSQL_SCAN_ADVISORY_LOCK },
+		{ "select pg_try_advisory_lock_shared(?)", PGSQL_SCAN_ADVISORY_LOCK },
+		{ "select pg_advisory_xact_lock(?), pg_advisory_unlock(?), created_at, user_type", 0 },
+		{ "select my_pg_advisory_lock(?), pg_advisory_locks", 0 },
+		{ "/* pg_advisory_lock */ select ?", 0 },
+		// Statements that leave session state, in any position.
+		{ "create temp table t(i int)", PGSQL_SCAN_TEMP_OBJECT },
+		{ "select ?; CREATE TEMPORARY TABLE t(i int)", PGSQL_SCAN_TEMP_OBJECT },
+		{ "create or replace temp view v as select ?", PGSQL_SCAN_TEMP_OBJECT },
+		{ "create local temp table t(i int)", PGSQL_SCAN_TEMP_OBJECT },
+		{ "create /* c */ temp table t(i int)", PGSQL_SCAN_TEMP_OBJECT },
+		{ "create temp sequence s", PGSQL_SCAN_SEQUENCE | PGSQL_SCAN_TEMP_OBJECT },
+		{ "select ?; create sequence s", PGSQL_SCAN_SEQUENCE },
+		{ "prepare p as select ?", PGSQL_SCAN_PREPARE },
+		{ "prepare transaction ?", 0 },
+		{ "prepare transaction as select ?", PGSQL_SCAN_PREPARE },
+		{ "create table temp(temporary int)", 0 },
+		{ "create or replace function f() returns int", 0 },
+		{ "create index temp on t(i)", 0 },
+		{ "created", 0 },
+		{ "select ? as \"a; create temp table t(i int)\"", 0 },
 	};
 	for (const auto& r : rows) {
 		const uint32_t got = pgsql_digest_scan(r.digest);
@@ -1020,6 +1044,66 @@ static void test_scan_targets() {
 	const char nul_inside[] = "set_config\0pg_settings";
 	ok(pgsql_text_find_words(nul_inside, sizeof(nul_inside) - 1) == PGSQL_SCAN_SET_CONFIG,
 		"find_words: stops at a NUL inside the length (a Simple Query counts its terminator)");
+}
+
+// With no digest, or one cut short, the raw query is read: any whitespace and comments, and words in literals.
+static void test_scan_state_raw_text() {
+	const uint32_t all = PGSQL_SCAN_SESSION_STATE;
+	ok(pgsql_query_scan(NULL, "/* c */ CREATE\n\tTEMP  TABLE t(i int)", all) == PGSQL_SCAN_TEMP_OBJECT,
+		"scan, no digest: CREATE TEMP TABLE with other whitespace");
+	ok(pgsql_query_scan(NULL, "SELECT 1;\n-- c\nCREATE TEMP SEQUENCE s; PREPARE p AS SELECT 1", all) == (PGSQL_SCAN_SEQUENCE | PGSQL_SCAN_TEMP_OBJECT | PGSQL_SCAN_PREPARE),
+		"scan, no digest: later statements");
+	ok(pgsql_query_scan(NULL, "INSERT INTO t VALUES ('; create temp table x', 'prepare')", all) == 0,
+		"scan, no digest: the words only in literals");
+	const std::string past = "SELECT '" + std::string(2100, 'x') + "'; CREATE TEMP TABLE t(i int)";
+	ok(pgsql_query_scan(digest_query(past.c_str()).c_str(), past.c_str(), all) == PGSQL_SCAN_TEMP_OBJECT,
+		"scan, long query: a CREATE TEMP TABLE past the digest limit");
+}
+
+// The raw text decides whether a query is digested a second time, so ordinary words in its data must not ask for
+// that, and no statement that leaves session state may be missed.
+static void test_scan_state_gate() {
+	const uint32_t all = PGSQL_SCAN_SESSION_STATE;
+	const char* const no_second_digest[] = {
+		"INSERT INTO logs VALUES (1, '{\"action\":\"create\"}')",
+		"INSERT INTO notes VALUES ('please prepare the order', 'create a temp user')",
+		"CREATE TABLE t(created_at int, user_type int)",
+		"CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+		"SELECT '/create/x', 'create-temp', prepare FROM t",
+	};
+	for (const char* q : no_second_digest) {
+		const uint32_t w = pgsql_text_find_words(q, SIZE_MAX, all);
+		ok(w == 0, "raw text: no second digest (0x%x) for: %s", w, q);
+	}
+	const struct { const char* q; uint32_t bits; } found[] = {
+		{ "CREATE OR REPLACE TEMP VIEW v AS SELECT 1", PGSQL_SCAN_TEMP_OBJECT },
+		{ "create global\ttemporary\n table t(i int)", PGSQL_SCAN_TEMP_OBJECT },
+		{ "SELECT 1;CREATE LOCAL TEMP TABLE t(i int)", PGSQL_SCAN_TEMP_OBJECT },
+		{ "CREATE/* c */TEMP TABLE t(i int)", PGSQL_SCAN_TEMP_OBJECT },
+		{ "CREATE OR /* c */ REPLACE TEMP VIEW v AS SELECT 1", PGSQL_SCAN_TEMP_OBJECT },
+		{ "CREATE -- c\n TEMP TABLE t(i int)", PGSQL_SCAN_TEMP_OBJECT },
+		{ "CREATE SEQUENCE s", PGSQL_SCAN_SEQUENCE },
+		{ "SELECT 'create'; CREATE TEMP SEQUENCE s", PGSQL_SCAN_SEQUENCE | PGSQL_SCAN_TEMP_OBJECT },
+		{ "PREPARE TRANSACTION 'gid'", 0 },
+		{ " /* a */ -- b\n PREPARE p AS SELECT 1", PGSQL_SCAN_PREPARE },
+		{ "/* a; b */ PREPARE p AS SELECT 1", PGSQL_SCAN_PREPARE },
+		{ "SELECT 1;/* c */PREPARE p AS SELECT 1", PGSQL_SCAN_PREPARE },
+		{ "SELECT 1; /* a; b */ PREPARE p AS SELECT 1", PGSQL_SCAN_PREPARE },
+		{ "SELECT created_at, user_type, _a, pg_try_advisory_lock(1) FROM t", PGSQL_SCAN_ADVISORY_LOCK },
+	};
+	for (const auto& t : found) {
+		const uint32_t got = pgsql_query_scan(NULL, t.q, all);
+		ok(got == t.bits, "raw text: 0x%x, expected 0x%x: %s", got, t.bits, t.q);
+	}
+	// No NUL: nothing past `len` is read.
+	const char no_nul[] = { 'C','R','E','A','T','E',' ','T','E','M','P' };
+	ok(pgsql_text_find_words(no_nul, 10, all) == 0 && pgsql_text_find_words(no_nul, 7, all) == 0 &&
+		pgsql_text_find_words(no_nul, sizeof(no_nul), all) != 0, "raw text: CREATE TEMP is read within its length");
+	// From an unterminated kept comment on, the start of a statement cannot be told: PREPARE counts anywhere.
+	ok((pgsql_digest_scan("/*cut prepare p as select ?") & PGSQL_SCAN_PREPARE) != 0,
+		"digest with a comment cut short: PREPARE still counts anywhere");
+	ok((pgsql_digest_scan("/*cut create temp table t(i int)") & PGSQL_SCAN_TEMP_OBJECT) != 0,
+		"digest with a comment cut short: CREATE TEMP still counts anywhere");
 }
 
 // A digest of a query longer than query_digests_max_query_length can end before the call;
@@ -1531,7 +1615,7 @@ static void test_split_statements() {
 // ============================================================================
 
 int main() {
-	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1 + 2);
+	plan(131 + 14 + 18 + 13 + 6 + 34 + 3 + 14 + 13 + 5 + 14 + 10 + 7 + 8 + 2 + 3 + 1 + 1 + 1 + 2 + 22 + 4 + 22);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -1647,8 +1731,10 @@ int main() {
 	// 18. keep_comment in the stage / single-iteration helpers (6 tests, issue #6454)
 	test_stage_helpers_keep_comment_no_char_lost(); // 6
 
-	// 19. One scan for several targets (34 tests)
-	test_scan_targets();                 // 27
+	// 19. One scan for several targets (82 tests)
+	test_scan_targets();                 // 49
+	test_scan_state_raw_text();          // 4
+	test_scan_state_gate();              // 22
 	test_scan_query_fallback();          // 7
 
 	// 20. Unterminated dollar-quoted strings (14 tests)

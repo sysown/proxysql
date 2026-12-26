@@ -5851,6 +5851,34 @@ void PgSQL_Connection::update_listen_status_from_query(const char* query) {
 	}
 }
 
+void PgSQL_Connection::pin_session_state(uint32_t scan_found) {
+	if (scan_found & PGSQL_SCAN_TEMP_OBJECT) set_status(true, STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE);
+	if (scan_found & PGSQL_SCAN_SEQUENCE) set_status(true, STATUS_PGSQL_CONNECTION_HAS_SEQUENCES);
+	if (scan_found & PGSQL_SCAN_PREPARE) set_status(true, STATUS_PGSQL_CONNECTION_PREPARED_STATEMENT);
+	if (scan_found & PGSQL_SCAN_ADVISORY_LOCK) set_status(true, STATUS_PGSQL_CONNECTION_ADVISORY_LOCK);
+}
+
+// Single tables, sequences and locks are not tracked, so DROP and pg_advisory_unlock() release nothing: only the
+// commands that remove all of a kind do. DISCARD ALL does it through reset(). Without a digest it is forwarded
+// instead, and the connection stays with its client: the backend has then also dropped the prepared statements and
+// settings that ProxySQL still counts on there.
+void PgSQL_Connection::update_session_state(const char* query, uint32_t scan_found, bool simple_query) {
+	if (query != NULL && (get_status(STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE) ||
+		get_status(STATUS_PGSQL_CONNECTION_HAS_SEQUENCES) || get_status(STATUS_PGSQL_CONNECTION_ADVISORY_LOCK))) {
+		bool alone = false;
+		const uint32_t released = pgsql_released_state(query, &alone);
+		// DISCARD TEMP is transactional, and a rollback brings the tables back: of an open transaction, of one that a
+		// later statement of the query starts (it takes this one in), or of an extended query batch, which is one
+		// transaction until its Sync.
+		if ((released & PGSQL_SCAN_TEMP_OBJECT) && simple_query && alone && IsKnownActiveTransaction() == false) {
+			set_status(false, STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE);
+		}
+		if (released & PGSQL_SCAN_SEQUENCE) set_status(false, STATUS_PGSQL_CONNECTION_HAS_SEQUENCES);
+		if (released & PGSQL_SCAN_ADVISORY_LOCK) set_status(false, STATUS_PGSQL_CONNECTION_ADVISORY_LOCK);
+	}
+	pin_session_state(scan_found);
+}
+
 void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count) {
 	if (query_digest_text == NULL) return;
 	// unknown what to do with multiplex
@@ -5901,25 +5929,6 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 			}
 		}
 	}
-	if (get_status(STATUS_PGSQL_CONNECTION_PREPARED_STATEMENT) == false) { // we search if prepared was already executed
-		if (!strncasecmp(query_digest_text, "PREPARE ", strlen("PREPARE "))) {
-			set_status(true, STATUS_PGSQL_CONNECTION_PREPARED_STATEMENT);
-		}
-	}
-
-	// CREATE TEMP TABLE creates a session-scoped temporary table.
-	// It exists only for the duration of the session and is automatically dropped when the session ends.
-	// Since we are not tracking individual temp tables, the status will be reset only on DISCARD TEMP.
-	if (get_status(STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE) == false) { // we search for temporary if not already set
-		if (!strncasecmp(query_digest_text, "CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE ")) || 
-			!strncasecmp(query_digest_text, "CREATE TEMP TABLE ", strlen("CREATE TEMP TABLE "))) {
-			set_status(true, STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE);
-		}
-	} else { // we search for temporary if not already set
-		if (!strncasecmp(query_digest_text, "DISCARD TEMP", strlen("DISCARD TEMP"))) {
-			set_status(false, STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE);
-		}
-	}
 
 	// LOCK TABLE is transaction-scoped:
 	// The lock is released automatically when the transaction ends
@@ -5949,20 +5958,6 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 		}
 	}
 
-	// pg_advisory_lock is session-level:
-	// In ProxySQL, as we are not tracking individual Advisory Locks, we will reset the status only 
-	// when we see pg_advisory_unlock_all, which releases all session-level advisory locks.
-	if (get_status(STATUS_PGSQL_CONNECTION_ADVISORY_LOCK) == false) { // we search for pg_advisory_lock* if not already set
-		if (!strncasecmp(query_digest_text, "SELECT pg_advisory_lock", sizeof("SELECT pg_advisory_lock")-1) ||
-			!strncasecmp(query_digest_text, "SELECT pg_try_advisory_lock", sizeof("SELECT pg_try_advisory_lock")-1)) {
-			set_status(true, STATUS_PGSQL_CONNECTION_ADVISORY_LOCK);
-		}
-	} else {
-		if (!strncasecmp(query_digest_text, "SELECT pg_advisory_unlock_all", sizeof("SELECT pg_advisory_unlock_all") - 1)) {
-			set_status(false, STATUS_PGSQL_CONNECTION_ADVISORY_LOCK);
-		}
-	}
-
 	update_listen_status(query_digest_text);
 
 	// A WITH HOLD cursor survives COMMIT on the backend connection; pooled, the next client
@@ -5979,24 +5974,6 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	} else {
 		if (pgsql_stmt_first_keyword_is(first_stmt, "CLOSE ALL")) {
 			set_status(false, STATUS_PGSQL_CONNECTION_HOLD_CURSOR);
-		}
-	}
-
-	// CREATE SEQUENCE vs CREATE TEMP SEQUENCE:
-	/// - CREATE SEQUENCE: Persistent; survives across sessions until explicitly dropped.
-	// - CREATE TEMP SEQUENCE: Session-scoped; automatically dropped when the session ends.
-	// Since we are not tracking individual sequences, the status will not be reset on DROP SEQUENCE.
-	// Instead, it will be reset on DISCARD SEQUENCES, which removes all session-scoped sequences.
-	if (get_status(STATUS_PGSQL_CONNECTION_HAS_SEQUENCES) == false) { // we search for sequences only if not already set
-		if (!strncasecmp(query_digest_text, "CREATE ", sizeof("CREATE ") - 1) &&
-			(!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "SEQUENCE", sizeof("SEQUENCE") - 1) ||
-				!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMP SEQUENCE", sizeof("TEMP SEQUENCE") - 1) ||
-				!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMPORARY SEQUENCE", sizeof("TEMPORARY SEQUENCE") - 1))) {
-			set_status(true, STATUS_PGSQL_CONNECTION_HAS_SEQUENCES);
-		}
-	} else { // we search for sequences only if not already set
-		if (!strncasecmp(query_digest_text, "DISCARD SEQUENCES", sizeof("DISCARD SEQUENCES")-1)) {
-			set_status(false, STATUS_PGSQL_CONNECTION_HAS_SEQUENCES);
 		}
 	}
 

@@ -90,13 +90,14 @@ static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, c
 		PGSQL_SCAN_SET_CONFIG_SHADOWABLE : 0);
 }
 
-// What a Simple Query is scanned for. With tracking off only LISTEN is used: a query too long for
-// its digest is then digested in full only when it holds the word LISTEN, as before set_config.
+// What a Simple Query is scanned for. With tracking off only LISTEN and the statements that leave session state are
+// used: a query too long for its digest is then digested in full only when it holds one of their words.
 // A Parse scans for every target: the bits stay with the statement after tracking is turned on.
 // Only a Simple Query can hold a statement after its first (PGSQL_SCAN_SET_RESET, D8), and only one
 // with a digest uses it: D8 runs where handle_special_commands() does.
 static inline uint32_t simple_query_scan_targets(const char* digest) {
-	return (set_config_tracking_on() ? PGSQL_SCAN_ALL : PGSQL_SCAN_LISTEN) | (digest ? PGSQL_SCAN_SET_RESET : 0);
+	return (set_config_tracking_on() ? PGSQL_SCAN_ALL : PGSQL_SCAN_LISTEN | PGSQL_SCAN_SESSION_STATE) |
+		(digest ? PGSQL_SCAN_SET_RESET : 0);
 }
 
 /*
@@ -6895,6 +6896,8 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 			// must not populate an entry that lets another session skip the lock.
 			_conn->ProcessQueryAndSetStatusFlags(CurrentQuery.extended_query_info.stmt_info->digest_text,
 				transaction_state_manager->get_savepoint_count());
+			const PgSQL_STMT_Global_info* stmt = CurrentQuery.extended_query_info.stmt_info;
+			_conn->update_session_state(stmt->digest_text ? stmt->digest_text : stmt->query, stmt->scan_found, false);
 		}
 		if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.stmt_cache_valid &&
 			!transfer_started && resultset_completed && !_conn->is_error_present() &&
@@ -7285,6 +7288,27 @@ void PgSQL_Session::RequestEnd(PgSQL_Data_Stream* myds, bool called_on_failure) 
 				const std::string query(raw, strnlen(raw, raw_len));
 				myds->myconn->update_listen_status_from_query(query.c_str());
 			}
+		}
+		// With or without a digest.
+		if (status == PROCESSING_QUERY) {
+			myds->myconn->update_session_state(query_digest_text ? query_digest_text : (const char*)CurrentQuery.QueryPointer,
+				CurrentQuery.scan_found, true);
+		} else if (status == FAST_FORWARD) {   // a query whose COPY .. FROM STDIN has just ended
+			myds->myconn->pin_session_state(CurrentQuery.scan_found);
+		} else if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.extended_query_info.stmt_info) {
+			const PgSQL_STMT_Global_info* stmt = CurrentQuery.extended_query_info.stmt_info;
+			myds->myconn->update_session_state(stmt->digest_text ? stmt->digest_text : stmt->query, stmt->scan_found, false);
+		}
+	} else if (called_on_failure && myds && myds->myconn && myds->myconn->is_error_present()) {
+		// How far the query ran is not known here. An advisory lock outlives the rollback, also one that the failed
+		// statement took itself. So does a prepared statement, of a statement before the failed one.
+		if (status == PROCESSING_QUERY) {
+			const char* text = CurrentQuery.get_digest_text();
+			if (text == NULL) text = (const char*)CurrentQuery.QueryPointer;
+			const bool several = text && digest_holds_more_stmts(text);
+			myds->myconn->pin_session_state(several ? CurrentQuery.scan_found : CurrentQuery.scan_found & PGSQL_SCAN_ADVISORY_LOCK);
+		} else if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.extended_query_info.stmt_info) {
+			myds->myconn->pin_session_state(CurrentQuery.extended_query_info.stmt_info->scan_found & PGSQL_SCAN_ADVISORY_LOCK);
 		}
 	}
 
@@ -10289,6 +10313,7 @@ void PgSQL_Session::extq_log(PgSQL_Extq_Entry& e, const Extq_Event& ev, PgSQL_Da
 	PgSQL_ErrorInfo later_error;
 	if (failed) {
 		handler_minus1_LogErrorDuringQuery(myconn);
+		if (e.type == 'E') myconn->pin_session_state(e.stmt->scan_found & PGSQL_SCAN_ADVISORY_LOCK);   // as RequestEnd()
 	} else {
 		if (e.type == 'E') {
 			handle_transaction_state();
@@ -10296,6 +10321,7 @@ void PgSQL_Session::extq_log(PgSQL_Extq_Entry& e, const Extq_Event& ev, PgSQL_Da
 				myconn->ProcessQueryAndSetStatusFlags(e.stmt->digest_text,
 					locked_on_hostgroup == -1 ? transaction_state_manager->get_savepoint_count() : -1);
 			}
+			myconn->update_session_state(e.stmt->digest_text ? e.stmt->digest_text : e.stmt->query, e.stmt->scan_found, false);
 		}
 		// The connection may hold the error of a later statement of the batch; this record must not.
 		std::swap(later_error, myconn->error_info);
