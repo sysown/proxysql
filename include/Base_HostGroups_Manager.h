@@ -102,7 +102,8 @@ class BaseHGC {	// MySQL Host Group Container
 	void refresh_configured_connections() {
 		uint64_t configured_connections = 0;
 		for (unsigned i = 0; i < mysrvs->cnt(); ++i) {
-			const auto* server = mysrvs->idx(i);
+			auto* server = mysrvs->idx(i);
+			server->shared_max_connections.store(server->max_connections, std::memory_order_relaxed);
 			// Removed servers remain in the container until used connections drain.
 			const auto status = [&] {
 				if constexpr (std::is_same_v<HGC, MyHGC>) return server->get_status();

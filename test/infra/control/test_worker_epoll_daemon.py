@@ -118,7 +118,7 @@ class WorkerEpoll(IsolatedDaemonTest):
 
 if __name__ == "__main__":
     if (sys.platform != "linux" or pymysql is None or not ctypes.util.find_library("pq")
-            or not shutil.which("mysql") or not shutil.which("psql")):
-        print("SKIP: frontend epoll daemon probe requires Linux, pymysql, libpq, mysql and psql", file=sys.stderr)
+            or not shutil.which("mysql")):
+        print("SKIP: frontend epoll daemon probe requires Linux, pymysql, libpq and mysql", file=sys.stderr)
         raise SystemExit(77)
     unittest.main(verbosity=2)

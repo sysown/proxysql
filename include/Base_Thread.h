@@ -140,8 +140,9 @@ public:
 	// and one worker could keep every connection that can be used.
 	template<class Connection, class Server>
 	bool below_server_share(const Server* server, unsigned workers, PtrArray* cache) const {
-		if (workers <= 1 || server->max_connections <= 0) return false;
-		const uint64_t share = static_cast<uint64_t>(server->max_connections) / workers;
+		const int64_t max_connections = server->shared_max_connections.load(std::memory_order_relaxed);
+		if (workers <= 1 || max_connections <= 0) return false;
+		const uint64_t share = static_cast<uint64_t>(max_connections) / workers;
 		uint64_t owned = attached_to(server);
 		for (unsigned i = 0; i < cache->len && owned < share; ++i)
 			owned += static_cast<Connection*>(cache->index(i))->parent == server;

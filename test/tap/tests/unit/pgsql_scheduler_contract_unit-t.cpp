@@ -894,10 +894,11 @@ int main() {
 		PtrArray cache;
 		char address[] = "share", comment[] = "";
 		PgSQL_SrvC server(address, 5432, 1, MYSQL_SERVER_STATUS_ONLINE, 0, 8, 0, 0, 0, comment);
+		server.shared_max_connections = 8;
 		worker.account_backend_attach(&server);
 		ok(worker.below_server_share<PgSQL_Connection>(&server, 4, &cache) && worker.attached_to(&server) == 1,
 			"one of 8 connections is below a share of 2 for each of 4 workers");
-		server.max_connections = 4;
+		server.shared_max_connections = 4;
 		const bool reduced = !worker.below_server_share<PgSQL_Connection>(&server, 4, &cache);
 		worker.account_backend_detach(&server);
 		ok(reduced && worker.attached_backends.empty(),
