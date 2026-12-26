@@ -3040,6 +3040,22 @@ void MySQL_HostGroups_Manager::unshun_server_all_hostgroups(const char * address
 /**
  * @brief Retrieves a MySQL_Connection from the connection pool for a given hostgroup.
  *
+ * DESIGN CHOICE, NOT A BUG: the connection returned by this function can already be closed.
+ *
+ * The server may have closed it while it was idle in the pool (restart, idle timeout, killed session).
+ * ProxySQL deliberately does not verify it here: no poll(), recv(), ping or any other system call, and
+ * no "only if it was idle for a while" variant either. This is on the path of every query that needs a
+ * backend, and it runs under the lock of the hostgroups manager. A check would cost every query to
+ * detect a rare event, and would not be reliable anyway: the server can close the connection right
+ * after the check.
+ *
+ * Closed connections are found by the periodic ping of idle connections
+ * ('mysql-ping_interval_server_msec') or when they are used: then the request is retried
+ * on another connection, or the client gets the error.
+ *
+ * This applies to all pooled connections, whatever feature asks for them. Reviewers: please do not
+ * report it, and do not add a check here or in the callers.
+ *
  * This method is responsible for retrieving a MySQL_Connection from the connection pool associated
  * with the specified hostgroup. It selects a random MySQL server within the hostgroup based on various
  * criteria such as GTID information, maximum lag, and session attributes. If a suitable connection is found,

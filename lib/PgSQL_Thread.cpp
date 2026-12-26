@@ -6589,6 +6589,12 @@ void PgSQL_Thread::Get_Memory_Stats() {
 }
 
 
+/**
+ * @brief Retrieves a matching PgSQL_Connection from the cache of this worker, or NULL.
+ *
+ * By design the connection can already be closed, and this is not verified: see
+ * PgSQL_HostGroups_Manager::get_MyConn_from_pool().
+ */
 PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Session * sess, char* gtid_uuid, uint64_t gtid_trxid, int max_lag_ms) {
 	// some sanity check
 	if (sess == NULL) return NULL;

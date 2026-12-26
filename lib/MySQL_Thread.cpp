@@ -7432,6 +7432,9 @@ void MySQL_Thread::Get_Memory_Stats() {
  * @param gtid_trxid The GTID transaction ID.
  * @param max_lag_ms The maximum lag time allowed for the connection in milliseconds.
  * @return A pointer to the retrieved MySQL connection if found; otherwise, NULL.
+ *
+ * By design the connection can already be closed, and this is not verified: see
+ * MySQL_HostGroups_Manager::get_MyConn_from_pool().
  */
 MySQL_Connection * MySQL_Thread::get_MyConn_local(
 	unsigned int _hid, MySQL_Session *sess, char *gtid_uuid,
