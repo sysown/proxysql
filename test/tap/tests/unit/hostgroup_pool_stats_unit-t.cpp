@@ -177,8 +177,24 @@ static void test_concurrent_resetters_partition_acquisitions() {
 		"multiple concurrent resetters partition acquisitions without overlap or gaps");
 }
 
+static void test_local_wait_demand() {
+	HostgroupPoolStats stats;
+	HostgroupPoolWait wait;
+	wait.observe(&stats, 100, false, 10, false);
+	ok(stats.has_waiters() && !stats.has_global_waiters(), "local wait records latency without global pressure");
+	wait.observe(&stats, 200, false, 10, true);
+	ok(stats.has_global_waiters() && stats.lifetime_snapshot().waits_total == 1,
+		"loss of local capacity signals global demand without creating another wait");
+	wait.observe(&stats, 300, false, 10, false);
+	ok(!stats.has_global_waiters(), "local capacity becoming available clears global demand");
+	wait.finish(400);
+	ok(!stats.has_waiters() && !stats.has_global_waiters() &&
+		stats.lifetime_snapshot().wait_time_us_total == 300, "completion preserves full duration and clears both gauges");
+}
+
 int main() {
-	plan(29);
+	plan(33);
+	test_local_wait_demand();
 	test_immediate_acquisition();
 	test_retry_is_one_wait_episode();
 	test_abandoned_wait();

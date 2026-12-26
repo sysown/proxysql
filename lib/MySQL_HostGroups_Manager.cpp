@@ -2050,6 +2050,10 @@ bool MySQL_HostGroups_Manager::commit_locked(
 
 	ev_async_send(gtid_ev_loop, gtid_ev_async);
 
+#ifdef PROXYSQL31
+	for (unsigned i = 0; i < MyHostGroups->len; ++i)
+		static_cast<MyHGC*>(MyHostGroups->index(i))->refresh_configured_connections();
+#endif
 	__sync_fetch_and_add(&status.servers_table_version,1);
 
 	// We completely reset read_only_set1. It will generated (completely) again in read_only_action()
@@ -2857,9 +2861,6 @@ void MySQL_HostGroups_Manager::push_MyConn_to_pool(MySQL_Connection *c, bool _lo
 
 	// Remove the connection from the list of used connections for the parent server
 	mysrvc->ConnectionsUsed->remove(c);
-#ifdef PROXYSQL31
-	mysrvc->myhgc->pool_fairness.notify();
-#endif
 
 	// If the global thread handler (GloMTH) is not available, skip further processing
 	if (GloMTH == nullptr) {
@@ -2906,6 +2907,10 @@ void MySQL_HostGroups_Manager::push_MyConn_to_pool(MySQL_Connection *c, bool _lo
 
 // Exit point for releasing the lock
 __exit_push_MyConn_to_pool:
+#ifdef PROXYSQL31
+	if (mysrvc->myhgc && !mysrvc->myhgc->pool_fairness.empty() && mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE && mysrvc->weight)
+		mysrvc->myhgc->pool_fairness.released(mysrvc, monotonic_time);
+#endif
 	if (_lock)
 		wrunlock(); // Release the lock if acquired
 }
@@ -3065,7 +3070,8 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 	if (mysrvc)
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type, mode);
 	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
-		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness, myhgc->pool_stats);
+		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness,
+			sess->thread->has_local_capacity(*myhgc));
 #else
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type);
 #endif
@@ -3187,6 +3193,10 @@ void MySQL_HostGroups_Manager::destroy_MyConn_from_pool(MySQL_Connection *c, boo
 		}
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Destroying MySQL_Connection %p, server %s:%d\n", c, mysrvc->address, mysrvc->port);
 		mysrvc->ConnectionsUsed->remove(c);
+#ifdef PROXYSQL31
+		if (mysrvc->myhgc && !mysrvc->myhgc->pool_fairness.empty() && mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE && mysrvc->weight)
+			mysrvc->myhgc->pool_fairness.released(mysrvc, monotonic_time);
+#endif
 		status.myconnpoll_destroy++;
                 if (_lock) {
 			wrunlock();
@@ -3283,6 +3293,9 @@ void MySQL_HostGroups_Manager::add(MySrvC *mysrvc, unsigned int _hid) {
 
 	// Add the server to the hostgroup's servers list
 	myhgc->mysrvs->add(mysrvc);
+#ifdef PROXYSQL31
+	myhgc->refresh_configured_connections();
+#endif
 }
 
 void MySQL_HostGroups_Manager::replication_lag_action_inner(MyHGC *myhgc, const char *address, unsigned int port, 
@@ -5680,6 +5693,9 @@ void MySQL_HostGroups_Manager::update_group_replication_add_autodiscovered(
 					_host.c_str(), _port, reader_hg, mysrvc->weight, mysrvc->max_connections, mysrvc->use_ssl
 				);
 				mysrvc->set_status(MYSQL_SERVER_STATUS_ONLINE);
+#ifdef PROXYSQL31
+				mysrvc->myhgc->refresh_configured_connections();
+#endif
 				srv_found_offline = true;
 			}
 		}
@@ -7863,6 +7879,9 @@ bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int 
 							if (_whid==(int)myhgc->hid)
 								if (mysrvc->get_status() == MYSQL_SERVER_STATUS_OFFLINE_HARD) {
 									mysrvc->set_status(MYSQL_SERVER_STATUS_ONLINE);
+#ifdef PROXYSQL31
+									mysrvc->myhgc->refresh_configured_connections();
+#endif
 									proxy_warning("Re-enabling server %s:%d from HG %u because it is a writer\n", address, port, myhgc->hid);
 									ret = true;
 								}
@@ -7913,6 +7932,9 @@ int MySQL_HostGroups_Manager::create_new_server_in_hg(
 			reset_hg_attrs_server_defaults(mysrvc);
 			update_hg_attrs_server_defaults(mysrvc, mysrvc->myhgc);
 			mysrvc->set_status(MYSQL_SERVER_STATUS_ONLINE);
+#ifdef PROXYSQL31
+			mysrvc->myhgc->refresh_configured_connections();
+#endif
 
 			proxy_info(
 				"Found healthy previously discovered %s node %s:%d as 'OFFLINE_HARD', setting back as 'ONLINE' with:"
@@ -7946,6 +7968,9 @@ int MySQL_HostGroups_Manager::remove_server_in_hg(uint32_t hid, const string& ad
 	// Set the server status
 	mysrvc->set_status(MYSQL_SERVER_STATUS_OFFLINE_HARD);
 	mysrvc->ConnectionsFree->drop_all_connections();
+#ifdef PROXYSQL31
+	mysrvc->myhgc->refresh_configured_connections();
+#endif
 
 	// TODO-NOTE: This is only required in case the caller isn't going to perform:
 	//   - Full deletion of servers in the target 'hid'.
@@ -8794,6 +8819,9 @@ MySrvC* MySQL_HostGroups_Manager::HostGroup_Server_Mapping::insert_HGM(unsigned 
 		myhgc->mysrvs->add(ret_srv);
 	}
 
+#ifdef PROXYSQL31
+	myhgc->refresh_configured_connections();
+#endif
 	return ret_srv;
 }
 
@@ -8801,6 +8829,9 @@ void MySQL_HostGroups_Manager::HostGroup_Server_Mapping::remove_HGM(MySrvC* srv)
 	proxy_warning("Removed server at address %p, hostgroup %d, address %s port %d. Setting status OFFLINE HARD and immediately dropping all free connections. Used connections will be dropped when trying to use them\n", (void*)srv, srv->myhgc->hid, srv->address, srv->port);
 	srv->set_status(MYSQL_SERVER_STATUS_OFFLINE_HARD);
 	srv->ConnectionsFree->drop_all_connections();
+#ifdef PROXYSQL31
+	srv->myhgc->refresh_configured_connections();
+#endif
 }
 
 MySQLServers_SslParams * MySQL_HostGroups_Manager::get_Server_SSL_Params(char *hostname, int port, char *username) {

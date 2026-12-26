@@ -5,7 +5,7 @@
 #include <unordered_map>
 
 /**
- * @brief Per-hostgroup attribute strings that worker threads read when they
+ * @brief Per-hostgroup attributes that worker threads read when they
  *   open backend connections.
  * @details LOAD ... SERVERS TO RUNTIME frees and replaces these strings in the
  *   hostgroup (under the Hostgroup Manager lock). Worker threads never read

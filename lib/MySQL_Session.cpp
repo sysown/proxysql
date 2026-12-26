@@ -1516,6 +1516,9 @@ MySQL_Session::~MySQL_Session() {
 	if (thread) {
 		thread->cancel_session_continuation(this);
 		thread->leave_waiter(this);
+#if PROXYSQL_WORKER_EPOLL
+		thread->frontend_epoll.forget(this);
+#endif
 	}
 #endif // PROXYSQL31
 	reset();
@@ -4512,7 +4515,14 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
             return false;
         }
 #endif
-		pause_until=thread->curtime+mysql_thread___connect_retries_delay*1000;
+#ifdef PROXYSQL31
+		// Exhaustion is not a network failure. The first normal retry
+		// atomically checks for capacity and subscribes the local head.
+		if (scheduler_managed && waiter_node.eligible)
+			pause_until = 0;
+		else
+#endif
+			pause_until = thread->curtime + mysql_thread___connect_retries_delay * 1000;
 		*_rc=1;
 		return false;
 	} else {
@@ -7697,6 +7707,9 @@ bool MySQL_Session::client_may_pipeline() const {
 Session_Run_Result MySQL_Session::run_step(Pool_Acquire_Mode mode, bool io_only) {
     // Readiness has already been consumed by MySQL's poll scan.
     if (io_only) return Session_Run_Result::WaitIO;
+#if PROXYSQL_WORKER_EPOLL
+    if (!waiter_frontend_alive(*this)) return Session_Run_Result::Close;
+#endif
     pool_acquire_mode = mode;
     established_checkout_unavailable = false;
     scheduler_managed = true;
@@ -11121,6 +11134,7 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 #endif // PROXYSQL40
 
 #ifdef PROXYSQL31
+		HostgroupPoolStats *queued_stats = nullptr;
         const auto acquire_mode = pool_acquire_mode;
         // Complex acquisition policies retain the ordinary recovery path.
         // In particular, never reinterpret an IAM/fresh/causal-read request
@@ -11308,11 +11322,16 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 					backend_auth_type == MySQLBackendAuthType::AWS_IAM);
 				last_pool_gtid = false;
 				last_pool_max_lag_ms = gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms;
+				if (acquire_mode == Pool_Acquire_Mode::Normal && !gtid_writer_fallback &&
+					!qpo->min_gtid && qpo->gtid_from_hostgroup < 0 &&
+					backend_auth_type == MySQLBackendAuthType::PASSWORD)
+					queued_stats = thread->waiter_lists.ready_queue(mybe->hostgroup_id, this);
+				if (!queued_stats)
 #endif // PROXYSQL31
-				mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
-					(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
-						fresh_conn_for_query_attrs),
-					NULL, 0, gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms, backend_auth_type
+					mc=MyHGM->get_MyConn_from_pool(mybe->hostgroup_id, this,
+						(session_fast_forward || qpo->create_new_conn || force_fresh_iam_connection ||
+							fresh_conn_for_query_attrs),
+						NULL, 0, gtid_writer_fallback ? -1 : (int)qpo->max_lag_ms, backend_auth_type
 #ifdef PROXYSQL31
                     , acquire_mode
 #endif
@@ -11351,12 +11370,13 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 		const unsigned int pool_stats_hid = mc ? mc->parent->myhgc->hid : mybe->hostgroup_id;
 		HostgroupPoolStats *pool_stats = mc
 			? &mc->parent->myhgc->pool_stats
-			: hostgroup_pool_wait.active_stats(pool_stats_hid);
+			: queued_stats ? queued_stats : hostgroup_pool_wait.active_stats(pool_stats_hid);
 		if (!pool_stats) {
 			pool_stats = MyHGM->get_hostgroup_pool_stats(pool_stats_hid);
 		}
-		hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid);
-		if (mc) thread->waiter_lists.local_acquisition(pool_stats_hid);
+		const bool waits_globally = mc || !vanilla_pool_checkout(last_pool_ff, last_pool_gtid ? "" : nullptr,
+			last_pool_max_lag_ms) || !pool_stats || !thread->waiter_lists.local_only(pool_stats_hid);
+		hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid, waits_globally);
 #endif
 		if (mc) {
 			mybe->server_myds->attach_connection(mc);
@@ -11777,6 +11797,10 @@ unsigned long long MySQL_Session::IdleTime() {
 	if (client_myds==0) return 0;
 	if (status!=WAITING_CLIENT_DATA && status!=CONNECTING_CLIENT) return 0;
 	int idx=client_myds->poll_fds_idx;
+
+#if PROXYSQL_WORKER_EPOLL
+	if (frontend_watch.idle_index >= 0) return thread->curtime > idle_since ? thread->curtime - idle_since : 0;
+#endif
 	// An off-poll frontend has no poll-based idle timestamp.
 	if (idx < 0 || static_cast<unsigned int>(idx) >= thread->mypolls.len ||
 		thread->mypolls.myds[idx] != client_myds) return 0;

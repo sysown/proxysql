@@ -1,3 +1,4 @@
+#include "DataStreamOutputPending.h"
 
 #include "proxysql.h"
 #include "cpp.h"
@@ -1715,6 +1716,32 @@ int PgSQL_Data_Stream::assign_fd_from_pgsql_conn() {
 	fd = myconn->fd;
 	return fd;
 }
+
+#ifdef PROXYSQL31
+// A fetch paused by its result budget is runnable again once the client
+// has drained its output. Socket readiness alone cannot report buffered rows.
+bool PgSQL_Data_Stream::result_fetch_runnable(uint64_t now) const {
+	if (myds_type != MYDS_BACKEND || !myconn || !myconn->result_fetch_paused ||
+		myconn->async_state_machine != ASYNC_USE_RESULT_CONT || !sess || sess->pause_until > now)
+		return false;
+	return !sess->client_myds || !proxysql_stream_output_pending(*sess->client_myds);
+}
+
+void PgSQL_Data_Stream::account_backend_attachment() {
+	if (backend_attachment_accounted || !myconn || !myconn->parent || !myconn->parent->myhgc || !sess || !sess->thread) return;
+	sess->thread->account_backend_attach(myconn->parent);
+	backend_attachment_accounted = true;
+}
+
+void PgSQL_Data_Stream::account_backend_detachment() {
+	if (!backend_attachment_accounted) return;
+	assert(sess && sess->thread && myconn && myconn->parent);
+	sess->thread->account_backend_detach(myconn->parent);
+	if (!sess->thread->waiter_lists.empty())
+		sess->thread->waiter_lists.backend_detached(myconn->parent->myhgc->hid);
+	backend_attachment_accounted = false;
+}
+#endif
 
 void PgSQL_Data_Stream::unplug_backend() {
 	DSS = STATE_NOT_INITIALIZED;

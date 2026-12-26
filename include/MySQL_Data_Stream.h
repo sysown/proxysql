@@ -345,12 +345,20 @@ class MySQL_Data_Stream
 	unsigned char * resultset2buffer(bool);
 	void buffer2resultset(unsigned char *, unsigned int);
 
+#ifdef PROXYSQL31
+	bool backend_attachment_accounted { false };
+	void account_backend_attachment();
+	void account_backend_detachment();
+#endif
 	// safe way to attach a MySQL Connection
 	void attach_connection(MySQL_Connection *mc) {
 		statuses.myconnpoll_get++;
 		myconn=mc;
 		myconn->statuses.myconnpoll_get++;
 		mc->myds=this;
+#ifdef PROXYSQL31
+		account_backend_attachment();
+#endif
 		encrypted = false; // this is the default
 		// PMC-10005
 		// we handle encryption for backend
@@ -384,6 +392,9 @@ class MySQL_Data_Stream
 	// safe way to detach a MySQL Connection
 	void detach_connection() {
 		assert(myconn);
+#ifdef PROXYSQL31
+		account_backend_detachment();
+#endif
 		myconn->statuses.myconnpoll_put++;
 		statuses.myconnpoll_put++;
 		myconn->myds=NULL;
