@@ -891,16 +891,17 @@ int main() {
 #endif
 	{
 		Base_Thread worker;
-		HostgroupPoolStats stats;
-		stats.set_configured_connections(12);
-		stats.set_contended_connections(12);
-		worker.account_backend_attach(1);
-		ok(worker.capacity_threshold(stats, 4) == 3 && worker.attached_backends.at(1) == 1,
-			"configured capacity and worker ownership determine the share");
-		stats.set_configured_connections(4);
-		worker.account_backend_detach(1);
-		ok(worker.capacity_threshold(stats, 4) == 1 && worker.attached_backends.empty(),
-			"capacity changes are visible immediately and detached empty groups are erased");
+		PtrArray cache;
+		char address[] = "share", comment[] = "";
+		PgSQL_SrvC server(address, 5432, 1, MYSQL_SERVER_STATUS_ONLINE, 0, 8, 0, 0, 0, comment);
+		worker.account_backend_attach(&server);
+		ok(worker.below_server_share<PgSQL_Connection>(&server, 4, &cache) && worker.attached_to(&server) == 1,
+			"one of 8 connections is below a share of 2 for each of 4 workers");
+		server.max_connections = 4;
+		const bool reduced = !worker.below_server_share<PgSQL_Connection>(&server, 4, &cache);
+		worker.account_backend_detach(&server);
+		ok(reduced && worker.attached_backends.empty(),
+			"a reduced limit applies immediately and detached empty servers are erased");
 	}
 	test_speculative_miss();
 	test_buffered_timeout_retry();

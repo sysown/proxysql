@@ -7686,14 +7686,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
  */
 #ifdef PROXYSQL31
 bool MySQL_Thread::has_local_capacity(const MyHGC& hostgroup) const {
-	const uint64_t configured = hostgroup.pool_stats.configured_connections();
-	if (GloMTH->num_threads <= 1 || !configured) return false;
-	// Attached connections only. A cached one that the waiter could not use goes
-	// to the pool at the end of the pass, and only a subscription reports that.
-	const uint64_t owned = owned_backends<MySQL_Connection>(hostgroup.hid, nullptr);
-	// A locally owned share can be pinned. Suppress shared wakes only
-	// when every existing connection and configured slot is local.
-	return owned >= configured && owned == hostgroup.pool_connection_count();
+	return GloMTH->num_threads > 1 && owns_all_connections(hostgroup);
 }
 #endif
 
@@ -7721,8 +7714,7 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 			// if the worker has enough capacity to cache every other release.
 			if (GloMTH && c->largest_query_length <= static_cast<unsigned int>(GloMTH->variables.threshold_query_length) &&
 				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
-					capacity_threshold(mysrvc->myhgc->pool_stats, n) >
-						owned_backends<MySQL_Connection>(mysrvc->myhgc->hid, cached_connections)) ||
+					below_server_share<MySQL_Connection>(mysrvc, n, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 					mysql_thread___local_cache_starvation_factor, push_local_counter))) {
 #else

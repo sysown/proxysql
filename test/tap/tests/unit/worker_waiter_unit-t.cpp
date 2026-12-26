@@ -1138,11 +1138,11 @@ static void test_local_only_wakeup(Pool *pool, Handler *handler, const char *nam
 	handler->num_threads = saved_threads;
 }
 
-// The share a worker may keep for its own waiters is a share of the capacity in
-// use, not of the configured one: a server that cannot be selected (shunned, too
-// far, weight 0, idle backup) gives the other workers nothing to use instead.
+// The share a worker may keep for its own waiters is a share of each server. A
+// server that cannot be selected (shunned, draining, too far, weight 0, backup)
+// gives the other workers nothing to use instead.
 template<class Worker, class Session, class Stream, class Connection, class Pool, class Handler>
-static void test_share_of_usable_capacity(Pool *pool, Handler *handler, const char *name) {
+static void test_share_per_server(Pool *pool, Handler *handler, const char *name) {
 	const auto saved_threads = handler->num_threads;
 	handler->num_threads = 2;
 	const unsigned hid = 109;
@@ -1156,8 +1156,10 @@ static void test_share_of_usable_capacity(Pool *pool, Handler *handler, const ch
 	pool->wrunlock();
 	if (rc || !hg || hg->mysrvs->cnt() != 2) BAIL_OUT("server init failed");
 	auto *server = hg->mysrvs->idx(0);
-	std::vector<Connection*> conns;
-	for (unsigned i = 0; i < 10; ++i) {
+	std::vector<Connection*> conns, draining;
+	// Another worker's transactions still hold connections to the other server.
+	for (unsigned i = 0; i < 20; ++i) {
+		const bool peer = i >= 10;
 		Connection *conn;
 		if constexpr (std::is_same_v<Connection, MySQL_Connection>) {
 			conn = new MySQL_Connection();
@@ -1168,36 +1170,37 @@ static void test_share_of_usable_capacity(Pool *pool, Handler *handler, const ch
 		} else {
 			conn = new PgSQL_Connection(false);
 		}
-		conn->parent = server;
+		conn->parent = peer ? hg->mysrvs->idx(1) : server;
 		conn->async_state_machine = ASYNC_IDLE;
 		conn->reusable = true;
 		conn->largest_query_length = 0;
-		server->ConnectionsUsed->add(conn);
-		worker.account_backend_attach(hid);
-		conns.push_back(conn);
+		conn->parent->ConnectionsUsed->add(conn);
+		if (!peer) worker.account_backend_attach(server);
+		(peer ? draining : conns).push_back(conn);
 	}
 	int fd;
 	auto *waiting = new_waiter<Worker, Session, Stream>(worker, fd, hid);
 	waiting->scheduler_managed = true;
 	if (pool->get_MyConn_from_pool(hid, waiting, false, nullptr, 0, -1)) BAIL_OUT("expected a saturated pool");
 	auto release = [&] {
-		worker.account_backend_detach(hid);
+		worker.account_backend_detach(server);
 		worker.push_MyConn_local(conns.back());
 		conns.pop_back();
 	};
 	for (unsigned i = 0; i < 5; ++i) release();
 	ok(worker.cached_connections->len == 0 && server->ConnectionsFree->conns_length() == 5,
-		"%s: releases above half of the 10 usable connections reach the shared pool (cached=%u, free=%u)",
+		"%s: releases above half of the server's 10 connections reach the shared pool (cached=%u, free=%u)",
 		name, worker.cached_connections->len, server->ConnectionsFree->conns_length());
 	release();
 	ok(worker.cached_connections->len == 1 && server->ConnectionsFree->conns_length() == 5,
-		"%s: a worker below its share of the usable connections keeps a release", name);
+		"%s: a worker below its share of the server keeps a release", name);
 	worker.return_local_connections();
 	while (!conns.empty()) {
-		worker.account_backend_detach(hid);
+		worker.account_backend_detach(server);
 		pool->push_MyConn_to_pool(conns.back());
 		conns.pop_back();
 	}
+	for (auto *conn : draining) pool->push_MyConn_to_pool(conn);
 	worker.close_scheduled_session(0);
 	close(fd);
 	handler->num_threads = saved_threads;
@@ -1245,10 +1248,10 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	pool->wrunlock();
 	auto *pinned = make_connection(0);
 	auto *peer_connection = make_connection(0);
-	worker.account_backend_attach(hid);
-	worker.account_backend_attach(hid);
+	worker.account_backend_attach(server);
+	worker.account_backend_attach(server);
 	ok(worker.has_local_capacity(*hg), "%s: all existing and configured connections are local", name);
-	worker.account_backend_detach(hid);
+	worker.account_backend_detach(server);
 	pool->wrlock();
 	server->max_connections = 1;
 	hg->refresh_configured_connections();
@@ -1272,7 +1275,7 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 		"%s: publishing a peer connection wakes a pinned worker before fallback", name);
 	worker.close_scheduled_session(0);
 	close(peer_fd);
-	worker.account_backend_detach(hid);
+	worker.account_backend_detach(server);
 	pinned->send_quit = false;
 	pool->destroy_MyConn_from_pool(pinned);
 	pool->wrlock();
@@ -1333,10 +1336,9 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	PgSQL_Waiter_Node node;
 	node.hid = hid;
 	worker.waiter_lists.push_back(node);
-	hg->pool_stats.set_contended_connections(200); // every configured connection is in use
 	release(6, 6, "local waiter retains releases below the worker capacity share");
 	const unsigned share = hg->pool_stats.configured_connections() / handler->num_threads;
-	for (unsigned i = 0; i < share; ++i) worker.account_backend_attach(hid);
+	for (unsigned i = 0; i < share; ++i) worker.account_backend_attach(server);
 	ok(!worker.has_local_capacity(*hg),
 		"%s: owning a share alone does not suppress shared capacity notifications", name);
 	release(6, 0, "local waiter at its share bypasses the cache by default");
@@ -1373,7 +1375,7 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	release(6, 6, "single-worker caching stays enabled even with waiters");
 	peer_wait.cancel();
 	worker.waiter_lists.unlink(node);
-	for (unsigned i = 0; i < share; ++i) worker.account_backend_detach(hid);
+	for (unsigned i = 0; i < share; ++i) worker.account_backend_detach(server);
 	handler->num_threads = saved_threads;
 	factor = saved_factor;
 }
@@ -1501,8 +1503,8 @@ int main() {
 	test_mixed_waiters<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>(PgHGM, "PgSQL");
 	test_local_only_wakeup<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, GloMTH, "MySQL");
 	test_local_only_wakeup<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, PgSQL_Connection>(PgHGM, GloPTH, "PgSQL");
-	test_share_of_usable_capacity<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, GloMTH, "MySQL");
-	test_share_of_usable_capacity<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, PgSQL_Connection>(PgHGM, GloPTH, "PgSQL");
+	test_share_per_server<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, GloMTH, "MySQL");
+	test_share_per_server<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, PgSQL_Connection>(PgHGM, GloPTH, "PgSQL");
 	test_local_cache<MySQL_Thread, MySQL_Connection>(MyHGM, GloMTH, mysql_thread___local_cache_starvation_factor, "MySQL");
 	test_local_cache<PgSQL_Thread, PgSQL_Connection>(PgHGM, GloPTH, pgsql_thread___local_cache_starvation_factor, "PgSQL");
 #else

@@ -127,8 +127,6 @@ static void test_waiter_local_pool(MySQL_Thread &worker) {
 	server = create_server(106, "waiting-multi-worker", 2);
 	connection = create_used_connection(server, true);
 	auto *second = create_used_connection(server, true);
-	// The waiter queued because a checkout failed with both connections in use.
-	server->myhgc->note_checkout_miss();
 	worker.enter_waiter(&session, 106);
 	worker.push_MyConn_local(connection);
 	check_pool_state(server, 2, 0, "multi-worker queued waiter retains a release below its share");

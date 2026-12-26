@@ -124,16 +124,6 @@ class BaseHGC {	// MySQL Host Group Container
 		}
 		return count;
 	}
-	// Called under the manager lock when a checkout fails. Every server that
-	// can be selected is then full, so the connections in use measure the
-	// usable capacity. The configured one also counts servers that nobody can
-	// use now: shunned, too far, weight 0, backup.
-	void note_checkout_miss() {
-		uint64_t used = 0;
-		for (unsigned i = 0; i < mysrvs->cnt(); ++i)
-			used += mysrvs->idx(i)->ConnectionsUsed->conns_length();
-		pool_stats.set_contended_connections(used);
-	}
 #endif
 	std::atomic<uint32_t> num_online_servers;
 #ifdef PROXYSQL31

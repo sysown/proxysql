@@ -118,32 +118,46 @@ public:
 		return partition_pool_nulls > 0 || partition_pool_nulls_prev > 0;
 	}
 
-	// Worker-owned backend streams, including connections still being established.
-	// Idle cached connections are counted separately on a miss; never scan sessions.
-	std::unordered_map<unsigned int, unsigned int> attached_backends;
-	void account_backend_attach(unsigned int hid) {
-		++attached_backends[hid];
+	// Worker-owned backend streams per server, including connections still being
+	// established. The key is only an identity: an attached connection keeps its
+	// server alive. Idle cached connections are counted separately; never scan sessions.
+	std::unordered_map<const void*, unsigned int> attached_backends;
+	void account_backend_attach(const void* server) {
+		++attached_backends[server];
 	}
-	void account_backend_detach(unsigned int hid) {
-		auto it = attached_backends.find(hid);
+	void account_backend_detach(const void* server) {
+		auto it = attached_backends.find(server);
 		assert(it != attached_backends.end() && it->second);
 		if (--it->second == 0) attached_backends.erase(it);
 	}
-	// A worker's share of the capacity that can be used. Sharing out servers that
-	// cannot be selected would let one worker keep every usable connection.
-	static uint64_t capacity_threshold(const HostgroupPoolStats& stats, unsigned workers) {
-		return workers > 1 ? std::min(stats.configured_connections(), stats.contended_connections()) / workers : 0;
+	uint64_t attached_to(const void* server) const {
+		const auto it = attached_backends.find(server);
+		return it == attached_backends.end() ? 0 : it->second;
 	}
-	template<class Connection>
-	uint64_t owned_backends(unsigned int hid, PtrArray* cache) const {
-		const auto it = attached_backends.find(hid);
-		uint64_t owned = it == attached_backends.end() ? 0 : it->second;
-		if (cache) {
-			for (unsigned i = 0; i < cache->len; ++i)
-				if (static_cast<Connection*>(cache->index(i))->parent->myhgc->hid == hid)
-					++owned;
-		}
-		return owned;
+	// True while this worker holds less than its share of a server's connections.
+	// Share out each server on its own: a share of the hostgroup would count
+	// servers that cannot be selected now (shunned, draining, too far, backup),
+	// and one worker could keep every connection that can be used.
+	template<class Connection, class Server>
+	bool below_server_share(const Server* server, unsigned workers, PtrArray* cache) const {
+		if (workers <= 1 || server->max_connections <= 0) return false;
+		const uint64_t share = static_cast<uint64_t>(server->max_connections) / workers;
+		uint64_t owned = attached_to(server);
+		for (unsigned i = 0; i < cache->len && owned < share; ++i)
+			owned += static_cast<Connection*>(cache->index(i))->parent == server;
+		return owned < share;
+	}
+	// A locally owned share can be pinned. Suppress shared wakes only when every
+	// existing connection and configured slot is attached here. A cached connection
+	// that the waiter could not use goes to the pool at the end of the pass, and
+	// only a subscription reports that. Called under the manager lock.
+	template<class Hostgroup>
+	bool owns_all_connections(const Hostgroup& hostgroup) const {
+		const uint64_t configured = hostgroup.pool_stats.configured_connections();
+		uint64_t attached = 0;
+		for (unsigned i = 0; i < hostgroup.mysrvs->cnt(); ++i)
+			attached += attached_to(hostgroup.mysrvs->idx(i));
+		return configured && attached >= configured && attached == hostgroup.pool_connection_count();
 	}
 
 	// Unused local connections are published at the end of the worker pass.
