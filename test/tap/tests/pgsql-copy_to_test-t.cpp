@@ -306,16 +306,18 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
         "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-poll_timeout'");
     const std::string saved_size = pg_scalar(admin_conn,
         "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-threshold_resultset_size'");
+    if (saved_poll.empty() || saved_size.empty())
+        BAIL_OUT("Failed to read PostgreSQL runtime variables");
     if (!executeQueries(admin_conn, {
         resumable ? "SET pgsql-poll_timeout=5000" : "SET pgsql-poll_timeout=2000",
         "SET pgsql-threshold_resultset_size=1024",
         "LOAD PGSQL VARIABLES TO RUNTIME"
         }))
-        return;
+        BAIL_OUT("Failed to configure COPY fetch threshold");
 
     {
         if (!executeQueries(conn, { "COPY (SELECT REPEAT('X', 1000)) TO STDOUT" }))
-            return;
+            BAIL_OUT("Failed to start COPY below fetch threshold");
         const size_t bytes = recvCopyData(conn, NULL);
         ok(bytes == 1001, "COPY below the fetch threshold returns all bytes (%zu)", bytes);
     }
@@ -327,7 +329,7 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
         if (!executeQueries(conn, { resumable
                 ? "COPY (SELECT REPEAT('X', 1000) FROM generate_series(1,64)) TO STDOUT"
                 : "COPY (SELECT REPEAT('X', 9999)) TO STDOUT" }))
-            return;
+            BAIL_OUT("Failed to start COPY above fetch threshold");
         const size_t bytes = recvCopyData(conn, NULL);
         const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
@@ -338,9 +340,9 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
             ok(bytes == 10000 && duration >= 2000, "Legacy COPY reaches the fetch threshold (%zu bytes, %lld ms)",
                 bytes, (long long)duration);
     }
-    if (!saved_poll.empty() && !saved_size.empty())
-        executeQueries(admin_conn, { "SET pgsql-poll_timeout=" + saved_poll,
-            "SET pgsql-threshold_resultset_size=" + saved_size, "LOAD PGSQL VARIABLES TO RUNTIME" });
+    if (!executeQueries(admin_conn, { "SET pgsql-poll_timeout=" + saved_poll,
+            "SET pgsql-threshold_resultset_size=" + saved_size, "LOAD PGSQL VARIABLES TO RUNTIME" }))
+        BAIL_OUT("Failed to restore PostgreSQL runtime variables");
 }
 
 void testMultistatementWithCopy(PGconn* admin_conn, PGconn* conn) {
