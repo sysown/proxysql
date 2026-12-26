@@ -5693,6 +5693,9 @@ void MySQL_HostGroups_Manager::update_group_replication_add_autodiscovered(
 					_host.c_str(), _port, reader_hg, mysrvc->weight, mysrvc->max_connections, mysrvc->use_ssl
 				);
 				mysrvc->set_status(MYSQL_SERVER_STATUS_ONLINE);
+#ifdef PROXYSQL31
+				mysrvc->myhgc->refresh_configured_connections();
+#endif
 				srv_found_offline = true;
 			}
 		}
@@ -7876,6 +7879,9 @@ bool MySQL_HostGroups_Manager::aws_aurora_replication_lag_action(int _whid, int 
 							if (_whid==(int)myhgc->hid)
 								if (mysrvc->get_status() == MYSQL_SERVER_STATUS_OFFLINE_HARD) {
 									mysrvc->set_status(MYSQL_SERVER_STATUS_ONLINE);
+#ifdef PROXYSQL31
+									mysrvc->myhgc->refresh_configured_connections();
+#endif
 									proxy_warning("Re-enabling server %s:%d from HG %u because it is a writer\n", address, port, myhgc->hid);
 									ret = true;
 								}
@@ -7926,6 +7932,9 @@ int MySQL_HostGroups_Manager::create_new_server_in_hg(
 			reset_hg_attrs_server_defaults(mysrvc);
 			update_hg_attrs_server_defaults(mysrvc, mysrvc->myhgc);
 			mysrvc->set_status(MYSQL_SERVER_STATUS_ONLINE);
+#ifdef PROXYSQL31
+			mysrvc->myhgc->refresh_configured_connections();
+#endif
 
 			proxy_info(
 				"Found healthy previously discovered %s node %s:%d as 'OFFLINE_HARD', setting back as 'ONLINE' with:"

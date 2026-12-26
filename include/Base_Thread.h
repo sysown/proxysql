@@ -156,9 +156,15 @@ public:
 	bool owns_all_connections(const Hostgroup& hostgroup) const {
 		const uint64_t configured = hostgroup.pool_stats.configured_connections();
 		uint64_t attached = 0;
-		for (unsigned i = 0; i < hostgroup.mysrvs->cnt(); ++i)
-			attached += attached_to(hostgroup.mysrvs->idx(i));
-		return configured && attached >= configured && attached == hostgroup.pool_connection_count();
+		for (unsigned i = 0; i < hostgroup.mysrvs->cnt(); ++i) {
+			const auto* server = hostgroup.mysrvs->idx(i);
+			const uint64_t mine = attached_to(server);
+			// Include connections above a reduced limit or on a draining server.
+			if (mine != static_cast<uint64_t>(server->ConnectionsUsed->conns_length()) +
+				server->ConnectionsFree->conns_length()) return false;
+			attached += mine;
+		}
+		return configured && attached >= configured;
 	}
 
 	// Unused local connections are published at the end of the worker pass.

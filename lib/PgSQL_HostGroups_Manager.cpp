@@ -4694,6 +4694,9 @@ int PgSQL_HostGroups_Manager::create_new_server_in_hg(
 			reset_hg_attrs_server_defaults(mysrvc);
 			update_hg_attrs_server_defaults(mysrvc, mysrvc->myhgc);
 			mysrvc->status = MYSQL_SERVER_STATUS_ONLINE;
+#ifdef PROXYSQL31
+			mysrvc->myhgc->refresh_configured_connections();
+#endif
 
 			proxy_info(
 				"Found healthy previously discovered %s node %s:%d as 'OFFLINE_HARD', setting back as 'ONLINE' with:"

@@ -1204,6 +1204,15 @@ static void test_share_per_server(Pool *pool, Handler *handler, const char *name
 	worker.close_scheduled_session(0);
 	close(fd);
 	handler->num_threads = saved_threads;
+
+	// Rediscovering a removed server resets its limit to the default, 1000.
+	pool->wrlock();
+	rc = pool->remove_server_in_hg(hid, "usable-unit", 1234);
+	rc |= pool->create_new_server_in_hg(hid, {"usable-unit", 1234, "unit"}, {1, 10, 0});
+	pool->wrunlock();
+	ok(!rc && server->shared_max_connections == 1000 && hg->pool_stats.configured_connections() == 1010,
+		"%s: a rediscovered server publishes its new limit (%ld, hostgroup %lu)", name,
+		(long)server->shared_max_connections, (unsigned long)hg->pool_stats.configured_connections());
 }
 
 template<class Worker, class Connection, class Pool, class Handler>
@@ -1462,7 +1471,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(339);
+	plan(341);
 #else
 	plan(27);
 #endif
