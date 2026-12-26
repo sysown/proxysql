@@ -1064,6 +1064,145 @@ static void test_buffered_pgsql_retry() {
 	close(peer);
 }
 
+// A worker that owns every connection of a hostgroup waits only for its own
+// releases. Whatever way a connection leaves it, the waiter must run again at
+// once rather than at the 50 ms fallback.
+template<class Worker, class Session, class Stream, class Connection, class Pool, class Handler>
+static void test_local_only_wakeup(Pool *pool, Handler *handler, const char *name) {
+	const auto saved_threads = handler->num_threads;
+	handler->num_threads = 2;
+	enum { returned, destroyed, cached };
+	for (int how : {returned, destroyed, cached}) {
+		const unsigned hid = 106 + how;
+		Worker worker;
+		if (!worker.init()) BAIL_OUT("worker init failed");
+		worker.curtime = 1000000;
+		pool->wrlock();
+		int rc = pool->create_new_server_in_hg(hid, {"local-only-unit", 1234, "unit"}, {1, 1, 0});
+		auto *hg = pool->MyHGC_find(hid);
+		if (hg) hg->refresh_configured_connections();
+		pool->wrunlock();
+		if (rc || !hg || hg->mysrvs->cnt() != 1) BAIL_OUT("server init failed");
+		auto *server = hg->mysrvs->idx(0);
+		Connection *conn;
+		if constexpr (std::is_same_v<Connection, MySQL_Connection>) {
+			conn = new MySQL_Connection();
+			conn->mysql = mysql_init(nullptr);
+			conn->ret_mysql = conn->mysql;
+			conn->mysql->charset = mariadb_get_charset_by_name("utf8mb4");
+			conn->healthy = true;
+		} else {
+			conn = new PgSQL_Connection(false);
+		}
+		conn->parent = server;
+		conn->async_state_machine = ASYNC_IDLE;
+		conn->reusable = true;
+		conn->largest_query_length = 0;
+		server->ConnectionsUsed->add(conn);
+
+		int holder_fd, waiter_fd;
+		auto *holder = new_waiter<Worker, Session, Stream>(worker, holder_fd, hid);
+		worker.leave_waiter(holder);
+		holder->mybe = holder->find_or_create_backend(hid);
+		auto *backend = holder->mybe->server_myds;
+		if (how == cached) worker.cached_connections->add(conn);
+		else backend->attach_connection(conn);
+		auto *waiting = new_waiter<Worker, Session, Stream>(worker, waiter_fd, hid);
+		waiting->scheduler_managed = true;
+		if (pool->get_MyConn_from_pool(hid, waiting, false, nullptr, 0, -1)) BAIL_OUT("expected a saturated pool");
+		auto& lists = worker.waiter_lists;
+		const uint64_t soon = worker.curtime + 1;
+		if (how == cached) {
+			ok(!hg->pool_fairness.empty() && !lists.local_only(hid),
+				"%s: a cached connection the waiter cannot use keeps it subscribed to the pool", name);
+			ok(!lists.retry_due(hid, soon, false), "%s: nothing to retry before the cache is published", name);
+			worker.return_local_connections();
+			ok(server->ConnectionsFree->conns_length() == 1 && lists.retry_due(hid, soon, false),
+				"%s: publishing the cache makes the waiter runnable", name);
+		} else {
+			ok(hg->pool_fairness.empty() && lists.local_only(hid),
+				"%s: owning every connection waits for local releases only", name);
+			ok(!lists.retry_due(hid, soon, false), "%s: nothing to retry while the connection is attached", name);
+			if (how == returned) backend->return_MySQL_Connection_To_Pool();
+			else backend->destroy_MySQL_Connection_From_Pool(false);
+			const unsigned free = server->ConnectionsFree->conns_length();
+			ok(server->ConnectionsUsed->conns_length() == 0 && free == (how == returned ? 1u : 0u) &&
+				lists.retry_due(hid, soon, false),
+				"%s: a connection %s makes the waiter runnable", name,
+				how == returned ? "returned to the shared pool" : "destroyed on release");
+		}
+		while (worker.mysql_sessions->len) worker.close_scheduled_session(0);
+		close(holder_fd);
+		close(waiter_fd);
+	}
+	handler->num_threads = saved_threads;
+}
+
+// The share a worker may keep for its own waiters is a share of the capacity in
+// use, not of the configured one: a server that cannot be selected (shunned, too
+// far, weight 0, idle backup) gives the other workers nothing to use instead.
+template<class Worker, class Session, class Stream, class Connection, class Pool, class Handler>
+static void test_share_of_usable_capacity(Pool *pool, Handler *handler, const char *name) {
+	const auto saved_threads = handler->num_threads;
+	handler->num_threads = 2;
+	const unsigned hid = 109;
+	Worker worker;
+	if (!worker.init()) BAIL_OUT("worker init failed");
+	worker.curtime = 1000000;
+	pool->wrlock();
+	int rc = pool->create_new_server_in_hg(hid, {"usable-unit", 1234, "unit"}, {1, 10, 0});
+	rc |= pool->create_new_server_in_hg(hid, {"weightless-unit", 1234, "unit"}, {0, 10, 0});
+	auto *hg = pool->MyHGC_find(hid);
+	pool->wrunlock();
+	if (rc || !hg || hg->mysrvs->cnt() != 2) BAIL_OUT("server init failed");
+	auto *server = hg->mysrvs->idx(0);
+	std::vector<Connection*> conns;
+	for (unsigned i = 0; i < 10; ++i) {
+		Connection *conn;
+		if constexpr (std::is_same_v<Connection, MySQL_Connection>) {
+			conn = new MySQL_Connection();
+			conn->mysql = mysql_init(nullptr);
+			conn->ret_mysql = conn->mysql;
+			conn->mysql->charset = mariadb_get_charset_by_name("utf8mb4");
+			conn->healthy = true;
+		} else {
+			conn = new PgSQL_Connection(false);
+		}
+		conn->parent = server;
+		conn->async_state_machine = ASYNC_IDLE;
+		conn->reusable = true;
+		conn->largest_query_length = 0;
+		server->ConnectionsUsed->add(conn);
+		worker.account_backend_attach(hid);
+		conns.push_back(conn);
+	}
+	int fd;
+	auto *waiting = new_waiter<Worker, Session, Stream>(worker, fd, hid);
+	waiting->scheduler_managed = true;
+	if (pool->get_MyConn_from_pool(hid, waiting, false, nullptr, 0, -1)) BAIL_OUT("expected a saturated pool");
+	auto release = [&] {
+		worker.account_backend_detach(hid);
+		worker.push_MyConn_local(conns.back());
+		conns.pop_back();
+	};
+	for (unsigned i = 0; i < 5; ++i) release();
+	ok(worker.cached_connections->len == 0 && server->ConnectionsFree->conns_length() == 5,
+		"%s: releases above half of the 10 usable connections reach the shared pool (cached=%u, free=%u)",
+		name, worker.cached_connections->len, server->ConnectionsFree->conns_length());
+	release();
+	ok(worker.cached_connections->len == 1 && server->ConnectionsFree->conns_length() == 5,
+		"%s: a worker below its share of the usable connections keeps a release", name);
+	worker.return_local_connections();
+	while (!conns.empty()) {
+		worker.account_backend_detach(hid);
+		pool->push_MyConn_to_pool(conns.back());
+		conns.pop_back();
+	}
+	worker.close_scheduled_session(0);
+	close(fd);
+	handler->num_threads = saved_threads;
+}
+
 template<class Worker, class Connection, class Pool, class Handler>
 static void test_local_cache(Pool *pool, Handler *handler, int& factor, const char *name) {
 	Worker worker;
@@ -1194,6 +1333,7 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	PgSQL_Waiter_Node node;
 	node.hid = hid;
 	worker.waiter_lists.push_back(node);
+	hg->pool_stats.set_contended_connections(200); // every configured connection is in use
 	release(6, 6, "local waiter retains releases below the worker capacity share");
 	const unsigned share = hg->pool_stats.configured_connections() / handler->num_threads;
 	for (unsigned i = 0; i < share; ++i) worker.account_backend_attach(hid);
@@ -1320,7 +1460,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(317);
+	plan(339);
 #else
 	plan(27);
 #endif
@@ -1359,6 +1499,10 @@ int main() {
 	test_cross_worker_wait<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, true>(PgHGM, "PgSQL");
 	test_mixed_waiters<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>(MyHGM, "MySQL");
 	test_mixed_waiters<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>(PgHGM, "PgSQL");
+	test_local_only_wakeup<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, GloMTH, "MySQL");
+	test_local_only_wakeup<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, PgSQL_Connection>(PgHGM, GloPTH, "PgSQL");
+	test_share_of_usable_capacity<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, GloMTH, "MySQL");
+	test_share_of_usable_capacity<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, PgSQL_Connection>(PgHGM, GloPTH, "PgSQL");
 	test_local_cache<MySQL_Thread, MySQL_Connection>(MyHGM, GloMTH, mysql_thread___local_cache_starvation_factor, "MySQL");
 	test_local_cache<PgSQL_Thread, PgSQL_Connection>(PgHGM, GloPTH, pgsql_thread___local_cache_starvation_factor, "PgSQL");
 #else

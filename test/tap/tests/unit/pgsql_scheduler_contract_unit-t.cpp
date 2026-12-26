@@ -893,6 +893,7 @@ int main() {
 		Base_Thread worker;
 		HostgroupPoolStats stats;
 		stats.set_configured_connections(12);
+		stats.set_contended_connections(12);
 		worker.account_backend_attach(1);
 		ok(worker.capacity_threshold(stats, 4) == 3 && worker.attached_backends.at(1) == 1,
 			"configured capacity and worker ownership determine the share");

@@ -139,6 +139,15 @@ public:
 		if (it != by_hid.end()) it->second.local_ready = true;
 	}
 
+	// This worker gave up a backend connection: cached, returned to the pool,
+	// destroyed or sent to be reset. A local-only list has no shared
+	// subscription, so nothing else would tell it. Any other list is woken by
+	// the pool and keeps its turn there.
+	void backend_detached(unsigned hid) {
+		auto it = by_hid.find(hid);
+		if (it != by_hid.end() && it->second.local_only) it->second.local_ready = true;
+	}
+
 	// Only queue a new ordinary arrival behind a head that is already
 	// runnable. A sleeping subscription alone says nothing about whether
 	// this particular client could use another server or connection.

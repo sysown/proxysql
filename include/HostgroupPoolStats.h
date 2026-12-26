@@ -17,6 +17,8 @@ class HostgroupPoolStats {
 public:
 	uint64_t configured_connections() const { return configured_connections_.load(std::memory_order_relaxed); }
 	void set_configured_connections(uint64_t value) { configured_connections_.store(value, std::memory_order_relaxed); }
+	uint64_t contended_connections() const { return contended_connections_.load(std::memory_order_relaxed); }
+	void set_contended_connections(uint64_t value) { contended_connections_.store(value, std::memory_order_relaxed); }
 	uint64_t acquisitions() const { return acquisitions_total_.load(std::memory_order_relaxed); }
 	bool has_waiters() const { return waiters_.load(std::memory_order_relaxed) != 0; }
 	bool has_global_waiters() const { return global_waiters_.load(std::memory_order_relaxed) != 0; }
@@ -93,6 +95,9 @@ private:
 	}
 
 	std::atomic<uint64_t> configured_connections_ {0};
+	// Connections in use when a checkout last failed: the capacity that could
+	// be used at that time.
+	std::atomic<uint64_t> contended_connections_ {0};
 	std::atomic<uint64_t> acquisitions_total_ {0};
 	std::atomic<uint64_t> waits_total_ {0};
 	std::atomic<uint64_t> wait_time_us_total_ {0};

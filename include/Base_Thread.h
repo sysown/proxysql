@@ -129,8 +129,10 @@ public:
 		assert(it != attached_backends.end() && it->second);
 		if (--it->second == 0) attached_backends.erase(it);
 	}
+	// A worker's share of the capacity that can be used. Sharing out servers that
+	// cannot be selected would let one worker keep every usable connection.
 	static uint64_t capacity_threshold(const HostgroupPoolStats& stats, unsigned workers) {
-		return workers > 1 ? stats.configured_connections() / workers : 0;
+		return workers > 1 ? std::min(stats.configured_connections(), stats.contended_connections()) / workers : 0;
 	}
 	template<class Connection>
 	uint64_t owned_backends(unsigned int hid, PtrArray* cache) const {

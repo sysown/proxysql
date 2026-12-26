@@ -6645,7 +6645,9 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 bool PgSQL_Thread::has_local_capacity(const PgSQL_HGC& hostgroup) const {
 	const uint64_t configured = hostgroup.pool_stats.configured_connections();
 	if (GloPTH->num_threads <= 1 || !configured) return false;
-	const uint64_t owned = owned_backends<PgSQL_Connection>(hostgroup.hid, cached_connections);
+	// Attached connections only. A cached one that the waiter could not use goes
+	// to the pool at the end of the pass, and only a subscription reports that.
+	const uint64_t owned = owned_backends<PgSQL_Connection>(hostgroup.hid, nullptr);
 	// A locally owned share can be pinned. Suppress shared wakes only
 	// when every existing connection and configured slot is local.
 	return owned >= configured && owned == hostgroup.pool_connection_count();

@@ -1737,6 +1737,8 @@ void PgSQL_Data_Stream::account_backend_detachment() {
 	if (!backend_attachment_accounted) return;
 	assert(sess && sess->thread && myconn && myconn->parent);
 	sess->thread->account_backend_detach(myconn->parent->myhgc->hid);
+	if (!sess->thread->waiter_lists.empty())
+		sess->thread->waiter_lists.backend_detached(myconn->parent->myhgc->hid);
 	backend_attachment_accounted = false;
 }
 #endif
