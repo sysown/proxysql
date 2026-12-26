@@ -327,7 +327,7 @@ void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
         // timeout even if all the remaining rows are already buffered.
         const auto start = std::chrono::steady_clock::now();
         if (!executeQueries(conn, { resumable
-                ? "COPY (SELECT REPEAT('X', 1000) FROM generate_series(1,64)) TO STDOUT"
+                ? "COPY (SELECT REPEAT('X', 1000 + 0 * generate_series(1,64))) TO STDOUT"
                 : "COPY (SELECT REPEAT('X', 9999)) TO STDOUT" }))
             BAIL_OUT("Failed to start COPY above fetch threshold");
         const size_t bytes = recvCopyData(conn, NULL);
