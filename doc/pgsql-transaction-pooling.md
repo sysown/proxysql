@@ -14,7 +14,7 @@ The default hostgroup of the authenticated user decides the mode of a session.
 | --- | --- |
 | `normal` (default) | The usual session handling: query processing, session tracking and multiplexing. |
 | `transaction` | Messages are relayed as they are. The backend goes back to the pool when a transaction ends. |
-| `transaction_tracked` | As above, but only simple `SELECT` statements are relayed directly. Everything else goes through session tracking, so that `SET` and similar statements follow the client. |
+| `transaction_tracked` | As above, but only simple `SELECT` statements are relayed directly. Everything else goes through the session tracking of `normal` mode: the settings it tracks follow the client, and a statement it cannot track keeps the backend with the client. |
 
 ## No query processing, by design
 
@@ -34,9 +34,10 @@ Still enforced: authentication, `max_connections`, `pgsql-connection_max_age_ms`
 ## What an application must not rely on in `transaction` mode
 
 Two transactions of the same client can run on different backends, and a backend serves other clients in
-between. Only the settings that PostgreSQL reports (`DateStyle`, `TimeZone`, `client_encoding`,
-`application_name`, ...) follow the client. Any other session state is left behind on the backend, where
-the next client can find it: other `SET` parameters, prepared statements that outlive a transaction, temporary
+between. Only these settings, which PostgreSQL reports when they change, follow the client: `client_encoding`,
+`DateStyle`, `IntervalStyle`, `standard_conforming_strings`, `TimeZone` and, from PostgreSQL 18, `search_path`.
+Any other session state is left behind on the backend, where the next client can find it: other `SET`
+parameters (`application_name` included), prepared statements that outlive a transaction, temporary
 tables, session advisory locks, `LISTEN`. Use `SET LOCAL`, and prepare and execute in one transaction, or
 use `transaction_tracked`.
 
@@ -48,7 +49,7 @@ the client until the client disconnects.
 ## Changing the mode
 
 Changing `pooling_mode` retires the pooled connections of the hostgroup. A session that is in a transaction
-can finish it. Then, and at once if it is idle, the session is closed with SQLSTATE `57P01`, and the client
+can finish it. Then, and at once if it is not in a transaction, the session is closed with SQLSTATE `57P01`, and the client
 must connect again to use the new mode.
 
 A query rule cannot send a `normal` session to a hostgroup with another mode: the query fails with an error.

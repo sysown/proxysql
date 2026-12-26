@@ -1779,7 +1779,11 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 	// A cancel for a statement still waiting here ends the wait: nothing has reached the backend, so
 	// the statement never runs. Left for later, it only stopped a statement slow enough to still be
 	// running, and a native batch built after the wait dropped it.
-	if (mybe->server_myds->cancel_query && session_fast_forward == SESSION_FORWARD_TYPE_NONE && mirror == false) {
+	bool permanent_ff = session_fast_forward != SESSION_FORWARD_TYPE_NONE; // not a relay between two pool checkouts
+#if PROXYSQL_PGSQL_PGBOUNCER_POC
+	if (session_fast_forward == SESSION_FORWARD_TYPE_PGSQL_POC) permanent_ff = false;
+#endif
+	if (mybe->server_myds->cancel_query && permanent_ff == false && mirror == false) {
 		proxy_info("Query cancelled while waiting for a backend connection [Session ID=%u]\n", thread_session_id);
 		mybe->server_myds->cancel_query = false;
 		give_up_waiting("canceling statement due to user request", PGSQL_ERROR_CODES::ERRCODE_QUERY_CANCELED);
@@ -1792,12 +1796,7 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 			}
 
 			string errmsg{};
-#if PROXYSQL_PGSQL_PGBOUNCER_POC
-			const bool user_fast_forward = session_fast_forward && session_fast_forward != SESSION_FORWARD_TYPE_PGSQL_POC;
-#else
-			const bool user_fast_forward = session_fast_forward;
-#endif
-			const string session_info{ user_fast_forward ? "for 'fast_forward' session " : "" };
+			const string session_info{ permanent_ff ? "for 'fast_forward' session " : "" };
 			const uint64_t query_time = (thread->curtime - CurrentQuery.start_time) / 1000;
 
 			string_format(
@@ -4119,9 +4118,11 @@ int PgSQL_Session::handler() try {
 		default_hostgroup >= 0) {
 		if (pooling_mode_matches_hostgroup(default_hostgroup)) {
 			pooling_config_version = thread->hostgroup_strings_version;
-		} else if (status == WAITING_CLIENT_DATA && !mirror && !offline_fatal_pending && !has_any_backend()) {
+		} else if (status == WAITING_CLIENT_DATA && !mirror && !offline_fatal_pending &&
+			!NumActiveTransactions() && !extq_held_unsynced()) {
 			// The session state was kept under the rules of the old mode. End the session, but
-			// only once it holds no backend: an open transaction is allowed to finish.
+			// let an open transaction finish first. A backend kept only for its session state (a
+			// temporary table, LISTEN) goes with the session.
 			client_myds->setDSS_STATE_QUERY_SENT_NET();
 			client_myds->myprot.generate_error_packet(true, false,
 				"terminating connection because the pooling mode of its hostgroup changed",

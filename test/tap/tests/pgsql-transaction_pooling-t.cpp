@@ -9,7 +9,10 @@
  * both show at once: the clients of a case always share one backend.
  */
 
+#include <cerrno>
+#include <cstdio>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -105,6 +108,16 @@ static bool conn_used_is(int expected) {
 		return { used == expected ? 1 : 0, used };
 	}, 10 * 1000 * 1000, 20 * 1000);
 	if (r.first != 0) diag("ConnUsed is still %lld, expected %d", r.second, expected);
+	return r.first == 0;
+}
+
+/// Waits until ProxySQL closes the connection. A FATAL error can come first.
+static bool closed_by_proxy(Client& c) {
+	const auto r = wait_for_cond<int>([&c]() -> std::pair<int, int> {
+		char buf[1024];
+		const ssize_t n = recv(c.c.getSocket(), buf, sizeof(buf), MSG_DONTWAIT);
+		return { n == 0 || (n < 0 && errno == ECONNRESET), 0 };
+	}, 10 * 1000 * 1000, 20 * 1000);
 	return r.first == 0;
 }
 
@@ -222,14 +235,27 @@ static void test_failed_login(const std::string& mode) {
 	is(replies, "E(28P01)ZIE(28P01)ZI", mode, "a batch that got no backend is answered once");
 }
 
+/// The process id of the backend that runs the query, 0 if the query fails.
+static int backend_pid(Client& c) {
+	const std::string r = c.query("SELECT 0 + pg_backend_pid()");
+	int pid = 0;
+	char end = 0;
+	if (sscanf(r.c_str(), "TD(%d)CZ%c", &pid, &end) != 2 || end != 'I') {
+		diag("no backend pid in '%s'", r.c_str());
+		return 0;
+	}
+	return pid;
+}
+
 static void test_max_age(const std::string& mode) {
 	pg_set_admin_var(admin.get(), "pgsql-connection_max_age_ms", "200");
 	Client a;
-	const std::string first = a.query("SELECT 0 + pg_backend_pid()");
+	const int first = backend_pid(a);
 	const auto r = wait_for_cond<int>([&]() -> std::pair<int, int> {
-		const std::string now = a.query("SELECT 0 + pg_backend_pid()");
-		return { now != first && now.back() == 'I', 0 };
+		const int now = backend_pid(a);
+		return { !first || !now ? -1 : now != first, now };
 	}, 5 * 1000 * 1000, 5 * 1000);
+	if (r.first != 0) diag("first backend %d, last backend %d", first, r.second);
 	ok(r.first == 0, "%s: a busy backend is retired at pgsql-connection_max_age_ms", mode.c_str());
 	pg_set_admin_var(admin.get(), "pgsql-connection_max_age_ms", "0");
 }
@@ -238,8 +264,44 @@ static void test_idle_transaction(const std::string& mode) {
 	pg_set_admin_var(admin.get(), "pgsql-max_transaction_idle_time", "1000");
 	Client a;
 	is(a.query("BEGIN"), "CZT", mode, "BEGIN is relayed");
+	ok(pg_pool_sum(admin.get(), HG, "ConnUsed") == 1, "%s: an open transaction keeps its backend", mode.c_str());
 	ok(conn_used_is(0), "%s: pgsql-max_transaction_idle_time ends an idle transaction", mode.c_str());
+	ok(closed_by_proxy(a), "%s: the client that left its transaction idle is disconnected", mode.c_str());
+	Client b;
+	is(b.query("SELECT 'next'"), "TD(next)CZI", mode, "the backend slot is usable after an idle transaction");
 	pg_set_admin_var(admin.get(), "pgsql-max_transaction_idle_time", "14400000");
+}
+
+static void test_cancel_while_waiting(const std::string& mode) {
+	Client a;
+	a.query("BEGIN"); // holds the only connection
+	PGConnPtr b = pg_connect_checked(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	std::string sqlstate;
+	if (b && PQsendQuery(b.get(), "SELECT 1")) {
+		std::unique_ptr<PGcancel, decltype(&PQfreeCancel)> cancel(PQgetCancel(b.get()), PQfreeCancel);
+		// The request is ignored if it arrives before the query, so repeat it.
+		wait_for_cond<int>([&]() -> std::pair<int, int> {
+			char err[256];
+			PQcancel(cancel.get(), err, sizeof(err));
+			return { PQconsumeInput(b.get()) && !PQisBusy(b.get()), 0 };
+		}, 5 * 1000 * 1000, 50 * 1000);
+		if (!PQisBusy(b.get())) {
+			PGResultPtr r(PQgetResult(b.get()), PQclear);
+			const char* code = PQresultErrorField(r.get(), PG_DIAG_SQLSTATE);
+			sqlstate = code ? code : "no error";
+		}
+	}
+	is(sqlstate, "57014", mode, "a query that waits for a backend can be cancelled");
+	a.query("COMMIT");
+}
+
+static void test_mode_change_pinned(const std::string& mode, const std::string& other) {
+	Client a;
+	a.query("CREATE TEMP TABLE tpool_pinned (a int)");
+	ok(pg_pool_sum(admin.get(), HG, "ConnUsed") == 1, "%s: a temporary table keeps the backend with its session", mode.c_str());
+	set_mode(other);
+	is(a.query("SELECT 1").substr(0, 8), "E(57P01)", mode, "an idle session that keeps a backend is closed when the mode changes");
+	set_mode(mode);
 }
 
 static void test_mode_change(const std::string& mode, const std::string& other) {
@@ -257,7 +319,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(46);
+	plan(56);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
@@ -282,6 +344,7 @@ int main() {
 	pg_set_native_mode(admin.get(), true); // relaying needs the native backend protocol
 	pg_set_admin_var(admin.get(), "pgsql-connect_retries_on_failure", "0");
 	pg_set_admin_var(admin.get(), "pgsql-free_connections_pct", "100");
+	pg_set_admin_var(admin.get(), "pgsql-default_datestyle", "ISO, MDY");
 
 	const std::vector<std::pair<std::string, std::string>> modes {
 		{ "transaction", "transaction_tracked" }, { "transaction_tracked", "normal" } };
@@ -308,7 +371,10 @@ int main() {
 		run([&] { test_failed_login(mode); });
 		run([&] { test_max_age(mode); });
 		run([&] { test_idle_transaction(mode); });
+		run([&] { test_cancel_while_waiting(mode); });
 		run([&] { test_mode_change(mode, other); });
+		if (mode == "transaction_tracked") // only session tracking can pin a backend
+			run([&] { test_mode_change_pinned(mode, other); });
 	}
 	pg_exec_ok(server.get(), "DROP TABLE IF EXISTS tpool_copy, tpool_copy_refused");
 	pg_exec_ok(server.get(), "DROP FUNCTION IF EXISTS tpool_refuse()");
