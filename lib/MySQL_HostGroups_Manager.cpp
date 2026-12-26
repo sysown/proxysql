@@ -100,6 +100,36 @@ extern MySQL_Threads_Handler *GloMTH;
 
 extern MySQL_Monitor *GloMyMon;
 
+namespace {
+
+/**
+ * @brief Locks for the Monitor actions that read 'mysql_servers', decide how to move a server, and commit the
+ *  result. Must be taken before the first read, and held until the commit is complete.
+ *
+ *  Other threads empty and refill 'mysql_servers' holding only MyHGM lock (e.g. 'dump_table_mysql',
+ *  'read_only_action_v2'). An action reading the table without that lock could find it empty, or partially
+ *  filled: it would take a wrong decision, and commit a copy of the table with servers missing.
+ *  The Admin lock protects 'mysql_servers_incoming'.
+ */
+class ScopedMySQLServersActionLock {
+public:
+	explicit ScopedMySQLServersActionLock(MySQL_HostGroups_Manager* manager) : manager_(manager) {
+		GloAdmin->mysql_servers_wrlock();
+		manager_->wrlock();
+	}
+	~ScopedMySQLServersActionLock() {
+		manager_->wrunlock();
+		GloAdmin->mysql_servers_wrunlock();
+	}
+	ScopedMySQLServersActionLock(const ScopedMySQLServersActionLock&) = delete;
+	ScopedMySQLServersActionLock& operator=(const ScopedMySQLServersActionLock&) = delete;
+
+private:
+	MySQL_HostGroups_Manager* manager_;
+};
+
+} // namespace
+
 class MySrvConnList;
 class MySrvC;
 class MySrvList;
@@ -5047,6 +5077,7 @@ void MySQL_HostGroups_Manager::update_group_replication_set_offline(char *_hostn
 		}
 		return resultset;
 	};
+	const ScopedMySQLServersActionLock lock_servers(this);
 	SQLite3_result *resultset = execute(
 		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_group_replication_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=reader_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
@@ -5054,10 +5085,9 @@ void MySQL_HostGroups_Manager::update_group_replication_set_offline(char *_hostn
 			rc = (*proxy_sqlite3_bind_int64)(statement, 2, _port); ASSERT_SQLITE_OK(rc, mydb);
 		}
 	);
-	if (resultset) { // we lock only if needed
+	if (resultset) {
 		if (resultset->rows_count) {
 			proxy_warning("Group Replication: setting host %s:%d offline because: %s\n", _hostname, _port, _error);
-			GloAdmin->mysql_servers_wrlock();
 			mydb->execute("DELETE FROM mysql_servers_incoming");
 			mydb->execute("INSERT INTO mysql_servers_incoming SELECT hostgroup_id, hostname, port, gtid_port, weight, status, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment FROM mysql_servers");
 			// NOTE: Only updated the servers that have belong to the same cluster.
@@ -5087,8 +5117,7 @@ void MySQL_HostGroups_Manager::update_group_replication_set_offline(char *_hostn
 				}
 			);
 			converge_group_replication_config(_writer_hostgroup);
-			commit();
-			wrlock();
+			commit({}, {}, true, false, false); // already locked
 			SQLite3_result *resultset2=NULL;
 			resultset2 = execute(
 				"SELECT writer_hostgroup, backup_writer_hostgroup, reader_hostgroup, offline_hostgroup FROM mysql_group_replication_hostgroups WHERE writer_hostgroup=?1",
@@ -5122,8 +5151,6 @@ void MySQL_HostGroups_Manager::update_group_replication_set_offline(char *_hostn
 				delete resultset2;
 				resultset2=NULL;
 			}
-			wrunlock();
-			GloAdmin->mysql_servers_wrunlock();
 		}
 	}
 	if (resultset) {
@@ -5162,6 +5189,7 @@ void MySQL_HostGroups_Manager::update_group_replication_set_read_only(char *_hos
 		}
 		return resultset;
 	};
+	const ScopedMySQLServersActionLock lock_servers(this);
 	SQLite3_result *resultset = execute(
 		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_group_replication_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
@@ -5169,10 +5197,9 @@ void MySQL_HostGroups_Manager::update_group_replication_set_read_only(char *_hos
 			rc = (*proxy_sqlite3_bind_int64)(statement, 2, _port); ASSERT_SQLITE_OK(rc, mydb);
 		}
 	);
-	if (resultset) { // we lock only if needed
+	if (resultset) {
 		if (resultset->rows_count) {
 			proxy_warning("Group Replication: setting host %s:%d (part of cluster with writer_hostgroup=%d) in read_only because: %s\n", _hostname, _port, _writer_hostgroup, _error);
-			GloAdmin->mysql_servers_wrlock();
 			mydb->execute("DELETE FROM mysql_servers_incoming");
 			mydb->execute("INSERT INTO mysql_servers_incoming SELECT hostgroup_id, hostname, port, gtid_port, weight, status, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment FROM mysql_servers");
 			// NOTE: Only updated the servers that have belong to the same cluster.
@@ -5203,8 +5230,7 @@ void MySQL_HostGroups_Manager::update_group_replication_set_read_only(char *_hos
 				}
 			);
 			converge_group_replication_config(_writer_hostgroup);
-			commit();
-			wrlock();
+			commit({}, {}, true, false, false); // already locked
 			SQLite3_result *resultset2=NULL;
 			resultset2 = execute(
 				"SELECT writer_hostgroup, backup_writer_hostgroup, reader_hostgroup, offline_hostgroup FROM mysql_group_replication_hostgroups WHERE writer_hostgroup=?1",
@@ -5238,8 +5264,6 @@ void MySQL_HostGroups_Manager::update_group_replication_set_read_only(char *_hos
 				delete resultset2;
 				resultset2=NULL;
 			}
-			wrunlock();
-			GloAdmin->mysql_servers_wrunlock();
 		}
 	}
 	if (resultset) {
@@ -5293,6 +5317,7 @@ void MySQL_HostGroups_Manager::update_group_replication_set_writer(char *_hostna
 		}
 		return resultset;
 	};
+	const ScopedMySQLServersActionLock lock_servers(this);
 	SQLite3_result *resultset = execute(
 		"SELECT hostgroup_id, status FROM mysql_servers JOIN mysql_group_replication_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=reader_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
@@ -5386,7 +5411,6 @@ void MySQL_HostGroups_Manager::update_group_replication_set_writer(char *_hostna
 			need_converge=false;
 			proxy_warning("Group Replication: setting host %s:%d as writer\n", _hostname, _port);
 
-			GloAdmin->mysql_servers_wrlock();
 			mydb->execute("DELETE FROM mysql_servers_incoming");
 			mydb->execute("INSERT INTO mysql_servers_incoming SELECT hostgroup_id, hostname, port, gtid_port, weight, status, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment FROM mysql_servers");
 			// NOTE: Only updated the servers that have belong to the same cluster.
@@ -5435,8 +5459,7 @@ void MySQL_HostGroups_Manager::update_group_replication_set_writer(char *_hostna
 				);
 			}
 			converge_group_replication_config(_writer_hostgroup);
-			commit();
-			wrlock();
+			commit({}, {}, true, false, false); // already locked
 			SQLite3_result *resultset2=NULL;
 			resultset2 = execute(
 				"SELECT writer_hostgroup, backup_writer_hostgroup, reader_hostgroup, offline_hostgroup, max_writers, writer_is_also_reader FROM mysql_group_replication_hostgroups WHERE writer_hostgroup=?1",
@@ -5472,8 +5495,6 @@ void MySQL_HostGroups_Manager::update_group_replication_set_writer(char *_hostna
 				delete resultset2;
 				resultset2=NULL;
 			}
-			wrunlock();
-			GloAdmin->mysql_servers_wrunlock();
 		}
 	}
 	if (resultset) {
@@ -5897,19 +5918,22 @@ void MySQL_HostGroups_Manager::update_galera_set_offline(char *_hostname, int _p
 		}
 		return resultset;
 	};
+	const ScopedMySQLServersActionLock lock_servers(this);
+	// One row per state of the server: '1' if ONLINE outside of the offline hostgroup, '0' otherwise. No row if the
+	// server is not configured: a removed server is in the table as OFFLINE_HARD until the next purge.
 	SQLite3_result *resultset = execute(
-		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=reader_hostgroup WHERE hostname=?1 AND port=?2 AND status=0",
+		"SELECT DISTINCT (status=0 AND hostgroup_id<>offline_hostgroup) FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=reader_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
 			int rc = (*proxy_sqlite3_bind_text)(statement, 1, _hostname, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, mydb);
 			rc = (*proxy_sqlite3_bind_int64)(statement, 2, _port); ASSERT_SQLITE_OK(rc, mydb);
 		}
 	);
-	GloAdmin->mysql_servers_wrlock();
-	if (resultset) { // we lock only if needed
-		if (resultset->rows_count) {
+	if (resultset) {
+		for (const SQLite3_row* row : resultset->rows) {
 			// the server was found. It needs to be set offline
-			set_offline = true;
-		} else { // the server is already offline, but we check if needs to be taken back online because there are no other writers
+			if (atoi(row->fields[0]) == 1) set_offline = true;
+		}
+		if (resultset->rows_count && set_offline == false) { // the server is already offline, but we check if needs to be taken back online because there are no other writers
 			// we search for writers
 			SQLite3_result *numw_result = execute(
 				"SELECT 1 FROM mysql_servers WHERE hostgroup_id=?1 AND status=0",
@@ -6029,8 +6053,7 @@ void MySQL_HostGroups_Manager::update_galera_set_offline(char *_hostname, int _p
 			if (checksum_incoming!=checksum_current) {
 				proxy_warning("Galera: setting host %s:%d offline because: %s\n", _hostname, _port, _error);
 				print_galera_nodes_last_status();
-				commit();
-				wrlock();
+				commit({}, {}, true, false, false); // already locked
 				SQLite3_result *resultset2=execute(
 					"SELECT writer_hostgroup, backup_writer_hostgroup, reader_hostgroup, offline_hostgroup FROM mysql_galera_hostgroups WHERE writer_hostgroup=?1",
 					[&](sqlite3_stmt *statement) {
@@ -6063,14 +6086,12 @@ void MySQL_HostGroups_Manager::update_galera_set_offline(char *_hostname, int _p
 					delete resultset2;
 					resultset2=NULL;
 				}
-				wrunlock();
 			} else {
 				proxy_warning("Galera: skipping setting offline node %s:%d from hostgroup %d because won't change the list of ONLINE nodes\n", _hostname, _port, _writer_hostgroup);
 				print_galera_nodes_last_status();
 			}
 		}
 	}
-	GloAdmin->mysql_servers_wrunlock();
 	if (resultset) {
 		delete resultset;
 		resultset=NULL;
@@ -6092,8 +6113,9 @@ void MySQL_HostGroups_Manager::update_galera_set_read_only(char *_hostname, int 
 		}
 		return resultset;
 	};
+	const ScopedMySQLServersActionLock lock_servers(this);
 	SQLite3_result *resultset = execute(
-		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2",
+		"SELECT hostgroup_id FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
 			int rc = (*proxy_sqlite3_bind_text)(statement, 1, _hostname, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, mydb);
 			rc = (*proxy_sqlite3_bind_int64)(statement, 2, _port); ASSERT_SQLITE_OK(rc, mydb);
@@ -6101,11 +6123,10 @@ void MySQL_HostGroups_Manager::update_galera_set_read_only(char *_hostname, int 
 	);
 
 	auto info = get_galera_node_info(_writer_hostgroup);
-	if (resultset && info) { // we lock only if needed
+	if (resultset && info) {
 		if (resultset->rows_count) {
 			proxy_warning("Galera: setting host %s:%d (part of cluster with writer_hostgroup=%d) in read_only because: %s\n", _hostname, _port, _writer_hostgroup, _error);
 			print_galera_nodes_last_status();
-			GloAdmin->mysql_servers_wrlock();
 			mydb->execute("DELETE FROM mysql_servers_incoming");
 			mydb->execute("INSERT INTO mysql_servers_incoming SELECT hostgroup_id, hostname, port, gtid_port, weight, status, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment FROM mysql_servers");
 			execute(
@@ -6138,8 +6159,7 @@ void MySQL_HostGroups_Manager::update_galera_set_read_only(char *_hostname, int 
 				}
 			);
 			converge_galera_config(_writer_hostgroup);
-			commit();
-			wrlock();
+			commit({}, {}, true, false, false); // already locked
 			SQLite3_result *resultset2=execute(
 				"SELECT writer_hostgroup, backup_writer_hostgroup, reader_hostgroup, offline_hostgroup FROM mysql_galera_hostgroups WHERE writer_hostgroup=?1",
 				[&](sqlite3_stmt *statement) {
@@ -6172,8 +6192,6 @@ void MySQL_HostGroups_Manager::update_galera_set_read_only(char *_hostname, int 
 				delete resultset2;
 				resultset2=NULL;
 			}
-			wrunlock();
-			GloAdmin->mysql_servers_wrunlock();
 		}
 	}
 	if (resultset) {
@@ -6210,8 +6228,9 @@ void MySQL_HostGroups_Manager::update_galera_set_writer(char *_hostname, int _po
 		}
 		return resultset;
 	};
+	const ScopedMySQLServersActionLock lock_servers(this);
 	SQLite3_result *resultset = execute(
-		"SELECT hostgroup_id,status FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=reader_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2",
+		"SELECT hostgroup_id,status FROM mysql_servers JOIN mysql_galera_hostgroups ON hostgroup_id=writer_hostgroup OR hostgroup_id=reader_hostgroup OR hostgroup_id=backup_writer_hostgroup OR hostgroup_id=offline_hostgroup WHERE hostname=?1 AND port=?2 AND status<>3",
 		[&](sqlite3_stmt *statement) {
 			int rc = (*proxy_sqlite3_bind_text)(statement, 1, _hostname, -1, SQLITE_TRANSIENT); ASSERT_SQLITE_OK(rc, mydb);
 			rc = (*proxy_sqlite3_bind_int64)(statement, 2, _port); ASSERT_SQLITE_OK(rc, mydb);
@@ -6301,7 +6320,6 @@ void MySQL_HostGroups_Manager::update_galera_set_writer(char *_hostname, int _po
 		if (resultset->rows_count) {
 			need_converge=false;
 
-			GloAdmin->mysql_servers_wrlock();
 			mydb->execute("DELETE FROM mysql_servers_incoming");
 			mydb->execute("INSERT INTO mysql_servers_incoming SELECT hostgroup_id, hostname, port, gtid_port, weight, status, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment FROM mysql_servers");
 			execute(
@@ -6387,8 +6405,7 @@ void MySQL_HostGroups_Manager::update_galera_set_writer(char *_hostname, int _po
 			if (checksum_incoming!=checksum_current) {
 				proxy_warning("Galera: setting host %s:%d as writer\n", _hostname, _port);
 				print_galera_nodes_last_status();
-				commit();
-				wrlock();
+				commit({}, {}, true, false, false); // already locked
 				SQLite3_result *resultset2=execute(
 					"SELECT writer_hostgroup, backup_writer_hostgroup, reader_hostgroup, offline_hostgroup, max_writers, writer_is_also_reader FROM mysql_galera_hostgroups WHERE writer_hostgroup=?1",
 					[&](sqlite3_stmt *statement) {
@@ -6421,13 +6438,11 @@ void MySQL_HostGroups_Manager::update_galera_set_writer(char *_hostname, int _po
 					delete resultset2;
 					resultset2=NULL;
 				}
-				wrunlock();
 			} else {
 				if (GloMTH->variables.hostgroup_manager_verbose > 1) {
 					proxy_warning("Galera: skipping setting node %s:%d from hostgroup %d as writer because won't change the list of ONLINE nodes in writer hostgroup\n", _hostname, _port, _writer_hostgroup);
 				}
 			}
-			GloAdmin->mysql_servers_wrunlock();
 		}
 	}
 	if (resultset) {
@@ -6576,7 +6591,7 @@ void MySQL_HostGroups_Manager::converge_galera_config(int _writer_hostgroup) {
 									proxy_info("Galera: possible writer candidate for HG %d: %s\n", info->writer_hostgroup, s0.c_str());
 								}
 								SQLite3_result *resultset2=execute(
-									"SELECT hostname, port FROM mysql_servers_incoming WHERE hostgroup_id IN (?1, ?2, ?3, ?4) ORDER BY weight DESC, hostname DESC, port DESC",
+									"SELECT hostname, port FROM mysql_servers_incoming WHERE status<>3 AND hostgroup_id IN (?1, ?2, ?3, ?4) ORDER BY weight DESC, hostname DESC, port DESC",
 									[&](sqlite3_stmt *statement) {
 										int rc = (*proxy_sqlite3_bind_int64)(statement, 1, info->writer_hostgroup); ASSERT_SQLITE_OK(rc, mydb);
 										rc = (*proxy_sqlite3_bind_int64)(statement, 2, info->backup_writer_hostgroup); ASSERT_SQLITE_OK(rc, mydb);
@@ -8006,6 +8021,8 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 		return resultset;
 	};
 
+	// Before reading the configuration of the cluster: a reload can change it
+	const ScopedMySQLServersActionLock lock_servers(this);
 	int writer_is_also_reader=0;
 	int new_reader_weight = 1;
 	bool found_writer=false;
@@ -8102,7 +8119,6 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 		// This should be the case most of the time,
 		// because the calling function knows if an action is required.
 		if (resultset->rows_count) {
-			GloAdmin->mysql_servers_wrlock();
 			mydb->execute("DELETE FROM mysql_servers_incoming");
 			execute(
 				"INSERT INTO mysql_servers_incoming SELECT hostgroup_id, hostname, port, gtid_port, weight, status, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment FROM mysql_servers WHERE hostgroup_id=?1",
@@ -8214,7 +8230,6 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 					}
 				);
 				const uint64_t started_at = monotonic_time();
-				wrlock();
 				commit_locked({}, {}, true, false);
 				mark_writer();
 				execute(
@@ -8226,18 +8241,13 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 				);
 				generate_mysql_servers_table(&_whid);
 				generate_mysql_servers_table(&_rhid);
-				wrunlock();
-				finish_commit(started_at);
+				finish_commit(started_at, false);
 			} else {
 				if (GloMTH->variables.hostgroup_manager_verbose > 1) {
 					proxy_warning("AWS Aurora: skipping setting node %s%s:%d from hostgroup %d as writer because won't change the list of ONLINE nodes in writer hostgroup\n", _server_id, domain_name, aurora_port, _writer_hostgroup);
 				}
 			}
-			GloAdmin->mysql_servers_wrunlock();
 		} else if (may_create_or_revive) {
-			GloAdmin->mysql_servers_wrlock();
-			wrlock();
-
 			srv_info_t srv_info { full_hostname, static_cast<uint16_t>(aurora_port), "Aurora AWS" };
 			srv_opts_t wr_srv_opts { -1, -1, -1 };
 
@@ -8286,9 +8296,6 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_writer(int _whid, int _rhid
 				// Update AWS Aurora resultset used for monitoring
 				update_aws_aurora_hosts_monitor_resultset(true);
 			}
-
-			wrunlock();
-			GloAdmin->mysql_servers_wrunlock();
 		}
 	}
 	if (resultset) {
@@ -8314,6 +8321,8 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_reader(int _whid, int _rhid
 		}
 		return resultset;
 	};
+	// Before reading the configuration of the cluster: a reload can change it
+	const ScopedMySQLServersActionLock lock_servers(this);
 	int _writer_hostgroup = _whid;
 	int aurora_port = 3306;
 	int new_reader_weight = 0;
@@ -8360,10 +8369,9 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_reader(int _whid, int _rhid
 		may_create_or_revive = offline && offline->rows_count > 0;
 		delete offline;
 	}
-	if (resultset) { // we lock only if needed
+	if (resultset) {
 		if (resultset->rows_count) {
 			proxy_warning("AWS Aurora: setting host %s%s:%d (part of cluster with writer_hostgroup=%d) in a reader, moving from writer_hostgroup %d to reader_hostgroup %d\n", _server_id, domain_name, aurora_port, _whid, _whid, _rhid);
-			GloAdmin->mysql_servers_wrlock();
 			mydb->execute("DELETE FROM mysql_servers_incoming");
 			mydb->execute("INSERT INTO mysql_servers_incoming SELECT hostgroup_id, hostname, port, gtid_port, weight, status, compression, max_connections, max_replication_lag, use_ssl, max_latency_ms, comment FROM mysql_servers");
 			// If server present as WRITER try moving it to 'reader_hostgroup'.
@@ -8394,8 +8402,7 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_reader(int _whid, int _rhid
 					rc = (*proxy_sqlite3_bind_int64)(statement, 3, _rhid); ASSERT_SQLITE_OK(rc, mydb);
 				}
 			);
-			commit();
-			wrlock();
+			commit({}, {}, true, false, false); // already locked
 
 			execute(
 				"DELETE FROM mysql_servers WHERE hostgroup_id IN (?1 , ?2)",
@@ -8406,15 +8413,9 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_reader(int _whid, int _rhid
 			);
 			generate_mysql_servers_table(&_whid);
 			generate_mysql_servers_table(&_rhid);
-
-			wrunlock();
-			GloAdmin->mysql_servers_wrunlock();
 		} else if (may_create_or_revive) {
 			// we couldn't find the server
 			// autodiscovery algorithm here
-			GloAdmin->mysql_servers_wrlock();
-			wrlock();
-
 			srv_info_t srv_info { full_hostname, static_cast<uint16_t>(aurora_port), "Aurora AWS" };
 			srv_opts_t srv_opts { new_reader_weight, -1, -1 };
 			int wr_res = create_new_server_in_hg(_rhid, srv_info, srv_opts);
@@ -8451,9 +8452,6 @@ void MySQL_HostGroups_Manager::update_aws_aurora_set_reader(int _whid, int _rhid
 				// Update AWS Aurora resultset used for monitoring
 				update_aws_aurora_hosts_monitor_resultset(true);
 			}
-
-			wrunlock();
-			GloAdmin->mysql_servers_wrunlock();
 		}
 	}
 	if (resultset) {
