@@ -148,6 +148,7 @@ static SSL_CTX* create_test_ssl_ctx(const char* san = nullptr) {
 	BN_free(bn);
 
 	X509* x509 = X509_new();
+	X509_set_version(x509, 2);
 	ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
 	X509_gmtime_adj(X509_get_notBefore(x509), 0);
 	X509_gmtime_adj(X509_get_notAfter(x509), 31536000L);

@@ -237,11 +237,15 @@ check-duckdb-archives: $(DUCKDB_AR)
 $(DUCKDB_STATIC_LOADER_SRCS): $(DUCKDB_AR)
 	@test -s $@ || { echo "ERROR: missing DuckDB static extension loader: $@; rebuild deps/duckdb" >&2; exit 1; }
 
+# AWS-LC is exported by the 4.0 executable for all in-process users.
+# Retain the existing DuckDB link flags in the standard build.
+DUCKDB_TLS_LIBS := $(if $(filter openssl,$(TLS_PROVIDER)),-L$(SSL_LDIR) -lssl -lcrypto)
+
 $(PLUGIN_SO): $(OBJS) $(DUCKDB_AR) $(DUCKDB_ARCHIVE_LISTER) $(DUCKDB_STATIC_LOADER_SRCS) $(MARIADB_LDIR)/libmariadbclient.a Makefile | check-duckdb-archives
 	@duckdb_archives=$$(sh $(DUCKDB_ARCHIVE_LISTER) $(DUCKDB_PATH)/build/release) || exit $$?; \
 	$(CXX) $(SHARED_FLAGS) -o $@ $(OBJS) $(CXXFLAGS) -I$(DUCKDB_IDIR) -pthread $(DUCKDB_STATIC_LOADER_SRCS) \
 		$(DUCKDB_LINK_GROUP_START) $$duckdb_archives $(DUCKDB_LINK_GROUP_END) \
-		-L$(SSL_LDIR) -lssl -lcrypto \
+		$(DUCKDB_TLS_LIBS) \
 		-L$(MARIADB_LDIR) -lmariadbclient $(PLUGIN_LDFLAGS) $(PLUGIN_SYSTEM_LIBS)
 
 .PHONY: all

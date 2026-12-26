@@ -107,7 +107,11 @@ default: $(targets)
 include $(PROXYSQL_PATH)/common_mk/openssl_flags.mk
 
 
+ifeq ($(TLS_PROVIDER),aws-lc)
+include $(PROXYSQL_PATH)/deps/aws-lc/build.mk
+else
 include $(PROXYSQL_PATH)/deps/libssl/build.mk
+endif
 
 libinjection/libinjection/src/libinjection.a:
 	cd libinjection && rm -rf libinjection-*/ || true
@@ -497,7 +501,12 @@ libusual/libusual/.libs/libusual.a: $(OPENSSL_BUILD_STAMP) libusual/tls_free_nam
 	cd libusual && tar -zxf libusual-*.tar.gz
 	cd libusual/libusual && patch -p1 < ../tls_free_namespace.patch
 	cd libusual/libusual && ./autogen.sh
+ifeq ($(TLS_PROVIDER),aws-lc)
+	# ProxySQL uses libusual's utility functions and has its own TLS layer.
+	cd libusual/libusual && $(LIBUSUAL_LIBS) ./configure --without-openssl --disable-shared
+else
 	cd libusual/libusual && CPPFLAGS="-I$(SSL_IDIR)" LDFLAGS="$(OPENSSL_SANITIZER_LDFLAGS) -L$(SSL_LDIR)" $(LIBUSUAL_LIBS) ./configure --with-openssl="$(SSL_PATH)" --disable-shared
+endif
 	cd libusual/libusual && CC=${CC} CXX=${CXX} ${MAKE}
 
 libusual: libusual/libusual/.libs/libusual.a
@@ -536,7 +545,11 @@ cleanpart:
 .PHONY: cleanpart
 
 cleanall:
+ifeq ($(TLS_PROVIDER),aws-lc)
+	rm -rf aws-lc/build aws-lc/install aws-lc/.proxysql-build-flags
+else
 	cd libssl && rm -rf openssl-$(OPENSSL_VERSION) || true
+endif
 	cd abseil && rm -rf abseil-cpp-*/ || true
 	cd libinjection && rm -rf libinjection-*/ || true
 	cd libhttpserver && rm -rf libhttpserver-*/ || true

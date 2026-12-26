@@ -15,7 +15,13 @@ import store
 
 def dependency_keys(root, environ):
     requested = environ.get('DEPS_ARTIFACT_DEPENDENCIES', '').split()
-    dependencies = requested or ['openssl'] + (['duckdb'] if environ.get('PROXYSQL40') == '1' else [])
+    aws_lc = environ.get('TLS_PROVIDER') == 'aws-lc'
+    default_dependencies = [] if aws_lc else ['openssl']
+    if environ.get('PROXYSQL40') == '1':
+        default_dependencies.append('duckdb')
+    dependencies = requested or default_dependencies
+    if aws_lc and 'openssl' in dependencies:
+        raise ValueError('OpenSSL artifacts require TLS_PROVIDER=openssl')
     if len(set(dependencies)) != len(dependencies) or any(d not in DEPENDENCIES for d in dependencies):
         raise ValueError('invalid requested dependency set')
     result = {}
