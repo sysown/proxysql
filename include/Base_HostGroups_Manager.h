@@ -113,6 +113,17 @@ class BaseHGC {	// MySQL Host Group Container
 		}
 		pool_stats.set_configured_connections(configured_connections);
 	}
+	// The manager lock protects both lists. Include connections above a
+	// recently reduced limit and those on servers being drained.
+	uint64_t pool_connection_count() const {
+		uint64_t count = 0;
+		for (unsigned i = 0; i < mysrvs->cnt(); ++i) {
+			const auto* server = mysrvs->idx(i);
+			count += static_cast<uint64_t>(server->ConnectionsUsed->conns_length()) +
+				server->ConnectionsFree->conns_length();
+		}
+		return count;
+	}
 #endif
 	std::atomic<uint32_t> num_online_servers;
 #ifdef PROXYSQL31

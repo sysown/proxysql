@@ -11375,7 +11375,7 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 			pool_stats = MyHGM->get_hostgroup_pool_stats(pool_stats_hid);
 		}
 		const bool waits_globally = mc || !vanilla_pool_checkout(last_pool_ff, last_pool_gtid ? "" : nullptr,
-			last_pool_max_lag_ms) || !pool_stats || !thread->has_local_capacity(pool_stats_hid, *pool_stats);
+			last_pool_max_lag_ms) || !pool_stats || !thread->waiter_lists.local_only(pool_stats_hid);
 		hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid, waits_globally);
 #endif
 		if (mc) {

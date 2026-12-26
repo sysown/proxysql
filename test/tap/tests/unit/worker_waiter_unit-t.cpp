@@ -885,6 +885,14 @@ static void test_wait_subscription(Pool *pool, const char* name) {
 	// Retrying that arrival must still use the real manager.
 	int fd;
 	auto *arrival = new_waiter<Worker, Session, Stream>(worker, fd, hid, 3500000);
+	if constexpr (std::is_same_v<Worker, MySQL_Thread>) {
+		// A real checkout resolves the authenticated frontend's backend policy.
+		auto *conn = new MySQL_Connection();
+		arrival->client_myds->attach_connection(conn);
+		char user[] = "worker_waiter", password[] = "", database[] = "unit";
+		conn->userinfo->set(user, password, database, nullptr);
+		arrival->client_myds->myprot.init(&arrival->client_myds, conn->userinfo, arrival);
+	}
 	worker.leave_waiter(arrival);
 	arrival->scheduler_managed = true;
 	arrival->qpo->max_lag_ms = -1;
@@ -1088,6 +1096,50 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 		server->ConnectionsUsed->add(conn);
 		return conn;
 	};
+	// An attached connection may remain pinned while a peer returns a
+	// different connection through the global pool.
+	using Session = std::conditional_t<std::is_same_v<Worker, MySQL_Thread>, MySQL_Session, PgSQL_Session>;
+	using Stream = std::conditional_t<std::is_same_v<Worker, MySQL_Thread>, MySQL_Data_Stream, PgSQL_Data_Stream>;
+	pool->wrlock();
+	server->max_connections = 2;
+	hg->refresh_configured_connections();
+	pool->wrunlock();
+	auto *pinned = make_connection(0);
+	auto *peer_connection = make_connection(0);
+	worker.account_backend_attach(hid);
+	worker.account_backend_attach(hid);
+	ok(worker.has_local_capacity(*hg), "%s: all existing and configured connections are local", name);
+	worker.account_backend_detach(hid);
+	pool->wrlock();
+	server->max_connections = 1;
+	hg->refresh_configured_connections();
+	pool->wrunlock();
+	ok(!worker.has_local_capacity(*hg), "%s: reducing capacity does not hide a peer's existing connection", name);
+	pool->wrlock();
+	server->max_connections = 2;
+	hg->refresh_configured_connections();
+	pool->wrunlock();
+	int peer_fd;
+	worker.curtime = 1000000;
+	auto *waiting = new_waiter<Worker, Session, Stream>(worker, peer_fd, hid);
+	waiting->scheduler_managed = true;
+	auto *miss = pool->get_MyConn_from_pool(hid, waiting, false, nullptr, 0, -1);
+	ok(!miss && !hg->pool_fairness.empty(), "%s: a worker with its share pinned subscribes to global capacity", name);
+	if (miss) BAIL_OUT("expected a saturated pool");
+	pool->push_MyConn_to_pool(peer_connection);
+	ok(server->ConnectionsFree->conns_length() == 1 &&
+		worker.waiter_lists.wake_pending(hid, waiting->waiter_node) &&
+		worker.waiter_lists.retry_due(hid, worker.curtime, false),
+		"%s: publishing a peer connection wakes a pinned worker before fallback", name);
+	worker.close_scheduled_session(0);
+	close(peer_fd);
+	worker.account_backend_detach(hid);
+	pinned->send_quit = false;
+	pool->destroy_MyConn_from_pool(pinned);
+	pool->wrlock();
+	server->max_connections = 200;
+	hg->refresh_configured_connections();
+	pool->wrunlock();
 	auto release = [&](unsigned count, unsigned expected_local, const char *description, unsigned long largest_query_length = 0) {
 		const unsigned free_before = server->ConnectionsFree->conns_length();
 		for (unsigned i = 0; i < count; ++i) {
@@ -1145,8 +1197,8 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	release(6, 6, "local waiter retains releases below the worker capacity share");
 	const unsigned share = hg->pool_stats.configured_connections() / handler->num_threads;
 	for (unsigned i = 0; i < share; ++i) worker.account_backend_attach(hid);
-	ok(worker.has_local_capacity(hid, hg->pool_stats),
-		"%s: a worker owning its share waits for local capacity", name);
+	ok(!worker.has_local_capacity(*hg),
+		"%s: owning a share alone does not suppress shared capacity notifications", name);
 	release(6, 0, "local waiter at its share bypasses the cache by default");
 	worker.waiter_lists.unlink(node);
 	worker.note_pool_attempt(true);
@@ -1268,11 +1320,11 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(309);
+	plan(317);
 #else
 	plan(27);
 #endif
-	if (test_init_minimal() || test_init_query_processor() || test_init_hostgroups()) BAIL_OUT("init failed");
+	if (test_init_minimal() || test_init_auth() || test_init_query_processor() || test_init_hostgroups()) BAIL_OUT("init failed");
 	GloMyLogger = new MySQL_Logger();
 	GloPgSQL_Logger = new PgSQL_Logger();
 #ifdef PROXYSQL31
@@ -1316,6 +1368,7 @@ int main() {
 	delete GloMyLogger; GloMyLogger = nullptr;
 	test_cleanup_hostgroups();
 	test_cleanup_query_processor();
+	test_cleanup_auth();
 	test_cleanup_minimal();
 	return exit_status();
 }

@@ -2983,7 +2983,7 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
 	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
 		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness,
-			sess->thread->has_local_capacity(_hid, myhgc->pool_stats));
+			sess->thread->has_local_capacity(*myhgc));
 #else
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
 #endif

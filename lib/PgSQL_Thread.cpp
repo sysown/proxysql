@@ -6642,10 +6642,13 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 }
 
 #ifdef PROXYSQL31
-bool PgSQL_Thread::has_local_capacity(unsigned int hid, const HostgroupPoolStats& stats) const {
-	const uint64_t threshold = capacity_threshold(stats, GloPTH->num_threads);
-	// A worker that already owns its share waits for a local release.
-	return threshold && owned_backends<PgSQL_Connection>(hid, cached_connections) >= threshold;
+bool PgSQL_Thread::has_local_capacity(const PgSQL_HGC& hostgroup) const {
+	const uint64_t configured = hostgroup.pool_stats.configured_connections();
+	if (GloPTH->num_threads <= 1 || !configured) return false;
+	const uint64_t owned = owned_backends<PgSQL_Connection>(hostgroup.hid, cached_connections);
+	// A locally owned share can be pinned. Suppress shared wakes only
+	// when every existing connection and configured slot is local.
+	return owned >= configured && owned == hostgroup.pool_connection_count();
 }
 #endif
 

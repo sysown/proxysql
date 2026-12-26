@@ -5,6 +5,7 @@
 #include "Hostgroup_Strings.h"
 #include "HostgroupPoolStats.h"
 #include "Worker_Epoll.h"
+#include "gen_utils.h"
 
 typedef struct _thr_id_username_t {
 	uint32_t id;
@@ -38,6 +39,8 @@ public:
 
 class MySQL_Thread;
 class PgSQL_Thread;
+class MyHGC;
+class PgSQL_HGC;
 class iface_info;
 
 class Base_Thread {

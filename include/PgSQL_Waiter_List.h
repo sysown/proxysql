@@ -128,6 +128,11 @@ public:
 		return list.first_eligible == &n && list.worker.wake_pending();
 	}
 
+	bool local_only(unsigned hid) const {
+		const auto it = by_hid.find(hid);
+		return it != by_hid.end() && it->second.local_only;
+	}
+
 	// A local cache hit need not pass through the global pool.
 	void local_release(unsigned hid) {
 		auto it = by_hid.find(hid);

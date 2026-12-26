@@ -7685,10 +7685,13 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
  * @param c Pointer to the MySQL_Connection object to be pushed to the local connection pool.
  */
 #ifdef PROXYSQL31
-bool MySQL_Thread::has_local_capacity(unsigned int hid, const HostgroupPoolStats& stats) const {
-	const uint64_t threshold = capacity_threshold(stats, GloMTH->num_threads);
-	// A worker that already owns its share waits for a local release.
-	return threshold && owned_backends<MySQL_Connection>(hid, cached_connections) >= threshold;
+bool MySQL_Thread::has_local_capacity(const MyHGC& hostgroup) const {
+	const uint64_t configured = hostgroup.pool_stats.configured_connections();
+	if (GloMTH->num_threads <= 1 || !configured) return false;
+	const uint64_t owned = owned_backends<MySQL_Connection>(hostgroup.hid, cached_connections);
+	// A locally owned share can be pinned. Suppress shared wakes only
+	// when every existing connection and configured slot is local.
+	return owned >= configured && owned == hostgroup.pool_connection_count();
 }
 #endif
 
