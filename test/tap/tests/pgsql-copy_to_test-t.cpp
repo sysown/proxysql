@@ -729,6 +729,8 @@ static void run(PGconn* admin, bool native_supported) {
 	const bool role_ok = pg_exec_ok(be.get(), std::string("CREATE ROLE ") + USER + " LOGIN PASSWORD '" + PASS + "'")
 		&& pg_store_user(admin, USER, PASS, HG)
 		&& pg_set_admin_var(admin, "pgsql-query_retries_on_failure", "0")
+		// Keep the slow-reader COPY in flight even after the large-result tests.
+		&& pg_set_admin_var(admin, "pgsql-threshold_resultset_size", "1024")
 		&& pg_exec_ok(be.get(), "CREATE UNLOGGED TABLE " + SINK + " (a int, b text)")
 		// The sink keeps nothing.
 		&& pg_exec_ok(be.get(), "CREATE OR REPLACE FUNCTION " + SINK + "_drop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$")
