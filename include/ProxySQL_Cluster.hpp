@@ -678,6 +678,20 @@ public:
 	SQLite3_result* proxysql_servers_to_monitor;
 
 	char* admin_mysql_ifaces;
+	/**
+	 * @brief Number of running 'ProxySQL_Cluster_Monitor_thread'. The threads are detached, and use the other
+	 *   modules: at shutdown these can't be destroyed before the threads exit. See 'wait_monitor_threads'.
+	 *   Static because PROXYSQL RESTART replaces 'GloProxyCluster', and a thread could still be running.
+	 */
+	static inline std::atomic<unsigned int> monitor_threads_active { 0 };
+	/**
+	 * @brief Waits for the exit of all the monitoring threads. 'glovars.shutdown' must be already set.
+	 * @details After 2 seconds the connections to the peers are interrupted: a peer that never replies would
+	 *   hold its thread forever.
+	 * @param timeout_ms Max time to wait.
+	 * @return True if all the threads exited, false if the timeout expired.
+	 */
+	static bool wait_monitor_threads(unsigned int timeout_ms);
 	int cluster_check_interval_ms;
 #ifdef PROXYSQL40
 	int cluster_leader_election;          // 0/1, __sync access

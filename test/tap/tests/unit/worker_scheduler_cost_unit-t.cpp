@@ -164,6 +164,59 @@ static void test_closing_continuations() {
        "closing 128 continuations uses bounded whole-array work (visits=%zu)", worker.sessions.visits);
 }
 
+static void test_poll_after_service() {
+    CountedWorker worker;
+    CountedPool pool;
+    CountedSession first, next, other;
+    CountedStream stream;
+    stream.myconn = &stream;
+    CountedBackend attached {&stream};
+    first.mybe = &attached;
+    auto& lists = worker.waiter_lists;
+    lists.admit_deadline(&stream);
+    for (auto *s : {&first, &next, &other}) {
+        s->status = CONNECTING_SERVER;
+        s->waiter_node.session = s;
+        s->waiter_node.hid = s == &other ? 2 : 1;
+        s->waiter_node.eligible = true;
+        lists.push_back(s->waiter_node);
+    }
+    Worker_Scheduler<CountedWorker, CountedSession, void, CountedPool> scheduler(worker, pool);
+    scheduler.serve_waiters(1, 1);
+    scheduler.run_late();
+    ok(!first.waiter_node.owner && lists.head(1) == &next.waiter_node,
+       "successful service leaves a blocked successor");
+    ok(!next.to_process && other.to_process,
+       "defer only the served hostgroup's follow-up checkout");
+    ok(lists.prepare_poll(worker.curtime, 50) == 0,
+       "a serviced queue gets an immediate I/O pass");
+    lists.finish_poll();
+    scheduler.run_late();
+    ok(next.to_process, "the promoted head retries without a socket wake");
+    ok(lists.prepare_poll(worker.curtime, 50) == 50,
+       "another miss cannot renew the immediate pass");
+    lists.finish_poll();
+    for (bool maintenance : {false, true}) {
+        next.to_process = 0;
+        worker.leave_waiter(&next);
+        for (auto *s : {&first, &next}) {
+            s->waiter_node.session = s;
+            s->waiter_node.hid = 1;
+            s->waiter_node.eligible = true;
+            lists.push_back(s->waiter_node);
+        }
+        scheduler.serve_waiters(1, 1);
+        if (!maintenance) stream.max_connect_time = worker.curtime;
+        lists.observe_deadline(&stream);
+        scheduler.run_late(false, maintenance);
+        ok(next.to_process, "%s cannot be deferred by an earlier release",
+           maintenance ? "maintenance" : "deadline recovery");
+        stream.max_connect_time = 0;
+    }
+    worker.leave_waiter(&other);
+    worker.leave_waiter(&next);
+}
+
 static void test_close_release_cleanup() {
     CountedWorker worker;
     CountedPool pool;
@@ -379,9 +432,9 @@ static void test_cache_publication_scope() {
 int main() {
 #ifdef PROXYSQL31
 #ifdef __linux__
-    plan(20);
+    plan(27);
 #else
-    plan(10);
+    plan(17);
 #endif
     if (test_init_minimal() || test_init_auth() || test_init_query_processor() || test_init_hostgroups())
         BAIL_OUT("scheduler cost initialization failed");
@@ -390,6 +443,7 @@ int main() {
     test_dispatch_guard();
     test_idle_late_phase();
     test_closing_continuations();
+    test_poll_after_service();
     test_close_release_cleanup();
     test_waiter_close_release_cleanup();
 #ifdef __linux__

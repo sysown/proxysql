@@ -4,6 +4,8 @@
 #include "proxysql.h"
 #include "Hostgroup_Strings.h"
 #include "HostgroupPoolStats.h"
+#include "Worker_Epoll.h"
+#include "gen_utils.h"
 
 typedef struct _thr_id_username_t {
 	uint32_t id;
@@ -37,6 +39,8 @@ public:
 
 class MySQL_Thread;
 class PgSQL_Thread;
+class MyHGC;
+class PgSQL_HGC;
 class iface_info;
 
 class Base_Thread {
@@ -114,13 +118,62 @@ public:
 		return partition_pool_nulls > 0 || partition_pool_nulls_prev > 0;
 	}
 
+	// Worker-owned backend streams per server, including connections still being
+	// established. The key is only an identity: an attached connection keeps its
+	// server alive. Idle cached connections are counted separately; never scan sessions.
+	std::unordered_map<const void*, unsigned int> attached_backends;
+	void account_backend_attach(const void* server) {
+		++attached_backends[server];
+	}
+	void account_backend_detach(const void* server) {
+		auto it = attached_backends.find(server);
+		assert(it != attached_backends.end() && it->second);
+		if (--it->second == 0) attached_backends.erase(it);
+	}
+	uint64_t attached_to(const void* server) const {
+		const auto it = attached_backends.find(server);
+		return it == attached_backends.end() ? 0 : it->second;
+	}
+	// True while this worker holds less than its share of a server's connections.
+	// Share out each server on its own: a share of the hostgroup would count
+	// servers that cannot be selected now (shunned, draining, too far, backup),
+	// and one worker could keep every connection that can be used.
+	template<class Connection, class Server>
+	bool below_server_share(const Server* server, unsigned workers, PtrArray* cache) const {
+		const int64_t max_connections = server->shared_max_connections.load(std::memory_order_relaxed);
+		if (workers <= 1 || max_connections <= 0) return false;
+		const uint64_t share = static_cast<uint64_t>(max_connections) / workers;
+		uint64_t owned = attached_to(server);
+		for (unsigned i = 0; i < cache->len && owned < share; ++i)
+			owned += static_cast<Connection*>(cache->index(i))->parent == server;
+		return owned < share;
+	}
+	// A locally owned share can be pinned. Suppress shared wakes only when every
+	// existing connection and configured slot is attached here. A cached connection
+	// that the waiter could not use goes to the pool at the end of the pass, and
+	// only a subscription reports that. Called under the manager lock.
+	template<class Hostgroup>
+	bool owns_all_connections(const Hostgroup& hostgroup) const {
+		const uint64_t configured = hostgroup.pool_stats.configured_connections();
+		uint64_t attached = 0;
+		for (unsigned i = 0; i < hostgroup.mysrvs->cnt(); ++i) {
+			const auto* server = hostgroup.mysrvs->idx(i);
+			const uint64_t mine = attached_to(server);
+			// Include connections above a reduced limit or on a draining server.
+			if (mine != static_cast<uint64_t>(server->ConnectionsUsed->conns_length()) +
+				server->ConnectionsFree->conns_length()) return false;
+			attached += mine;
+		}
+		return configured && attached >= configured;
+	}
+
 	// Unused local connections are published at the end of the worker pass.
 	// Retain all releases when there is no demand from waiting sessions.
 	// During starvation, publish all releases by default, or retain one in
 	// workers * starvation_factor releases when explicitly enabled.
 	inline bool should_cache_released_connection(unsigned workers, bool has_local_waiters,
 		const HostgroupPoolStats& pool_stats, int starvation_factor, uint64_t& release_counter) const {
-		if (workers == 1 || (!has_local_waiters && !pool_has_waiters() && !pool_stats.has_waiters())) {
+		if (workers == 1 || (!has_local_waiters && !pool_has_waiters() && !pool_stats.has_global_waiters())) {
 			return true;
 		}
 		return starvation_factor > 0 &&
@@ -139,6 +192,16 @@ public:
 	bool epoll_thread;
 	int shutdown;
 	PtrArray *mysql_sessions;
+#if PROXYSQL_WORKER_EPOLL
+	Worker_Epoll frontend_epoll;
+	template<class T, class S> void switch_frontends(bool enable);
+	template<class T, class S> void park_idle_frontends(unsigned idle_ms);
+	template<class T, class S> bool resume_frontends(unsigned wait_ms);
+#endif
+	// Called under the worker mutex. Includes parked sessions by default.
+	unsigned session_count(bool include_idle = true) const;
+	void *session_at(unsigned i) const;
+
 #if defined(PROXYSQL31) && defined(IDLE_THREADS)
 	// Active sessions at the last worker loop, plus queued resumptions.
 	// Writers hold myexchange.mutex_resumes so a worker snapshot cannot

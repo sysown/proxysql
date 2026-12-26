@@ -2803,8 +2803,6 @@ void* PgSQL_monitor_scheduler_thread() {
 std::string PgSQL_Monitor::dns_lookup(const std::string& hostname,
 	bool return_hostname_if_lookup_fails, size_t* ip_count, std::vector<std::string>* all_ips) {
 
-	static thread_local std::shared_ptr<DNS_Cache> dns_cache_thread;
-
 	if (all_ips)
 		all_ips->clear();
 
@@ -2812,13 +2810,14 @@ std::string PgSQL_Monitor::dns_lookup(const std::string& hostname,
 	if (hostname.empty() || validate_ip(hostname))
 		return hostname;
 
-	if (!dns_cache_thread && GloPgMon)
-		dns_cache_thread = GloPgMon->dns_cache;
+	// Do not keep the cache in the thread: its counters belong to GloPgMon, and PROXYSQL RESTART
+	// replaces GloPgMon while the main thread stays the same.
+	const std::shared_ptr<DNS_Cache> dns_cache = GloPgMon ? GloPgMon->dns_cache : nullptr;
 
 	std::string ip;
 
-	if (dns_cache_thread) {
-		ip = dns_cache_thread->lookup(trim(hostname), ip_count, all_ips);
+	if (dns_cache) {
+		ip = dns_cache->lookup(trim(hostname), ip_count, all_ips);
 	}
 
 	// Apply the hostname fallback even when the cache facade is unavailable
@@ -2866,13 +2865,10 @@ bool PgSQL_Monitor::update_dns_cache_from_socket(const std::string& hostname, in
 bool PgSQL_Monitor::_dns_cache_update(const std::string& hostname,
 	std::vector<std::string>&& ip_address) {
 
-	static thread_local std::shared_ptr<DNS_Cache> dns_cache_thread;
+	const std::shared_ptr<DNS_Cache> dns_cache = GloPgMon ? GloPgMon->dns_cache : nullptr; // see dns_lookup()
 
-	if (!dns_cache_thread && GloPgMon)
-		dns_cache_thread = GloPgMon->dns_cache;
-
-	if (dns_cache_thread) {
-		if (dns_cache_thread->add_if_not_exist(trim(hostname), std::move(ip_address))) {
+	if (dns_cache) {
+		if (dns_cache->add_if_not_exist(trim(hostname), std::move(ip_address))) {
 			proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5,
 				"Direct DNS cache update. (Hostname:[%s] IP:[%s])\n",
 				hostname.c_str(), debug_iplisttostring(ip_address).c_str());

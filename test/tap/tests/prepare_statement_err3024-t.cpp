@@ -149,18 +149,19 @@ static backend_kind_t detect_backend_via_admin(const CommandLine& cl) {
 // Keep SLEEP as the predicate of a table SELECT.  MySQL 5.7 turns an interrupt
 // into a normal value when SLEEP is combined with an equality predicate or
 // consumed by SUM(), so mysql_stmt_store_result() sees success instead of the
-// intended timeout.  COUNT(*) still provides stable result metadata, while
-// the non-empty fixture guarantees that the predicate is evaluated.
+// intended timeout. COUNT(*) still provides stable result metadata. Use a
+// non-empty derived table so asynchronous replication of sbtest1 cannot
+// cause the predicate to be skipped on a reader.
 static unsigned int select_timeout_dialect(backend_kind_t kind) {
+	const std::string query = "COUNT(*) FROM (SELECT 1 AS id UNION ALL SELECT 2) AS timeout_rows WHERE SLEEP(1)";
 	if (kind == backend_kind_t::mariadb) {
 		select_query[0] =
 			"SET STATEMENT max_statement_time=0.01 FOR "
-			"SELECT COUNT(*) FROM test.sbtest1 WHERE SLEEP(1)";
+			"SELECT " + query;
 		return 1969; // MariaDB ER_STATEMENT_TIMEOUT
 	}
 	select_query[0] =
-		"SELECT /*+ MAX_EXECUTION_TIME(10) */ COUNT(*) "
-		"FROM test.sbtest1 WHERE SLEEP(1)";
+		"SELECT /*+ MAX_EXECUTION_TIME(10) */ " + query;
 	return 3024; // MySQL ER_QUERY_TIMEOUT
 }
 

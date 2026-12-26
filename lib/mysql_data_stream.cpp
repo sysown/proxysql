@@ -2175,6 +2175,23 @@ void MySQL_Data_Stream::sync_connecting_fd() {
 	mypolls->update_fd_at_index(poll_fds_idx, fd);
 }
 
+#ifdef PROXYSQL31
+void MySQL_Data_Stream::account_backend_attachment() {
+	if (backend_attachment_accounted || !myconn || !myconn->parent || !myconn->parent->myhgc || !sess || !sess->thread) return;
+	sess->thread->account_backend_attach(myconn->parent);
+	backend_attachment_accounted = true;
+}
+
+void MySQL_Data_Stream::account_backend_detachment() {
+	if (!backend_attachment_accounted) return;
+	assert(sess && sess->thread && myconn && myconn->parent);
+	sess->thread->account_backend_detach(myconn->parent);
+	if (!sess->thread->waiter_lists.empty())
+		sess->thread->waiter_lists.backend_detached(myconn->parent->myhgc->hid);
+	backend_attachment_accounted = false;
+}
+#endif
+
 void MySQL_Data_Stream::unplug_backend() {
 	DSS=STATE_NOT_INITIALIZED;
 	myconn=NULL;

@@ -18,7 +18,7 @@ extern MySQL_HostGroups_Manager *MyHGM;
 extern MySQL_Threads_Handler *GloMTH;
 extern MySQL_Logger *GloMyLogger;
 
-static MySrvC *create_server(unsigned int hostgroup_id, const char *address) {
+static MySrvC *create_server(unsigned int hostgroup_id, const char *address, unsigned int max_connections = 100) {
 	srv_info_t info;
 	info.addr = address;
 	info.port = 3306;
@@ -26,7 +26,7 @@ static MySrvC *create_server(unsigned int hostgroup_id, const char *address) {
 
 	srv_opts_t opts;
 	opts.weigth = 1;
-	opts.max_conns = 100;
+	opts.max_conns = max_connections;
 	opts.use_ssl = 0;
 
 	MyHGM->wrlock();
@@ -124,12 +124,16 @@ static void test_waiter_local_pool(MySQL_Thread &worker) {
 
 	const auto saved_threads = GloMTH->num_threads;
 	GloMTH->num_threads = 2;
-	server = create_server(106, "waiting-multi-worker");
+	server = create_server(106, "waiting-multi-worker", 2);
 	connection = create_used_connection(server, true);
+	auto *second = create_used_connection(server, true);
 	worker.enter_waiter(&session, 106);
 	worker.push_MyConn_local(connection);
-	check_pool_state(server, 0, 1, "multi-worker queued waiter bypasses the local cache with no recent failed attempts");
+	check_pool_state(server, 2, 0, "multi-worker queued waiter retains a release below its share");
+	worker.push_MyConn_local(second);
+	check_pool_state(server, 1, 1, "multi-worker releases above its share reach the global pool");
 	worker.return_local_connections();
+	check_pool_state(server, 0, 2, "returning the worker cache publishes the remaining connection");
 	worker.leave_waiter(&session, false);
 	GloMTH->num_threads = saved_threads;
 #else
@@ -142,7 +146,7 @@ static void test_waiter_local_pool(MySQL_Thread &worker) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(8);
+	plan(10);
 #else
 	plan(6);
 #endif

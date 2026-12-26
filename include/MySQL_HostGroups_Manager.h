@@ -217,6 +217,8 @@ class MySrvC {	// MySQL Server Container
 	int64_t max_connections;
 #ifdef PROXYSQL31
 	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
+	// max_connections as workers read it without the manager lock.
+	std::atomic<int64_t> shared_max_connections {0};
 #endif
 private:
 	// Worker-local pools need a coherent lag and deadline without the manager lock.
