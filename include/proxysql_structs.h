@@ -3,9 +3,13 @@
 
 // Enable experimental PostgreSQL transaction pooling modes. Hostgroup
 // settings select normal processing, raw transaction relay, or transaction
-// pooling with SQL session-state tracking.
+// pooling with SQL session-state tracking. Available from the v3.1 tier.
 #ifndef PROXYSQL_PGSQL_PGBOUNCER_POC
+#ifdef PROXYSQL31
 #define PROXYSQL_PGSQL_PGBOUNCER_POC 1
+#else
+#define PROXYSQL_PGSQL_PGBOUNCER_POC 0
+#endif
 #endif
 
 #ifndef PROXYSQL_PGSQL_DIRECT_RELAY

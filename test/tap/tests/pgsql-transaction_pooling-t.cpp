@@ -1,0 +1,316 @@
+/**
+ * @file pgsql-transaction_pooling-t.cpp
+ * @brief Checks who owns the backend connection in the PostgreSQL transaction pooling modes
+ *   ("pooling_mode" in pgsql_hostgroup_attributes.hostgroup_settings, PR #6960).
+ *
+ * In these modes ProxySQL relays messages without processing them, and releases the backend at an idle
+ * ReadyForQuery. Released too early, the next client receives replies that belong to this one. Not
+ * released, or a request left in a queue, a client hangs. The hostgroup has a single connection, so
+ * both show at once: the clients of a case always share one backend.
+ */
+
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "libpq-fe.h"
+#include "pg_lite_client.h" // before utils.h, which includes mysql.h
+#include "command_line.h"
+#include "tap.h"
+#include "utils.h"
+#include "pgsql_utils.h"
+
+CommandLine cl;
+
+static const int HG = 6960;
+static const std::string HGS = std::to_string(HG);
+// Known to ProxySQL, unknown to the backend: its backend logins fail.
+static const char* NO_LOGIN_USER = "tpool_no_backend_role";
+static const int REPLY_TIMEOUT_MS = 8000;
+
+static PGConnPtr admin(nullptr, PQfinish);
+static PGConnPtr server(nullptr, PQfinish);
+
+static void admin_exec(const std::string& q) {
+	std::string err;
+	if (!pg_exec_ok(admin.get(), q, &err)) BAIL_OUT("admin query failed: %s: %s", q.c_str(), err.c_str());
+}
+
+static void set_mode(const std::string& mode) {
+	admin_exec("DELETE FROM pgsql_hostgroup_attributes WHERE hostgroup_id=" + HGS);
+	admin_exec("INSERT INTO pgsql_hostgroup_attributes (hostgroup_id, hostgroup_settings) VALUES (" + HGS +
+		", '{\"pooling_mode\":\"" + mode + "\"}')");
+	admin_exec("LOAD PGSQL SERVERS TO RUNTIME");
+}
+
+/// A client that reports replies as text: message types, with the first column of each row and the SQLSTATE of errors.
+class Client {
+public:
+	PgConnection c;
+	explicit Client(const std::string& user = cl.pgsql_username, const std::string& pass = cl.pgsql_password)
+		: c(REPLY_TIMEOUT_MS) {
+		c.connect(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, user, pass);
+	}
+	/// Reads up to and including a message of type @p last. ParameterStatus and notices are left out.
+	std::string until(char last = 'Z') {
+		std::string out;
+		try {
+			for (;;) {
+				char type = 0;
+				std::vector<uint8_t> b;
+				c.readMessage(type, b);
+				if (type == 'S' || type == 'N') continue;
+				out += type;
+				if (type == 'Z') out += static_cast<char>(b.at(0));
+				if (type == 'D') {
+					BufferReader r(b);
+					r.readInt16();
+					const auto v = r.readBytes(r.readInt32());
+					out += "(" + std::string(v.begin(), v.end()) + ")";
+				}
+				if (type == 'E') {
+					BufferReader r(b);
+					while (const char field = static_cast<char>(r.readByte())) {
+						const std::string value = r.readString();
+						if (field == 'C') out += "(" + value + ")";
+					}
+				}
+				if (type == last) return out;
+			}
+		} catch (const std::exception&) {
+			return out + "<no reply>";
+		}
+	}
+	std::string query(const std::string& q) {
+		try {
+			c.sendQuery(q);
+		} catch (const std::exception&) {
+			return "<closed>";
+		}
+		return until();
+	}
+	void raw(char type, const std::string& data = "") { c.sendMessage(type, { data.begin(), data.end() }); }
+	/// Parse, Bind, Execute of the unnamed statement, without a Sync.
+	void extended(const std::string& q) {
+		c.prepareStatement("", q, false);
+		c.bindStatement("", "", {}, {}, false);
+		c.executePortal("", 0, false);
+	}
+};
+
+static bool conn_used_is(int expected) {
+	const auto r = wait_for_cond<long long>([expected]() -> std::pair<int, long long> {
+		const long long used = pg_pool_sum(admin.get(), HG, "ConnUsed");
+		return { used == expected ? 1 : 0, used };
+	}, 10 * 1000 * 1000, 20 * 1000);
+	if (r.first != 0) diag("ConnUsed is still %lld, expected %d", r.second, expected);
+	return r.first == 0;
+}
+
+static void is(const std::string& got, const std::string& expected, const std::string& mode, const char* what) {
+	const bool match = got == expected;
+	if (!match) diag("got '%s', expected '%s'", got.c_str(), expected.c_str());
+	ok(match, "%s: %s", mode.c_str(), what);
+}
+
+static void test_shared_backend(const std::string& mode) {
+	Client a, b;
+	is(a.query("SET DateStyle='German'"), "CZI", mode, "SET is accepted");
+	is(b.query("SHOW DateStyle"), "TD(ISO, MDY)CZI", mode, "a reported setting does not reach the next client");
+	is(a.query("SHOW DateStyle"), "TD(German, DMY)CZI", mode, "the client that made the setting keeps it");
+}
+
+static void test_extended_batch(const std::string& mode) {
+	Client a;
+	a.query("SELECT 1");
+	// One write on a backend that is already open. Only the first message used to be sent on.
+	a.c.beginBuffering();
+	a.extended("SELECT 'x1'");
+	a.c.sendSync();
+	a.c.endBuffering();
+	is(a.until(), "12D(x1)CZI", mode, "a complete extended-query batch is answered at once");
+}
+
+static void test_unsynced_work(const std::string& mode) {
+	Client a, b;
+	a.c.beginBuffering();
+	a.c.sendQuery("SELECT 'a1'");
+	a.extended("SELECT 'a2'");
+	a.c.sendFlush();
+	a.c.endBuffering();
+	std::string replies = a.until('Z');
+	replies += a.until('C');
+	is(replies, "TD(a1)CZI12D(a2)C", mode, "a Query and an extended group with no Sync are answered");
+	ok(pg_pool_sum(admin.get(), HG, "ConnUsed") == 1, "%s: work with no Sync keeps its backend", mode.c_str());
+	b.c.sendQuery("SELECT 'b1'");
+	a.c.sendSync();
+	is(a.until(), "ZI", mode, "the Sync reaches the backend that did the work");
+	is(b.until(), "TD(b1)CZI", mode, "the waiting client receives only its own replies");
+}
+
+static void test_quit_during_query(const std::string& mode) {
+	Client a, b;
+	a.query("SELECT 1");
+	a.c.beginBuffering();
+	a.c.sendQuery("SELECT 'last'");
+	a.raw('X');
+	a.c.endBuffering();
+	a.until('X'); // until the connection is closed
+	is(b.query("SELECT 'b4'"), "TD(b4)CZI", mode, "a client that quits during a query leaves no dead backend in the pool");
+}
+
+static void test_function_call(const std::string& mode) {
+	Client a, b;
+	const std::string oid = pg_scalar(server.get(), "SELECT to_hex('pg_sleep'::regproc::oid::int)");
+	const uint32_t fn = htonl(static_cast<uint32_t>(std::stoul(oid, nullptr, 16)));
+	// One text argument, text result.
+	std::string call(reinterpret_cast<const char*>(&fn), 4);
+	call += std::string("\0\1\0\0\0\1\0\0\0\3" "0.3" "\0\0", 15);
+	a.c.beginBuffering();
+	a.c.sendQuery("SELECT 'f1'");
+	a.raw('F', call);
+	a.c.endBuffering();
+	is(a.until(), "TD(f1)CZI", mode, "the Query before a FunctionCall is answered");
+	b.c.sendQuery("SELECT 'b2'");
+	is(a.until(), "VZI", mode, "the FunctionCall reply goes to its caller");
+	is(b.until(), "TD(b2)CZI", mode, "the client waiting behind a FunctionCall receives only its own replies");
+}
+
+static void test_extended_copy(const std::string& mode) {
+	Client a;
+	// As libpq does: a Sync with the COPY, which the backend ignores, and another after the data.
+	a.c.beginBuffering();
+	a.extended("COPY tpool_copy FROM STDIN");
+	a.c.sendSync();
+	a.c.endBuffering();
+	is(a.until('G'), "12G", mode, "an extended-query COPY starts");
+	a.raw('d', "7\n");
+	a.raw('c');
+	a.c.sendSync();
+	is(a.until(), "CZI", mode, "an extended-query COPY completes");
+	ok(conn_used_is(0), "%s: the backend is released after an extended-query COPY", mode.c_str());
+}
+
+static void test_failed_copy(const std::string& mode) {
+	Client a, b;
+	// The trigger fails the COPY before the backend reads the Sync, which is then answered.
+	a.c.beginBuffering();
+	a.extended("COPY tpool_copy_refused FROM STDIN");
+	a.c.sendSync();
+	a.c.endBuffering();
+	std::string replies = a.until('G');
+	a.c.sendQuery("SELECT 'after' FROM pg_sleep(0.3)");
+	b.c.sendQuery("SELECT 'b3'");
+	replies += a.until();
+	replies += a.until();
+	is(replies, "12GE(P0001)ZITD(after)CZI", mode, "a Query sent during a COPY that fails is answered");
+	a.c.disconnect();
+	is(b.until(), "TD(b3)CZI", mode, "the client waiting behind a failed COPY receives only its own replies");
+}
+
+static void test_failed_login(const std::string& mode) {
+	Client a(NO_LOGIN_USER, "x");
+	is(a.query("SELECT 1"), "E(28P01)ZI", mode, "a failed backend login is reported");
+	is(a.query("SELECT 1"), "E(28P01)ZI", mode, "the session is usable after a failed backend login");
+	a.c.beginBuffering();
+	a.extended("SELECT 1");
+	a.c.sendSync();
+	a.c.endBuffering();
+	std::string replies = a.until();
+	replies += a.query("SELECT 1");
+	is(replies, "E(28P01)ZIE(28P01)ZI", mode, "a batch that got no backend is answered once");
+}
+
+static void test_max_age(const std::string& mode) {
+	pg_set_admin_var(admin.get(), "pgsql-connection_max_age_ms", "200");
+	Client a;
+	const std::string first = a.query("SELECT 0 + pg_backend_pid()");
+	const auto r = wait_for_cond<int>([&]() -> std::pair<int, int> {
+		const std::string now = a.query("SELECT 0 + pg_backend_pid()");
+		return { now != first && now.back() == 'I', 0 };
+	}, 5 * 1000 * 1000, 5 * 1000);
+	ok(r.first == 0, "%s: a busy backend is retired at pgsql-connection_max_age_ms", mode.c_str());
+	pg_set_admin_var(admin.get(), "pgsql-connection_max_age_ms", "0");
+}
+
+static void test_idle_transaction(const std::string& mode) {
+	pg_set_admin_var(admin.get(), "pgsql-max_transaction_idle_time", "1000");
+	Client a;
+	is(a.query("BEGIN"), "CZT", mode, "BEGIN is relayed");
+	ok(conn_used_is(0), "%s: pgsql-max_transaction_idle_time ends an idle transaction", mode.c_str());
+	pg_set_admin_var(admin.get(), "pgsql-max_transaction_idle_time", "14400000");
+}
+
+static void test_mode_change(const std::string& mode, const std::string& other) {
+	Client a;
+	a.query("BEGIN");
+	set_mode(other);
+	is(a.query("SELECT 'in'"), "TD(in)CZT", mode, "an open transaction survives a change of the pooling mode");
+	is(a.query("COMMIT"), "CZI", mode, "that transaction can commit");
+	// The session can be told at any moment from here on, also before it sends the next query.
+	is(a.query("SELECT 1").substr(0, 8), "E(57P01)", mode, "the session is then closed with an error");
+	Client b;
+	is(b.query("SELECT 'new'"), "TD(new)CZI", mode, "a new session uses the new mode");
+	set_mode(mode);
+}
+
+int main() {
+	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
+	plan(46);
+
+	admin = pg_create_connection(cl, ADMIN);
+	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
+	if (!admin || !server) BAIL_OUT("cannot connect to ProxySQL Admin or to PostgreSQL");
+	if (!pg_exec_all(server.get(), { "DROP TABLE IF EXISTS tpool_copy", "CREATE TABLE tpool_copy (a int)",
+		"GRANT ALL ON tpool_copy TO PUBLIC",
+		"DROP TABLE IF EXISTS tpool_copy_refused", "CREATE TABLE tpool_copy_refused (a int)",
+		"GRANT ALL ON tpool_copy_refused TO PUBLIC",
+		"CREATE OR REPLACE FUNCTION tpool_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+			"$$BEGIN PERFORM pg_sleep(0.3); RAISE EXCEPTION 'refused'; END$$",
+		"CREATE TRIGGER tpool_refuse BEFORE INSERT ON tpool_copy_refused FOR EACH STATEMENT EXECUTE FUNCTION tpool_refuse()" }))
+		BAIL_OUT("cannot create the tables");
+
+	// A hostgroup of its own with one connection: the clients of a case must share it.
+	admin_exec("DELETE FROM pgsql_servers WHERE hostgroup_id=" + HGS);
+	admin_exec("INSERT INTO pgsql_servers (hostgroup_id, hostname, port, max_connections, use_ssl) SELECT " + HGS +
+		", hostname, port, 1, use_ssl FROM pgsql_servers WHERE hostname='" + cl.pgsql_server_host + "' AND port=" +
+		std::to_string(cl.pgsql_server_port) + " LIMIT 1");
+	admin_exec("UPDATE pgsql_users SET default_hostgroup=" + HGS + " WHERE username='" + cl.pgsql_username + "'");
+	if (!pg_store_user(admin.get(), NO_LOGIN_USER, "x", HG)) BAIL_OUT("cannot add the user");
+	admin_exec("LOAD PGSQL USERS TO RUNTIME");
+	pg_set_native_mode(admin.get(), true); // relaying needs the native backend protocol
+	pg_set_admin_var(admin.get(), "pgsql-connect_retries_on_failure", "0");
+	pg_set_admin_var(admin.get(), "pgsql-free_connections_pct", "100");
+
+	const std::vector<std::pair<std::string, std::string>> modes {
+		{ "transaction", "transaction_tracked" }, { "transaction_tracked", "normal" } };
+	for (const auto& [mode, other] : modes) {
+		diag("==== pooling_mode: %s ====", mode.c_str());
+		set_mode(mode);
+		const auto run = [](const std::function<void()>& test) {
+			if (!conn_used_is(0)) diag("the previous case still holds the backend");
+			try {
+				test();
+			} catch (const std::exception& e) {
+				diag("unexpected client error: %s", e.what());
+			}
+		};
+		run([&] { test_shared_backend(mode); });
+		run([&] { test_extended_batch(mode); });
+		run([&] { test_unsynced_work(mode); });
+		run([&] { test_quit_during_query(mode); });
+		if (mode == "transaction") { // the other modes do not support these two
+			run([&] { test_function_call(mode); });
+			run([&] { test_extended_copy(mode); });
+			run([&] { test_failed_copy(mode); });
+		}
+		run([&] { test_failed_login(mode); });
+		run([&] { test_max_age(mode); });
+		run([&] { test_idle_transaction(mode); });
+		run([&] { test_mode_change(mode, other); });
+	}
+	pg_exec_ok(server.get(), "DROP TABLE IF EXISTS tpool_copy, tpool_copy_refused");
+	pg_exec_ok(server.get(), "DROP FUNCTION IF EXISTS tpool_refuse()");
+	return exit_status();
+}

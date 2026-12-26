@@ -359,22 +359,42 @@ private:
 	bool extq_group_holds_work { false };
 	// Something beyond a Parse or a statement's Describe went to a backend in this segment.
 	bool extq_segment_effects { false };
-	// A simple Query went to the connection holding the group's work: it runs in the group's
-	// transaction and ends it, and the group with it once the Query is over (RequestEnd).
 #if PROXYSQL_PGSQL_PGBOUNCER_POC
+	void begin_poc_transaction();
 	void end_poc_request();
+	void reset_poc_relay();
+	// A checkout that failed before anything was forwarded: drop the unsent request.
+	void abandon_poc_checkout();
+	bool poc_checkout_is_extended() const;
+	void poc_note_client_messages(const void* data, unsigned int size);
+	void poc_note_backend_message(char type);
 	bool release_poc_backend(PgSQL_Data_Stream *server);
 	bool attach_poc_local_backend();
 	bool poc_can_start_relay();
 	bool poc_checkout_pending { false };
 	void poc_track_parameter_status(const unsigned char* payload, uint32_t len);
 	void finish_poc_ready(char ready);
-	// Query cycles ('Q' simple queries and 'S' Syncs) sent on the raw
-	// fast-forward path whose ReadyForQuery has not arrived yet.
+	// Messages sent on the raw fast-forward path that the backend can still answer with a
+	// ReadyForQuery: Query, FunctionCall and Sync. It can be too high (after an error the backend
+	// skips to the next Sync), which only keeps the backend with this session. It must never be too
+	// low: the backend would be released with replies still to come, and the next client gets them.
 	uint32_t poc_ff_pending_queries { 0 };
+	// Extended-query messages were sent after the last of those: their work and their replies
+	// belong to this session until its next Sync.
+	bool poc_unsynced { false };
+	// The last cycle is one Execute directly followed by its Sync, and that Execute started a
+	// COPY FROM STDIN. See poc_note_backend_message().
+	bool poc_execute_sync { false };
+	bool poc_copy_sync { false };
+	uint32_t poc_executes { 0 };
+	char poc_last_message { 0 };
+	// Everything was answered, but bytes for the backend are still queued. Release it once sent.
+	bool poc_release_pending { false };
 	// Select the POC pool-return policy while finishing a raw query cycle.
 	bool poc_ff_exiting { false };
 #endif
+	// A simple Query went to the connection holding the group's work: it runs in the group's
+	// transaction and ends it, and the group with it once the Query is over (RequestEnd).
 	bool extq_query_ends_group { false };
 	// An error ended the group before the client's Sync. PostgreSQL ignores everything up to that
 	// Sync, then answers it with one ReadyForQuery; extq_discard_status is its transaction state.

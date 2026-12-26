@@ -1775,7 +1775,11 @@ void PgSQL_Data_Stream::return_MySQL_Connection_To_Pool() {
 	PgSQL_Connection* mc = myconn;
 	mc->last_time_used = sess->thread->curtime;
 #if PROXYSQL_PGSQL_PGBOUNCER_POC
-	if (sess && sess->is_poc_ff_exiting()) {
+	if (sess->is_poc_ff_exiting()) {
+		if (mc->is_expired(mc->last_time_used)) {
+			destroy_MySQL_Connection_From_Pool(true);
+			return;
+		}
 		detach_connection();
 		unplug_backend();
 #ifdef STRESSTEST_POOL
