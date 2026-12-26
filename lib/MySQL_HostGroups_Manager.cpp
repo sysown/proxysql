@@ -1179,9 +1179,6 @@ unsigned int MySQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 	for (unsigned int i = 0; i < MyHostGroups->len; i++) {
 		const MyHGC *myhgc = (const MyHGC *)MyHostGroups->index(i);
 		HostgroupStrings strings;
-#ifdef PROXYSQL31
-		strings.configured_connections = myhgc->configured_connections;
-#endif
 		if (myhgc->attributes.init_connect != NULL) {
 			strings.init_connect = myhgc->attributes.init_connect;
 		}
@@ -1192,7 +1189,7 @@ unsigned int MySQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 			any = any || !strings.aws_iam_region.empty();
 		}
 #endif // PROXYSQL40
-		if (any || strings.configured_connections) {
+		if (any) {
 			out.emplace(myhgc->hid, std::move(strings));
 		}
 	}
@@ -3074,7 +3071,7 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type, mode);
 	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
 		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness,
-			sess->thread->has_local_capacity(_hid));
+			sess->thread->has_local_capacity(_hid, myhgc->pool_stats));
 #else
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, requested_type);
 #endif
@@ -3296,6 +3293,9 @@ void MySQL_HostGroups_Manager::add(MySrvC *mysrvc, unsigned int _hid) {
 
 	// Add the server to the hostgroup's servers list
 	myhgc->mysrvs->add(mysrvc);
+#ifdef PROXYSQL31
+	myhgc->refresh_configured_connections();
+#endif
 }
 
 void MySQL_HostGroups_Manager::replication_lag_action_inner(MyHGC *myhgc, const char *address, unsigned int port, 
@@ -7959,6 +7959,9 @@ int MySQL_HostGroups_Manager::remove_server_in_hg(uint32_t hid, const string& ad
 	// Set the server status
 	mysrvc->set_status(MYSQL_SERVER_STATUS_OFFLINE_HARD);
 	mysrvc->ConnectionsFree->drop_all_connections();
+#ifdef PROXYSQL31
+	mysrvc->myhgc->refresh_configured_connections();
+#endif
 
 	// TODO-NOTE: This is only required in case the caller isn't going to perform:
 	//   - Full deletion of servers in the target 'hid'.
@@ -8807,6 +8810,9 @@ MySrvC* MySQL_HostGroups_Manager::HostGroup_Server_Mapping::insert_HGM(unsigned 
 		myhgc->mysrvs->add(ret_srv);
 	}
 
+#ifdef PROXYSQL31
+	myhgc->refresh_configured_connections();
+#endif
 	return ret_srv;
 }
 
@@ -8814,6 +8820,9 @@ void MySQL_HostGroups_Manager::HostGroup_Server_Mapping::remove_HGM(MySrvC* srv)
 	proxy_warning("Removed server at address %p, hostgroup %d, address %s port %d. Setting status OFFLINE HARD and immediately dropping all free connections. Used connections will be dropped when trying to use them\n", (void*)srv, srv->myhgc->hid, srv->address, srv->port);
 	srv->set_status(MYSQL_SERVER_STATUS_OFFLINE_HARD);
 	srv->ConnectionsFree->drop_all_connections();
+#ifdef PROXYSQL31
+	srv->myhgc->refresh_configured_connections();
+#endif
 }
 
 MySQLServers_SslParams * MySQL_HostGroups_Manager::get_Server_SSL_Params(char *hostname, int port, char *username) {

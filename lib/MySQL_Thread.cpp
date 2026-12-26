@@ -4145,7 +4145,7 @@ void MySQL_Thread::enter_waiter(MySQL_Session *sess, unsigned hid) {
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
-	if (sess->client_myds && sess->client_myds->fd >= 0) {
+	if (sess->client_myds && sess->client_myds->fd > 0) {
 #if PROXYSQL_WORKER_EPOLL
 		if (frontend_epoll.watch_waiter(sess)) {
 			drop_from_poll(sess->client_myds);
@@ -4165,7 +4165,7 @@ void MySQL_Thread::leave_waiter(MySQL_Session *sess, bool restore_client) {
 	if (!sess->waiter_node.session) return;
 	waiter_lists.unlink(sess->waiter_node);
 	sess->waiter_node = PgSQL_Waiter_Node{};
-	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
+	if (restore_client && sess->client_myds && sess->client_myds->fd > 0) {
 		const int idx = sess->client_myds->poll_fds_idx;
 		if (idx < 0) mypolls.add(POLLIN | POLLOUT, sess->client_myds->fd, sess->client_myds, curtime);
 		else mypolls.fds[idx].events = POLLIN | POLLOUT;
@@ -4497,18 +4497,18 @@ __run_skip_1:
 	 */
 #ifdef PROXYSQL31
 		const bool b_rearm =
-#if PROXYSQL_WORKER_EPOLL
-			!frontend_epoll.enabled() &&
-#endif
 			(curtime >= last_b_rearm_us + 50000);
 		if (b_rearm) {
 			last_b_rearm_us = curtime;
+#if PROXYSQL_WORKER_EPOLL
+			if (!frontend_epoll.enabled())
+#endif
 			waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
 				// Periodically allow input reads for every waiter. Between
 				// these windows only terminal events should wake the worker.
 				for (auto *n = head; n; n = n->next) {
 					auto *sess = static_cast<MySQL_Session*>(n->session);
-					if (sess->client_myds && sess->client_myds->fd >= 0) {
+					if (sess->client_myds && sess->client_myds->fd > 0) {
 						const int idx = sess->client_myds->poll_fds_idx;
 						const short events = POLLIN | waiter_client_poll_events();
 						if (idx < 0) mypolls.add(events, sess->client_myds->fd, sess->client_myds, curtime);
@@ -4654,7 +4654,11 @@ __run_skip_1:
 #endif // IDLE_THREADS
 			ProcessAllMyDS_AfterPoll<MySQL_Thread>();
 #ifdef PROXYSQL31
-			if (last_b_rearm_us == pre_poll_time) {
+			if (last_b_rearm_us == pre_poll_time
+#if PROXYSQL_WORKER_EPOLL
+				&& !frontend_epoll.enabled()
+#endif
+			) {
 				waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
 					// End the read window without losing the disconnect watch.
 					for (auto *n = head; n; n = n->next) {
@@ -6740,7 +6744,11 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 		if (thr==NULL) break; // quick exit, at least one thread is not ready
 		pthread_mutex_lock(&thr->thread_mutex);
 		unsigned int j;
-		for (j=0; j<thr->session_count(args.show_idle_session); j++) {
+		for (j=0; j<thr->session_count(
+#ifdef IDLE_THREADS
+			args.show_idle_session
+#endif
+		); j++) {
 			MySQL_Session *sess=(MySQL_Session *)thr->session_at(j);
 			if (sess->client_myds) {
 				char buf[1024];
@@ -7677,8 +7685,9 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
  * @param c Pointer to the MySQL_Connection object to be pushed to the local connection pool.
  */
 #ifdef PROXYSQL31
-bool MySQL_Thread::has_local_capacity(unsigned int hid) const {
-	const uint64_t threshold = capacity_threshold(hid, GloMTH->num_threads);
+bool MySQL_Thread::has_local_capacity(unsigned int hid, const HostgroupPoolStats& stats) const {
+	const uint64_t threshold = capacity_threshold(stats, GloMTH->num_threads);
+	// A worker that already owns its share waits for a local release.
 	return threshold && owned_backends<MySQL_Connection>(hid, cached_connections) >= threshold;
 }
 #endif
@@ -7707,7 +7716,7 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 			// if the worker has enough capacity to cache every other release.
 			if (GloMTH && c->largest_query_length <= static_cast<unsigned int>(GloMTH->variables.threshold_query_length) &&
 				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
-					capacity_threshold(mysrvc->myhgc->hid, n) >
+					capacity_threshold(mysrvc->myhgc->pool_stats, n) >
 						owned_backends<MySQL_Connection>(mysrvc->myhgc->hid, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 					mysql_thread___local_cache_starvation_factor, push_local_counter))) {

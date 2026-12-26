@@ -22,7 +22,7 @@ public:
 
 	class Waiter {
 		friend class PoolFairness;
-		PoolFairness *queue = nullptr;
+		std::atomic<PoolFairness*> queue {nullptr};
 		Waiter *prev = nullptr, *next = nullptr;
 		const Request *request = nullptr;
 		int wake_fd = -1;
@@ -33,8 +33,8 @@ public:
 		Waiter() = default;
 		Waiter(const Waiter&) = delete;
 		Waiter& operator=(const Waiter&) = delete;
-		~Waiter() { assert(!queue); }
-		bool queued() const { return queue != nullptr; }
+		~Waiter() { assert(!queued()); }
+		bool queued() const { return queue.load() != nullptr; }
 
 		bool wake_pending() const { return notified.load(); }
 
@@ -42,15 +42,16 @@ public:
 
 	private:
 		void unlink(bool forward_wake) {
-			if (!queue) return;
+			auto *owner = queue.load();
+			if (!owner) return;
 			if (prev) prev->next = next;
 			else {
-				queue->head = next;
-				queue->next_turn();
-				if (forward_wake) queue->notify();
+				owner->head = next;
+				owner->next_turn();
+				if (forward_wake) owner->notify();
 			}
 			if (next) next->prev = prev;
-			else queue->tail = prev;
+			else owner->tail = prev;
 			queue = nullptr;
 			notified.store(false);
 		}

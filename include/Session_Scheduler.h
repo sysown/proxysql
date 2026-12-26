@@ -31,7 +31,7 @@ inline bool waiter_frontend_alive(S& session) {
 #if PROXYSQL_WORKER_EPOLL
 		// The owning worker consumes disconnect events before waiter dispatch.
 		// A FIN arriving later is observed on the next event-loop pass.
-		if (session.thread && session.thread->frontend_epoll.covers_waiter(
+		if (client_myds->fd > 0 && session.thread && session.thread->frontend_epoll.covers_waiter(
 				session.frontend_watch, client_myds->fd))
 			return session.healthy && !session.killed;
 #endif
@@ -39,8 +39,10 @@ inline bool waiter_frontend_alive(S& session) {
 		// a half-close even when unread pipelined bytes precede it.
 		pollfd front{client_myds->fd, waiter_client_poll_events(), 0};
 		int rc;
-		do { rc = poll(&front, 1, 0); } while (rc < 0 && errno == EINTR);
-		if (front.fd < 0 || rc < 0 || waiter_client_terminal(front.revents)) {
+		rc = 0;
+		if (front.fd > 0)
+			do { rc = poll(&front, 1, 0); } while (rc < 0 && errno == EINTR);
+		if (front.fd <= 0 || rc < 0 || waiter_client_terminal(front.revents)) {
 			if (front.revents & POLLNVAL) {
 				client_myds->fd = -1;
 				if (client_myds->myconn) client_myds->myconn->fd = -1;

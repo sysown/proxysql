@@ -240,7 +240,7 @@ public:
 	ProxySQL_Poll<PgSQL_Data_Stream> mypolls;
 #ifdef PROXYSQL31
 	PgSQL_Waiter_Lists waiter_lists;
-	bool has_local_capacity(unsigned int hid) const;
+	bool has_local_capacity(unsigned int hid, const HostgroupPoolStats& stats) const;
 	unsigned long long last_b_rearm_us = 0;
 #endif // PROXYSQL31
 	pthread_t thread_id;

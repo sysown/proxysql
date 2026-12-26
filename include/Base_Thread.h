@@ -124,11 +124,10 @@ public:
 	void account_backend_detach(unsigned int hid) {
 		auto it = attached_backends.find(hid);
 		assert(it != attached_backends.end() && it->second);
-		--it->second;
+		if (--it->second == 0) attached_backends.erase(it);
 	}
-	uint64_t capacity_threshold(unsigned int hid, unsigned workers) const {
-		const auto* config = hostgroup_strings_for(hid);
-		return config && workers > 1 ? config->configured_connections / workers : 0;
+	static uint64_t capacity_threshold(const HostgroupPoolStats& stats, unsigned workers) {
+		return workers > 1 ? stats.configured_connections() / workers : 0;
 	}
 	template<class Connection>
 	uint64_t owned_backends(unsigned int hid, PtrArray* cache) const {

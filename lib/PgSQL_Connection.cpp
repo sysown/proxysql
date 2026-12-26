@@ -360,6 +360,9 @@ PG_ASYNC_ST PgSQL_Connection::handler(short event) {
 #if ENABLE_TIMER
 	Timer timer(myds->sess->thread->Timers.Connections_Handlers);
 #endif // ENABLE_TIMER
+#ifdef PROXYSQL31
+	result_fetch_paused = false;
+#endif
 	uint64_t processed_bytes = 0;	// issue #527 : this variable will store the amount of bytes processed during this event
 	if (handler_first_call) {
 		// it is the first time handler() is being called.
@@ -581,6 +584,9 @@ handler_again:
 		if (myds->sess && myds->sess->client_myds && myds->sess->mirror == false) { // see issue#4072
 			const unsigned int buffered_data = myds->sess->client_myds->PSarrayOUT->len * PGSQL_RESULTSET_BUFLEN;
 			if (buffered_data > overflow_safe_multiply<8,unsigned int>(pgsql_thread___threshold_resultset_size)) {
+#ifdef PROXYSQL31
+				result_fetch_paused = true;
+#endif
 				next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause . See #1232
 				break;
 			}
@@ -613,6 +619,9 @@ handler_again:
 			// framed rest for the next entry; pausing on anything else would make that
 			// entry recv() first, and wait on a socket that has nothing left to send.
 			if (native_fetch_paused) {
+#ifdef PROXYSQL31
+				result_fetch_paused = true;
+#endif
 				next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 				break;
 			}
@@ -713,6 +722,9 @@ handler_again:
 					break;
 				case PGRES_COPY_OUT:
 					if (handle_copy_out(result.get(), &processed_bytes) == false) {
+#ifdef PROXYSQL31
+						result_fetch_paused = true;
+#endif
 						next_event(ASYNC_USE_RESULT_CONT);
 						return async_state_machine; // Threashold for result size reached. Pause temporarily
 					}
@@ -806,6 +818,9 @@ handler_again:
 					processed_bytes += bytes_recv;	// issue #527 : this variable will store the amount of bytes processed during this event
 					
 					if (suspend_resultset_fetch(processed_bytes)) {
+#ifdef PROXYSQL31
+						result_fetch_paused = true;
+#endif
 						next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 						break;
 					} else {
@@ -824,6 +839,9 @@ handler_again:
 				processed_bytes += bytes_recv;	// issue #527 : this variable will store the amount of bytes processed during this event
 
 				if (suspend_resultset_fetch(processed_bytes)) {
+#ifdef PROXYSQL31
+					result_fetch_paused = true;
+#endif
 					next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 					break;
 				} else {

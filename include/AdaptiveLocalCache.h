@@ -44,6 +44,7 @@ struct AdaptiveLocalCache {
 	// batch, including the entire prefix if any hostgroup has a waiter.
 	template<class Array, class Manager>
 	void retain(Array &cache, Manager *manager, unsigned long long now, bool check_age) {
+		// Bound worker-local retained capacity independently of the number of hostgroups.
 		constexpr unsigned max_groups = 8;
 		unsigned groups[max_groups];
 		unsigned keep = 0;
@@ -78,7 +79,7 @@ private:
 
 	static bool connected(Connection *c) {
 		if constexpr (std::is_same_v<Connection, MySQL_Connection>)
-			return c->mysql && c->mysql->net.fd != -1;
+			return c->mysql && c->mysql->net.fd > 0;
 		else
 			return c->is_connected();
 	}

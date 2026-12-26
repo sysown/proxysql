@@ -90,7 +90,7 @@ public:
 	bool watch(Session *s, short interest) {
 		auto& w = s->frontend_watch;
 		int fd = s->client_myds->fd;
-		if (!enabled() || fd < 0) return false;
+		if (!enabled() || fd <= 0) return false;
 		if (w.id && fd != w.fd) forget(s);
 		if (w.id && w.interest == interest) return true;
 		epoll_event ev{};
@@ -112,7 +112,7 @@ public:
 	template<class Session>
 	bool watch_waiter(Session *s) {
 		auto *front = s->client_myds;
-		if (!enabled() || s->mirror || !front->PSarrayOUT || proxysql_stream_output_pending(*front))
+		if (!enabled() || !front || front->fd <= 0 || s->mirror || !front->PSarrayOUT || proxysql_stream_output_pending(*front))
 			return false;
 		// Keep the read watch until pipelined input actually arrives. A
 		// request/response client needs no MOD at checkout or release.
@@ -132,7 +132,7 @@ public:
 		for (unsigned i = 0; i < polls.len; ++i) {
 			auto *ds = polls.myds[i];
 			if (ds && ds->myds_type == MYDS_FRONTEND && ds->sess && ds == ds->sess->client_myds &&
-				ds->fd >= 0 && !ds->sess->mirror) {
+				ds->fd > 0 && !ds->sess->mirror) {
 				short mask = polls.fds[i].events;
 				if (mask & POLLIN) mask |= POLLRDHUP;
 				if (!watch(ds->sess, mask)) return;
@@ -165,11 +165,12 @@ public:
 	}
 
 	bool broken() const { return failed; }
+	bool batch_full() const { return full_batch; }
 
 	// A full batch can leave a queued FIN behind unrelated readable clients.
 	// Retain the checkout probe in that case, or if coverage was lost.
 	bool covers_waiter(const Watch& w, int fd) const {
-		return enabled() && !failed && !full_batch && w.id && w.fd == fd &&
+		return enabled() && !failed && !full_batch && fd > 0 && w.id && w.fd == fd &&
 			(w.interest & POLLRDHUP);
 	}
 

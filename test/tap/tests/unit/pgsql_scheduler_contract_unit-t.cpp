@@ -155,6 +155,91 @@ static void test_worker_epoll(const char *protocol) {
 	delete s;
 	close(fds[1]);
 }
+template<class Thread, class Session, class Stream>
+static void test_expiring_frontends(const char *protocol) {
+	Thread worker;
+	if (!worker.init()) BAIL_OUT("worker initialization failed");
+	worker.curtime = monotonic_time();
+	worker.template switch_frontends<Thread, Session>(true);
+	constexpr unsigned count = 260;
+	std::vector<Session*> sessions;
+	std::vector<int> peers;
+	for (unsigned i = 0; i < count; ++i) {
+		int fds[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) BAIL_OUT("socketpair failed");
+		auto *s = new Session();
+		s->thread = &worker;
+		s->connections_handler = true;
+		s->client_authenticated = true;
+		s->status = WAITING_CLIENT_DATA;
+		s->wait_timeout = 1000;
+		auto *front = s->client_myds = new Stream();
+		front->init(MYDS_FRONTEND, s, fds[0]);
+		if constexpr (std::is_same_v<Thread, MySQL_Thread>)
+			front->myconn = new MySQL_Connection();
+		else
+			front->myconn = new PgSQL_Connection(true);
+		front->DSS = STATE_SLEEP;
+		worker.mysql_sessions->add(s);
+		worker.mypolls.add(POLLIN, fds[0], front, worker.curtime);
+		sessions.push_back(s);
+		peers.push_back(fds[1]);
+	}
+	// Keep two clients active: a handshake and an idle transaction. Their
+	// deadlines must also account for frontend input beyond the first batch.
+	sessions[count - 2]->status = CONNECTING_CLIENT;
+	sessions[count - 3]->active_transactions = 1;
+	auto& connect_timeout = []() -> int& {
+		if constexpr (std::is_same_v<Thread, MySQL_Thread>) return mysql_thread___connect_timeout_client;
+		else return pgsql_thread___connect_timeout_client;
+	}();
+	auto& transaction_timeout = []() -> int& {
+		if constexpr (std::is_same_v<Thread, MySQL_Thread>) return mysql_thread___max_transaction_idle_time;
+		else return pgsql_thread___max_transaction_idle_time;
+	}();
+	const int saved_connect = connect_timeout;
+	const int saved_transaction = transaction_timeout;
+	connect_timeout = transaction_timeout = 1000;
+	worker.curtime = monotonic_time() + 2000;
+	worker.template park_idle_frontends<Thread, Session>(1);
+	ok(worker.frontend_epoll.idle.len == count - 2, "%s parks idle clients and keeps active expiry candidates", protocol);
+	for (unsigned i = 0; i < count - 1; ++i)
+		if (write(peers[i], "Q", 1) != 1) BAIL_OUT("write failed");
+	worker.frontend_epoll.prepare(worker.mypolls);
+	if (worker.frontend_epoll.wait(worker.mypolls, 100) <= 0) BAIL_OUT("epoll wait failed");
+	worker.curtime += 2000000;
+	worker.maintenance_loop = true;
+	worker.template resume_frontends<Thread, Session>(1000);
+	unsigned ready = 0;
+	for (unsigned i = 0; i < count - 1; ++i) {
+		auto *s = sessions[i];
+		const int idx = s->client_myds->poll_fds_idx;
+		if (!s->killed && idx >= 0 && (worker.mypolls.fds[idx].revents & POLLIN)) ++ready;
+	}
+	ok(ready == count - 1 && sessions.back()->killed,
+		"%s processes pending input beyond a full batch and expires genuinely idle clients", protocol);
+	if constexpr (std::is_same_v<Thread, MySQL_Thread>) {
+		// Expiring one client by its session-specific limit must not depend
+		// on the much longer global timeout.
+		auto *s = sessions.back();
+		s->killed = false;
+		s->wait_timeout = 1;
+		worker.curtime += 2000;
+		worker.template park_idle_frontends<Thread, Session>(1);
+		worker.template resume_frontends<Thread, Session>(60000);
+		ok(s->killed, "MySQL parked client obeys its session wait_timeout");
+	}
+	worker.template switch_frontends<Thread, Session>(false);
+	while (worker.mysql_sessions->len) {
+		auto *s = static_cast<Session*>(worker.mysql_sessions->index(0));
+		s->client_authenticated = false;
+		worker.unregister_session(0);
+		delete s;
+	}
+	for (int fd : peers) close(fd);
+	connect_timeout = saved_connect;
+	transaction_timeout = saved_transaction;
+}
 #endif
 
 static PgSQL_Session* new_pgsql_client(PgSQL_Thread& worker, int (&fds)[2], int hid) {
@@ -380,6 +465,34 @@ static void test_mysql_speculative_miss() {
 	close(fds[1]);
 }
 
+
+static void test_buffered_fetch_resume() {
+	PgSQL_Session sess;
+	sess.client_myds = new PgSQL_Data_Stream();
+	int fds[2];
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) BAIL_OUT("socketpair failed");
+	sess.client_myds->init(MYDS_FRONTEND, &sess, fds[0]);
+	sess.client_myds->myconn = new PgSQL_Connection(true);
+	PgSQL_Data_Stream backend;
+	PgSQL_Connection conn(false);
+	backend.myds_type = MYDS_BACKEND;
+	backend.sess = &sess;
+	backend.myconn = &conn;
+	conn.async_state_machine = ASYNC_USE_RESULT_CONT;
+	conn.result_fetch_paused = true;
+	ok(backend.result_fetch_runnable(1000), "buffered result fetch needs no new socket event");
+	sess.client_myds->queueOUT.partial = 1;
+	ok(!backend.result_fetch_runnable(1000), "pending client output prevents a busy fetch wake");
+	sess.client_myds->queueOUT.partial = 0;
+	sess.pause_until = 2000;
+	ok(!backend.result_fetch_runnable(1000) && backend.result_fetch_runnable(2000),
+		"fetch resumes once throttling expires");
+	conn.result_fetch_paused = false;
+	ok(!backend.result_fetch_runnable(2000), "a fetch waiting for fresh input does not spin");
+	backend.myconn = nullptr;
+	backend.sess = nullptr;
+	close(fds[1]);
+}
 
 static void test_completion_output() {
 	PgSQL_Thread worker;
@@ -756,9 +869,9 @@ static void test_mysql_paused_buffered_work() {
 
 int main() {
 #ifdef PROXYSQL31
-	int tests = 48;
+	int tests = 54;
 #if PROXYSQL_WORKER_EPOLL
-	tests += 40;
+	tests += 45;
 #endif
 	++tests;
 #if PROXYSQL_PGSQL_READY_SESSIONS
@@ -773,13 +886,28 @@ int main() {
 #if PROXYSQL_WORKER_EPOLL
 	test_worker_epoll<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>("MySQL");
 	test_worker_epoll<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>("PostgreSQL");
+	test_expiring_frontends<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>("MySQL");
+	test_expiring_frontends<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>("PostgreSQL");
 #endif
+	{
+		Base_Thread worker;
+		HostgroupPoolStats stats;
+		stats.set_configured_connections(12);
+		worker.account_backend_attach(1);
+		ok(worker.capacity_threshold(stats, 4) == 3 && worker.attached_backends.at(1) == 1,
+			"configured capacity and worker ownership determine the share");
+		stats.set_configured_connections(4);
+		worker.account_backend_detach(1);
+		ok(worker.capacity_threshold(stats, 4) == 1 && worker.attached_backends.empty(),
+			"capacity changes are visible immediately and detached empty groups are erased");
+	}
 	test_speculative_miss();
 	test_buffered_timeout_retry();
 	test_mysql_speculative_miss();
 	test_mysql_warming_policy();
 	test_pgsql_warming_policy();
 	test_mysql_normal_cached_recovery();
+	test_buffered_fetch_resume();
 	test_completion_output();
 	test_mysql_completion_output();
 	test_paused_buffered_work();

@@ -301,34 +301,46 @@ void testTransactionStatus(PGconn* admin_conn, PGconn* conn) {
 }
 
 void testThresholdResultsetSize(PGconn* admin_conn, PGconn* conn) {
-
+    const bool resumable = pgsql_native_supported(admin_conn);
+    const std::string saved_poll = pg_scalar(admin_conn,
+        "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-poll_timeout'");
+    const std::string saved_size = pg_scalar(admin_conn,
+        "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-threshold_resultset_size'");
     if (!executeQueries(admin_conn, {
-        "SET pgsql-poll_timeout=2000",
+        resumable ? "SET pgsql-poll_timeout=5000" : "SET pgsql-poll_timeout=2000",
         "SET pgsql-threshold_resultset_size=1024",
         "LOAD PGSQL VARIABLES TO RUNTIME"
         }))
         return;
 
     {
-        auto startTime = std::chrono::high_resolution_clock::now();
         if (!executeQueries(conn, { "COPY (SELECT REPEAT('X', 1000)) TO STDOUT" }))
             return;
-        // Read data from COPY OUT
-        size_t bytesRecv = recvCopyData(conn, NULL);
-        auto endTime = std::chrono::high_resolution_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
-        ok(duration < 10, "Threshold check should not be triggered. Duration:%ld, Total Bytes Received:%ld", duration, bytesRecv);
+        const size_t bytes = recvCopyData(conn, NULL);
+        ok(bytes == 1001, "COPY below the fetch threshold returns all bytes (%zu)", bytes);
     }
     {
-        auto startTime = std::chrono::high_resolution_clock::now();
-        if (!executeQueries(conn, { "COPY (SELECT REPEAT('X', 9999)) TO STDOUT" }))
+        // A multi-row result exercises repeated pauses instead of merely a
+        // single oversized row. On v3.1+ it must complete before the poll
+        // timeout even if all the remaining rows are already buffered.
+        const auto start = std::chrono::steady_clock::now();
+        if (!executeQueries(conn, { resumable
+                ? "COPY (SELECT REPEAT('X', 1000) FROM generate_series(1,64)) TO STDOUT"
+                : "COPY (SELECT REPEAT('X', 9999)) TO STDOUT" }))
             return;
-        // Read data from COPY OUT
-        size_t bytesRecv = recvCopyData(conn, NULL);
-        auto endTime = std::chrono::high_resolution_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(endTime - startTime).count();
-        ok(duration >= 2000, "Threshold check should be triggered. Duration:%ld, Total Bytes Received:%ld", duration, bytesRecv);
+        const size_t bytes = recvCopyData(conn, NULL);
+        const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        if (resumable)
+            ok(bytes == 64064 && duration < 4000, "COPY resumes buffered fetches before the poll timeout (%zu bytes, %lld ms)",
+                bytes, (long long)duration);
+        else
+            ok(bytes == 10000 && duration >= 2000, "Legacy COPY reaches the fetch threshold (%zu bytes, %lld ms)",
+                bytes, (long long)duration);
     }
+    if (!saved_poll.empty() && !saved_size.empty())
+        executeQueries(admin_conn, { "SET pgsql-poll_timeout=" + saved_poll,
+            "SET pgsql-threshold_resultset_size=" + saved_size, "LOAD PGSQL VARIABLES TO RUNTIME" });
 }
 
 void testMultistatementWithCopy(PGconn* admin_conn, PGconn* conn) {

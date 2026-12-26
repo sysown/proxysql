@@ -1,7 +1,6 @@
 #ifndef __CLASS_HOSTGROUP_STRINGS_H
 #define __CLASS_HOSTGROUP_STRINGS_H
 
-#include <cstdint>
 #include <string>
 #include <unordered_map>
 
@@ -16,7 +15,6 @@
  */
 struct HostgroupStrings {
 	std::string init_connect;
-	uint64_t configured_connections { 0 };
 #ifdef PROXYSQL40
 	std::string aws_iam_region;
 #endif // PROXYSQL40

@@ -284,6 +284,7 @@ public:
 #ifdef PROXYSQL31
 	// Readiness belongs to the stream, not its movable poll-array slot.
 	// Waiter rearm cleanup may remove the slot before handler() consumes it.
+	bool result_fetch_runnable(uint64_t now) const;
 	short pending_poll_revents = 0;
 	short pending_poll_events = 0;
 #endif

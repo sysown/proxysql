@@ -3356,7 +3356,7 @@ void PgSQL_Thread::enter_waiter(PgSQL_Session *sess, unsigned hid) {
 	if (sess->waiter_node.session) return;
 	sess->waiter_node.session = sess;
 	sess->waiter_node.hid = hid;
-	if (sess->client_myds && sess->client_myds->fd >= 0) {
+	if (sess->client_myds && sess->client_myds->fd > 0) {
 		if (park_waiting_frontend(sess)) {
 			drop_from_poll(sess->client_myds);
 		} else {
@@ -3373,7 +3373,7 @@ void PgSQL_Thread::leave_waiter(PgSQL_Session *sess, bool restore_client) {
 	if (!sess->waiter_node.session) return;
 	waiter_lists.unlink(sess->waiter_node);
 	sess->waiter_node = PgSQL_Waiter_Node{};
-	if (restore_client && sess->client_myds && sess->client_myds->fd >= 0) {
+	if (restore_client && sess->client_myds && sess->client_myds->fd > 0) {
 		const int idx = sess->client_myds->poll_fds_idx;
 		if (idx < 0) mypolls.add(POLLIN | POLLOUT, sess->client_myds->fd, sess->client_myds, curtime);
 		else mypolls.fds[idx].events = POLLIN | POLLOUT;
@@ -3607,18 +3607,18 @@ void PgSQL_Thread::run() {
 	// poll is called with a timeout of mypolls.poll_timeout if set , or pgsql_thread___poll_timeout
 #ifdef PROXYSQL31
 			const bool b_rearm =
-#if PROXYSQL_WORKER_EPOLL
-				!frontend_epoll.enabled() &&
-#endif
 				(curtime >= last_b_rearm_us + 50000);
 			if (b_rearm) {
 				last_b_rearm_us = curtime;
+#if PROXYSQL_WORKER_EPOLL
+			if (!frontend_epoll.enabled())
+#endif
 				waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
 					// Temporarily rearm parked clients too, so disconnects and
 					// buffered input are noticed even without backend progress.
 					for (auto *n = head; n; n = n->next) {
 						auto *sess = static_cast<PgSQL_Session*>(n->session);
-						if (sess->client_myds && sess->client_myds->fd >= 0) {
+						if (sess->client_myds && sess->client_myds->fd > 0) {
 							const int idx = sess->client_myds->poll_fds_idx;
 							const short events = POLLIN | waiter_client_poll_events();
 							if (idx < 0) mypolls.add(events, sess->client_myds->fd, sess->client_myds, curtime);
@@ -3798,7 +3798,11 @@ void PgSQL_Thread::run() {
 		ProcessAllMyDS_AfterPoll<PgSQL_Thread>();
 #endif
 #ifdef PROXYSQL31
-		if (last_b_rearm_us == pre_poll_time) {
+		if (last_b_rearm_us == pre_poll_time
+#if PROXYSQL_WORKER_EPOLL
+				&& !frontend_epoll.enabled()
+#endif
+			) {
 			waiter_lists.for_each_hid([&](unsigned, PgSQL_Waiter_Node *head, size_t waiter_count) {
 				// Readiness is recorded before removing any descriptors. Removal
 				// updates the index of the swapped stream, including other waiters.
@@ -4073,7 +4077,7 @@ void PgSQL_Thread::ProcessAllMyDS_AfterPoll(ReadySessions *ready) {
 				// requires full dispatch. run_late retries pool waiters.
 				auto *sess = ds->sess;
 				if (ready && sess && sess->to_process &&
-					((ds->wait_until && ds->wait_until <= curtime) || ds->cancel_query ||
+					((ds->wait_until && ds->wait_until <= curtime) || ds->cancel_query || ds->result_fetch_runnable(curtime) ||
 					(sess->pause_until && sess->pause_until <= curtime && !sess->waiter_node.session)))
 					ready->complete = false;
 #endif
@@ -5905,7 +5909,11 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 		if (thr == NULL) break; // quick exit, at least one thread is not ready
 		pthread_mutex_lock(&thr->thread_mutex);
 		unsigned int j;
-		for (j = 0; j < thr->session_count(args.show_idle_session); j++) {
+		for (j = 0; j < thr->session_count(
+#ifdef IDLE_THREADS
+			args.show_idle_session
+#endif
+		); j++) {
 			PgSQL_Session* sess = (PgSQL_Session*)thr->session_at(j);
 			if (sess->client_myds) {
 				char buf[1024];
@@ -6634,8 +6642,9 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 }
 
 #ifdef PROXYSQL31
-bool PgSQL_Thread::has_local_capacity(unsigned int hid) const {
-	const uint64_t threshold = capacity_threshold(hid, GloPTH->num_threads);
+bool PgSQL_Thread::has_local_capacity(unsigned int hid, const HostgroupPoolStats& stats) const {
+	const uint64_t threshold = capacity_threshold(stats, GloPTH->num_threads);
+	// A worker that already owns its share waits for a local release.
 	return threshold && owned_backends<PgSQL_Connection>(hid, cached_connections) >= threshold;
 }
 #endif
@@ -6656,7 +6665,7 @@ void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releas
 			// if the worker has enough capacity to cache every other release.
 			if (GloPTH && c->largest_query_length <= static_cast<unsigned int>(GloPTH->variables.threshold_query_length) &&
 				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
-					capacity_threshold(mysrvc->myhgc->hid, n) >
+					capacity_threshold(mysrvc->myhgc->pool_stats, n) >
 						owned_backends<PgSQL_Connection>(mysrvc->myhgc->hid, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 					pgsql_thread___local_cache_starvation_factor, push_local_counter))) {

@@ -1142,7 +1142,12 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	PgSQL_Waiter_Node node;
 	node.hid = hid;
 	worker.waiter_lists.push_back(node);
-	release(6, 0, "local waiter bypasses the cache by default");
+	release(6, 6, "local waiter retains releases below the worker capacity share");
+	const unsigned share = hg->pool_stats.configured_connections() / handler->num_threads;
+	for (unsigned i = 0; i < share; ++i) worker.account_backend_attach(hid);
+	ok(worker.has_local_capacity(hid, hg->pool_stats),
+		"%s: a worker owning its share waits for local capacity", name);
+	release(6, 0, "local waiter at its share bypasses the cache by default");
 	worker.waiter_lists.unlink(node);
 	worker.note_pool_attempt(true);
 	release(6, 0, "current pass checkout miss bypasses cache");
@@ -1176,6 +1181,7 @@ static void test_local_cache(Pool *pool, Handler *handler, int& factor, const ch
 	release(6, 6, "single-worker caching stays enabled even with waiters");
 	peer_wait.cancel();
 	worker.waiter_lists.unlink(node);
+	for (unsigned i = 0; i < share; ++i) worker.account_backend_detach(hid);
 	handler->num_threads = saved_threads;
 	factor = saved_factor;
 }
@@ -1262,7 +1268,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(303);
+	plan(309);
 #else
 	plan(27);
 #endif

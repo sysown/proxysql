@@ -1127,14 +1127,11 @@ unsigned int PgSQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 	for (unsigned int i = 0; i < MyHostGroups->len; i++) {
 		const PgSQL_HGC *myhgc = (const PgSQL_HGC *)MyHostGroups->index(i);
 		HostgroupStrings strings;
-#ifdef PROXYSQL31
-		strings.configured_connections = myhgc->configured_connections;
-#endif
 		if (myhgc->attributes.init_connect != NULL) {
 			strings.init_connect = myhgc->attributes.init_connect;
 		}
 		bool any = !strings.init_connect.empty();
-		if (any || strings.configured_connections) {
+		if (any) {
 			out.emplace(myhgc->hid, std::move(strings));
 		}
 	}
@@ -2986,7 +2983,7 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 		conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
 	if (!conn && mode == Pool_Acquire_Mode::Normal && eligible() && sess->waiter_node.session)
 		sess->thread->waiter_lists.observe_miss(_hid, sess, fairness,
-			sess->thread->has_local_capacity(_hid));
+			sess->thread->has_local_capacity(_hid, myhgc->pool_stats));
 #else
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
 #endif
@@ -3130,6 +3127,9 @@ void PgSQL_HostGroups_Manager::add(PgSQL_SrvC *mysrvc, unsigned int _hid) {
 	PgSQL_HGC *myhgc=MyHGC_lookup(_hid);
 	update_hg_attrs_server_defaults(mysrvc, myhgc);
 	myhgc->mysrvs->add(mysrvc);
+#ifdef PROXYSQL31
+	myhgc->refresh_configured_connections();
+#endif
 }
 
 void PgSQL_HostGroups_Manager::replication_lag_action_inner(PgSQL_HGC *myhgc, const char *address, unsigned int port, int current_replication_lag) {
@@ -4730,6 +4730,9 @@ int PgSQL_HostGroups_Manager::remove_server_in_hg(uint32_t hid, const string& ad
 	proxysql_raw_backend_mark_offline_hard(mysrvc);
 #endif
 	mysrvc->ConnectionsFree->drop_all_connections();
+#ifdef PROXYSQL31
+	mysrvc->myhgc->refresh_configured_connections();
+#endif
 
 	// TODO-NOTE: This is only required in case the caller isn't going to perform:
 	//   - Full deletion of servers in the target 'hid'.
@@ -4916,6 +4919,9 @@ PgSQL_SrvC* PgSQL_HostGroups_Manager::HostGroup_Server_Mapping::insert_HGM(unsig
 		myhgc->mysrvs->add(ret_srv);
 	}
 
+#ifdef PROXYSQL31
+	myhgc->refresh_configured_connections();
+#endif
 	return ret_srv;
 }
 
@@ -4926,6 +4932,9 @@ void PgSQL_HostGroups_Manager::HostGroup_Server_Mapping::remove_HGM(PgSQL_SrvC* 
 	proxysql_raw_backend_mark_offline_hard(srv);
 #endif
 	srv->ConnectionsFree->drop_all_connections();
+#ifdef PROXYSQL31
+	srv->myhgc->refresh_configured_connections();
+#endif
 }
 
 #ifdef PROXYSQL40

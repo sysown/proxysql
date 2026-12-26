@@ -73,7 +73,7 @@ void Base_Thread::switch_frontends(bool enable) {
 		for (unsigned i = 0; i < mysql_sessions->len; ++i) {
 			auto *s = static_cast<S*>(mysql_sessions->index(i));
 			auto *ds = s->client_myds;
-			if (s->waiter_node.session && ds && ds->poll_fds_idx < 0 && ds->fd >= 0)
+			if (s->waiter_node.session && ds && ds->poll_fds_idx < 0 && ds->fd > 0)
 				frontend_epoll.watch(s, POLLRDHUP);
 		}
 		if (!frontend_epoll.broken()) return;
@@ -92,7 +92,7 @@ void Base_Thread::switch_frontends(bool enable) {
 	for (unsigned i = 0; i < mysql_sessions->len; ++i) {
 		auto *s = static_cast<S*>(mysql_sessions->index(i));
 		auto *ds = s->client_myds;
-		if (s->waiter_node.session && ds && ds->fd >= 0 && ds->poll_fds_idx < 0)
+		if (s->waiter_node.session && ds && ds->fd > 0 && ds->poll_fds_idx < 0)
 			polls.add(waiter_client_poll_events(), ds->fd, ds, curtime);
 	}
 }
@@ -140,7 +140,7 @@ void Base_Thread::park_idle_frontends(unsigned idle_ms) {
 			!s->client_authenticated || s->active_transactions || s->continuation_queued ||
 			s->waiter_node.session || s->pause_until > curtime) continue;
 		auto *ds = s->client_myds;
-		if (!ds || ds->DSS != STATE_SLEEP || ds->fd < 0 || ds->wait_until ||
+		if (!ds || ds->DSS != STATE_SLEEP || ds->fd <= 0 || ds->wait_until ||
 			ds->pause_until > curtime || ds->mypolls != &polls) continue;
 		const unsigned n = ds->poll_fds_idx;
 		if (n >= polls.len || polls.myds[n] != ds) continue;
@@ -177,6 +177,19 @@ template<class T, class S>
 bool Base_Thread::resume_frontends(unsigned wait_ms) {
 	if (!frontend_epoll.enabled()) return false;
 	auto& polls = static_cast<T*>(this)->mypolls;
+	auto effective_wait = [&](S *s) -> unsigned long long {
+		if constexpr (std::is_same_v<T, MySQL_Thread>)
+			return std::min<unsigned long long>(wait_ms, s->wait_timeout);
+		return wait_ms;
+	};
+	auto frontend_events = [](S *s, short interest) -> short {
+		if (!s->client_myds || s->client_myds->fd <= 0) return 0;
+		pollfd fd { s->client_myds->fd, interest, 0 };
+		int rc;
+		do { rc = poll(&fd, 1, 0); } while (rc < 0 && errno == EINTR);
+		if (rc <= 0) return 0;
+		return fd.revents;
+	};
 	auto resume = [&](S *s, short events) {
 		auto *ds = s->client_myds;
 		frontend_epoll.remove_idle(s);
@@ -211,12 +224,44 @@ bool Base_Thread::resume_frontends(unsigned wait_ms) {
 			return true;
 		}
 	}
+	// A full batch can leave readable active clients queued behind other
+	// events. Probe only sessions about to expire before normal maintenance
+	// or the connection-handshake deadline runs.
+	if (frontend_epoll.batch_full()) {
+		unsigned connect_ms;
+		unsigned transaction_ms;
+		if constexpr (std::is_same_v<T, MySQL_Thread>) {
+			connect_ms = mysql_thread___connect_timeout_client;
+			transaction_ms = mysql_thread___max_transaction_idle_time;
+		} else {
+			connect_ms = pgsql_thread___connect_timeout_client;
+			transaction_ms = pgsql_thread___max_transaction_idle_time;
+		}
+		for (unsigned n = 0; n < polls.len; ++n) {
+			auto *ds = polls.myds[n];
+			if (!ds || ds->myds_type != MYDS_FRONTEND || !ds->sess || polls.fds[n].revents) continue;
+			auto *s = ds->sess;
+			if (s->killed || !s->healthy) continue;
+			const auto timeout = s->status == CONNECTING_CLIENT ? connect_ms :
+				(s->active_transactions ? transaction_ms : effective_wait(s));
+			if ((s->status == CONNECTING_CLIENT || maintenance_loop) && s->IdleTime()/1000 > timeout)
+				polls.fds[n].revents = frontend_events(s, polls.fds[n].events);
+		}
+	}
 	if (maintenance_loop || frontend_epoll.check_kills) {
 		frontend_epoll.check_kills = false;
 		for (unsigned i = frontend_epoll.idle.len; i-- > 0;) {
 			auto *s = static_cast<S*>(frontend_epoll.idle.index(i));
-			if (maintenance_loop && curtime > s->idle_since && (curtime - s->idle_since)/1000 > wait_ms)
+			if (!s->killed && s->healthy && maintenance_loop && curtime > s->idle_since &&
+				(curtime - s->idle_since)/1000 > effective_wait(s)) {
+				// Pending frontend input can be outside the first collected batch.
+				const short events = frontend_epoll.batch_full() ? frontend_events(s, POLLIN) : 0;
+				if (events && !(events & POLLNVAL)) {
+					resume(s, events);
+					continue;
+				}
 				s->killed = true;
+			}
 			if (s->killed || !s->healthy) {
 				resume(s, 0);
 				cleanup = true;
@@ -427,7 +472,11 @@ void Base_Thread::check_timing_out_session(unsigned int n) {
 	// PostgreSQL-specific cancel query handling
 	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
 		// If a cancel query is requested and the data stream is a backend, mark the session for processing
-		if (_myds->cancel_query && _myds->myds_type == MYDS_BACKEND) {
+		if ((_myds->cancel_query && _myds->myds_type == MYDS_BACKEND)
+#ifdef PROXYSQL31
+			|| _myds->result_fetch_runnable(curtime)
+#endif
+			) {
 			_sess->to_process = 1;
 		}
 	}
@@ -719,6 +768,12 @@ void Base_Thread::configure_pollout(DS * myds, unsigned int n) {
 #ifdef PROXYSQL31
 	if (myds->myds_type == MYDS_FRONTEND && myds->sess && myds->sess->waiter_node.session) {
 		thr->mypolls.fds[n].events = waiter_client_poll_events();
+#if PROXYSQL_WORKER_EPOLL
+		// Waiters that could not leave the poll array still need read windows.
+		// Set the mask before the epoll watcher publishes the interests.
+		if (frontend_epoll.enabled() && curtime >= thr->last_b_rearm_us + 50000)
+			thr->mypolls.fds[n].events |= POLLIN;
+#endif
 		return;
 	}
 #endif
@@ -971,7 +1026,11 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 				// no data is sent to ProxySQL until the query completes, so poll() would only return 
 				// after the timeout expires. To avoid this delay, we set poll_timeout to 1ms (later this will be set to 0)
 				// so poll() wakes up promptly and the cancel request can be processed immediately. 
-				if (myds->cancel_query && myds->myds_type == MYDS_BACKEND) {
+				if ((myds->cancel_query && myds->myds_type == MYDS_BACKEND)
+#ifdef PROXYSQL31
+					|| myds->result_fetch_runnable(curtime)
+#endif
+					) {
 					thr->mypolls.poll_timeout = 1; // we want to wake up immediately
 				}
 			}
