@@ -358,6 +358,31 @@ static void test_generated(const Dialect& d) {
 		d.name, cut, collapsed);
 }
 
+/** Exercise every byte at vector boundaries, with and without a preceding word. */
+static void test_vector_boundaries(const Dialect& d) {
+	std::string diff;
+	for (bool lowercase : { false, true }) {
+		options opts = default_options;
+		opts.lowercase = lowercase;
+		opts.replace_number = lowercase;
+		opts.replace_null = true;
+		for (size_t offset : { 0, 1, 15, 16, 30, 31, 32, 33, 63, 64, 65 }) {
+			for (char previous : { 'a', ' ', '(' }) {
+				for (int byte = 0; byte < 256 && diff.empty(); ++byte) {
+					std::string query(offset, 'A');
+					if (offset) query.back() = previous;
+					query += static_cast<char>(byte);
+					query += "BCDEFGHIJKLMNO_xyz0123456789abcdefghijklmNOPQRSTUVWXYZ";
+					query += " 'a long literal containing ordinary bytes and a delimiter' + 12345";
+					same_digest(d, query, opts, diff);
+					if (!diff.empty()) break;
+				}
+			}
+		}
+	}
+	ok(diff.empty(), "%s: SIMD-sized spans and boundary bytes give reference digests %s", d.name, diff.c_str());
+}
+
 /** @brief A long literal is skipped, not copied: neither its length nor what is in it reaches the digest. */
 static void test_long_literals(const Dialect& d) {
 	for (const char* unit : { "x", "\\'", "''", "\\\\", "a, (1) /* - ", "\xc3\xa9" }) {
@@ -411,7 +436,7 @@ static void test_two_copies() {
 int main() {
 	int n_expected = 0;
 	for (const Expected& e : expected) n_expected += e.mysql + e.pgsql;
-	plan(n_expected + 2 * (1 + 2 + 6) + 9 + 2);
+	plan(n_expected + 2 * (1 + 2 + 6 + 1) + 9 + 2);
 	if (test_init_minimal() != 0) return EXIT_FAILURE;
 	test_two_copies();
 	test_stage_starts();
@@ -419,6 +444,7 @@ int main() {
 		test_expected(d);
 		test_all_pairs(d);
 		test_generated(d);
+		test_vector_boundaries(d);
 		test_long_literals(d);
 	}
 	test_cleanup_minimal();
