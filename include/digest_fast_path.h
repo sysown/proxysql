@@ -23,6 +23,7 @@
 #define DIGEST_HAVE_AVX2 0
 #endif
 
+
 #ifndef DIGEST_FAST_PATH
 #define DIGEST_FAST_PATH 1
 #endif
@@ -39,13 +40,6 @@ enum digest_char_class : uint8_t {
 
 struct digest_char_table {
 	uint8_t cls[256];
-#if DIGEST_HAVE_AVX2
-	// For each low nibble, the bits identify matching ASCII high nibbles.
-	uint8_t plain[16];
-	uint8_t word[16];
-	uint8_t normal[16];
-	uint8_t space[16];
-#endif
 };
 
 /**
@@ -71,13 +65,6 @@ constexpr digest_char_table make_digest_char_table(const char* special, const ch
 		if (c == ' ' || c == '+' || c == '-') cls |= DIGEST_CH_STAGE2;
 		if (digit) cls |= DIGEST_CH_DIGIT;
 		t.cls[c] = cls;
-#if DIGEST_HAVE_AVX2
-		const uint8_t bit = 1u << (c >> 4);
-		if (cls & DIGEST_CH_PLAIN) t.plain[c & 15] |= bit;
-		if (cls & DIGEST_CH_WORD) t.word[c & 15] |= bit;
-		if (cls & DIGEST_CH_NORMAL) t.normal[c & 15] |= bit;
-		if (cls & DIGEST_CH_SPACE) t.space[c & 15] |= bit;
-#endif
 	}
 	return t;
 }
@@ -87,62 +74,8 @@ constexpr digest_char_table make_digest_char_table(const char* special, const ch
 // tokenizer on the baseline ISA, including the short-query path.
 static const bool digest_avx2_available = __builtin_cpu_supports("avx2");
 
-static __attribute__((target("avx2"))) inline __m256i digest_nibble_bits(
-	__m256i low, __m256i high_bit, const uint8_t* table) {
-	const __m256i masks = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)table));
-	const __m256i matches = _mm256_and_si256(_mm256_shuffle_epi8(masks, low), high_bit);
-	return _mm256_xor_si256(_mm256_cmpeq_epi8(matches, _mm256_setzero_si256()), _mm256_set1_epi8(-1));
-}
-
 static __attribute__((target("avx2"))) inline uint32_t digest_mask(__m256i bytes) {
 	return static_cast<uint32_t>(_mm256_movemask_epi8(bytes));
-}
-
-// The scalar rules expressed as 32 independent byte classes and a one-byte
-// dependency on the preceding input. Only store full blocks or a safe prefix.
-static __attribute__((target("avx2"))) inline size_t digest_copy_plain_avx2(
-	const char* q, char* r, size_t count, const digest_char_table& table,
-	bool lowercase, uint8_t prev, bool at_start) {
-	const char* const begin = q;
-	const __m256i high_bits = _mm256_setr_epi8(1,2,4,8,16,32,64,-128,0,0,0,0,0,0,0,0,
-		1,2,4,8,16,32,64,-128,0,0,0,0,0,0,0,0);
-	const __m256i nibble = _mm256_set1_epi8(15);
-	while (count >= 32) {
-		const __m256i bytes = _mm256_loadu_si256((const __m256i*)q);
-		const __m256i low = _mm256_and_si256(bytes, nibble);
-		const __m256i high = _mm256_and_si256(_mm256_srli_epi16(bytes, 4), nibble);
-		const __m256i high_bit = _mm256_shuffle_epi8(high_bits, high);
-		const uint32_t plain = digest_mask(digest_nibble_bits(low, high_bit, table.plain));
-		const uint32_t word = digest_mask(digest_nibble_bits(low, high_bit, table.word));
-		const uint32_t normal = digest_mask(digest_nibble_bits(low, high_bit, table.normal));
-		const __m256i spaces = digest_nibble_bits(low, high_bit, table.space);
-		const uint32_t space = digest_mask(spaces);
-		const uint32_t prev_normal = (normal << 1) | bool(prev & DIGEST_CH_NORMAL);
-		const uint32_t prev_space = (space << 1) | bool(prev & DIGEST_CH_SPACE);
-		const uint32_t allowed_space = space & ~prev_space & ~(uint32_t)at_start;
-		const uint32_t stop = ~(plain | (word & prev_normal) | allowed_space);
-		const unsigned copied = stop ? __builtin_ctz(stop) : 32;
-		if (copied == 0) break;
-		__m256i result = _mm256_blendv_epi8(bytes, _mm256_set1_epi8(' '), spaces);
-		if (lowercase) {
-			const __m256i upper = _mm256_and_si256(_mm256_cmpgt_epi8(bytes, _mm256_set1_epi8('A' - 1)),
-				_mm256_cmpgt_epi8(_mm256_set1_epi8('Z' + 1), bytes));
-			result = _mm256_or_si256(result, _mm256_and_si256(upper, _mm256_set1_epi8(0x20)));
-		}
-		if (copied != 32) {
-			char buffer[32];
-			_mm256_storeu_si256((__m256i*)buffer, result);
-			memcpy(r, buffer, copied);
-			return q - begin + copied;
-		}
-		_mm256_storeu_si256((__m256i*)r, result);
-		prev = table.cls[(uint8_t)q[31]];
-		at_start = false;
-		q += 32;
-		r += 32;
-		count -= 32;
-	}
-	return q - begin;
 }
 
 static __attribute__((target("avx2"))) inline size_t digest_skip_literal_avx2(
@@ -161,33 +94,6 @@ static __attribute__((target("avx2"))) inline size_t digest_skip_literal_avx2(
 	return q - begin;
 }
 
-static __attribute__((target("avx2"))) inline size_t digest_stage_2_copy_avx2(
-	const char* q, char* r, size_t count, bool replace_number) {
-	const char* const begin = q;
-	while (count >= 32) {
-		const __m256i bytes = _mm256_loadu_si256((const __m256i*)q);
-		__m256i stop = _mm256_or_si256(_mm256_cmpeq_epi8(bytes, _mm256_set1_epi8(' ')),
-			_mm256_or_si256(_mm256_cmpeq_epi8(bytes, _mm256_set1_epi8('+')),
-				_mm256_cmpeq_epi8(bytes, _mm256_set1_epi8('-'))));
-		if (replace_number) {
-			stop = _mm256_or_si256(stop, _mm256_and_si256(_mm256_cmpgt_epi8(bytes, _mm256_set1_epi8('0' - 1)),
-				_mm256_cmpgt_epi8(_mm256_set1_epi8('9' + 1), bytes)));
-		}
-		const uint32_t mask = digest_mask(stop);
-		if (mask) {
-			const unsigned copied = __builtin_ctz(mask);
-			memmove(r, q, copied);
-			return q - begin + copied;
-		}
-		// These ranges may overlap as stage 2 compacts the buffer. The load
-		// precedes the store and the destination never leads the source.
-		_mm256_storeu_si256((__m256i*)r, bytes);
-		q += 32;
-		r += 32;
-		count -= 32;
-	}
-	return q - begin;
-}
 #endif
 
 /**
@@ -206,14 +112,6 @@ bool digest_copy_plain(SHARED_ST* st, const digest_char_table& table, bool lower
 	const char* const q_end = q + (left < room ? left : room);
 	uint8_t prev = cls[(uint8_t)st->prev_char];
 
-#if DIGEST_HAVE_AVX2
-	if (q_end - q >= 32 && digest_avx2_available) {
-		const size_t copied = digest_copy_plain_avx2(q, r, q_end - q, table, lowercase, prev, r == st->res_init_pos);
-		q += copied;
-		r += copied;
-		if (copied) prev = cls[(uint8_t)q[-1]];
-	}
-#endif
 	while (q < q_end) {
 		const char c = *q;
 		const uint8_t cur = cls[(uint8_t)c];
@@ -250,7 +148,13 @@ bool digest_skip_literal(SHARED_ST* st, char delim) {
 	const char* q = st->q;
 	const char* const q_end = q + (st->q_len - st->q_cur_pos);
 #if DIGEST_HAVE_AVX2
-	if (q_end - q >= 32 && digest_avx2_available) q += digest_skip_literal_avx2(q, q_end - q, delim);
+	// A large remaining query does not imply a long literal. Establish a
+	// contiguous span cheaply before paying the cost of the AVX2 call.
+	if (q_end - q >= 48 && digest_avx2_available) {
+		const char* const prefix_end = q + 16;
+		while (q < prefix_end && *q != delim && *q != '\\') q++;
+		if (q == prefix_end) q += digest_skip_literal_avx2(q, q_end - q, delim);
+	}
 #endif
 	while (q < q_end && *q != delim && *q != '\\') q++;
 	const ptrdiff_t skipped = q - st->q;
@@ -271,13 +175,6 @@ void digest_stage_2_copy(SHARED_ST* st, const digest_char_table& table, const ch
 	const uint8_t stop = DIGEST_CH_STAGE2 | (replace_number ? DIGEST_CH_DIGIT : 0);
 	char* cur = st->res_cur_pos;
 	char* pre = st->res_pre_pos;
-#if DIGEST_HAVE_AVX2
-	if (end - cur >= 31 && digest_avx2_available) {
-		const size_t copied = digest_stage_2_copy_avx2(cur, pre, end - cur + 1, replace_number);
-		cur += copied;
-		pre += copied;
-	}
-#endif
 	while (cur <= end && !(table.cls[(uint8_t)*cur] & stop)) *pre++ = *cur++;
 	st->res_cur_pos = cur;
 	st->res_pre_pos = pre;
