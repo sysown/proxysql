@@ -234,15 +234,15 @@ static void test_prepared_statements(const std::string& mode) {
 static void test_prepared_settings(const std::string& mode) {
 	const char* const query = "SELECT '01/02/2024'::date::text";
 	Client a, b(cl.pgsql_username, cl.pgsql_password, "-c DateStyle=ISO,DMY"), d;
-	const auto run = [](Client& c) {
+	const auto run = [](Client& c, bool read = true) {
 		c.c.bindStatement("date", "", {}, {}, false);
 		c.c.executePortal("", 0, false);
 		c.c.sendSync();
-		return c.until();
+		return read ? c.until() : "";
 	};
-	const auto prepare = [&](Client& c) {
+	const auto prepare = [&](Client& c, bool read = true) {
 		c.c.prepareStatement("date", query, false);
-		return run(c);
+		return run(c, read);
 	};
 	is(prepare(a), "12D(2024-01-02)CZI", mode, "a prepared statement has the DateStyle of its client");
 	is(prepare(b), "12D(2024-02-01)CZI", mode, "the same text of a client with another DateStyle is another statement");
@@ -275,10 +275,29 @@ static void test_prepared_settings(const std::string& mode) {
 	d.c.sendSync();
 	d.until();
 	is(prepare(a), "12D(2024-01-02)CZI", mode, "nor is one prepared behind a SET LOCAL in the same batch used for others");
+
+	d.query("DISCARD ALL");
+	d.extended("BEGIN");
+	d.extended("SET LOCAL DateStyle='ISO, DMY'");
+	d.c.prepareStatement("date", query, false);
+	d.c.sendQuery("COMMIT");
+	d.until();
+	Client f;
+	is(prepare(f), "12D(2024-01-02)CZI", mode, "also if a simple COMMIT ends the batch");
+	a.query("DEALLOCATE ALL");
+	prepare(d);
+	a.c.beginBuffering();
+	a.c.sendQuery("SELECT 1; SET DateStyle='ISO, DMY'");
+	prepare(a, false);
+	a.c.endBuffering();
+	a.until();
+	is(a.until(), "12D(2024-02-01)CZI", mode, "a statement prepared behind a SET that is not answered yet has the new DateStyle");
 }
 
 static void test_changed_table(const std::string& mode) {
-	const auto on_server = [](const std::string& q) { pg_exec_ok(server.get(), q); };
+	const auto on_server = [](const std::string& q) {
+		if (!pg_exec_ok(server.get(), q)) BAIL_OUT("cannot change the table");
+	};
 	on_server("DROP TABLE IF EXISTS tpool_shape");
 	on_server("CREATE TABLE tpool_shape AS SELECT 'x'::text AS a");
 	on_server("GRANT ALL ON tpool_shape TO PUBLIC");
@@ -295,6 +314,8 @@ static void test_changed_table(const std::string& mode) {
 	is(run(a, false), "E(0A000)ZI", mode, "PostgreSQL refuses it when the table has another column");
 	is(run(a, false), "2D(x)CZI", mode, "it is then prepared again");
 	is(run(b, true), "12D(x)CZI", mode, "also for the next client");
+	Client c;
+	is(c.query("SELECT 'new'"), "TD(new)CZI", mode, "and a new client can connect");
 	on_server("DROP TABLE tpool_shape");
 }
 
@@ -399,6 +420,12 @@ static void test_tracked_order(const std::string& mode) {
 		a.query("DISCARD ALL");
 	}
 	ok(conn_used_is(0), "%s: DISCARD ALL releases it", mode.c_str());
+	a.query("BEGIN");
+	a.query("SET ROLE " + role + "; SAVEPOINT s; SELECT 1/0");
+	a.query("ROLLBACK TO s");
+	a.query("COMMIT");
+	ok(conn_used_is(1), "%s: a role set before a savepoint in a query that failed keeps the backend", mode.c_str());
+	a.query("DISCARD ALL");
 	a.query("SET app.role='x'");
 	a.query("RESET ALL");
 	ok(conn_used_is(0), "%s: RESET ALL releases it after a SET of another setting with 'role' in its name", mode.c_str());
@@ -407,6 +434,12 @@ static void test_tracked_order(const std::string& mode) {
 	b.query("SELECT 1");
 	is(a.query("SHOW TimeZone"), "TD(Europe/Paris)CZI", mode, "a reported SET behind a RESET ALL is kept");
 	is(a.query("SHOW application_name"), "TD(tpool_after_reset)CZI", mode, "so is SET application_name");
+	a.extended("RESET ALL");
+	a.extended("SET application_name='tpool_after_reset'");
+	a.c.sendSync();
+	a.until();
+	b.query("SELECT 1");
+	is(a.query("SHOW application_name"), "TD(tpool_after_reset)CZI", mode, "also if it is set to what it was before the reset");
 	a.query("SET DateStyle='German'");
 	for (const char* q : { "BEGIN", "RESET ALL", "ROLLBACK" }) a.query(q);
 	b.query("SELECT 1");
@@ -636,7 +669,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(196);
+	plan(204);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));

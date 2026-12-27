@@ -199,22 +199,39 @@ static void test_settings() {
 	ok(x.server.stmts.size() == 2, "and then shares the one for those settings");
 
 	// What the backend gets when the client executes a statement.
-	const auto sent = [&](const std::string& name) {
-		const std::string data = bind(name) + execute() + SYNC;
+	const auto sent_for = [&](const std::string& data) {
 		std::string rewritten;
-		c.client_messages(data.data(), data.size(), x.stmts, 20, nullptr, rewritten);
-		back(c, x, x.server.answer(rewritten));
-		return types(rewritten);
+		const bool changed = c.client_messages(data.data(), data.size(), x.stmts, 20, nullptr, rewritten);
+		back(c, x, x.server.answer(changed ? rewritten : data));
+		return types(changed ? rewritten : data);
 	};
+	const auto sent = [&](const std::string& name) { return sent_for(bind(name) + execute() + SYNC); };
+	const auto simple = [](const std::string& q) { return parse("", q) + bind("") + execute(); };
 	const std::string replies = through(c, x, parse("t", "R") + SYNC, 20);
 	x.stmts.settings_changed(); // reported before the replies of the cycle are read
 	back(c, x, replies);
 	is("a statement prepared while the settings changed is prepared again", sent("t"), "CPBES");
 	is("only once", sent("t"), "BES");
 	is("one that was there before is not", sent("s"), "BES");
-	run(c, parse("", "SET x") + bind("") + execute() + parse("u", "U") + SYNC);
+	run(c, simple("SET DateStyle=x") + parse("u", "U") + SYNC);
 	is("nor one that is prepared behind a SET in the same cycle", sent("u"), "CPBES");
 	is("which is certain after that", sent("u"), "BES");
+	run(c, simple("SET LOCAL app.name=x") + parse("v", "V") + SYNC);
+	is("one behind a SET that does not matter to Parse is not", sent("v"), "BES");
+	is("a Parse behind a SET is always sent", sent_for(simple("SET DateStyle=x") + parse("s2", "Q") + SYNC), "PBECPS");
+	run(c, simple("SET DateStyle=x") + SYNC);
+	is("the SET is over when it is answered", sent_for(parse("s3", "V") + SYNC), "CS");
+	run(c, query("BEGIN"));
+	run(c, query("SET LOCAL TimeZone=x"));
+	is("so is a Parse behind the end of a transaction with one", sent_for(simple("COMMIT") + parse("s4", "V") + SYNC), "PBECPS");
+	run(c, query("COMMIT"));
+	const size_t before = x.server.stmts.size();
+	run(c, query("BEGIN"));
+	run(c, query("SET LOCAL search_path=x"));
+	run(c, parse("s5", "V") + SYNC);
+	run(c, query("COMMIT"));
+	ok(x.server.stmts.size() == before + 1, "a statement for a local search_path is another one");
+
 	back(c, x, msg('E', z("SERROR") + z("C0A000") + z("RRevalidateCachedQuery") + '\0'));
 	back(c, x, through(c, x, SYNC, 20));
 	is("a statement is prepared again after the backend refused one because a table changed", sent("s"), "CPBES");
@@ -353,7 +370,7 @@ static void test_random() {
 }
 
 int main() {
-	plan(51);
+	plan(56);
 	test_statements();
 	test_settings();
 	test_cycles();

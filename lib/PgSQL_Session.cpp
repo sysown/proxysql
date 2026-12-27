@@ -4191,8 +4191,9 @@ void PgSQL_Session::relay_apply_cycles() {
 		if (!cycle.error) {
 			for (const auto& changes : cycle.changes) relay_apply_changes(*changes, in_transaction);
 		}
-		// Whether they were made before or after it is not known.
-		if (cycle.rollback || (cycle.error && cycle.commit)) {
+		// Whether they were made before or after it is not known. In a transaction that failed, a SAVEPOINT behind
+		// them can bring them back.
+		if (cycle.rollback || (cycle.error && (cycle.commit || (in_transaction && cycle.several)))) {
 			for (const auto& changes : cycle.changes) relay_hold_backend(changes->untracked_identity);
 		}
 		if (!in_transaction) {
@@ -4222,6 +4223,8 @@ void PgSQL_Session::relay_apply_changes(const PgSQL_Relay_Changes& changes, bool
 	if ((changes.reset_all || changes.reset_application_name) && !name_set) {
 		const char* name = client->conn_params.get_value(PG_APPLICATION_NAME);
 		client->set_application_name(name ? name : PGSQL_BACKEND_APPLICATION_NAME);
+	} else if (changes.set_application_name) { // not reported if a reset before it and the SET cancel out
+		client->set_application_name(mybe->server_myds->myconn->application_name.c_str());
 	}
 	for (const auto& s : changes.settings) relay_change_setting(s.idx, s.reset, s.value, in_transaction);
 	if (changes.untracked) relay_hold_backend(false);

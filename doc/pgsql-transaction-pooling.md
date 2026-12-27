@@ -85,7 +85,8 @@ it prepares a statement, for example to read a date in it. A client that changes
 statement with the new value. After a change of `client_encoding`, prepare the statements again that are not ASCII.
 
 When a table changes so that a statement returns other columns, PostgreSQL refuses the statement once per backend with
-`cached plan must not change result type`. ProxySQL then prepares it again when it is used next.
+`cached plan must not change result type`. ProxySQL then prepares it again when it is used next. What a client pipelined
+before that error arrives can fail with it too.
 
 `pgsql-max_stmts_per_connection` limits how many are kept on a backend: beyond it the least recently used one is
 closed, and prepared again when it is needed. Raise it if clients use more statements than that. The unnamed statement

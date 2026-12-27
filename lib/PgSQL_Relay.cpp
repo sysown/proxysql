@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <string_view>
 #include <mutex>
 #include <random>
 
@@ -93,17 +95,55 @@ bool drops_all_statements(const char* query) {
 	return word("ALL");
 }
 
-bool sets(const char* query) {
-	const char* const start = pgsql_stmt_skip_lead(query, nullptr);
-	return pgsql_stmt_first_keyword_is(start, "SET") || pgsql_stmt_first_keyword_is(start, "RESET");
+// Whether a statement in the query starts with one of the words. It can find one in a string or comment too.
+bool any_statement_is(const char* query, std::initializer_list<const char*> words) {
+	for (const char* p = query; p; p = strchr(p, ';')) {
+		const char* const start = pgsql_stmt_skip_lead(*p == ';' ? ++p : p, nullptr);
+		for (const char* word : words) {
+			if (pgsql_stmt_first_keyword_is(start, word)) return true;
+		}
+	}
+	return false;
+}
+
+bool names_any(const char* query, std::initializer_list<const char*> names) {
+	for (const char* name : names) {
+		if (strcasestr(query, name)) return true;
+	}
+	return false;
+}
+
+// A hash of a query with a SET LOCAL search_path, or 0. PostgreSQL reports search_path from version 18 only.
+uint64_t local_search_path(const char* query) {
+	if (!names_any(query, { "search_path", "schema" }) || !names_any(query, { "local" }) ||
+		!any_statement_is(query, { "SET" })) return 0;
+	return std::hash<std::string_view>()(query) | 1;
+}
+
+// Whether the query can change one of PgSQL_Relay::parse_settings, other than with a SET LOCAL search_path.
+bool sets_parse_setting(const char* query) {
+	return any_statement_is(query, { "SET", "RESET" }) && (names_any(query, { "datestyle", "intervalstyle", "zone",
+		"client_encoding", "names", "standard_conforming_strings", "all" }) ||
+		(names_any(query, { "search_path", "schema" }) && !local_search_path(query)));
+}
+
+// Whether the query can undo a SET: at the end of a transaction, or back to a savepoint.
+bool undoes_set(const char* query) {
+	return any_statement_is(query, { "COMMIT", "END", "ROLLBACK", "ABORT" });
+}
+
+bool has_several_statements(const char* query) {
+	const char* const end = strchr(query, ';');
+	return end && pgsql_stmt_skip_lead(end + 1, nullptr);
 }
 
 // The backend refuses a prepared statement because a table changed: "cached plan must not change result type".
 bool is_stale_statement(const char* error, unsigned size) {
-	while (size > 1 && *error) {
-		const unsigned field = strnlen(error, size) + 1;
+	while (size && *error) {
+		const char* const end = static_cast<const char*>(memchr(error, 0, size));
+		if (!end) break;
+		const unsigned field = end + 1 - error;
 		if (*error == 'R') return tag_is(error + 1, field - 1, "RevalidateCachedQuery");
-		if (field >= size) break;
 		error += field;
 		size -= field;
 	}
@@ -250,10 +290,10 @@ void PgSQL_Relay::close(const PgSQL_Relay_Stmt_Ptr& stmt, PgSQL_Relay_Backend_St
 }
 
 bool PgSQL_Relay::prepare(const PgSQL_Relay_Stmt_Ptr& stmt, Action action, PgSQL_Relay_Backend_Stmts& backend,
-	unsigned max_stmts, std::string& out) {
+	unsigned max_stmts, std::string& out, bool again) {
 	const auto state = backend.use(stmt->name);
-	if (state == PgSQL_Relay_Backend_Stmts::PRESENT) return false;
-	if (state == PgSQL_Relay_Backend_Stmts::UNSURE) close(stmt, backend, out); // not an error if it is not there
+	if (state == PgSQL_Relay_Backend_Stmts::PRESENT && !again) return false;
+	if (state != PgSQL_Relay_Backend_Stmts::ABSENT) close(stmt, backend, out); // not an error if it is not there
 	while (backend.size() && backend.size() >= max_stmts) close(backend.oldest(), backend, out);
 	add_header(out, 'P', stmt->name.size() + 1 + stmt->body.size());
 	out.append(stmt->name.c_str(), stmt->name.size() + 1);
@@ -296,9 +336,11 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			return it == client_stmts.end() || !it->second.latest.stmt ? nullptr : &it->second.latest;
 		};
 		const auto execution_of = [&](const char* query) -> Execution {
-			return { parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query), sets(query) };
+			return { parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query),
+				sets_parse_setting(query), undoes_set(query), local_search_path(query) };
 		};
 		unsigned pos = 0, after = 0;
+		bool several = false;
 		PgSQL_Relay_Stmt_Ptr other;
 
 		switch (type) {
@@ -313,7 +355,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			replace();
 			if (const Client_Stmt* known = client_stmt(name)) {
 				// The name is taken. Preparing it twice gets the client the error of the backend.
-				const auto& shared = with_settings(known->stmt, parse_settings, other);
+				const auto& shared = with_settings(known->stmt, parse_settings ^ local_path, other);
 				prepare(shared, DROP, backend, max_stmts, out);
 				add_header(out, 'P', shared->name.size() + 1 + shared->body.size());
 				out.append(shared->name.c_str(), shared->name.size() + 1);
@@ -321,9 +363,10 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 				expect('1', KEEP, false);
 				break;
 			}
-			const Client_Stmt created { find_or_create_stmt(query, body_size - pos, parse_settings),
+			const Client_Stmt created { find_or_create_stmt(query, body_size - pos, parse_settings ^ local_path),
 				execution_of(query) };
-			if (!prepare(created.stmt, KEEP, backend, max_stmts, out)) {
+			// Behind a SET that is not answered yet, one that is there can have been read with other settings.
+			if (!prepare(created.stmt, KEEP, backend, max_stmts, out, cycle_sets || pending_sets)) {
 				// Nothing to do on the backend, but the reply must come in its place.
 				add_close(out, NO_STATEMENT);
 				expect('3', AS_PARSE_COMPLETE, true);
@@ -337,12 +380,14 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const Client_Stmt* stmt = client_stmt(name);
 			if (name) {
 				const Execution* execution = stmt ? &stmt->execution : *name ? nullptr : &unnamed;
-				if (execution && (execution->changes || execution->drops_all || execution->sets)) portals[portal] = *execution;
+				if (execution && (execution->changes || execution->drops_all || execution->sets || execution->local_path ||
+					(execution->undoes_set && (transaction_sets || local_path))))
+					portals[portal] = *execution;
 				else if (!portals.empty()) portals.erase(portal);
 			}
 			if (!stmt) break;
 			replace();
-			const auto& shared = with_settings(stmt->stmt, parse_settings, other);
+			const auto& shared = with_settings(stmt->stmt, parse_settings ^ local_path, other);
 			prepare(shared, DROP, backend, max_stmts, out);
 			add_header(out, 'B', pos + shared->name.size() + 1 + body_size - after);
 			out.append(portal, pos);
@@ -354,7 +399,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const Client_Stmt* stmt = body_size && *body == 'S' ? client_stmt(string_at(1, after)) : nullptr;
 			if (!stmt) break;
 			replace();
-			const auto& shared = with_settings(stmt->stmt, parse_settings, other);
+			const auto& shared = with_settings(stmt->stmt, parse_settings ^ local_path, other);
 			prepare(shared, DROP, backend, max_stmts, out);
 			add_header(out, 'D', 1 + shared->name.size() + 1);
 			out += 'S';
@@ -380,16 +425,23 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 				if (it == portals.end()) break;
 				if (it->second.changes) cycle_changes.push_back(it->second.changes);
 				if (it->second.drops_all) drop_all_sent(backend);
-				cycle_sets = cycle_sets || it->second.sets;
+				transaction_sets = transaction_sets || it->second.sets;
+				cycle_sets = cycle_sets || it->second.sets || (it->second.undoes_set && transaction_sets);
+				if (it->second.local_path || it->second.undoes_set) local_path = it->second.local_path;
 			}
 			break;
 		case 'Q':
 			if (string_at(0, after)) {
 				if (drops_all_statements(body)) drop_all_sent(backend);
-				cycle_sets = sets(body);
+				const bool query_sets = sets_parse_setting(body);
+				transaction_sets = transaction_sets || query_sets;
+				const bool undoes = undoes_set(body);
+				cycle_sets = cycle_sets || query_sets || (transaction_sets && undoes);
+				if (undoes) local_path = 0;
+				else if (const uint64_t path = local_search_path(body)) local_path = path;
+				several = executes || has_several_statements(body);
 				if (parse_changes) {
 					if (auto changes = parse_changes(body)) cycle_changes.push_back(std::move(changes));
-					cycle_sets = cycle_sets || !cycle_changes.empty();
 				}
 			}
 			[[fallthrough]];
@@ -398,6 +450,8 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			if (Effect* effect = expect('Z', KEEP, cycle_dropped || cycle_sets || !cycle_changes.empty())) {
 				effect->changes = std::move(cycle_changes);
 				effect->sets = cycle_sets;
+				effect->several = type == 'Q' ? several : executes > 1;
+				if (cycle_sets) ++pending_sets;
 				effect->all_dropped = cycle_dropped;
 			}
 			cycle_changes.clear();
@@ -468,6 +522,12 @@ PgSQL_Relay::Action PgSQL_Relay::take(char reply) {
 	return expected[i].action;
 }
 
+void PgSQL_Relay::sets_answered(const Effect& effect, PgSQL_Relay_Backend_Stmts& backend) {
+	if (!effect.sets) return;
+	--pending_sets;
+	backend.settings_changed(); // also if nothing was reported: the setting can have its old value again
+}
+
 void PgSQL_Relay::cycle_ended(char status, PgSQL_Relay_Backend_Stmts& backend) {
 	size_t end = first;
 	while (end < expected.size() && expected[end].reply != 'Z') ++end;
@@ -480,11 +540,10 @@ void PgSQL_Relay::cycle_ended(char status, PgSQL_Relay_Backend_Stmts& backend) {
 	}
 	Effect* effect = end < expected.size() ? expected[end].effect.get() : nullptr;
 	if (effect && effect->all_dropped) drop_all_answered(effect->all_dropped);
-	// Also if nothing was reported: the setting can have its old value again.
-	if (effect && effect->sets) backend.settings_changed();
+	if (effect) sets_answered(*effect, backend);
 	if ((effect && !effect->changes.empty()) || report_cycles) {
 		report_cycles = report_cycles || status != 'I';
-		cycles.push_back({ status, error, rollback, commit,
+		cycles.push_back({ status, error, rollback, commit, effect && effect->several,
 			effect ? std::move(effect->changes) : std::vector<PgSQL_Relay_Changes_Ptr>() });
 	}
 	first = end < expected.size() ? end + 1 : end;
@@ -495,7 +554,11 @@ void PgSQL_Relay::cycle_ended(char status, PgSQL_Relay_Backend_Stmts& backend) {
 		first = 0;
 	}
 	error = rollback = commit = false;
-	if (status == 'I' && idle()) portals.clear(); // the portals ended with the transaction
+	if (status == 'I' && idle()) {
+		portals.clear(); // they ended with the transaction
+		transaction_sets = false;
+		local_path = 0;
+	}
 }
 
 // DISCARD ALL or DEALLOCATE ALL ran. What the client prepared behind it still will be.
@@ -539,8 +602,11 @@ void PgSQL_Relay::backend_messages(char* data, unsigned& size, PgSQL_Relay_Backe
 			if (copy_sync) {
 				copy_sync = false;
 				if (--pending_replies == 0) unsynced = true;
+				if (first < expected.size() && expected[first].reply == 'Z') {
+					if (const Effect* effect = expected[first].effect.get()) sets_answered(*effect, backend);
+					++first;
+				}
 				backend.cycle_answered(false);
-				if (first < expected.size() && expected[first].reply == 'Z') ++first;
 			}
 			if (*body == 'R') {
 				rollback = rollback || tag_is(body, len - 4, "ROLLBACK");
@@ -582,12 +648,13 @@ void PgSQL_Relay::reset() {
 	}
 	if (cycle_dropped) drop_all_answered(cycle_dropped);
 	cycle_dropped = 0;
-	cycle_sets = false;
+	cycle_sets = transaction_sets = false;
+	local_path = 0;
 	expected.clear();
 	first = 0;
 	cycles.clear();
 	report_cycles = false;
-	pending_replies = executes = 0;
+	pending_replies = executes = pending_sets = 0;
 	unsynced = execute_sync = copy_sync = error = rollback = commit = false;
 	last_message = 0;
 	portals.clear();

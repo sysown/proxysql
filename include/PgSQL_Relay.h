@@ -87,6 +87,7 @@ public:
 		bool error;
 		bool rollback; ///< A ROLLBACK ran, or a COMMIT that ended as one.
 		bool commit;
+		bool several;  ///< It had more than one statement.
 		std::vector<PgSQL_Relay_Changes_Ptr> changes;
 	};
 	/// Finds the changes in the text of a query. Null when they are not tracked.
@@ -133,7 +134,9 @@ private:
 	struct Execution {
 		PgSQL_Relay_Changes_Ptr changes;
 		bool drops_all { false }; // DISCARD ALL or DEALLOCATE ALL
-		bool sets { false };      // SET or RESET
+		bool sets { false };      // SET or RESET of one of 'parse_settings'
+		bool undoes_set { false }; // COMMIT, which ends a SET LOCAL, or ROLLBACK
+		uint64_t local_path { 0 }; // a hash of a SET LOCAL search_path
 	};
 	struct Client_Stmt {
 		PgSQL_Relay_Stmt_Ptr stmt; // null: there is no such statement
@@ -154,7 +157,8 @@ private:
 		std::string client_name;
 		Client_Stmt client_stmt;
 		// Of a whole cycle:
-		bool sets { false }; // a SET or RESET was executed
+		bool sets { false }; // one of 'parse_settings' can have changed
+		bool several { false }; // see Cycle
 		uint64_t all_dropped { 0 }; // number of a change that dropped all the statements of the client
 		std::vector<PgSQL_Relay_Changes_Ptr> changes;
 	};
@@ -170,6 +174,9 @@ private:
 	uint64_t client_changes { 0 };
 	uint64_t cycle_dropped { 0 }; // see Effect::all_dropped
 	bool cycle_sets { false };    // see Effect::sets
+	bool transaction_sets { false }; // the same for the transaction so far
+	uint64_t local_path { 0 };       // of this transaction. It is not in 'parse_settings', as it is not reported
+	unsigned pending_sets { 0 };  // cycles with those that are still to be answered
 
 	unsigned pending_replies { 0 };
 	// Extended-query messages were sent after the last of those: their work and their replies belong to
@@ -192,12 +199,13 @@ private:
 	void client_change_answered(const Effect& effect, bool done);
 	void drop_all_sent(PgSQL_Relay_Backend_Stmts& backend);
 	void drop_all_answered(uint64_t change);
+	void sets_answered(const Effect& effect, PgSQL_Relay_Backend_Stmts& backend);
 	void close(const PgSQL_Relay_Stmt_Ptr& stmt, PgSQL_Relay_Backend_Stmts& backend, std::string& out);
 	Action take(char reply);
-	/// Makes sure that the backend has a statement. 'action' is for the reply, if there is one.
+	/// Makes sure that the backend has a statement, or prepares it 'again'. 'action' is for the reply, if there is one.
 	/// Returns whether it was prepared now.
 	bool prepare(const PgSQL_Relay_Stmt_Ptr& stmt, Action action, PgSQL_Relay_Backend_Stmts& backend,
-		unsigned max_stmts, std::string& out);
+		unsigned max_stmts, std::string& out, bool again = false);
 	void all_statements_gone(PgSQL_Relay_Backend_Stmts& backend);
 };
 
