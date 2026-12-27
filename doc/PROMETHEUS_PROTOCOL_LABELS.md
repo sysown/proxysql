@@ -135,7 +135,7 @@ Added protocol labels to 8 Query Cache metrics:
 - `proxysql_query_cache_count_set_total`
 - `proxysql_query_cache_bytes_total` (op=written/read)
 - `proxysql_query_cache_purged_total`
-- `proxysql_query_cache_entries_total`
+- `proxysql_query_cache_entries_total` (a gauge, despite the name it keeps: the number of stored entries goes down on a purge or a flush)
 - `proxysql_query_cache_memory_bytes`
 
 ### 4. Metrics Update Coordination

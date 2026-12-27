@@ -298,7 +298,9 @@ static void phaseSilentBackend(PGconn* admin, PgSQL_Mock_Backend& mock, const st
 		}
 	}
 	// The ping can only start once the connection has sat idle for the 1 s interval.
-	const int pooled = pg_pool_wait(admin, MOCK_HG, "ConnUsed+ConnFree", 1, 5000);
+	// ConnFree, not ConnUsed+ConnFree: the worker answers the client first and hands the
+	// connection to the pool after it, and poolMode() reads the free connections only.
+	const int pooled = pg_pool_wait(admin, MOCK_HG, "ConnFree", 1, 5000);
 	const std::string got_mode = poolMode(admin, MOCK_HG);  // read before the ping can start, 1 s from now
 	markLog();
 	const int left = pg_pool_wait(admin, MOCK_HG, "ConnUsed+ConnFree", 0, 5000);
@@ -345,7 +347,9 @@ static bool startCase(MockCase& f, const std::vector<Step>& ping_steps) {
 		}
 	}
 	markLog();
-	if (!served || pg_pool_wait(f.admin, MOCK_HG, "ConnUsed+ConnFree", 1, 5000) != 1) return false;
+	// ConnFree, not ConnUsed+ConnFree: the worker answers the client first and hands the
+	// connection to the pool after it, and poolMode() reads the free connections only.
+	if (!served || pg_pool_wait(f.admin, MOCK_HG, "ConnFree", 1, 5000) != 1) return false;
 	const std::string got_mode = poolMode(f.admin, MOCK_HG);  // before the first ping, 1 s from now
 	if (got_mode != f.mode) {
 		diag("the pooled connection is %s, not %s", got_mode.c_str(), f.mode);

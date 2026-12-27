@@ -188,6 +188,8 @@ struct bootstrap_info_t {};
  * MySQL field lengths are preserved when binding values to SQLite.
  */
 bool import_bootstrap_users(SQLite3DB* db, MYSQL_RES* users, std::string& error);
+/// Whether the statement a client sent to the Admin interface is a PRAGMA (see Admin_Handler.cpp).
+bool admin_statement_is_pragma(const char* query);
 
 // ProxySQL_Admin shared variables
 extern int admin__web_verbosity;
@@ -935,7 +937,6 @@ class ProxySQL_Admin {
 
 #ifdef PROXYSQLTSDB
 	// TSDB
-	void init_tsdb_variables();
 	void flush_tsdb_variables___runtime_to_database(SQLite3DB *db, bool replace, bool del, bool onlyifempty, bool runtime=false);
 	FlushVariableStats flush_tsdb_variables___database_to_runtime(SQLite3DB *db, bool replace);
 	void load_tsdb_variables_to_runtime() { flush_tsdb_variables___database_to_runtime(admindb, true); }

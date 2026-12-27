@@ -234,6 +234,20 @@ static void test_rst_then_stmt_flush_cont() {
 	destroy_conn(c);
 }
 
+// Read a message of `want` bytes: TCP may deliver it in pieces. Bytes that follow it are read too, so
+// that a message that is too long does not pass. Returns the number of bytes read.
+static ssize_t recv_message(int fd, char* buf, size_t size, size_t want) {
+	size_t got = 0;
+	while (got < size) {
+		pollfd pfd{fd, POLLIN, 0};
+		if (::poll(&pfd, 1, got < want ? 1000 : 0) <= 0) break;
+		const ssize_t n = ::recv(fd, buf + got, size - got, 0);
+		if (n <= 0) break;
+		got += n;
+	}
+	return got;
+}
+
 // Case 5 (control): healthy peer, small query. Nothing may be torn down.
 static void test_healthy_control() {
 	TcpPair p = make_tcp_pair();
@@ -246,17 +260,47 @@ static void test_healthy_control() {
 	ok(c->is_connected() && c->fd >= 0 && c->is_connection_in_reusable_state(),
 	   "control: healthy connection stays live and reusable");
 	char buf[64] = {0};
-	pollfd pfd{p.peer, POLLIN, 0};
-	ssize_t n = (::poll(&pfd, 1, 1000) > 0) ? ::recv(p.peer, buf, sizeof(buf), 0) : -1;
 	// 'Q' + int32 length + "SELECT 1" + one NUL terminator.
-	ok(n == 1 + 4 + (ssize_t)(sizeof(SELECT1) - 1) + 1 && buf[0] == 'Q',
+	const size_t want = 1 + 4 + (sizeof(SELECT1) - 1) + 1;
+	const ssize_t n = recv_message(p.peer, buf, sizeof(buf), want);
+	ok(n == (ssize_t)want && buf[0] == 'Q',
 	   "control: peer received one well-formed Query message (%zd bytes)", n);
 	::close(p.peer);
 	destroy_conn(c);
 }
 
+// Case 6: the Query message as the backend receives it. Callers pass a length with or without the
+// terminator, and the message must hold the text up to its first NUL and exactly one NUL. All of them
+// go through one connection, as a pooled one: nothing of a query may stay for the next.
+struct WireCase { const char* name; const char* ptr; size_t length; const char* wire; size_t wire_len; };
+static const WireCase wire_cases[] = {
+	{ "length without the NUL", "SELECT 1", 8, "Q\0\0\0\x0dSELECT 1\0", 14 },
+	{ "length with the NUL", "SELECT 22", 10, "Q\0\0\0\x0eSELECT 22\0", 15 },
+	{ "length cuts the text", "SELECT 12345", 8, "Q\0\0\0\x0dSELECT 1\0", 14 },
+	{ "text after an embedded NUL", "SELECT 3\0DROP", 13, "Q\0\0\0\x0dSELECT 3\0", 14 },
+	{ "empty query", "", 1, "Q\0\0\0\x05\0", 6 },
+	{ "zero length", "SELECT 1", 0, "Q\0\0\0\x05\0", 6 },
+};
+static constexpr size_t n_wire_cases = sizeof(wire_cases) / sizeof(wire_cases[0]);
+
+static void test_query_message_on_the_wire() {
+	TcpPair p = make_tcp_pair();
+	if (p.client < 0) { BAIL_OUT("loopback pair failed"); }
+	PgSQL_Connection* c = make_native_conn(p.client);
+	for (const WireCase& w : wire_cases) {
+		c->set_query(w.ptr, w.length);
+		c->query_start();
+		char buf[64] = {0};
+		const ssize_t n = recv_message(p.peer, buf, sizeof(buf), w.wire_len);
+		ok(n == (ssize_t)w.wire_len && memcmp(buf, w.wire, w.wire_len) == 0,
+		   "Query message, %s: %zu bytes expected, got %zd", w.name, w.wire_len, n);
+	}
+	::close(p.peer);
+	destroy_conn(c);
+}
+
 int main() {
-	plan(5 + 4 + 5 + 4 + 4 + 3);
+	plan(5 + 4 + 5 + 4 + 4 + 3 + n_wire_cases);
 	// Same environment as ProxySQL, which ignores SIGPIPE process-wide (native send()
 	// also passes MSG_NOSIGNAL).
 	signal(SIGPIPE, SIG_IGN);
@@ -268,6 +312,7 @@ int main() {
 	test_rst_then_stmt_send();          // 4
 	test_rst_then_stmt_flush_cont();    // 4
 	test_healthy_control();             // 3
+	test_query_message_on_the_wire();   // n_wire_cases
 
 	test_cleanup_minimal();
 	return exit_status();

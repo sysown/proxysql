@@ -648,6 +648,19 @@ bool PgSQL_TxnCmdParser::reads_as_digest(const char* text) noexcept {
     return strstr(text, "--") == nullptr && strstr(text, "/*") == nullptr && strpbrk(text, "'$") == nullptr;
 }
 
+bool PgSQL_TxnCmdParser::may_be_txn_command(std::string_view text) noexcept {
+    const size_t start = skip_space(text, 0);
+    size_t end = start;
+    while (end < text.size() && ((text[end] | 0x20) >= 'a' && (text[end] | 0x20) <= 'z')) end++;
+    if (end == start) return true; // not a word: what the digest starts with is not known
+    // Every first word that parse() knows.
+    const std::string_view word = text.substr(start, end - start);
+    for (const char* cmd : { "begin", "start", "savepoint", "release", "prepare", "rollback", "abort", "commit", "end" }) {
+        if (iequals(word, cmd)) return true;
+    }
+    return false;
+}
+
 TxnCmd PgSQL_TxnCmdParser::parse(std::string_view input) noexcept {
     TxnCmd cmd;
 

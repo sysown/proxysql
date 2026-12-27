@@ -360,6 +360,9 @@ PG_ASYNC_ST PgSQL_Connection::handler(short event) {
 #if ENABLE_TIMER
 	Timer timer(myds->sess->thread->Timers.Connections_Handlers);
 #endif // ENABLE_TIMER
+#ifdef PROXYSQL31
+	result_fetch_paused = false;
+#endif
 	uint64_t processed_bytes = 0;	// issue #527 : this variable will store the amount of bytes processed during this event
 	if (handler_first_call) {
 		// it is the first time handler() is being called.
@@ -581,6 +584,9 @@ handler_again:
 		if (myds->sess && myds->sess->client_myds && myds->sess->mirror == false) { // see issue#4072
 			const unsigned int buffered_data = myds->sess->client_myds->PSarrayOUT->len * PGSQL_RESULTSET_BUFLEN;
 			if (buffered_data > overflow_safe_multiply<8,unsigned int>(pgsql_thread___threshold_resultset_size)) {
+#ifdef PROXYSQL31
+				result_fetch_paused = true;
+#endif
 				next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause . See #1232
 				break;
 			}
@@ -613,6 +619,9 @@ handler_again:
 			// framed rest for the next entry; pausing on anything else would make that
 			// entry recv() first, and wait on a socket that has nothing left to send.
 			if (native_fetch_paused) {
+#ifdef PROXYSQL31
+				result_fetch_paused = true;
+#endif
 				next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 				break;
 			}
@@ -713,6 +722,9 @@ handler_again:
 					break;
 				case PGRES_COPY_OUT:
 					if (handle_copy_out(result.get(), &processed_bytes) == false) {
+#ifdef PROXYSQL31
+						result_fetch_paused = true;
+#endif
 						next_event(ASYNC_USE_RESULT_CONT);
 						return async_state_machine; // Threashold for result size reached. Pause temporarily
 					}
@@ -806,6 +818,9 @@ handler_again:
 					processed_bytes += bytes_recv;	// issue #527 : this variable will store the amount of bytes processed during this event
 					
 					if (suspend_resultset_fetch(processed_bytes)) {
+#ifdef PROXYSQL31
+						result_fetch_paused = true;
+#endif
 						next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 						break;
 					} else {
@@ -824,6 +839,9 @@ handler_again:
 				processed_bytes += bytes_recv;	// issue #527 : this variable will store the amount of bytes processed during this event
 
 				if (suspend_resultset_fetch(processed_bytes)) {
+#ifdef PROXYSQL31
+					result_fetch_paused = true;
+#endif
 					next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 					break;
 				} else {
@@ -1658,9 +1676,9 @@ void PgSQL_Connection::connect_cont(short event) {
 // TLS is NOT handled here (sub-task 1.6b). Backends requiring SSL are assumed
 // non-SSL for now; a backend that rejects plaintext will surface as an error.
 
-// Build a one-byte-typed frontend message ('p' PasswordMessage / SASL response)
-// into native_outbuf: type byte, int32 big-endian length (= 4 + bodylen), body.
-static void pg_append_typed_msg(std::string& out, char type, const unsigned char* body, size_t bodylen) {
+// Header of a one-byte-typed frontend message whose body, of `bodylen` bytes, the caller
+// appends: type byte, int32 big-endian length (= 4 + bodylen).
+static void pg_append_typed_header(std::string& out, char type, size_t bodylen) {
 	uint32_t len = (uint32_t)(4 + bodylen);
 	unsigned char hdr[5];
 	hdr[0] = (unsigned char)type;
@@ -1669,6 +1687,12 @@ static void pg_append_typed_msg(std::string& out, char type, const unsigned char
 	hdr[3] = (len >> 8) & 0xff;
 	hdr[4] = len & 0xff;
 	out.append((const char*)hdr, 5);
+}
+
+// Build a one-byte-typed frontend message ('p' PasswordMessage / SASL response)
+// into native_outbuf: header and body.
+static void pg_append_typed_msg(std::string& out, char type, const unsigned char* body, size_t bodylen) {
+	pg_append_typed_header(out, type, bodylen);
 	if (bodylen) out.append((const char*)body, bodylen);
 }
 
@@ -3373,12 +3397,10 @@ void PgSQL_Connection::query_start() {
 		// client queries, which the backend rejects with 08P01 "invalid message
 		// format". Normalize by taking the SQL up to the first NUL (bounded by
 		// query.length) and appending a single terminator.
-		size_t sql_len = 0;
-		if (query.ptr) { while (sql_len < query.length && query.ptr[sql_len] != '\0') sql_len++; }
-		std::string qbody;
-		if (sql_len) qbody.assign(query.ptr, sql_len);
-		qbody.push_back('\0');
-		pg_append_typed_msg(native_outbuf, 'Q', (const unsigned char*)qbody.data(), qbody.size());
+		const size_t sql_len = query.ptr ? strnlen(query.ptr, query.length) : 0;
+		pg_append_typed_header(native_outbuf, 'Q', sql_len + 1);
+		if (sql_len) native_outbuf.append(query.ptr, sql_len);
+		native_outbuf.push_back('\0');
 		if (!native_send_or_buffer(PG_Native_Conn_St::DONE)) {
 			// native_send_or_buffer drives native_st for the connect handshake; in
 			// the query path we only care about the flush result. A false return

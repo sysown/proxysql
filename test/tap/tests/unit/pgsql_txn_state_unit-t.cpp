@@ -1428,6 +1428,56 @@ static void test_parser_raw_text_reads_as_digest() {
 	}
 }
 
+// Without a digest, handle_transaction_state() builds one only for a statement that may_be_txn_command() does not
+// rule out. A command it wrongly rules out is one the tracker never sees.
+static const char* const txn_first_word_stmts[] = {
+	"  \n BEGIN", "/* c */ BEGIN", "/*c*/COMMIT", "-- c\nROLLBACK", "/* a /* b */ c */ SAVEPOINT s", "BEGIN;",
+	"BEGIN/* c */", "COMMIT;SELECT 1", "abort", "End", "-- a\r-- b\n\t/* c */release s", "sTaRt transaction",
+	"Prepare Transaction 'g'",
+};
+static const char* const other_first_word_stmts[] = {
+	"SELECT 1", "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 2", "update t set begin = 1",
+	"WITH a AS (SELECT 1) SELECT * FROM a", "/* BEGIN */ SELECT 1", "-- COMMIT\nSELECT 1", "BEGINNING", "BEGI",
+	"commits", "SET x = 1", "SELECT 1; COMMIT",
+};
+static constexpr size_t n_txn_first_word = sizeof(txn_first_word_stmts) / sizeof(txn_first_word_stmts[0]);
+static constexpr size_t n_other_first_word = sizeof(other_first_word_stmts) / sizeof(other_first_word_stmts[0]);
+
+static void test_parser_may_be_txn_command() {
+	for (const char* q : txn_first_word_stmts) {
+		ok(PgSQL_TxnCmdParser::may_be_txn_command(q), "parser: '%s' may be a transaction command", q);
+	}
+	for (const char* q : other_first_word_stmts) {
+		ok(PgSQL_TxnCmdParser::may_be_txn_command(q) == false, "parser: '%s' is no transaction command", q);
+	}
+	ok(PgSQL_TxnCmdParser::may_be_txn_command(std::string_view("COMMIT", 7)),
+		"parser: the NUL that a Simple Query's length includes ends the word");
+
+	// Statements put together from pieces: whatever is ruled out must be UNKNOWN by its digest too.
+	static const char* const pieces[] = { "BEGIN", "commit", "END", "ROLLBACK", "Abort", "SAVEPOINT", "release", "START",
+		"PREPARE", "TRANSACTION", "SELECT", "x", "1", "'a'", "\"b\"", "$$c$$", "E'\\''", "U&'d'", "::int", "/*", "*/", "/* e */",
+		"--", "-- f\n", "\n", "\r", "\t", "\v", " ", " ", ";", ",", "(", ")", "-", "/", "$", "_", "\xc3\xa9" };
+	uint32_t rnd = 6508;
+	auto next = [&rnd](uint32_t n) { rnd = rnd * 1103515245u + 12345u; return (rnd >> 16) % n; };
+	PgSQL_TxnCmdParser parser;
+	std::string bad;
+	unsigned ruled_out = 0, commands = 0;
+	for (int i = 0; i < 200000 && bad.empty(); i++) {
+		std::string q;
+		for (uint32_t n = 1 + next(6); n > 0; n--) q += pieces[next(sizeof(pieces) / sizeof(pieces[0]))];
+		char* digest = pgsql_query_full_digest(q.c_str());
+		const bool is_command = parser.parse(digest).type != TxnCmd::Type::UNKNOWN;
+		const bool may_be = PgSQL_TxnCmdParser::may_be_txn_command(q);
+		if (is_command && may_be == false) bad = q;
+		ruled_out += may_be == false;
+		commands += is_command;
+		free(digest);
+	}
+	ok(bad.empty(), "parser: no transaction command is ruled out (first: '%s')", bad.c_str());
+	ok(ruled_out > 10000 && commands > 10000, "parser: the generated statements cover both answers (%u ruled out, %u commands)",
+		ruled_out, commands);
+}
+
 // ============================================================
 // D8's count guard in PgSQL_Session::apply_multi_stmts()
 // ============================================================
@@ -1545,7 +1595,7 @@ static void test_multi_stmt_count_guard() {
 }
 
 int main() {
-	plan(194 + n_raw_path + n_digest_path + n_guard_cases);
+	plan(194 + n_raw_path + n_digest_path + n_txn_first_word + n_other_first_word + 3 + n_guard_cases);
 	test_init_minimal();
 
 	// --- Parser tests (54 tests) ---
@@ -1624,6 +1674,7 @@ int main() {
 	// Grand total: 54 + 131 + 6 = 191
 
 	test_parser_raw_text_reads_as_digest();         // n_raw_path + n_digest_path
+	test_parser_may_be_txn_command();               // n_txn_first_word + n_other_first_word + 3
 
 	test_multi_stmt_count_guard();                  // n_guard_cases
 

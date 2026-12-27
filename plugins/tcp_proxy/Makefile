@@ -66,6 +66,10 @@ HEADERS := $(wildcard $(PLUGIN_DIR)/include/*.h) \
 	$(PLUGIN_DIR)/exports.map
 OBJS := $(patsubst $(PLUGIN_DIR)/src/%.cpp,$(ODIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
+
+# The plugin's build identity: see plugins/plugin_build_id.mk.
+include $(PROXYSQL_PATH)/plugins/plugin_build_id.mk
+OBJS += $(PLUGIN_BUILD_ID_OBJ)
 DEPFLAGS := -MMD -MP
 
 .DEFAULT_GOAL := all

@@ -110,6 +110,10 @@ SRCS := $(PLUGIN_DIR)/src/duckdb_mysql_select_compat.cpp $(PLUGIN_DIR)/src/duckd
 HEADERS := $(wildcard $(PLUGIN_DIR)/include/*.h) $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
 OBJS := $(patsubst $(PLUGIN_DIR)/src/%.cpp,$(ODIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
+
+# The plugin's build identity: see plugins/plugin_build_id.mk.
+include $(PROXYSQL_PATH)/plugins/plugin_build_id.mk
+OBJS += $(PLUGIN_BUILD_ID_OBJ)
 DEPFLAGS := -MMD -MP
 
 $(ODIR):
@@ -187,17 +191,19 @@ $(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(DUCKDB_AR) $(BUILDFLAGS_STAMP)
 #     -exported_symbol,_<name> is the ld64 analogue -- it hides everything
 #     except the named symbol(s) (Mach-O prepends "_" to C symbol names).
 #     Used in the single-flag form (rather than -exported_symbols_list with
-#     a file) because exactly one symbol -- the extern "C" entry point
-#     proxysql_plugin_descriptor_v1 -- is meant to be exported.
+#     a file) because only the two extern "C" entry points the loader looks
+#     up are meant to be exported: proxysql_plugin_build_id_v1, which it
+#     checks first, and proxysql_plugin_descriptor_v1.
 # Neither branch changes which archives/objects get linked (unlike
 # --whole-archive or hand-listing archives).
 #
-# Native macOS validation also checks that only the descriptor is exported
+# Native macOS validation also checks that only these two are exported
 # and exercises DuckDB queries after loading the plugin in a PROXYSQL40 core.
 PLUGIN_LDFLAGS :=
 PLUGIN_SYSTEM_LIBS := -lm -lpthread
 ifeq ($(UNAME_S),Darwin)
-PLUGIN_LDFLAGS += -Wl,-undefined,dynamic_lookup -Wl,-exported_symbol,_proxysql_plugin_descriptor_v1
+PLUGIN_LDFLAGS += -Wl,-undefined,dynamic_lookup -Wl,-exported_symbol,_proxysql_plugin_descriptor_v1 \
+	-Wl,-exported_symbol,_proxysql_plugin_build_id_v1
 else
 PLUGIN_LDFLAGS += -Wl,--exclude-libs,ALL
 PLUGIN_SYSTEM_LIBS += -ldl

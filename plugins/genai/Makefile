@@ -113,11 +113,15 @@ HEADERS := $(wildcard $(PLUGIN_DIR)/include/*.h) \
 	$(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
 OBJS := $(patsubst $(PLUGIN_DIR)/src/%.cpp,$(ODIR)/%.o,$(SRCS))
 
+# The plugin's build identity: see plugins/plugin_build_id.mk.
+include $(PROXYSQL_PATH)/plugins/plugin_build_id.mk
+OBJS += $(PLUGIN_BUILD_ID_OBJ)
+
 $(ODIR):
 	mkdir -p $(ODIR)
 	mkdir -p $(ODIR)/tool_handlers
 
-$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) | $(ODIR)
+$(ODIR)/%.o: $(PLUGIN_DIR)/src/%.cpp $(HEADERS) $(PLUGIN_FLAVOR_STAMP) | $(ODIR)
 	@mkdir -p $(dir $@)
 	$(CXX) -c -o $@ $< $(CXXFLAGS) $(IDIRS)
 

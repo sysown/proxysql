@@ -22,7 +22,6 @@ struct p_qc_counter {
 		query_cache_bytes_in,
 		query_cache_bytes_out,
 		query_cache_purged,
-		query_cache_entries,
 		SIZE_
 	};
 };
@@ -30,6 +29,7 @@ struct p_qc_counter {
 struct p_qc_gauge {
 	enum metric : uint8_t {
 		query_cache_memory_bytes = 0,
+		query_cache_entries, ///< entries stored now: goes down on a purge or a flush, so not a counter
 		SIZE_
 	};
 };
@@ -126,11 +126,15 @@ class Query_Cache {
 		void purge_some(uint64_t QCnow_ms, bool aggressive);
 
 		/**
-		 * Retrieves the total data size of the key-value store in the KV_BtreeArray.
-		 * The data size is calculated by multiplying the number of entries in the store
-		 * with the size of each entry, including the size of the value, pointers, and metadata.
+		 * Retrieves the size of the entries' metadata: the number of entries multiplied by
+		 * the size of an entry, its pointers and its key. The size of the values is not
+		 * included.
 		 *
-		 * @return The total data size of the key-value store.
+		 * The number of entries is counted for the whole cache and not for this
+		 * KV_BtreeArray, so this is the same figure whichever KV_BtreeArray is asked: it
+		 * must not be summed over them.
+		 *
+		 * @return The metadata size of all the entries in the cache.
 		 */
 		uint64_t get_data_size() const;
 

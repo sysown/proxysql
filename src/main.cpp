@@ -2036,10 +2036,6 @@ bool ProxySQL_Main_init_phase3___start_all() {
 		GloAdmin->init_ldap_variables();
 	}
 
-#ifdef PROXYSQLTSDB
-	GloAdmin->init_tsdb_variables();
-#endif
-
 // init_genai_variables() / init_mcp_variables() moved to the genai
 // plugin's start() callback (Steps 4.C, 4.F, 5).  Core no longer
 // reaches into the runtime via init_*_variables; the plugin pulls
@@ -2066,6 +2062,12 @@ void ProxySQL_Main_init_phase4___shutdown() {
 	// Stop accepting admin work and wait for all detached admin clients before
 	// the modules used by admin queries are joined or destroyed.
 GloAdmin->shutdown_threads();
+	// The Cluster threads are detached and use all the modules, including the plugins. A thread that survives
+	// PROXYSQL RESTART would use destroyed modules, and keep monitoring its peer next to the new thread.
+	if (ProxySQL_Cluster::wait_monitor_threads(10000) == false) {
+		proxy_warning("Cluster: shutdown continues with %u monitoring threads still running\n",
+			ProxySQL_Cluster::monitor_threads_active.load());
+	}
 #ifdef PROXYSQL40
 	// Admin cannot restart HTTP after this point. Drain web handlers while
 	// the AWS service and all core runtime dependencies are still alive.

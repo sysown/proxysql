@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <stddef.h>
 #include "c_tokenizer.h"
+#include "digest_fast_path.h"
 
 extern __thread int  pgsql_thread___query_digests_max_query_length;
 extern __thread bool pgsql_thread___query_digests_lowercase;
@@ -468,6 +469,11 @@ static inline char* get_result_buffer(int len, char* buf) {
 
 	return r;
 }
+
+// Characters for the shortcuts of digest_fast_path.h, from the conditions of get_next_st(): comments, '$', strings,
+// quoted identifiers and casts can start anywhere; NULL, ARRAY, TRUE, FALSE and the prefixes U&, E, B, X at the
+// beginning of a word. A new condition in get_next_st() needs its first character here.
+static constexpr digest_char_table pgsql_char_table = make_digest_char_table("/-$'\":", "natfuebx");
 
 /**
  * @brief Return the next st to be processed. State filtering based on end of query being reached is also
@@ -2071,6 +2077,10 @@ void stage_1_parsing(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_s
 			break;
 		}
 		if (cur_st == st_no_mark_found) {
+			if (DIGEST_FAST_PATH && digest_copy_plain(pgsql_shared_st, pgsql_char_table, opts->lowercase, digest_len_limit(pgsql_shared_st, pgsql_cmnt_type_1_st) - (pgsql_shared_st->res_cur_pos - pgsql_shared_st->res_init_pos))) {
+				continue;
+			}
+
 			// update the last position over the return buffer to be the current position
 			pgsql_shared_st->res_pre_pos = pgsql_shared_st->res_cur_pos;
 			cur_st = get_next_st(opts, pgsql_shared_st);
@@ -2138,6 +2148,9 @@ void stage_1_parsing(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_s
 					}
 					break;
 				case st_literal_string:
+					if (DIGEST_FAST_PATH && literal_str_st->delim_num == 1 && digest_skip_literal(pgsql_shared_st, literal_str_st->delim_char)) {
+						continue;
+					}
 					// NOTE: Not required to copy since spaces are not going to be processed here
 					pgsql_shared_st->copy_next_char = 0;
 					cur_st = process_literal_string(pgsql_shared_st, literal_str_st);
@@ -2287,6 +2300,10 @@ void stage_2_parsing(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_s
 
 	// second stage: Space and (+|-) replacement
 	while (pgsql_shared_st->res_cur_pos <= digest_end) {
+		if (DIGEST_FAST_PATH) {
+			digest_stage_2_copy(pgsql_shared_st, pgsql_char_table, digest_end, opts->replace_number);
+			if (pgsql_shared_st->res_cur_pos > digest_end) break;
+		}
 		if (*pgsql_shared_st->res_cur_pos == ' ') {
 			char lc = '0';
 
@@ -2408,6 +2425,11 @@ void stage_3_parsing(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_s
 	int min_group_size = opts->grouping_limit*2 + 7;
 	const ptrdiff_t lookback = ptrdiff_t(pgsql_shared_st->gl_c_offset) - pgsql_stage_3_st->c_offset + min_group_size + 1;
 	set_stage_next_start_pos(pgsql_shared_st, digest_end, pgsql_stage_3_st->pre_it_pos, lookback);
+
+	if (DIGEST_FAST_PATH) {
+		pgsql_shared_st->res_cur_pos = pgsql_shared_st->res_pre_pos =
+			digest_stage_3_start(pgsql_shared_st->res_init_pos, pgsql_shared_st->res_cur_pos, digest_end, opts->grouping_limit);
+	}
 
 	char group_candidate = 0;
 
@@ -2670,6 +2692,11 @@ void stage_4_parsing(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_s
 
 	// compute the starting point for the fourth stage
 	set_stage_next_start_pos(pgsql_shared_st, digest_end, pgsql_stage_4_st->pre_it_pos, lookback);
+
+	if (DIGEST_FAST_PATH) {
+		pgsql_shared_st->res_cur_pos = pgsql_shared_st->res_pre_pos =
+			digest_stage_4_start(pgsql_shared_st->res_init_pos, pgsql_shared_st->res_cur_pos, digest_end, opts->grouping_limit);
+	}
 
 	// it's a fixed pattern, we can perform a lookahead replacement
 	while (pgsql_shared_st->res_cur_pos <= digest_end) {

@@ -98,6 +98,22 @@ class BaseHGC {	// MySQL Host Group Container
 #ifdef PROXYSQL31
 	HostgroupPoolStats pool_stats;
 	PoolFairness pool_fairness;
+	// Recompute under the manager lock and publish directly to workers.
+	void refresh_configured_connections() {
+		uint64_t configured_connections = 0;
+		for (unsigned i = 0; i < mysrvs->cnt(); ++i) {
+			auto* server = mysrvs->idx(i);
+			server->shared_max_connections.store(server->max_connections, std::memory_order_relaxed);
+			// Removed servers remain in the container until used connections drain.
+			const auto status = [&] {
+				if constexpr (std::is_same_v<HGC, MyHGC>) return server->get_status();
+				else return server->status;
+			}();
+			if (status != MYSQL_SERVER_STATUS_OFFLINE_HARD && server->max_connections > 0)
+				configured_connections += server->max_connections;
+		}
+		pool_stats.set_configured_connections(configured_connections);
+	}
 #endif
 	std::atomic<uint32_t> num_online_servers;
 #ifdef PROXYSQL31

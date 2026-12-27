@@ -3,6 +3,7 @@
 
 PROXYSQL_PATH := $(shell while [ ! -f ./src/proxysql_global.cpp ]; do cd ..; done; pwd)
 
+include $(PROXYSQL_PATH)/test/tap/build_version.mk
 include $(PROXYSQL_PATH)/include/makefiles_vars.mk
 include $(PROXYSQL_PATH)/test/tap/connector_tier.mk
 include $(PROXYSQL_PATH)/include/makefiles_paths.mk
@@ -314,7 +315,12 @@ test_duckdb_replica_recovery-t test_duckdb_replica_bench-t test_duckdb_mysql_typ
 ifeq ($(PROXYSQL40),1)
 CLUSTER_LEADER_TEST_PLUGIN := $(PROXYSQL_PATH)/test/tap/test_helpers/libproxysql_fake_plugin.so
 test_cluster_leader_election-t: $(CLUSTER_LEADER_TEST_PLUGIN)
-$(CLUSTER_LEADER_TEST_PLUGIN): $(PROXYSQL_PATH)/test/tap/test_helpers/fake_plugin.cpp $(PROXYSQL_PATH)/include/ProxySQL_Plugin.h
+# Always asked: the plugin carries the build identity of the core (it changes at every
+# commit), and only the unit Makefile knows whether the plugin still has the current
+# one. It leaves a current plugin alone, so the test is not linked again.
+.PHONY: cluster_leader_test_plugin_force
+cluster_leader_test_plugin_force:
+$(CLUSTER_LEADER_TEST_PLUGIN): cluster_leader_test_plugin_force
 	$(MAKE) -C unit $@
 endif
 

@@ -220,6 +220,67 @@ static bool cluster_fetch_peer_uuid(MYSQL *conn, char *hostname, uint16_t port) 
 }
 
 #endif /* PROXYSQL40 */
+
+/**
+ * @brief Sleeps for the specified time, or until the shutdown starts.
+ */
+static void cluster_monitor_sleep_ms(unsigned long ms) {
+	while (ms > 0 && glovars.shutdown == 0) {
+		const unsigned long step = std::min(ms, 100UL);
+		usleep(step * 1000);
+		ms -= step;
+	}
+}
+
+/**
+ * @brief Open connections to the Cluster peers, with a duplicate of their socket. Used by the shutdown to
+ *  interrupt a thread that waits for the reply of a peer: these reads have no timeout.
+ * @details A duplicate, because the client library closes its socket by itself after an error, and another
+ *  connection could be already using the same number.
+ */
+static std::mutex peer_connections_mutex;
+static std::unordered_map<MYSQL*, int> peer_connections;
+
+static void forget_peer_connection(MYSQL* conn) {
+	const std::lock_guard<std::mutex> lock(peer_connections_mutex);
+	const auto it = peer_connections.find(conn);
+	if (it != peer_connections.end()) {
+		close(it->second);
+		peer_connections.erase(it);
+	}
+}
+
+/**
+ * @brief Connects to a Cluster peer. The connection must be closed with 'peer_close'.
+ * @return NULL if the connection fails, or if the shutdown already started.
+ */
+static MYSQL* peer_connect(MYSQL* conn, const char* host, const cluster_creds_t& creds, uint16_t port) {
+	// After an error the monitoring thread connects again with the same handle, without closing it
+	forget_peer_connection(conn);
+	if (glovars.shutdown) return NULL;
+	MYSQL* res = mysql_real_connect(conn, host, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0);
+	if (res) {
+		const std::lock_guard<std::mutex> lock(peer_connections_mutex);
+		peer_connections[conn] = dup(mysql_get_socket(conn));
+	}
+	return res;
+}
+
+static void peer_close(MYSQL* conn) {
+	forget_peer_connection(conn);
+	mysql_close(conn);
+}
+
+/**
+ * @brief Makes fail any read or write in progress on the connections to the peers.
+ */
+static void interrupt_peer_connections() {
+	const std::lock_guard<std::mutex> lock(peer_connections_mutex);
+	for (const auto& connection : peer_connections) {
+		shutdown(connection.second, SHUT_RDWR);
+	}
+}
+
 void * ProxySQL_Cluster_Monitor_thread(void *args) {
 	pthread_attr_t thread_attr;
 	size_t tmp_stack_size=0;
@@ -279,7 +340,7 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 			}
 			// FIXME: add optional support for compression
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Connecting to peer %s:%d\n", node->hostname, node->port);
-			MYSQL* rc_conn = mysql_real_connect(conn, node->get_host_address(), creds.user.c_str(), creds.pass.c_str(), NULL, node->port, NULL, 0);
+			MYSQL* rc_conn = peer_connect(conn, node->get_host_address(), creds, node->port);
 
 			if (rc_conn) {
 #ifdef PROXYSQL40
@@ -349,11 +410,11 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 					mysql_free_result(result);
 					if (same_version == false) {
 						proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Remote peer %s:%d proxysql version or plugin set is different. Closing connection\n", node->hostname, node->port);
-						mysql_close(conn);
+						peer_close(conn);
 						conn = mysql_init(NULL);
 						int exit_after_N_seconds = 30; // hardcoded sleep time
 						while (glovars.shutdown == 0 && exit_after_N_seconds) {
-							sleep(1);
+							cluster_monitor_sleep_ms(1000);
 							exit_after_N_seconds--;
 						}
 						rc_query = 1;
@@ -489,7 +550,7 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 						unsigned long long e_ms = elapsed_time / 1000;
 						int ci = __sync_fetch_and_add(&GloProxyCluster->cluster_check_interval_ms,0);
 						if ((unsigned) ci > e_ms) {
-							usleep((ci-e_ms)*1000); // remember, usleep is in us
+							cluster_monitor_sleep_ms(ci-e_ms);
 						}
 					}
 				}
@@ -497,10 +558,10 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 					// we arent' shutting down, but the query failed
 				}
 				if (conn->net.pvio) {
-					mysql_close(conn);
+					peer_close(conn);
 					conn = NULL;
 					int ci = __sync_fetch_and_add(&GloProxyCluster->cluster_check_interval_ms,0);
-					usleep(ci*1000); // remember, usleep is in us
+					cluster_monitor_sleep_ms(ci);
 				}
 			} else {
 				proxy_warning("Cluster: unable to connect to peer %s:%d . Error: %s\n", node->hostname, node->port, mysql_error(conn));
@@ -508,26 +569,28 @@ void * ProxySQL_Cluster_Monitor_thread(void *args) {
 				GloProxyCluster->Update_Node_Failure(node->hostname, node->port);
 #endif /* PROXYSQL40 */
 				node->resolve_hostname();
-				mysql_close(conn);
+				peer_close(conn);
 				conn = mysql_init(NULL);
 				int ci = __sync_fetch_and_add(&GloProxyCluster->cluster_check_interval_ms,0);
-				usleep(ci*1000); // remember, usleep is in us
-				sleep(1); // sleep for longer
+				cluster_monitor_sleep_ms(ci);
+				cluster_monitor_sleep_ms(1000); // sleep for longer
 			}
 		} else {
-			sleep(1);	// do not monitor if the username is empty
+			cluster_monitor_sleep_ms(1000);	// do not monitor if the username is empty
 		}
 		rc_bool = GloProxyCluster->Update_Node_Metrics(node->hostname, node->port, NULL, 0); // added extra check, see #1323
 	}
 __exit_monitor_thread:
 	if (conn) {
-		mysql_close(conn);
+		peer_close(conn);
 	}
 	proxy_info("Cluster: closing thread for peer %s:%d\n", node->hostname, node->port);
 	delete node;
 	mysql_thread_end();
 
 	__sync_fetch_and_sub(&GloVars.statuses.stack_memory_cluster_threads,tmp_stack_size);
+	// Must be last: after this the shutdown can destroy the modules
+	ProxySQL_Cluster::monitor_threads_active.fetch_sub(1);
 
 	return NULL;
 }
@@ -1345,9 +1408,7 @@ void ProxySQL_Cluster::pull_mysql_query_rules_from_peer(const string& expected_c
 			}
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching MySQL Query Rules from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 			proxy_info("Cluster: Fetching MySQL Query Rules from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
-			MYSQL* rc_conn = mysql_real_connect(
-				conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0
-			);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn) {
 				MySQL_Monitor::update_dns_cache_from_mysql_conn(conn);
 
@@ -1533,7 +1594,7 @@ void ProxySQL_Cluster::pull_mysql_query_rules_from_peer(const string& expected_c
 		}
 __exit_pull_mysql_query_rules_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -1543,7 +1604,7 @@ __exit_pull_mysql_query_rules_from_peer:
 		proxy_info("No hostname found\n");
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_mysql_query_rules_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 uint64_t get_mysql_users_checksum(
@@ -1806,7 +1867,7 @@ void ProxySQL_Cluster::pull_mysql_users_from_peer(const string& expected_checksu
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching MySQL Users from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 			proxy_info("Cluster: Fetching MySQL Users from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 
-			MYSQL* rc_conn = mysql_real_connect(conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn == nullptr) {
 				proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching MySQL Users from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
 				proxy_info("Cluster: Fetching MySQL Users from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
@@ -1945,7 +2006,7 @@ void ProxySQL_Cluster::pull_mysql_users_from_peer(const string& expected_checksu
 		}
 __exit_pull_mysql_users_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -1953,7 +2014,7 @@ __exit_pull_mysql_users_from_peer:
 			free(ip_address);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_mysql_users_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 /**
@@ -2200,9 +2261,7 @@ void ProxySQL_Cluster::pull_runtime_mysql_servers_from_peer(const runtime_mysql_
 			}
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching 'MySQL Servers' from peer %s:%d started. Expected checksum %s\n", hostname, port, peer_checksum);
 			proxy_info("Cluster: Fetching 'MySQL Servers' from peer %s:%d started. Expected checksum %s\n", hostname, port, peer_checksum);
-			MYSQL* rc_conn = mysql_real_connect(
-				conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0
-			);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn) {
 				MySQL_Monitor::update_dns_cache_from_mysql_conn(conn);
 
@@ -2292,7 +2351,7 @@ void ProxySQL_Cluster::pull_runtime_mysql_servers_from_peer(const runtime_mysql_
 		}
 __exit_pull_mysql_servers_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -2303,7 +2362,7 @@ __exit_pull_mysql_servers_from_peer:
 			free(ip_address);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_runtime_mysql_servers_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 /**
@@ -2370,9 +2429,7 @@ void ProxySQL_Cluster::pull_mysql_servers_v2_from_peer(const mysql_servers_v2_ch
 			}
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching MySQL Servers v2 from peer %s:%d started. Expected checksum %s\n", hostname, port, peer_mysql_servers_v2_checksum);
 			proxy_info("Cluster: Fetching MySQL Servers v2 from peer %s:%d started. Expected checksum %s\n", hostname, port, peer_mysql_servers_v2_checksum);
-			MYSQL* rc_conn = mysql_real_connect(
-				conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0
-			);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn) {
 				MySQL_Monitor::update_dns_cache_from_mysql_conn(conn);
 
@@ -2901,7 +2958,7 @@ void ProxySQL_Cluster::pull_mysql_servers_v2_from_peer(const mysql_servers_v2_ch
 		}
 	__exit_pull_mysql_servers_v2_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -2915,7 +2972,7 @@ void ProxySQL_Cluster::pull_mysql_servers_v2_from_peer(const mysql_servers_v2_ch
 			free(peer_runtime_mysql_servers_checksum);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_mysql_servers_v2_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 void ProxySQL_Cluster::pull_global_variables_from_peer(const string& var_type, const string& expected_checksum, const time_t epoch) {
@@ -2982,9 +3039,7 @@ void ProxySQL_Cluster::pull_global_variables_from_peer(const string& var_type, c
 				mysql_options(conn, MARIADB_OPT_SSL_KEYLOG_CALLBACK, (void*)proxysql_keylog_write_line_callback);
 			}
 			proxy_info("Cluster: Fetching %s variables from peer %s:%d started\n", vars_type_str, hostname, port);
-			MYSQL* rc_conn = mysql_real_connect(
-				conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0
-			);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 
 			if (rc_conn) {
 				MySQL_Monitor::update_dns_cache_from_mysql_conn(conn);
@@ -3123,7 +3178,7 @@ void ProxySQL_Cluster::pull_global_variables_from_peer(const string& var_type, c
 		}
 __exit_pull_mysql_variables_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -3131,7 +3186,7 @@ __exit_pull_mysql_variables_from_peer:
 			free(ip_address);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_mysql_variables_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 void ProxySQL_Cluster::pull_proxysql_servers_from_peer(const std::string& expected_checksum, const time_t epoch) {
@@ -3166,9 +3221,7 @@ void ProxySQL_Cluster::pull_proxysql_servers_from_peer(const std::string& expect
 				"Cluster: Fetching ProxySQL Servers from peer %s:%d started. Expected checksum: %s\n",
 				hostname, port, expected_checksum.c_str()
 			);
-			MYSQL* rc_conn = mysql_real_connect(
-				conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0
-			);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn) {
 				MySQL_Monitor::update_dns_cache_from_mysql_conn(conn);
 
@@ -3263,7 +3316,7 @@ void ProxySQL_Cluster::pull_proxysql_servers_from_peer(const std::string& expect
 		}
 __exit_pull_proxysql_servers_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -3271,7 +3324,7 @@ __exit_pull_proxysql_servers_from_peer:
 			free(ip_address);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_proxysql_servers_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 /**
@@ -3335,7 +3388,7 @@ void ProxySQL_Cluster::pull_pgsql_users_from_peer(const std::string& expected_ch
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching PostgreSQL Users from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 			proxy_info("Cluster: Fetching PostgreSQL Users from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 
-			MYSQL* rc_conn = mysql_real_connect(conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn == nullptr) {
 				proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching PostgreSQL Users from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
 				proxy_info("Cluster: Fetching PostgreSQL Users from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
@@ -3405,7 +3458,7 @@ void ProxySQL_Cluster::pull_pgsql_users_from_peer(const std::string& expected_ch
 		}
 __exit_pull_pgsql_users_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -3413,7 +3466,7 @@ __exit_pull_pgsql_users_from_peer:
 			free(ip_address);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_mysql_users_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 void ProxySQL_Cluster::pull_pgsql_variables_from_peer(const std::string& expected_checksum, const time_t epoch) {
@@ -3445,7 +3498,7 @@ void ProxySQL_Cluster::pull_pgsql_variables_from_peer(const std::string& expecte
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching PostgreSQL Variables from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 			proxy_info("Cluster: Fetching PostgreSQL Variables from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 
-			MYSQL* rc_conn = mysql_real_connect(conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn == nullptr) {
 				proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching PostgreSQL Variables from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
 				proxy_info("Cluster: Fetching PostgreSQL Variables from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
@@ -3539,7 +3592,7 @@ void ProxySQL_Cluster::pull_pgsql_variables_from_peer(const std::string& expecte
 		}
 __exit_pull_pgsql_variables_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -3547,7 +3600,7 @@ __exit_pull_pgsql_variables_from_peer:
 			free(ip_address);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_mysql_variables_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 /**
@@ -3611,7 +3664,7 @@ void ProxySQL_Cluster::pull_pgsql_query_rules_from_peer(const std::string& expec
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching PostgreSQL Query Rules from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 			proxy_info("Cluster: Fetching PostgreSQL Query Rules from peer %s:%d started. Expected checksum: %s\n", hostname, port, expected_checksum.c_str());
 
-			MYSQL* rc_conn = mysql_real_connect(conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn == nullptr) {
 				proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching PostgreSQL Query Rules from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
 				proxy_info("Cluster: Fetching PostgreSQL Query Rules from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
@@ -3729,7 +3782,7 @@ void ProxySQL_Cluster::pull_pgsql_query_rules_from_peer(const std::string& expec
 		}
 __exit_pull_pgsql_query_rules_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -3737,7 +3790,7 @@ __exit_pull_pgsql_query_rules_from_peer:
 			free(ip_address);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_mysql_query_rules_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 /**
@@ -3804,7 +3857,7 @@ void ProxySQL_Cluster::pull_runtime_pgsql_servers_from_peer(const runtime_pgsql_
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching Runtime PostgreSQL Servers from peer %s:%d started.\n", hostname, port);
 			proxy_info("Cluster: Fetching Runtime PostgreSQL Servers from peer %s:%d started.\n", hostname, port);
 
-			MYSQL* rc_conn = mysql_real_connect(conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn == nullptr) {
 				proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching Runtime PostgreSQL Servers from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
 				proxy_info("Cluster: Fetching Runtime PostgreSQL Servers from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
@@ -3901,7 +3954,7 @@ void ProxySQL_Cluster::pull_runtime_pgsql_servers_from_peer(const runtime_pgsql_
 		}
 __exit_pull_runtime_pgsql_servers_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -3912,7 +3965,7 @@ __exit_pull_runtime_pgsql_servers_from_peer:
 			free(peer_runtime_pgsql_servers_checksum);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_runtime_mysql_servers_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 /**
@@ -3979,7 +4032,7 @@ void ProxySQL_Cluster::pull_pgsql_servers_v2_from_peer(const pgsql_servers_v2_ch
 			proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching PostgreSQL Servers v2 from peer %s:%d started.\n", hostname, port);
 			proxy_info("Cluster: Fetching PostgreSQL Servers v2 from peer %s:%d started.\n", hostname, port);
 
-			MYSQL* rc_conn = mysql_real_connect(conn, ip_address ? ip_address : hostname, creds.user.c_str(), creds.pass.c_str(), NULL, port, NULL, 0);
+			MYSQL* rc_conn = peer_connect(conn, ip_address ? ip_address : hostname, creds, port);
 			if (rc_conn == nullptr) {
 				proxy_debug(PROXY_DEBUG_CLUSTER, 5, "Fetching PostgreSQL Servers v2 from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
 				proxy_info("Cluster: Fetching PostgreSQL Servers v2 from peer %s:%d failed: %s\n", hostname, port, mysql_error(conn));
@@ -4174,7 +4227,7 @@ void ProxySQL_Cluster::pull_pgsql_servers_v2_from_peer(const pgsql_servers_v2_ch
 		}
 __exit_pull_pgsql_servers_v2_from_peer:
 		if (conn) {
-			mysql_close(conn);
+			peer_close(conn);
 		}
 		free(hostname);
 
@@ -4188,7 +4241,7 @@ __exit_pull_pgsql_servers_v2_from_peer:
 			free(peer_runtime_pgsql_servers_checksum);
 	}
 	pthread_mutex_unlock(&GloProxyCluster->update_mysql_servers_v2_mutex);
-	if (fetch_failed == true) sleep(1);
+	if (fetch_failed == true) cluster_monitor_sleep_ms(1000);
 }
 
 using metric_name = std::string;
@@ -4399,6 +4452,7 @@ void ProxySQL_Cluster_Nodes::load_servers_list(SQLite3_result *resultset, bool _
 			pthread_attr_t attr;
 			pthread_attr_init(&attr);
 			pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+			ProxySQL_Cluster::monitor_threads_active.fetch_add(1);
 			if (pthread_create(&a->thrid, &attr, ProxySQL_Cluster_Monitor_thread, (void *)a) != 0) {
 				// LCOV_EXCL_START
 				proxy_error("Thread creation\n");
@@ -6068,6 +6122,21 @@ cluster_metrics_map = std::make_tuple(
 	cluster_gauge_vector {}
 #endif /* PROXYSQL40 */
 );
+
+bool ProxySQL_Cluster::wait_monitor_threads(unsigned int timeout_ms) {
+	const unsigned long long start = monotonic_time();
+	while (monitor_threads_active.load() != 0) {
+		const unsigned long long elapsed_ms = (monotonic_time() - start) / 1000;
+		if (elapsed_ms > timeout_ms) {
+			return false;
+		}
+		if (elapsed_ms > 2000) {
+			interrupt_peer_connections();
+		}
+		usleep(10000);
+	}
+	return true;
+}
 
 ProxySQL_Cluster::ProxySQL_Cluster() : proxysql_servers_to_monitor(NULL) {
 	pthread_mutex_init(&mutex,NULL);

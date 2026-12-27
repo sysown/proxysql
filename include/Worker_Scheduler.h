@@ -118,6 +118,7 @@ public:
                 if (bds->fd >= 0 && bds->poll_fds_idx < 0)
                     worker.mypolls.add(POLLIN | POLLOUT, bds->fd, bds, worker.curtime);
                 ++served;
+                if (!retry_unavailable) worker.waiter_lists.served(hid);
             } else if (waiting->status != CONNECTING_SERVER) {
                 worker.leave_waiter(waiting);
             } else if (vanilla_pool_checkout(waiting->last_pool_ff,
@@ -147,12 +148,13 @@ public:
     // Released capacity goes to existing waiters before deferred frontend
     // requests perform ordinary checkouts in this late phase.
     // Keep the phase inline in release builds, as it was before extraction.
-    __attribute__((always_inline)) inline void run_late(bool no_backend_loop_needed = false) {
+    __attribute__((always_inline)) inline void run_late(bool no_backend_loop_needed = false, bool maintenance = false) {
         dispatch_released();
         // Recovery and expired deadlines still use ordinary pool acquisition.
         refreshing_waiter_deadlines = worker.waiter_lists.begin_deadline_refresh(worker.curtime);
         worker.waiter_lists.for_each_hid([&](unsigned hid, PgSQL_Waiter_Node*, size_t count) {
-            serve_waiters(hid, count, true);
+            if (worker.waiter_lists.retry_due(hid, worker.curtime, refreshing_waiter_deadlines || maintenance))
+                serve_waiters(hid, count, true);
         });
         refreshing_waiter_deadlines = false;
         dispatch_released();

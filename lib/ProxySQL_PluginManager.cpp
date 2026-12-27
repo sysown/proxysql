@@ -860,6 +860,35 @@ bool ProxySQL_PluginManager::load(const std::string &path, std::string &err) {
 		return false;
 	}
 
+	// A plugin loads only into the ProxySQL it was built with: same commit, same
+	// debug/release. Checked before anything else of the plugin is used, the
+	// descriptor included, because a plugin built against other headers reads
+	// both the descriptor and the core classes at the wrong offsets.
+	dlerror();
+	auto build_id_fn = reinterpret_cast<proxysql_plugin_build_id_v1_t>(
+		dlsym(handle, PROXYSQL_PLUGIN_BUILD_ID_SYMBOL));
+	const char *build_id_err = dlerror();
+	const char *plugin_build_id =
+		(build_id_err == nullptr && build_id_fn != nullptr) ? build_id_fn() : nullptr;
+	const std::string core_build_id = proxysql_core_build_id();
+	if (plugin_build_id == nullptr) {
+		err = "plugin does not say which ProxySQL build it belongs to (no "
+			PROXYSQL_PLUGIN_BUILD_ID_SYMBOL "): it was built from other sources than this "
+			"ProxySQL, which is " + core_build_id + ". A plugin loads only into the ProxySQL "
+			"it was built with: install the plugin that was built together with this ProxySQL.";
+		dlclose(handle);
+		return false;
+	}
+	if (core_build_id != plugin_build_id) {
+		// Copied before dlclose(): the string lives in the plugin.
+		err = "plugin was built with ProxySQL " + std::string(plugin_build_id) +
+			", this is ProxySQL " + core_build_id + ". A plugin loads only into the ProxySQL "
+			"it was built with (same commit, same debug/release): install the plugin that "
+			"was built together with this ProxySQL.";
+		dlclose(handle);
+		return false;
+	}
+
 	dlerror();
 	auto descriptor_fn = reinterpret_cast<proxysql_plugin_descriptor_v1_t>(
 		dlsym(handle, "proxysql_plugin_descriptor_v1"));

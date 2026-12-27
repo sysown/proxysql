@@ -1115,6 +1115,9 @@ public:
 	unsigned long long timeout;
 	int auto_increment_delay_token;
 	PG_ASYNC_ST async_state_machine;	// Async state machine
+#ifdef PROXYSQL31
+	bool result_fetch_paused = false;
+#endif
 	short wait_events;
 	bool new_result;
 	bool is_copy_out;

@@ -6,6 +6,7 @@
 #include "cpp.h"
 #ifdef PROXYSQL31
 #include "HostgroupPoolStats.h"
+#include "Worker_Epoll.h"
 #endif
 
 #ifndef CLASS_BASE_SESSION_H
@@ -47,6 +48,9 @@ class Base_Session {
 	T * thread = nullptr;
 #ifdef PROXYSQL31
 	HostgroupPoolWait hostgroup_pool_wait;
+#if PROXYSQL_WORKER_EPOLL
+	Worker_Epoll::Watch frontend_watch;
+#endif
 #endif
 	B *mybe;
 	PtrArray *mybes;

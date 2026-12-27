@@ -49,6 +49,11 @@ sonar/
 .buildflags
 # Same for lib/ and src/: obj/.build_flags records the effective flag set.
 .build_flags
+# Stamps of the build identity (lib/Makefile, plugins/plugin_build_id.mk, test/tap/tests/unit/Makefile)
+.git_version
+.build_commit
+.build_flavor
+.plugin_build_id
 
 # Libraries
 *.lib

@@ -7,7 +7,8 @@ other functionality by registering itself through a well-defined C++ ABI.
 ## Overview
 
 - Plugins are loaded at startup from paths specified in `proxysql.cnf`.
-- Each plugin is a shared library (`.so`) that exports a single C entry point.
+- Each plugin is a shared library (`.so`) that exports two C entry points: its
+  descriptor and its build identity.
 - ProxySQL calls the plugin's lifecycle hooks (`init`, `start`, `stop`) in order.
 - During `init`, the plugin receives a services struct with callbacks it can use
   to register tables, commands, access databases, and log messages.
@@ -90,8 +91,11 @@ A plugin must:
 
 1. Be compiled as a shared library (`.so`) with the same C++17 toolchain as the
    ProxySQL core.
-2. Export a single `extern "C"` function named `proxysql_plugin_descriptor_v1`.
-3. Return a pointer to a static `ProxySQL_PluginDescriptor` struct.
+2. Export an `extern "C"` function named `proxysql_plugin_descriptor_v1`, which
+   returns a pointer to a static `ProxySQL_PluginDescriptor` struct.
+3. Export an `extern "C"` function named `proxysql_plugin_build_id_v1`, which
+   returns the build identity of the ProxySQL it was built with. See
+   [Build identity](#build-identity): a plugin loads only into that ProxySQL.
 
 ### ABI Header
 
@@ -140,6 +144,9 @@ ProxySQL to exit.
 
 #### ABI version
 
+The checks in this section come after the [build identity](#build-identity)
+check, so only a plugin built with this very ProxySQL reaches them.
+
 `include/ProxySQL_Plugin.h` exposes a layout version and a build-mode tag:
 
 - `PROXYSQL_PLUGIN_ABI_LAYOUT_VERSION` is currently `19`.
@@ -177,6 +184,61 @@ extern "C" const ProxySQL_PluginDescriptor *proxysql_plugin_descriptor_v1() {
     return &my_descriptor;
 }
 ```
+
+### Build identity
+
+A plugin loads only into the ProxySQL it was built with: the same commit, and
+the same choice of debug or release. There is no compatibility between builds.
+A plugin compiles against the core's headers, which change from one commit to
+the next and between debug and release; one built against other headers would
+read the descriptor, the services and the core's objects at the wrong offsets.
+
+The build identity is the version string of the commit, with `_DEBUG` appended
+in a debug build. For example `4.0.9-152-g31ed9cc` and
+`4.0.9-152-g31ed9cc_DEBUG`. It is what `proxysql --version` prints in a build
+from scratch, such as a package. In a tree that is rebuilt after each commit,
+`--version` can be some commits behind, because most objects are not rebuilt
+at a new commit; the build identity always is.
+
+A plugin reports the identity it was built with through a second exported
+function:
+
+```cpp
+extern "C" const char *proxysql_plugin_build_id_v1();
+```
+
+A plugin does not write this function. It compiles
+`plugins/plugin_build_id.cpp` into its shared library, with the same
+`-DGITVERSION` and `-DDEBUG` as the core. The plugins in `plugins/` do so by
+including `plugins/plugin_build_id.mk` in their Makefile, which also rebuilds
+that one object at every new commit.
+
+The loader calls `proxysql_plugin_build_id_v1()` first, before the descriptor,
+and refuses the plugin when:
+
+| Case | Error |
+|------|-------|
+| The string is not the core's | `plugin was built with ProxySQL <plugin's>, this is ProxySQL <core's>. ...` |
+| The symbol is missing | `plugin does not say which ProxySQL build it belongs to (no proxysql_plugin_build_id_v1): ...` |
+
+ProxySQL does not start with a configured plugin it refuses.
+
+Consequences:
+
+- Core and plugins are built together, by the same `PROXYSQL40=1 make` of the
+  top-level Makefile, and are installed and upgraded together. A plain `make`
+  builds no plugin.
+- After a new commit, rebuild both. `PROXYSQL40=1 make` does so: the core's
+  identity (`lib/ProxySQL_Build_Id.cpp`) and each plugin's are recompiled, then
+  `proxysql` and the plugins are linked again. The unit tests carry the core's
+  identity too and are linked again by their own target
+  (`PROXYSQL40=1 make build_tap_tests`, or `PROXYSQL40=1 make build_tap_test_debug`).
+- `make` run inside a plugin's directory (`make -C plugins/tcp_proxy PROXYSQL40=1`)
+  takes the version for the identity from the top-level Makefile
+  (`plugins/plugin_build_id.mk`). The plugin then loads into the core built from
+  the top level at the same commit, when it gets the same debug/release flags.
+- The identity covers the commit and debug/release. It does not cover changes
+  that are not committed: after editing a core header, rebuild the plugins.
 
 ## Services Available to Plugins
 
@@ -717,18 +779,30 @@ build tree.
 CXX      = g++
 CXXFLAGS = -std=c++17 -shared -fPIC -O2
 INCLUDES = -I$(PROXYSQL_SRC)/include
+# The build identity of the ProxySQL this plugin is for: see "Build identity".
+BUILD_ID = $(PROXYSQL_SRC)/plugins/plugin_build_id.cpp -DGITVERSION=\"$(GIT_VERSION)\"
 
-my_plugin.so: my_plugin.cpp
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $<
+my_plugin.so: my_plugin.cpp .build_version
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $< $(BUILD_ID)
+
+# Rewritten only when the version string or the compiler flags change: the plugin is
+# then built again, so that it never keeps the identity of an earlier commit, or of a
+# release build after `-DDEBUG` was added.
+.build_version: FORCE
+	@printf '%s\n' '$(GIT_VERSION) $(CXXFLAGS)' | cmp -s - $@ || printf '%s\n' '$(GIT_VERSION) $(CXXFLAGS)' > $@
+FORCE:
 
 clean:
-	rm -f my_plugin.so
+	rm -f my_plugin.so .build_version
 ```
 
-Build:
+Build, from the source tree of the ProxySQL the plugin is for, at the same
+commit, with the version string that ProxySQL was built with (add `-DDEBUG` to
+`CXXFLAGS` for a debug ProxySQL):
 
 ```bash
-make PROXYSQL_SRC=/path/to/proxysql
+make PROXYSQL_SRC=/path/to/proxysql \
+     GIT_VERSION="$(PROXYSQL40=1 make -s -C /path/to/proxysql print-build-version)"
 ```
 
 ### Linking
@@ -835,6 +909,9 @@ void register_stats_table(ProxySQL_PluginServices& services,
 - **No dependency resolution**: Plugins are loaded in the order listed in
   `proxysql.cnf`. If one plugin depends on another, the dependency must be
   listed first.
+- **Same build only**: A plugin loads only into the ProxySQL it was built
+  with, same commit and same debug/release. See
+  [Build identity](#build-identity).
 - **ABI compatibility**: An ABI-19 core accepts generic plugin layouts 1–10,
   13, 16, 17, 18, and 19. Layouts 11 and 12 are reserved and rejected. Layouts 14 and 15
   are rejected because their by-value discovery payload is incompatible with

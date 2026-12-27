@@ -3,6 +3,7 @@
 #include <string.h>
 #include <ctype.h>
 #include "c_tokenizer.h"
+#include "digest_fast_path.h"
 
 extern __thread int  mysql_thread___query_digests_max_query_length;
 extern __thread bool mysql_thread___query_digests_lowercase;
@@ -444,6 +445,10 @@ static inline char* get_result_buffer(int len, char* buf) {
 
 	return r;
 }
+
+// Characters for the shortcuts of digest_fast_path.h, from the conditions of get_next_st(): comments and strings can
+// start anywhere, NULL at the beginning of a word. A new condition in get_next_st() needs its first character here.
+static constexpr digest_char_table mysql_char_table = make_digest_char_table("/#-'\"", "n");
 
 /**
  * @brief Return the next st to be processed. State filtering based on end of query being reached is also
@@ -1230,6 +1235,10 @@ void stage_1_parsing(shared_st* shared_st, stage_1_st* stage_1_st, const options
 	//  2. The final position of the received query has been reached.
 	while (shared_st->res_cur_pos <= res_final_pos && shared_st->q_cur_pos < shared_st->q_len) {
 		if (cur_st == st_no_mark_found) {
+			if (DIGEST_FAST_PATH && digest_copy_plain(shared_st, mysql_char_table, opts->lowercase, shared_st->d_max_len - (shared_st->res_cur_pos - shared_st->res_init_pos))) {
+				continue;
+			}
+
 			// update the last position over the return buffer to be the current position
 			shared_st->res_pre_pos = shared_st->res_cur_pos;
 			cur_st = get_next_st(opts, shared_st);
@@ -1301,6 +1310,9 @@ void stage_1_parsing(shared_st* shared_st, stage_1_st* stage_1_st, const options
 					continue;
 				}
 			} else if (cur_st == st_literal_string) {
+				if (DIGEST_FAST_PATH && literal_str_st->delim_num == 1 && digest_skip_literal(shared_st, literal_str_st->delim_char)) {
+					continue;
+				}
 				// NOTE: Not required to copy since spaces are not going to be processed here
 				shared_st->copy_next_char = 0;
 				cur_st = process_literal_string(shared_st, literal_str_st);
@@ -1391,6 +1403,10 @@ void stage_2_parsing(shared_st* shared_st, stage_1_st* stage_1_st, stage_2_st* s
 
 	// second stage: Space and (+|-) replacement
 	while (shared_st->res_cur_pos <= digest_end) {
+		if (DIGEST_FAST_PATH) {
+			digest_stage_2_copy(shared_st, mysql_char_table, digest_end, opts->replace_number);
+			if (shared_st->res_cur_pos > digest_end) break;
+		}
 		if (*shared_st->res_cur_pos == ' ') {
 			char lc = '0';
 
@@ -1508,6 +1524,11 @@ void stage_3_parsing(shared_st* shared_st, stage_1_st* stage_1_st, stage_3_st* s
 		stage_3_st->pre_it_pos - (shared_st->gl_c_offset - stage_3_st->c_offset) - (min_group_size + 1);
 
 	set_stage_next_start_pos(shared_st, digest_end, next_start_pos);
+
+	if (DIGEST_FAST_PATH) {
+		shared_st->res_cur_pos = shared_st->res_pre_pos =
+			digest_stage_3_start(shared_st->res_init_pos, shared_st->res_cur_pos, digest_end, opts->grouping_limit);
+	}
 
 	char group_candidate = 0;
 
@@ -1764,6 +1785,11 @@ void stage_4_parsing(shared_st* shared_st, stage_1_st* stage_1_st, stage_4_st* s
 
 	// compute the starting point for the fourth stage
 	set_stage_next_start_pos(shared_st, digest_end, next_start_pos);
+
+	if (DIGEST_FAST_PATH) {
+		shared_st->res_cur_pos = shared_st->res_pre_pos =
+			digest_stage_4_start(shared_st->res_init_pos, shared_st->res_cur_pos, digest_end, opts->grouping_limit);
+	}
 
 	// it's a fixed pattern, we can perform a lookahead replacement
 	while (shared_st->res_cur_pos <= digest_end) {

@@ -568,8 +568,13 @@ int test_ff_only_one_free_conn(const CommandLine& cl, MYSQL* proxy_admin, int ma
 		// 2. Verify there are 'max_connections - 1' as 'ConnUsed' and just one 'ConnFree'
 		diag("Step 2: Verifying pool stats - expect ConnUsed=%d, ConnFree=1", max_conns - 1);
 		vector<string> hg_stats_row {};
-		my_err = conn_pool_hg_stats(proxy_admin, tg_hg, hg_stats_row);
-		if (my_err) {
+		// The worker answers the COMMIT first and hands the connection to the pool after it,
+		// in the same loop iteration: the counters reach these values shortly after the reply.
+		const rc_t<int> freed = wait_for_cond<int>([&]() -> rc_t<int> {
+			if (conn_pool_hg_stats(proxy_admin, tg_hg, hg_stats_row)) return { -1, EXIT_FAILURE };
+			return { std::stol(hg_stats_row[0]) == max_conns - 1 && std::stol(hg_stats_row[1]) == 1 ? 1 : 0, EXIT_SUCCESS };
+		}, 10 * 1000 * 1000, 10 * 1000);
+		if (freed.second != EXIT_SUCCESS) {
 			res = EXIT_FAILURE;
 			goto cleanup;
 		}

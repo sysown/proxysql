@@ -16,6 +16,11 @@ host.1.18.aws-test.com  127.0.1.18
 host.1.19.aws-test.com  127.0.1.19
 host.1.20.aws-test.com  127.0.1.20
 
+# Cluster 2 of 'three_nodes_cluster-autopurge_missing_replica.json'
+host.2.11.aws-test.com  127.0.2.11
+host.2.12.aws-test.com  127.0.2.12
+host.2.13.aws-test.com  127.0.2.13
+
 # Cluster 2
 host.2.11.cluster2.aws.test  127.0.2.11
 host.2.12.cluster2.aws.test  127.0.2.12

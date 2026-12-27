@@ -10,11 +10,13 @@ core_unit_suite-t := \
 	connection_pool_unit-t connection_unhealthy_unit-t ed25519_unit-t \
 	embedded_mysql_prepared_unit-t embedded_mysql_result_unit-t embedded_pgsql_frontend_unit-t \
 	embedded_plugin_service_unit-t free_connections_pct_unit-t gen_utils_unit-t glovars_unit-t \
-	hgc_attribute_strings_unit-t hgm_mapping_commit_sentinel_unit-t hostgroup_routing_unit-t \
+	hgc_attribute_strings_unit-t hgm_mapping_commit_sentinel_unit-t hgm_servers_table_race_unit-t \
+	hostgroup_routing_unit-t \
 	hostgroups_unit-t http_server_unit-t latency_awareness_selection_unit-t \
 	listen_validator_unit-t listeners_manager_identity_unit-t log_filename_variables_unit-t \
 	log_utils_unit-t managed_configuration_contract_unit-t managed_engine_projection_txn_unit-t \
-	monitor_health_unit-t pcre1_query_rule_limits_unit-t protocol_unit-t \
+	monitor_dns_cache_restart_unit-t monitor_health_unit-t pcre1_query_rule_limits_unit-t \
+	protocol_unit-t \
 	proxy_protocol_unit-t proxysql_utils_unit-t restapi_server_unit-t \
 	server_selection_unit-t sqlite3db_unit-t startup_gate_admin_lock_unit-t \
 	startup_gate_unit-t startup_permissions_layout_unit-t statistics_unit-t \

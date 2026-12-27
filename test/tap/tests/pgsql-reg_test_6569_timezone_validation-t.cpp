@@ -21,12 +21,14 @@
  * Since forwarding it is intended, the lock is logged as such, not as a parse failure.
  */
 
+#include <arpa/inet.h>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
 
@@ -405,11 +407,26 @@ static std::string conn_used() {
 	return admin_value("SELECT IFNULL(SUM(ConnUsed),0) FROM stats_pgsql_connection_pool");
 }
 
+// How many backend connections a client's session holds: "1" or "0", and "" if the admin query
+// fails. A session that is not listed counts as "0": an idle session is on no thread's list while
+// it moves to the idle thread, and it holds no backend then.
+// ProxySQL builds the processlist with each worker thread locked, so it shows a session as
+// its worker left it after a pass: a connection released in the pass that answered a query is no
+// longer with the session. The pool's ConnUsed cannot tell this: a released connection stays
+// counted there until its worker ends that pass, which can be after the client has the answer.
+static std::string session_backends(PGconn* conn) {
+	sockaddr_storage ss {};
+	socklen_t len = sizeof(ss);
+	if (!conn || getsockname(PQsocket(conn), (sockaddr*)&ss, &len) != 0) return "";
+	const int port = ss.ss_family == AF_INET6 ? ntohs(((sockaddr_in6*)&ss)->sin6_port) : ntohs(((sockaddr_in*)&ss)->sin_port);
+	return admin_value("SELECT COALESCE(SUM(srv_host IS NOT NULL),0) FROM stats_pgsql_processlist WHERE cli_port=" + std::to_string(port));
+}
+
 // INTERVAL time zones, as statements and as strings, on PostgreSQL and through ProxySQL. An
 // accepted one must show PostgreSQL's value on every later query and never reach another
 // client, which only holds if the client kept its backend connection. A refused one gets the
 // backend's error, and the session keeps working with its value. Either way the client keeps
-// its backend connection while idle, which the pool's in-use count shows directly.
+// its backend connection while idle, and the other client keeps none: the processlist shows both.
 static void check_interval_forwarded() {
 	const std::vector<std::pair<std::string, bool>> statements = {
 		{ "SET TIME ZONE INTERVAL '+02:30' HOUR TO MINUTE", true },
@@ -446,15 +463,16 @@ static void check_interval_forwarded() {
 			if (shown_timezone(proxy.get()) != expected) wrong++;
 			if (shown_timezone(other.get()) != other_start) wrong++;
 		}
-		// Both clients are idle now, and the other one's connection went back to the pool after each
-		// query: a connection still in use is this client's, kept by the hostgroup lock.
-		const std::string used = conn_used();
+		// Both clients are idle now. This client's session still holds its backend connection, kept by
+		// the hostgroup lock; the other one's holds none, its connection went back after each query.
+		const std::string held = session_backends(proxy.get());
+		const std::string other_held = session_backends(other.get());
 		const bool good = direct && proxy && other && !proxy_start.empty() && !other_start.empty() && !expected.empty()
-			&& pg_ok == pg_accepts && proxy_ok == pg_accepts && wrong == 0 && used == "1";
+			&& pg_ok == pg_accepts && proxy_ok == pg_accepts && wrong == 0 && held == "1" && other_held == "0";
 		if (!good) {
-			diag("%s: PostgreSQL %s ('%s'), ProxySQL %s %s, %d wrong values, %s connections in use", sql.c_str(),
-				pg_ok ? "accepted" : "refused", expected.c_str(), proxy_ok ? "accepted" : "refused", error.c_str(), wrong,
-				used.c_str());
+			diag("%s: PostgreSQL %s ('%s'), ProxySQL %s %s, %d wrong values, backend connections held: '%s' by this client, '%s' by the other",
+				sql.c_str(), pg_ok ? "accepted" : "refused", expected.c_str(), proxy_ok ? "accepted" : "refused", error.c_str(), wrong,
+				held.c_str(), other_held.c_str());
 		}
 		ok(good, "%s: %s, and the client keeps its backend connection", sql.c_str(), pg_accepts
 			? "both accept it, the value stays on later queries and does not reach another client"

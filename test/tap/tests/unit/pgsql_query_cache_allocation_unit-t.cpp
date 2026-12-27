@@ -95,6 +95,9 @@ static void test_failed_admission(bool replace_existing) {
 int main() {
 	plan(4);
 	if (test_init_minimal() != 0) return EXIT_FAILURE;
+	// This thread never loaded the thread variables, and a cache size of 0
+	// stores nothing: give it the default size.
+	pgsql_thread___query_cache_size_MB = 256;
 	test_failed_admission(false);
 	test_failed_admission(true);
 	{
