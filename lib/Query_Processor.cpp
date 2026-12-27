@@ -3692,7 +3692,7 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 	if (GET_THREAD_VARIABLE(query_digests)) {
 #ifdef PROXYSQL31
 		static thread_local Query_Digest_Cache<QUERY_DIGEST_BUF> cache;
-		const Query_Digest_Cache_Context context {
+		const auto context = [&] { return Query_Digest_Cache_Context {
 			GET_THREAD_VARIABLE(query_digests_lowercase),
 			GET_THREAD_VARIABLE(query_digests_replace_null),
 			GET_THREAD_VARIABLE(query_digests_no_digits),
@@ -3702,7 +3702,7 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 			GET_THREAD_VARIABLE(query_digests_max_query_length),
 			GET_THREAD_VARIABLE(query_digests_max_digest_length),
 			GET_THREAD_VARIABLE(query_processor_parser)
-		};
+		}; };
 		cache.get(qp, query, query_length, context, [&] {
 #endif
 		// v3.0 keeps the experimental ParserSQL digest path; newer tiers retain

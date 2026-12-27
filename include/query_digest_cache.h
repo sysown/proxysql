@@ -4,8 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
-#include <string_view>
 
 // A deliberately small exact-text cache: it retains only short SQL and digests
 // that fit in SQP_par_t's inline buffer. Queries with extracted comments are
@@ -30,64 +28,71 @@ struct Query_Digest_Cache_Context {
 	}
 };
 
-// Direct mapped to bound memory and lookup cost even for queries whose literal
-// values are always different. Only admit a query after it is seen twice in
-// succession in its slot, to avoid copying one-off query results into the cache.
+// Keep only a cheap candidate fingerprint on the first observation. A
+// fingerprint collision may cause an extra admission, but every cache hit
+// checks full text and all digest options before using the stored result.
 template <size_t BufferSize, size_t Slots = 128>
 class Query_Digest_Cache {
 	static_assert(Slots && (Slots & (Slots - 1)) == 0, "Slots must be a power of two");
 	struct Entry {
-		size_t length = 0;
-		bool occupied = false;
+		uint64_t candidate = 0;
+		unsigned length = 0;
 		bool ready = false;
 		char query[BufferSize];
 		char digest[BufferSize];
 		size_t digest_length = 0;
 		uint64_t hash = 0;
+		Query_Digest_Cache_Context context {};
 	};
 	Entry entries[Slots] {};
-	Query_Digest_Cache_Context context {};
 
 public:
-	template <typename ParserArgs, typename Compute>
-	void get(ParserArgs* qp, const char* text, int length, const Query_Digest_Cache_Context& current, Compute&& compute) {
+	template <typename ParserArgs, typename Context, typename Compute>
+	void get(ParserArgs* qp, const char* text, int length, Context&& current, Compute&& compute) {
 		if (text == nullptr || length <= 0 || static_cast<size_t>(length) >= BufferSize) {
 			compute();
 			return;
 		}
-		if (!(context == current)) {
-			for (auto& entry : entries) entry.occupied = false;
-			context = current;
+		// Prefix, suffix and length are enough to select a candidate. Numeric
+		// point selects commonly differ near the end. Use bounded loads even
+		// when the query buffer is shorter than one machine word.
+		uint64_t first = 0, last = 0;
+		if (length >= 8) {
+			memcpy(&first, text, 8);
+			memcpy(&last, text + length - 8, 8);
+		} else {
+			memcpy(&first, text, length);
 		}
-		const size_t hash = std::hash<std::string_view>{}(std::string_view(text, length));
-		Entry& entry = entries[hash & (Slots - 1)];
-		const bool match = entry.occupied && entry.length == static_cast<size_t>(length) &&
-			memcmp(entry.query, text, length) == 0;
-		if (match && entry.ready) {
+		const uint64_t hash = ((first ^ (last * UINT64_C(0x9e3779b97f4a7c15))) * UINT64_C(0xbf58476d1ce4e5b9)) ^ length;
+		const size_t index = (hash ^ (hash >> 32)) & (Slots - 1);
+		Entry& entry = entries[index];
+		const bool match = entry.length == static_cast<unsigned>(length) && entry.candidate == hash;
+		if (match && entry.ready && memcmp(entry.query, text, length) == 0 && entry.context == current()) {
 			memcpy(qp->buf, entry.digest, entry.digest_length + 1);
 			qp->digest_text = qp->buf;
 			qp->digest = entry.hash;
 			return;
 		}
 		compute();
-		if (qp->digest_text != qp->buf || qp->first_comment != nullptr ||
-			memchr(text, '/', length) != nullptr || memchr(text, 0, length) != nullptr) {
-			// A slash may start a comment whose allocation failed. Always
-			// leave such input to the original tokenizer.
-			if (match) entry.occupied = false;
+		if (!match) {
+			entry.candidate = hash;
+			entry.length = length;
+			entry.ready = false;
 			return;
 		}
-		if (match) {
-			entry.digest_length = strlen(qp->buf);
-			memcpy(entry.digest, qp->buf, entry.digest_length + 1);
-			entry.hash = qp->digest;
-			entry.ready = true;
-		} else {
-			memcpy(entry.query, text, length);
-			entry.length = length;
-			entry.occupied = true;
+		// A slash may start a comment whose allocation failed. Always leave
+		// such input, or a query with an embedded NUL, to the tokenizer.
+		if (qp->digest_text != qp->buf || qp->first_comment != nullptr ||
+			memchr(text, '/', length) || memchr(text, 0, length)) {
 			entry.ready = false;
+			return;
 		}
+		memcpy(entry.query, text, length);
+		entry.digest_length = strlen(qp->buf);
+		memcpy(entry.digest, qp->buf, entry.digest_length + 1);
+		entry.hash = qp->digest;
+		entry.context = current();
+		entry.ready = true;
 	}
 };
 

@@ -200,7 +200,7 @@ static void test_exact_cache() {
 	int computations = 0;
 	auto read = [&](const char* query, bool comment = false) {
 		SQP_par_t qp {};
-		cache.get(&qp, query, strlen(query), context, [&] {
+		cache.get(&qp, query, strlen(query), [&] { return context; }, [&] {
 			++computations;
 			strcpy(qp.buf, "SELECT ?");
 			qp.digest_text = qp.buf;
@@ -226,6 +226,19 @@ static void test_exact_cache() {
 	previous = computations;
 	for (int i = 0; i < 3; ++i) read("/* comment allocation failed */ SELECT 1");
 	ok(computations == previous + 3, "potential comments bypass caching even without extracted text");
+	// These keys have identical length, first eight and last eight bytes.
+	// The candidate fingerprint is intentionally the same, but the result
+	// must be recomputed when their middle bytes differ.
+	const char* collision_a = "SELECT 'xxxxxxxx' AS alias";
+	const char* collision_b = "SELECT 'yyyyyyyy' AS alias";
+	previous = computations;
+	read(collision_a);
+	read(collision_a);
+	const auto a = read(collision_a);
+	ok(a == static_cast<uint64_t>(previous + 2), "fingerprint candidate becomes an exact hit");
+	const auto b = read(collision_b);
+	ok(b != a && read(collision_b) == b && read(collision_a) != b,
+		"same fingerprint with different middle bytes never returns a stale digest");
 }
 
 static void test_cached_parser_results(const char* dialect, DigestResult (*digest)(const char*, int)) {
@@ -257,7 +270,7 @@ int main() {
 #else
 
 	const size_t parity_tests = 4 * (2 * common_queries.size() + mysql_queries.size() + pgsql_queries.size());
-	plan(parity_tests + 2 * 7 + 2 * 6 + 6 + 2 * 6);
+	plan(parity_tests + 2 * 7 + 2 * 6 + 8 + 2 * 6);
 
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0) {
 		BAIL_OUT("test initialization failed");
