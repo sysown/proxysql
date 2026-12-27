@@ -4016,48 +4016,6 @@ void PgSQL_Session::finish_relay_ready(char ready) {
 	else switch_fast_forward_to_normal_mode();
 }
 
-// Splits a simple query. Quotes, dollar quotes and comments can hold a ';'.
-static std::vector<std::string> split_statements(const char* p) {
-	std::vector<std::string> out;
-	const char* start = p;
-	while (*p) {
-		if (*p == '\'' || *p == '"') {
-			const char quote = *p;
-			const bool escapes = quote == '\'' && p > start && (p[-1] == 'E' || p[-1] == 'e');
-			for (++p; *p && *p != quote; ++p) {
-				if (escapes && *p == '\\' && p[1]) ++p;
-			}
-			if (*p) ++p; // a doubled quote just opens the next part
-		} else if (*p == '-' && p[1] == '-') {
-			p += strcspn(p, "\r\n");
-		} else if (*p == '/' && p[1] == '*') {
-			int depth = 0;
-			do {
-				if (*p == '/' && p[1] == '*') { ++depth; p += 2; }
-				else if (*p == '*' && p[1] == '/') { --depth; p += 2; }
-				else ++p;
-			} while (*p && depth);
-		} else if (*p == '$') {
-			const char* end = p + 1;
-			while (isalnum(static_cast<unsigned char>(*end)) || *end == '_') ++end;
-			if (*end == '$' && !isdigit(static_cast<unsigned char>(p[1]))) {
-				const std::string tag(p, end + 1 - p);
-				const char* close = strstr(end + 1, tag.c_str());
-				p = close ? close + tag.size() : end + strlen(end);
-			} else {
-				p = end;
-			}
-		} else if (*p == ';') {
-			out.emplace_back(start, p - start);
-			start = ++p;
-		} else {
-			++p;
-		}
-	}
-	if (*start) out.emplace_back(start);
-	return out;
-}
-
 static const char* skip_lead(const char* p) { return pgsql_stmt_skip_lead(p, nullptr); }
 
 static bool may_change_settings(const char* p, bool track_set) {
@@ -4082,9 +4040,10 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 
 	auto changes = std::make_shared<PgSQL_Relay_Changes>();
 	bool transaction_control = false;
-	for (const std::string& statement : split_statements(query)) {
-		const char* p = skip_lead(statement.c_str());
-		if (!p) continue;
+	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
+	for (const std::string_view part : pgsql_split_statements(query, strlen(query), scs && strcmp(scs, "off") == 0)) {
+		const std::string statement(part);
+		const char* p = statement.c_str();
 		for (const char* word : { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" })
 			transaction_control = transaction_control || pgsql_stmt_first_keyword_is(p, word);
 		if (!may_change_settings(p, track_set)) continue;
@@ -4174,6 +4133,7 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 	}
 	// Which of the changes stay depends on how each transaction in the query ends.
 	if (transaction_control && track_set) changes->untracked = true;
+	if (!track_set && !changes->reset_all && !changes->reset_application_name && changes->settings.empty()) return nullptr;
 	return changes;
 }
 
@@ -4218,12 +4178,12 @@ void PgSQL_Session::relay_apply_cycles() {
 				}
 			}
 		}
+		if (!cycle.error) {
+			for (const auto& changes : cycle.changes) relay_apply_changes(*changes, in_transaction);
+		}
 		// Whether they were made before or after it is not known.
 		if (cycle.rollback || (cycle.error && cycle.commit)) {
 			for (const auto& changes : cycle.changes) relay_hold_backend(changes->untracked_identity);
-		}
-		if (!cycle.error) {
-			for (const auto& changes : cycle.changes) relay_apply_changes(*changes, in_transaction);
 		}
 		if (!in_transaction) {
 			if (relay_unhold_at_commit && !rollback)

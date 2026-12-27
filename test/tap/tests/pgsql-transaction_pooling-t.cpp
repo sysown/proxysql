@@ -255,6 +255,10 @@ static void test_tracked_set(const std::string& mode) {
 	is(a.query("SHOW work_mem"), "TD(77MB)CZI", mode, "and its client has the value");
 	a.query("RESET ALL");
 	ok(conn_used_is(0), "%s: RESET ALL releases the backend", mode.c_str());
+	a.query("SET standard_conforming_strings=off");
+	is(a.query("SELECT 'it\\'s'; SET work_mem='77MB'"), "TD(it's)CCZI", mode, "a query with an escaped quote and a SET");
+	ok(conn_used_is(1), "%s: a SET behind an escaped quote is seen", mode.c_str());
+	a.query("RESET ALL");
 	{
 		Client c;
 		c.query("SET work_mem='78MB'");
@@ -364,13 +368,23 @@ static void test_login_settings(const std::string& mode, const std::string& othe
 		"RESET does not give a client what another one gave at login");
 	is(a.query(show), "TD(tpool_login|iso_8601)CZI", mode, "and the other client still has it");
 	for (const std::string reset : { "DISCARD ALL", "RESET ALL", "RESET search_path" }) {
-		a.query(reset);
+		is(a.query(reset), "CZI", mode, (reset + " is accepted").c_str());
 		is(c.query(show), "TD(tpool_login|iso_8601)CZI", mode, (reset + " does not reset the next client").c_str());
 		is(a.query(show), "TD(tpool_login|iso_8601)CZI", mode, (reset + " gives a client what it gave at login").c_str());
 	}
 	a.query("RESET ALL; SET IntervalStyle='sql_standard'");
 	c.query(show);
 	is(a.query(show), "TD(tpool_login|sql_standard)CZI", mode, "a reported SET behind a RESET ALL is kept");
+
+	a.query("BEGIN; RESET ALL; ROLLBACK; BEGIN");
+	a.query("COMMIT");
+	ok(conn_used_is(1), "%s: a RESET ALL rolled back in the same query keeps the backend", mode.c_str());
+	a.query("RESET ALL");
+	is(c.query(show), "TD(tpool_login|iso_8601)CZI", mode, "until the next RESET ALL");
+	if (mode == "transaction") {
+		a.query("BEGIN; SET ROLE '" + std::string(cl.pgsql_username) + "'; RESET ROLE; ROLLBACK");
+		ok(conn_used_is(0), "%s: RESET ROLE does not keep the backend", mode.c_str());
+	}
 }
 
 static void test_function_call(const std::string& mode) {
@@ -541,7 +555,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(153);
+	plan(166);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
