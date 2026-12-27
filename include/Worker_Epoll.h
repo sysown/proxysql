@@ -9,6 +9,7 @@
 #endif
 
 #if PROXYSQL_WORKER_EPOLL
+#include <cassert>
 #include <sys/epoll.h>
 #include <poll.h>
 #include <vector>
@@ -29,6 +30,8 @@ class Worker_Epoll {
 	std::vector<unsigned> indices;
 	uint64_t next_id = 0;
 	std::unordered_map<uint64_t, void*> owners;
+	unsigned high_watermark = minimum_threshold;
+	unsigned low_watermark = minimum_threshold * 3 / 4;
 
 public:
 	struct Watch {
@@ -49,14 +52,19 @@ public:
 	bool enabled() const { return efd >= 0; }
 
 	// Per-worker occupancy, including parked clients. No descriptor scan.
-	static constexpr unsigned high = 128;
-	static constexpr unsigned low = high * 3 / 4;
+	static constexpr unsigned minimum_threshold = 8;
 	static constexpr uint64_t cooldown_us = 1000000;
+
+	void set_threshold(unsigned high) {
+		assert(high >= minimum_threshold);
+		high_watermark = high;
+		low_watermark = static_cast<unsigned>(3ULL * high / 4);
+	}
 
 	bool want(unsigned sessions, uint64_t now) const {
 		if (failed) return false;
 		if (now < next_switch) return enabled();
-		return sessions >= (enabled() ? low : high);
+		return sessions >= (enabled() ? low_watermark : high_watermark);
 	}
 
 	void start(uint64_t now) {

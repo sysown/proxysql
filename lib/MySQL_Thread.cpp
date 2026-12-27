@@ -415,6 +415,9 @@ static char * mysql_thread_variables_names[]= {
 #ifdef PROXYSQL31
 	(char *)"local_cache_starvation_factor",
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	(char *)"worker_epoll_threshold",
+#endif
 	(char *)"connection_warming",
 #ifdef IDLE_THREADS
 	(char *)"session_idle_ms",
@@ -1389,6 +1392,9 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 #ifdef PROXYSQL31
 	variables.local_cache_starvation_factor = 0;
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	variables.worker_epoll_threshold = Worker_Epoll::minimum_threshold;
+#endif
 	variables.connect_retries_delay=1;
 	variables.monitor_enabled=true;
 	variables.monitor_history=7200000; // changed in 2.6.0 : was 600000
@@ -2414,11 +2420,15 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c){ return std::tolower(c); });
 #ifdef PROXYSQL31
-	if (nameS == "local_cache_starvation_factor") {
+	if (nameS == "local_cache_starvation_factor"
+#if PROXYSQL_WORKER_EPOLL
+		|| nameS == "worker_epoll_threshold"
+#endif
+	) {
 		char* end = nullptr;
 		errno = 0;
-		const long factor = strtol(value, &end, 10);
-		if (end == value || *end != '\0' || errno == ERANGE || factor < 0 || factor > INT_MAX) {
+		const long parsed = strtol(value, &end, 10);
+		if (end == value || *end != '\0' || errno == ERANGE || parsed < 0 || parsed > INT_MAX) {
 			return false;
 		}
 	}
@@ -3214,6 +3224,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 #ifdef PROXYSQL31
 		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+		VariablesPointers_int["worker_epoll_threshold"] = make_tuple(&variables.worker_epoll_threshold, Worker_Epoll::minimum_threshold, INT_MAX, false);
+#endif
 		VariablesPointers_int["poll_timeout"]                = make_tuple(&variables.poll_timeout,               10,           20000, false);
 		VariablesPointers_int["poll_timeout_on_failure"]     = make_tuple(&variables.poll_timeout_on_failure,    10,           20000, false);
 		VariablesPointers_int["reset_connection_algorithm"]  = make_tuple(&variables.reset_connection_algorithm,  1,               2, false);
@@ -5602,6 +5615,9 @@ void MySQL_Thread::refresh_variables() {
 #ifdef PROXYSQL31
 	REFRESH_VARIABLE_INT(local_cache_starvation_factor);
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	frontend_epoll.set_threshold(GloMTH->variables.worker_epoll_threshold);
+#endif
 	REFRESH_VARIABLE_INT(fast_forward_grace_close_ms);
 #ifdef PROXYSQLFFTO
 	REFRESH_VARIABLE_BOOL(ffto_enabled);

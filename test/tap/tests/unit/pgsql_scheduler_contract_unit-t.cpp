@@ -33,11 +33,26 @@ static void test_worker_epoll(const char *protocol) {
 	worker.curtime = monotonic_time();
 	worker.maintenance_loop = false;
 	auto& engine = worker.frontend_epoll;
-	ok(!engine.want(127, worker.curtime) && engine.want(128, worker.curtime),
-		"%s enters epoll at the high watermark", protocol);
+	ok(!engine.want(7, worker.curtime) && engine.want(8, worker.curtime),
+		"%s enters epoll at the default high watermark", protocol);
 	engine.start(worker.curtime);
-	ok(engine.want(1, worker.curtime + 999999) && engine.want(96, worker.curtime + 1000000) &&
-		!engine.want(95, worker.curtime + 1000000), "%s enforces cooldown and hysteresis", protocol);
+	ok(engine.want(1, worker.curtime + 999999) && engine.want(6, worker.curtime + 1000000) &&
+		!engine.want(5, worker.curtime + 1000000), "%s enforces cooldown and default hysteresis", protocol);
+	auto* handler = [] {
+		if constexpr (std::is_same_v<Thread, MySQL_Thread>) return GloMTH;
+		else return GloPTH;
+	}();
+	ok(handler->get_variable_int((char*)"worker_epoll_threshold") == 8 &&
+		!handler->set_variable("worker_epoll_threshold", "7") &&
+		!handler->set_variable("worker_epoll_threshold", "4294967304") &&
+		!handler->set_variable("worker_epoll_threshold", "8x"),
+		"%s rejects thresholds below 8 or invalid integers", protocol);
+	ok(handler->set_variable("worker_epoll_threshold", "128"), "%s accepts a higher threshold", protocol);
+	worker.refresh_variables();
+	ok(engine.want(96, worker.curtime + 1000000) && !engine.want(95, worker.curtime + 1000000),
+		"%s applies the configured low watermark after refresh", protocol);
+	if (!handler->set_variable("worker_epoll_threshold", "8")) BAIL_OUT("could not restore epoll threshold");
+	worker.refresh_variables();
 	if (!worker.frontend_epoll.enabled()) BAIL_OUT("epoll initialization failed");
 	int fds[2];
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) BAIL_OUT("socketpair failed");
@@ -871,7 +886,7 @@ int main() {
 #ifdef PROXYSQL31
 	int tests = 57;
 #if PROXYSQL_WORKER_EPOLL
-	tests += 45;
+	tests += 51;
 #endif
 	++tests;
 #if PROXYSQL_PGSQL_READY_SESSIONS
