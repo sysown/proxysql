@@ -3796,8 +3796,8 @@ const std::string* PgSQL_Session::relay_client_messages(const char* data, unsign
 	if (!active_transactions) begin_relay_transaction(); // the backend was held, idle
 	const PgSQL_Relay::Parse_Changes parse = [this](const char* query) { return relay_parse_changes(query); };
 	relay.parse_settings = 0;
-	for (int idx = 0; idx < PGSQL_SEARCH_PATH; ++idx) // PostgreSQL parses again if search_path changed
-		relay.parse_settings = relay.parse_settings * 0x9E3779B97F4A7C15ULL + client_myds->myconn->var_hash[idx];
+	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; ++idx) // not of the client: after a RESET they can differ
+		relay.parse_settings = relay.parse_settings * 0x9E3779B97F4A7C15ULL + mybe->server_myds->myconn->var_hash[idx];
 	return relay.client_messages(data, size, mybe->server_myds->myconn->relay_stmts,
 		GloPTH->variables.max_stmts_per_connection, parse, rewritten) ? &rewritten : nullptr;
 }
@@ -3978,7 +3978,7 @@ void PgSQL_Session::relay_track_parameter_status(const unsigned char* payload, u
 			continue;
 		const uint32_t hash = SpookyHash::Hash32(value, value_len - 1, 10);
 		reported_hash[idx] = hash;
-		if (idx < PGSQL_SEARCH_PATH) mybe->server_myds->myconn->relay_stmts.settings_changed();
+		mybe->server_myds->myconn->relay_stmts.settings_changed();
 		pgsql_variables.client_set_hash_and_value(this, idx, value, hash);
 		pgsql_variables.server_set_hash_and_value(this, idx, value, hash);
 		break;

@@ -258,6 +258,44 @@ static void test_prepared_settings(const std::string& mode) {
 	is(a.until(), "1ZI", mode, "a statement is prepared behind a SET that is not answered yet");
 	is(prepare(d), "12D(2024-01-02)CZI", mode, "it is not used for a client with the DateStyle from before the SET");
 	is(run(a), "2D(2024-02-01)CZI", mode, "and its own client has the new DateStyle");
+
+	const std::string dmy = "-c DateStyle=ISO,DMY";
+	for (Client* c : { &a, &b, &d }) c->query("DISCARD ALL");
+	Client e(cl.pgsql_username, cl.pgsql_password, dmy);
+	e.query("BEGIN");
+	e.query("RESET DateStyle");
+	is(prepare(e), "12D(2024-01-02)CZT", mode, "a statement prepared after a RESET in a transaction has the default DateStyle");
+	e.query("COMMIT");
+	is(prepare(b), "12D(2024-02-01)CZI", mode, "it is not used for a client with the DateStyle that its client gave at login");
+	d.query("DISCARD ALL");
+	d.extended("BEGIN");
+	d.extended("SET LOCAL DateStyle='ISO, DMY'");
+	d.c.prepareStatement("date", query, false);
+	d.extended("COMMIT");
+	d.c.sendSync();
+	d.until();
+	is(prepare(a), "12D(2024-01-02)CZI", mode, "nor is one prepared behind a SET LOCAL in the same batch used for others");
+}
+
+static void test_changed_table(const std::string& mode) {
+	const auto on_server = [](const std::string& q) { pg_exec_ok(server.get(), q); };
+	on_server("DROP TABLE IF EXISTS tpool_shape");
+	on_server("CREATE TABLE tpool_shape AS SELECT 'x'::text AS a");
+	on_server("GRANT ALL ON tpool_shape TO PUBLIC");
+	Client a, b;
+	const auto run = [](Client& c, bool parse) {
+		if (parse) c.c.prepareStatement("shape", "SELECT * FROM tpool_shape", false);
+		c.c.bindStatement("shape", "", {}, {}, false);
+		c.c.executePortal("", 0, false);
+		c.c.sendSync();
+		return c.until();
+	};
+	is(run(a, true), "12D(x)CZI", mode, "a statement returns all the columns of a table");
+	on_server("ALTER TABLE tpool_shape ADD b int");
+	is(run(a, false), "E(0A000)ZI", mode, "PostgreSQL refuses it when the table has another column");
+	is(run(a, false), "2D(x)CZI", mode, "it is then prepared again");
+	is(run(b, true), "12D(x)CZI", mode, "also for the next client");
+	on_server("DROP TABLE tpool_shape");
 }
 
 // 'transaction_tracked': a SET of a setting that PostgreSQL does not report.
@@ -598,7 +636,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(182);
+	plan(196);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
@@ -651,6 +689,7 @@ int main() {
 		run([&] { test_application_name(mode); });
 		run([&] { test_prepared_statements(mode); });
 		run([&] { test_prepared_settings(mode); });
+		run([&] { test_changed_table(mode); });
 		run([&] { test_function_call(mode); });
 		run([&] { test_extended_copy(mode); });
 		run([&] { test_failed_copy(mode); });

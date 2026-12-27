@@ -72,17 +72,20 @@ A client keeps its backend when ProxySQL cannot apply a change to another one:
   body, with text that is not ASCII in an encoding such as SJIS, or with a backslash in a query that is pipelined.
 
 It keeps it until it disconnects, or runs `DISCARD ALL` or `RESET ALL` (after `SET ROLE` or
-`SET SESSION AUTHORIZATION`, only `DISCARD ALL`). A `RESET ALL` in a transaction counts when the transaction commits.
+`SET SESSION AUTHORIZATION`, and in the last case above, only `DISCARD ALL`). A `RESET ALL` in a transaction counts when the transaction commits.
 Such clients need a backend each: size the pool for them. When one disconnects, the backend is reset with
 `DISCARD ALL` before it serves another client.
 
 ### Prepared statements
 
 A named statement can be executed in any later transaction. ProxySQL prepares it on the backends that do not have
-it, under a name of its own that all the clients with the same text share, if they also have the same `DateStyle`,
-`IntervalStyle`, `TimeZone`, `client_encoding` and `standard_conforming_strings`: PostgreSQL reads the literals of a
-statement with them when it prepares it. A client that changes one of these later executes the statement with the new
-value.
+it, under a name of its own that all the clients with the same text share, if they also have the same `search_path`,
+`DateStyle`, `IntervalStyle`, `TimeZone`, `client_encoding` and `standard_conforming_strings`: PostgreSQL uses them when
+it prepares a statement, for example to read a date in it. A client that changes one of these later executes the
+statement with the new value. After a change of `client_encoding`, prepare the statements again that are not ASCII.
+
+When a table changes so that a statement returns other columns, PostgreSQL refuses the statement once per backend with
+`cached plan must not change result type`. ProxySQL then prepares it again when it is used next.
 
 `pgsql-max_stmts_per_connection` limits how many are kept on a backend: beyond it the least recently used one is
 closed, and prepared again when it is needed. Raise it if clients use more statements than that. The unnamed statement

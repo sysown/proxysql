@@ -40,10 +40,10 @@ public:
 	void closed(const std::string& name);
 	/// The backend skipped a change that was made in that cycle.
 	void skipped(const PgSQL_Relay_Stmt_Ptr& stmt, uint64_t cycle);
-	/// The backend was told to drop all of them, and can still refuse.
+	/// The backend was told to drop all of them and can still refuse, or it has some that it cannot use any more.
 	void may_be_gone();
-	/// A setting that matters to Parse changed in the cycle that is answered now. What was sent since then was
-	/// prepared for the old value, and the backend can have read it with the new one.
+	/// A setting that matters to Parse can have changed in the cycle that is answered now. What was sent since then
+	/// was prepared for the old value, and the backend can have read it with the new one.
 	void settings_changed();
 	/// The least recently used statement. Null if there is none.
 	PgSQL_Relay_Stmt_Ptr oldest() const { return lru.empty() ? nullptr : lru.front().stmt; }
@@ -120,8 +120,8 @@ public:
 	/// Report every cycle, not only those with changes: a rollback has something to undo.
 	bool report_cycles { false };
 
-	/// A hash of the settings of the client that change how PostgreSQL parses a statement: it reads the literals
-	/// in it, such as dates, when it prepares it. Set before client_messages().
+	/// A hash of the settings of the backend that change how PostgreSQL parses a statement: when it prepares it, it
+	/// reads the literals in it, such as dates, and looks up the tables. Set before client_messages().
 	uint64_t parse_settings { 0 };
 
 	/// Forgets what was sent. The statements of the client stay.
@@ -133,6 +133,7 @@ private:
 	struct Execution {
 		PgSQL_Relay_Changes_Ptr changes;
 		bool drops_all { false }; // DISCARD ALL or DEALLOCATE ALL
+		bool sets { false };      // SET or RESET
 	};
 	struct Client_Stmt {
 		PgSQL_Relay_Stmt_Ptr stmt; // null: there is no such statement
@@ -153,6 +154,7 @@ private:
 		std::string client_name;
 		Client_Stmt client_stmt;
 		// Of a whole cycle:
+		bool sets { false }; // a SET or RESET was executed
 		uint64_t all_dropped { 0 }; // number of a change that dropped all the statements of the client
 		std::vector<PgSQL_Relay_Changes_Ptr> changes;
 	};
@@ -167,6 +169,7 @@ private:
 	std::unordered_map<std::string, Client_Name> client_stmts;
 	uint64_t client_changes { 0 };
 	uint64_t cycle_dropped { 0 }; // see Effect::all_dropped
+	bool cycle_sets { false };    // see Effect::sets
 
 	unsigned pending_replies { 0 };
 	// Extended-query messages were sent after the last of those: their work and their replies belong to

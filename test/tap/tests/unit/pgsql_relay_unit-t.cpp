@@ -198,14 +198,27 @@ static void test_settings() {
 	is("a client that changes its settings can still execute it", run(a, bind("s") + execute() + SYNC), "2DCZ");
 	ok(x.server.stmts.size() == 2, "and then shares the one for those settings");
 
-	const std::string sent = parse("t", "R") + SYNC, use = bind("t") + execute() + SYNC;
-	const std::string replies = through(c, x, sent, 20);
+	// What the backend gets when the client executes a statement.
+	const auto sent = [&](const std::string& name) {
+		const std::string data = bind(name) + execute() + SYNC;
+		std::string rewritten;
+		c.client_messages(data.data(), data.size(), x.stmts, 20, nullptr, rewritten);
+		back(c, x, x.server.answer(rewritten));
+		return types(rewritten);
+	};
+	const std::string replies = through(c, x, parse("t", "R") + SYNC, 20);
 	x.stmts.settings_changed(); // reported before the replies of the cycle are read
 	back(c, x, replies);
-	std::string rewritten;
-	c.client_messages(use.data(), use.size(), x.stmts, 20, nullptr, rewritten);
-	is("a statement prepared while the settings changed is prepared again", types(rewritten), "CPBES");
-	is("one that was there before is not", run(c, bind("s") + execute() + SYNC), "2DCZ");
+	is("a statement prepared while the settings changed is prepared again", sent("t"), "CPBES");
+	is("only once", sent("t"), "BES");
+	is("one that was there before is not", sent("s"), "BES");
+	run(c, parse("", "SET x") + bind("") + execute() + parse("u", "U") + SYNC);
+	is("nor one that is prepared behind a SET in the same cycle", sent("u"), "CPBES");
+	is("which is certain after that", sent("u"), "BES");
+	back(c, x, msg('E', z("SERROR") + z("C0A000") + z("RRevalidateCachedQuery") + '\0'));
+	back(c, x, through(c, x, SYNC, 20));
+	is("a statement is prepared again after the backend refused one because a table changed", sent("s"), "CPBES");
+	ok(c.idle(), "nothing is left to answer");
 }
 
 static void test_cycles() {
@@ -340,7 +353,7 @@ static void test_random() {
 }
 
 int main() {
-	plan(46);
+	plan(51);
 	test_statements();
 	test_settings();
 	test_cycles();

@@ -93,6 +93,23 @@ bool drops_all_statements(const char* query) {
 	return word("ALL");
 }
 
+bool sets(const char* query) {
+	const char* const start = pgsql_stmt_skip_lead(query, nullptr);
+	return pgsql_stmt_first_keyword_is(start, "SET") || pgsql_stmt_first_keyword_is(start, "RESET");
+}
+
+// The backend refuses a prepared statement because a table changed: "cached plan must not change result type".
+bool is_stale_statement(const char* error, unsigned size) {
+	while (size > 1 && *error) {
+		const unsigned field = strnlen(error, size) + 1;
+		if (*error == 'R') return tag_is(error + 1, field - 1, "RevalidateCachedQuery");
+		if (field >= size) break;
+		error += field;
+		size -= field;
+	}
+	return false;
+}
+
 } // namespace
 
 PgSQL_Relay_Stmt::~PgSQL_Relay_Stmt() {
@@ -278,6 +295,9 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const auto it = client_stmts.find(name);
 			return it == client_stmts.end() || !it->second.latest.stmt ? nullptr : &it->second.latest;
 		};
+		const auto execution_of = [&](const char* query) -> Execution {
+			return { parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query), sets(query) };
+		};
 		unsigned pos = 0, after = 0;
 		PgSQL_Relay_Stmt_Ptr other;
 
@@ -286,7 +306,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const char* name = string_at(0, pos);
 			const char* query = name ? string_at(pos, after) : nullptr;
 			if (!query || !*name) {
-				if (query) unnamed = { parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query) };
+				if (query) unnamed = execution_of(query);
 				expect('1', KEEP, false);
 				break;
 			}
@@ -302,7 +322,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 				break;
 			}
 			const Client_Stmt created { find_or_create_stmt(query, body_size - pos, parse_settings),
-				{ parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query) } };
+				execution_of(query) };
 			if (!prepare(created.stmt, KEEP, backend, max_stmts, out)) {
 				// Nothing to do on the backend, but the reply must come in its place.
 				add_close(out, NO_STATEMENT);
@@ -317,7 +337,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const Client_Stmt* stmt = client_stmt(name);
 			if (name) {
 				const Execution* execution = stmt ? &stmt->execution : *name ? nullptr : &unnamed;
-				if (execution && (execution->changes || execution->drops_all)) portals[portal] = *execution;
+				if (execution && (execution->changes || execution->drops_all || execution->sets)) portals[portal] = *execution;
 				else if (!portals.empty()) portals.erase(portal);
 			}
 			if (!stmt) break;
@@ -360,24 +380,29 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 				if (it == portals.end()) break;
 				if (it->second.changes) cycle_changes.push_back(it->second.changes);
 				if (it->second.drops_all) drop_all_sent(backend);
+				cycle_sets = cycle_sets || it->second.sets;
 			}
 			break;
 		case 'Q':
 			if (string_at(0, after)) {
 				if (drops_all_statements(body)) drop_all_sent(backend);
+				cycle_sets = sets(body);
 				if (parse_changes) {
 					if (auto changes = parse_changes(body)) cycle_changes.push_back(std::move(changes));
+					cycle_sets = cycle_sets || !cycle_changes.empty();
 				}
 			}
 			[[fallthrough]];
 		case 'S':
 		case 'F':
-			if (Effect* effect = expect('Z', KEEP, cycle_dropped || !cycle_changes.empty())) {
+			if (Effect* effect = expect('Z', KEEP, cycle_dropped || cycle_sets || !cycle_changes.empty())) {
 				effect->changes = std::move(cycle_changes);
+				effect->sets = cycle_sets;
 				effect->all_dropped = cycle_dropped;
 			}
 			cycle_changes.clear();
 			cycle_dropped = 0;
+			cycle_sets = false;
 			break;
 		default: // Flush and COPY data get no reply of their own
 			break;
@@ -455,6 +480,8 @@ void PgSQL_Relay::cycle_ended(char status, PgSQL_Relay_Backend_Stmts& backend) {
 	}
 	Effect* effect = end < expected.size() ? expected[end].effect.get() : nullptr;
 	if (effect && effect->all_dropped) drop_all_answered(effect->all_dropped);
+	// Also if nothing was reported: the setting can have its old value again.
+	if (effect && effect->sets) backend.settings_changed();
 	if ((effect && !effect->changes.empty()) || report_cycles) {
 		report_cycles = report_cycles || status != 'I';
 		cycles.push_back({ status, error, rollback, commit,
@@ -526,6 +553,7 @@ void PgSQL_Relay::backend_messages(char* data, unsigned& size, PgSQL_Relay_Backe
 		case 'E':
 			copy_sync = false;
 			error = true;
+			if (is_stale_statement(body, len - 4)) backend.may_be_gone(); // prepare them again
 			break;
 		case 'Z':
 			cycle_ended(len > 4 ? *body : 'I', backend);
@@ -554,6 +582,7 @@ void PgSQL_Relay::reset() {
 	}
 	if (cycle_dropped) drop_all_answered(cycle_dropped);
 	cycle_dropped = 0;
+	cycle_sets = false;
 	expected.clear();
 	first = 0;
 	cycles.clear();
