@@ -4135,8 +4135,14 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 			thread->thr_SetParser->set_query(text);
 			set = thread->thr_SetParser->parse1v2();
 		}
-		if (set.empty()) changes->untracked = true;
+		if (set.empty()) changes->untracked = changes->untracked_identity = true; // it can be any setting
 		for (const auto& [name, values] : set) {
+			std::string plain = name;
+			PgSQL_Set_Stmt_Parser::unquote_if_quoted(plain);
+			if (strcasecmp(plain.c_str(), "role") == 0 || strcasecmp(plain.c_str(), "session_authorization") == 0) {
+				changes->untracked_identity = true; // RESET ALL does not reset these
+				continue;
+			}
 			if (strcasecmp(name.c_str(), "application_name") == 0) { // the backend reports it
 				changes->set_application_name = true;
 				continue;
@@ -4163,9 +4169,6 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 				changes->untracked = true;
 			}
 		}
-		// The role as a setting, such as SET session_authorization=...: RESET ALL does not reset it.
-		if (changes->untracked && (strcasestr(text.c_str(), "role") || strcasestr(text.c_str(), "session_authorization")))
-			changes->untracked_identity = true;
 	}
 	// Which of the changes stay depends on how each transaction in the query ends.
 	if (transaction_control) changes->untracked = true;

@@ -314,6 +314,9 @@ static void test_tracked_order(const std::string& mode) {
 		a.query("DISCARD ALL");
 	}
 	ok(conn_used_is(0), "%s: DISCARD ALL releases it", mode.c_str());
+	a.query("SET app.role='x'");
+	a.query("RESET ALL");
+	ok(conn_used_is(0), "%s: RESET ALL releases it after a SET of another setting with 'role' in its name", mode.c_str());
 
 	a.query("RESET ALL; SET TimeZone='Europe/Paris'; SET application_name='tpool_after_reset'");
 	b.query("SELECT 1");
@@ -529,7 +532,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(138);
+	plan(139);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));

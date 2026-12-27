@@ -54,9 +54,9 @@ gives no `application_name` has `proxysql`.
 The value of the client also wins over one that `pgsql-init_connect` gives to a setting that PostgreSQL reports. Use the
 `pgsql-default_*` variables for those, for example `pgsql-default_timezone`.
 
-`RESET` and `DISCARD ALL` give what the backend was opened with: the values of the `pgsql-default_*` variables, and
-the defaults of the server for the other settings. The settings that a client gave at login are applied again
-at its next transaction, but not while it keeps its backend.
+`RESET` gives what the backend was opened with: the values of the `pgsql-default_*` variables, and the defaults of
+the server for the other settings. The settings that a client gave at login are applied again at its next
+transaction, but not while it keeps its backend. `DISCARD ALL` releases the backend, so they are back in the next query.
 
 ### SET in `transaction_tracked`
 
