@@ -373,6 +373,10 @@ PG_ASYNC_ST PgSQL_Connection::handler(short event) {
 		handler_first_call = false;
 		async_state_machine = ASYNC_CONNECT_START;
 		native_mode = pgsql_thread___use_native_backend_protocol;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		// Relaying needs it. A Unix-domain socket cannot use it, and is refused later: see relay_sync_backend().
+		if (pgsql_pooling_mode(pooling_policy) != PgSQL_Pooling_Mode::Normal && parent->port != 0) native_mode = true;
+#endif
 		myds->wait_until = myds->sess->thread->curtime + pgsql_thread___connect_timeout_server * 1000;
 		if (myds->max_connect_time) {
 			if (myds->wait_until > myds->max_connect_time) {
@@ -1495,7 +1499,7 @@ void PgSQL_Connection::connect_start() {
 	if (parent->port != 0) {
 		conninfo << "port=" << parent->port << " ";
 	}
-	conninfo << "application_name=proxysql "; // application name
+	conninfo << "application_name=" PGSQL_BACKEND_APPLICATION_NAME " "; // application name
 	//conninfo << "require_auth=" << AUTHENTICATION_METHOD_STR[pgsql_thread___authentication_method]; // authentication method
 	if (parent->use_ssl) {
 		conninfo << "sslmode='require' "; // SSL required
@@ -1553,7 +1557,7 @@ void PgSQL_Connection::connect_start() {
 	 conninfo << userinfo->schemaname; // currently schemaname consists of datasename (have to improve this in future). In PostgreSQL database and schema are NOT the same.
 	 conninfo << "?";
 	 //conninfo << "require_auth=" << AUTHENTICATION_METHOD_STR[pgsql_thread___authentication_method]; // authentication method
-	 conninfo << "application_name=proxysql";
+	 conninfo << "application_name=" PGSQL_BACKEND_APPLICATION_NAME;
 	*/
 
 	const std::string& conninfo_str = conninfo.str();
@@ -2402,7 +2406,7 @@ bool PgSQL_Connection::native_send_startup() {
 	if (!pg_build_startup(startup.data(), &slen2, startup.size(), user, db,
 	                      have_params ? startup_encoding.c_str() : nullptr,
 	                      have_params ? startup_options.c_str()  : nullptr,
-	                      "proxysql")) {
+	                      PGSQL_BACKEND_APPLICATION_NAME)) {
 		set_error(PGSQL_GET_ERROR_CODE_STR(ERRCODE_CONNECTION_FAILURE),
 			"startup message too large", false);
 		return false;
@@ -3297,8 +3301,25 @@ void PgSQL_Connection::native_track_parameter_status(const unsigned char* payloa
 	i++; // skip the NUL between the two strings
 	const char* val = (const char*)(payload + i);
 	while (i < len && payload[i] != 0) i++;
-	native_params[nm] = std::string(val, (const char*)(payload + i));
+	std::string& stored = native_params[nm];
+	stored.assign(val, (const char*)(payload + i));
+#ifdef PROXYSQL31
+	if (nm == "application_name") set_application_name(stored.c_str());
+#endif
 }
+
+#ifdef PROXYSQL31
+// Keeps what PostgreSQL keeps: printable ASCII, up to NAMEDATALEN - 1 bytes. So a name compares equal to
+// the one the backend reports for it, and it can be quoted whatever the client encoding is.
+void PgSQL_Connection::set_application_name(const char* name) {
+	application_name.assign(name, strnlen(name, 63));
+	for (char& c : application_name) {
+		if (c < 32 || c > 126) c = '?';
+	}
+	application_name_hash = application_name == PGSQL_BACKEND_APPLICATION_NAME ? 0 :
+		SpookyHash::Hash32(application_name.data(), application_name.size(), 10);
+}
+#endif
 
 void PgSQL_Connection::native_drive_startup_tail(short /*event*/) {
 	// Consume ParameterStatus(S)/BackendKeyData(K)/NoticeResponse(N) until
@@ -6181,6 +6202,9 @@ unsigned int PgSQL_Connection::number_of_matching_session_variables(const PgSQL_
 			}
 		}
 	}
+#ifdef PROXYSQL31
+	if (!has_same_application_name(client_conn)) not_matching++;
+#endif
 	// increse not_matching y the sum of client and server variables
 	// when a match is found the counter will be reduced by 2
 	not_matching += client_conn->dynamic_variables_idx.size();
@@ -6225,6 +6249,10 @@ void PgSQL_Connection::reset() {
 		}
 	}
 	dynamic_variables_idx.clear();
+#ifdef PROXYSQL31
+	if (!is_client_connection) set_application_name(PGSQL_BACKEND_APPLICATION_NAME);
+	relay_stmts.clear();
+#endif
 
 	// We need to copy the startup parameters:
 	// For client connections, we copy all startup parameters
@@ -6853,7 +6881,7 @@ void* PgSQL_backend_kill_thread(void* arg) {
 		if (backend_kill_args->port != 0) {
 			conninfo << "port=" << backend_kill_args->port << " ";
 		}
-		conninfo << "application_name=proxysql "; // application name
+		conninfo << "application_name=" PGSQL_BACKEND_APPLICATION_NAME " "; // application name
 		
 		if (backend_kill_args->ssl_config.use_ssl) {
 			conninfo << "sslmode='require' "; // SSL required

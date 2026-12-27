@@ -20,6 +20,7 @@
 #include "PgSQL_Scheduler.h"
 #include "Hostgroup_Strings.h"
 #ifdef PROXYSQL31
+#include "PgSQL_Relay.h"
 #include "PgSQL_Waiter_List.h"
 #endif // PROXYSQL31
 
@@ -360,34 +361,45 @@ private:
 	// Something beyond a Parse or a statement's Describe went to a backend in this segment.
 	bool extq_segment_effects { false };
 #if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	// Relay: messages pass between the client and a backend as they are, one transaction at a time.
+	PgSQL_Relay relay;
+	// Whether nothing is left to answer or to send, on a backend that is not in a transaction.
+	bool relay_backend_idle() const;
 	void begin_relay_transaction();
 	void end_relay_request();
 	void reset_relay();
 	// A checkout that failed before anything was forwarded: drop the unsent request.
 	void abandon_relay_checkout();
 	bool relay_checkout_is_extended() const;
-	void relay_note_client_messages(const void* data, unsigned int size);
-	void relay_note_backend_message(char type);
 	bool release_relay_backend(PgSQL_Data_Stream *server);
 	bool attach_relay_local_backend();
 	bool can_start_relay();
+	// The request waits, unsent, until there is a backend with the settings of the client.
 	bool relay_checkout_pending { false };
+	const std::string* relay_client_messages(const char* data, unsigned int size);
+	void relay_client_packet(PtrSize_t& pkt);
 	void relay_track_parameter_status(const unsigned char* payload, uint32_t len);
 	void finish_relay_ready(char ready);
-	// Messages sent on the raw fast-forward path that the backend can still answer with a
-	// ReadyForQuery: Query, FunctionCall and Sync. It can be too high (after an error the backend
-	// skips to the next Sync), which only keeps the backend with this session. It must never be too
-	// low: the backend would be released with replies still to come, and the next client gets them.
-	uint32_t relay_pending_replies { 0 };
-	// Extended-query messages were sent after the last of those: their work and their replies
-	// belong to this session until its next Sync.
-	bool relay_unsynced { false };
-	// The last cycle is one Execute directly followed by its Sync, and that Execute started a
-	// COPY FROM STDIN. See relay_note_backend_message().
-	bool relay_execute_sync { false };
-	bool relay_copy_sync { false };
-	uint32_t relay_executes { 0 };
-	char relay_last_message { 0 };
+	// Settings that differ are applied to the backend, before the request is sent.
+	enum class Relay_Sync { WAIT, DONE, FAILED };
+	Relay_Sync relay_sync_backend();
+	void relay_sync_failed(const std::string& message, PGSQL_ERROR_CODES code);
+	std::string relay_settings_query();
+	void relay_settings_applied();
+	std::string application_name_literal() const;
+	bool sync_application_name(int& _rc);
+	enum : uint8_t { RELAY_SYNC_NONE, RELAY_SYNC_INIT_CONNECT, RELAY_SYNC_SETTINGS } relay_sync { RELAY_SYNC_NONE };
+	std::string relay_sync_error;
+	PGSQL_ERROR_CODES relay_sync_error_code {};
+	// 'transaction_tracked': SET and RESET.
+	PgSQL_Relay_Changes_Ptr relay_parse_changes(const char* query);
+	void relay_apply_cycles();
+	void relay_apply_changes(const PgSQL_Relay_Changes& changes, bool in_transaction);
+	void relay_change_setting(int idx, bool reset, const std::string& value, bool in_transaction);
+	void relay_hold_backend(bool identity);
+	struct Relay_Saved_Setting { bool client_set, server_set; std::string client, server; };
+	std::map<int, Relay_Saved_Setting> relay_saved_settings; // as they were before the open transaction
+	bool relay_identity_changed { false }; // SET ROLE or SET SESSION AUTHORIZATION, which RESET ALL keeps
 	// Everything was answered, but bytes for the backend are still queued. Release it once sent.
 	bool relay_release_pending { false };
 	// Select the relay pool-return policy while finishing a raw query cycle.
@@ -808,6 +820,9 @@ public:
 
 #if PROXYSQL_PGSQL_TRANSACTION_POOLING
 	inline bool is_relay_exiting() const { return relay_exiting; }
+	inline bool can_reset_relay_backend() const {
+		return session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY && relay_backend_idle();
+	}
 #endif
 
 	inline bool is_extended_query_ready_for_query() const {

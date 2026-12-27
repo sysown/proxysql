@@ -1,0 +1,259 @@
+/**
+ * @file pgsql_relay_unit-t.cpp
+ * @brief Prepared statements of clients that share backends (PgSQL_Relay).
+ *
+ * The clients of the relay must see what they would see on a backend of their own. So each random session runs
+ * twice: through the relay, on backends that the clients take in turns, and directly on a private backend.
+ * The backends are a small model of how PostgreSQL answers, including what it skips after an error.
+ */
+
+#include <arpa/inet.h>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <random>
+#include <set>
+
+#include "tap.h"
+#include "test_globals.h"
+#include "test_init.h"
+#ifdef PROXYSQL31
+#include "PgSQL_Relay.h"
+
+static std::string msg(char type, const std::string& body = "") {
+	const uint32_t len = htonl(body.size() + 4);
+	return type + std::string(reinterpret_cast<const char*>(&len), 4) + body;
+}
+static std::string z(const std::string& s) { return s + '\0'; }
+static std::string parse(const std::string& name, const std::string& query) { return msg('P', z(name) + z(query) + std::string(2, '\0')); }
+static std::string bind(const std::string& name) { return msg('B', z("") + z(name) + std::string(6, '\0')); }
+static std::string describe(const std::string& name) { return msg('D', "S" + z(name)); }
+static std::string close_stmt(const std::string& name) { return msg('C', "S" + z(name)); }
+static std::string execute() { return msg('E', z("") + std::string(4, '\0')); }
+static std::string query(const std::string& q) { return msg('Q', z(q)); }
+static const std::string SYNC = msg('S');
+
+struct Message { char type; std::string body; };
+static std::vector<Message> split(const std::string& data) {
+	std::vector<Message> out;
+	for (size_t off = 0; off < data.size();) {
+		uint32_t len;
+		memcpy(&len, data.data() + off + 1, 4);
+		len = ntohl(len);
+		out.push_back({ data[off], data.substr(off + 5, len - 4) });
+		off += len + 1;
+	}
+	return out;
+}
+
+/// A query that starts with BAD fails to parse, one that starts with FAIL fails to execute.
+struct Backend {
+	std::map<std::string, std::string> stmts;
+	std::string portal;
+	bool skipping { false };
+
+	std::string error() { skipping = true; return msg('E', z("Merror")); }
+	std::string answer(const Message& m) {
+		if (m.type == 'S') { skipping = false; return msg('Z', "I"); }
+		if (skipping) return "";
+		const std::string first = m.body.c_str();
+		switch (m.type) {
+		case 'P': {
+			const std::string q = m.body.c_str() + first.size() + 1;
+			if (q.compare(0, 3, "BAD") == 0 || (!first.empty() && stmts.count(first))) return error();
+			stmts[first] = q;
+			return msg('1');
+		}
+		case 'B': {
+			const std::string name = m.body.c_str() + first.size() + 1;
+			if (!stmts.count(name)) return error();
+			portal = stmts[name];
+			return msg('2');
+		}
+		case 'D': return stmts.count(first.substr(1)) ? msg('T', stmts[first.substr(1)]) : error();
+		case 'C': stmts.erase(first.substr(1)); return msg('3');
+		case 'E': return portal.compare(0, 4, "FAIL") == 0 ? error() : msg('D', portal) + msg('C', z("SELECT 1"));
+		case 'Q':
+			if (first == "DISCARD ALL" || first == "DEALLOCATE ALL") stmts.clear();
+			return msg('C', z(first)) + msg('Z', "I");
+		default: return "";
+		}
+	}
+	std::string answer(const std::string& data) {
+		std::string out;
+		for (const Message& m : split(data)) out += answer(m);
+		return out;
+	}
+};
+
+struct Shared_Backend { Backend server; PgSQL_Relay_Backend_Stmts stmts; };
+
+static std::string through(PgSQL_Relay& relay, Shared_Backend& b, const std::string& data, unsigned limit,
+	const PgSQL_Relay::Parse_Changes& changes = nullptr) {
+	std::string rewritten;
+	const std::string sent = relay.client_messages(data.data(), data.size(), b.stmts, limit, changes, rewritten) ? rewritten : data;
+	return b.server.answer(sent);
+}
+static std::string back(PgSQL_Relay& relay, Shared_Backend& b, std::string replies) {
+	unsigned size = replies.size();
+	relay.backend_messages(&replies[0], size, b.stmts);
+	replies.resize(size);
+	return replies;
+}
+static std::string types(const std::string& data) {
+	std::string out;
+	for (const Message& m : split(data)) out += m.type;
+	return out;
+}
+static bool is(const char* what, const std::string& got, const std::string& expected) {
+	if (got != expected) diag("got '%s', expected '%s'", got.c_str(), expected.c_str());
+	ok(got == expected, "%s", what);
+	return got == expected;
+}
+
+static void test_statements() {
+	Shared_Backend x, y;
+	PgSQL_Relay a, b;
+	const auto run = [](PgSQL_Relay& relay, Shared_Backend& on, const std::string& data) {
+		return back(relay, on, through(relay, on, data, 20));
+	};
+	is("unnamed statements are sent as they are", x.server.answer(parse("", "Q") + bind("") + execute() + SYNC),
+		through(a, x, parse("", "Q") + bind("") + execute() + SYNC, 20));
+	back(a, x, msg('1') + msg('2') + msg('D') + msg('C', z("SELECT 1")) + msg('Z', "I"));
+	is("a statement is prepared", types(run(a, x, parse("s", "QA") + SYNC)), "1Z");
+	is("another client can use the same name", types(run(b, x, parse("s", "QB") + SYNC)), "1Z");
+	is("the first client executes its own", run(a, x, bind("s") + execute() + SYNC),
+		msg('2') + msg('D', "QA") + msg('C', z("SELECT 1")) + msg('Z', "I"));
+	is("also on a backend that does not have it", run(a, y, bind("s") + execute() + SYNC),
+		msg('2') + msg('D', "QA") + msg('C', z("SELECT 1")) + msg('Z', "I"));
+	is("the same text under another name", run(b, x, parse("t", "QA") + bind("t") + execute() + SYNC),
+		msg('1') + msg('2') + msg('D', "QA") + msg('C', z("SELECT 1")) + msg('Z', "I"));
+	ok(x.server.stmts.size() == 3, "a text is prepared once on a backend (two named, one unnamed)");
+	is("a name is taken until it is closed", types(run(a, x, parse("s", "QC") + SYNC)), "EZ");
+	is("closed", types(run(a, x, close_stmt("s") + SYNC)), "3Z");
+	is("gone for the client that closed it", types(run(a, x, bind("s") + SYNC)), "EZ");
+	is("and still there for the other", types(run(b, x, bind("s") + execute() + SYNC)), "2DCZ");
+	run(a, x, query("DISCARD ALL"));
+	is("DISCARD ALL of one client does not take the statements of another", types(run(b, x, bind("s") + execute() + SYNC)), "2DCZ");
+	ok(a.idle() && b.idle(), "nothing is left to answer");
+}
+
+static void test_cycles() {
+	Shared_Backend x;
+	PgSQL_Relay a;
+	const auto changes = [](const char* q) -> PgSQL_Relay_Changes_Ptr {
+		if (strncmp(q, "SET", 3) != 0) return nullptr;
+		auto c = std::make_shared<PgSQL_Relay_Changes>();
+		c->settings.push_back({ 0, false, q });
+		return c;
+	};
+	const auto run = [&](const std::string& data) {
+		a.cycles.clear();
+		back(a, x, through(a, x, data, 20, changes));
+		std::string out;
+		for (const auto& c : a.cycles) {
+			out += c.status;
+			if (c.error) out += "!";
+			for (const auto& change : c.changes) out += change->settings.at(0).value + ",";
+		}
+		return out;
+	};
+	is("a query that changes nothing is not reported", run(query("SELECT")), "");
+	is("a simple SET", run(query("SET a")), "ISET a,");
+	is("an extended SET", run(parse("", "SET b") + bind("") + execute() + SYNC), "ISET b,");
+	is("a prepared SET is not executed yet", run(parse("s", "SET c") + SYNC), "");
+	is("a prepared SET, each time it is executed", run(bind("s") + execute() + SYNC + bind("s") + execute() + SYNC), "ISET c,ISET c,");
+	is("a SET in a cycle that failed", run(bind("s") + execute() + parse("", "BAD") + SYNC), "I!SET c,");
+}
+
+static void test_copy() {
+	PgSQL_Relay a;
+	PgSQL_Relay_Backend_Stmts stmts;
+	std::string out;
+	const std::string start = parse("", "COPY") + bind("") + execute() + SYNC, end = msg('d', "x") + msg('c') + SYNC;
+	const auto reply = [&](std::string r) { unsigned size = r.size(); a.backend_messages(&r[0], size, stmts); };
+	a.client_messages(start.data(), start.size(), stmts, 20, nullptr, out);
+	reply(msg('1') + msg('2') + msg('G'));
+	a.client_messages(end.data(), end.size(), stmts, 20, nullptr, out);
+	reply(msg('C', z("COPY 1")));
+	ok(!a.idle(), "an extended-query COPY is not over before its ReadyForQuery");
+	reply(msg('Z', "I"));
+	ok(a.idle(), "the Sync that the backend ignored during the COPY is not waited for");
+}
+
+/// Returns the first difference, or an empty string.
+static std::string random_sessions(unsigned seed, unsigned limit) {
+	std::mt19937 rnd(seed);
+	const auto pick = [&rnd](unsigned n) { return static_cast<unsigned>(rnd() % n); };
+	std::vector<Shared_Backend> shared(2);
+	struct Client { PgSQL_Relay relay; Backend own; };
+	std::vector<Client> clients(3);
+	for (int turn = 0; turn < 60; ++turn) {
+		Client& c = clients[pick(clients.size())];
+		Shared_Backend& b = shared[pick(shared.size())];
+		std::deque<std::string> on_the_way; // replies that the relay has not read yet
+		std::string got, expected;
+		// A cycle cannot know yet whether one before it failed, so it does not use the names that one changed.
+		std::set<std::string> changed;
+		for (unsigned cycle = 0, cycles = 1 + pick(5); cycle < cycles; ++cycle) {
+			std::string data;
+			std::set<std::string> changes;
+			for (unsigned i = 0, n = pick(6); i < n; ++i) {
+				const std::string name = "s" + std::to_string(pick(6));
+				if (changed.count(name)) continue;
+				switch (pick(8)) {
+				case 0: data += parse("", "FAIL"); data += bind("") + execute(); break;
+				case 1: data += parse(name, "BAD"); changes.insert(name); break;
+				case 2: data += close_stmt(name); changes.insert(name); break;
+				case 3: data += describe(name); break;
+				case 4: case 5: data += parse(name, "Q" + std::to_string(pick(8))); changes.insert(name); break;
+				default: data += bind(name) + execute(); break;
+				}
+			}
+			if (pick(12)) {
+				data += SYNC;
+			} else { // on its own: after an error the backend skips a Query too
+				data = query(pick(2) ? "SELECT" : "DEALLOCATE ALL");
+				changes.clear();
+			}
+			changed.insert(changes.begin(), changes.end());
+			expected += c.own.answer(data);
+			on_the_way.push_back(through(c.relay, b, data, limit));
+			if (data.find("DEALLOCATE ALL") != std::string::npos || pick(3) == 0) {
+				for (; !on_the_way.empty(); on_the_way.pop_front()) got += back(c.relay, b, on_the_way.front());
+				changed.clear();
+			}
+		}
+		for (; !on_the_way.empty(); on_the_way.pop_front()) got += back(c.relay, b, on_the_way.front());
+		if (got != expected) return "turn " + std::to_string(turn) + ": " + types(got) + " instead of " + types(expected);
+		if (!c.relay.idle()) return "turn " + std::to_string(turn) + ": not idle";
+		c.relay.reset(); // the backend goes back to the pool
+	}
+	return "";
+}
+
+static void test_random() {
+	for (const unsigned limit : { 1, 3, 20 }) {
+		std::string difference;
+		unsigned seed = 0;
+		for (; seed < 300 && difference.empty(); ++seed) difference = random_sessions(seed, limit);
+		if (!difference.empty()) diag("seed %u: %s", seed - 1, difference.c_str());
+		ok(difference.empty(), "clients that share backends see what they would see alone (at most %u statements)", limit);
+	}
+}
+
+int main() {
+	plan(24);
+	test_statements();
+	test_cycles();
+	test_copy();
+	test_random();
+	return exit_status();
+}
+#else
+int main() {
+	plan(1);
+	skip(1, "PostgreSQL transaction pooling is unavailable in this build");
+	return exit_status();
+}
+#endif

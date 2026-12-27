@@ -134,6 +134,27 @@ static void test_shared_backend(const std::string& mode) {
 	is(a.query("SHOW DateStyle"), "TD(German, DMY)CZI", mode, "the client that made the setting keeps it");
 }
 
+static void test_application_name(const std::string& mode) {
+	const auto connect = [](const std::string& extra) { return pg_connect_checked(pg_client_opts(cl).extra(extra)); };
+	const PGConnPtr a = connect("application_name='it\\'s \\\\ a'"), b = connect("application_name=tpool_b"), none = connect("");
+	if (!a || !b || !none) BAIL_OUT("cannot connect to ProxySQL");
+	const auto name = [](const PGConnPtr& c) { return pg_scalar(c.get(), "SHOW application_name"); };
+	is(name(a), "it's \\ a", mode, "the backend has the application_name of the client");
+	is(name(b), "tpool_b", mode, "the next client on that backend has its own application_name");
+	is(name(none), "proxysql", mode, "a client that gives no application_name does not get the one of another client");
+
+	const PGResultPtr r(PQexecParams(b.get(), "SHOW application_name", 0, nullptr, nullptr, nullptr, nullptr, 0), PQclear);
+	is(PQntuples(r.get()) ? PQgetvalue(r.get(), 0, 0) : PQerrorMessage(b.get()), "tpool_b", mode,
+		"the extended query protocol has the application_name of the client too");
+
+	pg_exec_ok(b.get(), "SET application_name='tpool_changed'");
+	is(name(a), "it's \\ a", mode, "SET application_name does not reach the next client");
+	is(name(b), "tpool_changed", mode, "the client that changed its application_name keeps the change");
+	for (const char* q : { "BEGIN", "SET application_name='tpool_undone'", "ROLLBACK" }) pg_exec_ok(b.get(), q);
+	name(a);
+	is(name(b), "tpool_changed", mode, "a rolled back SET application_name is undone");
+}
+
 static void test_extended_batch(const std::string& mode) {
 	Client a;
 	a.query("SELECT 1");
@@ -160,6 +181,79 @@ static void test_unsynced_work(const std::string& mode) {
 	a.c.sendSync();
 	is(a.until(), "ZI", mode, "the Sync reaches the backend that did the work");
 	is(b.until(), "TD(b1)CZI", mode, "the waiting client receives only its own replies");
+}
+
+/// Parse of a named statement that returns @p tag followed by its parameter.
+static void prepare(Client& c, const std::string& name, const std::string& tag) {
+	c.c.prepareStatement(name, "SELECT '" + tag + "' || $1::text", false);
+}
+static void execute(Client& c, const std::string& name, const std::string& value) {
+	c.c.bindStatement(name, "", { { value, 0 } }, {}, false);
+	c.c.executePortal("", 0, false);
+}
+
+static void test_prepared_statements(const std::string& mode) {
+	Client a, b;
+	prepare(a, "s", "a");
+	a.c.sendSync();
+	is(a.until(), "1ZI", mode, "a named statement is prepared");
+	prepare(b, "s", "b");
+	b.c.sendSync();
+	is(b.until(), "1ZI", mode, "another client uses the same name on the same backend");
+	execute(a, "s", "1");
+	a.c.sendSync();
+	is(a.until(), "2D(a1)CZI", mode, "the first client executes its own statement");
+	execute(b, "s", "2");
+	b.c.sendSync();
+	is(b.until(), "2D(b2)CZI", mode, "the second client executes its own statement");
+
+	// The backend skips what follows an error, up to the Sync: the second batch cannot rely on the first.
+	pg_set_admin_var(admin.get(), "pgsql-max_stmts_per_connection", "1");
+	a.c.beginBuffering();
+	a.extended("SELECT 1/0");
+	execute(a, "s", "3");
+	a.c.sendSync();
+	execute(a, "s", "4");
+	a.c.sendSync();
+	a.c.endBuffering();
+	is(a.until(), "1E(22012)ZI", mode, "a batch fails before it uses a statement");
+	is(a.until(), "2D(a4)CZI", mode, "the batch pipelined behind it can use the statement");
+	execute(b, "s", "5");
+	b.c.sendSync();
+	is(b.until(), "2D(b5)CZI", mode, "a statement closed to make room is prepared again");
+	pg_set_admin_var(admin.get(), "pgsql-max_stmts_per_connection", "20");
+}
+
+// 'transaction_tracked': a SET of a setting that PostgreSQL does not report.
+static void test_tracked_set(const std::string& mode) {
+	Client a, b;
+	const auto show = [](Client& c) { return c.query("SHOW extra_float_digits"); };
+	a.query("SET extra_float_digits=3");
+	is(show(b), "TD(1)CZI", mode, "a SET does not reach the next client");
+	is(show(a), "TD(3)CZI", mode, "a SET follows its client");
+	a.extended("SET extra_float_digits=2");
+	a.c.sendSync();
+	a.until();
+	show(b);
+	is(show(a), "TD(2)CZI", mode, "so does one sent with the extended query protocol");
+	for (const char* q : { "BEGIN", "SET extra_float_digits=0", "ROLLBACK" }) a.query(q);
+	show(b);
+	is(show(a), "TD(2)CZI", mode, "a rolled back SET is undone");
+	a.query("RESET extra_float_digits");
+	show(b);
+	is(show(a), "TD(1)CZI", mode, "RESET is followed too");
+	ok(conn_used_is(0), "%s: a SET that is tracked does not keep the backend", mode.c_str());
+
+	a.query("SET work_mem='77MB'");
+	ok(conn_used_is(1), "%s: a SET that cannot be tracked keeps the backend with its client", mode.c_str());
+	is(a.query("SHOW work_mem"), "TD(77MB)CZI", mode, "and its client has the value");
+	a.query("RESET ALL");
+	ok(conn_used_is(0), "%s: RESET ALL releases the backend", mode.c_str());
+	{
+		Client c;
+		c.query("SET work_mem='78MB'");
+	}
+	is(b.query("SELECT (current_setting('work_mem') = '78MB')::text"), "TD(false)CZI", mode, "nothing is left of a client that disconnected");
 }
 
 static void test_quit_during_query(const std::string& mode) {
@@ -297,8 +391,8 @@ static void test_cancel_while_waiting(const std::string& mode) {
 
 static void test_mode_change_pinned(const std::string& mode, const std::string& other) {
 	Client a;
-	a.query("CREATE TEMP TABLE tpool_pinned (a int)");
-	ok(pg_pool_sum(admin.get(), HG, "ConnUsed") == 1, "%s: a temporary table keeps the backend with its session", mode.c_str());
+	a.query("SET work_mem='77MB'");
+	ok(conn_used_is(1), "%s: the session keeps a backend", mode.c_str());
 	set_mode(other);
 	is(a.query("SELECT 1").substr(0, 8), "E(57P01)", mode, "an idle session that keeps a backend is closed when the mode changes");
 	set_mode(mode);
@@ -319,7 +413,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(56);
+	plan(102);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
@@ -363,18 +457,20 @@ int main() {
 		run([&] { test_extended_batch(mode); });
 		run([&] { test_unsynced_work(mode); });
 		run([&] { test_quit_during_query(mode); });
-		if (mode == "transaction") { // the other modes do not support these two
-			run([&] { test_function_call(mode); });
-			run([&] { test_extended_copy(mode); });
-			run([&] { test_failed_copy(mode); });
-		}
+		run([&] { test_application_name(mode); });
+		run([&] { test_prepared_statements(mode); });
+		run([&] { test_function_call(mode); });
+		run([&] { test_extended_copy(mode); });
+		run([&] { test_failed_copy(mode); });
 		run([&] { test_failed_login(mode); });
 		run([&] { test_max_age(mode); });
 		run([&] { test_idle_transaction(mode); });
 		run([&] { test_cancel_while_waiting(mode); });
 		run([&] { test_mode_change(mode, other); });
-		if (mode == "transaction_tracked") // only session tracking can pin a backend
+		if (mode == "transaction_tracked") {
+			run([&] { test_tracked_set(mode); });
 			run([&] { test_mode_change_pinned(mode, other); });
+		}
 	}
 	pg_exec_ok(server.get(), "DROP TABLE IF EXISTS tpool_copy, tpool_copy_refused");
 	pg_exec_ok(server.get(), "DROP FUNCTION IF EXISTS tpool_refuse()");

@@ -1882,6 +1882,13 @@ void PgSQL_Data_Stream::reset_connection() {
 			myconn->last_time_used = sess->thread->curtime;
 			return_MySQL_Connection_To_Pool();
 		} else {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+			if (sess && sess->can_reset_relay_backend()) {
+				// The client kept the backend because of a setting that cannot be tracked.
+				myconn->async_state_machine = ASYNC_IDLE;
+				destroy_MySQL_Connection_From_Pool(true);
+			} else
+#endif
 			if (sess && sess->session_fast_forward == SESSION_FORWARD_TYPE_NONE) {
 				// If the startup connection includes untracked session parameters (passed via options=),
 				// the connection must be destroyed instead of returned to the pool. Issue #5102

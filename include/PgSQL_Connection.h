@@ -270,10 +270,31 @@ class PgSQL_Connection_userinfo {
 	bool set_dbname(const char *);
 };
 
+#ifdef PROXYSQL31
+#include "PgSQL_Relay.h"
+#endif
+
+// The application_name ProxySQL logs in to the backends with.
+#define PGSQL_BACKEND_APPLICATION_NAME "proxysql"
+
 class PgSQL_Connection {
 public:
 	explicit PgSQL_Connection(bool is_client_conn);
 	uint64_t pooling_policy { 0 }; // assigned once when acquired from a hostgroup
+#ifdef PROXYSQL31
+	// Used only in the transaction pooling modes, where the application_name of the client follows it to the
+	// backends. On a client connection it is the name the client uses, on a backend connection the
+	// name the backend has. The hash is 0 for PGSQL_BACKEND_APPLICATION_NAME.
+	std::string application_name { PGSQL_BACKEND_APPLICATION_NAME };
+	uint32_t application_name_hash { 0 };
+	void set_application_name(const char* name);
+	// The statements prepared on this backend for the clients of the transaction pooling modes.
+	PgSQL_Relay_Backend_Stmts relay_stmts;
+	bool has_same_application_name(const PgSQL_Connection* client_conn) const {
+		return pgsql_pooling_mode(pooling_policy) == PgSQL_Pooling_Mode::Normal ||
+			application_name_hash == client_conn->application_name_hash;
+	}
+#endif
 	~PgSQL_Connection();
 
 	PG_ASYNC_ST handler(short event);
