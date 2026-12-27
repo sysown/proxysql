@@ -3795,6 +3795,9 @@ const std::string* PgSQL_Session::relay_client_messages(const char* data, unsign
 	static thread_local std::string rewritten;
 	if (!active_transactions) begin_relay_transaction(); // the backend was held, idle
 	const PgSQL_Relay::Parse_Changes parse = [this](const char* query) { return relay_parse_changes(query); };
+	relay.parse_settings = 0;
+	for (int idx = 0; idx < PGSQL_SEARCH_PATH; ++idx) // PostgreSQL parses again if search_path changed
+		relay.parse_settings = relay.parse_settings * 0x9E3779B97F4A7C15ULL + client_myds->myconn->var_hash[idx];
 	return relay.client_messages(data, size, mybe->server_myds->myconn->relay_stmts,
 		GloPTH->variables.max_stmts_per_connection, parse, rewritten) ? &rewritten : nullptr;
 }
@@ -3975,6 +3978,7 @@ void PgSQL_Session::relay_track_parameter_status(const unsigned char* payload, u
 			continue;
 		const uint32_t hash = SpookyHash::Hash32(value, value_len - 1, 10);
 		reported_hash[idx] = hash;
+		if (idx < PGSQL_SEARCH_PATH) mybe->server_myds->myconn->relay_stmts.settings_changed();
 		pgsql_variables.client_set_hash_and_value(this, idx, value, hash);
 		pgsql_variables.server_set_hash_and_value(this, idx, value, hash);
 		break;
@@ -4041,7 +4045,11 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 	auto changes = std::make_shared<PgSQL_Relay_Changes>();
 	bool transaction_control = false;
 	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
-	for (const std::string_view part : pgsql_split_statements(query, strlen(query), scs && strcmp(scs, "off") == 0)) {
+	// Without certainty of where each statement ends, there can be a SET that is not seen.
+	bool uncertain = is_ambiguous_client_text(query, strlen(query)) ||
+		(!relay.idle() && strchr(query, '\\')); // standard_conforming_strings can change before the backend reads it
+	bool atomic_body = false;
+	for (const std::string_view part : pgsql_split_statements(query, strlen(query), scs && strcmp(scs, "off") == 0, &atomic_body)) {
 		const std::string statement(part);
 		const char* p = statement.c_str();
 		for (const char* word : { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" })
@@ -4133,6 +4141,8 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 	}
 	// Which of the changes stay depends on how each transaction in the query ends.
 	if (transaction_control && track_set) changes->untracked = true;
+	uncertain = uncertain || atomic_body; // see classify_multi_stmts()
+	if (uncertain && track_set) changes->untracked = changes->untracked_identity = true;
 	if (!track_set && !changes->reset_all && !changes->reset_application_name && changes->settings.empty()) return nullptr;
 	return changes;
 }
@@ -11793,24 +11803,26 @@ static bool multi_stmt_txn_keyword(std::string_view word) {
 	return multi_stmt_word_in(word, { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" });
 }
 
-const char* PgSQL_Session::classify_multi_stmts() {
-	PgSQL_Multi_Query& m = multi_query;
-	const char* query = (const char*)CurrentQuery.QueryPointer;
-	const size_t len = strnlen(query, CurrentQuery.QueryLength);
-	m = {};
-	// PostgreSQL converts a query to the server encoding before it reads it; the split reads the client's
-	// bytes. In a client-only encoding (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) a character can
-	// end in a backslash or a ';', so text there that is not all ASCII is not split.
-	// The encoding is looked up (a table search) only when client_encoding changes.
+// PostgreSQL converts a query to the server encoding before it reads it; the split reads the client's
+// bytes. In a client-only encoding (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) a character can
+// end in a backslash or a ';', so text there that is not all ASCII is not split.
+// The encoding is looked up (a table search) only when client_encoding changes.
+bool PgSQL_Session::is_ambiguous_client_text(const char* query, size_t len) {
 	const uint32_t enc_hash = pgsql_variables.client_get_hash(this, PGSQL_CLIENT_ENCODING);
 	if (enc_hash != multi_enc_hash) {
 		const char* enc = pgsql_variables.client_get_value(this, PGSQL_CLIENT_ENCODING);
 		multi_enc_client_only = enc && PgSQL_Connection::valid_server_encoding_id(PgSQL_Connection::char_to_encoding(enc)) == 0;
 		multi_enc_hash = enc_hash;
 	}
-	if (multi_enc_client_only && std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; })) {
-		return "non-ASCII text in a client-only client_encoding";
-	}
+	return multi_enc_client_only && std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; });
+}
+
+const char* PgSQL_Session::classify_multi_stmts() {
+	PgSQL_Multi_Query& m = multi_query;
+	const char* query = (const char*)CurrentQuery.QueryPointer;
+	const size_t len = strnlen(query, CurrentQuery.QueryLength);
+	m = {};
+	if (is_ambiguous_client_text(query, len)) return "non-ASCII text in a client-only client_encoding";
 	// PostgreSQL reads the whole query with the standard_conforming_strings the sync gives the backend: the
 	// client's.
 	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);

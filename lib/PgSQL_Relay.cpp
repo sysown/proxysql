@@ -32,9 +32,9 @@ Statements& statements() {
 	return *s;
 }
 
-PgSQL_Relay_Stmt_Ptr find_or_create_stmt(const char* body, size_t size) {
+PgSQL_Relay_Stmt_Ptr find_or_create_stmt(const char* body, size_t size, uint64_t settings) {
 	Statements& all = statements();
-	uint64_t h1 = all.seed1, h2 = all.seed2;
+	uint64_t h1 = all.seed1 ^ settings, h2 = all.seed2;
 	SpookyHash::Hash128(body, size, &h1, &h2);
 	char name[64];
 	snprintf(name, sizeof(name), RELAY_STMT_PREFIX "%016llx%016llx",
@@ -45,8 +45,16 @@ PgSQL_Relay_Stmt_Ptr find_or_create_stmt(const char* body, size_t size) {
 	auto stmt = std::make_shared<PgSQL_Relay_Stmt>();
 	stmt->name = name;
 	stmt->body.assign(body, size);
+	stmt->settings = settings;
 	known = stmt;
 	return stmt;
+}
+
+// The settings of the client can have changed since it prepared the statement. 'other' is only used then.
+const PgSQL_Relay_Stmt_Ptr& with_settings(const PgSQL_Relay_Stmt_Ptr& stmt, uint64_t settings, PgSQL_Relay_Stmt_Ptr& other) {
+	if (stmt->settings == settings) return stmt;
+	other = find_or_create_stmt(stmt->body.data(), stmt->body.size(), settings);
+	return other;
 }
 
 unsigned message_length(const char* message) {
@@ -139,6 +147,14 @@ void PgSQL_Relay_Backend_Stmts::skipped(const PgSQL_Relay_Stmt_Ptr& stmt, uint64
 
 void PgSQL_Relay_Backend_Stmts::may_be_gone() {
 	for (Entry& e : lru) {
+		e.state = UNSURE;
+		e.changed = 0;
+	}
+}
+
+void PgSQL_Relay_Backend_Stmts::settings_changed() {
+	for (Entry& e : lru) {
+		if (e.changed <= answered) continue;
 		e.state = UNSURE;
 		e.changed = 0;
 	}
@@ -263,6 +279,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			return it == client_stmts.end() || !it->second.latest.stmt ? nullptr : &it->second.latest;
 		};
 		unsigned pos = 0, after = 0;
+		PgSQL_Relay_Stmt_Ptr other;
 
 		switch (type) {
 		case 'P': {
@@ -276,14 +293,15 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			replace();
 			if (const Client_Stmt* known = client_stmt(name)) {
 				// The name is taken. Preparing it twice gets the client the error of the backend.
-				prepare(known->stmt, DROP, backend, max_stmts, out);
-				add_header(out, 'P', known->stmt->name.size() + 1 + known->stmt->body.size());
-				out.append(known->stmt->name.c_str(), known->stmt->name.size() + 1);
-				out += known->stmt->body;
+				const auto& shared = with_settings(known->stmt, parse_settings, other);
+				prepare(shared, DROP, backend, max_stmts, out);
+				add_header(out, 'P', shared->name.size() + 1 + shared->body.size());
+				out.append(shared->name.c_str(), shared->name.size() + 1);
+				out += shared->body;
 				expect('1', KEEP, false);
 				break;
 			}
-			const Client_Stmt created { find_or_create_stmt(query, body_size - pos),
+			const Client_Stmt created { find_or_create_stmt(query, body_size - pos, parse_settings),
 				{ parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query) } };
 			if (!prepare(created.stmt, KEEP, backend, max_stmts, out)) {
 				// Nothing to do on the backend, but the reply must come in its place.
@@ -304,10 +322,11 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			}
 			if (!stmt) break;
 			replace();
-			prepare(stmt->stmt, DROP, backend, max_stmts, out);
-			add_header(out, 'B', pos + stmt->stmt->name.size() + 1 + body_size - after);
+			const auto& shared = with_settings(stmt->stmt, parse_settings, other);
+			prepare(shared, DROP, backend, max_stmts, out);
+			add_header(out, 'B', pos + shared->name.size() + 1 + body_size - after);
 			out.append(portal, pos);
-			out.append(stmt->stmt->name.c_str(), stmt->stmt->name.size() + 1);
+			out.append(shared->name.c_str(), shared->name.size() + 1);
 			out.append(body + after, body_size - after);
 			break;
 		}
@@ -315,10 +334,11 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const Client_Stmt* stmt = body_size && *body == 'S' ? client_stmt(string_at(1, after)) : nullptr;
 			if (!stmt) break;
 			replace();
-			prepare(stmt->stmt, DROP, backend, max_stmts, out);
-			add_header(out, 'D', 1 + stmt->stmt->name.size() + 1);
+			const auto& shared = with_settings(stmt->stmt, parse_settings, other);
+			prepare(shared, DROP, backend, max_stmts, out);
+			add_header(out, 'D', 1 + shared->name.size() + 1);
 			out += 'S';
-			out.append(stmt->stmt->name.c_str(), stmt->stmt->name.size() + 1);
+			out.append(shared->name.c_str(), shared->name.size() + 1);
 			break;
 		}
 		case 'C': {

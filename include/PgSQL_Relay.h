@@ -16,10 +16,11 @@
  *   This class has no I/O and knows nothing of sessions: see PgSQL_Session::relay_*.
  */
 
-/** @brief A prepared statement, shared by every client that prepared the same text. */
+/** @brief A prepared statement, shared by every client that prepared the same text with the same settings. */
 struct PgSQL_Relay_Stmt {
 	std::string name; ///< Its name on the backends.
 	std::string body; ///< The Parse message after the name: query and parameter types.
+	uint64_t settings; ///< See PgSQL_Relay::parse_settings.
 	~PgSQL_Relay_Stmt();
 };
 using PgSQL_Relay_Stmt_Ptr = std::shared_ptr<const PgSQL_Relay_Stmt>;
@@ -41,6 +42,9 @@ public:
 	void skipped(const PgSQL_Relay_Stmt_Ptr& stmt, uint64_t cycle);
 	/// The backend was told to drop all of them, and can still refuse.
 	void may_be_gone();
+	/// A setting that matters to Parse changed in the cycle that is answered now. What was sent since then was
+	/// prepared for the old value, and the backend can have read it with the new one.
+	void settings_changed();
 	/// The least recently used statement. Null if there is none.
 	PgSQL_Relay_Stmt_Ptr oldest() const { return lru.empty() ? nullptr : lru.front().stmt; }
 	/// How many the backend can have.
@@ -115,6 +119,10 @@ public:
 	std::vector<Cycle> cycles;
 	/// Report every cycle, not only those with changes: a rollback has something to undo.
 	bool report_cycles { false };
+
+	/// A hash of the settings of the client that change how PostgreSQL parses a statement: it reads the literals
+	/// in it, such as dates, when it prepares it. Set before client_messages().
+	uint64_t parse_settings { 0 };
 
 	/// Forgets what was sent. The statements of the client stay.
 	void reset();

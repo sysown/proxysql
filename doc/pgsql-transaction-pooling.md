@@ -67,7 +67,9 @@ A client keeps its backend when ProxySQL cannot apply a change to another one:
 
 - the setting is not one that ProxySQL tracks, for example `work_mem` or `lock_timeout`;
 - `SET` and a command that controls transactions, such as `BEGIN` or `COMMIT`, are in the same simple query;
-- a transaction that changed a setting is rolled back to a savepoint.
+- a transaction that changed a setting is rolled back to a savepoint;
+- it is not certain where each statement of a query with a `SET` ends. This can be so with a `BEGIN ATOMIC` function
+  body, with text that is not ASCII in an encoding such as SJIS, or with a backslash in a query that is pipelined.
 
 It keeps it until it disconnects, or runs `DISCARD ALL` or `RESET ALL` (after `SET ROLE` or
 `SET SESSION AUTHORIZATION`, only `DISCARD ALL`). A `RESET ALL` in a transaction counts when the transaction commits.
@@ -77,10 +79,14 @@ Such clients need a backend each: size the pool for them. When one disconnects, 
 ### Prepared statements
 
 A named statement can be executed in any later transaction. ProxySQL prepares it on the backends that do not have
-it, under a name of its own that all the clients with the same text share. `pgsql-max_stmts_per_connection` limits
-how many are kept on a backend: beyond it the least recently used one is closed, and prepared again when it is needed.
-Raise it if clients use more statements than that. The unnamed statement is sent as it is, so it must be executed
-before the `Sync`, or in the same transaction.
+it, under a name of its own that all the clients with the same text share, if they also have the same `DateStyle`,
+`IntervalStyle`, `TimeZone`, `client_encoding` and `standard_conforming_strings`: PostgreSQL reads the literals of a
+statement with them when it prepares it. A client that changes one of these later executes the statement with the new
+value.
+
+`pgsql-max_stmts_per_connection` limits how many are kept on a backend: beyond it the least recently used one is
+closed, and prepared again when it is needed. Raise it if clients use more statements than that. The unnamed statement
+is sent as it is, so it must be executed before the `Sync`, or in the same transaction.
 
 ## When a backend is released
 

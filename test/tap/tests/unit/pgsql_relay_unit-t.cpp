@@ -183,6 +183,31 @@ static void test_statements() {
 	run(a, x, query("COMMIT"));
 }
 
+static void test_settings() {
+	Shared_Backend x;
+	PgSQL_Relay a, b, c;
+	a.parse_settings = c.parse_settings = 1;
+	b.parse_settings = 2;
+	const auto run = [&x](PgSQL_Relay& relay, const std::string& data) { return types(back(relay, x, through(relay, x, data, 20))); };
+	run(a, parse("s", "Q") + SYNC);
+	run(c, parse("s", "Q") + SYNC);
+	ok(x.server.stmts.size() == 1, "clients with the same settings share a statement");
+	run(b, parse("s", "Q") + SYNC);
+	ok(x.server.stmts.size() == 2, "clients with other settings do not");
+	a.parse_settings = 2;
+	is("a client that changes its settings can still execute it", run(a, bind("s") + execute() + SYNC), "2DCZ");
+	ok(x.server.stmts.size() == 2, "and then shares the one for those settings");
+
+	const std::string sent = parse("t", "R") + SYNC, use = bind("t") + execute() + SYNC;
+	const std::string replies = through(c, x, sent, 20);
+	x.stmts.settings_changed(); // reported before the replies of the cycle are read
+	back(c, x, replies);
+	std::string rewritten;
+	c.client_messages(use.data(), use.size(), x.stmts, 20, nullptr, rewritten);
+	is("a statement prepared while the settings changed is prepared again", types(rewritten), "CPBES");
+	is("one that was there before is not", run(c, bind("s") + execute() + SYNC), "2DCZ");
+}
+
 static void test_cycles() {
 	Shared_Backend x;
 	PgSQL_Relay a;
@@ -315,8 +340,9 @@ static void test_random() {
 }
 
 int main() {
-	plan(40);
+	plan(46);
 	test_statements();
+	test_settings();
 	test_cycles();
 	test_copy();
 	test_random();

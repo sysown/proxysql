@@ -230,6 +230,36 @@ static void test_prepared_statements(const std::string& mode) {
 	pg_set_admin_var(admin.get(), "pgsql-max_stmts_per_connection", "20");
 }
 
+// PostgreSQL reads the literals of a statement when it prepares it.
+static void test_prepared_settings(const std::string& mode) {
+	const char* const query = "SELECT '01/02/2024'::date::text";
+	Client a, b(cl.pgsql_username, cl.pgsql_password, "-c DateStyle=ISO,DMY"), d;
+	const auto run = [](Client& c) {
+		c.c.bindStatement("date", "", {}, {}, false);
+		c.c.executePortal("", 0, false);
+		c.c.sendSync();
+		return c.until();
+	};
+	const auto prepare = [&](Client& c) {
+		c.c.prepareStatement("date", query, false);
+		return run(c);
+	};
+	is(prepare(a), "12D(2024-01-02)CZI", mode, "a prepared statement has the DateStyle of its client");
+	is(prepare(b), "12D(2024-02-01)CZI", mode, "the same text of a client with another DateStyle is another statement");
+	is(run(a), "2D(2024-01-02)CZI", mode, "the first client still has its own");
+	a.c.beginBuffering();
+	a.c.sendQuery("DEALLOCATE ALL");
+	a.c.sendQuery("SET DateStyle='ISO, DMY'");
+	a.c.prepareStatement("date", query, false);
+	a.c.sendSync();
+	a.c.endBuffering();
+	a.until();
+	a.until();
+	is(a.until(), "1ZI", mode, "a statement is prepared behind a SET that is not answered yet");
+	is(prepare(d), "12D(2024-01-02)CZI", mode, "it is not used for a client with the DateStyle from before the SET");
+	is(run(a), "2D(2024-02-01)CZI", mode, "and its own client has the new DateStyle");
+}
+
 // 'transaction_tracked': a SET of a setting that PostgreSQL does not report.
 static void test_tracked_set(const std::string& mode) {
 	Client a, b;
@@ -258,7 +288,19 @@ static void test_tracked_set(const std::string& mode) {
 	a.query("SET standard_conforming_strings=off");
 	is(a.query("SELECT 'it\\'s'; SET work_mem='77MB'"), "TD(it's)CCZI", mode, "a query with an escaped quote and a SET");
 	ok(conn_used_is(1), "%s: a SET behind an escaped quote is seen", mode.c_str());
-	a.query("RESET ALL");
+	a.query("DISCARD ALL");
+	a.c.beginBuffering();
+	a.c.sendQuery("SET standard_conforming_strings=off");
+	a.c.sendQuery("SELECT '\\'; SELECT ' ; SET extra_float_digits=3; --'");
+	a.c.endBuffering();
+	a.until();
+	is(a.until(), "TD('; SELECT )CCZI", mode, "a query is pipelined behind SET standard_conforming_strings");
+	ok(conn_used_is(1), "%s: and keeps the backend, as it can hold a SET", mode.c_str());
+	a.query("DISCARD ALL");
+	a.query("SET client_encoding=SJIS; SET standard_conforming_strings=off");
+	a.query("SELECT length('\x95\x5c'); SET extra_float_digits=3"); // one character, that ends with a backslash
+	ok(conn_used_is(1), "%s: so does one in an encoding where a character can hold a backslash", mode.c_str());
+	a.query("DISCARD ALL");
 	{
 		Client c;
 		c.query("SET work_mem='78MB'");
@@ -311,6 +353,7 @@ static void test_tracked_order(const std::string& mode) {
 	// RESET ALL does not reset the role.
 	const std::string role = "'" + std::string(cl.pgsql_username) + "'";
 	for (const std::string& q : { "SET ROLE " + role, "SET \"role\"=" + role, "SET session_authorization=" + role,
+		"CREATE FUNCTION pg_temp.f() RETURNS int BEGIN ATOMIC SELECT 1 AS case; END; SET ROLE " + role,
 		"SET ROLE " + role + "; COMMIT; SELECT 1/0", "SET ROLE " + role + "; COMMIT; DISCARD ALL" }) {
 		a.query(q);
 		a.query("RESET ALL");
@@ -555,7 +598,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(166);
+	plan(182);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
@@ -607,6 +650,7 @@ int main() {
 		run([&] { test_login_settings(mode, other); });
 		run([&] { test_application_name(mode); });
 		run([&] { test_prepared_statements(mode); });
+		run([&] { test_prepared_settings(mode); });
 		run([&] { test_function_call(mode); });
 		run([&] { test_extended_copy(mode); });
 		run([&] { test_failed_copy(mode); });
