@@ -123,7 +123,9 @@ static void test_milliseconds() {
         char* shown = nullptr;
         const auto& v = pgsql_variable_validator_milliseconds;
         const bool valid = (*v.validate)(c.value, &v.params, nullptr, &shown);
-        ok(c.shown ? valid && shown && strcmp(shown, c.shown) == 0 : !valid, "milliseconds: '%s' is %s", c.value, c.shown ? c.shown : "refused");
+        const bool as_expected = c.shown ? valid && shown && strcmp(shown, c.shown) == 0 : !valid;
+        if (!as_expected) diag("got %s '%s', expected %s", valid ? "valid" : "refused", shown ? shown : "(null)", c.shown ? c.shown : "refused");
+        ok(as_expected, "milliseconds: '%s' is %s", c.value, c.shown ? c.shown : "refused");
         free(shown);
     }
 }

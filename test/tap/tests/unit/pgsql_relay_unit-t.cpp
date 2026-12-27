@@ -26,10 +26,10 @@ static std::string msg(char type, const std::string& body = "") {
 }
 static std::string z(const std::string& s) { return s + '\0'; }
 static std::string parse(const std::string& name, const std::string& query) { return msg('P', z(name) + z(query) + std::string(2, '\0')); }
-static std::string bind(const std::string& name) { return msg('B', z("") + z(name) + std::string(6, '\0')); }
+static std::string bind(const std::string& name, const std::string& portal = "") { return msg('B', z(portal) + z(name) + std::string(6, '\0')); }
 static std::string describe(const std::string& name) { return msg('D', "S" + z(name)); }
 static std::string close_stmt(const std::string& name) { return msg('C', "S" + z(name)); }
-static std::string execute() { return msg('E', z("") + std::string(4, '\0')); }
+static std::string execute(const std::string& portal = "") { return msg('E', z(portal) + std::string(4, '\0')); }
 static std::string query(const std::string& q) { return msg('Q', z(q)); }
 static const std::string SYNC = msg('S');
 
@@ -49,12 +49,13 @@ static std::vector<Message> split(const std::string& data) {
 /// A query that starts with BAD fails to parse, one that starts with FAIL fails to execute.
 struct Backend {
 	std::map<std::string, std::string> stmts;
-	std::string portal;
+	std::map<std::string, std::string> portals;
 	bool skipping { false };
+	char status { 'I' };
 
 	std::string error() { skipping = true; return msg('E', z("Merror")); }
 	std::string answer(const Message& m) {
-		if (m.type == 'S') { skipping = false; return msg('Z', "I"); }
+		if (m.type == 'S') { skipping = false; return msg('Z', { status }); }
 		if (skipping) return "";
 		const std::string first = m.body.c_str();
 		switch (m.type) {
@@ -67,15 +68,22 @@ struct Backend {
 		case 'B': {
 			const std::string name = m.body.c_str() + first.size() + 1;
 			if (!stmts.count(name)) return error();
-			portal = stmts[name];
+			portals[first] = stmts[name];
 			return msg('2');
 		}
 		case 'D': return stmts.count(first.substr(1)) ? msg('T', stmts[first.substr(1)]) : error();
 		case 'C': stmts.erase(first.substr(1)); return msg('3');
-		case 'E': return portal.compare(0, 4, "FAIL") == 0 ? error() : msg('D', portal) + msg('C', z("SELECT 1"));
+		case 'E': {
+			const std::string& q = portals[first];
+			if (q == "DEALLOCATE ALL") stmts.clear();
+			return q.compare(0, 4, "FAIL") == 0 ? error() :
+				msg('D', q) + msg('C', z(q == "COMMIT" || q == "DEALLOCATE ALL" ? q : "SELECT 1"));
+		}
 		case 'Q':
 			if (first == "DISCARD ALL" || first == "DEALLOCATE ALL") stmts.clear();
-			return msg('C', z(first)) + msg('Z', "I");
+			if (first == "BEGIN") status = 'T';
+			if (first == "COMMIT") status = 'I';
+			return msg('C', z(first)) + msg('Z', { status });
 		default: return "";
 		}
 	}
@@ -136,6 +144,28 @@ static void test_statements() {
 	run(a, x, query("DISCARD ALL"));
 	is("DISCARD ALL of one client does not take the statements of another", types(run(b, x, bind("s") + execute() + SYNC)), "2DCZ");
 	ok(a.idle() && b.idle(), "nothing is left to answer");
+
+	// The replies are read after everything was sent.
+	const std::string all_ok = bind("s") + execute() + SYNC;
+	std::string replies;
+	const auto pipeline = [&](const std::string& first, const std::string& second) {
+		replies = through(a, x, first + SYNC, 20);
+		replies += through(a, x, second + SYNC, 20);
+		return types(back(a, x, replies));
+	};
+	is("a skipped Parse and then the same name again", pipeline(parse("", "BAD") + parse("s", "Q1"),
+		close_stmt("s") + parse("s", "Q2")), "EZ31Z");
+	is("the later one stays", run(a, x, all_ok), msg('2') + msg('D', "Q2") + msg('C', z("SELECT 1")) + msg('Z', "I"));
+	pipeline(parse("", "BAD") + close_stmt("s"), close_stmt("s"));
+	is("a skipped Close and then another one", types(run(a, x, all_ok)), "EZ");
+	const std::string drop = parse("", "DEALLOCATE ALL") + bind("") + execute();
+	pipeline(drop, parse("s", "Q3") + close_stmt("s"));
+	is("a statement closed behind a DEALLOCATE ALL is gone", types(run(a, x, all_ok)), "EZ");
+	run(a, x, parse("s", "Q4") + SYNC);
+	is("a statement prepared again behind a DEALLOCATE ALL", pipeline(drop, parse("s", "Q4") + bind("s") + execute()), "12DCZ12DCZ");
+	is("behind a DEALLOCATE ALL that is skipped the statement cannot be used", pipeline(parse("", "BAD") + drop,
+		bind("s") + execute()), "EZEZ");
+	is("but after the reply it can", types(run(a, x, all_ok)), "2DCZ");
 }
 
 static void test_cycles() {
@@ -154,6 +184,7 @@ static void test_cycles() {
 		for (const auto& c : a.cycles) {
 			out += c.status;
 			if (c.error) out += "!";
+			if (c.commit) out += "+";
 			for (const auto& change : c.changes) out += change->settings.at(0).value + ",";
 		}
 		return out;
@@ -164,6 +195,13 @@ static void test_cycles() {
 	is("a prepared SET is not executed yet", run(parse("s", "SET c") + SYNC), "");
 	is("a prepared SET, each time it is executed", run(bind("s") + execute() + SYNC + bind("s") + execute() + SYNC), "ISET c,ISET c,");
 	is("a SET in a cycle that failed", run(bind("s") + execute() + parse("", "BAD") + SYNC), "I!SET c,");
+	is("a SET that was committed before the cycle failed", run(bind("s") + execute() + parse("", "COMMIT") + bind("") + execute() +
+		parse("", "BAD") + SYNC), "I!+SET c,");
+	is("a SET that is bound, while another portal is executed", run(parse("", "SELECT") + bind("s", "p") + bind("", "q") +
+		execute("q") + SYNC), "");
+	run(query("BEGIN"));
+	run(bind("s", "p") + SYNC);
+	is("a SET bound before a Sync and executed after it", run(execute("p") + SYNC), "TSET c,");
 }
 
 static void test_copy() {
@@ -183,7 +221,7 @@ static void test_copy() {
 
 /// Returns the first difference, or an empty string.
 static std::string random_sessions(unsigned seed, unsigned limit) {
-	std::mt19937 rnd(seed);
+	std::mt19937 rnd(seed); // NOSONAR(cpp:S2245): a test that must repeat the same sessions for a seed
 	const auto pick = [&rnd](unsigned n) { return static_cast<unsigned>(rnd() % n); };
 	std::vector<Shared_Backend> shared(2);
 	struct Client { PgSQL_Relay relay; Backend own; };
@@ -193,14 +231,20 @@ static std::string random_sessions(unsigned seed, unsigned limit) {
 		Shared_Backend& b = shared[pick(shared.size())];
 		std::deque<std::string> on_the_way; // replies that the relay has not read yet
 		std::string got, expected;
-		// A cycle cannot know yet whether one before it failed, so it does not use the names that one changed.
+		// A cycle cannot know yet whether one before it failed. So it closes the names that one changed before it
+		// uses them.
 		std::set<std::string> changed;
 		for (unsigned cycle = 0, cycles = 1 + pick(5); cycle < cycles; ++cycle) {
 			std::string data;
 			std::set<std::string> changes;
 			for (unsigned i = 0, n = pick(6); i < n; ++i) {
 				const std::string name = "s" + std::to_string(pick(6));
-				if (changed.count(name)) continue;
+				if (changed.count(name)) {
+					data += close_stmt(name);
+					if (pick(3)) data += parse(name, "Q" + std::to_string(pick(8))) + bind(name) + execute();
+					if (pick(3) == 0) data += close_stmt(name);
+					continue;
+				}
 				switch (pick(8)) {
 				case 0: data += parse("", "FAIL"); data += bind("") + execute(); break;
 				case 1: data += parse(name, "BAD"); changes.insert(name); break;
@@ -215,11 +259,12 @@ static std::string random_sessions(unsigned seed, unsigned limit) {
 			} else { // on its own: after an error the backend skips a Query too
 				data = query(pick(2) ? "SELECT" : "DEALLOCATE ALL");
 				changes.clear();
+				if (data == query("DEALLOCATE ALL")) changes = { "s0", "s1", "s2", "s3", "s4", "s5" };
 			}
 			changed.insert(changes.begin(), changes.end());
 			expected += c.own.answer(data);
 			on_the_way.push_back(through(c.relay, b, data, limit));
-			if (data.find("DEALLOCATE ALL") != std::string::npos || pick(3) == 0) {
+			if (pick(3) == 0) {
 				for (; !on_the_way.empty(); on_the_way.pop_front()) got += back(c.relay, b, on_the_way.front());
 				changed.clear();
 			}
@@ -243,7 +288,7 @@ static void test_random() {
 }
 
 int main() {
-	plan(24);
+	plan(34);
 	test_statements();
 	test_cycles();
 	test_copy();

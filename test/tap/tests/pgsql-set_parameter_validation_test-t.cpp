@@ -955,6 +955,7 @@ struct ScReplyCase {
 static const ScReplyCase sc_reply_cases[] = {
     // Equivalent memory units are recorded in PostgreSQL's canonical form.
     { "", "", "SELECT set_config('maintenance_work_mem','1024MB',false)", "set_config", "1GB", "maintenance_work_mem", "1GB" },
+    { "", "", "SELECT set_config('statement_timeout','5000',false)", "set_config", "5s", "statement_timeout", "5s" },
     { "", "", "SELECT set_config('DateStyle','iso',false) AS tz", "tz", "ISO, MDY", "DateStyle", "ISO, MDY" },
     { "", "", "SELECT pg_catalog.set_config('maintenance_work_mem','1024MB',false) AS \"MyCol\"", "MyCol", "1GB",
         "maintenance_work_mem", "1GB" },
@@ -1022,7 +1023,7 @@ static const char* sc_tracked_names[] = {
     "client_encoding", "DateStyle", "IntervalStyle", "standard_conforming_strings", "TimeZone", "search_path",
     "allow_in_place_tablespaces", "bytea_output", "client_min_messages", "enable_bitmapscan", "enable_hashjoin",
     "enable_indexscan", "enable_nestloop", "enable_seqscan", "enable_sort", "escape_string_warning",
-    "extra_float_digits", "maintenance_work_mem", "synchronous_commit",
+    "extra_float_digits", "maintenance_work_mem", "statement_timeout", "synchronous_commit",
 };
 
 // Values that would run a statement if pasted into the sync's SET unescaped.

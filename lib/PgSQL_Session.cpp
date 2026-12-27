@@ -3758,6 +3758,11 @@ bool PgSQL_Session::relay_backend_idle() const {
 		mybe->server_myds->myconn->last_ready_for_query_status() == 'I' && !backend_data_unsent(mybe->server_myds);
 }
 
+bool PgSQL_Session::can_reset_relay_backend() const {
+	return session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY && relay_backend_idle() &&
+		!mybe->server_myds->killed_at; // see release_relay_backend()
+}
+
 bool PgSQL_Session::attach_relay_local_backend() {
 	auto *bmds = mybe->server_myds;
 	if (!bmds || bmds->myconn) return false;
@@ -3818,7 +3823,7 @@ std::string PgSQL_Session::relay_settings_query() {
 			value[strspn(value, " \t\r\n")] == '\0'); // '' is an empty list, for search_path
 		query += std::string("SET ") + variable.set_variable_name + " TO " + (quote ? "'" : "") + value + (quote ? "'" : "") + ";";
 	}
-	if (client->application_name_hash != server->application_name_hash)
+	if (client->application_name != server->application_name)
 		query += "SET application_name TO " + application_name_literal() + ";";
 	return query;
 }
@@ -4102,6 +4107,7 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 			} else if (strcasestr(p, "application_name")) {
 				changes->reset_application_name = true;
 			}
+			if (all || changes->reset_application_name) changes->set_application_name = false;
 			continue;
 		}
 		if (pgsql_stmt_first_keyword_is(p, "RESET")) continue; // ROLE, SESSION AUTHORIZATION: the backend stays held
@@ -4128,7 +4134,10 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 		}
 		if (set.empty()) changes->untracked = true;
 		for (const auto& [name, values] : set) {
-			if (strcasecmp(name.c_str(), "application_name") == 0) continue; // the backend reports it
+			if (strcasecmp(name.c_str(), "application_name") == 0) { // the backend reports it
+				changes->set_application_name = true;
+				continue;
+			}
 			for (idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
 				if (idx != PGSQL_NAME_LAST_LOW_WM && variable_name_exists(pgsql_tracked_variables[idx], name.c_str())) break;
 			}
@@ -4136,7 +4145,10 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 				changes->untracked = true;
 				continue;
 			}
-			if (idx < PGSQL_NAME_LAST_LOW_WM && idx != PGSQL_SEARCH_PATH) continue; // the backend reports it
+			if (idx < PGSQL_NAME_LAST_LOW_WM && idx != PGSQL_SEARCH_PATH) { // the backend reports the value
+				changes->settings.push_back({ idx, false, "" });
+				continue;
+			}
 			std::string value = values.front();
 			for (size_t i = 1; i < values.size(); ++i) value += ", " + values[i];
 			if (!IS_PGTRACKED_VAR_OPTION_SET_NO_STRIP_VALUE(pgsql_tracked_variables[idx])) {
@@ -4157,6 +4169,18 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 void PgSQL_Session::relay_hold_backend(bool identity) {
 	mybe->server_myds->myconn->set_status(true, STATUS_PGSQL_CONNECTION_USER_VARIABLE);
 	relay_identity_changed = relay_identity_changed || identity;
+	relay_unhold_at_commit = false;
+}
+
+// PostgreSQL 18 reports search_path. ProxySQL then already has the value, as the backend writes it.
+bool PgSQL_Session::relay_setting_is_reported(int idx) const {
+	return idx < PGSQL_NAME_LAST_LOW_WM &&
+		(idx != PGSQL_SEARCH_PATH || mybe->server_myds->myconn->get_pg_parameter_status("search_path"));
+}
+
+void PgSQL_Session::relay_client_takes_reported(int idx) {
+	const auto* server = mybe->server_myds->myconn;
+	if (server->var_hash[idx]) pgsql_variables.client_set_hash_and_value(this, idx, server->variables[idx].value, server->var_hash[idx]);
 }
 
 // Applies the settings that the client changed, now that the backend has answered.
@@ -4164,12 +4188,18 @@ void PgSQL_Session::relay_apply_cycles() {
 	if (relay.cycles.empty()) return;
 	for (const auto& cycle : relay.cycles) {
 		const bool in_transaction = cycle.status != 'I';
-		if (cycle.rollback && !relay_saved_settings.empty()) {
-			if (in_transaction || !cycle.changes.empty()) {
-				// To a savepoint: which of the changes were undone is not known.
+		// A COMMIT that fails ends the transaction with an error only.
+		const bool rollback = cycle.rollback || (cycle.error && !in_transaction && !cycle.commit);
+		if (rollback && !relay_saved_settings.empty()) {
+			if (in_transaction || cycle.commit || (cycle.rollback && !cycle.changes.empty())) {
+				// To a savepoint, or of another transaction: which of the changes were undone is not known.
 				relay_hold_backend(false);
 			} else {
 				for (const auto& [idx, saved] : relay_saved_settings) {
+					if (relay_setting_is_reported(idx)) {
+						relay_client_takes_reported(idx);
+						continue;
+					}
 					if (saved.client_set) pgsql_variables.client_set_value(this, idx, saved.client, false);
 					else pgsql_variables.client_reset_value(this, idx, false);
 					if (saved.server_set) pgsql_variables.server_set_value(this, idx, saved.server.c_str(), false);
@@ -4177,11 +4207,17 @@ void PgSQL_Session::relay_apply_cycles() {
 				}
 			}
 		}
-		if (cycle.rollback && !cycle.changes.empty()) relay_hold_backend(false);
+		// Whether they were made before or after it is not known.
+		if ((cycle.rollback || (cycle.error && cycle.commit)) && !cycle.changes.empty()) relay_hold_backend(false);
 		if (!cycle.error) {
 			for (const auto& changes : cycle.changes) relay_apply_changes(*changes, in_transaction);
 		}
-		if (!in_transaction) relay_saved_settings.clear();
+		if (!in_transaction) {
+			if (relay_unhold_at_commit && !rollback)
+				mybe->server_myds->myconn->set_status(false, STATUS_PGSQL_CONNECTION_USER_VARIABLE);
+			relay_unhold_at_commit = false;
+			relay_saved_settings.clear();
+		}
 	}
 	relay.cycles.clear();
 	relay.report_cycles = !relay_saved_settings.empty();
@@ -4196,11 +4232,9 @@ void PgSQL_Session::relay_apply_changes(const PgSQL_Relay_Changes& changes, bool
 			if (i != PGSQL_NAME_LAST_LOW_WM) relay_change_setting(i, true, "", in_transaction);
 		}
 		if (changes.reset_identity) relay_identity_changed = false;
-		// In a transaction the reset can still be undone.
-		if (!relay_identity_changed && !in_transaction)
-			mybe->server_myds->myconn->set_status(false, STATUS_PGSQL_CONNECTION_USER_VARIABLE);
+		if (!relay_identity_changed) relay_unhold_at_commit = true; // in a transaction it can still be undone
 	}
-	if (changes.reset_all || changes.reset_application_name) {
+	if ((changes.reset_all || changes.reset_application_name) && !changes.set_application_name) {
 		const char* name = client->conn_params.get_value(PG_APPLICATION_NAME);
 		client->set_application_name(name ? name : PGSQL_BACKEND_APPLICATION_NAME);
 	}
@@ -4213,15 +4247,17 @@ void PgSQL_Session::relay_apply_changes(const PgSQL_Relay_Changes& changes, bool
 void PgSQL_Session::relay_change_setting(int idx, bool reset, const std::string& value, bool in_transaction) {
 	auto* client = client_myds->myconn;
 	auto* server = mybe->server_myds->myconn;
-	if (in_transaction) {
+	if (in_transaction && (reset || !relay_setting_is_reported(idx))) {
 		const auto text = [](const PgSQL_Connection* c, int i) { return std::string(c->var_hash[i] ? c->variables[i].value : ""); };
 		relay_saved_settings.emplace(idx, Relay_Saved_Setting { client->var_hash[idx] != 0, server->var_hash[idx] != 0,
 			text(client, idx), text(server, idx) });
 	}
-	// PostgreSQL 18 reports search_path. ProxySQL then already has the value, as the backend writes it.
-	const bool reported = idx < PGSQL_NAME_LAST_LOW_WM && (idx != PGSQL_SEARCH_PATH || server->get_pg_parameter_status("search_path"));
+	const bool reported = relay_setting_is_reported(idx);
 	if (!reset) {
-		if (reported) return;
+		if (reported) {
+			relay_client_takes_reported(idx); // a reset before it gave the client another value
+			return;
+		}
 		pgsql_variables.client_set_value(this, idx, value, false);
 		pgsql_variables.server_set_value(this, idx, value.c_str(), false);
 		return;
@@ -4252,6 +4288,7 @@ void PgSQL_Session::reset_relay() {
 	relay_sync_error.clear();
 	relay_saved_settings.clear();
 	relay_identity_changed = false;
+	relay_unhold_at_commit = false;
 }
 
 void PgSQL_Session::abandon_relay_checkout() {
@@ -4617,6 +4654,7 @@ handler_again:
 			if (ready == Relay_Sync::WAIT) break;
 			if (ready == Relay_Sync::DONE) {
 				relay_checkout_pending = false;
+				mybe->server_myds->killed_at = 0;
 				begin_relay_transaction();
 			}
 			goto __handler_again_get_pkts_from_client;
@@ -4643,7 +4681,15 @@ handler_again:
 			PtrSizeArray* in = mybe->server_myds->PSarrayIN;
 			for (unsigned int i = 0; i < in->len;) {
 				PtrSize_t& data = in->pdata[i];
-				const unsigned char* b = static_cast<const unsigned char*>(data.ptr);
+				unsigned char* b = static_cast<unsigned char*>(data.ptr);
+				unsigned int start = 0, kept = 0;
+				const auto relay_up_to = [&](unsigned int end) {
+					unsigned int size = end - start;
+					relay.backend_messages(reinterpret_cast<char*>(b + start), size, mybe->server_myds->myconn->relay_stmts);
+					if (kept != start) memmove(b + kept, b + start, size);
+					kept += size;
+					start = end;
+				};
 				for (unsigned int off = 0; off + 5 <= data.size;) {
 					const unsigned char type = b[off];
 					uint32_t len;
@@ -4654,10 +4700,14 @@ handler_again:
 					if (type == 'Z' && len == 5) {
 						relay_ready_found = true;
 						relay_ready_status = static_cast<char>(b[off + 5]);
+						// What this cycle reset comes before what the next one reports.
+						relay_up_to(off + len + 1);
+						relay_apply_cycles();
 					}
 					off += len + 1;
 				}
-				relay.backend_messages(static_cast<char*>(data.ptr), data.size, mybe->server_myds->myconn->relay_stmts);
+				relay_up_to(data.size);
+				data.size = kept;
 				if (data.size) {
 					++i;
 				} else {
@@ -4665,7 +4715,6 @@ handler_again:
 					in->remove_index_range(i, 1);
 				}
 			}
-			relay_apply_cycles();
 		}
 #endif
 		// if session_fast_forward type is COPY STDIN, we need to check if it is ready packet
@@ -9393,7 +9442,14 @@ bool PgSQL_Session::release_relay_backend(PgSQL_Data_Stream *server) {
 	mc->async_state_machine = ASYNC_IDLE;
 	server->wait_until = 0;
 	server->DSS = STATE_NOT_INITIALIZED;
-	server->return_MySQL_Connection_To_Pool();
+	if (server->killed_at) {
+		// The cancel is on a connection of its own, so the backend can get it after the query it was for.
+		server->destroy_MySQL_Connection_From_Pool(false);
+		server->fd = 0;
+		server->killed_at = 0;
+	} else {
+		server->return_MySQL_Connection_To_Pool();
+	}
 	return true;
 }
 #endif

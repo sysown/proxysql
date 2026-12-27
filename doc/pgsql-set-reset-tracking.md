@@ -177,7 +177,7 @@ These are **not** reset forms of a tracked setting:
 | `SET SESSION AUTHORIZATION DEFAULT` | Not a setting. Locks when alone; a pool-cleanup statement inside a multi-statement Query. |
 | `SET SESSION CHARACTERISTICS AS TRANSACTION ...` | Not a setting. |
 | `SET TimeZone TO 'DEFAULT'` | A quoted `'DEFAULT'` is a value, not the keyword. PostgreSQL refuses it for `TimeZone`; for `search_path` it is a schema named `DEFAULT`. |
-| `RESET statement_timeout`, `RESET app.tenant` | A reset of an untracked setting: nothing is recorded. Alone it locks the session. As a follower in an extended frame, see [What may follow a reset in the same frame](#what-may-follow-a-reset-in-the-same-frame). |
+| `RESET lock_timeout`, `RESET app.tenant` | A reset of an untracked setting: nothing is recorded. Alone it locks the session. As a follower in an extended frame, see [What may follow a reset in the same frame](#what-may-follow-a-reset-in-the-same-frame). |
 | `DISCARD ALL` | Not a reset form. ProxySQL handles it separately. |
 
 **DateStyle with `DEFAULT` in its value** (`SET DateStyle = 'DEFAULT'`, or a list such as `'ISO, DEFAULT'`) is a
@@ -385,7 +385,7 @@ Whether a batch is refused **depends on the connection it lands on**: on a SAME 
 after a reset of a non-critical setting the client sent at login. The driver survey under [Drivers](#drivers) found
 no driver that builds a refused frame by itself; only batches the application builds can.
 
-**A reset of an untracked setting as a follower.** `RESET statement_timeout` (or any reset form of an untracked
+**A reset of an untracked setting as a follower.** `RESET lock_timeout` (or any reset form of an untracked
 setting) after a differing reset passes as a follower, because the rule only checks the reset syntax. It is then
 forwarded without a lock and without tracking, while the same statement alone would lock the session. This follows
 from the code; the tests do not cover it.
@@ -774,7 +774,7 @@ connection so it is not shared with other clients. The lock costs pooling for th
 
 **A single statement** locks the session when it is:
 
-- a SET or RESET of an untracked setting (`SET work_mem`, `SET app.tenant`, `RESET statement_timeout`);
+- a SET or RESET of an untracked setting (`SET work_mem`, `SET app.tenant`, `RESET lock_timeout`);
 - `SET LOCAL ...`;
 - `SET ROLE ...`, `SET SESSION AUTHORIZATION ...`;
 - a time zone given as an `INTERVAL`;

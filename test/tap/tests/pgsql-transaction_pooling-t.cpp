@@ -153,6 +153,11 @@ static void test_application_name(const std::string& mode) {
 	for (const char* q : { "BEGIN", "SET application_name='tpool_undone'", "ROLLBACK" }) pg_exec_ok(b.get(), q);
 	name(a);
 	is(name(b), "tpool_changed", mode, "a rolled back SET application_name is undone");
+
+	const PGConnPtr e = connect("application_name=caf\xc3\xa9"), u = connect("application_name=caf\xc3\xbc");
+	if (!e || !u) BAIL_OUT("cannot connect to ProxySQL");
+	name(e);
+	is(name(u), "caf\\xc3\\xbc", mode, "names that differ only in characters that are not ASCII are not mixed up");
 }
 
 static void test_extended_batch(const std::string& mode) {
@@ -254,6 +259,58 @@ static void test_tracked_set(const std::string& mode) {
 		c.query("SET work_mem='78MB'");
 	}
 	is(b.query("SELECT (current_setting('work_mem') = '78MB')::text"), "TD(false)CZI", mode, "nothing is left of a client that disconnected");
+}
+
+// 'transaction_tracked': which SETs took effect, and in what order.
+static void test_tracked_order(const std::string& mode) {
+	Client a, b;
+	const auto digits = [&] { // on a backend that another client used
+		b.query("SHOW extra_float_digits");
+		return a.query("SHOW extra_float_digits");
+	};
+	a.query("BEGIN");
+	a.c.prepareStatement("", "SET extra_float_digits=3", false);
+	a.c.bindStatement("", "p_set", {}, {}, false);
+	a.c.prepareStatement("", "SELECT 'p'", false);
+	a.c.bindStatement("", "p_select", {}, {}, false);
+	a.c.executePortal("p_select", 0, false);
+	a.c.sendSync();
+	is(a.until(), "1212D(p)CZT", mode, "of two portals, the one with a SET is not executed");
+	a.query("COMMIT");
+	is(digits(), "TD(1)CZI", mode, "a SET that is only bound is not applied");
+	a.query("BEGIN");
+	a.c.prepareStatement("", "SET extra_float_digits=2", false);
+	a.c.bindStatement("", "p_set", {}, {}, false);
+	a.c.sendSync();
+	a.until();
+	a.c.executePortal("p_set", 0, false);
+	a.c.sendSync();
+	a.until();
+	a.query("COMMIT");
+	is(digits(), "TD(2)CZI", mode, "a SET bound before a Sync and executed after it is followed");
+
+	for (const char* q : { "BEGIN", "SET extra_float_digits=3", "INSERT INTO tpool_deferred VALUES (1), (1)" }) a.query(q);
+	is(a.query("COMMIT"), "E(23505)ZI", mode, "a COMMIT fails");
+	is(digits(), "TD(2)CZI", mode, "a SET is undone when the COMMIT fails");
+
+	is(a.query("SET extra_float_digits=3; COMMIT; SELECT 1/0"), "CCE(22012)ZI", mode, "a query fails after it committed a SET");
+	ok(conn_used_is(1), "%s: a SET committed by a query that then fails keeps the backend", mode.c_str());
+	a.query("RESET ALL");
+
+	a.query("SET work_mem='77MB'");
+	for (const char* q : { "BEGIN", "RESET ALL", "ROLLBACK" }) a.query(q);
+	is(a.query("SHOW work_mem"), "TD(77MB)CZI", mode, "a rolled back RESET ALL keeps the backend");
+	for (const char* q : { "BEGIN", "RESET ALL", "COMMIT" }) a.query(q);
+	ok(conn_used_is(0), "%s: a RESET ALL in a transaction releases the backend at COMMIT", mode.c_str());
+
+	a.query("RESET ALL; SET TimeZone='Europe/Paris'; SET application_name='tpool_after_reset'");
+	b.query("SELECT 1");
+	is(a.query("SHOW TimeZone"), "TD(Europe/Paris)CZI", mode, "a reported SET behind a RESET ALL is kept");
+	is(a.query("SHOW application_name"), "TD(tpool_after_reset)CZI", mode, "so is SET application_name");
+	a.query("SET DateStyle='German'");
+	for (const char* q : { "BEGIN", "RESET ALL", "ROLLBACK" }) a.query(q);
+	b.query("SELECT 1");
+	is(a.query("SHOW DateStyle"), "TD(German, DMY)CZI", mode, "a rolled back RESET ALL does not change a reported setting");
 }
 
 static void test_quit_during_query(const std::string& mode) {
@@ -389,6 +446,28 @@ static void test_cancel_while_waiting(const std::string& mode) {
 	a.query("COMMIT");
 }
 
+static void test_cancel_running(const std::string& mode) {
+	const PGConnPtr a = pg_connect_checked(pg_client_opts(cl).dbname(cl.pgsql_username).sslmode("disable"));
+	if (!a) BAIL_OUT("cannot connect to ProxySQL");
+	const std::string first = pg_scalar(a.get(), "SELECT 0 + pg_backend_pid()");
+	PQsendQuery(a.get(), "SELECT pg_sleep(20)");
+	const std::unique_ptr<PGcancel, decltype(&PQfreeCancel)> cancel(PQgetCancel(a.get()), PQfreeCancel);
+	wait_for_cond<int>([&]() -> std::pair<int, int> {
+		char err[256];
+		PQcancel(cancel.get(), err, sizeof(err));
+		return { PQconsumeInput(a.get()) && !PQisBusy(a.get()), 0 };
+	}, 10 * 1000 * 1000, 100 * 1000);
+	std::string sqlstate = "no error";
+	while (const PGResultPtr r { PQgetResult(a.get()), PQclear }) {
+		if (const char* code = PQresultErrorField(r.get(), PG_DIAG_SQLSTATE)) sqlstate = code;
+	}
+	is(sqlstate, "57014", mode, "a query that runs can be cancelled");
+	// A cancel can reach the backend late, and then it must not find the query of another client.
+	const std::string second = pg_scalar(a.get(), "SELECT 0 + pg_backend_pid()");
+	if (first == second) diag("both queries ran on backend %s", first.c_str());
+	ok(!first.empty() && !second.empty() && first != second, "%s: a backend that was sent a cancel is not used again", mode.c_str());
+}
+
 static void test_mode_change_pinned(const std::string& mode, const std::string& other) {
 	Client a;
 	a.query("SET work_mem='77MB'");
@@ -413,13 +492,15 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(102);
+	plan(120);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
 	if (!admin || !server) BAIL_OUT("cannot connect to ProxySQL Admin or to PostgreSQL");
 	if (!pg_exec_all(server.get(), { "DROP TABLE IF EXISTS tpool_copy", "CREATE TABLE tpool_copy (a int)",
 		"GRANT ALL ON tpool_copy TO PUBLIC",
+		"DROP TABLE IF EXISTS tpool_deferred", "CREATE TABLE tpool_deferred (a int UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+		"GRANT ALL ON tpool_deferred TO PUBLIC",
 		"DROP TABLE IF EXISTS tpool_copy_refused", "CREATE TABLE tpool_copy_refused (a int)",
 		"GRANT ALL ON tpool_copy_refused TO PUBLIC",
 		"CREATE OR REPLACE FUNCTION tpool_refuse() RETURNS trigger LANGUAGE plpgsql AS "
@@ -466,13 +547,15 @@ int main() {
 		run([&] { test_max_age(mode); });
 		run([&] { test_idle_transaction(mode); });
 		run([&] { test_cancel_while_waiting(mode); });
+		run([&] { test_cancel_running(mode); });
 		run([&] { test_mode_change(mode, other); });
 		if (mode == "transaction_tracked") {
 			run([&] { test_tracked_set(mode); });
+			run([&] { test_tracked_order(mode); });
 			run([&] { test_mode_change_pinned(mode, other); });
 		}
 	}
-	pg_exec_ok(server.get(), "DROP TABLE IF EXISTS tpool_copy, tpool_copy_refused");
+	pg_exec_ok(server.get(), "DROP TABLE IF EXISTS tpool_copy, tpool_copy_refused, tpool_deferred");
 	pg_exec_ok(server.get(), "DROP FUNCTION IF EXISTS tpool_refuse()");
 	return exit_status();
 }

@@ -61,7 +61,7 @@ and `ROLLBACK TO SAVEPOINT`, as for `SET`.
 ## What locks the session on its hostgroup
 
 - `is_local` true (`true`, `'on'`, `'yes'`, `'1'`, ...), as `SET LOCAL` does.
-- A setting ProxySQL does not track (`statement_timeout`, custom names such as `app.tenant`).
+- A setting ProxySQL does not track (`lock_timeout`, custom names such as `app.tenant`).
 - Any argument that is not a literal: `$1` parameters, casts, expressions, subqueries.
 - Any other shape: other columns or clauses next to the call, `SELECT * FROM set_config(...)`,
   `EXPLAIN ANALYZE`, `PREPARE ... AS`, a call inside a CTE, subquery, `CASE` or `WHERE`, two

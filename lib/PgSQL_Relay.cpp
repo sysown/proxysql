@@ -1,7 +1,9 @@
 #include "PgSQL_Relay.h"
 
 #include <arpa/inet.h>
+#include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <mutex>
 #include <random>
 
@@ -70,6 +72,20 @@ bool tag_is(const char* tag, unsigned size, const char* expected) {
 	return size == strlen(expected) + 1 && memcmp(tag, expected, size) == 0;
 }
 
+// Whether the query is DISCARD ALL or DEALLOCATE ALL. Only needed for what the client sends before the reply.
+bool drops_all_statements(const char* query) {
+	const auto word = [&query](const char* expected) {
+		query += strspn(query, " \t\r\n");
+		const size_t n = strlen(expected);
+		if (strncasecmp(query, expected, n) != 0 || !strchr(" \t\r\n;", query[n])) return false;
+		query += n;
+		return true;
+	};
+	if (word("DEALLOCATE")) word("PREPARE");
+	else if (!word("DISCARD")) return false;
+	return word("ALL");
+}
+
 } // namespace
 
 PgSQL_Relay_Stmt::~PgSQL_Relay_Stmt() {
@@ -83,76 +99,121 @@ PgSQL_Relay_Stmt::~PgSQL_Relay_Stmt() {
 PgSQL_Relay_Backend_Stmts::State PgSQL_Relay_Backend_Stmts::use(const std::string& name) {
 	const auto it = by_name.find(name);
 	if (it == by_name.end()) return ABSENT;
-	lru.splice(lru.end(), lru, it->second);
 	const Entry& e = *it->second;
+	if (e.state != ABSENT) lru.splice(lru.end(), lru, it->second);
 	return e.changed == sent || e.changed <= answered ? e.state : UNSURE;
 }
 
-void PgSQL_Relay_Backend_Stmts::set(const PgSQL_Relay_Stmt_Ptr& stmt, State state, uint64_t changed) {
+void PgSQL_Relay_Backend_Stmts::prepared(const PgSQL_Relay_Stmt_Ptr& stmt) {
 	const auto it = by_name.find(stmt->name);
 	if (it == by_name.end()) {
-		by_name[stmt->name] = lru.insert(lru.end(), { stmt, state, changed });
-	} else {
-		kept -= it->second->state != ABSENT;
-		it->second->state = state;
-		it->second->changed = changed;
+		by_name[stmt->name] = lru.insert(lru.end(), { stmt, PRESENT, sent });
+		return;
 	}
-	kept += state != ABSENT;
+	Entry& e = *it->second;
+	lru.splice(lru.end(), e.state == ABSENT ? closing : lru, it->second);
+	e.state = PRESENT;
+	e.changed = sent;
 }
-
-void PgSQL_Relay_Backend_Stmts::erase(std::list<Entry>::iterator entry) {
-	kept -= entry->state != ABSENT;
-	by_name.erase(entry->stmt->name);
-	lru.erase(entry);
-}
-
-void PgSQL_Relay_Backend_Stmts::prepared(const PgSQL_Relay_Stmt_Ptr& stmt) { set(stmt, PRESENT, sent); }
 
 void PgSQL_Relay_Backend_Stmts::closed(const std::string& name) {
 	const auto it = by_name.find(name);
-	if (it != by_name.end()) set(PgSQL_Relay_Stmt_Ptr(it->second->stmt), ABSENT, sent);
+	if (it == by_name.end()) return;
+	Entry& e = *it->second;
+	closing.splice(closing.end(), e.state == ABSENT ? closing : lru, it->second);
+	e.state = ABSENT;
+	e.changed = sent;
 }
 
 void PgSQL_Relay_Backend_Stmts::skipped(const PgSQL_Relay_Stmt_Ptr& stmt, uint64_t cycle) {
 	const auto it = by_name.find(stmt->name);
-	// A later change does not depend on this one.
-	if (it != by_name.end() && it->second->changed != cycle) return;
-	set(stmt, UNSURE, 0);
+	if (it == by_name.end()) {
+		by_name[stmt->name] = lru.insert(lru.begin(), { stmt, UNSURE, 0 });
+		return;
+	}
+	Entry& e = *it->second;
+	if (e.changed != cycle) return; // a later change does not depend on this one
+	if (e.state == ABSENT) lru.splice(lru.begin(), closing, it->second); // it was closed as the oldest
+	e.state = UNSURE;
+	e.changed = 0;
 }
 
-PgSQL_Relay_Stmt_Ptr PgSQL_Relay_Backend_Stmts::oldest() const {
-	for (const Entry& e : lru) {
-		if (e.state != ABSENT) return e.stmt;
+void PgSQL_Relay_Backend_Stmts::may_be_gone() {
+	for (Entry& e : lru) {
+		e.state = UNSURE;
+		e.changed = 0;
 	}
-	return nullptr;
 }
 
 void PgSQL_Relay_Backend_Stmts::cycle_answered(bool idle) {
 	if (idle) answered = sent - 1; // the next cycle has no number yet that anything can have
 	else if (answered + 1 < sent) ++answered;
-	for (auto e = lru.begin(); e != lru.end();) {
-		const auto entry = e++;
-		if (entry->state != ABSENT) break; // closing takes the oldest first
-		if (entry->changed <= answered) erase(entry);
+	while (!closing.empty() && closing.front().changed <= answered) {
+		by_name.erase(closing.front().stmt->name);
+		closing.pop_front();
 	}
 }
 
 void PgSQL_Relay_Backend_Stmts::clear() {
 	by_name.clear();
 	lru.clear();
-	kept = 0;
+	closing.clear();
 }
 
-PgSQL_Relay::Undo* PgSQL_Relay::expect(char reply, Action action, bool undo) {
-	expected.push_back({ reply, action, undo ? std::make_unique<Undo>() : nullptr });
-	return expected.back().undo.get();
+PgSQL_Relay::Effect* PgSQL_Relay::expect(char reply, Action action, bool effect) {
+	expected.push_back({ reply, action, effect ? std::make_unique<Effect>() : nullptr });
+	return expected.back().effect.get();
+}
+
+// The last message expected prepares or closes a statement of the client.
+void PgSQL_Relay::change_client_stmt(const std::string& name, const Client_Stmt& stmt) {
+	Effect& effect = *expected.back().effect;
+	effect.client_change = ++client_changes;
+	effect.client_name = name;
+	effect.client_stmt = stmt;
+	Client_Name& known = client_stmts[name];
+	known.latest = stmt;
+	known.pending = client_changes;
+}
+
+void PgSQL_Relay::client_change_answered(const Effect& effect, bool done) {
+	const auto it = client_stmts.find(effect.client_name);
+	if (it == client_stmts.end()) return;
+	Client_Name& name = it->second;
+	if (done) name.confirmed = effect.client_stmt;
+	if (name.pending != effect.client_change) return; // more was sent for this name
+	name.pending = 0;
+	name.latest = name.confirmed;
+	if (!name.latest.stmt) client_stmts.erase(it);
+}
+
+void PgSQL_Relay::drop_all_sent(PgSQL_Relay_Backend_Stmts& backend) {
+	backend.may_be_gone();
+	cycle_dropped = ++client_changes;
+	for (auto& [name, known] : client_stmts) {
+		known.latest = Client_Stmt();
+		known.pending = cycle_dropped;
+	}
+}
+
+// If the backend did it, all_statements_gone() saw the reply.
+void PgSQL_Relay::drop_all_answered(uint64_t change) {
+	for (auto it = client_stmts.begin(); it != client_stmts.end();) {
+		Client_Name& name = it->second;
+		if (name.pending == change) {
+			name.pending = 0;
+			name.latest = name.confirmed;
+		}
+		if (!name.pending && !name.latest.stmt) it = client_stmts.erase(it);
+		else ++it;
+	}
 }
 
 void PgSQL_Relay::close(const PgSQL_Relay_Stmt_Ptr& stmt, PgSQL_Relay_Backend_Stmts& backend, std::string& out) {
 	add_close(out, stmt->name.c_str());
-	Undo* undo = expect('3', DROP, true);
-	undo->backend_stmt = stmt;
-	undo->backend_cycle = backend.cycle();
+	Effect* effect = expect('3', DROP, true);
+	effect->backend_stmt = stmt;
+	effect->backend_cycle = backend.cycle();
 	backend.closed(stmt->name);
 }
 
@@ -165,9 +226,9 @@ bool PgSQL_Relay::prepare(const PgSQL_Relay_Stmt_Ptr& stmt, Action action, PgSQL
 	add_header(out, 'P', stmt->name.size() + 1 + stmt->body.size());
 	out.append(stmt->name.c_str(), stmt->name.size() + 1);
 	out += stmt->body;
-	Undo* undo = expect('1', action, true);
-	undo->backend_stmt = stmt;
-	undo->backend_cycle = backend.cycle();
+	Effect* effect = expect('1', action, true);
+	effect->backend_stmt = stmt;
+	effect->backend_cycle = backend.cycle();
 	backend.prepared(stmt);
 	return true;
 }
@@ -200,7 +261,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 		const auto client_stmt = [&](const char* name) -> Client_Stmt* {
 			if (!name || !*name || client_stmts.empty()) return nullptr;
 			const auto it = client_stmts.find(name);
-			return it == client_stmts.end() ? nullptr : &it->second;
+			return it == client_stmts.end() || !it->second.latest.stmt ? nullptr : &it->second.latest;
 		};
 		unsigned pos = 0, after = 0;
 
@@ -210,6 +271,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const char* query = name ? string_at(pos, after) : nullptr;
 			if (!query || !*name) {
 				if (parse_changes) unnamed_changes = query ? parse_changes(query) : nullptr;
+				if (query && drops_all_statements(query)) drop_all_sent(backend);
 				expect('1', KEEP, false);
 				break;
 			}
@@ -230,9 +292,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 				add_close(out, NO_STATEMENT);
 				expect('3', AS_PARSE_COMPLETE, true);
 			}
-			expected.back().undo->client_name = name;
-			expected.back().undo->client_prepared = created;
-			client_stmts[name] = created;
+			change_client_stmt(name, created);
 			break;
 		}
 		case 'B': {
@@ -241,7 +301,9 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const Client_Stmt* stmt = client_stmt(name);
 			if (parse_changes && name) {
 				if (const auto& changes = stmt ? stmt->changes : *name ? nullptr : unnamed_changes)
-					bound_changes.push_back(changes);
+					portal_changes[portal] = changes;
+				else if (!portal_changes.empty())
+					portal_changes.erase(portal);
 			}
 			if (!stmt) break;
 			replace();
@@ -264,35 +326,39 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 		}
 		case 'C': {
 			const char* name = body_size && *body == 'S' ? string_at(1, after) : nullptr;
-			const Client_Stmt* stmt = client_stmt(name);
-			if (!stmt) {
+			if (!name || !client_stmts.count(name)) {
 				expect('3', KEEP, false);
 				break;
 			}
 			// The statement stays on the backend for the other clients.
 			replace();
 			add_close(out, NO_STATEMENT);
-			Undo* undo = expect('3', KEEP, true);
-			undo->client_name = name;
-			undo->client_closed = *stmt;
-			client_stmts.erase(undo->client_name);
+			expect('3', KEEP, true);
+			change_client_stmt(name, Client_Stmt());
 			break;
 		}
 		case 'E':
-			for (auto& changes : bound_changes) cycle_changes.push_back(std::move(changes));
-			bound_changes.clear();
+			if (!portal_changes.empty() && string_at(0, after)) {
+				const auto it = portal_changes.find(body);
+				if (it != portal_changes.end()) cycle_changes.push_back(it->second);
+			}
 			break;
 		case 'Q':
-			if (parse_changes && string_at(0, after)) {
-				if (auto changes = parse_changes(body)) cycle_changes.push_back(std::move(changes));
+			if (string_at(0, after)) {
+				if (drops_all_statements(body)) drop_all_sent(backend);
+				if (parse_changes) {
+					if (auto changes = parse_changes(body)) cycle_changes.push_back(std::move(changes));
+				}
 			}
 			[[fallthrough]];
 		case 'S':
 		case 'F':
-			expect('Z', KEEP, !cycle_changes.empty());
-			if (!cycle_changes.empty()) expected.back().undo->changes = std::move(cycle_changes);
+			if (Effect* effect = expect('Z', KEEP, cycle_dropped || !cycle_changes.empty())) {
+				effect->changes = std::move(cycle_changes);
+				effect->all_dropped = cycle_dropped;
+			}
 			cycle_changes.clear();
-			bound_changes.clear();
+			cycle_dropped = 0;
 			break;
 		default: // Flush and COPY data get no reply of their own
 			break;
@@ -336,8 +402,8 @@ bool PgSQL_Relay::concerns(const char* message, unsigned length) const {
 	case 'E':
 	case 'G':
 		return true;
-	case 'C': // CommandComplete: of the tags only DISCARD ALL, DEALLOCATE ALL and ROLLBACK matter
-		return copy_sync || (length > 5 && (message[5] == 'D' || message[5] == 'R'));
+	case 'C': // CommandComplete: see backend_messages() for the tags that matter
+		return copy_sync || (length > 5 && strchr("CDPR", message[5]));
 	default:
 		return false;
 	}
@@ -349,26 +415,27 @@ PgSQL_Relay::Action PgSQL_Relay::take(char reply) {
 	while (i < expected.size() && expected[i].reply == 'Z') ++i;
 	if (i == expected.size() || expected[i].reply != reply) return KEEP;
 	first = i + 1;
+	const Effect* effect = expected[i].effect.get();
+	if (effect && effect->client_change) client_change_answered(*effect, true);
 	return expected[i].action;
-}
-
-void PgSQL_Relay::revert(Undo& undo, PgSQL_Relay_Backend_Stmts& backend) {
-	if (undo.backend_stmt) backend.skipped(undo.backend_stmt, undo.backend_cycle);
-	if (undo.client_prepared.stmt) client_stmts.erase(undo.client_name);
-	if (undo.client_closed.stmt) client_stmts[undo.client_name] = undo.client_closed;
 }
 
 void PgSQL_Relay::cycle_ended(char status, PgSQL_Relay_Backend_Stmts& backend) {
 	size_t end = first;
 	while (end < expected.size() && expected[end].reply != 'Z') ++end;
 	// What was expected before it never came: the backend skipped those messages after an error.
-	for (size_t i = end; i > first;) {
-		if (Undo* undo = expected[--i].undo.get()) revert(*undo, backend);
+	for (size_t i = first; i < end; ++i) {
+		const Effect* skipped = expected[i].effect.get();
+		if (!skipped) continue;
+		if (skipped->backend_stmt) backend.skipped(skipped->backend_stmt, skipped->backend_cycle);
+		if (skipped->client_change) client_change_answered(*skipped, false);
 	}
-	Undo* undo = end < expected.size() ? expected[end].undo.get() : nullptr;
-	if (undo || report_cycles) {
+	Effect* effect = end < expected.size() ? expected[end].effect.get() : nullptr;
+	if (effect && effect->all_dropped) drop_all_answered(effect->all_dropped);
+	if ((effect && !effect->changes.empty()) || report_cycles) {
 		report_cycles = report_cycles || status != 'I';
-		cycles.push_back({ status, error, rollback, undo ? std::move(undo->changes) : std::vector<PgSQL_Relay_Changes_Ptr>() });
+		cycles.push_back({ status, error, rollback, commit,
+			effect ? std::move(effect->changes) : std::vector<PgSQL_Relay_Changes_Ptr>() });
 	}
 	first = end < expected.size() ? end + 1 : end;
 	if (pending_replies) --pending_replies;
@@ -377,18 +444,21 @@ void PgSQL_Relay::cycle_ended(char status, PgSQL_Relay_Backend_Stmts& backend) {
 		expected.clear();
 		first = 0;
 	}
-	error = rollback = false;
+	error = rollback = commit = false;
+	if (status == 'I' && idle()) portal_changes.clear(); // the portals ended with the transaction
 }
 
 // DISCARD ALL or DEALLOCATE ALL ran. What the client prepared behind it still will be.
 void PgSQL_Relay::all_statements_gone(PgSQL_Relay_Backend_Stmts& backend) {
 	backend.clear();
-	client_stmts.clear();
+	for (auto it = client_stmts.begin(); it != client_stmts.end();) {
+		it->second.confirmed = Client_Stmt();
+		if (it->second.pending) ++it;
+		else it = client_stmts.erase(it);
+	}
 	for (size_t i = first; i < expected.size(); ++i) {
-		const Undo* undo = expected[i].undo.get();
-		if (!undo) continue;
-		if (undo->backend_stmt) backend.skipped(undo->backend_stmt, undo->backend_cycle); // may be there
-		if (undo->client_prepared.stmt) client_stmts[undo->client_name] = undo->client_prepared;
+		const Effect* effect = expected[i].effect.get();
+		if (effect && effect->backend_stmt) backend.skipped(effect->backend_stmt, effect->backend_cycle); // may be there
 	}
 }
 
@@ -424,6 +494,8 @@ void PgSQL_Relay::backend_messages(char* data, unsigned& size, PgSQL_Relay_Backe
 			}
 			if (*body == 'R') {
 				rollback = rollback || tag_is(body, len - 4, "ROLLBACK");
+			} else if (*body == 'C' || *body == 'P') {
+				commit = commit || tag_is(body, len - 4, "COMMIT") || tag_is(body, len - 4, "PREPARE TRANSACTION");
 			} else if (*body == 'D' && (tag_is(body, len - 4, "DISCARD ALL") || tag_is(body, len - 4, "DEALLOCATE ALL"))) {
 				all_statements_gone(backend);
 			}
@@ -452,14 +524,21 @@ void PgSQL_Relay::backend_messages(char* data, unsigned& size, PgSQL_Relay_Backe
 }
 
 void PgSQL_Relay::reset() {
+	for (size_t i = first; i < expected.size(); ++i) { // none if the backend answered everything
+		const Effect* effect = expected[i].effect.get();
+		if (effect && effect->client_change) client_change_answered(*effect, false);
+		if (effect && effect->all_dropped) drop_all_answered(effect->all_dropped);
+	}
+	if (cycle_dropped) drop_all_answered(cycle_dropped);
+	cycle_dropped = 0;
 	expected.clear();
 	first = 0;
 	cycles.clear();
 	report_cycles = false;
 	pending_replies = executes = 0;
-	unsynced = execute_sync = copy_sync = error = rollback = false;
+	unsynced = execute_sync = copy_sync = error = rollback = commit = false;
 	last_message = 0;
-	bound_changes.clear();
+	portal_changes.clear();
 	cycle_changes.clear();
 	unnamed_changes.reset();
 }

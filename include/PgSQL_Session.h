@@ -397,9 +397,12 @@ private:
 	void relay_apply_changes(const PgSQL_Relay_Changes& changes, bool in_transaction);
 	void relay_change_setting(int idx, bool reset, const std::string& value, bool in_transaction);
 	void relay_hold_backend(bool identity);
+	bool relay_setting_is_reported(int idx) const;
+	void relay_client_takes_reported(int idx);
 	struct Relay_Saved_Setting { bool client_set, server_set; std::string client, server; };
 	std::map<int, Relay_Saved_Setting> relay_saved_settings; // as they were before the open transaction
 	bool relay_identity_changed { false }; // SET ROLE or SET SESSION AUTHORIZATION, which RESET ALL keeps
+	bool relay_unhold_at_commit { false }; // the open transaction reset all that the backend is held for
 	// Everything was answered, but bytes for the backend are still queued. Release it once sent.
 	bool relay_release_pending { false };
 	// Select the relay pool-return policy while finishing a raw query cycle.
@@ -820,9 +823,7 @@ public:
 
 #if PROXYSQL_PGSQL_TRANSACTION_POOLING
 	inline bool is_relay_exiting() const { return relay_exiting; }
-	inline bool can_reset_relay_backend() const {
-		return session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY && relay_backend_idle();
-	}
+	bool can_reset_relay_backend() const;
 #endif
 
 	inline bool is_extended_query_ready_for_query() const {

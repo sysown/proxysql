@@ -39,10 +39,12 @@ public:
 	void closed(const std::string& name);
 	/// The backend skipped a change that was made in that cycle.
 	void skipped(const PgSQL_Relay_Stmt_Ptr& stmt, uint64_t cycle);
+	/// The backend was told to drop all of them, and can still refuse.
+	void may_be_gone();
 	/// The least recently used statement. Null if there is none.
-	PgSQL_Relay_Stmt_Ptr oldest() const;
+	PgSQL_Relay_Stmt_Ptr oldest() const { return lru.empty() ? nullptr : lru.front().stmt; }
 	/// How many the backend can have.
-	size_t size() const { return kept; }
+	size_t size() const { return lru.size(); }
 	void clear();
 
 	uint64_t cycle() const { return sent; }
@@ -54,12 +56,10 @@ private:
 		State state;
 		uint64_t changed; // the cycle of the last change
 	};
-	std::list<Entry> lru; // PRESENT and UNSURE ones, and those closed in a cycle that is still to be answered
+	std::list<Entry> lru;     // PRESENT and UNSURE
+	std::list<Entry> closing; // ABSENT, closed in a cycle that is still to be answered, oldest first
 	std::unordered_map<std::string, std::list<Entry>::iterator> by_name;
-	size_t kept { 0 };
 	uint64_t sent { 1 }, answered { 0 };
-	void set(const PgSQL_Relay_Stmt_Ptr& stmt, State state, uint64_t changed);
-	void erase(std::list<Entry>::iterator entry);
 };
 
 /** @brief What the SET and RESET statements of one message change, see PgSQL_Session::relay_parse_changes(). */
@@ -67,6 +67,7 @@ struct PgSQL_Relay_Changes {
 	struct Setting { int idx; bool reset; std::string value; };
 	std::vector<Setting> settings;
 	bool reset_application_name { false };
+	bool set_application_name { false }; ///< After any reset of it.
 	bool reset_all { false };
 	bool reset_identity { false };  ///< DISCARD ALL also undoes SET ROLE and SET SESSION AUTHORIZATION.
 	bool untracked { false };       ///< Changes something that cannot be applied to another backend.
@@ -81,6 +82,7 @@ public:
 		char status;
 		bool error;
 		bool rollback; ///< A ROLLBACK ran, or a COMMIT that ended as one.
+		bool commit;
 		std::vector<PgSQL_Relay_Changes_Ptr> changes;
 	};
 	/// Finds the changes in the text of a query. Null when they are not tracked.
@@ -120,50 +122,66 @@ public:
 private:
 	enum Action : char { KEEP, DROP, AS_PARSE_COMPLETE };
 	struct Client_Stmt {
-		PgSQL_Relay_Stmt_Ptr stmt;
+		PgSQL_Relay_Stmt_Ptr stmt; // null: there is no such statement
 		PgSQL_Relay_Changes_Ptr changes;
 	};
-	/// What to undo if the backend skipped the message, because one before it failed.
-	struct Undo {
+	/// What a statement name of the client stands for. The backend skips a Parse or Close that follows an error,
+	/// and by then the client can have sent more of them for the same name.
+	struct Client_Name {
+		Client_Stmt latest;    // once the backend has done all that was sent
+		Client_Stmt confirmed; // by the replies so far
+		uint64_t pending { 0 }; // the last Parse or Close that is still to be answered, 0 if there is none
+	};
+	/// What a message changes. It is undone if the backend skipped the message.
+	struct Effect {
 		PgSQL_Relay_Stmt_Ptr backend_stmt; // prepared or closed
 		uint64_t backend_cycle { 0 };
+		uint64_t client_change { 0 }; // number of a Parse or Close of 'client_name', which then is 'client_stmt'
 		std::string client_name;
-		Client_Stmt client_prepared, client_closed;
+		Client_Stmt client_stmt;
+		// Of a whole cycle:
+		uint64_t all_dropped { 0 }; // number of a change that dropped all the statements of the client
 		std::vector<PgSQL_Relay_Changes_Ptr> changes;
 	};
 	/// A reply that must come, in order: ParseComplete, CloseComplete or ReadyForQuery.
 	struct Expected {
 		char reply;
 		Action action;
-		std::unique_ptr<Undo> undo;
+		std::unique_ptr<Effect> effect;
 	};
 	std::vector<Expected> expected;
 	size_t first { 0 }; // of the ones still to come in 'expected'
-	std::unordered_map<std::string, Client_Stmt> client_stmts;
+	std::unordered_map<std::string, Client_Name> client_stmts;
+	uint64_t client_changes { 0 };
+	uint64_t cycle_dropped { 0 }; // see Effect::all_dropped
 
 	unsigned pending_replies { 0 };
 	// Extended-query messages were sent after the last of those: their work and their replies belong to
 	// this client until its next Sync.
 	bool unsynced { false };
 	// The last cycle is one Execute directly followed by its Sync, and that Execute started a
-	// COPY FROM STDIN. See copy_started().
+	// COPY FROM STDIN. See backend_messages().
 	bool execute_sync { false };
 	bool copy_sync { false };
 	unsigned executes { 0 };
 	char last_message { 0 };
-	bool error { false }, rollback { false };
+	bool error { false }, rollback { false }, commit { false };
 
 	PgSQL_Relay_Changes_Ptr unnamed_changes;
-	std::vector<PgSQL_Relay_Changes_Ptr> bound_changes, cycle_changes;
+	std::unordered_map<std::string, PgSQL_Relay_Changes_Ptr> portal_changes; // of the portals that change something
+	std::vector<PgSQL_Relay_Changes_Ptr> cycle_changes; // executed
 
-	Undo* expect(char reply, Action action, bool undo);
+	Effect* expect(char reply, Action action, bool effect);
+	void change_client_stmt(const std::string& name, const Client_Stmt& stmt);
+	void client_change_answered(const Effect& effect, bool done);
+	void drop_all_sent(PgSQL_Relay_Backend_Stmts& backend);
+	void drop_all_answered(uint64_t change);
 	void close(const PgSQL_Relay_Stmt_Ptr& stmt, PgSQL_Relay_Backend_Stmts& backend, std::string& out);
 	Action take(char reply);
 	/// Makes sure that the backend has a statement. 'action' is for the reply, if there is one.
 	/// Returns whether it was prepared now.
 	bool prepare(const PgSQL_Relay_Stmt_Ptr& stmt, Action action, PgSQL_Relay_Backend_Stmts& backend,
 		unsigned max_stmts, std::string& out);
-	void revert(Undo& undo, PgSQL_Relay_Backend_Stmts& backend);
 	void all_statements_gone(PgSQL_Relay_Backend_Stmts& backend);
 };
 

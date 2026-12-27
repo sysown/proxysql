@@ -3309,15 +3309,22 @@ void PgSQL_Connection::native_track_parameter_status(const unsigned char* payloa
 }
 
 #ifdef PROXYSQL31
-// Keeps what PostgreSQL keeps: printable ASCII, up to NAMEDATALEN - 1 bytes. So a name compares equal to
-// the one the backend reports for it, and it can be quoted whatever the client encoding is.
+// As PostgreSQL 16 keeps it: up to NAMEDATALEN - 1 bytes, with \xNN for what is not printable ASCII. So a name
+// compares equal to the one the backend reports for it, and it can be quoted whatever the client encoding is.
 void PgSQL_Connection::set_application_name(const char* name) {
-	application_name.assign(name, strnlen(name, 63));
-	for (char& c : application_name) {
-		if (c < 32 || c > 126) c = '?';
+	constexpr size_t MAX_LENGTH = 63;
+	application_name.clear();
+	for (; *name && application_name.size() < MAX_LENGTH; ++name) {
+		const auto c = static_cast<unsigned char>(*name);
+		if (c >= 32 && c <= 126) {
+			application_name += *name;
+		} else {
+			char escaped[5];
+			snprintf(escaped, sizeof(escaped), "\\x%02x", c);
+			application_name += escaped;
+		}
 	}
-	application_name_hash = application_name == PGSQL_BACKEND_APPLICATION_NAME ? 0 :
-		SpookyHash::Hash32(application_name.data(), application_name.size(), 10);
+	if (application_name.size() > MAX_LENGTH) application_name.resize(MAX_LENGTH);
 }
 #endif
 

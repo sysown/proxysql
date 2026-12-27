@@ -42,7 +42,7 @@ Two transactions of the same client can run on different backends, and a backend
 | Named prepared statements of the extended query protocol | yes | yes |
 | `SET` and `RESET` of the other settings that ProxySQL tracks, such as `search_path` and `statement_timeout` ([list](pgsql-set-reset-tracking.md#the-tracked-settings)) | no | yes |
 | `SET` of any other setting, `SET ROLE`, `SET SESSION AUTHORIZATION` | no | the client keeps the backend |
-| Temporary tables, session advisory locks, `LISTEN`, SQL `PREPARE`, `WITH HOLD` cursors, settings changed with `set_config()` | no | no |
+| Temporary tables, session advisory locks, `LISTEN`, SQL `PREPARE`, `WITH HOLD` cursors, and settings that PostgreSQL does not report when they are changed with `set_config()` | no | no |
 
 What does not follow the client is **left behind on the backend, where the next client can find it**. Use what ends
 with the transaction instead: `SET LOCAL`, `ON COMMIT DROP`, `pg_advisory_xact_lock()`.
@@ -50,6 +50,9 @@ with the transaction instead: `SET LOCAL`, `ON COMMIT DROP`, `pg_advisory_xact_l
 ProxySQL applies the settings that differ with a `SET` before the first query of a transaction. It prefers a
 backend that already has them, so clients that share a pool should use the same values when possible. A client that
 gives no `application_name` has `proxysql`.
+
+The value of the client also wins over one that `pgsql-init_connect` gives to a setting that PostgreSQL reports. Use the
+`pgsql-default_*` variables for those, for example `pgsql-default_timezone`.
 
 ### SET in `transaction_tracked`
 
@@ -59,12 +62,13 @@ change made in a transaction is undone if the transaction is rolled back.
 A client keeps its backend when ProxySQL cannot apply a change to another one:
 
 - the setting is not one that ProxySQL tracks, for example `work_mem` or `lock_timeout`;
-- `SET` and `BEGIN`, `COMMIT`, `ROLLBACK` or a savepoint command are in the same simple query;
+- `SET` and a command that controls transactions, such as `BEGIN` or `COMMIT`, are in the same simple query;
 - a transaction that changed a setting is rolled back to a savepoint.
 
 It keeps it until it disconnects, or runs `DISCARD ALL` or `RESET ALL` (after `SET ROLE` or
-`SET SESSION AUTHORIZATION`, only `DISCARD ALL`). Such clients need a backend each: size the pool for them. When one
-disconnects, the backend is reset with `DISCARD ALL` before it serves another client.
+`SET SESSION AUTHORIZATION`, only `DISCARD ALL`). A `RESET ALL` in a transaction counts when the transaction commits.
+Such clients need a backend each: size the pool for them. When one disconnects, the backend is reset with
+`DISCARD ALL` before it serves another client.
 
 ### Prepared statements
 
@@ -80,6 +84,9 @@ When it reports that it is not in a transaction and has answered everything that
 Extended-query messages with no `Sync` keep it with the client. When ProxySQL cannot be certain that nothing
 is left to answer, for example after an extended-query `COPY FROM STDIN` that failed, it keeps the backend with
 the client until the client disconnects.
+
+A backend that was sent a cancel request is closed instead of released: the request can arrive late, and would then
+cancel the query of another client.
 
 A client that gives startup `options` that ProxySQL does not track has a backend of its own, and is handled as in
 `normal` mode.
