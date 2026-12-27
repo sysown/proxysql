@@ -3794,8 +3794,7 @@ bool PgSQL_Session::attach_relay_local_backend() {
 const std::string* PgSQL_Session::relay_client_messages(const char* data, unsigned int size) {
 	static thread_local std::string rewritten;
 	if (!active_transactions) begin_relay_transaction(); // the backend was held, idle
-	PgSQL_Relay::Parse_Changes parse;
-	if (!untracked_transaction_pooling()) parse = [this](const char* query) { return relay_parse_changes(query); };
+	const PgSQL_Relay::Parse_Changes parse = [this](const char* query) { return relay_parse_changes(query); };
 	return relay.client_messages(data, size, mybe->server_myds->myconn->relay_stmts,
 		GloPTH->variables.max_stmts_per_connection, parse, rewritten) ? &rewritten : nullptr;
 }
@@ -4061,10 +4060,10 @@ static std::vector<std::string> split_statements(const char* p) {
 
 static const char* skip_lead(const char* p) { return pgsql_stmt_skip_lead(p, nullptr); }
 
-static bool may_change_settings(const char* p) {
+static bool may_change_settings(const char* p, bool track_set) {
 	if (!p) return false;
 	switch (*p) {
-	case 'S': case 's': return pgsql_stmt_first_keyword_is(p, "SET");
+	case 'S': case 's': return track_set && pgsql_stmt_first_keyword_is(p, "SET");
 	case 'R': case 'r': return pgsql_stmt_first_keyword_is(p, "RESET");
 	case 'D': case 'd': return pgsql_stmt_first_keyword_is(p, "DISCARD");
 	default: return false;
@@ -4072,10 +4071,13 @@ static bool may_change_settings(const char* p) {
 }
 
 // Only the first word of each statement is looked at, unless it is SET, RESET or DISCARD. A setting changed in
-// any other way (set_config(), a function) is not seen.
+// any other way (set_config(), a function) is not seen. SET is not tracked in 'transaction', but a reset also takes
+// away what ProxySQL applied to the backend, which then is not what it is known to have.
 PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
-	bool found = may_change_settings(skip_lead(query));
-	for (const char* p = query; !found && (p = strchr(p, ';')) != nullptr;) found = may_change_settings(skip_lead(++p));
+	const bool track_set = !untracked_transaction_pooling();
+	bool found = may_change_settings(skip_lead(query), track_set);
+	for (const char* p = query; !found && (p = strchr(p, ';')) != nullptr;)
+		found = may_change_settings(skip_lead(++p), track_set);
 	if (!found) return nullptr;
 
 	auto changes = std::make_shared<PgSQL_Relay_Changes>();
@@ -4085,7 +4087,7 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 		if (!p) continue;
 		for (const char* word : { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" })
 			transaction_control = transaction_control || pgsql_stmt_first_keyword_is(p, word);
-		if (!may_change_settings(p)) continue;
+		if (!may_change_settings(p, track_set)) continue;
 
 		if (pgsql_stmt_first_keyword_is(p, "DISCARD")) {
 			p = skip_lead(p + 7);
@@ -4171,7 +4173,7 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 		}
 	}
 	// Which of the changes stay depends on how each transaction in the query ends.
-	if (transaction_control) changes->untracked = true;
+	if (transaction_control && track_set) changes->untracked = true;
 	return changes;
 }
 
@@ -4245,7 +4247,9 @@ void PgSQL_Session::relay_apply_changes(const PgSQL_Relay_Changes& changes, bool
 		if (changes.reset_identity) relay_identity_changed = false;
 		if (!relay_identity_changed) relay_unhold_at_commit = true; // in a transaction it can still be undone
 	}
-	if ((changes.reset_all || changes.reset_application_name) && !changes.set_application_name) {
+	const bool name_set = changes.set_application_name || (untracked_transaction_pooling() &&
+		mybe->server_myds->myconn->application_name != PGSQL_BACKEND_APPLICATION_NAME);
+	if ((changes.reset_all || changes.reset_application_name) && !name_set) {
 		const char* name = client->conn_params.get_value(PG_APPLICATION_NAME);
 		client->set_application_name(name ? name : PGSQL_BACKEND_APPLICATION_NAME);
 	}
@@ -4274,11 +4278,13 @@ void PgSQL_Session::relay_change_setting(int idx, bool reset, const std::string&
 		return;
 	}
 	const auto name = static_cast<enum pgsql_variable_name>(idx);
+	const auto [server_value, server_hash] = server->get_startup_parameter_and_hash(name);
+	// Without tracking, only the report tells that there was a SET behind the reset.
+	if (reported && untracked_transaction_pooling() && server->var_hash[idx] != server_hash) return;
 	const auto [client_value, client_hash] = client->get_startup_parameter_and_hash(name);
 	if (client_hash) pgsql_variables.client_set_hash_and_value(this, idx, client_value, client_hash);
 	else pgsql_variables.client_reset_value(this, idx, false);
 	if (reported) return;
-	const auto [server_value, server_hash] = server->get_startup_parameter_and_hash(name);
 	if (server_hash && idx < PGSQL_NAME_LAST_LOW_WM) pgsql_variables.server_set_hash_and_value(this, idx, server_value, server_hash);
 	else pgsql_variables.server_reset_value(this, idx, false);
 }

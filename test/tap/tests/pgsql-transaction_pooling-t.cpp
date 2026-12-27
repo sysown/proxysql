@@ -356,12 +356,21 @@ static void test_malformed_flush(const std::string& mode) {
 static void test_login_settings(const std::string& mode, const std::string& other) {
 	set_mode(other); // closes the pooled connections
 	set_mode(mode);
-	Client a(cl.pgsql_username, cl.pgsql_password, "-c search_path=tpool_login -c IntervalStyle=iso_8601"), b;
+	const std::string login = "-c search_path=tpool_login -c IntervalStyle=iso_8601";
+	Client a(cl.pgsql_username, cl.pgsql_password, login), b, c(cl.pgsql_username, cl.pgsql_password, login);
 	const std::string show = "SELECT current_setting('search_path') || '|' || current_setting('IntervalStyle')";
 	is(a.query(show), "TD(tpool_login|iso_8601)CZI", mode, "a client has the settings that it gave at login");
 	is(b.query("RESET ALL; " + show), "CTD(\"$user\", public|postgres)CZI", mode,
 		"RESET does not give a client what another one gave at login");
 	is(a.query(show), "TD(tpool_login|iso_8601)CZI", mode, "and the other client still has it");
+	for (const std::string reset : { "DISCARD ALL", "RESET ALL", "RESET search_path" }) {
+		a.query(reset);
+		is(c.query(show), "TD(tpool_login|iso_8601)CZI", mode, (reset + " does not reset the next client").c_str());
+		is(a.query(show), "TD(tpool_login|iso_8601)CZI", mode, (reset + " gives a client what it gave at login").c_str());
+	}
+	a.query("RESET ALL; SET IntervalStyle='sql_standard'");
+	c.query(show);
+	is(a.query(show), "TD(tpool_login|sql_standard)CZI", mode, "a reported SET behind a RESET ALL is kept");
 }
 
 static void test_function_call(const std::string& mode) {
@@ -532,7 +541,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(139);
+	plan(153);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
@@ -560,6 +569,8 @@ int main() {
 	pg_set_admin_var(admin.get(), "pgsql-connect_retries_on_failure", "0");
 	pg_set_admin_var(admin.get(), "pgsql-free_connections_pct", "100");
 	pg_set_admin_var(admin.get(), "pgsql-default_datestyle", "ISO, MDY");
+	pg_set_admin_var(admin.get(), "pgsql-default_intervalstyle", "postgres");
+	pg_set_admin_var(admin.get(), "pgsql-default_search_path", "\"$user\", public");
 
 	const std::vector<std::pair<std::string, std::string>> modes {
 		{ "transaction", "transaction_tracked" }, { "transaction_tracked", "normal" } };
