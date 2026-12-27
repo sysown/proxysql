@@ -687,34 +687,67 @@ const pgsql_variable_validator pgsql_variable_validator_integer = {
 	.params = {}
 };
 
+static constexpr struct { std::string_view name; double seconds; } duration_units[] = {
+	{ "d", 86400 }, { "h", 3600 }, { "min", 60 }, { "s", 1 }, { "ms", 0.001 }, { "us", 0.000001 },
+};
+
+/// Reads a duration as PostgreSQL does, as a whole number of the unit that the setting has when none is given.
+static bool pg_parse_duration(const char* value, const double unit_seconds, double* out) {
+	double number = 0;
+	const char* rest = nullptr;
+	if (!pg_parse_number(value, &number, &rest)) return false;
+
+	if (*rest != '\0') {
+		std::string_view unit(rest);
+		while (!unit.empty() && fast_isspace((unsigned char)unit.back())) unit.remove_suffix(1);
+		const auto match = std::find_if(std::begin(duration_units), std::end(duration_units),
+			[unit](const auto& candidate) { return candidate.name == unit; });
+		if (match == std::end(duration_units)) return false;
+		number *= match->seconds / unit_seconds;
+		// PostgreSQL rounds a fractional value to the next smaller unit before rounding to the unit of the setting.
+		if (match + 1 != std::end(duration_units)) {
+			const double smaller_unit = (match + 1)->seconds / unit_seconds;
+			number = rint(number / smaller_unit) * smaller_unit;
+		}
+	}
+	*out = rint(number);
+	return true;
+}
+
 static bool pgsql_variable_validate_keepalives_seconds(const char* value, const params_t* params,
 	PgSQL_Session*, char** transformed_value) {
 	if (transformed_value) *transformed_value = nullptr;
 	double seconds = 0;
-	const char* rest = nullptr;
-	if (!pg_parse_number(value, &seconds, &rest)) return false;
-
-	if (*rest != '\0') {
-		static constexpr struct { std::string_view name; double seconds; } units[] = {
-			{ "d", 86400 }, { "h", 3600 }, { "min", 60 }, { "s", 1 }, { "ms", 0.001 }, { "us", 0.000001 },
-		};
-		std::string_view unit(rest);
-		while (!unit.empty() && fast_isspace((unsigned char)unit.back())) unit.remove_suffix(1);
-		const auto match = std::find_if(std::begin(units), std::end(units),
-			[unit](const auto& candidate) { return candidate.name == unit; });
-		if (match == std::end(units)) return false;
-		seconds *= match->seconds;
-		// PostgreSQL rounds a fractional value to the next smaller unit before rounding to seconds.
-		if (match + 1 != std::end(units)) {
-			const double smaller_unit = (match + 1)->seconds;
-			seconds = rint(seconds / smaller_unit) * smaller_unit;
-		}
-	}
-	seconds = rint(seconds);
+	if (!pg_parse_duration(value, 1, &seconds)) return false;
 	if (seconds < params->int_range.min || seconds > params->int_range.max) return false;
 	if (transformed_value) *transformed_value = strdup(std::to_string((int)seconds).c_str());
 	return true;
 }
+
+static bool pgsql_variable_validate_milliseconds(const char* value, const params_t* params,
+	PgSQL_Session*, char** transformed_value) {
+	if (transformed_value) *transformed_value = nullptr;
+	double ms = 0;
+	if (!pg_parse_duration(value, 0.001, &ms)) return false;
+	if (ms < params->int_range.min || ms > params->int_range.max) return false;
+	if (transformed_value) {
+		// As PostgreSQL prints it, in the largest unit that divides it: '5000' and '5s' are one value.
+		static constexpr struct { const char* name; int ms; } units[] = {
+			{ "d", 86400000 }, { "h", 3600000 }, { "min", 60000 }, { "s", 1000 }, { "ms", 1 },
+		};
+		const int v = (int)ms;
+		const auto* unit = units;
+		while (v % unit->ms != 0) ++unit;
+		*transformed_value = strdup(v == 0 ? "0" : (std::to_string(v / unit->ms) + unit->name).c_str());
+	}
+	return true;
+}
+
+const pgsql_variable_validator pgsql_variable_validator_milliseconds = {
+	.type = VARIABLE_TYPE_INT,
+	.validate = &pgsql_variable_validate_milliseconds,
+	.params = { .int_range = { .min = 0, .max = INT_MAX } }
+};
 
 const pgsql_variable_validator pgsql_variable_validator_tcp_keepalives_count = {
 	.type = VARIABLE_TYPE_INT,

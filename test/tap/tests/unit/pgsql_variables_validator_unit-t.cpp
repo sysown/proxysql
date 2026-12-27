@@ -111,6 +111,24 @@ static void test_string_bytea_output() {
 }
 
 // ============================================================
+// Durations in milliseconds (statement_timeout), with what PostgreSQL 16 shows for each value
+// ============================================================
+static void test_milliseconds() {
+    static const struct { const char* value; const char* shown; } cases[] = {
+        { "0", "0" }, { "5000", "5s" }, { "5s", "5s" }, { "1.5min", "90s" }, { "  10 s ", "10s" }, { "0x10", "16ms" },
+        { "1h", "1h" }, { "1e3", "1s" }, { "100us", "0" }, { "2147483647", "2147483647ms" },
+        { "-1", nullptr }, { "2147483648", nullptr }, { "5 S", nullptr }, { "5 s x", nullptr }, { "", nullptr },
+    };
+    for (const auto& c : cases) {
+        char* shown = nullptr;
+        const auto& v = pgsql_variable_validator_milliseconds;
+        const bool valid = (*v.validate)(c.value, &v.params, nullptr, &shown);
+        ok(c.shown ? valid && shown && strcmp(shown, c.shown) == 0 : !valid, "milliseconds: '%s' is %s", c.value, c.shown ? c.shown : "refused");
+        free(shown);
+    }
+}
+
+// ============================================================
 // Memory size validation (maintenance_work_mem via v3 validator)
 // Range: 1024..2147483647 kB
 // ============================================================
@@ -262,9 +280,10 @@ int main() {
         BAIL_OUT("pg_encoding_to_char() returned no encodings");
     }
     // Include the 73 TimeZone checks alongside the dynamic encoding checks.
-    plan(164 + 4 * encodings);
+    plan(179 + 4 * encodings);
     test_init_minimal();
 
+    test_milliseconds();                    // 15
     test_bool_true_values();                // 12 (6 inputs x 2 assertions each)
     test_bool_false_values();               // 10 (5 inputs x 2 assertions each)
     test_bool_invalid();                    // 3

@@ -1,9 +1,8 @@
 #define PKT_PARSED 0
 #define PKT_ERROR 1
 
-// Enable the PostgreSQL transaction pooling modes. Hostgroup
-// settings select normal processing, raw transaction relay, or transaction
-// pooling with SQL session-state tracking. Available from the v3.1 tier.
+// Enable the PostgreSQL transaction pooling modes, selected per hostgroup.
+// Available from the v3.1 tier.
 #ifndef PROXYSQL_PGSQL_TRANSACTION_POOLING
 #ifdef PROXYSQL31
 #define PROXYSQL_PGSQL_TRANSACTION_POOLING 1
@@ -308,6 +307,9 @@ enum pgsql_variable_name {
 	PGSQL_ESCAPE_STRING_WARNING,
 	PGSQL_EXTRA_FLOAT_DIGITS,
 	PGSQL_MAINTENANCE_WORK_MEM,
+#ifdef PROXYSQL31
+	PGSQL_STATEMENT_TIMEOUT,
+#endif
 	PGSQL_SYNCHRONOUS_COMMIT,
 	PGSQL_NAME_LAST_HIGH_WM
 };
@@ -2081,6 +2083,7 @@ extern const pgsql_variable_validator pgsql_variable_validator_client_min_messag
 extern const pgsql_variable_validator pgsql_variable_validator_bytea_output;
 extern const pgsql_variable_validator pgsql_variable_validator_extra_float_digits;
 extern const pgsql_variable_validator pgsql_variable_validator_maintenance_work_mem;
+extern const pgsql_variable_validator pgsql_variable_validator_milliseconds;
 extern const pgsql_variable_validator pgsql_variable_validator_client_encoding;
 extern const pgsql_variable_validator pgsql_variable_validator_search_path;
 extern const pgsql_variable_validator pgsql_variable_validator_timezone;
@@ -2107,6 +2110,9 @@ pgsql_variable_st pgsql_tracked_variables[]{
 	{ PGSQL_ESCAPE_STRING_WARNING, SETTING_VARIABLE,    "escape_string_warning", "escape_string_warning", "on", 0, &pgsql_variable_validator_bool, nullptr },
 	{ PGSQL_EXTRA_FLOAT_DIGITS,	   SETTING_VARIABLE,    "extra_float_digits", "extra_float_digits", "1", 0, &pgsql_variable_validator_extra_float_digits, nullptr },
 	{ PGSQL_MAINTENANCE_WORK_MEM,  SETTING_VARIABLE,    "maintenance_work_mem", "maintenance_work_mem", "64MB", PGTRACKED_VAR_OPT_QUOTE, &pgsql_variable_validator_maintenance_work_mem, nullptr },
+#ifdef PROXYSQL31
+	{ PGSQL_STATEMENT_TIMEOUT,	   SETTING_VARIABLE,	"statement_timeout", "statement_timeout", "0", PGTRACKED_VAR_OPT_QUOTE, &pgsql_variable_validator_milliseconds, nullptr },
+#endif
 	{ PGSQL_SYNCHRONOUS_COMMIT,	   SETTING_VARIABLE,	"synchronous_commit", "synchronous_commit", "on", PGTRACKED_VAR_OPT_QUOTE, &pgsql_variable_validator_synchronous_commit, nullptr},
 };
 

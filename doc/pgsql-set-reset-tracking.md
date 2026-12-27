@@ -57,9 +57,9 @@ flowchart TD
 | Kind | Settings | Notes |
 |---|---|---|
 | Critical | `client_encoding`, `DateStyle`, `IntervalStyle`, `standard_conforming_strings`, `TimeZone`, `search_path` | Always have a value. A client that does not send one at login gets the `pgsql-default_<setting>` value (for example `pgsql-default_timezone`). Sent to a new backend connection as startup options. All are reported to clients in ParameterStatus (PostgreSQL 16 and 17 do not report `search_path`; 18 does). |
-| Non-critical | `allow_in_place_tablespaces`, `bytea_output`, `client_min_messages`, `enable_bitmapscan`, `enable_hashjoin`, `enable_indexscan`, `enable_nestloop`, `enable_seqscan`, `enable_sort`, `escape_string_warning`, `extra_float_digits`, `maintenance_work_mem`, `synchronous_commit` | Have a value only when the client sent one at login or set one. Never sent as startup options. Not reported in ParameterStatus. |
+| Non-critical | `allow_in_place_tablespaces`, `bytea_output`, `client_min_messages`, `enable_bitmapscan`, `enable_hashjoin`, `enable_indexscan`, `enable_nestloop`, `enable_seqscan`, `enable_sort`, `escape_string_warning`, `extra_float_digits`, `maintenance_work_mem`, `statement_timeout` (from the v3.1 tier), `synchronous_commit` | Have a value only when the client sent one at login or set one. Never sent as startup options. Not reported in ParameterStatus. |
 | Ignored | `application_name` | Accepted. Not tracked, no lock. Inside a multi-statement Query, a SET or reset of it locks. |
-| Untracked | anything else: `work_mem`, `statement_timeout`, `app.tenant`, ... | A SET or RESET of one locks the session. |
+| Untracked | anything else: `work_mem`, `lock_timeout`, `app.tenant`, ... | A SET or RESET of one locks the session. |
 
 ## How tracking works
 

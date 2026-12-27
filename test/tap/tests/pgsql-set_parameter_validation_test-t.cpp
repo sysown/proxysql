@@ -1009,7 +1009,7 @@ static const ScLockCase sc_lock_cases[] = {
     { "", "SELECT set_config('names','UTF8',false)", false },
     { "", "SELECT set_config('TIME ZONE','UTC',false)", false },
     { "", "SELECT set_config('app.tenant_id','42',false)", true },
-    { "", "SELECT set_config('statement_timeout','5s',false)", true },
+    { "", "SELECT set_config('lock_timeout','5s',false)", true },
     { "", "SELECT set_config('bytea_output',NULL,false)", true },
     // standard_conforming_strings off: PostgreSQL then reads '\' in strings as an escape, and
     // stores zz\q here where ParserSQL reads zz\\q. Connected with 'false', stored as 'off'.
@@ -1352,7 +1352,7 @@ static void sc_phase(PGconn* admin, int hg, bool native) {
                 PGConnPtr pin = pg_create_connection(cl, ConnType::BACKEND_ROOT);
                 bool pinned = bool(pin);
                 if (pin) {
-                    PGResultPtr r = execute(pin.get(), "SELECT set_config('statement_timeout','1s',false)");
+                    PGResultPtr r = execute(pin.get(), "SELECT set_config('lock_timeout','1s',false)");
                     pinned = PQresultStatus(r.get()) == PGRES_TUPLES_OK && lockedOnHostgroup(pin.get()) >= 0;
                     PGResultPtr usable = execute(pin.get(), "SELECT 1");
                     pinned = pinned && PQresultStatus(usable.get()) == PGRES_TUPLES_OK;

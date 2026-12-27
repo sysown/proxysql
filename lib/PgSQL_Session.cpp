@@ -177,6 +177,9 @@ static const std::set<std::string> pgsql_other_variables = {
 	"escape_string_warning",
 	"extra_float_digits",
 	"maintenance_work_mem",
+#ifdef PROXYSQL31
+	"statement_timeout",
+#endif
 	"synchronous_commit"
 };
 
