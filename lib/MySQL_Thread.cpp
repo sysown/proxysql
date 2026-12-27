@@ -3961,6 +3961,9 @@ MySQL_Thread::~MySQL_Thread() {
 
 bool MySQL_Thread::init() {
 	int i;
+#ifdef PROXYSQL31
+	track_backend_ownership = GloMTH->num_threads > 1 && !epoll_thread;
+#endif
 	mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions_cache = new PtrArray();
@@ -7686,7 +7689,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
  */
 #ifdef PROXYSQL31
 bool MySQL_Thread::has_local_capacity(const MyHGC& hostgroup) const {
-	return GloMTH->num_threads > 1 && owns_all_connections(hostgroup);
+	return track_backend_ownership && owns_all_connections(hostgroup);
 }
 #endif
 
@@ -7713,7 +7716,7 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 			// Oversized queries require the shared-pool retirement path even
 			// if the worker has enough capacity to cache every other release.
 			if (GloMTH && c->largest_query_length <= static_cast<unsigned int>(GloMTH->variables.threshold_query_length) &&
-				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
+				((n > 1 && !waiter_lists.empty(mysrvc->myhgc->hid) &&
 					below_server_share<MySQL_Connection>(mysrvc, n, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 					mysql_thread___local_cache_starvation_factor, push_local_counter))) {

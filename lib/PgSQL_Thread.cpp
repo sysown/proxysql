@@ -3174,6 +3174,9 @@ PgSQL_Thread::~PgSQL_Thread() {
 
 bool PgSQL_Thread::init() {
 	int i;
+#ifdef PROXYSQL31
+	track_backend_ownership = GloPTH->num_threads > 1 && !epoll_thread;
+#endif
 	mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions_cache = new PtrArray();
@@ -6643,7 +6646,7 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 
 #ifdef PROXYSQL31
 bool PgSQL_Thread::has_local_capacity(const PgSQL_HGC& hostgroup) const {
-	return GloPTH->num_threads > 1 && owns_all_connections(hostgroup);
+	return track_backend_ownership && owns_all_connections(hostgroup);
 }
 #endif
 
@@ -6662,7 +6665,7 @@ void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releas
 			// Oversized queries require the shared-pool retirement path even
 			// if the worker has enough capacity to cache every other release.
 			if (GloPTH && c->largest_query_length <= static_cast<unsigned int>(GloPTH->variables.threshold_query_length) &&
-				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
+				((n > 1 && !waiter_lists.empty(mysrvc->myhgc->hid) &&
 					below_server_share<PgSQL_Connection>(mysrvc, n, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 					pgsql_thread___local_cache_starvation_factor, push_local_counter))) {

@@ -869,7 +869,7 @@ static void test_mysql_paused_buffered_work() {
 
 int main() {
 #ifdef PROXYSQL31
-	int tests = 54;
+	int tests = 57;
 #if PROXYSQL_WORKER_EPOLL
 	tests += 45;
 #endif
@@ -901,8 +901,27 @@ int main() {
 		server.shared_max_connections = 4;
 		const bool reduced = !worker.below_server_share<PgSQL_Connection>(&server, 4, &cache);
 		worker.account_backend_detach(&server);
-		ok(reduced && worker.attached_backends.empty(),
+		ok(reduced && worker.attached_to(&server) == 0,
 			"a reduced limit applies immediately and detached empty servers are erased");
+		int first, second, third;
+		worker.account_backend_attach(&first);
+		worker.account_backend_attach(&second);
+		worker.account_backend_attach(&second);
+		worker.account_backend_attach(&third);
+		ok(worker.attached_to(&first) == 1 && worker.attached_to(&second) == 2 &&
+			worker.attached_to(&third) == 1, "inline and additional servers preserve independent counts");
+		worker.account_backend_detach(&first);
+		worker.account_backend_attach(&first);
+		worker.account_backend_detach(&third);
+		worker.account_backend_detach(&second);
+		ok(worker.attached_to(&first) == 1 && worker.attached_to(&second) == 1 &&
+			worker.attached_to(&third) == 0, "promotion and reuse preserve active server counts");
+		worker.account_backend_detach(&second);
+		worker.account_backend_detach(&first);
+		worker.account_backend_attach(&third);
+		worker.account_backend_detach(&third);
+		ok(worker.attached_to(&first) == 0 && worker.attached_to(&second) == 0 &&
+			worker.attached_to(&third) == 0, "all server counts clear after detachment and reuse");
 	}
 	test_speculative_miss();
 	test_buffered_timeout_retry();

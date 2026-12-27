@@ -1064,6 +1064,50 @@ static void test_buffered_pgsql_retry() {
 	close(peer);
 }
 
+// A single worker never needs ownership tracking. Verify the real stream
+// attach/detach path and the registration path used by maintenance sessions.
+template<class Worker, class Session, class Stream, class Connection, class Pool, class Handler>
+static void test_backend_ownership(Pool *pool, Handler *handler, const char *name) {
+	const auto saved_threads = handler->num_threads;
+	const unsigned hid = 110;
+	pool->wrlock();
+	const int rc = pool->create_new_server_in_hg(hid, {"ownership-unit", 1234, "unit"}, {1, 2, 0});
+	auto *hg = pool->MyHGC_find(hid);
+	pool->wrunlock();
+	if (rc || !hg || hg->mysrvs->cnt() != 1) BAIL_OUT("server init failed");
+	auto *server = hg->mysrvs->idx(0);
+	for (unsigned threads : {1u, 2u}) {
+		handler->num_threads = threads;
+		Worker worker;
+		if (!worker.init()) BAIL_OUT("worker init failed");
+		auto *session = new Session();
+		session->mybe = session->find_or_create_backend(hid);
+		auto *stream = session->mybe->server_myds;
+		Connection *conn;
+		if constexpr (std::is_same_v<Connection, MySQL_Connection>) conn = new MySQL_Connection();
+		else conn = new PgSQL_Connection(false);
+		conn->parent = server;
+		stream->attach_connection(conn);
+		worker.register_session_connection_handler(session, true);
+		ok(stream->backend_attachment_accounted == (threads > 1) &&
+			worker.attached_to(server) == (threads > 1 ? 1u : 0u),
+			"%s: %u workers account for a backend attached before registration only when necessary", name, threads);
+		stream->detach_connection();
+		stream->attach_connection(conn);
+		stream->account_backend_attachment();
+		ok(stream->backend_attachment_accounted == (threads > 1) &&
+			worker.attached_to(server) == (threads > 1 ? 1u : 0u),
+			"%s: %u workers account for a reattached backend at most once", name, threads);
+		stream->detach_connection();
+		ok(!stream->backend_attachment_accounted && worker.attached_to(server) == 0,
+			"%s: %u workers have no ownership after detaching", name, threads);
+		delete conn;
+		worker.unregister_session_connection_handler(0, true);
+		delete session;
+	}
+	handler->num_threads = saved_threads;
+}
+
 // A worker that owns every connection of a hostgroup waits only for its own
 // releases. Whatever way a connection leaves it, the waiter must run again at
 // once rather than at the 50 ms fallback.
@@ -1217,11 +1261,11 @@ static void test_share_per_server(Pool *pool, Handler *handler, const char *name
 
 template<class Worker, class Connection, class Pool, class Handler>
 static void test_local_cache(Pool *pool, Handler *handler, int& factor, const char *name) {
-	Worker worker;
-	if (!worker.init()) BAIL_OUT("worker init failed");
 	const auto saved_threads = handler->num_threads;
 	const int saved_factor = factor;
 	handler->num_threads = 2;
+	Worker worker;
+	if (!worker.init()) BAIL_OUT("worker init failed");
 	const unsigned hid = 105;
 	pool->wrlock();
 	int rc = pool->create_new_server_in_hg(hid, {"waiter-cache-unit", 1234, "unit"}, {1, 200, 0});
@@ -1471,7 +1515,7 @@ void test_frontend_pollerr(const char *name) {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(341);
+	plan(353);
 #else
 	plan(27);
 #endif
@@ -1510,6 +1554,8 @@ int main() {
 	test_cross_worker_wait<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, true>(PgHGM, "PgSQL");
 	test_mixed_waiters<MySQL_Thread, MySQL_Session, MySQL_Data_Stream>(MyHGM, "MySQL");
 	test_mixed_waiters<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream>(PgHGM, "PgSQL");
+	test_backend_ownership<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, GloMTH, "MySQL");
+	test_backend_ownership<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, PgSQL_Connection>(PgHGM, GloPTH, "PgSQL");
 	test_local_only_wakeup<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, GloMTH, "MySQL");
 	test_local_only_wakeup<PgSQL_Thread, PgSQL_Session, PgSQL_Data_Stream, PgSQL_Connection>(PgHGM, GloPTH, "PgSQL");
 	test_share_per_server<MySQL_Thread, MySQL_Session, MySQL_Data_Stream, MySQL_Connection>(MyHGM, GloMTH, "MySQL");

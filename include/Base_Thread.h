@@ -118,21 +118,51 @@ public:
 		return partition_pool_nulls > 0 || partition_pool_nulls_prev > 0;
 	}
 
-	// Worker-owned backend streams per server, including connections still being
-	// established. The key is only an identity: an attached connection keeps its
-	// server alive. Idle cached connections are counted separately; never scan sessions.
-	std::unordered_map<const void*, unsigned int> attached_backends;
+	// Set at worker initialization, when the number of workers is fixed.
+	// Ownership is only needed by the cross-worker capacity policy.
+	bool track_backend_ownership = false;
+
+private:
+	// Keep the first active server inline: a worker talking to one server
+	// needs neither hashing nor allocation, even when its count reaches zero.
+	// Store only active server identities; an attached connection keeps its
+	// server alive. Idle cached connections are counted separately.
+	const void* primary_backend_server = nullptr;
+	unsigned int primary_backend_count = 0;
+	std::unordered_map<const void*, unsigned int> other_attached_backends;
+
+public:
 	void account_backend_attach(const void* server) {
-		++attached_backends[server];
+		if (primary_backend_server == server || !primary_backend_count) {
+			primary_backend_server = server;
+			++primary_backend_count;
+			return;
+		}
+		++other_attached_backends[server];
 	}
 	void account_backend_detach(const void* server) {
-		auto it = attached_backends.find(server);
-		assert(it != attached_backends.end() && it->second);
-		if (--it->second == 0) attached_backends.erase(it);
+		if (primary_backend_server == server) {
+			assert(primary_backend_count);
+			if (--primary_backend_count) return;
+			// Promote a remaining active server, keeping each identity in
+			// exactly one place and dropping the old server's pointer.
+			primary_backend_server = nullptr;
+			if (!other_attached_backends.empty()) {
+				auto it = other_attached_backends.begin();
+				primary_backend_server = it->first;
+				primary_backend_count = it->second;
+				other_attached_backends.erase(it);
+			}
+			return;
+		}
+		auto it = other_attached_backends.find(server);
+		assert(it != other_attached_backends.end() && it->second);
+		if (--it->second == 0) other_attached_backends.erase(it);
 	}
 	uint64_t attached_to(const void* server) const {
-		const auto it = attached_backends.find(server);
-		return it == attached_backends.end() ? 0 : it->second;
+		if (primary_backend_server == server) return primary_backend_count;
+		const auto it = other_attached_backends.find(server);
+		return it == other_attached_backends.end() ? 0 : it->second;
 	}
 	// True while this worker holds less than its share of a server's connections.
 	// Share out each server on its own: a share of the hostgroup would count
@@ -140,8 +170,9 @@ public:
 	// and one worker could keep every connection that can be used.
 	template<class Connection, class Server>
 	bool below_server_share(const Server* server, unsigned workers, PtrArray* cache) const {
+		if (workers <= 1) return false;
 		const int64_t max_connections = server->shared_max_connections.load(std::memory_order_relaxed);
-		if (workers <= 1 || max_connections <= 0) return false;
+		if (max_connections <= 0) return false;
 		const uint64_t share = static_cast<uint64_t>(max_connections) / workers;
 		uint64_t owned = attached_to(server);
 		for (unsigned i = 0; i < cache->len && owned < share; ++i)
