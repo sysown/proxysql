@@ -1385,29 +1385,32 @@ bool PgSQL_Connection::build_and_record_startup_session_params(std::string& clie
 	if (!(myds && myds->sess && myds->sess->client_myds)) return false;
 
 	// Client encoding is always set; it travels as its own startup key, not inside options.
-	const char* client_charset = pgsql_variables.client_get_value(myds->sess, PGSQL_CLIENT_ENCODING);
-	assert(client_charset);
-	const uint32_t client_charset_hash = pgsql_variables.client_get_hash(myds->sess, PGSQL_CLIENT_ENCODING);
-	assert(client_charset_hash);
+	// With transaction pooling a RESET of one client must not give it what another client had at login. So
+	// a shared backend starts with the defaults, and the values of each client are applied with a SET.
+	const bool shared = myds->sess->transaction_pooling() && myds->sess->untracked_option_parameters.empty();
+	const auto start_value = [&](int idx) {
+		const char* value = shared ? pgsql_thread___default_variables[idx] : pgsql_variables.client_get_value(myds->sess, idx);
+		assert(value);
+		pgsql_variables.server_set_value(myds->sess, idx, value, false);
+		return value;
+	};
+	const char* client_charset = start_value(PGSQL_CLIENT_ENCODING);
 	// A startup key's value is a plain NUL-terminated string, so the wire form is the raw
 	// value; the conninfo form is derived from it at the end of this function.
 	client_encoding_out.assign(client_charset);
 	// charset validation is already done
-	pgsql_variables.server_set_hash_and_value(myds->sess, PGSQL_CLIENT_ENCODING, client_charset, client_charset_hash);
 
 	// The tracked variables, as "-c name=value" tokens, escaped for the wire.
 	std::string opts;
 	const char* separator = "";
 	for (int idx = 1; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
-		const char* value = pgsql_variables.client_get_value(myds->sess, idx);
+		const char* value = start_value(idx);
 		opts += separator;
 		opts += "-c ";
 		opts += pgsql_tracked_variables[idx].set_variable_name;
 		opts += "=";
 		pg_append_escaped_option_value(opts, value);
 		separator = " ";
-		const uint32_t hash = pgsql_variables.client_get_hash(myds->sess, idx);
-		pgsql_variables.server_set_hash_and_value(myds->sess, idx, value, hash);
 	}
 	// The client's own connection options, which it supplied as options='-c ...'.
 	if (myds->sess->untracked_option_parameters.empty() == false) {
@@ -3309,22 +3312,18 @@ void PgSQL_Connection::native_track_parameter_status(const unsigned char* payloa
 }
 
 #ifdef PROXYSQL31
-// As PostgreSQL 16 keeps it: up to NAMEDATALEN - 1 bytes, with \xNN for what is not printable ASCII. So a name
+// As pg_stat_activity of PostgreSQL 16 shows it: up to NAMEDATALEN - 1 bytes, with \xNN for what is not printable ASCII. So a name
 // compares equal to the one the backend reports for it, and it can be quoted whatever the client encoding is.
 void PgSQL_Connection::set_application_name(const char* name) {
 	constexpr size_t MAX_LENGTH = 63;
 	application_name.clear();
-	for (; *name && application_name.size() < MAX_LENGTH; ++name) {
+	for (; *name; ++name) {
 		const auto c = static_cast<unsigned char>(*name);
-		if (c >= 32 && c <= 126) {
-			application_name += *name;
-		} else {
-			char escaped[5];
-			snprintf(escaped, sizeof(escaped), "\\x%02x", c);
-			application_name += escaped;
-		}
+		char text[5] = { *name };
+		if (c < 32 || c > 126) snprintf(text, sizeof(text), "\\x%02x", c);
+		if (application_name.size() + strlen(text) > MAX_LENGTH) break;
+		application_name += text;
 	}
-	if (application_name.size() > MAX_LENGTH) application_name.resize(MAX_LENGTH);
 }
 #endif
 

@@ -3,11 +3,11 @@
 #include <arpa/inet.h>
 #include <cstdio>
 #include <cstring>
-#include <strings.h>
 #include <mutex>
 #include <random>
 
 #include "SpookyV2.h"
+#include "c_tokenizer.h"
 
 #define RELAY_STMT_PREFIX "proxysql_relay_"
 
@@ -75,10 +75,9 @@ bool tag_is(const char* tag, unsigned size, const char* expected) {
 // Whether the query is DISCARD ALL or DEALLOCATE ALL. Only needed for what the client sends before the reply.
 bool drops_all_statements(const char* query) {
 	const auto word = [&query](const char* expected) {
-		query += strspn(query, " \t\r\n");
-		const size_t n = strlen(expected);
-		if (strncasecmp(query, expected, n) != 0 || !strchr(" \t\r\n;", query[n])) return false;
-		query += n;
+		const char* const start = pgsql_stmt_skip_lead(query, nullptr);
+		if (!pgsql_stmt_first_keyword_is(start, expected)) return false;
+		query = start + strlen(expected);
 		return true;
 	};
 	if (word("DEALLOCATE")) word("PREPARE");
@@ -270,8 +269,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const char* name = string_at(0, pos);
 			const char* query = name ? string_at(pos, after) : nullptr;
 			if (!query || !*name) {
-				if (parse_changes) unnamed_changes = query ? parse_changes(query) : nullptr;
-				if (query && drops_all_statements(query)) drop_all_sent(backend);
+				if (query) unnamed = { parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query) };
 				expect('1', KEEP, false);
 				break;
 			}
@@ -286,7 +284,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 				break;
 			}
 			const Client_Stmt created { find_or_create_stmt(query, body_size - pos),
-				parse_changes ? parse_changes(query) : nullptr };
+				{ parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query) } };
 			if (!prepare(created.stmt, KEEP, backend, max_stmts, out)) {
 				// Nothing to do on the backend, but the reply must come in its place.
 				add_close(out, NO_STATEMENT);
@@ -299,11 +297,10 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const char* portal = string_at(0, pos);
 			const char* name = portal ? string_at(pos, after) : nullptr;
 			const Client_Stmt* stmt = client_stmt(name);
-			if (parse_changes && name) {
-				if (const auto& changes = stmt ? stmt->changes : *name ? nullptr : unnamed_changes)
-					portal_changes[portal] = changes;
-				else if (!portal_changes.empty())
-					portal_changes.erase(portal);
+			if (name) {
+				const Execution* execution = stmt ? &stmt->execution : *name ? nullptr : &unnamed;
+				if (execution && (execution->changes || execution->drops_all)) portals[portal] = *execution;
+				else if (!portals.empty()) portals.erase(portal);
 			}
 			if (!stmt) break;
 			replace();
@@ -338,9 +335,11 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			break;
 		}
 		case 'E':
-			if (!portal_changes.empty() && string_at(0, after)) {
-				const auto it = portal_changes.find(body);
-				if (it != portal_changes.end()) cycle_changes.push_back(it->second);
+			if (!portals.empty() && string_at(0, after)) {
+				const auto it = portals.find(body);
+				if (it == portals.end()) break;
+				if (it->second.changes) cycle_changes.push_back(it->second.changes);
+				if (it->second.drops_all) drop_all_sent(backend);
 			}
 			break;
 		case 'Q':
@@ -375,6 +374,10 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			backend.cycle_sent();
 			unsynced = false;
 			executes = 0;
+			break;
+		case 'H':
+			if (len == 4) break;
+			unsynced = true; // malformed: the backend answers with an error and then skips everything up to a Sync
 			break;
 		case 'E':
 			++executes;
@@ -445,7 +448,7 @@ void PgSQL_Relay::cycle_ended(char status, PgSQL_Relay_Backend_Stmts& backend) {
 		first = 0;
 	}
 	error = rollback = commit = false;
-	if (status == 'I' && idle()) portal_changes.clear(); // the portals ended with the transaction
+	if (status == 'I' && idle()) portals.clear(); // the portals ended with the transaction
 }
 
 // DISCARD ALL or DEALLOCATE ALL ran. What the client prepared behind it still will be.
@@ -538,7 +541,7 @@ void PgSQL_Relay::reset() {
 	pending_replies = executes = 0;
 	unsynced = execute_sync = copy_sync = error = rollback = commit = false;
 	last_message = 0;
-	portal_changes.clear();
+	portals.clear();
 	cycle_changes.clear();
-	unnamed_changes.reset();
+	unnamed = Execution();
 }

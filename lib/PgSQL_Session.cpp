@@ -4090,8 +4090,11 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 		if (pgsql_stmt_first_keyword_is(p, "DISCARD")) {
 			p = skip_lead(p + 7);
 			if (p && pgsql_stmt_first_keyword_is(p, "ALL")) {
-				*changes = PgSQL_Relay_Changes(); // nothing before it is left
+				// Nothing before it is left. Behind another statement it fails: a role set before it can stay.
+				const bool identity = changes->untracked_identity;
+				*changes = PgSQL_Relay_Changes();
 				changes->reset_all = changes->reset_identity = true;
+				changes->untracked_identity = identity;
 			}
 			continue;
 		}
@@ -4160,6 +4163,9 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 				changes->untracked = true;
 			}
 		}
+		// The role as a setting, such as SET session_authorization=...: RESET ALL does not reset it.
+		if (changes->untracked && (strcasestr(text.c_str(), "role") || strcasestr(text.c_str(), "session_authorization")))
+			changes->untracked_identity = true;
 	}
 	// Which of the changes stay depends on how each transaction in the query ends.
 	if (transaction_control) changes->untracked = true;
@@ -4208,7 +4214,9 @@ void PgSQL_Session::relay_apply_cycles() {
 			}
 		}
 		// Whether they were made before or after it is not known.
-		if ((cycle.rollback || (cycle.error && cycle.commit)) && !cycle.changes.empty()) relay_hold_backend(false);
+		if (cycle.rollback || (cycle.error && cycle.commit)) {
+			for (const auto& changes : cycle.changes) relay_hold_backend(changes->untracked_identity);
+		}
 		if (!cycle.error) {
 			for (const auto& changes : cycle.changes) relay_apply_changes(*changes, in_transaction);
 		}

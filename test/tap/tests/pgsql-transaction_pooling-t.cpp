@@ -51,8 +51,9 @@ static void set_mode(const std::string& mode) {
 class Client {
 public:
 	PgConnection c;
-	explicit Client(const std::string& user = cl.pgsql_username, const std::string& pass = cl.pgsql_password)
-		: c(REPLY_TIMEOUT_MS) {
+	explicit Client(const std::string& user = cl.pgsql_username, const std::string& pass = cl.pgsql_password,
+		const std::string& options = "") : c(REPLY_TIMEOUT_MS) {
+		c.setOptions(options);
 		c.connect(cl.pgsql_host, cl.pgsql_port, cl.pgsql_username, user, pass);
 	}
 	/// Reads up to and including a message of type @p last. ParameterStatus and notices are left out.
@@ -303,6 +304,17 @@ static void test_tracked_order(const std::string& mode) {
 	for (const char* q : { "BEGIN", "RESET ALL", "COMMIT" }) a.query(q);
 	ok(conn_used_is(0), "%s: a RESET ALL in a transaction releases the backend at COMMIT", mode.c_str());
 
+	// RESET ALL does not reset the role.
+	const std::string role = "'" + std::string(cl.pgsql_username) + "'";
+	for (const std::string& q : { "SET ROLE " + role, "SET \"role\"=" + role, "SET session_authorization=" + role,
+		"SET ROLE " + role + "; COMMIT; SELECT 1/0", "SET ROLE " + role + "; COMMIT; DISCARD ALL" }) {
+		a.query(q);
+		a.query("RESET ALL");
+		ok(conn_used_is(1), "%s: RESET ALL does not release the backend after: %s", mode.c_str(), q.c_str());
+		a.query("DISCARD ALL");
+	}
+	ok(conn_used_is(0), "%s: DISCARD ALL releases it", mode.c_str());
+
 	a.query("RESET ALL; SET TimeZone='Europe/Paris'; SET application_name='tpool_after_reset'");
 	b.query("SELECT 1");
 	is(a.query("SHOW TimeZone"), "TD(Europe/Paris)CZI", mode, "a reported SET behind a RESET ALL is kept");
@@ -322,6 +334,31 @@ static void test_quit_during_query(const std::string& mode) {
 	a.c.endBuffering();
 	a.until('X'); // until the connection is closed
 	is(b.query("SELECT 'b4'"), "TD(b4)CZI", mode, "a client that quits during a query leaves no dead backend in the pool");
+}
+
+static void test_malformed_flush(const std::string& mode) {
+	{
+		Client a;
+		a.c.beginBuffering();
+		a.c.sendQuery("SELECT 'last'");
+		a.raw('H', "x"); // after the error for it, PostgreSQL skips everything up to a Sync
+		a.c.endBuffering();
+		is(a.until(), "TD(last)CZI", mode, "the query before a malformed Flush is answered");
+		is(a.until('E'), "E(08P01)", mode, "the client that sent the malformed Flush gets the error for it");
+	}
+	Client b;
+	is(b.query("SELECT 'b5'"), "TD(b5)CZI", mode, "and the next client is not affected");
+}
+
+static void test_login_settings(const std::string& mode, const std::string& other) {
+	set_mode(other); // closes the pooled connections
+	set_mode(mode);
+	Client a(cl.pgsql_username, cl.pgsql_password, "-c search_path=tpool_login -c IntervalStyle=iso_8601"), b;
+	const std::string show = "SELECT current_setting('search_path') || '|' || current_setting('IntervalStyle')";
+	is(a.query(show), "TD(tpool_login|iso_8601)CZI", mode, "a client has the settings that it gave at login");
+	is(b.query("RESET ALL; " + show), "CTD(\"$user\", public|postgres)CZI", mode,
+		"RESET does not give a client what another one gave at login");
+	is(a.query(show), "TD(tpool_login|iso_8601)CZI", mode, "and the other client still has it");
 }
 
 static void test_function_call(const std::string& mode) {
@@ -492,7 +529,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(120);
+	plan(138);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));
@@ -538,6 +575,8 @@ int main() {
 		run([&] { test_extended_batch(mode); });
 		run([&] { test_unsynced_work(mode); });
 		run([&] { test_quit_during_query(mode); });
+		run([&] { test_malformed_flush(mode); });
+		run([&] { test_login_settings(mode, other); });
 		run([&] { test_application_name(mode); });
 		run([&] { test_prepared_statements(mode); });
 		run([&] { test_function_call(mode); });

@@ -121,9 +121,14 @@ public:
 
 private:
 	enum Action : char { KEEP, DROP, AS_PARSE_COMPLETE };
+	/// What executing a statement does, besides what the backend does with it.
+	struct Execution {
+		PgSQL_Relay_Changes_Ptr changes;
+		bool drops_all { false }; // DISCARD ALL or DEALLOCATE ALL
+	};
 	struct Client_Stmt {
 		PgSQL_Relay_Stmt_Ptr stmt; // null: there is no such statement
-		PgSQL_Relay_Changes_Ptr changes;
+		Execution execution;
 	};
 	/// What a statement name of the client stands for. The backend skips a Parse or Close that follows an error,
 	/// and by then the client can have sent more of them for the same name.
@@ -167,8 +172,8 @@ private:
 	char last_message { 0 };
 	bool error { false }, rollback { false }, commit { false };
 
-	PgSQL_Relay_Changes_Ptr unnamed_changes;
-	std::unordered_map<std::string, PgSQL_Relay_Changes_Ptr> portal_changes; // of the portals that change something
+	Execution unnamed; // the unnamed statement
+	std::unordered_map<std::string, Execution> portals; // the ones with something to note when they are executed
 	std::vector<PgSQL_Relay_Changes_Ptr> cycle_changes; // executed
 
 	Effect* expect(char reply, Action action, bool effect);

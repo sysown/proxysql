@@ -53,6 +53,10 @@ struct Backend {
 	bool skipping { false };
 	char status { 'I' };
 
+	static bool drops_all(const std::string& q) {
+		static const std::string DROP = "DEALLOCATE ALL";
+		return q == "DISCARD ALL" || (q.size() >= DROP.size() && q.compare(q.size() - DROP.size(), DROP.size(), DROP) == 0);
+	}
 	std::string error() { skipping = true; return msg('E', z("Merror")); }
 	std::string answer(const Message& m) {
 		if (m.type == 'S') { skipping = false; return msg('Z', { status }); }
@@ -74,13 +78,13 @@ struct Backend {
 		case 'D': return stmts.count(first.substr(1)) ? msg('T', stmts[first.substr(1)]) : error();
 		case 'C': stmts.erase(first.substr(1)); return msg('3');
 		case 'E': {
-			const std::string& q = portals[first];
-			if (q == "DEALLOCATE ALL") stmts.clear();
+			const std::string q = portals[first];
+			if (drops_all(q)) stmts.clear();
 			return q.compare(0, 4, "FAIL") == 0 ? error() :
-				msg('D', q) + msg('C', z(q == "COMMIT" || q == "DEALLOCATE ALL" ? q : "SELECT 1"));
+				msg('D', q) + msg('C', z(drops_all(q) ? "DEALLOCATE ALL" : q == "COMMIT" ? q : "SELECT 1"));
 		}
 		case 'Q':
-			if (first == "DISCARD ALL" || first == "DEALLOCATE ALL") stmts.clear();
+			if (drops_all(first)) stmts.clear();
 			if (first == "BEGIN") status = 'T';
 			if (first == "COMMIT") status = 'I';
 			return msg('C', z(first)) + msg('Z', { status });
@@ -166,6 +170,17 @@ static void test_statements() {
 	is("behind a DEALLOCATE ALL that is skipped the statement cannot be used", pipeline(parse("", "BAD") + drop,
 		bind("s") + execute()), "EZEZ");
 	is("but after the reply it can", types(run(a, x, all_ok)), "2DCZ");
+	is("a DEALLOCATE ALL that is not executed drops nothing", pipeline(parse("", "DEALLOCATE ALL") + bind(""),
+		bind("s") + execute()), "12Z2DCZ");
+	const std::string again = parse("s", "Q4") + bind("s") + execute();
+	is("a statement prepared again behind a DEALLOCATE ALL with a comment", pipeline(parse("", "/* c */ DEALLOCATE ALL") +
+		bind("") + execute(), again), "12DCZ12DCZ");
+	run(a, x, parse("drop", "DEALLOCATE ALL") + SYNC);
+	is("behind a prepared DEALLOCATE ALL", pipeline(bind("drop") + execute(), again), "2DCZ12DCZ");
+	run(a, x, query("BEGIN"));
+	run(a, x, parse("drop", "DEALLOCATE ALL") + bind("drop", "p") + SYNC);
+	is("and behind one that was bound before a Sync", pipeline(execute("p"), again), "DCZ12DCZ");
+	run(a, x, query("COMMIT"));
 }
 
 static void test_cycles() {
@@ -217,6 +232,11 @@ static void test_copy() {
 	ok(!a.idle(), "an extended-query COPY is not over before its ReadyForQuery");
 	reply(msg('Z', "I"));
 	ok(a.idle(), "the Sync that the backend ignored during the COPY is not waited for");
+	const std::string flush = msg('H'), malformed = msg('H', "x");
+	a.client_messages(flush.data(), flush.size(), stmts, 20, nullptr, out);
+	ok(a.idle(), "a Flush leaves nothing to wait for");
+	a.client_messages(malformed.data(), malformed.size(), stmts, 20, nullptr, out);
+	ok(!a.idle(), "after a malformed one the backend skips messages up to a Sync");
 }
 
 /// Returns the first difference, or an empty string.
@@ -245,7 +265,14 @@ static std::string random_sessions(unsigned seed, unsigned limit) {
 					if (pick(3) == 0) data += close_stmt(name);
 					continue;
 				}
-				switch (pick(8)) {
+				switch (pick(9)) {
+				case 8:
+					data += parse("", "DEALLOCATE ALL");
+					if (pick(4)) {
+						data += bind("") + execute();
+						changes = { "s0", "s1", "s2", "s3", "s4", "s5" };
+					}
+					break;
 				case 0: data += parse("", "FAIL"); data += bind("") + execute(); break;
 				case 1: data += parse(name, "BAD"); changes.insert(name); break;
 				case 2: data += close_stmt(name); changes.insert(name); break;
@@ -288,7 +315,7 @@ static void test_random() {
 }
 
 int main() {
-	plan(34);
+	plan(40);
 	test_statements();
 	test_cycles();
 	test_copy();
