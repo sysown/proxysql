@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
 
 // A deliberately small exact-text cache: it retains only short SQL and digests
 // that fit in SQP_par_t's inline buffer. Queries with extracted comments are
@@ -31,6 +33,10 @@ struct Query_Digest_Cache_Context {
 // Keep only a cheap candidate fingerprint on the first observation. A
 // fingerprint collision may cause an extra admission, but every cache hit
 // checks full text and all digest options before using the stored result.
+//
+// As in Query_Classification_Cache, the entries are allocated on the first
+// lookup of a thread: stored in this thread_local object they would be taken
+// out of the stack of every thread of the process.
 template <size_t BufferSize, size_t Slots = 128>
 class Query_Digest_Cache {
 	static_assert(Slots && (Slots & (Slots - 1)) == 0, "Slots must be a power of two");
@@ -44,7 +50,7 @@ class Query_Digest_Cache {
 		uint64_t hash = 0;
 		Query_Digest_Cache_Context context {};
 	};
-	Entry entries[Slots] {};
+	std::unique_ptr<Entry[]> entries;
 
 public:
 	template <typename ParserArgs, typename Context, typename Compute>
@@ -52,6 +58,13 @@ public:
 		if (text == nullptr || length <= 0 || static_cast<size_t>(length) >= BufferSize) {
 			compute();
 			return;
+		}
+		if (!entries) {
+			entries.reset(new (std::nothrow) Entry[Slots]());
+			if (!entries) {
+				compute();
+				return;
+			}
 		}
 		// Prefix, suffix and length are enough to select a candidate. Numeric
 		// point selects commonly differ near the end. Use bounded loads even
