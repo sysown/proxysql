@@ -4,6 +4,7 @@ using json = nlohmann::json;
 #define PROXYJSON
 
 #include "MySQL_HostGroups_Manager.h"
+#include "query_classification_cache.h"
 #include "proxysql.h"
 #include "cpp.h"
 //#include "SpookyV2.h"
@@ -3188,19 +3189,48 @@ void MySQL_Connection::ProcessQueryAndSetStatusFlags_Warnings(char *query_digest
 }
 
 
-void MySQL_Connection::ProcessQueryAndSetStatusFlags_UserVariables(char *query_digest_text, int mul) {
+enum Mysql_Digest_Fact : uint32_t {
+	MYSQL_FACT_PREPARE = 1u << 0,
+	MYSQL_FACT_TEMP_TABLE = 1u << 1,
+	MYSQL_FACT_LOCK_TABLE = 1u << 2,
+	MYSQL_FACT_FLUSH_LOCK = 1u << 3,
+	MYSQL_FACT_UNLOCK_TABLE = 1u << 4,
+	MYSQL_FACT_GET_LOCK = 1u << 5,
+	MYSQL_FACT_FOUND_ROWS = 1u << 6,
+	MYSQL_FACT_SET = 1u << 7,
+	MYSQL_FACT_AT_SIGN = 1u << 8,
+};
+
+static uint32_t mysql_digest_facts(const char* query_digest_text) {
+	static thread_local Query_Classification_Cache<uint32_t> cache;
+	return cache.get(query_digest_text, strlen(query_digest_text), 0, [&] {
+		uint32_t facts = 0;
+		if (!strncasecmp(query_digest_text,"PREPARE ", strlen("PREPARE "))) facts |= MYSQL_FACT_PREPARE;
+		if (!strncasecmp(query_digest_text,"CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE "))) facts |= MYSQL_FACT_TEMP_TABLE;
+		if (!strncasecmp(query_digest_text,"LOCK TABLE", strlen("LOCK TABLE"))) facts |= MYSQL_FACT_LOCK_TABLE;
+		if (!strncasecmp(query_digest_text,"FLUSH TABLES WITH READ LOCK", strlen("FLUSH TABLES WITH READ LOCK"))) facts |= MYSQL_FACT_FLUSH_LOCK;
+		if (!strncasecmp(query_digest_text,"UNLOCK TABLES", strlen("UNLOCK TABLES"))) facts |= MYSQL_FACT_UNLOCK_TABLE;
+		if (strcasestr(query_digest_text,"GET_LOCK(")) facts |= MYSQL_FACT_GET_LOCK;
+		if (strcasestr(query_digest_text,"SQL_CALC_FOUND_ROWS")) facts |= MYSQL_FACT_FOUND_ROWS;
+		if (strncasecmp(query_digest_text, "SET ", 4) == 0) facts |= MYSQL_FACT_SET;
+		if (strchr(query_digest_text, '@')) facts |= MYSQL_FACT_AT_SIGN;
+		return facts;
+	});
+}
+
+void MySQL_Connection::ProcessQueryAndSetStatusFlags_UserVariables(char *query_digest_text, int mul, uint32_t facts) {
 	if (get_status(STATUS_MYSQL_CONNECTION_USER_VARIABLE)==false) { // we search for variables only if not already set
 //			if (
 //				strncasecmp(query_digest_text,"SELECT @@tx_isolation", strlen("SELECT @@tx_isolation"))
 //				&&
 //				strncasecmp(query_digest_text,"SELECT @@version", strlen("SELECT @@version"))
-		if (strncasecmp(query_digest_text,"SET ",4)==0) {
+		if (facts & MYSQL_FACT_SET) {
 			// For issue #555 , multiplexing is disabled if --safe-updates is used (see session_vars definition)
 			int sqloh = mysql_thread___set_query_lock_on_hostgroup;
 			switch (sqloh) {
 				case 0: // old algorithm
 					if (mul!=2) {
-						if (index(query_digest_text,'@')) { // mul = 2 has a special meaning : do not disable multiplex for variables in THIS QUERY ONLY
+						if ((facts & MYSQL_FACT_AT_SIGN)) { // mul = 2 has a special meaning : do not disable multiplex for variables in THIS QUERY ONLY
 							if (!IsKeepMultiplexEnabledVariables(query_digest_text)) {
 								set_status(true, STATUS_MYSQL_CONNECTION_USER_VARIABLE);
 							}
@@ -3226,7 +3256,7 @@ void MySQL_Connection::ProcessQueryAndSetStatusFlags_UserVariables(char *query_d
 					break;
 			}
 		} else {
-			if (mul!=2 && index(query_digest_text,'@')) { // mul = 2 has a special meaning : do not disable multiplex for variables in THIS QUERY ONLY
+			if (mul!=2 && (facts & MYSQL_FACT_AT_SIGN)) { // mul = 2 has a special meaning : do not disable multiplex for variables in THIS QUERY ONLY
 				if (!IsKeepMultiplexEnabledVariables(query_digest_text)) {
 					set_status(true, STATUS_MYSQL_CONNECTION_USER_VARIABLE);
 				}
@@ -3324,6 +3354,7 @@ unsigned int mysql_user_variable_replay_error_code(unsigned int backend_error_co
 void MySQL_Connection::ProcessQueryAndSetStatusFlags(
 	char *query_digest_text, bool user_variable_usage_is_safe) {
 	if (query_digest_text==NULL) return;
+	const uint32_t facts = mysql_digest_facts(query_digest_text);
 	// unknown what to do with multiplex
 	int mul=-1;
 	if (myds) {
@@ -3344,41 +3375,41 @@ void MySQL_Connection::ProcessQueryAndSetStatusFlags(
 	ProcessQueryAndSetStatusFlags_Warnings(query_digest_text);
 
 	if (!user_variable_usage_is_safe) {
-		ProcessQueryAndSetStatusFlags_UserVariables(query_digest_text, mul);
+		ProcessQueryAndSetStatusFlags_UserVariables(query_digest_text, mul, facts);
 	}
 
 	if (get_status(STATUS_MYSQL_CONNECTION_PREPARED_STATEMENT)==false) { // we search if prepared was already executed
-		if (!strncasecmp(query_digest_text,"PREPARE ", strlen("PREPARE "))) {
+		if (facts & MYSQL_FACT_PREPARE) {
 			set_status(true, STATUS_MYSQL_CONNECTION_PREPARED_STATEMENT);
 		}
 	}
 	if (get_status(STATUS_MYSQL_CONNECTION_TEMPORARY_TABLE)==false) { // we search for temporary if not already set
-		if (!strncasecmp(query_digest_text,"CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE "))) {
+		if (facts & MYSQL_FACT_TEMP_TABLE) {
 			set_status(true, STATUS_MYSQL_CONNECTION_TEMPORARY_TABLE);
 		}
 	}
 	if (get_status(STATUS_MYSQL_CONNECTION_LOCK_TABLES)==false) { // we search for lock tables only if not already set
-		if (!strncasecmp(query_digest_text,"LOCK TABLE", strlen("LOCK TABLE"))) {
+		if (facts & MYSQL_FACT_LOCK_TABLE) {
 			set_status(true, STATUS_MYSQL_CONNECTION_LOCK_TABLES);
 		}
 	}
 	if (get_status(STATUS_MYSQL_CONNECTION_LOCK_TABLES)==false) { // we search for lock tables only if not already set
-		if (!strncasecmp(query_digest_text,"FLUSH TABLES WITH READ LOCK", strlen("FLUSH TABLES WITH READ LOCK"))) { // issue 613
+		if (facts & MYSQL_FACT_FLUSH_LOCK) { // issue 613
 			set_status(true, STATUS_MYSQL_CONNECTION_LOCK_TABLES);
 		}
 	}
 	if (get_status(STATUS_MYSQL_CONNECTION_LOCK_TABLES)==true) {
-		if (!strncasecmp(query_digest_text,"UNLOCK TABLES", strlen("UNLOCK TABLES"))) {
+		if (facts & MYSQL_FACT_UNLOCK_TABLE) {
 			set_status(false, STATUS_MYSQL_CONNECTION_LOCK_TABLES);
 		}
 	}
 	if (get_status(STATUS_MYSQL_CONNECTION_GET_LOCK)==false) { // we search for get_lock if not already set
-		if (strcasestr(query_digest_text,"GET_LOCK(")) {
+		if (facts & MYSQL_FACT_GET_LOCK) {
 			set_status(true, STATUS_MYSQL_CONNECTION_GET_LOCK);
 		}
 	}
 	if (get_status(STATUS_MYSQL_CONNECTION_FOUND_ROWS)==false) { // we search for SQL_CALC_FOUND_ROWS if not already set
-		if (strcasestr(query_digest_text,"SQL_CALC_FOUND_ROWS")) {
+		if (facts & MYSQL_FACT_FOUND_ROWS) {
 			set_status(true, STATUS_MYSQL_CONNECTION_FOUND_ROWS);
 		}
 	}

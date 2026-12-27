@@ -116,7 +116,7 @@ class MySQL_Connection {
 	char * connect_start_DNS_lookup();
 	void connect_start_SetSslSettings();
 	void ProcessQueryAndSetStatusFlags_Warnings(char *);
-	void ProcessQueryAndSetStatusFlags_UserVariables(char *, int);
+	void ProcessQueryAndSetStatusFlags_UserVariables(char *, int, uint32_t);
 	void ProcessQueryAndSetStatusFlags_Savepoint(char *);
 	void ProcessQueryAndSetStatusFlags_SetBackslashEscapes();
 	uint8_t scalar_query_stage { 0 };

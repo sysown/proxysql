@@ -12,6 +12,7 @@ using json = nlohmann::json;
 #include "MySQL_PreparedStatement.h"
 #include "MySQL_Query_Processor.h"
 #include "Query_Processor_ParserSQL.h"
+#include "query_classification_cache.h"
 #include "proxysql_gtid.h"
 
 extern MySQL_Threads_Handler *GloMTH;
@@ -565,29 +566,40 @@ enum MYSQL_COM_QUERY_command MySQL_Query_Processor::query_parser_command_type(SQ
 		text = qp->query_prefix;
 	}
 
-	enum MYSQL_COM_QUERY_command ret = MYSQL_COM_QUERY_UNKNOWN;
+	const auto classify = [&]() {
+		enum MYSQL_COM_QUERY_command ret = MYSQL_COM_QUERY_UNKNOWN;
 
-	if (mysql_thread___query_processor_parser == 1) {
+		if (mysql_thread___query_processor_parser == 1) {
 #ifndef PROXYSQL31
-		if (qp->parsersql_command_type >= 0) {
-			ret = static_cast<MYSQL_COM_QUERY_command>(qp->parsersql_command_type);
-		} else
+			if (qp->parsersql_command_type >= 0) {
+				ret = static_cast<MYSQL_COM_QUERY_command>(qp->parsersql_command_type);
+			} else
 #endif
-		{
-			// Prefix-only callers have no digest parse to reuse.
-			if (text) {
-				ret = parsersql_command_type_mysql(text, strlen(text)); // NOSONAR
+			{
+				// Prefix-only callers have no digest parse to reuse.
+				if (text) {
+					ret = parsersql_command_type_mysql(text, strlen(text)); // NOSONAR
+				}
 			}
 		}
-	}
-	// ParserSQL has no statement type for several statements the legacy
-	// classifier recognizes (e.g. KILL, FLUSH, RELEASE SAVEPOINT, CHANGE MASTER)
-	// and reports them as UNKNOWN. Fall back to the legacy classifier so that
-	// commands intercepted by MySQL_Session (KILL) and the commands counters
-	// behave exactly as with mysql-query_processor_parser=0 (#6421).
-	if (ret == MYSQL_COM_QUERY_UNKNOWN) {
-		ret = mysql_query_command_type_legacy(text);
-	}
+		// ParserSQL has no statement type for several statements the legacy
+		// classifier recognizes (e.g. KILL, FLUSH, RELEASE SAVEPOINT, CHANGE MASTER)
+		// and reports them as UNKNOWN. Fall back to the legacy classifier so that
+		// commands intercepted by MySQL_Session (KILL) and the commands counters
+		// behave exactly as with mysql-query_processor_parser=0 (#6421).
+		if (ret == MYSQL_COM_QUERY_UNKNOWN) {
+			ret = mysql_query_command_type_legacy(text);
+		}
+		return ret;
+	};
+	// The v3.1 classifier uses the digest as its entire input. Older tiers
+	// can also carry a ParserSQL command obtained from the original SQL.
+	static thread_local Query_Classification_Cache<MYSQL_COM_QUERY_command> cache;
+	bool cacheable = qp->digest_text != nullptr;
+#ifndef PROXYSQL31
+	cacheable = cacheable && qp->parsersql_command_type < 0;
+#endif
+	const auto ret = cacheable ? cache.get(text, strlen(text), mysql_thread___query_processor_parser, classify) : classify();
 
 	if (qp->query_prefix) {
 		free(qp->query_prefix);

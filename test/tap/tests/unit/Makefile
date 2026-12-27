@@ -711,7 +711,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	c_tokenizer_unit-t \
 	pgsql_tokenizer_unit-t \
 	pgsql_digest_bounds_unit-t \
-	digest_fast_path_unit-t \
+	digest_fast_path_unit-t query_classification_cache_unit-t \
 	ezoption_parser_unit-t \
 	gtid_trxid_interval_unit-t \
 	gtid_set_unit-t \

@@ -24,6 +24,7 @@
 
 #define DIGEST_FAST_PATH 0
 #include "digest_fast_path.h"
+#include "query_classification_cache.h"
 
 // The functions of c_tokenizer.h have C linkage: a namespace alone would give the reference copies the names of the
 // library's functions, and the test would compare one copy with itself (see test_two_copies()).

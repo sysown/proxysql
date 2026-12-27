@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include "c_tokenizer.h"
 #include "digest_fast_path.h"
+#include "query_classification_cache.h"
 
 extern __thread int  pgsql_thread___query_digests_max_query_length;
 extern __thread bool pgsql_thread___query_digests_lowercase;
@@ -3843,13 +3844,18 @@ char* pgsql_query_full_digest(const char* query) {
 	return digest;
 }
 
+static uint32_t cached_pgsql_digest_scan(const char* digest) {
+	static thread_local Query_Classification_Cache<uint32_t> cache;
+	return cache.get(digest, strlen(digest), 0, [&] { return pgsql_digest_scan(digest); });
+}
+
 uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets) {
 	if (digest != NULL && *digest != '\0') {
 		// The digest buffer is as long as the query up to query_digests_max_query_length, so
 		// only the digest of a longer query can have been cut short.
 		if (query == NULL || strnlen(query, (size_t)pgsql_thread___query_digests_max_query_length + 1) <=
 			(size_t)pgsql_thread___query_digests_max_query_length) {
-			uint32_t found = pgsql_digest_scan(digest) & targets;
+			uint32_t found = cached_pgsql_digest_scan(digest) & targets;
 			// The digest reads \' as an escaped quote in every string. With standard_conforming_strings (the
 			// default) 'C:\' ends at its quote, and the digest swallows the statements after it. The text is read
 			// then: a false match costs a classify_multi_stmts() that finds nothing.
