@@ -24,6 +24,7 @@
 #include "cpp.h"
 #include "MySQL_Query_Processor.h"
 #include "PgSQL_Query_Processor.h"
+#include "query_digest_cache.h"
 
 #include <cstring>
 #include <string>
@@ -193,6 +194,61 @@ static void test_no_sql_tokens(const char* dialect, DigestResult (*digest)(const
 	}
 }
 
+static void test_exact_cache() {
+	Query_Digest_Cache<QUERY_DIGEST_BUF, 1> cache;
+	Query_Digest_Cache_Context context { false, false, false, false, 3, 10, 65000, 2048, 0 };
+	int computations = 0;
+	auto read = [&](const char* query, bool comment = false) {
+		SQP_par_t qp {};
+		cache.get(&qp, query, strlen(query), context, [&] {
+			++computations;
+			strcpy(qp.buf, "SELECT ?");
+			qp.digest_text = qp.buf;
+			qp.digest = computations;
+			if (comment) qp.first_comment = const_cast<char*>("comment");
+		});
+		return qp.digest;
+	};
+	ok(read("SELECT 1") == 1 && read("SELECT 1") == 2 && read("SELECT 1") == 2,
+		"exact cache admits repeated text and then bypasses computation");
+	ok(read("SELECT 2") == 3 && read("SELECT 2") == 4 && read("SELECT 1") == 5,
+		"colliding raw text never reuses a digest result");
+	for (int i = 0; i < 2; ++i) read("SELECT 1");
+	int previous = computations;
+	context.max_digest_length = 16;
+	ok(read("SELECT 1") == static_cast<uint64_t>(previous + 1), "changing digest length invalidates the cache");
+	previous = computations;
+	context.lowercase = true;
+	ok(read("SELECT 1") == static_cast<uint64_t>(previous + 1), "changing tokenizer options invalidates the cache");
+	previous = computations;
+	for (int i = 0; i < 3; ++i) read("/* comment */ SELECT 1", true);
+	ok(computations == previous + 3, "comments remain on the tokenizer path");
+	previous = computations;
+	for (int i = 0; i < 3; ++i) read("/* comment allocation failed */ SELECT 1");
+	ok(computations == previous + 3, "potential comments bypass caching even without extracted text");
+}
+
+static void test_cached_parser_results(const char* dialect, DigestResult (*digest)(const char*, int)) {
+	for (int parser : {0, 1}) {
+		set_options(false, false);
+		const char* query = "SELECT ABC FROM T WHERE x IN (1,2,3,4,5,6)";
+		const auto initial = digest(query, parser);
+		digest(query, parser);
+		const auto hit = digest(query, parser);
+		ok(initial == hit, "%s parser=%d exact cache preserves digest text and hash", dialect, parser);
+		set_options(true, false);
+		const auto changed = digest(query, parser);
+		digest(query, parser);
+		ok(changed == digest(query, parser) && changed.text != initial.text,
+			"%s parser=%d lowercasing invalidates the exact cache", dialect, parser);
+		const char* annotated = "/* hostgroup=1 */ SELECT 1";
+		const auto comment = digest(annotated, parser);
+		digest(annotated, parser);
+		ok(comment.has_comment && comment == digest(annotated, parser),
+			"%s parser=%d first comment remains intact", dialect, parser);
+	}
+}
+
 int main() {
 #ifndef PROXYSQL31
 	plan(1);
@@ -201,7 +257,7 @@ int main() {
 #else
 
 	const size_t parity_tests = 4 * (2 * common_queries.size() + mysql_queries.size() + pgsql_queries.size());
-	plan(parity_tests + 2 * 7 + 2 * 6);
+	plan(parity_tests + 2 * 7 + 2 * 6 + 6 + 2 * 6);
 
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0) {
 		BAIL_OUT("test initialization failed");
@@ -225,6 +281,9 @@ int main() {
 	test_pgsql_terminator(1);
 	test_no_sql_tokens("MySQL", mysql_digest);
 	test_no_sql_tokens("PgSQL", pgsql_digest);
+	test_exact_cache();
+	test_cached_parser_results("MySQL", mysql_digest);
+	test_cached_parser_results("PgSQL", pgsql_digest);
 
 	mysql_thread___query_processor_parser = pgsql_thread___query_processor_parser = 0;
 	test_cleanup_query_processor();
