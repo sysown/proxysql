@@ -3188,7 +3188,8 @@ PgSQL_Thread::~PgSQL_Thread() {
 bool PgSQL_Thread::init() {
 	int i;
 #ifdef PROXYSQL31
-	track_backend_ownership = GloPTH->num_threads > 1 && !epoll_thread;
+	// A worker can be initialized without a handler: refresh_variables() allows it too.
+	track_backend_ownership = GloPTH && GloPTH->num_threads > 1 && !epoll_thread;
 #endif
 	mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions = new PtrArray();
