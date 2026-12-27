@@ -4383,7 +4383,7 @@ void MySQL_Thread::run_StopListener() {
  * 
  * @note This method assumes that relevant variables, mutexes, and objects have been properly initialized.
  */
-// Independent of the transaction-pooling POC. Set to 0 at build time
+// Independent of transaction pooling. Set to 0 at build time
 // to restore unconditional publication at the end of each pass.
 #ifndef PROXYSQL_MYSQL_ADAPTIVE_CACHE
 #define PROXYSQL_MYSQL_ADAPTIVE_CACHE 1

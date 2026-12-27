@@ -4412,7 +4412,7 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* my
 			const auto pooling = j.find("pooling_mode");
 			if (pooling == j.end() || *pooling == "normal") {
 				myhgc->set_pooling_mode(PgSQL_Pooling_Mode::Normal);
-#if PROXYSQL_PGSQL_PGBOUNCER_POC
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
 			} else if (*pooling == "transaction") {
 				myhgc->set_pooling_mode(PgSQL_Pooling_Mode::Transaction);
 			} else if (*pooling == "transaction_tracked") {

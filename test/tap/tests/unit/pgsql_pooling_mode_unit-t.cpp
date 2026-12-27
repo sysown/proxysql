@@ -11,7 +11,7 @@ void init_myhgc_hostgroup_settings(const char* settings, PgSQL_HGC* hostgroup);
 #endif
 
 int main() {
-#if defined(PROXYSQL31) && PROXYSQL_PGSQL_PGBOUNCER_POC
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_TRANSACTION_POOLING
 	plan(10);
 	if (test_init_minimal() || test_init_auth() || test_init_query_processor() || test_init_hostgroups())
 		BAIL_OUT("pooling mode test initialization failed");

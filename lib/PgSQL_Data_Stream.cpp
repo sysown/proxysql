@@ -1774,8 +1774,8 @@ void PgSQL_Data_Stream::setDSS_STATE_QUERY_SENT_NET() {
 void PgSQL_Data_Stream::return_MySQL_Connection_To_Pool() {
 	PgSQL_Connection* mc = myconn;
 	mc->last_time_used = sess->thread->curtime;
-#if PROXYSQL_PGSQL_PGBOUNCER_POC
-	if (sess->is_poc_ff_exiting()) {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (sess->is_relay_exiting()) {
 		if (mc->is_expired(mc->last_time_used)) {
 			destroy_MySQL_Connection_From_Pool(true);
 			return;
@@ -1902,12 +1902,12 @@ int PgSQL_Data_Stream::buffer2array() {
 	int ret = 0;
 	unsigned char header[5];
 
-#if PROXYSQL_PGSQL_PGBOUNCER_POC
-	// Fast-forward POC: batch all complete messages currently in the input
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	// Transaction relay: batch all complete messages currently in the input
 	// queue into one allocation instead of one allocation per protocol
 	// message. Incomplete trailing bytes stay in queueIN (the generic path
 	// below accumulates them in queueIN.pkt when needed).
-	if (sess && sess->session_fast_forward == SESSION_FORWARD_TYPE_PGSQL_POC && myds_type != MYDS_FRONTEND && queueIN.pkt.size == 0) {
+	if (sess && sess->session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY && myds_type != MYDS_FRONTEND && queueIN.pkt.size == 0) {
 		const unsigned long s = queue_data(queueIN);
 		if (s >= 5) {
 			const unsigned char* base = queue_r_ptr(queueIN);

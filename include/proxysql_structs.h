@@ -1,22 +1,22 @@
 #define PKT_PARSED 0
 #define PKT_ERROR 1
 
-// Enable experimental PostgreSQL transaction pooling modes. Hostgroup
+// Enable the PostgreSQL transaction pooling modes. Hostgroup
 // settings select normal processing, raw transaction relay, or transaction
 // pooling with SQL session-state tracking. Available from the v3.1 tier.
-#ifndef PROXYSQL_PGSQL_PGBOUNCER_POC
+#ifndef PROXYSQL_PGSQL_TRANSACTION_POOLING
 #ifdef PROXYSQL31
-#define PROXYSQL_PGSQL_PGBOUNCER_POC 1
+#define PROXYSQL_PGSQL_TRANSACTION_POOLING 1
 #else
-#define PROXYSQL_PGSQL_PGBOUNCER_POC 0
+#define PROXYSQL_PGSQL_TRANSACTION_POOLING 0
 #endif
 #endif
 
 #ifndef PROXYSQL_PGSQL_DIRECT_RELAY
 #define PROXYSQL_PGSQL_DIRECT_RELAY 1
 #endif
-#ifndef PROXYSQL_PGSQL_POC_FAST_EXIT
-#define PROXYSQL_PGSQL_POC_FAST_EXIT 1
+#ifndef PROXYSQL_PGSQL_RELAY_FAST_EXIT
+#define PROXYSQL_PGSQL_RELAY_FAST_EXIT 1
 #endif
 
 #ifdef max_allowed_packet

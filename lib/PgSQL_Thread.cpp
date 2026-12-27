@@ -3448,7 +3448,7 @@ int PgSQL_Thread::run_ComputePollTimeout() {
 }
 #endif // PROXYSQL31
 
-// Independent of the transaction-pooling POC. Set to 0 at build time
+// Independent of transaction pooling. Set to 0 at build time
 // to restore unconditional publication at the end of each pass.
 #ifndef PROXYSQL_PGSQL_ADAPTIVE_CACHE
 #define PROXYSQL_PGSQL_ADAPTIVE_CACHE 1

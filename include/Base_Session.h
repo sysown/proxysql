@@ -28,11 +28,11 @@ enum SESSION_FORWARD_TYPE : uint8_t {
 	SESSION_FORWARD_TYPE_TEMPORARY				= 0x02,
 	SESSION_FORWARD_TYPE_COPY_FROM_STDIN_STDOUT	= 0x04 | SESSION_FORWARD_TYPE_TEMPORARY,
 	SESSION_FORWARD_TYPE_START_REPLICATION		= 0x08 | SESSION_FORWARD_TYPE_TEMPORARY,
-#if PROXYSQL_PGSQL_PGBOUNCER_POC
-	// POC: raw packet relay for transaction pooling. Entered before query
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	// Raw packet relay for transaction pooling. Entered before query
 	// processing; exited when a ReadyForQuery packet reports 'I' and all
 	// outstanding query cycles have completed.
-	SESSION_FORWARD_TYPE_PGSQL_POC				= 0x10 | SESSION_FORWARD_TYPE_TEMPORARY,
+	SESSION_FORWARD_TYPE_TRANSACTION_RELAY		= 0x10 | SESSION_FORWARD_TYPE_TEMPORARY,
 #endif
 };
 

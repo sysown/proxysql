@@ -274,7 +274,7 @@ PgSQL_Query_Processor_Output* PgSQL_Query_Processor::process_query(PgSQL_Session
 	// to avoid unnecssary deallocation/allocation, we initialize qpo witout new allocation
 	PgSQL_Query_Processor_Output* ret = sess->qpo;
 	ret->init();
-#if PROXYSQL_PGSQL_PGBOUNCER_POC
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
 	// By design, sessions in the transaction pooling modes run without query processing: no query
 	// rules, firewall, cache, mirroring or digest statistics. See doc/pgsql-transaction-pooling.md.
 	if (sess->transaction_pooling()) return ret;
