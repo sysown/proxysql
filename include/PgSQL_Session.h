@@ -396,12 +396,13 @@ private:
 	void relay_apply_cycles();
 	void relay_apply_changes(const PgSQL_Relay_Changes& changes, bool in_transaction);
 	void relay_change_setting(int idx, bool reset, const std::string& value, bool in_transaction);
-	void relay_hold_backend(bool identity);
+	void relay_hold_backend(bool identity, bool uncertain);
 	bool relay_setting_is_reported(int idx) const;
 	void relay_client_takes_reported(int idx);
 	struct Relay_Saved_Setting { bool client_set, server_set; std::string client, server; };
 	std::map<int, Relay_Saved_Setting> relay_saved_settings; // as they were before the open transaction
 	bool relay_identity_changed { false }; // SET ROLE or SET SESSION AUTHORIZATION, which RESET ALL keeps
+	uint64_t relay_unknown_settings { 0 }; // see PgSQL_Relay::unknown_settings(), 0 if they are known
 	bool relay_unhold_at_commit { false }; // the open transaction reset all that the backend is held for
 	// Everything was answered, but bytes for the backend are still queued. Release it once sent.
 	bool relay_release_pending { false };

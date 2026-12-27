@@ -1,6 +1,7 @@
 #include "PgSQL_Relay.h"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -127,9 +128,20 @@ bool sets_parse_setting(const char* query) {
 		(names_any(query, { "search_path", "schema" }) && !local_search_path(query)));
 }
 
+bool prepares_transaction(const char* query) {
+	return any_statement_is(query, { "PREPARE" }) && names_any(query, { "transaction" });
+}
+
 // Whether the query can undo a SET: at the end of a transaction, or back to a savepoint.
 bool undoes_set(const char* query) {
-	return any_statement_is(query, { "COMMIT", "END", "ROLLBACK", "ABORT" });
+	return any_statement_is(query, { "COMMIT", "END", "ROLLBACK", "ABORT" }) || prepares_transaction(query);
+}
+
+// Whether the search_path after the query is not known, if there is a SET LOCAL search_path in it or before it.
+bool search_path_unclear(const char* query) {
+	return (any_statement_is(query, { "ROLLBACK" }) && names_any(query, { "to" })) || prepares_transaction(query) ||
+		(any_statement_is(query, { "RESET" }) && names_any(query, { "search_path", "all" })) ||
+		(any_statement_is(query, { "SET" }) && names_any(query, { "search_path", "schema" }) && !local_search_path(query));
 }
 
 bool has_several_statements(const char* query) {
@@ -305,6 +317,16 @@ bool PgSQL_Relay::prepare(const PgSQL_Relay_Stmt_Ptr& stmt, Action action, PgSQL
 	return true;
 }
 
+uint64_t PgSQL_Relay::unknown_settings() {
+	static std::atomic<uint64_t> last { 0 };
+	return ++last * 0x9E3779B97F4A7C15; // the factor is odd: each number gives another value
+}
+
+void PgSQL_Relay::change_local_path(uint64_t path, bool undoes_set, bool unclear) {
+	if ((unclear && (path || local_path)) || (undoes_set && path)) local_path = unknown_settings();
+	else if (path || undoes_set) local_path = path;
+}
+
 bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_Backend_Stmts& backend,
 	unsigned max_stmts, const Parse_Changes& parse_changes, std::string& out) {
 	bool rewritten = false;
@@ -337,7 +359,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 		};
 		const auto execution_of = [&](const char* query) -> Execution {
 			return { parse_changes ? parse_changes(query) : nullptr, drops_all_statements(query),
-				sets_parse_setting(query), undoes_set(query), local_search_path(query) };
+				sets_parse_setting(query), undoes_set(query), search_path_unclear(query), local_search_path(query) };
 		};
 		unsigned pos = 0, after = 0;
 		bool several = false;
@@ -380,8 +402,9 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 			const Client_Stmt* stmt = client_stmt(name);
 			if (name) {
 				const Execution* execution = stmt ? &stmt->execution : *name ? nullptr : &unnamed;
+				// A COMMIT too, also if nothing was set yet: that can still come before it is executed.
 				if (execution && (execution->changes || execution->drops_all || execution->sets || execution->local_path ||
-					(execution->undoes_set && (transaction_sets || local_path))))
+					execution->undoes_set))
 					portals[portal] = *execution;
 				else if (!portals.empty()) portals.erase(portal);
 			}
@@ -427,7 +450,7 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 				if (it->second.drops_all) drop_all_sent(backend);
 				transaction_sets = transaction_sets || it->second.sets;
 				cycle_sets = cycle_sets || it->second.sets || (it->second.undoes_set && transaction_sets);
-				if (it->second.local_path || it->second.undoes_set) local_path = it->second.local_path;
+				change_local_path(it->second.local_path, it->second.undoes_set, it->second.path_unclear);
 			}
 			break;
 		case 'Q':
@@ -437,8 +460,8 @@ bool PgSQL_Relay::client_messages(const char* data, unsigned size, PgSQL_Relay_B
 				transaction_sets = transaction_sets || query_sets;
 				const bool undoes = undoes_set(body);
 				cycle_sets = cycle_sets || query_sets || (transaction_sets && undoes);
-				if (undoes) local_path = 0;
-				else if (const uint64_t path = local_search_path(body)) local_path = path;
+				const uint64_t path = local_search_path(body);
+				change_local_path(path, undoes, (path || local_path) && search_path_unclear(body));
 				several = executes || has_several_statements(body);
 				if (parse_changes) {
 					if (auto changes = parse_changes(body)) cycle_changes.push_back(std::move(changes));

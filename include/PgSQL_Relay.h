@@ -76,6 +76,7 @@ struct PgSQL_Relay_Changes {
 	bool reset_identity { false };  ///< DISCARD ALL also undoes SET ROLE and SET SESSION AUTHORIZATION.
 	bool untracked { false };       ///< Changes something that cannot be applied to another backend.
 	bool untracked_identity { false };
+	bool uncertain { false };       ///< With 'untracked': which changes of the tracked settings stay is not known.
 };
 using PgSQL_Relay_Changes_Ptr = std::shared_ptr<const PgSQL_Relay_Changes>;
 
@@ -124,6 +125,8 @@ public:
 	/// A hash of the settings of the backend that change how PostgreSQL parses a statement: when it prepares it, it
 	/// reads the literals in it, such as dates, and looks up the tables. Set before client_messages().
 	uint64_t parse_settings { 0 };
+	/// Stands for settings that are not known: what is prepared with them is not shared with other settings.
+	static uint64_t unknown_settings();
 
 	/// Forgets what was sent. The statements of the client stay.
 	void reset();
@@ -136,6 +139,7 @@ private:
 		bool drops_all { false }; // DISCARD ALL or DEALLOCATE ALL
 		bool sets { false };      // SET or RESET of one of 'parse_settings'
 		bool undoes_set { false }; // COMMIT, which ends a SET LOCAL, or ROLLBACK
+		bool path_unclear { false }; // whether a SET LOCAL search_path is still in effect, such as after a ROLLBACK TO
 		uint64_t local_path { 0 }; // a hash of a SET LOCAL search_path
 	};
 	struct Client_Stmt {
@@ -198,6 +202,7 @@ private:
 	void change_client_stmt(const std::string& name, const Client_Stmt& stmt);
 	void client_change_answered(const Effect& effect, bool done);
 	void drop_all_sent(PgSQL_Relay_Backend_Stmts& backend);
+	void change_local_path(uint64_t path, bool undoes_set, bool unclear);
 	void drop_all_answered(uint64_t change);
 	void sets_answered(const Effect& effect, PgSQL_Relay_Backend_Stmts& backend);
 	void close(const PgSQL_Relay_Stmt_Ptr& stmt, PgSQL_Relay_Backend_Stmts& backend, std::string& out);

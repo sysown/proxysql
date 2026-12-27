@@ -284,6 +284,17 @@ static void test_prepared_settings(const std::string& mode) {
 	d.until();
 	Client f;
 	is(prepare(f), "12D(2024-01-02)CZI", mode, "also if a simple COMMIT ends the batch");
+
+	Client g, h(cl.pgsql_username, cl.pgsql_password, dmy);
+	prepare(h);
+	g.query("BEGIN");
+	g.c.prepareStatement("commit", "COMMIT", false);
+	g.c.bindStatement("commit", "end", {}, {}, false);
+	g.c.sendSync();
+	g.until();
+	g.query("SET LOCAL DateStyle='ISO, DMY'");
+	g.c.executePortal("end", 0, false);
+	is(prepare(g), "C12D(2024-01-02)CZI", mode, "a COMMIT that was bound before a SET LOCAL ends it");
 	a.query("DEALLOCATE ALL");
 	prepare(d);
 	a.c.beginBuffering();
@@ -302,9 +313,9 @@ static void test_changed_table(const std::string& mode) {
 	on_server("CREATE TABLE tpool_shape AS SELECT 'x'::text AS a");
 	on_server("GRANT ALL ON tpool_shape TO PUBLIC");
 	Client a, b;
-	const auto run = [](Client& c, bool parse) {
-		if (parse) c.c.prepareStatement("shape", "SELECT * FROM tpool_shape", false);
-		c.c.bindStatement("shape", "", {}, {}, false);
+	const auto run = [](Client& c, bool parse, const char* name = "shape") {
+		if (parse) c.c.prepareStatement(name, "SELECT * FROM tpool_shape", false);
+		c.c.bindStatement(name, "", {}, {}, false);
 		c.c.executePortal("", 0, false);
 		c.c.sendSync();
 		return c.until();
@@ -316,6 +327,45 @@ static void test_changed_table(const std::string& mode) {
 	is(run(b, true), "12D(x)CZI", mode, "also for the next client");
 	Client c;
 	is(c.query("SELECT 'new'"), "TD(new)CZI", mode, "and a new client can connect");
+	on_server("DROP TABLE tpool_shape");
+
+	// The same text for another search_path: a table with the same name and another type.
+	on_server("DROP SCHEMA IF EXISTS tpool_path CASCADE");
+	on_server("CREATE SCHEMA tpool_path");
+	on_server("CREATE TABLE tpool_path.tpool_shape AS SELECT 1 AS n");
+	on_server("GRANT USAGE ON SCHEMA tpool_path TO PUBLIC");
+	on_server("GRANT ALL ON tpool_path.tpool_shape TO PUBLIC");
+	on_server("CREATE TABLE tpool_shape AS SELECT 'x'::text AS a");
+	on_server("GRANT ALL ON tpool_shape TO PUBLIC");
+	const std::string local = "SET LOCAL search_path=tpool_path";
+	for (const auto& queries : { std::vector<std::string> { local, "SAVEPOINT s", "SET LOCAL search_path=public", "ROLLBACK TO s" },
+		std::vector<std::string> { "SAVEPOINT s", local, "ROLLBACK TO s" },
+		std::vector<std::string> { local, "RESET search_path" } }) {
+		Client d, e;
+		d.query("DISCARD ALL");
+		d.query("BEGIN");
+		for (const auto& q : queries) d.query(q);
+		const std::string what = "a statement prepared after a " + queries.back() + " uses the search_path of then";
+		is(run(d, true), queries[1] == "SAVEPOINT s" ? "12D(1)CZT" : "12D(x)CZT", mode, what.c_str());
+		d.query("COMMIT");
+		const bool reset = queries.back() == "RESET search_path";
+		if (reset) {
+			e.query("BEGIN");
+			e.query(local);
+		}
+		is(run(e, true), reset ? "12D(1)CZT" : "12D(x)CZI", mode, "it is not used for a client with another search_path");
+	}
+	if (mode == "transaction_tracked") {
+		Client g;
+		run(g, true);
+		g.query("SET search_path=tpool_path");
+		g.extended("RESET ALL");
+		g.extended("ROLLBACK");
+		g.c.sendSync();
+		g.until();
+		is(run(g, true, "again"), "12D(1)CZI", mode, "a ROLLBACK in a batch without a BEGIN undoes the RESET before it");
+	}
+	on_server("DROP SCHEMA tpool_path CASCADE");
 	on_server("DROP TABLE tpool_shape");
 }
 
@@ -669,7 +719,7 @@ static void test_mode_change(const std::string& mode, const std::string& other) 
 
 int main() {
 	if (cl.getEnv()) BAIL_OUT("failed to get the environment");
-	plan(204);
+	plan(219);
 
 	admin = pg_create_connection(cl, ADMIN);
 	server = pg_connect_checked(pg_server_opts(cl).dbname(cl.pgsql_username));

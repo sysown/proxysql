@@ -82,7 +82,8 @@ A named statement can be executed in any later transaction. ProxySQL prepares it
 it, under a name of its own that all the clients with the same text share, if they also have the same `search_path`,
 `DateStyle`, `IntervalStyle`, `TimeZone`, `client_encoding` and `standard_conforming_strings`: PostgreSQL uses them when
 it prepares a statement, for example to read a date in it. A client that changes one of these later executes the
-statement with the new value. After a change of `client_encoding`, prepare the statements again that are not ASCII.
+statement with the new value, if it waits for the reply to the `SET` first. After a change of `client_encoding`,
+prepare the statements again that are not ASCII.
 
 When a table changes so that a statement returns other columns, PostgreSQL refuses the statement once per backend with
 `cached plan must not change result type`. ProxySQL then prepares it again when it is used next. What a client pipelined

@@ -3798,6 +3798,7 @@ const std::string* PgSQL_Session::relay_client_messages(const char* data, unsign
 	relay.parse_settings = 0;
 	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; ++idx) // not of the client: after a RESET they can differ
 		relay.parse_settings = relay.parse_settings * 0x9E3779B97F4A7C15ULL + mybe->server_myds->myconn->var_hash[idx];
+	relay.parse_settings ^= relay_unknown_settings;
 	return relay.client_messages(data, size, mybe->server_myds->myconn->relay_stmts,
 		GloPTH->variables.max_stmts_per_connection, parse, rewritten) ? &rewritten : nullptr;
 }
@@ -4104,7 +4105,7 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 			thread->thr_SetParser->set_query(text);
 			set = thread->thr_SetParser->parse1v2();
 		}
-		if (set.empty()) changes->untracked = changes->untracked_identity = true; // it can be any setting
+		if (set.empty()) changes->untracked = changes->untracked_identity = changes->uncertain = true; // it can be any setting
 		for (const auto& [name, values] : set) {
 			std::string plain = name;
 			PgSQL_Set_Stmt_Parser::unquote_if_quoted(plain);
@@ -4140,16 +4141,18 @@ PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
 		}
 	}
 	// Which of the changes stay depends on how each transaction in the query ends.
-	if (transaction_control && track_set) changes->untracked = true;
+	if (transaction_control && track_set) changes->untracked = changes->uncertain = true;
 	uncertain = uncertain || atomic_body; // see classify_multi_stmts()
-	if (uncertain && track_set) changes->untracked = changes->untracked_identity = true;
+	if (uncertain && track_set) changes->untracked = changes->untracked_identity = changes->uncertain = true;
 	if (!track_set && !changes->reset_all && !changes->reset_application_name && changes->settings.empty()) return nullptr;
 	return changes;
 }
 
-void PgSQL_Session::relay_hold_backend(bool identity) {
+// 'uncertain': the tracked settings can be others than those that ProxySQL has for this backend.
+void PgSQL_Session::relay_hold_backend(bool identity, bool uncertain) {
 	mybe->server_myds->myconn->set_status(true, STATUS_PGSQL_CONNECTION_USER_VARIABLE);
 	relay_identity_changed = relay_identity_changed || identity;
+	if (uncertain) relay_unknown_settings = PgSQL_Relay::unknown_settings();
 	relay_unhold_at_commit = false;
 }
 
@@ -4174,7 +4177,7 @@ void PgSQL_Session::relay_apply_cycles() {
 		if (rollback && !relay_saved_settings.empty()) {
 			if (in_transaction || cycle.commit || (cycle.rollback && !cycle.changes.empty())) {
 				// To a savepoint, or of another transaction: which of the changes were undone is not known.
-				relay_hold_backend(false);
+				relay_hold_backend(false, true);
 			} else {
 				for (const auto& [idx, saved] : relay_saved_settings) {
 					if (relay_setting_is_reported(idx)) {
@@ -4194,7 +4197,7 @@ void PgSQL_Session::relay_apply_cycles() {
 		// Whether they were made before or after it is not known. In a transaction that failed, a SAVEPOINT behind
 		// them can bring them back.
 		if (cycle.rollback || (cycle.error && (cycle.commit || (in_transaction && cycle.several)))) {
-			for (const auto& changes : cycle.changes) relay_hold_backend(changes->untracked_identity);
+			for (const auto& changes : cycle.changes) relay_hold_backend(changes->untracked_identity, true);
 		}
 		if (!in_transaction) {
 			if (relay_unhold_at_commit && !rollback)
@@ -4227,8 +4230,8 @@ void PgSQL_Session::relay_apply_changes(const PgSQL_Relay_Changes& changes, bool
 		client->set_application_name(mybe->server_myds->myconn->application_name.c_str());
 	}
 	for (const auto& s : changes.settings) relay_change_setting(s.idx, s.reset, s.value, in_transaction);
-	if (changes.untracked) relay_hold_backend(false);
-	if (changes.untracked_identity) relay_hold_backend(true);
+	if (changes.untracked) relay_hold_backend(false, changes.uncertain);
+	if (changes.untracked_identity) relay_hold_backend(true, false);
 }
 
 // A reset takes the backend to the values it was opened with, and the client expects the ones it gave at login.
@@ -4278,6 +4281,7 @@ void PgSQL_Session::reset_relay() {
 	relay_sync_error.clear();
 	relay_saved_settings.clear();
 	relay_identity_changed = false;
+	relay_unknown_settings = 0;
 	relay_unhold_at_commit = false;
 }
 

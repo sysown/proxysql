@@ -213,24 +213,46 @@ static void test_settings() {
 	is("a statement prepared while the settings changed is prepared again", sent("t"), "CPBES");
 	is("only once", sent("t"), "BES");
 	is("one that was there before is not", sent("s"), "BES");
-	run(c, simple("SET DateStyle=x") + parse("u", "U") + SYNC);
+	run(c, simple("SET DateStyle=ISO") + parse("u", "U") + SYNC);
 	is("nor one that is prepared behind a SET in the same cycle", sent("u"), "CPBES");
 	is("which is certain after that", sent("u"), "BES");
 	run(c, simple("SET LOCAL app.name=x") + parse("v", "V") + SYNC);
 	is("one behind a SET that does not matter to Parse is not", sent("v"), "BES");
-	is("a Parse behind a SET is always sent", sent_for(simple("SET DateStyle=x") + parse("s2", "Q") + SYNC), "PBECPS");
-	run(c, simple("SET DateStyle=x") + SYNC);
+	is("a Parse behind a SET is always sent", sent_for(simple("SET DateStyle=ISO") + parse("s2", "Q") + SYNC), "PBECPS");
+	run(c, simple("SET DateStyle=ISO") + SYNC);
 	is("the SET is over when it is answered", sent_for(parse("s3", "V") + SYNC), "CS");
 	run(c, query("BEGIN"));
-	run(c, query("SET LOCAL TimeZone=x"));
+	run(c, query("SET LOCAL TimeZone=UTC"));
 	is("so is a Parse behind the end of a transaction with one", sent_for(simple("COMMIT") + parse("s4", "V") + SYNC), "PBECPS");
 	run(c, query("COMMIT"));
+	run(c, query("BEGIN"));
+	run(c, parse("", "COMMIT") + bind("", "p") + SYNC);
+	run(c, query("SET LOCAL TimeZone=UTC"));
+	is("also if it was bound before the SET", sent_for(execute("p") + parse("s7", "V") + SYNC), "ECPS");
 	const size_t before = x.server.stmts.size();
 	run(c, query("BEGIN"));
 	run(c, query("SET LOCAL search_path=x"));
 	run(c, parse("s5", "V") + SYNC);
 	run(c, query("COMMIT"));
 	ok(x.server.stmts.size() == before + 1, "a statement for a local search_path is another one");
+	const auto prepared_after = [&](std::initializer_list<const char*> queries) {
+		run(c, query("BEGIN"));
+		for (const char* q : queries) run(c, query(q));
+		const std::string messages = sent_for(parse("path", "V") + SYNC);
+		run(c, close_stmt("path") + SYNC);
+		run(c, query("COMMIT"));
+		return messages;
+	};
+	prepared_after({}); // the SET LOCAL TimeZone above made it uncertain
+	is("a rollback to a savepoint without one changes nothing", prepared_after({ "SAVEPOINT s", "ROLLBACK TO s" }), "CS");
+	is("which is shared", prepared_after({ "SET LOCAL search_path=x" }), "CS");
+	is("not after a rollback to a savepoint", prepared_after({ "SET LOCAL search_path=x", "SAVEPOINT s",
+		"SET LOCAL search_path=y", "ROLLBACK TO s" }), "PS");
+	is("nor after a RESET", prepared_after({ "SET LOCAL search_path=x", "RESET search_path" }), "PS");
+	run(c, query("BEGIN"));
+	run(c, query("SET LOCAL search_path=x"));
+	is("nor is one behind a PREPARE TRANSACTION", sent_for(simple("PREPARE TRANSACTION 'x'") + parse("s6", "V") + SYNC), "PBEPS");
+	run(c, query("COMMIT"));
 
 	back(c, x, msg('E', z("SERROR") + z("C0A000") + z("RRevalidateCachedQuery") + '\0'));
 	back(c, x, through(c, x, SYNC, 20));
@@ -370,7 +392,7 @@ static void test_random() {
 }
 
 int main() {
-	plan(56);
+	plan(62);
 	test_statements();
 	test_settings();
 	test_cycles();
