@@ -686,6 +686,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	gtid_session_track_overflow_unit-t \
 	gtid_parse_unit-t \
 	gtid_server_data_unit-t \
+	gtid_sparse_bootstrap_unit-t \
 	gtid_wire_contract_unit-t \
 	admin_bootstrap_users_unit-t \
 	admin_global_sql_lock_unit-t \
