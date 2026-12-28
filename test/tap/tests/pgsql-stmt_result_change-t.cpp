@@ -567,6 +567,7 @@ static void literal_settings_cases(const char* mode, PGconn* admin, PGconn* be, 
 		ok(r0 == cols(1) && r1 == "ERROR 0A000" && r2 == cols(2),
 			"%s: ADD COLUMN after the client changed TimeZone: '%s', then '%s' and '%s'", mode, r0.c_str(), r1.c_str(), r2.c_str());
 	}
+	const std::string used = "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool";
 	{
 		// A Describe that prepares it under the new TimeZone. ProxySQL must still know what the statement does when
 		// another client runs it: this one takes an advisory lock, so the connection has to stay with that client.
@@ -578,7 +579,6 @@ static void literal_settings_cases(const char* mode, PGconn* admin, PGconn* be, 
 		PGresult* r = PQdescribePrepared(c.get(), "z3");
 		const int nfields = PQnfields(r);
 		PQclear(r);
-		const std::string used = "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool";
 		const long long before = pg_scalar_ll(admin, used);
 		const std::string v = unnamed_value(d.get(), lq);
 		const long long after = pg_scalar_ll(admin, used);
@@ -587,29 +587,62 @@ static void literal_settings_cases(const char* mode, PGconn* admin, PGconn* be, 
 			"'%s', connections in use %lld, then %lld", mode, nfields, v.c_str(), before, after);
 	}
 	{
+		// Prepared where set_config() can only be PostgreSQL's own, then described with pg_catalog after sr_a, where
+		// a function of sr_a could replace it. A client that prepares it there must be kept on one connection, as
+		// ProxySQL cannot tell what the function does, also once its search_path has changed again.
+		const std::string parser = pg_global_var(admin, "pgsql-set_parser_algorithm");
+		pg_exec_ok(admin, "SET pgsql-set_parser_algorithm=3");
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		const std::string sq = std::string("SELECT set_config('IntervalStyle', 'postgres', false) AS src_shadow_") + mode;
+		PGConnPtr c = proxyConnWith("TimeZone", "UTC"), d = proxyConnWith("TimeZone", "Asia/Tokyo");
+		pg_exec_ok(c.get(), "SET search_path = sr_a");
+		PQclear(PQprepare(c.get(), "z5", sq.c_str(), 0, nullptr));
+		pg_exec_ok(c.get(), "SET TimeZone = 'Asia/Tokyo'");
+		pg_exec_ok(c.get(), "SET search_path = sr_a, pg_catalog");
+		new_backend();
+		PQclear(PQdescribePrepared(c.get(), "z5"));
+		pg_exec_ok(d.get(), "SET search_path = sr_a, pg_catalog");
+		PQclear(PQprepare(d.get(), "z5", sq.c_str(), 0, nullptr));
+		pg_exec_ok(d.get(), "SET search_path = sr_a");
+		const long long before = pg_scalar_ll(admin, used);
+		const std::string v = first_value(PQexecPrepared(d.get(), "z5", 0, nullptr, nullptr, nullptr, 0));
+		const long long after = pg_scalar_ll(admin, used);
+		pg_exec_ok(admin, "SET pgsql-set_parser_algorithm=" + (parser.empty() ? "2" : parser));
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		ok(before == 0 && v == "v=postgres" && after == 1,
+			"%s: a set_config() that another function could replace, described under another TimeZone, then run by another "
+			"client: '%s', connections in use %lld, then %lld", mode, v.c_str(), before, after);
+	}
+	{
 		// One statement run under many time zones, on connections that lack it, by a client that prepares nothing
-		// else. ProxySQL must still drop the unused ones above pgsql-max_stmts_cache, at most once every 2 seconds.
+		// else. ProxySQL must still drop the unused ones above pgsql-max_stmts_cache. It does so when one is added,
+		// at most once every 2 seconds: go on to more zones until it did.
 		const std::string name = std::string("src_zones_") + mode;
 		const std::string max_cache = pg_global_var(admin, "pgsql-max_stmts_cache");
 		pg_exec_ok(admin, "SET pgsql-max_stmts_cache=128");
 		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
 		PGConnPtr c = proxyConnWith("TimeZone", "UTC");
 		PQclear(PQprepare(c.get(), "z4", ("SELECT 1 AS " + name).c_str(), 0, nullptr));
-		PGresult* zones = PQexec(be, "SELECT name FROM pg_timezone_names WHERE name LIKE 'A%' ORDER BY name LIMIT 201");
+		PGresult* zones = PQexec(be, "SELECT name FROM pg_timezone_names ORDER BY name LIMIT 400");
 		const int nzones = PQntuples(zones);
 		new_backend();
-		int wrong = 0;
-		for (int i = 0; i < nzones; i++) {
-			if (i == nzones - 1) sleep(3);
-			pg_exec_ok(c.get(), std::string("SET TimeZone = '") + PQgetvalue(zones, i, 0) + "'");
+		int next = 0, wrong = 0;
+		const auto run_next = [&]() {
+			if (next == nzones) return;
+			pg_exec_ok(c.get(), std::string("SET TimeZone = '") + PQgetvalue(zones, next++, 0) + "'");
 			if (first_value(PQexecPrepared(c.get(), "z4", 0, nullptr, nullptr, nullptr, 0)) != "v=1") wrong++;
-		}
+		};
+		while (next < 200 && next < nzones) run_next();
+		const auto purged = wait_for_cond<long long>([&]() -> rc_t<long long> {
+			run_next();
+			const long long n = pg_scalar_ll(admin, "SELECT COUNT(*) FROM stats_pgsql_prepared_statements_info WHERE query LIKE '%" + name + "'");
+			return { (n > 0 && n <= 128) ? 1 : 0, n };
+		}, 10 * 1000 * 1000, 100 * 1000);
 		PQclear(zones);
-		const long long n = pg_scalar_ll(admin, "SELECT COUNT(*) FROM stats_pgsql_prepared_statements_info WHERE query LIKE '%" + name + "'");
 		pg_exec_ok(admin, "SET pgsql-max_stmts_cache=" + (max_cache.empty() ? "10000" : max_cache));
 		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
-		ok(nzones == 201 && wrong == 0 && n > 0 && n <= 128,
-			"%s: a statement run under %d time zones (%d wrong): %lld kept, want at most 128", mode, nzones, wrong, n);
+		ok(nzones == 400 && wrong == 0 && purged.first == 0,
+			"%s: a statement run under %d time zones (%d wrong): %lld kept, want at most 128", mode, next, wrong, purged.second);
 	}
 }
 
@@ -641,7 +674,7 @@ int main(int argc, char** argv) {
 	if (cl.getEnv())
 		return exit_status();
 
-	plan(2 * (8 + 9 + 5 + 2 + 3 + 5 + 1 + 1 + 11 + 1));
+	plan(2 * (8 + 9 + 5 + 2 + 3 + 5 + 1 + 1 + 12 + 1));
 
 	PGConnPtr admin = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
 	PGConnPtr be = openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,

@@ -94,7 +94,7 @@ PgSQL_STMT_Global_info::~PgSQL_STMT_Global_info() {
 }
 
 std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Global_info::with_settings(
-	const PgSQL_Parse_Settings& settings, uint64_t new_hash) const {
+	const PgSQL_Parse_Settings& settings, uint64_t new_hash, uint32_t new_scan_found) const {
 	auto s = std::make_shared<PgSQL_STMT_Global_info>(0, username, dbname, query, query_length,
 		Parse_Param_Types(parse_param_types), first_comment, new_hash, settings);
 	if (digest_text) {
@@ -102,7 +102,7 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Global_info::with_setti
 		s->digest = digest;
 	}
 	s->PgQueryCmd = PgQueryCmd;
-	s->scan_found = scan_found;
+	s->scan_found = new_scan_found;
 	s->calculate_mem_usage();
 	return s;
 }

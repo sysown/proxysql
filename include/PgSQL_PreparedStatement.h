@@ -45,7 +45,7 @@ public:
 		Parse_Param_Types&& _ppt, const char* _first_comment, uint64_t _h, const PgSQL_Parse_Settings& _settings);
 	~PgSQL_STMT_Global_info();
 	// The same text under other settings, to prepare. Not in the global cache: its statement_id is 0.
-	std::shared_ptr<const PgSQL_STMT_Global_info> with_settings(const PgSQL_Parse_Settings& settings, uint64_t new_hash) const;
+	std::shared_ptr<const PgSQL_STMT_Global_info> with_settings(const PgSQL_Parse_Settings& settings, uint64_t new_hash, uint32_t new_scan_found) const;
 	void calculate_mem_usage();
 };
 

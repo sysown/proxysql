@@ -81,11 +81,16 @@ static bool set_config_search_path_ambiguous(PgSQL_Session* session) {
 	return path == nullptr || strcasestr(path, "pg_catalog") != nullptr;
 }
 
-static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, const char* query,
-	uint32_t targets = PGSQL_SCAN_ALL) {
-	const uint32_t found = pgsql_query_scan(digest, query, targets);
+// What a scan found, with the ambiguity under the session's current search_path.
+static uint32_t scan_for_search_path(PgSQL_Session* session, uint32_t found) {
+	found &= ~PGSQL_SCAN_SET_CONFIG_SHADOWABLE;
 	return found | ((found & PGSQL_SCAN_SET_CONFIG) && set_config_search_path_ambiguous(session) ?
 		PGSQL_SCAN_SET_CONFIG_SHADOWABLE : 0);
+}
+
+static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, const char* query,
+	uint32_t targets = PGSQL_SCAN_ALL) {
+	return scan_for_search_path(session, pgsql_query_scan(digest, query, targets));
 }
 
 // What a Simple Query is scanned for. With tracking off only LISTEN is used: a query too long for
@@ -9802,12 +9807,12 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_Session::extq_find_stmt(cons
 // What to prepare on a connection that lacks s. Null when s itself will do. When the client changed how
 // literals are read since it prepared s, PostgreSQL would read s's text differently now: under s's key,
 // the clients that still have s's settings would get that reading. It goes under the current settings.
-std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_Session::stmt_for_settings(const PgSQL_STMT_Global_info& s) const {
+std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_Session::stmt_for_settings(const PgSQL_STMT_Global_info& s) {
 	const PgSQL_Parse_Settings settings = client_myds->myconn->parse_settings();
 	if (settings.literals == s.parse_settings.literals) return nullptr;
 	const uint64_t hash = PgSQL_STMT_Local::compute_hash(s.username, s.dbname, s.query, s.query_length, s.parse_param_types, settings);
 	auto other = GloPgStmt->find_prepared_statement_by_hash(hash);
-	return other ? other : s.with_settings(settings, hash);
+	return other ? other : s.with_settings(settings, hash, scan_for_search_path(this, s.scan_found));
 }
 
 // The portal a client name refers to. While a unit is buffered, a portal bound or closed earlier in

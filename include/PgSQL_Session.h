@@ -530,7 +530,7 @@ private:
 	bool extq_can_buffer();
 	bool extq_must_stop(const PktType& msg);
 	std::shared_ptr<const PgSQL_STMT_Global_info> extq_find_stmt(const char* name);
-	std::shared_ptr<const PgSQL_STMT_Global_info> stmt_for_settings(const PgSQL_STMT_Global_info& s) const;
+	std::shared_ptr<const PgSQL_STMT_Global_info> stmt_for_settings(const PgSQL_STMT_Global_info& s);
 	bool extq_find_portal(const char* name, PgSQL_Portal_Ref& ref);
 	void extq_buffer_message();
 	std::string extq_take_replies(unsigned int out_before, bool& error);
