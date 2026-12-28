@@ -32,6 +32,19 @@ static int int_sockopt(int fd, int level, int name) {
 	return getsockopt(fd, level, name, &value, &len) == 0 ? value : -1;
 }
 
+/**
+ * @brief Check that an integer socket option has the expected value.
+ * @param what Option description, unique per check.
+ */
+static void check_sockopt(int fd, int level, int name, int expected, const char *what) {
+	const int value = int_sockopt(fd, level, name);
+	ok(value == expected, "reader connection: %s", what);
+	if (value != expected) {
+		diag("%s: expected %d, got %d%s", what, expected, value,
+		     value == -1 ? " (getsockopt() failed)" : "");
+	}
+}
+
 static void test_reader_socket_has_keepalive() {
 	// A local listener, so that the connection attempt is real.
 	int listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -52,32 +65,36 @@ static void test_reader_socket_has_keepalive() {
 		BAIL_OUT("new_connect_watcher() failed on a local listener");
 	}
 	const int fd = watcher->fd;
-	ok(int_sockopt(fd, SOL_SOCKET, SO_KEEPALIVE) == 1, "reader connection: SO_KEEPALIVE is on");
+	// Any non-zero value means on (macOS does not return 1).
+	const int keepalive = int_sockopt(fd, SOL_SOCKET, SO_KEEPALIVE);
+	ok(keepalive > 0, "reader connection: SO_KEEPALIVE is on");
+	if (keepalive <= 0) {
+		diag("SO_KEEPALIVE: expected non-zero, got %d%s", keepalive,
+		     keepalive == -1 ? " (getsockopt() failed)" : "");
+	}
 #if defined(TCP_KEEPIDLE)
-	ok(int_sockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE) == 10, "reader connection: first probe after 10 s idle");
+	check_sockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, 10, "first probe after 10 s idle");
 #elif defined(TCP_KEEPALIVE)
-	ok(int_sockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE) == 10, "reader connection: first probe after 10 s idle");
+	check_sockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, 10, "first probe after 10 s idle");
 #else
 	skip(1, "no keepalive idle time option on this platform");
 #endif
 #ifdef TCP_KEEPINTVL
-	ok(int_sockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL) == 5, "reader connection: a probe every 5 s");
+	check_sockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, 5, "a probe every 5 s");
 #else
 	skip(1, "TCP_KEEPINTVL not available on this platform");
 #endif
 #ifdef TCP_KEEPCNT
-	ok(int_sockopt(fd, IPPROTO_TCP, TCP_KEEPCNT) == 3, "reader connection: 3 probes");
+	check_sockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, 3, "3 probes");
 #else
 	skip(1, "TCP_KEEPCNT not available on this platform");
 #endif
 #ifdef TCP_USER_TIMEOUT
-	ok(int_sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT) == 30000, "reader connection: TCP_USER_TIMEOUT 30 s");
+	check_sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, 30000, "TCP_USER_TIMEOUT 30 s");
 #else
 	skip(1, "TCP_USER_TIMEOUT not available on this platform");
 #endif
-	if (watcher != nullptr) {
-		close(watcher->fd);
-	}
+	close(fd);
 	close(listener);
 }
 
