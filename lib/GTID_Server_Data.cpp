@@ -396,7 +396,8 @@ bool GTID_Server_Data::writeout() {
 /*
  * The wire format for the binlogreader is five distinct messages, in plaintext:
  *
- * ST=<uuid>:<trxid>[-<trxid>][,<uuid>:<trxid>[-<trxid>], ...] : Bootstrap message, providing individual transaction ID or trxid ranges for all seen UUID servers.
+ * ST=<uuid>:<trxid>[-<trxid>][:<trxid>[-<trxid>]...][,<uuid>:...] : Bootstrap message, providing individual transaction ID or trxid ranges for all seen UUID servers.
+ *                                                              A UUID with gaps has several intervals, as in @@gtid_executed.
  * I1=<uuid>:<trxid>                                            : Latest seen single trxid for a given UUID.
  * I2=<trxid>                                                   : Latest seen single trxid, reusing UUID from previous I1/I3 message.
  * I3=<uuid>:<trxid_start>-<trxid_end>                         : Latest seen trxid range for a given UUID.
@@ -524,6 +525,8 @@ bool GTID_Server_Data::read_next_gtid() {
 		char *str1 = NULL;
 		char *str2 = NULL;
 		bool updated = false;
+		// Merged into gtid_executed only if the whole line is valid (#6723).
+		GTID_Set bootstrap_set;
 
 		for (str1 = bs; ; str1 = NULL) {
 			token = strtok_r(str1, ",", &saveptr1);
@@ -537,7 +540,9 @@ bool GTID_Server_Data::read_next_gtid() {
 					break;
 					}
 				j++;
-				if (j%2 == 1) { // we are reading the uuid
+				// First token: the id (UUID or MariaDB domain). Every later
+				// token is one of its intervals, as in @@gtid_executed (#6723).
+				if (j == 1) { // we are reading the id
 					const size_t subtoken_len = strlen(subtoken); // NOSONAR(cpp:S5813): strtok_r() returns a NUL-terminated token inside the NUL-terminated `bs` copy of the record.
 					if (!accept_id_flavor(gtid_flavor,
 					                      detect_id_flavor(subtoken, subtoken_len))) {
@@ -556,16 +561,24 @@ bool GTID_Server_Data::read_next_gtid() {
 						invalid_msg = true;
 						break;
 					}
-					updated = gtid_executed.add((std::string)uuid_server, iv) || updated;
+					bootstrap_set.add((std::string)uuid_server, iv);
 				}
 			}
-			if (invalid_msg || j == 0 || j%2 != 0) {
+			if (invalid_msg || j < 2) { // an id needs at least one interval
 				invalid_msg = true;
 				break;
 			}
 		}
 		pos += l+1;
 		free(bs);
+
+		if (!invalid_msg) {
+			for (const auto& entry : bootstrap_set.map) {
+				for (const auto& iv : entry.second) {
+					updated = gtid_executed.add(entry.first, iv) || updated;
+				}
+			}
+		}
 
 		if (invalid_msg) {
 			proxy_warning("GTID: invalid bootstrap message from binlog reader on port %d for server %s:%d, disconnecting\n",
