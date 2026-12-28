@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <map>
+#include <set>
 #include <vector>
 
 bool mysql_user_variable_tracking_can_stage(
@@ -381,6 +382,43 @@ static void test_mysql_session_set_scopes() {
  * is not: the session locks the hostgroup for multi-statement SETs before
  * parsing, with every algorithm, and the parser must not track the prefix.
  */
+// #6967: the session tracks an expression as its text and replays it unquoted, so it has to
+// know which values are expressions. A string literal comes without its quotes: the text alone
+// does not tell.
+static void test_set_expressions() {
+	struct Case {
+		const char* sql;
+		std::set<std::string> expected;
+	};
+	const Case cases[] = {
+		{"SET group_concat_max_len = 8192", {}},
+		{"SET time_zone = '+01:00'", {}},
+		{"SET sql_mode = TRADITIONAL", {}},
+		{"SET sql_safe_updates = ON", {}},
+		{"SET character_set_results = NULL", {}},
+		{"SET time_zone = 'IF(1 = 1, 2, 3)'", {}},
+		{"SET group_concat_max_len = 2048 * 4", {"group_concat_max_len"}},
+		{"SET time_zone = IF(1 = 1, '+01:00', '+02:00')", {"time_zone"}},
+		{"SET time_zone = (SELECT '+03:00')", {"time_zone"}},
+		{"SET sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT')", {"sql_mode"}},
+		{"SET group_concat_max_len = 4096, time_zone = IF(1 = 1, '+01:00', '+02:00'), sql_safe_updates = 2 - 1",
+			{"sql_safe_updates", "time_zone"}},
+		{"SET group_concat_max_len = 1 + 1, group_concat_max_len = 5", {}},
+		{"SET @@session_track_system_variables = IF(@@session_track_system_variables = '*' OR "
+			"FIND_IN_SET('character_set_client', @@session_track_system_variables), @@session_track_system_variables, "
+			"CONCAT_WS(',', NULLIF(@@session_track_system_variables, ''), 'character_set_client')), "
+			"NAMES utf8mb4 COLLATE UTF8MB4_GENERAL_CI", {"session_track_system_variables"}},
+	};
+	for (const auto& c : cases) {
+		std::set<std::string> actual { "left_over_from_an_earlier_call" };
+		const auto assignments = parsersql_parse_set_mysql(c.sql, true, &actual);
+		ok(!assignments.empty() && actual == c.expected, "Expressions of a SET are told from literals: %s", c.sql);
+		if (actual != c.expected) {
+			for (const auto& name : actual) diag("Reported as an expression: %s", name.c_str());
+		}
+	}
+}
+
 static void test_set_partial_parse() {
 	const char* mysql_partial[] = {
 		"SET wait_timeout=100 junk",
@@ -905,7 +943,7 @@ static void test_user_variable_replay_context() {
 }
 
 int main() {
-	plan(255);
+	plan(268);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -953,6 +991,7 @@ int main() {
 	test_mysql_set_global_scope();
 	test_mysql_set_invalid();
 	test_mysql_session_set_scopes();
+	test_set_expressions();
 	test_set_partial_parse();
 
 	test_pgsql_set_simple();

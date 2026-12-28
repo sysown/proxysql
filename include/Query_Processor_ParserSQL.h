@@ -31,6 +31,7 @@
 #include "MySQL_User_Variables.h"
 #include "proxysql_structs.h"
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -117,13 +118,21 @@ enum PGSQL_QUERY_command parsersql_command_type_pgsql(const char* query, int que
  *               LOCAL). Reject the whole map before scope normalization if any
  *               target is global, persistent, or a user variable. Used by
  *               session-variable tracking.
+ * @param expressions If not null, receives the normalised names of the
+ *               variables whose value is an expression: anything that is not a
+ *               single literal or a single word (`2048 * 4`, `IF(...)`,
+ *               `@@other_variable`, `(SELECT ...)`). The map holds the text of
+ *               the expression as the client wrote it. A string literal comes
+ *               without its quotes, so the text alone does not tell it from an
+ *               expression: the caller needs this to replay the value unquoted.
  * @return       Map from normalised variable name to its value(s). Empty map
  *               if the query is not a valid SET statement or is not parsed in
  *               full (trailing `;` and whitespace are allowed; trailing tokens,
  *               including a second statement, are not).
  */
 std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
-    const std::string& query, bool session_scope_only = false);
+    const std::string& query, bool session_scope_only = false,
+    std::set<std::string>* expressions = nullptr);
 
 /**
  * @brief Parses a PostgreSQL SET statement into variable-value pairs.

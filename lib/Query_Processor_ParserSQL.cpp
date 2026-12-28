@@ -1227,9 +1227,28 @@ static std::vector<std::string> extract_charset_values(const AstNode* node, Aren
  * @param arena    Arena for temporary allocations during node text emission.
  * @return         Map from normalised variable name to its value(s).
  */
+// A value that ProxySQL can track as it is: one literal or one word (ON, DEFAULT,
+// utf8mb4, a quoted identifier). Everything else is an expression.
+static bool set_value_is_literal_or_word(const AstNode* rhs) {
+    switch (rhs->type) {
+        case NodeType::NODE_LITERAL_INT:
+        case NodeType::NODE_LITERAL_FLOAT:
+        case NodeType::NODE_LITERAL_STRING:
+        case NodeType::NODE_LITERAL_NULL:
+        case NodeType::NODE_LITERAL_HEX:
+        case NodeType::NODE_LITERAL_BIT:
+        case NodeType::NODE_IDENTIFIER:
+        case NodeType::NODE_COLUMN_REF:
+            return true;
+        default:
+            return false;
+    }
+}
+
 template <Dialect D>
 static std::map<std::string, std::vector<std::string>> walk_set_stmt(
-    const AstNode* set_stmt, Arena& arena, const char* query, int query_len)
+    const AstNode* set_stmt, Arena& arena, const char* query, int query_len,
+    std::set<std::string>* expressions = nullptr)
 {
     std::map<std::string, std::vector<std::string>> result;
     if (!set_stmt) return result;
@@ -1277,8 +1296,10 @@ static std::map<std::string, std::vector<std::string>> walk_set_stmt(
                 // contract.  MySQL keeps the historical strip-quotes
                 // behavior (single-value, simpler semantics).
                 std::vector<std::string> vals;
+                bool is_expression = false;
                 for (const AstNode* rhs = target->next_sibling;
                      rhs; rhs = rhs->next_sibling) {
+                    if (!set_value_is_literal_or_word(rhs)) is_expression = true;
                     if constexpr (D == Dialect::PostgreSQL) {
                         std::string raw = resolve_var_value<D>(
                             target, rhs, query, query_len, arena);
@@ -1295,6 +1316,11 @@ static std::map<std::string, std::vector<std::string>> walk_set_stmt(
                 }
                 if (vals.empty()) vals.push_back("");
 
+                if (expressions) {
+                    // the last assignment to a variable is the one that counts
+                    if (is_expression) expressions->insert(var_name);
+                    else expressions->erase(var_name);
+                }
                 result[var_name] = std::move(vals);
                 break;
             }
@@ -1346,8 +1372,10 @@ static ParseResult parse_mysql_set_for_session(const std::string& query) {
 }
 
 std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
-    const std::string& query, bool session_scope_only)
+    const std::string& query, bool session_scope_only,
+    std::set<std::string>* expressions)
 {
+    if (expressions) expressions->clear();
     auto result = session_scope_only ? parse_mysql_set_for_session(query)
         : tl_mysql_parser.parse(query.c_str(), query.size());
     // Only a complete parse may be tracked, as in parsersql_digest_init(): an
@@ -1372,7 +1400,7 @@ std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
     }
     if (result.ast->type == NodeType::NODE_SET_STMT) {
         auto parsed = walk_set_stmt<Dialect::MySQL>(
-            result.ast, tl_mysql_parser.arena(), query.c_str(), query.size());
+            result.ast, tl_mysql_parser.arena(), query.c_str(), query.size(), expressions);
         tl_mysql_parser.reset();
         return parsed;
     }
