@@ -5,6 +5,8 @@
  */
 
 #include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -41,20 +43,37 @@ static void test_reader_socket_has_keepalive() {
 	if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0
 	    || listen(listener, 1) != 0
 	    || getsockname(listener, (struct sockaddr *)&addr, &addr_len) != 0) {
-		skip(2, "cannot open a local listener");
-		if (listener >= 0) close(listener);
-		return;
+		BAIL_OUT("cannot open a local listener: %s", strerror(errno));
 	}
 
 	char loopback[] = "127.0.0.1";
 	mf_unique_ptr<ev_io> watcher(new_connect_watcher(loopback, ntohs(addr.sin_port), 3306));
-	ok(watcher != nullptr && int_sockopt(watcher->fd, SOL_SOCKET, SO_KEEPALIVE) == 1,
-	   "reader connection: SO_KEEPALIVE is on");
-#ifdef TCP_KEEPIDLE
-	ok(watcher != nullptr && int_sockopt(watcher->fd, IPPROTO_TCP, TCP_KEEPIDLE) == 10,
-	   "reader connection: first probe after 10 s idle");
+	if (watcher == nullptr) {
+		BAIL_OUT("new_connect_watcher() failed on a local listener");
+	}
+	const int fd = watcher->fd;
+	ok(int_sockopt(fd, SOL_SOCKET, SO_KEEPALIVE) == 1, "reader connection: SO_KEEPALIVE is on");
+#if defined(TCP_KEEPIDLE)
+	ok(int_sockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE) == 10, "reader connection: first probe after 10 s idle");
+#elif defined(TCP_KEEPALIVE)
+	ok(int_sockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE) == 10, "reader connection: first probe after 10 s idle");
 #else
-	skip(1, "TCP_KEEPIDLE not available on this platform");
+	skip(1, "no keepalive idle time option on this platform");
+#endif
+#ifdef TCP_KEEPINTVL
+	ok(int_sockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL) == 5, "reader connection: a probe every 5 s");
+#else
+	skip(1, "TCP_KEEPINTVL not available on this platform");
+#endif
+#ifdef TCP_KEEPCNT
+	ok(int_sockopt(fd, IPPROTO_TCP, TCP_KEEPCNT) == 3, "reader connection: 3 probes");
+#else
+	skip(1, "TCP_KEEPCNT not available on this platform");
+#endif
+#ifdef TCP_USER_TIMEOUT
+	ok(int_sockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT) == 30000, "reader connection: TCP_USER_TIMEOUT 30 s");
+#else
+	skip(1, "TCP_USER_TIMEOUT not available on this platform");
 #endif
 	if (watcher != nullptr) {
 		close(watcher->fd);
@@ -63,7 +82,7 @@ static void test_reader_socket_has_keepalive() {
 }
 
 int main() {
-	plan(2);
+	plan(5);
 	test_init_minimal();
 
 	test_reader_socket_has_keepalive();
