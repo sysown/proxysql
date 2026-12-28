@@ -6117,7 +6117,16 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 					if (sess->frontend_watch.idle_index >= 0) last_time = sess->idle_since;
 #endif
 					auto& polls = sess->thread->mypolls;
-					if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
+					bool queued = false;
+#ifdef PROXYSQL31
+					// A session queued for a backend connection can be outside poll(), or back in it for a
+					// read pass with fresh timestamps: count from the query it waits to run, not from the
+					// session's start.
+					queued = sess->waiter_node.session && sess->CurrentQuery.start_time;
+#endif // PROXYSQL31
+					if (queued) {
+						last_time = sess->CurrentQuery.start_time;
+					} else if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
 						polls.myds[idx] == sess->client_myds) {
 						last_time = std::max(polls.last_sent[idx], polls.last_recv[idx]);
 					}

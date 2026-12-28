@@ -80,27 +80,41 @@ class WorkerEpoll(IsolatedDaemonTest):
                 if client.open:
                     client.close()
 
+    def libpq(self):
+        libpq = ctypes.CDLL(ctypes.util.find_library("pq"))
+        for name, args, res in (("PQconnectdb", [ctypes.c_char_p], ctypes.c_void_p),
+                                ("PQstatus", [ctypes.c_void_p], ctypes.c_int),
+                                ("PQfinish", [ctypes.c_void_p], None),
+                                ("PQexec", [ctypes.c_void_p, ctypes.c_char_p], ctypes.c_void_p),
+                                ("PQgetvalue", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_char_p),
+                                ("PQclear", [ctypes.c_void_p], None),
+                                ("PQsendQuery", [ctypes.c_void_p, ctypes.c_char_p], ctypes.c_int),
+                                ("PQsendQueryParams", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
+                                                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                                       ctypes.c_void_p, ctypes.c_int], ctypes.c_int)):
+            getattr(libpq, name).argtypes = args
+            getattr(libpq, name).restype = res
+        return libpq
+
+    def pgsql_epoll_clients(self, daemon, libpq, clients):
+        # 150 PostgreSQL clients put the daemon's one PostgreSQL worker in frontend epoll mode.
+        conninfo = (f"host=127.0.0.1 port={daemon.pgsql} user=worker_epoll password=worker_epoll "
+                    "dbname=worker_epoll sslmode=disable connect_timeout=3").encode()
+        for _ in range(150):
+            conn = libpq.PQconnectdb(conninfo)
+            if conn:
+                clients.append(conn)
+            self.assertTrue(conn and libpq.PQstatus(conn) == 0, "PostgreSQL connection failed")
+        wait_for(lambda: self.watched_frontends(daemon) >= 150,
+                 "worker did not enter frontend epoll mode")
+
     def test_pgsql(self):
         daemon = self.daemon()
         self.configure(daemon, "pgsql")
-        libpq = ctypes.CDLL(ctypes.util.find_library("pq"))
-        libpq.PQconnectdb.argtypes = [ctypes.c_char_p]
-        libpq.PQconnectdb.restype = ctypes.c_void_p
-        libpq.PQstatus.argtypes = [ctypes.c_void_p]
-        libpq.PQstatus.restype = ctypes.c_int
-        libpq.PQfinish.argtypes = [ctypes.c_void_p]
-        libpq.PQfinish.restype = None
+        libpq = self.libpq()
         clients = []
         try:
-            conninfo = (f"host=127.0.0.1 port={daemon.pgsql} user=worker_epoll password=worker_epoll "
-                        "dbname=worker_epoll sslmode=disable connect_timeout=3").encode()
-            for _ in range(150):
-                conn = libpq.PQconnectdb(conninfo)
-                if conn:
-                    clients.append(conn)
-                self.assertTrue(conn and libpq.PQstatus(conn) == 0, "PostgreSQL connection failed")
-            wait_for(lambda: self.watched_frontends(daemon) >= 150,
-                     "worker did not enter frontend epoll mode")
+            self.pgsql_epoll_clients(daemon, libpq, clients)
             wait_for(lambda: self.clients(daemon, "pgsql") == 150, "clients missing from processlist")
             daemon.query("SET pgsql-session_idle_show_processlist=false")
             daemon.query("LOAD PGSQL VARIABLES TO RUNTIME")
@@ -111,6 +125,43 @@ class WorkerEpoll(IsolatedDaemonTest):
             daemon.query("SET pgsql-wait_timeout=1000")
             daemon.query("LOAD PGSQL VARIABLES TO RUNTIME")
             wait_for(lambda: self.clients(daemon, "pgsql") == 0, "parked PostgreSQL clients did not expire")
+        finally:
+            for conn in clients:
+                libpq.PQfinish(conn)
+
+    def test_pgsql_queued_time(self):
+        # A client queued for a backend connection is outside poll() in frontend epoll mode. Its
+        # stats_pgsql_processlist time must count from the query it waits for, not from the start of
+        # its session. The daemon has no PostgreSQL server, so the query waits.
+        daemon = self.daemon()
+        self.configure(daemon, "pgsql")
+        libpq = self.libpq()
+        clients = []
+        try:
+            self.pgsql_epoll_clients(daemon, libpq, clients)
+            # One simple and one extended-protocol query, each from a client idle since it connected.
+            senders = (("simple", clients[0], lambda c: libpq.PQsendQuery(c, b"SELECT 1")),
+                       ("extended", clients[1],
+                        lambda c: libpq.PQsendQueryParams(c, b"SELECT 1", 0, None, None, None, None, 0)))
+            sessions = {}
+            for name, conn, _ in senders:
+                # ProxySQL answers SELECT pg_backend_pid() itself, with the processlist SessionID.
+                res = libpq.PQexec(conn, b"SELECT pg_backend_pid()")
+                sessions[name] = libpq.PQgetvalue(res, 0, 0).decode()
+                libpq.PQclear(res)
+            time.sleep(1.5)  # not a wait for a condition: the sessions must be older than their queries
+            for name, conn, send in senders:
+                sent = time.monotonic()
+                self.assertEqual(send(conn), 1, f"{name} query not sent")
+                sql = ("SELECT time_ms FROM stats_pgsql_processlist "
+                       f"WHERE SessionID={sessions[name]} AND command='Connect'")
+                wait_for(lambda: daemon.query(sql).stdout.strip() != "", f"the {name} query did not queue")
+                queued_ms = int(daemon.query(sql).stdout.strip())
+                elapsed_ms = (time.monotonic() - sent) * 1000
+                # Upper bound only: the worker's clock can lag, never lead.
+                self.assertLessEqual(queued_ms, elapsed_ms + 100,
+                                     f"{name}: queued time_ms={queued_ms} {elapsed_ms:.0f} ms after the "
+                                     "query: it counts the session's age")
         finally:
             for conn in clients:
                 libpq.PQfinish(conn)
