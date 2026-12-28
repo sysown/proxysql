@@ -98,14 +98,29 @@ static void test_id_in_interval_position_rejected() {
 	   "rejected ST: 'uuidA:1-3:uuidB:5' disconnects and keeps nothing");
 }
 
+/**
+ * @brief An empty interval field is rejected, as before sparse sets were accepted.
+ */
+static void test_empty_interval_rejected() {
+	const char *cases[] = { "::7", ":7:" };
+	for (const char *suffix : cases) {
+		GTID_Server_Data sd(nullptr, LOOPBACK_ADDRESS, 0, 3306);
+		stuff_buffer(sd, std::string("ST=") + UUID_A + ":1-3" + suffix + "\n");
+		ok(sd.read_next_gtid() == false && sd.active == false
+		       && sd.gtid_executed_to_string().empty(),
+		   "rejected ST: 'uuid:1-3%s' (empty field) disconnects and keeps nothing", suffix);
+	}
+}
+
 int main() {
-	plan(10);
+	plan(12);
 	test_init_minimal();
 
 	test_sparse_uuid_set();             // 6 assertions
 	test_sparse_domain_set();           // 1 assertion
 	test_rejected_line_leaves_nothing(); // 2 assertions
 	test_id_in_interval_position_rejected(); // 1 assertion
+	test_empty_interval_rejected();     // 2 assertions
 
 	test_cleanup_minimal();
 	return exit_status();
