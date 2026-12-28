@@ -375,6 +375,7 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Manager::add_prepared_s
 	unsigned int query_len, Parse_Param_Types&& ppt, const char* first_comment, const char* digest_text, uint64_t digest, 
 	PGSQL_QUERY_command PgQueryCmd, uint32_t scan_found, bool lock) {
 	std::shared_ptr<const PgSQL_STMT_Global_info> ret = nullptr;
+	bool added = false;
 
 	if (lock) {
 		wrlock();
@@ -407,6 +408,7 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Manager::add_prepared_s
 		
 		//map_stmt_hash_to_info[ret->hash] = ret;
 		map_stmt_hash_to_info.emplace(ret->hash, ret);
+		added = true;
 
 		num_stmt_with_ref_client_count_zero.fetch_add(1, std::memory_order_relaxed);
 		num_stmt_with_ref_server_count_zero.fetch_add(1, std::memory_order_relaxed);
@@ -417,6 +419,8 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Manager::add_prepared_s
 
 	if (lock) {
 		unlock();
+		// One that no client name refers to never reaches ref_count_client(), which purges otherwise.
+		if (added) ref_count_client___purge_stmts_if_needed();
 	}
 	return ret;
 }

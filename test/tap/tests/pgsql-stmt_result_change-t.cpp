@@ -498,7 +498,7 @@ static PGConnPtr proxyConnWith(const std::string& setting, const std::string& va
 }
 
 // The same text under other settings is another statement. The backend holds the first client's.
-static void literal_settings_cases(const char* mode, PGconn* be, const std::function<void()>& new_backend) {
+static void literal_settings_cases(const char* mode, PGconn* admin, PGconn* be, const std::function<void()>& new_backend) {
 	struct { const char *setting, *a, *b, *query, *want_a, *want_b; } rows[] = {
 		{ "TimeZone", "UTC", "Asia/Tokyo", "SELECT extract(epoch from '2024-01-01 00:00'::timestamptz)::bigint", "v=1704067200", "v=1704034800" },
 		{ "DateStyle", "ISO, MDY", "ISO, DMY", "SELECT '01/02/2024'::date - '2024-01-01'::date", "v=1", "v=31" },
@@ -567,6 +567,50 @@ static void literal_settings_cases(const char* mode, PGconn* be, const std::func
 		ok(r0 == cols(1) && r1 == "ERROR 0A000" && r2 == cols(2),
 			"%s: ADD COLUMN after the client changed TimeZone: '%s', then '%s' and '%s'", mode, r0.c_str(), r1.c_str(), r2.c_str());
 	}
+	{
+		// A Describe that prepares it under the new TimeZone. ProxySQL must still know what the statement does when
+		// another client runs it: this one takes an advisory lock, so the connection has to stay with that client.
+		const std::string lq = std::string("SELECT pg_advisory_lock(6964) AS src_lock_") + mode;
+		PGConnPtr c = proxyConnWith("TimeZone", "UTC"), d = proxyConnWith("TimeZone", "Asia/Tokyo");
+		PQclear(PQprepare(c.get(), "z3", lq.c_str(), 0, nullptr));
+		pg_exec_ok(c.get(), "SET TimeZone = 'Asia/Tokyo'");
+		new_backend();
+		PGresult* r = PQdescribePrepared(c.get(), "z3");
+		const int nfields = PQnfields(r);
+		PQclear(r);
+		const std::string used = "SELECT SUM(ConnUsed) FROM stats_pgsql_connection_pool";
+		const long long before = pg_scalar_ll(admin, used);
+		const std::string v = unnamed_value(d.get(), lq);
+		const long long after = pg_scalar_ll(admin, used);
+		ok(nfields == 1 && before == 0 && v == "v=" && after == 1,
+			"%s: a statement described under another TimeZone, then run by another client, takes an advisory lock: %d column, "
+			"'%s', connections in use %lld, then %lld", mode, nfields, v.c_str(), before, after);
+	}
+	{
+		// One statement run under many time zones, on connections that lack it, by a client that prepares nothing
+		// else. ProxySQL must still drop the unused ones above pgsql-max_stmts_cache, at most once every 2 seconds.
+		const std::string name = std::string("src_zones_") + mode;
+		const std::string max_cache = pg_global_var(admin, "pgsql-max_stmts_cache");
+		pg_exec_ok(admin, "SET pgsql-max_stmts_cache=128");
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		PGConnPtr c = proxyConnWith("TimeZone", "UTC");
+		PQclear(PQprepare(c.get(), "z4", ("SELECT 1 AS " + name).c_str(), 0, nullptr));
+		PGresult* zones = PQexec(be, "SELECT name FROM pg_timezone_names WHERE name LIKE 'A%' ORDER BY name LIMIT 201");
+		const int nzones = PQntuples(zones);
+		new_backend();
+		int wrong = 0;
+		for (int i = 0; i < nzones; i++) {
+			if (i == nzones - 1) sleep(3);
+			pg_exec_ok(c.get(), std::string("SET TimeZone = '") + PQgetvalue(zones, i, 0) + "'");
+			if (first_value(PQexecPrepared(c.get(), "z4", 0, nullptr, nullptr, nullptr, 0)) != "v=1") wrong++;
+		}
+		PQclear(zones);
+		const long long n = pg_scalar_ll(admin, "SELECT COUNT(*) FROM stats_pgsql_prepared_statements_info WHERE query LIKE '%" + name + "'");
+		pg_exec_ok(admin, "SET pgsql-max_stmts_cache=" + (max_cache.empty() ? "10000" : max_cache));
+		pg_exec_ok(admin, "LOAD PGSQL VARIABLES TO RUNTIME");
+		ok(nzones == 201 && wrong == 0 && n > 0 && n <= 128,
+			"%s: a statement run under %d time zones (%d wrong): %lld kept, want at most 128", mode, nzones, wrong, n);
+	}
 }
 
 // A refused statement is forgotten but never closed, so it stays on the backend. It must still count
@@ -597,7 +641,7 @@ int main(int argc, char** argv) {
 	if (cl.getEnv())
 		return exit_status();
 
-	plan(2 * (8 + 9 + 5 + 2 + 3 + 5 + 1 + 1 + 9 + 1));
+	plan(2 * (8 + 9 + 5 + 2 + 3 + 5 + 1 + 1 + 11 + 1));
 
 	PGConnPtr admin = openConn(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password, nullptr);
 	PGConnPtr be = openConn(cl.pgsql_server_host, cl.pgsql_server_port, cl.pgsql_server_username,
@@ -637,7 +681,7 @@ int main(int argc, char** argv) {
 		schema_edge_cases(m[1], be.get());
 		many_paths_cases(m[1]);
 		interleave_cases(m[1]);
-		literal_settings_cases(m[1], be.get(), [&]() { one_backend(admin.get(), native); });
+		literal_settings_cases(m[1], admin.get(), be.get(), [&]() { one_backend(admin.get(), native); });
 		one_backend(admin.get(), native);
 		leftover_cases(m[1], admin.get(), be.get(), max_stmts.empty() ? "20" : max_stmts);
 	}

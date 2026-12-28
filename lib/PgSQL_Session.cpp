@@ -11463,24 +11463,26 @@ bool PgSQL_Session::handler___rc0_PROCESSING_STMT_PREPARE(enum session_status& s
 	// An implicit prepare keeps the key the client prepared under: the client may have changed its
 	// search_path since, and a new key would leave its statement missing on this connection for good.
 	// Changed settings of the other kind are in its key already: see stmt_for_settings().
-	const bool implicit = (CurrentQuery.extended_query_info.flags & PGSQL_EXTENDED_QUERY_FLAG_IMPLICIT_PREPARE) != 0;
-	const PgSQL_Parse_Settings settings = implicit ? CurrentQuery.extended_query_info.stmt_info->parse_settings :
-		client_myds->myconn->parse_settings();
-	const uint64_t hash = implicit ? CurrentQuery.extended_query_info.stmt_info->hash :
+	const PgSQL_STMT_Global_info* implicit = (CurrentQuery.extended_query_info.flags & PGSQL_EXTENDED_QUERY_FLAG_IMPLICIT_PREPARE) ?
+		CurrentQuery.extended_query_info.stmt_info : nullptr;
+	const PgSQL_Parse_Settings settings = implicit ? implicit->parse_settings : client_myds->myconn->parse_settings();
+	const uint64_t hash = implicit ? implicit->hash :
 		PgSQL_STMT_Local::compute_hash(client_myds->myconn->userinfo->username, client_myds->myconn->userinfo->dbname,
 			(const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength, CurrentQuery.extended_query_info.parse_param_types,
 			settings);
+	// CurrentQuery describes the text only for a client's own Parse. For a Describe, a Bind or an Execute the
+	// statement does.
 	auto stmt_info = GloPgStmt->add_prepared_statement(hash, settings,
 		client_myds->myconn->userinfo->username,
 		client_myds->myconn->userinfo->dbname,
 		(const char*)CurrentQuery.QueryPointer,
 		CurrentQuery.QueryLength,
 		std::move(CurrentQuery.extended_query_info.parse_param_types),
-		CurrentQuery.QueryParserArgs.first_comment,
-		CurrentQuery.QueryParserArgs.digest_text,
-		CurrentQuery.QueryParserArgs.digest,
-		CurrentQuery.PgQueryCmd,
-		CurrentQuery.scan_found // from the Parse handler's scan
+		implicit ? implicit->first_comment : CurrentQuery.QueryParserArgs.first_comment,
+		implicit ? implicit->digest_text : CurrentQuery.QueryParserArgs.digest_text,
+		implicit ? implicit->digest : CurrentQuery.QueryParserArgs.digest,
+		implicit ? implicit->PgQueryCmd : CurrentQuery.PgQueryCmd,
+		implicit ? implicit->scan_found : CurrentQuery.scan_found // from the Parse handler's scan
 		);
 	assert(stmt_info); // GloPgStmt->add_prepared_statement() should always return a valid pointer
 
@@ -11490,6 +11492,9 @@ bool PgSQL_Session::handler___rc0_PROCESSING_STMT_PREPARE(enum session_status& s
 		// It is in the global cache now, with an id.
 		extended_query_info.stmt_other_settings = stmt_info;
 		extended_query_info.stmt_global_id = stmt_info->statement_id;
+		// These can point into the copy it replaces.
+		CurrentQuery.QueryPointer = (unsigned char*)stmt_info->query;
+		CurrentQuery.QueryLength = stmt_info->query_length;
 	}
 
 	myds->myconn->local_stmts->backend_insert(stmt_info, extended_query_info.stmt_backend_id);
