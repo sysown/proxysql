@@ -215,6 +215,8 @@ struct PgSQL_Extended_Query_Info {
 	const char* stmt_client_portal_name;
 	const PgSQL_Bind_Message* bind_msg;
 	const PgSQL_STMT_Global_info* stmt_info;
+	// Keeps 'stmt_info' alive when it is not the client's statement: see PgSQL_Session::stmt_for_settings().
+	std::shared_ptr<const PgSQL_STMT_Global_info> stmt_other_settings;
 	uint64_t stmt_global_id;
 	uint32_t stmt_backend_id;
 	// Row limit for an Execute. Honored on the wire ONLY for NAMED portals
@@ -528,6 +530,7 @@ private:
 	bool extq_can_buffer();
 	bool extq_must_stop(const PktType& msg);
 	std::shared_ptr<const PgSQL_STMT_Global_info> extq_find_stmt(const char* name);
+	std::shared_ptr<const PgSQL_STMT_Global_info> stmt_for_settings(const PgSQL_STMT_Global_info& s) const;
 	bool extq_find_portal(const char* name, PgSQL_Portal_Ref& ref);
 	void extq_buffer_message();
 	std::string extq_take_replies(unsigned int out_before, bool& error);

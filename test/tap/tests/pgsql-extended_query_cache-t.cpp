@@ -206,6 +206,19 @@ int main() {
 	cached(admin, c, execution("date", "2024-03-04"), "2024-03-04");
 	send_extended_messages_and_read_reply(c, msg('Q', str("SET DateStyle='SQL, DMY'")));
 	cached(admin, c, execution("date", "2024-03-04"), "04/03/2024");
+	// The literal of a prepared statement keeps the time zone it was read under. A result cached by a client that
+	// changed its TimeZone after it prepared must not reach one that prepared under the new TimeZone.
+	const char* epoch = "SELECT /*ext_cache*/ extract(epoch from '2024-01-01 00:00'::timestamptz)::bigint + $1";
+	PGconn* moved = connect(); PGconn* tokyo = connect();
+	send_extended_messages_and_read_reply(moved, msg('Q', str("SET TimeZone='UTC'")));
+	prepare(moved, "epoch", epoch, 20);
+	send_extended_messages_and_read_reply(moved, msg('Q', str("SET TimeZone='Asia/Tokyo'")));
+	r = send_extended_messages_and_read_reply(moved, execution("epoch", "0") + msg('S'));
+	diag("Prepared under UTC, run under Asia/Tokyo: %s", r.rows.empty() ? "no row" : r.rows[0].c_str());
+	send_extended_messages_and_read_reply(tokyo, msg('Q', str("SET TimeZone='Asia/Tokyo'")));
+	prepare(tokyo, "epoch", epoch, 20);
+	cached(admin, tokyo, execution("epoch", "0"), "1704034800");
+	PQfinish(moved); PQfinish(tokyo);
 	prepare(c, "schema", "SELECT /*ext_cache*/ current_schema()::text || $1");
 	send_extended_messages_and_read_reply(c, msg('Q', str("SET search_path=public")));
 	cached(admin, c, execution("schema", "!"), "public!");

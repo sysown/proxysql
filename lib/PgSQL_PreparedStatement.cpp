@@ -15,7 +15,7 @@ const int PS_GLOBAL_STATUS_FIELD_NUM = 8;
 
 static uint64_t stmt_compute_hash(const char *user,
 	const char *database, const char *query, unsigned int query_length, const Parse_Param_Types& param_types,
-	uint32_t search_path_hash) {
+	const PgSQL_Parse_Settings& settings) {
 	// two random seperators
 	static const char DELIM1[] = "-ZiODNjvcNHTFaARXoqqSPDqQe-";
 	static const char DELIM2[] = "-aSfpWDoswfuRsJXqZKfcelzCL-";
@@ -55,14 +55,14 @@ static uint64_t stmt_compute_hash(const char *user,
 		memcpy(buf + l, &size, sizeof(uint16_t)); l += sizeof(uint16_t); // write number of parameter types
 		memcpy(buf + l, param_types.data(), size * sizeof(uint32_t)); l += (size * sizeof(uint32_t)); // write each parameter type
 	}
-	// The search_path goes in as the seed: it is already a hash, and this keeps it out of the buffer.
-	uint64_t hash = SpookyHash::Hash64(buf, l, search_path_hash);
+	// The settings go in as the seed: they are already hashes, and this keeps them out of the buffer.
+	uint64_t hash = SpookyHash::Hash64(buf, l, (uint64_t)settings.literals << 32 | settings.search_path);
 	return hash;
 }
 
 PgSQL_STMT_Global_info::PgSQL_STMT_Global_info(uint64_t id, const char *_user, const char *_database, const char *_query,
                                                unsigned int _query_len, Parse_Param_Types&& _ppt,
-											   const char *_first_comment, uint64_t _h) {
+											   const char *_first_comment, uint64_t _h, const PgSQL_Parse_Settings& _settings) {
 	total_mem_usage = 0;
 	statement_id = id;
 	ref_count_client = 0;
@@ -78,6 +78,7 @@ PgSQL_STMT_Global_info::PgSQL_STMT_Global_info(uint64_t id, const char *_user, c
 	parse_param_types = std::move(_ppt);
 	PgQueryCmd = PGSQL_QUERY__UNINITIALIZED;
 	hash = _h;
+	parse_settings = _settings;
 	calculate_mem_usage();
 }
 
@@ -90,6 +91,20 @@ PgSQL_STMT_Global_info::~PgSQL_STMT_Global_info() {
 	if (digest_text)
 		free(digest_text);
 	parse_param_types.clear(); // clear the parameter types vector
+}
+
+std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Global_info::with_settings(
+	const PgSQL_Parse_Settings& settings, uint64_t new_hash) const {
+	auto s = std::make_shared<PgSQL_STMT_Global_info>(0, username, dbname, query, query_length,
+		Parse_Param_Types(parse_param_types), first_comment, new_hash, settings);
+	if (digest_text) {
+		s->digest_text = strdup(digest_text);
+		s->digest = digest;
+	}
+	s->PgQueryCmd = PgQueryCmd;
+	s->scan_found = scan_found;
+	s->calculate_mem_usage();
+	return s;
 }
 
 void PgSQL_STMT_Global_info::calculate_mem_usage() {
@@ -230,8 +245,8 @@ uint32_t PgSQL_STMT_Local::find_backend_stmt_id_from_global_id(uint64_t global_i
 
 uint64_t PgSQL_STMT_Local::compute_hash(const char *user,
 	const char *database, const char *query, unsigned int query_length, const Parse_Param_Types& param_types,
-	uint32_t search_path_hash) {
-	uint64_t hash = stmt_compute_hash(user, database, query, query_length, param_types, search_path_hash);
+	const PgSQL_Parse_Settings& settings) {
+	uint64_t hash = stmt_compute_hash(user, database, query, query_length, param_types, settings);
 	return hash;
 }
 
@@ -356,7 +371,7 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Manager::find_prepared_
 	return ret;
 }
 
-std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Manager::add_prepared_statement(uint64_t hash, const char* user, const char* database, const char* query,
+std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Manager::add_prepared_statement(uint64_t hash, const PgSQL_Parse_Settings& settings, const char* user, const char* database, const char* query,
 	unsigned int query_len, Parse_Param_Types&& ppt, const char* first_comment, const char* digest_text, uint64_t digest, 
 	PGSQL_QUERY_command PgQueryCmd, uint32_t scan_found, bool lock) {
 	std::shared_ptr<const PgSQL_STMT_Global_info> ret = nullptr;
@@ -378,7 +393,7 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Manager::add_prepared_s
 			next_statement_id++;
 		}
 
-		auto stmt_info = std::make_shared<PgSQL_STMT_Global_info>(next_id, user, database, query, query_len, std::move(ppt), first_comment, hash);
+		auto stmt_info = std::make_shared<PgSQL_STMT_Global_info>(next_id, user, database, query, query_len, std::move(ppt), first_comment, hash, settings);
 		stmt_info->scan_found = scan_found;
 
 		if (digest_text) {
