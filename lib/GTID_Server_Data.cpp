@@ -8,6 +8,9 @@
 #include <cstring>
 #include "ev.h"
 #include <iterator>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 
 
 extern ProxySQL_Admin *GloAdmin;
@@ -169,6 +172,30 @@ struct ev_io * new_connect_watcher(char *address, uint16_t gtid_port, uint16_t m
 	}
 
 	ioctl_FIONBIO(s,1);
+
+	// The reader is silent while the server is idle, so a dead stream (partition,
+	// reader restarted behind the same address) looks idle and the GTID set freezes.
+	// Keepalive turns it into a read error within ~30 s; reader_cb() then reconnects.
+	{
+		int on = 1;
+		setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#ifdef TCP_KEEPIDLE
+		int idle = 10;
+		setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+		int intvl = 5;
+		setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+#ifdef TCP_KEEPCNT
+		int cnt = 3;
+		setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+#ifdef TCP_USER_TIMEOUT
+		unsigned int user_timeout_ms = 30000;
+		setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout_ms, sizeof(user_timeout_ms));
+#endif
+	}
 
 	struct addrinfo hints;
 	struct addrinfo *res = NULL;
