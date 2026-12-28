@@ -17,6 +17,7 @@
 #include "libpq-fe.h"
 #include "tap.h"
 #include "command_line.h"
+#include "pgsql_utils.h"
 
 namespace {
 CommandLine cl;
@@ -209,12 +210,15 @@ int main() {
 	// The literal of a prepared statement keeps the time zone it was read under. A result cached by a client that
 	// changed its TimeZone after it prepared must not reach one that prepared under the new TimeZone.
 	const char* epoch = "SELECT /*ext_cache*/ extract(epoch from '2024-01-01 00:00'::timestamptz)::bigint + $1";
+	// With an empty pool, the first client's two executions use one connection. The first one makes sure the statement
+	// is prepared there under UTC: ProxySQL answers a Parse it already knows without a backend.
+	if (pg_pool_drain(admin, 0) != 0) BAIL_OUT("Cannot empty the connection pool");
 	PGconn* moved = connect(); PGconn* tokyo = connect();
 	send_extended_messages_and_read_reply(moved, msg('Q', str("SET TimeZone='UTC'")));
 	prepare(moved, "epoch", epoch, 20);
+	row(send_extended_messages_and_read_reply(moved, execution("epoch", "0") + msg('S')), "1704067200");
 	send_extended_messages_and_read_reply(moved, msg('Q', str("SET TimeZone='Asia/Tokyo'")));
-	r = send_extended_messages_and_read_reply(moved, execution("epoch", "0") + msg('S'));
-	diag("Prepared under UTC, run under Asia/Tokyo: %s", r.rows.empty() ? "no row" : r.rows[0].c_str());
+	row(send_extended_messages_and_read_reply(moved, execution("epoch", "0") + msg('S')), "1704067200");
 	send_extended_messages_and_read_reply(tokyo, msg('Q', str("SET TimeZone='Asia/Tokyo'")));
 	prepare(tokyo, "epoch", epoch, 20);
 	cached(admin, tokyo, execution("epoch", "0"), "1704034800");

@@ -539,7 +539,7 @@ static void literal_settings_cases(const char* mode, PGconn* be, const std::func
 		PGConnPtr c2 = proxyConnWith("TimeZone", "UTC");
 		const std::string other = unnamed_value(c2.get(), q);
 		const std::string own = unnamed_value(c.get(), q);
-		ok(other == utc && own == tokyo,
+		ok(moved == tokyo && other == utc && own == tokyo,
 			"%s: a statement run under another TimeZone on a new backend connection ('%s'): a UTC client gets '%s', a Tokyo one '%s'",
 			mode, moved.c_str(), other.c_str(), own.c_str());
 	}
