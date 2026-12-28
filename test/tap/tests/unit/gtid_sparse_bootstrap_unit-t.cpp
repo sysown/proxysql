@@ -102,13 +102,13 @@ static void test_id_in_interval_position_rejected() {
  * @brief An empty interval field is rejected, as before sparse sets were accepted.
  */
 static void test_empty_interval_rejected() {
-	const char *cases[] = { "::7", ":7:" };
-	for (const char *suffix : cases) {
+	const char *cases[] = { "1-3::7", "1-3:7:" };
+	for (const char *intervals : cases) {
 		GTID_Server_Data sd(nullptr, LOOPBACK_ADDRESS, 0, 3306);
-		stuff_buffer(sd, std::string("ST=") + UUID_A + ":1-3" + suffix + "\n");
+		stuff_buffer(sd, std::string("ST=") + UUID_A + ":" + intervals + "\n");
 		ok(sd.read_next_gtid() == false && sd.active == false
 		       && sd.gtid_executed_to_string().empty(),
-		   "rejected ST: 'uuid:1-3%s' (empty field) disconnects and keeps nothing", suffix);
+		   "rejected ST: 'uuid:%s' (empty field) disconnects and keeps nothing", intervals);
 	}
 }
 
