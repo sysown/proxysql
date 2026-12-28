@@ -498,6 +498,20 @@ static bool accept_id_flavor(int &current, int candidate) {
 	return current == candidate;
 }
 
+/**
+ * @brief Adds every interval of @p src to @p dst.
+ * @return true if @p dst changed.
+ */
+static bool add_all(GTID_Set& dst, const GTID_Set& src) {
+	bool updated = false;
+	for (const auto& entry : src.map) {
+		for (const auto& iv : entry.second) {
+			updated = dst.add(entry.first, iv) || updated;
+		}
+	}
+	return updated;
+}
+
 bool GTID_Server_Data::read_next_gtid() {
 	pthread_rwlock_wrlock(&executed_rwlock);
 	if (len==0) {
@@ -519,58 +533,47 @@ bool GTID_Server_Data::read_next_gtid() {
 		memcpy(bs, data+pos+3, l-3);
 		bs[l-3] = '\0';
 		char *saveptr1=NULL;
-		char *saveptr2=NULL;
 		char *token = NULL;
-		char *subtoken = NULL;
 		char *str1 = NULL;
-		char *str2 = NULL;
 		bool updated = false;
 		// Merged into gtid_executed only if the whole line is valid (#6723).
 		GTID_Set bootstrap_set;
+
+		// One entry: the id (UUID or MariaDB domain), then one or more of its
+		// intervals, as in @@gtid_executed: 'uuid:1-3:7:10-12' (#6723).
+		auto parse_entry = [this, &bootstrap_set](char *entry) -> bool {
+			// strtok_r() skips empty fields: reject 'id::1', ':1' and 'id:1:' first.
+			const size_t entry_len = strlen(entry);
+			if (entry[0] == ':' || entry[entry_len - 1] == ':' || strstr(entry, "::") != NULL) {
+				return false;
+			}
+			char *saveptr = NULL;
+			char *id = strtok_r(entry, ":", &saveptr);
+			const size_t id_len = strlen(id); // NOSONAR(cpp:S5813): strtok_r() returns a NUL-terminated token inside the NUL-terminated `bs` copy of the record.
+			if (!accept_id_flavor(gtid_flavor, detect_id_flavor(id, id_len))) {
+				return false; // unknown id, or a flavor change within one bootstrap line
+			}
+			if (copy_gtid_reader_id(id, id_len, uuid_server, sizeof(uuid_server)) < 0) {
+				return false;
+			}
+			int intervals = 0;
+			for (char *s = strtok_r(NULL, ":", &saveptr); s != NULL; s = strtok_r(NULL, ":", &saveptr)) {
+				TrxId_Interval iv(trxid_t(0));
+				if (!TrxId_Interval::parse(s, &iv)) {
+					return false;
+				}
+				bootstrap_set.add((std::string)uuid_server, iv);
+				intervals++;
+			}
+			return intervals > 0; // an id needs at least one interval
+		};
 
 		for (str1 = bs; ; str1 = NULL) {
 			token = strtok_r(str1, ",", &saveptr1);
 			if (token == NULL) {
 				break;
 			}
-			int j = 0;
-			// strtok_r() skips empty fields: reject 'id::1', ':1' and 'id:1:' first.
-			const size_t token_len = strlen(token);
-			if (token[0] == ':' || token[token_len - 1] == ':' || strstr(token, "::") != NULL) {
-				invalid_msg = true;
-				break;
-			}
-			for (str2 = token; ; str2 = NULL) {
-				subtoken = strtok_r(str2, ":", &saveptr2);
-				if (subtoken == NULL) {
-					break;
-					}
-				j++;
-				// First token: the id (UUID or MariaDB domain). Every later
-				// token is one of its intervals, as in @@gtid_executed (#6723).
-				if (j == 1) { // we are reading the id
-					const size_t subtoken_len = strlen(subtoken); // NOSONAR(cpp:S5813): strtok_r() returns a NUL-terminated token inside the NUL-terminated `bs` copy of the record.
-					if (!accept_id_flavor(gtid_flavor,
-					                      detect_id_flavor(subtoken, subtoken_len))) {
-						// unknown id, or a flavor change within one bootstrap line
-						invalid_msg = true;
-						break;
-					}
-					if (copy_gtid_reader_id(subtoken, subtoken_len, uuid_server,
-					                         sizeof(uuid_server)) < 0) {
-						invalid_msg = true;
-						break;
-					}
-				} else { // we are reading the trxid or trxid range
-					TrxId_Interval iv(trxid_t(0));
-					if (!TrxId_Interval::parse(subtoken, &iv)) {
-						invalid_msg = true;
-						break;
-					}
-					bootstrap_set.add((std::string)uuid_server, iv);
-				}
-			}
-			if (invalid_msg || j < 2) { // an id needs at least one interval
+			if (!parse_entry(token)) {
 				invalid_msg = true;
 				break;
 			}
@@ -579,11 +582,7 @@ bool GTID_Server_Data::read_next_gtid() {
 		free(bs);
 
 		if (!invalid_msg) {
-			for (const auto& entry : bootstrap_set.map) {
-				for (const auto& iv : entry.second) {
-					updated = gtid_executed.add(entry.first, iv) || updated;
-				}
-			}
+			updated = add_all(gtid_executed, bootstrap_set);
 		}
 
 		if (invalid_msg) {
