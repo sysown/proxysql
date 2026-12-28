@@ -179,9 +179,13 @@ struct ev_io * new_connect_watcher(char *address, uint16_t gtid_port, uint16_t m
 	{
 		int on = 1;
 		setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
-#ifdef TCP_KEEPIDLE
+#if defined(TCP_KEEPIDLE) || defined(TCP_KEEPALIVE)
 		int idle = 10;
+# ifdef TCP_KEEPIDLE
 		setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+# else // macOS
+		setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+# endif
 #endif
 #ifdef TCP_KEEPINTVL
 		int intvl = 5;
