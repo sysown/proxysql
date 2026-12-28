@@ -534,6 +534,12 @@ bool GTID_Server_Data::read_next_gtid() {
 				break;
 			}
 			int j = 0;
+			// strtok_r() skips empty fields: reject 'id::1', ':1' and 'id:1:' first.
+			const size_t token_len = strlen(token);
+			if (token[0] == ':' || token[token_len - 1] == ':' || strstr(token, "::") != NULL) {
+				invalid_msg = true;
+				break;
+			}
 			for (str2 = token; ; str2 = NULL) {
 				subtoken = strtok_r(str2, ":", &saveptr2);
 				if (subtoken == NULL) {
