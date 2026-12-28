@@ -543,7 +543,7 @@ bool GTID_Server_Data::read_next_gtid() {
 		// intervals, as in @@gtid_executed: 'uuid:1-3:7:10-12' (#6723).
 		auto parse_entry = [this, &bootstrap_set](char *entry) -> bool {
 			// strtok_r() skips empty fields: reject 'id::1', ':1' and 'id:1:' first.
-			const size_t entry_len = strlen(entry);
+			const size_t entry_len = strlen(entry); // NOSONAR(cpp:S5813): a strtok_r() token inside the NUL-terminated `bs` copy of the record.
 			if (entry[0] == ':' || entry[entry_len - 1] == ':' || strstr(entry, "::") != NULL) {
 				return false;
 			}
