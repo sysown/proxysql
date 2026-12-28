@@ -22,7 +22,7 @@ core_unit_suite-t := \
 	worker_timeout_unit-t
 
 mysql_unit_suite-t := \
-	ffto_protocol_unit-t ffto_state_machine_unit-t gtid_parse_unit-t \
+	ffto_protocol_unit-t ffto_state_machine_unit-t gtid_parse_unit-t gtid_reader_keepalive_unit-t \
 	gtid_server_data_unit-t gtid_session_track_overflow_unit-t gtid_set_separator_unit-t \
 	gtid_set_unit-t gtid_trxid_interval_unit-t gtid_wire_contract_unit-t \
 	gtid_writer_fallback_route_unit-t mysql_backend_auth_in_use_unit-t mysql_client_packet_size_unit-t \
