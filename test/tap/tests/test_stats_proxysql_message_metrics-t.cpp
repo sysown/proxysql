@@ -24,12 +24,28 @@ using std::string;
 using MysqlConn = std::unique_ptr<MYSQL, decltype(&mysql_close)>;
 using MysqlRes = std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)>;
 
-int induce_set_parsing_failure(MYSQL* proxy) {
-	int rc = mysql_query(proxy, "SET NAMES");
+/**
+ * @brief A SET that no parser of ProxySQL reads: it is logged with PMC-10002 and forwarded.
+ * @details The session that sent it is locked on its hostgroup, and the SET statements of a
+ *   locked session are forwarded without being parsed: a second failure on the same
+ *   connection would not be counted. Every call opens a connection of its own.
+ */
+int induce_set_parsing_failure(const CommandLine& cl) {
+	MysqlConn proxy{mysql_init(nullptr), &mysql_close};
+	if (!proxy) {
+		fprintf(stderr, "File %s, line %d, Error: mysql_init failed for 'proxy'\n", __FILE__, __LINE__);
+		return EXIT_FAILURE;
+	}
+	if (!mysql_real_connect(proxy.get(), cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
+		fprintf(stderr, "File %s, line %d, Error: %s\n", __FILE__, __LINE__, mysql_error(proxy.get()));
+		return EXIT_FAILURE;
+	}
+
+	int rc = mysql_query(proxy.get(), "SET sql_mode =");
 	if (rc != EXIT_FAILURE) {
 		diag(
-			"Invalid query 'SET NAMES' should have failed - ErrCode: %d, ErrMsg: %s",
-			mysql_errno(proxy), mysql_error(proxy)
+			"Invalid query 'SET sql_mode =' should have failed - ErrCode: %d, ErrMsg: %s",
+			mysql_errno(proxy.get()), mysql_error(proxy.get())
 		);
 		return EXIT_FAILURE;
 	}
@@ -67,26 +83,16 @@ int main(int argc, char** argv) {
 		return EXIT_FAILURE;
 	}
 
-	MysqlConn proxy{mysql_init(nullptr), &mysql_close};
 	MysqlConn proxy_admin{mysql_init(nullptr), &mysql_close};
 
-	// Initialize connections. Note: mysql_init returns NULL on failure; do
-	// not call mysql_error on a NULL handle (undefined behavior).
-	if (!proxy) {
-		fprintf(stderr, "File %s, line %d, Error: mysql_init failed for 'proxy'\n",
-				__FILE__, __LINE__);
-		return EXIT_FAILURE;
-	}
+	// Note: mysql_init returns NULL on failure; do not call mysql_error on a NULL handle
+	// (undefined behavior).
 	if (!proxy_admin) {
 		fprintf(stderr, "File %s, line %d, Error: mysql_init failed for 'proxy_admin'\n",
 				__FILE__, __LINE__);
 		return EXIT_FAILURE;
 	}
 
-	if (!mysql_real_connect(proxy.get(), cl.host, cl.username, cl.password, NULL, cl.port, NULL, 0)) {
-		fprintf(stderr, "File %s, line %d, Error: %s\n", __FILE__, __LINE__, mysql_error(proxy.get()));
-		return EXIT_FAILURE;
-	}
 	if (!mysql_real_connect(proxy_admin.get(), cl.host, cl.admin_username, cl.admin_password, NULL, cl.admin_port, NULL, 0)) {
 		fprintf(stderr, "File %s, line %d, Error: %s\n", __FILE__, __LINE__, mysql_error(proxy_admin.get()));
 		return EXIT_FAILURE;
@@ -99,7 +105,7 @@ int main(int argc, char** argv) {
 
 	// Create failure triggering the intented logging: PMC-10002
 	{
-		if (induce_set_parsing_failure(proxy.get()) != EXIT_SUCCESS) { return EXIT_FAILURE; }
+		if (induce_set_parsing_failure(cl) != EXIT_SUCCESS) { return EXIT_FAILURE; }
 	}
 
 	// Check table is populated
@@ -154,7 +160,7 @@ int main(int argc, char** argv) {
 			// Check that values are properly incremented
 			usleep(1000*1500);
 
-			if (induce_set_parsing_failure(proxy.get()) != EXIT_SUCCESS) { return EXIT_FAILURE; }
+			if (induce_set_parsing_failure(cl) != EXIT_SUCCESS) { return EXIT_FAILURE; }
 			MYSQL_QUERY(proxy_admin.get(), "SELECT * FROM stats.stats_proxysql_message_metrics");
 			// unique_ptr::reset() frees the previous result set before taking
 			// ownership of the new one.

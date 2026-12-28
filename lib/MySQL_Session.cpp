@@ -10425,6 +10425,16 @@ __process_parsed_set:
 						// No parser reads the statement. It is forwarded as it is, and whatever it
 						// changes on the backend connection is unknown here: the session has to
 						// stay on that connection's hostgroup.
+						if (memchr((const char *)CurrentQuery.QueryPointer, '@', CurrentQuery.QueryLength) == NULL) {
+							// PMC-10002: A query has failed to be parsed. This can be due a incorrect query or
+							// due to ProxySQL not being able to properly parse it. As before, a statement
+							// with a '@' is not reported here: a SET of a user variable is not an error.
+							// There is no digest text with mysql-query_digests=0.
+							const char* digest_text = mysql_thread___parse_failure_logs_digest ? CurrentQuery.get_digest_text() : NULL;
+							const string nqn = digest_text ? string(digest_text)
+								: string((char *)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
+							proxy_error2(10002, "Unable to parse query. If correct, report it as a bug: %s\n", nqn.c_str());
+						}
 						unable_to_parse_set_statement(lock_hostgroup);
 						return false;
 					}
