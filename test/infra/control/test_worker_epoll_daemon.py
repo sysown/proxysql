@@ -10,6 +10,7 @@ import time
 import unittest
 
 from test_module_lifecycle import IsolatedDaemonTest
+from test_module_startup import thread_names
 
 try:
     import pymysql
@@ -47,6 +48,11 @@ class WorkerEpoll(IsolatedDaemonTest):
     def non_idle(self, daemon, protocol):
         return int(daemon.query(f"SELECT Variable_Value FROM stats_{protocol}_global "
                                 "WHERE Variable_Name='Client_Connections_non_idle'").stdout.strip())
+
+    def expect_non_idle(self, daemon, protocol, count, description):
+        # Workers update the counter once per second: don't accept a value from before the last change.
+        time.sleep(2.2)
+        wait_for(lambda: self.non_idle(daemon, protocol) == count, description)
 
     def configure(self, daemon, protocol):
         daemon.query(
@@ -87,8 +93,7 @@ class WorkerEpoll(IsolatedDaemonTest):
 
     def test_idle_threads_option_is_ignored(self):
         def threads(daemon):
-            names = Path(f"/proc/{daemon.process.pid}/task").glob("*/comm")
-            return sorted(name.read_text().strip() for name in names)
+            return sorted(thread_names(Path(f"/proc/{daemon.process.pid}/task")))
 
         plain = self.daemon()
         self.assertNotIn("--idle-threads", plain.output())
@@ -96,6 +101,7 @@ class WorkerEpoll(IsolatedDaemonTest):
         wait_for(lambda: threads(daemon) == threads(plain), "--idle-threads started more threads")
         self.configure(daemon, "mysql")
         daemon.query("SET mysql-session_idle_show_processlist=false")
+        daemon.query("SET mysql-connect_timeout_server_max=60000")
         daemon.query("LOAD MYSQL VARIABLES TO RUNTIME")
         clients = []
         try:
@@ -103,22 +109,31 @@ class WorkerEpoll(IsolatedDaemonTest):
                 while len(clients) < total:
                     clients.append(pymysql.connect(host="127.0.0.1", port=daemon.mysql,
                                                    user="worker_epoll", password="worker_epoll",
-                                                   connect_timeout=3, read_timeout=3, autocommit=True))
+                                                   connect_timeout=3, read_timeout=60, autocommit=True))
             # Below the epoll threshold the worker keeps polling, idle clients are hidden all the same.
             connect(1)
             wait_for(lambda: self.clients(daemon, "mysql") == 0, "idle client still visible")
-            wait_for(lambda: self.non_idle(daemon, "mysql") == 0, "idle client counted as non idle")
+            self.expect_non_idle(daemon, "mysql", 0, "idle client counted as non idle")
             clients[0].ping(reconnect=False)
-            # No server is configured, so the query waits for one: its client is not idle.
-            query = threading.Thread(target=lambda: self.assertRaises(pymysql.Error, clients[0].query, "SELECT 1"))
+            # No server is configured, so the query waits for one until it is killed: its client is not idle.
+            outcome = []
+            def run_query():
+                try:
+                    outcome.append(clients[0].query("SELECT 1"))
+                except pymysql.Error as error:
+                    outcome.append(error)
+            query = threading.Thread(target=run_query)
             query.start()
-            wait_for(lambda: self.non_idle(daemon, "mysql") == 1, "client with a running query not counted")
+            self.expect_non_idle(daemon, "mysql", 1, "client with a running query not counted")
             connect(20)
             wait_for(lambda: self.watched_frontends(daemon) >= 20, "worker did not enter frontend epoll mode")
-            wait_for(lambda: self.non_idle(daemon, "mysql") == 1, "only the running query should be counted")
+            self.expect_non_idle(daemon, "mysql", 1, "only the running query should be counted")
+            self.assertEqual(outcome, [], "the query ended too early")
+            daemon.query(f"KILL CONNECTION {clients[0].thread_id()}")
             query.join()
+            self.assertIsInstance(outcome[0], pymysql.Error)
             wait_for(lambda: self.clients(daemon, "mysql") == 0, "parked clients still visible")
-            wait_for(lambda: self.non_idle(daemon, "mysql") == 0, "parked clients counted as non idle")
+            self.expect_non_idle(daemon, "mysql", 0, "parked clients counted as non idle")
         finally:
             for client in clients:
                 client.close()
@@ -143,11 +158,11 @@ class WorkerEpoll(IsolatedDaemonTest):
                     clients.append(conn)
                 self.assertTrue(conn and libpq.PQstatus(conn) == 0, "PostgreSQL connection failed")
                 if len(clients) == 1:
-                    wait_for(lambda: self.non_idle(daemon, "pgsql") == 0, "idle client counted as non idle")
+                    self.expect_non_idle(daemon, "pgsql", 0, "idle client counted as non idle")
             wait_for(lambda: self.watched_frontends(daemon) >= 150,
                      "worker did not enter frontend epoll mode")
             wait_for(lambda: self.clients(daemon, "pgsql") == 150, "clients missing from processlist")
-            wait_for(lambda: self.non_idle(daemon, "pgsql") == 0, "parked clients counted as non idle")
+            self.expect_non_idle(daemon, "pgsql", 0, "parked clients counted as non idle")
             daemon.query("SET pgsql-session_idle_show_processlist=false")
             daemon.query("LOAD PGSQL VARIABLES TO RUNTIME")
             wait_for(lambda: self.clients(daemon, "pgsql") == 0, "parked clients still visible")

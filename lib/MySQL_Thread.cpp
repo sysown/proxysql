@@ -5442,7 +5442,7 @@ void MySQL_Thread::process_all_sessions() {
 		if (maintenance_loop) {
 			unsigned long long sess_time = sess->IdleTime();
 #if PROXYSQL_WORKER_EPOLL
-			if (!sess->mirror && !session_is_idle(*sess, curtime, mysql_thread___session_idle_ms)) ++non_idle;
+			if (sess->client_myds && !sess->mirror && !session_is_idle(*sess, curtime, mysql_thread___session_idle_ms)) ++non_idle;
 #endif
 #ifdef IDLE_THREADS
 			if (idle_maintenance_thread==false)
@@ -5543,7 +5543,7 @@ void MySQL_Thread::process_all_sessions() {
 #endif // PROXYSQL31
 	if (maintenance_loop) {
 #if PROXYSQL_WORKER_EPOLL
-		non_idle_clients.store(non_idle, std::memory_order_relaxed);
+		non_idle_clients = non_idle;
 #endif
 		unsigned int total_active_transactions_tmp;
 		total_active_transactions_tmp=__sync_add_and_fetch(&status_variables.active_transactions,0);
@@ -7291,7 +7291,7 @@ unsigned int MySQL_Threads_Handler::get_non_idle_client_connections() {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads[i].worker;
 			if (thr)
 #if PROXYSQL_WORKER_EPOLL
-				q+=thr->non_idle_clients.load(std::memory_order_relaxed);
+				q+=thr->non_idle_clients;
 #else
 				q+=__sync_fetch_and_add(&thr->mysql_sessions->len,0);
 #endif

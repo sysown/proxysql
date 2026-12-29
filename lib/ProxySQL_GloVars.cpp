@@ -502,8 +502,8 @@ void ProxySQL_GlobalVariables::process_opts_pre() {
 		__cmd_proxysql_reload=true;
 	}
 
-#if defined(IDLE_THREADS) && !PROXYSQL_WORKER_EPOLL
 	// With worker epoll the option is accepted and ignored.
+#if defined(IDLE_THREADS) && !PROXYSQL_WORKER_EPOLL
 	if (opt->isSet("--idle-threads")) {
 		global.idle_threads=true;
 		glovars.idle_threads=true;

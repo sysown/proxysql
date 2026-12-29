@@ -58,19 +58,32 @@ inline bool waiter_frontend_alive(S& session) {
 }
 
 #if PROXYSQL_WORKER_EPOLL
-// Whether the client has been idle for idle_ms. A worker with few sessions does not
-// park idle ones, but the processlists and Client_Connections_non_idle must still tell
-// them apart. Called by the worker, or under its mutex.
+// Whether the session only waits for its client to send something. The rules for
+// parking a client and for showing or counting it as idle are the same.
+// Called by the worker, or under its mutex.
 template<class S>
-inline bool session_is_idle(S& session, unsigned long long now, unsigned idle_ms) {
-	auto *client_myds = session.client_myds;
-	if (session.mirror || session.status != WAITING_CLIENT_DATA || !client_myds ||
-		client_myds->DSS != STATE_SLEEP || proxysql_stream_output_pending(*client_myds) ||
-		session.has_any_backend()) return false;
-	auto& polls = session.thread->mypolls;
-	const int idx = client_myds->poll_fds_idx;
-	if (idx < 0 || static_cast<unsigned>(idx) >= polls.len || polls.myds[idx] != client_myds) return false;
-	return std::max(polls.last_recv[idx], polls.last_sent[idx]) + 1000ULL * idle_ms < now;
+inline bool session_awaits_client(S& s, unsigned long long now) {
+	if (s.status != WAITING_CLIENT_DATA || !s.healthy || s.killed || s.mirror ||
+		!s.client_authenticated || s.active_transactions || s.continuation_queued ||
+		s.waiter_node.session || s.pause_until > now) return false;
+	auto *ds = s.client_myds;
+	auto& polls = s.thread->mypolls;
+	if (!ds || ds->DSS != STATE_SLEEP || ds->fd <= 0 || ds->wait_until ||
+		ds->pause_until > now || ds->mypolls != &polls) return false;
+	const unsigned n = ds->poll_fds_idx;
+	return n < polls.len && polls.myds[n] == ds;
+}
+
+// Whether the client has been idle for idle_ms. A worker with few sessions does not
+// park idle clients, but the processlists and Client_Connections_non_idle must still
+// tell them apart.
+template<class S>
+inline bool session_is_idle(S& s, unsigned long long now, unsigned idle_ms) {
+	if (!session_awaits_client(s, now) || proxysql_stream_output_pending(*s.client_myds) ||
+		s.has_any_backend()) return false;
+	const auto& polls = s.thread->mypolls;
+	const unsigned n = s.client_myds->poll_fds_idx;
+	return std::max(polls.last_recv[n], polls.last_sent[n]) + 1000ULL * idle_ms < now;
 }
 #endif
 #endif
