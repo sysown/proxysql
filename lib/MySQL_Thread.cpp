@@ -17,6 +17,7 @@ using json = nlohmann::json;
 #include "prometheus_helpers.h"
 #define MYSQL_THREAD_IMPLEMENTATION
 #include "proxysql.h"
+#include "query_classification_cache.h"
 #include "cpp.h"
 #include "MySQL_Thread.h"
 #ifdef PROXYSQL31
@@ -1457,8 +1458,8 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.query_digests_max_digest_length=2*1024;
 	variables.query_digests_max_query_length=65000; // legacy default
 #ifdef PROXYSQL31
-	variables.query_classification_cache_size=4096;
-	variables.query_classification_cache_key_length=2*1024; // every digest of the default query_digests_max_digest_length
+	variables.query_classification_cache_size=Query_Classification_Cache::default_size;
+	variables.query_classification_cache_key_length=Query_Classification_Cache::default_key_length; // every digest of the default query_digests_max_digest_length
 #endif // PROXYSQL31
 	variables.query_rules_fast_routing_algorithm=1;
 	variables.wait_timeout=8*3600*1000;
@@ -5572,8 +5573,9 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(query_digests_max_digest_length);
 	REFRESH_VARIABLE_INT(query_digests_max_query_length);
 #ifdef PROXYSQL31
-	REFRESH_VARIABLE_INT(query_classification_cache_size);
-	REFRESH_VARIABLE_INT(query_classification_cache_key_length);
+	// The cache of this thread keeps its settings: its users do not read them on every query.
+	mysql_query_classification_cache().configure(GloMTH->get_variable_int((char *)"query_classification_cache_size"),
+		GloMTH->get_variable_int((char *)"query_classification_cache_key_length"));
 #endif // PROXYSQL31
 	REFRESH_VARIABLE_INT(wait_timeout);
 	REFRESH_VARIABLE_INT(throttle_max_bytes_per_second_to_client);

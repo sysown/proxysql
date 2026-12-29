@@ -794,7 +794,6 @@ enum PGSQL_QUERY_command PgSQL_Query_Processor::query_parser_command_type(SQP_pa
 	// everything else derived from that digest (see query_classification_cache.h).
 	const auto ret = qp->digest_text == nullptr ? classify() : static_cast<PGSQL_QUERY_command>(
 		pgsql_query_classification_cache().get(QC_COMMAND, text, strlen(text), qp->digest, pgsql_thread___query_processor_parser,
-			pgsql_thread___query_classification_cache_size, pgsql_thread___query_classification_cache_key_length,
 			[&] { return static_cast<uint32_t>(classify()); }));
 #else
 	const auto ret = classify();

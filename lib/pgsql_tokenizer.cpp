@@ -10,10 +10,6 @@
 #include "query_classification_cache.h"
 
 extern __thread int  pgsql_thread___query_digests_max_query_length;
-#ifdef PROXYSQL31
-extern __thread int  pgsql_thread___query_classification_cache_size;
-extern __thread int  pgsql_thread___query_classification_cache_key_length;
-#endif // PROXYSQL31
 extern __thread bool pgsql_thread___query_digests_lowercase;
 extern __thread bool pgsql_thread___query_digests_replace_null;
 extern __thread bool pgsql_thread___query_digests_no_digits;
@@ -3851,7 +3847,6 @@ char* pgsql_query_full_digest(const char* query) {
 static uint32_t cached_pgsql_digest_scan(const char* digest) {
 #ifdef PROXYSQL31
 	return pgsql_query_classification_cache().get(QC_DIGEST_SCAN, digest, strlen(digest), 0,
-		pgsql_thread___query_classification_cache_size, pgsql_thread___query_classification_cache_key_length,
 		[&] { return pgsql_digest_scan(digest); });
 #else
 	return pgsql_digest_scan(digest);

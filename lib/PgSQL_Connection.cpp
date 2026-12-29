@@ -5896,8 +5896,7 @@ static uint32_t pgsql_digest_facts(const char* query_digest_text) {
 		return facts;
 	};
 #ifdef PROXYSQL31
-	return pgsql_query_classification_cache().get(QC_CONNECTION_FACTS, query_digest_text, strlen(query_digest_text), 0,
-		pgsql_thread___query_classification_cache_size, pgsql_thread___query_classification_cache_key_length, compute);
+	return pgsql_query_classification_cache().get(QC_CONNECTION_FACTS, query_digest_text, strlen(query_digest_text), 0, compute);
 #else
 	return compute();
 #endif

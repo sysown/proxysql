@@ -17,6 +17,7 @@ using json = nlohmann::json;
 #include "proxysql.h"
 #include "cpp.h"
 #include "PgSQL_Thread.h"
+#include "query_classification_cache.h"
 #ifdef PROXYSQL31
 #include "AdaptiveLocalCache.h"
 #include "DataStreamOutputPending.h"
@@ -1165,8 +1166,8 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.query_digests_max_digest_length = 2 * 1024;
 	variables.query_digests_max_query_length = 65000; // legacy default
 #ifdef PROXYSQL31
-	variables.query_classification_cache_size = 4096;
-	variables.query_classification_cache_key_length = 2 * 1024; // every digest of the default query_digests_max_digest_length
+	variables.query_classification_cache_size = Query_Classification_Cache::default_size;
+	variables.query_classification_cache_key_length = Query_Classification_Cache::default_key_length; // every digest of the default query_digests_max_digest_length
 #endif // PROXYSQL31
 	variables.query_rules_fast_routing_algorithm = 1;
 	variables.wait_timeout = 8 * 3600 * 1000;
@@ -4780,8 +4781,9 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___query_digests_max_digest_length = GloPTH->get_variable_int((char*)"query_digests_max_digest_length");
 	pgsql_thread___query_digests_max_query_length = GloPTH->get_variable_int((char*)"query_digests_max_query_length");
 #ifdef PROXYSQL31
-	pgsql_thread___query_classification_cache_size = GloPTH->get_variable_int((char*)"query_classification_cache_size");
-	pgsql_thread___query_classification_cache_key_length = GloPTH->get_variable_int((char*)"query_classification_cache_key_length");
+	// The cache of this thread keeps its settings: its users do not read them on every query.
+	pgsql_query_classification_cache().configure(GloPTH->get_variable_int((char*)"query_classification_cache_size"),
+		GloPTH->get_variable_int((char*)"query_classification_cache_key_length"));
 #endif // PROXYSQL31
 	pgsql_thread___query_processor_iterations = GloPTH->get_variable_int((char*)"query_processor_iterations");
 	pgsql_thread___query_processor_first_comment_parsing = GloPTH->get_variable_int((char*)"query_processor_first_comment_parsing");

@@ -1265,11 +1265,6 @@ __thread bool pgsql_thread___query_digests_track_hostname;
 __thread bool pgsql_thread___query_digests_keep_comment;
 __thread int  pgsql_thread___query_digests_max_digest_length;
 __thread int  pgsql_thread___query_digests_max_query_length;
-#ifdef PROXYSQL31
-// The defaults, for a thread that classifies a query without having refreshed its variables.
-__thread int  pgsql_thread___query_classification_cache_size = 4096;
-__thread int  pgsql_thread___query_classification_cache_key_length = 2048;
-#endif // PROXYSQL31
 __thread int  pgsql_thread___query_digests_grouping_limit;
 __thread int  pgsql_thread___query_digests_groups_grouping_limit;
 
@@ -1444,11 +1439,6 @@ __thread bool mysql_thread___query_digests_track_hostname;
 __thread bool mysql_thread___query_digests_keep_comment;
 __thread int mysql_thread___query_digests_max_digest_length;
 __thread int mysql_thread___query_digests_max_query_length;
-#ifdef PROXYSQL31
-// The defaults, for a thread that classifies a query without having refreshed its variables.
-__thread int mysql_thread___query_classification_cache_size = 4096;
-__thread int mysql_thread___query_classification_cache_key_length = 2048;
-#endif // PROXYSQL31
 __thread bool mysql_thread___parse_failure_logs_digest;
 __thread int mysql_thread___session_idle_ms;
 __thread int mysql_thread___hostgroup_manager_verbose;
@@ -1658,10 +1648,6 @@ extern __thread bool pgsql_thread___query_digests_track_hostname;
 extern __thread bool pgsql_thread___query_digests_keep_comment;
 extern __thread int  pgsql_thread___query_digests_max_digest_length;
 extern __thread int  pgsql_thread___query_digests_max_query_length;
-#ifdef PROXYSQL31
-extern __thread int  pgsql_thread___query_classification_cache_size;
-extern __thread int  pgsql_thread___query_classification_cache_key_length;
-#endif // PROXYSQL31
 extern __thread int  pgsql_thread___query_digests_grouping_limit;
 extern __thread int  pgsql_thread___query_digests_groups_grouping_limit;
 
@@ -1836,10 +1822,6 @@ extern __thread bool mysql_thread___query_digests_track_hostname;
 extern __thread bool mysql_thread___query_digests_keep_comment;
 extern __thread int mysql_thread___query_digests_max_digest_length;
 extern __thread int mysql_thread___query_digests_max_query_length;
-#ifdef PROXYSQL31
-extern __thread int mysql_thread___query_classification_cache_size;
-extern __thread int mysql_thread___query_classification_cache_key_length;
-#endif // PROXYSQL31
 extern __thread bool mysql_thread___parse_failure_logs_digest;
 extern __thread int mysql_thread___session_idle_ms;
 extern __thread int mysql_thread___hostgroup_manager_verbose;

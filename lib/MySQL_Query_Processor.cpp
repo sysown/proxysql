@@ -597,7 +597,6 @@ enum MYSQL_COM_QUERY_command MySQL_Query_Processor::query_parser_command_type(SQ
 	// everything else derived from that digest (see query_classification_cache.h).
 	const auto ret = qp->digest_text == nullptr ? classify() : static_cast<MYSQL_COM_QUERY_command>(
 		mysql_query_classification_cache().get(QC_COMMAND, text, strlen(text), qp->digest, mysql_thread___query_processor_parser,
-			mysql_thread___query_classification_cache_size, mysql_thread___query_classification_cache_key_length,
 			[&] { return static_cast<uint32_t>(classify()); }));
 #else
 	const auto ret = classify();
