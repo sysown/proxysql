@@ -94,7 +94,16 @@ enum : uint32_t {
 	PGSQL_SCAN_DO          = 1u << 1, // a statement starts with DO
 	PGSQL_SCAN_SET_CONFIG  = 1u << 2, // the word set_config anywhere (also "set_config")
 	PGSQL_SCAN_PG_SETTINGS = 1u << 3, // the word pg_settings anywhere (also "pg_settings")
-	PGSQL_SCAN_ALL         = PGSQL_SCAN_LISTEN | PGSQL_SCAN_DO | PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS,
+	// What leaves state on the backend connection, so the client has to keep it: a statement that starts with
+	// CREATE .. TEMP .., CREATE [TEMP] SEQUENCE or PREPARE, and the functions that take a session-level advisory
+	// lock (pg_[try_]advisory_lock[_shared]) anywhere.
+	PGSQL_SCAN_TEMP_OBJECT   = 1u << 5,
+	PGSQL_SCAN_SEQUENCE      = 1u << 6,
+	PGSQL_SCAN_PREPARE       = 1u << 7,
+	PGSQL_SCAN_ADVISORY_LOCK = 1u << 8,
+	PGSQL_SCAN_SESSION_STATE = PGSQL_SCAN_TEMP_OBJECT | PGSQL_SCAN_SEQUENCE | PGSQL_SCAN_PREPARE | PGSQL_SCAN_ADVISORY_LOCK,
+	PGSQL_SCAN_ALL         = PGSQL_SCAN_LISTEN | PGSQL_SCAN_DO | PGSQL_SCAN_SET_CONFIG | PGSQL_SCAN_PG_SETTINGS |
+		PGSQL_SCAN_SESSION_STATE,
 	// A statement after the first starts with SET or RESET, or with a transaction keyword (BEGIN,
 	// START, COMMIT, END, ROLLBACK, ABORT, SAVEPOINT, RELEASE, PREPARE). Only a Simple Query asks
 	// for it: a Parse holds one statement. Not in PGSQL_SCAN_ALL.
@@ -105,21 +114,28 @@ enum : uint32_t {
 // begins with it, by the rule of pgsql_stmt_first_keyword_is() (a Simple Query can carry several
 // statements, and checking only the first lets `SELECT 1; LISTEN ch` through, issue #6438); a
 // word target when it stands as a whole word outside kept comments, or as a quoted identifier.
-// A U&"..." identifier cannot be compared, so it counts as every word target: it can over-match.
+// A U&"..." identifier cannot be compared, so it counts as set_config and pg_settings: it can over-match.
 // From the point the scan is lost at -- the opening of an unterminated comment or quote -- any
 // whole-word occurrence of any target counts, so a damaged digest errs toward a match. That
 // includes the text of a kept comment cut at FIRST_COMMENT_MAX_LENGTH. A scan lost right after a
 // ';' also counts as PGSQL_SCAN_SET_RESET: the statement there cannot be read.
 uint32_t pgsql_digest_scan(const char* digest);
 
+// The session state that the first statement of `text` (a digest or the raw query) removes, as PGSQL_SCAN_* bits:
+// DISCARD TEMP|TEMPORARY, DISCARD SEQUENCES or SELECT [pg_catalog.]pg_advisory_unlock_all(), and nothing but that.
+// `alone`: no other statement follows it.
+uint32_t pgsql_released_state(const char* text, bool* alone);
+
 // Every target standing as a whole word anywhere in `text`, statement keywords included, by the
 // boundary rule of pgsql_text_has_word(). Raw text: words inside literals and comments count.
-// A U&"..." identifier counts as every word target, as in pgsql_digest_scan().
+// A U&"..." identifier counts as set_config and pg_settings, as in pgsql_digest_scan().
+// CREATE and PREPARE are common words in data, so each counts only where it can be the statement: CREATE before
+// [OR REPLACE] [LOCAL|GLOBAL] TEMP|TEMPORARY|SEQUENCE or a comment, PREPARE at the start of the text or after a ';'.
 // PGSQL_SCAN_SET_RESET counts when a ';' (any, also one inside a literal or comment) is followed,
 // past whitespace and comments, by a keyword PGSQL_SCAN_SET_RESET looks for, or by a comment that
 // holds a ';': every statement after the first follows a ';'. A ';' inside a literal can match too
 // (`SELECT 'a; RESET ALL'`), so a caller confirms the statements before relying on the bit.
-// Only the `targets` bits are reported; without PGSQL_SCAN_SET_RESET the ';' are not looked at.
+// Only the `targets` bits are reported; without PGSQL_SCAN_SET_RESET and PGSQL_SCAN_PREPARE the ';' are not looked at.
 // Linear in the text. Reads at most `len` bytes and stops at a NUL, so a query buffer is read in place.
 uint32_t pgsql_text_find_words(const char* text, size_t len = SIZE_MAX,
 	uint32_t targets = PGSQL_SCAN_ALL | PGSQL_SCAN_SET_RESET);

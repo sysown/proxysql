@@ -582,6 +582,11 @@ public:
 	void update_bytes_recv(uint64_t bytes_recv);
 	void update_bytes_sent(uint64_t bytes_sent);
 	void ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count);
+	// Keeps the connection with its client for the state a query left on it, from its PGSQL_SCAN_* bits.
+	void pin_session_state(uint32_t scan_found);
+	// The same for a query that succeeded, after it released what its first statement removed. `query` is its digest,
+	// or its text when there is none; NULL releases nothing.
+	void update_session_state(const char* query, uint32_t scan_found, bool simple_query);
 	// STATUS_PGSQL_CONNECTION_LISTEN from the statements of a digest: the last LISTEN or
 	// UNLISTEN * decides (see the definition).
 	void update_listen_status(const char* query_digest_text);
