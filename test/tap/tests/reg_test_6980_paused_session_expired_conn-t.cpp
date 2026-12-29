@@ -32,7 +32,7 @@ static void require_query(MYSQL* conn, const std::string& query) {
 int main() {
 	CommandLine cl;
 	if (cl.getEnv()) return EXIT_FAILURE;
-	plan(2);
+	plan(3);
 
 	MYSQL* admin = init_mysql_conn(cl.admin_host, cl.admin_port, cl.admin_username, cl.admin_password);
 	if (!admin) BAIL_OUT("Could not connect to ProxySQL Admin");
@@ -42,6 +42,8 @@ int main() {
 	// The connection expires 1s into the 5s pause. The maintenance loop runs about once per second,
 	// so it sees the expired connection several times before the session resumes.
 	require_query(admin, "SET mysql-auto_increment_delay_multiplex_timeout_ms=1000");
+	// The connection is held for the longer of this delay and the timeout above
+	require_query(admin, "SET mysql-connection_delay_multiplex_ms=0");
 	require_query(admin, "SET mysql-connect_retries_delay=5000");
 	require_query(admin, "SET mysql-connect_timeout_server_max=4000");
 	require_query(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
@@ -71,5 +73,14 @@ int main() {
 	ok(drop_err == 0, "The same client connection still works afterwards (error='%s')", mysql_error(client));
 
 	mysql_close(client);
+
+	MYSQL* new_client = init_mysql_conn(cl.host, cl.port, cl.username, cl.password);
+	const bool is_alive = new_client != nullptr && mysql_query_t(new_client, "SELECT 1") == 0;
+	ok(is_alive, "ProxySQL still accepts new connections and runs 'SELECT 1' (error='%s')",
+		new_client != nullptr ? mysql_error(new_client) : "could not connect");
+	if (new_client != nullptr) {
+		mysql_free_result(mysql_store_result(new_client));
+		mysql_close(new_client);
+	}
 	return exit_status();
 }
