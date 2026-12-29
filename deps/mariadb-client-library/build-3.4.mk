@@ -23,7 +23,8 @@ MARIADB_V40_PATCHES += mariadb_stmt.c.patch mariadb_lib.c.patch \
 	sslkeylogfile.patch client_deprecate_eof.patch mariadb_com.h.patch x509cache.patch \
 	mariadb_rpl.patch mariadb_rpl_rows.patch mariadb_lib.c.metadata_column_check.patch \
 	empty_split_compress_packet.patch \
-	async_auth_reply_cleanup.patch query_attributes.patch proxysql_connection_recovery.patch
+	async_auth_reply_cleanup.patch query_attributes.patch proxysql_connection_recovery.patch \
+	wait_before_read.patch
 
 MARIADB_V40_CMAKE := -Wno-dev -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 	-DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF \
