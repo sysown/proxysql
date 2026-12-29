@@ -3572,9 +3572,11 @@ static bool is_extended_query_status(enum session_status st) {
 
 // While an extended-query message is in progress, the replies queued for the client can wait and go out
 // together with the backend's answer in one write. Not once they pass 4x threshold_resultset_size: then
-// they must be flushed before reading more from the backend, or a large reply deadlocks.
+// they must be flushed before reading more from the backend, or a large reply deadlocks. Nor while part
+// of an earlier reply is still unsent: the client would wait for the rest until the backend answers.
 static bool can_hold_client_output(bool extended_query, PgSQL_Data_Stream* client_myds, bool mirror) {
 	return extended_query && client_myds && mirror == false &&
+		client_myds->queueOUT.head == client_myds->queueOUT.tail && !client_myds->queueOUT.partial && !client_myds->ssl_write_len &&
 		client_myds->PSarrayOUT->len * PGSQL_RESULTSET_BUFLEN <= overflow_safe_multiply<4, unsigned int>(pgsql_thread___threshold_resultset_size);
 }
 
@@ -3633,7 +3635,6 @@ int PgSQL_Session::handler() try {
 	bool wrong_pass = false;
 	bool in_pending_state = false;
 	if (to_process == 0) return 0; // this should be redundant if the called does the same check
-	client_output_held = false;
 #ifdef PROXYSQL31
 	// Preserve idle-backend error/notification handling before a frontend
 	// request can change the session state. Include pinned non-current backends.
@@ -3650,6 +3651,7 @@ int PgSQL_Session::handler() try {
 	if (!healthy) return -1;
 	if (io_only) return 0;
 #endif
+	client_output_held = false;
 	if (offline_fatal_pending) {
 		writeout();
 		// Include encrypted bytes retained after a short write. The normal poll

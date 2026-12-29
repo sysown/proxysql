@@ -429,7 +429,9 @@ static const int PREPARED_CHECKS = 4;
 static void test_running_prepared_statement(PGconn* admin) {
 	for (const bool native : { true, false }) {
 		const char* mode = native ? "native" : "libpq";
-		pg_set_native_mode(admin, native);
+		// pooled connections keep the mode they were opened in
+		if (!pg_set_native_mode(admin, native) || pg_pool_drain(admin, 0) != 0)
+			BAIL_OUT("could not switch the backend protocol to %s", mode);
 		auto c = backend();
 		PGresult* r = PQprepare(c.get(), "sleeper", "SELECT 7 FROM pg_sleep(8)", 0, NULL);
 		if (PQresultStatus(r) != PGRES_COMMAND_OK)
