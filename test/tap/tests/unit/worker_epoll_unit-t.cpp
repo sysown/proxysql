@@ -216,11 +216,13 @@ void test_descriptors(Worker_Epoll& engine) {
 	first.send("old");
 	usleep(50000);
 	// As a worker does when a client leaves: the watch goes, then the socket.
-	engine.forget(&first.session);
-	close(fd);
-	first.stream.fd = -1;
 	Client second;
-	ok(second.stream.fd == fd || second.peer == fd, "the descriptor is used again");
+	engine.forget(&first.session);
+	const bool reused = dup2(second.stream.fd, fd) == fd; // closes the old socket
+	close(second.stream.fd);
+	second.stream.fd = fd;
+	first.stream.fd = -1;
+	ok(reused, "the descriptor is used again");
 	engine.watch(&second.session, POLLIN | hangup);
 	ok(!pass(engine, second, quiet), "the event of the old client does not reach the new one");
 	second.send("new");
