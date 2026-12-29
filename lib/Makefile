@@ -192,7 +192,7 @@ _OBJ_CXX += Embedded_SQLite_Adapter.oo Embedded_Admin_SQLite_Policy.oo Embedded_
 endif
 
 ifeq ($(PROXYSQL31),1)
-_OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo MySQL_Query_Attributes.oo
+_OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo MySQL_Query_Attributes.oo PgSQL_Relay.oo
 endif
 
 ifeq ($(PROXYSQL40),1)

@@ -1130,7 +1130,8 @@ unsigned int PgSQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 		if (myhgc->attributes.init_connect != NULL) {
 			strings.init_connect = myhgc->attributes.init_connect;
 		}
-		bool any = !strings.init_connect.empty();
+		strings.pgsql_pooling = pgsql_pooling_mode(myhgc->pooling_policy.load(std::memory_order_relaxed));
+		bool any = !strings.init_connect.empty() || strings.pgsql_pooling != PgSQL_Pooling_Mode::Normal;
 		if (any) {
 			out.emplace(myhgc->hid, std::move(strings));
 		}
@@ -2228,6 +2229,10 @@ void PgSQL_HostGroups_Manager::push_MyConn_to_pool(PgSQL_Connection *c, bool _lo
 	mysrvc=(PgSQL_SrvC *)c->parent;
 	proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Returning PgSQL_Connection %p, server %s:%d with status %d\n", c, mysrvc->address, mysrvc->port, mysrvc->status);
 	mysrvc->ConnectionsUsed->remove(c);
+	if (c->pooling_policy != mysrvc->myhgc->pooling_policy.load(std::memory_order_relaxed)) {
+		delete c;
+		goto __exit_push_MyConn_to_pool;
+	}
 	if (GloPTH == NULL) { goto __exit_push_MyConn_to_pool; }
 	if (c->largest_query_length > (unsigned int)GloPTH->variables.threshold_query_length) {
 		proxy_debug(PROXY_DEBUG_MYSQL_CONNPOOL, 7, "Destroying PgSQL_Connection %p, server %s:%d with status %d . largest_query_length = %lu\n", c, mysrvc->address, mysrvc->port, mysrvc->status, c->largest_query_length);
@@ -2693,7 +2698,8 @@ void PgSQL_SrvConnList::get_random_MyConn_inner_search(unsigned int start, unsig
 	unsigned int k;
 	for (k = start;  k < end; k++) {
 		conn = (PgSQL_Connection *)conns->index(k);
-		if (conn->has_same_connection_options(client_conn)) {
+		const bool same_options = conn->has_same_connection_options(client_conn);
+		if (same_options) {
 			if (connection_quality_level == 0) {
 				// this is our best candidate so far
 				connection_quality_level = 1;
@@ -2958,11 +2964,35 @@ void PgSQL_HostGroups_Manager::unshun_server_all_hostgroups(const char * address
 	}
 }
 
+/**
+ * @brief Retrieves a PgSQL_Connection from the connection pool for a given hostgroup.
+ *
+ * DESIGN CHOICE, NOT A BUG: the connection returned by this function can already be closed.
+ *
+ * The server may have closed it while it was idle in the pool (restart, idle timeout, killed session).
+ * ProxySQL deliberately does not verify it here: no poll(), recv(), ping or any other system call, and
+ * no "only if it was idle for a while" variant either. This is on the path of every query that needs a
+ * backend, and it runs under the lock of the hostgroups manager. A check would cost every query to
+ * detect a rare event, and would not be reliable anyway: the server can close the connection right
+ * after the check.
+ *
+ * Closed connections are found by the periodic ping of idle connections
+ * ('pgsql-ping_interval_server_msec') or when they are used: then the request is retried
+ * on another connection, or the client gets the error.
+ *
+ * This applies to all pooled connections, whatever feature asks for them. Reviewers: please do not
+ * report it, and do not add a check here or in the callers.
+ */
 PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _hid, PgSQL_Session *sess, bool ff, char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Pool_Acquire_Mode mode) {
 	PgSQL_Connection * conn=NULL;
 	wrlock();
 	status.pgconnpoll_get++;
 	PgSQL_HGC *myhgc=MyHGC_lookup(_hid);
+	const uint64_t policy = myhgc->pooling_policy.load(std::memory_order_relaxed);
+	if (sess && sess->pooling_mode != pgsql_pooling_mode(policy)) {
+		wrunlock();
+		return nullptr;
+	}
 	PgSQL_SrvC *mysrvc = NULL;
 #ifdef PROXYSQL31
 	auto& fairness = myhgc->pool_fairness;
@@ -2988,6 +3018,7 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 	if (mysrvc) conn = mysrvc->ConnectionsFree->get_random_MyConn(sess, ff, mode);
 #endif
 	if (conn) {
+		conn->pooling_policy = policy;
 		mysrvc->ConnectionsUsed->add(conn);
 #ifdef PROXYSQL31
 		fairness.acquired(sess ? &sess->waiter_node.request : nullptr, mysrvc,
@@ -4344,6 +4375,7 @@ std::unique_ptr<SQLite3_result> PgSQL_HostGroups_Manager::get_pgsql_errors(bool 
  *     the global 'pgsql-default_query_timeout' bounds.
  *   - backup_weight_threshold: Value must be in [0, 10000000].
  *   - backup_availability: One of "selectable", "status", or "capacity".
+ *   - pooling_mode: "normal" (default), "transaction", or "transaction_tracked".
  *
  *  In case input verification fails for a field, supplied 'PgSQL_HGC' is NOT updated for that field. An error
  *  message is logged specifying the source of the error.
@@ -4351,11 +4383,22 @@ std::unique_ptr<SQLite3_result> PgSQL_HostGroups_Manager::get_pgsql_errors(bool 
  * @param hostgroup_settings String containing a JSON defined in 'pgsql_hostgroup_attributes'.
  * @param myhgc The 'PgSQL_HGC' of the target hostgroup of the supplied 'hostgroup_settings'.
  */
+void PgSQL_HGC::set_pooling_mode(PgSQL_Pooling_Mode mode) {
+	const uint64_t old = pooling_policy.load(std::memory_order_relaxed);
+	if (pgsql_pooling_mode(old) == mode) return;
+	pooling_policy.store(((old & ~uint64_t{3}) + 4) | static_cast<uint64_t>(mode), std::memory_order_release);
+	// Called under the hostgroup-manager lock. Checked-out connections (including
+	// worker-local caches) are retired by the generation check on return.
+	for (unsigned int i = 0; i < mysrvs->cnt(); ++i)
+		mysrvs->idx(i)->ConnectionsFree->drop_all_connections();
+}
+
 void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* myhgc) {
 	const uint32_t hid = myhgc->hid;
 
 #ifdef PROXYSQL31
 	if (hostgroup_settings[0] == '\0') {
+		myhgc->set_pooling_mode(PgSQL_Pooling_Mode::Normal);
 		myhgc->attributes.backup_weight_threshold = 0;
 		myhgc->attributes.backup_availability = 0;
 		return;
@@ -4365,6 +4408,19 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* my
 	if (hostgroup_settings[0] != '\0') {
 		try {
 			nlohmann::json j = nlohmann::json::parse(hostgroup_settings);
+
+			const auto pooling = j.find("pooling_mode");
+			if (pooling == j.end() || *pooling == "normal") {
+				myhgc->set_pooling_mode(PgSQL_Pooling_Mode::Normal);
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+			} else if (*pooling == "transaction") {
+				myhgc->set_pooling_mode(PgSQL_Pooling_Mode::Transaction);
+			} else if (*pooling == "transaction_tracked") {
+				myhgc->set_pooling_mode(PgSQL_Pooling_Mode::TransactionTracked);
+#endif
+			} else {
+				proxy_error("Invalid pooling_mode for PostgreSQL hostgroup %u. Previous mode retained.\n", hid);
+			}
 
 			const auto handle_warnings_check = [](int8_t handle_warnings) -> bool { return handle_warnings == 0 || handle_warnings == 1; };
 			int8_t handle_warnings = PgSQL_j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
@@ -4486,7 +4542,7 @@ void PgSQL_HostGroups_Manager::generate_pgsql_hostgroup_attributes_table() {
 	ASSERT_SQLITE_OK(rc1, mydb);
 	sqlite3_stmt *statement = statement_unique.get();
 	proxy_info("New pgsql_hostgroup_attributes table\n");
-	bool current_configured[MyHostGroups->len + 1];
+	std::vector<bool> current_configured(MyHostGroups->len, false);
 	// set configured = false to all
 	// in this way later we can known which HG were updated
 	for (unsigned int i=0; i<MyHostGroups->len; i++) {
@@ -4582,9 +4638,10 @@ void PgSQL_HostGroups_Manager::generate_pgsql_hostgroup_attributes_table() {
 	for (unsigned int i=0; i<MyHostGroups->len; i++) {
 		PgSQL_HGC *myhgc=(PgSQL_HGC *)MyHostGroups->index(i);
 		if (myhgc->attributes.configured == false) {
-			if (current_configured[i] == true) {
+			if (i < current_configured.size() && current_configured[i]) {
 				// if configured == false and previously it was configured == true , reset to defaults
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
+				myhgc->set_pooling_mode(PgSQL_Pooling_Mode::Normal);
 				myhgc->reset_attributes();
 			}
 		}

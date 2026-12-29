@@ -66,7 +66,7 @@ static bool backend_stmt_is_stale(const PgSQL_Connection* conn, const PgSQL_Conn
 	}
 	return s && conn->is_stale_stmt_error() && PgSQL_STMT_Local::compute_hash(client->userinfo->username,
 		client->userinfo->dbname, s->query, s->query_length, s->parse_param_types,
-		client->var_hash[PGSQL_SEARCH_PATH]) == s->hash;
+		client->var_hash[PGSQL_SEARCH_PATH], static_cast<uint8_t>(pgsql_pooling_mode(conn->pooling_policy))) == s->hash;
 }
 
 // set_config() is followed only with the ParserSQL SET walker; the legacy SET parsers do not.
@@ -82,6 +82,15 @@ static bool set_config_search_path_ambiguous(PgSQL_Session* session) {
 	// A substring match is conservative for quoted identifiers and unusual schema names.
 	return path == nullptr || strcasestr(path, "pg_catalog") != nullptr;
 }
+
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+// The messages that need a backend. Without one, a Sync or Flush has nothing to end, and COPY data
+// is left over from a COPY that already ended: normal processing answers or drops them.
+static bool relay_needs_backend(const PtrSize_t& pkt) {
+	return pkt.size && strchr("QPBDECF", *static_cast<const char*>(pkt.ptr)) && *static_cast<const char*>(pkt.ptr);
+}
+
+#endif
 
 static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, const char* query,
 	uint32_t targets = PGSQL_SCAN_ALL) {
@@ -142,6 +151,9 @@ static const std::set<std::string> pgsql_other_variables = {
 	"escape_string_warning",
 	"extra_float_digits",
 	"maintenance_work_mem",
+#ifdef PROXYSQL31
+	"statement_timeout",
+#endif
 	"synchronous_commit"
 };
 
@@ -289,22 +301,34 @@ void PgSQL_Query_Info::begin(unsigned char *_p, int len, bool header, const PgSQ
 	memset(&QueryParserArgs, 0, sizeof(QueryParserArgs));
 	start_time=sess->thread->curtime;
 	init(_p, len, header);
-	// A statement cached while commands_stats was off has no command type: parse in full then.
-	if (cached && pgsql_thread___query_digests && cached->digest_text &&
-		(pgsql_thread___commands_stats == false || cached->PgQueryCmd != PGSQL_QUERY__UNINITIALIZED)) {
-		// Same text as a cached statement: copy what parsing it would produce. A short digest goes in
-		// the inline buffer, as the parser puts it.
-		const size_t len = strlen(cached->digest_text) + 1;
-		QueryParserArgs.digest = cached->digest;
-		QueryParserArgs.digest_text = len <= sizeof(QueryParserArgs.buf) ?
-			(char*)memcpy(QueryParserArgs.buf, cached->digest_text, len) : strdup(cached->digest_text);
-		QueryParserArgs.first_comment = cached->first_comment ? strdup(cached->first_comment) : nullptr;
-		if (pgsql_thread___commands_stats)
-			PgQueryCmd = cached->PgQueryCmd;
-	} else if (pgsql_thread___commands_stats || pgsql_thread___query_digests) {
-		query_parser_init();
-		if (pgsql_thread___commands_stats)
-			query_parser_command_type();
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (sess->transaction_pooling()) {
+		if (!sess->untracked_transaction_pooling()) {
+			// Tracking needs normalized SQL text without digest statistics.
+			const std::string text(reinterpret_cast<const char*>(QueryPointer), QueryLength);
+			QueryParserArgs.digest_text = pgsql_query_full_digest(text.c_str());
+		}
+		PgQueryCmd = PGSQL_QUERY___NONE;
+	} else
+#endif
+	{
+		// A statement cached while commands_stats was off has no command type: parse in full then.
+		if (cached && pgsql_thread___query_digests && cached->digest_text &&
+			(pgsql_thread___commands_stats == false || cached->PgQueryCmd != PGSQL_QUERY__UNINITIALIZED)) {
+			// Same text as a cached statement: copy what parsing it would produce. A short digest goes in
+			// the inline buffer, as the parser puts it.
+			const size_t len = strlen(cached->digest_text) + 1;
+			QueryParserArgs.digest = cached->digest;
+			QueryParserArgs.digest_text = len <= sizeof(QueryParserArgs.buf) ?
+				(char*)memcpy(QueryParserArgs.buf, cached->digest_text, len) : strdup(cached->digest_text);
+			QueryParserArgs.first_comment = cached->first_comment ? strdup(cached->first_comment) : nullptr;
+			if (pgsql_thread___commands_stats)
+				PgQueryCmd = cached->PgQueryCmd;
+		} else if (pgsql_thread___commands_stats || pgsql_thread___query_digests) {
+			query_parser_init();
+			if (pgsql_thread___commands_stats)
+				query_parser_command_type();
+		}
 	}
 
 	have_affected_rows=false; // if affected rows is set, last_insert_id is set too
@@ -389,6 +413,7 @@ void PgSQL_Query_Info::query_parser_free() {
 }
 
 unsigned long long PgSQL_Query_Info::query_parser_update_counters() {
+	if (sess->transaction_pooling()) return 0;
 	if (extended_query_info.stmt_info) {
 		PgQueryCmd= extended_query_info.stmt_info->PgQueryCmd;
 	}
@@ -446,6 +471,10 @@ PgSQL_Session::PgSQL_Session() {
 	user_attributes = NULL;
 	schema_locked = false;
 	session_fast_forward = SESSION_FORWARD_TYPE_NONE;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	reset_relay();
+	relay_exiting = false;
+#endif
 #ifdef PROXYSQLFFTO
 	ffto_bypassed = false;
 #endif
@@ -547,6 +576,10 @@ void PgSQL_Session::reset() {
 	// past the scope of the poison.
 	tx_poisoned = false;
 	poisoned_extq.reset();
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	reset_relay();
+	relay_exiting = false;
+#endif
 #ifdef PROXYSQLFFTO
 	ffto_bypassed = false;
 	if (m_ffto) {
@@ -778,6 +811,7 @@ void PgSQL_Session::generate_proxysql_internal_session_json(json& j) {
 	j["thread_session_id"] = thread_session_id;
 	j["current_hostgroup"] = current_hostgroup;
 	j["default_hostgroup"] = default_hostgroup;
+	j["pooling_mode"] = pgsql_pooling_mode_name(pooling_mode);
 	j["locked_on_hostgroup"] = locked_on_hostgroup;
 	j["active_transactions"] = active_transactions;
 	j["transaction_time_ms"] = thread->curtime - transaction_started_at;
@@ -1672,6 +1706,14 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 	// The error that ends the wait. In a part ended with Flush generate_error_packet() leaves out the
 	// ReadyForQuery: the client's Sync gets it.
 	auto send_wait_error = [this](const char* msg, PGSQL_ERROR_CODES code, char txn_state) {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (relay_checkout_is_extended()) {
+			// The rest of the batch may not have arrived yet. Skip to its Sync, which gets the ReadyForQuery.
+			client_myds->myprot.generate_error_packet(true, false, msg, code, false, true, NULL, txn_state);
+			extq_enter_discard(txn_state);
+			return;
+		}
+#endif
 		client_myds->myprot.generate_error_packet(true, true, msg, code, false, true, NULL, txn_state);
 	};
 	// Connect errors that end the wait go to stats_pgsql_errors, as MySQL records 9001/9002.
@@ -1688,6 +1730,9 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 		send_wait_error(msg, code, txn_state_for_local_error());
 		reset_extended_query_frame();
 		RequestEnd(mybe->server_myds, true);
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY) abandon_relay_checkout();
+#endif
 		while (previous_status.size()) {
 			previous_status.pop();
 		}
@@ -1702,10 +1747,20 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 		}
 		mybe->server_myds->max_connect_time = 0;
 	};
+	if (session_type == PROXYSQL_SESSION_PGSQL && client_myds &&
+		!pooling_mode_matches_hostgroup(mybe->hostgroup_id)) {
+		give_up_waiting("Hostgroup pooling mode differs from the session pooling mode",
+			PGSQL_ERROR_CODES::ERRCODE_FEATURE_NOT_SUPPORTED);
+		NEXT_IMMEDIATE_NEW(WAITING_CLIENT_DATA);
+	}
 	// A cancel for a statement still waiting here ends the wait: nothing has reached the backend, so
 	// the statement never runs. Left for later, it only stopped a statement slow enough to still be
 	// running, and a native batch built after the wait dropped it.
-	if (mybe->server_myds->cancel_query && session_fast_forward == SESSION_FORWARD_TYPE_NONE && mirror == false) {
+	bool permanent_ff = session_fast_forward != SESSION_FORWARD_TYPE_NONE; // not a relay between two pool checkouts
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY) permanent_ff = false;
+#endif
+	if (mybe->server_myds->cancel_query && permanent_ff == false && mirror == false) {
 		proxy_info("Query cancelled while waiting for a backend connection [Session ID=%u]\n", thread_session_id);
 		mybe->server_myds->cancel_query = false;
 		give_up_waiting("canceling statement due to user request", PGSQL_ERROR_CODES::ERRCODE_QUERY_CANCELED);
@@ -1718,7 +1773,7 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 			}
 
 			string errmsg{};
-			const string session_info{ session_fast_forward ? "for 'fast_forward' session " : "" };
+			const string session_info{ permanent_ff ? "for 'fast_forward' session " : "" };
 			const uint64_t query_time = (thread->curtime - CurrentQuery.start_time) / 1000;
 
 			string_format(
@@ -1853,6 +1908,9 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 				// set DSS=STATE_SLEEP or it will believe it have to use MARIADB client library
 				myds->DSS = STATE_SLEEP;
 				myds->myconn->send_quit = false;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+				if (session_fast_forward != SESSION_FORWARD_TYPE_TRANSACTION_RELAY)
+#endif
 				myds->myconn->reusable = false;
 				// In a 'fast_forward' session after we disable compression for the fronted connection
 				// after we have adquired a backend connection, this is, the 'FAST_FORWARD' session status
@@ -1920,6 +1978,12 @@ __exit_handler_again___status_CONNECTING_SERVER_with_err:
 					// see bug #979
 					RequestEnd(myds, true);
 				}
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+				else if (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY) {
+					RequestEnd(myds, true);
+					abandon_relay_checkout();
+				}
+#endif
 				while (previous_status.size()) {
 					st = previous_status.top();
 					previous_status.pop();
@@ -2205,6 +2269,19 @@ int PgSQL_Session::get_pkts_from_client(bool& wrong_pass, PtrSize_t& pkt) {
 	//     process mirror only status==WAITING_CLIENT_DATA
 	for (unsigned int j = 0; j < (client_myds->PSarrayIN ? client_myds->PSarrayIN->len : 0) || (mirror == true && status == WAITING_CLIENT_DATA);) {
 
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		// The request waits for a backend, and the packets behind it wait with it.
+		if (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY &&
+			relay_checkout_pending) break;
+		// The client quits during a relay: close its backend with it. Forwarded, the Terminate would
+		// make the backend exit after its reply, when it can already be back in the pool.
+		if (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY && client_myds->PSarrayIN->index(0)->size &&
+			*static_cast<const char*>(client_myds->PSarrayIN->index(0)->ptr) == 'X') {
+			if (GloPgSQL_Logger) GloPgSQL_Logger->log_audit_entry(PGSQL_LOG_EVENT_TYPE::AUTH_QUIT, this, NULL);
+			handler_ret = -1;
+			return handler_ret;
+		}
+#endif
 		// A poisoned transaction just ended on a backend that is still to be rolled back: the packets
 		// behind it (a client may pipeline them) wait in PSarrayIN until handler() has done that, or
 		// they would run inside the transaction the client was told is over, and the rollback would
@@ -2332,7 +2409,13 @@ __implicit_flush:
 					break;
 */
 			case STATE_SLEEP:	// only this section can be executed ALSO by mirror
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+				if (!transaction_pooling() || session_type != PROXYSQL_SESSION_PGSQL || mirror) {
+#endif
 				command_counters->incr(thread->curtime / 1000000);
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+				}
+#endif
 				if (transaction_persistent_hostgroup == -1) {
 					if (pgsql_thread___set_query_lock_on_hostgroup == 0) { // behavior before 2.0.6
 						current_hostgroup = default_hostgroup;
@@ -2345,6 +2428,14 @@ __implicit_flush:
 					}
 				}
 				proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session=%p , client_myds=%p . Statuses: WAITING_CLIENT_DATA - STATE_SLEEP\n", this, client_myds);
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+				if (session_fast_forward == SESSION_FORWARD_TYPE_NONE &&
+					session_type == PROXYSQL_SESSION_PGSQL && !mirror && relay_needs_backend(pkt) && can_start_relay()) {
+					qpo->init();
+					relay_checkout_pending = true;
+					session_fast_forward = SESSION_FORWARD_TYPE_TRANSACTION_RELAY;
+				}
+#endif
 				if (session_fast_forward) { // if it is fast forward
 					// If this is a 'fast_forward' session that hasn't yet received a backend connection, we don't
 					// forward 'QUIT' packets, since this will make the act of obtaining a connection pointless.
@@ -2357,11 +2448,18 @@ __implicit_flush:
 						handler_ret = -1;
 						return handler_ret;
 					}
-
 					mybe = find_or_create_backend(current_hostgroup); // set a backend
 					mybe->server_myds->reinit_queues();             // reinitialize the queues in the myds . By default, they are not active
 #ifdef PROXYSQLFFTO
 					observe_ffto_client_packet(pkt);
+#endif
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+					// The cached backend matches this session: the rest of the batch can follow at once.
+					// Left in the queue, it would wait for the client to send something else.
+					if (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY && attach_relay_local_backend()) {
+						relay_client_packet(pkt);
+						continue;
+					}
 #endif
 					mybe->server_myds->PSarrayOUT->add(pkt.ptr, pkt.size); // move the first packet
 					previous_status.push(FAST_FORWARD); // next status will be FAST_FORWARD . Now we need a connection
@@ -2980,6 +3078,12 @@ __implicit_flush:
 #ifdef PROXYSQLFFTO
 				observe_ffto_client_packet(pkt);
 #endif
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+				if (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY) {
+					relay_client_packet(pkt);
+					break;
+				}
+#endif
 				mybe->server_myds->PSarrayOUT->add(pkt.ptr, pkt.size);
 				break;
 			// This state is required because it covers the following situation:
@@ -3324,7 +3428,7 @@ bool PgSQL_Session::handler_minus1_ClientLibraryError(PgSQL_Data_Stream* myds) {
 // this function was inline
 void PgSQL_Session::handler_minus1_LogErrorDuringQuery(PgSQL_Connection* myconn) {
 	if (pgsql_thread___verbose_query_error) {
-		proxy_warning("Error during query on (%d,%s,%d,%d) , user \"%s@%s\" , dbname \"%s\" , %s . digest_text = \"%s\"\n", myconn->parent->myhgc->hid, myconn->parent->address, myconn->parent->port, myconn->get_backend_pid(), client_myds->myconn->userinfo->username, (client_myds->addr.addr ? client_myds->addr.addr : (char*)"unknown"), client_myds->myconn->userinfo->dbname, myconn->get_error_code_with_message().c_str(), CurrentQuery.QueryParserArgs.digest_text);
+		proxy_warning("Error during query on (%d,%s,%d,%d) , user \"%s@%s\" , dbname \"%s\" , %s . digest_text = \"%s\"\n", myconn->parent->myhgc->hid, myconn->parent->address, myconn->parent->port, myconn->get_backend_pid(), client_myds->myconn->userinfo->username, (client_myds->addr.addr ? client_myds->addr.addr : (char*)"unknown"), client_myds->myconn->userinfo->dbname, myconn->get_error_code_with_message().c_str(), CurrentQuery.QueryParserArgs.digest_text ? CurrentQuery.QueryParserArgs.digest_text : "");
 	} else {
 		proxy_warning("Error during query on (%d,%s,%d,%d): %s\n", myconn->parent->myhgc->hid, myconn->parent->address, myconn->parent->port, myconn->get_backend_pid(), myconn->get_error_code_with_message().c_str());
 	}
@@ -3560,6 +3664,22 @@ int PgSQL_Session::RunQuery(PgSQL_Data_Stream* myds, PgSQL_Connection* myconn) {
 }
 
 // this function was inline
+bool PgSQL_Session::pooling_mode_matches_hostgroup(unsigned int hid) const {
+	const auto* attributes = thread->hostgroup_strings_for(hid);
+	return pooling_mode == (attributes ? attributes->pgsql_pooling : PgSQL_Pooling_Mode::Normal);
+}
+
+void PgSQL_Session::resolve_pooling_mode() {
+	pooling_config_version = thread->hostgroup_strings_version;
+	pooling_mode = PgSQL_Pooling_Mode::Normal;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (session_type == PROXYSQL_SESSION_PGSQL && default_hostgroup >= 0) {
+		if (const auto* attributes = thread->hostgroup_strings_for(default_hostgroup))
+			pooling_mode = attributes->pgsql_pooling;
+	}
+#endif
+}
+
 void PgSQL_Session::handler___status_WAITING_CLIENT_DATA() {
 	// NOTE: Maintenance of 'multiplex_delayed' has been moved to 'housekeeping_before_pkts'. The previous impl
 	// is left below as an example of how to perform a more passive maintenance over session connections.
@@ -3621,6 +3741,721 @@ static bool backend_data_unsent(PgSQL_Data_Stream* ds) {
 	return proxysql_stream_output_pending(*ds);
 }
 
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+bool PgSQL_Session::can_start_relay() {
+	// A client that gave ProxySQL startup options it does not know keeps a backend opened with them.
+	if (!transaction_pooling() || !untracked_option_parameters.empty() ||
+		transaction_persistent_hostgroup != -1 || locked_on_hostgroup != -1 || tx_poisoned || poison_rollback_pending ||
+		!extended_query_frame.empty() || extq_group_open || extq_discard_until_sync || multi_query.active)
+		return false;
+	auto* backend = find_backend(current_hostgroup);
+	return !backend || !backend->server_myds->myconn;
+}
+
+bool PgSQL_Session::relay_backend_idle() const {
+	return status == FAST_FORWARD && relay.idle() && !relay_checkout_pending && !relay_release_pending &&
+		mybe && mybe->server_myds && mybe->server_myds->myconn &&
+		mybe->server_myds->myconn->last_ready_for_query_status() == 'I' && !backend_data_unsent(mybe->server_myds);
+}
+
+bool PgSQL_Session::can_reset_relay_backend() const {
+	return session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY && relay_backend_idle() &&
+		!mybe->server_myds->killed_at; // see release_relay_backend()
+}
+
+bool PgSQL_Session::attach_relay_local_backend() {
+	auto *bmds = mybe->server_myds;
+	if (!bmds || bmds->myconn) return false;
+	auto *mc = thread->get_MyConn_local(mybe->hostgroup_id, this, nullptr, 0, -1);
+	if (!mc) return false;
+	if (!mc->native_mode || !mc->options.init_connect_sent) { // relay_sync_backend() looks at these
+		thread->push_MyConn_local(mc);
+		return false;
+	}
+	bmds->attach_connection(mc);
+	bmds->assign_fd_from_pgsql_conn();
+	bmds->myds_type = MYDS_BACKEND;
+	bmds->DSS = STATE_READY;
+	bmds->wait_until = 0;
+	bmds->max_connect_time = 0;
+	bmds->cancel_query = false;
+	bmds->killed_at = 0;
+	bmds->kill_type = 0;
+	mc->multiplex_delayed = false;
+	thread->status_variables.stvar[st_var_ConnPool_get_conn_immediate]++;
+	thread->status_variables.stvar[st_var_ConnPool_get_conn_success]++;
+	relay_checkout_pending = false;
+	begin_relay_transaction();
+	status = FAST_FORWARD;
+	return true;
+}
+
+// Accounts for messages of the client. Returns what to send to the backend instead of them, or null.
+const std::string* PgSQL_Session::relay_client_messages(const char* data, unsigned int size) {
+	static thread_local std::string rewritten;
+	if (!active_transactions) begin_relay_transaction(); // the backend was held, idle
+	const PgSQL_Relay::Parse_Changes parse = [this](const char* query) { return relay_parse_changes(query); };
+	relay.parse_settings = 0;
+	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; ++idx) // not of the client: after a RESET they can differ
+		relay.parse_settings = relay.parse_settings * 0x9E3779B97F4A7C15ULL + mybe->server_myds->myconn->var_hash[idx];
+	relay.parse_settings ^= relay_unknown_settings;
+	return relay.client_messages(data, size, mybe->server_myds->myconn->relay_stmts,
+		GloPTH->variables.max_stmts_per_connection, parse, rewritten) ? &rewritten : nullptr;
+}
+
+void PgSQL_Session::relay_client_packet(PtrSize_t& pkt) {
+	if (const std::string* rewritten = relay_client_messages(static_cast<const char*>(pkt.ptr), pkt.size)) {
+		l_free(pkt.size, pkt.ptr);
+		pkt.size = rewritten->size();
+		pkt.ptr = l_alloc(pkt.size);
+		memcpy(pkt.ptr, rewritten->data(), pkt.size);
+	}
+	mybe->server_myds->PSarrayOUT->add(pkt.ptr, pkt.size);
+}
+
+// The settings of the client that the backend does not have, as one query. Empty when there are none.
+std::string PgSQL_Session::relay_settings_query() {
+	const auto* client = client_myds->myconn;
+	const auto* server = mybe->server_myds->myconn;
+	std::string query;
+	for (int i = 0; i < PGSQL_NAME_LAST_HIGH_WM; i++) {
+		if (i == PGSQL_NAME_LAST_LOW_WM || client->var_hash[i] == server->var_hash[i] || server->var_absent[i]) continue;
+		const auto& variable = pgsql_tracked_variables[i];
+		const char* value = client->var_hash[i] ? client->variables[i].value : "DEFAULT";
+		const bool quote = client->var_hash[i] && (IS_PGTRACKED_VAR_OPTION_SET_QUOTE(variable) ||
+			value[strspn(value, " \t\r\n")] == '\0'); // '' is an empty list, for search_path
+		query += std::string("SET ") + variable.set_variable_name + " TO " + (quote ? "'" : "") + value + (quote ? "'" : "") + ";";
+	}
+	if (client->application_name != server->application_name)
+		query += "SET application_name TO " + application_name_literal() + ";";
+	return query;
+}
+
+void PgSQL_Session::relay_settings_applied() {
+	auto* client = client_myds->myconn;
+	auto* server = mybe->server_myds->myconn;
+	for (int i = 0; i < PGSQL_NAME_LAST_HIGH_WM; i++) {
+		if (i == PGSQL_NAME_LAST_LOW_WM || client->var_hash[i] == server->var_hash[i] || server->var_absent[i]) continue;
+		if (client->var_hash[i]) pgsql_variables.server_set_value(this, i, client->variables[i].value, false);
+		else pgsql_variables.server_reset_value(this, i, false);
+	}
+	server->reorder_dynamic_variables_idx();
+	server->set_application_name(client->application_name.c_str());
+}
+
+static int reported_setting_idx(const char* name);
+
+// Runs what a backend needs before it serves this client: init_connect on a new connection, and the settings
+// that differ. The client sees none of it. The request waits for the result, or it would run with the settings
+// of another client if a SET failed.
+PgSQL_Session::Relay_Sync PgSQL_Session::relay_sync_backend() {
+	auto* server = mybe->server_myds;
+	auto* conn = server->myconn;
+	if (relay_sync == RELAY_SYNC_NONE) {
+		if (!conn->native_mode) {
+			relay_sync_failed("Transaction pooling needs a TCP connection to the server", PGSQL_ERROR_CODES::ERRCODE_FEATURE_NOT_SUPPORTED);
+			return Relay_Sync::FAILED;
+		}
+	} else {
+		bool ready = false;
+		PtrSizeArray* in = server->PSarrayIN;
+		for (unsigned int i = 0; i < in->len; i++) {
+			const unsigned char* b = static_cast<const unsigned char*>(in->pdata[i].ptr);
+			for (unsigned int off = 0; off + 5 <= in->pdata[i].size;) {
+				uint32_t len;
+				memcpy(&len, b + off + 1, sizeof(len));
+				len = ntohl(len);
+				if (len < 4 || len >= in->pdata[i].size - off) break;
+				const unsigned char* body = b + off + 5;
+				if (b[off] == 'Z') {
+					ready = true;
+				} else if (b[off] == 'E' && relay_sync_error.empty()) {
+					std::string message, sqlstate;
+					for (unsigned int f = 0; f + 1 < len - 4 && body[f];) {
+						const char* value = reinterpret_cast<const char*>(body + f + 1);
+						const size_t n = strnlen(value, len - 4 - f - 1);
+						if (body[f] == 'M') message.assign(value, n);
+						if (body[f] == 'C') sqlstate.assign(value, n);
+						f += n + 2;
+					}
+					PgSQL_ErrorInfo info;
+					PgSQL_Error_Helper::fill_error_info(info, sqlstate.c_str(), message.c_str(), "ERROR");
+					relay_sync_error_code = info.code;
+					relay_sync_error = message.empty() ? "cannot apply the session settings" : message;
+				} else if (b[off] == 'S') {
+					conn->native_track_parameter_status(body, len - 4);
+					// After a RESET the client was told the value of the backend, not its own.
+					const std::string payload(reinterpret_cast<const char*>(body), len - 4);
+					const char* name = payload.c_str();
+					const int idx = reported_setting_idx(name);
+					const size_t name_len = strlen(name);
+					if (idx >= 0 && name_len < payload.size()) {
+						const char* value = name + name_len + 1;
+						if (relay_sync == RELAY_SYNC_INIT_CONNECT) {
+							pgsql_variables.server_set_value(this, idx, value, false);
+						} else if (reported_hash[idx] != SpookyHash::Hash32(value, strlen(value), 10)) {
+							note_reported_setting(name, value);
+							void* copy = l_alloc(len + 1);
+							memcpy(copy, b + off, len + 1);
+							client_myds->PSarrayOUT->add(copy, len + 1);
+						}
+					}
+				}
+				off += len + 1;
+			}
+			l_free(in->pdata[i].size, in->pdata[i].ptr);
+		}
+		in->remove_index_range(0, in->len);
+		if (!ready) return Relay_Sync::WAIT;
+		if (!relay_sync_error.empty()) {
+			proxy_error("Cannot prepare a connection to %s:%d for a client: %s\n", conn->parent->address,
+				conn->parent->port, relay_sync_error.c_str());
+			relay_sync_failed(relay_sync_error, relay_sync_error_code);
+			return Relay_Sync::FAILED;
+		}
+		if (relay_sync == RELAY_SYNC_SETTINGS) relay_settings_applied();
+		relay_sync = RELAY_SYNC_NONE;
+	}
+
+	std::string query;
+#ifdef PROXYSQL31
+	if (!conn->options.init_connect_sent) {
+		conn->options.init_connect_sent = true;
+		const HostgroupStrings* strings = thread->hostgroup_strings_for(conn->parent->myhgc->hid);
+		if (strings && !strings->init_connect.empty()) query = strings->init_connect;
+		else if (pgsql_thread___init_connect) query = pgsql_thread___init_connect;
+		if (!query.empty()) relay_sync = RELAY_SYNC_INIT_CONNECT;
+	}
+#endif
+	if (query.empty()) {
+		query = relay_settings_query();
+		if (query.empty()) return Relay_Sync::DONE;
+		relay_sync = RELAY_SYNC_SETTINGS;
+	}
+	const uint32_t len = htonl(query.size() + 5);
+	char* message = static_cast<char*>(l_alloc(query.size() + 6));
+	message[0] = 'Q';
+	memcpy(message + 1, &len, sizeof(len));
+	memcpy(message + 5, query.c_str(), query.size() + 1);
+	server->PSarrayOUT->add(message, query.size() + 6);
+	return Relay_Sync::WAIT;
+}
+
+// The backend cannot serve this client: the request gets the error, and the backend is closed.
+void PgSQL_Session::relay_sync_failed(const std::string& message, PGSQL_ERROR_CODES code) {
+	auto* in = client_myds->PSarrayIN;
+	const char type = in->len && in->pdata[0].size ? *static_cast<const char*>(in->pdata[0].ptr) : 'Q';
+	const bool extended = type != 'Q' && type != 'F';
+	client_myds->setDSS_STATE_QUERY_SENT_NET();
+	client_myds->myprot.generate_error_packet(true, !extended, message.c_str(), code, false, true, NULL, 'I');
+	if (extended) {
+		extq_enter_discard('I'); // up to the Sync, which gets the ReadyForQuery
+	} else if (in->len) {
+		PtrSize_t request;
+		in->remove_index(0, &request);
+		l_free(request.size, request.ptr);
+	}
+	abandon_relay_checkout();
+	mybe->server_myds->destroy_MySQL_Connection_From_Pool(false);
+	mybe->server_myds->fd = 0;
+}
+
+void PgSQL_Session::relay_track_parameter_status(const unsigned char* payload, uint32_t len) {
+	if (!transaction_pooling() || len < 3) return;
+	const char* name = reinterpret_cast<const char*>(payload);
+	const size_t name_len = strnlen(name, len);
+	if (name_len + 1 >= len) return;
+	const char* value = name + name_len + 1;
+	const size_t value_len = len - name_len - 1;
+	if (strnlen(value, value_len) != value_len - 1) return;
+	mybe->server_myds->myconn->native_track_parameter_status(payload, len);
+	if (strcasecmp(name, "application_name") == 0) {
+		client_myds->myconn->set_application_name(value);
+		return;
+	}
+	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; ++idx) {
+		if (!IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx]) ||
+			strcasecmp(name, pgsql_tracked_variables[idx].set_variable_name) != 0)
+			continue;
+		const uint32_t hash = SpookyHash::Hash32(value, value_len - 1, 10);
+		reported_hash[idx] = hash;
+		mybe->server_myds->myconn->relay_stmts.settings_changed();
+		pgsql_variables.client_set_hash_and_value(this, idx, value, hash);
+		pgsql_variables.server_set_hash_and_value(this, idx, value, hash);
+		break;
+	}
+}
+
+// The name can hold any printable character.
+std::string PgSQL_Session::application_name_literal() const {
+	std::string literal = "E'";
+	for (const char c : client_myds->myconn->application_name) {
+		if (c == '\'' || c == '\\') literal += c;
+		literal += c;
+	}
+	return literal + "'";
+}
+
+// For a client that cannot be relayed, see can_start_relay(). application_name is not one of
+// pgsql_tracked_variables[], as normal pooling does not track it. Like update_server_variable(), the copy
+// changes before the SET runs: a SET that fails drops the connection.
+bool PgSQL_Session::sync_application_name(int& _rc) {
+	mybe->server_myds->myconn->set_application_name(client_myds->myconn->application_name.c_str());
+	return handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, "application_name", application_name_literal().c_str(), true, false);
+}
+
+void PgSQL_Session::finish_relay_ready(char ready) {
+	auto *server = mybe->server_myds;
+	if (server->myconn) server->myconn->set_ready_for_query_status(ready);
+	relay_release_pending = false;
+	if (ready != 'I') return;
+	transaction_started_at = thread->curtime; // whatever follows is another transaction
+	if (!relay.idle()) return;
+	if (!pgsql_thread___multiplexing || (server->myconn && server->myconn->MultiplexDisabled())) {
+		// The client keeps the backend, but it has no transaction open.
+		active_transactions = 0;
+		transaction_started_at = 0;
+		return;
+	}
+	if (backend_data_unsent(server)) relay_release_pending = true;
+	else switch_fast_forward_to_normal_mode();
+}
+
+static const char* skip_lead(const char* p) { return pgsql_stmt_skip_lead(p, nullptr); }
+
+static bool may_change_settings(const char* p, bool track_set) {
+	if (!p) return false;
+	switch (*p) {
+	case 'S': case 's': return track_set && pgsql_stmt_first_keyword_is(p, "SET");
+	case 'R': case 'r': return pgsql_stmt_first_keyword_is(p, "RESET");
+	case 'D': case 'd': return pgsql_stmt_first_keyword_is(p, "DISCARD");
+	default: return false;
+	}
+}
+
+// Only the first word of each statement is looked at, unless it is SET, RESET or DISCARD. A setting changed in
+// any other way (set_config(), a function) is not seen. SET is not tracked in 'transaction', but a reset also takes
+// away what ProxySQL applied to the backend, which then is not what it is known to have.
+PgSQL_Relay_Changes_Ptr PgSQL_Session::relay_parse_changes(const char* query) {
+	const bool track_set = !untracked_transaction_pooling();
+	bool found = may_change_settings(skip_lead(query), track_set);
+	for (const char* p = query; !found && (p = strchr(p, ';')) != nullptr;)
+		found = may_change_settings(skip_lead(++p), track_set);
+	if (!found) return nullptr;
+
+	auto changes = std::make_shared<PgSQL_Relay_Changes>();
+	bool transaction_control = false;
+	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
+	// Without certainty of where each statement ends, there can be a SET that is not seen.
+	bool uncertain = is_ambiguous_client_text(query, strlen(query)) ||
+		(!relay.idle() && strchr(query, '\\')); // standard_conforming_strings can change before the backend reads it
+	bool atomic_body = false;
+	for (const std::string_view part : pgsql_split_statements(query, strlen(query), scs && strcmp(scs, "off") == 0, &atomic_body)) {
+		const std::string statement(part);
+		const char* p = statement.c_str();
+		for (const char* word : { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" })
+			transaction_control = transaction_control || pgsql_stmt_first_keyword_is(p, word);
+		if (!may_change_settings(p, track_set)) continue;
+
+		if (pgsql_stmt_first_keyword_is(p, "DISCARD")) {
+			p = skip_lead(p + 7);
+			if (p && pgsql_stmt_first_keyword_is(p, "ALL")) {
+				// Nothing before it is left. Behind another statement it fails: a role set before it can stay.
+				const bool identity = changes->untracked_identity;
+				*changes = PgSQL_Relay_Changes();
+				changes->reset_all = changes->reset_identity = true;
+				changes->untracked_identity = identity;
+			}
+			continue;
+		}
+		bool all = false;
+		int idx = PGSQL_NAME_LAST_HIGH_WM;
+		if (pgsql_classify_reset_form(p, all, idx)) {
+			if (all) {
+				changes->settings.clear();
+				changes->untracked = false;
+				changes->reset_all = true;
+			} else if (idx != PGSQL_NAME_LAST_HIGH_WM) {
+				changes->settings.push_back({ idx, true, "" });
+			} else if (strcasestr(p, "application_name")) {
+				changes->reset_application_name = true;
+			}
+			if (all || changes->reset_application_name) changes->set_application_name = false;
+			continue;
+		}
+		if (pgsql_stmt_first_keyword_is(p, "RESET")) continue; // ROLE, SESSION AUTHORIZATION: the backend stays held
+
+		const char* what = skip_lead(p + 3);
+		if (!what || PgSQL_Variables::is_set_transaction_stmt(p) || pgsql_stmt_first_keyword_is(what, "LOCAL") ||
+			pgsql_stmt_first_keyword_is(what, "CONSTRAINTS")) continue; // gone with the transaction
+		const char* session = pgsql_stmt_first_keyword_is(what, "SESSION") ? skip_lead(what + 7) : nullptr;
+		if (pgsql_stmt_first_keyword_is(what, "ROLE") || (session && (pgsql_stmt_first_keyword_is(session, "ROLE") ||
+			pgsql_stmt_first_keyword_is(session, "AUTHORIZATION")))) {
+			changes->untracked_identity = true;
+			continue;
+		}
+
+		std::string text(p);
+		RE2::GlobalReplace(&text, re_inline_comment, "");
+		text.erase(text.find_last_not_of(" \t\r\n") + 1);
+		std::map<std::string, std::vector<std::string>> set;
+		if (pgsql_thread___set_parser_algorithm == 3 || pgsql_thread___query_processor_parser == 1) {
+			set = parsersql_parse_set_pgsql(text);
+		} else {
+			thread->thr_SetParser->set_query(text);
+			set = thread->thr_SetParser->parse1v2();
+		}
+		if (set.empty()) changes->untracked = changes->untracked_identity = changes->uncertain = true; // it can be any setting
+		for (const auto& [name, values] : set) {
+			std::string plain = name;
+			PgSQL_Set_Stmt_Parser::unquote_if_quoted(plain);
+			if (strcasecmp(plain.c_str(), "role") == 0 || strcasecmp(plain.c_str(), "session_authorization") == 0) {
+				changes->untracked_identity = true; // RESET ALL does not reset these
+				continue;
+			}
+			if (strcasecmp(name.c_str(), "application_name") == 0) { // the backend reports it
+				changes->set_application_name = true;
+				continue;
+			}
+			for (idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
+				if (idx != PGSQL_NAME_LAST_LOW_WM && variable_name_exists(pgsql_tracked_variables[idx], name.c_str())) break;
+			}
+			if (idx == PGSQL_NAME_LAST_HIGH_WM || values.empty()) {
+				changes->untracked = true;
+				continue;
+			}
+			if (idx < PGSQL_NAME_LAST_LOW_WM && idx != PGSQL_SEARCH_PATH) { // the backend reports the value
+				changes->settings.push_back({ idx, false, "" });
+				continue;
+			}
+			std::string value = values.front();
+			for (size_t i = 1; i < values.size(); ++i) value += ", " + values[i];
+			if (!IS_PGTRACKED_VAR_OPTION_SET_NO_STRIP_VALUE(pgsql_tracked_variables[idx])) {
+				PgSQL_Set_Stmt_Parser::unquote_if_quoted(value);
+			}
+			if (check_tracked_value(idx, value) == PgSQL_Apply_Result::APPLIED) {
+				changes->settings.push_back({ idx, false, value });
+			} else {
+				changes->untracked = true;
+			}
+		}
+	}
+	// Which of the changes stay depends on how each transaction in the query ends.
+	if (transaction_control && track_set) changes->untracked = changes->uncertain = true;
+	uncertain = uncertain || atomic_body; // see classify_multi_stmts()
+	if (uncertain && track_set) changes->untracked = changes->untracked_identity = changes->uncertain = true;
+	if (!track_set && !changes->reset_all && !changes->reset_application_name && changes->settings.empty()) return nullptr;
+	return changes;
+}
+
+// 'uncertain': the tracked settings can be others than those that ProxySQL has for this backend.
+void PgSQL_Session::relay_hold_backend(bool identity, bool uncertain) {
+	mybe->server_myds->myconn->set_status(true, STATUS_PGSQL_CONNECTION_USER_VARIABLE);
+	relay_identity_changed = relay_identity_changed || identity;
+	if (uncertain) relay_unknown_settings = PgSQL_Relay::unknown_settings();
+	relay_unhold_at_commit = false;
+}
+
+// PostgreSQL 18 reports search_path. ProxySQL then already has the value, as the backend writes it.
+bool PgSQL_Session::relay_setting_is_reported(int idx) const {
+	return idx < PGSQL_NAME_LAST_LOW_WM &&
+		(idx != PGSQL_SEARCH_PATH || mybe->server_myds->myconn->get_pg_parameter_status("search_path"));
+}
+
+void PgSQL_Session::relay_client_takes_reported(int idx) {
+	const auto* server = mybe->server_myds->myconn;
+	if (server->var_hash[idx]) pgsql_variables.client_set_hash_and_value(this, idx, server->variables[idx].value, server->var_hash[idx]);
+}
+
+// Applies the settings that the client changed, now that the backend has answered.
+void PgSQL_Session::relay_apply_cycles() {
+	if (relay.cycles.empty()) return;
+	for (const auto& cycle : relay.cycles) {
+		const bool in_transaction = cycle.status != 'I';
+		// A COMMIT that fails ends the transaction with an error only.
+		const bool rollback = cycle.rollback || (cycle.error && !in_transaction && !cycle.commit);
+		if (rollback && !relay_saved_settings.empty()) {
+			if (in_transaction || cycle.commit || (cycle.rollback && !cycle.changes.empty())) {
+				// To a savepoint, or of another transaction: which of the changes were undone is not known.
+				relay_hold_backend(false, true);
+			} else {
+				for (const auto& [idx, saved] : relay_saved_settings) {
+					if (relay_setting_is_reported(idx)) {
+						relay_client_takes_reported(idx);
+						continue;
+					}
+					if (saved.client_set) pgsql_variables.client_set_value(this, idx, saved.client, false);
+					else pgsql_variables.client_reset_value(this, idx, false);
+					if (saved.server_set) pgsql_variables.server_set_value(this, idx, saved.server.c_str(), false);
+					else pgsql_variables.server_reset_value(this, idx, false);
+				}
+			}
+		}
+		if (!cycle.error) {
+			for (const auto& changes : cycle.changes) relay_apply_changes(*changes, in_transaction);
+		}
+		// Whether they were made before or after it is not known. In a transaction that failed, a SAVEPOINT behind
+		// them can bring them back.
+		if (cycle.rollback || (cycle.error && (cycle.commit || (in_transaction && cycle.several)))) {
+			for (const auto& changes : cycle.changes) relay_hold_backend(changes->untracked_identity, true);
+		}
+		if (!in_transaction) {
+			if (relay_unhold_at_commit && !rollback)
+				mybe->server_myds->myconn->set_status(false, STATUS_PGSQL_CONNECTION_USER_VARIABLE);
+			relay_unhold_at_commit = false;
+			relay_saved_settings.clear();
+		}
+	}
+	relay.cycles.clear();
+	relay.report_cycles = !relay_saved_settings.empty();
+	client_myds->myconn->reorder_dynamic_variables_idx();
+	mybe->server_myds->myconn->reorder_dynamic_variables_idx();
+}
+
+void PgSQL_Session::relay_apply_changes(const PgSQL_Relay_Changes& changes, bool in_transaction) {
+	auto* client = client_myds->myconn;
+	if (changes.reset_all) {
+		for (int i = 0; i < PGSQL_NAME_LAST_HIGH_WM; i++) {
+			if (i != PGSQL_NAME_LAST_LOW_WM) relay_change_setting(i, true, "", in_transaction);
+		}
+		if (changes.reset_identity) relay_identity_changed = false;
+		if (!relay_identity_changed) relay_unhold_at_commit = true; // in a transaction it can still be undone
+	}
+	const bool name_set = changes.set_application_name || (untracked_transaction_pooling() &&
+		mybe->server_myds->myconn->application_name != PGSQL_BACKEND_APPLICATION_NAME);
+	if ((changes.reset_all || changes.reset_application_name) && !name_set) {
+		const char* name = client->conn_params.get_value(PG_APPLICATION_NAME);
+		client->set_application_name(name ? name : PGSQL_BACKEND_APPLICATION_NAME);
+	} else if (changes.set_application_name) { // not reported if a reset before it and the SET cancel out
+		client->set_application_name(mybe->server_myds->myconn->application_name.c_str());
+	}
+	for (const auto& s : changes.settings) relay_change_setting(s.idx, s.reset, s.value, in_transaction);
+	if (changes.untracked) relay_hold_backend(false, changes.uncertain);
+	if (changes.untracked_identity) relay_hold_backend(true, false);
+}
+
+// A reset takes the backend to the values it was opened with, and the client expects the ones it gave at login.
+void PgSQL_Session::relay_change_setting(int idx, bool reset, const std::string& value, bool in_transaction) {
+	auto* client = client_myds->myconn;
+	auto* server = mybe->server_myds->myconn;
+	if (in_transaction && (reset || !relay_setting_is_reported(idx))) {
+		const auto text = [](const PgSQL_Connection* c, int i) { return std::string(c->var_hash[i] ? c->variables[i].value : ""); };
+		relay_saved_settings.emplace(idx, Relay_Saved_Setting { client->var_hash[idx] != 0, server->var_hash[idx] != 0,
+			text(client, idx), text(server, idx) });
+	}
+	const bool reported = relay_setting_is_reported(idx);
+	if (!reset) {
+		if (reported) {
+			relay_client_takes_reported(idx); // a reset before it gave the client another value
+			return;
+		}
+		pgsql_variables.client_set_value(this, idx, value, false);
+		pgsql_variables.server_set_value(this, idx, value.c_str(), false);
+		return;
+	}
+	const auto name = static_cast<enum pgsql_variable_name>(idx);
+	const auto [server_value, server_hash] = server->get_startup_parameter_and_hash(name);
+	// Without tracking, only the report tells that there was a SET behind the reset.
+	if (reported && untracked_transaction_pooling() && server->var_hash[idx] != server_hash) return;
+	const auto [client_value, client_hash] = client->get_startup_parameter_and_hash(name);
+	if (client_hash) pgsql_variables.client_set_hash_and_value(this, idx, client_value, client_hash);
+	else pgsql_variables.client_reset_value(this, idx, false);
+	if (reported) return;
+	if (server_hash && idx < PGSQL_NAME_LAST_LOW_WM) pgsql_variables.server_set_hash_and_value(this, idx, server_value, server_hash);
+	else pgsql_variables.server_reset_value(this, idx, false);
+}
+
+bool PgSQL_Session::relay_checkout_is_extended() const {
+	if (session_fast_forward != SESSION_FORWARD_TYPE_TRANSACTION_RELAY || !mybe || !mybe->server_myds) return false;
+	const auto* out = mybe->server_myds->PSarrayOUT;
+	if (!out || !out->len) return false;
+	const char type = *static_cast<const char*>(out->pdata[0].ptr);
+	return type != 'Q' && type != 'F';
+}
+
+void PgSQL_Session::reset_relay() {
+	relay.reset();
+	relay_checkout_pending = false;
+	relay_release_pending = false;
+	relay_sync = RELAY_SYNC_NONE;
+	relay_sync_error.clear();
+	relay_saved_settings.clear();
+	relay_identity_changed = false;
+	relay_unknown_settings = 0;
+	relay_unhold_at_commit = false;
+}
+
+void PgSQL_Session::abandon_relay_checkout() {
+	auto* out = mybe->server_myds->PSarrayOUT;
+	while (out && out->len) {
+		PtrSize_t packet;
+		out->remove_index_fast(0, &packet);
+		l_free(packet.size, packet.ptr);
+	}
+	session_fast_forward = SESSION_FORWARD_TYPE_NONE;
+	end_relay_request();
+}
+#endif
+
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_DIRECT_RELAY
+// A single readable socket, with no older work on either stream. Defer framing
+// until after the read so a complete batch can go straight into the send ring.
+bool PgSQL_Session::try_direct_relay() {
+	if (status != FAST_FORWARD) {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (status != WAITING_CLIENT_DATA || session_fast_forward != SESSION_FORWARD_TYPE_NONE ||
+			!thread->has_local_connections() || !thread->waiter_lists.empty() || thread->pool_has_waiters())
+			return false;
+#else
+		return false;
+#endif
+	}
+	if (!client_myds || !mybe || !mybes || mybes->len != 1 || !mybe->server_myds ||
+		session_type != PROXYSQL_SESSION_PGSQL || mirror || !healthy || killed ||
+		offline_fatal_pending || copy_end_pending || poison_rollback_pending || tx_poisoned ||
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		relay_release_pending || relay_checkout_pending ||
+		// An idle backend is held: handler() looks at a change of the pooling mode.
+		pooling_config_version != thread->hostgroup_strings_version ||
+#endif
+		!hgs_expired_conns.empty() || waiter_node.session || pause_until > thread->curtime ||
+		client_myds->pause_until > thread->curtime || pgsql_thread___throttle_max_bytes_per_second_to_client ||
+		GloVars.global.data_packets_history_size) return false;
+#ifdef PROXYSQLFFTO
+	if (pgsql_thread___ffto_enabled) return false;
+#endif
+	auto *server = mybe->server_myds;
+	const bool from_client = client_myds->pending_poll_revents != 0;
+	auto *src = from_client ? client_myds : server;
+	auto *dst = from_client ? server : client_myds;
+	if (src->pending_poll_revents != POLLIN || dst->pending_poll_revents || src->encrypted ||
+		(src->DSS >= STATE_MARIADB_BEGIN && src->DSS <= STATE_MARIADB_END) ||
+		!src->active || !dst->active || src->net_failure || dst->net_failure || server->cancel_query ||
+		src->queueIN.head || src->queueIN.pkt.size || dst->queueIN.head || dst->queueIN.pkt.size ||
+		src->PSarrayIN->len || dst->PSarrayIN->len || proxysql_stream_output_pending(*src) ||
+		proxysql_stream_output_pending(*dst) || !dst->queueOUT.storage ||
+		dst->queueOUT.buffer != dst->queueOUT.storage) return false;
+
+	const bool checkout = status == WAITING_CLIENT_DATA;
+	if (checkout) {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (!can_start_relay()) return false;
+		// Only the common, unlocked route to an already initialized backend.
+		if (!from_client || server->myconn || server->mypolls || !server->queueIN.storage ||
+			client_myds->DSS != STATE_SLEEP || !extended_query_frame.empty() ||
+			transaction_persistent_hostgroup != -1 || locked_on_hostgroup != -1 ||
+			current_hostgroup != default_hostgroup || mybe->hostgroup_id != current_hostgroup) return false;
+#else
+		return false;
+#endif
+	} else if (!session_fast_forward || !server->myconn || !server->mypolls) {
+		return false;
+	}
+
+	thread->consume_data_stream_readiness(src, true);
+	if (!healthy) return true;
+	// Readiness has already been consumed. On a miss, frame the same bytes
+	// exactly once and let handler() continue with its usual packet queues.
+	if (src->queueIN.head && relay_complete_batch(src, dst)) return true;
+	src->read_pkts();
+	if (!src->active) set_unhealthy();
+	return false;
+}
+
+bool PgSQL_Session::relay_complete_batch(PgSQL_Data_Stream *src, PgSQL_Data_Stream *dst) {
+	unsigned size = src->queueIN.head;
+	if (size > dst->queueOUT.capacity) return false;
+	auto *buf = static_cast<unsigned char*>(src->queueIN.buffer);
+	const bool from_client = src == client_myds;
+	unsigned messages = 0;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	const bool checkout = status == WAITING_CLIENT_DATA;
+	const bool pooling = checkout || session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY;
+	char ready = 0;
+	bool relay_concerned = false;
+	if (checkout && !strchr("QPBDECF", buf[0])) return false; // see relay_needs_backend()
+#endif
+	// Validate the entire span before changing ownership or query counts.
+	for (unsigned off = 0; off < size; ++messages) {
+		if (size - off < 5 || !buf[off]) return false;
+		uint32_t len;
+		memcpy(&len, buf + off + 1, sizeof(len));
+		len = ntohl(len);
+		if (len < 4 || len >= size - off) return false;
+		const char type = buf[off];
+		if (session_fast_forward == SESSION_FORWARD_TYPE_COPY_FROM_STDIN_STDOUT) {
+			// COPY completion and pipelined commands need the usual ordering.
+			if ((from_client && type != 'd') || (!from_client && type == 'Z')) return false;
+		}
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (pooling) {
+			if (from_client) {
+				if (type == 'X') return false;
+			} else if (type == 'S') {
+				return false; // the framed path handles ParameterStatus
+			} else if (type == 'Z') {
+				if (len != 5 || off + 6 != size) return false;
+				ready = buf[off + 5];
+				if (ready != 'I' && ready != 'T' && ready != 'E') return false;
+			}
+			if (!from_client) {
+				relay_concerned = relay_concerned || relay.concerns(reinterpret_cast<const char*>(buf + off), size - off);
+			}
+		}
+#endif
+		off += len + 1;
+	}
+
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (checkout) {
+		session_fast_forward = SESSION_FORWARD_TYPE_TRANSACTION_RELAY;
+		if (!attach_relay_local_backend()) {
+			session_fast_forward = SESSION_FORWARD_TYPE_NONE;
+			return false;
+		}
+		if (!healthy) return true;
+		thread->mypolls.add(POLLIN | POLLOUT, dst->fd, dst, thread->curtime);
+	}
+	const std::string* rewritten = nullptr;
+	if (pooling && from_client) {
+		rewritten = relay_client_messages(reinterpret_cast<const char*>(buf), size);
+		if (rewritten && rewritten->size() > dst->queueOUT.capacity) {
+			void* copy = l_alloc(rewritten->size());
+			memcpy(copy, rewritten->data(), rewritten->size());
+			dst->PSarrayOUT->add(copy, rewritten->size());
+			src->queueIN.head = src->queueIN.tail = 0;
+			src->pkts_recv += messages;
+			return false; // handler() sends it
+		}
+		if (rewritten) size = rewritten->size();
+	} else if (pooling) {
+		auto& stmts = src->myconn->relay_stmts;
+		if (relay_concerned) relay.backend_messages(reinterpret_cast<char*>(buf), size, stmts);
+		else if (ready) relay.cycle_ended(ready, stmts);
+		relay_apply_cycles();
+	}
+	const void* bytes = rewritten ? static_cast<const void*>(rewritten->data()) : buf;
+#else
+	const void* bytes = buf;
+#endif
+	// The destination owns all bytes before a backend can be detached.
+	// write_to_net_poll keeps the suffix on a short write and arms POLLOUT.
+	memcpy(dst->queueOUT.storage, bytes, size);
+	dst->queueOUT.head = size;
+	src->queueIN.head = src->queueIN.tail = 0;
+	src->pkts_recv += messages;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	// The relay packet queue counts a coalesced batch as one send.
+	dst->pkts_sent += pooling && !checkout ? 1 : messages;
+	if (ready) finish_relay_ready(ready);
+#else
+	dst->pkts_sent += messages;
+#endif
+	if (size) dst->write_to_net_poll();
+	return true;
+}
+#endif
+
 #ifdef PROXYSQL31
 int PgSQL_Session::handler(bool io_only) try {
 #else
@@ -3634,6 +4469,9 @@ int PgSQL_Session::handler() try {
 	bool in_pending_state = false;
 	if (to_process == 0) return 0; // this should be redundant if the called does the same check
 #ifdef PROXYSQL31
+#if PROXYSQL_PGSQL_DIRECT_RELAY
+	if (!io_only && try_direct_relay()) return healthy ? 0 : -1;
+#endif
 	// Preserve idle-backend error/notification handling before a frontend
 	// request can change the session state. Include pinned non-current backends.
 	if (mybes) {
@@ -3649,6 +4487,27 @@ int PgSQL_Session::handler() try {
 	if (!healthy) return -1;
 	if (io_only) return 0;
 #endif
+	if (pooling_config_version != thread->hostgroup_strings_version &&
+		session_type == PROXYSQL_SESSION_PGSQL && client_myds && status != CONNECTING_CLIENT &&
+		default_hostgroup >= 0) {
+		if (pooling_mode_matches_hostgroup(default_hostgroup)) {
+			pooling_config_version = thread->hostgroup_strings_version;
+		} else if ((status == WAITING_CLIENT_DATA
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+			|| (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY && relay_backend_idle())
+#endif
+			) && !mirror && !offline_fatal_pending &&
+			!NumActiveTransactions() && !extq_held_unsynced()) {
+			// The session state was kept under the rules of the old mode. End the session, but
+			// let an open transaction finish first. A backend kept only for its session state (a
+			// temporary table, LISTEN) goes with the session.
+			client_myds->setDSS_STATE_QUERY_SENT_NET();
+			client_myds->myprot.generate_error_packet(true, false,
+				"terminating connection because the pooling mode of its hostgroup changed",
+				PGSQL_ERROR_CODES::ERRCODE_ADMIN_SHUTDOWN, true);
+			offline_fatal_pending = true;
+		}
+	}
 	if (offline_fatal_pending) {
 		writeout();
 		// Include encrypted bytes retained after a short write. The normal poll
@@ -3769,6 +4628,32 @@ handler_again:
 		break;
 	case FAST_FORWARD:
 	{
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (relay_checkout_pending) {
+			auto* server = mybe->server_myds;
+			if (server->mypolls == NULL) {
+				thread->mypolls.add(POLLIN | POLLOUT, server->fd, server, thread->curtime);
+			}
+			if (relay_sync == RELAY_SYNC_NONE && server->PSarrayOUT->len) {
+				// Put the unsent request back before any pipelined input: it is sent once the backend is ready.
+				assert(server->PSarrayOUT->len == 1);
+				PtrSize_t pending;
+				server->PSarrayOUT->remove_index(0, &pending);
+				auto* in = client_myds->PSarrayIN;
+				in->add(pending.ptr, pending.size);
+				memmove(in->pdata + 1, in->pdata, (in->len - 1) * sizeof(PtrSize_t));
+				in->pdata[0] = pending;
+			}
+			const Relay_Sync ready = relay_sync_backend();
+			if (ready == Relay_Sync::WAIT) break;
+			if (ready == Relay_Sync::DONE) {
+				relay_checkout_pending = false;
+				mybe->server_myds->killed_at = 0;
+				begin_relay_transaction();
+			}
+			goto __handler_again_get_pkts_from_client;
+		}
+#endif
 			// Every cancel goes to the backend, which ignores it when idle. No query start
 			// resets killed_at here, so reset it or only the first cancel would be sent.
 			if (mybe->server_myds->cancel_query) {
@@ -3783,6 +4668,49 @@ handler_again:
 		constexpr unsigned char ready_packet[] = { 0x5A, 0x00, 0x00, 0x00, 0x05 };
 		bool is_copy_ready_packet = false;
 		char copy_ready_status = 'I';
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		bool relay_ready_found = false;
+		char relay_ready_status = 'I';
+		if (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY) {
+			PtrSizeArray* in = mybe->server_myds->PSarrayIN;
+			for (unsigned int i = 0; i < in->len;) {
+				PtrSize_t& data = in->pdata[i];
+				unsigned char* b = static_cast<unsigned char*>(data.ptr);
+				unsigned int start = 0, kept = 0;
+				const auto relay_up_to = [&](unsigned int end) {
+					unsigned int size = end - start;
+					relay.backend_messages(reinterpret_cast<char*>(b + start), size, mybe->server_myds->myconn->relay_stmts);
+					if (kept != start) memmove(b + kept, b + start, size);
+					kept += size;
+					start = end;
+				};
+				for (unsigned int off = 0; off + 5 <= data.size;) {
+					const unsigned char type = b[off];
+					uint32_t len;
+					memcpy(&len, b + off + 1, sizeof(len));
+					len = ntohl(len);
+					if (type == 0 || len < 4 || len >= data.size - off) break;
+					if (type == 'S') relay_track_parameter_status(b + off + 5, len - 4);
+					if (type == 'Z' && len == 5) {
+						relay_ready_found = true;
+						relay_ready_status = static_cast<char>(b[off + 5]);
+						// What this cycle reset comes before what the next one reports.
+						relay_up_to(off + len + 1);
+						relay_apply_cycles();
+					}
+					off += len + 1;
+				}
+				relay_up_to(data.size);
+				data.size = kept;
+				if (data.size) {
+					++i;
+				} else {
+					l_free(0, data.ptr);
+					in->remove_index_range(i, 1);
+				}
+			}
+		}
+#endif
 		// if session_fast_forward type is COPY STDIN, we need to check if it is ready packet
 		if (session_fast_forward == SESSION_FORWARD_TYPE_COPY_FROM_STDIN_STDOUT) {
 			for (unsigned int i = mybe->server_myds->PSarrayIN->len; i-- > 0 && is_copy_ready_packet == false;) {
@@ -3839,6 +4767,9 @@ handler_again:
 			}
 			switch_fast_forward_to_normal_mode();
 		}
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		else if (relay_ready_found) finish_relay_ready(relay_ready_status);
+#endif
 	}
 		break;
 	case CONNECTING_CLIENT:
@@ -4010,6 +4941,14 @@ handler_again:
 									}
 								}
 							}
+
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+							if (!myconn->has_same_application_name(c_con) && stale_in_frame() == 0) {
+								changing_variable_idx = PGSQL_NAME_LAST_HIGH_WM; // see sync_application_name()
+								previous_status.push(status);
+								NEXT_IMMEDIATE(SETTING_VARIABLE);
+							}
+#endif
 
 							if (locked_on_hostgroup != -1) {
 								locked_on_hostgroup_and_all_variables_set = true;
@@ -4610,7 +5549,12 @@ handler_again:
 	case SETTING_VARIABLE:
 	{
 		int rc = 0;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (changing_variable_idx == PGSQL_NAME_LAST_HIGH_WM ? sync_application_name(rc) :
+			pgsql_variables.update_variable(this, status, rc)) {
+#else
 		if (pgsql_variables.update_variable(this, status, rc)) {
+#endif
 			goto handler_again;
 		}
 		if (rc == -1) {
@@ -4681,6 +5625,14 @@ __exit_DSS__STATE_NOT_INITIALIZED:
 		copy_end_pending = false;
 		goto handler_again;
 	}
+
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	// Same for a relayed cycle whose replies are complete.
+	if (relay_release_pending && status == FAST_FORWARD && backend_data_unsent(mybe->server_myds) == false) {
+		relay_release_pending = false;
+		if (relay.idle()) switch_fast_forward_to_normal_mode();
+	}
+#endif
 
 	// A poisoned transaction ended on a backend that holds session state: roll it back now, before
 	// the client's next packet. Packets that arrive meanwhile wait in PSarrayIN.
@@ -5296,6 +6248,7 @@ void PgSQL_Session::handler_WCD_SS_MCQ_qpo_LargePacket(PtrSize_t* pkt) {
 
 // A ';' before the digest's last character: the query holds another statement.
 static inline bool digest_holds_more_stmts(const char* dig) {
+	if (dig == nullptr) return false;
 	const char* semi = index(dig, ';');
 	return semi && semi != dig + strlen(dig) - 1;
 }
@@ -6067,7 +7020,7 @@ bool PgSQL_Session::txn_failed_on_backend() {
 
 
 PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_hostgroup) {
-	if (!set_config_tracking_on()) return PgSQL_Local_Reply::NONE;
+	if (untracked_transaction_pooling() || !set_config_tracking_on()) return PgSQL_Local_Reply::NONE;
 	// At Execute the bits come from the statement being executed. The session's copy is the last
 	// Parse's, possibly another statement's: a portal run in a later round trip went untracked.
 	const PgSQL_STMT_Global_info* exec_stmt = CurrentQuery.extended_query_info.stmt_info;
@@ -6672,6 +7625,13 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 	char uuid[64];
 	uint64_t trxid = 0;
 	unsigned long long now_us = 0;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	// The transaction relay is a normal pooled checkout: only permanent/protocol
+	// fast-forward sessions bypass the pool and own their connection.
+	const bool pool_ff = (session_fast_forward && session_fast_forward != SESSION_FORWARD_TYPE_TRANSACTION_RELAY);
+#else
+	const bool pool_ff = (session_fast_forward != SESSION_FORWARD_TYPE_NONE);
+#endif
 	if (qpo->max_lag_ms >= 0) {
 		if (qpo->max_lag_ms > 360000) { // this is an absolute time, we convert it to relative
 			if (now_us == 0) {
@@ -6684,7 +7644,7 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 			}
 		}
 	}
-	if (session_fast_forward == SESSION_FORWARD_TYPE_NONE && qpo->create_new_conn == false) {
+	if (!pool_ff && qpo->create_new_conn == false) {
 #ifndef STRESSTEST_POOL
 		mc = thread->get_MyConn_local(mybe->hostgroup_id, this, NULL, 0, (int)qpo->max_lag_ms);
 #endif // STRESSTEST_POOL
@@ -6707,22 +7667,22 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 		if (mc == NULL) {
 			if (trxid) {
 #ifdef PROXYSQL31
-				last_pool_ff = (session_fast_forward || qpo->create_new_conn);
+				last_pool_ff = (pool_ff || qpo->create_new_conn);
 				last_pool_gtid = true;
 				last_pool_max_lag_ms = -1;
 #endif // PROXYSQL31
-				mc = PgHGM->get_MyConn_from_pool(mybe->hostgroup_id, this, (session_fast_forward || qpo->create_new_conn), uuid, trxid, -1, acquire_mode);
+				mc = PgHGM->get_MyConn_from_pool(mybe->hostgroup_id, this, (pool_ff || qpo->create_new_conn), uuid, trxid, -1, acquire_mode);
 			}
 			else {
 #ifdef PROXYSQL31
-				last_pool_ff = (session_fast_forward || qpo->create_new_conn);
+				last_pool_ff = (pool_ff || qpo->create_new_conn);
 				last_pool_gtid = false;
 				last_pool_max_lag_ms = (int)qpo->max_lag_ms;
 				if (acquire_mode == Pool_Acquire_Mode::Normal)
 					queued_stats = thread->waiter_lists.ready_queue(mybe->hostgroup_id, this);
 				if (!queued_stats)
 #endif // PROXYSQL31
-					mc = PgHGM->get_MyConn_from_pool(mybe->hostgroup_id, this, (session_fast_forward || qpo->create_new_conn), NULL, 0, (int)qpo->max_lag_ms, acquire_mode);
+					mc = PgHGM->get_MyConn_from_pool(mybe->hostgroup_id, this, (pool_ff || qpo->create_new_conn), NULL, 0, (int)qpo->max_lag_ms, acquire_mode);
 			}
 #ifdef PROXYSQL31
 			if (!mc && acquire_mode == PgSQL_Pool_Acquire_Mode::EstablishedOnly) {
@@ -6836,6 +7796,9 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 
 		if (session_fast_forward) {
 			status = FAST_FORWARD;
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+			if (session_fast_forward != SESSION_FORWARD_TYPE_TRANSACTION_RELAY)
+#endif
 			mybe->server_myds->myconn->reusable = false; // the connection cannot be usable anymore
 		}
 	}
@@ -7137,7 +8100,13 @@ void PgSQL_Session::SQLite3_to_MySQL(SQLite3_result* result, char* error, int af
 unsigned long long PgSQL_Session::IdleTime() {
 	unsigned long long ret = 0;
 	if (client_myds == 0) return 0;
-	if (status != WAITING_CLIENT_DATA && status != CONNECTING_CLIENT) return 0;
+	if (status != WAITING_CLIENT_DATA && status != CONNECTING_CLIENT) {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		// Inside a relayed transaction the session stays in FAST_FORWARD between queries.
+		if (status != FAST_FORWARD || session_fast_forward != SESSION_FORWARD_TYPE_TRANSACTION_RELAY || relay.pending())
+#endif
+			return 0;
+	}
 	int idx = client_myds->poll_fds_idx;
 
 #if PROXYSQL_WORKER_EPOLL
@@ -7235,6 +8204,13 @@ void PgSQL_Session::RequestEnd(PgSQL_Data_Stream* myds, bool called_on_failure) 
 	// control returns to the scheduler. Retire this request's turn first.
 	if (waiter_node.session) thread->leave_waiter(this);
 	hostgroup_pool_wait.finish(thread ? thread->curtime : monotonic_time());
+#endif
+
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (relay_exiting) {
+		end_relay_request();
+		return;
+	}
 #endif
 
 	// check if multiplexing needs to be disabled
@@ -7500,6 +8476,9 @@ void PgSQL_Session::create_new_session_and_reset_connection(PgSQL_Data_Stream* _
 }
 
 PgSQL_Local_Reply PgSQL_Session::handle_command_query_kill(PtrSize_t* pkt) {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (transaction_pooling()) return PgSQL_Local_Reply::NONE;
+#endif
 	assert(pkt);
 	unsigned char cmd = *(static_cast<unsigned char*>(pkt->ptr));
 	if (cmd != 'Q' && cmd != 'E')
@@ -7764,6 +8743,9 @@ void PgSQL_Session::finishQuery(PgSQL_Data_Stream* myds, PgSQL_Connection* mycon
 	if (myds->myconn == nullptr) {
 		return;
 	}
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (relay_exiting && release_relay_backend(myds)) return;
+#endif
 	myds->myconn->reduce_auto_increment_delay_token();
 	if (locked_on_hostgroup >= 0) {
 		if (qpo->multiplex == -1) {
@@ -8185,7 +9167,7 @@ bool PgSQL_Session::poisoned_flush() {
 				const Parse_Param_Types no_types;
 				const uint64_t hash = local_stmts->compute_hash(client_myds->myconn->userinfo->username,
 					client_myds->myconn->userinfo->dbname, d.query_string, strlen(d.query_string) + 1, no_types,
-					client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]);
+					client_myds->myconn->var_hash[PGSQL_SEARCH_PATH], static_cast<uint8_t>(pooling_mode));
 				std::shared_ptr<const PgSQL_STMT_Global_info> stmt_info = GloPgStmt->find_prepared_statement_by_hash(hash);
 				CurrentQuery.begin((unsigned char*)d.query_string, strlen(d.query_string) + 1, false, stmt_info.get());
 				if (stmt_info == nullptr) {
@@ -8429,28 +9411,92 @@ bool PgSQL_Session::switch_normal_to_fast_forward_mode(PtrSize_t& pkt, std::stri
 	return true;
 }
 
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+// From checkout to release the session holds a backend, as a normal request does: this is what
+// max_transaction_time and max_transaction_idle_time are checked against.
+void PgSQL_Session::begin_relay_transaction() {
+	active_transactions = 1;
+	transaction_started_at = thread->curtime;
+}
+
+void PgSQL_Session::end_relay_request() {
+	reset_relay();
+	active_transactions = 0;
+	transaction_started_at = 0;
+	mybe->server_myds->max_connect_time = 0;
+	client_myds->DSS = STATE_SLEEP;
+	status = WAITING_CLIENT_DATA;
+	previous_hostgroup = current_hostgroup;
+}
+
+bool PgSQL_Session::release_relay_backend(PgSQL_Data_Stream *server) {
+	auto *mc = server->myconn;
+	if (!mc || !mc->reusable || !mc->healthy) return false;
+	mc->multiplex_delayed = false;
+	mc->async_state_machine = ASYNC_IDLE;
+	server->wait_until = 0;
+	server->DSS = STATE_NOT_INITIALIZED;
+	if (server->killed_at) {
+		// The cancel is on a connection of its own, so the backend can get it after the query it was for.
+		server->destroy_MySQL_Connection_From_Pool(false);
+		server->fd = 0;
+		server->killed_at = 0;
+	} else {
+		server->return_MySQL_Connection_To_Pool();
+	}
+	return true;
+}
+#endif
+
 void PgSQL_Session::switch_fast_forward_to_normal_mode() {
 	if (session_fast_forward == SESSION_FORWARD_TYPE_NONE) return;
 
 	// only handle temporary session ff
 	if (session_fast_forward & SESSION_FORWARD_TYPE_TEMPORARY) {
-		// we use a switch to write the command in the info message
-		std::string client_info;
-		// we add the client details in the info message
-		if (client_myds && client_myds->addr.addr) {
-			client_info += " for client " + std::string(client_myds->addr.addr) + ":" + std::to_string(client_myds->addr.port);
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		const bool relay_exit = (session_fast_forward == SESSION_FORWARD_TYPE_TRANSACTION_RELAY);
+		if (relay_exit == false)
+#endif
+		{
+			// we use a switch to write the command in the info message
+			std::string client_info;
+			// we add the client details in the info message
+			if (client_myds && client_myds->addr.addr) {
+				client_info += " for client " + std::string(client_myds->addr.addr) + ":" + std::to_string(client_myds->addr.port);
+			}
+			proxy_info("Switching back to Normal mode (Session Type:0x%02X)%s\n",
+				session_fast_forward, client_info.c_str());
 		}
-
-		proxy_info("Switching back to Normal mode (Session Type:0x%02X)%s\n", 
-			session_fast_forward, client_info.c_str());
 		session_fast_forward = SESSION_FORWARD_TYPE_NONE;
 		PgSQL_Data_Stream* myds = mybe->server_myds;
 		PgSQL_Connection* myconn = myds->myconn;
-		// Give the borrowed TLS back before the session uses the connection again or
-		// it is pooled, or the next query on it never reaches the backend.
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (relay_exit) {
+			relay_exiting = true;
+#if PROXYSQL_PGSQL_RELAY_FAST_EXIT
+			// No SQL request state was created. Retire the scheduler turn
+			// and let detach_connection give the borrowed TLS back once.
+#ifdef PROXYSQL31
+			if (waiter_node.session) thread->leave_waiter(this);
+			hostgroup_pool_wait.finish(thread->curtime);
+#endif
+			end_relay_request();
+			if (!release_relay_backend(myds)) {
+				myds->release_backend_tls();
+				finishQuery(myds, myconn, false);
+			}
+			relay_exiting = false;
+			return;
+#endif
+		}
+#endif
+		// Give TLS back before normal processing uses the connection again.
 		myds->release_backend_tls();
 		RequestEnd(myds, false);
 		finishQuery(myds, myconn, false);
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		if (relay_exit) relay_exiting = false;
+#endif
 	} else {
 		// cannot switch Permanent Fast Forward to Normal
 		assert(0);
@@ -8516,7 +9562,7 @@ int PgSQL_Session::handle_post_sync_parse_message(PgSQL_Parse_Message* parse_msg
 		parse_data.query_string,
 		strlen(parse_data.query_string) + 1,
 		parse_param_type,
-		client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]
+		client_myds->myconn->var_hash[PGSQL_SEARCH_PATH], static_cast<uint8_t>(pooling_mode)
 	);
 	const bool local_hit = local_stmt_info_itr != local_stmts->stmt_name_to_global_info.end() &&
 		local_stmt_info_itr->second && local_stmt_info_itr->second->hash == hash;
@@ -8643,7 +9689,7 @@ int PgSQL_Session::handle_post_sync_parse_message(PgSQL_Parse_Message* parse_msg
 			(const char*)CurrentQuery.QueryPointer,
 			CurrentQuery.QueryLength,
 			CurrentQuery.extended_query_info.parse_param_types,
-			client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]
+			client_myds->myconn->var_hash[PGSQL_SEARCH_PATH], static_cast<uint8_t>(pooling_mode)
 		);
 	}
 
@@ -9834,7 +10880,7 @@ void PgSQL_Session::extq_buffer_message() {
 		const char* user = client_myds->myconn->userinfo->username;
 		const char* db = client_myds->myconn->userinfo->dbname;
 		const uint64_t hash = PgSQL_STMT_Local::compute_hash(user, db, (const char*)CurrentQuery.QueryPointer,
-			CurrentQuery.QueryLength, eqi.parse_param_types, client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]);
+			CurrentQuery.QueryLength, eqi.parse_param_types, client_myds->myconn->var_hash[PGSQL_SEARCH_PATH], static_cast<uint8_t>(pooling_mode));
 		std::shared_ptr<const PgSQL_STMT_Global_info>& s = extq_new_stmts[hash];
 		if (!s) {
 			// No backend has prepared this text. It enters the global cache when its ParseComplete
@@ -10764,24 +11810,26 @@ static bool multi_stmt_txn_keyword(std::string_view word) {
 	return multi_stmt_word_in(word, { "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE", "PREPARE" });
 }
 
-const char* PgSQL_Session::classify_multi_stmts() {
-	PgSQL_Multi_Query& m = multi_query;
-	const char* query = (const char*)CurrentQuery.QueryPointer;
-	const size_t len = strnlen(query, CurrentQuery.QueryLength);
-	m = {};
-	// PostgreSQL converts a query to the server encoding before it reads it; the split reads the client's
-	// bytes. In a client-only encoding (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) a character can
-	// end in a backslash or a ';', so text there that is not all ASCII is not split.
-	// The encoding is looked up (a table search) only when client_encoding changes.
+// PostgreSQL converts a query to the server encoding before it reads it; the split reads the client's
+// bytes. In a client-only encoding (SJIS, BIG5, GBK, UHC, GB18030, JOHAB, SHIFT_JIS_2004) a character can
+// end in a backslash or a ';', so text there that is not all ASCII is not split.
+// The encoding is looked up (a table search) only when client_encoding changes.
+bool PgSQL_Session::is_ambiguous_client_text(const char* query, size_t len) {
 	const uint32_t enc_hash = pgsql_variables.client_get_hash(this, PGSQL_CLIENT_ENCODING);
 	if (enc_hash != multi_enc_hash) {
 		const char* enc = pgsql_variables.client_get_value(this, PGSQL_CLIENT_ENCODING);
 		multi_enc_client_only = enc && PgSQL_Connection::valid_server_encoding_id(PgSQL_Connection::char_to_encoding(enc)) == 0;
 		multi_enc_hash = enc_hash;
 	}
-	if (multi_enc_client_only && std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; })) {
-		return "non-ASCII text in a client-only client_encoding";
-	}
+	return multi_enc_client_only && std::any_of(query, query + len, [](char c) { return (unsigned char)c >= 0x80; });
+}
+
+const char* PgSQL_Session::classify_multi_stmts() {
+	PgSQL_Multi_Query& m = multi_query;
+	const char* query = (const char*)CurrentQuery.QueryPointer;
+	const size_t len = strnlen(query, CurrentQuery.QueryLength);
+	m = {};
+	if (is_ambiguous_client_text(query, len)) return "non-ASCII text in a client-only client_encoding";
 	// PostgreSQL reads the whole query with the standard_conforming_strings the sync gives the backend: the
 	// client's.
 	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
@@ -11048,6 +12096,11 @@ void PgSQL_Session::note_ready_queued(bool ready) {
 }
 
 bool PgSQL_Session::relay_backend_parameter_status(const unsigned char* payload, uint32_t len) {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	if (untracked_transaction_pooling() && (status == PROCESSING_QUERY || status == PROCESSING_STMT_EXECUTE ||
+		status == PROCESSING_EXTQ_BATCH))
+		relay_track_parameter_status(payload, len);
+#endif
 	const char* name = (const char*)payload;
 	const size_t name_len = strnlen(name, len);
 	if (name_len + 1 >= len) return true;   // malformed: forwarded as it is
@@ -11426,7 +12479,7 @@ bool PgSQL_Session::handler___rc0_PROCESSING_STMT_PREPARE(enum session_status& s
 		CurrentQuery.extended_query_info.stmt_info->hash :
 		PgSQL_STMT_Local::compute_hash(client_myds->myconn->userinfo->username, client_myds->myconn->userinfo->dbname,
 			(const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength, CurrentQuery.extended_query_info.parse_param_types,
-			client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]);
+			client_myds->myconn->var_hash[PGSQL_SEARCH_PATH], static_cast<uint8_t>(pooling_mode));
 	auto stmt_info = GloPgStmt->add_prepared_statement(hash,
 		client_myds->myconn->userinfo->username,
 		client_myds->myconn->userinfo->dbname,

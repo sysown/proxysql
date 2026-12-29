@@ -1787,6 +1787,7 @@ __exit_process_pkt_handshake_response:
 }
 
 bool PgSQL_Protocol::welcome_client() {
+	sess->resolve_pooling_mode();
 	PG_pkt pgpkt(128);
 
 	pgpkt.set_multi_pkt_mode(true);
@@ -1796,8 +1797,12 @@ bool PgSQL_Protocol::welcome_client() {
 		pgpkt.write_ParameterStatus("is_superuser", "on"); // only for admin
 
 	const char* application_name = (*myds)->myconn->conn_params.get_value(PG_APPLICATION_NAME);
-	if (application_name)
+	if (application_name) {
 		pgpkt.write_ParameterStatus("application_name", application_name);
+#ifdef PROXYSQL31
+		if (sess->transaction_pooling()) (*myds)->myconn->set_application_name(application_name);
+#endif
+	}
 
 	/*
 	 * PostgreSQL has two possible internal representations for date/time values:

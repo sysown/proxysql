@@ -274,7 +274,11 @@ PgSQL_Query_Processor_Output* PgSQL_Query_Processor::process_query(PgSQL_Session
 	// to avoid unnecssary deallocation/allocation, we initialize qpo witout new allocation
 	PgSQL_Query_Processor_Output* ret = sess->qpo;
 	ret->init();
-
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	// By design, sessions in the transaction pooling modes run without query processing: no query
+	// rules, firewall, cache, mirroring or digest statistics. See doc/pgsql-transaction-pooling.md.
+	if (sess->transaction_pooling()) return ret;
+#endif
 	SQP_par_t stmt_exec_qp;
 	SQP_par_t* qp = NULL;
 	if (qi) {
@@ -321,6 +325,14 @@ PgSQL_Query_Processor_Output* PgSQL_Query_Processor::process_query(PgSQL_Session
 		}
 	}
 
+	// A session's default hostgroup determines its pooling mode. A rule cannot
+	// route it to a pool with a different session-state contract. In a persistent
+	// transaction the rule's destination is ignored.
+	if (ret->destination_hostgroup >= 0 && sess->transaction_persistent_hostgroup == -1 &&
+		!sess->pooling_mode_matches_hostgroup(ret->destination_hostgroup)) {
+		free(ret->error_msg);
+		ret->error_msg = strdup("Routing between PostgreSQL hostgroups with different pooling modes is not supported");
+	}
 	return ret;
 }
 

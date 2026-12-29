@@ -955,6 +955,7 @@ struct ScReplyCase {
 static const ScReplyCase sc_reply_cases[] = {
     // Equivalent memory units are recorded in PostgreSQL's canonical form.
     { "", "", "SELECT set_config('maintenance_work_mem','1024MB',false)", "set_config", "1GB", "maintenance_work_mem", "1GB" },
+    { "", "", "SELECT set_config('statement_timeout','5000',false)", "set_config", "5s", "statement_timeout", "5s" },
     { "", "", "SELECT set_config('DateStyle','iso',false) AS tz", "tz", "ISO, MDY", "DateStyle", "ISO, MDY" },
     { "", "", "SELECT pg_catalog.set_config('maintenance_work_mem','1024MB',false) AS \"MyCol\"", "MyCol", "1GB",
         "maintenance_work_mem", "1GB" },
@@ -1009,7 +1010,7 @@ static const ScLockCase sc_lock_cases[] = {
     { "", "SELECT set_config('names','UTF8',false)", false },
     { "", "SELECT set_config('TIME ZONE','UTC',false)", false },
     { "", "SELECT set_config('app.tenant_id','42',false)", true },
-    { "", "SELECT set_config('statement_timeout','5s',false)", true },
+    { "", "SELECT set_config('lock_timeout','5s',false)", true },
     { "", "SELECT set_config('bytea_output',NULL,false)", true },
     // standard_conforming_strings off: PostgreSQL then reads '\' in strings as an escape, and
     // stores zz\q here where ParserSQL reads zz\\q. Connected with 'false', stored as 'off'.
@@ -1022,7 +1023,7 @@ static const char* sc_tracked_names[] = {
     "client_encoding", "DateStyle", "IntervalStyle", "standard_conforming_strings", "TimeZone", "search_path",
     "allow_in_place_tablespaces", "bytea_output", "client_min_messages", "enable_bitmapscan", "enable_hashjoin",
     "enable_indexscan", "enable_nestloop", "enable_seqscan", "enable_sort", "escape_string_warning",
-    "extra_float_digits", "maintenance_work_mem", "synchronous_commit",
+    "extra_float_digits", "maintenance_work_mem", "statement_timeout", "synchronous_commit",
 };
 
 // Values that would run a statement if pasted into the sync's SET unescaped.
@@ -1352,7 +1353,7 @@ static void sc_phase(PGconn* admin, int hg, bool native) {
                 PGConnPtr pin = pg_create_connection(cl, ConnType::BACKEND_ROOT);
                 bool pinned = bool(pin);
                 if (pin) {
-                    PGResultPtr r = execute(pin.get(), "SELECT set_config('statement_timeout','1s',false)");
+                    PGResultPtr r = execute(pin.get(), "SELECT set_config('lock_timeout','1s',false)");
                     pinned = PQresultStatus(r.get()) == PGRES_TUPLES_OK && lockedOnHostgroup(pin.get()) >= 0;
                     PGResultPtr usable = execute(pin.get(), "SELECT 1");
                     pinned = pinned && PQresultStatus(usable.get()) == PGRES_TUPLES_OK;

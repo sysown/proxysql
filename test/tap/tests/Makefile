@@ -567,6 +567,7 @@ endif
 # libscram/libusual and the other vendored static libs (test binaries only, and
 # it is empty on Darwin where the linker has no such flag).
 PG_LITE_CLIENT_TESTS := \
+	pgsql-transaction_pooling-t \
 	pgsql-extended_query_protocol_test-t \
 	pgsql-extended_query_flush-t \
 	pgsql-reg_test_5273_bind_parameter_format-t \

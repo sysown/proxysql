@@ -18,7 +18,9 @@
 #include "PgSQL_Variables_Validator.h"
 #include "PgSQL_Extq_Batch.h"
 #include "PgSQL_Scheduler.h"
+#include "Hostgroup_Strings.h"
 #ifdef PROXYSQL31
+#include "PgSQL_Relay.h"
 #include "PgSQL_Waiter_List.h"
 #endif // PROXYSQL31
 
@@ -332,6 +334,10 @@ class TrafficObserver;
 
 class PgSQL_Session : public Base_Session<PgSQL_Session, PgSQL_Data_Stream, PgSQL_Backend, PgSQL_Thread> {
 private:
+#if defined(PROXYSQL31) && PROXYSQL_PGSQL_DIRECT_RELAY
+	bool try_direct_relay();
+	bool relay_complete_batch(PgSQL_Data_Stream *src, PgSQL_Data_Stream *dst);
+#endif
 	using PktType = std::variant<std::unique_ptr<PgSQL_Parse_Message>,std::unique_ptr<PgSQL_Describe_Message>,
 		std::unique_ptr<PgSQL_Close_Message>, std::unique_ptr<PgSQL_Bind_Message>, std::unique_ptr<PgSQL_Execute_Message>>;
 
@@ -354,6 +360,55 @@ private:
 	bool extq_group_holds_work { false };
 	// Something beyond a Parse or a statement's Describe went to a backend in this segment.
 	bool extq_segment_effects { false };
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	// Relay: messages pass between the client and a backend as they are, one transaction at a time.
+	PgSQL_Relay relay;
+	// Whether nothing is left to answer or to send, on a backend that is not in a transaction.
+	bool relay_backend_idle() const;
+	void begin_relay_transaction();
+	void end_relay_request();
+	void reset_relay();
+	// A checkout that failed before anything was forwarded: drop the unsent request.
+	void abandon_relay_checkout();
+	bool relay_checkout_is_extended() const;
+	bool release_relay_backend(PgSQL_Data_Stream *server);
+	bool attach_relay_local_backend();
+	bool can_start_relay();
+	// The request waits, unsent, until there is a backend with the settings of the client.
+	bool relay_checkout_pending { false };
+	const std::string* relay_client_messages(const char* data, unsigned int size);
+	void relay_client_packet(PtrSize_t& pkt);
+	void relay_track_parameter_status(const unsigned char* payload, uint32_t len);
+	void finish_relay_ready(char ready);
+	// Settings that differ are applied to the backend, before the request is sent.
+	enum class Relay_Sync { WAIT, DONE, FAILED };
+	Relay_Sync relay_sync_backend();
+	void relay_sync_failed(const std::string& message, PGSQL_ERROR_CODES code);
+	std::string relay_settings_query();
+	void relay_settings_applied();
+	std::string application_name_literal() const;
+	bool sync_application_name(int& _rc);
+	enum : uint8_t { RELAY_SYNC_NONE, RELAY_SYNC_INIT_CONNECT, RELAY_SYNC_SETTINGS } relay_sync { RELAY_SYNC_NONE };
+	std::string relay_sync_error;
+	PGSQL_ERROR_CODES relay_sync_error_code {};
+	// 'transaction_tracked': SET and RESET.
+	PgSQL_Relay_Changes_Ptr relay_parse_changes(const char* query);
+	void relay_apply_cycles();
+	void relay_apply_changes(const PgSQL_Relay_Changes& changes, bool in_transaction);
+	void relay_change_setting(int idx, bool reset, const std::string& value, bool in_transaction);
+	void relay_hold_backend(bool identity, bool uncertain);
+	bool relay_setting_is_reported(int idx) const;
+	void relay_client_takes_reported(int idx);
+	struct Relay_Saved_Setting { bool client_set, server_set; std::string client, server; };
+	std::map<int, Relay_Saved_Setting> relay_saved_settings; // as they were before the open transaction
+	bool relay_identity_changed { false }; // SET ROLE or SET SESSION AUTHORIZATION, which RESET ALL keeps
+	uint64_t relay_unknown_settings { 0 }; // see PgSQL_Relay::unknown_settings(), 0 if they are known
+	bool relay_unhold_at_commit { false }; // the open transaction reset all that the backend is held for
+	// Everything was answered, but bytes for the backend are still queued. Release it once sent.
+	bool relay_release_pending { false };
+	// Select the relay pool-return policy while finishing a raw query cycle.
+	bool relay_exiting { false };
+#endif
 	// A simple Query went to the connection holding the group's work: it runs in the group's
 	// transaction and ends it, and the group with it once the Query is over (RequestEnd).
 	bool extq_query_ends_group { false };
@@ -473,7 +528,8 @@ private:
 	// first statement. Classified when it arrives, checked when it is sent, applied after its
 	// ReadyForQuery; cleared at RequestEnd().
 	PgSQL_Multi_Query multi_query;
-	// classify_multi_stmts(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding.
+	bool is_ambiguous_client_text(const char* query, size_t len);
+	// is_ambiguous_client_text(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding.
 	uint32_t multi_enc_hash = 0;
 	bool multi_enc_client_only = false;
 	// Fills multi_query from CurrentQuery. Returns what locks the hostgroup instead (for
@@ -737,6 +793,21 @@ private:
 	void switch_fast_forward_to_normal_mode();
 
 public:
+	PgSQL_Pooling_Mode pooling_mode { PgSQL_Pooling_Mode::Normal };
+	unsigned int pooling_config_version { 0 };
+	bool transaction_pooling() const {
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+		return pooling_mode != PgSQL_Pooling_Mode::Normal;
+#else
+		return false;
+#endif
+	}
+	bool untracked_transaction_pooling() const {
+		return transaction_pooling() && pooling_mode == PgSQL_Pooling_Mode::Transaction;
+	}
+	bool pooling_mode_matches_hostgroup(unsigned int hid) const;
+	void resolve_pooling_mode();
+
 	void handle_transaction_state();
 
 	// Called when a backend connection is severed from this session. Named portals live
@@ -751,6 +822,11 @@ public:
 	inline uint8_t get_extended_query_phase() const {
 		return extended_query_phase;
 	}
+
+#if PROXYSQL_PGSQL_TRANSACTION_POOLING
+	inline bool is_relay_exiting() const { return relay_exiting; }
+	bool can_reset_relay_backend() const;
+#endif
 
 	inline bool is_extended_query_ready_for_query() const {
 		return extended_query_frame.empty() && extq_flush_segment == false;

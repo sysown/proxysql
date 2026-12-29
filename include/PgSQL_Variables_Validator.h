@@ -67,4 +67,5 @@ extern const pgsql_variable_validator pgsql_variable_validator_search_path;
 extern const pgsql_variable_validator pgsql_variable_validator_timezone;
 extern const pgsql_variable_validator pgsql_variable_validator_tcp_keepalives_count;
 extern const pgsql_variable_validator pgsql_variable_validator_tcp_keepalives_seconds;
+extern const pgsql_variable_validator pgsql_variable_validator_milliseconds;
 #endif // PGSQL_VARIABLES_VALIDATOR_H
