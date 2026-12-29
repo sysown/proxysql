@@ -4863,11 +4863,12 @@ bool MySQL_Protocol::generate_COM_QUERY_from_COM_FIELD_LIST(PtrSize_t *pkt) {
 	void *a = NULL;
 	a = memchr((void *)pkt_ptr, 0, o_pkt_size-5);
 	if (a==NULL) return false; // we failed to parse
+	const size_t tablename_len = static_cast<const char*>(a) - pkt_ptr;
 	char *tablename = strdup(pkt_ptr);
-	unsigned int wild_len = o_pkt_size - 5 - strlen(tablename) - 1;
+	unsigned int wild_len = o_pkt_size - 5 - tablename_len - 1;
 	char *wild = NULL;
 	if (wild_len > 0) {
-		pkt_ptr+=strlen(tablename);
+		pkt_ptr+=tablename_len;
 		pkt_ptr++;
 		wild=strndup(pkt_ptr,wild_len);
 	}
@@ -4882,12 +4883,22 @@ bool MySQL_Protocol::generate_COM_QUERY_from_COM_FIELD_LIST(PtrSize_t *pkt) {
 
 	// The table name goes between backticks. A backtick in the name is doubled, as in any
 	// quoted MySQL identifier, so that the query reads the table the packet names.
+	const char* client_charset = mysql_variables.client_get_value((*myds)->sess, SQL_CHARACTER_SET_CLIENT);
+	const auto* charset = proxysql_find_charset_nr(client_charset && *client_charset
+		? strtoul(client_charset, nullptr, 10) : (*myds)->sess->default_charset);
+	const char* end = tablename + tablename_len;
 	std::string query = "SELECT * FROM `";
-	for (const char* c = tablename; *c; c++) {
+	for (const char* c = tablename; c < end;) {
+		const unsigned int length = charset && charset->mb_valid ? charset->mb_valid(c, end) : 0;
+		if (length > 1) {
+			query.append(c, length);
+			c += length;
+			continue;
+		}
 		if (*c == '`') {
 			query += '`';
 		}
-		query += *c;
+		query += *c++;
 	}
 	query += "` WHERE 1=0";
 	q = strdup(query.c_str());

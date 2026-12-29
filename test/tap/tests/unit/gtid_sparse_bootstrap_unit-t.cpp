@@ -112,8 +112,33 @@ static void test_empty_interval_rejected() {
 	}
 }
 
+static void test_empty_entries() {
+	const std::string entry = std::string(UUID_A) + ":1-3";
+	for (const std::string& payload : { "," + entry, entry + ",", entry + ",," + entry }) {
+		GTID_Server_Data sd(nullptr, LOOPBACK_ADDRESS, 0, 3306);
+		stuff_buffer(sd, "ST=" + payload + "\n");
+		ok(!sd.read_next_gtid() && !sd.active && sd.gtid_executed_to_string().empty(),
+			"An empty bootstrap entry is rejected without applying earlier entries");
+	}
+	GTID_Server_Data empty(nullptr, LOOPBACK_ADDRESS, 0, 3306);
+	stuff_buffer(empty, "ST=\n");
+	ok(empty.read_next_gtid() && empty.active && empty.gtid_executed_to_string().empty(),
+		"An entirely empty bootstrap is valid");
+}
+
+static void test_sparse_merge() {
+	GTID_Server_Data sd(nullptr, LOOPBACK_ADDRESS, 0, 3306);
+	stuff_buffer(sd, std::string("ST=") + UUID_A + ":1:5:9\n");
+	ok(sd.read_next_gtid(), "Initial executed intervals accepted");
+	stuff_buffer(sd, std::string("ST=") + UUID_A + ":10:6-8:3:2:5:4," + UUID_A + ":20:18-19\n");
+	ok(sd.read_next_gtid() && sd.gtid_executed_to_string() == std::string(UUID_A) + ":1-10:18-20",
+		"Repeated and unordered intervals bridge existing ranges while retaining gaps");
+	stuff_buffer(sd, std::string("ST=") + UUID_A + ":7:2-4:18-19\n");
+	ok(sd.read_next_gtid() && sd.events_read == 2, "Duplicate bootstrap does not count as a new event");
+}
+
 int main() {
-	plan(12);
+	plan(19);
 	test_init_minimal();
 
 	test_sparse_uuid_set();             // 6 assertions
@@ -121,6 +146,9 @@ int main() {
 	test_rejected_line_leaves_nothing(); // 2 assertions
 	test_id_in_interval_position_rejected(); // 1 assertion
 	test_empty_interval_rejected();     // 2 assertions
+
+	test_empty_entries();
+	test_sparse_merge();
 
 	test_cleanup_minimal();
 	return exit_status();

@@ -1479,6 +1479,12 @@ ScName sc_function_name(StringRef v) {
     int dots = 0;
     bool quoted = false;
     for (uint32_t i = 0; i < v.len; i++) {
+        // ParserSQL 1.2 keeps Unicode-escaped function names in their SQL spelling.
+        // Delegate a call whose name contains such an identifier to the backend.
+        if (!quoted && i + 2 < v.len && (v.ptr[i] == 'U' || v.ptr[i] == 'u') &&
+            v.ptr[i + 1] == '&' && v.ptr[i + 2] == '"') {
+            return ScName::ELSEWHERE_SET_CONFIG;
+        }
         if (v.ptr[i] == '"') quoted = !quoted;
         else if (v.ptr[i] == '.' && !quoted) { last_dot = v.ptr + i; dots++; }
     }

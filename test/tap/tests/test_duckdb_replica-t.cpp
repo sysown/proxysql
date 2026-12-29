@@ -318,6 +318,7 @@ bool run(Fixture& f) {
 	           execute(f.source, "SAVEPOINT undone") &&
 	           execute(f.source, "UPDATE " + f.schema + ".events SET note='rolled back' WHERE id=11") &&
 	           execute(f.source, "ROLLBACK TO SAVEPOINT undone") &&
+	           execute(f.source, "RELEASE SAVEPOINT kept") &&
 	           execute(f.source, "COMMIT") && f.matches() && f.state("applying"),
 	           "SAVEPOINT retains committed row changes and excludes rolled-back row changes")) return false;
 	const Rows before_rotate = f.position();

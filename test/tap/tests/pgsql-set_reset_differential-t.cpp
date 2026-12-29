@@ -1505,8 +1505,12 @@ static void scenario_b8_one_set(Env& env) {
 		// the SETs measured below are not prepared yet.
 		int n = 1;
 		for (const char* set : { "SET TimeZone TO 'Europe/Paris'", "SET TimeZone TO 'UTC'" }) {
-			run_frame(*p, { Q(set) }, n++);
-			run_frame(*p, { C("SELECT 1") }, n++);
+			const Reply setting = run_frame(*p, { Q(set) }, n++);
+			if (!setting.first_error.empty() || tag_of(setting) != "SET") throw PgException("Warm-up SET failed: " + fmt(setting));
+			const Reply one = run_frame(*p, { C("SELECT 1") }, n++);
+			if (!one.first_error.empty() || shows_values(one) != std::vector<std::string>{ "1" }) {
+				throw PgException("Warm-up SELECT 1 failed: " + fmt(one));
+			}
 		}
 		// A SET that fails still sends its Parse and its Execute: its tag and the SELECT 1 row are checked too.
 		auto cost = [&](const std::string& first, int n) {

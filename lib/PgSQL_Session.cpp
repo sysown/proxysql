@@ -8198,9 +8198,9 @@ bool PgSQL_Session::poisoned_flush() {
 				const Parse_Param_Types no_types;
 				const PgSQL_Parse_Settings settings = client_myds->myconn->parse_settings();
 				const uint64_t hash = local_stmts->compute_hash(client_myds->myconn->userinfo->username,
-					client_myds->myconn->userinfo->dbname, d.query_string, strlen(d.query_string) + 1, no_types, settings);
+					client_myds->myconn->userinfo->dbname, d.query_string, d.query_string_len + 1, no_types, settings);
 				std::shared_ptr<const PgSQL_STMT_Global_info> stmt_info = GloPgStmt->find_prepared_statement_by_hash(hash);
-				CurrentQuery.begin((unsigned char*)d.query_string, strlen(d.query_string) + 1, false, stmt_info.get());
+				CurrentQuery.begin((unsigned char*)d.query_string, d.query_string_len + 1, false, stmt_info.get());
 				if (stmt_info == nullptr) {
 					stmt_info = GloPgStmt->add_prepared_statement(hash, settings, client_myds->myconn->userinfo->username,
 						client_myds->myconn->userinfo->dbname, (const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength,
@@ -10133,12 +10133,12 @@ bool PgSQL_Session::extq_render(PgSQL_Connection* myconn) {
 	};
 	// The connection's name for e's statement. ProxySQL prepares it first when the connection lacks
 	// it; that Parse is ProxySQL's own, so its success is not passed on.
-	auto held_id = [&](const PgSQL_STMT_Global_info* s) -> uint32_t {
+	auto held_id = [&prepared, myconn](const PgSQL_STMT_Global_info* s) -> uint32_t {
 		const auto it = prepared.find(s);
 		return (it != prepared.end()) ? it->second :
 			s->statement_id ? myconn->local_stmts->find_backend_stmt_id_from_global_id(s->statement_id) : 0;
 	};
-	auto backend_name = [&](PgSQL_Extq_Entry& e, uint32_t i) -> const char* {
+	auto backend_name = [this, &held_id, &parse, &name](PgSQL_Extq_Entry& e, uint32_t i) -> const char* {
 		uint32_t id = held_id(e.stmt.get());
 		if (id == 0) {
 			if (auto other = stmt_for_settings(*e.stmt)) {

@@ -530,14 +530,32 @@ static bool accept_id_flavor(int &current, int candidate) {
 }
 
 /**
- * @brief Adds every interval of @p src to @p dst.
+ * @brief Merges a validated bootstrap into the executed set in bulk.
  * @return true if @p dst changed.
  */
-static bool add_all(GTID_Set& dst, const GTID_Set& src) {
+static bool add_all(GTID_Set& dst, GTID_Set& src) {
 	bool updated = false;
-	for (const auto& entry : src.map) {
-		for (const auto& iv : entry.second) {
-			updated = dst.add(entry.first, iv) || updated;
+	for (auto& entry : src.map) {
+		auto& current = dst.map[entry.first];
+		// The executed intervals are already sorted. Sort the incoming list once,
+		// then merge the two lists and coalesce overlapping or adjacent ranges.
+		entry.second.sort();
+		auto merged = current;
+		merged.merge(entry.second);
+		for (auto it = merged.begin(); it != merged.end();) {
+			auto next = std::next(it);
+			if (next == merged.end()) break;
+			if (next->start <= it->end ||
+				(it->end < LLONG_MAX && next->start == it->end + 1)) {
+				it->end = std::max(it->end, next->end);
+				merged.erase(next);
+			} else {
+				++it;
+			}
+		}
+		if (merged != current) {
+			current.swap(merged);
+			updated = true;
 		}
 	}
 	return updated;
@@ -593,13 +611,17 @@ bool GTID_Server_Data::read_next_gtid() {
 				if (!TrxId_Interval::parse(s, &iv)) {
 					return false;
 				}
-				bootstrap_set.add((std::string)uuid_server, iv);
+				bootstrap_set.map[uuid_server].push_back(iv);
 				intervals++;
 			}
 			return intervals > 0; // an id needs at least one interval
 		};
 
-		for (str1 = bs; ; str1 = NULL) {
+		// An empty set is valid, but strtok_r would silently discard empty entries.
+		if (l > 3 && (bs[0] == ',' || bs[l - 4] == ',' || strstr(bs, ",,") != nullptr)) {
+			invalid_msg = true;
+		}
+		for (str1 = bs; !invalid_msg; str1 = NULL) {
 			token = strtok_r(str1, ",", &saveptr1);
 			if (token == NULL) {
 				break;

@@ -1595,7 +1595,8 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 	cl=strlen(ca);
 	// stmt_info belongs to the frontend EXECUTE, even while the backend is
 	// implicitly preparing the statement on a connection that has not seen it.
-	const auto request_status = sess->CurrentQuery.stmt_info ? PROCESSING_STMT_EXECUTE : sess->status;
+	const auto* stmt_info = sess->CurrentQuery.stmt_info;
+	const auto request_status = stmt_info ? PROCESSING_STMT_EXECUTE : sess->status;
 	enum log_event_type let = PROXYSQL_COM_QUERY; // default
 	switch (request_status) {
 		case PROCESSING_STMT_EXECUTE:
@@ -1622,13 +1623,8 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 			break;
 	}
 
-	uint64_t query_digest = 0;
-
-	if (request_status != PROCESSING_STMT_EXECUTE) {
-		query_digest = GloMyQPro->get_digest(&sess->CurrentQuery.QueryParserArgs);
-	} else {
-		query_digest = sess->CurrentQuery.stmt_info->digest;
-	}
+	const uint64_t query_digest = stmt_info ? stmt_info->digest :
+		GloMyQPro->get_digest(&sess->CurrentQuery.QueryParserArgs);
 
 	MySQL_Event me(let,
 		sess->thread_session_id,ui->username,ui->schemaname,
@@ -1637,28 +1633,11 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 		query_digest,
 		ca, cl, sess
 	);
-	char *c = NULL;
-	int ql = 0;
-	switch (request_status) {
-		case PROCESSING_STMT_EXECUTE:
-			c = (char *)sess->CurrentQuery.stmt_info->query;
-			ql = sess->CurrentQuery.stmt_info->query_length;
-			me.set_client_stmt_id(sess->CurrentQuery.stmt_client_id);
-			break;
-		case PROCESSING_STMT_PREPARE:
-		default:
-			c = (char *)sess->CurrentQuery.QueryPointer;
-			ql = sess->CurrentQuery.QueryLength;
-			// NOTE: This needs to be located in the 'default' case because otherwise will miss state
-			// 'WAITING_CLIENT_DATA'. This state is possible when the prepared statement is found in the
-			// global cache and due to that we immediately reply to the client and session doesn't reach
-			// 'PROCESSING_STMT_PREPARE' state. 'stmt_client_id' is expected to be '0' for anything that isn't
-			// a prepared statement, still, logging should rely 'log_event_type' instead of this value.
-			me.set_client_stmt_id(sess->CurrentQuery.stmt_client_id);
-			break;
-	}
+	const char* c = stmt_info ? stmt_info->query : reinterpret_cast<const char*>(sess->CurrentQuery.QueryPointer);
+	const int ql = stmt_info ? stmt_info->query_length : sess->CurrentQuery.QueryLength;
+	me.set_client_stmt_id(sess->CurrentQuery.stmt_client_id);
 	if (c) {
-		me.set_query(c,ql);
+		me.set_query(c, ql);
 	} else {
 		me.set_query("",0);
 	}

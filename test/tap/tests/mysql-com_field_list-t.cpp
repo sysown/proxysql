@@ -31,7 +31,7 @@ bool execute(MYSQL* mysql, const char* query) {
 
 // DDL runs on the writer, while field listing can use a replica.
 MYSQL_RES* list_fields_when_ready(MYSQL* conn, const char* table, const char* wildcard) {
-	auto [rc, result] = wait_for_cond<MYSQL_RES*>([&]() -> rc_t<MYSQL_RES*> {
+	auto [rc, result] = wait_for_cond<MYSQL_RES*>([conn, table, wildcard]() -> rc_t<MYSQL_RES*> {
 		MYSQL_RES* fields = mysql_list_fields(conn, table, wildcard);
 		if (fields) return {1, fields};
 		return {mysql_errno(conn) == ER_NO_SUCH_TABLE ? 0 : -1, nullptr};
@@ -73,7 +73,7 @@ int main(int, char**) {
 		return exit_status();
 	}
 
-	plan(12);
+	plan(16);
 
 	MYSQL* admin = mysql_init(nullptr);
 	MYSQL* proxy = mysql_init(nullptr);
@@ -184,7 +184,20 @@ int main(int, char**) {
 	if (fields) {
 		mysql_free_result(fields);
 	}
-	execute(proxy, "DROP TABLE IF EXISTS test.`cfl``tick`");
+	ok(execute(proxy, "DROP TABLE IF EXISTS test.`cfl``tick`"), "Removed the backtick-table fixture");
+
+	// A Big5 multibyte character may include a byte equal to the identifier quote.
+	const char* mb_table = "cfl_\xA4\x60";
+	const std::string quoted = std::string("test.`") + mb_table + "`";
+	const bool charset_ready = mysql_set_character_set(proxy, "big5", 0) == 0;
+	const bool mb_ready = charset_ready && execute(proxy, ("DROP TABLE IF EXISTS " + quoted).c_str()) &&
+		execute(proxy, ("CREATE TABLE " + quoted + " (mb_id INT NOT NULL)").c_str());
+	ok(mb_ready, "Created a table with a multibyte identifier");
+	fields = mb_ready ? list_fields_when_ready(proxy, mb_table, nullptr) : nullptr;
+	ok(fields && mysql_num_fields(fields) == 1 && strcmp(mysql_fetch_fields(fields)[0].name, "mb_id") == 0,
+		"COM_FIELD_LIST preserves a multibyte identifier");
+	if (fields) mysql_free_result(fields);
+	ok(charset_ready && execute(proxy, ("DROP TABLE IF EXISTS " + quoted).c_str()), "Removed the multibyte-table fixture");
 
 	mysql_close(proxy);
 	mysql_close(admin);

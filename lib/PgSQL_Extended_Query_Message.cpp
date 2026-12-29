@@ -96,6 +96,7 @@ bool PgSQL_Parse_Message::parse(PtrSize_t& pkt) {
 		return false;  // No null-terminator found within the packet bounds
 	}
 
+	data.query_string_len = query_string_len;
 	offset += query_string_len + 1;  // Move past the null-terminated query string
 
 	// Validate remaining length for number of parameter types (2 bytes)

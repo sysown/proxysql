@@ -498,7 +498,8 @@ static PGConnPtr proxyConnWith(const std::string& setting, const std::string& va
 }
 
 // The same text under other settings is another statement. The backend holds the first client's.
-static void literal_settings_cases(const char* mode, PGconn* admin, PGconn* be, const std::function<void()>& new_backend) {
+template<typename NewBackend>
+static void literal_settings_cases(const char* mode, PGconn* admin, PGconn* be, NewBackend&& new_backend) {
 	struct { const char *setting, *a, *b, *query, *want_a, *want_b; } rows[] = {
 		{ "TimeZone", "UTC", "Asia/Tokyo", "SELECT extract(epoch from '2024-01-01 00:00'::timestamptz)::bigint", "v=1704067200", "v=1704034800" },
 		{ "DateStyle", "ISO, MDY", "ISO, DMY", "SELECT '01/02/2024'::date - '2024-01-01'::date", "v=1", "v=31" },
@@ -627,13 +628,13 @@ static void literal_settings_cases(const char* mode, PGconn* admin, PGconn* be, 
 		const int nzones = PQntuples(zones);
 		new_backend();
 		int next = 0, wrong = 0;
-		const auto run_next = [&]() {
+		const auto run_next = [&next, nzones, &c, zones, &wrong]() {
 			if (next == nzones) return;
 			pg_exec_ok(c.get(), std::string("SET TimeZone = '") + PQgetvalue(zones, next++, 0) + "'");
 			if (first_value(PQexecPrepared(c.get(), "z4", 0, nullptr, nullptr, nullptr, 0)) != "v=1") wrong++;
 		};
 		while (next < 200 && next < nzones) run_next();
-		const auto purged = wait_for_cond<long long>([&]() -> rc_t<long long> {
+		const auto purged = wait_for_cond<long long>([&run_next, admin, &name]() -> rc_t<long long> {
 			run_next();
 			const long long n = pg_scalar_ll(admin, "SELECT COUNT(*) FROM stats_pgsql_prepared_statements_info WHERE query LIKE '%" + name + "'");
 			return { (n > 0 && n <= 128) ? 1 : 0, n };
@@ -714,7 +715,7 @@ int main(int argc, char** argv) {
 		schema_edge_cases(m[1], be.get());
 		many_paths_cases(m[1]);
 		interleave_cases(m[1]);
-		literal_settings_cases(m[1], admin.get(), be.get(), [&]() { one_backend(admin.get(), native); });
+		literal_settings_cases(m[1], admin.get(), be.get(), [&admin, native]() { one_backend(admin.get(), native); });
 		one_backend(admin.get(), native);
 		leftover_cases(m[1], admin.get(), be.get(), max_stmts.empty() ? "20" : max_stmts);
 	}

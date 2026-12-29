@@ -890,8 +890,8 @@ static int test_failed_implicit_prepare(MYSQL* admin, MYSQL* proxy, const Comman
 	// A unique SQL literal avoids a cache hit on a backend left by a previous test run.
 	const string query = "SELECT id FROM test.reg_stmt_err_dup WHERE id = " +
 		std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-	std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> original(mysql_stmt_init(proxy), mysql_stmt_close);
-	std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> cached(mysql_stmt_init(other), mysql_stmt_close);
+	std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> original(mysql_stmt_init(proxy), &mysql_stmt_close);
+	std::unique_ptr<MYSQL_STMT, decltype(&mysql_stmt_close)> cached(mysql_stmt_init(other), &mysql_stmt_close);
 	const bool prepared = original && cached &&
 		mysql_stmt_prepare(original.get(), query.c_str(), query.size()) == 0 &&
 		mysql_stmt_prepare(cached.get(), query.c_str(), query.size()) == 0;
