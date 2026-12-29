@@ -299,6 +299,27 @@ bool run(Fixture& f) {
 	           cell(f.duck, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=" + quote(f.schema) +
 	                        " AND table_name='ignored'") == "0",
 	           "unselected JSON tables are ignored without stopping selected-table changes")) return false;
+	// #6973: a transaction on an unselected InnoDB table can still contain
+	// a SAVEPOINT query event. A subsequent selected-table write proves the
+	// applier continued past it (unchanged selected rows alone cannot).
+	if (!check(execute(f.source, "BEGIN") &&
+	           execute(f.source, "INSERT INTO " + f.schema + ".ignored VALUES(2,JSON_OBJECT('v',2))") &&
+	           execute(f.source, "SAVEPOINT s1") &&
+	           execute(f.source, "INSERT INTO " + f.schema + ".ignored VALUES(3,JSON_OBJECT('v',3))") &&
+	           execute(f.source, "COMMIT") &&
+	           execute(f.source, "UPDATE " + f.schema + ".events SET note='after ignored savepoint' WHERE id=11") &&
+	           f.matches(), "SAVEPOINT on an unselected table does not stop binlog apply")) return false;
+	// #6973: rows before and after a savepoint must commit together, while
+	// InnoDB's discarded row events must never reach the replica.
+	if (!check(execute(f.source, "BEGIN") &&
+	           execute(f.source, "UPDATE " + f.schema + ".events SET note='before savepoint' WHERE id=11") &&
+	           execute(f.source, "SAVEPOINT kept") &&
+	           execute(f.source, "UPDATE " + f.schema + ".events SET note='after savepoint' WHERE id=7") &&
+	           execute(f.source, "SAVEPOINT undone") &&
+	           execute(f.source, "UPDATE " + f.schema + ".events SET note='rolled back' WHERE id=11") &&
+	           execute(f.source, "ROLLBACK TO SAVEPOINT undone") &&
+	           execute(f.source, "COMMIT") && f.matches() && f.state("applying"),
+	           "SAVEPOINT retains committed row changes and excludes rolled-back row changes")) return false;
 	const Rows before_rotate = f.position();
 	if (!check(before_rotate.size() == 1, "one durable source position exists")) return false;
 	if (!check(execute(f.source, "FLUSH BINARY LOGS") &&

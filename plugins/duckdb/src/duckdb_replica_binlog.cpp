@@ -946,6 +946,15 @@ DuckDBReplicaApplyResult Applier::run() {
 					pending_gtid_.clear();
 					return true;
 				}
+				// MySQL logs SAVEPOINT in row-based transactions. For transactional
+				// tables, rolled-back row events are normally removed from the binlog
+				// cache by the source. Keep all pending rows and the transaction's
+				// GTID/position unchanged. An explicit ROLLBACK TO SAVEPOINT can
+				// still occur when non-transactional tables are involved, and must
+				// remain unsupported until we can undo its row events safely.
+				if (upper.compare(0, sizeof("SAVEPOINT ") - 1, "SAVEPOINT ") == 0) {
+					return true;
+				}
 				err = "unsupported DDL in the binlog: " + statement.substr(0, 200) +
 					"; STOP, resnapshot, and START again";
 				return false;
