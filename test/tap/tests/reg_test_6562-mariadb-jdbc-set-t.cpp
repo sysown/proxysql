@@ -22,11 +22,12 @@
  *     possible if the session was not locked by the SET;
  *   - a later query can route back to the default hostgroup;
  *   - NAMES took effect (client/results/connection charsets are utf8mb4);
- *   - only the allowlisted Connector/J expression shape is recognised.
- *     Subselect/GET_LOCK/unknown-function RHS values are forwarded and
- *     rejected by the backend (not acknowledged locally); user-variable
- *     targets, trailing statements and malformed nesting still lock the
- *     hostgroup, as does an unrelated unknown variable.
+ *   - session_track_system_variables is an ignored variable, so its value is
+ *     not looked at, whatever expression it is: since #6967 a statement that
+ *     the regular expression parsers do not read is given to ParserSQL, and
+ *     such a SET is acknowledged like the connector's;
+ *   - user-variable targets, trailing statements and malformed nesting still
+ *     lock the hostgroup, as does an unrelated unknown variable.
  */
 
 #include <chrono>
@@ -74,12 +75,14 @@ constexpr const char* JDBC_SET_REORDERED =
 constexpr const char* ROUTE_MARKER = "SELECT 6562 AS jdbc_route_6562";
 constexpr const char* UNKNOWN_SET =
 	"SET unknown_6562_variable=CONCAT(@@sql_mode,'x')";
-// @-free unsupported RHS values keep the historical "forward, do not track"
-// path (the backend rejects them); ProxySQL must not acknowledge them locally.
-constexpr const char* FORWARDED_SETS[] = {
+// The value of an ignored variable is not looked at. Before #6967 these were
+// forwarded, or locked the session, only because the regular expression
+// parsers did not read them.
+constexpr const char* IGNORED_VALUE_SETS[] = {
 	"SET session_track_system_variables=(SELECT GET_LOCK('x',1))",
 	"SET session_track_system_variables=GET_LOCK('x',1)",
 	"SET session_track_system_variables=BOGUS('a','b')",
+	"SET session_track_system_variables=CONCAT('autocommit',IF(LOCATE('*',@@session_track_system_variables)>0,',last_gtid',''))",
 };
 // Shapes that already reach the hostgroup-locking path must keep doing so.
 struct LockingSetCase {
@@ -87,7 +90,6 @@ struct LockingSetCase {
 	unsigned int backend_error;
 };
 constexpr LockingSetCase LOCKING_SETS[] = {
-	{"SET session_track_system_variables=CONCAT('autocommit',IF(LOCATE('*',@@session_track_system_variables)>0,',last_gtid',''))", 0},
 	{"SET @session_track_system_variables=CONCAT('autocommit',IF(LOCATE('*',@@session_track_system_variables)>0,',last_gtid',''))", 0},
 	{"SET session_track_system_variables=CONCAT('autocommit',IF(LOCATE('*',@@session_track_system_variables)>0 OR FIND_IN_SET('last_gtid',LOWER(REPLACE(@@session_track_system_variables,' ','')) > 0,',last_gtid','')); SELECT 1", ER_PARSE_ERROR},
 	{"SET session_track_system_variables=CONCAT('x',IF(@@sql_mode>0)", ER_PARSE_ERROR},
@@ -354,54 +356,6 @@ void check_still_locks(const CommandLine& cl, const char* set_query,
 }
 
 /**
- * @brief Verifies that an unsupported @-free RHS is not acknowledged locally:
- *   the backend receives it and the session is not locked.
- * @param cl TAP command-line/environment settings.
- * @param set_query Unsupported SET statement to forward.
- * @param label Human-readable case label used in TAP output.
- */
-void check_forwarded_not_tracked(const CommandLine& cl, MYSQL* admin,
-	const char* set_query, const char* label, int destination)
-{
-	MYSQL* client = connect_client(cl);
-	if (!client) {
-		ok(false, "%s: client connection", label);
-		return;
-	}
-
-	const int set_rc = mysql_query(client, set_query);
-	ok(set_rc != 0, "%s: backend rejects the unsupported RHS (rc=%d, err=%s)",
-		label, set_rc, mysql_error(client));
-
-	if (set_rc != 0) {
-		// Backend errors leave transaction status unknown, which pins routing
-		// before query rules apply. Clear that state on this fresh connection
-		// so the marker tests the hostgroup lock itself.
-		const int rollback_rc = mysql_query(client, "ROLLBACK");
-		ok(rollback_rc == 0, "%s: ROLLBACK clears the rejected SET's transaction state (%s)",
-			label, mysql_error(client));
-	}
-
-	std::string marker;
-	unsigned long long queries_before = 0;
-	unsigned long long queries_after = 0;
-	const bool before_ok = hostgroup_queries(admin, destination, queries_before);
-	const bool marker_ok = run_scalar(client, ROUTE_MARKER, marker);
-	const bool after_ok = hostgroup_queries(admin, destination, queries_after);
-	int current_hostgroup = -2;
-	int locked_hostgroup = -2;
-	const bool state_ok = read_session_route_state(client, current_hostgroup,
-		locked_hostgroup);
-	ok(marker_ok && marker == "6562" && before_ok && after_ok &&
-		queries_after > queries_before && state_ok && locked_hostgroup == -1,
-		"%s: the unlocked session executes the marker on hostgroup %d "
-		"(Queries %llu -> %llu, marker='%s', locked_on_hostgroup=%d)",
-		label, destination, queries_before, queries_after, marker.c_str(), locked_hostgroup);
-
-	mysql_close(client);
-}
-
-/**
  * @brief Verifies session state after the connector initialization SET.
  * @param cl TAP command-line/environment settings.
  * @param label Human-readable case label used in TAP output.
@@ -588,9 +542,9 @@ int main(int argc, char** argv) {
 			check_still_locks(cl, set_case.query, "locking non-connector SET", source,
 				set_case.backend_error);
 		}
-		for (const char* set_query : FORWARDED_SETS) {
-			check_forwarded_not_tracked(cl, admin, set_query,
-				"forwarded non-connector SET", destination);
+		for (const char* set_query : IGNORED_VALUE_SETS) {
+			check_set_routing(cl, admin, set_query,
+				"ignored variable, another value", source, destination);
 		}
 	}
 

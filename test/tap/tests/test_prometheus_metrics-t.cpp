@@ -440,8 +440,11 @@ map<string,string> extract_metric_tags(const string metric_id) {
 /**
  * @brief Triggers 'proxysql_message_count_total' increment via a parse failure.
  * 
- * Issues an incomplete/invalid query 'SET NAMES' without arguments to 
- * force a parse error.
+ * Issues an incomplete query, 'SET sql_mode =', that no parser of ProxySQL
+ * reads. ('SET NAMES' without arguments is read by ParserSQL, and ProxySQL
+ * refuses it itself with error 1115.) The connection is a new one for every
+ * call: the session is locked on its hostgroup by the statement, and the SET
+ * statements of a locked session are forwarded without being parsed.
  * 
  * @param cl Command line arguments.
  * @return bool True if the query failed as expected.
@@ -461,10 +464,10 @@ bool trigger_message_count_parse_failure(MYSQL*, MYSQL*, const CommandLine& cl) 
 
 	int res = false;
 
-	int rc = mysql_query(proxysql, "SET NAMES");
+	int rc = mysql_query(proxysql, "SET sql_mode =");
 	if (rc != EXIT_FAILURE) {
 		diag(
-			"Invalid query 'SET NAMES' should have failed - ErrCode: %d, ErrMsg: %s",
+			"Invalid query 'SET sql_mode =' should have failed - ErrCode: %d, ErrMsg: %s",
 			mysql_errno(proxysql), mysql_error(proxysql)
 		);
 		res = false;

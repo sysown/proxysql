@@ -4034,6 +4034,19 @@ bool MySQL_Session::handler_again___status_CHANGING_CHARSET(int *_rc) {
 	return false;
 }
 
+/**
+ * @brief Tells if handler_again___status_SETTING_GENERIC_VARIABLE() writes a value as it is,
+ *   also for a variable whose value is quoted otherwise.
+ * @details That is how an expression is replayed on a backend connection: a variable, a call
+ *   of CONCAT(), IFNULL() or REPLACE(), or anything in parentheses.
+ */
+static bool mysql_set_value_replayed_unquoted(const char* var_value) {
+	return var_value[0] == '@' || var_value[0] == '('
+		|| strncasecmp(var_value, "CONCAT", 6) == 0
+		|| strncasecmp(var_value, "IFNULL", 6) == 0
+		|| strncasecmp(var_value, "REPLACE", 7) == 0;
+}
+
 bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, const char *var_name, const char *var_value, bool no_quote, bool set_transaction) {
 	const bool optimizer_switch = var_name == mysql_tracked_variables[SQL_OPTIMIZER_SWITCH].set_variable_name;
 	bool ret = false;
@@ -4054,15 +4067,7 @@ bool MySQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int *_rc, co
 				q=(char *)"SET %s=%s";
 			} else {
 				q=(char *)"SET %s='%s'"; // default
-				if (var_value[0] && var_value[0]=='@') {
-					q=(char *)"SET %s=%s";}
-				if (strncasecmp(var_value,(char *)"CONCAT",6)==0)
-					q=(char *)"SET %s=%s";
-				if (strncasecmp(var_value,(char *)"IFNULL",6)==0)
-					q=(char *)"SET %s=%s";
-				if (strncasecmp(var_value,(char *)"REPLACE",7)==0)
-					q=(char *)"SET %s=%s";
-				if (var_value[0] && var_value[0]=='(') { // the value is a subquery
+				if (mysql_set_value_replayed_unquoted(var_value)) {
 					q=(char *)"SET %s=%s";
 				}
 			}
@@ -9766,14 +9771,22 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 5, "Parsing SET command = %s\n", nq.c_str());
 				MySQL_Set_Stmt_Parser parser(nq);
 				std::map<std::string, std::vector<std::string>> set = {};
+				// The variables whose value ParserSQL read as an expression, not as a literal.
+				std::set<std::string> set_expressions;
+				// Algorithms 1 and 2 match the statement with a regular expression. If they
+				// get nothing out of it, ParserSQL is asked once before the statement is given
+				// up: see the handling of an empty 'set' below.
+				bool parsersql_fallback_available = false;
 				if (mysql_thread___set_parser_algorithm == 1) { // legacy behavior
 					set = parser.parse1();
+					parsersql_fallback_available = true;
 				} else if (mysql_thread___set_parser_algorithm == 2) { // we use a single SetParser per thread
 					thread->thr_SetParser->set_query(nq); // replace the query
 					set = thread->thr_SetParser->parse1v2(); // use algorithm v2
+					parsersql_fallback_available = true;
 				} else if (mysql_thread___set_parser_algorithm == 3
 				|| mysql_thread___query_processor_parser == 1) {
-					set = parsersql_parse_set_mysql(nq, true);
+					set = parsersql_parse_set_mysql(nq, true, &set_expressions);
 					if (set.empty()) {
 						// Forward the whole statement before touching tracked state:
 						// GLOBAL/PERSIST targets must not become session assignments.
@@ -9783,6 +9796,7 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				} else {
 					assert(0);
 				}
+__process_parsed_set:
 #ifdef PROXYSQL31
 				// Tracked assignments are applied to the frontend, then replayed as needed.
 				// Reject before any of the setters below can change session state.
@@ -9802,8 +9816,26 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				// Flag to be set if any variable within the 'SET' statement fails to be tracked,
 				// due to being unknown or because it's an user defined variable.
 				bool failed_to_parse_var = false;
+				// A value that is an expression (`2048 * 4`, `IF(...)`, `@@other_variable`) is
+				// not interpreted: the session tracks its text, and it is replayed as it is on
+				// every backend connection the session uses, where the server evaluates it.
+				// Only ParserSQL tells an expression from a literal. The variables whose value
+				// ProxySQL has to know itself (autocommit, the character sets, the transaction
+				// characteristics) take literals only, as before.
+				const auto expression_text = [](const std::string& value) -> std::string {
+					return mysql_set_value_replayed_unquoted(value.c_str()) ? value : "(" + value + ")";
+				};
+				const auto track_expression = [&](int idx, const std::string& value) -> bool {
+					const std::string text = expression_text(value);
+					const uint32_t hash = SpookyHash::Hash32(text.c_str(), text.length(), 10);
+					if (mysql_variables.client_get_hash(this, idx) != hash) {
+						return mysql_variables.client_set_value(this, idx, text.c_str());
+					}
+					return true;
+				};
 				for(auto it = std::begin(set); it != std::end(set); ++it) {
 					std::string var = it->first;
+					bool value_is_expression = set_expressions.count(var) != 0;
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Processing SET variable %s\n", var.c_str());
 					if (it->second.size() < 1 || it->second.size() > 2) {
 						// error not enough arguments
@@ -9824,6 +9856,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 						return false;
 					}
 					auto values = std::begin(it->second);
+					// The regular expression parsers read a variable as a value too
+					// (`SET sql_mode = @@global.sql_mode`): it is an expression as well.
+					if (!values->empty() && (*values)[0] == '@') value_is_expression = true;
 					if (var == "sql_mode") {
 						std::string value1 = *values;
 						client_myds->myconn->set_no_backslash_escapes(
@@ -9849,7 +9884,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 							return false;
 						}
 						std::size_t found_at = value1.find("@");
-						if (found_at != std::string::npos) {
+						if (value_is_expression) {
+							value1 = expression_text(value1);
+						} else if (found_at != std::string::npos) {
 							char *v1 = strdup(value1.c_str());
 							char *v1t = v1;
 							proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 5, "Found @ in SQL_MODE . v1 = %s\n", v1);
@@ -9882,8 +9919,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 						}
 					} else if (mysql_variables_strings.find(var) != mysql_variables_strings.end()) {
 						std::string value1 = *values;
-						std::size_t found_at = value1.find("@");
-						if (found_at != std::string::npos) {
+						if (value_is_expression) {
+							value1 = expression_text(value1);
+						} else if (value1.find("@") != std::string::npos) {
 							unable_to_parse_set_statement(lock_hostgroup);
 							return false;
 						}
@@ -9916,7 +9954,11 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 							}
 						}
 						if (idx != SQL_NAME_LAST_HIGH_WM) {
-							if (mysql_variables.parse_variable_boolean(this,idx, *values, lock_hostgroup)==false) {
+							if (value_is_expression) {
+								if (track_expression(idx, *values) == false) {
+									return false;
+								}
+							} else if (mysql_variables.parse_variable_boolean(this,idx, *values, lock_hostgroup)==false) {
 								return false;
 							}
 						}
@@ -9931,7 +9973,11 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 							}
 						}
 						if (idx != SQL_NAME_LAST_HIGH_WM) {
-							if (var == "query_cache_type") {
+							if (value_is_expression) {
+								if (track_expression(idx, *values) == false) {
+									return false;
+								}
+							} else if (var == "query_cache_type") {
 								// note that query_cache_type variable can act both as boolean AND a number , but also accept "DEMAND"
 								// See https://dev.mysql.com/doc/refman/5.7/en/server-system-variables.html#sysvar_query_cache_type
 								std::string value1 = *values;
@@ -10011,8 +10057,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 						}
 					} else if (var == "time_zone") {
 						std::string value1 = *values;
-						std::size_t found_at = value1.find("@");
-						if (found_at != std::string::npos) {
+						if (value_is_expression) {
+							value1 = expression_text(value1);
+						} else if (value1.find("@") != std::string::npos) {
 							unable_to_parse_set_statement(lock_hostgroup);
 							return false;
 						}
@@ -10357,24 +10404,39 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 							}
 						}
 					} else {
-						if (memchr((const char *)CurrentQuery.QueryPointer, '@', CurrentQuery.QueryLength)) {
-							unable_to_parse_set_statement(lock_hostgroup);
-							return false;
-						}
-						int kq = 0;
-						kq = strncmp((const char *)CurrentQuery.QueryPointer, (const char *)"/*!40101 SET SQL_MODE=@OLD_SQL_MODE */" , CurrentQuery.QueryLength);
-						if (kq != 0) {
-							kq = strncmp((const char *)CurrentQuery.QueryPointer, (const char *)"/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */" , CurrentQuery.QueryLength);
-							if (kq != 0) {
-								string nqn;
-								if (mysql_thread___parse_failure_logs_digest)
-									nqn = string(CurrentQuery.get_digest_text());
-								else
-									nqn = string((char *)CurrentQuery.QueryPointer,CurrentQuery.QueryLength);
-								proxy_error2(10002, "Unable to parse query. If correct, report it as a bug: %s\n", nqn.c_str());
-								return false;
+						// The regular expression parsers take a statement whole or not at all:
+						// with an empty 'set' nothing has been applied to the session yet. They
+						// do not read every expression a server accepts, for example the one
+						// MariaDB Connector/Node.js sends when it connects (#6967). ParserSQL
+						// does, so ask it before giving the statement up: if it reads the
+						// statement, the assignments are processed above exactly as with
+						// mysql-set_parser_algorithm=3, and the session is locked on its
+						// hostgroup only if one of them cannot be tracked.
+						if (parsersql_fallback_available) {
+							parsersql_fallback_available = false;
+							set = parsersql_parse_set_mysql(nq, true, &set_expressions);
+							if (!set.empty()) {
+								proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 5,
+									"SET not read by set_parser_algorithm=%d, read by ParserSQL: %s\n",
+									mysql_thread___set_parser_algorithm, nq.c_str());
+								goto __process_parsed_set;
 							}
 						}
+						// No parser reads the statement. It is forwarded as it is, and whatever it
+						// changes on the backend connection is unknown here: the session has to
+						// stay on that connection's hostgroup.
+						if (memchr((const char *)CurrentQuery.QueryPointer, '@', CurrentQuery.QueryLength) == NULL) {
+							// PMC-10002: A query has failed to be parsed. This can be due a incorrect query or
+							// due to ProxySQL not being able to properly parse it. As before, a statement
+							// with a '@' is not reported here: a SET of a user variable is not an error.
+							// There is no digest text with mysql-query_digests=0.
+							const char* digest_text = mysql_thread___parse_failure_logs_digest ? CurrentQuery.get_digest_text() : NULL;
+							const string nqn = digest_text ? string(digest_text)
+								: string((char *)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
+							proxy_error2(10002, "Unable to parse query. If correct, report it as a bug: %s\n", nqn.c_str());
+						}
+						unable_to_parse_set_statement(lock_hostgroup);
+						return false;
 					}
 				}
 
