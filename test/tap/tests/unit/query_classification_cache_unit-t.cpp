@@ -1,13 +1,14 @@
 /**
  * @file query_classification_cache_unit-t.cpp
- * @brief The per-worker caches of what is derived from a digest text must never change a result,
+ * @brief The per-worker cache of what is derived from a digest text must never change a result,
  *   and must not grow the thread-local storage of the process.
  *
- * Query_Classification_Cache remembers, per worker thread, what ProxySQL derives from a digest text:
- * the command type, the facts that decide multiplexing (temporary table, lock, user variable...) and
- * the PostgreSQL digest scan. A cached value is used only when the whole text and its context match,
- * and what depends on the session (transaction state, raw query text) is still evaluated on every
- * query. The cases here cover the cache itself, then each user of it on a miss and on a hit.
+ * Query_Classification_Cache remembers, per worker thread and per protocol, what ProxySQL derives
+ * from a digest text: the command type, the facts that decide multiplexing (temporary table, lock,
+ * user variable...) and the PostgreSQL digest scan. One entry per digest text holds all of them. A
+ * cached value is used only when the whole text and its context match, and what depends on the
+ * session (transaction state, raw query text) is still evaluated on every query. The cases here
+ * cover the cache itself, its two variables, then each user of it on a miss and on a hit.
  *
  * The last case is about where the caches live. glibc takes the static TLS of the process out of the
  * stack of every thread, so a cache stored inline in a thread_local shrinks all stacks: with the
@@ -30,18 +31,97 @@
 #include <link.h>
 #endif
 
+extern MySQL_Threads_Handler* GloMTH;
+extern PgSQL_Threads_Handler* GloPTH;
+
 static void test_cache() {
-	Query_Classification_Cache<int, 1, 16> cache;
-	int calls = 0;
-	auto compute = [&] { return ++calls; };
-	ok(cache.get("SELECT ?", 8, 0, compute) == 1, "first lookup computes");
-	ok(cache.get("SELECT ?", 8, 0, compute) == 1 && calls == 1, "identical digest hits");
-	ok(cache.get("SELECT ?", 8, 1, compute) == 2, "parser context changes the result");
-	ok(cache.get("SELECT X", 8, 1, compute) == 3, "colliding key cannot reuse another digest");
-	ok(cache.get("SELECT ?", 8, 1, compute) == 4, "evicted key recomputes");
-	ok(cache.get("SELECT ? trailing", 17, 1, compute) == 5 &&
-		cache.get("SELECT ? trailing", 17, 1, compute) == 6, "oversized keys bypass the cache");
+	Query_Classification_Cache cache;
+	uint32_t calls = 0;
+	auto compute = [&]() -> uint32_t { return ++calls; };
+	// One slot and keys of at most 16 bytes: every other digest collides.
+	auto get = [&](Query_Classification_Field field, const char* text, uint32_t context) {
+		return cache.get(field, text, strlen(text), context, 1, 16, compute);
+	};
+	ok(get(QC_COMMAND, "SELECT ?", 0) == 1, "first lookup computes");
+	ok(get(QC_COMMAND, "SELECT ?", 0) == 1 && calls == 1, "identical digest hits");
+	ok(get(QC_CONNECTION_FACTS, "SELECT ?", 0) == 2 && get(QC_DIGEST_SCAN, "SELECT ?", 0) == 3,
+		"each field of a digest is computed on its own");
+	ok(get(QC_COMMAND, "SELECT ?", 0) == 1 && get(QC_CONNECTION_FACTS, "SELECT ?", 0) == 2 &&
+		get(QC_DIGEST_SCAN, "SELECT ?", 0) == 3 && calls == 3, "one entry keeps every field of the digest");
+	ok(get(QC_COMMAND, "SELECT ?", 1) == 4, "parser context changes the result");
+	ok(get(QC_CONNECTION_FACTS, "SELECT ?", 0) == 2 && calls == 4, "a new context for one field keeps the other fields");
+	ok(get(QC_COMMAND, "SELECT X", 1) == 5, "colliding key cannot reuse another digest");
+	ok(get(QC_COMMAND, "SELECT ?", 1) == 6, "evicted key recomputes");
+	ok(get(QC_CONNECTION_FACTS, "SELECT ?", 0) == 7, "eviction drops every field of the digest");
+	ok(get(QC_COMMAND, "SELECT ? trailing", 1) == 8 && get(QC_COMMAND, "SELECT ? trailing", 1) == 9,
+		"oversized keys bypass the cache");
+	ok(get(QC_COMMAND, "", 0) == 10 && get(QC_COMMAND, "", 0) == 10 && get(QC_COMMAND, "SELECT ?", 1) == 11,
+		"an empty digest is a key like any other");
+
+	// A computation that itself uses the cache, here for a digest that takes the same slot.
+	auto nested = [&]() -> uint32_t { get(QC_COMMAND, "SELECT Y", 0); return 1000; };
+	ok(cache.get(QC_DIGEST_SCAN, "SELECT Z", 8, 0, 1, 16, nested) == 1000 &&
+		get(QC_DIGEST_SCAN, "SELECT Z", 0) == 1000, "a computation that uses the cache keeps its own result");
+	const uint32_t before = calls;
+	ok(get(QC_COMMAND, "SELECT Y", 0) == before + 1, "and does not leave it under the other digest");
+
+	// The query processor gives the hash it has; the other users compute the same one.
+	calls = 0;
+	const uint64_t hash = Query_Classification_Cache::digest_hash("SELECT A", 8);
+	ok(cache.get(QC_COMMAND, "SELECT A", 8, hash, 0, 1024, 16, compute) == 1 &&
+		cache.get(QC_COMMAND, "SELECT B", 8, 0, 1024, 16, compute) == 2 &&
+		cache.get(QC_COMMAND, "SELECT A", 8, 0, 1024, 16, compute) == 1 &&
+		cache.get(QC_COMMAND, "SELECT B", 8, 0, 1024, 16, compute) == 2 &&
+		cache.get(QC_COMMAND, "SELECT A", 8, hash, 0, 1024, 16, compute) == 1 && calls == 2,
+		"a lookup with the digest hash and one without it find the same entry");
+	ok(cache.get(QC_COMMAND, "SELECT B", 8, hash, 0, 1024, 16, compute) == 3 &&
+		cache.get(QC_COMMAND, "SELECT A", 8, hash, 0, 1024, 16, compute) == 4 &&
+		cache.get(QC_COMMAND, "SELECT B", 8, hash + 1, 0, 1024, 16, compute) == 5 &&
+		cache.get(QC_COMMAND, "SELECT B", 8, hash + 1, 0, 1024, 16, compute) == 5,
+		"a hash that belongs to another digest never returns that digest's value");
+
+	// Size and key length are given on every call: the variables can change at runtime.
+	calls = 0;
+	ok(cache.get(QC_COMMAND, "SELECT ?", 8, 0, 0, 16, compute) == 1 && cache.get(QC_COMMAND, "SELECT ?", 8, 0, 0, 16, compute) == 2,
+		"size 0 switches the cache off");
+	ok(cache.get(QC_COMMAND, "SELECT ? trailing", 17, 0, 1, 32, compute) == 3 &&
+		cache.get(QC_COMMAND, "SELECT ? trailing", 17, 0, 1, 32, compute) == 3, "a longer key length admits a longer digest");
+	// 5 asks for 8 slots. All the digests are different: none may answer for another.
+	bool distinct = true;
+	char text[16];
+	for (uint32_t pass = 0; pass < 2; ++pass) {
+		for (uint32_t i = 0; i < 64; ++i) {
+			snprintf(text, sizeof(text), "SELECT c%u", i);
+			distinct = distinct && cache.get(QC_COMMAND, text, strlen(text), 0, 5, 32, [&]() -> uint32_t { return 5000 + i; }) == 5000 + i;
+		}
+	}
+	ok(distinct, "a size that is not a power of two works, and no digest answers for another");
+	ok(cache.get(QC_COMMAND, "SELECT ?", 8, 0, SIZE_MAX, 32, compute) == 4 && cache.get(QC_COMMAND, "SELECT ?", 8, 0, 4, SIZE_MAX, compute) == 5 &&
+		cache.get(QC_COMMAND, "SELECT ?", 8, 0, 4, 32, compute) == 6 && cache.get(QC_COMMAND, "SELECT ?", 8, 0, 4, 32, compute) == 6,
+		"a size or key length that cannot be allocated leaves the cache off until it changes");
 }
+
+#ifdef PROXYSQL31
+// The cache is part of the v3.1 tier: the v3.0 tier classifies every query, and has no such variables.
+template <typename Handler>
+static void test_variables(Handler* handler, const char* name, int& size, int& key_length) {
+	char size_name[] = "query_classification_cache_size";
+	char key_name[] = "query_classification_cache_key_length";
+	ok(handler->get_variable_int(size_name) == 4096 && handler->get_variable_int(key_name) == 2048,
+		"%s: 4096 entries with keys of 2048 bytes by default: %d and %d", name,
+		handler->get_variable_int(size_name), handler->get_variable_int(key_name));
+	ok(!handler->set_variable(size_name, "-1") && !handler->set_variable(size_name, "1048577") &&
+		!handler->set_variable(key_name, "15") && !handler->set_variable(key_name, "65537"),
+		"%s: values out of range are rejected", name);
+	ok(handler->set_variable(size_name, "0") && handler->get_variable_int(size_name) == 0 &&
+		handler->set_variable(size_name, "1048576") && handler->set_variable(key_name, "16") &&
+		handler->set_variable(key_name, "65536"), "%s: the ends of both ranges are accepted", name);
+	ok(handler->set_variable(size_name, "4096") && handler->set_variable(key_name, "2048"), "%s: defaults restored", name);
+	// What a worker gets from refresh_variables().
+	size = handler->get_variable_int(size_name);
+	key_length = handler->get_variable_int(key_name);
+}
+#endif // PROXYSQL31
 
 static void test_commands() {
 	int pass = 0;
@@ -132,11 +212,11 @@ static void* thread_ran(void* arg) {
 
 static void test_thread_local_storage() {
 	// What a thread_local cache adds to every thread of the process: a pointer, not its entries.
-	const size_t classification = sizeof(Query_Classification_Cache<uint32_t>);
+	const size_t classification = sizeof(Query_Classification_Cache);
 	const size_t digest = sizeof(Query_Digest_Cache<QUERY_DIGEST_BUF>);
-	ok(classification <= 2 * sizeof(void*) && digest <= 2 * sizeof(void*),
-		"the caches keep their entries out of thread-local storage: %zu and %zu bytes, at most %zu expected",
-		classification, digest, 2 * sizeof(void*));
+	ok(classification <= 4 * sizeof(void*) && digest <= 2 * sizeof(void*),
+		"the caches keep their entries out of thread-local storage: %zu and %zu bytes, at most %zu and %zu expected",
+		classification, digest, 4 * sizeof(void*), 2 * sizeof(void*));
 
 	// Every user of the caches is loaded in this process (see the cases above). 64 KiB is the
 	// smallest stack ProxySQL asks for (the threads that wait for a child process).
@@ -161,17 +241,25 @@ static void test_thread_local_storage() {
 }
 
 int main() {
-#ifdef __linux__
-	plan(36);
-#else
-	plan(35);
+	int tests = 49;
+#ifdef PROXYSQL31
+	tests += 8;
 #endif
-	if (test_init_minimal() != 0) return EXIT_FAILURE;
+#ifndef __linux__
+	--tests;
+#endif
+	plan(tests);
+	if (test_init_minimal() != 0 || test_init_query_processor() != 0) return EXIT_FAILURE;
 	test_cache();
+#ifdef PROXYSQL31
+	test_variables(GloMTH, "MySQL", mysql_thread___query_classification_cache_size, mysql_thread___query_classification_cache_key_length);
+	test_variables(GloPTH, "PostgreSQL", pgsql_thread___query_classification_cache_size, pgsql_thread___query_classification_cache_key_length);
+#endif // PROXYSQL31
 	test_commands();
 	test_connection_flags();
 	test_raw_fallback();
 	test_thread_local_storage();
+	test_cleanup_query_processor();
 	test_cleanup_minimal();
 	return exit_status();
 }

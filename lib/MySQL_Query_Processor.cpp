@@ -592,14 +592,16 @@ enum MYSQL_COM_QUERY_command MySQL_Query_Processor::query_parser_command_type(SQ
 		}
 		return ret;
 	};
-	// The v3.1 classifier uses the digest as its entire input. Older tiers
-	// can also carry a ParserSQL command obtained from the original SQL.
-	static thread_local Query_Classification_Cache<MYSQL_COM_QUERY_command> cache;
-	bool cacheable = qp->digest_text != nullptr;
-#ifndef PROXYSQL31
-	cacheable = cacheable && qp->parsersql_command_type < 0;
+#ifdef PROXYSQL31
+	// The v3.1 classifier uses the digest as its entire input: the answer is kept with
+	// everything else derived from that digest (see query_classification_cache.h).
+	const auto ret = qp->digest_text == nullptr ? classify() : static_cast<MYSQL_COM_QUERY_command>(
+		mysql_query_classification_cache().get(QC_COMMAND, text, strlen(text), qp->digest, mysql_thread___query_processor_parser,
+			mysql_thread___query_classification_cache_size, mysql_thread___query_classification_cache_key_length,
+			[&] { return static_cast<uint32_t>(classify()); }));
+#else
+	const auto ret = classify();
 #endif
-	const auto ret = cacheable ? cache.get(text, strlen(text), mysql_thread___query_processor_parser, classify) : classify();
 
 	if (qp->query_prefix) {
 		free(qp->query_prefix);

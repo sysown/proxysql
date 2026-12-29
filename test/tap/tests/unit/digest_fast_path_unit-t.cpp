@@ -57,6 +57,8 @@
 // The options of the tokenizers are 'extern' variables; the functions called here take them as an argument instead.
 #define REFERENCE_VARIABLES(p) \
 	__thread int  p##_thread___query_digests_max_query_length; \
+	__thread int  p##_thread___query_classification_cache_size; /* 0: the reference copy does not cache */ \
+	__thread int  p##_thread___query_classification_cache_key_length; \
 	__thread bool p##_thread___query_digests_lowercase; \
 	__thread bool p##_thread___query_digests_replace_null; \
 	__thread bool p##_thread___query_digests_no_digits; \

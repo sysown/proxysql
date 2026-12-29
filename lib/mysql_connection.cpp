@@ -3202,8 +3202,7 @@ enum Mysql_Digest_Fact : uint32_t {
 };
 
 static uint32_t mysql_digest_facts(const char* query_digest_text) {
-	static thread_local Query_Classification_Cache<uint32_t> cache;
-	return cache.get(query_digest_text, strlen(query_digest_text), 0, [&] {
+	const auto compute = [&]() -> uint32_t {
 		uint32_t facts = 0;
 		if (!strncasecmp(query_digest_text,"PREPARE ", strlen("PREPARE "))) facts |= MYSQL_FACT_PREPARE;
 		if (!strncasecmp(query_digest_text,"CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE "))) facts |= MYSQL_FACT_TEMP_TABLE;
@@ -3215,7 +3214,13 @@ static uint32_t mysql_digest_facts(const char* query_digest_text) {
 		if (strncasecmp(query_digest_text, "SET ", 4) == 0) facts |= MYSQL_FACT_SET;
 		if (strchr(query_digest_text, '@')) facts |= MYSQL_FACT_AT_SIGN;
 		return facts;
-	});
+	};
+#ifdef PROXYSQL31
+	return mysql_query_classification_cache().get(QC_CONNECTION_FACTS, query_digest_text, strlen(query_digest_text), 0,
+		mysql_thread___query_classification_cache_size, mysql_thread___query_classification_cache_key_length, compute);
+#else
+	return compute();
+#endif
 }
 
 void MySQL_Connection::ProcessQueryAndSetStatusFlags_UserVariables(char *query_digest_text, int mul, uint32_t facts) {

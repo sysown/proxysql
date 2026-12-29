@@ -786,6 +786,10 @@ class MySQL_Threads_Handler
 		int threshold_resultset_size;
 		int query_digests_max_digest_length;
 		int query_digests_max_query_length;
+#ifdef PROXYSQL31
+		int query_classification_cache_size;
+		int query_classification_cache_key_length;
+#endif // PROXYSQL31
 		int query_rules_fast_routing_algorithm;
 		int wait_timeout;
 		int throttle_max_bytes_per_second_to_client;

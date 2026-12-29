@@ -5870,8 +5870,7 @@ enum Pgsql_Digest_Fact : uint32_t {
 };
 
 static uint32_t pgsql_digest_facts(const char* query_digest_text) {
-	static thread_local Query_Classification_Cache<uint32_t> cache;
-	return cache.get(query_digest_text, strlen(query_digest_text), 0, [&] {
+	const auto compute = [&]() -> uint32_t {
 		uint32_t facts = 0;
 		const char* first_stmt = pgsql_stmt_skip_lead(query_digest_text, NULL);
 		if (!strncasecmp(query_digest_text, "PREPARE ", strlen("PREPARE "))) facts |= PGSQL_FACT_PREPARE;
@@ -5895,7 +5894,13 @@ static uint32_t pgsql_digest_facts(const char* query_digest_text) {
 		if (strncasecmp(query_digest_text, "SET ", 4) == 0) facts |= PGSQL_FACT_SET;
 		if (strchr(query_digest_text, '.')) facts |= PGSQL_FACT_DOT;
 		return facts;
-	});
+	};
+#ifdef PROXYSQL31
+	return pgsql_query_classification_cache().get(QC_CONNECTION_FACTS, query_digest_text, strlen(query_digest_text), 0,
+		pgsql_thread___query_classification_cache_size, pgsql_thread___query_classification_cache_key_length, compute);
+#else
+	return compute();
+#endif
 }
 
 void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count) {

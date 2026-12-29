@@ -789,14 +789,16 @@ enum PGSQL_QUERY_command PgSQL_Query_Processor::query_parser_command_type(SQP_pa
 		}
 		return ret;
 	};
-	// The v3.1 classifier uses the digest as its entire input. Older tiers
-	// can also carry a ParserSQL command obtained from the original SQL.
-	static thread_local Query_Classification_Cache<PGSQL_QUERY_command> cache;
-	bool cacheable = qp->digest_text != nullptr;
-#ifndef PROXYSQL31
-	cacheable = cacheable && qp->parsersql_command_type < 0;
+#ifdef PROXYSQL31
+	// The v3.1 classifier uses the digest as its entire input: the answer is kept with
+	// everything else derived from that digest (see query_classification_cache.h).
+	const auto ret = qp->digest_text == nullptr ? classify() : static_cast<PGSQL_QUERY_command>(
+		pgsql_query_classification_cache().get(QC_COMMAND, text, strlen(text), qp->digest, pgsql_thread___query_processor_parser,
+			pgsql_thread___query_classification_cache_size, pgsql_thread___query_classification_cache_key_length,
+			[&] { return static_cast<uint32_t>(classify()); }));
+#else
+	const auto ret = classify();
 #endif
-	const auto ret = cacheable ? cache.get(text, strlen(text), pgsql_thread___query_processor_parser, classify) : classify();
 
 	// query_prefix is only set when digests are disabled; it is owned here in both modes
 	if (qp->query_prefix) {
