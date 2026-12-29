@@ -9,8 +9,8 @@
  *   it. They used to return with the mutex still locked: the next thread that refreshed its
  *   variables, or anything else that takes the mutex to look at the handler, blocked forever.
  *
- *   For each protocol the test initializes a thread object with no handler (init() refreshes the
- *   variables), checks that the mutex is free, and refreshes once more. The mutex is checked
+ *   For each protocol the test constructs a thread object with no handler, refreshes the
+ *   variables, checks that the mutex is free, and refreshes once more. The mutex is checked
  *   with trylock, so a regression fails the test instead of hanging it.
  */
 
@@ -43,15 +43,16 @@ template<class Thread>
 void check_protocol(const char* name, pthread_mutex_t* mutex) {
 	int rc = 0;
 	Thread thread;
-	ok(thread.init(), "%s: a thread is initialized with no thread handler", name);
-
-	bool free_after_init = is_free(mutex, rc);
-	ok(free_after_init, "%s: the handler mutex is free after init(), trylock returned %d (%s)",
+	// init() requires a query processor and allocates session state for a real worker.
+	// Exercise refresh_variables() directly while the handler and processor are absent.
+	thread.refresh_variables();
+	const bool free_after_first_refresh = is_free(mutex, rc);
+	ok(free_after_first_refresh, "%s: the handler mutex is free after the first refresh, trylock returned %d (%s)",
 		name, rc, strerror(rc));
 
 	// With the mutex still held this call would never return.
-	if (free_after_init) thread.refresh_variables();
-	bool free_after_refresh = free_after_init && is_free(mutex, rc);
+	if (free_after_first_refresh) thread.refresh_variables();
+	bool free_after_refresh = free_after_first_refresh && is_free(mutex, rc);
 	ok(free_after_refresh, "%s: the handler mutex is free after refresh_variables(), trylock returned %d (%s)",
 		name, rc, strerror(rc));
 }
@@ -59,7 +60,7 @@ void check_protocol(const char* name, pthread_mutex_t* mutex) {
 } // namespace
 
 int main() {
-	plan(6);
+	plan(4);
 	test_init_minimal();
 	if (GloMTH != nullptr || GloPTH != nullptr) {
 		BAIL_OUT("the test needs a process with no thread handler");
