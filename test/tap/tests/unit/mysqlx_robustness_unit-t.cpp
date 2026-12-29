@@ -921,7 +921,7 @@ static void test_listener_route_tracking() {
 	thr1.remove_listeners();
 }
 
-static int pick_free_port();
+static int pick_free_port(int* held_fd = nullptr);
 
 static void test_listener_reconciliation() {
 	diag(">>> %s", __func__);
@@ -990,10 +990,15 @@ static void test_listener_reconciliation() {
 	}
 }
 
-// Ask the kernel for a free TCP port by binding to :0, reading back the
-// assignment, and closing. Pass that explicit nonzero port through the route
-// parser; port zero is only used here for the OS allocation request.
-static int pick_free_port() {
+// Ask the kernel for a free TCP port by binding to :0 and reading back the
+// assignment. Pass that explicit nonzero port through the route parser; port
+// zero is only used here for the OS allocation request.
+//
+// With 'held_fd' the socket stays bound and is returned to the caller, who
+// closes it once every port it needs is picked. The kernel can hand out a port
+// again as soon as the socket that had it is closed, so two calls that each
+// close their socket can return the same port.
+static int pick_free_port(int* held_fd) {
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	if (s < 0) return -1;
 	int opt = 1;
@@ -1013,7 +1018,11 @@ static int pick_free_port() {
 		return -1;
 	}
 	int port = ntohs(addr.sin_port);
-	close(s);
+	if (held_fd != nullptr) {
+		*held_fd = s;
+	} else {
+		close(s);
+	}
 	return port;
 }
 
@@ -1023,10 +1032,13 @@ static void test_listener_reconciliation_bind_change() {
 	// the reconciler closes the old listener and opens a new one at the new
 	// port — i.e. the reconciler does NOT silently keep the stale listener
 	// alive just because the route name is unchanged.
-	int port1 = pick_free_port();
+	// The first port stays bound while the second is picked, so the two differ.
+	int port1_fd = -1;
+	int port1 = pick_free_port(&port1_fd);
 	int port2 = pick_free_port();
+	if (port1_fd >= 0) close(port1_fd);
 	ok(port1 > 0 && port2 > 0 && port1 != port2,
-	   "picked two distinct free ports for bind-change reconcile test");
+	   "picked two distinct free ports for bind-change reconcile test: %d and %d", port1, port2);
 
 	auto install_route_with_bind = [](MysqlxConfigStore& store, int port) {
 		std::unordered_map<std::string, MysqlxRoute> routes;

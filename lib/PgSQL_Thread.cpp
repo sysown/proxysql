@@ -4688,6 +4688,7 @@ void PgSQL_Thread::process_all_sessions() {
 void PgSQL_Thread::refresh_variables() {
 	pthread_mutex_lock(&GloVars.global.ext_glopth_mutex);
 	if (GloPTH == NULL) {
+		pthread_mutex_unlock(&GloVars.global.ext_glopth_mutex);
 		return;
 	}
 	GloPTH->wrlock();
