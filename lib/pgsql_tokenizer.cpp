@@ -3846,7 +3846,7 @@ char* pgsql_query_full_digest(const char* query) {
 
 static uint32_t cached_pgsql_digest_scan(const char* digest) {
 #ifdef PROXYSQL31
-	return pgsql_query_classification_cache().get(QC_DIGEST_SCAN, digest, strlen(digest), 0,
+	return pgsql_query_classification_cache().get_text(QC_DIGEST_SCAN, digest, 0,
 		[&] { return pgsql_digest_scan(digest); });
 #else
 	return pgsql_digest_scan(digest);

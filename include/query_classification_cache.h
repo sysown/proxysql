@@ -27,14 +27,15 @@ enum Query_Classification_Field : unsigned {
 // One query asks for two or three fields, from different places. They find the same entry,
 // and after the first of them the others do not hash the text again: the entry used last is
 // tried first. The first of them is the query processor, which has the hash already: the slot
-// is selected by the 64-bit digest that query_parser_init() computes for the statistics, so on
-// that path the text is not hashed here at all.
+// is selected by the 64-bit digest that query_parser_init() computes for the statistics
+// when it covers the complete text. Otherwise all users hash the complete text.
 //
 // A worker gives the number of slots and the longest text kept with configure(), from
 // mysql-/pgsql-query_classification_cache_size and _key_length, when it refreshes its
 // variables. The users of the cache do not know them: the tokenizer is one, and it is also
 // linked on its own. A size of 0 switches the cache off; a change of either empties it. The
-// slots are one allocation of slots * (key_length + 32) bytes, made by the first lookup of a
+// slots are one allocation of the next power of two >= size, each of (key_length + 32)
+// bytes rounded up to 8, made by the first lookup of a
 // thread with calloc(): a worker that sees few distinct digests touches few of its pages. A
 // thread that never looks anything up pays for the object alone, which is why the entries
 // are not part of it: the caches are thread_local, and glibc takes the static TLS of the
@@ -140,6 +141,27 @@ public:
 		size = static_cast<uint32_t>(slots);
 		if (slots != 0) key_length = static_cast<uint32_t>(max_key_length);
 		unavailable = false;
+	}
+
+	// The production callers have NUL-terminated text. Avoid scanning it at
+	// all when disabled, and only inspect enough bytes to determine eligibility.
+	template <typename Compute>
+	uint32_t get_text(Query_Classification_Field field, const char* text, uint32_t context, Compute&& compute) {
+		if (size == 0 || unavailable || text == nullptr) return compute();
+		const size_t length = strnlen(text, static_cast<size_t>(key_length) + 1);
+		if (length > key_length) return compute();
+		return lookup(field, text, length, nullptr, context, compute);
+	}
+
+	template <typename Compute>
+	uint32_t get_digest(Query_Classification_Field field, const char* text, uint64_t hash, size_t hash_length,
+		uint32_t context, Compute&& compute) {
+		if (size == 0 || unavailable || text == nullptr) return compute();
+		const size_t length = strnlen(text, static_cast<size_t>(key_length) + 1);
+		if (length > key_length) return compute();
+		// The statistics hash covers at most hash_length bytes. Only reuse
+		// it if it covers the whole key, as all other cache users do.
+		return lookup(field, text, length, length <= hash_length ? &hash : nullptr, context, compute);
 	}
 
 	// 'field' of 'text': the cached value if there is one for this 'context', otherwise what

@@ -3691,7 +3691,7 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 	}
 	if (GET_THREAD_VARIABLE(query_digests)) {
 #ifdef PROXYSQL31
-		static thread_local Query_Digest_Cache<QUERY_DIGEST_BUF> cache;
+		auto& cache = query_digest_cache<QUERY_DIGEST_BUF, std::is_same_v<QP_DERIVED, MySQL_Query_Processor>>();
 		const auto context = [&] { return Query_Digest_Cache_Context {
 			GET_THREAD_VARIABLE(query_digests_lowercase),
 			GET_THREAD_VARIABLE(query_digests_replace_null),

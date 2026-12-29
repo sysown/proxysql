@@ -39,6 +39,10 @@ struct Query_Digest_Cache_Context {
 // out of the stack of every thread of the process.
 template <size_t BufferSize, size_t Slots = 128>
 class Query_Digest_Cache {
+public:
+	static constexpr uint32_t default_size = Slots;
+
+private:
 	static_assert(Slots && (Slots & (Slots - 1)) == 0, "Slots must be a power of two");
 	struct Entry {
 		uint64_t candidate = 0;
@@ -51,20 +55,38 @@ class Query_Digest_Cache {
 		Query_Digest_Cache_Context context {};
 	};
 	std::unique_ptr<Entry[]> entries;
+	uint32_t size = default_size;
+	uint32_t mask = 0;
+	bool unavailable = false;
 
 public:
+	// Changing the size discards existing entries. Zero releases the table
+	// immediately; the next enabled lookup allocates it lazily.
+	void configure(size_t slots) {
+		if (slots > (1u << 30)) slots = 0;
+		if (slots == size) return;
+		entries.reset();
+		size = static_cast<uint32_t>(slots);
+		mask = 0;
+		unavailable = false;
+	}
+
 	template <typename ParserArgs, typename Context, typename Compute>
 	void get(ParserArgs* qp, const char* text, int length, Context&& current, Compute&& compute) {
-		if (text == nullptr || length <= 0 || static_cast<size_t>(length) >= BufferSize) {
+		if (size == 0 || unavailable || text == nullptr || length <= 0 || static_cast<size_t>(length) >= BufferSize) {
 			compute();
 			return;
 		}
 		if (!entries) {
-			entries.reset(new (std::nothrow) Entry[Slots]());
+			size_t slots = 1;
+			while (slots < size) slots <<= 1;
+			entries.reset(new (std::nothrow) Entry[slots]());
 			if (!entries) {
+				unavailable = true;
 				compute();
 				return;
 			}
+			mask = static_cast<uint32_t>(slots - 1);
 		}
 		// Prefix, suffix and length are enough to select a candidate. Numeric
 		// point selects commonly differ near the end. Use bounded loads even
@@ -77,7 +99,7 @@ public:
 			memcpy(&first, text, length);
 		}
 		const uint64_t hash = ((first ^ (last * UINT64_C(0x9e3779b97f4a7c15))) * UINT64_C(0xbf58476d1ce4e5b9)) ^ length;
-		const size_t index = (hash ^ (hash >> 32)) & (Slots - 1);
+		const size_t index = (hash ^ (hash >> 32)) & mask;
 		Entry& entry = entries[index];
 		const bool match = entry.length == static_cast<unsigned>(length) && entry.candidate == hash;
 		if (match && entry.ready && memcmp(entry.query, text, length) == 0 && entry.context == current()) {
@@ -108,5 +130,13 @@ public:
 		entry.ready = true;
 	}
 };
+
+// The same worker-local instance is used by refresh_variables() and the
+// query processor. Each protocol owns an independent exact-text key space.
+template <size_t BufferSize, bool MySQL>
+inline Query_Digest_Cache<BufferSize>& query_digest_cache() {
+	static thread_local Query_Digest_Cache<BufferSize> cache;
+	return cache;
+}
 
 #endif

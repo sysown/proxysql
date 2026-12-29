@@ -359,7 +359,7 @@ static void test_generated(const Dialect& d) {
 		d.name, cut, collapsed);
 }
 
-/** Exercise every byte at vector boundaries, with and without a preceding word. */
+/** Sweep literal contents and closing/escaped delimiters across the scalar prefix and AVX2 boundaries. */
 static void test_vector_boundaries(const Dialect& d) {
 	std::string diff;
 	for (bool lowercase : { false, true }) {
@@ -367,21 +367,23 @@ static void test_vector_boundaries(const Dialect& d) {
 		opts.lowercase = lowercase;
 		opts.replace_number = lowercase;
 		opts.replace_null = true;
-		for (size_t offset : { 0, 1, 15, 16, 30, 31, 32, 33, 63, 64, 65 }) {
-			for (char previous : { 'a', ' ', '(' }) {
+		for (size_t offset : { 0, 1, 15, 16, 17, 30, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81 }) {
+			for (char delim : { '\'', '"' }) {
+				if (!d.mysql && delim == '"') continue;
 				for (int byte = 0; byte < 256 && diff.empty(); ++byte) {
-					std::string query(offset, 'A');
-					if (offset) query.back() = previous;
+					std::string query = "SELECT ";
+					query += delim;
+					query += std::string(offset, 'A');
 					query += static_cast<char>(byte);
-					query += "BCDEFGHIJKLMNO_xyz0123456789abcdefghijklmNOPQRSTUVWXYZ";
-					query += " 'a long literal containing ordinary bytes and a delimiter' + 12345";
+					query += std::string(64, 'B');
+					query += delim;
+					query += ", 12345";
 					same_digest(d, query, opts, diff);
-					if (!diff.empty()) break;
 				}
 			}
 		}
 	}
-	ok(diff.empty(), "%s: SIMD-sized spans and boundary bytes give reference digests %s", d.name, diff.c_str());
+	ok(diff.empty(), "%s: literal bytes at SIMD boundaries give reference digests %s", d.name, diff.c_str());
 }
 
 /** @brief A long literal is skipped, not copied: neither its length nor what is in it reaches the digest. */

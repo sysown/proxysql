@@ -22,17 +22,22 @@
 #include "cpp.h"
 #include "MySQL_Query_Processor.h"
 #include "PgSQL_Query_Processor.h"
+#include "MySQL_Logger.hpp"
+#include "PgSQL_Logger.hpp"
 #include "test_globals.h"
 #include "test_init.h"
 #include <cstdint>
 #include <cstring>
 #include <pthread.h>
+#include <thread>
 #ifdef __linux__
 #include <link.h>
 #endif
 
 extern MySQL_Threads_Handler* GloMTH;
 extern PgSQL_Threads_Handler* GloPTH;
+extern MySQL_Logger* GloMyLogger;
+extern PgSQL_Logger* GloPgSQL_Logger;
 
 static void test_cache() {
 	Query_Classification_Cache cache;
@@ -105,11 +110,36 @@ static void test_cache() {
 	calls = 0;
 	cache.configure(SIZE_MAX, 32);
 	const bool off_for_size = get(QC_COMMAND, "SELECT ?", 0) == 1 && get(QC_COMMAND, "SELECT ?", 0) == 2;
+	cache.configure(4, 32);
 	cache.configure(4, SIZE_MAX);
 	const bool off_for_key = get(QC_COMMAND, "SELECT ?", 0) == 3 && get(QC_COMMAND, "SELECT ?", 0) == 4;
 	cache.configure(4, 32);
 	ok(off_for_size && off_for_key && get(QC_COMMAND, "SELECT ?", 0) == 5 && get(QC_COMMAND, "SELECT ?", 0) == 5,
 		"settings that cannot be allocated leave the cache off until they change");
+
+	// The statistics hash may cover only the first 16 bytes. An intervening
+	// lookup must not split the command and connection facts into two slots.
+	cache.configure(4096, 2048);
+	const char* long_text = "SELECT c FROM t WHERE a=?";
+	const auto short_hash = Query_Classification_Cache::digest_hash(long_text, 16);
+	const auto full_hash = Query_Classification_Cache::digest_hash(long_text, strlen(long_text));
+	calls = 0;
+	const auto cmd = cache.get_digest(QC_COMMAND, long_text, short_hash, 16, 0, compute);
+	cache.get_text(QC_COMMAND, "SELECT B", 0, compute);
+	const auto fact = cache.get_text(QC_CONNECTION_FACTS, long_text, 0, compute);
+	cache.get_text(QC_COMMAND, "SELECT B", 0, compute);
+	ok(cache.get_text(QC_COMMAND, long_text, 0, compute) == cmd &&
+		cache.get(QC_CONNECTION_FACTS, long_text, strlen(long_text), full_hash, 0, compute) == fact && calls == 3,
+		"truncated statistics hash and full digest share all classification fields across interleaved lookups");
+	cache.configure(1, 16);
+	calls = 0;
+	ok(cache.get_text(QC_COMMAND, long_text, 0, compute) == 1 &&
+		cache.get_digest(QC_COMMAND, long_text, short_hash, 16, 0, compute) == 2,
+		"both text APIs bypass oversized keys");
+	cache.configure(0, 16);
+	ok(cache.get_text(QC_COMMAND, "SELECT ?", 0, compute) == 3 &&
+		cache.get_digest(QC_COMMAND, "SELECT ?", short_hash, 16, 0, compute) == 4,
+		"both text APIs bypass disabled cache");
 
 	// A thread that never refreshed its variables has the default settings.
 	Query_Classification_Cache untouched;
@@ -122,8 +152,8 @@ static void test_cache() {
 
 #ifdef PROXYSQL31
 // The cache is part of the v3.1 tier: the v3.0 tier classifies every query, and has no such variables.
-template <typename Handler>
-static void test_variables(Handler* handler, const char* name) {
+template <typename Worker, typename Handler, bool MySQL>
+static void test_variables(Handler* handler, const char* name, Query_Classification_Cache& cache) {
 	char size_name[] = "query_classification_cache_size";
 	char key_name[] = "query_classification_cache_key_length";
 	ok(handler->get_variable_int(size_name) == static_cast<int>(Query_Classification_Cache::default_size) &&
@@ -138,6 +168,46 @@ static void test_variables(Handler* handler, const char* name) {
 		handler->set_variable(size_name, "1048576") && handler->set_variable(key_name, "16") &&
 		handler->set_variable(key_name, "65536"), "%s: the ends of both ranges are accepted", name);
 	ok(handler->set_variable(size_name, "4096") && handler->set_variable(key_name, "2048"), "%s: defaults restored", name);
+	char exact_name[] = "query_digest_cache_size";
+	ok(handler->get_variable_int(exact_name) == 128 && !handler->set_variable(exact_name, "-1") &&
+		!handler->set_variable(exact_name, "1048577"), "%s: exact cache defaults and range", name);
+	Worker worker;
+	worker.refresh_variables();
+	uint32_t calls = 0;
+	auto classify = [&](const char* text) {
+		return cache.get_text(QC_COMMAND, text, 0, [&] { return ++calls; });
+	};
+	auto& exact = query_digest_cache<QUERY_DIGEST_BUF, MySQL>();
+	Query_Digest_Cache_Context context {};
+	unsigned computations = 0;
+	auto digest = [&] {
+		SQP_par_t qp {};
+		exact.get(&qp, "SELECT 1", 8, [&] { return context; }, [&] {
+			qp.digest_text = qp.buf;
+			strcpy(qp.buf, "SELECT ?");
+			qp.digest = ++computations;
+		});
+		return qp.digest;
+	};
+	ok(classify("SELECT long_column_name") == 1 && classify("SELECT long_column_name") == 1 &&
+		digest() == 1 && digest() == 2 && digest() == 2, "%s: worker starts with both caches enabled", name);
+	ok(handler->set_variable(size_name, "0") && handler->set_variable(exact_name, "0"), "%s: disable both caches", name);
+	worker.refresh_variables();
+	ok(classify("SELECT long_column_name") == 2 && classify("SELECT long_column_name") == 3 &&
+		digest() == 3 && digest() == 4, "%s: worker refresh disables warmed caches", name);
+	ok(handler->set_variable(size_name, "3") && handler->set_variable(key_name, "16") &&
+		handler->set_variable(exact_name, "3"), "%s: configure new sizes and key length", name);
+	worker.refresh_variables();
+	ok(classify("SELECT long_column_name") == 4 && classify("SELECT long_column_name") == 5 &&
+		classify("SELECT ?") == 6 && classify("SELECT ?") == 6 &&
+		digest() == 5 && digest() == 6 && digest() == 6, "%s: actual worker refresh installs new cache settings", name);
+	worker.refresh_variables();
+	ok(classify("SELECT ?") == 6 && digest() == 6, "%s: unrelated refresh retains cache contents", name);
+	ok(handler->set_variable(size_name, "4096") && handler->set_variable(key_name, "2048") &&
+		handler->set_variable(exact_name, "128"), "%s: restore both cache defaults", name);
+	worker.refresh_variables();
+	ok(classify("SELECT ?") == 7 && digest() == 7, "%s: resizing clears previously admitted entries", name);
+
 }
 #endif // PROXYSQL31
 
@@ -232,9 +302,9 @@ static void test_thread_local_storage() {
 	// What a thread_local cache adds to every thread of the process: a pointer, not its entries.
 	const size_t classification = sizeof(Query_Classification_Cache);
 	const size_t digest = sizeof(Query_Digest_Cache<QUERY_DIGEST_BUF>);
-	ok(classification <= 4 * sizeof(void*) && digest <= 2 * sizeof(void*),
+	ok(classification <= 4 * sizeof(void*) && digest <= 4 * sizeof(void*),
 		"the caches keep their entries out of thread-local storage: %zu and %zu bytes, at most %zu and %zu expected",
-		classification, digest, 4 * sizeof(void*), 2 * sizeof(void*));
+		classification, digest, 4 * sizeof(void*), 4 * sizeof(void*));
 
 	// Every user of the caches is loaded in this process (see the cases above). 64 KiB is the
 	// smallest stack ProxySQL asks for (the threads that wait for a child process).
@@ -259,9 +329,9 @@ static void test_thread_local_storage() {
 }
 
 int main() {
-	int tests = 52;
+	int tests = 55;
 #ifdef PROXYSQL31
-	tests += 8;
+	tests += 26;
 #endif
 #ifndef __linux__
 	--tests;
@@ -270,8 +340,19 @@ int main() {
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0) return EXIT_FAILURE;
 	test_cache();
 #ifdef PROXYSQL31
-	test_variables(GloMTH, "MySQL");
-	test_variables(GloPTH, "PostgreSQL");
+	GloMyLogger = new MySQL_Logger();
+	GloPgSQL_Logger = new PgSQL_Logger();
+	// Run refreshes and synthetic cache lookups in their own worker TLS.
+	std::thread mysql_worker([] {
+		test_variables<MySQL_Thread, MySQL_Threads_Handler, true>(GloMTH, "MySQL", mysql_query_classification_cache());
+	});
+	mysql_worker.join();
+	std::thread pgsql_worker([] {
+		test_variables<PgSQL_Thread, PgSQL_Threads_Handler, false>(GloPTH, "PostgreSQL", pgsql_query_classification_cache());
+	});
+	pgsql_worker.join();
+	delete GloPgSQL_Logger; GloPgSQL_Logger = nullptr;
+	delete GloMyLogger; GloMyLogger = nullptr;
 #endif // PROXYSQL31
 	test_commands();
 	test_connection_flags();

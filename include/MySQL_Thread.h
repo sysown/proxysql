@@ -789,6 +789,7 @@ class MySQL_Threads_Handler
 #ifdef PROXYSQL31
 		int query_classification_cache_size;
 		int query_classification_cache_key_length;
+		int query_digest_cache_size;
 #endif // PROXYSQL31
 		int query_rules_fast_routing_algorithm;
 		int wait_timeout;
