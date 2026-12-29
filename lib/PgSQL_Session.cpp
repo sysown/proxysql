@@ -3068,8 +3068,9 @@ int PgSQL_Session::handler_ProcessingQueryError_CheckBackendConnectionStatus(PgS
 				PGSQL_ERROR_CODES::ERRCODE_ADMIN_SHUTDOWN, true);
 			offline_fatal_pending = true;
 		}
-		if (transaction_state_manager) {
-			// The frame's implicit transaction dies with the connection, and its SETs with it.
+		if (transaction_state_manager && (retry_conn == false || transaction_state_manager->has_implicit() == false)) {
+			// The frame's implicit transaction dies with the connection, and its SETs with it. A retried frame goes
+			// on: see rollback_tracked_txn_state().
 			transaction_state_manager->resolve_implicit(true);
 			transaction_state_manager->reset_state();
 		}
@@ -3323,7 +3324,7 @@ bool PgSQL_Session::handler_minus1_ClientLibraryError(PgSQL_Data_Stream* myds) {
 	}
 	// The transaction dies with the connection, and its SETs with it: both copies go back to the values
 	// of BEGIN (of the frame's implicit snapshot outside one), which a poisoned session's ROLLBACK reports.
-	rollback_tracked_txn_state();
+	rollback_tracked_txn_state(retry_conn);
 	// Not retried, the frame ends here: its resets no longer filter the next frame's ParameterStatus.
 	if (!retry_conn) frame_reset_mask = 0;
 	myds->destroy_MySQL_Connection_From_Pool(false);
@@ -3394,7 +3395,7 @@ bool PgSQL_Session::handler_minus1_HandleErrorCodes(PgSQL_Data_Stream* myds, int
 		}
 		// The transaction dies with the connection, and its SETs with it: both copies go back to the values
 		// of BEGIN (of the frame's implicit snapshot outside one), which a poisoned session's ROLLBACK reports.
-		rollback_tracked_txn_state();
+		rollback_tracked_txn_state(retry_conn);
 		// Not retried, the frame ends here: its resets no longer filter the next frame's ParameterStatus.
 		if (!retry_conn) frame_reset_mask = 0;
 		myds->destroy_MySQL_Connection_From_Pool(false);
@@ -4177,6 +4178,8 @@ handler_again:
 						client_myds->myprot.generate_error_packet(true, true, "invalid Bind message",
 							PGSQL_ERROR_CODES::ERRCODE_PROTOCOL_VIOLATION, false);
 					}
+					// Undoes the SETs before it that were answered here. The connection had no part in the frame.
+					if (transaction_state_manager) transaction_state_manager->resolve_implicit(true, false);
 					RequestEnd(myds, true);
 					finishQuery(myds, myconn, false);
 					reset_extended_query_frame(true);
@@ -8125,8 +8128,11 @@ char PgSQL_Session::txn_state_for_local_error(bool backend_lost) {
 // to the backend would, for a transaction that ends without one reaching it. The
 // tracker's rollback rewrites the attached backend's bookkeeping too, so it needs one;
 // without it the snapshot can only be dropped.
-void PgSQL_Session::rollback_tracked_txn_state() {
+// A frame is retried only when the lost backend had run none of it (query_retry_allowed()): the SETs before
+// the retried message were answered here, and the frame's own outcome still decides about them.
+void PgSQL_Session::rollback_tracked_txn_state(bool retried) {
 	if (transaction_state_manager == NULL) return;
+	if (retried && transaction_state_manager->has_implicit()) return;
 	// A frame's implicit transaction ends with the backend too: its SETs go back on both copies.
 	transaction_state_manager->resolve_implicit(true);
 	if (transaction_state_manager->is_in_transaction() &&
@@ -10701,8 +10707,10 @@ bool PgSQL_Session::extq_last_message_gets_sync(bool has_effects) {
 // Ends a segment that only parsed or described with a Sync, as PR #6526 did for such frames, so the
 // connection is shared again. The Sync changes nothing on the backend: no row was read or written, no
 // portal or transaction is left. Its ReadyForQuery is dropped; the client's Sync gets one later.
+// Not after a SET answered here: a later error of the group still undoes it, and this Sync would settle it.
 bool PgSQL_Session::extq_segment_releasable() {
 	return extq_flush_segment && extq_segment_effects == false && extq_group_holds_work == false &&
+		(transaction_state_manager == nullptr || transaction_state_manager->has_implicit() == false) &&
 		named_portals.empty() && NumActiveTransactions() == 0 && is_in_transaction() == false;
 }
 

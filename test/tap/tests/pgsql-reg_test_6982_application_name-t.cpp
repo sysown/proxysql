@@ -296,7 +296,7 @@ static void test_local_extended(const string& m) {
 }
 
 // The statements before a Sync are one transaction: an error undoes the SETs before it.
-static void test_local_implicit_txn(const string& m) {
+static void test_local_implicit_txn(const string& m, bool native) {
 	struct Case {
 		std::vector<string> frame;
 		string reply;
@@ -334,6 +334,27 @@ static void test_local_implicit_txn(const string& m) {
 	is(r.frame({}), "ZI", m + "a Sync after the Flush");
 	r.frame({ "SELECT 1/0" });
 	is(r.show(), "x [SHOW] ZI", m + "the Sync after the Flush keeps the SET");
+
+	// The Parse of a text no client has prepared goes to PostgreSQL: the Flush finds the connection in use.
+	const string unseen = m.substr(0, 3) + std::to_string(time(nullptr));
+	r.frame({ "SET application_name TO 'before'" });
+	is(r.frame({ "SET application_name TO '" + unseen + "a'" }, false), "[SET]", m + "a SET of a new text ended by a Flush");
+	is(r.frame({ "SELECT 1/0" }), "!22012 ZI", m + "an error after that Flush");
+	is(r.show(), "before [SHOW] ZI", m + "the error after that Flush undoes the SET");
+	is(r.frame({ "SET application_name TO '" + unseen + "b'" }, false), "[SET]", m + "another SET of a new text ended by a Flush");
+	is(r.frame({}), "ZI", m + "a Sync after that Flush");
+	is(r.show(), unseen + "b [SHOW] ZI", m + "the Sync after that Flush keeps the SET");
+
+	// Nothing of the frame was on the lost connection, so the query is run again on a new one. Over libpq
+	// ProxySQL never runs an extended query again.
+	if (native) {
+		r.frame({ "SET application_name TO 'before'" });
+		r.query("SELECT 1");
+		is(pg_scalar(direct.get(), "SELECT bool_or(pg_terminate_backend(pid, 5000)) FROM pg_stat_activity WHERE application_name = 'proxysql' "
+			"AND query = 'SELECT 1'"), "t", m + "the pooled connection is ended");
+		is(r.frame({ x, "SELECT 1" }), "[SET] 1 [SELECT 1] ZI", m + "a SET and a query that is run again");
+		is(r.show(), "x [SHOW] ZI", m + "the SET before a query that is run again stays");
+	}
 
 	r.frame({ "SET application_name TO 'before'" });
 	is(r.frame({ x, "BEGIN" }), "[SET] [BEGIN] ZT", m + "a SET before a BEGIN in the same frame");
@@ -606,7 +627,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (25 + 2 + 22 + 34 + 1 + 62 + 45 + 16 + 11 + 8 + 4 * 9 + 4 * 3 + 19));
+	plan(2 * (25 + 2 + 22 + 34 + 1 + 68 + 45 + 16 + 11 + 8 + 4 * 9 + 4 * 3 + 19) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -623,7 +644,7 @@ int main(int, char**) {
 		test_local_simple(proto + "false: ");
 		test_local_set_config(proto + "false: ");
 		test_local_extended(proto + "false: ");
-		test_local_implicit_txn(proto + "false: ");
+		test_local_implicit_txn(proto + "false: ", native);
 		test_parameter_status(proto + "false, simple: ", false, "");
 		test_parameter_status(proto + "false, extended: ", true, "");
 		test_query_cache(proto + "false, simple: ", false);

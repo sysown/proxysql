@@ -1058,7 +1058,7 @@ public:
 	bool txn_failed_on_backend();
 	// Put the tracked SET variables back to their values at BEGIN (as ROLLBACK does)
 	// for a transaction ProxySQL ends itself; drops the snapshot if no backend is attached.
-	void rollback_tracked_txn_state();
+	void rollback_tracked_txn_state(bool retried = false);
 
 private:
 	// Make the transaction keyword tracker agree with the status 'myconn' reported at a
