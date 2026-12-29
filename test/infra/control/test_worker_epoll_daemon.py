@@ -1,4 +1,4 @@
-"""Exercise the adaptive frontend watcher on a private daemon without idle threads."""
+"""Exercise the adaptive frontend watcher on a private daemon."""
 import ctypes
 import ctypes.util
 import os
@@ -79,6 +79,36 @@ class WorkerEpoll(IsolatedDaemonTest):
             for client in clients:
                 if client.open:
                     client.close()
+
+    def test_idle_threads_option_is_ignored(self):
+        def threads(daemon):
+            names = Path(f"/proc/{daemon.process.pid}/task").glob("*/comm")
+            return sorted(name.read_text().strip() for name in names)
+
+        plain = self.daemon()
+        self.assertNotIn("--idle-threads", plain.output())
+        daemon = self.daemon(extra_args=["--idle-threads"])
+        wait_for(lambda: threads(daemon) == threads(plain), "--idle-threads started more threads")
+        self.configure(daemon, "mysql")
+        daemon.query("SET mysql-session_idle_show_processlist=false")
+        daemon.query("LOAD MYSQL VARIABLES TO RUNTIME")
+        clients = []
+        try:
+            def connect(total):
+                while len(clients) < total:
+                    clients.append(pymysql.connect(host="127.0.0.1", port=daemon.mysql,
+                                                   user="worker_epoll", password="worker_epoll",
+                                                   connect_timeout=3, read_timeout=3, autocommit=True))
+            # Below the epoll threshold the worker keeps polling, idle clients are hidden all the same.
+            connect(1)
+            wait_for(lambda: self.clients(daemon, "mysql") == 0, "idle client still visible")
+            clients[0].ping(reconnect=False)
+            connect(20)
+            wait_for(lambda: self.watched_frontends(daemon) >= 20, "worker did not enter frontend epoll mode")
+            wait_for(lambda: self.clients(daemon, "mysql") == 0, "parked clients still visible")
+        finally:
+            for client in clients:
+                client.close()
 
     def test_pgsql(self):
         daemon = self.daemon()

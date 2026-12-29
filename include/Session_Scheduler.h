@@ -7,6 +7,7 @@ using Session_Run_Result = PgSQL_Session_Run_Result;
 
 #ifdef PROXYSQL31
 #include <poll.h>
+#include <algorithm>
 #include <cerrno>
 #include "Worker_Epoll.h"
 
@@ -55,5 +56,22 @@ inline bool waiter_frontend_alive(S& session) {
 	}
 	return true;
 }
+
+#if PROXYSQL_WORKER_EPOLL
+// Whether the client has been idle for idle_ms. A worker with few sessions does
+// not park idle ones, but session_idle_show_processlist=false hides them too.
+// Called under the worker mutex.
+template<class S>
+inline bool session_is_idle(S& session, unsigned long long now, unsigned idle_ms) {
+	auto *client_myds = session.client_myds;
+	if (session.mirror || session.status != WAITING_CLIENT_DATA || !client_myds ||
+		client_myds->DSS != STATE_SLEEP || proxysql_stream_output_pending(*client_myds) ||
+		session.has_any_backend()) return false;
+	auto& polls = session.thread->mypolls;
+	const int idx = client_myds->poll_fds_idx;
+	if (idx < 0 || static_cast<unsigned>(idx) >= polls.len || polls.myds[idx] != client_myds) return false;
+	return std::max(polls.last_recv[idx], polls.last_sent[idx]) + 1000ULL * idle_ms < now;
+}
+#endif
 #endif
 #endif

@@ -6763,6 +6763,9 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 		}
 		if (thr==NULL) break; // quick exit, at least one thread is not ready
 		pthread_mutex_lock(&thr->thread_mutex);
+#if PROXYSQL_WORKER_EPOLL
+		const unsigned long long now = monotonic_time();
+#endif
 		unsigned int j;
 		for (j=0; j<thr->session_count(
 #ifdef IDLE_THREADS
@@ -6770,6 +6773,9 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 #endif
 		); j++) {
 			MySQL_Session *sess=(MySQL_Session *)thr->session_at(j);
+#if PROXYSQL_WORKER_EPOLL
+			if (!args.show_idle_session && session_is_idle(*sess, now, variables.session_idle_ms)) continue;
+#endif
 			if (sess->client_myds) {
 				char buf[1024];
 				char **pta=(char **)malloc(sizeof(char *)*colnum);
