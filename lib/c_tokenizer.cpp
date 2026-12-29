@@ -2690,6 +2690,9 @@ char* mysql_query_digest_and_first_comment_one_it(char* q, int q_len, char** fst
 				}
 			}
 
+			// A state handler may already have consumed the final byte.
+			if (shared_st.q_cur_pos >= d_max_len) break;
+
 			if (shared_st.copy_next_char) {
 				copy_next_char(&shared_st, &opts);
 			} else {

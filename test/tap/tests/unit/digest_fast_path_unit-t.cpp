@@ -470,10 +470,10 @@ static void test_stage_starts() {
 static void test_legacy_output_bound() {
 	const int saved = mysql_thread___query_digests_max_query_length;
 	mysql_thread___query_digests_max_query_length = 2;
-	char query[] = "a'";
+	char query[] = {'a', '\''}; // deliberately no trailing NUL
 	char* comment = nullptr;
 	char* result = mysql_query_digest_and_first_comment_one_it(query, 2, &comment, nullptr);
-	ok(result && strlen(result) <= 2, "legacy MySQL tokenizer terminates within its allocated buffer");
+	ok(result && strcmp(result, "a'") == 0, "legacy MySQL tokenizer consumes exactly the supplied two-byte input");
 	free(result);
 	free(comment);
 	mysql_thread___query_digests_max_query_length = saved;
