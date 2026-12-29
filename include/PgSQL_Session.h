@@ -777,7 +777,7 @@ public:
 	bool extq_may_follow_reset();
 	// The hash (as var_hash is) of the last value the client was told for each reported setting, by a
 	// ParameterStatus ProxySQL forwarded or wrote, at login included; 0 when it was told none.
-	uint32_t reported_hash[PGSQL_NAME_LAST_LOW_WM] = {};
+	uint32_t reported_hash[PGSQL_NAME_LAST_HIGH_WM] = {};
 	// The settings a reset covered in the current frame: the backend's ParameterStatus for them carries
 	// its start value, so it is dropped and ProxySQL reports the client copy at the frame's ReadyForQuery.
 	uint64_t frame_reset_mask = 0;
@@ -800,9 +800,11 @@ public:
 	void note_reported_setting(const char* name, const char* value);
 	// What SHOW application_name gives this client: its name, else the one its backend connection has.
 	const char* shown_application_name() const;
+	// The name is kept local and ProxySQL answers for it: no backend reports its changes.
+	bool answers_application_name() const;
 	// The reported settings in `mask` whose client copy differs from what the client was last told, as
 	// (name, client copy), each noted as told. Only those `backend` reports (PostgreSQL 16 does not report
-	// search_path); with no backend, those the client was told of.
+	// search_path), and a name kept local; with no backend, those the client was told of.
 	std::vector<std::pair<std::string, std::string>> changed_settings(PgSQL_Connection* backend, uint64_t mask);
 	// A ParameterStatus from the backend, in native mode: false when it must not reach the client.
 	bool relay_backend_parameter_status(const unsigned char* payload, uint32_t len);

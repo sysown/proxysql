@@ -1805,6 +1805,7 @@ bool PgSQL_Protocol::welcome_client() {
 		pgpkt.write_ParameterStatus("is_superuser", "on"); // only for admin
 
 	pgpkt.write_ParameterStatus("application_name", sess->shown_application_name());
+	sess->note_reported_setting("application_name", sess->shown_application_name());
 
 	/*
 	 * PostgreSQL has two possible internal representations for date/time values:

@@ -130,6 +130,7 @@ static void put16(std::vector<uint8_t>& b, int v) { b.push_back((v >> 8) & 0xff)
 
 struct Raw {
 	PgConnection c{ 10000 };
+	string told;   // the last application_name ParameterStatus
 
 	explicit Raw(const string& name) {
 		c.setOptions("-c application_name=" + name);
@@ -161,7 +162,9 @@ struct Raw {
 
 	string replies(bool until_ready) {
 		string got;
-		auto add = [&got] (char type, const std::vector<uint8_t>& b) {
+		auto add = [&got, this] (char type, const std::vector<uint8_t>& b) {
+			static const string NAME("application_name");
+			if (type == 'S' && NAME == (const char*)b.data()) told = (const char*)b.data() + NAME.size() + 1;
 			const string t = text_of(type, b);
 			if (t.empty() == false) got += (got.empty() ? "" : " ") + t;
 		};
@@ -318,6 +321,7 @@ static void test_local_implicit_txn(const string& m) {
 		is(r.show(), c.name + " [SHOW] ZI", what + " name after it");
 		r.frame({ "SELECT 1/0" });
 		is(r.show(), c.name + " [SHOW] ZI", what + " name after a later error");
+		is(r.told, c.name, what + " ParameterStatus after it");
 	}
 	is(pg_scalar(direct.get(), "SELECT count(*) FROM reg_test_6982"), "0", m + "the failed frame inserted no row");
 
@@ -353,6 +357,34 @@ static void test_local_set_config(const string& m) {
 	is(run(a, "SELECT set_config('application_name','ext',false)", true), "ext", m + "extended set_config() returns the name");
 	ok(locked_on(a) == HG, "%sextended set_config() locks the session", m.c_str());
 	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "0");
+}
+
+// ---- both: the client is told the name that SHOW returns ----
+
+static void test_parameter_status(const string& m, bool extended, const string& unnamed) {
+	auto told_and_shown = [&] (PGConnPtr& c, const string& want, const string& what) {
+		const char* told = PQparameterStatus(c.get(), "application_name");
+		is((told ? told : "<none>") + (" / " + show(c, extended)), want + " / " + want, m + "ParameterStatus and SHOW " + what);
+	};
+	const std::vector<std::pair<std::vector<string>, string>> steps = {
+		{ { "SET application_name TO 'one'" }, "one" },
+		{ { "BEGIN", "SET application_name TO 'two'", "SAVEPOINT s", "SET application_name TO 'three'" }, "three" },
+		{ { "ROLLBACK TO s" }, "two" },
+		{ { "ROLLBACK" }, "one" },
+		{ { "RESET application_name" }, "login_a" },
+		{ { "SET application_name TO 'x'", "RESET ALL" }, "login_a" },
+		{ { "SET application_name TO 'x'", "DISCARD ALL" }, "login_a" },
+	};
+	PGConnPtr a = client("login_a");
+	for (const auto& step : steps) {
+		for (const string& sql : step.first) run(a, sql, extended);
+		told_and_shown(a, step.second, "after " + step.first.back());
+	}
+	PGConnPtr c = client("");
+	told_and_shown(c, unnamed, "of a client without a name");
+	run(c, "SET application_name TO 'x'", extended);
+	run(c, "RESET application_name", extended);
+	told_and_shown(c, unnamed, "of a client without a name after RESET");
 }
 
 // ---- true: PostgreSQL has the name of the client it works for ----
@@ -491,7 +523,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (25 + 2 + 22 + 34 + 1 + 62 + 45 + 16 + 11));
+	plan(2 * (25 + 2 + 22 + 34 + 1 + 62 + 45 + 16 + 11 + 8 + 4 * 9));
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -509,12 +541,16 @@ int main(int, char**) {
 		test_local_set_config(proto + "false: ");
 		test_local_extended(proto + "false: ");
 		test_local_implicit_txn(proto + "false: ");
+		test_parameter_status(proto + "false, simple: ", false, "");
+		test_parameter_status(proto + "false, extended: ", true, "");
 
 		ok(set_mode(true, native), "%spgsql-forward_application_name=true", proto.c_str());
 		test_forward(proto + "true, simple: ", false);
 		test_forward(proto + "true, extended: ", true);
 		test_forward_frames(proto + "true: ");
 		test_forward_set_config(proto + "true: ");
+		test_parameter_status(proto + "true, simple: ", false, "proxysql");
+		test_parameter_status(proto + "true, extended: ", true, "proxysql");
 	}
 	pg_exec_ok(direct.get(), "DROP TABLE reg_test_6982");
 	return exit_status();

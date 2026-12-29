@@ -5439,6 +5439,10 @@ const char* PgSQL_Session::shown_application_name() const {
 	return c->application_name_local ? "" : "proxysql";   // the name backend connections are opened with
 }
 
+bool PgSQL_Session::answers_application_name() const {
+	return client_myds->myconn->application_name_local && locked_on_hostgroup == -1;
+}
+
 PgSQL_Local_Reply PgSQL_Session::change_application_name(const char* dig, const char* name) {
 	// In a frame that goes on, a later error undoes the change, as PostgreSQL's implicit transaction does.
 	if (extended_query_phase != EXTQ_PHASE_IDLE && local_reply_gets_ready() == false && transaction_state_manager) {
@@ -11118,8 +11122,8 @@ void PgSQL_Session::apply_multi_stmts(PgSQL_Connection* backend) {
 
 // The reported setting PostgreSQL names `name`, or -1.
 static int reported_setting_idx(const char* name) {
-	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
-		if (IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx]) &&
+	for (int idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
+		if (idx != PGSQL_NAME_LAST_LOW_WM && IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx]) &&
 			strcasecmp(pgsql_tracked_variables[idx].set_variable_name, name) == 0) {
 			return idx;
 		}
@@ -11135,13 +11139,13 @@ void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 
 // Whether the ReadyForQuery a result moves to the client may get settings written before it, so that its
 // place is worth recording: an ordinary statement pays only this test. Native mode writes only the settings a
-// reset covered this frame. libpq writes any changed client copy, and the copy can change after the result is
+// reset covered this frame, and a name kept local, which changes when libpq's settings do. libpq writes any changed client copy, and the copy can change after the result is
 // moved (extq_apply_pending_var(), the tracker's restores at the boundary), so a pending change or a snapshot
 // to restore also counts. A new setter of settings_report_pending that runs after the transfer must be
 // covered here, or its report waits for the next ReadyForQuery. Inline: every caller is in this file, and as a
 // call it costs more than its tests.
 inline bool PgSQL_Session::ready_may_get_settings(const PgSQL_Connection* backend) const {
-	if (backend->native_mode) return frame_reset_mask != 0;
+	if (backend->native_mode && (frame_reset_mask != 0 || answers_application_name() == false)) return frame_reset_mask != 0;
 	// The snapshot test last: ordinary statements outside a transaction reach it, inline (2 loads, a compare).
 	return settings_report_pending || multi_query.active || extq_pending_var.idx >= 0 ||
 		(transaction_state_manager && transaction_state_manager->has_snapshot());
@@ -11173,13 +11177,15 @@ bool PgSQL_Session::relay_backend_parameter_status(const unsigned char* payload,
 // The ParameterStatus PostgreSQL sends with a ReadyForQuery: one for each reported setting whose value
 // changed since the client was last told. That value is the client copy, once the frame's boundary has
 // put back what the frame undid. Native mode: the backend reports its own, except for the settings a
-// reset covered this frame, which it reports with its start value (dropped as they arrive). libpq keeps
+// reset covered this frame, which it reports with its start value (dropped as they arrive), and for a
+// name kept local, which it does not know. libpq keeps
 // every one to itself. In both modes only the settings the backend reports are written (PostgreSQL 16
 // does not report search_path). They go in before the ReadyForQuery already queued for the client;
 // without one they wait for the next. Called by report_settings_at_ready() only when settings_report_pending.
 void PgSQL_Session::report_pending_settings(PgSQL_Connection* myconn) {
 	const bool libpq = myconn && myconn->native_mode == false && myconn->pgsql_conn;
-	if (libpq == false && frame_reset_mask == 0) {
+	const uint64_t mask = libpq ? ~0ULL : frame_reset_mask | (answers_application_name() ? 1ULL << PGSQL_APPLICATION_NAME : 0);
+	if (mask == 0) {
 		settings_report_pending = false;   // native: the backend reported every change itself
 		return;
 	}
@@ -11189,7 +11195,7 @@ void PgSQL_Session::report_pending_settings(PgSQL_Connection* myconn) {
 	if (ready_queued_ptr == nullptr || last == nullptr || last->ptr != ready_queued_ptr || last->size != ready_queued_size) return;
 	ready_queued_ptr = nullptr;
 	const unsigned char* z = (const unsigned char*)last->ptr + last->size - 6;
-	const auto changed = changed_settings(myconn, libpq ? ~0ULL : frame_reset_mask);
+	const auto changed = changed_settings(myconn, mask);
 	frame_reset_mask = 0;
 	settings_report_pending = false;
 	if (changed.empty()) return;
@@ -11214,13 +11220,22 @@ void PgSQL_Session::report_pending_settings(PgSQL_Connection* myconn) {
 std::vector<std::pair<std::string, std::string>> PgSQL_Session::changed_settings(PgSQL_Connection* backend, uint64_t mask) {
 	std::vector<std::pair<std::string, std::string>> changed;
 	const PgSQL_Connection* c = client_myds->myconn;
-	for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
-		if ((mask & (1ULL << idx)) == 0 || reported_hash[idx] == 0 || c->var_hash[idx] == reported_hash[idx] ||
-			c->variables[idx].value == nullptr || !IS_PGTRACKED_VAR_OPTION_SET_PARAM_STATUS(pgsql_tracked_variables[idx])) continue;
+	for (int idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
+		if ((mask & (1ULL << idx)) == 0 || reported_hash[idx] == 0) continue;
+		const char* value = c->variables[idx].value;
+		uint32_t hash = c->var_hash[idx];
+		if (idx == PGSQL_APPLICATION_NAME) {
+			// Without a name of its own the client is told the one SHOW returns. In a locked session a name kept
+			// local is not the backend's.
+			if (c->application_name_local && locked_on_hostgroup != -1) continue;
+			value = shown_application_name();
+			hash = SpookyHash::Hash32(value, strlen(value), 10);
+		}
+		if (value == nullptr || hash == reported_hash[idx]) continue;
 		const char* name = pgsql_tracked_variables[idx].set_variable_name;
-		if (backend && backend->get_pg_parameter_status(name) == nullptr) continue;
-		changed.emplace_back(name, c->variables[idx].value);
-		reported_hash[idx] = c->var_hash[idx];
+		if (backend && c->is_local_name(idx) == false && backend->get_pg_parameter_status(name) == nullptr) continue;
+		changed.emplace_back(name, value);
+		reported_hash[idx] = hash;
 	}
 	return changed;
 }
