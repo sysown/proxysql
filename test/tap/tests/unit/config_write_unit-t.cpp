@@ -558,6 +558,48 @@ static void test_write_global_variables_empty_value() {
 	delete db;
 }
 
+// #6974: exported values must parse and round-trip byte for byte.
+static void test_roundtrip_global_variable_escaping() {
+	SQLite3DB* db = create_test_db();
+	db->execute(ADMIN_SQLITE_TABLE_GLOBAL_VARIABLES);
+	db->execute(R"sql(INSERT INTO global_variables VALUES
+		('pgsql-default_search_path', '"$user", public'),
+		('mysql-init_connect', 'literal \n \x09 \" trailing\'),
+		('mysql-server_version', 'line' || char(10, 13, 9, 12, 11) || 'end'))sql");
+
+	ProxySQL_Config cfg(db);
+	std::string data;
+	ok(cfg.Write_Global_Variables_to_configfile(data) == 0, "export global variables with special characters");
+
+	// The import must recreate the rows instead of reading their original values.
+	db->execute("DELETE FROM global_variables");
+	ProxySQL_ConfigFile conf;
+	bool parsed = false;
+	try {
+		conf.cfg.readString(data.c_str());
+		parsed = true;
+	} catch (const libconfig::ParseException&) {
+		// Report a TAP failure and let the remaining assertions run.
+	}
+	ok(parsed, "exported global variables are valid libconfig syntax");
+
+	int rows = 0;
+	if (parsed) {
+		ProxySQL_ConfigFile* saved = GloVars.confFile;
+		GloVars.confFile = &conf;
+		rows = cfg.Read_Global_Variables_from_configfile("pgsql") + cfg.Read_Global_Variables_from_configfile("mysql");
+		GloVars.confFile = saved;
+	}
+	ok(rows == 3, "import restores all three exported global variables");
+	ok(db_select_string(db, "variable_value", "global_variables", "variable_name='pgsql-default_search_path'") == "\"$user\", public",
+		"default search_path retains its quotes");
+	ok(db_select_string(db, "variable_value", "global_variables", "variable_name='mysql-init_connect'") == R"(literal \n \x09 \" trailing\)",
+		"literal backslashes, escape-looking sequences and trailing backslash survive export");
+	ok(db_select_string(db, "variable_value", "global_variables", "variable_name='mysql-server_version'") == "line\n\r\t\f\vend",
+		"actual whitespace and control bytes survive export");
+	delete db;
+}
+
 // ============================================================
 // Write_ProxySQL_Servers_to_configfile()
 // ============================================================
@@ -607,8 +649,8 @@ static void test_write_mysql_users_special_chars() {
 	SQLite3DB* db = create_test_db();
 	db->execute(ADMIN_SQLITE_TABLE_MYSQL_USERS);
 	// Username with a double-quote character to test escaping
-	db->execute("INSERT INTO mysql_users (username, password, backend, frontend, comment) "
-		"VALUES ('test\"user', 'pass', 1, 1, 'comment with \"quotes\"')");
+	db->execute(R"sql(INSERT INTO mysql_users (username, password, backend, frontend, comment)
+		VALUES ('test"user', 'pass\word', 1, 1, 'comment with "quotes" and \n'))sql");
 
 	ProxySQL_Config cfg(db);
 	std::string data;
@@ -619,6 +661,19 @@ static void test_write_mysql_users_special_chars() {
 	ok(data.find("\\\"") != std::string::npos,
 		"Write_MySQL_Users special chars: double quotes escaped in output");
 
+	// #6974: the field serializer uses the same escaping as the global-variable writer.
+	ProxySQL_ConfigFile conf;
+	std::string password, comment;
+	try {
+		conf.cfg.readString(data.c_str());
+		const libconfig::Setting& user = conf.cfg.getRoot()["mysql_users"][0];
+		user.lookupValue("password", password);
+		user.lookupValue("comment", comment);
+	} catch (const libconfig::ParseException&) {
+		// The byte-for-byte assertions below detect a parse failure.
+	}
+	ok(password == R"(pass\word)" && comment == R"(comment with "quotes" and \n)",
+		"exported user fields round-trip quotes and backslashes");
 	delete db;
 }
 
@@ -1011,7 +1066,7 @@ static void test_roundtrip_pgsql_firewall() {
 // ============================================================
 
 int main() {
-	plan(161);  // matches exact number of ok() assertions in this file
+	plan(168);  // matches exact number of ok() assertions in this file
 	test_init_minimal();
 
 	// MySQL side - existing + new data-driven tests
@@ -1045,6 +1100,7 @@ int main() {
 	test_write_global_variables_single_prefix();
 	test_write_global_variables_multiple_prefixes();
 	test_write_global_variables_empty_value();
+	test_roundtrip_global_variable_escaping();
 
 	test_write_proxysql_servers_empty();
 	test_write_proxysql_servers_single();
