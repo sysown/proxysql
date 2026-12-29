@@ -1593,8 +1593,11 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 		snprintf(ca, ca_size, "%s:%d",sess->client_myds->addr.addr,sess->client_myds->addr.port);
 	}
 	cl=strlen(ca);
+	// stmt_info belongs to the frontend EXECUTE, even while the backend is
+	// implicitly preparing the statement on a connection that has not seen it.
+	const auto request_status = sess->CurrentQuery.stmt_info ? PROCESSING_STMT_EXECUTE : sess->status;
 	enum log_event_type let = PROXYSQL_COM_QUERY; // default
-	switch (sess->status) {
+	switch (request_status) {
 		case PROCESSING_STMT_EXECUTE:
 			let = PROXYSQL_COM_STMT_EXECUTE;
 			break;
@@ -1621,7 +1624,7 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 
 	uint64_t query_digest = 0;
 
-	if (sess->status != PROCESSING_STMT_EXECUTE) {
+	if (request_status != PROCESSING_STMT_EXECUTE) {
 		query_digest = GloMyQPro->get_digest(&sess->CurrentQuery.QueryParserArgs);
 	} else {
 		query_digest = sess->CurrentQuery.stmt_info->digest;
@@ -1636,7 +1639,7 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 	);
 	char *c = NULL;
 	int ql = 0;
-	switch (sess->status) {
+	switch (request_status) {
 		case PROCESSING_STMT_EXECUTE:
 			c = (char *)sess->CurrentQuery.stmt_info->query;
 			ql = sess->CurrentQuery.stmt_info->query_length;
