@@ -1,14 +1,13 @@
 # MySQL analytical SELECT compatibility contract
 
 Status: the original Task 1 audit below records ParserSQL 1.1.1 behavior. The
-current dependency also applies the local analytical AST patch; historical gap
-rows are not current test expectations. The capability fixture has been updated
-to the patched parser. The pure translator is enabled by the opt-in `mysql_analytical` listener mode;
+current dependency is ParserSQL 1.2.0, which incorporates the analytical AST
+changes. The historical gap rows describe the original audit. The pure translator is enabled by the opt-in `mysql_analytical` listener mode;
 see the current subset below and the configuration reference.
 
 - Worktree baseline: `663e84aa6f498cc18bc6a81e0d6c98c68b43504d`
   (merged v3.0; same commit as the design baseline).
-- Vendored parser: original ParserSQL `1.1.1` tarball plus
+- Original audit dependency: ParserSQL `1.1.1` tarball plus
   `utf8-identifiers.patch` and `mysql-analytical-ast.patch`.
   Tarball SHA-256:
   `3c4f4916c38d89ad9ea584e6f6ba7caaf38d0daba8b3053cd088f98bb572fe38`.
@@ -512,7 +511,7 @@ collation and text `GROUP BY` until collation/padding rules exist.
 
 The parser-capability matrix in this document is executable. It lives in
 `test/tap/tests/unit/duckdb_mysql_select_compat_unit-t.cpp` and runs against the
-vendored, locally patched ParserSQL (see `deps/parsersql/README.md`). Build and run
+vendored ParserSQL (see `deps/parsersql/README.md`). Build and run
 it from the repository root with the feature flags used for the rest of the tree:
 
 ```bash
@@ -530,12 +529,9 @@ Whole-tree hygiene is checked by `git diff --check` and by the repository lint,
 
 ## 8. Current boundaries and ParserSQL change tracking
 
-The original operator/provenance gaps are fixed by the vendored local patch;
-production code does not compensate with a private lexer. The capability fixture
-now passes 843 assertions. The patch also bounds recursive expression/query
-parsing at 128 active entries; the current focused upstream suite passes 199
-checks, including MySQL/PostgreSQL depth, reuse and configuration boundaries.
-These bounds do not claim to cover every unrelated DDL grammar.
+The operator and provenance changes are included in ParserSQL 1.2.0, along
+with bounds on recursive parsing, tree depth, per-statement lookahead work,
+and arena memory.
 
 The analytical translator uses ParserSQL token framing and a complete SELECT AST.
 Session-sensitive syntax, comments, variables and unsupported root shapes remain
@@ -544,13 +540,8 @@ matrix above is historical evidence, and its candidate rows do not imply current
 admission. Actual differential results cover only the fixture inputs described
 in the linked baselines.
 
-[ParserSQL PR #72](https://github.com/ProxySQL/ParserSQL/pull/72) tracks the upstream
-provenance/operator work. The reproducible local patch starts at the original
-1.1.1 release, applies after the UTF-8 patch, and includes the additional recursive
-query/expression guard. All changes and regression tests are retained in
-`deps/parsersql/mysql-analytical-ast.patch`; consolidate them into the final
-ParserSQL PR at the end of this goal. Upstream publication is not a development
-gate under the user's 2026-11-16 authorization.
+[ParserSQL PR #72](https://github.com/ProxySQL/ParserSQL/pull/72) contains the
+provenance and operator changes now included in the vendored release.
 
 ## Native metadata prerequisite (2026-11-16)
 
