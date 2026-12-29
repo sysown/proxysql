@@ -24,6 +24,8 @@
 #include "PgSQL_Query_Processor.h"
 #include "MySQL_Logger.hpp"
 #include "PgSQL_Logger.hpp"
+#include "MySQL_PreparedStatement.h"
+#include "PgSQL_PreparedStatement.h"
 #include "test_globals.h"
 #include "test_init.h"
 #include <cstdint>
@@ -271,6 +273,46 @@ static void test_connection_flags() {
 	}
 }
 
+#ifdef PROXYSQL31
+static void test_prepared_facts() {
+	MYSQL* mysql = mysql_init(nullptr);
+	MYSQL_STMT* handle = mysql_stmt_init(mysql);
+	char user[] = "test", db[] = "test", sql[] = "SELECT GET_LOCK(?,?)";
+	MySQL_STMT_Global_info stmt(1, user, db, sql, strlen(sql), nullptr, handle, 1);
+	stmt.set_digest(sql, 1, MYSQL_COM_QUERY_SELECT);
+	MySQL_Connection conn;
+	// Use a conflicting cache value so a successful check proves the
+	// prepared execution path uses the statement's facts instead.
+	mysql_query_classification_cache().configure(1, 2048);
+	mysql_query_classification_cache().get_text(QC_CONNECTION_FACTS, sql, 0, [] { return 0u; });
+	conn.ProcessQueryAndSetStatusFlags(stmt.digest_text, false, stmt.digest_facts);
+	ok(conn.get_status(STATUS_MYSQL_CONNECTION_GET_LOCK), "MySQL prepared statement uses stored lock facts");
+	stmt.set_digest("SELECT ?", 2, MYSQL_COM_QUERY_SELECT);
+	ok(strcmp(stmt.digest_text, sql) == 0 && stmt.digest == 1, "MySQL published statement digest stays immutable");
+	mysql_query_classification_cache().configure(4096, 2048);
+	mysql_stmt_close(handle);
+	mysql_close(mysql);
+
+	const char* pgsql = "SELECT pg_advisory_xact_lock(?)";
+	PgSQL_STMT_Global_info pgstmt(1, user, db, pgsql, strlen(pgsql), Parse_Param_Types{}, nullptr, 1);
+	pgstmt.set_digest(pgsql, 1, PGSQL_QUERY_SELECT);
+	PgSQL_Connection pgconn(false);
+	pgconn.native_mode = true;
+	pgsql_query_classification_cache().configure(1, 2048);
+	pgsql_query_classification_cache().get_text(QC_CONNECTION_FACTS, pgsql, 0, [] { return 0u; });
+	pgconn.set_ready_for_query_status('I');
+	pgconn.ProcessQueryAndSetStatusFlags(pgstmt.digest_text, -1, pgstmt.digest_facts);
+	ok(!pgconn.get_status(STATUS_PGSQL_CONNECTION_ADVISORY_XACT_LOCK), "PostgreSQL prepared lock facts respect idle transaction state");
+	pgconn.set_ready_for_query_status('T');
+	pgconn.ProcessQueryAndSetStatusFlags(pgstmt.digest_text, -1, pgstmt.digest_facts);
+	ok(pgconn.get_status(STATUS_PGSQL_CONNECTION_ADVISORY_XACT_LOCK), "PostgreSQL prepared execution uses stored lock facts");
+	pgconn.set_ready_for_query_status('I');
+	pgconn.ProcessQueryAndSetStatusFlags(pgstmt.digest_text, -1, pgstmt.digest_facts);
+	ok(!pgconn.get_status(STATUS_PGSQL_CONNECTION_ADVISORY_XACT_LOCK), "PostgreSQL prepared execution clears expired transaction lock");
+	pgsql_query_classification_cache().configure(4096, 2048);
+}
+#endif
+
 static void test_raw_fallback() {
 	pgsql_thread___query_digests_max_query_length = 65000;
 	const uint32_t targets = PGSQL_SCAN_SET_RESET;
@@ -331,7 +373,7 @@ static void test_thread_local_storage() {
 int main() {
 	int tests = 55;
 #ifdef PROXYSQL31
-	tests += 26;
+	tests += 31;
 #endif
 #ifndef __linux__
 	--tests;
@@ -356,6 +398,9 @@ int main() {
 #endif // PROXYSQL31
 	test_commands();
 	test_connection_flags();
+#ifdef PROXYSQL31
+	test_prepared_facts();
+#endif
 	test_raw_fallback();
 	test_thread_local_storage();
 	test_cleanup_query_processor();

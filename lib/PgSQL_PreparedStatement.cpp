@@ -92,6 +92,18 @@ PgSQL_STMT_Global_info::~PgSQL_STMT_Global_info() {
 	parse_param_types.clear(); // clear the parameter types vector
 }
 
+// Initialize the digest metadata before publishing the statement.
+void PgSQL_STMT_Global_info::set_digest(const char* text, uint64_t hash, PGSQL_QUERY_command command) {
+	if (text == nullptr || digest_text != nullptr) return;
+#ifdef PROXYSQL31
+	digest_facts = PgSQL_Connection::classify_digest_facts(text);
+#endif
+	digest = hash;
+	PgQueryCmd = command;
+	digest_text = strdup(text);
+	calculate_mem_usage();
+}
+
 void PgSQL_STMT_Global_info::calculate_mem_usage() {
 	total_mem_usage = sizeof(PgSQL_STMT_Global_info) + 	query_length + 1;
 
@@ -381,12 +393,7 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_STMT_Manager::add_prepared_s
 		auto stmt_info = std::make_shared<PgSQL_STMT_Global_info>(next_id, user, database, query, query_len, std::move(ppt), first_comment, hash);
 		stmt_info->scan_found = scan_found;
 
-		if (digest_text) {
-			stmt_info->digest_text = strdup(digest_text);
-			stmt_info->digest = digest;	// copy digest
-			stmt_info->PgQueryCmd = PgQueryCmd; // copy PgComQueryCmd
-			stmt_info->calculate_mem_usage();
-		}
+		stmt_info->set_digest(digest_text, digest, PgQueryCmd);
 
 		ret = std::move(stmt_info);
 		

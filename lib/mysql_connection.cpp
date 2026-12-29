@@ -3201,24 +3201,26 @@ enum Mysql_Digest_Fact : uint32_t {
 	MYSQL_FACT_AT_SIGN = 1u << 8,
 };
 
+uint32_t MySQL_Connection::classify_digest_facts(const char* query_digest_text) {
+	uint32_t facts = 0;
+	if (!strncasecmp(query_digest_text,"PREPARE ", strlen("PREPARE "))) facts |= MYSQL_FACT_PREPARE;
+	if (!strncasecmp(query_digest_text,"CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE "))) facts |= MYSQL_FACT_TEMP_TABLE;
+	if (!strncasecmp(query_digest_text,"LOCK TABLE", strlen("LOCK TABLE"))) facts |= MYSQL_FACT_LOCK_TABLE;
+	if (!strncasecmp(query_digest_text,"FLUSH TABLES WITH READ LOCK", strlen("FLUSH TABLES WITH READ LOCK"))) facts |= MYSQL_FACT_FLUSH_LOCK;
+	if (!strncasecmp(query_digest_text,"UNLOCK TABLES", strlen("UNLOCK TABLES"))) facts |= MYSQL_FACT_UNLOCK_TABLE;
+	if (strcasestr(query_digest_text,"GET_LOCK(")) facts |= MYSQL_FACT_GET_LOCK;
+	if (strcasestr(query_digest_text,"SQL_CALC_FOUND_ROWS")) facts |= MYSQL_FACT_FOUND_ROWS;
+	if (strncasecmp(query_digest_text, "SET ", 4) == 0) facts |= MYSQL_FACT_SET;
+	if (strchr(query_digest_text, '@')) facts |= MYSQL_FACT_AT_SIGN;
+	return facts;
+}
+
 static uint32_t mysql_digest_facts(const char* query_digest_text) {
-	const auto compute = [&]() -> uint32_t {
-		uint32_t facts = 0;
-		if (!strncasecmp(query_digest_text,"PREPARE ", strlen("PREPARE "))) facts |= MYSQL_FACT_PREPARE;
-		if (!strncasecmp(query_digest_text,"CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE "))) facts |= MYSQL_FACT_TEMP_TABLE;
-		if (!strncasecmp(query_digest_text,"LOCK TABLE", strlen("LOCK TABLE"))) facts |= MYSQL_FACT_LOCK_TABLE;
-		if (!strncasecmp(query_digest_text,"FLUSH TABLES WITH READ LOCK", strlen("FLUSH TABLES WITH READ LOCK"))) facts |= MYSQL_FACT_FLUSH_LOCK;
-		if (!strncasecmp(query_digest_text,"UNLOCK TABLES", strlen("UNLOCK TABLES"))) facts |= MYSQL_FACT_UNLOCK_TABLE;
-		if (strcasestr(query_digest_text,"GET_LOCK(")) facts |= MYSQL_FACT_GET_LOCK;
-		if (strcasestr(query_digest_text,"SQL_CALC_FOUND_ROWS")) facts |= MYSQL_FACT_FOUND_ROWS;
-		if (strncasecmp(query_digest_text, "SET ", 4) == 0) facts |= MYSQL_FACT_SET;
-		if (strchr(query_digest_text, '@')) facts |= MYSQL_FACT_AT_SIGN;
-		return facts;
-	};
 #ifdef PROXYSQL31
-	return mysql_query_classification_cache().get_text(QC_CONNECTION_FACTS, query_digest_text, 0, compute);
+	return mysql_query_classification_cache().get_text(QC_CONNECTION_FACTS, query_digest_text, 0,
+		[&] { return MySQL_Connection::classify_digest_facts(query_digest_text); });
 #else
-	return compute();
+	return MySQL_Connection::classify_digest_facts(query_digest_text);
 #endif
 }
 
@@ -3357,8 +3359,13 @@ unsigned int mysql_user_variable_replay_error_code(unsigned int backend_error_co
 
 void MySQL_Connection::ProcessQueryAndSetStatusFlags(
 	char *query_digest_text, bool user_variable_usage_is_safe) {
-	if (query_digest_text==NULL) return;
-	const uint32_t facts = mysql_digest_facts(query_digest_text);
+	if (query_digest_text == nullptr) return;
+	ProcessQueryAndSetStatusFlags(query_digest_text, user_variable_usage_is_safe, mysql_digest_facts(query_digest_text));
+}
+
+void MySQL_Connection::ProcessQueryAndSetStatusFlags(
+	char *query_digest_text, bool user_variable_usage_is_safe, uint32_t facts) {
+	if (query_digest_text == nullptr) return;
 	// unknown what to do with multiplex
 	int mul=-1;
 	if (myds) {

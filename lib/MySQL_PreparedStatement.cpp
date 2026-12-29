@@ -343,6 +343,18 @@ __exit_MySQL_STMT_Global_info___search_select:
 	calculate_mem_usage();
 }
 
+// Initialize the digest metadata before publishing the statement.
+void MySQL_STMT_Global_info::set_digest(const char* text, uint64_t hash, MYSQL_COM_QUERY_command command) {
+	if (text == nullptr || digest_text != nullptr) return;
+#ifdef PROXYSQL31
+	digest_facts = MySQL_Connection::classify_digest_facts(text);
+#endif
+	digest = hash;
+	MyComQueryCmd = command;
+	digest_text = strdup(text);
+	calculate_mem_usage();
+}
+
 void MySQL_STMT_Global_info::calculate_mem_usage() {
 	total_mem_usage = sizeof(MySQL_STMT_Global_info) +
 		(num_columns * (sizeof(MYSQL_FIELD) + sizeof(MYSQL_FIELD*))) +

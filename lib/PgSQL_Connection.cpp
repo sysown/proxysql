@@ -5869,42 +5869,48 @@ enum Pgsql_Digest_Fact : uint32_t {
 	PGSQL_FACT_DOT = 1u << 13,
 };
 
+uint32_t PgSQL_Connection::classify_digest_facts(const char* query_digest_text) {
+	uint32_t facts = 0;
+	const char* first_stmt = pgsql_stmt_skip_lead(query_digest_text, NULL);
+	if (!strncasecmp(query_digest_text, "PREPARE ", strlen("PREPARE "))) facts |= PGSQL_FACT_PREPARE;
+	if (!strncasecmp(query_digest_text, "CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE ")) ||
+		!strncasecmp(query_digest_text, "CREATE TEMP TABLE ", strlen("CREATE TEMP TABLE "))) facts |= PGSQL_FACT_TEMP_TABLE;
+	if (!strncasecmp(query_digest_text, "DISCARD TEMP", strlen("DISCARD TEMP"))) facts |= PGSQL_FACT_DISCARD_TEMP;
+	if (!strncasecmp(query_digest_text, "LOCK TABLE", strlen("LOCK TABLE"))) facts |= PGSQL_FACT_LOCK_TABLE;
+	if (!strncasecmp(query_digest_text, "SELECT pg_advisory_xact_lock", sizeof("SELECT pg_advisory_xact_lock") - 1)) facts |= PGSQL_FACT_XACT_LOCK;
+	if (!strncasecmp(query_digest_text, "SELECT pg_advisory_lock", sizeof("SELECT pg_advisory_lock")-1) ||
+		!strncasecmp(query_digest_text, "SELECT pg_try_advisory_lock", sizeof("SELECT pg_try_advisory_lock")-1)) facts |= PGSQL_FACT_ADVISORY_LOCK;
+	if (!strncasecmp(query_digest_text, "SELECT pg_advisory_unlock_all", sizeof("SELECT pg_advisory_unlock_all") - 1)) facts |= PGSQL_FACT_ADVISORY_UNLOCK;
+	if ((pgsql_stmt_first_keyword_is(first_stmt, "DECLARE") || strchr(query_digest_text, ';')) &&
+		strcasestr(query_digest_text, "CURSOR WITH HOLD")) facts |= PGSQL_FACT_HOLD_CURSOR;
+	if (pgsql_stmt_first_keyword_is(first_stmt, "CLOSE ALL")) facts |= PGSQL_FACT_CLOSE_ALL;
+	if (!strncasecmp(query_digest_text, "CREATE ", sizeof("CREATE ") - 1) &&
+		(!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "SEQUENCE", sizeof("SEQUENCE") - 1) ||
+			!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMP SEQUENCE", sizeof("TEMP SEQUENCE") - 1) ||
+			!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMPORARY SEQUENCE", sizeof("TEMPORARY SEQUENCE") - 1))) facts |= PGSQL_FACT_CREATE_SEQUENCE;
+	if (!strncasecmp(query_digest_text, "DISCARD SEQUENCES", sizeof("DISCARD SEQUENCES")-1)) facts |= PGSQL_FACT_DISCARD_SEQUENCE;
+	if (!strncasecmp(query_digest_text, "SAVEPOINT ", sizeof("SAVEPOINT ")-1)) facts |= PGSQL_FACT_SAVEPOINT;
+	if (strncasecmp(query_digest_text, "SET ", 4) == 0) facts |= PGSQL_FACT_SET;
+	if (strchr(query_digest_text, '.')) facts |= PGSQL_FACT_DOT;
+	return facts;
+}
+
 static uint32_t pgsql_digest_facts(const char* query_digest_text) {
-	const auto compute = [&]() -> uint32_t {
-		uint32_t facts = 0;
-		const char* first_stmt = pgsql_stmt_skip_lead(query_digest_text, NULL);
-		if (!strncasecmp(query_digest_text, "PREPARE ", strlen("PREPARE "))) facts |= PGSQL_FACT_PREPARE;
-		if (!strncasecmp(query_digest_text, "CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE ")) ||
-			!strncasecmp(query_digest_text, "CREATE TEMP TABLE ", strlen("CREATE TEMP TABLE "))) facts |= PGSQL_FACT_TEMP_TABLE;
-		if (!strncasecmp(query_digest_text, "DISCARD TEMP", strlen("DISCARD TEMP"))) facts |= PGSQL_FACT_DISCARD_TEMP;
-		if (!strncasecmp(query_digest_text, "LOCK TABLE", strlen("LOCK TABLE"))) facts |= PGSQL_FACT_LOCK_TABLE;
-		if (!strncasecmp(query_digest_text, "SELECT pg_advisory_xact_lock", sizeof("SELECT pg_advisory_xact_lock") - 1)) facts |= PGSQL_FACT_XACT_LOCK;
-		if (!strncasecmp(query_digest_text, "SELECT pg_advisory_lock", sizeof("SELECT pg_advisory_lock")-1) ||
-			!strncasecmp(query_digest_text, "SELECT pg_try_advisory_lock", sizeof("SELECT pg_try_advisory_lock")-1)) facts |= PGSQL_FACT_ADVISORY_LOCK;
-		if (!strncasecmp(query_digest_text, "SELECT pg_advisory_unlock_all", sizeof("SELECT pg_advisory_unlock_all") - 1)) facts |= PGSQL_FACT_ADVISORY_UNLOCK;
-		if ((pgsql_stmt_first_keyword_is(first_stmt, "DECLARE") || strchr(query_digest_text, ';')) &&
-			strcasestr(query_digest_text, "CURSOR WITH HOLD")) facts |= PGSQL_FACT_HOLD_CURSOR;
-		if (pgsql_stmt_first_keyword_is(first_stmt, "CLOSE ALL")) facts |= PGSQL_FACT_CLOSE_ALL;
-		if (!strncasecmp(query_digest_text, "CREATE ", sizeof("CREATE ") - 1) &&
-			(!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "SEQUENCE", sizeof("SEQUENCE") - 1) ||
-				!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMP SEQUENCE", sizeof("TEMP SEQUENCE") - 1) ||
-				!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMPORARY SEQUENCE", sizeof("TEMPORARY SEQUENCE") - 1))) facts |= PGSQL_FACT_CREATE_SEQUENCE;
-		if (!strncasecmp(query_digest_text, "DISCARD SEQUENCES", sizeof("DISCARD SEQUENCES")-1)) facts |= PGSQL_FACT_DISCARD_SEQUENCE;
-		if (!strncasecmp(query_digest_text, "SAVEPOINT ", sizeof("SAVEPOINT ")-1)) facts |= PGSQL_FACT_SAVEPOINT;
-		if (strncasecmp(query_digest_text, "SET ", 4) == 0) facts |= PGSQL_FACT_SET;
-		if (strchr(query_digest_text, '.')) facts |= PGSQL_FACT_DOT;
-		return facts;
-	};
 #ifdef PROXYSQL31
-	return pgsql_query_classification_cache().get_text(QC_CONNECTION_FACTS, query_digest_text, 0, compute);
+	return pgsql_query_classification_cache().get_text(QC_CONNECTION_FACTS, query_digest_text, 0,
+		[&] { return PgSQL_Connection::classify_digest_facts(query_digest_text); });
 #else
-	return compute();
+	return PgSQL_Connection::classify_digest_facts(query_digest_text);
 #endif
 }
 
 void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count) {
-	if (query_digest_text == NULL) return;
-	const uint32_t facts = pgsql_digest_facts(query_digest_text);
+	if (query_digest_text == nullptr) return;
+	ProcessQueryAndSetStatusFlags(query_digest_text, savepoint_count, pgsql_digest_facts(query_digest_text));
+}
+
+void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count, uint32_t facts) {
+	if (query_digest_text == nullptr) return;
 	// unknown what to do with multiplex
 	int mul = -1;
 	if (myds) {

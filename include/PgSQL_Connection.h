@@ -582,6 +582,8 @@ public:
 	void update_bytes_recv(uint64_t bytes_recv);
 	void update_bytes_sent(uint64_t bytes_sent);
 	void ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count);
+	static uint32_t classify_digest_facts(const char* query_digest_text);
+	void ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count, uint32_t facts);
 	// STATUS_PGSQL_CONNECTION_LISTEN from the statements of a digest: the last LISTEN or
 	// UNLISTEN * decides (see the definition).
 	void update_listen_status(const char* query_digest_text);

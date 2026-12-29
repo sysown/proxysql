@@ -6894,7 +6894,7 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 			// delivery. Do so before admission too: e.g. an advisory-lock SELECT
 			// must not populate an entry that lets another session skip the lock.
 			_conn->ProcessQueryAndSetStatusFlags(CurrentQuery.extended_query_info.stmt_info->digest_text,
-				transaction_state_manager->get_savepoint_count());
+				transaction_state_manager->get_savepoint_count(), CurrentQuery.extended_query_info.stmt_info->digest_facts);
 		}
 		if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.stmt_cache_valid &&
 			!transfer_started && resultset_completed && !_conn->is_error_present() &&
@@ -7268,7 +7268,15 @@ void PgSQL_Session::RequestEnd(PgSQL_Data_Stream* myds, bool called_on_failure) 
 				savepoint_count = transaction_state_manager->get_savepoint_count();
 			}
 
-			myds->myconn->ProcessQueryAndSetStatusFlags(query_digest_text, savepoint_count);
+#ifdef PROXYSQL31
+			if (status == PROCESSING_STMT_EXECUTE) {
+				myds->myconn->ProcessQueryAndSetStatusFlags(query_digest_text, savepoint_count,
+					CurrentQuery.extended_query_info.stmt_info->digest_facts);
+			} else
+#endif
+			{
+				myds->myconn->ProcessQueryAndSetStatusFlags(query_digest_text, savepoint_count);
+			}
 		} else if (myds->myconn->get_status(STATUS_PGSQL_CONNECTION_LISTEN)) {
 			// pgsql-query_digests off: the LISTEN pin came from the CommandComplete tag, and
 			// only the query text can tell an UNLISTEN * that releases it.
@@ -9841,10 +9849,8 @@ void PgSQL_Session::extq_buffer_message() {
 			// arrives; until then the batch holds it, with statement_id 0.
 			auto n = std::make_shared<PgSQL_STMT_Global_info>(0, user, db, (const char*)CurrentQuery.QueryPointer,
 				CurrentQuery.QueryLength, Parse_Param_Types(eqi.parse_param_types), CurrentQuery.QueryParserArgs.first_comment, hash);
-			if (CurrentQuery.QueryParserArgs.digest_text) {
-				n->digest_text = strdup(CurrentQuery.QueryParserArgs.digest_text);
-				n->digest = CurrentQuery.QueryParserArgs.digest;
-			}
+			n->set_digest(CurrentQuery.QueryParserArgs.digest_text, CurrentQuery.QueryParserArgs.digest,
+				CurrentQuery.PgQueryCmd);
 			n->PgQueryCmd = CurrentQuery.PgQueryCmd;
 			n->scan_found = CurrentQuery.scan_found;
 			n->calculate_mem_usage();
@@ -10294,7 +10300,11 @@ void PgSQL_Session::extq_log(PgSQL_Extq_Entry& e, const Extq_Event& ev, PgSQL_Da
 			handle_transaction_state();
 			if (e.stmt->digest_text) {
 				myconn->ProcessQueryAndSetStatusFlags(e.stmt->digest_text,
-					locked_on_hostgroup == -1 ? transaction_state_manager->get_savepoint_count() : -1);
+					locked_on_hostgroup == -1 ? transaction_state_manager->get_savepoint_count() : -1
+#ifdef PROXYSQL31
+					, e.stmt->digest_facts
+#endif
+				);
 			}
 		}
 		// The connection may hold the error of a later statement of the batch; this record must not.
