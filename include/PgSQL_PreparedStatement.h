@@ -9,6 +9,15 @@
 
 static constexpr uint16_t PGSQL_MAX_THREADS = 255;
 
+// The client's settings a statement is parsed under, as hashes of their tracked values. The same text
+// can mean something else under others, so they are part of a statement's key.
+struct PgSQL_Parse_Settings {
+	uint32_t search_path = 0; // PostgreSQL analyses the statement again when this one changes
+	// client_encoding, DateStyle, IntervalStyle, standard_conforming_strings and TimeZone: how its
+	// literals are read. PostgreSQL keeps what it read at Parse, whatever they are when it runs.
+	uint32_t literals = 0;
+};
+
 // class PgSQL_STMT_Global_info represents information about a PgSQL Prepared Statement
 // it is an internal representation of prepared statement
 // it include all metadata associated with it
@@ -30,10 +39,13 @@ public:
 	PGSQL_QUERY_command PgQueryCmd;
 	// PGSQL_SCAN_* targets of the query (pgsql_query_scan()). Set before the statement is shared.
 	uint32_t scan_found = 0;
+	PgSQL_Parse_Settings parse_settings; // what 'hash' was computed with
 	
 	PgSQL_STMT_Global_info(uint64_t id, const char* _user, const char* _database, const char* _query, unsigned int _query_len,
-		Parse_Param_Types&& _ppt, const char* _first_comment, uint64_t _h);
+		Parse_Param_Types&& _ppt, const char* _first_comment, uint64_t _h, const PgSQL_Parse_Settings& _settings);
 	~PgSQL_STMT_Global_info();
+	// The same text under other settings, to prepare. Not in the global cache: its statement_id is 0.
+	std::shared_ptr<const PgSQL_STMT_Global_info> with_settings(const PgSQL_Parse_Settings& settings, uint64_t new_hash, uint32_t new_scan_found) const;
 	void calculate_mem_usage();
 };
 
@@ -149,19 +161,18 @@ public:
 	/**
 	 * @brief Compute a unique hash for a prepared statement.
 	 *
-	 * Combines user, database, query, and parameter types into a hash value.
+	 * Combines user, database, query, parameter types and parse settings into a hash value.
 	 * 
 	 * @param user The username.
 	 * @param database The database name.
 	 * @param query The SQL query string.
 	 * @param query_length The length of the query string.
 	 * @param param_types The parameter types for the prepared statement.
-	 * @param search_path_hash The client's search_path hash (var_hash[PGSQL_SEARCH_PATH]). The same
-	 *        text can mean another table under another search_path, so it must be another statement.
+	 * @param settings The client's settings, from PgSQL_Connection::parse_settings().
 	 * @return A computed hash value representing the prepared statement.
 	 */
 	static uint64_t compute_hash(const char* user, const char* database, const char* query, 
-		unsigned int query_length, const Parse_Param_Types& param_types, uint32_t search_path_hash);
+		unsigned int query_length, const Parse_Param_Types& param_types, const PgSQL_Parse_Settings& settings);
 
 private:
 	// this map associate client_stmt_id to global_stmt_info : this is used only for client connections
@@ -217,6 +228,7 @@ public:
 	 * Concurrency: Acquires/release write lock when lock == true.
 	 *
 	 * @param hash          The statement's key, from PgSQL_STMT_Local::compute_hash().
+	 * @param settings      The settings the key was computed with.
 	 * @param user          Client username (null-terminated).
 	 * @param database      Database/schema name.
 	 * @param query         SQL text.
@@ -230,7 +242,7 @@ public:
 	 * @param lock          If true, method manages locking internally.
 	 * @return shared_ptr to the global prepared statement (never nullptr).
 	 */
-	std::shared_ptr<const PgSQL_STMT_Global_info> add_prepared_statement(uint64_t hash, const char* user, const char* database, const char* query, 
+	std::shared_ptr<const PgSQL_STMT_Global_info> add_prepared_statement(uint64_t hash, const PgSQL_Parse_Settings& settings, const char* user, const char* database, const char* query,
 		unsigned int query_len, Parse_Param_Types&& ppt, const char* first_comment, const char* digest_text, uint64_t digest, 
 		PGSQL_QUERY_command PgQueryCmd, uint32_t scan_found, bool lock = true);
 

@@ -1485,9 +1485,9 @@ static void scenario_b1(Env& env) {
 // B8: one SET reaches the backend per extended SET. The Queries column of stats_pgsql_connection_pool counts every
 // statement ProxySQL sends the backend (Parse, Describe, Execute, simple Query), its own sync SETs included, and the
 // pool is pinned to one connection that only this client uses. A SET frame sends its Parse and its Execute: 2. The
-// SELECT 1 after it sends only its Execute (SELECT 1 is prepared on that backend already): 1. A sync SET sent with
-// the frame, or deferred to the statement after it, adds one. That holds for a SET to the login value (nothing to
-// sync) and for a SET that changes TimeZone alike.
+// SELECT 1 after it sends only its Execute (SELECT 1 is prepared on that backend already, under both time zones, as
+// each has its own statement): 1. A sync SET sent with the frame, or deferred to the statement after it, adds one. That
+// holds for a SET to the login value (nothing to sync) and for a SET that changes TimeZone alike.
 static long pool_queries(Env& env) {
 	const std::string v = pg_scalar(env.admin,
 		"SELECT COALESCE(SUM(Queries),0) FROM stats.stats_pgsql_connection_pool WHERE hostgroup=" + std::to_string(env.hg));
@@ -1501,7 +1501,13 @@ static void scenario_b8_one_set(Env& env) {
 	try {
 		if (!env.open_backend_fresh()) throw PgException("cannot flush the pool");
 		auto p = connect_to(true, LOGIN_OPTS);
-		run_frame(*p, { C("SELECT 1") }, 1);   // opens the backend and prepares SELECT 1 on it
+		// Opens the backend and prepares SELECT 1 on it under both time zones. Simple queries set them, so that
+		// the SETs measured below are not prepared yet.
+		int n = 1;
+		for (const char* set : { "SET TimeZone TO 'Europe/Paris'", "SET TimeZone TO 'UTC'" }) {
+			run_frame(*p, { Q(set) }, n++);
+			run_frame(*p, { C("SELECT 1") }, n++);
+		}
 		// A SET that fails still sends its Parse and its Execute: its tag and the SELECT 1 row are checked too.
 		auto cost = [&](const std::string& first, int n) {
 			const long q0 = pool_queries(env);
@@ -1515,8 +1521,8 @@ static void scenario_b8_one_set(Env& env) {
 			if (q0 < 0 || q1 < 0 || q2 < 0) throw PgException("cannot read stats_pgsql_connection_pool");
 			return std::make_pair(q1 - q0, q2 - q1);
 		};
-		unchanged = cost("SET TimeZone TO 'UTC'", 4);   // the login value: nothing to sync either way
-		changed = cost("SET TimeZone TO 'Europe/Paris'", 6);
+		unchanged = cost("SET TimeZone TO 'UTC'", 5);   // the login value: nothing to sync either way
+		changed = cost("SET TimeZone TO 'Europe/Paris'", 7);
 	} catch (const std::exception& e) {
 		why += std::string(" exception: ") + e.what();
 	}
