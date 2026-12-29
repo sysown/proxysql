@@ -4335,8 +4335,13 @@ handler_again:
 					// client, then evict the registry entry. Eviction of an already-absent
 					// name is a harmless no-op (matches the backend's idempotent behavior).
 					PgSQL_Result_to_PgSQL_wire(myconn, myconn->myds);
-					// The empty name is the unnamed portal, kept after its Execute.
-					named_portals.erase(closing_portal_name);
+					// The empty name is the unnamed portal, kept after its Execute. RequestEnd() below
+					// logs the statement name, which points into this portal's Bind: park the node until
+					// then, as backend_connection_detached() does, instead of freeing it now.
+					if (auto it = named_portals.find(closing_portal_name); it != named_portals.end()) {
+						detached_portals.erase(it->first);
+						detached_portals.insert(named_portals.extract(it));
+					}
 					closing_portal_name.clear();
 					handle_transaction_state();
 					break;
