@@ -33,11 +33,26 @@ static void test_worker_epoll(const char *protocol) {
 	worker.curtime = monotonic_time();
 	worker.maintenance_loop = false;
 	auto& engine = worker.frontend_epoll;
-	ok(!engine.want(127, worker.curtime) && engine.want(128, worker.curtime),
-		"%s enters epoll at the high watermark", protocol);
+	ok(!engine.want(7, worker.curtime) && engine.want(8, worker.curtime),
+		"%s enters epoll at the default high watermark", protocol);
 	engine.start(worker.curtime);
-	ok(engine.want(1, worker.curtime + 999999) && engine.want(96, worker.curtime + 1000000) &&
-		!engine.want(95, worker.curtime + 1000000), "%s enforces cooldown and hysteresis", protocol);
+	ok(engine.want(1, worker.curtime + 999999) && engine.want(6, worker.curtime + 1000000) &&
+		!engine.want(5, worker.curtime + 1000000), "%s enforces cooldown and default hysteresis", protocol);
+	auto* handler = [] {
+		if constexpr (std::is_same_v<Thread, MySQL_Thread>) return GloMTH;
+		else return GloPTH;
+	}();
+	ok(handler->get_variable_int((char*)"worker_epoll_threshold") == 8 &&
+		!handler->set_variable("worker_epoll_threshold", "7") &&
+		!handler->set_variable("worker_epoll_threshold", "4294967304") &&
+		!handler->set_variable("worker_epoll_threshold", "8x"),
+		"%s rejects thresholds below 8 or invalid integers", protocol);
+	ok(handler->set_variable("worker_epoll_threshold", "128"), "%s accepts a higher threshold", protocol);
+	worker.refresh_variables();
+	ok(engine.want(96, worker.curtime + 1000000) && !engine.want(95, worker.curtime + 1000000),
+		"%s applies the configured low watermark after refresh", protocol);
+	if (!handler->set_variable("worker_epoll_threshold", "8")) BAIL_OUT("could not restore epoll threshold");
+	worker.refresh_variables();
 	if (!worker.frontend_epoll.enabled()) BAIL_OUT("epoll initialization failed");
 	int fds[2];
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds)) BAIL_OUT("socketpair failed");
@@ -55,6 +70,8 @@ static void test_worker_epoll(const char *protocol) {
 	front->DSS = STATE_SLEEP;
 	worker.mysql_sessions->add(s);
 	worker.mypolls.add(POLLIN, fds[0], front, worker.curtime);
+	// add() stamps the client with the real time: idle time counts from there, however slow the setup was
+	worker.curtime = worker.mypolls.last_recv[front->poll_fds_idx];
 	auto park = [&] {
 		worker.curtime += 2000;
 		worker.template park_idle_frontends<Thread, Session>(1);
@@ -869,9 +886,9 @@ static void test_mysql_paused_buffered_work() {
 
 int main() {
 #ifdef PROXYSQL31
-	int tests = 54;
+	int tests = 57;
 #if PROXYSQL_WORKER_EPOLL
-	tests += 45;
+	tests += 51;
 #endif
 	++tests;
 #if PROXYSQL_PGSQL_READY_SESSIONS
@@ -901,8 +918,27 @@ int main() {
 		server.shared_max_connections = 4;
 		const bool reduced = !worker.below_server_share<PgSQL_Connection>(&server, 4, &cache);
 		worker.account_backend_detach(&server);
-		ok(reduced && worker.attached_backends.empty(),
+		ok(reduced && worker.attached_to(&server) == 0,
 			"a reduced limit applies immediately and detached empty servers are erased");
+		int first, second, third;
+		worker.account_backend_attach(&first);
+		worker.account_backend_attach(&second);
+		worker.account_backend_attach(&second);
+		worker.account_backend_attach(&third);
+		ok(worker.attached_to(&first) == 1 && worker.attached_to(&second) == 2 &&
+			worker.attached_to(&third) == 1, "inline and additional servers preserve independent counts");
+		worker.account_backend_detach(&first);
+		worker.account_backend_attach(&first);
+		worker.account_backend_detach(&third);
+		worker.account_backend_detach(&second);
+		ok(worker.attached_to(&first) == 1 && worker.attached_to(&second) == 1 &&
+			worker.attached_to(&third) == 0, "promotion and reuse preserve active server counts");
+		worker.account_backend_detach(&second);
+		worker.account_backend_detach(&first);
+		worker.account_backend_attach(&third);
+		worker.account_backend_detach(&third);
+		ok(worker.attached_to(&first) == 0 && worker.attached_to(&second) == 0 &&
+			worker.attached_to(&third) == 0, "all server counts clear after detachment and reuse");
 	}
 	test_speculative_miss();
 	test_buffered_timeout_retry();

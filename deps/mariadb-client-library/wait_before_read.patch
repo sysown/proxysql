@@ -1,0 +1,126 @@
+--- include/ma_common.h
++++ include/ma_common.h
+@@ -124,6 +124,10 @@
+      Not owned. Cleared when the next command is sent, whatever the command. */
+   const char *query_attrs;
+   size_t query_attrs_length;
++  /* See mariadb_set_wait_before_read(). */
++  my_bool wait_before_read;
++  /* Something was sent and nothing was read since. */
++  my_bool reply_expected;
+ };
+ 
+ #define OPT_EXT_VAL(a,key) \
+--- include/ma_tls.h
++++ include/ma_tls.h
+@@ -151,6 +151,8 @@
+ const char *ma_tls_get_server_name(MYSQL *mysql);
+ MARIADB_TLS *ma_pvio_tls_init(MYSQL *mysql);
+ my_bool ma_pvio_tls_connect(MARIADB_TLS *ctls);
++/* Data already received from the socket that ma_tls_read() has not returned yet. */
++my_bool ma_tls_has_pending(MARIADB_TLS *ctls);
+ ssize_t ma_pvio_tls_read(MARIADB_TLS *ctls, const uchar *buffer, size_t length);
+ ssize_t ma_pvio_tls_write(MARIADB_TLS *ctls, const uchar *buffer, size_t length);
+ my_bool ma_pvio_tls_close(MARIADB_TLS *ctls);
+--- include/mysql.h
++++ include/mysql.h
+@@ -627,6 +627,10 @@
+  * is not run without its attributes. */
+ my_bool STDCALL mariadb_query_attributes_negotiated(MYSQL *mysql);
+ void STDCALL mariadb_set_query_attributes(MYSQL *mysql, const char *attrs, size_t length);
++/* Non-blocking calls only. When enabled, the first read after a write waits for the socket
++ * to be readable instead of trying to read at once: the server had no time to answer, so
++ * that read nearly always fails with EAGAIN. Disabled by default. */
++void STDCALL mariadb_set_wait_before_read(MYSQL *mysql, my_bool enable);
+ MARIADB_CHARSET_INFO * STDCALL mariadb_get_charset_by_name(const char *csname);
+ MARIADB_CHARSET_INFO * STDCALL mariadb_get_charset_by_nr(unsigned int csnr);
+ size_t STDCALL mariadb_convert_string(const char *from, size_t *from_len, MARIADB_CHARSET_INFO *from_cs,
+--- libmariadb/ma_pvio.c
++++ libmariadb/ma_pvio.c
+@@ -215,12 +215,60 @@
+ }
+ /* }}} */
+ 
++void STDCALL mariadb_set_wait_before_read(MYSQL *mysql, my_bool enable)
++{
++  if (mysql && mysql->extension)
++    mysql->extension->wait_before_read= enable;
++}
++
++/* {{{ ma_pvio_wait_for_reply */
++/*
++  Waits for the reply to what was just sent, before the first attempt to read it.
++  See mariadb_set_wait_before_read(). Returns 1 on timeout.
++*/
++static my_bool ma_pvio_wait_for_reply(MARIADB_PVIO *pvio)
++{
++  MYSQL *mysql= pvio->mysql;
++
++  if (!mysql || !mysql->extension || !mysql->extension->reply_expected)
++    return 0;
++  mysql->extension->reply_expected= 0;
++  if (!mysql->extension->wait_before_read || !IS_PVIO_ASYNC_ACTIVE(pvio))
++    return 0;
++#ifdef HAVE_TLS
++  /* The socket does not become readable for data that OpenSSL already took from it. */
++  if (pvio->ctls && ma_tls_has_pending(pvio->ctls))
++    return 0;
++#endif
++  {
++    struct mysql_async_context *b= mysql->options.extension->async_context;
++    /* As in the reads below: only the plain socket applies the timeout. */
++    int timeout= pvio->ctls ? -1 : pvio->timeout[PVIO_READ_TIMEOUT];
++
++    b->events_to_wait_for= MYSQL_WAIT_READ;
++    if (timeout >= 0)
++    {
++      b->events_to_wait_for|= MYSQL_WAIT_TIMEOUT;
++      b->timeout_value= timeout;
++    }
++    if (b->suspend_resume_hook)
++      (*b->suspend_resume_hook)(TRUE, b->suspend_resume_hook_user_data);
++    my_context_yield(&b->async_context);
++    if (b->suspend_resume_hook)
++      (*b->suspend_resume_hook)(FALSE, b->suspend_resume_hook_user_data);
++    return (b->events_occurred & MYSQL_WAIT_TIMEOUT) != 0;
++  }
++}
++/* }}} */
++
+ /* {{{ size_t ma_pvio_read */
+ ssize_t ma_pvio_read(MARIADB_PVIO *pvio, uchar *buffer, size_t length)
+ {
+   ssize_t r= -1;
+   if (!pvio)
+     return -1;
++  if (ma_pvio_wait_for_reply(pvio))
++    return -1;
+   if (IS_PVIO_ASYNC_ACTIVE(pvio))
+   {
+     r=
+@@ -394,7 +442,11 @@
+     }
+   }
+   if (r > 0)
++  {
+     pvio->bytes_sent+= r;
++    if (pvio->mysql && pvio->mysql->extension)
++      pvio->mysql->extension->reply_expected= 1;
++  }
+   return r;
+ }
+ /* }}} */
+--- libmariadb/secure/openssl.c
++++ libmariadb/secure/openssl.c
+@@ -603,6 +603,11 @@
+ }
+ 
+ 
++my_bool ma_tls_has_pending(MARIADB_TLS *ctls)
++{
++  return SSL_has_pending((SSL *)ctls->ssl) != 0;
++}
++
+ ssize_t ma_tls_read(MARIADB_TLS *ctls, const uchar* buffer, size_t length)
+ {
+   int rc;

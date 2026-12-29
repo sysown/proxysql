@@ -1168,6 +1168,9 @@ void MySQL_Connection::connect_start() {
 	mysql=mysql_init(NULL);
 	assert(mysql);
 	mysql_options(mysql, MYSQL_OPT_NONBLOCK, 0);
+	// The backend had no time to answer when a command was just sent: let poll() report the
+	// reply, instead of a read that fails with EAGAIN almost every time.
+	mariadb_set_wait_before_read(mysql, 1);
 
 	connect_start_SetAttributes();
 
