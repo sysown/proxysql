@@ -25,6 +25,9 @@ class PgSQL_STMT_Global_info {
 public:
 	char* query;
 	char* digest_text;
+#ifdef PROXYSQL31
+	uint32_t digest_facts = 0; // immutable once digest_text is published
+#endif
 	char* first_comment;
 	unsigned int query_length;
 	uint64_t statement_id;
@@ -46,6 +49,7 @@ public:
 	~PgSQL_STMT_Global_info();
 	// The same text under other settings, to prepare. Not in the global cache: its statement_id is 0.
 	std::shared_ptr<const PgSQL_STMT_Global_info> with_settings(const PgSQL_Parse_Settings& settings, uint64_t new_hash, uint32_t new_scan_found) const;
+	void set_digest(const char* text, uint64_t hash, PGSQL_QUERY_command command);
 	void calculate_mem_usage();
 };
 

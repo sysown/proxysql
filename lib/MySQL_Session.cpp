@@ -7163,14 +7163,8 @@ bool MySQL_Session::handler_rc0_PROCESSING_STMT_PREPARE(enum session_status& st,
 		CurrentQuery.QueryParserArgs.first_comment,
 		CurrentQuery.mysql_stmt,
 		false);
-	if (CurrentQuery.QueryParserArgs.digest_text) {
-		if (stmt_info->digest_text==NULL) {
-			stmt_info->digest_text=strdup(CurrentQuery.QueryParserArgs.digest_text);
-			stmt_info->digest=CurrentQuery.QueryParserArgs.digest;	// copy digest
-			stmt_info->MyComQueryCmd=CurrentQuery.MyComQueryCmd; // copy MyComQueryCmd
-			stmt_info->calculate_mem_usage();
-		}
-	}
+	stmt_info->set_digest(CurrentQuery.QueryParserArgs.digest_text, CurrentQuery.QueryParserArgs.digest,
+		CurrentQuery.MyComQueryCmd);
 	global_stmtid=stmt_info->statement_id;
 	myds->myconn->local_stmts->backend_insert(global_stmtid,CurrentQuery.mysql_stmt);
 	// We only perform the generation for a new 'client_stmt_id' when there is no previous status, this
@@ -11868,7 +11862,15 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 		// as an executed variable read would pin a backend just for preparing it.
 		const bool preparing_insert_id = status == PROCESSING_STMT_PREPARE &&
 			is_exact_last_insert_id_read(reinterpret_cast<const char*>(CurrentQuery.QueryPointer), CurrentQuery.QueryLength);
-		myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe || preparing_insert_id);
+#ifdef PROXYSQL31
+		if (status == PROCESSING_STMT_EXECUTE) {
+			myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe || preparing_insert_id,
+				CurrentQuery.stmt_info->digest_facts);
+		} else
+#endif
+		{
+			myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe || preparing_insert_id);
+		}
 	}
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;

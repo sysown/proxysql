@@ -168,8 +168,8 @@ static char is_digit_string(char *f, char *t)
 	while(f != t)
 	{
 		char is_float =
-			*f == '.' || tolower(*f) == 'e' ||
-			(tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
+			*f == '.' || digest_tolower(*f) == 'e' ||
+			(digest_tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
 
 		if(i == 1 && *(f-1) == '0' && (*f == 'x' || *f == 'X'))
 		{
@@ -532,7 +532,7 @@ void copy_next_char(shared_st* shared_st, const options* opts) {
 	if (opts->lowercase==0) {
 		*shared_st->res_cur_pos++ = !is_space_char(*shared_st->q) ? *shared_st->q : ' ';
 	} else {
-		*shared_st->res_cur_pos++ = !is_space_char(*shared_st->q) ? tolower(*shared_st->q) : ' ';
+		*shared_st->res_cur_pos++ = !is_space_char(*shared_st->q) ? digest_tolower(*shared_st->q) : ' ';
 	}
 
 	inc_proc_pos(shared_st);
@@ -551,6 +551,7 @@ static thread_local char cur_cmd_cmnt[FIRST_COMMENT_MAX_LENGTH];
  */
 static char is_digit_string_2(shared_st* shared_st, char *f, char *t)
 {
+	if (f == nullptr || t == nullptr || f > t) return 0;
 	if(f == t)
 	{
 		if(is_digit_char(*f))
@@ -558,6 +559,8 @@ static char is_digit_string_2(shared_st* shared_st, char *f, char *t)
 		else
 			return 0;
 	}
+
+	if (DIGEST_FAST_PATH && t > f && digest_decimal_span(f, t - f)) return 1;
 
 	int is_hex = 0;
 	int i = 0;
@@ -568,9 +571,9 @@ static char is_digit_string_2(shared_st* shared_st, char *f, char *t)
 		char is_float = 0;
 
 		if (f > shared_st->res_init_pos) {
-			is_float = *f == '.' || tolower(*f) == 'e' || (tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
+			is_float = *f == '.' || digest_tolower(*f) == 'e' || (digest_tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
 		} else {
-			is_float = *f == '.' || tolower(*f) == 'e';
+			is_float = *f == '.' || digest_tolower(*f) == 'e';
 		}
 
 		if(f > shared_st->res_init_pos && i == 1 && *(f-1) == '0' && (*f == 'x' || *f == 'X'))
@@ -972,7 +975,7 @@ enum p_st process_literal_digit(shared_st* shared_st, literal_digit_st* digit_st
 
 	// token char or last char
 	char is_float_char = *shared_st->q == '.' ||
-		( tolower(shared_st->prev_char) == 'e' && ( *shared_st->q == '-' || *shared_st->q == '+' ) );
+		( digest_tolower(shared_st->prev_char) == 'e' && ( *shared_st->q == '-' || *shared_st->q == '+' ) );
 	if ((is_token_char(*shared_st->q) && is_float_char == 0) || shared_st->q_len == shared_st->q_cur_pos + 1) {
 		if (is_digit_string_2(shared_st, digit_st->start_pos, shared_st->res_cur_pos)) {
 			shared_st->res_cur_pos = digit_st->start_pos;
@@ -1006,7 +1009,7 @@ enum p_st process_replace_null_single_chars(shared_st* shared_st, literal_null_s
 	const char* null_str = "null";
 
 	if (null_st->null_pos <= 3) {
-		if (tolower(*shared_st->q) == null_str[null_st->null_pos]) {
+		if (digest_tolower(*shared_st->q) == null_str[null_st->null_pos]) {
 			null_st->null_pos++;
 		} else {
 			next_st = st_no_mark_found;
@@ -2304,6 +2307,10 @@ enum p_st process_literal_string_space_rm(shared_st* shared_st, literal_string_s
 		// consume the delimiter from the query
 		shared_st->q++;
 		shared_st->q_cur_pos++;
+		if (shared_st->q_cur_pos >= shared_st->d_max_len) {
+			shared_st->copy_next_char = 0;
+			return next_state;
+		}
 	}
 
 	// need to be ignored case
@@ -2683,6 +2690,9 @@ char* mysql_query_digest_and_first_comment_one_it(char* q, int q_len, char** fst
 				}
 			}
 
+			// A state handler may already have consumed the final byte.
+			if (shared_st.q_cur_pos >= d_max_len) break;
+
 			if (shared_st.copy_next_char) {
 				copy_next_char(&shared_st, &opts);
 			} else {
@@ -2692,6 +2702,10 @@ char* mysql_query_digest_and_first_comment_one_it(char* q, int q_len, char** fst
 			}
 		}
 	}
+
+	// The legacy one-iteration path can consume the opening delimiter and
+	// the following character in the same step. Keep termination in bounds.
+	if (shared_st.res_cur_pos > res + d_max_len) shared_st.res_cur_pos = res + d_max_len;
 
 	// remove all trailing whitespaces
 	// ===============================
@@ -2816,7 +2830,7 @@ char* mysql_query_strip_comments(char *s, int _len, bool lowercase) {
 		if (lowercase==false) {
 			*p_r++ = !is_space_char(*s) ? *s : ' ';
 		} else {
-			*p_r++ = !is_space_char(*s) ? (tolower(*s)) : ' ';
+			*p_r++ = !is_space_char(*s) ? (digest_tolower(*s)) : ' ';
 		}
 		prev_char = *s++;
 

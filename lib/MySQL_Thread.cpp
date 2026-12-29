@@ -17,6 +17,8 @@ using json = nlohmann::json;
 #include "prometheus_helpers.h"
 #define MYSQL_THREAD_IMPLEMENTATION
 #include "proxysql.h"
+#include "query_classification_cache.h"
+#include "query_digest_cache.h"
 #include "cpp.h"
 #include "MySQL_Thread.h"
 #ifdef PROXYSQL31
@@ -489,6 +491,11 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"threshold_resultset_size",
 	(char *)"query_digests_max_digest_length",
 	(char *)"query_digests_max_query_length",
+#ifdef PROXYSQL31
+	(char *)"query_classification_cache_size",
+	(char *)"query_classification_cache_key_length",
+	(char *)"query_digest_cache_size",
+#endif // PROXYSQL31
 	(char *)"query_digests_grouping_limit",
 	(char *)"query_digests_groups_grouping_limit",
 	(char *)"query_rules_fast_routing_algorithm",
@@ -1458,6 +1465,11 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.threshold_resultset_size=4*1024*1024;
 	variables.query_digests_max_digest_length=2*1024;
 	variables.query_digests_max_query_length=65000; // legacy default
+#ifdef PROXYSQL31
+	variables.query_classification_cache_size=Query_Classification_Cache::default_size;
+	variables.query_classification_cache_key_length=Query_Classification_Cache::default_key_length; // every digest of the default query_digests_max_digest_length
+	variables.query_digest_cache_size = Query_Digest_Cache<QUERY_DIGEST_BUF>::default_size;
+#endif // PROXYSQL31
 	variables.query_rules_fast_routing_algorithm=1;
 	variables.wait_timeout=8*3600*1000;
 	variables.throttle_max_bytes_per_second_to_client=0;
@@ -3187,6 +3199,13 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_digests_groups_grouping_limit"] = make_tuple(&variables.query_digests_groups_grouping_limit, 0, 2089, false);
 		VariablesPointers_int["query_digests_max_digest_length"] = make_tuple(&variables.query_digests_max_digest_length, 16, 1*1024*1024, false);
 		VariablesPointers_int["query_digests_max_query_length"]  = make_tuple(&variables.query_digests_max_query_length,  16, 1*1024*1024, false);
+#ifdef PROXYSQL31
+		// 0 disables the cache. Size is a hard limit on the number of entries;
+		// the worker allocates its hash index and entries on the first eligible lookup.
+		VariablesPointers_int["query_classification_cache_size"]       = make_tuple(&variables.query_classification_cache_size,        0, 1024*1024, false);
+		VariablesPointers_int["query_classification_cache_key_length"] = make_tuple(&variables.query_classification_cache_key_length, 16,   64*1024, false);
+		VariablesPointers_int["query_digest_cache_size"] = make_tuple(&variables.query_digest_cache_size, 0, 1024 * 1024, false);
+#endif // PROXYSQL31
 		VariablesPointers_int["query_rules_fast_routing_algorithm"]  = make_tuple(&variables.query_rules_fast_routing_algorithm,  1, 2, false);
 		VariablesPointers_int["query_processor_iterations"]      = make_tuple(&variables.query_processor_iterations,       0,   1000*1000, false);
 		VariablesPointers_int["query_processor_first_comment_parsing"] = make_tuple(&variables.query_processor_first_comment_parsing, 0, 3, false);
@@ -5576,6 +5595,12 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(threshold_resultset_size);
 	REFRESH_VARIABLE_INT(query_digests_max_digest_length);
 	REFRESH_VARIABLE_INT(query_digests_max_query_length);
+#ifdef PROXYSQL31
+	// The cache of this thread keeps its settings: its users do not read them on every query.
+	mysql_query_classification_cache().configure(GloMTH->get_variable_int((char *)"query_classification_cache_size"),
+		GloMTH->get_variable_int((char *)"query_classification_cache_key_length"));
+	query_digest_cache<QUERY_DIGEST_BUF, true>().configure(GloMTH->get_variable_int("query_digest_cache_size"));
+#endif // PROXYSQL31
 	REFRESH_VARIABLE_INT(wait_timeout);
 	REFRESH_VARIABLE_INT(throttle_max_bytes_per_second_to_client);
 	REFRESH_VARIABLE_INT(throttle_ratio_server_to_client);
