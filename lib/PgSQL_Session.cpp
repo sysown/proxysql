@@ -118,6 +118,12 @@ static inline char is_normal_char(char c) {
 }
 */
 
+// With standard_conforming_strings off PostgreSQL reads '\' in plain strings as an escape. Stored as exactly "off".
+static bool client_scs_off(PgSQL_Session* sess) {
+	const char* scs = pgsql_variables.client_get_value(sess, PGSQL_STANDARD_CONFORMING_STRINGS);
+	return scs && strcmp(scs, "off") == 0;
+}
+
 static const std::array<std::string,8> pgsql_critical_variables = {
 	"client_encoding",
 	"names",
@@ -131,6 +137,7 @@ static const std::array<std::string,8> pgsql_critical_variables = {
 
 static const std::set<std::string> pgsql_other_variables = {
 	"allow_in_place_tablespaces",
+	"application_name",
 	"bytea_output",
 	"client_min_messages",
 	"enable_bitmapscan",
@@ -844,9 +851,9 @@ void PgSQL_Session::generate_proxysql_internal_session_json(json& j) {
 			}
 			
 			PgSQL_Connection* client_conn = client_myds->myconn;
-			for (std::vector<uint32_t>::const_iterator it_c = client_conn->dynamic_variables_idx.begin(); 
-				it_c != client_conn->dynamic_variables_idx.end(); it_c++) {
-				client_conn->variables[*it_c].fill_client_internal_session(j["client"], *it_c);
+			// Not dynamic_variables_idx: a name kept local is not in it.
+			for (int idx = PGSQL_NAME_LAST_LOW_WM + 1; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
+				if (client_conn->var_hash[idx]) client_conn->variables[idx].fill_client_internal_session(j["client"], idx);
 			}
 			//j["conn"]["no_backslash_escapes"] = client_myds->myconn->options.no_backslash_escapes;
 			//j["conn"]["status"]["compression"] = client_myds->myconn->get_status(STATUS_PGSQL_CONNECTION_COMPRESSION);
@@ -1369,7 +1376,7 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 		const std::vector<uint32_t> backend_dynamic = myds->myconn->dynamic_variables_idx;
 		for (const uint32_t u : backend_dynamic) {
 			const int idx = (int)u;
-			if (myds->myconn->var_hash[idx] == 0 || client_myds->myconn->var_hash[idx] != 0) continue;
+			if (myds->myconn->var_hash[idx] == 0 || client_myds->myconn->hash_for_backend(idx) != 0) continue;
 			if (myds->myconn->var_absent[idx]) {
 				// The backend has no such setting (its SET failed with 42704): nothing to unset.
 				pgsql_variables.server_reset_value(this, idx, true);
@@ -5417,9 +5424,46 @@ PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string va
 	return PgSQL_Apply_Result::APPLIED;
 }
 
+const char* PgSQL_Session::shown_application_name() const {
+	const PgSQL_Connection* c = client_myds->myconn;
+	if (c->var_hash[PGSQL_APPLICATION_NAME]) return c->variables[PGSQL_APPLICATION_NAME].value;
+	return c->application_name_local ? "" : "proxysql";   // the name backend connections are opened with
+}
+
+PgSQL_Local_Reply PgSQL_Session::answer_application_name(const char* dig, const std::vector<std::pair<std::string, std::string>>& param_status) {
+	client_myds->DSS = STATE_QUERY_SENT_NET;
+	const char txn_state = NumActiveTransactions() ? 'T' : 'I';
+	client_myds->myprot.generate_ok_packet(true, local_reply_gets_ready(), NULL, 0, dig, txn_state, NULL, param_status);
+	RequestEnd(NULL, false);
+	return PgSQL_Local_Reply::SENT;
+}
+
+PgSQL_Local_Reply PgSQL_Session::answer_show_application_name() {
+	client_myds->DSS = STATE_QUERY_SENT_NET;
+	SQLite3_result resultset(1);
+	resultset.add_column_definition(SQLITE_TEXT, "application_name");
+	char* row[1] = { (char*)shown_application_name() };
+	resultset.add_row(row);
+	const char txn_state = NumActiveTransactions() ? 'T' : 'I';
+	SQLite3_to_Postgres(client_myds->PSarrayOUT, &resultset, nullptr, 0, "SHOW", local_reply_gets_ready(), txn_state);
+	RequestEnd(NULL, false);
+	return PgSQL_Local_Reply::SENT;
+}
+
 PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_SET_command(const char* dig, bool* lock_hostgroup) {
 	// this code is executed only if locked_on_hostgroup is not set yet
 	// if locked_on_hostgroup is set, we do not try to parse the SET statement
+	std::string app_name;
+	const PgSQL_App_Name_Set name_set = pgsql_read_set_application_name((const char*)CurrentQuery.QueryPointer, client_scs_off(this), app_name);
+	if (name_set == PgSQL_App_Name_Set::UNREADABLE) {
+		unable_to_parse_set_statement(lock_hostgroup, true);
+		return PgSQL_Local_Reply::NONE;
+	}
+	if (name_set == PgSQL_App_Name_Set::NAME && extended_query_phase == EXTQ_PHASE_IDLE) {
+		std::vector<std::pair<std::string, std::string>> param_status;
+		apply_tracked_variable(PGSQL_APPLICATION_NAME, app_name, param_status);   // cannot fail: any name is valid
+		return answer_application_name(dig, param_status);
+	}
 	std::string nq = std::string((char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
 	RE2::GlobalReplace(&nq, re_versioned_set_comment, "SET\\1");
 	RE2::GlobalReplace(&nq, re_inline_comment, "");
@@ -5708,7 +5752,8 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 			}
 		}
 
-		for (int idx : client_myds->myconn->dynamic_variables_idx) {
+		// Not dynamic_variables_idx: a name kept local is not in it.
+		for (int idx = PGSQL_NAME_LAST_LOW_WM + 1; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
 			const char* name = pgsql_tracked_variables[idx].set_variable_name;
 			auto [value, hash] = client_myds->myconn->get_startup_parameter_and_hash((enum pgsql_variable_name)idx);
 			uint32_t current_hash = pgsql_variables.client_get_hash(this, idx);
@@ -5720,6 +5765,9 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 				if (!pgsql_variables.client_set_value(this, idx, value, false)) {
 					return PgSQL_Local_Reply::NONE;
 				}
+			}
+			if (idx == PGSQL_APPLICATION_NAME && current_hash != hash) {
+				param_status.emplace_back(name, shown_application_name());
 			}
 		}
 		client_myds->myconn->reorder_dynamic_variables_idx();
@@ -5754,6 +5802,7 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 			if (client_hash == 0 && current_hash != 0) {
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 8, "Resetting connection variable %s to DEFAULT\n", name);
 				pgsql_variables.client_reset_value(this, idx, true);
+				if (idx == PGSQL_APPLICATION_NAME) param_status.emplace_back(name, shown_application_name());
 			} else if (client_hash != 0 && current_hash != client_hash) {
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 8, "Changing connection %s to %s\n", name, client_value);
 				if (!pgsql_variables.client_set_value(this, idx, client_value, true)) {
@@ -6081,8 +6130,7 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 	// With standard_conforming_strings off PostgreSQL reads '\' in plain strings as an escape,
 	// and neither the digest nor ParserSQL does. That is the setting's only effect, so only a
 	// query holding a '\' is read from its text: any mention locks. Stored as exactly "off".
-	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
-	if (scs != nullptr && strcmp(scs, "off") == 0 && memchr(query, '\\', query_len) != nullptr) {
+	if (client_scs_off(this) && memchr(query, '\\', query_len) != nullptr) {
 		if (pgsql_text_find_words(query, query_len, targets) || (scan_found & (targets | PGSQL_SCAN_DO))) {
 			unable_to_parse_set_statement(lock_hostgroup, true);
 		}
@@ -6418,6 +6466,11 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		if (r != PgSQL_Local_Reply::NONE) {
 			return r;
 		}
+	}
+
+	if (client_myds->myconn->application_name_local && locked_on_hostgroup == -1 && extended_query_phase == EXTQ_PHASE_IDLE &&
+		pgsql_is_show_application_name((const char*)CurrentQuery.QueryPointer)) {
+		return answer_show_application_name();
 	}
 
 	// intercept pg_backend_pid query, only as a statement alone: answering it would drop the statements after it.
@@ -10523,7 +10576,8 @@ bool PgSQL_Session::extq_held_backend_stale() const {
 	const PgSQL_Connection* s = held && held->server_myds ? held->server_myds->myconn : nullptr;
 	for (int i = 0; s && i < PGSQL_NAME_LAST_HIGH_WM; i++) {
 		const uint32_t h = client_myds->myconn->var_hash[i];
-		if (i != PGSQL_NAME_LAST_LOW_WM && h && h != s->var_hash[i] && !s->var_absent[i]) {
+		// A statement running under another application_name gives the same results: not worth a refusal.
+		if (i != PGSQL_NAME_LAST_LOW_WM && i != PGSQL_APPLICATION_NAME && h && h != s->var_hash[i] && !s->var_absent[i]) {
 			return true;
 		}
 	}
@@ -10784,9 +10838,8 @@ const char* PgSQL_Session::classify_multi_stmts() {
 	}
 	// PostgreSQL reads the whole query with the standard_conforming_strings the sync gives the backend: the
 	// client's.
-	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
 	bool atomic_body = false;
-	const std::vector<std::string_view> parts = pgsql_split_statements(query, len, scs && strcmp(scs, "off") == 0, &atomic_body);
+	const std::vector<std::string_view> parts = pgsql_split_statements(query, len, client_scs_off(this), &atomic_body);
 	m.text.assign(query, len);
 	// The split ends a BEGIN ATOMIC body by counting CASE and END words, which a body can also use as labels
 	// (`SELECT 1 AS end`), so none of its statements is trusted or applied, and the count guard cannot catch
@@ -10819,8 +10872,9 @@ const char* PgSQL_Session::classify_multi_stmts() {
 		const bool set = multi_stmt_word_is(word, "SET");
 		const char* cause = "SET statement";
 		if ((set || multi_stmt_word_is(word, "RESET")) && pgsql_classify_reset_form(text, st.all, st.idx)) {
-			// Of a setting ProxySQL does not track: locks, as that RESET alone does.
-			st.kind = (st.all || st.idx != PGSQL_NAME_LAST_HIGH_WM) ? PgSQL_Multi_Stmt::RESET : PgSQL_Multi_Stmt::LOCK;
+			// Of a setting ProxySQL does not track: locks, as that RESET alone does. So does one of a name kept
+			// local: PostgreSQL would run it.
+			st.kind = (st.all || (st.idx != PGSQL_NAME_LAST_HIGH_WM && client_myds->myconn->is_local_name(st.idx) == false)) ? PgSQL_Multi_Stmt::RESET : PgSQL_Multi_Stmt::LOCK;
 			cause = "RESET statement";
 		} else if ((set || multi_stmt_word_in(word, { "CLOSE", "UNLISTEN", "DEALLOCATE", "DISCARD", "SELECT" })) &&
 			pgsql_is_pool_cleanup(text)) {
@@ -10863,6 +10917,14 @@ PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& 
 	bool& datestyle_default, bool after_txn) {
 	// SET [LOCAL|SESSION] TRANSACTION only changes the transaction already open.
 	if (PgSQL_Variables::is_set_transaction_stmt(text)) return PgSQL_Multi_Stmt::OTHER;
+	const PgSQL_App_Name_Set name_set = pgsql_read_set_application_name(text, client_scs_off(this), value);
+	if (name_set != PgSQL_App_Name_Set::OTHER) {
+		idx = PGSQL_APPLICATION_NAME;
+		// PostgreSQL would be told a name kept local.
+		if (name_set == PgSQL_App_Name_Set::UNREADABLE || client_myds->myconn->is_local_name(idx)) return PgSQL_Multi_Stmt::LOCK;
+		value = pgsql_clean_application_name(value.c_str());
+		return PgSQL_Multi_Stmt::SET;
+	}
 	char* dig = pgsql_query_full_digest(text);
 	const bool tracked = dig && match_regexes && match_regexes[1]->match(dig);
 	free(dig);
@@ -10916,7 +10978,8 @@ PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& 
 
 bool PgSQL_Session::reset_differs(PgSQL_Connection* backend, bool all, int idx) {
 	for (int v = 0; v < PGSQL_NAME_LAST_HIGH_WM; v++) {
-		if (v == PGSQL_NAME_LAST_LOW_WM || (all == false && v != idx)) continue;
+		// application_name: as in extq_held_backend_stale().
+		if (v == PGSQL_NAME_LAST_LOW_WM || v == PGSQL_APPLICATION_NAME || (all == false && v != idx)) continue;
 		// A non-critical setting is never a startup option: the backend starts with the server's default.
 		const uint32_t start = v < PGSQL_NAME_LAST_LOW_WM ?
 			backend->get_startup_parameter_and_hash((enum pgsql_variable_name)v).second : 0;

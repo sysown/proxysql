@@ -507,6 +507,10 @@ private:
 	// protocol), locks the hostgroup for any other one, answers PostgreSQL's predictable errors.
 	// Reads the PGSQL_SCAN_* bits of the query, or at Execute of the statement being executed.
 	PgSQL_Local_Reply handle_set_config(const char* dig, bool* lock_hostgroup);
+	// Answers a SET or a reset of application_name, which PostgreSQL does not see.
+	PgSQL_Local_Reply answer_application_name(const char* dig, const std::vector<std::pair<std::string, std::string>>& param_status);
+	// Answers SHOW application_name when the name is kept local.
+	PgSQL_Local_Reply answer_show_application_name();
 	// reset_all / reset_idx: what pgsql_classify_reset_form() found; neither: read from the text.
 	PgSQL_Local_Reply handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(const char* dig, bool* lock_hostgroup,
 		bool reset_all = false, int reset_idx = PGSQL_NAME_LAST_HIGH_WM);
@@ -793,6 +797,8 @@ public:
 	void note_ready_queued(bool ready);
 	inline bool ready_may_get_settings(const PgSQL_Connection* backend) const;   // defined in PgSQL_Session.cpp, its only user
 	void note_reported_setting(const char* name, const char* value);
+	// What SHOW application_name gives this client: its name, else the one its backend connection has.
+	const char* shown_application_name() const;
 	// The reported settings in `mask` whose client copy differs from what the client was last told, as
 	// (name, client copy), each noted as told. Only those `backend` reports (PostgreSQL 16 does not report
 	// search_path); with no backend, those the client was told of.

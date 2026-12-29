@@ -18,7 +18,6 @@ pgsql_update_var PgSQL_Variables::updaters[PGSQL_NAME_LAST_HIGH_WM];
 
 PgSQL_Variables::PgSQL_Variables() {
 	// add here all the variables we want proxysql to recognize, but ignore
-	ignore_vars.push_back("application_name");
 	// NOTE: This variable has been temporarily ignored. Check issues #3442 and #3441.
 	//ignore_vars.push_back("session_track_schema");
 	variables_regexp = "";
@@ -332,6 +331,7 @@ void PgSQL_Variables::server_set_hash_and_value(PgSQL_Session* session, int idx,
 		proxy_warning("Session validation failed\n");
 		return;
 	}
+	if (session->client_myds->myconn->is_local_name(idx)) return;   // PostgreSQL was not given it
 
 	session->mybe->server_myds->myconn->var_hash[idx] = hash;
 	if (session->mybe->server_myds->myconn->variables[idx].value) {
@@ -379,6 +379,7 @@ void PgSQL_Variables::server_set_value(PgSQL_Session* session, int idx, const ch
 	assert(session->mybe->server_myds);
 	assert(session->mybe->server_myds->myconn);
 	if (!value) return; // FIXME: I am not sure about this implementation . If value == NULL , show the variable be reset?
+	if (session->client_myds->myconn->is_local_name(idx)) return;   // PostgreSQL was not given it
 	session->mybe->server_myds->myconn->var_hash[idx] = SpookyHash::Hash32(value,strlen(value),10);
 
 	if (session->mybe->server_myds->myconn->variables[idx].value) {
@@ -465,7 +466,8 @@ bool update_server_variable(PgSQL_Session* session, int idx, int &_rc) {
 	const char *set_var_name = pgsql_tracked_variables[idx].set_variable_name;
 	bool ret = false;
 
-	const char* value = pgsql_variables.client_get_value(session, idx);
+	// A name kept local counts as no value: whatever led here, DEFAULT is all PostgreSQL can be sent.
+	const char* value = session->client_myds->myconn->is_local_name(idx) ? NULL : pgsql_variables.client_get_value(session, idx);
 	if (value == NULL) {
 		// The client has no value: handler_again___verify_backend_user_db() unsets the setting.
 		// Like a value, the backend copy changes before the SET runs; a failing SET drops the
@@ -474,6 +476,12 @@ bool update_server_variable(PgSQL_Session* session, int idx, int &_rc) {
 		return session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, "DEFAULT", true, false);
 	}
 	pgsql_variables.server_set_value(session, idx, value, true);
+	std::string literal;
+	if (idx == PGSQL_APPLICATION_NAME) {   // any text: the quoting below does not escape
+		literal = pgsql_quote_literal(value);
+		value = literal.c_str();
+		no_quote = true;
+	}
 	ret = session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, value, no_quote, st);
 	return ret;
 }

@@ -687,6 +687,18 @@ const pgsql_variable_validator pgsql_variable_validator_integer = {
 	.params = {}
 };
 
+// PostgreSQL accepts any name, and stores it cleaned.
+static bool pgsql_variable_validate_application_name(const char* value, const params_t*, PgSQL_Session*, char** transformed_value) {
+	if (transformed_value) *transformed_value = strdup(pgsql_clean_application_name(value).c_str());
+	return true;
+}
+
+const pgsql_variable_validator pgsql_variable_validator_application_name = {
+	.type = VARIABLE_TYPE_STRING,
+	.validate = &pgsql_variable_validate_application_name,
+	.params = {}
+};
+
 static bool pgsql_variable_validate_keepalives_seconds(const char* value, const params_t* params,
 	PgSQL_Session*, char** transformed_value) {
 	if (transformed_value) *transformed_value = nullptr;

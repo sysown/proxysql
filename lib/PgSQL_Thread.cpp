@@ -448,6 +448,7 @@ static char* pgsql_thread_variables_names[] = {
 #ifdef PROXYSQL31
 	(char*)"use_native_backend_protocol",
 #endif
+	(char*)"forward_application_name",
 	(char*)"sessions_sort",
 #ifdef IDLE_THREADS
 	(char*)"session_idle_show_processlist",
@@ -1250,6 +1251,7 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 #else
 	variables.use_native_backend_protocol = false;
 #endif
+	variables.forward_application_name = false;
 	variables.sessions_sort = true;
 #ifdef IDLE_THREADS
 	variables.session_idle_ms = 1;
@@ -2368,6 +2370,7 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 #ifdef PROXYSQL31
 		VariablesPointers_bool["use_native_backend_protocol"] = make_tuple(&variables.use_native_backend_protocol, false);
 #endif
+		VariablesPointers_bool["forward_application_name"] = make_tuple(&variables.forward_application_name, false);
 		VariablesPointers_bool["log_unhealthy_connections"] = make_tuple(&variables.log_unhealthy_connections, false);
 #ifdef PROXYSQLFFTO
 		VariablesPointers_bool["ffto_enabled"] = make_tuple(&variables.ffto_enabled, false);
@@ -4739,6 +4742,7 @@ void PgSQL_Thread::refresh_variables() {
 	// v3.0-tier builds do not expose this setting and always use libpq.
 	pgsql_thread___use_native_backend_protocol = false;
 #endif
+	pgsql_thread___forward_application_name = (bool)GloPTH->get_variable_int((char*)"forward_application_name");
 	pgsql_thread___max_allowed_packet = GloPTH->get_variable_int((char*)"max_allowed_packet");
 	pgsql_thread___set_query_lock_on_hostgroup = GloPTH->get_variable_int((char*)"set_query_lock_on_hostgroup");
 	pgsql_thread___verbose_query_error = (bool)GloPTH->get_variable_int((char*)"verbose_query_error");

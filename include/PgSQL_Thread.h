@@ -1133,6 +1133,7 @@ public:
 		bool query_cache_stores_empty_result;
 		bool kill_backend_connection_when_disconnect;
 		bool use_native_backend_protocol;
+		bool forward_application_name;
 		int data_packets_history_size;
 		char* server_version;
 		char* server_encoding;

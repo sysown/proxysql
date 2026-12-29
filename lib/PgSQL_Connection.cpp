@@ -6161,7 +6161,7 @@ unsigned int PgSQL_Connection::reorder_dynamic_variables_idx() {
 	dynamic_variables_idx.clear();
 	// note that we are inserting the index already ordered
 	for (auto i = PGSQL_NAME_LAST_LOW_WM + 1; i < PGSQL_NAME_LAST_HIGH_WM; i++) {
-		if (var_hash[i] != 0) {
+		if (hash_for_backend(i) != 0) {
 			dynamic_variables_idx.push_back(i);
 		}
 	}

@@ -812,6 +812,11 @@ public:
 	// we may need to fix that, but this will cost performance
 	std::array<bool, PGSQL_NAME_LAST_HIGH_WM> var_absent = {};
 	std::vector<uint32_t> dynamic_variables_idx;
+	// Client connections only: its application_name stays in ProxySQL (pgsql-forward_application_name).
+	bool application_name_local = false;
+	bool is_local_name(int idx) const { return application_name_local && idx == PGSQL_APPLICATION_NAME; }
+	// The hash a backend serving this client should have: none for a name kept local.
+	uint32_t hash_for_backend(int idx) const { return is_local_name(idx) ? 0 : var_hash[idx]; }
 
 	std::array<uint32_t, PGSQL_NAME_LAST_HIGH_WM> startup_parameters_hash = {};
 	std::array<char*, PGSQL_NAME_LAST_HIGH_WM> startup_parameters = {};
