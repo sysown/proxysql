@@ -965,7 +965,12 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 	T* thr = static_cast<T*>(this);
 #if PROXYSQL_WORKER_EPOLL
 	using Session = std::conditional_t<std::is_same_v<T, PgSQL_Thread>, PgSQL_Session, MySQL_Session>;
-	if (!GloVars.global.idle_threads && mysql_sessions) {
+#ifdef IDLE_THREADS
+	const bool idle_threads = GloVars.global.idle_threads;
+#else
+	constexpr bool idle_threads = false;
+#endif
+	if (!idle_threads && mysql_sessions) {
 		const bool wanted = frontend_epoll.want(session_count(), curtime);
 		if (wanted != frontend_epoll.enabled()) switch_frontends<T, Session>(wanted);
 		if (frontend_epoll.enabled()) {

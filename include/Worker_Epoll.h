@@ -12,6 +12,7 @@
 #else
 #include <sys/types.h>
 #include <sys/event.h>
+#undef EV_ERROR // libev has an enumerator with this name
 #include <sys/time.h>
 #include <fcntl.h>
 #include <climits>
