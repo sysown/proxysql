@@ -4880,9 +4880,17 @@ bool MySQL_Protocol::generate_COM_QUERY_from_COM_FIELD_LIST(PtrSize_t *pkt) {
 		(*myds)->com_field_wild=strdup(wild);
 	}
 
-	char *qt = (char *)"SELECT * FROM `%s` WHERE 1=0";
-	q = (char *)malloc(strlen(qt)+strlen(tablename));
-	sprintf(q,qt,tablename);
+	// The table name goes between backticks. A backtick in the name is doubled, as in any
+	// quoted MySQL identifier, so that the query reads the table the packet names.
+	std::string query = "SELECT * FROM `";
+	for (const char* c = tablename; *c; c++) {
+		if (*c == '`') {
+			query += '`';
+		}
+		query += *c;
+	}
+	query += "` WHERE 1=0";
+	q = strdup(query.c_str());
 	l_free(pkt->size, pkt->ptr);
 	pkt->size = strlen(q)+5;
 	mysql_hdr Hdr;
