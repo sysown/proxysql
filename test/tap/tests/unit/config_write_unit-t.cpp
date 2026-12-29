@@ -22,6 +22,7 @@
 #include "test_init.h"
 #include "proxysql.h"
 #include "proxysql_config.h"
+#include "proxysql_utils.h"
 #include "configfile.hpp"
 #include "sqlite3db.h"
 #include "ProxySQL_Admin_Tables_Definitions.h"
@@ -558,6 +559,14 @@ static void test_write_global_variables_empty_value() {
 	delete db;
 }
 
+// Compare synthetic test values as bytes so invisible characters are clear on failure.
+static void check_roundtrip_value(const std::string& actual, const std::string& expected, const char* message) {
+	ok(actual == expected, "%s", message);
+	if (actual != expected) {
+		diag("%s: expected hex=%s, actual hex=%s", message, hex(expected).c_str(), hex(actual).c_str());
+	}
+}
+
 // #6974: exported values must parse and round-trip byte for byte.
 static void test_roundtrip_global_variable_escaping() {
 	SQLite3DB* db = create_test_db();
@@ -578,8 +587,8 @@ static void test_roundtrip_global_variable_escaping() {
 	try {
 		conf.cfg.readString(data.c_str());
 		parsed = true;
-	} catch (const libconfig::ParseException&) {
-		// Report a TAP failure and let the remaining assertions run.
+	} catch (const libconfig::ParseException& ex) {
+		diag("global variables config parse error at line %d: %s", ex.getLine(), ex.getError());
 	}
 	ok(parsed, "exported global variables are valid libconfig syntax");
 
@@ -591,12 +600,12 @@ static void test_roundtrip_global_variable_escaping() {
 		GloVars.confFile = saved;
 	}
 	ok(rows == 3, "import restores all three exported global variables");
-	ok(db_select_string(db, "variable_value", "global_variables", "variable_name='pgsql-default_search_path'") == "\"$user\", public",
-		"default search_path retains its quotes");
-	ok(db_select_string(db, "variable_value", "global_variables", "variable_name='mysql-init_connect'") == R"(literal \n \x09 \" trailing\)",
-		"literal backslashes, escape-looking sequences and trailing backslash survive export");
-	ok(db_select_string(db, "variable_value", "global_variables", "variable_name='mysql-server_version'") == "line\n\r\t\f\vend",
-		"actual whitespace and control bytes survive export");
+	check_roundtrip_value(db_select_string(db, "variable_value", "global_variables", "variable_name='pgsql-default_search_path'"),
+		"\"$user\", public", "default search_path retains its quotes");
+	check_roundtrip_value(db_select_string(db, "variable_value", "global_variables", "variable_name='mysql-init_connect'"),
+		R"(literal \n \x09 \" trailing\)", "literal backslashes, escape-looking sequences and trailing backslash survive export");
+	check_roundtrip_value(db_select_string(db, "variable_value", "global_variables", "variable_name='mysql-server_version'"),
+		"line\n\r\t\f\vend", "actual whitespace and control bytes survive export");
 	delete db;
 }
 
@@ -663,17 +672,19 @@ static void test_write_mysql_users_special_chars() {
 
 	// #6974: the field serializer uses the same escaping as the global-variable writer.
 	ProxySQL_ConfigFile conf;
-	std::string password, comment;
+	std::string username, password, comment;
 	try {
 		conf.cfg.readString(data.c_str());
 		const libconfig::Setting& user = conf.cfg.getRoot()["mysql_users"][0];
+		user.lookupValue("username", username);
 		user.lookupValue("password", password);
 		user.lookupValue("comment", comment);
-	} catch (const libconfig::ParseException&) {
-		// The byte-for-byte assertions below detect a parse failure.
+	} catch (const libconfig::ParseException& ex) {
+		diag("mysql_users config parse error at line %d: %s", ex.getLine(), ex.getError());
 	}
-	ok(password == R"(pass\word)" && comment == R"(comment with "quotes" and \n)",
-		"exported user fields round-trip quotes and backslashes");
+	check_roundtrip_value(username, "test\"user", "exported username retains its quote");
+	check_roundtrip_value(password, R"(pass\word)", "exported password retains its backslash");
+	check_roundtrip_value(comment, R"(comment with "quotes" and \n)", "exported comment retains quotes and literal escape sequence");
 	delete db;
 }
 
@@ -1066,7 +1077,7 @@ static void test_roundtrip_pgsql_firewall() {
 // ============================================================
 
 int main() {
-	plan(168);  // matches exact number of ok() assertions in this file
+	plan(170);  // matches exact number of ok() assertions in this file
 	test_init_minimal();
 
 	// MySQL side - existing + new data-driven tests
