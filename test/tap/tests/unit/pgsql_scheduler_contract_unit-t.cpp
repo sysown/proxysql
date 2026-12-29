@@ -70,6 +70,8 @@ static void test_worker_epoll(const char *protocol) {
 	front->DSS = STATE_SLEEP;
 	worker.mysql_sessions->add(s);
 	worker.mypolls.add(POLLIN, fds[0], front, worker.curtime);
+	// add() stamps the client with the real time: idle time counts from there, however slow the setup was
+	worker.curtime = worker.mypolls.last_recv[front->poll_fds_idx];
 	auto park = [&] {
 		worker.curtime += 2000;
 		worker.template park_idle_frontends<Thread, Session>(1);
