@@ -78,8 +78,11 @@ std::string open_epoch_pool(PGconn* admin) {
 		sql += " UNION ALL SELECT reader_hostgroup FROM " + prefix + "pgsql_replication_hostgroups";
 		sql += " UNION ALL SELECT default_hostgroup FROM " + prefix + "pgsql_users";
 		sql += " UNION ALL SELECT destination_hostgroup FROM " + prefix + "pgsql_query_rules";
+		sql += " UNION ALL SELECT mirror_hostgroup FROM " + prefix + "pgsql_query_rules";
 		sql += " UNION ALL SELECT destination_hostgroup FROM " + prefix + "pgsql_query_rules_fast_routing";
 	}
+	// Removed configuration can still have idle or in-use pooled connections.
+	sql += " UNION ALL SELECT hostgroup FROM stats.stats_pgsql_connection_pool";
 	const long long highest = pg_scalar_ll(admin, sql + ")");
 	if (highest < 0 || highest >= INT_MAX) BAIL_OUT("Cannot allocate a hostgroup for the TimeZone cache test");
 	const std::string hg = std::to_string(highest + 1);
