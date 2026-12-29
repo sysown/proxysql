@@ -4026,12 +4026,20 @@ handler_again:
 					// here on the unit goes out in one batch. A libpq connection cannot carry one (a
 					// Unix-socket server, or a connection pooled before the native protocol was turned on):
 					// a pooled one is swapped for a native one, otherwise the unit runs one message at a time.
+					// The connection's id for the statement an Execute, Describe or Bind runs, 0 if it lacks it.
+					const bool runs_backend_stmt = status == PROCESSING_STMT_DESCRIBE ||
+						status == PROCESSING_STMT_EXECUTE || status == PROCESSING_STMT_BIND;
+					const uint32_t backend_stmt_id = runs_backend_stmt ?
+						myconn->local_stmts->find_backend_stmt_id_from_global_id(CurrentQuery.extended_query_info.stmt_global_id) : 0;
 					// The unit's only message for the backend is also its last: the one-message path sends it
-					// with the Sync in the same write, so a batch would add only its bookkeeping.
+					// with the Sync in the same write, so a batch would add only its bookkeeping. Not when the
+					// connection lacks the statement: the batch sends ProxySQL's own Parse in that same write,
+					// the one-message path sends it alone and waits for its ParseComplete first.
 					if (extq_allowed && extq_buffering == false && extended_query_frame.empty() &&
 						extq_flush_segment == false && myconn->native_mode && (status == PROCESSING_STMT_PREPARE ||
 						status == PROCESSING_STMT_DESCRIBE || status == PROCESSING_STMT_EXECUTE ||
-						status == PROCESSING_STMT_BIND || status == PROCESSING_STMT_CLOSE)) {
+						status == PROCESSING_STMT_BIND || status == PROCESSING_STMT_CLOSE) &&
+						(runs_backend_stmt == false || backend_stmt_id != 0)) {
 						extq_allowed = false;
 					}
 					if (extq_allowed && extq_buffering == false && (status == PROCESSING_STMT_PREPARE ||
@@ -4055,9 +4063,7 @@ handler_again:
 						}
 						extq_allowed = false;
 					}
-					if (status == PROCESSING_STMT_DESCRIBE || status == PROCESSING_STMT_EXECUTE ||
-						status == PROCESSING_STMT_BIND) {
-						uint32_t backend_stmt_id = myconn->local_stmts->find_backend_stmt_id_from_global_id(CurrentQuery.extended_query_info.stmt_global_id);
+					if (runs_backend_stmt) {
 						// Backend statement ids are local to a backend connection. Always take the id
 						// from 'myconn', including 0: a stale id left by a previous backend connection
 						// (e.g. after a query retry) must not be reused by the implicit prepare below,
