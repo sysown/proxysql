@@ -927,7 +927,8 @@ static int test_failed_prepared_statements(MYSQL* admin, const CommandLine& cl) 
 	MYSQL_QUERY_T(admin, "SET mysql-eventslog_default_log=1");
 	MYSQL_QUERY_T(admin, "SET mysql-eventslog_rate_limit=1");
 	MYSQL_QUERY_T(admin, "SET mysql-eventslog_table_memory_size=10000");
-	MYSQL_QUERY_T(admin, "SET mysql-long_query_time=1000");
+	// Allow ordinary queries on slow CI hosts while still detecting an unsigned underflow.
+	MYSQL_QUERY_T(admin, "SET mysql-long_query_time=60000");
 	MYSQL_QUERY_T(admin, "SET mysql-query_digests='true'");
 	MYSQL_QUERY_T(admin, "LOAD MYSQL VARIABLES TO RUNTIME");
 
@@ -938,10 +939,8 @@ static int test_failed_prepared_statements(MYSQL* admin, const CommandLine& cl) 
 		diag("Failed to reset stats_mysql_query_digest: %s", mysql_error(admin));
 		return EXIT_FAILURE;
 	}
-	const int64_t slow_before = query_int(admin,
-		"SELECT variable_value FROM stats_mysql_global WHERE variable_name='Slow_queries'");
-	if (last_event_id == INT64_MIN || slow_before == INT64_MIN) {
-		diag("Failed to read the starting stats");
+	if (last_event_id == INT64_MIN) {
+		diag("Failed to read the starting event id");
 		return EXIT_FAILURE;
 	}
 
@@ -957,6 +956,14 @@ static int test_failed_prepared_statements(MYSQL* admin, const CommandLine& cl) 
 	MYSQL_QUERY_T(proxy, "CREATE TABLE test.reg_stmt_err_dup (id INT PRIMARY KEY)");
 	// Not the digest of Q_DUP: no column list.
 	MYSQL_QUERY_T(proxy, "INSERT INTO test.reg_stmt_err_dup VALUES (1)");
+
+	// Fixture DDL can legitimately exceed the slow-query threshold, especially under CI.
+	const int64_t slow_before = query_int(admin,
+		"SELECT variable_value FROM stats_mysql_global WHERE variable_name='Slow_queries'");
+	if (slow_before == INT64_MIN) {
+		diag("Failed to read the starting slow-query counter");
+		return EXIT_FAILURE;
+	}
 
 	// PREPARE that fails on the backend.
 	{
