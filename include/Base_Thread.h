@@ -224,6 +224,8 @@ public:
 	int shutdown;
 	PtrArray *mysql_sessions;
 #if PROXYSQL_WORKER_EPOLL
+	// Counted in the maintenance loop, read by the status and metrics.
+	std::atomic<unsigned int> non_idle_clients {0};
 	Worker_Epoll frontend_epoll;
 	template<class T, class S> void switch_frontends(bool enable);
 	template<class T, class S> void park_idle_frontends(unsigned idle_ms);

@@ -4526,6 +4526,9 @@ void PgSQL_Thread::process_ready_sessions(const ReadySessions& ready) {
 void PgSQL_Thread::process_all_sessions() {
 	unsigned int n;
 	unsigned int total_active_transactions_ = 0;
+#if PROXYSQL_WORKER_EPOLL
+	unsigned int non_idle = 0;
+#endif
 #ifdef IDLE_THREADS
 	bool idle_maintenance_thread = epoll_thread;
 #endif // IDLE_THREADS
@@ -4569,6 +4572,9 @@ void PgSQL_Thread::process_all_sessions() {
 		}
 		if (maintenance_loop) {
 			unsigned long long sess_time = sess->IdleTime();
+#if PROXYSQL_WORKER_EPOLL
+			if (!sess->mirror && !session_is_idle(*sess, curtime, pgsql_thread___session_idle_ms)) ++non_idle;
+#endif
 #ifdef IDLE_THREADS
 			if (idle_maintenance_thread == false)
 #endif // IDLE_THREADS
@@ -4696,6 +4702,9 @@ void PgSQL_Thread::process_all_sessions() {
 
 #endif // PROXYSQL31
 	if (maintenance_loop) {
+#if PROXYSQL_WORKER_EPOLL
+		non_idle_clients.store(non_idle, std::memory_order_relaxed);
+#endif
 		unsigned int total_active_transactions_tmp;
 		total_active_transactions_tmp = __sync_add_and_fetch(&status_variables.active_transactions, 0);
 		__sync_bool_compare_and_swap(&status_variables.active_transactions, total_active_transactions_tmp, total_active_transactions_);
@@ -6453,7 +6462,11 @@ unsigned int PgSQL_Threads_Handler::get_non_idle_client_connections() {
 		if (pgsql_threads) {
 			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads[i].worker;
 			if (thr)
+#if PROXYSQL_WORKER_EPOLL
+				q += thr->non_idle_clients.load(std::memory_order_relaxed);
+#else
 				q += __sync_fetch_and_add(&thr->mysql_sessions->len, 0);
+#endif
 		}
 	}
 	//this->status_variables.p_gauge_array[p_th_gauge::client_connections_non_idle]->Set(q);

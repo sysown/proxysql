@@ -58,9 +58,9 @@ inline bool waiter_frontend_alive(S& session) {
 }
 
 #if PROXYSQL_WORKER_EPOLL
-// Whether the client has been idle for idle_ms. A worker with few sessions does
-// not park idle ones, but session_idle_show_processlist=false hides them too.
-// Called under the worker mutex.
+// Whether the client has been idle for idle_ms. A worker with few sessions does not
+// park idle ones, but the processlists and Client_Connections_non_idle must still tell
+// them apart. Called by the worker, or under its mutex.
 template<class S>
 inline bool session_is_idle(S& session, unsigned long long now, unsigned idle_ms) {
 	auto *client_myds = session.client_myds;
