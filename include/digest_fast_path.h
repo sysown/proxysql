@@ -104,7 +104,50 @@ static __attribute__((target("avx2"))) inline size_t digest_skip_literal_avx2(
 	return q - begin;
 }
 
+// A complete decimal run needs neither exponent handling nor hex detection.
+static __attribute__((target("avx2"))) inline bool digest_decimal_avx2(const char* p, size_t count) {
+	const __m256i low = _mm256_set1_epi8('0' - 1);
+	const __m256i high = _mm256_set1_epi8('9' + 1);
+	while (count >= 32) {
+		const __m256i bytes = _mm256_loadu_si256((const __m256i*)p);
+		if (digest_mask(_mm256_and_si256(_mm256_cmpgt_epi8(bytes, low), _mm256_cmpgt_epi8(high, bytes))) != UINT32_MAX) return false;
+		p += 32;
+		count -= 32;
+	}
+	while (count--) {
+		if (*p < '0' || *p > '9') return false;
+		++p;
+	}
+	return true;
+}
+
+static __attribute__((target("avx2"))) inline size_t digest_lower_word_avx2(const char* q, char* r, size_t count) {
+	const char* const begin = q;
+	while (count >= 32) {
+		const __m256i bytes = _mm256_loadu_si256((const __m256i*)q);
+		const __m256i folded = _mm256_or_si256(bytes, _mm256_set1_epi8(0x20));
+		const __m256i letters = _mm256_and_si256(_mm256_cmpgt_epi8(folded, _mm256_set1_epi8('a' - 1)), _mm256_cmpgt_epi8(_mm256_set1_epi8('z' + 1), folded));
+		const __m256i digits = _mm256_and_si256(_mm256_cmpgt_epi8(bytes, _mm256_set1_epi8('0' - 1)), _mm256_cmpgt_epi8(_mm256_set1_epi8('9' + 1), bytes));
+		const __m256i other = _mm256_or_si256(_mm256_cmpeq_epi8(bytes, _mm256_set1_epi8('_')), _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8('$')));
+		if (digest_mask(_mm256_or_si256(letters, _mm256_or_si256(digits, other))) != UINT32_MAX) break;
+		_mm256_storeu_si256((__m256i*)r, _mm256_or_si256(bytes, _mm256_and_si256(letters, _mm256_set1_epi8(0x20))));
+		q += 32;
+		r += 32;
+		count -= 32;
+	}
+	return q - begin;
+}
+
 #endif
+
+// Only the common all-decimal case returns early. For any other input the
+// original numeric state machine still decides the result.
+static inline bool digest_decimal_span(const char* p, size_t count) {
+#if DIGEST_HAVE_AVX2
+	if (count >= 32 && digest_avx2_available) return digest_decimal_avx2(p, count);
+#endif
+	return false;
+}
 
 /**
  * @brief 'stage 1', state 'st_no_mark_found': copies the characters that get_next_st() would leave in that state
@@ -122,7 +165,22 @@ bool digest_copy_plain(SHARED_ST* st, const digest_char_table& table, bool lower
 	const char* const q_end = q + (left < room ? left : room);
 	uint8_t prev = cls[(uint8_t)st->prev_char];
 
+#if DIGEST_HAVE_AVX2
+	// Only try vector conversion for sufficiently long spans. A failed
+	// attempt stays on the scalar path for the rest of this span.
+	const char* vector_start = q + ((q_end - q >= 48) ? 16 : q_end - q);
+#endif
 	while (q < q_end) {
+#if DIGEST_HAVE_AVX2
+		if (lowercase && q == vector_start && q_end - q >= 32 &&
+			(prev & DIGEST_CH_NORMAL) && digest_avx2_available) {
+			const size_t copied = digest_lower_word_avx2(q, r, q_end - q);
+			q += copied;
+			r += copied;
+			if (copied) prev = cls[(uint8_t)q[-1]];
+			if (q == q_end) break;
+		}
+#endif
 		const char c = *q;
 		const uint8_t cur = cls[(uint8_t)c];
 		if ((cur & DIGEST_CH_PLAIN) || ((cur & DIGEST_CH_WORD) && (prev & DIGEST_CH_NORMAL))) {

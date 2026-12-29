@@ -386,6 +386,31 @@ static void test_vector_boundaries(const Dialect& d) {
 	ok(diff.empty(), "%s: literal bytes at SIMD boundaries give reference digests %s", d.name, diff.c_str());
 }
 
+// Exercise long decimal runs and long ASCII words, with exceptional bytes
+// at the scalar/vector boundary and with truncated output buffers.
+static void test_lowercase_vectors(const Dialect& d) {
+	std::string diff;
+	for (size_t length : {31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 257}) {
+		for (bool lowercase : {false, true}) {
+			options opts = default_options;
+			opts.lowercase = lowercase;
+			std::string number(length, '7');
+			std::string word(length, 'A');
+			word[0] = 'Z';
+			for (const char* suffix : {"", "e+2", ".42", "X", "+ 1"}) {
+				same_digest(d, "SELECT " + number + suffix + ", " + word + "_TEST", opts, diff);
+			}
+			for (char c : {'Z', 'z', '_', '$', '8', '-', ':', ' ', '\'', char(0xc3), char(0xa9)}) {
+				word[length / 2] = c;
+				same_digest(d, "SELECT " + word + " FROM ABC", opts, diff);
+			}
+			opts.max_query_length = 49;
+			same_digest(d, "SELECT " + std::string(length, 'M') + ", " + number, opts, diff);
+		}
+	}
+	ok(diff.empty(), "%s: long decimal and lowercase word SIMD paths match reference %s", d.name, diff.c_str());
+}
+
 /** @brief A long literal is skipped, not copied: neither its length nor what is in it reaches the digest. */
 static void test_long_literals(const Dialect& d) {
 	for (const char* unit : { "x", "\\'", "''", "\\\\", "a, (1) /* - ", "\xc3\xa9" }) {
@@ -439,7 +464,7 @@ static void test_two_copies() {
 int main() {
 	int n_expected = 0;
 	for (const Expected& e : expected) n_expected += e.mysql + e.pgsql;
-	plan(n_expected + 2 * (1 + 2 + 6 + 1) + 9 + 2);
+	plan(n_expected + 2 * (1 + 2 + 6 + 1 + 1) + 9 + 2);
 	if (test_init_minimal() != 0) return EXIT_FAILURE;
 	test_two_copies();
 	test_stage_starts();
@@ -448,6 +473,7 @@ int main() {
 		test_all_pairs(d);
 		test_generated(d);
 		test_vector_boundaries(d);
+		test_lowercase_vectors(d);
 		test_long_literals(d);
 	}
 	test_cleanup_minimal();

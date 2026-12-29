@@ -670,6 +670,8 @@ static char is_digit_string_2(pgsql_shared_st* pgsql_shared_st, char *f, char *t
 			return 0;
 	}
 
+	if (DIGEST_FAST_PATH && t > f && digest_decimal_span(f, t - f)) return 1;
+
 	int is_hex = 0;
 	int i = 0;
 
