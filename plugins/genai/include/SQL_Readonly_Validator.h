@@ -47,10 +47,10 @@ inline bool readonly_sql(const std::string& sql, bool select_only = false) {
         if (token.type == T::TK_SEMICOLON) { terminated = true; continue; }
         if (token.type == T::TK_MYSQL_OPTIMIZER_HINT) continue;
         if constexpr (D == sql_parser::Dialect::PostgreSQL) {
-            // ParserSQL does not decode Unicode-escaped identifiers/strings.
-            // They could otherwise hide a denied function name (also UESCAPE).
-            if (token.source.len == 1 && (source[0] == 'U' || source[0] == 'u') &&
-                sql.data() + sql.size() - source >= 3 && source[1] == '&' &&
+            // Keep Unicode-escaped identifiers and strings outside the lexical
+            // policy even when the tokenizer recognizes the entire spelling.
+            if (sql.data() + sql.size() - source >= 3 &&
+                (source[0] == 'U' || source[0] == 'u') && source[1] == '&' &&
                 (source[2] == '"' || source[2] == '\'')) return false;
         }
         // Backend escape settings need not match the tokenizer's defaults.

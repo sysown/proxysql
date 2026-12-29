@@ -56,8 +56,32 @@ using namespace sql_parser;
 // legacy "unable to parse SET" handling, or the conservative user-variable
 // fallback. The tree depth bound also bounds the recursive AST walks in this
 // file, which run on the worker thread's stack.
-static thread_local Parser<Dialect::MySQL> tl_mysql_parser;
-static thread_local Parser<Dialect::PostgreSQL> tl_pgsql_parser;
+// Preserve the existing ProxySQL limits when ParserSQL increases its defaults.
+static constexpr size_t worker_arena_limit = 1024 * 1024;
+static constexpr size_t worker_ast_depth_limit = 1024;
+static const ParserConfig worker_parser_config = [] {
+    ParserConfig config;
+    config.arena_max_size = worker_arena_limit;
+    return config;
+}();
+static thread_local Parser<Dialect::MySQL> tl_mysql_parser(worker_parser_config);
+static thread_local Parser<Dialect::PostgreSQL> tl_pgsql_parser(worker_parser_config);
+
+// The session SET path uses SetParser directly and owns its budget and arena.
+// Keep them separate from Parser's internally connected exhaustion counter.
+static thread_local Arena tl_mysql_session_set_arena(65536, worker_arena_limit);
+
+template <Dialect D>
+static ParseResult parse_worker_statement(Parser<D>& parser, const char* query, size_t length) {
+    auto result = parser.parse(query, length);
+    if (result.ast && parser.arena().bytes_used() > worker_ast_depth_limit * sizeof(AstNode) &&
+        ast_deeper_than(result.ast, worker_ast_depth_limit)) {
+        result.status = ParseResult::ERROR;
+        result.full_input = false;
+        result.ast = nullptr;
+    }
+    return result;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -544,7 +568,7 @@ static bool parsersql_digest_hides_expression(const AstNode* node) {
 template <Dialect D>
 static void parsersql_native_digest(SQP_par_t* qp, const char* query,
                                    int query_length, Parser<D>& parser) {
-    const auto parsed = parser.parse(query, query_length);
+    const auto parsed = parse_worker_statement(parser, query, query_length);
     if constexpr (D == Dialect::MySQL) {
         qp->parsersql_command_type = stmt_type_to_mysql_command(parsed.stmt_type);
     } else {
@@ -568,7 +592,6 @@ static void parsersql_native_digest(SQP_par_t* qp, const char* query,
     Emitter<D> emitter(parser.arena(), EmitMode::DIGEST);
     emitter.emit(parsed.ast);
     const StringRef normalized = emitter.result();
-    // The emitter can enter the arena's overflow reserve and still return text.
     // Digest consumers require C strings, so embedded NUL also needs fallback.
     if (parser.arena().exhausted() || !normalized.ptr || memchr(normalized.ptr, '\0', normalized.len)) {
         fallback();
@@ -724,7 +747,7 @@ static enum PGSQL_QUERY_command stmt_type_to_pgsql_command(StmtType st) {
 }
 
 enum MYSQL_COM_QUERY_command parsersql_command_type_mysql(const char* query, int query_length) {
-    auto result = tl_mysql_parser.parse(query, query_length);
+    auto result = parse_worker_statement(tl_mysql_parser, query, query_length);
     tl_mysql_parser.reset();
     if (result.status == ParseResult::OK || result.status == ParseResult::PARTIAL) {
         return stmt_type_to_mysql_command(result.stmt_type);
@@ -733,7 +756,7 @@ enum MYSQL_COM_QUERY_command parsersql_command_type_mysql(const char* query, int
 }
 
 enum PGSQL_QUERY_command parsersql_command_type_pgsql(const char* query, int query_length) {
-    auto result = tl_pgsql_parser.parse(query, query_length);
+    auto result = parse_worker_statement(tl_pgsql_parser, query, query_length);
     tl_pgsql_parser.reset();
     if (result.status == ParseResult::OK || result.status == ParseResult::PARTIAL) {
         return stmt_type_to_pgsql_command(result.stmt_type);
@@ -903,7 +926,7 @@ UserVariableSetAnalysis parsersql_analyze_user_variable_set_mysql(
         return analysis;
     }
 
-    auto result = tl_mysql_parser.parse(query, query_length);
+    auto result = parse_worker_statement(tl_mysql_parser, query, query_length);
     analysis.is_set_statement = result.stmt_type == StmtType::SET;
     if (result.status != ParseResult::OK || !result.full_input) {
         if (result.has_user_variables) {
@@ -1015,7 +1038,7 @@ UserVariableSetAnalysis parsersql_analyze_user_variable_set_mysql(
     const char* query, size_t query_length)
 {
     if (!query) return ::UserVariableUsage::UNSAFE_OR_UNKNOWN;
-    auto result = tl_mysql_parser.parse(query, query_length);
+    auto result = parse_worker_statement(tl_mysql_parser, query, query_length);
     sql_parser::UserVariableUsage upstream =
         sql_parser::classify_mysql_user_variable_usage(result);
     tl_mysql_parser.reset();
@@ -1113,7 +1136,7 @@ bool parsersql_set_changes_user_variable_replay_context_mysql(
     const char* query, size_t query_length)
 {
     if (!query) return false;
-    auto result = tl_mysql_parser.parse(query, query_length);
+    auto result = parse_worker_statement(tl_mysql_parser, query, query_length);
     if (result.status != ParseResult::OK || !result.full_input ||
         result.stmt_type != StmtType::SET || !result.ast ||
         result.ast->type != NodeType::NODE_SET_STMT) {
@@ -1320,11 +1343,12 @@ static std::map<std::string, std::vector<std::string>> walk_set_stmt(
 // the tree depth limit (the walker and emitter below recurse once per level).
 static ParseResult parse_mysql_set_for_session(const std::string& query) {
     ParseResult result;
-    tl_mysql_parser.reset();
-    Arena& arena = tl_mysql_parser.arena();
-    ParseBudget budget;
-    budget.tokens_left = ParseBudget::token_limit(query.size());
-    budget.memory_exhausted = arena.exhausted_flag();
+    Arena& arena = tl_mysql_session_set_arena;
+    arena.reset();
+    static thread_local ParseBudget budget;
+    budget.arena = &arena;
+    budget.start(query.size());
+    arena.zero_on_exhaustion(&budget.bytes_left);
     Tokenizer<Dialect::MySQL> tokenizer;
     tokenizer.set_budget(&budget);
     tokenizer.reset(query.data(), query.size());
@@ -1336,8 +1360,8 @@ static ParseResult parse_mysql_set_for_session(const std::string& query) {
     if (tokenizer.peek().type == TokenType::TK_SEMICOLON) tokenizer.skip();
     result.full_input = tokenizer.peek().type == TokenType::TK_EOF;
     result.status = tokenizer.has_error() ? ParseResult::ERROR : ParseResult::OK;
-    if (tokenizer.limit_hit() != ParseLimit::NONE || arena.exhausted() ||
-        !ast_depth_within(result.ast, kMaxAstDepth)) {
+    if (budget.exhausted || arena.exhausted() ||
+        ast_deeper_than(result.ast, worker_ast_depth_limit)) {
         result.status = ParseResult::ERROR;
         result.full_input = false;
         result.ast = nullptr;
@@ -1348,15 +1372,16 @@ static ParseResult parse_mysql_set_for_session(const std::string& query) {
 std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
     const std::string& query, bool session_scope_only)
 {
+    Arena& arena = session_scope_only ? tl_mysql_session_set_arena : tl_mysql_parser.arena();
     auto result = session_scope_only ? parse_mysql_set_for_session(query)
-        : tl_mysql_parser.parse(query.c_str(), query.size());
+        : parse_worker_statement(tl_mysql_parser, query.c_str(), query.size());
     // Only a complete parse may be tracked, as in parsersql_digest_init(): an
     // OK result with full_input == false covers only a prefix of the input
     // (`SET a=1 junk`, `SET a=1; SELECT 1`), and a partial AST also cannot
     // prove that all targets are session-scoped. An empty map makes the
     // session forward the statement instead.
     if (result.status != ParseResult::OK || !result.full_input || !result.ast) {
-        tl_mysql_parser.reset();
+        arena.reset();
         return {};
     }
     if (session_scope_only) {
@@ -1365,18 +1390,19 @@ std::map<std::string, std::vector<std::string>> parsersql_parse_set_mysql(
              child; child = child->next_sibling) {
             if (child->type == NodeType::NODE_VAR_ASSIGNMENT &&
                 !replay_context_target(child->first_child).affects_session) {
-                tl_mysql_parser.reset();
+                arena.reset();
                 return {};
             }
         }
     }
     if (result.ast->type == NodeType::NODE_SET_STMT) {
         auto parsed = walk_set_stmt<Dialect::MySQL>(
-            result.ast, tl_mysql_parser.arena(), query.c_str(), query.size());
-        tl_mysql_parser.reset();
+            result.ast, arena, query.c_str(), query.size());
+        if (arena.exhausted()) parsed.clear();
+        arena.reset();
         return parsed;
     }
-    tl_mysql_parser.reset();
+    arena.reset();
     return {};
 }
 
@@ -1391,7 +1417,7 @@ std::map<std::string, std::vector<std::string>> parsersql_parse_set_pgsql(
     if (query_length && query[query_length - 1] == '\0') --query_length;
     if (std::memchr(query.data(), '\0', query_length)) return {};
 
-    auto result = tl_pgsql_parser.parse(query.c_str(), query_length);
+    auto result = parse_worker_statement(tl_pgsql_parser, query.c_str(), query_length);
     // PG walker: only act on a clean OK parse. PARTIAL means the parser hit
     // unexpected syntax mid-statement (e.g. `public,,schema1` -> the empty
     // element after the first comma) and produced an AST that captures only
@@ -1413,6 +1439,7 @@ std::map<std::string, std::vector<std::string>> parsersql_parse_set_pgsql(
             ast_covers_full_input(result.ast, query.c_str(), (int)query_length)) {
             auto parsed = walk_set_stmt<Dialect::PostgreSQL>(
                 result.ast, tl_pgsql_parser.arena(), query.c_str(), query_length);
+            if (tl_pgsql_parser.arena().exhausted()) parsed.clear();
             tl_pgsql_parser.reset();
             return parsed;
         }
@@ -1882,7 +1909,7 @@ PgSetConfigCall parsersql_classify_set_config_pgsql(const char* query, size_t le
     if (len && query[len - 1] == '\0') --len;
     if (memchr(query, '\0', len)) return sc_verdict(PgSetConfigVerdict::LOCK);
 
-    auto result = tl_pgsql_parser.parse(query, len);
+    auto result = parse_worker_statement(tl_pgsql_parser, query, len);
     PgSetConfigCall c = sc_verdict(PgSetConfigVerdict::LOCK);
     // Not parsed in full (a multi-statement query lands here too): it cannot be followed.
     if (result.status == ParseResult::OK && result.full_input && result.ast) {
