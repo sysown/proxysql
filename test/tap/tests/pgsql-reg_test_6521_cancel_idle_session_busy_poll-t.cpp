@@ -12,6 +12,8 @@
  * queued, and inside a transaction any of the three must fail the transaction.
  * When a simple Query closed the unit with an implicit Sync, the client must get
  * one ReadyForQuery, after the Query.
+ * Also: while a prepared statement ran, the BindComplete held for its reply kept the
+ * worker thread busy-polling the client socket until the backend answered.
  */
 #include "command_line.h"
 #include "libpq-fe.h"
@@ -422,9 +424,33 @@ static void test_cancel_while_waiting_for_connection(PGconn* a) {
 	}
 }
 
+// A prepared statement running on the backend must not keep the worker thread busy.
+static const int PREPARED_CHECKS = 4;
+static void test_running_prepared_statement(PGconn* admin) {
+	for (const bool native : { true, false }) {
+		const char* mode = native ? "native" : "libpq";
+		pg_set_native_mode(admin, native);
+		auto c = backend();
+		PGresult* r = PQprepare(c.get(), "sleeper", "SELECT 7 FROM pg_sleep(8)", 0, NULL);
+		if (PQresultStatus(r) != PGRES_COMMAND_OK)
+			BAIL_OUT("prepare: %s", PQresultErrorMessage(r));
+		PQclear(r);
+		if (PQsendQueryPrepared(c.get(), "sleeper", 0, NULL, NULL, NULL, 0) != 1)
+			BAIL_OUT("send: %s", PQerrorMessage(c.get()));
+		double cpu = 0;
+		if (get_proxysql_cpu_usage(cl, cpu, 5))
+			BAIL_OUT("failed to read ProxySQL CPU usage");
+		ok(cpu < MAX_IDLE_CPU, "[%s] ProxySQL CPU while a prepared statement runs stays below %d%%: %.1f%%", mode, MAX_IDLE_CPU, cpu);
+		r = PQgetResult(c.get());
+		ok(PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) == 1 && std::string(PQgetvalue(r, 0, 0)) == "7",
+			"[%s] the prepared statement returns its row: %s", mode, PQresultErrorMessage(r));
+		PQclear(r);
+	}
+}
+
 int main() {
 	alarm(300);
-	plan(10 + 2 * WAIT_CHECKS_PER_MODE);
+	plan(10 + PREPARED_CHECKS + 2 * WAIT_CHECKS_PER_MODE);
 	if (cl.getEnv())
 		return exit_status();
 	PGconn *admin = connect(cl.pgsql_admin_host, cl.pgsql_admin_port, cl.admin_username, cl.admin_password);
@@ -481,6 +507,7 @@ int main() {
 	value(c, "DROP FUNCTION reg_6521_sleep()");
 	PQfinish(c);
 
+	test_running_prepared_statement(admin);
 	test_cancel_while_waiting_for_connection(admin);
 
 	{ pg_pool_cleanup_t pool_cleanup(admin, { 0, 1 }); }  // final pool cleanup, before admin is closed

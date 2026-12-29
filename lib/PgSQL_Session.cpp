@@ -3633,6 +3633,7 @@ int PgSQL_Session::handler() try {
 	bool wrong_pass = false;
 	bool in_pending_state = false;
 	if (to_process == 0) return 0; // this should be redundant if the called does the same check
+	client_output_held = false;
 #ifdef PROXYSQL31
 	// Preserve idle-backend error/notification handling before a frontend
 	// request can change the session state. Include pinned non-current backends.
@@ -4664,6 +4665,9 @@ __exit_DSS__STATE_NOT_INITIALIZED:
 		}
 	}
 
+	// A paused fetch resumes only once the client's output is out, so it still needs POLLOUT.
+	client_output_held = in_pending_state &&
+		!(mybe && mybe->server_myds && mybe->server_myds->myconn && mybe->server_myds->myconn->result_fetch_paused);
 	if (!in_pending_state)
 		writeout();
 
