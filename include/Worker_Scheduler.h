@@ -3,8 +3,10 @@
 
 #ifdef PROXYSQL31
 
-// Set to 0 to use response-first dispatch for every worker pass.
-#define PROXYSQL_INTERLEAVED_DISPATCH 1
+// 0: every worker pass runs backend responses before new frontend requests.
+// 1: run both in session order while the pool has no waiters. On a busy worker
+// this holds finished responses behind new requests and raises tail latency.
+#define PROXYSQL_INTERLEAVED_DISPATCH 0
 
 #include <algorithm>
 #include <deque>
