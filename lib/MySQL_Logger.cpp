@@ -2154,7 +2154,7 @@ void MySQL_Logger::print_version() {
 	fprintf(stderr,"Standard ProxySQL MySQL Logger rev. %s -- %s -- %s\n", PROXYSQL_MYSQL_LOGGER_VERSION, __FILE__, __TIMESTAMP__);
 };
 
-MySQL_Logger_CircularBuffer::MySQL_Logger_CircularBuffer(size_t size) : event_buffer(size),
+MySQL_Logger_CircularBuffer::MySQL_Logger_CircularBuffer(size_t size) : event_buffer(),
 	eventsAddedCount(0), eventsDroppedCount(0),
 	buffer_size(size) {}
 
@@ -2168,7 +2168,15 @@ MySQL_Logger_CircularBuffer::~MySQL_Logger_CircularBuffer() {
 void MySQL_Logger_CircularBuffer::insert(MySQL_Event* event) {
 	std::lock_guard<std::mutex> lock(mutex);
 	eventsAddedCount++;
-	if (event_buffer.size() == buffer_size) {
+	const size_t current_buffer_size = buffer_size.load(std::memory_order_relaxed);
+	// The limit can drop to 0 after log_request() checked it: keep nothing.
+	if (current_buffer_size == 0) {
+		delete event;
+		eventsDroppedCount++;
+		return;
+	}
+	// '>=' and not '==': the limit can be lowered below the current fill.
+	while (event_buffer.size() >= current_buffer_size) {
 		delete event_buffer.front();
 		event_buffer.pop_front();
 		eventsDroppedCount++;
@@ -2190,12 +2198,18 @@ void MySQL_Logger_CircularBuffer::get_all_events(std::vector<MySQL_Event*>& even
 }
 
 size_t MySQL_Logger_CircularBuffer::getBufferSize() const {
-	return buffer_size;
+	return buffer_size.load(std::memory_order_relaxed);
 }
 
 void MySQL_Logger_CircularBuffer::setBufferSize(size_t newSize) {
 	std::lock_guard<std::mutex> lock(mutex);
-	buffer_size = newSize;
+	buffer_size.store(newSize, std::memory_order_relaxed);
+	// Drop the oldest events that no longer fit under the new limit.
+	while (event_buffer.size() > newSize) {
+		delete event_buffer.front();
+		event_buffer.pop_front();
+		eventsDroppedCount++;
+	}
 }
 
 

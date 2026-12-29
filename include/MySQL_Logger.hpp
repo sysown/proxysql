@@ -274,7 +274,8 @@ public:
 	 * @brief Inserts a new MySQL_Event into the circular buffer.
 	 * @param event A pointer to the MySQL_Event object to insert.  The buffer takes ownership.
 	 *
-	 * If the buffer is full, the oldest event is removed before inserting the new event.
+	 * If the buffer is full, the oldest events are removed before inserting the new event.
+	 * If the buffer size is 0, the event is deleted and counted as dropped.
 	 */
 	void insert(MySQL_Event* event);
 
@@ -302,6 +303,9 @@ public:
 	/**
 	 * @brief Sets the size of the buffer.
 	 * @param newSize The new size of the circular buffer.
+	 *
+	 * If the buffer holds more than @p newSize events, the oldest ones are deleted
+	 * and counted as dropped.
 	 */
 	void setBufferSize(size_t newSize);
 
