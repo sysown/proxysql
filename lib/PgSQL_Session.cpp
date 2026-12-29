@@ -9808,7 +9808,8 @@ static const size_t EXTQ_BATCH_MAX_ENTRIES = 1024;
 
 // The statements the session handles itself, which need everything before them to have run. The
 // one-message path handles them: SET, RESET, DISCARD, DEALLOCATE, SHOW application_name and
-// pg_backend_pid() at Execute, LISTEN and COPY at Parse. Leading whitespace and comments are skipped, as a digest has none.
+// pg_backend_pid() at Execute, LISTEN and COPY at Parse. Leading whitespace and comments are skipped, as a
+// digest has none.
 static bool extq_special_text(const char* text) {
 	if (text == nullptr) {
 		return false;
@@ -11157,7 +11158,8 @@ void PgSQL_Session::note_reported_setting(const char* name, const char* value) {
 
 // Whether the ReadyForQuery a result moves to the client may get settings written before it, so that its
 // place is worth recording: an ordinary statement pays only this test. Native mode writes only the settings a
-// reset covered this frame, and a name kept local, which changes when libpq's settings do. libpq writes any changed client copy, and the copy can change after the result is
+// reset covered this frame, and a name kept local, which changes when libpq's settings do. libpq writes any
+// changed client copy, and the copy can change after the result is
 // moved (extq_apply_pending_var(), the tracker's restores at the boundary), so a pending change or a snapshot
 // to restore also counts. A new setter of settings_report_pending that runs after the transfer must be
 // covered here, or its report waits for the next ReadyForQuery. Inline: every caller is in this file, and as a
