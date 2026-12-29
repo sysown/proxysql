@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstdlib>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -66,6 +67,40 @@ bool prepared_cache_enabled(PGconn* admin) {
 long long backend_queries(PGconn* a) {
 	PGresult* r = query(a, "SELECT COALESCE(SUM(Queries),0) FROM stats_pgsql_connection_pool");
 	long long v = strtoll(PQgetvalue(r, 0, 0), nullptr, 10); PQclear(r); return v;
+}
+// Use a single test-owned backend while keeping multiplexing and the result cache enabled.
+std::string open_epoch_pool(PGconn* admin) {
+	std::string sql = "SELECT COALESCE(MAX(hg),0) FROM (SELECT 0 AS hg";
+	for (const std::string& prefix : { std::string(""), std::string("runtime_") }) {
+		sql += " UNION ALL SELECT hostgroup_id FROM " + prefix + "pgsql_servers";
+		sql += " UNION ALL SELECT hostgroup_id FROM " + prefix + "pgsql_hostgroup_attributes";
+		sql += " UNION ALL SELECT writer_hostgroup FROM " + prefix + "pgsql_replication_hostgroups";
+		sql += " UNION ALL SELECT reader_hostgroup FROM " + prefix + "pgsql_replication_hostgroups";
+		sql += " UNION ALL SELECT default_hostgroup FROM " + prefix + "pgsql_users";
+		sql += " UNION ALL SELECT destination_hostgroup FROM " + prefix + "pgsql_query_rules";
+		sql += " UNION ALL SELECT destination_hostgroup FROM " + prefix + "pgsql_query_rules_fast_routing";
+	}
+	const long long highest = pg_scalar_ll(admin, sql + ")");
+	if (highest < 0 || highest >= INT_MAX) BAIL_OUT("Cannot allocate a hostgroup for the TimeZone cache test");
+	const std::string hg = std::to_string(highest + 1);
+	command(admin, "INSERT INTO pgsql_servers (hostgroup_id,hostname,port,status,weight,compression,max_connections,"
+		"max_replication_lag,use_ssl,max_latency_ms,comment) SELECT " + hg + ",hostname,port,'ONLINE',weight,compression,1,"
+		"max_replication_lag,use_ssl,max_latency_ms,comment FROM pgsql_servers WHERE hostgroup_id=0 AND status='ONLINE' "
+		"ORDER BY hostname,port LIMIT 1");
+	if (pg_scalar_ll(admin, "SELECT COUNT(*) FROM pgsql_servers WHERE hostgroup_id=" + hg) != 1)
+		BAIL_OUT("Cannot allocate a single backend for the TimeZone cache test");
+	command(admin, "INSERT INTO pgsql_hostgroup_attributes(hostgroup_id,free_connections_pct) VALUES(" + hg + ",100)");
+	command(admin, "LOAD PGSQL SERVERS TO RUNTIME");
+	command(admin, "UPDATE pgsql_query_rules SET destination_hostgroup=" + hg + " WHERE rule_id=971004");
+	command(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	return hg;
+}
+void close_epoch_pool(PGconn* admin, const std::string& hg) {
+	command(admin, "UPDATE pgsql_query_rules SET destination_hostgroup=NULL WHERE rule_id=971004");
+	command(admin, "LOAD PGSQL QUERY RULES TO RUNTIME");
+	command(admin, "DELETE FROM pgsql_servers WHERE hostgroup_id=" + hg);
+	command(admin, "DELETE FROM pgsql_hostgroup_attributes WHERE hostgroup_id=" + hg);
+	command(admin, "LOAD PGSQL SERVERS TO RUNTIME");
 }
 Bytes recv_bytes(int fd, size_t n) {
 	Bytes b(n, '\0'); size_t off = 0;
@@ -210,19 +245,24 @@ int main() {
 	// The literal of a prepared statement keeps the time zone it was read under. A result cached by a client that
 	// changed its TimeZone after it prepared must not reach one that prepared under the new TimeZone.
 	const char* epoch = "SELECT /*ext_cache*/ extract(epoch from '2024-01-01 00:00'::timestamptz)::bigint + $1";
-	// With an empty pool, the first client's two executions use one connection. The first one makes sure the statement
-	// is prepared there under UTC: ProxySQL answers a Parse it already knows without a backend.
-	if (pg_pool_drain(admin, 0) != 0) BAIL_OUT("Cannot empty the connection pool");
+	// A dedicated one-connection pool guarantees reuse of the UTC statement without pinning a session,
+	// which would disable the extended-query cache. The first execution prepares the statement there.
+	const std::string epoch_hg = open_epoch_pool(admin);
 	PGconn* moved = connect(); PGconn* tokyo = connect();
 	send_extended_messages_and_read_reply(moved, msg('Q', str("SET TimeZone='UTC'")));
 	prepare(moved, "epoch", epoch, 20);
 	row(send_extended_messages_and_read_reply(moved, execution("epoch", "0") + msg('S')), "1704067200");
+	ok(pg_pool_sum(admin, std::stoi(epoch_hg), "Queries") > 0, "The UTC statement used the test-owned backend");
 	send_extended_messages_and_read_reply(moved, msg('Q', str("SET TimeZone='Asia/Tokyo'")));
+	const long long sets_before = metric(admin, "Query_Cache_count_SET");
 	row(send_extended_messages_and_read_reply(moved, execution("epoch", "0") + msg('S')), "1704067200");
+	ok(metric(admin, "Query_Cache_count_SET") == sets_before + 1,
+		"The UTC statement's result was cached after changing the session TimeZone");
 	send_extended_messages_and_read_reply(tokyo, msg('Q', str("SET TimeZone='Asia/Tokyo'")));
 	prepare(tokyo, "epoch", epoch, 20);
 	cached(admin, tokyo, execution("epoch", "0"), "1704034800");
 	PQfinish(moved); PQfinish(tokyo);
+	close_epoch_pool(admin, epoch_hg);
 	prepare(c, "schema", "SELECT /*ext_cache*/ current_schema()::text || $1");
 	send_extended_messages_and_read_reply(c, msg('Q', str("SET search_path=public")));
 	cached(admin, c, execution("schema", "!"), "public!");
