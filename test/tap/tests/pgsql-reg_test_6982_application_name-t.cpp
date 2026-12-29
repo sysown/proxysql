@@ -409,7 +409,7 @@ static void test_local_set_config(const string& m) {
 
 // ---- both: the client is told the name that SHOW returns ----
 
-static void test_parameter_status(const string& m, bool extended, const string& unnamed) {
+static void test_parameter_status(const string& m, bool extended) {
 	auto told_and_shown = [&] (PGConnPtr& c, const string& want, const string& what) {
 		const char* told = PQparameterStatus(c.get(), "application_name");
 		is((told ? told : "<none>") + (" / " + show(c, extended)), want + " / " + want, m + "ParameterStatus and SHOW " + what);
@@ -429,10 +429,10 @@ static void test_parameter_status(const string& m, bool extended, const string& 
 		told_and_shown(a, step.second, "after " + step.first.back());
 	}
 	PGConnPtr c = client("");
-	told_and_shown(c, unnamed, "of a client without a name");
+	told_and_shown(c, "", "of a client without a name");
 	run(c, "SET application_name TO 'x'", extended);
 	run(c, "RESET application_name", extended);
-	told_and_shown(c, unnamed, "of a client without a name after RESET");
+	told_and_shown(c, "", "of a client without a name after RESET");
 }
 
 // ---- true: PostgreSQL has the name of the client it works for ----
@@ -444,7 +444,14 @@ static void test_forward(const string& m, bool extended) {
 	const string pid = pid_of(a);
 	is(name_on_server(pid), "login_a", m + "the login name of the first client");
 	is(on_server(b), "login_b", m + "the login name of the second client");
-	is(on_server(c), "proxysql", m + "a client without a name does not get another's");
+	is(on_server(c), "", m + "a client without a name has an empty one, not another's");
+	{
+		PGConnPtr d = client("");
+		const long long from = log_end();
+		for (int i = 0; i < 4; i++) run(i % 2 ? c : d, "SELECT 1", extended);
+		const int sent = sets_in_log(from);
+		ok(sent == 0, "%sbetween clients without a name PostgreSQL runs no SET of it (%d)", m.c_str(), sent);
+	}
 	ok(pid_of(b) == pid && pid_of(c) == pid, "%sthe three shared one connection", m.c_str());
 
 	std::vector<std::pair<string, string>> statements = {
@@ -470,7 +477,7 @@ static void test_forward(const string& m, bool extended) {
 	}
 	run(a, "SET application_name TO 'last'", extended);
 	is(on_server(b), "login_b", m + "the other client still has its login name");
-	is(on_server(c), "proxysql", m + "the client without a name still has none");
+	is(on_server(c), "", m + "the client without a name still has none");
 	is(on_server(a), "last", m + "the first client gets its name back");
 
 	// The same text sent to PostgreSQL directly says what each name must become.
@@ -589,6 +596,7 @@ static void test_runtime_change(const string& m) {
 	run(b, "SELECT 1");
 	is(name_on_server(pid), "proxysql", m + "true to false: the old name is taken off the connection");
 	is(show(a) + " " + show(b), "login_a login_b", m + "true to false: each client keeps its name");
+	PGConnPtr n = client("");
 	run(a, "SET application_name TO 'x'");
 	for (int i = 0; i < 10; i++) run(i % 2 ? a : b, "SELECT 1", i % 4 > 1);
 	const int sent = sets_in_log(from);
@@ -598,6 +606,7 @@ static void test_runtime_change(const string& m) {
 	forward(true);
 	is(on_server(a), "x", m + "false to true: the next query brings the name");
 	is(on_server(b), "login_b", m + "false to true: and the other client's");
+	is(on_server(n), "", m + "false to true: and the empty one of a client without a name");
 
 	// A transaction ends in the mode it began in.
 	run(a, "RESET application_name");
@@ -664,7 +673,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (26 + 2 + 22 + 36 + 1 + 72 + 45 + 20 + 11 + 8 + 4 * 9 + 4 * 3 + 23) + 3);
+	plan(2 * (26 + 2 + 22 + 36 + 1 + 72 + 47 + 20 + 11 + 8 + 4 * 9 + 4 * 3 + 24) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -682,8 +691,8 @@ int main(int, char**) {
 		test_local_set_config(proto + "false: ");
 		test_local_extended(proto + "false: ");
 		test_local_implicit_txn(proto + "false: ", native);
-		test_parameter_status(proto + "false, simple: ", false, "");
-		test_parameter_status(proto + "false, extended: ", true, "");
+		test_parameter_status(proto + "false, simple: ", false);
+		test_parameter_status(proto + "false, extended: ", true);
 		test_query_cache(proto + "false, simple: ", false);
 		test_query_cache(proto + "false, extended: ", true);
 
@@ -692,8 +701,8 @@ int main(int, char**) {
 		test_forward(proto + "true, extended: ", true);
 		test_forward_frames(proto + "true: ");
 		test_forward_set_config(proto + "true: ");
-		test_parameter_status(proto + "true, simple: ", false, "proxysql");
-		test_parameter_status(proto + "true, extended: ", true, "proxysql");
+		test_parameter_status(proto + "true, simple: ", false);
+		test_parameter_status(proto + "true, extended: ", true);
 		test_query_cache(proto + "true, simple: ", false);
 		test_query_cache(proto + "true, extended: ", true);
 		test_runtime_change(proto + "change: ");

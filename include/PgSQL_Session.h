@@ -798,8 +798,6 @@ public:
 	void note_ready_queued(bool ready);
 	inline bool ready_may_get_settings(const PgSQL_Connection* backend) const;   // defined in PgSQL_Session.cpp, its only user
 	void note_reported_setting(const char* name, const char* value);
-	// What SHOW application_name gives this client: its name, else the one its backend connection has.
-	const char* shown_application_name() const;
 	// Takes over a change of pgsql-forward_application_name, once the client has nothing open.
 	void refresh_application_name_mode();
 	// The name is kept local and ProxySQL answers for it: no backend reports its changes.

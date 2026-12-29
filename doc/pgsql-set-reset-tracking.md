@@ -211,7 +211,7 @@ shows it. The next client on the backend connection never gets it.
 | `SET`, `RESET` in a multi-statement Query | PostgreSQL runs it, the session locks | Tracked, no lock |
 | `RESET ALL` in a multi-statement Query | ProxySQL resets the name, no lock | Tracked, no lock |
 | `pg_stat_activity` | `proxysql` | The client's name |
-| `SHOW` for a client without a name | Empty, as PostgreSQL gives | `proxysql` |
+| Client without a name | `SHOW` is empty, as PostgreSQL gives | The same, and `pg_stat_activity` shows an empty name |
 
 With `false` ProxySQL sends no `SET application_name` of its own, with one exception below.
 
@@ -236,7 +236,8 @@ Limits:
   comes with the next statement a backend answers. `SHOW` is right at once.
 - `false`: after `[SET application_name TO 'x', Flush]` a simple Query that fails before any Sync does not undo the SET,
   as PostgreSQL would, when ProxySQL answered all of that part. An error in the next extended part does undo it.
-- `true`: names that differ per process cost one more SET nearly every time a connection changes client.
+- `true`: names that differ per process cost one more SET nearly every time a connection changes client. A client
+  without a name has the empty one, so it costs a SET too when the connection has another, or is new (`proxysql`).
 - `true`: in a locked session `RESET` and `RESET ALL` give `proxysql`, not the login name: PostgreSQL runs them.
 - `set_config()` is tracked only when its tracking is on (it is off by default). Otherwise PostgreSQL runs it and the
   name stays on the pooled connection, as any setting does.

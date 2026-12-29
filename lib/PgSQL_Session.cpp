@@ -5433,12 +5433,6 @@ PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string va
 	return PgSQL_Apply_Result::APPLIED;
 }
 
-const char* PgSQL_Session::shown_application_name() const {
-	const PgSQL_Connection* c = client_myds->myconn;
-	if (c->var_hash[PGSQL_APPLICATION_NAME]) return c->variables[PGSQL_APPLICATION_NAME].value;
-	return c->application_name_local ? "" : "proxysql";   // the name backend connections are opened with
-}
-
 // A transaction or a group of extended messages ends in the mode it began in: its ROLLBACK then puts back on
 // the backend the name ProxySQL has for it. A locked session stays in its mode, as PostgreSQL has its settings.
 void PgSQL_Session::refresh_application_name_mode() {
@@ -5458,17 +5452,11 @@ PgSQL_Local_Reply PgSQL_Session::change_application_name(const char* dig, const 
 	if (extended_query_phase != EXTQ_PHASE_IDLE && local_reply_gets_ready() == false && transaction_state_manager) {
 		transaction_state_manager->begin_implicit();
 	}
-	const std::string before = shown_application_name();
-	const auto [login, login_hash] = client_myds->myconn->get_startup_parameter_and_hash(PGSQL_APPLICATION_NAME);
-	if (name) {
-		pgsql_variables.client_set_value(this, PGSQL_APPLICATION_NAME, pgsql_clean_application_name(name), true);
-	} else if (login_hash) {
-		pgsql_variables.client_set_value(this, PGSQL_APPLICATION_NAME, login, true);
-	} else {
-		pgsql_variables.client_reset_value(this, PGSQL_APPLICATION_NAME, true);
-	}
+	const std::string value = name ? pgsql_clean_application_name(name) :
+		client_myds->myconn->get_startup_parameter_and_hash(PGSQL_APPLICATION_NAME).first;
 	std::vector<std::pair<std::string, std::string>> param_status;
-	if (before != shown_application_name()) param_status.emplace_back("application_name", shown_application_name());
+	if (value != pgsql_variables.client_get_value(this, PGSQL_APPLICATION_NAME)) param_status.emplace_back("application_name", value);
+	pgsql_variables.client_set_value(this, PGSQL_APPLICATION_NAME, value, true);
 
 	client_myds->DSS = STATE_QUERY_SENT_NET;
 	if (extended_query_phase != EXTQ_PHASE_IDLE &&
@@ -5485,7 +5473,7 @@ PgSQL_Local_Reply PgSQL_Session::answer_show_application_name() {
 	client_myds->DSS = STATE_QUERY_SENT_NET;
 	SQLite3_result resultset(1);
 	resultset.add_column_definition(SQLITE_TEXT, "application_name");
-	char* row[1] = { (char*)shown_application_name() };
+	char* row[1] = { (char*)pgsql_variables.client_get_value(this, PGSQL_APPLICATION_NAME) };
 	resultset.add_row(row);
 	const char txn_state = NumActiveTransactions() ? 'T' : 'I';
 	// Over the extended protocol a RowDescription answers a Describe only.
@@ -5818,7 +5806,7 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 				}
 			}
 			if (idx == PGSQL_APPLICATION_NAME && current_hash != hash) {
-				param_status.emplace_back(name, shown_application_name());
+				param_status.emplace_back(name, value);
 			}
 		}
 		client_myds->myconn->reorder_dynamic_variables_idx();
@@ -11245,19 +11233,13 @@ std::vector<std::pair<std::string, std::string>> PgSQL_Session::changed_settings
 	for (int idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
 		if ((mask & (1ULL << idx)) == 0 || reported_hash[idx] == 0) continue;
 		const char* value = c->variables[idx].value;
-		uint32_t hash = c->var_hash[idx];
-		if (idx == PGSQL_APPLICATION_NAME) {
-			// Without a name of its own the client is told the one SHOW returns. In a locked session a name kept
-			// local is not the backend's.
-			if (c->application_name_local && locked_on_hostgroup != -1) continue;
-			value = shown_application_name();
-			hash = SpookyHash::Hash32(value, strlen(value), 10);
-		}
-		if (value == nullptr || hash == reported_hash[idx]) continue;
+		if (value == nullptr || c->var_hash[idx] == reported_hash[idx]) continue;
+		// In a locked session a name kept local is not the backend's.
+		if (c->is_local_name(idx) && locked_on_hostgroup != -1) continue;
 		const char* name = pgsql_tracked_variables[idx].set_variable_name;
 		if (backend && c->is_local_name(idx) == false && backend->get_pg_parameter_status(name) == nullptr) continue;
 		changed.emplace_back(name, value);
-		reported_hash[idx] = hash;
+		reported_hash[idx] = c->var_hash[idx];
 	}
 	return changed;
 }
