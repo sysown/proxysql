@@ -117,8 +117,11 @@ static void test_empty_entries() {
 	for (const std::string& payload : { "," + entry, entry + ",", entry + ",," + entry }) {
 		GTID_Server_Data sd(nullptr, LOOPBACK_ADDRESS, 0, 3306);
 		stuff_buffer(sd, "ST=" + payload + "\n");
-		ok(!sd.read_next_gtid() && !sd.active && sd.gtid_executed_to_string().empty(),
-			"An empty bootstrap entry is rejected without applying earlier entries");
+		const bool accepted = sd.read_next_gtid();
+		const std::string executed = sd.gtid_executed_to_string();
+		ok(!accepted && !sd.active && executed.empty(),
+			"An empty bootstrap entry in '%s' is rejected (accepted=%d active=%d executed='%s')",
+			payload.c_str(), accepted, sd.active, executed.c_str());
 	}
 	GTID_Server_Data empty(nullptr, LOOPBACK_ADDRESS, 0, 3306);
 	stuff_buffer(empty, "ST=\n");

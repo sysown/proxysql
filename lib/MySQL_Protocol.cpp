@@ -4889,8 +4889,11 @@ bool MySQL_Protocol::generate_COM_QUERY_from_COM_FIELD_LIST(PtrSize_t *pkt) {
 	const char* end = tablename + tablename_len;
 	std::string query = "SELECT * FROM `";
 	for (const char* c = tablename; c < end;) {
-		const unsigned int length = charset && charset->mb_valid ? charset->mb_valid(c, end) : 0;
-		if (length > 1) {
+		const size_t remaining = static_cast<size_t>(end - c);
+		const unsigned int length = charset && charset->mb_valid && remaining >= charset->char_minlen
+			? charset->mb_valid(c, end) : 0;
+		// Some fixed-width charset callbacks return their width without checking the buffer.
+		if (length > 1 && length <= remaining) {
 			query.append(c, length);
 			c += length;
 			continue;
