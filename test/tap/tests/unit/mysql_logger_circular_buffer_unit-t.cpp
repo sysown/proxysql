@@ -25,6 +25,7 @@
 #include "cpp.h"
 #include "MySQL_Logger.hpp"
 
+#include <memory>
 #include <vector>
 
 namespace {
@@ -39,27 +40,27 @@ char tmpl_client[] = "127.0.0.1:3306";
  * The copy constructor duplicates the strings and sets free_on_delete, like the
  * events log_request() inserts, so an event the buffer leaks is a real leak.
  */
-MySQL_Event* new_event() {
+std::unique_ptr<MySQL_Event> new_event() {
 	MySQL_Event tmpl(PROXYSQL_COM_QUERY, 1, tmpl_user, tmpl_schema, 1, 2, 0,
 		tmpl_client, sizeof(tmpl_client) - 1);
-	return new MySQL_Event(tmpl);
+	return std::make_unique<MySQL_Event>(tmpl);
 }
 
 /** @brief Inserts @p count events and appends their addresses to @p inserted. */
 void insert_n(MySQL_Logger_CircularBuffer& cb, size_t count, std::vector<MySQL_Event*>* inserted = nullptr) {
 	for (size_t i = 0; i < count; i++) {
-		MySQL_Event* ev = new_event();
+		auto ev = new_event();
 		if (inserted) {
-			inserted->push_back(ev);
+			inserted->push_back(ev.get());
 		}
-		cb.insert(ev);
+		cb.insert(ev.release());
 	}
 }
 
 /** @brief Frees the events get_all_events() handed over. */
 void free_events(std::vector<MySQL_Event*>& events) {
 	for (MySQL_Event* ev : events) {
-		delete ev;
+		std::unique_ptr<MySQL_Event> owner(ev);
 	}
 	events.clear();
 }

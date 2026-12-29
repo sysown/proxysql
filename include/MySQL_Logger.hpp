@@ -250,7 +250,7 @@ public:
  */
 class MySQL_Logger_CircularBuffer {
 private:
-	std::deque<MySQL_Event*> event_buffer;  ///< The internal deque storing event pointers.
+	std::deque<std::unique_ptr<MySQL_Event>> event_buffer;  ///< The internal deque storing event pointers.
 	std::mutex mutex;                        ///< Mutex for thread safety.
     std::atomic<unsigned long long> eventsAddedCount;     ///< Total number of events added to the buffer.
     std::atomic<unsigned long long> eventsDroppedCount;   ///< Total number of events dropped from the buffer.

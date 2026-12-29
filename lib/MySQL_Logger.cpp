@@ -2160,28 +2160,25 @@ MySQL_Logger_CircularBuffer::MySQL_Logger_CircularBuffer(size_t size) : event_bu
 
 MySQL_Logger_CircularBuffer::~MySQL_Logger_CircularBuffer() {
 	std::lock_guard<std::mutex> lock(mutex);
-	for (MySQL_Event* event : event_buffer) {
-		delete event;
-	}
+	event_buffer.clear();
 }
 
 void MySQL_Logger_CircularBuffer::insert(MySQL_Event* event) {
+	std::unique_ptr<MySQL_Event> owned_event(event);
 	std::lock_guard<std::mutex> lock(mutex);
 	eventsAddedCount++;
-	const size_t current_buffer_size = buffer_size.load(std::memory_order_relaxed);
+	const size_t current_buffer_size = buffer_size.load();
 	// The limit can drop to 0 after log_request() checked it: keep nothing.
 	if (current_buffer_size == 0) {
-		delete event;
 		eventsDroppedCount++;
 		return;
 	}
 	// '>=' and not '==': the limit can be lowered below the current fill.
 	while (event_buffer.size() >= current_buffer_size) {
-		delete event_buffer.front();
 		event_buffer.pop_front();
 		eventsDroppedCount++;
 	}
-	event_buffer.push_back(event);
+	event_buffer.push_back(std::move(owned_event));
 }
 
 
@@ -2192,21 +2189,22 @@ size_t MySQL_Logger_CircularBuffer::size() {
 
 void MySQL_Logger_CircularBuffer::get_all_events(std::vector<MySQL_Event*>& events) {
 	std::lock_guard<std::mutex> lock(mutex);
-	events.reserve(event_buffer.size());
-	events.insert(events.end(), event_buffer.begin(), event_buffer.end());
+	events.reserve(events.size() + event_buffer.size());
+	for (auto& event : event_buffer) {
+		events.push_back(event.release());
+	}
 	event_buffer.clear();
 }
 
 size_t MySQL_Logger_CircularBuffer::getBufferSize() const {
-	return buffer_size.load(std::memory_order_relaxed);
+	return buffer_size.load();
 }
 
 void MySQL_Logger_CircularBuffer::setBufferSize(size_t newSize) {
 	std::lock_guard<std::mutex> lock(mutex);
-	buffer_size.store(newSize, std::memory_order_relaxed);
+	buffer_size.store(newSize);
 	// Drop the oldest events that no longer fit under the new limit.
 	while (event_buffer.size() > newSize) {
-		delete event_buffer.front();
 		event_buffer.pop_front();
 		eventsDroppedCount++;
 	}
