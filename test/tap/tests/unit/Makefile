@@ -706,6 +706,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	statistics_unit-t \
 	log_utils_unit-t \
 	log_filename_variables_unit-t \
+	mysql_logger_circular_buffer_unit-t \
 	listen_validator_unit-t \
 	listeners_manager_identity_unit-t \
 	c_tokenizer_unit-t \
