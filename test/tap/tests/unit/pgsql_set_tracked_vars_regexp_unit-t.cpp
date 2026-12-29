@@ -14,6 +14,8 @@
  * Also pgsql_classify_reset_form(), which tells the reset forms (RESET, SET .. TO DEFAULT, ...)
  * an extended frame forwards and resyncs afterwards, and pgsql_is_pool_cleanup(), the statements a
  * simple multi-statement query may hold after such a reset.
+ *
+ * Also the functions that read, clean and quote an application_name (issue #6982).
  */
 
 #include "tap.h"
@@ -144,6 +146,89 @@ static void test_classify_reset_form() {
 	}
 }
 
+struct App_Name_Case {
+	const char* text;
+	bool scs_off;
+	PgSQL_App_Name_Set result;
+	const char* name;   // when result is NAME
+};
+
+// Issue #6982: the shared SET parser collapses spaces and drops comments inside a literal.
+static const std::vector<App_Name_Case> app_name_sets = {
+	{ "SET application_name TO 'a'", false, PgSQL_App_Name_Set::NAME, "a" },
+	{ "set session Application_Name='a';", false, PgSQL_App_Name_Set::NAME, "a" },
+	{ "SET \"application_name\" = 'a'", false, PgSQL_App_Name_Set::NAME, "a" },
+	{ "/* c */ SET application_name TO 'a' -- c", false, PgSQL_App_Name_Set::NAME, "a" },
+	{ "SET application_name TO 'it''s  /* x */; y'", false, PgSQL_App_Name_Set::NAME, "it's  /* x */; y" },
+	{ "SET application_name TO 'DEFAULT'", false, PgSQL_App_Name_Set::NAME, "DEFAULT" },
+	{ "SET application_name TO ''", false, PgSQL_App_Name_Set::NAME, "" },
+	{ "SET application_name = MyApp", false, PgSQL_App_Name_Set::NAME, "myapp" },
+	{ "SET application_name = \"MyApp\"", false, PgSQL_App_Name_Set::NAME, "MyApp" },
+	{ "SET application_name TO 'a\\b'", false, PgSQL_App_Name_Set::NAME, "a\\b" },
+	{ "SET application_name TO 'a\\b'", true, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO E'a'", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO $$a$$", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO U&'a'", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO my-app", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO 123", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO 'a', 'b'", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO 'a' 'b'", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO 'a", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO \"\"", false, PgSQL_App_Name_Set::UNREADABLE, "" },   // PostgreSQL refuses it
+	{ "SET application_name TO 'a'; SELECT 1", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET LOCAL application_name TO 'a'", false, PgSQL_App_Name_Set::OTHER, "" },
+	{ "SET application_name TO DEFAULT", false, PgSQL_App_Name_Set::OTHER, "" },
+	{ "SET application_name_x TO 'a'", false, PgSQL_App_Name_Set::OTHER, "" },
+	{ "SET TimeZone TO 'a'", false, PgSQL_App_Name_Set::OTHER, "" },
+	{ "SELECT 1", false, PgSQL_App_Name_Set::OTHER, "" },
+};
+
+static const std::vector<const char*> app_name_shows = {
+	"SHOW application_name", "show \"application_name\" ;", "/* c */ SHOW Application_Name -- c",
+};
+static const std::vector<const char*> not_app_name_shows = {
+	"SHOW application_name; SELECT 1", "SHOW ALL", "SHOW application_namex", "SHOW", "SELECT 1",
+};
+
+struct App_Name_Text {
+	std::string in;
+	std::string out;
+};
+// PostgreSQL 16's pg_clean_ascii(), then NAMEDATALEN - 1 bytes.
+static const std::vector<App_Name_Text> app_name_cleaned = {
+	{ "plain name", "plain name" },
+	{ "", "" },
+	{ "a\xc3\xa9\n", "a\\xc3\\xa9\\x0a" },
+	{ "~\x7f", "~\\x7f" },
+	{ std::string(63, 'x'), std::string(63, 'x') },
+	{ std::string(64, 'x'), std::string(63, 'x') },
+	{ std::string(61, 'x') + "\xc3", std::string(61, 'x') + "\\x" },
+};
+static const std::vector<App_Name_Text> app_name_quoted = {
+	{ "", "''" },
+	{ "a'b", "'a''b'" },
+	{ "a\\'b", "E'a\\\\''b'" },
+};
+
+static void test_application_name() {
+	for (const auto& c : app_name_sets) {
+		std::string name;
+		const PgSQL_App_Name_Set r = pgsql_read_set_application_name(c.text, c.scs_off, name);
+		ok(r == c.result && (r != PgSQL_App_Name_Set::NAME || name == c.name),
+		   "application_name SET, scs_off=%d: %s (got %d, '%s')", c.scs_off, c.text, (int)r, name.c_str());
+	}
+	for (const char* t : app_name_shows) ok(pgsql_is_show_application_name(t), "application_name SHOW: %s", t);
+	for (const char* t : not_app_name_shows) ok(!pgsql_is_show_application_name(t), "not an application_name SHOW: %s", t);
+	for (const auto& c : app_name_cleaned) {
+		const std::string got = pgsql_clean_application_name(c.in.c_str());
+		ok(got == c.out, "application_name of %zu bytes is stored as '%s' (got '%s')", c.in.size(), c.out.c_str(), got.c_str());
+	}
+	for (const auto& c : app_name_quoted) {
+		const std::string got = pgsql_quote_literal(c.in);
+		ok(got == c.out, "quoted as %s (got %s)", c.out.c_str(), got.c_str());
+	}
+}
+
 int main(int, char**) {
 	test_init_minimal();
 	pattern = PgSQL_Variables::build_set_tracked_vars_regexp(pgsql_variables.variables_regexp);
@@ -156,7 +241,8 @@ int main(int, char**) {
 	}
 
 	plan(tracked.size() + untracked.size() + 5 * n_names + 1 + reset_forms.size() + not_reset_forms.size() +
-		pool_cleanups.size() + not_pool_cleanups.size());
+		pool_cleanups.size() + not_pool_cleanups.size() + app_name_sets.size() + app_name_shows.size() +
+		not_app_name_shows.size() + app_name_cleaned.size() + app_name_quoted.size());
 
 	ok(pattern.find("timezone") != std::string::npos || pattern.find("TimeZone") != std::string::npos,
 	   "pattern is built from the tracked names: %s", pattern.c_str());
@@ -186,6 +272,7 @@ int main(int, char**) {
 	}
 
 	test_classify_reset_form();
+	test_application_name();
 
 	test_cleanup_minimal();
 	return exit_status();

@@ -235,6 +235,63 @@ bool pgsql_is_pool_cleanup(const char* text) {
 	return q && reset_form_ends(q);
 }
 
+PgSQL_App_Name_Set pgsql_read_set_application_name(const char* text, bool scs_off, std::string& name) {
+	name.clear();
+	const char* p = reset_form_lead(reset_form_kw(reset_form_lead(text), "SET"));
+	if (const char* q = reset_form_kw(p, "SESSION")) p = reset_form_lead(q);
+	std::string setting;
+	p = reset_form_lead(reset_form_name(p, setting));
+	if (strcasecmp(setting.c_str(), "application_name") != 0) return PgSQL_App_Name_Set::OTHER;
+	p = reset_form_lead((p && *p == '=') ? p + 1 : reset_form_kw(p, "TO"));
+	if (p == nullptr) return PgSQL_App_Name_Set::UNREADABLE;
+
+	const char quote = *p;
+	if (quote == '\'' || quote == '"') {
+		for (p++; *p != quote || p[1] == quote; p++) {
+			if (*p == '\0' || (*p == '\\' && quote == '\'' && scs_off)) return PgSQL_App_Name_Set::UNREADABLE;
+			if (*p == quote) p++;
+			name += *p;
+		}
+		p++;
+	} else {
+		if (!isalpha((unsigned char)*p) && *p != '_') return PgSQL_App_Name_Set::UNREADABLE;
+		while (isalnum((unsigned char)*p) || *p == '_' || *p == '$') name += tolower((unsigned char)*p++);
+	}
+	// PostgreSQL refuses an empty identifier.
+	if ((quote == '"' && name.empty()) || !reset_form_ends(p)) return PgSQL_App_Name_Set::UNREADABLE;
+	return (quote != '\'' && quote != '"' && name == "default") ? PgSQL_App_Name_Set::OTHER : PgSQL_App_Name_Set::NAME;
+}
+
+bool pgsql_is_show_application_name(const char* text) {
+	std::string setting;
+	const char* p = reset_form_name(reset_form_lead(reset_form_kw(reset_form_lead(text), "SHOW")), setting);
+	return p && strcasecmp(setting.c_str(), "application_name") == 0 && reset_form_ends(p);
+}
+
+std::string pgsql_clean_application_name(const char* name) {
+	std::string clean;
+	for (const unsigned char* p = (const unsigned char*)name; *p; p++) {
+		if (*p >= 32 && *p <= 126) {
+			clean += (char)*p;
+		} else {
+			char hex[5];
+			snprintf(hex, sizeof(hex), "\\x%02x", *p);
+			clean += hex;
+		}
+	}
+	return clean.substr(0, 63);   // NAMEDATALEN - 1
+}
+
+std::string pgsql_quote_literal(const std::string& value) {
+	const bool escape = value.find('\\') != std::string::npos;
+	std::string literal = escape ? "E'" : "'";
+	for (const char c : value) {
+		if (c == '\'' || c == '\\') literal += c;
+		literal += c;
+	}
+	return literal + "'";
+}
+
 bool PgSQL_Variables::client_set_hash_and_value(PgSQL_Session* session, int idx, const std::string& value, uint32_t hash) {
 	if (!session || !session->client_myds || !session->client_myds->myconn) {
 		proxy_warning("Session validation failed\n");
