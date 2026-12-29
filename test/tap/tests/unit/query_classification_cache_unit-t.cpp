@@ -82,10 +82,37 @@ static void test_cache() {
 		cache.get(QC_COMMAND, "SELECT A", 8, hash, 0, compute) == 1 && calls == 2,
 		"a lookup with the digest hash and one without it find the same entry");
 	ok(cache.get(QC_COMMAND, "SELECT B", 8, hash, 0, compute) == 3 &&
-		cache.get(QC_COMMAND, "SELECT A", 8, hash, 0, compute) == 4 &&
-		cache.get(QC_COMMAND, "SELECT B", 8, hash + 1, 0, compute) == 5 &&
-		cache.get(QC_COMMAND, "SELECT B", 8, hash + 1, 0, compute) == 5,
+		cache.get(QC_COMMAND, "SELECT A", 8, hash, 0, compute) == 1 &&
+		cache.get(QC_COMMAND, "SELECT B", 8, hash + 1, 0, compute) == 4 &&
+		cache.get(QC_COMMAND, "SELECT B", 8, hash + 1, 0, compute) == 4,
 		"a hash that belongs to another digest never returns that digest's value");
+
+	// Use deliberately colliding hashes. The hard limit is three entries,
+	// independent of the number of hash buckets allocated.
+	cache.configure(3, 32);
+	calls = 0;
+	auto collision = [&](const char* text) {
+		return cache.get(QC_COMMAND, text, strlen(text), 42, 0, compute);
+	};
+	ok(collision("A") == 1 && collision("B") == 2 && collision("C") == 3 &&
+		collision("A") == 1 && collision("B") == 2 && calls == 3,
+		"three colliding keys fit within the exact entry limit");
+	for (unsigned i = 0; i < 10; ++i) collision("A");
+	ok(collision("D") == 4 && collision("A") == 1 && collision("B") == 5,
+		"frequency purge preserves the frequently used key and removes low-hit keys");
+	// With all counts zero the fallback must free space; counters also reset
+	// after a purge, so formerly popular entries can become cold.
+	cache.configure(4, 32);
+	calls = 0;
+	collision("A"); collision("B"); collision("C"); collision("D");
+	ok(collision("E") == 5 && collision("F") == 6 && collision("D") == 4,
+		"zero-hit full table evicts a batch and preserves other entries");
+	cache.configure(2, 2048);
+	calls = 0;
+	const std::string long_a(256, 'A'), long_b(256, 'B');
+	ok(collision(long_a.c_str()) == 1 && collision(long_b.c_str()) == 2 &&
+		collision(long_a.c_str()) == 1 && collision(long_b.c_str()) == 2,
+		"distinct long keys sharing a hash keep their own results");
 
 	// The settings: what a worker passes when it refreshes its variables.
 	calls = 0;
@@ -98,7 +125,7 @@ static void test_cache() {
 	ok(get(QC_COMMAND, "SELECT ? trailing", 0) == 3, "the same settings again keep the entries");
 	cache.configure(1, 64);
 	ok(get(QC_COMMAND, "SELECT ? trailing", 0) == 4 && get(QC_COMMAND, "SELECT ? trailing", 0) == 4, "new settings empty the cache");
-	// 5 asks for 8 slots. All the digests are different: none may answer for another.
+	// A non-power-of-two entry limit still accepts distinct digests.
 	cache.configure(5, 32);
 	bool distinct = true;
 	char text[16];
@@ -371,7 +398,7 @@ static void test_thread_local_storage() {
 }
 
 int main() {
-	int tests = 55;
+	int tests = 59;
 #ifdef PROXYSQL31
 	tests += 31;
 #endif

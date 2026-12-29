@@ -3190,8 +3190,8 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_digests_max_digest_length"] = make_tuple(&variables.query_digests_max_digest_length, 16, 1*1024*1024, false);
 		VariablesPointers_int["query_digests_max_query_length"]  = make_tuple(&variables.query_digests_max_query_length,  16, 1*1024*1024, false);
 #ifdef PROXYSQL31
-		// 0 disables the cache. Each worker allocates the next power of two >= size slots,
-		// each (key_length + 32) bytes rounded up to 8, on its first eligible lookup.
+		// 0 disables the cache. Size is a hard limit on the number of entries;
+		// the worker allocates its hash index and entries on the first eligible lookup.
 		VariablesPointers_int["query_classification_cache_size"]       = make_tuple(&variables.query_classification_cache_size,        0, 1024*1024, false);
 		VariablesPointers_int["query_classification_cache_key_length"] = make_tuple(&variables.query_classification_cache_key_length, 16,   64*1024, false);
 		VariablesPointers_int["query_digest_cache_size"] = make_tuple(&variables.query_digest_cache_size, 0, 1024 * 1024, false);

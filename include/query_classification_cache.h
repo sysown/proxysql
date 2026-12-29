@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <new>
 
 #ifndef SPOOKYV2
 #include "SpookyV2.h"
@@ -30,82 +32,177 @@ enum Query_Classification_Field : unsigned {
 // is selected by the 64-bit digest that query_parser_init() computes for the statistics
 // when it covers the complete text. Otherwise all users hash the complete text.
 //
-// A worker gives the number of slots and the longest text kept with configure(), from
-// mysql-/pgsql-query_classification_cache_size and _key_length, when it refreshes its
-// variables. The users of the cache do not know them: the tokenizer is one, and it is also
-// linked on its own. A size of 0 switches the cache off; a change of either empties it. The
-// slots are one allocation of the next power of two >= size, each of (key_length + 32)
-// bytes rounded up to 8, made by the first lookup of a
-// thread with calloc(): a worker that sees few distinct digests touches few of its pages. A
-// thread that never looks anything up pays for the object alone, which is why the entries
-// are not part of it: the caches are thread_local, and glibc takes the static TLS of the
-// process out of the stack of every thread.
+// A worker configures an exact entry limit and maximum key length. The hash
+// index uses open addressing at <= 50% occupancy, so unrelated digests can
+// coexist even if their initial buckets collide. Metadata and short keys live
+// in contiguous entries; longer keys allocate storage only as needed. When a
+// miss reaches the limit, entries below half the mean hit count are evicted,
+// survivor counts are reset, and the index is rebuilt without tombstones.
+// A size of zero releases the allocation. Tables are allocated on first use
+// and live on the heap, outside the process's static thread-local storage.
 class Query_Classification_Cache {
 public:
-	// What a thread that never called configure() uses, and the defaults of the variables.
 	static constexpr uint32_t default_size = 4096;
 	static constexpr uint32_t default_key_length = 2048;
 
 private:
 	struct Entry {
-		uint32_t length_plus_one;   // 0: empty slot
-		uint32_t valid;             // one bit per field
+		static constexpr size_t inline_key_length = 128;
+		uint64_t hash = 0;
+		uint64_t hits = 0;
+		uint32_t length_plus_one = 0;
+		uint32_t valid = 0; // next free entry (index + 1) while unoccupied
 		uint32_t value[QC_FIELDS];
 		uint32_t context[QC_FIELDS];
-		// followed by key_length bytes of text
-	};
-	char* entries = nullptr;
-	Entry* last = nullptr;         // always nullptr without entries
-	uint32_t size = default_size;  // as configured; the table has the next power of two
-	uint32_t key_length = default_key_length;
-	uint32_t mask = 0;
-	bool unavailable = false;      // these settings could not be allocated
+		uint32_t allocated_length = 0;
+		std::unique_ptr<char[]> long_key;
+		char short_key[inline_key_length];
 
-	static char* key(Entry* e) { return reinterpret_cast<char*>(e + 1); }
-	size_t stride() const { return (sizeof(Entry) + key_length + 7) & ~static_cast<size_t>(7); }
+		const char* key(size_t length) const {
+			return length <= inline_key_length ? short_key : long_key.get();
+		}
+
+		bool set_key(const char* text, size_t length) {
+			if (length <= inline_key_length) {
+				memcpy(short_key, text, length);
+				return true;
+			}
+			if (allocated_length < length) {
+				std::unique_ptr<char[]> next(new (std::nothrow) char[length]);
+				if (!next) return false;
+				long_key = std::move(next);
+				allocated_length = static_cast<uint32_t>(length);
+			}
+			memcpy(long_key.get(), text, length);
+			return true;
+		}
+	};
+
+	struct Table {
+		std::unique_ptr<Entry[]> entries;
+		std::unique_ptr<uint32_t[]> buckets; // zero = empty; otherwise entry index + 1
+		uint64_t total_hits = 0;
+		uint32_t bucket_mask = 0;
+		uint32_t count = 0;
+		uint32_t next_unused = 0;
+		uint32_t free_head = 0;
+	};
+	std::unique_ptr<Table> table;
+	Entry* last = nullptr;
+	uint32_t size = default_size;
+	uint32_t key_length = default_key_length;
+	bool unavailable = false;
 
 	void release() {
-		free(entries);
-		entries = nullptr;
+		table.reset();
 		last = nullptr;
-		mask = 0;
 	}
 
 	bool allocate() {
 		if (size == 0 || unavailable) return false;
-		size_t slots = 1;
-		while (slots < size) slots <<= 1;
-		entries = static_cast<char*>(calloc(slots, stride()));
-		if (entries == nullptr) {
+		size_t buckets = 2;
+		while (buckets < static_cast<size_t>(size) * 2) buckets <<= 1;
+		std::unique_ptr<Table> next(new (std::nothrow) Table);
+		if (next) {
+			next->entries.reset(new (std::nothrow) Entry[size]);
+			next->buckets.reset(new (std::nothrow) uint32_t[buckets]());
+		}
+		if (!next || !next->entries || !next->buckets) {
 			unavailable = true;
 			return false;
 		}
-		mask = static_cast<uint32_t>(slots - 1);
+		next->bucket_mask = static_cast<uint32_t>(buckets - 1);
+		table = std::move(next);
 		return true;
 	}
 
-	// The slot of 'text', made empty if it held another text. nullptr if 'text' is not cached:
-	// no text, longer than the key, cache switched off, or no memory. Out of line: a query
-	// comes here once, for the first of its fields.
-	__attribute__((noinline)) Entry* find_slot(const char* text, size_t length, const uint64_t* known_hash) {
-		if (text == nullptr || length > key_length) return nullptr;
-		if (entries == nullptr && allocate() == false) return nullptr;
-		const uint32_t stored = static_cast<uint32_t>(length) + 1;
-		const uint64_t hash = known_hash != nullptr ? *known_hash : digest_hash(text, length);
-		Entry* e = reinterpret_cast<Entry*>(entries + static_cast<size_t>(hash & mask) * stride());
-		if (e->length_plus_one != stored || memcmp(key(e), text, length) != 0) {
-			memcpy(key(e), text, length);
-			e->length_plus_one = stored;
-			e->valid = 0;
-		}
-		last = e;
-		return e;
+	static bool matches(const Entry& entry, const char* text, size_t length) {
+		return entry.length_plus_one == length + 1 && memcmp(entry.key(length), text, length) == 0;
 	}
 
-	// The entry of 'text': the one used last, if it is that one.
+	uint32_t find_bucket(uint64_t hash, const char* text, size_t length) const {
+		uint32_t bucket = hash & table->bucket_mask;
+		while (const uint32_t id = table->buckets[bucket]) {
+			const Entry& entry = table->entries[id - 1];
+			if (entry.hash == hash && matches(entry, text, length)) break;
+			bucket = (bucket + 1) & table->bucket_mask;
+		}
+		return bucket;
+	}
+
+	void index_entry(uint32_t id) {
+		uint32_t bucket = table->entries[id - 1].hash & table->bucket_mask;
+		while (table->buckets[bucket]) bucket = (bucket + 1) & table->bucket_mask;
+		table->buckets[bucket] = id;
+	}
+
+	// Full tables have no free entries. Round the fractional threshold up
+	// so the strict integer comparison implements hits < average / 2.
+	// If nobody qualifies, evict up to half of the least-used entries to
+	// guarantee space even when all counters are equal (including zero).
+	__attribute__((noinline)) void purge() {
+		const uint64_t divisor = static_cast<uint64_t>(table->count) * 2;
+		const uint64_t threshold = table->total_hits / divisor + (table->total_hits % divisor != 0);
+		uint64_t minimum = UINT64_MAX;
+		uint32_t victims = 0;
+		for (uint32_t i = 0; i < table->next_unused; ++i) {
+			const uint64_t hits = table->entries[i].hits;
+			if (hits < minimum) minimum = hits;
+			victims += hits < threshold;
+		}
+		const bool fallback = victims == 0;
+		uint32_t fallback_limit = (table->count + 1) / 2;
+		last = nullptr;
+		memset(table->buckets.get(), 0, (static_cast<size_t>(table->bucket_mask) + 1) * sizeof(uint32_t));
+		for (uint32_t i = 0; i < table->next_unused; ++i) {
+			Entry& entry = table->entries[i];
+			const bool evict = fallback ? (entry.hits == minimum && fallback_limit != 0) : entry.hits < threshold;
+			entry.hits = 0;
+			if (evict) {
+				if (fallback) --fallback_limit;
+				entry.length_plus_one = 0;
+				entry.valid = table->free_head;
+				table->free_head = i + 1;
+				--table->count;
+			} else {
+				index_entry(i + 1);
+			}
+		}
+		table->total_hits = 0;
+	}
+
+	__attribute__((noinline)) Entry* find_slot(const char* text, size_t length, const uint64_t* known_hash) {
+		if (text == nullptr || length > key_length) return nullptr;
+		if (!table && !allocate()) return nullptr;
+		const uint64_t hash = known_hash != nullptr ? *known_hash : digest_hash(text, length);
+		uint32_t bucket = find_bucket(hash, text, length);
+		const uint32_t existing = table->buckets[bucket];
+		if (existing) {
+			last = &table->entries[existing - 1];
+			return last;
+		}
+		if (table->count == size) {
+			purge();
+			bucket = find_bucket(hash, text, length);
+		}
+		const uint32_t id = table->free_head ? table->free_head : table->next_unused + 1;
+		Entry& entry = table->entries[id - 1];
+		if (!entry.set_key(text, length)) return nullptr;
+		if (table->free_head) table->free_head = entry.valid;
+		else ++table->next_unused;
+		entry.hash = hash;
+		entry.length_plus_one = static_cast<uint32_t>(length) + 1;
+		entry.valid = 0;
+		entry.hits = 0;
+		table->buckets[bucket] = id;
+		++table->count;
+		last = &entry;
+		return last;
+	}
+
 	__attribute__((always_inline)) inline Entry* find(const char* text, size_t length, const uint64_t* known_hash) {
 		Entry* e = last;
-		if (e != nullptr && text != nullptr && e->length_plus_one == length + 1 && memcmp(key(e), text, length) == 0) return e;
+		if (e != nullptr && text != nullptr && matches(*e, text, length)) return e;
 		return find_slot(text, length, known_hash);
 	}
 
@@ -114,9 +211,13 @@ private:
 		const uint64_t* known_hash, uint32_t context, Compute&& compute) {
 		const uint32_t bit = 1u << field;
 		Entry* e = find(text, length, known_hash);
-		if (e != nullptr && (e->valid & bit) && e->context[field] == context) return e->value[field];
+		if (e != nullptr && (e->valid & bit) && e->context[field] == context) {
+			++e->hits;
+			++table->total_hits;
+			return e->value[field];
+		}
 		const uint32_t value = compute();
-		// compute() may have looked up another text, and taken this slot for it.
+		// A nested lookup may have evicted the entry, so locate it again.
 		if (e != nullptr && (e = find(text, length, known_hash)) != nullptr) {
 			e->value[field] = value;
 			e->context[field] = context;
@@ -129,7 +230,7 @@ public:
 	Query_Classification_Cache() = default;
 	Query_Classification_Cache(const Query_Classification_Cache&) = delete;
 	Query_Classification_Cache& operator=(const Query_Classification_Cache&) = delete;
-	~Query_Classification_Cache() { free(entries); }
+	~Query_Classification_Cache() = default;
 
 	// The number of entries (0: no cache) and the longest text kept. New values empty the
 	// cache; the next lookup allocates it again. Values that cannot be used are taken as 0:
