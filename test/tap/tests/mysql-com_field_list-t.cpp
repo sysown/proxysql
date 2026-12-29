@@ -59,7 +59,7 @@ int main(int, char**) {
 		return exit_status();
 	}
 
-	plan(10);
+	plan(12);
 
 	MYSQL* admin = mysql_init(nullptr);
 	MYSQL* proxy = mysql_init(nullptr);
@@ -156,6 +156,21 @@ int main(int, char**) {
 		translated_query_count(admin) >= 2,
 		"Both COM_FIELD_LIST calls reached the backend as translated SELECT queries"
 	);
+
+	// A table whose name has a backtick: the translated SELECT must quote it.
+	const bool tick_table_ready =
+		execute(proxy, "DROP TABLE IF EXISTS test.`cfl``tick`") &&
+		execute(proxy, "CREATE TABLE test.`cfl``tick` (tick_id INT NOT NULL)");
+	ok(tick_table_ready, "Created a table whose name has a backtick");
+	fields = tick_table_ready ? mysql_list_fields(proxy, "cfl`tick", nullptr) : nullptr;
+	const bool tick_fields = fields && mysql_num_fields(fields) == 1 &&
+		strcmp(mysql_fetch_fields(fields)[0].name, "tick_id") == 0;
+	ok(tick_fields, "mysql_list_fields returns the field of a table whose name has a backtick%s%s",
+		fields ? "" : ", error: ", fields ? "" : mysql_error(proxy));
+	if (fields) {
+		mysql_free_result(fields);
+	}
+	execute(proxy, "DROP TABLE IF EXISTS test.`cfl``tick`");
 
 	mysql_close(proxy);
 	mysql_close(admin);
