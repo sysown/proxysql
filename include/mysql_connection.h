@@ -116,7 +116,7 @@ class MySQL_Connection {
 	char * connect_start_DNS_lookup();
 	void connect_start_SetSslSettings();
 	void ProcessQueryAndSetStatusFlags_Warnings(char *);
-	void ProcessQueryAndSetStatusFlags_UserVariables(char *, int);
+	void ProcessQueryAndSetStatusFlags_UserVariables(char *, int, uint32_t);
 	void ProcessQueryAndSetStatusFlags_Savepoint(char *);
 	void ProcessQueryAndSetStatusFlags_SetBackslashEscapes();
 	uint8_t scalar_query_stage { 0 };
@@ -345,6 +345,8 @@ class MySQL_Connection {
 	bool MultiplexDisabled(bool check_delay_token = true);
 	bool IsKeepMultiplexEnabledVariables(char *query_digest_text);
 	void ProcessQueryAndSetStatusFlags(char *query_digest_text, bool user_variable_usage_is_safe);
+	static uint32_t classify_digest_facts(const char* query_digest_text);
+	void ProcessQueryAndSetStatusFlags(char *query_digest_text, bool user_variable_usage_is_safe, uint32_t facts);
 	void optimize();
 	void close_mysql();
 

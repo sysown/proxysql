@@ -47,6 +47,9 @@ class MySQL_STMT_Global_info {
 	uint64_t digest;
 	MYSQL_COM_QUERY_command MyComQueryCmd;
 	char * digest_text;
+#ifdef PROXYSQL31
+	uint32_t digest_facts = 0; // immutable once digest_text is published
+#endif
 	uint64_t hash;
 	char *username;
 	char *schemaname;
@@ -77,6 +80,7 @@ class MySQL_STMT_Global_info {
 	MySQL_STMT_Global_info(uint64_t id, char *u, char *s, char *q, unsigned int ql, char *fc, MYSQL_STMT *stmt, uint64_t _h);
 	void update_metadata(MYSQL_STMT *stmt);
 	~MySQL_STMT_Global_info();
+	void set_digest(const char* text, uint64_t hash, MYSQL_COM_QUERY_command command);
 	void calculate_mem_usage();
 };
 
