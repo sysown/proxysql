@@ -128,8 +128,9 @@ public:
     bool has_implicit() const { return implicit; }
     // Any snapshot, explicit or implicit: a statement can then put the settings back.
     bool has_snapshot() const { return !transaction_state.empty(); }
-    // At the frame's end with the backend idle. failed: both copies go back to the snapshot.
-    void resolve_implicit(bool failed);
+    // At the frame's end with the backend idle. failed: both copies go back to the snapshot, only the client's
+    // without backend_too (no backend ran the frame's statements, or its connection is dropped).
+    void resolve_implicit(bool failed, bool backend_too = true);
     // At the frame's end with the backend in a transaction: it becomes that transaction's snapshot.
     void adopt_implicit() { implicit = false; }
     // The backend reported the transaction aborted ('E') at a cycle boundary. PostgreSQL answers a
@@ -188,7 +189,7 @@ private:
     void start_transaction();
     void commit();
     void rollback(bool rollback_and_chain);
-    void restore_snapshot(const PgSQL_Variable_Snapshot& var_snapshot);
+    void restore_snapshot(const PgSQL_Variable_Snapshot& var_snapshot, bool backend_too = true);
     void restore_innermost();
     __attribute__((noinline)) bool handle_savepoint_cmd(TxnCmd& cmd);
     bool add_savepoint(std::string_view name);

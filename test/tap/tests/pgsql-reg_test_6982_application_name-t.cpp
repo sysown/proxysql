@@ -111,9 +111,80 @@ static int sets_in_log(long long from) {
 		diag("the marker did not reach the server's log");
 		return -1;
 	}
-	static const std::regex set_re("(statement|execute [^:]*): *(SET|RESET|SELECT set_config)[^\n]*application_name", std::regex::icase);
+	static const std::regex set_re("LOG: *(statement|execute [^:]*): *(SET|RESET|SELECT set_config)[^\n]*application_name", std::regex::icase);
 	return std::distance(std::sregex_iterator(log.second.begin(), log.second.end(), set_re), std::sregex_iterator());
 }
+
+// ---- extended-query frames, message by message ----
+
+static void put(std::vector<uint8_t>& b, const string& text) { b.insert(b.end(), text.c_str(), text.c_str() + text.size() + 1); }
+static void put16(std::vector<uint8_t>& b, int v) { b.push_back((v >> 8) & 0xff); b.push_back(v & 0xff); }
+
+struct Raw {
+	PgConnection c{ 10000 };
+
+	explicit Raw(const string& name) {
+		c.setOptions("-c application_name=" + name);
+		c.connect(cl.pgsql_host, cl.pgsql_port, cl.pgsql_root_username, cl.pgsql_root_username, cl.pgsql_root_password);
+	}
+
+	// What the client reads, without ParseComplete, BindComplete, notices and settings: DataRow as its first
+	// value, CommandComplete as [tag], an error as !SQLSTATE, ReadyForQuery as Z and its state, else the type.
+	static string text_of(char type, const std::vector<uint8_t>& b) {
+		if (type == '1' || type == '2' || type == 'N' || type == 'S') return "";
+		if (type == 'D') return string(b.begin() + 6, b.end());
+		if (type == 'C') return "[" + string((const char*)b.data()) + "]";
+		if (type == 'Z') return string("Z") + (char)b[0];
+		if (type != 'E') return string(1, type);
+		for (size_t i = 0; i < b.size() && b[i]; i += 1 + strlen((const char*)&b[i + 1]) + 1) {
+			if (b[i] == 'C') return "!" + string((const char*)&b[i + 1]);
+		}
+		return "!";
+	}
+
+	void execute(const string& statement) {
+		std::vector<uint8_t> bind;
+		put(bind, "");
+		put(bind, statement);
+		for (int i = 0; i < 3; i++) put16(bind, 0);
+		c.sendMessage('B', bind);
+		c.sendMessage('E', { 0, 0, 0, 0, 0 });
+	}
+
+	string replies(bool until_ready) {
+		string got;
+		auto add = [&got] (char type, const std::vector<uint8_t>& b) {
+			const string t = text_of(type, b);
+			if (t.empty() == false) got += (got.empty() ? "" : " ") + t;
+		};
+		if (until_ready == false) {
+			for (const auto& m : c.readUntilQuiet(300)) add(m.first, m.second);
+			return got;
+		}
+		char type = 0;
+		std::vector<uint8_t> b;
+		while (type != 'Z') {
+			c.readMessage(type, b);
+			add(type, b);
+		}
+		return got;
+	}
+
+	// Parse, Bind, Execute of each statement in one write, ended by a Sync or a Flush.
+	string frame(const std::vector<string>& statements, bool sync = true) {
+		c.beginBuffering();
+		for (const string& sql : statements) {
+			c.prepareStatement("", sql, false);
+			execute("");
+		}
+		if (sync) c.sendSync(); else c.sendFlush();
+		c.endBuffering();
+		return replies(sync);
+	}
+
+	string query(const string& sql) { c.sendQuery(sql); return replies(true); }
+	string show() { return frame({ "SHOW application_name" }); }
+};
 
 // ---- false: the name stays in ProxySQL ----
 
@@ -162,6 +233,107 @@ static void test_local_simple(const string& m) {
 	ok(locked_on(a) == -1, "%sRESET ALL; SELECT 1 does not lock the session", m.c_str());
 }
 
+// Issue #6982: the extended SET reached the pooled connection.
+static void test_local_extended(const string& m) {
+	const long long from = log_end();
+	PGConnPtr a = client("login_a");
+	PGConnPtr b = client("login_b");
+	const string pid = pid_of(a);
+	is(run(a, "SET application_name TO 'leaked_name'", true), "", m + "extended SET succeeds");
+	is(show(a, true), "leaked_name", m + "extended SHOW returns the name that was SET");
+	is(name_on_server(pid), "proxysql", m + "PostgreSQL is not told the name of an extended SET");
+	is(run(b, "SELECT current_setting('application_name')"), "proxysql", m + "the next client on the connection does not get it");
+	is(pid_of(b), pid, m + "the next client was on the same connection");
+	for (const char* reset : { "RESET application_name", "SET application_name TO DEFAULT", "RESET ALL", "DISCARD ALL" }) {
+		run(a, "SET application_name TO 'x'", true);
+		run(a, reset, true);
+		is(show(a, true), "login_a", m + "extended " + reset + " returns to the login name");
+	}
+
+	// Both clients' statements are one entry in ProxySQL's cache of prepared statements.
+	for (PGconn* c : { a.get(), b.get() }) value_of(PQprepare(c, "s", "SET application_name TO 'same_text'", 0, NULL));
+	is(value_of(PQexecPrepared(a.get(), "s", 0, NULL, NULL, NULL, 0)), "", m + "a prepared SET succeeds");
+	is(show(a), "same_text", m + "a prepared SET sets the name");
+	is(show(b), "login_b", m + "the client that only prepared it keeps its name");
+
+	const int sent = sets_in_log(from);
+	ok(sent == 0, "%sPostgreSQL ran no SET of the name, extended (%d)", m.c_str(), sent);
+
+	// In an aborted transaction both go to PostgreSQL, which refuses them.
+	run(a, "BEGIN");
+	run(a, "SELECT 1/0");
+	for (const bool extended : { false, true }) {
+		const string how = m + (extended ? "extended " : "simple ");
+		is(run(a, "SET application_name TO 'x'", extended), "ERR 25P02", how + "SET in an aborted transaction");
+		is(show(a, extended), "ERR 25P02", how + "SHOW in an aborted transaction");
+	}
+	run(a, "ROLLBACK");
+	is(show(a), "same_text", m + "the name after the aborted transaction");
+	ok(locked_on(a) == -1 && locked_on(b) == -1, "%snone of it locks the session, extended", m.c_str());
+
+	Raw r("login_r");
+	is(r.frame({ "SELECT 1", "SET application_name TO 'p'", "SHOW application_name" }),
+		"1 [SELECT 1] [SET] p [SHOW] ZI", m + "a SET and a SHOW in a pipeline");
+	r.c.prepareStatement("show", "SHOW application_name", false);
+	r.c.sendMessage('D', { 'S', 's', 'h', 'o', 'w', 0 });
+	r.c.sendSync();
+	is(r.replies(true), "t T ZI", m + "Describe of a prepared SHOW");
+	r.execute("show");
+	r.c.sendSync();
+	is(r.replies(true), "p [SHOW] ZI", m + "Execute of a described SHOW sends no RowDescription");
+}
+
+// The statements before a Sync are one transaction: an error undoes the SETs before it.
+static void test_local_implicit_txn(const string& m) {
+	struct Case {
+		std::vector<string> frame;
+		string reply;
+		string name;
+	};
+	const string x = "SET application_name TO 'x'";
+	const std::vector<Case> cases = {
+		{ { x, "SELECT 1/0" }, "[SET] !22012 ZI", "before" },
+		{ { "INSERT INTO reg_test_6982 VALUES (1)", x, "SELECT 1/0" }, "[INSERT 0 1] [SET] !22012 ZI", "before" },
+		{ { x, "SET TimeZone TO 'bad'" }, "[SET] !22023 ZI", "before" },
+		{ { "RESET application_name", "SELECT 1/0" }, "[RESET] !22012 ZI", "before" },
+		{ { x, "SELECT 1" }, "[SET] 1 [SELECT 1] ZI", "x" },
+		{ { "SELECT 1", x }, "1 [SELECT 1] [SET] ZI", "x" },
+		{ { "SET application_name TO 'y'", x }, "[SET] [SET] ZI", "x" },
+		{ { x }, "[SET] ZI", "x" },
+	};
+	Raw r("login_r");
+	for (const Case& c : cases) {
+		string what = m;
+		for (const string& sql : c.frame) what += "[" + sql + "]";
+		r.frame({ "SET application_name TO 'before'" });
+		is(r.frame(c.frame), c.reply, what + " replies");
+		is(r.show(), c.name + " [SHOW] ZI", what + " name after it");
+		r.frame({ "SELECT 1/0" });
+		is(r.show(), c.name + " [SHOW] ZI", what + " name after a later error");
+	}
+	is(pg_scalar(direct.get(), "SELECT count(*) FROM reg_test_6982"), "0", m + "the failed frame inserted no row");
+
+	r.frame({ "SET application_name TO 'before'" });
+	is(r.frame({ x }, false), "[SET]", m + "a SET ended by a Flush");
+	is(r.frame({ "SELECT 1/0" }), "!22012 ZI", m + "an error after the Flush");
+	is(r.show(), "before [SHOW] ZI", m + "the error after the Flush undoes the SET");
+	r.frame({ x }, false);
+	is(r.frame({}), "ZI", m + "a Sync after the Flush");
+	r.frame({ "SELECT 1/0" });
+	is(r.show(), "x [SHOW] ZI", m + "the Sync after the Flush keeps the SET");
+
+	r.frame({ "SET application_name TO 'before'" });
+	is(r.frame({ x, "BEGIN" }), "[SET] [BEGIN] ZT", m + "a SET before a BEGIN in the same frame");
+	r.query("ROLLBACK");
+	is(r.show(), "before [SHOW] ZI", m + "the ROLLBACK undoes the SET before the BEGIN");
+
+	// The temporary table keeps the connection; the zone below is not sent to it yet when the frame fails.
+	r.query("CREATE TEMP TABLE reg_test_6982_pin (i int)");
+	r.query("SET TimeZone TO 'Asia/Tokyo'");
+	is(r.frame({ x, "SET TimeZone TO 'bad'" }), "[SET] !22023 ZI", m + "an error while a connection is kept");
+	is(r.query("SELECT current_setting('TimeZone')"), "T Asia/Tokyo [SELECT 1] ZI", m + "the zone set before it still reaches PostgreSQL");
+}
+
 // ProxySQL reads set_config() only with ParserSQL on (pgsql-query_processor_parser).
 static void test_local_set_config(const string& m) {
 	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "1");
@@ -170,6 +342,8 @@ static void test_local_set_config(const string& m) {
 	is(run(a, "SELECT set_config('application_name','cfg',false)"), "cfg", m + "set_config() returns the name");
 	is(show(a), "cfg", m + "set_config() sets the name");
 	ok(locked_on(a) == -1 && sets_in_log(from) == 0, "%sset_config() is answered by ProxySQL", m.c_str());
+	is(run(a, "SELECT set_config('application_name','ext',false)", true), "ext", m + "extended set_config() returns the name");
+	ok(locked_on(a) == HG, "%sextended set_config() locks the session", m.c_str());
 	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "0");
 }
 
@@ -196,13 +370,15 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * 25);
+	plan(2 * (25 + 2 + 22 + 34));
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
 	direct = pg_connect_checked(pg_server_opts(cl), "PostgreSQL");
 	if (!admin || !direct) BAIL_OUT("cannot connect to the admin interface or to PostgreSQL");
 	if (!setup()) BAIL_OUT("cannot set up hostgroup %d", HG);
+	pg_exec_ok(direct.get(), "DROP TABLE IF EXISTS reg_test_6982");
+	pg_exec_ok(direct.get(), "CREATE TABLE reg_test_6982 (i int)");
 	pg_pool_cleanup_t cleanup(admin.get(), { HG });
 
 	for (const bool native : { true, false }) {
@@ -210,6 +386,9 @@ int main(int, char**) {
 		ok(set_mode(false, native), "%spgsql-forward_application_name=false", proto.c_str());
 		test_local_simple(proto + "false: ");
 		test_local_set_config(proto + "false: ");
+		test_local_extended(proto + "false: ");
+		test_local_implicit_txn(proto + "false: ");
 	}
+	pg_exec_ok(direct.get(), "DROP TABLE reg_test_6982");
 	return exit_status();
 }

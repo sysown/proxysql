@@ -90,14 +90,16 @@ void PgSQL_ExplicitTxnStateMgr::begin_implicit() {
 	implicit = true;
 }
 
-void PgSQL_ExplicitTxnStateMgr::resolve_implicit(bool failed) {
+void PgSQL_ExplicitTxnStateMgr::resolve_implicit(bool failed, bool backend_too) {
 	if (implicit == false) return;
-	// rollback() rewrites the attached backend's copies too; without one the snapshot can only be dropped.
-	if (failed && session->mybe && session->mybe->server_myds && session->mybe->server_myds->myconn) {
-		rollback(false);
-	} else {
-		reset_state();
+	if (failed) {
+		if (backend_too && session->mybe && session->mybe->server_myds && session->mybe->server_myds->myconn) {
+			rollback(false);
+			return;
+		}
+		restore_snapshot(transaction_state.front(), false);
 	}
+	reset_state();
 }
 
 void PgSQL_ExplicitTxnStateMgr::commit() {
@@ -128,12 +130,13 @@ void PgSQL_ExplicitTxnStateMgr::commit() {
 }
 
 // Both copies take the snapshot's values: what ROLLBACK, ROLLBACK TO and an abort leave on the backend.
-void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& var_snapshot) {
+// backend_too: false when no backend, or none attached now, ran the transaction.
+void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& var_snapshot, bool backend_too) {
     for (int idx = 0; idx < PGSQL_NAME_LAST_HIGH_WM; idx++) {
         uint32_t hash = var_snapshot.var_hash[idx];
         if (hash != 0) {
             uint32_t client_hash = pgsql_variables.client_get_hash(session, idx);
-            uint32_t server_hash = pgsql_variables.server_get_hash(session, idx);
+            uint32_t server_hash = backend_too ? pgsql_variables.server_get_hash(session, idx) : hash;
 
             // A partial DateStyle SET takes the part it lacks from current_datestyle: it follows the client copy.
             if (idx == PGSQL_DATESTYLE)
@@ -146,11 +149,11 @@ void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& 
                 continue;
 
             pgsql_variables.client_set_hash_and_value(session, idx, var_snapshot.var_value[idx], hash);
-            pgsql_variables.server_set_hash_and_value(session, idx, var_snapshot.var_value[idx], hash);
+            if (backend_too) pgsql_variables.server_set_hash_and_value(session, idx, var_snapshot.var_value[idx], hash);
         } else {
             assert(idx >= PGSQL_NAME_LAST_LOW_WM); // Critical parameters/variables cannot be null
             pgsql_variables.client_reset_value(session, idx, false);
-            pgsql_variables.server_reset_value(session, idx, false);
+            if (backend_too) pgsql_variables.server_reset_value(session, idx, false);
         }
     }
     // ROLLBACK, ROLLBACK TO, the abort restore, an aborted COMMIT and resolve_implicit(true) all land
@@ -158,7 +161,7 @@ void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& 
     session->settings_report_pending = true;
     // reuse of connection that has extra param set in connection
     session->client_myds->myconn->reorder_dynamic_variables_idx();
-	if (session->mybe) {
+	if (backend_too && session->mybe) {
 		session->mybe->server_myds->myconn->reorder_dynamic_variables_idx();
 
         verify_server_variables(session);

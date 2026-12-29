@@ -2560,6 +2560,7 @@ __implicit_flush:
 							if (extq_group_open && extq_group_holds_work == false) {
 								// Every part of the group was answered here: nothing to join, the Query runs as
 								// after a Sync.
+								if (transaction_state_manager) transaction_state_manager->resolve_implicit(false);
 								extq_group_end();
 							}
 							extended_query_phase = EXTQ_PHASE_IDLE;
@@ -2932,6 +2933,7 @@ __implicit_flush:
 								// backend has work no Sync concluded: the Sync goes there and its reply ends the frame.
 								set_status(extq_sync_step(true));
 							} else if (rc == 0) {
+								if (transaction_state_manager) transaction_state_manager->resolve_implicit(false);
 								extq_group_end();
 							}
 						}
@@ -3745,6 +3747,7 @@ handler_again:
 			}
 			proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Extended query sync completed for session %p\n", this);
 			// we are done with extended query sync
+			if (transaction_state_manager && extq_held_unsynced() == false) transaction_state_manager->resolve_implicit(false);
 			extq_group_end();
 
 			if (PgSQL_Backend* _mybe = find_backend(current_hostgroup)) {
@@ -5430,8 +5433,28 @@ const char* PgSQL_Session::shown_application_name() const {
 	return c->application_name_local ? "" : "proxysql";   // the name backend connections are opened with
 }
 
-PgSQL_Local_Reply PgSQL_Session::answer_application_name(const char* dig, const std::vector<std::pair<std::string, std::string>>& param_status) {
+PgSQL_Local_Reply PgSQL_Session::change_application_name(const char* dig, const char* name) {
+	// In a frame that goes on, a later error undoes the change, as PostgreSQL's implicit transaction does.
+	if (extended_query_phase != EXTQ_PHASE_IDLE && local_reply_gets_ready() == false && transaction_state_manager) {
+		transaction_state_manager->begin_implicit();
+	}
+	const std::string before = shown_application_name();
+	const auto [login, login_hash] = client_myds->myconn->get_startup_parameter_and_hash(PGSQL_APPLICATION_NAME);
+	if (name) {
+		pgsql_variables.client_set_value(this, PGSQL_APPLICATION_NAME, pgsql_clean_application_name(name), true);
+	} else if (login_hash) {
+		pgsql_variables.client_set_value(this, PGSQL_APPLICATION_NAME, login, true);
+	} else {
+		pgsql_variables.client_reset_value(this, PGSQL_APPLICATION_NAME, true);
+	}
+	std::vector<std::pair<std::string, std::string>> param_status;
+	if (before != shown_application_name()) param_status.emplace_back("application_name", shown_application_name());
+
 	client_myds->DSS = STATE_QUERY_SENT_NET;
+	if (extended_query_phase != EXTQ_PHASE_IDLE &&
+		(CurrentQuery.extended_query_info.flags & PGSQL_EXTENDED_QUERY_FLAG_DESCRIBE_PORTAL) != 0) {
+		client_myds->myprot.generate_no_data_packet(true);
+	}
 	const char txn_state = NumActiveTransactions() ? 'T' : 'I';
 	client_myds->myprot.generate_ok_packet(true, local_reply_gets_ready(), NULL, 0, dig, txn_state, NULL, param_status);
 	RequestEnd(NULL, false);
@@ -5445,7 +5468,10 @@ PgSQL_Local_Reply PgSQL_Session::answer_show_application_name() {
 	char* row[1] = { (char*)shown_application_name() };
 	resultset.add_row(row);
 	const char txn_state = NumActiveTransactions() ? 'T' : 'I';
-	SQLite3_to_Postgres(client_myds->PSarrayOUT, &resultset, nullptr, 0, "SHOW", local_reply_gets_ready(), txn_state);
+	// Over the extended protocol a RowDescription answers a Describe only.
+	const bool described = extended_query_phase == EXTQ_PHASE_IDLE ||
+		(CurrentQuery.extended_query_info.flags & PGSQL_EXTENDED_QUERY_FLAG_DESCRIBE_PORTAL) != 0;
+	SQLite3_to_Postgres(client_myds->PSarrayOUT, &resultset, nullptr, 0, "SHOW", local_reply_gets_ready(), txn_state, described);
 	RequestEnd(NULL, false);
 	return PgSQL_Local_Reply::SENT;
 }
@@ -5459,10 +5485,9 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		unable_to_parse_set_statement(lock_hostgroup, true);
 		return PgSQL_Local_Reply::NONE;
 	}
-	if (name_set == PgSQL_App_Name_Set::NAME && extended_query_phase == EXTQ_PHASE_IDLE) {
-		std::vector<std::pair<std::string, std::string>> param_status;
-		apply_tracked_variable(PGSQL_APPLICATION_NAME, app_name, param_status);   // cannot fail: any name is valid
-		return answer_application_name(dig, param_status);
+	if (name_set == PgSQL_App_Name_Set::NAME &&
+		(extended_query_phase == EXTQ_PHASE_IDLE || client_myds->myconn->is_local_name(PGSQL_APPLICATION_NAME))) {
+		return change_application_name(dig, app_name.c_str());
 	}
 	std::string nq = std::string((char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
 	RE2::GlobalReplace(&nq, re_versioned_set_comment, "SET\\1");
@@ -5802,7 +5827,6 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 			if (client_hash == 0 && current_hash != 0) {
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 8, "Resetting connection variable %s to DEFAULT\n", name);
 				pgsql_variables.client_reset_value(this, idx, true);
-				if (idx == PGSQL_APPLICATION_NAME) param_status.emplace_back(name, shown_application_name());
 			} else if (client_hash != 0 && current_hash != client_hash) {
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 8, "Changing connection %s to %s\n", name, client_value);
 				if (!pgsql_variables.client_set_value(this, idx, client_value, true)) {
@@ -6195,6 +6219,12 @@ PgSQL_Local_Reply PgSQL_Session::handle_set_config(const char* dig, bool* lock_h
 		return PgSQL_Local_Reply::NONE;
 	}
 
+	// PostgreSQL runs an extended set_config(): a name kept local would reach it.
+	if (extended_query_phase != EXTQ_PHASE_IDLE && client_myds->myconn->is_local_name(idx)) {
+		unable_to_parse_set_statement(lock_hostgroup, true);
+		return PgSQL_Local_Reply::NONE;
+	}
+
 	std::string value = call.value;
 	if (call.value_null) {
 		// Over the extended protocol a NULL value is not tracked: PostgreSQL resets the backend
@@ -6393,6 +6423,10 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 			if (is_set && reset_idx == PGSQL_CLIENT_ENCODING) {
 				__sync_fetch_and_add(&PgHGM->status.frontend_set_client_encoding, 1);
 			}
+			if (reset_idx == PGSQL_APPLICATION_NAME &&
+				(extended_query_phase == EXTQ_PHASE_IDLE || client_myds->myconn->is_local_name(reset_idx))) {
+				return change_application_name(stmt, nullptr);
+			}
 			if (extended_query_phase == EXTQ_PHASE_IDLE) {
 				// Answered here as RESET is, SET NAMES and SET x TO DEFAULT included.
 				return handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___handle_RESET_command(stmt, lock_hostgroup, reset_all, reset_idx);
@@ -6468,7 +6502,7 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 		}
 	}
 
-	if (client_myds->myconn->application_name_local && locked_on_hostgroup == -1 && extended_query_phase == EXTQ_PHASE_IDLE &&
+	if (client_myds->myconn->application_name_local && locked_on_hostgroup == -1 &&
 		pgsql_is_show_application_name((const char*)CurrentQuery.QueryPointer)) {
 		return answer_show_application_name();
 	}
@@ -9647,12 +9681,14 @@ void PgSQL_Session::reset_extended_query_frame(bool backend_saw_error) {
 	// unfinished batch. Unless the backend is the one that failed it, it never saw an error and still
 	// believes the batch succeeded -- and telling it the batch is over COMMITS work the client was
 	// told had failed. Dropping the connection is what makes PostgreSQL roll that back.
-	if (backend_saw_error == false && mybe && mybe->server_myds && mybe->server_myds->myconn &&
-		mybe->server_myds->myconn->is_pipeline_active() == true) {
-		proxy_warning("extq: frame refused locally with the backend mid-batch; "
-			"discarding the backend connection so its work is rolled back\n");
-		if (transaction_state_manager) transaction_state_manager->resolve_implicit(true);
-		mybe->server_myds->destroy_MySQL_Connection_From_Pool(false);
+	if (backend_saw_error == false) {
+		// Client copies only: a backend holding the frame's work is dropped below, any other had no part in it.
+		if (transaction_state_manager) transaction_state_manager->resolve_implicit(true, false);
+		if (mybe && mybe->server_myds && mybe->server_myds->myconn && mybe->server_myds->myconn->is_pipeline_active() == true) {
+			proxy_warning("extq: frame refused locally with the backend mid-batch; "
+				"discarding the backend connection so its work is rolled back\n");
+			mybe->server_myds->destroy_MySQL_Connection_From_Pool(false);
+		}
 	}
 	proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Session=%p client_myds=%p. Discarding all '%lu' messages in extended query frame\n",
 		this, client_myds, extended_query_frame.size());
@@ -9737,8 +9773,8 @@ void PgSQL_Session::commit_pending_named_bind() {
 static const size_t EXTQ_BATCH_MAX_ENTRIES = 1024;
 
 // The statements the session handles itself, which need everything before them to have run. The
-// one-message path handles them: SET, RESET, DISCARD, DEALLOCATE and pg_backend_pid() at Execute,
-// LISTEN and COPY at Parse. Leading whitespace and comments are skipped, as a digest has none.
+// one-message path handles them: SET, RESET, DISCARD, DEALLOCATE, SHOW application_name and
+// pg_backend_pid() at Execute, LISTEN and COPY at Parse. Leading whitespace and comments are skipped, as a digest has none.
 static bool extq_special_text(const char* text) {
 	if (text == nullptr) {
 		return false;
@@ -9763,7 +9799,7 @@ static bool extq_special_text(const char* text) {
 	for (const char* k : keywords) {
 		if (k[0] == first && pgsql_stmt_first_keyword_is(text, k)) return true;
 	}
-	return first == 'S' && strncasecmp(text, "SELECT pg_backend_pid()", 23) == 0;
+	return first == 'S' && (strncasecmp(text, "SELECT pg_backend_pid()", 23) == 0 || pgsql_is_show_application_name(text));
 }
 
 static bool extq_special_stmt(const PgSQL_STMT_Global_info& s) {

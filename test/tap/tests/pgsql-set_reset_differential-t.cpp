@@ -1920,10 +1920,10 @@ static void scenario_d8_locks(Env& env) {
 		{ "Npgsql reset (SET SESSION AUTHORIZATION DEFAULT;RESET ALL;...) does not lock",
 		  "SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;SELECT pg_advisory_unlock_all();DISCARD SEQUENCES;"
 		  "DISCARD TEMP", false, false, "UTC", "", true, "SET TimeZone TO 'Europe/Paris'" },
-		// ProxySQL answers an ignored setting alone and never sends it. In a query of more it reaches the backend: the
+		// ProxySQL answers a SET of a name it keeps local and never sends it. In a query of more it reaches the backend: the
 		// lock keeps that connection from the pool, or the next client would carry this name.
-		{ "SET application_name ..; SELECT 1 locks (ignored setting)", "SET application_name TO 'srt_app'; SELECT 1", false, true, "UTC", "" },
-		{ "SELECT 1; SET application_name .. locks (ignored setting)", "SELECT 1; SET application_name TO 'srt_app'", false, true, "UTC", "" },
+		{ "SET application_name ..; SELECT 1 locks (name kept local)", "SET application_name TO 'srt_app'; SELECT 1", false, true, "UTC", "" },
+		{ "SELECT 1; SET application_name .. locks (name kept local)", "SELECT 1; SET application_name TO 'srt_app'", false, true, "UTC", "" },
 	};
 	for (const auto& k : cases) {
 		int hg = -2;

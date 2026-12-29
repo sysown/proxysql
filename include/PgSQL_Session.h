@@ -507,8 +507,9 @@ private:
 	// protocol), locks the hostgroup for any other one, answers PostgreSQL's predictable errors.
 	// Reads the PGSQL_SCAN_* bits of the query, or at Execute of the statement being executed.
 	PgSQL_Local_Reply handle_set_config(const char* dig, bool* lock_hostgroup);
-	// Answers a SET or a reset of application_name, which PostgreSQL does not see.
-	PgSQL_Local_Reply answer_application_name(const char* dig, const std::vector<std::pair<std::string, std::string>>& param_status);
+	// Runs and answers a SET (`name`) or a reset (nullptr) of application_name that PostgreSQL does not see:
+	// any simple Query with it alone, and an extended one of a name kept local.
+	PgSQL_Local_Reply change_application_name(const char* dig, const char* name);
 	// Answers SHOW application_name when the name is kept local.
 	PgSQL_Local_Reply answer_show_application_name();
 	// reset_all / reset_idx: what pgsql_classify_reset_form() found; neither: read from the text.

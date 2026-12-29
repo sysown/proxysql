@@ -230,7 +230,7 @@ void PG_pkt::write_RowDescription(const char *tupdesc, ...) {
 }
 
 void SQLite3_to_Postgres(PtrSizeArray *psa, SQLite3_result *result, char *error, int affected_rows, const char *query_type, bool send_ready_for_query,
-	char txn_state) {
+	char txn_state, bool send_row_description) {
 	assert(psa != NULL);
 	const char *query = query_type ? query_type : "";
 	const size_t command_len = strcspn(query, " \t\r\n");
@@ -241,20 +241,22 @@ void SQLite3_to_Postgres(PtrSizeArray *psa, SQLite3_result *result, char *error,
 	if (result) {
 		int ncol = result->columns;
 		PG_pkt pkt(64);
-		pkt.start_packet('T');
-		pkt.put_uint16(ncol);
-		for (int i=0; i < ncol ; i++) {
-			char *name = result->column_definition[i]->name;
-			pkt.put_string(name);
-			pkt.put_uint32(0);
-			pkt.put_uint16(0);
-			pkt.put_uint32(TEXTOID); // we add all columns as TEXT
-			pkt.put_uint16(-1);
-			pkt.put_uint32(-1);
-			pkt.put_uint16(0);
+		if (send_row_description) {
+			pkt.start_packet('T');
+			pkt.put_uint16(ncol);
+			for (int i=0; i < ncol ; i++) {
+				char *name = result->column_definition[i]->name;
+				pkt.put_string(name);
+				pkt.put_uint32(0);
+				pkt.put_uint16(0);
+				pkt.put_uint32(TEXTOID); // we add all columns as TEXT
+				pkt.put_uint16(-1);
+				pkt.put_uint32(-1);
+				pkt.put_uint16(0);
+			}
+			pkt.finish_packet();
+			pkt.to_PtrSizeArray(psa);
 		}
-		pkt.finish_packet();
-		pkt.to_PtrSizeArray(psa);
 		for (int r=0; r<result->rows_count; r++) {
 			//PG_pkt pkt(128);
 			pkt.start_packet('D');
