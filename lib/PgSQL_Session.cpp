@@ -1374,17 +1374,12 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 		// Walks the backend's non-critical settings only. A copy: server_reset_value() rebuilds
 		// dynamic_variables_idx in place, which would invalidate an iterator over it.
 		const std::vector<uint32_t> backend_dynamic = myds->myconn->dynamic_variables_idx;
-		bool name_waits = false;
 		for (const uint32_t u : backend_dynamic) {
 			const int idx = (int)u;
 			if (myds->myconn->var_hash[idx] == 0 || client_myds->myconn->hash_for_backend(idx) != 0) continue;
 			if (myds->myconn->var_absent[idx]) {
 				// The backend has no such setting (its SET failed with 42704): nothing to unset.
 				pgsql_variables.server_reset_value(this, idx, true);
-				continue;
-			}
-			if (idx == PGSQL_APPLICATION_NAME && extq_held_unsynced()) {
-				name_waits = true;   // it changes no result: unset before the next frame
 				continue;
 			}
 			if (extq_held_unsynced()) {
@@ -1398,7 +1393,7 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 			previous_status.push(status);
 			NEXT_IMMEDIATE_NEW(pgsql_tracked_variables[idx].status);
 		}
-		if (name_waits || myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn) == false) {
+		if (myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn) == false) {
 			return false;
 		}
 		// if we reach here, even if the username is the same,
@@ -3756,7 +3751,6 @@ handler_again:
 			}
 			proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Extended query sync completed for session %p\n", this);
 			// we are done with extended query sync
-			if (transaction_state_manager && extq_held_unsynced() == false) transaction_state_manager->resolve_implicit(false);
 			extq_group_end();
 
 			if (PgSQL_Backend* _mybe = find_backend(current_hostgroup)) {

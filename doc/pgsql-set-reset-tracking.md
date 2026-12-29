@@ -234,6 +234,8 @@ Limits:
 - `false`: an extended `SET` still sends PostgreSQL its Parse message, which holds the text. PostgreSQL never runs it.
 - `false`: when an error undoes a SET in a frame that no backend took part in, the ParameterStatus with the old name
   comes with the next statement a backend answers. `SHOW` is right at once.
+- `false`: after `[SET application_name TO 'x', Flush]` a simple Query that fails before any Sync does not undo the SET,
+  as PostgreSQL would, when ProxySQL answered all of that part. An error in the next extended part does undo it.
 - `true`: names that differ per process cost one more SET nearly every time a connection changes client.
 - `true`: in a locked session `RESET` and `RESET ALL` give `proxysql`, not the login name: PostgreSQL runs them.
 - `set_config()` is tracked only when its tracking is on (it is off by default). Otherwise PostgreSQL runs it and the

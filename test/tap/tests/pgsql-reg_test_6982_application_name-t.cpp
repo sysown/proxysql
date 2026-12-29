@@ -152,12 +152,13 @@ struct Raw {
 		return "!";
 	}
 
-	void execute(const string& statement) {
+	void execute(const string& statement, bool describe = false) {
 		std::vector<uint8_t> bind;
 		put(bind, "");
 		put(bind, statement);
 		for (int i = 0; i < 3; i++) put16(bind, 0);
 		c.sendMessage('B', bind);
+		if (describe) c.sendMessage('D', { 'P', 0 });
 		c.sendMessage('E', { 0, 0, 0, 0, 0 });
 	}
 
@@ -224,6 +225,8 @@ static void test_local_simple(const string& m) {
 		is(show(a), "", m + "an empty name is a name");
 		run(a, "SET application_name TO 'DEFAULT'");
 		is(show(a), "DEFAULT", m + "the quoted 'DEFAULT' is a name");
+		for (const char* sql : { "BEGIN", "SELECT 1", "SET application_name TO 'x'", "ROLLBACK", "SELECT 1" }) run(a, sql);
+		is(show(a), "DEFAULT", m + "a ROLLBACK undoes the SET");
 		ok(locked_on(a) == -1, "%snone of it locks the session", m.c_str());
 	}
 	const int sent = sets_in_log(from);
@@ -293,6 +296,13 @@ static void test_local_extended(const string& m) {
 	r.execute("show");
 	r.c.sendSync();
 	is(r.replies(true), "p [SHOW] ZI", m + "Execute of a described SHOW sends no RowDescription");
+	r.c.prepareStatement("set", "SET application_name TO 'd'", false);
+	r.execute("set", true);
+	r.c.sendSync();
+	is(r.replies(true), "n [SET] ZI", m + "Describe of a SET's portal");
+	r.execute("show", true);
+	r.c.sendSync();
+	is(r.replies(true), "T d [SHOW] ZI", m + "Describe of a SHOW's portal");
 }
 
 // The statements before a Sync are one transaction: an error undoes the SETs before it.
@@ -334,6 +344,22 @@ static void test_local_implicit_txn(const string& m, bool native) {
 	is(r.frame({}), "ZI", m + "a Sync after the Flush");
 	r.frame({ "SELECT 1/0" });
 	is(r.show(), "x [SHOW] ZI", m + "the Sync after the Flush keeps the SET");
+
+	// A simple Query ends the transaction too, also one that ProxySQL answers.
+	r.frame({ "SET application_name TO 'before'" });
+	r.frame({ x }, false);
+	is(r.query("SHOW application_name"), "T x [SHOW] ZI", m + "a simple SHOW after the Flush");
+	r.query("SELECT 1/0");
+	is(r.show(), "x [SHOW] ZI", m + "the simple SHOW after the Flush keeps the SET");
+
+	// An error of ProxySQL's own: no connection knows the statement.
+	r.frame({ "SET application_name TO 'before'" });
+	r.c.prepareStatement("", x, false);
+	r.execute("");
+	r.execute("no_such_statement");
+	r.c.sendSync();
+	is(r.replies(true), "[SET] !26000 ZI", m + "a statement ProxySQL refuses after a SET");
+	is(r.show(), "before [SHOW] ZI", m + "the refused statement undoes the SET");
 
 	// The Parse of a text no client has prepared goes to PostgreSQL: the Flush finds the connection in use.
 	const string unseen = m.substr(0, 3) + std::to_string(time(nullptr));
@@ -482,6 +508,11 @@ static void test_forward_frames(const string& m) {
 	is(r.frame({ "SELECT count(*) FROM reg_test_6982 WHERE i = 6982" }), "1 [SELECT 1] ZT", m + "the transaction is kept");
 	is(r.query("COMMIT"), "[COMMIT] ZI", m + "COMMIT");
 	is(r.frame({ "SELECT current_setting('application_name')" }), "login_r [SELECT 1] ZI", m + "the login name after the transaction");
+	// Only the name differs after the reset: ProxySQL still answers, and tracks, a simple SET that ends the group.
+	is(r.frame({ "RESET ALL" }, false), "[RESET]", m + "a RESET ALL ended by a Flush");
+	is(r.query("SET TimeZone TO 'Asia/Tokyo'"), "[SET] ZI", m + "a simple SET after it");
+	is(run(b, "SELECT current_setting('TimeZone') = 'Asia/Tokyo'"), "f", m + "the SET does not reach the next client");
+	is(r.frame({ "SELECT current_setting('TimeZone')" }), "Asia/Tokyo [SELECT 1] ZI", m + "the client keeps the SET");
 	is(r.frame({ "SET application_name TO 'x'", "SELECT 1/0" }), "[SET] !22012 ZI", m + "an error after a SET in its frame");
 	is(r.show(), "login_r [SHOW] ZI", m + "the error undoes the SET");
 	is(on_server(b), "login_b", m + "the other client has its own name after the frames");
@@ -590,6 +621,11 @@ static void test_runtime_change(const string& m) {
 		is(r.frame({ "SELECT current_setting('application_name')" }), "f [SELECT 1] ZI", m + "true to false in a group: the rest of it runs");
 		is(r.frame({ "SELECT current_setting('application_name')" }), "proxysql [SELECT 1] ZI", m + "true to false in a group: the name is off after it");
 		is(r.show(), "f [SHOW] ZI", m + "true to false in a group: the client keeps its name");
+		// One that ProxySQL answered so far: brought to a connection now, the name would stay there after the error.
+		is(r.frame({ "SET application_name TO 'undone'" }, false), "[SET]", m + "a local group open at the change");
+		forward(true);
+		is(r.frame({ "SELECT 1/0" }), "!22012 ZI", m + "false to true in a group: an error in the rest of it");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "f [SELECT 1] ZI", m + "false to true in a group: the error undoes the SET");
 	}
 	pg_exec_ok(direct.get(), "TRUNCATE reg_test_6982");
 
@@ -597,6 +633,7 @@ static void test_runtime_change(const string& m) {
 	run(a, "SET work_mem TO '1MB'");
 	ok(locked_on(a) == HG, "%sa SET of an untracked setting locks the session", m.c_str());
 	forward(false);
+	is(on_server(a), "login_a", m + "true to false in a locked session: the server keeps the name");
 	run(a, "SET application_name TO 'raw'");
 	is(on_server(a), "raw", m + "true to false in a locked session: PostgreSQL runs its SET");
 	is(show(a), "raw", m + "true to false in a locked session: and answers its SHOW");
@@ -627,7 +664,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (25 + 2 + 22 + 34 + 1 + 68 + 45 + 16 + 11 + 8 + 4 * 9 + 4 * 3 + 19) + 3);
+	plan(2 * (26 + 2 + 22 + 36 + 1 + 72 + 45 + 20 + 11 + 8 + 4 * 9 + 4 * 3 + 23) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
