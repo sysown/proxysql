@@ -4,6 +4,8 @@
  */
 
 #include "tap.h"
+#include "test_globals.h"
+#include "test_init.h"
 #include "Worker_Epoll.h"
 
 #if PROXYSQL_WORKER_EPOLL
@@ -289,6 +291,7 @@ void test_descriptors(Worker_Epoll& engine) {
 
 int main() {
 	plan(30);
+	if (test_init_minimal()) BAIL_OUT("could not initialize the test harness");
 	rlimit files;
 	if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < 1024) {
 		files.rlim_cur = 1024;
@@ -302,6 +305,7 @@ int main() {
 	test_waiter(engine);
 	test_writes(engine);
 	test_descriptors(engine);
+	test_cleanup_minimal();
 	return exit_status();
 }
 #else
