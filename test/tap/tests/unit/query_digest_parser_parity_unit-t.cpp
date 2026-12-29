@@ -226,6 +226,11 @@ static void test_exact_cache() {
 	previous = computations;
 	for (int i = 0; i < 3; ++i) read("/* comment allocation failed */ SELECT 1");
 	ok(computations == previous + 3, "potential comments bypass caching even without extracted text");
+	previous = computations;
+	read("SELECT 10/2");
+	read("SELECT 10/2");
+	read("SELECT 10/2");
+	ok(computations == previous + 2, "division expressions are eligible for exact caching");
 	// These keys have identical length, first eight and last eight bytes.
 	// The candidate fingerprint is intentionally the same, but the result
 	// must be recomputed when their middle bytes differ.
@@ -270,7 +275,7 @@ int main() {
 #else
 
 	const size_t parity_tests = 4 * (2 * common_queries.size() + mysql_queries.size() + pgsql_queries.size());
-	plan(parity_tests + 2 * 7 + 2 * 6 + 8 + 2 * 6);
+	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6);
 
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0) {
 		BAIL_OUT("test initialization failed");

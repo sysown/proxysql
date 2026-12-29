@@ -244,8 +244,12 @@ int main(int argc, char** argv) {
 	}
 	try {
 		const bool verify = strcmp(argv[1], "--verify") == 0;
-		const unsigned passes = argc == 4 ? std::stoul(argv[3]) : 10000;
-		if (passes == 0 || passes > 1000000) throw std::runtime_error("passes must be between 1 and 1000000");
+		size_t consumed = 0;
+		const unsigned long parsed = argc == 4 ? std::stoul(argv[3], &consumed) : 10000;
+		if ((argc == 4 && argv[3][consumed] != '\0') || parsed == 0 || parsed > 1000000) {
+			throw std::runtime_error("passes must be between 1 and 1000000");
+		}
+		const unsigned passes = static_cast<unsigned>(parsed);
 		const std::string directory = argv[2];
 		const auto mysql_corpus = load_corpus(directory + "/regular_tokenizer_digests.hjson");
 		const auto pgsql_corpus = load_corpus(directory + "/pgsql_regular_tokenizer_digests.hjson");

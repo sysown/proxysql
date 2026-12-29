@@ -115,15 +115,29 @@ public:
 			entry.ready = false;
 			return;
 		}
-		// A slash may start a comment whose allocation failed. Always leave
-		// such input, or a query with an embedded NUL, to the tokenizer.
+		// An opening block-comment marker may have failed to allocate its
+		// extracted comment. Keep those queries on the tokenizer path.
+		bool potential_comment = false;
+		const char* end = text + length;
+		for (const char* p = text; p < end; ) {
+			p = static_cast<const char*>(memchr(p, '/', end - p));
+			if (!p) break;
+			if (++p < end && *p == '*') {
+				potential_comment = true;
+				break;
+			}
+		}
 		if (qp->digest_text != qp->buf || qp->first_comment != nullptr ||
-			memchr(text, '/', length) || memchr(text, 0, length)) {
+			potential_comment || memchr(text, 0, length)) {
 			entry.ready = false;
 			return;
 		}
 		memcpy(entry.query, text, length);
-		entry.digest_length = strlen(qp->buf);
+		entry.digest_length = strnlen(qp->buf, BufferSize);
+		if (entry.digest_length == BufferSize) {
+			entry.ready = false;
+			return;
+		}
 		memcpy(entry.digest, qp->buf, entry.digest_length + 1);
 		entry.hash = qp->digest;
 		entry.context = current();

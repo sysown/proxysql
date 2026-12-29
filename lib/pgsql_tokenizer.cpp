@@ -662,6 +662,7 @@ static thread_local char cur_cmd_cmnt[FIRST_COMMENT_MAX_LENGTH];
  */
 static char is_digit_string_2(pgsql_shared_st* pgsql_shared_st, char *f, char *t)
 {
+	if (f == nullptr || t == nullptr || f > t) return 0;
 	if(f == t)
 	{
 		if(is_digit_char(*f))

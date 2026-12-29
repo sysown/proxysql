@@ -35,7 +35,7 @@ static __attribute__((always_inline)) inline int digest_tolower(char c) {
 	if (DIGEST_FAST_PATH && static_cast<unsigned char>(c) < 128) {
 		return c >= 'A' && c <= 'Z' ? c | 0x20 : c;
 	}
-	return tolower(c);
+	return tolower(static_cast<unsigned char>(c));
 }
 
 /** @brief What the shortcuts of 'stage 1' and 'stage 2' can do with a character. No bit: nothing. */
@@ -128,7 +128,8 @@ static __attribute__((target("avx2"))) inline size_t digest_lower_word_avx2(cons
 		const __m256i folded = _mm256_or_si256(bytes, _mm256_set1_epi8(0x20));
 		const __m256i letters = _mm256_and_si256(_mm256_cmpgt_epi8(folded, _mm256_set1_epi8('a' - 1)), _mm256_cmpgt_epi8(_mm256_set1_epi8('z' + 1), folded));
 		const __m256i digits = _mm256_and_si256(_mm256_cmpgt_epi8(bytes, _mm256_set1_epi8('0' - 1)), _mm256_cmpgt_epi8(_mm256_set1_epi8('9' + 1), bytes));
-		const __m256i other = _mm256_or_si256(_mm256_cmpeq_epi8(bytes, _mm256_set1_epi8('_')), _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8('$')));
+		// '$' can start a PostgreSQL dollar-quoted literal even inside a word.
+		const __m256i other = _mm256_cmpeq_epi8(bytes, _mm256_set1_epi8('_'));
 		if (digest_mask(_mm256_or_si256(letters, _mm256_or_si256(digits, other))) != UINT32_MAX) break;
 		_mm256_storeu_si256((__m256i*)r, _mm256_or_si256(bytes, _mm256_and_si256(letters, _mm256_set1_epi8(0x20))));
 		q += 32;

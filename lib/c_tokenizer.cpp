@@ -551,6 +551,7 @@ static thread_local char cur_cmd_cmnt[FIRST_COMMENT_MAX_LENGTH];
  */
 static char is_digit_string_2(shared_st* shared_st, char *f, char *t)
 {
+	if (f == nullptr || t == nullptr || f > t) return 0;
 	if(f == t)
 	{
 		if(is_digit_char(*f))
@@ -2306,6 +2307,10 @@ enum p_st process_literal_string_space_rm(shared_st* shared_st, literal_string_s
 		// consume the delimiter from the query
 		shared_st->q++;
 		shared_st->q_cur_pos++;
+		if (shared_st->q_cur_pos >= shared_st->d_max_len) {
+			shared_st->copy_next_char = 0;
+			return next_state;
+		}
 	}
 
 	// need to be ignored case
@@ -2694,6 +2699,10 @@ char* mysql_query_digest_and_first_comment_one_it(char* q, int q_len, char** fst
 			}
 		}
 	}
+
+	// The legacy one-iteration path can consume the opening delimiter and
+	// the following character in the same step. Keep termination in bounds.
+	if (shared_st.res_cur_pos > res + d_max_len) shared_st.res_cur_pos = res + d_max_len;
 
 	// remove all trailing whitespaces
 	// ===============================

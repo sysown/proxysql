@@ -141,7 +141,9 @@ extern "C" {
 char* mysql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts);
 char* pgsql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts);
 int pgsql_query_digest_buffer_size(int q_len, const options* opts);
+char* mysql_query_digest_and_first_comment_one_it(char* q, int q_len, char** fst_cmnt, char* buf);
 }
+extern __thread int mysql_thread___query_digests_max_query_length;
 
 #include "tap.h"
 #include "test_globals.h"
@@ -408,6 +410,13 @@ static void test_lowercase_vectors(const Dialect& d) {
 			same_digest(d, "SELECT " + std::string(length, 'M') + ", " + number, opts, diff);
 		}
 	}
+	if (!d.mysql) {
+		options opts = default_options;
+		opts.lowercase = true;
+		for (size_t length : {16, 24, 31, 32, 48, 64, 80}) {
+			same_digest(d, "SELECT " + std::string(length, 'A') + "$tag$Mixed Case Literal$tag$ FROM ABC", opts, diff);
+		}
+	}
 	ok(diff.empty(), "%s: long decimal and lowercase word SIMD paths match reference %s", d.name, diff.c_str());
 }
 
@@ -456,6 +465,20 @@ static void test_stage_starts() {
 	}
 }
 
+// A delimiter at the last byte must not make the legacy one-iteration
+// helper consume another byte or write beyond the output limit.
+static void test_legacy_output_bound() {
+	const int saved = mysql_thread___query_digests_max_query_length;
+	mysql_thread___query_digests_max_query_length = 2;
+	char query[] = "a'";
+	char* comment = nullptr;
+	char* result = mysql_query_digest_and_first_comment_one_it(query, 2, &comment, nullptr);
+	ok(result && strlen(result) <= 2, "legacy MySQL tokenizer terminates within its allocated buffer");
+	free(result);
+	free(comment);
+	mysql_thread___query_digests_max_query_length = saved;
+}
+
 /** @brief The linker accepts two functions of the same name: the test would then compare one copy with itself. */
 static void test_two_copies() {
 	for (const Dialect& d : dialects) ok(d.fast != d.reference, "%s: the reference is another copy of the tokenizer", d.name);
@@ -464,10 +487,11 @@ static void test_two_copies() {
 int main() {
 	int n_expected = 0;
 	for (const Expected& e : expected) n_expected += e.mysql + e.pgsql;
-	plan(n_expected + 2 * (1 + 2 + 6 + 1 + 1) + 9 + 2);
+	plan(n_expected + 2 * (1 + 2 + 6 + 1 + 1) + 9 + 3);
 	if (test_init_minimal() != 0) return EXIT_FAILURE;
 	test_two_copies();
 	test_stage_starts();
+	test_legacy_output_bound();
 	for (const Dialect& d : dialects) {
 		test_expected(d);
 		test_all_pairs(d);

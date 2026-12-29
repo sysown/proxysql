@@ -9853,7 +9853,6 @@ void PgSQL_Session::extq_buffer_message() {
 				CurrentQuery.PgQueryCmd);
 			n->PgQueryCmd = CurrentQuery.PgQueryCmd;
 			n->scan_found = CurrentQuery.scan_found;
-			n->calculate_mem_usage();
 			s = n;
 		}
 		e.stmt = s;
