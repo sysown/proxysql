@@ -12,6 +12,7 @@
  * DIGEST_FAST_PATH=0 and compares the results.
  */
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -27,6 +28,15 @@
 #ifndef DIGEST_FAST_PATH
 #define DIGEST_FAST_PATH 1
 #endif
+
+// The tokenizer's lexical tests normally see ASCII. Preserve the existing
+// libc conversion for other byte values, including signed char inputs.
+static __attribute__((always_inline)) inline int digest_tolower(char c) {
+	if (DIGEST_FAST_PATH && static_cast<unsigned char>(c) < 128) {
+		return c >= 'A' && c <= 'Z' ? c | 0x20 : c;
+	}
+	return tolower(c);
+}
 
 /** @brief What the shortcuts of 'stage 1' and 'stage 2' can do with a character. No bit: nothing. */
 enum digest_char_class : uint8_t {

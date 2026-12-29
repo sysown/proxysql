@@ -168,8 +168,8 @@ static char is_digit_string(char *f, char *t)
 	while(f != t)
 	{
 		char is_float =
-			*f == '.' || tolower(*f) == 'e' ||
-			(tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
+			*f == '.' || digest_tolower(*f) == 'e' ||
+			(digest_tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
 
 		if(i == 1 && *(f-1) == '0' && (*f == 'x' || *f == 'X'))
 		{
@@ -532,7 +532,7 @@ void copy_next_char(shared_st* shared_st, const options* opts) {
 	if (opts->lowercase==0) {
 		*shared_st->res_cur_pos++ = !is_space_char(*shared_st->q) ? *shared_st->q : ' ';
 	} else {
-		*shared_st->res_cur_pos++ = !is_space_char(*shared_st->q) ? tolower(*shared_st->q) : ' ';
+		*shared_st->res_cur_pos++ = !is_space_char(*shared_st->q) ? digest_tolower(*shared_st->q) : ' ';
 	}
 
 	inc_proc_pos(shared_st);
@@ -568,9 +568,9 @@ static char is_digit_string_2(shared_st* shared_st, char *f, char *t)
 		char is_float = 0;
 
 		if (f > shared_st->res_init_pos) {
-			is_float = *f == '.' || tolower(*f) == 'e' || (tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
+			is_float = *f == '.' || digest_tolower(*f) == 'e' || (digest_tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
 		} else {
-			is_float = *f == '.' || tolower(*f) == 'e';
+			is_float = *f == '.' || digest_tolower(*f) == 'e';
 		}
 
 		if(f > shared_st->res_init_pos && i == 1 && *(f-1) == '0' && (*f == 'x' || *f == 'X'))
@@ -972,7 +972,7 @@ enum p_st process_literal_digit(shared_st* shared_st, literal_digit_st* digit_st
 
 	// token char or last char
 	char is_float_char = *shared_st->q == '.' ||
-		( tolower(shared_st->prev_char) == 'e' && ( *shared_st->q == '-' || *shared_st->q == '+' ) );
+		( digest_tolower(shared_st->prev_char) == 'e' && ( *shared_st->q == '-' || *shared_st->q == '+' ) );
 	if ((is_token_char(*shared_st->q) && is_float_char == 0) || shared_st->q_len == shared_st->q_cur_pos + 1) {
 		if (is_digit_string_2(shared_st, digit_st->start_pos, shared_st->res_cur_pos)) {
 			shared_st->res_cur_pos = digit_st->start_pos;
@@ -1006,7 +1006,7 @@ enum p_st process_replace_null_single_chars(shared_st* shared_st, literal_null_s
 	const char* null_str = "null";
 
 	if (null_st->null_pos <= 3) {
-		if (tolower(*shared_st->q) == null_str[null_st->null_pos]) {
+		if (digest_tolower(*shared_st->q) == null_str[null_st->null_pos]) {
 			null_st->null_pos++;
 		} else {
 			next_st = st_no_mark_found;
@@ -2816,7 +2816,7 @@ char* mysql_query_strip_comments(char *s, int _len, bool lowercase) {
 		if (lowercase==false) {
 			*p_r++ = !is_space_char(*s) ? *s : ' ';
 		} else {
-			*p_r++ = !is_space_char(*s) ? (tolower(*s)) : ' ';
+			*p_r++ = !is_space_char(*s) ? (digest_tolower(*s)) : ' ';
 		}
 		prev_char = *s++;
 
