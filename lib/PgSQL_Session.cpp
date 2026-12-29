@@ -6571,9 +6571,13 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 // Seed for the simple-query cache key: user and database plus every tracked setting.
 // Without the settings, a result cached under one search_path or TimeZone is served
 // to a client using another. Uses the hashes computed at SET time, not the strings.
+// Not application_name: a name per process would leave nothing to share.
 static inline uint64_t simple_query_cache_seed(const PgSQL_Connection* c) {
-	const uint64_t h = SpookyHash::Hash64(c->var_hash.data(), sizeof(c->var_hash), c->userinfo->hash);
-	return SpookyHash::Hash64(c->startup_parameters_hash.data(), sizeof(c->startup_parameters_hash), h);
+	auto current = c->var_hash;
+	auto login = c->startup_parameters_hash;
+	current[PGSQL_APPLICATION_NAME] = login[PGSQL_APPLICATION_NAME] = 0;
+	const uint64_t h = SpookyHash::Hash64(current.data(), sizeof(current), c->userinfo->hash);
+	return SpookyHash::Hash64(login.data(), sizeof(login), h);
 }
 
 PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___PGSQL_QUERY_qpo(PtrSize_t* pkt, bool* lock_hostgroup, PgSQL_Extended_Query_Type stmt_type) {
@@ -9415,6 +9419,7 @@ bool PgSQL_Session::try_extended_query_cache(PgSQL_Execute_Message* execute_msg)
 	// Unset and explicitly set values remain distinct (conservative misses).
 	const auto* conn = client_myds->myconn;
 	for (unsigned int i = 0; i < PGSQL_NAME_LAST_HIGH_WM; ++i) {
+		if (i == PGSQL_APPLICATION_NAME) continue;   // as in simple_query_cache_seed()
 		const char* value = conn->variables[i].value;
 		field(value, value ? strlen(value) + 1 : 0);
 		value = conn->startup_parameters[i];

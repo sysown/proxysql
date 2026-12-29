@@ -32,6 +32,7 @@ CommandLine cl;
 static const int HG = 6982;
 static const uint32_t WAIT_US = 10 * 1000 * 1000;
 static const uint32_t POLL_US = 50 * 1000;
+static const char* const CACHED = "/* cache_6982 */";   // a query rule caches the queries with this text
 static const char* const PG_LOG = "/var/log/postgresql/postgresql.log";
 
 static PGConnPtr admin(nullptr, &PQfinish);
@@ -500,6 +501,25 @@ static void test_forward_set_config(const string& m) {
 	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "0");
 }
 
+// ---- both: the name does not split the query cache ----
+
+static void test_query_cache(const string& m, bool extended) {
+	const string q = string("SELECT clock_timestamp() ") + CACHED;
+	pg_exec_ok(admin.get(), "PROXYSQL FLUSH PGSQL QUERY CACHE");
+	PGConnPtr a = client("login_a");
+	PGConnPtr b = client("login_b");
+	for (PGconn* c : { a.get(), b.get() }) value_of(PQprepare(c, "q", q.c_str(), 0, NULL));
+	// The cache serves an extended Execute only of a statement prepared before its frame.
+	auto cached = [&] (PGConnPtr& c) { return extended ? value_of(PQexecPrepared(c.get(), "q", 0, NULL, NULL, NULL, 0)) : run(c, q); };
+	const string first = cached(a);
+	is(cached(b), first, m + "clients with different names share a cached result");
+	run(a, "SET application_name TO 'x'");
+	is(cached(a), first, m + "a SET of the name does not hide it");
+	run(b, "SET TimeZone TO 'Asia/Tokyo'");
+	const string other = cached(b);
+	ok(other != first && other.compare(0, 3, "ERR") != 0, "%sanother TimeZone does (%s, %s)", m.c_str(), first.c_str(), other.c_str());
+}
+
 // ---- pgsql-forward_application_name changes while clients are connected ----
 
 static void forward(bool on) {
@@ -572,7 +592,9 @@ static bool setup() {
 			",hostname,port,1,use_ssl FROM pgsql_servers WHERE rowid=" + row,
 		"LOAD PGSQL SERVERS TO RUNTIME",
 		"UPDATE pgsql_query_rules SET active=0",
-		"DELETE FROM pgsql_query_rules WHERE rule_id=" + std::to_string(HG),
+		"DELETE FROM pgsql_query_rules WHERE rule_id IN (" + std::to_string(HG - 1) + "," + std::to_string(HG) + ")",
+		"INSERT INTO pgsql_query_rules (rule_id,active,match_pattern,destination_hostgroup,cache_ttl,apply) VALUES (" +
+			std::to_string(HG - 1) + ",1,'cache_6982'," + std::to_string(HG) + ",60000,1)",
 		"INSERT INTO pgsql_query_rules (rule_id,active,match_digest,destination_hostgroup,apply) VALUES (" +
 			std::to_string(HG) + ",1,'.'," + std::to_string(HG) + ",1)",
 		"LOAD PGSQL QUERY RULES TO RUNTIME",
@@ -584,7 +606,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (25 + 2 + 22 + 34 + 1 + 62 + 45 + 16 + 11 + 8 + 4 * 9 + 19));
+	plan(2 * (25 + 2 + 22 + 34 + 1 + 62 + 45 + 16 + 11 + 8 + 4 * 9 + 4 * 3 + 19));
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -604,6 +626,8 @@ int main(int, char**) {
 		test_local_implicit_txn(proto + "false: ");
 		test_parameter_status(proto + "false, simple: ", false, "");
 		test_parameter_status(proto + "false, extended: ", true, "");
+		test_query_cache(proto + "false, simple: ", false);
+		test_query_cache(proto + "false, extended: ", true);
 
 		ok(set_mode(true, native), "%spgsql-forward_application_name=true", proto.c_str());
 		test_forward(proto + "true, simple: ", false);
@@ -612,6 +636,8 @@ int main(int, char**) {
 		test_forward_set_config(proto + "true: ");
 		test_parameter_status(proto + "true, simple: ", false, "proxysql");
 		test_parameter_status(proto + "true, extended: ", true, "proxysql");
+		test_query_cache(proto + "true, simple: ", false);
+		test_query_cache(proto + "true, extended: ", true);
 		test_runtime_change(proto + "change: ");
 	}
 	pg_exec_ok(direct.get(), "DROP TABLE reg_test_6982");
