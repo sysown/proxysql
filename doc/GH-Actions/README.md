@@ -1064,8 +1064,7 @@ To build a tarball locally (the exact command the workflow runs — needs Docker
 and access to the AlmaLinux 9 packaging image; arch is taken from `uname -m`):
 
 ```bash
-make tarball-almalinux9                 # v3.0 tier (3.0.x)
-make tarball-almalinux9 PROXYSQL31=1    # v3.1.x (FFTO + TSDB)
+make tarball-almalinux9                 # v3.1.x (on the v3.0 branch: 3.0.x)
 make tarball-almalinux9 PROXYSQL40=1    # v4.0.x (+ mysqlx/genai plugins)
 ```
 
