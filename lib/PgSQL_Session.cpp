@@ -2477,6 +2477,9 @@ __implicit_flush:
 						}
 					} else {
 						char command = c = *((unsigned char*)pkt.ptr);
+						if (client_myds->myconn->application_name_local == pgsql_thread___forward_application_name) {
+							refresh_application_name_mode();
+						}
 						// After an error in a group the client has not ended, PostgreSQL ignores every
 						// message up to its Sync, a simple Query too, and answers that Sync with one
 						// ReadyForQuery. Ahead of the poisoned gate: that gate would answer them.
@@ -5437,6 +5440,16 @@ const char* PgSQL_Session::shown_application_name() const {
 	const PgSQL_Connection* c = client_myds->myconn;
 	if (c->var_hash[PGSQL_APPLICATION_NAME]) return c->variables[PGSQL_APPLICATION_NAME].value;
 	return c->application_name_local ? "" : "proxysql";   // the name backend connections are opened with
+}
+
+// A transaction or a group of extended messages ends in the mode it began in: its ROLLBACK then puts back on
+// the backend the name ProxySQL has for it. A locked session stays in its mode, as PostgreSQL has its settings.
+void PgSQL_Session::refresh_application_name_mode() {
+	if (session_type != PROXYSQL_SESSION_PGSQL || locked_on_hostgroup != -1 || tx_poisoned ||
+		extended_query_frame.empty() == false || extq_group_open || extq_held_unsynced() ||
+		is_in_transaction() || NumActiveTransactions() != 0) return;
+	client_myds->myconn->application_name_local = pgsql_thread___forward_application_name == false;
+	client_myds->myconn->reorder_dynamic_variables_idx();
 }
 
 bool PgSQL_Session::answers_application_name() const {

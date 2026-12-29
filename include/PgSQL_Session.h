@@ -800,6 +800,8 @@ public:
 	void note_reported_setting(const char* name, const char* value);
 	// What SHOW application_name gives this client: its name, else the one its backend connection has.
 	const char* shown_application_name() const;
+	// Takes over a change of pgsql-forward_application_name, once the client has nothing open.
+	void refresh_application_name_mode();
 	// The name is kept local and ProxySQL answers for it: no backend reports its changes.
 	bool answers_application_name() const;
 	// The reported settings in `mask` whose client copy differs from what the client was last told, as

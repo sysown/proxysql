@@ -500,6 +500,67 @@ static void test_forward_set_config(const string& m) {
 	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "0");
 }
 
+// ---- pgsql-forward_application_name changes while clients are connected ----
+
+static void forward(bool on) {
+	pg_set_admin_var(admin.get(), "pgsql-forward_application_name", on ? "true" : "false");
+}
+
+static void test_runtime_change(const string& m) {
+	PGConnPtr a = client("login_a");
+	PGConnPtr b = client("login_b");
+	const string pid = pid_of(a);
+	is(name_on_server(pid), "login_a", m + "before the change the server has the name");
+
+	forward(false);
+	const long long from = log_end();
+	run(b, "SELECT 1");
+	is(name_on_server(pid), "proxysql", m + "true to false: the old name is taken off the connection");
+	is(show(a) + " " + show(b), "login_a login_b", m + "true to false: each client keeps its name");
+	run(a, "SET application_name TO 'x'");
+	for (int i = 0; i < 10; i++) run(i % 2 ? a : b, "SELECT 1", i % 4 > 1);
+	const int sent = sets_in_log(from);
+	ok(sent == 1, "%strue to false: one SET of the name in all, the cleanup (%d)", m.c_str(), sent);
+	is(show(a), "x", m + "true to false: a SET is kept");
+
+	forward(true);
+	is(on_server(a), "x", m + "false to true: the next query brings the name");
+	is(on_server(b), "login_b", m + "false to true: and the other client's");
+
+	// A transaction ends in the mode it began in.
+	run(a, "RESET application_name");
+	run(a, "BEGIN");
+	run(a, "SELECT 1");
+	forward(false);
+	is(on_server(a), "login_a", m + "true to false in a transaction: the name stays until its end");
+	run(a, "SET application_name TO 'in_txn'");
+	is(on_server(a), "in_txn", m + "true to false in a transaction: a SET is still sent");
+	run(a, "ROLLBACK");
+	is(run(b, "SELECT current_setting('application_name')"), "proxysql", m + "after its ROLLBACK the next client gets no name");
+	is(show(a), "login_a", m + "after its ROLLBACK the client has the name from before it");
+	is(on_server(a), "proxysql", m + "after its ROLLBACK the server is not told it");
+
+	// So does a group of extended messages: its connection holds work, so the name waits for the Sync.
+	forward(true);
+	{
+		Raw r("login_r");
+		is(r.frame({ "SET application_name TO 'f'", "INSERT INTO reg_test_6982 VALUES (1)" }, false), "[SET] [INSERT 0 1]", m + "a group open at the change");
+		forward(false);
+		is(r.frame({ "SELECT current_setting('application_name')" }), "f [SELECT 1] ZI", m + "true to false in a group: the rest of it runs");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "proxysql [SELECT 1] ZI", m + "true to false in a group: the name is off after it");
+		is(r.show(), "f [SHOW] ZI", m + "true to false in a group: the client keeps its name");
+	}
+	pg_exec_ok(direct.get(), "TRUNCATE reg_test_6982");
+
+	forward(true);
+	run(a, "SET work_mem TO '1MB'");
+	ok(locked_on(a) == HG, "%sa SET of an untracked setting locks the session", m.c_str());
+	forward(false);
+	run(a, "SET application_name TO 'raw'");
+	is(on_server(a), "raw", m + "true to false in a locked session: PostgreSQL runs its SET");
+	is(show(a), "raw", m + "true to false in a locked session: and answers its SHOW");
+}
+
 static bool setup() {
 	// The row of the server `direct` connects to.
 	const string server = "hostname=" + sql_literal(cl.pgsql_server_host) + " AND port=" + std::to_string(cl.pgsql_server_port);
@@ -523,7 +584,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (25 + 2 + 22 + 34 + 1 + 62 + 45 + 16 + 11 + 8 + 4 * 9));
+	plan(2 * (25 + 2 + 22 + 34 + 1 + 62 + 45 + 16 + 11 + 8 + 4 * 9 + 19));
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -551,6 +612,7 @@ int main(int, char**) {
 		test_forward_set_config(proto + "true: ");
 		test_parameter_status(proto + "true, simple: ", false, "proxysql");
 		test_parameter_status(proto + "true, extended: ", true, "proxysql");
+		test_runtime_change(proto + "change: ");
 	}
 	pg_exec_ok(direct.get(), "DROP TABLE reg_test_6982");
 	return exit_status();
