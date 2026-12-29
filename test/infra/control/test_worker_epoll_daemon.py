@@ -16,6 +16,13 @@ except ImportError:
     pymysql = None
 
 
+# The worker updates its clock once per loop, so its time can trail the test's by this much.
+CLOCK_SLACK_MS = 100
+# A queued query's time must reach this while it waits; it would stay at 0 with no start recorded.
+QUEUED_MIN_MS = 300
+PGRES_TUPLES_OK = 2
+
+
 def wait_for(predicate, description, seconds=15):
     until = time.monotonic() + seconds
     while time.monotonic() < until:
@@ -88,6 +95,7 @@ class WorkerEpoll(IsolatedDaemonTest):
                                 ("PQexec", [ctypes.c_void_p, ctypes.c_char_p], ctypes.c_void_p),
                                 ("PQgetvalue", [ctypes.c_void_p, ctypes.c_int, ctypes.c_int], ctypes.c_char_p),
                                 ("PQclear", [ctypes.c_void_p], None),
+                                ("PQresultStatus", [ctypes.c_void_p], ctypes.c_int),
                                 ("PQsendQuery", [ctypes.c_void_p, ctypes.c_char_p], ctypes.c_int),
                                 ("PQsendQueryParams", [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
                                                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -147,8 +155,11 @@ class WorkerEpoll(IsolatedDaemonTest):
             for name, conn, _ in senders:
                 # ProxySQL answers SELECT pg_backend_pid() itself, with the processlist SessionID.
                 res = libpq.PQexec(conn, b"SELECT pg_backend_pid()")
-                sessions[name] = libpq.PQgetvalue(res, 0, 0).decode()
+                status = libpq.PQresultStatus(res)
+                value = libpq.PQgetvalue(res, 0, 0) if status == PGRES_TUPLES_OK else None
                 libpq.PQclear(res)
+                self.assertIsNotNone(value, f"{name}: SELECT pg_backend_pid() failed (status {status})")
+                sessions[name] = value.decode()
             time.sleep(1.5)  # not a wait for a condition: the sessions must be older than their queries
             for name, conn, send in senders:
                 sent = time.monotonic()
@@ -158,10 +169,22 @@ class WorkerEpoll(IsolatedDaemonTest):
                 wait_for(lambda: daemon.query(sql).stdout.strip() != "", f"the {name} query did not queue")
                 queued_ms = int(daemon.query(sql).stdout.strip())
                 elapsed_ms = (time.monotonic() - sent) * 1000
-                # Upper bound only: the worker's clock can lag, never lead.
-                self.assertLessEqual(queued_ms, elapsed_ms + 100,
+                # The worker's clock can lag, never lead: no more than the time since the query.
+                self.assertLessEqual(queued_ms, elapsed_ms + CLOCK_SLACK_MS,
                                      f"{name}: queued time_ms={queued_ms} {elapsed_ms:.0f} ms after the "
                                      "query: it counts the session's age")
+                # And it advances: a time that stays at 0, with no start recorded, passes the bound above.
+                last = {"ms": queued_ms}
+                def advanced():
+                    last["ms"] = int(daemon.query(sql).stdout.strip() or 0)
+                    return last["ms"] >= QUEUED_MIN_MS
+                try:
+                    wait_for(advanced, "", seconds=5)
+                except AssertionError:
+                    self.fail(f"{name}: queued time_ms stayed at {last['ms']} for 5 s, below {QUEUED_MIN_MS}")
+                elapsed_ms = (time.monotonic() - sent) * 1000
+                self.assertLessEqual(last["ms"], elapsed_ms + CLOCK_SLACK_MS,
+                                     f"{name}: queued time_ms={last['ms']} {elapsed_ms:.0f} ms after the query")
         finally:
             for conn in clients:
                 libpq.PQfinish(conn)
