@@ -1010,9 +1010,9 @@ public:
 #if PROXYSQL_WORKER_EPOLL
 		int worker_epoll_threshold;
 #endif
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 		int session_idle_ms;
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 		bool sessions_sort;
 		char* default_schema;
 		char* interfaces;
@@ -1155,7 +1155,7 @@ public:
 		 *   At runtime, ProxySQL_Admin keeps a copy of these variables and uses them
 		 *   when collecting stats for stats_pgsql_processlist.
 		 */
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 		bool session_idle_show_processlist;
 #endif
 		int show_processlist_extended;
@@ -1764,7 +1764,7 @@ public:
 	unsigned long long get_tx_poisoned_recovered_total();
 	unsigned long long get_tx_poisoned_rejected_statements_total();
 
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	/**
 	 * @brief Retrieves the number of non-idle client connections across all threads.
 	 *
@@ -1779,7 +1779,7 @@ public:
 	 *
 	 */
 	unsigned int get_non_idle_client_connections();
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 
 	/**
 	 * @brief Retrieves the total number of bytes used for backend connection buffers across

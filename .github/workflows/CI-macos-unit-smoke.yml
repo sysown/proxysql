@@ -41,7 +41,7 @@ jobs:
     - name: Build macOS unit smoke tests
       run: |
         make -C test/tap/tests/unit -j"$(sysctl -n hw.ncpu)" \
-          smoke_test-t query_unit_suite-t embedded_pgsql_value_unit-t
+          smoke_test-t query_unit_suite-t embedded_pgsql_value_unit-t worker_epoll_unit-t
       env:
         PROXYSQL40: ${{ matrix.tier == 'v40' && '1' || '' }}
         PROXYSQL31: ${{ matrix.tier == 'v31' && '1' || '' }}
@@ -50,6 +50,7 @@ jobs:
         test/tap/tests/unit/smoke_test-t
         test/tap/tests/unit/query_unit_suite-t
         test/tap/tests/unit/embedded_pgsql_value_unit-t
+        test/tap/tests/unit/worker_epoll_unit-t
     - name: Verify static ProxySQL linkage on macOS
       run: |
         set -euo pipefail
@@ -57,7 +58,8 @@ jobs:
         for binary in \
           test/tap/tests/unit/smoke_test-t \
           test/tap/tests/unit/query_unit_suite-t \
-          test/tap/tests/unit/embedded_pgsql_value_unit-t; do
+          test/tap/tests/unit/embedded_pgsql_value_unit-t \
+          test/tap/tests/unit/worker_epoll_unit-t; do
           file "$binary" | grep -q 'Mach-O'
           if otool -L "$binary" | tail -n +2 | grep -q 'libproxysql'; then
             echo "Unexpected shared ProxySQL dependency in $binary" >&2
