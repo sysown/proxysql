@@ -51,10 +51,16 @@ static bool set_mode(bool forward, bool native) {
 	return pg_pool_drain(admin.get(), HG) == 0 && good;
 }
 
+static string replaced(string text, const string& from, const string& to) {
+	for (size_t at = 0; (at = text.find(from, at)) != string::npos; at += to.size()) text.replace(at, from.size(), to);
+	return text;
+}
+
 // A client that logs in with `name`, or without an application_name when it is empty.
-static PGConnPtr client(const string& name) {
+static PGConnPtr client(const string& name, const string& more = "") {
 	pg_conn_opts_t o = pg_root_opts(cl).sslmode("disable").no_notices();
-	if (name.empty() == false) o.extra("application_name='" + name + "'");
+	const string quoted = replaced(replaced(name, "\\", "\\\\"), "'", "\\'");
+	o.extra((name.empty() ? "" : "application_name='" + quoted + "' ") + more);
 	PGConnPtr c = pg_connect_checked(o, "ProxySQL");
 	if (!c) BAIL_OUT("cannot connect to ProxySQL");
 	return c;
@@ -84,6 +90,8 @@ static string pid_of(PGConnPtr& c) {
 static string name_on_server(const string& pid) {
 	return pg_scalar(direct.get(), "SELECT application_name FROM pg_stat_activity WHERE pid = " + (pid.empty() ? "0" : pid));
 }
+
+static string on_server(PGConnPtr& c) { return name_on_server(pid_of(c)); }
 
 static json session(PGConnPtr& c) {
 	return json::parse(run(c, "PROXYSQL INTERNAL SESSION"), nullptr, false);
@@ -347,6 +355,119 @@ static void test_local_set_config(const string& m) {
 	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "0");
 }
 
+// ---- true: PostgreSQL has the name of the client it works for ----
+
+static void test_forward(const string& m, bool extended) {
+	PGConnPtr a = client("login_a");
+	PGConnPtr b = client("login_b");
+	PGConnPtr c = client("");
+	const string pid = pid_of(a);
+	is(name_on_server(pid), "login_a", m + "the login name of the first client");
+	is(on_server(b), "login_b", m + "the login name of the second client");
+	is(on_server(c), "proxysql", m + "a client without a name does not get another's");
+	ok(pid_of(b) == pid && pid_of(c) == pid, "%sthe three shared one connection", m.c_str());
+
+	std::vector<std::pair<string, string>> statements = {
+		{ "SET application_name TO 'one'", "one" },
+		{ "RESET application_name", "login_a" },
+		{ "SET application_name = 'two'", "two" },
+		{ "SET application_name TO DEFAULT", "login_a" },
+		{ "SET application_name TO 'three'", "three" },
+		{ "RESET ALL", "login_a" },
+		{ "SET application_name TO 'four'", "four" },
+		{ "DISCARD ALL", "login_a" },
+	};
+	if (extended == false) {
+		statements.push_back({ "SET application_name TO 'm'; SELECT 1", "m" });
+		statements.push_back({ "RESET ALL; SELECT 1", "login_a" });
+		statements.push_back({ "SELECT 1; SET application_name TO 'n'", "n" });
+		statements.push_back({ "RESET application_name; SELECT 1", "login_a" });
+	}
+	for (const auto& s : statements) {
+		const string r = run(a, s.first, extended);
+		is(on_server(a), s.second, m + s.first + ": the name on the server" + (r.compare(0, 3, "ERR") == 0 ? " (" + r + ")" : ""));
+		is(show(a, extended), s.second, m + s.first + ": SHOW");
+	}
+	run(a, "SET application_name TO 'last'", extended);
+	is(on_server(b), "login_b", m + "the other client still has its login name");
+	is(on_server(c), "proxysql", m + "the client without a name still has none");
+	is(on_server(a), "last", m + "the first client gets its name back");
+
+	// The same text sent to PostgreSQL directly says what each name must become.
+	const string x63(63, 'x');
+	for (const string& name : { string("it's"), string("a\\b"), string("(select 1)"), string("@x"), string("CONCAT('a')"), string("\xc3\xa9"),
+		x63, x63 + "x", string("x'; CREATE TABLE inj_6982(); --"), string("") }) {
+		const string sql = "SET application_name TO '" + replaced(name, "'", "''") + "'";
+		pg_exec_ok(direct.get(), sql.c_str());
+		const string want = pg_scalar(direct.get(), "SHOW application_name");
+		const string set = run(a, sql, extended);
+		is(set + on_server(a), want, m + "name on the server after " + sql);
+		is(show(a, extended), want, m + "SHOW after " + sql);
+		if (extended || name.empty()) continue;
+		// ProxySQL's SET must hold with the client's standard_conforming_strings off too.
+		PGConnPtr login = client(name, "options='-c standard_conforming_strings=off'");
+		is(on_server(login), want, m + "name on the server after a login with it: " + name);
+	}
+	pg_exec_ok(direct.get(), "RESET application_name");
+	is(pg_scalar(direct.get(), "SELECT to_regclass('inj_6982') IS NULL"), "t", m + "no name was run as SQL");
+	ok(locked_on(a) == -1 && locked_on(b) == -1 && locked_on(c) == -1, "%snone of it locks a session", m.c_str());
+}
+
+// A reset puts the login name back at the next message; the rest of its own message is not refused.
+static void test_forward_frames(const string& m) {
+	PGConnPtr b = client("login_b");
+	Raw r("login_r");
+	is(r.frame({ "SET application_name TO 'p'", "SELECT current_setting('application_name')" }), "[SET] p [SELECT 1] ZI",
+		m + "a statement after a SET in its frame has the name");
+	is(r.show(), "p [SHOW] ZI", m + "the name after the frame");
+	is(r.frame({ "RESET ALL", "SELECT 1" }), "[RESET] 1 [SELECT 1] ZI", m + "a statement after a RESET ALL in its frame is not refused");
+	is(r.frame({ "SELECT current_setting('application_name')" }), "login_r [SELECT 1] ZI", m + "the login name is back after the frame");
+	is(r.query("BEGIN"), "[BEGIN] ZT", m + "BEGIN");
+	r.query("INSERT INTO reg_test_6982 VALUES (6982)");
+	is(r.frame({ "RESET ALL", "SELECT 1" }), "[RESET] 1 [SELECT 1] ZT", m + "the same frame in a transaction");
+	is(r.frame({ "SELECT count(*) FROM reg_test_6982 WHERE i = 6982" }), "1 [SELECT 1] ZT", m + "the transaction is kept");
+	is(r.query("COMMIT"), "[COMMIT] ZI", m + "COMMIT");
+	is(r.frame({ "SELECT current_setting('application_name')" }), "login_r [SELECT 1] ZI", m + "the login name after the transaction");
+	is(r.frame({ "SET application_name TO 'x'", "SELECT 1/0" }), "[SET] !22012 ZI", m + "an error after a SET in its frame");
+	is(r.show(), "login_r [SHOW] ZI", m + "the error undoes the SET");
+	is(on_server(b), "login_b", m + "the other client has its own name after the frames");
+
+	PGConnPtr a = client("login_a");
+	run(a, "SET application_name TO 'copier'");
+	PGResultPtr copy(PQexec(a.get(), "COPY reg_test_6982 FROM STDIN"), &PQclear);
+	const bool sent = PQresultStatus(copy.get()) == PGRES_COPY_IN && PQputCopyData(a.get(), "1\n", 2) == 1 && PQputCopyEnd(a.get(), NULL) == 1;
+	const string done = value_of(PQgetResult(a.get()));
+	while (PGresult* rest = PQgetResult(a.get())) PQclear(rest);
+	ok(sent && done == "", "%sCOPY FROM STDIN after a SET (%s)", m.c_str(), done.c_str());
+	is(on_server(a), "copier", m + "the name after a COPY");
+	is(on_server(b), "login_b", m + "the other client's name after a COPY");
+	pg_exec_ok(direct.get(), "TRUNCATE reg_test_6982");
+
+	// The name is not the only login setting a DISCARD ALL must send again.
+	PGConnPtr d = client("login_d", "options='-c extra_float_digits=2'");
+	run(d, "DISCARD ALL");
+	is(run(d, "SELECT current_setting('extra_float_digits')"), "2", m + "DISCARD ALL returns to another login setting");
+}
+
+static void test_forward_set_config(const string& m) {
+	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "1");
+	PGConnPtr a = client("login_a");
+	PGConnPtr b = client("login_b");
+	for (const bool extended : { false, true }) {
+		const string how = m + (extended ? "extended " : "simple "), name = extended ? "ext" : "cfg";
+		is(run(a, "SELECT set_config('application_name','" + name + "',false)", extended), name, how + "set_config() returns the name");
+		is(on_server(a), name, how + "set_config() sets the name on the server");
+		is(show(a, extended), name, how + "SHOW after set_config()");
+		is(on_server(b), "login_b", how + "set_config() leaves the other client's name alone");
+	}
+	ok(locked_on(a) == -1, "%sset_config() does not lock the session", m.c_str());
+	const char* value = "param";
+	is(value_of(PQexecParams(a.get(), "SELECT set_config('application_name',$1,false)", 1, NULL, &value, NULL, NULL, 0)), "param",
+		m + "set_config() with a parameter returns the name");
+	ok(locked_on(a) == HG, "%sset_config() with a parameter locks the session", m.c_str());
+	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "0");
+}
+
 static bool setup() {
 	// The row of the server `direct` connects to.
 	const string server = "hostname=" + sql_literal(cl.pgsql_server_host) + " AND port=" + std::to_string(cl.pgsql_server_port);
@@ -370,7 +491,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (25 + 2 + 22 + 34));
+	plan(2 * (25 + 2 + 22 + 34 + 1 + 62 + 45 + 16 + 11));
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -388,6 +509,12 @@ int main(int, char**) {
 		test_local_set_config(proto + "false: ");
 		test_local_extended(proto + "false: ");
 		test_local_implicit_txn(proto + "false: ");
+
+		ok(set_mode(true, native), "%spgsql-forward_application_name=true", proto.c_str());
+		test_forward(proto + "true, simple: ", false);
+		test_forward(proto + "true, extended: ", true);
+		test_forward_frames(proto + "true: ");
+		test_forward_set_config(proto + "true: ");
 	}
 	pg_exec_ok(direct.get(), "DROP TABLE reg_test_6982");
 	return exit_status();

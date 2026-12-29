@@ -6224,12 +6224,12 @@ void PgSQL_Connection::reset() {
 			variables[i].value = NULL;
 		}
 	}
-	dynamic_variables_idx.clear();
 
 	// We need to copy the startup parameters:
 	// For client connections, we copy all startup parameters
 	// For server connections, we copy only copy critical parameters
 	copy_startup_parameters_to_pgsql_variables(/*copy_only_critical_param=*/!is_client_connection);
+	reorder_dynamic_variables_idx();   // a client's login values among them are sent again
 
 	if (options.init_connect) {
 		free(options.init_connect);

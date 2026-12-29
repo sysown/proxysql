@@ -1374,12 +1374,17 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 		// Walks the backend's non-critical settings only. A copy: server_reset_value() rebuilds
 		// dynamic_variables_idx in place, which would invalidate an iterator over it.
 		const std::vector<uint32_t> backend_dynamic = myds->myconn->dynamic_variables_idx;
+		bool name_waits = false;
 		for (const uint32_t u : backend_dynamic) {
 			const int idx = (int)u;
 			if (myds->myconn->var_hash[idx] == 0 || client_myds->myconn->hash_for_backend(idx) != 0) continue;
 			if (myds->myconn->var_absent[idx]) {
 				// The backend has no such setting (its SET failed with 42704): nothing to unset.
 				pgsql_variables.server_reset_value(this, idx, true);
+				continue;
+			}
+			if (idx == PGSQL_APPLICATION_NAME && extq_held_unsynced()) {
+				name_waits = true;   // it changes no result: unset before the next frame
 				continue;
 			}
 			if (extq_held_unsynced()) {
@@ -1393,7 +1398,7 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 			previous_status.push(status);
 			NEXT_IMMEDIATE_NEW(pgsql_tracked_variables[idx].status);
 		}
-		if (myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn) == false) {
+		if (name_waits || myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn) == false) {
 			return false;
 		}
 		// if we reach here, even if the username is the same,
@@ -4011,7 +4016,8 @@ handler_again:
 								auto i = *it_c;
 								if (c_con->var_hash[i] != myconn->var_hash[i] && !myconn->var_absent[i]) {
 									const int in_frame = stale_in_frame();
-									if (in_frame == 1) {
+									// A name changes no result: it waits for the next frame instead of failing this one.
+									if (in_frame == 1 && i != PGSQL_APPLICATION_NAME) {
 										extq_refuse_query_variable_sync(myds);
 										goto __exit_DSS__STATE_NOT_INITIALIZED;
 									}
@@ -5488,6 +5494,12 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 	if (name_set == PgSQL_App_Name_Set::NAME &&
 		(extended_query_phase == EXTQ_PHASE_IDLE || client_myds->myconn->is_local_name(PGSQL_APPLICATION_NAME))) {
 		return change_application_name(dig, app_name.c_str());
+	}
+	if (name_set == PgSQL_App_Name_Set::NAME) {
+		// PostgreSQL runs it: recorded when its Execute succeeds, as for any tracked setting. Any name is valid.
+		std::vector<std::pair<std::string, std::string>> param_status;
+		apply_tracked_variable(PGSQL_APPLICATION_NAME, app_name, param_status, true);
+		return PgSQL_Local_Reply::NONE;
 	}
 	std::string nq = std::string((char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength);
 	RE2::GlobalReplace(&nq, re_versioned_set_comment, "SET\\1");
