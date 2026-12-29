@@ -25,7 +25,9 @@
 
 #include <arpa/inet.h>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -54,9 +56,14 @@ static void counting_free_ctx(ma_compress_ctx* ctx) {
 
 /** @brief Sends all the bytes; false if the peer went away. */
 static bool send_all(int fd, const std::string& bytes) {
+#ifdef MSG_NOSIGNAL
+	constexpr int send_flags = MSG_NOSIGNAL;
+#else
+	constexpr int send_flags = 0;
+#endif
 	size_t sent = 0;
 	while (sent < bytes.size()) {
-		const ssize_t rc = send(fd, bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL);
+		const ssize_t rc = send(fd, bytes.data() + sent, bytes.size() - sent, send_flags);
 		if (rc <= 0) return false;
 		sent += rc;
 	}
@@ -89,10 +96,32 @@ static std::string packet(unsigned char sequence_id, const std::string& payload)
  *   reads until the client closes.
  */
 static void serve_one_client(int listen_fd) {
+	// The client may fail before connecting. Bound the wait and use a nonblocking
+	// listener so a connection disappearing after poll() cannot block accept().
+	struct pollfd ready = { listen_fd, POLLIN, 0 };
+	if (poll(&ready, 1, 10000) <= 0 || !(ready.revents & POLLIN)) return;
 	const int fd = accept(listen_fd, nullptr, nullptr);
 	if (fd < 0) return;
+
+	// Some platforms inherit the listener's nonblocking flag on accept().
+	const int flags = fcntl(fd, F_GETFL);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
+		close(fd);
+		return;
+	}
+#ifdef SO_NOSIGPIPE
+	const int no_sigpipe = 1;
+	if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) != 0) {
+		close(fd);
+		return;
+	}
+#endif
 	const struct timeval timeout = { 10, 0 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0) {
+		close(fd);
+		return;
+	}
 
 	// Protocol 10. Capabilities: 0xF7FF has CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION and
 	// CLIENT_COMPRESS and leaves out CLIENT_SSL; 0x0008 in the upper half is CLIENT_PLUGIN_AUTH.
@@ -145,11 +174,20 @@ static void test_close(bool no_command, const char* name) {
 	) {
 		BAIL_OUT("%s: cannot listen on a local port: %s", name, strerror(errno));
 	}
-	std::thread server(serve_one_client, listen_fd);
+	const int flags = fcntl(listen_fd, F_GETFL);
+	if (flags < 0 || fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+		close(listen_fd);
+		BAIL_OUT("%s: cannot make listener nonblocking: %s", name, strerror(errno));
+	}
 
 	init_calls = 0;
 	free_calls = 0;
 	MYSQL* mysql = mysql_init(nullptr);
+	if (mysql == nullptr) {
+		close(listen_fd);
+		BAIL_OUT("%s: mysql_init() failed", name);
+	}
+	std::thread server(serve_one_client, listen_fd);
 	unsigned int timeout = 10;
 	mysql_options(mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
 	mysql_options(mysql, MYSQL_OPT_READ_TIMEOUT, &timeout);
@@ -166,6 +204,9 @@ static void test_close(bool no_command, const char* name) {
 	}
 	ok(free_calls == 1, "%s: closing releases the compression context, free_ctx() calls: %d", name, free_calls);
 
+	// Wake the accept wait on connection failure; poll() bounds the wait even
+	// where shutdown() on a listening socket is unsupported.
+	if (!connected) shutdown(listen_fd, SHUT_RDWR);
 	server.join();
 	close(listen_fd);
 }
