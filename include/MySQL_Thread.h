@@ -711,6 +711,9 @@ class MySQL_Threads_Handler
 #ifdef PROXYSQL31
 		int local_cache_starvation_factor;
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+		int worker_epoll_threshold;
+#endif
 #ifdef IDLE_THREADS
 		int session_idle_ms;
 #endif // IDLE_THREADS

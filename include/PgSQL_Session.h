@@ -860,6 +860,10 @@ public:
 	} poisoned_extq;
 	// Backend administrative removal: drain the FATAL response before closing.
 	bool offline_fatal_pending = false;
+	// The last handler() pass kept the replies queued for the client until the backend answers.
+	// Nothing is written to the client meanwhile, so set_pollout() must not ask for POLLOUT: the
+	// socket is nearly always writable and the worker would spin until that answer comes.
+	bool client_output_held = false;
 	// The backend ended a COPY while client data it had started to receive was still being sent: its
 	// reply waits in the FAST_FORWARD case until that is out.
 	bool copy_end_pending = false;

@@ -34,35 +34,27 @@ make packages
 
 ### Feature Tiers
 
-The same codebase produces three product tiers via feature flags. Tiers are named by version: whether a release line is "stable" is its release status, not the tier's name (v3.1 becomes stable too), so do not call a tier Stable or Innovative.
+This branch builds two product tiers, v3.1 and v4.0. ProxySQL 3.0 is built from the `v3.0` branch only: here `PROXYSQL31=0` stops the build with an error. Tiers are named by version: whether a release line is "stable" is its release status, not the tier's name (v3.1 becomes stable too), so do not call a tier Stable or Innovative.
 
 | Tier | Flag | Releases | Adds |
 |------|------|---------|------|
-| v3.0 | (default) | 3.0.x | Core proxy |
-| v3.1 | `PROXYSQL31=1` | 3.1.x | FFTO, TSDB |
+| v3.1 | (default) | 3.1.x | Core proxy, FFTO, TSDB |
 | v4.0 | `PROXYSQL40=1` | 4.0.x | Plugin loader + ABI (4-phase lifecycle, query-hook, shared Prometheus); builds and packages all v4.0 plugins including mysqlx and genai/MCP |
 
-**`PROXYSQL40=1` implies `PROXYSQL31=1` which implies `PROXYSQLFFTO=1` and `PROXYSQLTSDB=1`.**
+**`PROXYSQL31`, `PROXYSQLFFTO` and `PROXYSQLTSDB` are always 1 on this branch** (`include/proxysql_tier.mk`), with or without `PROXYSQL40=1`.
 There is no separate `PROXYSQLGENAI` flag — `PROXYSQL40=1` builds and packages all v4.0 plugins (mysqlx, genai/MCP, anomaly detection). All AI/MCP/RAG/LLM features live in `plugins/genai/` and load as a `.so` at runtime.
 
 ### Building a tier — pass the flag on EVERY make, and clean when switching (IMPORTANT)
 
-**Bare `make` builds the v3.0 tier.** CI builds the bare default only for the v3.0 tier: a pull request against, or a push to, `v3.0` builds only that tier, and other branches build `PROXYSQL40=1` (v4.0), plus `PROXYSQL31=1` (v3.1) or the v3.0 tier when labelled — see `doc/GH-Actions/README.md`. Build with the tier you are targeting. **Bare `make` compiles the v3.0 tier with FFTO and TSDB left OUT** (`MySQLFFTO.cpp`/`PgSQLFFTO.cpp` are excluded and the `#ifdef PROXYSQLFFTO` symbols like `*_thread___ffto_max_buffer_size` are not defined). For most work, build `PROXYSQL31=1` (or `PROXYSQL40=1` if touching plugins/genai).
+**Plain `make` builds v3.1**, with FFTO and TSDB. `PROXYSQL40=1 make` builds v4.0: use it when touching plugins/genai. CI builds v4.0 by default, plus v3.1 when labelled — see `doc/GH-Actions/README.md`.
 
-**The `deps` tree does NOT track the tier flag between invocations.** `lib/` and `src/` now do (see below), but dependency libraries produced under one tier are silently reused when you next build under a different tier (or against a tree someone else built under a different tier). The classic symptom is a link failure:
-
-```
-undefined reference to `mysql_thread___ffto_max_buffer_size'
-undefined reference to `pgsql_thread___ffto_max_buffer_size'
-```
-
-This is **not** a real breakage and **not** a bug in the default build — it is a stale-object *tier mismatch* (e.g. an FFTO-enabled `libproxysql.a` linked against a `main.o` compiled without `PROXYSQLFFTO`). Do **not** "fix" it by dropping the tier flag.
+**The `deps` tree does NOT track the tier flag between invocations.** `lib/` and `src/` now do (see below), but dependency libraries produced under one tier are silently reused when you next build under a different tier (or against a tree someone else built under a different tier).
 
 `lib/Makefile` and `src/Makefile` now record the effective flag set in `obj/.build_flags` and
 make every object depend on it, so a tier change forces a rebuild of `lib/` and `src/` rather
 than reusing mismatched objects; `lib/Makefile` also recreates `libproxysql.a` from scratch, so
 the objects dropped by a tier change do not linger in the archive. **The deps tree still carries
-no such guard**: switching tier with `PROXYSQL31=1` set also needs `make cleanall`, otherwise the
+no such guard**: switching between v3.1 and v4.0 also needs `make cleanall`, otherwise the
 dep libraries keep their old configuration.
 
 Fix / avoid it by cleaning `deps` when the tier changes (`lib/` and `src/` now self-invalidate), and by passing the SAME tier flag on every make in a session:
@@ -70,7 +62,7 @@ Fix / avoid it by cleaning `deps` when the tier changes (`lib/` and `src/` now s
 ```bash
 # Switching tiers (or unsure what the tree was last built with): clean first.
 make clean                       # clears lib/ + src/ objects and libproxysql.a
-PROXYSQL31=1 make -j$(nproc)      # then build the tier you want, consistently
+make -j$(nproc)                  # v3.1; or PROXYSQL40=1 make -j$(nproc) for v4.0
 # If deps were built under a different tier, also: make cleanall  (rebuilds deps — slow)
 ```
 
@@ -98,7 +90,7 @@ make -C lib obj/MySQL_Protocol.oo                       # bad, but harmless
 `lib/Makefile` and `src/Makefile` now write the effective flag set to a stamp file
 (`obj/.build_flags`) that every object depends on, so the next real build sees the flag
 change and rebuilds the whole object set instead of linking the poisoned object. The same
-guard covers the `PROXYSQL31`/`PROXYSQL40` tier mismatch described above.
+guard covers the v3.1/v4.0 tier mismatch described above.
 
 Without that guard, make would decide staleness by timestamp alone, and the mixed binary
 would silently break because several central classes have `#ifdef`-conditional members and therefore **different layouts** depending on the flags: `MySQL_Protocol` (`#ifdef DEBUG bool dump_pkt`, `#ifdef PROXYSQL31 std::shared_ptr<...> caching_sha2_rsa_snapshot_`), `MySQL_Data_Stream`, and others. Every field after the first conditional one is then read at the wrong offset.
@@ -141,7 +133,7 @@ Tests use TAP (Test Anything Protocol) with Docker-based backend infrastructure.
 
 **ALWAYS use `run-tests-isolated.bash`**. It handles infrastructure setup, ProxySQL start, test execution, and cleanup. Never manually create Docker networks, start containers, or run init scripts — the runner does all of that.
 
-**The proxysql binary under test must be a DEBUG build.** The isolated harness (`proxysql-tester.py`) issues debug-only admin commands (`LOAD DEBUG FROM DISK`, the `admin-debug` variable — both `#ifdef DEBUG`), so a release binary fails to (re)configure with errors like `Unknown global variable: 'admin-debug'` or `near "LOAD": syntax error`. Build with `make debug`, and pass the tier flag consistently (e.g. `PROXYSQL31=1 make debug`). The ProxySQL container runs the workspace-built binary, so after rebuilding, re-run `test/infra/control/start-proxysql-isolated.bash` to recreate **only** the ProxySQL container on the new binary (it leaves the backends up). A plain `ensure-infras.bash` will NOT pick up a rebuilt binary if ProxySQL is already running, and `docker restart` is not the supported mechanism.
+**The proxysql binary under test must be a DEBUG build.** The isolated harness (`proxysql-tester.py`) issues debug-only admin commands (`LOAD DEBUG FROM DISK`, the `admin-debug` variable — both `#ifdef DEBUG`), so a release binary fails to (re)configure with errors like `Unknown global variable: 'admin-debug'` or `near "LOAD": syntax error`. Build with `make debug`, and pass the tier flag consistently (`make debug` for v3.1, `PROXYSQL40=1 make debug` for v4.0). The ProxySQL container runs the workspace-built binary, so after rebuilding, re-run `test/infra/control/start-proxysql-isolated.bash` to recreate **only** the ProxySQL container on the new binary (it leaves the backends up). A plain `ensure-infras.bash` will NOT pick up a rebuilt binary if ProxySQL is already running, and `docker restart` is not the supported mechanism.
 
 ```bash
 # Set up infrastructure (backends + ProxySQL container)

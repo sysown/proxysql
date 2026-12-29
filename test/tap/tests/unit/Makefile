@@ -666,6 +666,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	mysql_compressed_large_packet_unit-t \
 	mysql_resolution_unit-t \
 	mariadb_tls_server_name_unit-t \
+	mariadb_wait_before_read_unit-t \
 	pgsql_variables_validator_unit-t pgsql_startup_options_escape_unit-t \
 	pgsql_set_tracked_vars_regexp_unit-t \
 	pgsql_set_transaction_regexp_unit-t \
@@ -1396,7 +1397,7 @@ $(ODIR)/.mariadb-connector-selection: FORCE | $(ODIR)
 	@printf '%s\n' '$(MARIADB_SOURCE)' | cmp -s - "$@" || \
 		printf '%s\n' '$(MARIADB_SOURCE)' > "$@"
 
-mariadb_tls_server_name_unit-t: mariadb_tls_server_name_unit-t.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
+mariadb_tls_server_name_unit-t mariadb_wait_before_read_unit-t: %: %.cpp $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o \
 		$(ODIR)/.mariadb-connector-selection $(MARIADB_LDIR)/libmariadbclient.a
 	$(CXX) $< $(ODIR)/tap.o $(ODIR)/tap_noise_stubs.o $(IDIRS) $(LDIRS) $(OPT) \
 		$(MARIADB_LDIR)/libmariadbclient.a -lssl -lcrypto -lz -lpthread -ldl -lm \
