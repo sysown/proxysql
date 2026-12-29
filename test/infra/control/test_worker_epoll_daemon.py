@@ -4,6 +4,7 @@ import ctypes.util
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import time
 import unittest
@@ -14,6 +15,10 @@ try:
     import pymysql
 except ImportError:
     pymysql = None
+
+
+# Homebrew does not install libpq where find_library() looks.
+LIBPQ = os.environ.get("PROXYSQL_TEST_LIBPQ") or ctypes.util.find_library("pq")
 
 
 def wait_for(predicate, description, seconds=15):
@@ -29,6 +34,9 @@ class WorkerEpoll(IsolatedDaemonTest):
     def watched_frontends(self, daemon):
         # The private daemon has one worker per protocol. Both engine mode
         # and the number of registered frontend FDs are observable on Linux.
+        if sys.platform != "linux":
+            # lsof shows the worker's kqueue but not what it watches: with it, assume every client.
+            return sys.maxsize if self.kqueues(daemon) > self.other_kqueues else 0
         fdinfo = Path(f"/proc/{daemon.process.pid}/fdinfo")
         counts = []
         for entry in fdinfo.iterdir():
@@ -39,11 +47,18 @@ class WorkerEpoll(IsolatedDaemonTest):
                 pass
         return max(counts, default=0)
 
+    def kqueues(self, daemon):
+        listing = subprocess.run(["lsof", "-n", "-P", "-p", str(daemon.process.pid)],
+                                 capture_output=True, text=True, timeout=10).stdout
+        return sum("KQUEUE" in line.split() for line in listing.splitlines())
+
     def clients(self, daemon, protocol):
         sql = f"SELECT count(*) FROM stats_{protocol}_processlist WHERE user='worker_epoll'"
         return int(daemon.query(sql).stdout.strip())
 
     def configure(self, daemon, protocol):
+        if sys.platform != "linux":
+            self.other_kqueues = self.kqueues(daemon)
         daemon.query(
             f"INSERT INTO {protocol}_users (username,password,default_hostgroup) "
             "VALUES ('worker_epoll','worker_epoll',0)")
@@ -83,7 +98,7 @@ class WorkerEpoll(IsolatedDaemonTest):
     def test_pgsql(self):
         daemon = self.daemon()
         self.configure(daemon, "pgsql")
-        libpq = ctypes.CDLL(ctypes.util.find_library("pq"))
+        libpq = ctypes.CDLL(LIBPQ)
         libpq.PQconnectdb.argtypes = [ctypes.c_char_p]
         libpq.PQconnectdb.restype = ctypes.c_void_p
         libpq.PQstatus.argtypes = [ctypes.c_void_p]
@@ -117,8 +132,8 @@ class WorkerEpoll(IsolatedDaemonTest):
 
 
 if __name__ == "__main__":
-    if (sys.platform != "linux" or pymysql is None or not ctypes.util.find_library("pq")
+    if (sys.platform not in ("linux", "darwin") or pymysql is None or not LIBPQ
             or not shutil.which("mysql")):
-        print("SKIP: frontend epoll daemon probe requires Linux, pymysql, libpq and mysql", file=sys.stderr)
+        print("SKIP: frontend epoll daemon probe requires Linux or macOS, pymysql, libpq and mysql", file=sys.stderr)
         raise SystemExit(77)
     unittest.main(verbosity=2)

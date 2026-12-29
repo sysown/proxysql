@@ -51,6 +51,16 @@ jobs:
         test/tap/tests/unit/query_unit_suite-t
         test/tap/tests/unit/embedded_pgsql_value_unit-t
         test/tap/tests/unit/worker_epoll_unit-t
+    - name: Test idle clients on a running ProxySQL
+      run: |
+        set -euo pipefail
+        brew install mysql-client@8.4 libpq
+        python3 -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/pip" install pymysql
+        export PATH="$(brew --prefix mysql-client@8.4)/bin:$PATH"
+        export PROXYSQL_TEST_LIBPQ="$(brew --prefix libpq)/lib/libpq.dylib"
+        ulimit -n 4096
+        "$RUNNER_TEMP/venv/bin/python3" test/infra/control/test_worker_epoll_daemon.py
     - name: Verify static ProxySQL linkage on macOS
       run: |
         set -euo pipefail
@@ -98,5 +108,7 @@ jobs:
     - src/**
     - test/tap/**
     - test/infra/control/test-mariadb-default-trust-store.bash
+    - test/infra/control/test_module_lifecycle.py
+    - test/infra/control/test_worker_epoll_daemon.py
     - test/infra/control/fixtures/mariadb-*.c
   workflow_dispatch: null
