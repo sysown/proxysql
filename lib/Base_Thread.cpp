@@ -1051,12 +1051,15 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 					thr->mypolls.poll_timeout = 1; // we want to wake up immediately
 				}
 #ifdef PROXYSQL31
-				// Same conditions as check_timing_out_session(); past deadlines count too.
-				if (myds->wait_until && myds->wait_until < next_deadline) next_deadline = myds->wait_until;
-				if (myds->sess && myds->sess->pause_until && pause_until_is_deadline(myds->sess)
-					&& myds->sess->pause_until < next_deadline) next_deadline = myds->sess->pause_until;
-				if ((myds->cancel_query && myds->myds_type == MYDS_BACKEND) || myds->result_fetch_runnable(curtime))
-					next_deadline = 0;
+				// Same conditions as check_timing_out_session(), which skips a stream without a session;
+				// past deadlines count too.
+				if (myds->sess) {
+					if (myds->wait_until && myds->wait_until < next_deadline) next_deadline = myds->wait_until;
+					if (myds->sess->pause_until && pause_until_is_deadline(myds->sess)
+						&& myds->sess->pause_until < next_deadline) next_deadline = myds->sess->pause_until;
+					if ((myds->cancel_query && myds->myds_type == MYDS_BACKEND) || myds->result_fetch_runnable(curtime))
+						next_deadline = 0;
+				}
 #endif // PROXYSQL31
 			}
 			myds->revents=0;
