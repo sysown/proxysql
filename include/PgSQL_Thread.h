@@ -267,6 +267,10 @@ public:
 
 	//bool epoll_thread;
 	bool poll_timeout_bool;
+#ifdef PROXYSQL31
+	// Set by ProcessAllMyDS_BeforePoll(): earliest wait_until / pause_until / cancel (0 = now).
+	unsigned long long next_timeout_deadline = 0;
+#endif // PROXYSQL31
 
 	// status variables are per thread only
 	// in this way, there is no need for atomic operation and there is no cache miss

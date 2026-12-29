@@ -440,6 +440,15 @@ S Base_Thread::create_new_session_and_client_data_stream(int _fd) {
 }
 
 
+#ifdef PROXYSQL31
+// A queued session's expired pause_until is not a timeout: Worker_Scheduler hands it a
+// backend connection in queue order, and run_late enforces its queue deadlines.
+template<typename S>
+static inline bool pause_until_is_deadline(const S* sess) {
+	return sess->waiter_node.session == nullptr;
+}
+#endif // PROXYSQL31
+
 /**
  * @brief Checks for timing out session and marks them for processing.
  * 
@@ -465,7 +474,11 @@ void Base_Thread::check_timing_out_session(unsigned int n) {
 	// deadlines; skipping this boundary would fall back to the full poll
 	// interval and delay query cancellation (see #6385).
 	if ((_myds->wait_until && curtime >= _myds->wait_until) ||
-		(_sess->pause_until && curtime >= _sess->pause_until)) {
+		(_sess->pause_until && curtime >= _sess->pause_until
+#ifdef PROXYSQL31
+		 && pause_until_is_deadline(_sess)
+#endif // PROXYSQL31
+		)) {
 		_sess->to_process = 1;
 	}
 
@@ -995,6 +1008,10 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 		}
 	}
 #endif
+#ifdef PROXYSQL31
+	// Earliest deadline check_timing_out_session() would act on; PgSQL scans only once it is due.
+	[[maybe_unused]] unsigned long long next_deadline = ULLONG_MAX;
+#endif // PROXYSQL31
 	for (unsigned int n = 0; n < thr->mypolls.len; n++) {
 		auto * myds=thr->mypolls.myds[n];
 		thr->mypolls.fds[n].revents=0;
@@ -1033,6 +1050,14 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 					) {
 					thr->mypolls.poll_timeout = 1; // we want to wake up immediately
 				}
+#ifdef PROXYSQL31
+				// Same conditions as check_timing_out_session(); past deadlines count too.
+				if (myds->wait_until && myds->wait_until < next_deadline) next_deadline = myds->wait_until;
+				if (myds->sess && myds->sess->pause_until && pause_until_is_deadline(myds->sess)
+					&& myds->sess->pause_until < next_deadline) next_deadline = myds->sess->pause_until;
+				if ((myds->cancel_query && myds->myds_type == MYDS_BACKEND) || myds->result_fetch_runnable(curtime))
+					next_deadline = 0;
+#endif // PROXYSQL31
 			}
 			myds->revents=0;
 			if (myds->myds_type!=MYDS_LISTENER) {
@@ -1041,6 +1066,11 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 		}
 		proxy_debug(PROXY_DEBUG_NET,1,"Poll for DataStream=%p will be called with FD=%d and events=%d\n", thr->mypolls.myds[n], thr->mypolls.fds[n].fd, thr->mypolls.fds[n].events);
 	}
+#ifdef PROXYSQL31
+	if constexpr (std::is_same_v<T, PgSQL_Thread>) {
+		thr->next_timeout_deadline = next_deadline;
+	}
+#endif // PROXYSQL31
 #if PROXYSQL_WORKER_EPOLL
 	if (frontend_epoll.enabled()) {
 		frontend_epoll.prepare(thr->mypolls);

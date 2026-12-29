@@ -3670,7 +3670,14 @@ void PgSQL_Thread::run() {
 #ifdef IDLE_THREADS
 			idle_maintenance_thread == false &&
 #endif // IDLE_THREADS
+#ifdef PROXYSQL31
+			// The scan acts only on deadlines, so run it when the earliest one is due.
+			// "Did poll() time out" was wrong twice: ttw is in ms and curtime in us, and
+			// pre_poll_time is the previous poll()'s return, so it also counted the loop.
+			curtime >= next_timeout_deadline) {
+#else
 			(curtime >= (pre_poll_time + ttw))) {
+#endif // PROXYSQL31
 			poll_timeout_bool = true;
 		}
 		unsigned long long maintenance_interval = 1000000; // hardcoded value for now
@@ -6793,6 +6800,10 @@ bool PgSQL_Thread::Scan_Sessions_to_Kill___handle_query_cancellation(PgSQL_Sessi
 				proxy_info("Query cancellation requested [Session ID=%u]\n", it->thread_id);
 				sess->mybe->server_myds->cancel_query = true;
 				sess->mybe->server_myds->kill_type = 1;
+#ifdef PROXYSQL31
+				// Applied after this loop's deadline check: run the timeout scan anyway.
+				poll_timeout_bool = true;
+#endif // PROXYSQL31
 				canceled_query = true;
 			}
 			query_ids.erase(it);
