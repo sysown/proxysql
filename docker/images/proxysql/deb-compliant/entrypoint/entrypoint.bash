@@ -84,7 +84,8 @@ echo "==> Packaging"
 mkdir -p /opt/proxysql/pkgroot/tmp || true
 pushd /opt/proxysql/pkgroot
 cp /root/ctl/proxysql.ctl ./proxysql.ctl
-python3 ../tools/stage-package-licenses.py licenses --v40 "${PROXYSQL40:-0}" --clickhouse "${PROXYSQLCLICKHOUSE:-1}" --debian-copyright copyright
+python3 ../tools/stage-package-licenses.py licenses --v40 "${PROXYSQL40:-0}" --clickhouse "${PROXYSQLCLICKHOUSE:-1}" --debian-copyright
+cp licenses/copyright ./copyright
 sed -i "s/PKG_VERSION_CURVER/${CURVER}/g" ./proxysql.ctl
 sed -i "s/PKG_ARCH/${ARCH}/g" ./proxysql.ctl
 sed -i "s/PKG_YEAR/$(date +%Y)/g" ./copyright

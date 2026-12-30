@@ -31,7 +31,7 @@ def archive_notices(component):
     return [(component["archive"] + ":" + name, notices[name]) for name in members]
 
 
-def debian_copyright(destination, components):
+def debian_copyright(components):
     # DEP-5 Files patterns describe the original sources of the combined
     # executable and plugins; the upstream texts remain in the notice bundle.
     paragraphs = [COPYRIGHT_TEMPLATE.read_text(encoding="utf-8").rstrip()]
@@ -46,10 +46,10 @@ def debian_copyright(destination, components):
                 " ".join(paths), component["copyright"], component["license"], component["name"]
             )
         )
-    destination.write_text("\n\n".join(paragraphs) + "\n", encoding="utf-8")
+    return "\n\n".join(paragraphs) + "\n"
 
 
-def stage(destination, v40, clickhouse, copyright_file=None):
+def selected_components(v40, clickhouse):
     scopes = {"all", "v40" if v40 else "v31"}
     if clickhouse:
         scopes.add("clickhouse")
@@ -61,7 +61,22 @@ def stage(destination, v40, clickhouse, copyright_file=None):
             raise ValueError("Unsupported license manifest scope {!r} for {}".format(
                 component.get("scope"), component["name"]
             ))
-    components = [component for component in components if component["scope"] in scopes]
+    return [component for component in components if component["scope"] in scopes]
+
+
+def component_notices(component):
+    notices = archive_notices(component) if "archive" in component else []
+    notices.extend((name, (ROOT / name).read_bytes()) for name in component.get("files", []))
+    if not notices:
+        raise ValueError("No license files for {}".format(component["name"]))
+    for name, notice in notices:
+        if not notice:
+            raise ValueError("Empty license file: {}".format(name))
+    return notices
+
+
+def stage(destination, v40, clickhouse, include_debian_copyright=False):
+    components = selected_components(v40, clickhouse)
     revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).decode().strip()
     destination.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(str(ROOT / "LICENSE"), str(destination / "LICENSE"))
@@ -70,13 +85,7 @@ def stage(destination, v40, clickhouse, copyright_file=None):
         output.write(("Source revision: {}\n\n".format(revision)).encode())
         for component in components:
             output.write(("=" * 72 + "\n" + component["name"] + "\n" + "=" * 72 + "\n").encode())
-            notices = archive_notices(component) if "archive" in component else []
-            notices.extend((name, (ROOT / name).read_bytes()) for name in component.get("files", []))
-            if not notices:
-                raise ValueError("No license files for {}".format(component["name"]))
-            for name, notice in notices:
-                if not notice:
-                    raise ValueError("Empty license file: {}".format(name))
+            for name, notice in component_notices(component):
                 output.write(("\nSource: {}\n\n".format(name)).encode())
                 output.write(notice)
                 output.write(b"\n")
@@ -90,8 +99,8 @@ def stage(destination, v40, clickhouse, copyright_file=None):
         "See the Makefile and docker/images/proxysql/ for the build and packaging instructions.\n".format(revision, revision),
         encoding="utf-8",
     )
-    if copyright_file is not None:
-        debian_copyright(copyright_file, components)
+    if include_debian_copyright:
+        (destination / "copyright").write_text(debian_copyright(components), encoding="utf-8")
 
 
 def main():
@@ -99,7 +108,7 @@ def main():
     parser.add_argument("destination", type=Path)
     parser.add_argument("--v40", choices=("0", "1"), default="0")
     parser.add_argument("--clickhouse", choices=("0", "1"), default="1")
-    parser.add_argument("--debian-copyright", type=Path)
+    parser.add_argument("--debian-copyright", action="store_true")
     args = parser.parse_args()
     stage(args.destination, args.v40 == "1", args.clickhouse == "1", args.debian_copyright)
 

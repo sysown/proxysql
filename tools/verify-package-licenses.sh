@@ -11,7 +11,7 @@ directory=$2
 staged=$3
 
 for name in LICENSE THIRD_PARTY_NOTICES SOURCE; do
-    test -s "$staged/$name"
+    [[ -s "$staged/$name" ]]
     path="$directory/$name"
     case "$package" in
         *.deb) dpkg-deb --fsys-tarfile "$package" | tar -xOf - "./$path" ;;

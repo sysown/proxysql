@@ -20,7 +20,7 @@ class PackageLicenseTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.repo = Path(temporary.name)
         self.destination = self.repo / "package"
-        self.copyright = self.repo / "copyright"
+        self.copyright = self.destination / "copyright"
         (self.repo / "LICENSE").write_bytes(b"Project license\n")
         (self.repo / "BASE").write_bytes(b"Base notice\n")
         (self.repo / "EXTRA").write_bytes(b"Additional archive notice\n")
@@ -63,7 +63,7 @@ class PackageLicenseTests(unittest.TestCase):
     def test_tier_selection_and_notice_contents(self):
         for v40, clickhouse in [(False, False), (True, False), (False, True), (True, True)]:
             with self.subTest(v40=v40, clickhouse=clickhouse):
-                licenses.stage(self.destination, v40, clickhouse, self.copyright)
+                licenses.stage(self.destination, v40, clickhouse, include_debian_copyright=True)
                 notices = (self.destination / "THIRD_PARTY_NOTICES").read_bytes()
                 copyright = self.copyright.read_text()
                 self.assertIn(b"Base notice", notices)
