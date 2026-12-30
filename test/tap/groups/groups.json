@@ -731,6 +731,7 @@
   "vector_features-t" : [ "ai-g1","@proxysql_min_version:4.0" ],
   "vendored_openssl_version_unit-t" : [ "unit-tests-g1" ],
   "worker_epoll_daemon_unit-t" : [ "unit-tests-g1" ],
+  "worker_epoll_unit-t" : [ "unit-tests-g1" ],
   "worker_scheduler_cost_unit-t" : [ "unit-tests-g1" ],
   "worker_waiter_unit-t" : [ "unit-tests-g1" ]
 }

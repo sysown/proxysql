@@ -421,9 +421,9 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"worker_epoll_threshold",
 #endif
 	(char *)"connection_warming",
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	(char *)"session_idle_ms",
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	(char *)"have_ssl",
 	(char *)"have_compress",
 	(char *)"interfaces",
@@ -562,9 +562,9 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"client_session_track_gtid",
 	mysql_thread_update_gtid_from_ok_name,
 	(char *)"sessions_sort",
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	(char *)"session_idle_show_processlist",
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	(char *)"show_processlist_extended",
 	(char *)"processlist_max_query_length",
 	(char *)"commands_stats",
@@ -1578,10 +1578,10 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.client_session_track_gtid=true;
 	variables.update_gtid_from_ok=false;
 	variables.sessions_sort=true;
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	variables.session_idle_ms=1;
 	variables.session_idle_show_processlist=true;
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	variables.show_processlist_extended = 0;
 	variables.processlist_max_query_length = PROCESSLIST_MAX_QUERY_LEN_DEFAULT;
 	variables.servers_stats=true;
@@ -3117,9 +3117,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_bool["use_tcp_keepalive"]               = make_tuple(&variables.use_tcp_keepalive,               false);
 		VariablesPointers_bool["verbose_query_error"]             = make_tuple(&variables.verbose_query_error,             false);
 		VariablesPointers_bool["ignore_min_gtid_annotations"]     = make_tuple(&variables.ignore_min_gtid_annotations,     false);
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 		VariablesPointers_bool["session_idle_show_processlist"] = make_tuple(&variables.session_idle_show_processlist, false);
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 #ifdef DEBUG
 		VariablesPointers_bool["session_debug"] = make_tuple(&variables.session_debug, false);
 #endif /* DEBUG */
@@ -3298,9 +3298,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_cache_soft_ttl_pct"]  = make_tuple(&variables.query_cache_soft_ttl_pct,      0,              100, false);
 		VariablesPointers_int["query_cache_handle_warnings"] = make_tuple(&variables.query_cache_handle_warnings, 0,                1, false);
 
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 		VariablesPointers_int["session_idle_ms"]           = make_tuple(&variables.session_idle_ms,              1,        3600*1000, false);
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 		VariablesPointers_int["show_processlist_extended"] = make_tuple(&variables.show_processlist_extended,    0,                2, false);
 
 		VariablesPointers_int["processlist_max_query_length"] = make_tuple(
@@ -5660,9 +5660,9 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(ffto_max_buffer_size);
 #endif
 	REFRESH_VARIABLE_INT(select_version_forwarding);
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	REFRESH_VARIABLE_INT(session_idle_ms);
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	REFRESH_VARIABLE_INT(connect_retries_delay);
 
 	REFRESH_VARIABLE_CHAR(monitor_username);
@@ -6175,14 +6175,14 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 		pta[1]=buf;
 		result->add_row(pta);
 	}
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	{	// Connections non idle
 		pta[0]=(char *)"Client_Connections_non_idle";
 		snprintf(buf, sizeof(buf), "%u",get_non_idle_client_connections());
 		pta[1]=buf;
 		result->add_row(pta);
 	}
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	{	// MySQL Backend buffers bytes
 		pta[0]=(char *)"mysql_backend_buffers_bytes";
 		snprintf(buf, sizeof(buf), "%llu",get_mysql_backend_buffers_bytes());
@@ -6803,7 +6803,7 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 #endif
 		unsigned int j;
 		for (j=0; j<thr->session_count(
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 			args.show_idle_session
 #endif
 		); j++) {
@@ -7307,7 +7307,7 @@ unsigned int MySQL_Threads_Handler::get_active_transations() {
 	return q;
 }
 
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 unsigned int MySQL_Threads_Handler::get_non_idle_client_connections() {
 	if ((__sync_fetch_and_add(&status_variables.threads_initialized, 0) == 0) || this->shutdown_) return 0;
 	unsigned long long q=0;
@@ -7327,7 +7327,7 @@ unsigned int MySQL_Threads_Handler::get_non_idle_client_connections() {
 
 	return q;
 }
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 
 unsigned long long MySQL_Threads_Handler::get_mysql_backend_buffers_bytes() {
 	if ((__sync_fetch_and_add(&status_variables.threads_initialized, 0) == 0) || this->shutdown_) return 0;
@@ -7398,9 +7398,9 @@ unsigned long long MySQL_Threads_Handler::get_mysql_session_internal_bytes() {
 void MySQL_Threads_Handler::p_update_metrics() {
 	get_total_mirror_queue();
 	get_active_transations();
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	get_non_idle_client_connections();
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	for (unsigned int i=0; i<sizeof(MySQL_Thread_status_variables_counter_array)/sizeof(mythr_st_vars_t) ; i++) {
 		if (MySQL_Thread_status_variables_counter_array[i].name) {
 			get_status_variable(

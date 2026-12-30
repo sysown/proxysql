@@ -1477,7 +1477,7 @@ json Stats_Tool_Handler::handle_show_processlist(const json& arguments) {
 	query_opts.offset = capped_offset;
 
 	processlist_config_t base_cfg {};
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	base_cfg.show_idle_session = is_pgsql
 		? GloPTH->get_variable_int("session_idle_show_processlist")
 		: GloMTH->get_variable_int("session_idle_show_processlist");

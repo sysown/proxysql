@@ -714,9 +714,9 @@ class MySQL_Threads_Handler
 #if PROXYSQL_WORKER_EPOLL
 		int worker_epoll_threshold;
 #endif
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 		int session_idle_ms;
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 		bool sessions_sort;
 		char *default_schema;
 		char *interfaces;
@@ -897,7 +897,7 @@ class MySQL_Threads_Handler
 		 *   At runtime, ProxySQL_Admin keeps a copy of these variables and uses them
 		 *   when collecting stats for stats_mysql_processlist.
 		 */
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 		bool session_idle_show_processlist;
 #endif
 		int show_processlist_extended;
@@ -1131,9 +1131,9 @@ class MySQL_Threads_Handler
 	unsigned long long get_status_variable(enum MySQL_Thread_status_variable v_idx, p_th_counter::metric m_idx, unsigned long long conv = 0);
 	unsigned long long get_status_variable(enum MySQL_Thread_status_variable v_idx, p_th_gauge::metric m_idx, unsigned long long conv = 0);
 	unsigned int get_active_transations();
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	unsigned int get_non_idle_client_connections();
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	unsigned long long get_mysql_backend_buffers_bytes();
 	unsigned long long get_mysql_frontend_buffers_bytes();
 	unsigned long long get_mysql_session_internal_bytes();
