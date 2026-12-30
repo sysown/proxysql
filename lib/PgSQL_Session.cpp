@@ -289,6 +289,7 @@ void PgSQL_Query_Info::begin(unsigned char *_p, int len, bool header, const PgSQ
 	QueryLength=0;
 	simple_cache_seed = 0;
 	scan_found = 0;
+	skip_counters = false;
 	memset(&QueryParserArgs, 0, sizeof(QueryParserArgs));
 	start_time=sess->thread->curtime;
 	init(_p, len, header);
@@ -318,6 +319,7 @@ void PgSQL_Query_Info::begin(unsigned char *_p, int len, bool header, const PgSQ
 
 void PgSQL_Query_Info::end() {
 	query_parser_update_counters();
+	skip_counters = false;
 	query_parser_free();
 	if ((end_time-start_time) > (unsigned int)pgsql_thread___long_query_time *1000) {
 		__sync_add_and_fetch(&sess->thread->status_variables.stvar[st_var_queries_slow],1);
@@ -341,6 +343,7 @@ void PgSQL_Query_Info::swap(PgSQL_Query_Info& o) noexcept {
 	std::swap(QueryPointer, o.QueryPointer);
 	std::swap(QueryLength, o.QueryLength);
 	std::swap(PgQueryCmd, o.PgQueryCmd);
+	std::swap(skip_counters, o.skip_counters);
 	std::swap(have_affected_rows, o.have_affected_rows);
 	// A short digest lives in the struct's own buffer, which the swap copies: its pointer has to
 	// follow the copy.
@@ -398,7 +401,8 @@ unsigned long long PgSQL_Query_Info::query_parser_update_counters() {
 	}
 	if (PgQueryCmd==PGSQL_QUERY___NONE) return 0; // this means that it was never initialized
 	if (PgQueryCmd==PGSQL_QUERY__UNINITIALIZED) return 0; // this means that it was never initialized
-	unsigned long long ret=GloPgQPro->query_parser_update_counters(sess, PgQueryCmd, &QueryParserArgs, end_time-start_time);
+	unsigned long long ret = skip_counters ? 0 :
+		GloPgQPro->query_parser_update_counters(sess, PgQueryCmd, &QueryParserArgs, end_time-start_time);
 	PgQueryCmd=PGSQL_QUERY___NONE;
 	QueryPointer=NULL;
 	QueryLength=0;
@@ -2562,7 +2566,7 @@ __implicit_flush:
 							extended_query_phase = EXTQ_PHASE_IDLE;
 							extq_backend_used = false;
 							// A simple Query destroys the unnamed portal, suspended or not.
-							named_portals.erase("");
+							if (named_portals.empty() == false) named_portals.erase("");
 							__sync_add_and_fetch(&thread->status_variables.stvar[st_var_queries], 1);
 							if (session_type == PROXYSQL_SESSION_PGSQL) {
 								bool rc_break = false;
@@ -3956,7 +3960,9 @@ handler_again:
 				thread->mypolls.add(POLLIN | POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 			}
 			if (default_hostgroup >= 0) {
-				if (handler_again___verify_backend_user_db()) {
+				// The handler passes here again each time the backend sends part of the reply; the connection
+				// was checked before the statement was sent, and nothing can change it while one runs.
+				if (myconn->async_state_machine == ASYNC_IDLE && handler_again___verify_backend_user_db()) {
 					goto handler_again;
 				}
 				if (mirror == false) { // do not care about autocommit and charset if mirror
@@ -4027,6 +4033,24 @@ handler_again:
 					// here on the unit goes out in one batch. A libpq connection cannot carry one (a
 					// Unix-socket server, or a connection pooled before the native protocol was turned on):
 					// a pooled one is swapped for a native one, otherwise the unit runs one message at a time.
+					// The connection's id for the statement an Execute, Describe or Bind runs, 0 if it lacks it.
+					const bool runs_backend_stmt = status == PROCESSING_STMT_DESCRIBE ||
+						status == PROCESSING_STMT_EXECUTE || status == PROCESSING_STMT_BIND;
+					// A one-message unit whose statement the connection lacks is batched (below), and the batch picks
+					// the statement for the client's current settings itself, as the block further down does.
+					uint32_t backend_stmt_id = runs_backend_stmt ?
+						myconn->local_stmts->find_backend_stmt_id_from_global_id(CurrentQuery.extended_query_info.stmt_global_id) : 0;
+					// The unit's only message for the backend is also its last: the one-message path sends it
+					// with the Sync in the same write, so a batch would add only its bookkeeping. Not when the
+					// connection lacks the statement: the batch sends ProxySQL's own Parse in that same write,
+					// the one-message path sends it alone and waits for its ParseComplete first.
+					if (extq_allowed && extq_buffering == false && extended_query_frame.empty() &&
+						extq_flush_segment == false && myconn->native_mode && (status == PROCESSING_STMT_PREPARE ||
+						status == PROCESSING_STMT_DESCRIBE || status == PROCESSING_STMT_EXECUTE ||
+						status == PROCESSING_STMT_BIND || status == PROCESSING_STMT_CLOSE) &&
+						(runs_backend_stmt == false || backend_stmt_id != 0)) {
+						extq_allowed = false;
+					}
 					if (extq_allowed && extq_buffering == false && (status == PROCESSING_STMT_PREPARE ||
 						status == PROCESSING_STMT_DESCRIBE || status == PROCESSING_STMT_EXECUTE ||
 						status == PROCESSING_STMT_BIND || status == PROCESSING_STMT_CLOSE)) {
@@ -4048,9 +4072,7 @@ handler_again:
 						}
 						extq_allowed = false;
 					}
-					if (status == PROCESSING_STMT_DESCRIBE || status == PROCESSING_STMT_EXECUTE ||
-						status == PROCESSING_STMT_BIND) {
-						uint32_t backend_stmt_id = myconn->local_stmts->find_backend_stmt_id_from_global_id(CurrentQuery.extended_query_info.stmt_global_id);
+					if (runs_backend_stmt) {
 						if (backend_stmt_id == 0 && CurrentQuery.extended_query_info.stmt_info) {
 							PgSQL_Extended_Query_Info& eqi = CurrentQuery.extended_query_info;
 							if (auto other = stmt_for_settings(*eqi.stmt_info)) {
@@ -4331,8 +4353,13 @@ handler_again:
 					// client, then evict the registry entry. Eviction of an already-absent
 					// name is a harmless no-op (matches the backend's idempotent behavior).
 					PgSQL_Result_to_PgSQL_wire(myconn, myconn->myds);
-					// The empty name is the unnamed portal, kept after its Execute.
-					named_portals.erase(closing_portal_name);
+					// The empty name is the unnamed portal, kept after its Execute. RequestEnd() below
+					// logs the statement name, which points into this portal's Bind: park the node until
+					// then, as backend_connection_detached() does, instead of freeing it now.
+					if (auto it = named_portals.find(closing_portal_name); it != named_portals.end()) {
+						detached_portals.erase(it->first);
+						detached_portals.insert(named_portals.extract(it));
+					}
 					closing_portal_name.clear();
 					handle_transaction_state();
 					break;
@@ -7358,6 +7385,12 @@ __cleanup:
 		if (CurrentQuery.extended_query_info.flags & PGSQL_EXTENDED_QUERY_FLAG_IMPLICIT_PREPARE) {
 			while (previous_status.empty() == false) previous_status.pop();
 		}
+		// A Parse, Describe, Bind or Close the backend answered ran no statement: counted only when it fails.
+		// An implicit Parse ends here with the status of the Execute it was for, which is counted.
+		if (called_on_failure == false && (status == PROCESSING_STMT_PREPARE || status == PROCESSING_STMT_DESCRIBE ||
+			status == PROCESSING_STMT_BIND || status == PROCESSING_STMT_CLOSE)) {
+			CurrentQuery.skip_counters = true;
+		}
 		// reset status of the session
 		status = WAITING_CLIENT_DATA;
 		if (client_myds) {
@@ -8227,6 +8260,7 @@ bool PgSQL_Session::poisoned_flush() {
 				local_stmts->client_insert(stmt_info, std::string(d.stmt_name),
 					it != local_stmts->stmt_name_to_global_info.end() ? &it->second : nullptr);
 				client_myds->myprot.generate_parse_completion_packet(true, false, 'E');
+				CurrentQuery.skip_counters = true;
 				RequestEnd(NULL, false);
 			} else if constexpr (std::is_same_v<T, std::unique_ptr<PgSQL_Describe_Message>>) {
 				PG_pkt pgpkt{};
@@ -8693,6 +8727,7 @@ int PgSQL_Session::handle_post_sync_parse_message(PgSQL_Parse_Message* parse_msg
 			char txn_state = NumActiveTransactions() > 0 ? 'T' : 'I';
 			bool send_ready_packet = local_reply_gets_ready();
 			client_myds->myprot.generate_parse_completion_packet(true, send_ready_packet, txn_state);
+			CurrentQuery.skip_counters = true;
 			RequestEnd(NULL, false);
 			l_free(parse_pkt.size, parse_pkt.ptr);
 			return 0;
@@ -8726,6 +8761,7 @@ int PgSQL_Session::handle_post_sync_parse_message(PgSQL_Parse_Message* parse_msg
 		char txn_state = NumActiveTransactions() > 0 ? 'T' : 'I';
 		bool send_ready_packet = local_reply_gets_ready();
 		client_myds->myprot.generate_parse_completion_packet(true, send_ready_packet, txn_state);
+		CurrentQuery.skip_counters = true;
 		RequestEnd(NULL, false);
 		l_free(parse_pkt.size, parse_pkt.ptr);
 		return 0;
@@ -9266,7 +9302,7 @@ int PgSQL_Session::handle_post_sync_bind_message(PgSQL_Bind_Message* bind_msg) {
 	}
 
 	// A new unnamed Bind replaces the unnamed portal: the old one no longer exists for the client.
-	named_portals.erase("");
+	if (named_portals.empty() == false) named_portals.erase("");
 	if (extq_buffering) {
 		// Also for the rest of the unit, and an Execute earlier in it must not record its portal on settle.
 		extq_portals[""] = nullptr;
@@ -10364,6 +10400,8 @@ void PgSQL_Session::extq_log(PgSQL_Extq_Entry& e, const Extq_Event& ev, PgSQL_Da
 	if (failed == false) {
 		std::swap(later_error, myconn->error_info);
 	}
+	// Only an Execute runs the statement: a Parse, Bind, Describe or Close counts only when it fails.
+	if (e.type != 'E' && failed == false) CurrentQuery.skip_counters = true;
 	CurrentQuery.end();
 	status = saved_status;
 	qpo->log = saved_log;

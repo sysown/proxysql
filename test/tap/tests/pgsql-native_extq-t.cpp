@@ -1714,6 +1714,41 @@ static constexpr Scenario BATCH_SCENARIOS[] = {
 			"FROM stats_pgsql_query_events WHERE query = " + sql_literal(sql) + " ORDER BY event_type)");
 		ok(r == "1 1 2 T 2 D=22 C Z(I) | s_dsc_a s_dsc_a", "unnamed-portal Describe: logged under its own statement [%s]", r.c_str());
 	} },
+	// --- A named-portal Close sent alone, inside a transaction, logs its statement name. That name points
+	// into the portal's Bind, and the Close removes the portal: the Bind must outlive the log record, or
+	// the record carries whatever reuses the freed bytes.
+	{ "named-portal Close alone in the events log", 1, [] {
+		ScopedVars vars({ "pgsql-eventslog_default_log", "pgsql-eventslog_buffer_history_size" });
+		vars.set({ { "pgsql-eventslog_default_log", "1" }, { "pgsql-eventslog_buffer_history_size", "100000" } });
+		phase(true);
+		const std::string stmt = "s_cls_" + g_tag;
+		std::string session;
+		std::string r = guarded([&] {
+			auto c = client();
+			// ProxySQL answers SELECT pg_backend_pid() itself, with the session's thread_id in the events log.
+			const std::string pid = simple(*c, "SELECT pg_backend_pid()");
+			const size_t at = pid.find("D=");
+			if (at != std::string::npos) session = pid.substr(at + 2, pid.find(' ', at) - at - 2);
+			std::string out = simple(*c, "BEGIN");
+			c->prepareStatement(stmt, FIVE + " /* cls_" + g_tag + " */", false);
+			c->bindStatement(stmt, "p_cls", {}, {}, false);
+			c->executePortal("p_cls", 1, false);
+			c->sendSync();
+			out += " | " + replies(*c);
+			c->closePortal("p_cls", false);
+			c->sendSync();
+			out += " | " + replies(*c);
+			return out + " | " + simple(*c, "COMMIT");
+		});
+		pg_exec_ok(g_admin, "DUMP PGSQL EVENTSLOG FROM BUFFER TO MEMORY");
+		// The statement's Parse, Bind, Execute and Close, each under its name; BEGIN and COMMIT have none.
+		const std::string names = session.empty() ? std::string("no session id") :
+			pg_scalar(g_admin, "SELECT group_concat(IFNULL(client_stmt_name, '-'), ' ') FROM (SELECT client_stmt_name "
+				"FROM stats_pgsql_query_events WHERE thread_id=" + session + " AND query NOT LIKE 'SELECT pg_backend_pid%' ORDER BY id)");
+		const std::string expected = "C Z(T) | 1 2 D=1 s Z(T) | 3 Z(T) | C Z(I) | - " + stmt + " " + stmt + " " + stmt + " " + stmt + " -";
+		r += " | " + names;
+		ok(r == expected, "named-portal Close alone: logged under its statement [%s] [expected %s]", r.c_str(), expected.c_str());
+	} },
 	// --- The backend dies mid-batch inside a transaction: the session is kept in a failed transaction
 	// and the first statement not yet answered, a named Bind, is logged on the way out. A Bind has no
 	// text of its own, so the record must carry its statement's, not what the Parse before it left
@@ -1751,8 +1786,9 @@ static constexpr Scenario BATCH_SCENARIOS[] = {
 			r.c_str(), records, with_text);
 	} },
 };
-// Was pgsql-native_extq_batch-t: 64, less its end-of-test variable-restore assertion.
-static constexpr int BATCH_CHECKS = 63;
+// Was pgsql-native_extq_batch-t: 64, less its end-of-test variable-restore assertion; +1 for the
+// named-portal Close in the events log.
+static constexpr int BATCH_CHECKS = 64;
 static_assert(group_checks(BATCH_SCENARIOS) == BATCH_CHECKS, "batch scenario counts");
 
 // =============================================================================================

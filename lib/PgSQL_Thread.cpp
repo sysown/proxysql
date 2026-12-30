@@ -3706,7 +3706,14 @@ void PgSQL_Thread::run() {
 #ifdef IDLE_THREADS
 			idle_maintenance_thread == false &&
 #endif // IDLE_THREADS
+#ifdef PROXYSQL31
+			// The scan acts only on deadlines, so run it when the earliest one is due.
+			// "Did poll() time out" was wrong twice: ttw is in ms and curtime in us, and
+			// pre_poll_time is the previous poll()'s return, so it also counted the loop.
+			curtime >= next_timeout_deadline) {
+#else
 			(curtime >= (pre_poll_time + ttw))) {
+#endif // PROXYSQL31
 			poll_timeout_bool = true;
 		}
 		unsigned long long maintenance_interval = 1000000; // hardcoded value for now
@@ -6178,7 +6185,16 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 					if (sess->frontend_watch.idle_index >= 0) last_time = sess->idle_since;
 #endif
 					auto& polls = sess->thread->mypolls;
-					if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
+					bool queued = false;
+#ifdef PROXYSQL31
+					// A session queued for a backend connection can be outside poll(), or back in it for a
+					// read pass with fresh timestamps: count from the query it waits to run, not from the
+					// session's start.
+					queued = sess->waiter_node.session && sess->CurrentQuery.start_time;
+#endif // PROXYSQL31
+					if (queued) {
+						last_time = sess->CurrentQuery.start_time;
+					} else if (idx >= 0 && static_cast<unsigned int>(idx) < polls.len &&
 						polls.myds[idx] == sess->client_myds) {
 						last_time = std::max(polls.last_sent[idx], polls.last_recv[idx]);
 					}
@@ -6849,6 +6865,10 @@ bool PgSQL_Thread::Scan_Sessions_to_Kill___handle_query_cancellation(PgSQL_Sessi
 				proxy_info("Query cancellation requested [Session ID=%u]\n", it->thread_id);
 				sess->mybe->server_myds->cancel_query = true;
 				sess->mybe->server_myds->kill_type = 1;
+#ifdef PROXYSQL31
+				// Applied after this loop's deadline check: run the timeout scan anyway.
+				poll_timeout_bool = true;
+#endif // PROXYSQL31
 				canceled_query = true;
 			}
 			query_ids.erase(it);

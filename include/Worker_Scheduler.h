@@ -93,7 +93,13 @@ public:
             }
             if (waiting->pause_until > worker.curtime && !deadline_due &&
                 !worker.waiter_lists.wake_pending(hid, *node)) { node = next; continue; }
-            if (deadline_due || waiting->pause_until > worker.curtime) waiting->pause_until = 0;
+            if constexpr (std::is_same_v<Session, PgSQL_Session>) {
+                // Served now, so its pause is done even if it already expired. An expired
+                // pause left set keeps re-arming the per-loop timeout scan for the whole query.
+                waiting->pause_until = 0;
+            } else {
+                if (deadline_due || waiting->pause_until > worker.curtime) waiting->pause_until = 0;
+            }
             waiting->to_process = 1;
             const auto waiting_result = run_session(waiting, retry_unavailable
                 ? Pool_Acquire_Mode::Normal : Pool_Acquire_Mode::EstablishedOnly);
