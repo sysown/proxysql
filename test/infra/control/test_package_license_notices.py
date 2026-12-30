@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 import importlib.util
 import json
 from pathlib import Path
@@ -46,7 +48,7 @@ class PackageLicenseTests(unittest.TestCase):
         self.manifest = self.repo / "manifest.json"
         self.write_manifest()
         template = self.repo / "copyright-template"
-        template.write_text("Files: src/*\nCopyright: Project authors\nLicense: GPL-3\n")
+        template.write_text("Files: src/*\nCopyright: 2013-PKG_YEAR Project authors\nLicense: GPL-3\n")
         for attribute, value in [
             ("ROOT", self.repo), ("MANIFEST", self.manifest), ("COPYRIGHT_TEMPLATE", template)
         ]:
@@ -66,6 +68,8 @@ class PackageLicenseTests(unittest.TestCase):
                 licenses.stage(self.destination, v40, clickhouse, include_debian_copyright=True)
                 notices = (self.destination / "THIRD_PARTY_NOTICES").read_bytes()
                 copyright = self.copyright.read_text()
+                self.assertIn("2013-{} Project authors".format(datetime.now(timezone.utc).year), copyright)
+                self.assertNotIn("PKG_YEAR", copyright)
                 self.assertIn(b"Base notice", notices)
                 self.assertIn(b"Additional archive notice", notices)
                 self.assertIn(b"dependency.tar.gz:dependency/LICENSE", notices)
@@ -80,6 +84,27 @@ class PackageLicenseTests(unittest.TestCase):
                 self.assertEqual("Files: source/LZ4\n" in copyright, v40 or clickhouse)
                 self.assertEqual((self.destination / "LICENSE").read_bytes(), b"Project license\n")
                 self.assertIn("archive/1234567890.tar.gz", (self.destination / "SOURCE").read_text())
+
+    def test_libscram_source_copyright(self):
+        manifest = json.loads((ROOT / "tools/package-license-manifest.json").read_text())
+        component = next(item for item in manifest if item["name"] == "libscram")
+        template = ROOT / "docker/images/proxysql/deb-compliant/ctl/copyright"
+        with patch.object(licenses, "COPYRIGHT_TEMPLATE", template):
+            copyright = licenses.debian_copyright([component])
+
+        # DEP-5 uses the last matching Files paragraph. Preserve attribution
+        # for the PgBouncer-derived code and cover the project-specific files.
+        paragraphs = [paragraph.splitlines() for paragraph in copyright.split("\n\n")
+                      if paragraph.startswith("Files: ")]
+        for source in sorted((ROOT / "deps/libscram/src").glob("*.c")) + \
+                sorted((ROOT / "deps/libscram/include").glob("*.h")):
+            path = source.relative_to(ROOT).as_posix()
+            with self.subTest(path=path):
+                matches = [paragraph for paragraph in paragraphs
+                           if any(fnmatchcase(path, pattern) for pattern in paragraph[0].split()[1:])]
+                self.assertTrue(matches)
+                expected = "ISC" if source.name in ("scram.c", "scram.h") else "GPL-3"
+                self.assertIn("License: " + expected, matches[-1])
 
     def test_clickhouse_cli_default_and_opt_out(self):
         for flags, enabled in [([], True), (["--clickhouse", "0"], False)]:

@@ -2,6 +2,7 @@
 """Stage the license texts and source directions for a ProxySQL binary package."""
 
 import argparse
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import shutil
@@ -34,7 +35,9 @@ def archive_notices(component):
 def debian_copyright(components):
     # DEP-5 Files patterns describe the original sources of the combined
     # executable and plugins; the upstream texts remain in the notice bundle.
-    paragraphs = [COPYRIGHT_TEMPLATE.read_text(encoding="utf-8").rstrip()]
+    year = str(datetime.now(timezone.utc).year)
+    template = COPYRIGHT_TEMPLATE.read_text(encoding="utf-8").replace("PKG_YEAR", year)
+    paragraphs = [template.rstrip()]
     for component in components:
         paths = component.get("source_paths") or ([component["archive"]] if "archive" in component else [])
         if not paths or not component.get("copyright") or not component.get("license"):
