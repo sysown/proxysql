@@ -93,7 +93,7 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
     fi
 fi
 
-python3 tools/stage-package-licenses.py "proxysql-${CURVER}/usr/share/licenses/proxysql" --v40 "${PROXYSQL40:-0}" --build-target "${build_target}"
+python3 tools/stage-package-licenses.py "proxysql-${CURVER}/usr/share/licenses/proxysql" --v40 "${PROXYSQL40:-0}" --clickhouse "${PROXYSQLCLICKHOUSE:-1}"
 
 # Belt-and-braces: only set with_plugins=1 when at least one .so was
 # actually staged.  rpmbuild aborts on "File not found by glob" if the

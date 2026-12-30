@@ -61,7 +61,7 @@ cp etc/logrotate.d/proxysql "pkgroot/${DIR_NAME}/etc/logrotate.d/"
 cp tools/proxysql_galera_checker.sh tools/proxysql_galera_writer.pl "pkgroot/${DIR_NAME}/share/proxysql/tools/"
 cp systemd/system/proxysql.service systemd/system/proxysql-initial.service "pkgroot/${DIR_NAME}/systemd/system/"
 cp README.md "pkgroot/${DIR_NAME}/"
-python3 tools/stage-package-licenses.py "pkgroot/${DIR_NAME}" --v40 "${PROXYSQL40:-0}" --build-target "${build_target}"
+python3 tools/stage-package-licenses.py "pkgroot/${DIR_NAME}" --v40 "${PROXYSQL40:-0}" --clickhouse "${PROXYSQLCLICKHOUSE:-1}"
 
 # v4.0 chassis: bundle the plugin .so artefacts. The proxysql binary is the
 # loader; runtime features (mysqlx, genai/MCP) ship as separate .so files.

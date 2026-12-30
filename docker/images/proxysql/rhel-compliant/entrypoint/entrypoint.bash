@@ -103,7 +103,7 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
 fi
 
 # Belt-and-braces: the spec gates `/usr/lib/proxysql/*.so` under
-python3 tools/stage-package-licenses.py "proxysql/usr/share/licenses/proxysql" --v40 "${PROXYSQL40:-0}" --build-target "${build_target}"
+python3 tools/stage-package-licenses.py "proxysql/usr/share/licenses/proxysql" --v40 "${PROXYSQL40:-0}" --clickhouse "${PROXYSQLCLICKHOUSE:-1}"
 
 # `%if 0%{?with_plugins}`, but rpmbuild aborts with "File not found
 # by glob" if the directory exists with no .so files.  This can

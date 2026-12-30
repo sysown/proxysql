@@ -3,11 +3,12 @@ Upstream-Name: proxysql
 Upstream-Contact: ProxySQL LLC <info@proxysql.com>
 Source: https://github.com/sysown/proxysql
 
-Files: *
+Files: src/* lib/* include/* plugins/* tools/* etc/* systemd/*
 Copyright: 2013-PKG_YEAR ProxySQL LLC and contributors
 License: GPL-3
  The full GPLv3 license is available in /usr/share/licenses/proxysql/LICENSE.
-Comment: The package incorporates third-party software. License texts and
- attribution notices are provided in
+Comment: This paragraph describes the GPLv3 project code. The more specific
+ paragraphs below describe third-party material by its source file or vendored
+ source archive. License texts and attribution notices are provided in
  /usr/share/licenses/proxysql/THIRD_PARTY_NOTICES, and corresponding source
  directions in /usr/share/licenses/proxysql/SOURCE.

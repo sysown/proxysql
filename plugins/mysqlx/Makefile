@@ -17,7 +17,7 @@ PLUGIN_DIR := $(PROXYSQL_PATH)/plugins/mysqlx
 ODIR := $(PLUGIN_DIR)/obj
 PLUGIN_SO := $(PLUGIN_DIR)/ProxySQL_MySQLX_Plugin.so
 
-# Protobuf generated sources. See proto/schemas/README.md for the pinned
+# Protobuf generated sources. See plugins/mysqlx/proto/schemas/README.md for the pinned
 # Connector/Python source, license and regeneration instructions.
 # Protobuf 3.21.12 is vendored under deps/protobuf and installed into a local
 # prefix so the plugin does not depend on system/Homebrew protobuf packages.
