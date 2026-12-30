@@ -265,6 +265,9 @@ public:
 	unsigned int connect_ERR;
 	int cur_replication_lag;
 	unsigned int cur_replication_lag_count;
+	// The last replication lag check returned NULL (no replication), replaced by
+	// mysql-monitor_slave_lag_when_null: logged when it starts and when it ends only.
+	bool replication_lag_null;
 	// note that these variables are in microsecond, while user defines max latency in millisecond
 	unsigned int current_latency_us;
 	unsigned int max_latency_us;

@@ -22,6 +22,7 @@ MySrvC::MySrvC(
 	use_ssl=_use_ssl;
 	cur_replication_lag=0;
 	cur_replication_lag_count=0;
+	replication_lag_null=false;
 	max_latency_us=_max_latency_ms*1000;
 	current_latency_us=0;
 	connect_OK=0;
