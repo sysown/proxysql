@@ -170,6 +170,7 @@ static char *generate_home() {
 		html.append(buf);
 	}
 	html.append("<br>\n");
+#if !PROXYSQL_WORKER_EPOLL
 	html.append("<b>Idle threads = </b>");
 	if (glovars.idle_threads) {
 		html.append("<span style=\"color: green;\">enabled</span>");
@@ -177,6 +178,7 @@ static char *generate_home() {
 		html.append("<span style=\"background-color: red;\"> disabled </span>");
 	}
 	html.append("<br>\n");
+#endif
 	html.append("<b>Monitor = </b>");
 	{
 		char *en = GloMTH->get_variable((char *)"monitor_enabled");

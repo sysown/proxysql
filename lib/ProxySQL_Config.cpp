@@ -1,5 +1,4 @@
 #include "proxysql_config.h"
-#include "re2/re2.h"
 #include "proxysql.h"
 #include "cpp.h"
 #include "sqlite3db.h"
@@ -109,16 +108,42 @@ ProxySQL_Config::ProxySQL_Config(SQLite3DB* db) {
 ProxySQL_Config:: ~ProxySQL_Config() {
 }
 
+// Escape string contents using libconfig's scanner rules. In particular,
+// a literal backslash must survive a subsequent readString()/readFile().
+static std::string escape_libconfig_string(const char* value) {
+	std::string escaped;
+	static const char hex[] = "0123456789ABCDEF";
+	for (const unsigned char* p = reinterpret_cast<const unsigned char*>(value); *p; ++p) {
+		const unsigned char c = *p;
+		switch (c) {
+		case '"':
+		case '\\':
+			escaped += '\\';
+			escaped += c;
+			break;
+		case '\n': escaped += "\\n"; break;
+		case '\r': escaped += "\\r"; break;
+		case '\f': escaped += "\\f"; break;
+		case '\t': escaped += "\\t"; break;
+		default:
+			if (c < ' ') {
+				escaped += "\\x";
+				escaped += hex[c >> 4];
+				escaped += hex[c & 0x0F];
+			} else {
+				escaped += c;
+			}
+			break;
+		}
+	}
+	return escaped;
+}
+
 void ProxySQL_Config::addField(std::string& data, const char* name, const char* value, const char* dq) {
 	std::stringstream ss;
 	if (value == NULL || value[0] == 0) return;
 
-	// Escape the double quotes in all the fields contents
-	static const RE2 re_double_quote("\"");
-	std::string esc_value { value };
-	RE2::GlobalReplace(&esc_value, re_double_quote, "\\\\\"");
-
-	ss << "\t\t" << name << "=" << dq << esc_value.c_str() << dq << "\n";
+	ss << "\t\t" << name << "=" << dq << escape_libconfig_string(value) << dq << "\n";
 	data += ss.str();
 }
 
@@ -2034,7 +2059,8 @@ int ProxySQL_Config::Write_Global_Variables_to_configfile(std::string& data) {
 		}
 		if (r->fields[1] && r->fields[1][0] != '\0') {
 			std::stringstream ss;
-			ss << "\t" << r->fields[0] + p1.size() + 1 << "=\"" << r->fields[1] << "\"\n";
+			ss << "\t" << r->fields[0] + p1.size() + 1 << "=\""
+			   << escape_libconfig_string(r->fields[1]) << "\"\n";
 			data += ss.str();
 		}
 	}

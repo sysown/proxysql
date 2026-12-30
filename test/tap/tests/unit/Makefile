@@ -638,7 +638,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	cacert_load_and_verify_duration_parser_unit-t \
 	str_ends_with_unit-t \
 	query_cache_unit-t pgsql_query_cache_allocation_unit-t pgsql_result_flush_allocation_unit-t pgsql_scheduler_contract_unit-t query_processor_unit-t digest_stats_unit-t \
-	gtid_local_cache_unit-t gtid_writer_fallback_route_unit-t mysql_resultset_add_row2_unit-t \
+	gtid_local_cache_unit-t gtid_writer_fallback_route_unit-t mysql_resultset_add_row2_unit-t mysql_close_no_command_compression_unit-t \
 	protocol_unit-t auth_unit-t connection_pool_unit-t \
 	stmt_execute_short_packet_unit-t \
 	stmt_execute_shared_decoder_unit-t \
@@ -707,6 +707,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	statistics_unit-t \
 	log_utils_unit-t \
 	log_filename_variables_unit-t \
+	mysql_logger_circular_buffer_unit-t \
 	listen_validator_unit-t \
 	listeners_manager_identity_unit-t \
 	c_tokenizer_unit-t \
@@ -715,11 +716,13 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	digest_fast_path_unit-t query_classification_cache_unit-t \
 	ezoption_parser_unit-t \
 	gtid_trxid_interval_unit-t \
+	gtid_reader_keepalive_unit-t \
 	gtid_set_unit-t \
 	gtid_set_separator_unit-t \
 	gtid_session_track_overflow_unit-t \
 	gtid_parse_unit-t \
 	gtid_server_data_unit-t \
+	gtid_sparse_bootstrap_unit-t \
 	gtid_wire_contract_unit-t \
 	admin_bootstrap_users_unit-t \
 	admin_global_sql_lock_unit-t \
@@ -748,7 +751,7 @@ UNIT_TESTS := smoke_test-t vendored_openssl_version_unit-t \
 	pgsql_waiter_list_unit-t
 
 # Keep group entries discoverable everywhere; unsupported platforms emit TAP skips.
-UNIT_TESTS += startup_permissions_layout_unit-t admin_response_drain_unit-t idle_thread_tls_pending_output_unit-t admin_sqliteserver_flush_startup_unit-t module_lifecycle_unit-t module_startup_unit-t worker_epoll_daemon_unit-t worker_epoll_unit-t worker_load_unit-t worker_waiter_unit-t server_runtime_load_unit-t startup_tls_ownership_unit-t mysql_set_variable_tracking_unit-t mysql_optimizer_switch_unit-t
+UNIT_TESTS += startup_permissions_layout_unit-t admin_response_drain_unit-t idle_thread_tls_pending_output_unit-t thread_refresh_without_handler_unit-t admin_sqliteserver_flush_startup_unit-t module_lifecycle_unit-t module_startup_unit-t worker_epoll_daemon_unit-t worker_epoll_unit-t worker_load_unit-t worker_waiter_unit-t server_runtime_load_unit-t startup_tls_ownership_unit-t mysql_set_variable_tracking_unit-t mysql_optimizer_switch_unit-t
 UNIT_TESTS += worker_scheduler_cost_unit-t
 UNIT_TESTS += passthrough_auth_lockout_unit-t
 # Shared PostgreSQL helpers of the TAP tests (tap/pgsql_utils.cpp): no 3.1-only dependency.

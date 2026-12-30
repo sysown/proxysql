@@ -309,7 +309,7 @@ This table uses a key-value format where each row is a different metric. The var
 | `Client_Connections_connected_addl_pass` | Clients connected via additional password | Gauge |
 | `Client_Connections_created` | Total client connections ever created | Counter |
 | `Client_Connections_sha2cached` | Connections using SHA2 cached authentication | Counter |
-| `Client_Connections_non_idle` | Non-idle client connections (requires `IDLE_THREADS`) | Gauge |
+| `Client_Connections_non_idle` | Client connections that are not idle (Linux only). A client is idle after `mysql-session_idle_ms` without traffic, if it is not running a query and holds no backend connection. Updated about once per second | Gauge |
 | `Client_Connections_hostgroup_locked` | Connections locked to a specific hostgroup | Gauge |
 
 **Server Connection Metrics**
@@ -984,7 +984,7 @@ This table uses a key-value format, similar to `stats_mysql_global`. Variables a
 | `Client_Connections_aborted` | Total aborted client connections | Counter |
 | `Client_Connections_connected` | Currently connected clients | Gauge |
 | `Client_Connections_created` | Total client connections ever created | Counter |
-| `Client_Connections_non_idle` | Non-idle client connections (requires `IDLE_THREADS`) | Gauge |
+| `Client_Connections_non_idle` | Client connections that are not idle (Linux only). A client is idle after `pgsql-session_idle_ms` without traffic, if it is not running a query and holds no backend connection. Updated about once per second | Gauge |
 
 **Server Connection Metrics**
 

@@ -24,12 +24,13 @@ core_unit_suite-t := \
 	worker_timeout_unit-t
 
 mysql_unit_suite-t := \
-	ffto_protocol_unit-t ffto_state_machine_unit-t gtid_parse_unit-t \
+	ffto_protocol_unit-t ffto_state_machine_unit-t gtid_parse_unit-t gtid_reader_keepalive_unit-t \
 	gtid_server_data_unit-t gtid_session_track_overflow_unit-t gtid_set_separator_unit-t \
-	gtid_set_unit-t gtid_trxid_interval_unit-t gtid_wire_contract_unit-t \
+	gtid_set_unit-t gtid_sparse_bootstrap_unit-t gtid_trxid_interval_unit-t gtid_wire_contract_unit-t \
 	gtid_writer_fallback_route_unit-t mysql_backend_auth_in_use_unit-t mysql_client_packet_size_unit-t \
 	mysql_compressed_output_ring_unit-t mysql_decompress_payload_unit-t mysql_encode_unit-t \
-	mysql_error_classifier_unit-t mysql_output_span_unit-t mysql_query_attributes_unit-t \
+	mysql_error_classifier_unit-t mysql_logger_circular_buffer_unit-t mysql_output_span_unit-t \
+	mysql_query_attributes_unit-t \
 	mysql_replication_pipeline_unit-t \
 	mysql_resultset_add_row2_unit-t mysql_resultset_framer_traffic_unit-t mysql_resultset_framer_unit-t \
 	mysql_server_version_by_interface_unit-t mysql_set_parser_jdbc_unit-t mysql_set_transaction_characteristics_unit-t \

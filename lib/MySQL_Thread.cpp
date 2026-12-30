@@ -1135,7 +1135,7 @@ th_metrics_map = std::make_tuple(
 		std::make_tuple (
 			p_th_gauge::client_connections_non_idle,
 			"proxysql_client_connections_non_idle",
-			"Number of client connections that are currently handled by the main worker threads.",
+			"Number of client connections that are not idle.",
 			metric_tags {
 
 				{ "protocol", "mysql" }
@@ -5414,6 +5414,9 @@ void MySQL_Thread::ProcessAllSessions_Healthy0(MySQL_Session *sess, unsigned int
 void MySQL_Thread::process_all_sessions() {
 	unsigned int n;
 	unsigned int total_active_transactions_=0;
+#if PROXYSQL_WORKER_EPOLL
+	unsigned int non_idle = 0;
+#endif
 #ifdef IDLE_THREADS
 	bool idle_maintenance_thread=epoll_thread;
 #endif // IDLE_THREADS
@@ -5457,6 +5460,9 @@ void MySQL_Thread::process_all_sessions() {
 		}
 		if (maintenance_loop) {
 			unsigned long long sess_time = sess->IdleTime();
+#if PROXYSQL_WORKER_EPOLL
+			if (sess->client_myds && !sess->mirror && !session_is_idle(*sess, curtime, mysql_thread___session_idle_ms)) ++non_idle;
+#endif
 #ifdef IDLE_THREADS
 			if (idle_maintenance_thread==false)
 #endif // IDLE_THREADS
@@ -5555,6 +5561,9 @@ void MySQL_Thread::process_all_sessions() {
     scheduler.run_late(no_backend_loop_needed, maintenance_loop);
 #endif // PROXYSQL31
 	if (maintenance_loop) {
+#if PROXYSQL_WORKER_EPOLL
+		non_idle_clients = non_idle;
+#endif
 		unsigned int total_active_transactions_tmp;
 		total_active_transactions_tmp=__sync_add_and_fetch(&status_variables.active_transactions,0);
 		__sync_bool_compare_and_swap(&status_variables.active_transactions,total_active_transactions_tmp,total_active_transactions_);
@@ -5578,6 +5587,7 @@ void MySQL_Thread::process_all_sessions() {
 void MySQL_Thread::refresh_variables() {
 	pthread_mutex_lock(&GloVars.global.ext_glomth_mutex);
 	if (GloMTH==NULL) {
+		pthread_mutex_unlock(&GloVars.global.ext_glomth_mutex);
 		return;
 	}
 	GloMTH->wrlock();
@@ -6788,6 +6798,9 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 		}
 		if (thr==NULL) break; // quick exit, at least one thread is not ready
 		pthread_mutex_lock(&thr->thread_mutex);
+#if PROXYSQL_WORKER_EPOLL
+		const unsigned long long now = monotonic_time();
+#endif
 		unsigned int j;
 		for (j=0; j<thr->session_count(
 #ifdef PROXYSQL_IDLE_SESSIONS
@@ -6795,6 +6808,9 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 #endif
 		); j++) {
 			MySQL_Session *sess=(MySQL_Session *)thr->session_at(j);
+#if PROXYSQL_WORKER_EPOLL
+			if (!args.show_idle_session && session_is_idle(*sess, now, variables.session_idle_ms)) continue;
+#endif
 			if (sess->client_myds) {
 				char buf[1024];
 				char **pta=(char **)malloc(sizeof(char *)*colnum);
@@ -7300,7 +7316,11 @@ unsigned int MySQL_Threads_Handler::get_non_idle_client_connections() {
 		if (mysql_threads) {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads[i].worker;
 			if (thr)
+#if PROXYSQL_WORKER_EPOLL
+				q+=thr->non_idle_clients;
+#else
 				q+=__sync_fetch_and_add(&thr->mysql_sessions->len,0);
+#endif
 		}
 	}
 	this->status_variables.p_gauge_array[p_th_gauge::client_connections_non_idle]->Set(q);
