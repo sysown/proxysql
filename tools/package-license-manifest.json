@@ -266,8 +266,8 @@
       "protobuf-3.21.12/LICENSE",
       "protobuf-3.21.12/third_party/utf8_range/LICENSE"
     ],
-    "license": "BSD-3-Clause",
-    "copyright": "2008 Google Inc. and other upstream copyright holders"
+    "license": "BSD-3-Clause and MIT",
+    "copyright": "2008 Google Inc. and other upstream copyright holders; 2019 Yibo Cai (utf8_range)"
   },
   {
     "name": "MySQL X protocol schemas",
