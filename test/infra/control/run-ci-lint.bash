@@ -39,6 +39,8 @@ run_check "Check MySQL 8.4 TAP timeout partitions" \
 	python3 test/tap/groups/test_mysql84_group_shards.py
 run_check "Check MySQLX unit group registration" \
 	python3 test/tap/groups/test_mysqlx_group_registration.py
+run_check "Check MySQLX protobuf regeneration version" \
+	test/infra/control/test-mysqlx-proto-regeneration.bash
 run_check "Check TAP Makefile dependency graph" \
 	python3 test/tap/groups/test_makefile_dependencies.py
 run_check "Check binlog reader infrastructure contract" \
