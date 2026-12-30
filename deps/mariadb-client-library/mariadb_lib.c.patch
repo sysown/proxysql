@@ -23,12 +23,14 @@ index e8db51a0..684aff1a 100644
    if (mysql->client_flag & CLIENT_COMPRESS ||
        mysql->client_flag & CLIENT_ZSTD_COMPRESSION)
    {
-@@ -2006,6 +2012,15 @@ restart:
+@@ -2006,6 +2012,17 @@ restart:
    return(mysql);
  
  error:
 +  // fix for proxysql bug #2623
 +  if (mysql->net.extension) {
++    if (compression_plugin(&mysql->net) && compression_ctx(&mysql->net))
++      compression_plugin(&mysql->net)->free_ctx(compression_ctx(&mysql->net));
 +    free(mysql->net.extension);
 +    mysql->net.extension=NULL;
 +  }
@@ -39,7 +41,7 @@ index e8db51a0..684aff1a 100644
    /* Free allocated memory */
    free(host_list);
    free(host_copy);
-@@ -2087,7 +2102,7 @@ my_bool STDCALL mariadb_reconnect(MYSQL *mysql)
+@@ -2087,7 +2104,7 @@ my_bool STDCALL mariadb_reconnect(MYSQL *mysql)
    if (!mysql_real_connect(&tmp_mysql,mysql->host,mysql->user,mysql->passwd,
  			  mysql->db, mysql->port, mysql->unix_socket,
  			  mysql->client_flag | CLIENT_REMEMBER_OPTIONS) ||
@@ -48,7 +50,7 @@ index e8db51a0..684aff1a 100644
    {
      if (ctxt)
        my_context_install_suspend_resume_hook(ctxt, NULL, NULL);
-@@ -2134,10 +2149,11 @@ my_bool STDCALL mariadb_reconnect(MYSQL *mysql)
+@@ -2134,10 +2151,11 @@ my_bool STDCALL mariadb_reconnect(MYSQL *mysql)
    return(0);
  }
  
@@ -61,7 +63,7 @@ index e8db51a0..684aff1a 100644
      LIST *li_stmt= mysql->stmts;
  
      for (; li_stmt; li_stmt= li_stmt->next)
-@@ -2146,6 +2162,7 @@ void ma_invalidate_stmts(MYSQL *mysql, const char *function_name)
+@@ -2146,6 +2164,7 @@ void ma_invalidate_stmts(MYSQL *mysql, const char *function_name)
        stmt->mysql= NULL;
        stmt_set_error(stmt, CR_STMT_CLOSED, SQLSTATE_UNKNOWN, 0, function_name);
      }
@@ -69,7 +71,7 @@ index e8db51a0..684aff1a 100644
      mysql->stmts= NULL;
    }
  }
-@@ -2458,6 +2475,58 @@ mysql_close(MYSQL *mysql)
+@@ -2458,6 +2477,61 @@ mysql_close(MYSQL *mysql)
    return;
  }
  
@@ -108,6 +110,9 @@ index e8db51a0..684aff1a 100644
 +
 +    // fix for proxysql bug #3204
 +    if (mysql->net.extension) {
++      // as mysql_close() does: without it the compression context leaks (#6965)
++      if (compression_plugin(&mysql->net) && compression_ctx(&mysql->net))
++        compression_plugin(&mysql->net)->free_ctx(compression_ctx(&mysql->net));
 +      free(mysql->net.extension);
 +      mysql->net.extension=NULL;
 +    }
@@ -128,7 +133,7 @@ index e8db51a0..684aff1a 100644
  
  /**************************************************************************
  ** Do a query. If query returned rows, free old rows.
-@@ -4237,18 +4290,27 @@ void STDCALL mysql_get_character_set_info(MYSQL *mysql, MY_CHARSET_INFO *cs)
+@@ -4237,18 +4295,27 @@ void STDCALL mysql_get_character_set_info(MYSQL *mysql, MY_CHARSET_INFO *cs)
    mariadb_get_charset_info(mysql, cs);
  }
  
@@ -161,7 +166,7 @@ index e8db51a0..684aff1a 100644
      if (!mysql_real_query(mysql, buff, (unsigned long)strlen(buff)))
      {
        mysql->charset= cs;
-@@ -4258,8 +4320,9 @@ int STDCALL mysql_set_character_set(MYSQL *mysql, const char *csname)
+@@ -4258,8 +4325,9 @@ int STDCALL mysql_set_character_set(MYSQL *mysql, const char *csname)
    }
  
  error:

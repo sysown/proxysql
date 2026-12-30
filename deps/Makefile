@@ -290,7 +290,7 @@ jemalloc/jemalloc/lib/libjemalloc.a:
 jemalloc: jemalloc/jemalloc/lib/libjemalloc.a
 
 
-mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch mariadb-client-library/query_attributes.patch mariadb-client-library/wait_before_read.patch
+mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch mariadb-client-library/query_attributes.patch mariadb-client-library/mariadb_lib.c.patch mariadb-client-library/wait_before_read.patch
 	cd mariadb-client-library && rm -rf mariadb-connector-c-3.3.8-src
 	cd mariadb-client-library && tar -zxf mariadb-connector-c-3.3.8-src.tar.gz
 	cd mariadb-client-library/mariadb_client && patch -p0 < ../plugin_auth_CMakeLists.txt.patch
@@ -515,13 +515,10 @@ libscram/lib/libscram.a: postgresql/postgresql/src/interfaces/libpq/libpq.a $(OP
 libscram: libscram/lib/libscram.a
 
 
-parsersql/parsersql/libsqlparser.a: $(wildcard parsersql/parsersql-*.tar.gz) parsersql/utf8-identifiers.patch parsersql/mysql-analytical-ast.patch parsersql/parse-bounds.patch
+parsersql/parsersql/libsqlparser.a: $(wildcard parsersql/parsersql-*.tar.gz)
 	cd parsersql && rm -rf parsersql-*/ ParserSQL-*/ || true
 	cd parsersql && tar -zxf parsersql-*.tar.gz
 	cd parsersql && for d in ParserSQL-*/; do [ -d "$$d" ] && mv "$$d" "parsersql-$${d#ParserSQL-}"; done || true
-	cd parsersql/parsersql && patch -p1 < ../utf8-identifiers.patch
-	cd parsersql/parsersql && patch -p1 < ../mysql-analytical-ast.patch
-	cd parsersql/parsersql && patch -p1 < ../parse-bounds.patch
 	cd parsersql/parsersql && CC=${CC} CXX=${CXX} ${MAKE} lib
 
 parsersql: parsersql/parsersql/libsqlparser.a

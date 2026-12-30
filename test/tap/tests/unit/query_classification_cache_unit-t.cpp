@@ -326,7 +326,7 @@ static void test_prepared_facts() {
 	mysql_close(mysql);
 
 	const char* pgsql = "SELECT pg_advisory_xact_lock(?)";
-	PgSQL_STMT_Global_info pgstmt(1, user, db, pgsql, strlen(pgsql), Parse_Param_Types{}, nullptr, 1);
+	PgSQL_STMT_Global_info pgstmt(1, user, db, pgsql, strlen(pgsql), Parse_Param_Types{}, nullptr, 1, PgSQL_Parse_Settings{});
 	pgstmt.set_digest(pgsql, 1, PGSQL_QUERY_SELECT);
 	PgSQL_Connection pgconn(false);
 	pgconn.native_mode = true;

@@ -17,6 +17,7 @@
 class PgSQL_SrvC;
 class PgSQL_Query_Result;
 class PgSQL_STMT_Local;
+struct PgSQL_Parse_Settings;
 //class PgSQL_Describe_Prepared_Info;
 class PgSQL_Bind_Info;
 class PgSQL_Backend_Protocol;
@@ -810,6 +811,7 @@ public:
 
 	std::array<PgSQL_Variable, PGSQL_NAME_LAST_HIGH_WM> variables = {};
 	std::array<uint32_t, PGSQL_NAME_LAST_HIGH_WM> var_hash = {};
+	PgSQL_Parse_Settings parse_settings() const; // of a client connection: what its statements are parsed under
 	// for now we store possibly missing variables in the lower range
 	// we may need to fix that, but this will cost performance
 	std::array<bool, PGSQL_NAME_LAST_HIGH_WM> var_absent = {};

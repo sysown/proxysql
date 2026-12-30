@@ -1593,8 +1593,12 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 		snprintf(ca, ca_size, "%s:%d",sess->client_myds->addr.addr,sess->client_myds->addr.port);
 	}
 	cl=strlen(ca);
+	// stmt_info belongs to the frontend EXECUTE, even while the backend is
+	// implicitly preparing the statement on a connection that has not seen it.
+	const auto* stmt_info = sess->CurrentQuery.stmt_info;
+	const auto request_status = stmt_info ? PROCESSING_STMT_EXECUTE : sess->status;
 	enum log_event_type let = PROXYSQL_COM_QUERY; // default
-	switch (sess->status) {
+	switch (request_status) {
 		case PROCESSING_STMT_EXECUTE:
 			let = PROXYSQL_COM_STMT_EXECUTE;
 			break;
@@ -1619,13 +1623,8 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 			break;
 	}
 
-	uint64_t query_digest = 0;
-
-	if (sess->status != PROCESSING_STMT_EXECUTE) {
-		query_digest = GloMyQPro->get_digest(&sess->CurrentQuery.QueryParserArgs);
-	} else {
-		query_digest = sess->CurrentQuery.stmt_info->digest;
-	}
+	const uint64_t query_digest = stmt_info ? stmt_info->digest :
+		GloMyQPro->get_digest(&sess->CurrentQuery.QueryParserArgs);
 
 	MySQL_Event me(let,
 		sess->thread_session_id,ui->username,ui->schemaname,
@@ -1634,28 +1633,11 @@ void MySQL_Logger::log_request(MySQL_Session *sess, MySQL_Data_Stream *myds, con
 		query_digest,
 		ca, cl, sess
 	);
-	char *c = NULL;
-	int ql = 0;
-	switch (sess->status) {
-		case PROCESSING_STMT_EXECUTE:
-			c = (char *)sess->CurrentQuery.stmt_info->query;
-			ql = sess->CurrentQuery.stmt_info->query_length;
-			me.set_client_stmt_id(sess->CurrentQuery.stmt_client_id);
-			break;
-		case PROCESSING_STMT_PREPARE:
-		default:
-			c = (char *)sess->CurrentQuery.QueryPointer;
-			ql = sess->CurrentQuery.QueryLength;
-			// NOTE: This needs to be located in the 'default' case because otherwise will miss state
-			// 'WAITING_CLIENT_DATA'. This state is possible when the prepared statement is found in the
-			// global cache and due to that we immediately reply to the client and session doesn't reach
-			// 'PROCESSING_STMT_PREPARE' state. 'stmt_client_id' is expected to be '0' for anything that isn't
-			// a prepared statement, still, logging should rely 'log_event_type' instead of this value.
-			me.set_client_stmt_id(sess->CurrentQuery.stmt_client_id);
-			break;
-	}
+	const char* c = stmt_info ? stmt_info->query : reinterpret_cast<const char*>(sess->CurrentQuery.QueryPointer);
+	const int ql = stmt_info ? stmt_info->query_length : sess->CurrentQuery.QueryLength;
+	me.set_client_stmt_id(sess->CurrentQuery.stmt_client_id);
 	if (c) {
-		me.set_query(c,ql);
+		me.set_query(c, ql);
 	} else {
 		me.set_query("",0);
 	}
@@ -2154,26 +2136,31 @@ void MySQL_Logger::print_version() {
 	fprintf(stderr,"Standard ProxySQL MySQL Logger rev. %s -- %s -- %s\n", PROXYSQL_MYSQL_LOGGER_VERSION, __FILE__, __TIMESTAMP__);
 };
 
-MySQL_Logger_CircularBuffer::MySQL_Logger_CircularBuffer(size_t size) : event_buffer(size),
+MySQL_Logger_CircularBuffer::MySQL_Logger_CircularBuffer(size_t size) : event_buffer(),
 	eventsAddedCount(0), eventsDroppedCount(0),
 	buffer_size(size) {}
 
 MySQL_Logger_CircularBuffer::~MySQL_Logger_CircularBuffer() {
 	std::lock_guard<std::mutex> lock(mutex);
-	for (MySQL_Event* event : event_buffer) {
-		delete event;
-	}
+	event_buffer.clear();
 }
 
 void MySQL_Logger_CircularBuffer::insert(MySQL_Event* event) {
+	std::unique_ptr<MySQL_Event> owned_event(event);
 	std::lock_guard<std::mutex> lock(mutex);
 	eventsAddedCount++;
-	if (event_buffer.size() == buffer_size) {
-		delete event_buffer.front();
+	const size_t current_buffer_size = buffer_size.load();
+	// The limit can drop to 0 after log_request() checked it: keep nothing.
+	if (current_buffer_size == 0) {
+		eventsDroppedCount++;
+		return;
+	}
+	// '>=' and not '==': the limit can be lowered below the current fill.
+	while (event_buffer.size() >= current_buffer_size) {
 		event_buffer.pop_front();
 		eventsDroppedCount++;
 	}
-	event_buffer.push_back(event);
+	event_buffer.push_back(std::move(owned_event));
 }
 
 
@@ -2184,18 +2171,25 @@ size_t MySQL_Logger_CircularBuffer::size() {
 
 void MySQL_Logger_CircularBuffer::get_all_events(std::vector<MySQL_Event*>& events) {
 	std::lock_guard<std::mutex> lock(mutex);
-	events.reserve(event_buffer.size());
-	events.insert(events.end(), event_buffer.begin(), event_buffer.end());
+	events.reserve(events.size() + event_buffer.size());
+	for (auto& event : event_buffer) {
+		events.push_back(event.release());
+	}
 	event_buffer.clear();
 }
 
 size_t MySQL_Logger_CircularBuffer::getBufferSize() const {
-	return buffer_size;
+	return buffer_size.load();
 }
 
 void MySQL_Logger_CircularBuffer::setBufferSize(size_t newSize) {
 	std::lock_guard<std::mutex> lock(mutex);
-	buffer_size = newSize;
+	buffer_size.store(newSize);
+	// Drop the oldest events that no longer fit under the new limit.
+	while (event_buffer.size() > newSize) {
+		event_buffer.pop_front();
+		eventsDroppedCount++;
+	}
 }
 
 

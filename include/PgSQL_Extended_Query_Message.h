@@ -207,6 +207,7 @@ private:
 struct PgSQL_Parse_Data {
 	const char* stmt_name;		// The name of the prepared statement
 	const char* query_string;	// The query string to be prepared
+	size_t query_string_len;	// Query string length excluding the NUL terminator
 	uint16_t num_param_types;		// Number of parameter types specified
 
 private:

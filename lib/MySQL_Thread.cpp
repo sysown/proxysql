@@ -5587,6 +5587,7 @@ void MySQL_Thread::process_all_sessions() {
 void MySQL_Thread::refresh_variables() {
 	pthread_mutex_lock(&GloVars.global.ext_glomth_mutex);
 	if (GloMTH==NULL) {
+		pthread_mutex_unlock(&GloVars.global.ext_glomth_mutex);
 		return;
 	}
 	GloMTH->wrlock();
