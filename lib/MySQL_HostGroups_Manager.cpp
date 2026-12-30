@@ -3344,18 +3344,23 @@ void MySQL_HostGroups_Manager::replication_lag_action_inner(MyHGC *myhgc, const 
 	for (int j=0; j<(int)myhgc->mysrvs->cnt(); j++) {
 		MySrvC *mysrvc=(MySrvC *)myhgc->mysrvs->servers->index(j);
 		if (strcmp(mysrvc->address,address)==0 && mysrvc->port==port) {
-			if (lag_null && mysrvc->replication_lag_null == false) {
-				proxy_warning(
-					"Replication lag on server %s:%d from HG %u is NULL, using value %d (mysql-monitor_slave_lag_when_null)"
-					" until it is not NULL any more\n", address, port, myhgc->hid, current_replication_lag
-				);
-			} else if (lag_null == false && mysrvc->replication_lag_null == true) {
+			if (lag_null) {
+				if (mysrvc->replication_lag_null == false) {
+					proxy_warning(
+						"Replication lag on server %s:%d from HG %u is NULL, using value %d (mysql-monitor_slave_lag_when_null)"
+						" until it is not NULL any more\n", address, port, myhgc->hid, current_replication_lag
+					);
+					mysrvc->replication_lag_null = true;
+				}
+			} else if (current_replication_lag >= 0 && mysrvc->replication_lag_null == true) {
+				// Only a measured lag ends the NULL state: a failed check (-3) or a
+				// check without result (-2) leaves it as it is.
 				proxy_info(
 					"Replication lag on server %s:%d from HG %u is not NULL any more: %d second\n",
 					address, port, myhgc->hid, current_replication_lag
 				);
+				mysrvc->replication_lag_null = false;
 			}
-			mysrvc->replication_lag_null = lag_null;
 			mysrvc->cur_replication_lag = current_replication_lag;
 			if (mysrvc->get_status() == MYSQL_SERVER_STATUS_ONLINE) {
 				if (
