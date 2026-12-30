@@ -71,6 +71,8 @@ run_check "Check package release upload pagination" \
 	python3 test/infra/control/test_package_upload_pagination.py
 run_check "Check package install verifier" \
 	test/infra/control/test-verify-package-install.bash
+run_check "Check package license staging" \
+	python3 test/infra/control/test_package_license_notices.py
 run_check "Check system OpenSSL audit regressions" \
 	test/infra/control/test-no-system-openssl-links-regressions.bash
 run_check "Check RE2 platform and unit linker flags" \

@@ -93,6 +93,8 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
     fi
 fi
 
+python3 tools/stage-package-licenses.py "proxysql-${CURVER}/usr/share/licenses/proxysql" --v40 "${PROXYSQL40:-0}" --build-target "${build_target}"
+
 # Belt-and-braces: only set with_plugins=1 when at least one .so was
 # actually staged.  rpmbuild aborts on "File not found by glob" if the
 # %files block lists /usr/lib/proxysql/*.so and the directory is empty.
@@ -101,6 +103,8 @@ if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     shopt -s nullglob
     PACKAGE_ELFS=("proxysql-${CURVER}/usr/bin/proxysql" "proxysql-${CURVER}/usr/lib/proxysql/"*.so)
     bash tools/split-debug-symbols.sh pkgroot/symbols "${PACKAGE_ELFS[@]}"
+    mkdir -p "pkgroot/symbols/usr/share/licenses/${SYMBOL_NAME}"
+    cp "proxysql-${CURVER}/usr/share/licenses/proxysql/"* "pkgroot/symbols/usr/share/licenses/${SYMBOL_NAME}/"
 fi
 
 RPMBUILD_WITH_PLUGINS=0
@@ -118,10 +122,12 @@ if [[ "${RPMBUILD_WITH_PLUGINS}" == "1" ]]; then
     RPMBUILD_DEFINES+=( --define "with_plugins 1" )
 fi
 rpmbuild -bb "${RPMBUILD_DEFINES[@]}" /root/rpmbuild/SPECS/proxysql.spec
+bash /opt/proxysql/tools/verify-package-licenses.sh "/root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm" usr/share/licenses/proxysql "/opt/proxysql/proxysql-${CURVER}/usr/share/licenses/proxysql"
 if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     tar -czf "/root/rpmbuild/SOURCES/${SYMBOL_NAME}-${CURVER}.tar.gz" -C /opt/proxysql/pkgroot symbols
     rpmbuild -bb /opt/proxysql/tools/proxysql-debuginfo.spec \
         --define "version ${CURVER}" --define "symbol_name ${SYMBOL_NAME}"
+    bash /opt/proxysql/tools/verify-package-licenses.sh "/root/rpmbuild/RPMS/${ARCH}/${SYMBOL_NAME}-${CURVER}-1.${ARCH}.rpm" "usr/share/licenses/${SYMBOL_NAME}" "/opt/proxysql/proxysql-${CURVER}/usr/share/licenses/proxysql"
     cp "/root/rpmbuild/RPMS/${ARCH}/${SYMBOL_NAME}-${CURVER}-1.${ARCH}.rpm" "/opt/proxysql/binaries/${SYMBOL_PKG}"
 fi
 cp /root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm ./binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.rpm

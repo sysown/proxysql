@@ -60,7 +60,8 @@ cp etc/proxysql.cnf "pkgroot/${DIR_NAME}/etc/"
 cp etc/logrotate.d/proxysql "pkgroot/${DIR_NAME}/etc/logrotate.d/"
 cp tools/proxysql_galera_checker.sh tools/proxysql_galera_writer.pl "pkgroot/${DIR_NAME}/share/proxysql/tools/"
 cp systemd/system/proxysql.service systemd/system/proxysql-initial.service "pkgroot/${DIR_NAME}/systemd/system/"
-cp LICENSE README.md "pkgroot/${DIR_NAME}/"
+cp README.md "pkgroot/${DIR_NAME}/"
+python3 tools/stage-package-licenses.py "pkgroot/${DIR_NAME}" --v40 "${PROXYSQL40:-0}" --build-target "${build_target}"
 
 # v4.0 chassis: bundle the plugin .so artefacts. The proxysql binary is the
 # loader; runtime features (mysqlx, genai/MCP) ship as separate .so files.
@@ -83,11 +84,17 @@ if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     shopt -s nullglob
     PACKAGE_ELFS=("pkgroot/${DIR_NAME}/bin/proxysql.bin" "pkgroot/${DIR_NAME}/lib/proxysql/"*.so)
     bash tools/split-debug-symbols.sh pkgroot/symbols "${PACKAGE_ELFS[@]}"
+    mkdir -p pkgroot/symbols/usr/share/licenses/proxysql
+    cp "pkgroot/${DIR_NAME}/"{LICENSE,THIRD_PARTY_NOTICES,SOURCE} pkgroot/symbols/usr/share/licenses/proxysql/
     tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
         -cJf "binaries/${SYMBOL_FILE}" -C pkgroot/symbols usr
 fi
 cd pkgroot
 tar -czf "../binaries/${TARBALL_FILE}" "${DIR_NAME}"
+bash ../tools/verify-package-licenses.sh "../binaries/${TARBALL_FILE}" "${DIR_NAME}" "${DIR_NAME}"
+if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
+    bash ../tools/verify-package-licenses.sh "../binaries/${SYMBOL_FILE}" usr/share/licenses/proxysql "${DIR_NAME}"
+fi
 
 # Generate SHA256 sum file
 cd ../binaries

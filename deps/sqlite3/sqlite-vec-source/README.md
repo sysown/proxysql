@@ -75,7 +75,7 @@ In ProxySQL's build system, sqlite-vec is compiled with these flags:
 
 ## Licensing
 
-sqlite-vec is licensed under the [MIT License](LICENSE). Please refer to the original project for complete license information.
+The vendored `sqlite-vec.c` is byte-identical to [sqlite-vec v0.1.7-alpha.2](https://github.com/asg017/sqlite-vec/tree/bdc336d1cf2a2222b6227784bd30c6631603279b), commit `bdc336d1cf2a2222b6227784bd30c6631603279b`. The local header is prepared for the static ProxySQL integration. The upstream [MIT](LICENSE-MIT) and [Apache 2.0](LICENSE-APACHE) license texts are retained here.
 
 ## Documentation
 

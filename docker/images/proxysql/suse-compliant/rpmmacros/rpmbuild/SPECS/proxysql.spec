@@ -68,6 +68,7 @@ rm -rf %{buildroot}
 
 %files
 %defattr(-,root,root,-)
+%license /usr/share/licenses/%{name}/
 %config(noreplace) %attr(640,root,%{name}) %{_sysconfdir}/%{name}.cnf
 %config(noreplace) %attr(640,root,%{name}) %{_sysconfdir}/logrotate.d/%{name}
 %{_bindir}/*

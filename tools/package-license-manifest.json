@@ -1,0 +1,262 @@
+[
+  {
+    "name": "OpenSSL 3.5.10",
+    "scope": "all",
+    "archive": "deps/libssl/openssl-3.5.10.tar.gz",
+    "members": [
+      "openssl-3.5.10/LICENSE.txt"
+    ]
+  },
+  {
+    "name": "curl 8.23.0",
+    "scope": "all",
+    "archive": "deps/curl/curl-8.23.0.tar.gz",
+    "members": [
+      "curl-8.23.0/COPYING"
+    ]
+  },
+  {
+    "name": "MariaDB Connector/C 3.3.8",
+    "scope": "v31",
+    "archive": "deps/mariadb-client-library/mariadb-connector-c-3.3.8-src.tar.gz",
+    "members": [
+      "mariadb-connector-c-3.3.8-src/COPYING.LIB"
+    ]
+  },
+  {
+    "name": "MariaDB Connector/C 3.3.8 bundled zlib",
+    "scope": "v31",
+    "files": [
+      "licenses/embedded/mariadb-3.3.8-zlib.txt"
+    ]
+  },
+  {
+    "name": "MariaDB Connector/C 3.4.11",
+    "scope": "v40",
+    "archive": "deps/mariadb-client-library/mariadb-connector-c-3.4.11-src.tar.gz",
+    "members": [
+      "mariadb-connector-c-3.4.11-src/COPYING.LIB",
+      "mariadb-connector-c-3.4.11-src/external/zlib/LICENSE"
+    ]
+  },
+  {
+    "name": "libconfig 1.8.1",
+    "scope": "all",
+    "archive": "deps/libconfig/libconfig-1.8.1.tar.gz",
+    "members": [
+      "libconfig-1.8.1/COPYING.LIB",
+      "libconfig-1.8.1/debian/copyright"
+    ]
+  },
+  {
+    "name": "libdaemon 0.14",
+    "scope": "all",
+    "archive": "deps/libdaemon/libdaemon-0.14.tar.gz",
+    "members": [
+      "libdaemon-0.14/LICENSE"
+    ]
+  },
+  {
+    "name": "libhttpserver 0.18.2",
+    "scope": "all",
+    "archive": "deps/libhttpserver/libhttpserver-0.18.2.tar.gz",
+    "members": [
+      "libhttpserver-0.18.2/COPYING.LESSER"
+    ]
+  },
+  {
+    "name": "libmicrohttpd 1.0.2",
+    "scope": "all",
+    "archive": "deps/libmicrohttpd/libmicrohttpd-1.0.2.tar.gz",
+    "members": [
+      "libmicrohttpd-1.0.2/COPYING"
+    ]
+  },
+  {
+    "name": "PostgreSQL 19.0",
+    "scope": "all",
+    "archive": "deps/postgresql/postgresql-19.0.tar.gz",
+    "members": [
+      "postgresql-19.0/COPYRIGHT"
+    ]
+  },
+  {
+    "name": "libusual",
+    "scope": "all",
+    "archive": "deps/libusual/libusual-f8d49e2.tar.gz",
+    "members": [
+      "libusual-f8d49e2/COPYRIGHT"
+    ]
+  },
+  {
+    "name": "RE2",
+    "scope": "all",
+    "archive": "deps/re2/re2-2025-11-05.tar.gz",
+    "members": [
+      "re2-2025-11-05/LICENSE"
+    ]
+  },
+  {
+    "name": "Abseil",
+    "scope": "all",
+    "archive": "deps/abseil/abseil-cpp-20260107.0.tar.gz",
+    "members": [
+      "abseil-cpp-20260107.0/LICENSE"
+    ]
+  },
+  {
+    "name": "PCRE 8.45",
+    "scope": "all",
+    "archive": "deps/pcre/pcre-8.45.tar.gz",
+    "members": [
+      "pcre-8.45/LICENCE"
+    ]
+  },
+  {
+    "name": "PCRE2 10.47",
+    "scope": "all",
+    "archive": "deps/pcre2/pcre2-10.47.tar.gz",
+    "members": [
+      "pcre2-10.47/LICENCE.md",
+      "pcre2-10.47/deps/sljit/LICENSE"
+    ]
+  },
+  {
+    "name": "jemalloc 5.2.0",
+    "scope": "all",
+    "archive": "deps/jemalloc/jemalloc-5.2.0.tar.bz2",
+    "members": [
+      "jemalloc-5.2.0/COPYING"
+    ]
+  },
+  {
+    "name": "libev 4.33",
+    "scope": "all",
+    "archive": "deps/libev/libev-4.33.tar.gz",
+    "members": [
+      "libev-4.33/LICENSE"
+    ]
+  },
+  {
+    "name": "libinjection 3.10.0",
+    "scope": "all",
+    "archive": "deps/libinjection/libinjection-3.10.0.tar.gz",
+    "members": [
+      "libinjection-3.10.0/COPYING"
+    ]
+  },
+  {
+    "name": "coredumper",
+    "scope": "all",
+    "archive": "deps/coredumper/coredumper-8f2623b.tar.gz",
+    "members": [
+      "coredumper-8f2623b/COPYING"
+    ]
+  },
+  {
+    "name": "Zstandard 1.5.7 (BSD license)",
+    "scope": "all",
+    "archive": "deps/zstd/zstd-1.5.7.tar.gz",
+    "members": [
+      "zstd-1.5.7/LICENSE"
+    ]
+  },
+  {
+    "name": "CityHash",
+    "scope": "all",
+    "archive": "deps/cityhash/cityhash-1.1.1-5-gf5dc541.tar.gz",
+    "members": [
+      "cityhash-1.1.1-5-gf5dc541/COPYING"
+    ]
+  },
+  {
+    "name": "prometheus-cpp 1.1.0",
+    "scope": "all",
+    "archive": "deps/prometheus-cpp/prometheus-cpp-v1.1.0.tar.gz",
+    "members": [
+      "prometheus-cpp-1.1.0/LICENSE"
+    ]
+  },
+  {
+    "name": "CivetWeb 1.15",
+    "scope": "all",
+    "archive": "deps/prometheus-cpp/civetweb-v1.15.tar.gz",
+    "members": [
+      "civetweb-1.15/LICENSE.md"
+    ]
+  },
+  {
+    "name": "ParserSQL 1.2.0",
+    "scope": "all",
+    "archive": "deps/parsersql/parsersql-1.2.0.tar.gz",
+    "members": [
+      "ParserSQL-1.2.0/LICENSE"
+    ]
+  },
+  {
+    "name": "LZ4 1.9.4 (library)",
+    "scope": "lz4",
+    "archive": "deps/lz4/lz4-1.9.4.tar.gz",
+    "members": [
+      "lz4-1.9.4/lib/LICENSE"
+    ]
+  },
+  {
+    "name": "ClickHouse C++ 2.6.0",
+    "scope": "clickhouse",
+    "archive": "deps/clickhouse-cpp/clickhouse-cpp-2.6.0.tar.gz",
+    "members": [
+      "clickhouse-cpp-2.6.0/LICENSE",
+      "clickhouse-cpp-2.6.0/contrib/cityhash/cityhash/COPYING",
+      "clickhouse-cpp-2.6.0/contrib/lz4/lz4/LICENSE",
+      "clickhouse-cpp-2.6.0/contrib/zstd/zstd/LICENSE"
+    ]
+  },
+  {
+    "name": "Protocol Buffers 3.21.12",
+    "scope": "v40",
+    "archive": "deps/protobuf/protobuf-3.21.12.tar.gz",
+    "members": [
+      "protobuf-3.21.12/LICENSE",
+      "protobuf-3.21.12/third_party/utf8_range/LICENSE"
+    ]
+  },
+  {
+    "name": "MySQL X protocol schemas",
+    "scope": "v40",
+    "files": [
+      "plugins/mysqlx/proto/schemas/LICENSE.txt"
+    ]
+  },
+  {
+    "name": "sqlite-vec",
+    "scope": "v40",
+    "files": [
+      "deps/sqlite3/sqlite-vec-source/LICENSE-MIT",
+      "deps/sqlite3/sqlite-vec-source/LICENSE-APACHE"
+    ]
+  },
+  {
+    "name": "Embedded source and web components",
+    "scope": "all",
+    "files": [
+      "licenses/embedded/chartjs-2.7.1.txt",
+      "licenses/embedded/chartjs-color-2.2.0.txt",
+      "licenses/embedded/chartjs-color-string-0.5.0.txt",
+      "licenses/embedded/color-convert-0.5.3.txt",
+      "licenses/embedded/color-name-1.1.1.txt",
+      "licenses/embedded/ezOptionParser.txt",
+      "licenses/embedded/font-awesome-4.7.0-css.txt",
+      "licenses/embedded/google-cpp-btree.txt",
+      "licenses/embedded/khash.txt",
+      "licenses/embedded/libscram.txt",
+      "licenses/embedded/moment-2.18.1.txt",
+      "licenses/embedded/nlohmann-json-3.11.2.txt",
+      "licenses/embedded/normalize.css-3.0.3.txt",
+      "licenses/embedded/sha256crypt.txt",
+      "licenses/embedded/spookyhash.txt",
+      "licenses/embedded/sqlite.txt",
+      "licenses/embedded/valgrind.txt"
+    ]
+  }
+]
