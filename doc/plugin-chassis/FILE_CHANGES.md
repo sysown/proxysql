@@ -374,14 +374,7 @@ Other notable members:
 - **Files:** `mysqlx`, `mysqlx_connection`, `mysqlx_session`, `mysqlx_datatypes`, `mysqlx_notice`, `mysqlx_sql`, `mysqlx_resultset`, `mysqlx_expect`.
 - **Status:** Mechanically generated. **Do not review line-by-line.**
 - **Source:** `plugins/mysqlx/proto/schemas/*.proto` from MySQL Connector/Python 8.4.0, via protoc 3.21.12. See the [schema provenance and licensing information](../../plugins/mysqlx/proto/schemas/README.md).
-- **Regen recipe** (from Makefile lines 22-27):
-  ```
-  PROTO_SRC=plugins/mysqlx/proto/schemas
-  protoc --proto_path=$PROTO_SRC --cpp_out=plugins/mysqlx/proto \
-    mysqlx.proto mysqlx_connection.proto mysqlx_session.proto \
-    mysqlx_datatypes.proto mysqlx_notice.proto mysqlx_sql.proto \
-    mysqlx_resultset.proto mysqlx_expect.proto
-  ```
+- **Regeneration:** `bash plugins/mysqlx/proto/regenerate.sh` from the repository root. See the [schema README](../../plugins/mysqlx/proto/schemas/README.md) for the pinned compiler build instructions.
 - Compile flags: built with `-w` (warnings off) — generator does not promise warning-free output across compilers.
 
 ---
