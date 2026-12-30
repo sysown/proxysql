@@ -47,9 +47,9 @@ flowchart TD
 - For sessions that are not locked on a hostgroup. A locked session forwards SET and RESET as written and does not
   track them; an extended RESET there may be refused (see [Errors answered by ProxySQL](#errors-answered-by-proxysql)).
 - Not in fast-forward or mirror sessions.
-- ProxySQL recognises `SET` and `RESET` from the query digest. With both `pgsql-query_digests` and
-  `pgsql-commands_stats` set to `false` there is no digest, and SET and RESET are not tracked at all. (The
-  transaction tracker and `set_config()` tracking work without a digest.)
+- ProxySQL recognises `SET` and `RESET` from the query digest. With `pgsql-query_digests=false` there is no digest,
+  whatever `pgsql-commands_stats` is, and SET and RESET are not tracked at all: a value set by one client can reach
+  the next. (The transaction tracker and `set_config()` tracking work without a digest.)
 - Native backend mode exists only in v3.1 and v4.0. v3.0 builds always use libpq backend mode, so what this document
   says about native mode applies to v3.1 and v4.0 only.
 
@@ -241,10 +241,18 @@ Limits:
 - `true`: in a locked session `RESET` and `RESET ALL` give `proxysql`, not the login name: PostgreSQL runs them.
 - `set_config()` is tracked only when its tracking is on (it is off by default). Otherwise PostgreSQL runs it and the
   name stays on the pooled connection, as any setting does.
-- A value written as `E'...'`, `U&'...'`, `$$...$$` or a number, or one with a backslash while
-  `standard_conforming_strings` is off, is not decoded: the SET goes to PostgreSQL and the session locks.
+- A value written as `U&'...'` or `$$...$$`, a number that is not a plain whole one, or an escape other than `\\` in
+  `E'...'` (or in `'...'` while `standard_conforming_strings` is off) is not decoded: the SET goes to PostgreSQL and
+  the session locks.
+- These cases need the lock, so with `pgsql-set_query_lock_on_hostgroup=0` the name of such a SET, or with `false` of
+  one in a multi-statement Query, can reach the next client.
+- With `pgsql-query_digests=false` a SET of the name is not tracked, as for every setting (see
+  [When it is active](#when-it-is-active)): also with `false` it reaches PostgreSQL and the next client.
+- A name is kept as printable ASCII, other bytes written as `\xNN`, and cut to 63 characters after that. PostgreSQL
+  cuts first, so its `SHOW` gives more of a long name with such bytes. `pg_stat_activity` shows the same in both.
 - `SET LOCAL application_name` locks the session, as `SET LOCAL` does for every setting.
-- `fast_forward` sessions: ProxySQL does not look at their queries.
+- `fast_forward` sessions: ProxySQL does not look at their queries. The login name is not sent to PostgreSQL, also with
+  `true`: it has `proxysql`, while the ParameterStatus at login gives the client its own.
 
 ## Simple query: one statement per Query
 
