@@ -55,7 +55,7 @@ using std::vector;
 // to prepare it again.
 // A client running s under another search_path than s was prepared under gets the second error from
 // PostgreSQL too, every time. s is still right for the clients on its own path, so it stays: the
-// client's current path must give s's key. Hashed only here, on the error.
+// client's current path must be s's.
 // ponytail: the refused one is never closed, it stays on the backend unused. It still counts toward
 // max_stmts_per_connection, so the reset on return to the pool frees it once too many pile up.
 // Send it a Close instead if those resets ever show up.
@@ -64,9 +64,7 @@ static bool backend_stmt_is_stale(const PgSQL_Connection* conn, const PgSQL_Conn
 	if (conn->get_error_code() == PGSQL_ERROR_CODES::ERRCODE_INVALID_SQL_STATEMENT_NAME) {
 		return true;
 	}
-	return s && conn->is_stale_stmt_error() && PgSQL_STMT_Local::compute_hash(client->userinfo->username,
-		client->userinfo->dbname, s->query, s->query_length, s->parse_param_types,
-		client->var_hash[PGSQL_SEARCH_PATH]) == s->hash;
+	return s && conn->is_stale_stmt_error() && s->parse_settings.search_path == client->var_hash[PGSQL_SEARCH_PATH];
 }
 
 // set_config() is followed only with the ParserSQL SET walker; the legacy SET parsers do not.
@@ -83,11 +81,16 @@ static bool set_config_search_path_ambiguous(PgSQL_Session* session) {
 	return path == nullptr || strcasestr(path, "pg_catalog") != nullptr;
 }
 
-static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, const char* query,
-	uint32_t targets = PGSQL_SCAN_ALL) {
-	const uint32_t found = pgsql_query_scan(digest, query, targets);
+// What a scan found, with the ambiguity under the session's current search_path.
+static uint32_t scan_for_search_path(PgSQL_Session* session, uint32_t found) {
+	found &= ~PGSQL_SCAN_SET_CONFIG_SHADOWABLE;
 	return found | ((found & PGSQL_SCAN_SET_CONFIG) && set_config_search_path_ambiguous(session) ?
 		PGSQL_SCAN_SET_CONFIG_SHADOWABLE : 0);
+}
+
+static uint32_t session_query_scan(PgSQL_Session* session, const char* digest, const char* query,
+	uint32_t targets = PGSQL_SCAN_ALL) {
+	return scan_for_search_path(session, pgsql_query_scan(digest, query, targets));
 }
 
 // What a Simple Query is scanned for. With tracking off only LISTEN is used: a query too long for
@@ -359,6 +362,7 @@ void PgSQL_Query_Info::reset_extended_query_info() {
 	extended_query_info.stmt_client_name = nullptr;
 	extended_query_info.stmt_client_portal_name = nullptr;
 	extended_query_info.stmt_info = nullptr;
+	extended_query_info.stmt_other_settings.reset();
 	extended_query_info.stmt_global_id = 0;
 	extended_query_info.stmt_backend_id = 0;
 	extended_query_info.max_rows = 0;
@@ -3576,9 +3580,11 @@ static bool is_extended_query_status(enum session_status st) {
 
 // While an extended-query message is in progress, the replies queued for the client can wait and go out
 // together with the backend's answer in one write. Not once they pass 4x threshold_resultset_size: then
-// they must be flushed before reading more from the backend, or a large reply deadlocks.
+// they must be flushed before reading more from the backend, or a large reply deadlocks. Nor while part
+// of an earlier reply is still unsent: the client would wait for the rest until the backend answers.
 static bool can_hold_client_output(bool extended_query, PgSQL_Data_Stream* client_myds, bool mirror) {
 	return extended_query && client_myds && mirror == false &&
+		client_myds->queueOUT.head == client_myds->queueOUT.tail && !client_myds->queueOUT.partial && !client_myds->ssl_write_len &&
 		client_myds->PSarrayOUT->len * PGSQL_RESULTSET_BUFLEN <= overflow_safe_multiply<4, unsigned int>(pgsql_thread___threshold_resultset_size);
 }
 
@@ -3653,6 +3659,7 @@ int PgSQL_Session::handler() try {
 	if (!healthy) return -1;
 	if (io_only) return 0;
 #endif
+	client_output_held = false;
 	if (offline_fatal_pending) {
 		writeout();
 		// Include encrypted bytes retained after a short write. The normal poll
@@ -4029,7 +4036,9 @@ handler_again:
 					// The connection's id for the statement an Execute, Describe or Bind runs, 0 if it lacks it.
 					const bool runs_backend_stmt = status == PROCESSING_STMT_DESCRIBE ||
 						status == PROCESSING_STMT_EXECUTE || status == PROCESSING_STMT_BIND;
-					const uint32_t backend_stmt_id = runs_backend_stmt ?
+					// A one-message unit whose statement the connection lacks is batched (below), and the batch picks
+					// the statement for the client's current settings itself, as the block further down does.
+					uint32_t backend_stmt_id = runs_backend_stmt ?
 						myconn->local_stmts->find_backend_stmt_id_from_global_id(CurrentQuery.extended_query_info.stmt_global_id) : 0;
 					// The unit's only message for the backend is also its last: the one-message path sends it
 					// with the Sync in the same write, so a batch would add only its bookkeeping. Not when the
@@ -4064,6 +4073,15 @@ handler_again:
 						extq_allowed = false;
 					}
 					if (runs_backend_stmt) {
+						if (backend_stmt_id == 0 && CurrentQuery.extended_query_info.stmt_info) {
+							PgSQL_Extended_Query_Info& eqi = CurrentQuery.extended_query_info;
+							if (auto other = stmt_for_settings(*eqi.stmt_info)) {
+								eqi.stmt_info = other.get();
+								eqi.stmt_global_id = other->statement_id;
+								eqi.stmt_other_settings = std::move(other);
+								backend_stmt_id = myconn->local_stmts->find_backend_stmt_id_from_global_id(eqi.stmt_global_id);
+							}
+						}
 						// Backend statement ids are local to a backend connection. Always take the id
 						// from 'myconn', including 0: a stale id left by a previous backend connection
 						// (e.g. after a query retry) must not be reused by the implicit prepare below,
@@ -4689,6 +4707,9 @@ __exit_DSS__STATE_NOT_INITIALIZED:
 		}
 	}
 
+	// A paused fetch resumes only once the client's output is out, so it still needs POLLOUT.
+	client_output_held = in_pending_state &&
+		!(mybe && mybe->server_myds && mybe->server_myds->myconn && mybe->server_myds->myconn->result_fetch_paused);
 	if (!in_pending_state)
 		writeout();
 
@@ -6919,7 +6940,7 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 			// delivery. Do so before admission too: e.g. an advisory-lock SELECT
 			// must not populate an entry that lets another session skip the lock.
 			_conn->ProcessQueryAndSetStatusFlags(CurrentQuery.extended_query_info.stmt_info->digest_text,
-				transaction_state_manager->get_savepoint_count());
+				transaction_state_manager->get_savepoint_count(), CurrentQuery.extended_query_info.stmt_info->digest_facts);
 		}
 		if (status == PROCESSING_STMT_EXECUTE && CurrentQuery.stmt_cache_valid &&
 			!transfer_started && resultset_completed && !_conn->is_error_present() &&
@@ -7293,7 +7314,15 @@ void PgSQL_Session::RequestEnd(PgSQL_Data_Stream* myds, bool called_on_failure) 
 				savepoint_count = transaction_state_manager->get_savepoint_count();
 			}
 
-			myds->myconn->ProcessQueryAndSetStatusFlags(query_digest_text, savepoint_count);
+#ifdef PROXYSQL31
+			if (status == PROCESSING_STMT_EXECUTE) {
+				myds->myconn->ProcessQueryAndSetStatusFlags(query_digest_text, savepoint_count,
+					CurrentQuery.extended_query_info.stmt_info->digest_facts);
+			} else
+#endif
+			{
+				myds->myconn->ProcessQueryAndSetStatusFlags(query_digest_text, savepoint_count);
+			}
 		} else if (myds->myconn->get_status(STATUS_PGSQL_CONNECTION_LISTEN)) {
 			// pgsql-query_digests off: the LISTEN pin came from the CommandComplete tag, and
 			// only the query text can tell an UNLISTEN * that releases it.
@@ -8214,13 +8243,13 @@ bool PgSQL_Session::poisoned_flush() {
 				const PgSQL_Parse_Data& d = msg->data();
 				PgSQL_STMT_Local* local_stmts = client_myds->myconn->local_stmts;
 				const Parse_Param_Types no_types;
+				const PgSQL_Parse_Settings settings = client_myds->myconn->parse_settings();
 				const uint64_t hash = local_stmts->compute_hash(client_myds->myconn->userinfo->username,
-					client_myds->myconn->userinfo->dbname, d.query_string, strlen(d.query_string) + 1, no_types,
-					client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]);
+					client_myds->myconn->userinfo->dbname, d.query_string, d.query_string_len + 1, no_types, settings);
 				std::shared_ptr<const PgSQL_STMT_Global_info> stmt_info = GloPgStmt->find_prepared_statement_by_hash(hash);
-				CurrentQuery.begin((unsigned char*)d.query_string, strlen(d.query_string) + 1, false, stmt_info.get());
+				CurrentQuery.begin((unsigned char*)d.query_string, d.query_string_len + 1, false, stmt_info.get());
 				if (stmt_info == nullptr) {
-					stmt_info = GloPgStmt->add_prepared_statement(hash, client_myds->myconn->userinfo->username,
+					stmt_info = GloPgStmt->add_prepared_statement(hash, settings, client_myds->myconn->userinfo->username,
 						client_myds->myconn->userinfo->dbname, (const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength,
 						Parse_Param_Types(), CurrentQuery.QueryParserArgs.first_comment, CurrentQuery.QueryParserArgs.digest_text,
 						CurrentQuery.QueryParserArgs.digest, CurrentQuery.PgQueryCmd,
@@ -8548,7 +8577,7 @@ int PgSQL_Session::handle_post_sync_parse_message(PgSQL_Parse_Message* parse_msg
 		parse_data.query_string,
 		strlen(parse_data.query_string) + 1,
 		parse_param_type,
-		client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]
+		client_myds->myconn->parse_settings()
 	);
 	const bool local_hit = local_stmt_info_itr != local_stmts->stmt_name_to_global_info.end() &&
 		local_stmt_info_itr->second && local_stmt_info_itr->second->hash == hash;
@@ -8675,7 +8704,7 @@ int PgSQL_Session::handle_post_sync_parse_message(PgSQL_Parse_Message* parse_msg
 			(const char*)CurrentQuery.QueryPointer,
 			CurrentQuery.QueryLength,
 			CurrentQuery.extended_query_info.parse_param_types,
-			client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]
+			client_myds->myconn->parse_settings()
 		);
 	}
 
@@ -9326,6 +9355,8 @@ bool PgSQL_Session::try_extended_query_cache(PgSQL_Execute_Message* execute_msg)
 	};
 	field(stmt->query, stmt->query_length);
 	field(stmt->parse_param_types.data(), stmt->parse_param_types.size() * sizeof(uint32_t));
+	// Its literals may have been read under other settings than the client's current ones, added below.
+	field(&stmt->parse_settings.literals, sizeof(stmt->parse_settings.literals));
 	field((const unsigned char*)packet.ptr + skip, packet.size - skip);
 	const bool describe = execute_msg->send_describe_portal_result;
 	field(&describe, sizeof(describe));
@@ -9696,7 +9727,10 @@ void PgSQL_Session::commit_pending_named_bind() {
 	if (!pending_named_bind.active) return;
 	PgSQL_Portal_Entry entry;
 	entry.bind_msg = std::move(pending_named_bind.bind_msg);
-	entry.stmt_info = std::move(pending_named_bind.stmt_info);
+	// The statement the portal was bound to, which is what its connection holds.
+	const auto& other = CurrentQuery.extended_query_info.stmt_other_settings;
+	entry.stmt_info = other ? other : std::move(pending_named_bind.stmt_info);
+	pending_named_bind.stmt_info.reset();
 	entry.bound_on_backend = true;
 	entry.suspended = false;
 	// Remember which connection now holds the portal, so its teardown can take the
@@ -9820,6 +9854,17 @@ std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_Session::extq_find_stmt(cons
 	return client_myds->myconn->local_stmts->find_shared_stmt_info_from_stmt_name(name);
 }
 
+// What to prepare on a connection that lacks s. Null when s itself will do. When the client changed how
+// literals are read since it prepared s, PostgreSQL would read s's text differently now: under s's key,
+// the clients that still have s's settings would get that reading. It goes under the current settings.
+std::shared_ptr<const PgSQL_STMT_Global_info> PgSQL_Session::stmt_for_settings(const PgSQL_STMT_Global_info& s) {
+	const PgSQL_Parse_Settings settings = client_myds->myconn->parse_settings();
+	if (settings.literals == s.parse_settings.literals) return nullptr;
+	const uint64_t hash = PgSQL_STMT_Local::compute_hash(s.username, s.dbname, s.query, s.query_length, s.parse_param_types, settings);
+	auto other = GloPgStmt->find_prepared_statement_by_hash(hash);
+	return other ? other : s.with_settings(settings, hash, scan_for_search_path(this, s.scan_found));
+}
+
 // The portal a client name refers to. While a unit is buffered, a portal bound or closed earlier in
 // the unit counts as it will be once those replies settle. False when there is none.
 bool PgSQL_Session::extq_find_portal(const char* name, PgSQL_Portal_Ref& ref) {
@@ -9867,21 +9912,19 @@ void PgSQL_Session::extq_buffer_message() {
 		e.name = eqi.stmt_client_name;
 		const char* user = client_myds->myconn->userinfo->username;
 		const char* db = client_myds->myconn->userinfo->dbname;
+		const PgSQL_Parse_Settings settings = client_myds->myconn->parse_settings();
 		const uint64_t hash = PgSQL_STMT_Local::compute_hash(user, db, (const char*)CurrentQuery.QueryPointer,
-			CurrentQuery.QueryLength, eqi.parse_param_types, client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]);
+			CurrentQuery.QueryLength, eqi.parse_param_types, settings);
 		std::shared_ptr<const PgSQL_STMT_Global_info>& s = extq_new_stmts[hash];
 		if (!s) {
 			// No backend has prepared this text. It enters the global cache when its ParseComplete
 			// arrives; until then the batch holds it, with statement_id 0.
 			auto n = std::make_shared<PgSQL_STMT_Global_info>(0, user, db, (const char*)CurrentQuery.QueryPointer,
-				CurrentQuery.QueryLength, Parse_Param_Types(eqi.parse_param_types), CurrentQuery.QueryParserArgs.first_comment, hash);
-			if (CurrentQuery.QueryParserArgs.digest_text) {
-				n->digest_text = strdup(CurrentQuery.QueryParserArgs.digest_text);
-				n->digest = CurrentQuery.QueryParserArgs.digest;
-			}
+				CurrentQuery.QueryLength, Parse_Param_Types(eqi.parse_param_types), CurrentQuery.QueryParserArgs.first_comment, hash, settings);
+			n->set_digest(CurrentQuery.QueryParserArgs.digest_text, CurrentQuery.QueryParserArgs.digest,
+				CurrentQuery.PgQueryCmd);
 			n->PgQueryCmd = CurrentQuery.PgQueryCmd;
 			n->scan_found = CurrentQuery.scan_found;
-			n->calculate_mem_usage();
 			s = n;
 		}
 		e.stmt = s;
@@ -10137,10 +10180,25 @@ bool PgSQL_Session::extq_render(PgSQL_Connection* myconn) {
 	};
 	// The connection's name for e's statement. ProxySQL prepares it first when the connection lacks
 	// it; that Parse is ProxySQL's own, so its success is not passed on.
-	auto backend_name = [&](PgSQL_Extq_Entry& e, uint32_t i) -> const char* {
-		auto it = prepared.find(e.stmt.get());
-		uint32_t id = (it != prepared.end()) ? it->second :
-			e.stmt->statement_id ? myconn->local_stmts->find_backend_stmt_id_from_global_id(e.stmt->statement_id) : 0;
+	auto held_id = [&prepared, myconn](const PgSQL_STMT_Global_info* s) -> uint32_t {
+		const auto it = prepared.find(s);
+		return (it != prepared.end()) ? it->second :
+			s->statement_id ? myconn->local_stmts->find_backend_stmt_id_from_global_id(s->statement_id) : 0;
+	};
+	auto backend_name = [this, &held_id, &parse, &name](PgSQL_Extq_Entry& e, uint32_t i) -> const char* {
+		uint32_t id = held_id(e.stmt.get());
+		if (id == 0) {
+			if (auto other = stmt_for_settings(*e.stmt)) {
+				if (other->statement_id == 0) {
+					other = extq_new_stmts.emplace(other->hash, other).first->second; // one for the whole batch
+				}
+				e.stmt = std::move(other);
+				e.info.QueryPointer = (unsigned char*)e.stmt->query;
+				e.info.extended_query_info.stmt_info = e.stmt.get();
+				e.info.extended_query_info.stmt_global_id = e.stmt->statement_id;
+				id = held_id(e.stmt.get());
+			}
+		}
 		if (id == 0) {
 			parse(e, i, Extq_Reply::DROP);
 			id = e.parse_id;
@@ -10328,7 +10386,11 @@ void PgSQL_Session::extq_log(PgSQL_Extq_Entry& e, const Extq_Event& ev, PgSQL_Da
 			handle_transaction_state();
 			if (e.stmt->digest_text) {
 				myconn->ProcessQueryAndSetStatusFlags(e.stmt->digest_text,
-					locked_on_hostgroup == -1 ? transaction_state_manager->get_savepoint_count() : -1);
+					locked_on_hostgroup == -1 ? transaction_state_manager->get_savepoint_count() : -1
+#ifdef PROXYSQL31
+					, e.stmt->digest_facts
+#endif
+				);
 			}
 		}
 		// The connection may hold the error of a later statement of the batch; this record must not.
@@ -10366,7 +10428,7 @@ bool PgSQL_Session::extq_settle(PgSQL_Data_Stream* myds) {
 			// The connection now holds the statement as proxysql_ps_<parse_id>. A text no backend had
 			// enters the global cache now, and the batch uses the cached statement from here on.
 			const PgSQL_STMT_Global_info* s = e.stmt.get();
-			std::shared_ptr<const PgSQL_STMT_Global_info> reg = GloPgStmt->add_prepared_statement(s->hash,
+			std::shared_ptr<const PgSQL_STMT_Global_info> reg = GloPgStmt->add_prepared_statement(s->hash, s->parse_settings,
 				client_myds->myconn->userinfo->username, client_myds->myconn->userinfo->dbname, s->query, s->query_length,
 				Parse_Param_Types(s->parse_param_types), s->first_comment, s->digest_text, s->digest, s->PgQueryCmd, s->scan_found);
 			if (s->statement_id == 0) {
@@ -11458,27 +11520,40 @@ bool PgSQL_Session::handler___rc0_PROCESSING_STMT_PREPARE(enum session_status& s
 
 	// An implicit prepare keeps the key the client prepared under: the client may have changed its
 	// search_path since, and a new key would leave its statement missing on this connection for good.
-	const uint64_t hash = (CurrentQuery.extended_query_info.flags & PGSQL_EXTENDED_QUERY_FLAG_IMPLICIT_PREPARE) ?
-		CurrentQuery.extended_query_info.stmt_info->hash :
+	// Changed settings of the other kind are in its key already: see stmt_for_settings().
+	const PgSQL_STMT_Global_info* implicit = (CurrentQuery.extended_query_info.flags & PGSQL_EXTENDED_QUERY_FLAG_IMPLICIT_PREPARE) ?
+		CurrentQuery.extended_query_info.stmt_info : nullptr;
+	const PgSQL_Parse_Settings settings = implicit ? implicit->parse_settings : client_myds->myconn->parse_settings();
+	const uint64_t hash = implicit ? implicit->hash :
 		PgSQL_STMT_Local::compute_hash(client_myds->myconn->userinfo->username, client_myds->myconn->userinfo->dbname,
 			(const char*)CurrentQuery.QueryPointer, CurrentQuery.QueryLength, CurrentQuery.extended_query_info.parse_param_types,
-			client_myds->myconn->var_hash[PGSQL_SEARCH_PATH]);
-	auto stmt_info = GloPgStmt->add_prepared_statement(hash,
+			settings);
+	// CurrentQuery describes the text only for a client's own Parse. For a Describe, a Bind or an Execute the
+	// statement does.
+	auto stmt_info = GloPgStmt->add_prepared_statement(hash, settings,
 		client_myds->myconn->userinfo->username,
 		client_myds->myconn->userinfo->dbname,
 		(const char*)CurrentQuery.QueryPointer,
 		CurrentQuery.QueryLength,
 		std::move(CurrentQuery.extended_query_info.parse_param_types),
-		CurrentQuery.QueryParserArgs.first_comment,
-		CurrentQuery.QueryParserArgs.digest_text,
-		CurrentQuery.QueryParserArgs.digest,
-		CurrentQuery.PgQueryCmd,
-		CurrentQuery.scan_found // from the Parse handler's scan
+		implicit ? implicit->first_comment : CurrentQuery.QueryParserArgs.first_comment,
+		implicit ? implicit->digest_text : CurrentQuery.QueryParserArgs.digest_text,
+		implicit ? implicit->digest : CurrentQuery.QueryParserArgs.digest,
+		implicit ? implicit->PgQueryCmd : CurrentQuery.PgQueryCmd,
+		implicit ? implicit->scan_found : CurrentQuery.scan_found // from the Parse handler's scan
 		);
 	assert(stmt_info); // GloPgStmt->add_prepared_statement() should always return a valid pointer
 
 	PgSQL_Extended_Query_Info& extended_query_info = CurrentQuery.extended_query_info;
 	extended_query_info.stmt_info = stmt_info.get();
+	if (extended_query_info.stmt_other_settings) {
+		// It is in the global cache now, with an id.
+		extended_query_info.stmt_other_settings = stmt_info;
+		extended_query_info.stmt_global_id = stmt_info->statement_id;
+		// These can point into the copy it replaces.
+		CurrentQuery.QueryPointer = (unsigned char*)stmt_info->query;
+		CurrentQuery.QueryLength = stmt_info->query_length;
+	}
 
 	myds->myconn->local_stmts->backend_insert(stmt_info, extended_query_info.stmt_backend_id);
 	st = status;

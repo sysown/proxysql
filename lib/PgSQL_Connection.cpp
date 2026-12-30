@@ -24,6 +24,7 @@
 using json = nlohmann::json;
 #define PROXYJSON
 #include "c_tokenizer.h"
+#include "query_classification_cache.h"
 #include "PgSQL_HostGroups_Manager.h"
 #include "PgSQL_Monitor.hpp"
 #include "proxysql.h"
@@ -5851,8 +5852,65 @@ void PgSQL_Connection::update_listen_status_from_query(const char* query) {
 	}
 }
 
+enum Pgsql_Digest_Fact : uint32_t {
+	PGSQL_FACT_PREPARE = 1u << 0,
+	PGSQL_FACT_TEMP_TABLE = 1u << 1,
+	PGSQL_FACT_DISCARD_TEMP = 1u << 2,
+	PGSQL_FACT_LOCK_TABLE = 1u << 3,
+	PGSQL_FACT_XACT_LOCK = 1u << 4,
+	PGSQL_FACT_ADVISORY_LOCK = 1u << 5,
+	PGSQL_FACT_ADVISORY_UNLOCK = 1u << 6,
+	PGSQL_FACT_HOLD_CURSOR = 1u << 7,
+	PGSQL_FACT_CLOSE_ALL = 1u << 8,
+	PGSQL_FACT_CREATE_SEQUENCE = 1u << 9,
+	PGSQL_FACT_DISCARD_SEQUENCE = 1u << 10,
+	PGSQL_FACT_SAVEPOINT = 1u << 11,
+	PGSQL_FACT_SET = 1u << 12,
+	PGSQL_FACT_DOT = 1u << 13,
+};
+
+uint32_t PgSQL_Connection::classify_digest_facts(const char* query_digest_text) {
+	uint32_t facts = 0;
+	const char* first_stmt = pgsql_stmt_skip_lead(query_digest_text, NULL);
+	if (!strncasecmp(query_digest_text, "PREPARE ", strlen("PREPARE "))) facts |= PGSQL_FACT_PREPARE;
+	if (!strncasecmp(query_digest_text, "CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE ")) ||
+		!strncasecmp(query_digest_text, "CREATE TEMP TABLE ", strlen("CREATE TEMP TABLE "))) facts |= PGSQL_FACT_TEMP_TABLE;
+	if (!strncasecmp(query_digest_text, "DISCARD TEMP", strlen("DISCARD TEMP"))) facts |= PGSQL_FACT_DISCARD_TEMP;
+	if (!strncasecmp(query_digest_text, "LOCK TABLE", strlen("LOCK TABLE"))) facts |= PGSQL_FACT_LOCK_TABLE;
+	if (!strncasecmp(query_digest_text, "SELECT pg_advisory_xact_lock", sizeof("SELECT pg_advisory_xact_lock") - 1)) facts |= PGSQL_FACT_XACT_LOCK;
+	if (!strncasecmp(query_digest_text, "SELECT pg_advisory_lock", sizeof("SELECT pg_advisory_lock")-1) ||
+		!strncasecmp(query_digest_text, "SELECT pg_try_advisory_lock", sizeof("SELECT pg_try_advisory_lock")-1)) facts |= PGSQL_FACT_ADVISORY_LOCK;
+	if (!strncasecmp(query_digest_text, "SELECT pg_advisory_unlock_all", sizeof("SELECT pg_advisory_unlock_all") - 1)) facts |= PGSQL_FACT_ADVISORY_UNLOCK;
+	if ((pgsql_stmt_first_keyword_is(first_stmt, "DECLARE") || strchr(query_digest_text, ';')) &&
+		strcasestr(query_digest_text, "CURSOR WITH HOLD")) facts |= PGSQL_FACT_HOLD_CURSOR;
+	if (pgsql_stmt_first_keyword_is(first_stmt, "CLOSE ALL")) facts |= PGSQL_FACT_CLOSE_ALL;
+	if (!strncasecmp(query_digest_text, "CREATE ", sizeof("CREATE ") - 1) &&
+		(!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "SEQUENCE", sizeof("SEQUENCE") - 1) ||
+			!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMP SEQUENCE", sizeof("TEMP SEQUENCE") - 1) ||
+			!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMPORARY SEQUENCE", sizeof("TEMPORARY SEQUENCE") - 1))) facts |= PGSQL_FACT_CREATE_SEQUENCE;
+	if (!strncasecmp(query_digest_text, "DISCARD SEQUENCES", sizeof("DISCARD SEQUENCES")-1)) facts |= PGSQL_FACT_DISCARD_SEQUENCE;
+	if (!strncasecmp(query_digest_text, "SAVEPOINT ", sizeof("SAVEPOINT ")-1)) facts |= PGSQL_FACT_SAVEPOINT;
+	if (strncasecmp(query_digest_text, "SET ", 4) == 0) facts |= PGSQL_FACT_SET;
+	if (strchr(query_digest_text, '.')) facts |= PGSQL_FACT_DOT;
+	return facts;
+}
+
+static uint32_t pgsql_digest_facts(const char* query_digest_text) {
+#ifdef PROXYSQL31
+	return pgsql_query_classification_cache().get_text(QC_CONNECTION_FACTS, query_digest_text, 0,
+		[&] { return PgSQL_Connection::classify_digest_facts(query_digest_text); });
+#else
+	return PgSQL_Connection::classify_digest_facts(query_digest_text);
+#endif
+}
+
 void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count) {
-	if (query_digest_text == NULL) return;
+	if (query_digest_text == nullptr) return;
+	ProcessQueryAndSetStatusFlags(query_digest_text, savepoint_count, pgsql_digest_facts(query_digest_text));
+}
+
+void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count, uint32_t facts) {
+	if (query_digest_text == nullptr) return;
 	// unknown what to do with multiplex
 	int mul = -1;
 	if (myds) {
@@ -5871,13 +5929,13 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	}
 
 	if (get_status(STATUS_PGSQL_CONNECTION_USER_VARIABLE) == false) { // we search for variables only if not already set
-		if (strncasecmp(query_digest_text, "SET ", 4) == 0) {
+		if (facts & PGSQL_FACT_SET) {
 			// For issue #555 , multiplexing is disabled if --safe-updates is used (see session_vars definition)
 			int sqloh = pgsql_thread___set_query_lock_on_hostgroup;
 			switch (sqloh) {
 			case 0: // old algorithm
 				if (mul != 2) {
-					if (index(query_digest_text, '.')) { // mul = 2 has a special meaning : do not disable multiplex for variables in THIS QUERY ONLY
+					if ((facts & PGSQL_FACT_DOT)) { // mul = 2 has a special meaning : do not disable multiplex for variables in THIS QUERY ONLY
 						if (!IsKeepMultiplexEnabledVariables(query_digest_text)) {
 							set_status(true, STATUS_PGSQL_CONNECTION_USER_VARIABLE);
 						}
@@ -5894,7 +5952,7 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 				break;
 			}
 		} else {
-			if (mul != 2 && index(query_digest_text, '.')) { // mul = 2 has a special meaning : do not disable multiplex for variables in THIS QUERY ONLY
+			if (mul != 2 && (facts & PGSQL_FACT_DOT)) { // mul = 2 has a special meaning : do not disable multiplex for variables in THIS QUERY ONLY
 				if (!IsKeepMultiplexEnabledVariables(query_digest_text)) {
 					set_status(true, STATUS_PGSQL_CONNECTION_USER_VARIABLE);
 				}
@@ -5902,7 +5960,7 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 		}
 	}
 	if (get_status(STATUS_PGSQL_CONNECTION_PREPARED_STATEMENT) == false) { // we search if prepared was already executed
-		if (!strncasecmp(query_digest_text, "PREPARE ", strlen("PREPARE "))) {
+		if (facts & PGSQL_FACT_PREPARE) {
 			set_status(true, STATUS_PGSQL_CONNECTION_PREPARED_STATEMENT);
 		}
 	}
@@ -5911,12 +5969,11 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	// It exists only for the duration of the session and is automatically dropped when the session ends.
 	// Since we are not tracking individual temp tables, the status will be reset only on DISCARD TEMP.
 	if (get_status(STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE) == false) { // we search for temporary if not already set
-		if (!strncasecmp(query_digest_text, "CREATE TEMPORARY TABLE ", strlen("CREATE TEMPORARY TABLE ")) || 
-			!strncasecmp(query_digest_text, "CREATE TEMP TABLE ", strlen("CREATE TEMP TABLE "))) {
+		if (facts & PGSQL_FACT_TEMP_TABLE) {
 			set_status(true, STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE);
 		}
 	} else { // we search for temporary if not already set
-		if (!strncasecmp(query_digest_text, "DISCARD TEMP", strlen("DISCARD TEMP"))) {
+		if (facts & PGSQL_FACT_DISCARD_TEMP) {
 			set_status(false, STATUS_PGSQL_CONNECTION_TEMPORARY_TABLE);
 		}
 	}
@@ -5926,7 +5983,7 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	// (either COMMIT or ROLLBACK). It cannot persist beyond the transaction.
 	if (get_status(STATUS_PGSQL_CONNECTION_LOCK_TABLES) == false) { // we search for lock tables only if not already set
 		if (IsKnownActiveTransaction() == true && 
-			!strncasecmp(query_digest_text, "LOCK TABLE", strlen("LOCK TABLE"))) {
+			(facts & PGSQL_FACT_LOCK_TABLE)) {
 			set_status(true, STATUS_PGSQL_CONNECTION_LOCK_TABLES);
 		}
 	} else {
@@ -5940,7 +5997,7 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	// (either COMMIT or ROLLBACK). It does not persist beyond the transaction.
 	if (get_status(STATUS_PGSQL_CONNECTION_ADVISORY_XACT_LOCK) == false) {
 		if (IsKnownActiveTransaction() == true && 
-			!strncasecmp(query_digest_text, "SELECT pg_advisory_xact_lock", sizeof("SELECT pg_advisory_xact_lock") - 1)) {
+			(facts & PGSQL_FACT_XACT_LOCK)) {
 			set_status(true, STATUS_PGSQL_CONNECTION_ADVISORY_XACT_LOCK);
 		}
 	} else {
@@ -5953,12 +6010,11 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	// In ProxySQL, as we are not tracking individual Advisory Locks, we will reset the status only 
 	// when we see pg_advisory_unlock_all, which releases all session-level advisory locks.
 	if (get_status(STATUS_PGSQL_CONNECTION_ADVISORY_LOCK) == false) { // we search for pg_advisory_lock* if not already set
-		if (!strncasecmp(query_digest_text, "SELECT pg_advisory_lock", sizeof("SELECT pg_advisory_lock")-1) ||
-			!strncasecmp(query_digest_text, "SELECT pg_try_advisory_lock", sizeof("SELECT pg_try_advisory_lock")-1)) {
+		if (facts & PGSQL_FACT_ADVISORY_LOCK) {
 			set_status(true, STATUS_PGSQL_CONNECTION_ADVISORY_LOCK);
 		}
 	} else {
-		if (!strncasecmp(query_digest_text, "SELECT pg_advisory_unlock_all", sizeof("SELECT pg_advisory_unlock_all") - 1)) {
+		if (facts & PGSQL_FACT_ADVISORY_UNLOCK) {
 			set_status(false, STATUS_PGSQL_CONNECTION_ADVISORY_LOCK);
 		}
 	}
@@ -5969,15 +6025,13 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	// could FETCH this client's rows from it. Cursors are not tracked one by one, so only
 	// CLOSE ALL clears the flag (DISCARD ALL clears it through reset()). With
 	// query_digests_keep_comment the digest can start with a comment, so it is skipped first.
-	const char* first_stmt = pgsql_stmt_skip_lead(query_digest_text, NULL);
 	if (get_status(STATUS_PGSQL_CONNECTION_HOLD_CURSOR) == false) {
 		// ';': a multi-statement query whose DECLARE is not the first statement
-		if ((pgsql_stmt_first_keyword_is(first_stmt, "DECLARE") || strchr(query_digest_text, ';')) &&
-			strcasestr(query_digest_text, "CURSOR WITH HOLD")) {
+		if (facts & PGSQL_FACT_HOLD_CURSOR) {
 			set_status(true, STATUS_PGSQL_CONNECTION_HOLD_CURSOR);
 		}
 	} else {
-		if (pgsql_stmt_first_keyword_is(first_stmt, "CLOSE ALL")) {
+		if (facts & PGSQL_FACT_CLOSE_ALL) {
 			set_status(false, STATUS_PGSQL_CONNECTION_HOLD_CURSOR);
 		}
 	}
@@ -5988,14 +6042,11 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 	// Since we are not tracking individual sequences, the status will not be reset on DROP SEQUENCE.
 	// Instead, it will be reset on DISCARD SEQUENCES, which removes all session-scoped sequences.
 	if (get_status(STATUS_PGSQL_CONNECTION_HAS_SEQUENCES) == false) { // we search for sequences only if not already set
-		if (!strncasecmp(query_digest_text, "CREATE ", sizeof("CREATE ") - 1) &&
-			(!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "SEQUENCE", sizeof("SEQUENCE") - 1) ||
-				!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMP SEQUENCE", sizeof("TEMP SEQUENCE") - 1) ||
-				!strncasecmp(query_digest_text + sizeof("CREATE ") - 1, "TEMPORARY SEQUENCE", sizeof("TEMPORARY SEQUENCE") - 1))) {
+		if (facts & PGSQL_FACT_CREATE_SEQUENCE) {
 			set_status(true, STATUS_PGSQL_CONNECTION_HAS_SEQUENCES);
 		}
 	} else { // we search for sequences only if not already set
-		if (!strncasecmp(query_digest_text, "DISCARD SEQUENCES", sizeof("DISCARD SEQUENCES")-1)) {
+		if (facts & PGSQL_FACT_DISCARD_SEQUENCE) {
 			set_status(false, STATUS_PGSQL_CONNECTION_HAS_SEQUENCES);
 		}
 	}
@@ -6011,7 +6062,7 @@ void PgSQL_Connection::ProcessQueryAndSetStatusFlags(const char* query_digest_te
 			set_status(true, STATUS_PGSQL_CONNECTION_HAS_SAVEPOINT);
 		} else if (savepoint_count == -1) {
 			if (IsKnownActiveTransaction() == true && 
-				!strncasecmp(query_digest_text, "SAVEPOINT ", sizeof("SAVEPOINT ")-1)) {
+				(facts & PGSQL_FACT_SAVEPOINT)) {
 					set_status(true, STATUS_PGSQL_CONNECTION_HAS_SAVEPOINT);
 			}
 		}
@@ -6263,6 +6314,12 @@ void PgSQL_Connection::set_status(bool set, uint32_t status_flag) {
 
 bool PgSQL_Connection::get_status(uint32_t status_flag) {
 	return this->status_flags & status_flag;
+}
+
+PgSQL_Parse_Settings PgSQL_Connection::parse_settings() const {
+	static_assert(PGSQL_CLIENT_ENCODING == 0 && PGSQL_SEARCH_PATH + 1 == PGSQL_NAME_LAST_LOW_WM,
+		"the settings before search_path are the ones that change how literals are read");
+	return { var_hash[PGSQL_SEARCH_PATH], SpookyHash::Hash32(var_hash.data(), sizeof(var_hash[0]) * PGSQL_SEARCH_PATH, 0) };
 }
 
 bool PgSQL_Connection::MultiplexDisabled(bool check_delay_token) {

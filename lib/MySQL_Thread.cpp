@@ -17,6 +17,8 @@ using json = nlohmann::json;
 #include "prometheus_helpers.h"
 #define MYSQL_THREAD_IMPLEMENTATION
 #include "proxysql.h"
+#include "query_classification_cache.h"
+#include "query_digest_cache.h"
 #include "cpp.h"
 #include "MySQL_Thread.h"
 #ifdef PROXYSQL31
@@ -415,6 +417,9 @@ static char * mysql_thread_variables_names[]= {
 #ifdef PROXYSQL31
 	(char *)"local_cache_starvation_factor",
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	(char *)"worker_epoll_threshold",
+#endif
 	(char *)"connection_warming",
 #ifdef IDLE_THREADS
 	(char *)"session_idle_ms",
@@ -486,6 +491,11 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"threshold_resultset_size",
 	(char *)"query_digests_max_digest_length",
 	(char *)"query_digests_max_query_length",
+#ifdef PROXYSQL31
+	(char *)"query_classification_cache_size",
+	(char *)"query_classification_cache_key_length",
+	(char *)"query_digest_cache_size",
+#endif // PROXYSQL31
 	(char *)"query_digests_grouping_limit",
 	(char *)"query_digests_groups_grouping_limit",
 	(char *)"query_rules_fast_routing_algorithm",
@@ -1125,7 +1135,7 @@ th_metrics_map = std::make_tuple(
 		std::make_tuple (
 			p_th_gauge::client_connections_non_idle,
 			"proxysql_client_connections_non_idle",
-			"Number of client connections that are currently handled by the main worker threads.",
+			"Number of client connections that are not idle.",
 			metric_tags {
 
 				{ "protocol", "mysql" }
@@ -1389,6 +1399,9 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 #ifdef PROXYSQL31
 	variables.local_cache_starvation_factor = 0;
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	variables.worker_epoll_threshold = Worker_Epoll::minimum_threshold;
+#endif
 	variables.connect_retries_delay=1;
 	variables.monitor_enabled=true;
 	variables.monitor_history=7200000; // changed in 2.6.0 : was 600000
@@ -1452,6 +1465,11 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.threshold_resultset_size=4*1024*1024;
 	variables.query_digests_max_digest_length=2*1024;
 	variables.query_digests_max_query_length=65000; // legacy default
+#ifdef PROXYSQL31
+	variables.query_classification_cache_size=Query_Classification_Cache::default_size;
+	variables.query_classification_cache_key_length=Query_Classification_Cache::default_key_length; // every digest of the default query_digests_max_digest_length
+	variables.query_digest_cache_size = Query_Digest_Cache<QUERY_DIGEST_BUF>::default_size;
+#endif // PROXYSQL31
 	variables.query_rules_fast_routing_algorithm=1;
 	variables.wait_timeout=8*3600*1000;
 	variables.throttle_max_bytes_per_second_to_client=0;
@@ -2414,11 +2432,15 @@ bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c){ return std::tolower(c); });
 #ifdef PROXYSQL31
-	if (nameS == "local_cache_starvation_factor") {
+	if (nameS == "local_cache_starvation_factor"
+#if PROXYSQL_WORKER_EPOLL
+		|| nameS == "worker_epoll_threshold"
+#endif
+	) {
 		char* end = nullptr;
 		errno = 0;
-		const long factor = strtol(value, &end, 10);
-		if (end == value || *end != '\0' || errno == ERANGE || factor < 0 || factor > INT_MAX) {
+		const long parsed = strtol(value, &end, 10);
+		if (end == value || *end != '\0' || errno == ERANGE || parsed < 0 || parsed > INT_MAX) {
 			return false;
 		}
 	}
@@ -3177,6 +3199,13 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_digests_groups_grouping_limit"] = make_tuple(&variables.query_digests_groups_grouping_limit, 0, 2089, false);
 		VariablesPointers_int["query_digests_max_digest_length"] = make_tuple(&variables.query_digests_max_digest_length, 16, 1*1024*1024, false);
 		VariablesPointers_int["query_digests_max_query_length"]  = make_tuple(&variables.query_digests_max_query_length,  16, 1*1024*1024, false);
+#ifdef PROXYSQL31
+		// 0 disables the cache. Size is a hard limit on the number of entries;
+		// the worker allocates its hash index and entries on the first eligible lookup.
+		VariablesPointers_int["query_classification_cache_size"]       = make_tuple(&variables.query_classification_cache_size,        0, 1024*1024, false);
+		VariablesPointers_int["query_classification_cache_key_length"] = make_tuple(&variables.query_classification_cache_key_length, 16,   64*1024, false);
+		VariablesPointers_int["query_digest_cache_size"] = make_tuple(&variables.query_digest_cache_size, 0, 1024 * 1024, false);
+#endif // PROXYSQL31
 		VariablesPointers_int["query_rules_fast_routing_algorithm"]  = make_tuple(&variables.query_rules_fast_routing_algorithm,  1, 2, false);
 		VariablesPointers_int["query_processor_iterations"]      = make_tuple(&variables.query_processor_iterations,       0,   1000*1000, false);
 		VariablesPointers_int["query_processor_first_comment_parsing"] = make_tuple(&variables.query_processor_first_comment_parsing, 0, 3, false);
@@ -3214,6 +3243,9 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 #ifdef PROXYSQL31
 		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+		VariablesPointers_int["worker_epoll_threshold"] = make_tuple(&variables.worker_epoll_threshold, Worker_Epoll::minimum_threshold, INT_MAX, false);
+#endif
 		VariablesPointers_int["poll_timeout"]                = make_tuple(&variables.poll_timeout,               10,           20000, false);
 		VariablesPointers_int["poll_timeout_on_failure"]     = make_tuple(&variables.poll_timeout_on_failure,    10,           20000, false);
 		VariablesPointers_int["reset_connection_algorithm"]  = make_tuple(&variables.reset_connection_algorithm,  1,               2, false);
@@ -3961,6 +3993,10 @@ MySQL_Thread::~MySQL_Thread() {
 
 bool MySQL_Thread::init() {
 	int i;
+#ifdef PROXYSQL31
+	// A worker can be initialized without a handler: refresh_variables() allows it too.
+	track_backend_ownership = GloMTH && GloMTH->num_threads > 1 && !epoll_thread;
+#endif
 	mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions_cache = new PtrArray();
@@ -5378,6 +5414,9 @@ void MySQL_Thread::ProcessAllSessions_Healthy0(MySQL_Session *sess, unsigned int
 void MySQL_Thread::process_all_sessions() {
 	unsigned int n;
 	unsigned int total_active_transactions_=0;
+#if PROXYSQL_WORKER_EPOLL
+	unsigned int non_idle = 0;
+#endif
 #ifdef IDLE_THREADS
 	bool idle_maintenance_thread=epoll_thread;
 #endif // IDLE_THREADS
@@ -5421,6 +5460,9 @@ void MySQL_Thread::process_all_sessions() {
 		}
 		if (maintenance_loop) {
 			unsigned long long sess_time = sess->IdleTime();
+#if PROXYSQL_WORKER_EPOLL
+			if (sess->client_myds && !sess->mirror && !session_is_idle(*sess, curtime, mysql_thread___session_idle_ms)) ++non_idle;
+#endif
 #ifdef IDLE_THREADS
 			if (idle_maintenance_thread==false)
 #endif // IDLE_THREADS
@@ -5519,6 +5561,9 @@ void MySQL_Thread::process_all_sessions() {
     scheduler.run_late(no_backend_loop_needed, maintenance_loop);
 #endif // PROXYSQL31
 	if (maintenance_loop) {
+#if PROXYSQL_WORKER_EPOLL
+		non_idle_clients = non_idle;
+#endif
 		unsigned int total_active_transactions_tmp;
 		total_active_transactions_tmp=__sync_add_and_fetch(&status_variables.active_transactions,0);
 		__sync_bool_compare_and_swap(&status_variables.active_transactions,total_active_transactions_tmp,total_active_transactions_);
@@ -5542,6 +5587,7 @@ void MySQL_Thread::process_all_sessions() {
 void MySQL_Thread::refresh_variables() {
 	pthread_mutex_lock(&GloVars.global.ext_glomth_mutex);
 	if (GloMTH==NULL) {
+		pthread_mutex_unlock(&GloVars.global.ext_glomth_mutex);
 		return;
 	}
 	GloMTH->wrlock();
@@ -5558,6 +5604,12 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(threshold_resultset_size);
 	REFRESH_VARIABLE_INT(query_digests_max_digest_length);
 	REFRESH_VARIABLE_INT(query_digests_max_query_length);
+#ifdef PROXYSQL31
+	// The cache of this thread keeps its settings: its users do not read them on every query.
+	mysql_query_classification_cache().configure(GloMTH->get_variable_int((char *)"query_classification_cache_size"),
+		GloMTH->get_variable_int((char *)"query_classification_cache_key_length"));
+	query_digest_cache<QUERY_DIGEST_BUF, true>().configure(GloMTH->get_variable_int("query_digest_cache_size"));
+#endif // PROXYSQL31
 	REFRESH_VARIABLE_INT(wait_timeout);
 	REFRESH_VARIABLE_INT(throttle_max_bytes_per_second_to_client);
 	REFRESH_VARIABLE_INT(throttle_ratio_server_to_client);
@@ -5599,6 +5651,9 @@ void MySQL_Thread::refresh_variables() {
 #ifdef PROXYSQL31
 	REFRESH_VARIABLE_INT(local_cache_starvation_factor);
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	frontend_epoll.set_threshold(GloMTH->variables.worker_epoll_threshold);
+#endif
 	REFRESH_VARIABLE_INT(fast_forward_grace_close_ms);
 #ifdef PROXYSQLFFTO
 	REFRESH_VARIABLE_BOOL(ffto_enabled);
@@ -6743,6 +6798,9 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 		}
 		if (thr==NULL) break; // quick exit, at least one thread is not ready
 		pthread_mutex_lock(&thr->thread_mutex);
+#if PROXYSQL_WORKER_EPOLL
+		const unsigned long long now = monotonic_time();
+#endif
 		unsigned int j;
 		for (j=0; j<thr->session_count(
 #ifdef IDLE_THREADS
@@ -6750,6 +6808,9 @@ SQLite3_result * MySQL_Threads_Handler::SQL3_Processlist(processlist_config_t ar
 #endif
 		); j++) {
 			MySQL_Session *sess=(MySQL_Session *)thr->session_at(j);
+#if PROXYSQL_WORKER_EPOLL
+			if (!args.show_idle_session && session_is_idle(*sess, now, variables.session_idle_ms)) continue;
+#endif
 			if (sess->client_myds) {
 				char buf[1024];
 				char **pta=(char **)malloc(sizeof(char *)*colnum);
@@ -7255,7 +7316,11 @@ unsigned int MySQL_Threads_Handler::get_non_idle_client_connections() {
 		if (mysql_threads) {
 			MySQL_Thread *thr=(MySQL_Thread *)mysql_threads[i].worker;
 			if (thr)
+#if PROXYSQL_WORKER_EPOLL
+				q+=thr->non_idle_clients;
+#else
 				q+=__sync_fetch_and_add(&thr->mysql_sessions->len,0);
+#endif
 		}
 	}
 	this->status_variables.p_gauge_array[p_th_gauge::client_connections_non_idle]->Set(q);
@@ -7686,7 +7751,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
  */
 #ifdef PROXYSQL31
 bool MySQL_Thread::has_local_capacity(const MyHGC& hostgroup) const {
-	return GloMTH->num_threads > 1 && owns_all_connections(hostgroup);
+	return track_backend_ownership && owns_all_connections(hostgroup);
 }
 #endif
 
@@ -7713,7 +7778,7 @@ void MySQL_Thread::push_MyConn_local(MySQL_Connection *c
 			// Oversized queries require the shared-pool retirement path even
 			// if the worker has enough capacity to cache every other release.
 			if (GloMTH && c->largest_query_length <= static_cast<unsigned int>(GloMTH->variables.threshold_query_length) &&
-				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
+				((n > 1 && !waiter_lists.empty(mysrvc->myhgc->hid) &&
 					below_server_share<MySQL_Connection>(mysrvc, n, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 					mysql_thread___local_cache_starvation_factor, push_local_counter))) {

@@ -24,6 +24,7 @@
 
 #define DIGEST_FAST_PATH 0
 #include "digest_fast_path.h"
+#include "query_classification_cache.h"
 
 // The functions of c_tokenizer.h have C linkage: a namespace alone would give the reference copies the names of the
 // library's functions, and the test would compare one copy with itself (see test_two_copies()).
@@ -140,7 +141,9 @@ extern "C" {
 char* mysql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts);
 char* pgsql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts);
 int pgsql_query_digest_buffer_size(int q_len, const options* opts);
+char* mysql_query_digest_and_first_comment_one_it(char* q, int q_len, char** fst_cmnt, char* buf);
 }
+extern __thread int mysql_thread___query_digests_max_query_length;
 
 #include "tap.h"
 #include "test_globals.h"
@@ -358,6 +361,65 @@ static void test_generated(const Dialect& d) {
 		d.name, cut, collapsed);
 }
 
+/** Sweep literal contents and closing/escaped delimiters across the scalar prefix and AVX2 boundaries. */
+static void test_vector_boundaries(const Dialect& d) {
+	std::string diff;
+	for (bool lowercase : { false, true }) {
+		options opts = default_options;
+		opts.lowercase = lowercase;
+		opts.replace_number = lowercase;
+		opts.replace_null = true;
+		for (size_t offset : { 0, 1, 15, 16, 17, 30, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 81 }) {
+			for (char delim : { '\'', '"' }) {
+				if (!d.mysql && delim == '"') continue;
+				for (int byte = 0; byte < 256 && diff.empty(); ++byte) {
+					std::string query = "SELECT ";
+					query += delim;
+					query += std::string(offset, 'A');
+					query += static_cast<char>(byte);
+					query += std::string(64, 'B');
+					query += delim;
+					query += ", 12345";
+					same_digest(d, query, opts, diff);
+				}
+			}
+		}
+	}
+	ok(diff.empty(), "%s: literal bytes at SIMD boundaries give reference digests %s", d.name, diff.c_str());
+}
+
+// Exercise long decimal runs and long ASCII words, with exceptional bytes
+// at the scalar/vector boundary and with truncated output buffers.
+static void test_lowercase_vectors(const Dialect& d) {
+	std::string diff;
+	for (size_t length : {31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 257}) {
+		for (bool lowercase : {false, true}) {
+			options opts = default_options;
+			opts.lowercase = lowercase;
+			std::string number(length, '7');
+			std::string word(length, 'A');
+			word[0] = 'Z';
+			for (const char* suffix : {"", "e+2", ".42", "X", "+ 1"}) {
+				same_digest(d, "SELECT " + number + suffix + ", " + word + "_TEST", opts, diff);
+			}
+			for (char c : {'Z', 'z', '_', '$', '8', '-', ':', ' ', '\'', char(0xc3), char(0xa9)}) {
+				word[length / 2] = c;
+				same_digest(d, "SELECT " + word + " FROM ABC", opts, diff);
+			}
+			opts.max_query_length = 49;
+			same_digest(d, "SELECT " + std::string(length, 'M') + ", " + number, opts, diff);
+		}
+	}
+	if (!d.mysql) {
+		options opts = default_options;
+		opts.lowercase = true;
+		for (size_t length : {16, 24, 31, 32, 48, 64, 80}) {
+			same_digest(d, "SELECT " + std::string(length, 'A') + "$tag$Mixed Case Literal$tag$ FROM ABC", opts, diff);
+		}
+	}
+	ok(diff.empty(), "%s: long decimal and lowercase word SIMD paths match reference %s", d.name, diff.c_str());
+}
+
 /** @brief A long literal is skipped, not copied: neither its length nor what is in it reaches the digest. */
 static void test_long_literals(const Dialect& d) {
 	for (const char* unit : { "x", "\\'", "''", "\\\\", "a, (1) /* - ", "\xc3\xa9" }) {
@@ -403,6 +465,20 @@ static void test_stage_starts() {
 	}
 }
 
+// A delimiter at the last byte must not make the legacy one-iteration
+// helper consume another byte or write beyond the output limit.
+static void test_legacy_output_bound() {
+	const int saved = mysql_thread___query_digests_max_query_length;
+	mysql_thread___query_digests_max_query_length = 2;
+	char query[] = {'a', '\''}; // deliberately no trailing NUL
+	char* comment = nullptr;
+	char* result = mysql_query_digest_and_first_comment_one_it(query, 2, &comment, nullptr);
+	ok(result && strcmp(result, "a'") == 0, "legacy MySQL tokenizer consumes exactly the supplied two-byte input");
+	free(result);
+	free(comment);
+	mysql_thread___query_digests_max_query_length = saved;
+}
+
 /** @brief The linker accepts two functions of the same name: the test would then compare one copy with itself. */
 static void test_two_copies() {
 	for (const Dialect& d : dialects) ok(d.fast != d.reference, "%s: the reference is another copy of the tokenizer", d.name);
@@ -411,14 +487,17 @@ static void test_two_copies() {
 int main() {
 	int n_expected = 0;
 	for (const Expected& e : expected) n_expected += e.mysql + e.pgsql;
-	plan(n_expected + 2 * (1 + 2 + 6) + 9 + 2);
+	plan(n_expected + 2 * (1 + 2 + 6 + 1 + 1) + 9 + 3);
 	if (test_init_minimal() != 0) return EXIT_FAILURE;
 	test_two_copies();
 	test_stage_starts();
+	test_legacy_output_bound();
 	for (const Dialect& d : dialects) {
 		test_expected(d);
 		test_all_pairs(d);
 		test_generated(d);
+		test_vector_boundaries(d);
+		test_lowercase_vectors(d);
 		test_long_literals(d);
 	}
 	test_cleanup_minimal();

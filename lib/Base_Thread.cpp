@@ -136,14 +136,9 @@ void Base_Thread::park_idle_frontends(unsigned idle_ms) {
 	}
 	for (unsigned i = mysql_sessions->len; i-- > 0;) {
 		auto *s = static_cast<S*>(mysql_sessions->index(i));
-		if (s->status != WAITING_CLIENT_DATA || !s->healthy || s->killed || s->mirror ||
-			!s->client_authenticated || s->active_transactions || s->continuation_queued ||
-			s->waiter_node.session || s->pause_until > curtime) continue;
+		if (!session_awaits_client(*s, curtime)) continue;
 		auto *ds = s->client_myds;
-		if (!ds || ds->DSS != STATE_SLEEP || ds->fd <= 0 || ds->wait_until ||
-			ds->pause_until > curtime || ds->mypolls != &polls) continue;
 		const unsigned n = ds->poll_fds_idx;
-		if (n >= polls.len || polls.myds[n] != ds) continue;
 		const auto last = std::max(polls.last_recv[n], polls.last_sent[n]);
 		if (last + interval > curtime) {
 			wake_in(interval);

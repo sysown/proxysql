@@ -29,6 +29,7 @@ using json = nlohmann::json;
 #include "MySQL_Query_Processor.h"
 #include "PgSQL_Query_Processor.h"
 #include "Query_Processor_ParserSQL.h"
+#include "query_digest_cache.h"
 
 #ifdef DEBUG
 #define DEB "_DEBUG"
@@ -3689,6 +3690,21 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 		}
 	}
 	if (GET_THREAD_VARIABLE(query_digests)) {
+#ifdef PROXYSQL31
+		auto& cache = query_digest_cache<QUERY_DIGEST_BUF, std::is_same_v<QP_DERIVED, MySQL_Query_Processor>>();
+		const auto context = [&] { return Query_Digest_Cache_Context {
+			GET_THREAD_VARIABLE(query_digests_lowercase),
+			GET_THREAD_VARIABLE(query_digests_replace_null),
+			GET_THREAD_VARIABLE(query_digests_no_digits),
+			GET_THREAD_VARIABLE(query_digests_keep_comment),
+			GET_THREAD_VARIABLE(query_digests_grouping_limit),
+			GET_THREAD_VARIABLE(query_digests_groups_grouping_limit),
+			GET_THREAD_VARIABLE(query_digests_max_query_length),
+			GET_THREAD_VARIABLE(query_digests_max_digest_length),
+			GET_THREAD_VARIABLE(query_processor_parser)
+		}; };
+		cache.get(qp, query, query_length, context, [&] {
+#endif
 		// v3.0 keeps the experimental ParserSQL digest path; newer tiers retain
 		// the legacy-digest integration while its redesign is tracked in #6508.
 		if (GET_THREAD_VARIABLE(query_processor_parser) == 1) {
@@ -3696,6 +3712,9 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 		} else {
 			qp_digest_legacy<QP_DERIVED>(qp, query, query_length);
 		}
+#ifdef PROXYSQL31
+		});
+#endif
 	} else {
 		if (GET_THREAD_VARIABLE(commands_stats)) {
 			size_t sl=32;

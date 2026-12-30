@@ -255,6 +255,8 @@ int main() {
         auto x = duckdb_translate_mysql_select(sql, date_context);
         return x.decision != DuckDBMySQLSelectDecision::supported && x.sql.empty();
     };
+    ok(date_refused("SELECT id FROM date_probe WHERE d = DATE '2024-01-01'"),
+       "standard date literal remains outside the admitted subset");
     auto date_reason = [&](const std::string &sql) {
         return duckdb_translate_mysql_select(sql, date_context).reason;
     };
@@ -725,8 +727,13 @@ int main() {
        "LIKE refused");
     ok(text_reason("SELECT id FROM text_probe WHERE t REGEXP 'a'") == "unsupported_ast",
        "REGEXP refused");
-    ok(text_reason("SELECT id FROM text_probe WHERE t = BINARY 'a'") == "incomplete_or_non_select",
-       "BINARY operator is not a complete admitted statement");
+    ok(text_reason("SELECT id FROM text_probe WHERE t = BINARY 'a'") == "unsupported_ast",
+       "BINARY operator remains outside the admitted subset");
+    ok(text_reason("SELECT id FROM text_probe WHERE t LIKE 'a%' ESCAPE '!'") == "unsupported_ast",
+       "LIKE ESCAPE remains outside the admitted subset");
+    ok(text_reason("SELECT id FROM text_probe WHERE t = ANY (SELECT t FROM text_probe)") ==
+           "unsupported_ast",
+       "quantified subquery remains outside the admitted subset");
     ok(text_reason("SELECT id FROM text_probe WHERE t = 'a' COLLATE utf8mb4_0900_bin") ==
            "unsupported_ast",
        "COLLATE on the literal side is refused");
@@ -1457,14 +1464,16 @@ int main() {
          "1",
          "nondeterministic_limit"},
         {"SELECT * FROM join_left STRAIGHT_JOIN join_right ON join_left.id=join_right.lid",
-         "incomplete_or_non_select"},
-        {"SELECT * FROM (join_left l JOIN join_right r ON l.id=r.lid)", "incomplete_or_non_select"},
+         "unsupported_join_type"},
+        {"SELECT * FROM (join_left l JOIN join_right r ON l.id=r.lid)", "unsupported_ast"},
         {"SELECT x.l.id FROM join_left l JOIN join_right r ON l.id=r.lid",
          "unsupported_column_reference"},
         {"SELECT * FROM join_left l JOIN join_right r", "join_without_condition"}};
-    for (const auto &entry : join_refused)
-        ok(join_reason(entry.first) == entry.second, "join refusal %s -> %s", entry.first.c_str(),
-           entry.second.c_str());
+    for (const auto &entry : join_refused) {
+        const auto actual = join_reason(entry.first);
+        ok(actual == entry.second, "join refusal %s -> %s (actual %s)", entry.first.c_str(),
+           entry.second.c_str(), actual.c_str());
+    }
     auto join_prepare_context = join_context;
     join_prepare_context.parameter_mode = DuckDBMySQLParameterMode::prepare;
     ok(duckdb_translate_mysql_select(

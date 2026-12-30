@@ -682,6 +682,7 @@ void Query_Info::begin(unsigned char *_p, int len, bool mysql_header) {
 	last_insert_id = 0;
 	rows_sent=0;
 	multi_result=false;
+	logged=false;
 	sess->gtid_hid=-1;
 	stmt_client_id=0;
 }
@@ -695,6 +696,7 @@ void Query_Info::end() {
 #ifdef PROXYSQL31
 	stmt_cache_valid = false;
 #endif
+	logged = false;
 	query_parser_update_counters();
 	query_parser_free();
 	if ((end_time-start_time) > (unsigned int)mysql_thread___long_query_time*1000) {
@@ -5471,6 +5473,7 @@ void MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		}
 		CurrentQuery.stmt_info=stmt_info;
 		CurrentQuery.start_time=thread->curtime;
+		CurrentQuery.logged=false; // COM_STMT_EXECUTE does not call Query_Info::begin()
 
 		timespec begint;
 		timespec endt;
@@ -7160,14 +7163,8 @@ bool MySQL_Session::handler_rc0_PROCESSING_STMT_PREPARE(enum session_status& st,
 		CurrentQuery.QueryParserArgs.first_comment,
 		CurrentQuery.mysql_stmt,
 		false);
-	if (CurrentQuery.QueryParserArgs.digest_text) {
-		if (stmt_info->digest_text==NULL) {
-			stmt_info->digest_text=strdup(CurrentQuery.QueryParserArgs.digest_text);
-			stmt_info->digest=CurrentQuery.QueryParserArgs.digest;	// copy digest
-			stmt_info->MyComQueryCmd=CurrentQuery.MyComQueryCmd; // copy MyComQueryCmd
-			stmt_info->calculate_mem_usage();
-		}
-	}
+	stmt_info->set_digest(CurrentQuery.QueryParserArgs.digest_text, CurrentQuery.QueryParserArgs.digest,
+		CurrentQuery.MyComQueryCmd);
 	global_stmtid=stmt_info->statement_id;
 	myds->myconn->local_stmts->backend_insert(global_stmtid,CurrentQuery.mysql_stmt);
 	// We only perform the generation for a new 'client_stmt_id' when there is no previous status, this
@@ -11820,6 +11817,7 @@ void MySQL_Session::LogQuery(MySQL_Data_Stream *myds, const unsigned int myerrno
 	// we need to access statistics before calling CurrentQuery.end()
 	// so we track the time here
 	CurrentQuery.set_end_time(thread->curtime);
+	CurrentQuery.logged = true;
 
 	if (qpo) {
 		if (qpo->log==1) {
@@ -11864,7 +11862,15 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 		// as an executed variable read would pin a backend just for preparing it.
 		const bool preparing_insert_id = status == PROCESSING_STMT_PREPARE &&
 			is_exact_last_insert_id_read(reinterpret_cast<const char*>(CurrentQuery.QueryPointer), CurrentQuery.QueryLength);
-		myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe || preparing_insert_id);
+#ifdef PROXYSQL31
+		if (status == PROCESSING_STMT_EXECUTE) {
+			myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe || preparing_insert_id,
+				CurrentQuery.stmt_info->digest_facts);
+		} else
+#endif
+		{
+			myds->myconn->ProcessQueryAndSetStatusFlags(qdt, current_query_user_variable_safe || preparing_insert_id);
+		}
 	}
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;
@@ -11872,16 +11878,11 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 	committing_tracked_set = false;
 	pending_tracked_set.reset();
 
-	switch (status) {
-		case PROCESSING_STMT_EXECUTE:
-		case PROCESSING_STMT_PREPARE:
-			// if a prepared statement is executed, LogQuery was already called
-			break;
-		default:
-			if (session_fast_forward == SESSION_FORWARD_TYPE_NONE) {
-				LogQuery(myds, myerrno, errmsg);
-			}
-			break;
+	// The successful COM_STMT_PREPARE and COM_STMT_EXECUTE paths already called
+	// LogQuery(). Every other path, errors included, needs it here: it also sets
+	// the end time that CurrentQuery.end() uses for the digest and slow query stats.
+	if (session_fast_forward == SESSION_FORWARD_TYPE_NONE && CurrentQuery.logged == false) {
+		LogQuery(myds, myerrno, errmsg);
 	}
 
 	GloMyQPro->delete_QP_out(qpo);

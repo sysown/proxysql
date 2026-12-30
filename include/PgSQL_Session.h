@@ -215,6 +215,8 @@ struct PgSQL_Extended_Query_Info {
 	const char* stmt_client_portal_name;
 	const PgSQL_Bind_Message* bind_msg;
 	const PgSQL_STMT_Global_info* stmt_info;
+	// Keeps 'stmt_info' alive when it is not the client's statement: see PgSQL_Session::stmt_for_settings().
+	std::shared_ptr<const PgSQL_STMT_Global_info> stmt_other_settings;
 	uint64_t stmt_global_id;
 	uint32_t stmt_backend_id;
 	// Row limit for an Execute. Honored on the wire ONLY for NAMED portals
@@ -532,6 +534,7 @@ private:
 	bool extq_can_buffer();
 	bool extq_must_stop(const PktType& msg);
 	std::shared_ptr<const PgSQL_STMT_Global_info> extq_find_stmt(const char* name);
+	std::shared_ptr<const PgSQL_STMT_Global_info> stmt_for_settings(const PgSQL_STMT_Global_info& s);
 	bool extq_find_portal(const char* name, PgSQL_Portal_Ref& ref);
 	void extq_buffer_message();
 	std::string extq_take_replies(unsigned int out_before, bool& error);
@@ -861,6 +864,10 @@ public:
 	} poisoned_extq;
 	// Backend administrative removal: drain the FATAL response before closing.
 	bool offline_fatal_pending = false;
+	// The last handler() pass kept the replies queued for the client until the backend answers.
+	// Nothing is written to the client meanwhile, so set_pollout() must not ask for POLLOUT: the
+	// socket is nearly always writable and the worker would spin until that answer comes.
+	bool client_output_held = false;
 	// The backend ended a COPY while client data it had started to receive was still being sent: its
 	// reply waits in the FAST_FORWARD case until that is out.
 	bool copy_end_pending = false;

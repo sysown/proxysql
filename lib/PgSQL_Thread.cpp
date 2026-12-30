@@ -17,6 +17,8 @@ using json = nlohmann::json;
 #include "proxysql.h"
 #include "cpp.h"
 #include "PgSQL_Thread.h"
+#include "query_classification_cache.h"
+#include "query_digest_cache.h"
 #ifdef PROXYSQL31
 #include "AdaptiveLocalCache.h"
 #include "DataStreamOutputPending.h"
@@ -322,6 +324,9 @@ static char* pgsql_thread_variables_names[] = {
 #ifdef PROXYSQL31
 	(char*)"local_cache_starvation_factor",
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	(char *)"worker_epoll_threshold",
+#endif
 	(char*)"connection_warming",
 #ifdef IDLE_THREADS
 	(char*)"session_idle_ms",
@@ -410,6 +415,11 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"threshold_resultset_size",
 	(char*)"query_digests_max_digest_length",
 	(char*)"query_digests_max_query_length",
+#ifdef PROXYSQL31
+	(char*)"query_classification_cache_size",
+	(char*)"query_classification_cache_key_length",
+	(char*)"query_digest_cache_size",
+#endif // PROXYSQL31
 	(char*)"query_digests_grouping_limit",
 	(char*)"query_digests_groups_grouping_limit",
 	(char*)"query_rules_fast_routing_algorithm",
@@ -1088,6 +1098,9 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 #ifdef PROXYSQL31
 	variables.local_cache_starvation_factor = 0;
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	variables.worker_epoll_threshold = Worker_Epoll::minimum_threshold;
+#endif
 	variables.connect_retries_delay = 1;
 	variables.monitor_enabled = true;
 	variables.monitor_history = 7200000; // changed in 2.6.0 : was 600000
@@ -1160,6 +1173,11 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.threshold_resultset_size = 4 * 1024 * 1024;
 	variables.query_digests_max_digest_length = 2 * 1024;
 	variables.query_digests_max_query_length = 65000; // legacy default
+#ifdef PROXYSQL31
+	variables.query_classification_cache_size = Query_Classification_Cache::default_size;
+	variables.query_classification_cache_key_length = Query_Classification_Cache::default_key_length; // every digest of the default query_digests_max_digest_length
+	variables.query_digest_cache_size = Query_Digest_Cache<QUERY_DIGEST_BUF>::default_size;
+#endif // PROXYSQL31
 	variables.query_rules_fast_routing_algorithm = 1;
 	variables.wait_timeout = 8 * 3600 * 1000;
 	variables.throttle_max_bytes_per_second_to_client = 0;
@@ -1796,11 +1814,15 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c) { return std::tolower(c); });
 #ifdef PROXYSQL31
-	if (nameS == "local_cache_starvation_factor") {
+	if (nameS == "local_cache_starvation_factor"
+#if PROXYSQL_WORKER_EPOLL
+		|| nameS == "worker_epoll_threshold"
+#endif
+	) {
 		char* end = nullptr;
 		errno = 0;
-		const long factor = strtol(value, &end, 10);
-		if (end == value || *end != '\0' || errno == ERANGE || factor < 0 || factor > INT_MAX) {
+		const long parsed = strtol(value, &end, 10);
+		if (end == value || *end != '\0' || errno == ERANGE || parsed < 0 || parsed > INT_MAX) {
 			return false;
 		}
 	}
@@ -2478,6 +2500,13 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_digests_groups_grouping_limit"] = make_tuple(&variables.query_digests_groups_grouping_limit, 0, 2089, false);
 		VariablesPointers_int["query_digests_max_digest_length"] = make_tuple(&variables.query_digests_max_digest_length, 16, 1 * 1024 * 1024, false);
 		VariablesPointers_int["query_digests_max_query_length"] = make_tuple(&variables.query_digests_max_query_length, 16, 1 * 1024 * 1024, false);
+#ifdef PROXYSQL31
+		// 0 disables the cache. Size is a hard limit on the number of entries;
+		// the worker allocates its hash index and entries on the first eligible lookup.
+		VariablesPointers_int["query_classification_cache_size"] = make_tuple(&variables.query_classification_cache_size, 0, 1024 * 1024, false);
+		VariablesPointers_int["query_classification_cache_key_length"] = make_tuple(&variables.query_classification_cache_key_length, 16, 64 * 1024, false);
+		VariablesPointers_int["query_digest_cache_size"] = make_tuple(&variables.query_digest_cache_size, 0, 1024 * 1024, false);
+#endif // PROXYSQL31
 		VariablesPointers_int["query_rules_fast_routing_algorithm"] = make_tuple(&variables.query_rules_fast_routing_algorithm, 1, 2, false);
 		VariablesPointers_int["query_processor_iterations"] = make_tuple(&variables.query_processor_iterations, 0, 1000 * 1000, false);
 		VariablesPointers_int["query_processor_first_comment_parsing"] = make_tuple(&variables.query_processor_first_comment_parsing, 0, 3, false);
@@ -2503,6 +2532,9 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 #ifdef PROXYSQL31
 		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+		VariablesPointers_int["worker_epoll_threshold"] = make_tuple(&variables.worker_epoll_threshold, Worker_Epoll::minimum_threshold, INT_MAX, false);
+#endif
 		VariablesPointers_int["poll_timeout"] = make_tuple(&variables.poll_timeout, 10, 20000, false);
 		VariablesPointers_int["poll_timeout_on_failure"] = make_tuple(&variables.poll_timeout_on_failure, 10, 20000, false);
 		VariablesPointers_int["shun_on_failures"] = make_tuple(&variables.shun_on_failures, 0, 10000000, false);
@@ -3174,6 +3206,10 @@ PgSQL_Thread::~PgSQL_Thread() {
 
 bool PgSQL_Thread::init() {
 	int i;
+#ifdef PROXYSQL31
+	// A worker can be initialized without a handler: refresh_variables() allows it too.
+	track_backend_ownership = GloPTH && GloPTH->num_threads > 1 && !epoll_thread;
+#endif
 	mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions = new PtrArray();
 	mirror_queue_mysql_sessions_cache = new PtrArray();
@@ -4516,6 +4552,9 @@ void PgSQL_Thread::process_ready_sessions(const ReadySessions& ready) {
 void PgSQL_Thread::process_all_sessions() {
 	unsigned int n;
 	unsigned int total_active_transactions_ = 0;
+#if PROXYSQL_WORKER_EPOLL
+	unsigned int non_idle = 0;
+#endif
 #ifdef IDLE_THREADS
 	bool idle_maintenance_thread = epoll_thread;
 #endif // IDLE_THREADS
@@ -4559,6 +4598,9 @@ void PgSQL_Thread::process_all_sessions() {
 		}
 		if (maintenance_loop) {
 			unsigned long long sess_time = sess->IdleTime();
+#if PROXYSQL_WORKER_EPOLL
+			if (sess->client_myds && !sess->mirror && !session_is_idle(*sess, curtime, pgsql_thread___session_idle_ms)) ++non_idle;
+#endif
 #ifdef IDLE_THREADS
 			if (idle_maintenance_thread == false)
 #endif // IDLE_THREADS
@@ -4686,6 +4728,9 @@ void PgSQL_Thread::process_all_sessions() {
 
 #endif // PROXYSQL31
 	if (maintenance_loop) {
+#if PROXYSQL_WORKER_EPOLL
+		non_idle_clients = non_idle;
+#endif
 		unsigned int total_active_transactions_tmp;
 		total_active_transactions_tmp = __sync_add_and_fetch(&status_variables.active_transactions, 0);
 		__sync_bool_compare_and_swap(&status_variables.active_transactions, total_active_transactions_tmp, total_active_transactions_);
@@ -4695,6 +4740,7 @@ void PgSQL_Thread::process_all_sessions() {
 void PgSQL_Thread::refresh_variables() {
 	pthread_mutex_lock(&GloVars.global.ext_glopth_mutex);
 	if (GloPTH == NULL) {
+		pthread_mutex_unlock(&GloVars.global.ext_glopth_mutex);
 		return;
 	}
 	GloPTH->wrlock();
@@ -4739,6 +4785,9 @@ void PgSQL_Thread::refresh_variables() {
 #ifdef PROXYSQL31
 	pgsql_thread___local_cache_starvation_factor = GloPTH->get_variable_int((char*)"local_cache_starvation_factor");
 #endif // PROXYSQL31
+#if PROXYSQL_WORKER_EPOLL
+	frontend_epoll.set_threshold(GloPTH->variables.worker_epoll_threshold);
+#endif
 	pgsql_thread___kill_backend_connection_when_disconnect = (bool)GloPTH->get_variable_int((char*)"kill_backend_connection_when_disconnect");
 #ifdef PROXYSQL31
 	pgsql_thread___use_native_backend_protocol = (bool)GloPTH->get_variable_int((char*)"use_native_backend_protocol");
@@ -4773,6 +4822,12 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___firewall_whitelist_enabled = (bool)GloPTH->get_variable_int((char*)"firewall_whitelist_enabled");
 	pgsql_thread___query_digests_max_digest_length = GloPTH->get_variable_int((char*)"query_digests_max_digest_length");
 	pgsql_thread___query_digests_max_query_length = GloPTH->get_variable_int((char*)"query_digests_max_query_length");
+#ifdef PROXYSQL31
+	// The cache of this thread keeps its settings: its users do not read them on every query.
+	pgsql_query_classification_cache().configure(GloPTH->get_variable_int((char*)"query_classification_cache_size"),
+		GloPTH->get_variable_int((char*)"query_classification_cache_key_length"));
+	query_digest_cache<QUERY_DIGEST_BUF, false>().configure(GloPTH->get_variable_int("query_digest_cache_size"));
+#endif // PROXYSQL31
 	pgsql_thread___query_processor_iterations = GloPTH->get_variable_int((char*)"query_processor_iterations");
 	pgsql_thread___query_processor_first_comment_parsing = GloPTH->get_variable_int((char*)"query_processor_first_comment_parsing");
 	pgsql_thread___query_processor_regex = GloPTH->get_variable_int((char*)"query_processor_regex");
@@ -5915,6 +5970,9 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 		}
 		if (thr == NULL) break; // quick exit, at least one thread is not ready
 		pthread_mutex_lock(&thr->thread_mutex);
+#if PROXYSQL_WORKER_EPOLL
+		const unsigned long long now = monotonic_time();
+#endif
 		unsigned int j;
 		for (j = 0; j < thr->session_count(
 #ifdef IDLE_THREADS
@@ -5922,6 +5980,9 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 #endif
 		); j++) {
 			PgSQL_Session* sess = (PgSQL_Session*)thr->session_at(j);
+#if PROXYSQL_WORKER_EPOLL
+			if (!args.show_idle_session && session_is_idle(*sess, now, variables.session_idle_ms)) continue;
+#endif
 			if (sess->client_myds) {
 				char buf[1024];
 				char** pta = (char**)malloc(sizeof(char*) * colnum);
@@ -6443,7 +6504,11 @@ unsigned int PgSQL_Threads_Handler::get_non_idle_client_connections() {
 		if (pgsql_threads) {
 			PgSQL_Thread* thr = (PgSQL_Thread*)pgsql_threads[i].worker;
 			if (thr)
+#if PROXYSQL_WORKER_EPOLL
+				q += thr->non_idle_clients;
+#else
 				q += __sync_fetch_and_add(&thr->mysql_sessions->len, 0);
+#endif
 		}
 	}
 	//this->status_variables.p_gauge_array[p_th_gauge::client_connections_non_idle]->Set(q);
@@ -6659,7 +6724,7 @@ PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Sessio
 
 #ifdef PROXYSQL31
 bool PgSQL_Thread::has_local_capacity(const PgSQL_HGC& hostgroup) const {
-	return GloPTH->num_threads > 1 && owns_all_connections(hostgroup);
+	return track_backend_ownership && owns_all_connections(hostgroup);
 }
 #endif
 
@@ -6678,7 +6743,7 @@ void PgSQL_Thread::push_MyConn_local(PgSQL_Connection * c, PgSQL_Session *releas
 			// Oversized queries require the shared-pool retirement path even
 			// if the worker has enough capacity to cache every other release.
 			if (GloPTH && c->largest_query_length <= static_cast<unsigned int>(GloPTH->variables.threshold_query_length) &&
-				((!waiter_lists.empty(mysrvc->myhgc->hid) &&
+				((n > 1 && !waiter_lists.empty(mysrvc->myhgc->hid) &&
 					below_server_share<PgSQL_Connection>(mysrvc, n, cached_connections)) ||
 				should_cache_released_connection(n, !waiter_lists.empty(), mysrvc->myhgc->pool_stats,
 					pgsql_thread___local_cache_starvation_factor, push_local_counter))) {

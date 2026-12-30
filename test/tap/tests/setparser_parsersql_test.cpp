@@ -964,6 +964,7 @@ static const SetConfigCase set_config_cases[] = {
 	SC_LOCK("CALL set_config('TimeZone','UTC',false)"),
 	SC_LOCK("SELECT public.set_config('TimeZone','UTC',false)"),
 	SC_LOCK("SELECT U&\"set\\005fconfig\"('TimeZone','UTC',false)"),
+	SC_LOCK("SELECT pg_catalog.U&\"set\\005fconfig\"('TimeZone','UTC',false)"),
 	SC_LOCK("SELECT set_config('TimeZone','UTC',false) AS "
 		"a123456789012345678901234567890123456789012345678901234567890123"),
 	// Hidden forms that change a setting.

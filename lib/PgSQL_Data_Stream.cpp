@@ -1140,6 +1140,9 @@ void PgSQL_Data_Stream::set_pollout() {
 	}
 	else {
 		_pollfd->events = POLLIN;
+		if (myds_type == MYDS_FRONTEND && sess && sess->client_output_held) {
+			return;
+		}
 		//if (PSarrayOUT->len || available_data_out() || queueOUT.partial || (encrypted && !SSL_is_init_finished(ssl))) {
 		if (PSarrayOUT->len || available_data_out() || queueOUT.partial) {
 			_pollfd->events |= POLLOUT;
@@ -1735,7 +1738,8 @@ bool PgSQL_Data_Stream::result_fetch_runnable(uint64_t now) const {
 }
 
 void PgSQL_Data_Stream::account_backend_attachment() {
-	if (backend_attachment_accounted || !myconn || !myconn->parent || !myconn->parent->myhgc || !sess || !sess->thread) return;
+	if (backend_attachment_accounted || !sess || !sess->thread || !sess->thread->track_backend_ownership ||
+		!myconn || !myconn->parent || !myconn->parent->myhgc) return;
 	sess->thread->account_backend_attach(myconn->parent);
 	backend_attachment_accounted = true;
 }

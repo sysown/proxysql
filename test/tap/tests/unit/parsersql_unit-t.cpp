@@ -350,6 +350,7 @@ static void test_mysql_session_set_scopes() {
 		{"SET LOCAL time_zone='+01:00', GLOBAL time_zone='+00:00'", {}},
 		{"SET LOCAL innodb_lock_wait_timeout=5, @user_var=1", {}},
 		{"SET LOCAL innodb_lock_wait_timeout=5, GLOBAL time_zone=", {}},
+		{"SET LOCAL innodb_lock_wait_timeout=5, GLOBAL time_zone=;", {}},
 		{"SET LOCAL innodb_lock_wait_timeout=5, GLOBAL time_zone=, LOCAL sql_safe_updates=1", {}},
 		{"SET GLOBAL time_zone=, LOCAL innodb_lock_wait_timeout=5", {}},
 		{"SET LOCAL innodb_lock_wait_timeout=5, GLOBAL", {}},
@@ -371,6 +372,17 @@ static void test_mysql_session_set_scopes() {
 			}
 		}
 	}
+
+	// A large but syntactically valid SET must preserve the worker's arena
+	// limit, including on the strict session-only path. The next SET must
+	// use a fresh budget and arena.
+	std::string large_set = "SET sql_safe_updates=1";
+	for (size_t i = 0; i < 20000; ++i) large_set += ",sql_safe_updates=1";
+	ok(parsersql_parse_set_mysql(large_set, true).empty(),
+		"Session SET declines a statement beyond its arena limit");
+	ok(parsersql_parse_set_mysql("SET sql_safe_updates=1", true) ==
+		Assignments{{"sql_safe_updates", {"1"}}},
+		"Session SET succeeds after resetting the exhausted arena and budget");
 }
 
 /**
@@ -905,7 +917,7 @@ static void test_user_variable_replay_context() {
 }
 
 int main() {
-	plan(255);
+	plan(258);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 

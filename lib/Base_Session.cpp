@@ -534,8 +534,11 @@ void Base_Session<S,DS,B,T>::housekeeping_before_pkts() {
 	if (thread___multiplexing) {
 		for (const int hg_id : hgs_expired_conns) {
 			B * mybe = find_backend(hg_id);
-			if (mybe != nullptr) {
-				DS * myds = mybe->server_myds;
+			DS * myds = mybe != nullptr ? mybe->server_myds : nullptr;
+			// Avoid returning the same connection twice. While a session is paused, each maintenance loop
+			// can list the same hostgroup again, so an earlier entry may have already returned its
+			// connection and set myconn to null.
+			if (myds != nullptr && myds->myconn != nullptr) {
 				if constexpr (std::is_same_v<S, MySQL_Session>) {
 					if (mysql_thread___autocommit_false_not_reusable && myds->myconn->IsAutoCommit() == false) {
 						if (mysql_thread___reset_connection_algorithm == 2 && myds->myconn->healthy) {

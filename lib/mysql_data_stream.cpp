@@ -2177,7 +2177,8 @@ void MySQL_Data_Stream::sync_connecting_fd() {
 
 #ifdef PROXYSQL31
 void MySQL_Data_Stream::account_backend_attachment() {
-	if (backend_attachment_accounted || !myconn || !myconn->parent || !myconn->parent->myhgc || !sess || !sess->thread) return;
+	if (backend_attachment_accounted || !sess || !sess->thread || !sess->thread->track_backend_ownership ||
+		!myconn || !myconn->parent || !myconn->parent->myhgc) return;
 	sess->thread->account_backend_attach(myconn->parent);
 	backend_attachment_accounted = true;
 }
