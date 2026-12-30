@@ -42,7 +42,7 @@ bool pgsql_is_pool_cleanup(const char* text);
 enum class PgSQL_App_Name_Set {
 	OTHER,       // not a SET of the name; SET LOCAL and the reset forms are here too
 	NAME,        // the name was read
-	UNREADABLE   // a SET of the name whose value is in a form not read here (E'', $$, a list, ...)
+	UNREADABLE   // a SET of the name whose value is in a form not read here ($$, U&'', a list, E'\n', ...)
 };
 
 /**

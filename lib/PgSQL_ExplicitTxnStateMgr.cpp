@@ -25,6 +25,11 @@ void PgSQL_ExplicitTxnStateMgr::reset_variable_snapshot(PgSQL_Variable_Snapshot&
 	}
 }
 
+static bool backend_name_is_reset(const PgSQL_Session* session) {
+	const PgSQL_Data_Stream* server = session->mybe ? session->mybe->server_myds : nullptr;
+	return server && server->myconn && server->myconn->var_hash[PGSQL_APPLICATION_NAME] == 0;
+}
+
 void verify_server_variables(PgSQL_Session* session) {
 #ifdef DEBUG
     for (int idx = 0; idx < PGSQL_NAME_LAST_LOW_WM; idx++) {
@@ -81,6 +86,7 @@ void PgSQL_ExplicitTxnStateMgr::start_transaction() {
             //var_snapshot.var_value[idx] = NULL;
         }
     }
+    var_snapshot.backend_name_reset = backend_name_is_reset(session);
     transaction_state.emplace_back(std::move(var_snapshot));
 }
 
@@ -156,6 +162,8 @@ void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& 
             if (backend_too) pgsql_variables.server_reset_value(session, idx, false);
         }
     }
+    // The next sync sends the client's name again.
+    if (backend_too && var_snapshot.backend_name_reset) pgsql_variables.server_reset_value(session, PGSQL_APPLICATION_NAME, false);
     // ROLLBACK, ROLLBACK TO, the abort restore, an aborted COMMIT and resolve_implicit(true) all land
     // here: the client copy changed, and libpq mode reports it at the next ReadyForQuery.
     session->settings_report_pending = true;
@@ -295,6 +303,7 @@ bool PgSQL_ExplicitTxnStateMgr::add_savepoint(std::string_view name) {
             var_snapshot.var_value[idx] = strdup(pgsql_variables.client_get_value(session, idx));
 		}
 	}
+    var_snapshot.backend_name_reset = backend_name_is_reset(session);
     transaction_state.emplace_back(std::move(var_snapshot));
 	savepoint.emplace_back(name);
     assert((transaction_state.size() - 1) == savepoint.size());

@@ -133,9 +133,9 @@ struct Raw {
 	PgConnection c{ 10000 };
 	string told;   // the last application_name ParameterStatus
 
-	explicit Raw(const string& name) {
+	explicit Raw(const string& name, const char* user = cl.pgsql_root_username, const char* password = cl.pgsql_root_password) {
 		c.setOptions("-c application_name=" + name);
-		c.connect(cl.pgsql_host, cl.pgsql_port, cl.pgsql_root_username, cl.pgsql_root_username, cl.pgsql_root_password);
+		c.connect(cl.pgsql_host, cl.pgsql_port, cl.pgsql_root_username, user, password);
 	}
 
 	// What the client reads, without ParseComplete, BindComplete, notices and settings: DataRow as its first
@@ -221,6 +221,10 @@ static void test_local_simple(const string& m) {
 			run(a, reset);
 			is(show(a), "login_a", m + reset + " returns to the login name");
 		}
+		run(a, "SET application_name TO E'C:\\\\app'");
+		is(show(a), "C:\\app", m + "a name written as E'...', as PQescapeLiteral() does with a backslash");
+		run(a, "SET application_name TO 123");
+		is(show(a), "123", m + "a name written as a number");
 		run(a, "SET application_name TO ''");
 		is(show(a), "", m + "an empty name is a name");
 		run(a, "SET application_name TO 'DEFAULT'");
@@ -232,7 +236,7 @@ static void test_local_simple(const string& m) {
 	const int sent = sets_in_log(from);
 	ok(sent == 0, "%sPostgreSQL ran no SET of the name (%d)", m.c_str(), sent);
 
-	for (const char* sql : { "SET application_name TO 'm'; SELECT 1", "RESET application_name; SELECT 1", "SET application_name TO E'e'" }) {
+	for (const char* sql : { "SET application_name TO 'm'; SELECT 1", "RESET application_name; SELECT 1", "SET application_name TO $$e$$" }) {
 		PGConnPtr c = client("login_c");
 		const string r = run(c, sql);
 		const int locked = locked_on(c);
@@ -387,6 +391,20 @@ static void test_local_implicit_txn(const string& m, bool native) {
 	r.query("ROLLBACK");
 	is(r.show(), "before [SHOW] ZI", m + "the ROLLBACK undoes the SET before the BEGIN");
 
+	// ProxySQL sends the client's settings before the SELECT, and PostgreSQL refuses this one: no superuser.
+	Raw u("login_u", cl.pgsql_username, cl.pgsql_password);
+	u.c.prepareStatement("set", x, false);
+	u.c.prepareStatement("one", "SELECT 1", false);
+	u.c.sendSync();
+	u.replies(true);
+	u.query("SET allow_in_place_tablespaces TO on");
+	u.execute("set");
+	u.execute("one");
+	u.c.sendSync();
+	is(u.replies(true), "[SET] !42501 ZI", m + "a SET and a query whose settings PostgreSQL refuses");
+	u.query("RESET allow_in_place_tablespaces");
+	is(u.show(), "login_u [SHOW] ZI", m + "the refused settings undo the SET");
+
 	// The temporary table keeps the connection; the zone below is not sent to it yet when the frame fails.
 	r.query("CREATE TEMP TABLE reg_test_6982_pin (i int)");
 	r.query("SET TimeZone TO 'Asia/Tokyo'");
@@ -462,6 +480,8 @@ static void test_forward(const string& m, bool extended) {
 		{ "SET application_name TO 'three'", "three" },
 		{ "RESET ALL", "login_a" },
 		{ "SET application_name TO 'four'", "four" },
+		{ "SET application_name TO E'e\\\\f'", "e\\f" },
+		{ "SET application_name TO 456", "456" },
 		{ "DISCARD ALL", "login_a" },
 	};
 	if (extended == false) {
@@ -523,6 +543,22 @@ static void test_forward_frames(const string& m) {
 	is(r.frame({ "SET application_name TO 'x'", "SELECT 1/0" }), "[SET] !22012 ZI", m + "an error after a SET in its frame");
 	is(r.show(), "login_r [SHOW] ZI", m + "the error undoes the SET");
 	is(on_server(b), "login_b", m + "the other client has its own name after the frames");
+
+	// The savepoint is taken with the name the reset left on the server, and ROLLBACK TO puts that one back.
+	for (const bool frame : { false, true }) {
+		const string how = m + (frame ? "[RESET ALL][SAVEPOINT s]: " : "RESET ALL; SAVEPOINT s: ");
+		Raw s("login_s");
+		s.query("BEGIN");
+		s.query("SELECT 1");
+		if (frame) s.frame({ "RESET ALL", "SAVEPOINT s" }); else s.query("RESET ALL; SAVEPOINT s");
+		s.query("SELECT 1");
+		s.query("ROLLBACK TO s");
+		is(s.query("SELECT current_setting('application_name')"), "T login_s [SELECT 1] ZT", how + "the name after ROLLBACK TO s");
+		s.query("ROLLBACK TO s");
+		s.query("COMMIT");
+		PGConnPtr next = client("login_s");
+		is(on_server(next), "login_s", how + "the name of the next client with the same one");
+	}
 
 	PGConnPtr a = client("login_a");
 	run(a, "SET application_name TO 'copier'");
@@ -673,7 +709,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (26 + 2 + 22 + 36 + 1 + 72 + 47 + 20 + 11 + 8 + 4 * 9 + 4 * 3 + 24) + 3);
+	plan(2 * (28 + 2 + 22 + 38 + 1 + 72 + 55 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);

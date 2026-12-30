@@ -1655,6 +1655,8 @@ bool PgSQL_Session::handler_again___status_SETTING_GENERIC_VARIABLE(int* _rc, co
 				// The connection is dropped below, and any transaction with it.
 				client_myds->myprot.generate_error_packet(true, true, myconn->get_error_message().c_str(), myconn->get_error_code(), false,
 					false, NULL, txn_state_for_local_error(true));
+				// The error ends the frame too: it undoes the SETs before it that were answered here.
+				if (transaction_state_manager) transaction_state_manager->resolve_implicit(true, false);
 				myds->destroy_MySQL_Connection_From_Pool(true);
 				myds->fd = 0;
 				RequestEnd(myds, true); //fix bug #682
