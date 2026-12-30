@@ -328,9 +328,9 @@ static char* pgsql_thread_variables_names[] = {
 	(char *)"worker_epoll_threshold",
 #endif
 	(char*)"connection_warming",
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	(char*)"session_idle_ms",
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	(char*)"have_ssl",
 #ifdef PROXYSQL31
 	(char*)"ssl_verify_client",
@@ -459,9 +459,9 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"use_native_backend_protocol",
 #endif
 	(char*)"sessions_sort",
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	(char*)"session_idle_show_processlist",
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	(char*)"show_processlist_extended",
 	(char *)"processlist_max_query_length",
 	(char*)"commands_stats",
@@ -1269,10 +1269,10 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.use_native_backend_protocol = false;
 #endif
 	variables.sessions_sort = true;
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	variables.session_idle_ms = 1;
 	variables.session_idle_show_processlist = true;
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	variables.show_processlist_extended = 0;
 	variables.processlist_max_query_length = PROCESSLIST_MAX_QUERY_LEN_DEFAULT;
 	variables.servers_stats = true;
@@ -2419,9 +2419,9 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_bool["stats_time_query_processor"] = make_tuple(&variables.stats_time_query_processor, false);
 		VariablesPointers_bool["use_tcp_keepalive"] = make_tuple(&variables.use_tcp_keepalive, false);
 		VariablesPointers_bool["verbose_query_error"] = make_tuple(&variables.verbose_query_error, false);
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 		VariablesPointers_bool["session_idle_show_processlist"] = make_tuple(&variables.session_idle_show_processlist, false);
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 #ifdef DEBUG
 		VariablesPointers_bool["session_debug"] = make_tuple(&variables.session_debug, false);
 #endif /* DEBUG */
@@ -2580,9 +2580,9 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["query_cache_soft_ttl_pct"] = make_tuple(&variables.query_cache_soft_ttl_pct, 0, 100, false);
 		VariablesPointers_int["query_cache_handle_warnings"] = make_tuple(&variables.query_cache_handle_warnings, 0, 1, false);
 
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 		VariablesPointers_int["session_idle_ms"] = make_tuple(&variables.session_idle_ms, 1, 3600 * 1000, false);
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 		VariablesPointers_int["show_processlist_extended"] = make_tuple(&variables.show_processlist_extended, 0, 2, false);
 
 		VariablesPointers_int["processlist_max_query_length"] = make_tuple(
@@ -4798,9 +4798,9 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___max_allowed_packet = GloPTH->get_variable_int((char*)"max_allowed_packet");
 	pgsql_thread___set_query_lock_on_hostgroup = GloPTH->get_variable_int((char*)"set_query_lock_on_hostgroup");
 	pgsql_thread___verbose_query_error = (bool)GloPTH->get_variable_int((char*)"verbose_query_error");
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	pgsql_thread___session_idle_ms = GloPTH->get_variable_int((char*)"session_idle_ms");
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	pgsql_thread___long_query_time = GloPTH->get_variable_int((char*)"long_query_time");
 	pgsql_thread___set_parser_algorithm = GloPTH->get_variable_int((char*)"set_parser_algorithm");
 	pgsql_thread___parse_failure_logs_digest = (bool)GloPTH->get_variable_int((char*)"parse_failure_logs_digest");
@@ -5317,14 +5317,14 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 		pta[1] = buf;
 		result->add_row(pta);
 	}
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	{	// Connections non idle
 		pta[0] = (char*)"Client_Connections_non_idle";
 		snprintf(buf, sizeof(buf), "%u", get_non_idle_client_connections());
 		pta[1] = buf;
 		result->add_row(pta);
 	}
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	{	// PgSQL Backend buffers bytes
 		pta[0] = (char*)"pgsql_backend_buffers_bytes";
 		snprintf(buf, sizeof(buf), "%llu", get_pgsql_backend_buffers_bytes());
@@ -5975,7 +5975,7 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_Processlist(processlist_config_t arg
 #endif
 		unsigned int j;
 		for (j = 0; j < thr->session_count(
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 			args.show_idle_session
 #endif
 		); j++) {
@@ -6495,7 +6495,7 @@ DEFINE_PG_TXPOISON_GETTER(tx_poisoned_rejected_statements_total)
 
 #undef DEFINE_PG_TXPOISON_GETTER
 
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 unsigned int PgSQL_Threads_Handler::get_non_idle_client_connections() {
 	if ((__sync_fetch_and_add(&status_variables.threads_initialized, 0) == 0) || this->shutdown_) return 0;
 	unsigned long long q = 0;
@@ -6515,7 +6515,7 @@ unsigned int PgSQL_Threads_Handler::get_non_idle_client_connections() {
 
 	return q;
 }
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 
 unsigned long long PgSQL_Threads_Handler::get_pgsql_backend_buffers_bytes() {
 	if ((__sync_fetch_and_add(&status_variables.threads_initialized, 0) == 0) || this->shutdown_) return 0;
@@ -6587,9 +6587,9 @@ unsigned long long PgSQL_Threads_Handler::get_pgsql_session_internal_bytes() {
 void PgSQL_Threads_Handler::p_update_metrics() {
 	get_total_mirror_queue();
 	get_active_transations();
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	get_non_idle_client_connections();
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 	get_pgsql_backend_buffers_bytes();
 	get_pgsql_frontend_buffers_bytes();
 	get_pgsql_session_internal_bytes();
