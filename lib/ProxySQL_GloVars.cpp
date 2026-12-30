@@ -1,6 +1,7 @@
 #include "ezOptionParser.hpp"
 #include "proxysql.h"
 #include "cpp.h"
+#include "Worker_Epoll.h"
 #include <string>
 #include <sys/utsname.h>
 #include "prometheus/registry.h"
@@ -335,7 +336,11 @@ ProxySQL_GlobalVariables::ProxySQL_GlobalVariables() :
 	opt->add((const char *)"",0,0,0,(const char *)"Rename/empty database file",(const char *)"--initial");
 	opt->add((const char *)"",0,0,0,(const char *)"Merge config file into database file",(const char *)"--reload");
 #ifdef IDLE_THREADS
+#if PROXYSQL_WORKER_EPOLL
+	opt->add((const char *)"",0,0,0,(const char *)"Accepted for compatibility and ignored: workers handle idle connections themselves",(const char *)"--idle-threads");
+#else
 	opt->add((const char *)"",0,0,0,(const char *)"Create auxiliary threads to handle idle connections",(const char *)"--idle-threads");
+#endif
 #endif /* IDLE_THREADS */
 	opt->add((const char *)"",0,0,0,(const char *)"Do not check for the latest version of ProxySQL",(const char *)"--no-version-check");
 #ifdef PROXYSQL40
@@ -497,12 +502,13 @@ void ProxySQL_GlobalVariables::process_opts_pre() {
 		__cmd_proxysql_reload=true;
 	}
 
-#ifdef IDLE_THREADS
+	// With worker epoll the option is accepted and ignored.
+#if defined(IDLE_THREADS) && !PROXYSQL_WORKER_EPOLL
 	if (opt->isSet("--idle-threads")) {
 		global.idle_threads=true;
 		glovars.idle_threads=true;
 	}
-#endif /* IDLE_THREADS */
+#endif
 
 	if (opt->isSet("--no-version-check")) {
 		global.version_check=false;
