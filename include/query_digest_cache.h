@@ -30,6 +30,11 @@ struct Query_Digest_Cache_Context {
 	}
 };
 
+#ifdef PROXYSQL31
+#include "sql_parser/exact_digest_cache.h"
+template <size_t BufferSize, size_t Slots = 128>
+using Query_Digest_Cache = sql_parser::ExactDigestCache<Query_Digest_Cache_Context, BufferSize, Slots>;
+#else
 // Keep only a cheap candidate fingerprint on the first observation. A
 // fingerprint collision may cause an extra admission, but every cache hit
 // checks full text and all digest options before using the stored result.
@@ -144,6 +149,8 @@ public:
 		entry.ready = true;
 	}
 };
+
+#endif
 
 // The same worker-local instance is used by refresh_variables() and the
 // query processor. Each protocol owns an independent exact-text key space.

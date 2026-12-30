@@ -4,6 +4,9 @@
 #include <ctype.h>
 #include "c_tokenizer.h"
 #include "digest_fast_path.h"
+#if defined(PROXYSQL31) && DIGEST_FAST_PATH
+#include "sql_parser/compatible_digest.h"
+#endif
 
 extern __thread int  mysql_thread___query_digests_max_query_length;
 extern __thread bool mysql_thread___query_digests_lowercase;
@@ -2205,6 +2208,12 @@ char* mysql_query_digest_second_stage(const char* const q, int q_len, char** con
  * @return A pointer to the start of the supplied buffer, or the allocated memory containing the digest.
  */
 char* mysql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts) {
+#if defined(PROXYSQL31) && DIGEST_FAST_PATH
+	const sql_parser::CompatibleDigestOptions settings {opts->lowercase, opts->replace_null,
+		opts->replace_number, opts->keep_comment, opts->grouping_limit,
+		opts->groups_grouping_limit, opts->max_query_length};
+	return sql_parser::CompatibleDigest<sql_parser::Dialect::MySQL>::compute(q, q_len, fst_cmnt, buf, settings);
+#else
 #ifdef DEBUG
 	if (buf != NULL) {
 		memset(buf, 0, 127);
@@ -2282,6 +2291,7 @@ char* mysql_query_digest_and_first_comment(const char* const q, int q_len, char*
 	shared_st.res_cur_pos = normalize_savepoint_name(res, shared_st.res_cur_pos);
 
 	return res;
+#endif
 }
 
 // For TAP tests

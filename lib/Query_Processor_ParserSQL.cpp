@@ -460,7 +460,7 @@ static void parsersql_tokenizer_options(options& opts, int& max_digest_length) {
 }
 
 /**
- * @brief Produce the digest text, hash and first comment with the legacy tokenizer.
+ * @brief Produce compatible digest text, hash and first comment.
  *
  * This is the only digest path, taken in parser mode as well as in legacy mode,
  * so that *-query_processor_parser never changes a digest. The command type is

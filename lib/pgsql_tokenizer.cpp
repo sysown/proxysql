@@ -7,6 +7,9 @@
 #include <stddef.h>
 #include "c_tokenizer.h"
 #include "digest_fast_path.h"
+#if defined(PROXYSQL31) && DIGEST_FAST_PATH
+#include "sql_parser/compatible_digest.h"
+#endif
 #include "query_classification_cache.h"
 
 extern __thread int  pgsql_thread___query_digests_max_query_length;
@@ -2888,6 +2891,12 @@ void final_stage(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_stage
  * @return A pointer to the start of the supplied buffer, or the allocated memory containing the digest.
  */
 char* pgsql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts) {
+#if defined(PROXYSQL31) && DIGEST_FAST_PATH
+	const sql_parser::CompatibleDigestOptions settings {opts->lowercase, opts->replace_null,
+		opts->replace_number, opts->keep_comment, opts->grouping_limit,
+		opts->groups_grouping_limit, opts->max_query_length};
+	return sql_parser::CompatibleDigest<sql_parser::Dialect::PostgreSQL>::compute(q, q_len, fst_cmnt, buf, settings);
+#else
 	// No DEBUG-only memset of the caller's buffer here: callers may pass a
 	// buffer of exactly pgsql_query_digest_buffer_size() bytes, which can be
 	// smaller than the 127 bytes a fixed-size clear would write (#6451).
@@ -2963,6 +2972,7 @@ char* pgsql_query_digest_and_first_comment(const char* const q, int q_len, char*
 	final_stage(&pgsql_shared_st, &pgsql_stage_1_st, opts);
 
 	return res;
+#endif
 }
 
 static __attribute__((always_inline)) inline

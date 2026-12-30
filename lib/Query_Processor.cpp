@@ -3662,6 +3662,10 @@ static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length)
 		qp->digest_text = pgsql_query_digest_and_first_comment(query, query_length, &qp->first_comment,
 			buffer, &opts);
 	}
+	if (!qp->digest_text) {
+		qp->digest = 0;
+		return;
+	}
 	const int digest_text_length=strnlen(qp->digest_text, GET_THREAD_VARIABLE(query_digests_max_digest_length));
 	qp->digest=SpookyHash::Hash64(qp->digest_text, digest_text_length, 0);
 #ifdef DEBUG
