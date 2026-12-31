@@ -1,16 +1,18 @@
 # MySQL analytical SELECT compatibility contract
 
 Status: the original Task 1 audit below records ParserSQL 1.1.1 behavior. The
-current dependency also applies the local analytical AST patch; historical gap
-rows are not current test expectations. The capability fixture has been updated
-to the patched parser. The pure translator is enabled by the opt-in `mysql_analytical` listener mode;
+current dependency is ParserSQL 1.2.0, which incorporates the analytical AST
+changes. The historical gap rows describe the original audit. The pure translator is enabled by the opt-in `mysql_analytical` listener mode;
 see the current subset below and the configuration reference.
 
 - Worktree baseline: `663e84aa6f498cc18bc6a81e0d6c98c68b43504d`
   (merged v3.0; same commit as the design baseline).
-- Vendored parser: original ParserSQL `1.1.1` tarball plus
-  `utf8-identifiers.patch` and `mysql-analytical-ast.patch`.
-  Tarball SHA-256:
+- Original audit dependency: ParserSQL `1.1.1` tarball with
+  `utf8-identifiers.patch` at the recorded baseline. The analytical fixes
+  were subsequently carried in `mysql-analytical-ast.patch`. Just before
+  upgrading to 1.2.0, the 1.1.1 build applied both patches and
+  `parse-bounds.patch`, which was added after the audit.
+  Original tarball SHA-256:
   `3c4f4916c38d89ad9ea584e6f6ba7caaf38d0daba8b3053cd088f98bb572fe38`.
 - Capability target:
   `test/tap/tests/unit/duckdb_mysql_select_compat_unit-t.cpp`.
@@ -500,19 +502,17 @@ anything the audit cannot prove end-to-end. The first subset is:
    versioned comment, index/partition hint, user variable, system variable,
    placeholder, locking clause, `INTO`, or unknown/side-effecting function.
 
-The identifier and LIMIT slices require the silent-corruption/provenance fixes
-now carried in the reproducible local ParserSQL analytical patch. The user
-authorized this local development workflow on 2026-11-16; upstream publication
-is tracked for the final ParserSQL PR and is not an implementation gate. String
-projection is permitted; the current slice admits comparison and ordering only
-for text columns with proven `utf8mb4_0900_bin`, and still refuses every other
-collation and text `GROUP BY` until collation/padding rules exist.
+The identifier and LIMIT slices require the operator and provenance fixes
+now included upstream in ParserSQL 1.2.0. String projection is permitted. The
+current slice admits comparison and ordering only for text columns with proven
+`utf8mb4_0900_bin`, and still refuses every other collation and text `GROUP BY`
+until collation/padding rules exist.
 
 ## 7. Verification commands and results
 
 The parser-capability matrix in this document is executable. It lives in
 `test/tap/tests/unit/duckdb_mysql_select_compat_unit-t.cpp` and runs against the
-vendored, locally patched ParserSQL (see `deps/parsersql/README.md`). Build and run
+vendored ParserSQL (see `deps/parsersql/README.md`). Build and run
 it from the repository root with the feature flags used for the rest of the tree:
 
 ```bash
@@ -530,12 +530,9 @@ Whole-tree hygiene is checked by `git diff --check` and by the repository lint,
 
 ## 8. Current boundaries and ParserSQL change tracking
 
-The original operator/provenance gaps are fixed by the vendored local patch;
-production code does not compensate with a private lexer. The capability fixture
-now passes 843 assertions. The patch also bounds recursive expression/query
-parsing at 128 active entries; the current focused upstream suite passes 199
-checks, including MySQL/PostgreSQL depth, reuse and configuration boundaries.
-These bounds do not claim to cover every unrelated DDL grammar.
+The operator and provenance changes are included in ParserSQL 1.2.0, along
+with bounds on recursive parsing, tree depth, per-statement lookahead work,
+and arena memory.
 
 The analytical translator uses ParserSQL token framing and a complete SELECT AST.
 Session-sensitive syntax, comments, variables and unsupported root shapes remain
@@ -544,13 +541,8 @@ matrix above is historical evidence, and its candidate rows do not imply current
 admission. Actual differential results cover only the fixture inputs described
 in the linked baselines.
 
-[ParserSQL PR #72](https://github.com/ProxySQL/ParserSQL/pull/72) tracks the upstream
-provenance/operator work. The reproducible local patch starts at the original
-1.1.1 release, applies after the UTF-8 patch, and includes the additional recursive
-query/expression guard. All changes and regression tests are retained in
-`deps/parsersql/mysql-analytical-ast.patch`; consolidate them into the final
-ParserSQL PR at the end of this goal. Upstream publication is not a development
-gate under the user's 2026-11-16 authorization.
+[ParserSQL PR #72](https://github.com/ProxySQL/ParserSQL/pull/72) contains the
+provenance and operator changes now included in the vendored release.
 
 ## Native metadata prerequisite (2026-11-16)
 
@@ -732,7 +724,7 @@ schema.
 
 ## Current pure translator slice
 
-`duckdb_translate_mysql_select` consumes only the locally patched ParserSQL AST.
+`duckdb_translate_mysql_select` consumes the vendored ParserSQL 1.2.0 AST.
 It emits owned DuckDB SQL and stable refusal reasons without executing a query;
 its caller supplies bounded relation facts. The implemented slice covers one to
 three resolved base relations joined by `JOIN`/`INNER JOIN` or
@@ -789,8 +781,8 @@ column, optionally qualified by the admitted table alias or backtick-quoted.
 DISTINCT, literals, placeholders, arithmetic or any other expression inside the
 call, and text, binary, DATE, DATETIME and unknown columns are refused.
 `SUM(DISTINCT ...)` and `AVG(DISTINCT ...)` do not even reach the translator as
-complete statements: ParserSQL 1.1.1 reports a partial parse, so the stable
-reason is `incomplete_or_non_select`.
+complete statements: the vendored ParserSQL reports a partial parse, so the
+stable reason is `incomplete_or_non_select`.
 
 The only admitted argument types are:
 

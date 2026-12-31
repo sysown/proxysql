@@ -344,7 +344,7 @@ struct processlist_query_options_t {
  * ordering, and pagination in @ref query_options.
  */
 struct processlist_config_t {
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	bool show_idle_session;
 #endif
 	int show_extended;

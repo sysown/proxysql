@@ -74,7 +74,7 @@ void Base_Thread::switch_frontends(bool enable) {
 			auto *s = static_cast<S*>(mysql_sessions->index(i));
 			auto *ds = s->client_myds;
 			if (s->waiter_node.session && ds && ds->poll_fds_idx < 0 && ds->fd > 0)
-				frontend_epoll.watch(s, POLLRDHUP);
+				frontend_epoll.watch(s, Worker_Epoll::hangup);
 		}
 		if (!frontend_epoll.broken()) return;
 	}
@@ -136,14 +136,9 @@ void Base_Thread::park_idle_frontends(unsigned idle_ms) {
 	}
 	for (unsigned i = mysql_sessions->len; i-- > 0;) {
 		auto *s = static_cast<S*>(mysql_sessions->index(i));
-		if (s->status != WAITING_CLIENT_DATA || !s->healthy || s->killed || s->mirror ||
-			!s->client_authenticated || s->active_transactions || s->continuation_queued ||
-			s->waiter_node.session || s->pause_until > curtime) continue;
+		if (!session_awaits_client(*s, curtime)) continue;
 		auto *ds = s->client_myds;
-		if (!ds || ds->DSS != STATE_SLEEP || ds->fd <= 0 || ds->wait_until ||
-			ds->pause_until > curtime || ds->mypolls != &polls) continue;
 		const unsigned n = ds->poll_fds_idx;
-		if (n >= polls.len || polls.myds[n] != ds) continue;
 		const auto last = std::max(polls.last_recv[n], polls.last_sent[n]);
 		if (last + interval > curtime) {
 			wake_in(interval);
@@ -160,7 +155,7 @@ void Base_Thread::park_idle_frontends(unsigned idle_ms) {
 		} else {
 			if (ds->multi_pkt.size || ds->CompPktIN.pkt.size || ds->CompPktIN.hdr_len) continue;
 		}
-		if (!frontend_epoll.watch(s, POLLIN | POLLRDHUP)) continue;
+		if (!frontend_epoll.watch(s, POLLIN | Worker_Epoll::hangup)) continue;
 		s->idle_since = last;
 		polls.remove_index_fast(n);
 		ds->mypolls = nullptr;
@@ -200,23 +195,24 @@ bool Base_Thread::resume_frontends(unsigned wait_ms) {
 	};
 	bool cleanup = false;
 	if (frontend_epoll.ready()) {
-		frontend_epoll.collect<S>([&](S *s, uint32_t events) {
+		frontend_epoll.collect<S>([&](S *s, short events) {
 			auto *ds = s->client_myds;
 			if (s->frontend_watch.idle_index >= 0) {
-				resume(s, POLLIN | (events & (EPOLLERR | EPOLLHUP)));
-			} else if (s->waiter_node.session && (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))) {
+				resume(s, POLLIN | (events & (POLLERR | POLLHUP)));
+			} else if (s->waiter_node.session && (events & (POLLERR | POLLHUP | Worker_Epoll::hangup))) {
 				ds->shut_soft();
 				s->set_unhealthy();
 				cleanup = true;
 			} else if (ds->poll_fds_idx >= 0) {
 				// Preserve the existing handlers, including the final read on FIN.
-				short revents = events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP);
-				if (events & EPOLLRDHUP) revents |= POLLIN;
-				polls.fds[ds->poll_fds_idx].revents = revents;
-			} else if (s->waiter_node.session && (events & EPOLLIN)) {
+				short revents = events & (POLLIN | POLLOUT | POLLERR | POLLHUP);
+				if (events & Worker_Epoll::hangup) revents |= POLLIN;
+				// kqueue reports each direction separately.
+				polls.fds[ds->poll_fds_idx].revents |= revents;
+			} else if (s->waiter_node.session && (events & POLLIN)) {
 				// A pipelined packet stays in the socket until checkout.
 				// Narrow once to avoid level-triggered wakeups while queued.
-				frontend_epoll.watch(s, POLLRDHUP);
+				frontend_epoll.watch(s, Worker_Epoll::hangup);
 			}
 		});
 		if (frontend_epoll.broken()) {
@@ -964,7 +960,12 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 	T* thr = static_cast<T*>(this);
 #if PROXYSQL_WORKER_EPOLL
 	using Session = std::conditional_t<std::is_same_v<T, PgSQL_Thread>, PgSQL_Session, MySQL_Session>;
-	if (!GloVars.global.idle_threads && mysql_sessions) {
+#ifdef IDLE_THREADS
+	const bool idle_threads = GloVars.global.idle_threads;
+#else
+	constexpr bool idle_threads = false;
+#endif
+	if (!idle_threads && mysql_sessions) {
 		const bool wanted = frontend_epoll.want(session_count(), curtime);
 		if (wanted != frontend_epoll.enabled()) switch_frontends<T, Session>(wanted);
 		if (frontend_epoll.enabled()) {

@@ -17,14 +17,8 @@ PLUGIN_DIR := $(PROXYSQL_PATH)/plugins/mysqlx
 ODIR := $(PLUGIN_DIR)/obj
 PLUGIN_SO := $(PLUGIN_DIR)/ProxySQL_MySQLX_Plugin.so
 
-# Protobuf generated sources.
-# Generated from test/deps/mysql-connector-c-8.4.0/.../plugin/x/protocol/protobuf/*.proto
-# using protoc 3.21.12.  To regenerate:
-#   PROTO_SRC=test/deps/mysql-connector-c-8.4.0/mysql-8.4.0/plugin/x/protocol/protobuf
-#   protoc --proto_path=$PROTO_SRC --cpp_out=plugins/mysqlx/proto \
-#     mysqlx.proto mysqlx_connection.proto mysqlx_session.proto \
-#     mysqlx_datatypes.proto mysqlx_notice.proto mysqlx_sql.proto \
-#     mysqlx_resultset.proto mysqlx_expect.proto
+# Protobuf generated sources. See proto/schemas/README.md for the pinned
+# Connector/Python source, license and regeneration instructions.
 # Protobuf 3.21.12 is vendored under deps/protobuf and installed into a local
 # prefix so the plugin does not depend on system/Homebrew protobuf packages.
 PROTOBUF_VERSION := 3.21.12

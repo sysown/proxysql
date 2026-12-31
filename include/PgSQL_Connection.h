@@ -17,6 +17,7 @@
 class PgSQL_SrvC;
 class PgSQL_Query_Result;
 class PgSQL_STMT_Local;
+struct PgSQL_Parse_Settings;
 //class PgSQL_Describe_Prepared_Info;
 class PgSQL_Bind_Info;
 class PgSQL_Backend_Protocol;
@@ -585,6 +586,8 @@ public:
 	void update_bytes_recv(uint64_t bytes_recv);
 	void update_bytes_sent(uint64_t bytes_sent);
 	void ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count);
+	static uint32_t classify_digest_facts(const char* query_digest_text);
+	void ProcessQueryAndSetStatusFlags(const char* query_digest_text, int savepoint_count, uint32_t facts);
 	// STATUS_PGSQL_CONNECTION_LISTEN from the statements of a digest: the last LISTEN or
 	// UNLISTEN * decides (see the definition).
 	void update_listen_status(const char* query_digest_text);
@@ -815,6 +818,7 @@ public:
 
 	std::array<PgSQL_Variable, PGSQL_NAME_LAST_HIGH_WM> variables = {};
 	std::array<uint32_t, PGSQL_NAME_LAST_HIGH_WM> var_hash = {};
+	PgSQL_Parse_Settings parse_settings() const; // of a client connection: what its statements are parsed under
 	// for now we store possibly missing variables in the lower range
 	// we may need to fix that, but this will cost performance
 	std::array<bool, PGSQL_NAME_LAST_HIGH_WM> var_absent = {};

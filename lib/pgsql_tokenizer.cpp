@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include "c_tokenizer.h"
 #include "digest_fast_path.h"
+#include "query_classification_cache.h"
 
 extern __thread int  pgsql_thread___query_digests_max_query_length;
 extern __thread bool pgsql_thread___query_digests_lowercase;
@@ -82,8 +83,8 @@ static char is_digit_string(char *f, char *t)
 	while(f != t)
 	{
 		char is_float =
-			*f == '.' || tolower(*f) == 'e' ||
-			(tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
+			*f == '.' || digest_tolower(*f) == 'e' ||
+			(digest_tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
 
 		if(i == 1 && *(f-1) == '0' && (*f == 'x' || *f == 'X'))
 		{
@@ -562,7 +563,7 @@ enum pgsql_p_st get_next_st(const options* opts, struct pgsql_shared_st* pgsql_s
 	// ARRAY literal detection
 	else if (
 		is_token_char(pgsql_shared_st->prev_char) &&
-		(tolower(*pgsql_shared_st->q) == 'a')
+		(digest_tolower(*pgsql_shared_st->q) == 'a')
 		) {
 		// Check for "ARRAY" keyword
 		size_t remaining = pgsql_shared_st->q_len - pgsql_shared_st->q_cur_pos;
@@ -572,9 +573,9 @@ enum pgsql_p_st get_next_st(const options* opts, struct pgsql_shared_st* pgsql_s
 			const char* p = pgsql_shared_st->q;
 
 			// Check for "ARRAY" (case-insensitive)
-			if (tolower(p[0]) == 'a' && tolower(p[1]) == 'r' &&
-				tolower(p[2]) == 'r' && tolower(p[3]) == 'a' &&
-				tolower(p[4]) == 'y') {
+			if (digest_tolower(p[0]) == 'a' && digest_tolower(p[1]) == 'r' &&
+				digest_tolower(p[2]) == 'r' && digest_tolower(p[3]) == 'a' &&
+				digest_tolower(p[4]) == 'y') {
 
 				// Now check if next character after "ARRAY" is '[' or space followed by '['
 				size_t pos = 5; // After "ARRAY"
@@ -594,7 +595,7 @@ enum pgsql_p_st get_next_st(const options* opts, struct pgsql_shared_st* pgsql_s
 	// Boolean literal detection
 	else if (
 		is_token_char(pgsql_shared_st->prev_char) &&
-		(tolower(*pgsql_shared_st->q) == 't' || tolower(*pgsql_shared_st->q) == 'f')
+		(digest_tolower(*pgsql_shared_st->q) == 't' || digest_tolower(*pgsql_shared_st->q) == 'f')
 		) {
 			st = st_replace_boolean;
 	} else if (is_token_char(pgsql_shared_st->prev_char)) {
@@ -606,7 +607,7 @@ enum pgsql_p_st get_next_st(const options* opts, struct pgsql_shared_st* pgsql_s
 			q[1] == '&' && q[2] == '\'') {
 			st = st_literal_prefix_type;
 		} else if (remaining >= 2 && q[1] == '\'') { // Single-char prefixes
-			char lower_prefix = (char)tolower(q[0]);
+			char lower_prefix = (char)digest_tolower(q[0]);
 			if (lower_prefix == 'e' || 
 				lower_prefix == 'b' ||
 				lower_prefix == 'x') {
@@ -642,7 +643,7 @@ void copy_next_char(pgsql_shared_st* pgsql_shared_st, const options* opts) {
 	if (opts->lowercase==0) {
 		*pgsql_shared_st->res_cur_pos++ = !is_space_char(*pgsql_shared_st->q) ? *pgsql_shared_st->q : ' ';
 	} else {
-		*pgsql_shared_st->res_cur_pos++ = !is_space_char(*pgsql_shared_st->q) ? tolower(*pgsql_shared_st->q) : ' ';
+		*pgsql_shared_st->res_cur_pos++ = !is_space_char(*pgsql_shared_st->q) ? digest_tolower(*pgsql_shared_st->q) : ' ';
 	}
 
 	inc_proc_pos(pgsql_shared_st);
@@ -661,6 +662,7 @@ static thread_local char cur_cmd_cmnt[FIRST_COMMENT_MAX_LENGTH];
  */
 static char is_digit_string_2(pgsql_shared_st* pgsql_shared_st, char *f, char *t)
 {
+	if (f == nullptr || t == nullptr || f > t) return 0;
 	if(f == t)
 	{
 		if(is_digit_char(*f))
@@ -668,6 +670,8 @@ static char is_digit_string_2(pgsql_shared_st* pgsql_shared_st, char *f, char *t
 		else
 			return 0;
 	}
+
+	if (DIGEST_FAST_PATH && t > f && digest_decimal_span(f, t - f)) return 1;
 
 	int is_hex = 0;
 	int i = 0;
@@ -678,9 +682,9 @@ static char is_digit_string_2(pgsql_shared_st* pgsql_shared_st, char *f, char *t
 		char is_float = 0;
 
 		if (f > pgsql_shared_st->res_init_pos) {
-			is_float = *f == '.' || tolower(*f) == 'e' || (tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
+			is_float = *f == '.' || digest_tolower(*f) == 'e' || (digest_tolower(*(f-1)) == 'e' && (*f == '+' || *f == '-'));
 		} else {
-			is_float = *f == '.' || tolower(*f) == 'e';
+			is_float = *f == '.' || digest_tolower(*f) == 'e';
 		}
 
 		if(f > pgsql_shared_st->res_init_pos && i == 1 && *(f-1) == '0' && (*f == 'x' || *f == 'X'))
@@ -1007,10 +1011,10 @@ static inline void try_consume_uescape(pgsql_shared_st* s) {
 
 	/* case-insensitive UESCAPE */
 	if (rem < 7 ||
-		tolower(p[0]) != 'u' || tolower(p[1]) != 'e' ||
-		tolower(p[2]) != 's' || tolower(p[3]) != 'c' ||
-		tolower(p[4]) != 'a' || tolower(p[5]) != 'p' ||
-		tolower(p[6]) != 'e') {
+		digest_tolower(p[0]) != 'u' || digest_tolower(p[1]) != 'e' ||
+		digest_tolower(p[2]) != 's' || digest_tolower(p[3]) != 'c' ||
+		digest_tolower(p[4]) != 'a' || digest_tolower(p[5]) != 'p' ||
+		digest_tolower(p[6]) != 'e') {
 		return;
 	}
 
@@ -1291,7 +1295,7 @@ enum pgsql_p_st process_literal_digit(pgsql_shared_st* pgsql_shared_st, pgsql_li
 
 	// token char or last char
 	char is_float_char = *pgsql_shared_st->q == '.' ||
-		( tolower(pgsql_shared_st->prev_char) == 'e' && ( *pgsql_shared_st->q == '-' || *pgsql_shared_st->q == '+' ) );
+		( digest_tolower(pgsql_shared_st->prev_char) == 'e' && ( *pgsql_shared_st->q == '-' || *pgsql_shared_st->q == '+' ) );
 	if ((is_token_char(*pgsql_shared_st->q) && is_float_char == 0) || pgsql_shared_st->q_len == pgsql_shared_st->q_cur_pos + 1) {
 		if (is_digit_string_2(pgsql_shared_st, digit_st->start_pos, pgsql_shared_st->res_cur_pos)) {
 			pgsql_shared_st->res_cur_pos = digit_st->start_pos;
@@ -1325,7 +1329,7 @@ enum pgsql_p_st process_replace_null_single_chars(pgsql_shared_st* pgsql_shared_
 	const char* null_str = "null";
 
 	if (null_st->null_pos <= 3) {
-		if (tolower(*pgsql_shared_st->q) == null_str[null_st->null_pos]) {
+		if (digest_tolower(*pgsql_shared_st->q) == null_str[null_st->null_pos]) {
 			null_st->null_pos++;
 		} else {
 			next_st = st_no_mark_found;
@@ -1596,10 +1600,10 @@ enum pgsql_p_st process_replace_boolean(pgsql_shared_st* pgsql_shared_st, const 
 	size_t remaining = pgsql_shared_st->q_len - pgsql_shared_st->q_cur_pos;
 
 	// Check for "TRUE"
-	if (tolower(*pgsql_shared_st->q) == 't' && remaining >= 4) {
-		if ((tolower(pgsql_shared_st->q[1]) == 'r' || pgsql_shared_st->q[1] == 'R') &&
-			(tolower(pgsql_shared_st->q[2]) == 'u' || pgsql_shared_st->q[2] == 'U') &&
-			(tolower(pgsql_shared_st->q[3]) == 'e' || pgsql_shared_st->q[3] == 'E') &&
+	if (digest_tolower(*pgsql_shared_st->q) == 't' && remaining >= 4) {
+		if ((digest_tolower(pgsql_shared_st->q[1]) == 'r' || pgsql_shared_st->q[1] == 'R') &&
+			(digest_tolower(pgsql_shared_st->q[2]) == 'u' || pgsql_shared_st->q[2] == 'U') &&
+			(digest_tolower(pgsql_shared_st->q[3]) == 'e' || pgsql_shared_st->q[3] == 'E') &&
 			(remaining == 4 || is_token_char(pgsql_shared_st->q[4]))) {
 
 			// Replace with '?'
@@ -1615,11 +1619,11 @@ enum pgsql_p_st process_replace_boolean(pgsql_shared_st* pgsql_shared_st, const 
 		}
 	}
 	// Check for "FALSE"
-	else if (tolower(*pgsql_shared_st->q) == 'f' && remaining >= 5) {
-		if ((tolower(pgsql_shared_st->q[1]) == 'a' || pgsql_shared_st->q[1] == 'A') &&
-			(tolower(pgsql_shared_st->q[2]) == 'l' || pgsql_shared_st->q[2] == 'L') &&
-			(tolower(pgsql_shared_st->q[3]) == 's' || pgsql_shared_st->q[3] == 'S') &&
-			(tolower(pgsql_shared_st->q[4]) == 'e' || pgsql_shared_st->q[4] == 'E') &&
+	else if (digest_tolower(*pgsql_shared_st->q) == 'f' && remaining >= 5) {
+		if ((digest_tolower(pgsql_shared_st->q[1]) == 'a' || pgsql_shared_st->q[1] == 'A') &&
+			(digest_tolower(pgsql_shared_st->q[2]) == 'l' || pgsql_shared_st->q[2] == 'L') &&
+			(digest_tolower(pgsql_shared_st->q[3]) == 's' || pgsql_shared_st->q[3] == 'S') &&
+			(digest_tolower(pgsql_shared_st->q[4]) == 'e' || pgsql_shared_st->q[4] == 'E') &&
 			(remaining == 5 || is_token_char(pgsql_shared_st->q[5]))) {
 
 			// Replace with '?'
@@ -1860,7 +1864,7 @@ enum pgsql_p_st process_literal_prefix_type(pgsql_shared_st* s, pgsql_literal_st
 		next_state = st_literal_prefix_type;
 
 	} else if (remaining >= 2 && q[1] == '\'') { // Single-char prefixes
-		char lower_prefix = (char)tolower(q[0]);
+		char lower_prefix = (char)digest_tolower(q[0]);
 		if (lower_prefix == 'e' ||
 			lower_prefix == 'b' ||
 			lower_prefix == 'x') {
@@ -3258,7 +3262,7 @@ char* pgsql_query_strip_comments(char *s, int _len, bool lowercase) {
 		if (lowercase==false) {
 			*p_r++ = !is_space_char(*s) ? *s : ' ';
 		} else {
-			*p_r++ = !is_space_char(*s) ? (tolower(*s)) : ' ';
+			*p_r++ = !is_space_char(*s) ? (digest_tolower(*s)) : ' ';
 		}
 		prev_char = *s++;
 
@@ -3843,13 +3847,22 @@ char* pgsql_query_full_digest(const char* query) {
 	return digest;
 }
 
+static uint32_t cached_pgsql_digest_scan(const char* digest) {
+#ifdef PROXYSQL31
+	return pgsql_query_classification_cache().get_text(QC_DIGEST_SCAN, digest, 0,
+		[&] { return pgsql_digest_scan(digest); });
+#else
+	return pgsql_digest_scan(digest);
+#endif
+}
+
 uint32_t pgsql_query_scan(const char* digest, const char* query, uint32_t targets) {
 	if (digest != NULL && *digest != '\0') {
 		// The digest buffer is as long as the query up to query_digests_max_query_length, so
 		// only the digest of a longer query can have been cut short.
 		if (query == NULL || strnlen(query, (size_t)pgsql_thread___query_digests_max_query_length + 1) <=
 			(size_t)pgsql_thread___query_digests_max_query_length) {
-			uint32_t found = pgsql_digest_scan(digest) & targets;
+			uint32_t found = cached_pgsql_digest_scan(digest) & targets;
 			// The digest reads \' as an escaped quote in every string. With standard_conforming_strings (the
 			// default) 'C:\' ends at its quote, and the digest swallows the statements after it. The text is read
 			// then: a false match costs a classify_multi_stmts() that finds nothing.

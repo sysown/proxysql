@@ -3261,7 +3261,7 @@ ProxySQL_Admin::ProxySQL_Admin() :
 	// processlist configuration
 	variables.mysql_processlist.show_extended = 0;
 	variables.pgsql_processlist.show_extended = 0;
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 	variables.mysql_processlist.show_idle_session = true;
 	variables.pgsql_processlist.show_idle_session = true;
 #endif

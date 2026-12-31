@@ -12,6 +12,7 @@ using json = nlohmann::json;
 #include "PgSQL_PreparedStatement.h"
 #include "PgSQL_Query_Processor.h"
 #include "Query_Processor_ParserSQL.h"
+#include "query_classification_cache.h"
 
 extern PgSQL_Threads_Handler* GloPTH;
 extern ProxySQL_Admin *GloAdmin;
@@ -738,53 +739,66 @@ enum PGSQL_QUERY_command PgSQL_Query_Processor::query_parser_command_type(SQP_pa
 		text = qp->query_prefix;
 	}
 
-	enum PGSQL_QUERY_command ret = PGSQL_QUERY_UNKNOWN;
+	const auto classify = [&]() {
+		enum PGSQL_QUERY_command ret = PGSQL_QUERY_UNKNOWN;
 
-	if (pgsql_thread___query_processor_parser == 1) {
+		if (pgsql_thread___query_processor_parser == 1) {
 #ifndef PROXYSQL31
-		if (qp->parsersql_command_type >= 0) {
-			ret = static_cast<PGSQL_QUERY_command>(qp->parsersql_command_type);
-		} else
-		{
-			// Prefix-only callers have no digest parse to reuse.
-			if (text) {
-				ret = parsersql_command_type_pgsql(text, strlen(text)); // NOSONAR
+			if (qp->parsersql_command_type >= 0) {
+				ret = static_cast<PGSQL_QUERY_command>(qp->parsersql_command_type);
+			} else
+			{
+				// Prefix-only callers have no digest parse to reuse.
+				if (text) {
+					ret = parsersql_command_type_pgsql(text, strlen(text)); // NOSONAR
+				}
 			}
-		}
-		if (text && (ret == PGSQL_QUERY_SELECT || ret == PGSQL_QUERY_UNKNOWN)) {
-			ret = parser_refine_command_type(ret, text);
-		}
+			if (text && (ret == PGSQL_QUERY_SELECT || ret == PGSQL_QUERY_UNKNOWN)) {
+				ret = parser_refine_command_type(ret, text);
+			}
 #else
-		// ParserSQL is asked only where its answer can differ: a SELECT is decided by
-		// parser_refine_command_type(), and the legacy classifier names the rest the same way except
-		// CREATE/ALTER/DROP (no subtypes in ParserSQL) and ROLLBACK (ROLLBACK TO SAVEPOINT).
-		// pgsql_parser_command_type_unit-t fails if a ParserSQL change breaks that.
-		if (text) {
-			ret = parser_refine_command_type(PGSQL_QUERY_UNKNOWN, text);
-			if (ret == PGSQL_QUERY_UNKNOWN) {
-				const char* p = first_keyword(text);
-				if (pgsql_stmt_first_keyword_is(p, "CREATE") == false && pgsql_stmt_first_keyword_is(p, "ALTER") == false &&
-					pgsql_stmt_first_keyword_is(p, "DROP") == false && pgsql_stmt_first_keyword_is(p, "ROLLBACK") == false) {
-					ret = legacy_command_type(text);
+			// ParserSQL is asked only where its answer can differ: a SELECT is decided by
+			// parser_refine_command_type(), and the legacy classifier names the rest the same way except
+			// CREATE/ALTER/DROP (no subtypes in ParserSQL) and ROLLBACK (ROLLBACK TO SAVEPOINT).
+			// pgsql_parser_command_type_unit-t fails if a ParserSQL change breaks that.
+			if (text) {
+				ret = parser_refine_command_type(PGSQL_QUERY_UNKNOWN, text);
+				if (ret == PGSQL_QUERY_UNKNOWN) {
+					const char* p = first_keyword(text);
+					if (pgsql_stmt_first_keyword_is(p, "CREATE") == false && pgsql_stmt_first_keyword_is(p, "ALTER") == false &&
+						pgsql_stmt_first_keyword_is(p, "DROP") == false && pgsql_stmt_first_keyword_is(p, "ROLLBACK") == false) {
+						ret = legacy_command_type(text);
+					}
+				}
+				if (ret == PGSQL_QUERY_UNKNOWN) {
+					ret = parsersql_command_type_pgsql(text, strlen(text)); // NOSONAR
+					if (ret == PGSQL_QUERY_SELECT || ret == PGSQL_QUERY_UNKNOWN) {
+						ret = parser_refine_command_type(ret, text);
+					}
 				}
 			}
-			if (ret == PGSQL_QUERY_UNKNOWN) {
-				ret = parsersql_command_type_pgsql(text, strlen(text)); // NOSONAR
-				if (ret == PGSQL_QUERY_SELECT || ret == PGSQL_QUERY_UNKNOWN) {
-					ret = parser_refine_command_type(ret, text);
-				}
-			}
-		}
 #endif
-		// ParserSQL cannot parse the tokenizer digest when it holds '?' placeholders or
-		// statements outside its grammar. Fall back to the legacy classifier, as MySQL
-		// does, so the command counters keep a meaningful value (#6454).
-		if (ret == PGSQL_QUERY_UNKNOWN) {
+			// ParserSQL cannot parse the tokenizer digest when it holds '?' placeholders or
+			// statements outside its grammar. Fall back to the legacy classifier, as MySQL
+			// does, so the command counters keep a meaningful value (#6454).
+			if (ret == PGSQL_QUERY_UNKNOWN) {
+				ret = legacy_command_type(text);
+			}
+		} else {
 			ret = legacy_command_type(text);
 		}
-	} else {
-		ret = legacy_command_type(text);
-	}
+		return ret;
+	};
+#ifdef PROXYSQL31
+	// The v3.1 classifier uses the digest as its entire input: the answer is kept with
+	// everything else derived from that digest (see query_classification_cache.h).
+	const auto ret = qp->digest_text == nullptr ? classify() : static_cast<PGSQL_QUERY_command>(
+		pgsql_query_classification_cache().get_digest(QC_COMMAND, text, qp->digest, pgsql_thread___query_digests_max_digest_length,
+			pgsql_thread___query_processor_parser,
+			[&] { return static_cast<uint32_t>(classify()); }));
+#else
+	const auto ret = classify();
+#endif
 
 	// query_prefix is only set when digests are disabled; it is owned here in both modes
 	if (qp->query_prefix) {

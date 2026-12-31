@@ -1,4 +1,4 @@
-// Patched ParserSQL capability fixtures for the MySQL analytical SELECT contract.
+// ParserSQL capability fixtures for the MySQL analytical SELECT contract.
 //
 // This target is deliberately parser-only. It records what the vendored
 // Parser<Dialect::MySQL> actually produces, including incomplete ASTs and
@@ -135,7 +135,7 @@ void run_fixture(const ParseFixture& fixture) {
 		ok(result.ast->type == fixture.root, "%s: AST root", fixture.name);
 	}
 	if (fixture.emitted != nullptr) {
-		ok(emitted == fixture.emitted, "%s: emitted SQL", fixture.name);
+		ok(emitted == fixture.emitted, "%s: emitted SQL (actual '%s')", fixture.name, emitted.c_str());
 	}
 	ok(parser_complete_select(result) == fixture.parser_gate,
 	   "%s: parser-complete-select gate", fixture.name);
@@ -366,10 +366,10 @@ const ParseFixture kParseFixtures[] = {
 		NodeType::NODE_SELECT_STMT, "", "SELECT * FROM t1, t2", true, Disposition::CANDIDATE,
 	},
 	{
-		"STRAIGHT_JOIN after FROM is partial",
+		"STRAIGHT_JOIN after FROM parses",
 		"SELECT * FROM t1 STRAIGHT_JOIN t2 ON t1.id = t2.id",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "STRAIGHT_JOIN", "SELECT * FROM t1", false, Disposition::PARSER_GAP,
+		ParseResult::OK, StmtType::SELECT, true, true,
+		NodeType::NODE_SELECT_STMT, "", "SELECT * FROM t1 STRAIGHT_JOIN t2 ON t1.id = t2.id", true, Disposition::DEFERRED,
 	},
 	{
 		"group by with rollup is parsed but deferred",
@@ -439,10 +439,10 @@ const ParseFixture kParseFixtures[] = {
 		"SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id)", true, Disposition::DEFERRED,
 	},
 	{
-		"ANY subquery is partial",
+		"ANY subquery parses",
 		"SELECT * FROM t WHERE a = ANY (SELECT a FROM u)",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "SELECT a FROM u)", "SELECT * FROM t WHERE a", false, Disposition::PARSER_GAP,
+		ParseResult::OK, StmtType::SELECT, true, true,
+		NodeType::NODE_SELECT_STMT, "", "SELECT * FROM t WHERE a = ANY (SELECT a FROM u)", true, Disposition::DEFERRED,
 	},
 	{
 		"ALL subquery parses",
@@ -534,16 +534,16 @@ const ParseFixture kParseFixtures[] = {
 		"SELECT NEXTVAL('s'), SETVAL('s', 1)", true, Disposition::REFUSED,
 	},
 	{
-		"aggregate DISTINCT produces an incomplete AST",
+		"aggregate DISTINCT is refused by default",
 		"SELECT COUNT(DISTINCT a) FROM t",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "DISTINCT a) FROM t", "SELECT ", false, Disposition::PARSER_GAP,
+		ParseResult::PARTIAL, StmtType::SELECT, false, false,
+		NodeType::NODE_UNKNOWN, "DISTINCT a) FROM t", "", false, Disposition::PARSER_GAP,
 	},
 	{
-		"sum DISTINCT produces an incomplete AST",
+		"sum DISTINCT is refused by default",
 		"SELECT SUM(DISTINCT a) FROM t",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "DISTINCT a) FROM t", "SELECT ", false, Disposition::PARSER_GAP,
+		ParseResult::PARTIAL, StmtType::SELECT, false, false,
+		NodeType::NODE_UNKNOWN, "DISTINCT a) FROM t", "", false, Disposition::PARSER_GAP,
 	},
 
 	// --- typed SELECT and literal syntax -----------------------------------
@@ -574,22 +574,22 @@ const ParseFixture kParseFixtures[] = {
 		NodeType::NODE_SELECT_STMT, "", "SELECT 0x41, X'41', b'101'", true, Disposition::DEFERRED,
 	},
 	{
-		"standard DATE literal is left unparsed",
+		"standard DATE literal parses",
 		"SELECT DATE '2024-01-01'",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "DATE '2024-01-01'", "SELECT ", false, Disposition::PARSER_GAP,
+		ParseResult::OK, StmtType::SELECT, true, true,
+		NodeType::NODE_SELECT_STMT, "", "SELECT DATE '2024-01-01'", true, Disposition::DEFERRED,
 	},
 	{
-		"national string literal is left unparsed",
+		"national string literal is refused",
 		"SELECT N'abc'",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "N'abc'", "SELECT ", false, Disposition::PARSER_GAP,
+		ParseResult::PARTIAL, StmtType::SELECT, false, false,
+		NodeType::NODE_UNKNOWN, "N'abc'", "", false, Disposition::PARSER_GAP,
 	},
 	{
-		"unary BINARY operator is left unparsed",
+		"unary BINARY operator parses",
 		"SELECT BINARY 'a'",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "BINARY 'a'", "SELECT ", false, Disposition::PARSER_GAP,
+		ParseResult::OK, StmtType::SELECT, true, true,
+		NodeType::NODE_SELECT_STMT, "", "SELECT BINARY 'a'", true, Disposition::DEFERRED,
 	},
 	{
 		"null-safe equality preserves its operator",
@@ -611,17 +611,16 @@ const ParseFixture kParseFixtures[] = {
 		false, Disposition::PARSER_GAP,
 	},
 	{
-		"LIKE ESCAPE is partial",
+		"LIKE ESCAPE parses",
 		"SELECT * FROM t WHERE a LIKE '%x%' ESCAPE '!'",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "ESCAPE", "SELECT * FROM t WHERE a LIKE '%x%'",
-		false, Disposition::PARSER_GAP,
+		ParseResult::OK, StmtType::SELECT, true, true,
+		NodeType::NODE_SELECT_STMT, "", "SELECT * FROM t WHERE a LIKE '%x%' ESCAPE '!'", true, Disposition::DEFERRED,
 	},
 	{
-		"IS UNKNOWN is partial",
+		"IS UNKNOWN is refused",
 		"SELECT * FROM t WHERE a IS UNKNOWN",
-		ParseResult::OK, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "UNKNOWN", "SELECT * FROM t WHERE a",
+		ParseResult::PARTIAL, StmtType::SELECT, false, false,
+		NodeType::NODE_UNKNOWN, "UNKNOWN", "",
 		false, Disposition::PARSER_GAP,
 	},
 	{
@@ -639,8 +638,8 @@ const ParseFixture kParseFixtures[] = {
 	{
 		"MySQL executable comment is rejected",
 		"SELECT /*!40101 1 */",
-		ParseResult::ERROR, StmtType::SELECT, false, true,
-		NodeType::NODE_SELECT_STMT, "/", "SELECT ", false, Disposition::PARSER_GAP,
+		ParseResult::ERROR, StmtType::SELECT, false, false,
+		NodeType::NODE_UNKNOWN, "/", "", false, Disposition::PARSER_GAP,
 	},
 	{
 		"select option HIGH_PRIORITY is retained",

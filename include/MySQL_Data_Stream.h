@@ -357,7 +357,8 @@ class MySQL_Data_Stream
 		myconn->statuses.myconnpoll_get++;
 		mc->myds=this;
 #ifdef PROXYSQL31
-		account_backend_attachment();
+		if (sess && sess->thread && sess->thread->track_backend_ownership)
+			account_backend_attachment();
 #endif
 		encrypted = false; // this is the default
 		// PMC-10005
@@ -393,7 +394,7 @@ class MySQL_Data_Stream
 	void detach_connection() {
 		assert(myconn);
 #ifdef PROXYSQL31
-		account_backend_detachment();
+		if (backend_attachment_accounted) account_backend_detachment();
 #endif
 		myconn->statuses.myconnpoll_put++;
 		statuses.myconnpoll_put++;

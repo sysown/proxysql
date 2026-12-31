@@ -484,9 +484,9 @@ FlushVariableStats ProxySQL_Admin::flush_mysql_variables___database_to_runtime(S
 				"default_collation_connection",
 				"default_charset",
 				"show_processlist_extended",
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 				"session_idle_show_processlist",
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 				"processlist_max_query_length"
 			},
 			[](const std::string& varname, const char *varvalue, SQLite3DB* db) {
@@ -503,11 +503,11 @@ FlushVariableStats ProxySQL_Admin::flush_mysql_variables___database_to_runtime(S
 					}
 				} else if (varname == "show_processlist_extended") {
 					GloAdmin->variables.mysql_processlist.show_extended = atoi(varvalue);
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 				} else if (varname == "session_idle_show_processlist") {
 					GloAdmin->variables.mysql_processlist.show_idle_session =
 						strcasecmp(varvalue, "true") == 0 || strcasecmp(varvalue, "1") == 0;
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 				} else if (varname == "processlist_max_query_length") {
 					GloAdmin->variables.mysql_processlist.max_query_length = atoi(varvalue);
 				}
@@ -1040,12 +1040,12 @@ FlushVariableStats ProxySQL_Admin::flush_pgsql_variables___database_to_runtime(S
 				proxy_debug(PROXY_DEBUG_ADMIN, 4, "Set variable %s with value \"%s\"\n", r->fields[0], value);
 				if (strcmp(r->fields[0], (char*)"show_processlist_extended") == 0) {
 					variables.pgsql_processlist.show_extended = atoi(value);
-#ifdef IDLE_THREADS
+#ifdef PROXYSQL_IDLE_SESSIONS
 				} else if (strcmp(r->fields[0], (char*)"session_idle_show_processlist") == 0) {
 					// The stored value is "true"/"false"; atoi() made it always false.
 					variables.pgsql_processlist.show_idle_session =
 						strcasecmp(value, "true") == 0 || strcasecmp(value, "1") == 0;
-#endif // IDLE_THREADS
+#endif // PROXYSQL_IDLE_SESSIONS
 				} else if (strcmp(r->fields[0], (char*)"processlist_max_query_length") == 0) {
 					variables.pgsql_processlist.max_query_length = atoi(value);
 				}

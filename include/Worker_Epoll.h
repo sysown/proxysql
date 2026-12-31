@@ -2,14 +2,21 @@
 
 // A worker owns every watched session. Only the epoll descriptor participates
 // in the normal poll loop. No cross-thread delivery or session migration.
-#if defined(PROXYSQL31) && defined(__linux__)
-#ifndef PROXYSQL_WORKER_EPOLL
-#define PROXYSQL_WORKER_EPOLL 1
-#endif
-#endif
+// On FreeBSD and macOS the descriptor is a kqueue: "epoll" stands for both.
+#include "proxy_defines.h"
 
 #if PROXYSQL_WORKER_EPOLL
+#include <cassert>
+#ifdef __linux__
 #include <sys/epoll.h>
+#else
+#include <sys/types.h>
+#include <sys/event.h>
+#undef EV_ERROR // libev has an enumerator with this name
+#include <sys/time.h>
+#include <fcntl.h>
+#include <climits>
+#endif
 #include <poll.h>
 #include <vector>
 #include <unistd.h>
@@ -29,8 +36,18 @@ class Worker_Epoll {
 	std::vector<unsigned> indices;
 	uint64_t next_id = 0;
 	std::unordered_map<uint64_t, void*> owners;
+	unsigned high_watermark = minimum_threshold;
+	unsigned low_watermark = minimum_threshold * 3 / 4;
 
 public:
+	// The client closed its sending side. Interests and events use poll()'s bits.
+	// macOS has no POLLRDHUP: there the value never reaches poll().
+#ifdef POLLRDHUP
+	static constexpr short hangup = POLLRDHUP;
+#else
+	static constexpr short hangup = 0x2000;
+#endif
+
 	struct Watch {
 		uint64_t id = 0;
 		int fd = -1;
@@ -41,6 +58,82 @@ public:
 	PtrArray idle;
 	bool check_kills = false;
 
+private:
+#ifdef __linux__
+	using Event = epoll_event;
+	static_assert(EPOLLIN == POLLIN && EPOLLOUT == POLLOUT && EPOLLERR == POLLERR &&
+		EPOLLHUP == POLLHUP && EPOLLRDHUP == POLLRDHUP, "epoll and poll events must match");
+
+	static int open_queue() { return epoll_create1(EPOLL_CLOEXEC); }
+
+	bool set_interest(const Watch& w, int fd, uint64_t id, short interest) {
+		epoll_event ev{};
+		ev.events = interest;
+		ev.data.u64 = id;
+		return epoll_ctl(efd, w.id ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ev) == 0;
+	}
+
+	void clear_interest(const Watch& w) { epoll_ctl(efd, EPOLL_CTL_DEL, w.fd, nullptr); }
+
+	int fetch(Event *events, int capacity) { return epoll_wait(efd, events, capacity, 0); }
+	static uint64_t event_id(const Event& ev) { return ev.data.u64; }
+	static short event_bits(const Event& ev, short) { return static_cast<short>(ev.events); }
+#else
+	using Event = struct kevent;
+
+	static int open_queue() {
+		const int fd = kqueue();
+		if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+		return fd;
+	}
+
+	// The read filter is always set, as epoll always reports errors. Without POLLIN
+	// data must not trigger it, hence a low-water mark that is never reached. macOS
+	// lowers that mark to the size of the receive buffer, so a full buffer does
+	// trigger it: EV_CLEAR makes that happen once instead of on every pass.
+	bool set_interest(const Watch& w, int fd, uint64_t id, short interest) {
+		struct kevent ev[3];
+		int n = 0;
+		void *owner = reinterpret_cast<void*>(static_cast<uintptr_t>(id));
+		const short changed = w.interest ^ interest;
+		if (!w.id || (changed & (POLLIN | hangup))) {
+			// EV_ADD does not change the flags of a filter that exists.
+			if (w.id) EV_SET(&ev[n++], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+			if (interest & POLLIN) EV_SET(&ev[n++], fd, EVFILT_READ, EV_ADD, 0, 0, owner);
+			else EV_SET(&ev[n++], fd, EVFILT_READ, EV_ADD | EV_CLEAR, NOTE_LOWAT, INT_MAX, owner);
+		}
+		if (changed & POLLOUT)
+			EV_SET(&ev[n++], fd, EVFILT_WRITE, (interest & POLLOUT) ? EV_ADD : EV_DELETE, 0, 0, owner);
+		// All the changes are applied even if the call is interrupted.
+		return !n || kevent(efd, ev, n, nullptr, 0, nullptr) == 0 || errno == EINTR;
+	}
+
+	void clear_interest(const Watch& w) {
+		struct kevent ev[2];
+		int n = 0;
+		if (w.interest & POLLOUT) EV_SET(&ev[n++], w.fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+		EV_SET(&ev[n++], w.fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+		kevent(efd, ev, n, nullptr, 0, nullptr);
+	}
+
+	int fetch(Event *events, int capacity) {
+		const timespec now{};
+		return kevent(efd, nullptr, 0, events, capacity, &now);
+	}
+	static uint64_t event_id(const Event& ev) { return reinterpret_cast<uintptr_t>(ev.udata); }
+	// 0 when there is nothing the watch asked for. A client can get one event per filter.
+	static short event_bits(const Event& ev, short interest) {
+		const bool eof = ev.flags & EV_EOF;
+		short bits = 0;
+		if (ev.filter == EVFILT_WRITE) bits = eof ? POLLOUT | POLLHUP : POLLOUT;
+		else bits = interest & (eof ? POLLIN | hangup : POLLIN);
+		// At EOF fflags holds the error of the socket, such as a connection reset.
+		if (eof && ev.fflags) bits |= POLLERR | POLLHUP;
+		return bits;
+	}
+#endif
+
+public:
 	Worker_Epoll() = default;
 	Worker_Epoll(const Worker_Epoll&) = delete;
 	Worker_Epoll& operator=(const Worker_Epoll&) = delete;
@@ -49,19 +142,24 @@ public:
 	bool enabled() const { return efd >= 0; }
 
 	// Per-worker occupancy, including parked clients. No descriptor scan.
-	static constexpr unsigned high = 128;
-	static constexpr unsigned low = high * 3 / 4;
+	static constexpr unsigned minimum_threshold = 8;
 	static constexpr uint64_t cooldown_us = 1000000;
+
+	void set_threshold(unsigned high) {
+		assert(high >= minimum_threshold);
+		high_watermark = high;
+		low_watermark = static_cast<unsigned>(3ULL * high / 4);
+	}
 
 	bool want(unsigned sessions, uint64_t now) const {
 		if (failed) return false;
 		if (now < next_switch) return enabled();
-		return sessions >= (enabled() ? low : high);
+		return sessions >= (enabled() ? low_watermark : high_watermark);
 	}
 
 	void start(uint64_t now) {
 		if (enabled()) return;
-		efd = epoll_create1(EPOLL_CLOEXEC);
+		efd = open_queue();
 		next_switch = now + (enabled() ? cooldown_us : 60 * cooldown_us);
 	}
 
@@ -93,15 +191,13 @@ public:
 		if (!enabled() || fd <= 0) return false;
 		if (w.id && fd != w.fd) forget(s);
 		if (w.id && w.interest == interest) return true;
-		epoll_event ev{};
-		ev.events = interest;
-		ev.data.u64 = w.id ? w.id : ++next_id;
-		if (epoll_ctl(efd, w.id ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ev) != 0) {
+		const uint64_t id = w.id ? w.id : ++next_id;
+		if (!set_interest(w, fd, id, interest)) {
 			failed = true;
 			return false;
 		}
 		if (!w.id) {
-			w.id = ev.data.u64;
+			w.id = id;
 			w.fd = fd;
 			owners.emplace(w.id, s);
 		}
@@ -117,8 +213,8 @@ public:
 		// Keep the read watch until pipelined input actually arrives. A
 		// request/response client needs no MOD at checkout or release.
 		const auto& w = s->frontend_watch;
-		if (w.id && w.fd == front->fd && w.interest == (POLLIN | POLLRDHUP)) return true;
-		return watch(s, POLLRDHUP);
+		if (w.id && w.fd == front->fd && w.interest == (POLLIN | hangup)) return true;
+		return watch(s, hangup);
 	}
 
 	// The stream array still owns timestamps and scheduler indices. Build
@@ -134,7 +230,8 @@ public:
 			if (ds && ds->myds_type == MYDS_FRONTEND && ds->sess && ds == ds->sess->client_myds &&
 				ds->fd > 0 && !ds->sess->mirror) {
 				short mask = polls.fds[i].events;
-				if (mask & POLLIN) mask |= POLLRDHUP;
+				// Without POLLRDHUP a waiter has no event to ask poll() for.
+				if ((mask & POLLIN) || ds->sess->waiter_node.session) mask |= hangup;
 				if (!watch(ds->sess, mask)) return;
 			} else {
 				indices.push_back(i);
@@ -171,7 +268,7 @@ public:
 	// Retain the checkout probe in that case, or if coverage was lost.
 	bool covers_waiter(const Watch& w, int fd) const {
 		return enabled() && !failed && !full_batch && fd > 0 && w.id && w.fd == fd &&
-			(w.interest & POLLRDHUP);
+			(w.interest & hangup);
 	}
 
 	template<class Session>
@@ -190,7 +287,7 @@ public:
 		if (!w.id) return;
 		owners.erase(w.id);
 		if (enabled() && s->client_myds && w.fd == s->client_myds->fd)
-			epoll_ctl(efd, EPOLL_CTL_DEL, w.fd, nullptr);
+			clear_interest(w);
 		w = {};
 	}
 
@@ -198,19 +295,20 @@ public:
 	bool collect(Handler handle) {
 		// Limit work per pass. The epoll fd stays readable for any remainder.
 		constexpr int capacity = 256;
-		epoll_event events[capacity];
+		Event events[capacity];
 		int count;
-		do { count = epoll_wait(efd, events, capacity, 0); } while (count < 0 && errno == EINTR);
+		do { count = fetch(events, capacity); } while (count < 0 && errno == EINTR);
 		if (count < 0) { failed = true; return false; }
 		full_batch = count == capacity;
 		for (int i = 0; i < count; ++i) {
 			// A reused fd cannot deliver an old notification to a new client.
-			const uint64_t id = events[i].data.u64;
+			const uint64_t id = event_id(events[i]);
 			auto pos = owners.find(id);
 			if (pos == owners.end()) continue;
 			auto *s = static_cast<Session*>(pos->second);
-			if (s->client_myds && s->client_myds->fd == s->frontend_watch.fd)
-				handle(s, events[i].events);
+			const short bits = event_bits(events[i], s->frontend_watch.interest);
+			if (bits && s->client_myds && s->client_myds->fd == s->frontend_watch.fd)
+				handle(s, bits);
 		}
 		return true;
 	}

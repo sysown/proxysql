@@ -116,6 +116,8 @@ class Query_Info {
 	uint64_t waiting_since;
 	// The request returned more than one result (multi-statement or CALL); see #6229.
 	bool multi_result;
+	// LogQuery() ran for this request, which also set end_time: RequestEnd() must not run it again.
+	bool logged = false;
 	std::string show_warnings_prev_query_digest;
 
 	Query_Info();
