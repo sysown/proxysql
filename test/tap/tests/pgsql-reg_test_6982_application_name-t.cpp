@@ -234,7 +234,7 @@ static void test_local_simple(const string& m) {
 	const int sent = sets_in_log(from);
 	ok(sent == 0, "%sPostgreSQL ran no SET of the name (%d)", m.c_str(), sent);
 
-	for (const char* sql : { "SET application_name TO 'm'; SELECT 1", "RESET application_name; SELECT 1", "SET application_name TO E'e'" }) {
+	for (const char* sql : { "SET application_name TO 'm'; SELECT 1", "RESET application_name; SELECT 1" }) {
 		PGConnPtr c = client("login_c");
 		const string r = run(c, sql);
 		const int locked = locked_on(c);
@@ -248,6 +248,36 @@ static void test_local_simple(const string& m) {
 	PGConnPtr a = client("login_a");
 	is(run(a, "RESET ALL; SELECT 1"), "1", m + "RESET ALL; SELECT 1 is not refused");
 	ok(locked_on(a) == -1, "%sRESET ALL; SELECT 1 does not lock the session", m.c_str());
+}
+
+// A value ProxySQL cannot read is refused as another setting's is: PostgreSQL, told a name ProxySQL does not know,
+// would keep it for the next client.
+static void test_unreadable(const string& m, bool forward, bool extended) {
+	const string how = m + (extended ? "extended " : "simple ");
+	PGConnPtr a = client("login_a");
+	for (const char* value : { "E'e'", "$$e$$", "U&'e'", "-1", "1.5", "007" }) {
+		const string sql = string("SET application_name TO ") + value;
+		const string r = run(a, sql, extended);
+		const string msg = string("invalid value for parameter \"application_name\": \"") + value + "\"";
+		is(r, "ERR 22023", how + sql + " is refused");
+		ok(strstr(PQerrorMessage(a.get()), msg.c_str()) != NULL, "%sthe error says: %s (%s)", how.c_str(), msg.c_str(), PQerrorMessage(a.get()));
+	}
+	is(show(a, extended), "login_a", how + "the refused SETs leave the name");
+	ok(locked_on(a) == -1, "%sthe refused SETs do not lock the session", how.c_str());
+	is(on_server(a), forward ? "login_a" : "proxysql", how + "the refused SETs leave the name on the server");
+
+	PGConnPtr off = client("login_o", "options='-c standard_conforming_strings=off'");
+	is(run(off, "SET application_name TO 'a\\\\b'", extended), "ERR 22023", how + "a backslash with standard_conforming_strings off is refused");
+	is(show(off, extended), "login_o", how + "the refused backslash leaves the name");
+
+	run(a, "BEGIN");
+	run(a, "SET application_name TO E'e'", extended);
+	is(run(a, "SELECT 1", extended), "ERR 25P02", how + "the refused SET aborts the transaction");
+	run(a, "ROLLBACK");
+	is(run(a, "SELECT 1", extended) + " " + show(a, extended), "1 login_a", how + "the session goes on after the ROLLBACK");
+	if (extended) return;
+	is(run(a, "SET application_name TO E'e'; SELECT 1"), "1", how + "in a query of several statements PostgreSQL reads it");
+	ok(locked_on(a) == HG, "%s... and the session is locked", how.c_str());
 }
 
 // Issue #6982: the extended SET reached the pooled connection.
@@ -319,6 +349,7 @@ static void test_local_implicit_txn(const string& m, bool native) {
 		{ { x, "SELECT 1/0" }, "[SET] !22012 ZI", "before" },
 		{ { "INSERT INTO reg_test_6982 VALUES (1)", x, "SELECT 1/0" }, "[INSERT 0 1] [SET] !22012 ZI", "before" },
 		{ { x, "SET TimeZone TO 'bad'" }, "[SET] !22023 ZI", "before" },
+		{ { x, "SET application_name TO E'e'" }, "[SET] !22023 ZI", "before" },
 		{ { "RESET application_name", "SELECT 1/0" }, "[RESET] !22012 ZI", "before" },
 		{ { x, "SELECT 1" }, "[SET] 1 [SELECT 1] ZI", "x" },
 		{ { "SELECT 1", x }, "1 [SELECT 1] [SET] ZI", "x" },
@@ -706,7 +737,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (27 + 2 + 22 + 38 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24) + 3);
+	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19)) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -723,6 +754,8 @@ int main(int, char**) {
 		test_local_simple(proto + "false: ");
 		test_local_set_config(proto + "false: ");
 		test_local_extended(proto + "false: ");
+		test_unreadable(proto + "false: ", false, false);
+		test_unreadable(proto + "false: ", false, true);
 		test_local_implicit_txn(proto + "false: ", native);
 		test_parameter_status(proto + "false, simple: ", false);
 		test_parameter_status(proto + "false, extended: ", true);
@@ -732,6 +765,8 @@ int main(int, char**) {
 		ok(set_mode(true, native), "%spgsql-forward_application_name=true", proto.c_str());
 		test_forward(proto + "true, simple: ", false);
 		test_forward(proto + "true, extended: ", true);
+		test_unreadable(proto + "true: ", true, false);
+		test_unreadable(proto + "true: ", true, true);
 		test_forward_frames(proto + "true: ");
 		test_forward_set_config(proto + "true: ");
 		test_parameter_status(proto + "true, simple: ", false);

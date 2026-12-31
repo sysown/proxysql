@@ -50,7 +50,7 @@ enum class PgSQL_App_Name_Set {
  *        changes spaces and comments inside a literal.
  * @param text One statement, NUL-terminated after it.
  * @param scs_off standard_conforming_strings is off, so '\' in a literal is an escape.
- * @param name The name as written, when NAME is returned.
+ * @param name The name, or for UNREADABLE the value's text for the error message.
  */
 PgSQL_App_Name_Set pgsql_read_set_application_name(const char* text, bool scs_off, std::string& name);
 

@@ -150,7 +150,7 @@ struct App_Name_Case {
 	const char* text;
 	bool scs_off;
 	PgSQL_App_Name_Set result;
-	const char* name;   // when result is NAME
+	const char* name;   // the name, or for UNREADABLE the value as written
 };
 
 // Issue #6982: the shared SET parser collapses spaces and drops comments inside a literal.
@@ -165,27 +165,27 @@ static const std::vector<App_Name_Case> app_name_sets = {
 	{ "SET application_name = MyApp", false, PgSQL_App_Name_Set::NAME, "myapp" },
 	{ "SET application_name = \"MyApp\"", false, PgSQL_App_Name_Set::NAME, "MyApp" },
 	{ "SET application_name TO 'a\\b'", false, PgSQL_App_Name_Set::NAME, "a\\b" },
-	{ "SET application_name TO 'a\\b'", true, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO 'a\\\\b'", true, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO E'a'", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO e'a\\\\'", true, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO E 'a'", false, PgSQL_App_Name_Set::UNREADABLE, "" },   // PostgreSQL refuses it
+	{ "SET application_name TO 'a\\b'", true, PgSQL_App_Name_Set::UNREADABLE, "'a\\b'" },
+	{ "SET application_name TO 'a\\\\b'", true, PgSQL_App_Name_Set::UNREADABLE, "'a\\\\b'" },
+	{ "SET application_name TO E'a'", false, PgSQL_App_Name_Set::UNREADABLE, "E'a'" },
+	{ "SET application_name TO e'a\\\\'", true, PgSQL_App_Name_Set::UNREADABLE, "e'a\\\\'" },
+	{ "SET application_name TO E 'a'", false, PgSQL_App_Name_Set::UNREADABLE, "E 'a'" },   // PostgreSQL refuses it
 	{ "SET application_name TO e", false, PgSQL_App_Name_Set::NAME, "e" },
-	{ "SET application_name TO $$a$$", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO U&'a'", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO my-app", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO $$a$$", false, PgSQL_App_Name_Set::UNREADABLE, "$$a$$" },
+	{ "SET application_name TO U&'a'", false, PgSQL_App_Name_Set::UNREADABLE, "U&'a'" },
+	{ "SET application_name TO my-app", false, PgSQL_App_Name_Set::UNREADABLE, "my-app" },
 	{ "SET application_name TO 123", false, PgSQL_App_Name_Set::NAME, "123" },
 	{ "SET application_name = 0;", false, PgSQL_App_Name_Set::NAME, "0" },
-	{ "SET application_name TO 007", false, PgSQL_App_Name_Set::UNREADABLE, "" },   // PostgreSQL stores 7
-	{ "SET application_name TO -1", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO 1.5", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO 1_000", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO 12ab", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO 'a', 'b'", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO 'a' 'b'", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO 'a", false, PgSQL_App_Name_Set::UNREADABLE, "" },
-	{ "SET application_name TO \"\"", false, PgSQL_App_Name_Set::UNREADABLE, "" },   // PostgreSQL refuses it
-	{ "SET application_name TO 'a'; SELECT 1", false, PgSQL_App_Name_Set::UNREADABLE, "" },
+	{ "SET application_name TO 007", false, PgSQL_App_Name_Set::UNREADABLE, "007" },   // PostgreSQL stores 7
+	{ "SET application_name TO -1", false, PgSQL_App_Name_Set::UNREADABLE, "-1" },
+	{ "SET application_name TO 1.5", false, PgSQL_App_Name_Set::UNREADABLE, "1.5" },
+	{ "SET application_name TO 1_000", false, PgSQL_App_Name_Set::UNREADABLE, "1_000" },
+	{ "SET application_name TO 12ab", false, PgSQL_App_Name_Set::UNREADABLE, "12ab" },
+	{ "SET application_name TO 'a', 'b'", false, PgSQL_App_Name_Set::UNREADABLE, "'a', 'b'" },
+	{ "SET application_name TO 'a' 'b'", false, PgSQL_App_Name_Set::UNREADABLE, "'a' 'b'" },
+	{ "SET application_name TO 'a", false, PgSQL_App_Name_Set::UNREADABLE, "'a" },
+	{ "SET application_name TO \"\"", false, PgSQL_App_Name_Set::UNREADABLE, "\"\"" },   // PostgreSQL refuses it
+	{ "SET application_name TO 'a'; SELECT 1", false, PgSQL_App_Name_Set::UNREADABLE, "'a'; SELECT 1" },
 	{ "SET LOCAL application_name TO 'a'", false, PgSQL_App_Name_Set::OTHER, "" },
 	{ "SET application_name TO DEFAULT", false, PgSQL_App_Name_Set::OTHER, "" },
 	{ "SET application_name_x TO 'a'", false, PgSQL_App_Name_Set::OTHER, "" },
@@ -224,7 +224,7 @@ static void test_application_name() {
 	for (const auto& c : app_name_sets) {
 		std::string name;
 		const PgSQL_App_Name_Set r = pgsql_read_set_application_name(c.text, c.scs_off, name);
-		ok(r == c.result && (r != PgSQL_App_Name_Set::NAME || name == c.name),
+		ok(r == c.result && (r == PgSQL_App_Name_Set::OTHER || name == c.name),
 		   "application_name SET, scs_off=%d: %s (got %d, '%s')", c.scs_off, c.text, (int)r, name.c_str());
 	}
 	for (const char* t : app_name_shows) ok(pgsql_is_show_application_name(t), "application_name SHOW: %s", t);

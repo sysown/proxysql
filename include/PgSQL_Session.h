@@ -500,6 +500,8 @@ private:
 	// pending: an extended SET, recorded with extq_record_pending_set() instead.
 	PgSQL_Apply_Result apply_tracked_variable(int idx, std::string value,
 		std::vector<std::pair<std::string, std::string>>& param_status, bool pending = false);
+	// Answers 22023, PostgreSQL's error for a value a setting does not take.
+	void refuse_parameter_value(const char* name, const std::string& value);
 	// apply_tracked_variable()'s checks, with no reply: `value` after the validator's transform, or LOCK,
 	// UNCHANGED, FAILED (the validator refused it).
 	PgSQL_Apply_Result check_tracked_value(int idx, std::string& value);

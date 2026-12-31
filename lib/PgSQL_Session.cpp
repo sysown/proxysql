@@ -5377,6 +5377,18 @@ PgSQL_Apply_Result PgSQL_Session::check_tracked_value(int idx, std::string& valu
 	return PgSQL_Apply_Result::APPLIED;
 }
 
+void PgSQL_Session::refuse_parameter_value(const char* name, const std::string& value) {
+	const std::string msg = std::string("invalid value for parameter \"") + name + "\": \"" + value + "\"";
+	proxy_error("%s\n", msg.c_str());
+
+	client_myds->DSS = STATE_QUERY_SENT_NET;
+
+	const char txn_state = txn_state_for_local_error();
+	const bool send_ready_packet = extq_flush_segment == false;
+	client_myds->myprot.generate_error_packet(true, send_ready_packet, msg.c_str(),
+		PGSQL_ERROR_CODES::ERRCODE_INVALID_PARAMETER_VALUE, false, true, NULL, txn_state);
+}
+
 PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string value,
 	std::vector<std::pair<std::string, std::string>>& param_status, bool pending) {
 	const char* name = pgsql_tracked_variables[idx].set_variable_name;
@@ -5388,20 +5400,7 @@ PgSQL_Apply_Result PgSQL_Session::apply_tracked_variable(int idx, std::string va
 		return checked;
 	}
 	if (checked == PgSQL_Apply_Result::FAILED) {
-		char* m = NULL;
-		char* errmsg = NULL;
-		proxy_error("invalid value for parameter \"%s\": \"%s\"\n", name, value.c_str());
-		m = (char*)"invalid value for parameter \"%s\": \"%s\"";
-		errmsg = (char*)malloc(value.length() + strlen(name) + strlen(m));
-		snprintf(errmsg, value.length() + strlen(name) + strlen(m), m, name, value.c_str());
-
-		client_myds->DSS = STATE_QUERY_SENT_NET;
-
-		const char txn_state = txn_state_for_local_error();
-		const bool send_ready_packet = extq_flush_segment == false;
-		client_myds->myprot.generate_error_packet(true, send_ready_packet, errmsg,
-			PGSQL_ERROR_CODES::ERRCODE_INVALID_PARAMETER_VALUE, false, true, NULL, txn_state);
-		free(errmsg);
+		refuse_parameter_value(name, value);
 		return PgSQL_Apply_Result::ERROR_SENT;
 	}
 
@@ -5492,8 +5491,10 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 	std::string app_name;
 	const PgSQL_App_Name_Set name_set = pgsql_read_set_application_name((const char*)CurrentQuery.QueryPointer, client_scs_off(this), app_name);
 	if (name_set == PgSQL_App_Name_Set::UNREADABLE) {
-		unable_to_parse_set_statement(lock_hostgroup, true);
-		return PgSQL_Local_Reply::NONE;
+		// The setting has no validator to refuse it: any text is a valid name.
+		refuse_parameter_value(pgsql_tracked_variables[PGSQL_APPLICATION_NAME].set_variable_name, app_name);
+		RequestEnd(NULL, true);
+		return PgSQL_Local_Reply::SENT_ERROR;
 	}
 	if (name_set == PgSQL_App_Name_Set::NAME &&
 		(extended_query_phase == EXTQ_PHASE_IDLE || client_myds->myconn->is_local_name(PGSQL_APPLICATION_NAME))) {
