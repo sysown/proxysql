@@ -1377,7 +1377,9 @@ static std::string pg_conninfo_escape_level(const std::string& wire) {
 
 bool PgSQL_Connection::build_and_record_startup_session_params(std::string& client_encoding_out,
                                                    std::string& options_out,
+                                                   const char*& application_name_out,
                                                    StartupParamEscape escape_mode) {
+	application_name_out = "proxysql";
 	if (!(myds && myds->sess && myds->sess->client_myds)) return false;
 
 	// Client encoding is always set; it travels as its own startup key, not inside options.
@@ -1405,6 +1407,16 @@ bool PgSQL_Connection::build_and_record_startup_session_params(std::string& clie
 		const uint32_t hash = pgsql_variables.client_get_hash(myds->sess, idx);
 		pgsql_variables.server_set_hash_and_value(myds->sess, idx, value, hash);
 	}
+	// The one non-critical setting sent here, with pgsql-forward_application_name. An empty name too: left out,
+	// PostgreSQL takes the one ALTER ROLE or ALTER DATABASE gives. libpq does not send an empty startup key.
+	if (myds->sess->client_myds->myconn->hash_for_backend(PGSQL_APPLICATION_NAME) != 0) {
+		const char* name = pgsql_variables.client_get_value(myds->sess, PGSQL_APPLICATION_NAME);
+		opts += separator;
+		opts += "-c application_name=";
+		pg_append_escaped_option_value(opts, name);
+		application_name_out = "";
+		pgsql_variables.server_set_value(myds->sess, PGSQL_APPLICATION_NAME, name, true);
+	}
 	// The client's own connection options, which it supplied as options='-c ...'.
 	if (myds->sess->untracked_option_parameters.empty() == false) {
 		opts += separator;
@@ -1417,7 +1429,7 @@ bool PgSQL_Connection::build_and_record_startup_session_params(std::string& clie
 	// sess->mybe->server_myds->myconn, and this copy is intra-object (variables[] ->
 	// startup_parameters[] on whichever connection it is called on), so it has to run on
 	// that same connection -- hence the same expression rather than `this`.
-	myds->sess->mybe->server_myds->myconn->copy_pgsql_variables_to_startup_parameters(true);
+	myds->sess->mybe->server_myds->myconn->copy_pgsql_variables_to_startup_parameters(false);
 
 	// Everything above is the wire form, which is what untracked_option_parameters is
 	// stored in too. The libpq path needs one level more, since libpq strips one while
@@ -1495,7 +1507,6 @@ void PgSQL_Connection::connect_start() {
 	if (parent->port != 0) {
 		conninfo << "port=" << parent->port << " ";
 	}
-	conninfo << "application_name=proxysql "; // application name
 	//conninfo << "require_auth=" << AUTHENTICATION_METHOD_STR[pgsql_thread___authentication_method]; // authentication method
 	if (parent->use_ssl) {
 		conninfo << "sslmode='require' "; // SSL required
@@ -1535,8 +1546,12 @@ void PgSQL_Connection::connect_start() {
 
 	{
 		std::string startup_encoding, startup_options;
-		if (build_and_record_startup_session_params(startup_encoding, startup_options,
-		                                           StartupParamEscape::Conninfo)) {
+		const char* application_name = nullptr;
+		const bool have_params = build_and_record_startup_session_params(startup_encoding, startup_options,
+		                                                                 application_name, StartupParamEscape::Conninfo);
+		// Given also when empty: libpq would take PGAPPNAME from ProxySQL's environment.
+		conninfo << "application_name='" << application_name << "' ";
+		if (have_params) {
 			conninfo << "client_encoding='" << startup_encoding << "' ";
 			// Join the "-c key=value" tokens with a leading separator so the options value
 			// has no trailing space before the closing quote. PgBouncer rejects a startup
@@ -2392,8 +2407,9 @@ bool PgSQL_Connection::native_send_startup() {
 	// client's connection options are silently dropped, and every new backend connection
 	// pays a SET round-trip because requires_RESETTING_CONNECTION() sees a mismatch.
 	std::string startup_encoding, startup_options;
+	const char* application_name = nullptr;
 	const bool have_params = build_and_record_startup_session_params(startup_encoding, startup_options,
-	                                                                 StartupParamEscape::Wire);
+	                                                                 application_name, StartupParamEscape::Wire);
 
 	// The untracked half of the options string is client-controlled, so size the buffer
 	// from the content rather than assuming a fixed ceiling.
@@ -2402,7 +2418,7 @@ bool PgSQL_Connection::native_send_startup() {
 	if (!pg_build_startup(startup.data(), &slen2, startup.size(), user, db,
 	                      have_params ? startup_encoding.c_str() : nullptr,
 	                      have_params ? startup_options.c_str()  : nullptr,
-	                      "proxysql")) {
+	                      application_name)) {
 		set_error(PGSQL_GET_ERROR_CODE_STR(ERRCODE_CONNECTION_FAILURE),
 			"startup message too large", false);
 		return false;
@@ -6225,10 +6241,8 @@ void PgSQL_Connection::reset() {
 		}
 	}
 
-	// We need to copy the startup parameters:
-	// For client connections, we copy all startup parameters
-	// For server connections, we copy only copy critical parameters
-	copy_startup_parameters_to_pgsql_variables(/*copy_only_critical_param=*/!is_client_connection);
+	// A client connection has its login values again, a backend connection what it was opened with.
+	copy_startup_parameters_to_pgsql_variables(/*copy_only_critical_param=*/false);
 	reorder_dynamic_variables_idx();   // a client's login values among them are sent again
 
 	if (options.init_connect) {
@@ -6587,6 +6601,13 @@ void PgSQL_Connection::copy_startup_parameters_to_pgsql_variables(bool copy_only
 			variables[i].value = nullptr;
 		}
 	}
+}
+
+void PgSQL_Connection::record_start_value(int idx) {
+	const auto [value, hash] = get_startup_parameter_and_hash((enum pgsql_variable_name)idx);
+	var_hash[idx] = hash;
+	free(variables[idx].value);
+	variables[idx].value = hash ? strdup(value) : NULL;
 }
 
 void PgSQL_Connection::init_query_result() {

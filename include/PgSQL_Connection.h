@@ -281,8 +281,10 @@ public:
 	// variables followed by the client's own untracked options). Also records what is
 	// being sent via server_set_hash_and_value(), so requires_RESETTING_CONNECTION()
 	// does not afterwards see a false mismatch and resync settings already applied.
+	// application_name_out is what the application_name startup key must hold: "proxysql", or empty when the
+	// options hold the client's name (pgsql-forward_application_name).
 	// Returns false when there is no client session to read settings from, leaving
-	// both outputs untouched.
+	// the other outputs untouched.
 	// Escaping differs by transport. Conninfo goes through libpq's parser, which strips
 	// one level of backslashes before the value reaches the wire; the native path writes
 	// the wire bytes directly, so it must emit exactly what the backend's pg_split_opts()
@@ -290,6 +292,7 @@ public:
 	enum class StartupParamEscape { Conninfo, Wire };
 	bool build_and_record_startup_session_params(std::string& client_encoding_out,
 	                                             std::string& options_out,
+	                                             const char*& application_name_out,
 	                                             StartupParamEscape escape_mode);
 	void connect_cont(short event);
 	// Consults PgSQL_Monitor::dns_lookup; returns the cached IP on a hit,
@@ -781,6 +784,10 @@ public:
 	 * @param copy_only_critical_param If true, only critical parameters are copied; otherwise, all tracked variables.
 	 */
 	void copy_startup_parameters_to_pgsql_variables(bool copy_only_critical_param);
+
+	// Backend connections only: records that PostgreSQL has the setting at its start value, the one this connection
+	// was opened with. No value recorded is the server's default.
+	void record_start_value(int idx);
 
 	struct {
 		unsigned long length;

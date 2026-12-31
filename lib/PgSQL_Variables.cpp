@@ -475,14 +475,16 @@ bool update_server_variable(PgSQL_Session* session, int idx, int &_rc) {
 	const char *set_var_name = pgsql_tracked_variables[idx].set_variable_name;
 	bool ret = false;
 
-	// A name kept local counts as no value: whatever led here, DEFAULT is all PostgreSQL can be sent.
+	// A name kept local counts as no value: whatever led here, PostgreSQL is not sent it.
 	const char* value = session->client_myds->myconn->is_local_name(idx) ? NULL : pgsql_variables.client_get_value(session, idx);
 	if (value == NULL) {
 		// The client has no value: handler_again___verify_backend_user_db() unsets the setting.
 		// Like a value, the backend copy changes before the SET runs; a failing SET drops the
 		// connection, or (42704) marks the setting absent.
 		pgsql_variables.server_reset_value(session, idx, true);
-		return session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name, "DEFAULT", true, false);
+		// A connection opened while the name was forwarded has a client's as DEFAULT.
+		return session->handler_again___status_SETTING_GENERIC_VARIABLE(&_rc, set_var_name,
+			idx == PGSQL_APPLICATION_NAME ? "'proxysql'" : "DEFAULT", true, false);
 	}
 	pgsql_variables.server_set_value(session, idx, value, true);
 	std::string literal;

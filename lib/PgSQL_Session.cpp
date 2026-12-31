@@ -1369,10 +1369,12 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 		if (status == PROCESSING_EXTQ_BATCH && extq_entries.empty()) return false;
 		// A non-critical setting the backend has and the client does not is unset with
 		// 'SET x TO DEFAULT' (update_server_variable()). That is exact: non-critical settings are
-		// never startup options, so DEFAULT is the value the client should have. Resetting the
-		// connection instead would roll back the client's open transaction.
+		// never startup options, so DEFAULT is the value the client should have (application_name, the
+		// exception, is set to 'proxysql'). Resetting the connection instead would roll back the client's
+		// open transaction.
 		// Walks the backend's non-critical settings only. A copy: server_reset_value() rebuilds
 		// dynamic_variables_idx in place, which would invalidate an iterator over it.
+		bool name_waits = false;
 		const std::vector<uint32_t> backend_dynamic = myds->myconn->dynamic_variables_idx;
 		for (const uint32_t u : backend_dynamic) {
 			const int idx = (int)u;
@@ -1383,6 +1385,11 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 				continue;
 			}
 			if (extq_held_unsynced()) {
+				// A name changes no result: it waits for the end of the group instead of failing it.
+				if (idx == PGSQL_APPLICATION_NAME) {
+					name_waits = true;
+					continue;
+				}
 				// No SET can go to a backend holding unsynced extended-query work: it would run inside the
 				// client's frame. Refused, as the variable sync refuses a difference inside a frame (D2).
 				// This ends the request: handler_again then finds WAITING_CLIENT_DATA.
@@ -1393,7 +1400,7 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 			previous_status.push(status);
 			NEXT_IMMEDIATE_NEW(pgsql_tracked_variables[idx].status);
 		}
-		if (myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn) == false) {
+		if (name_waits || myds->myconn->requires_RESETTING_CONNECTION(client_myds->myconn) == false) {
 			return false;
 		}
 		// if we reach here, even if the username is the same,
@@ -10801,8 +10808,7 @@ void PgSQL_Session::extq_apply_pending_var() {
 	// Outside a transaction the frame's implicit one holds the SET: a later error in the frame undoes it.
 	if (transaction_state_manager) transaction_state_manager->begin_implicit();
 	if (extq_pending_var.reset) {
-		// What the backend did: each setting is back at its start value there, which for a non-critical
-		// one (never a startup option) is the server's default. The client's is its login value.
+		// What the backend did: each setting is back at its start value there. The client's is its login value.
 		PgSQL_Connection* server = mybe->server_myds->myconn;
 		for (int i = 0; i < PGSQL_NAME_LAST_HIGH_WM; i++) {
 			if (i == PGSQL_NAME_LAST_LOW_WM || (extq_pending_var.all == false && i != idx)) continue;
@@ -10812,12 +10818,7 @@ void PgSQL_Session::extq_apply_pending_var() {
 			} else {
 				pgsql_variables.client_set_hash_and_value(this, i, value, hash);
 			}
-			if (i < PGSQL_NAME_LAST_LOW_WM) {
-				const auto [start, start_hash] = server->get_startup_parameter_and_hash((enum pgsql_variable_name)i);
-				pgsql_variables.server_set_hash_and_value(this, i, start, start_hash);
-			} else {
-				pgsql_variables.server_reset_value(this, i, false);
-			}
+			server->record_start_value(i);
 			if (i == PGSQL_DATESTYLE) {
 				current_datestyle = PgSQL_DateStyle_Util::parse_datestyle(value);
 			}

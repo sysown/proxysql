@@ -605,6 +605,57 @@ static void test_forward_frames(const string& m) {
 	is(run(d, "SELECT current_setting('extra_float_digits')"), "2", m + "DISCARD ALL returns to another login setting");
 }
 
+// A connection is opened with the name of the client that needs it. A RESET that PostgreSQL runs itself goes back to that.
+static void test_forward_start(const string& m) {
+	auto opened_by = [&m] (const string& name) {
+		if (pg_pool_drain(admin.get(), HG) != 0) diag("%sthe pool is not empty", m.c_str());
+		PGConnPtr c = client(name);
+		return run(c, "SELECT current_setting('application_name')");
+	};
+	// What PostgreSQL starts with when it is sent no name.
+	const string role = string("ALTER ROLE \"") + cl.pgsql_root_username + "\" ";
+	pg_exec_ok(direct.get(), (role + "SET application_name TO 'role_name'").c_str());
+	for (const string& name : { string(""), string("login_n"), string("it's \\ a\\' -c x=y") }) {
+		const long long from = log_end();
+		is(opened_by(name), name, m + "a new connection has the client's name: '" + name + "'");
+		const int sent = sets_in_log(from);
+		ok(sent == 0, "%sit needed no SET of the name (%d)", m.c_str(), sent);
+	}
+	pg_exec_ok(direct.get(), (role + "RESET application_name").c_str());
+
+	opened_by("opener");
+	for (const char* reset : { "RESET application_name", "RESET ALL" }) {
+		PGConnPtr l = client("login_l");
+		run(l, "SET work_mem TO '8MB'");   // not tracked: the session locks
+		run(l, reset);
+		is(show(l) + "|" + std::to_string(locked_on(l)), "opener|" + std::to_string(HG), m + reset + " in a locked session");
+	}
+	{
+		const long long from = log_end();
+		PGConnPtr n = client("opener");
+		is(on_server(n), "opener", m + "the name after a locked session");
+		const int sent = sets_in_log(from);
+		ok(sent == 0, "%sa connection that was reset is known to have its opener's name (%d)", m.c_str(), sent);
+	}
+	Raw r("login_r");
+	is(r.frame({ "RESET ALL", "SHOW application_name" }), "[RESET] opener [SHOW] ZI", m + "a SHOW after a RESET ALL in its frame");
+	is(r.show(), "login_r [SHOW] ZI", m + "the login name is back after that frame");
+}
+
+// ProxySQL does not look at a fast_forward session's queries: it has the name its connection was opened with.
+static void test_fast_forward(const string& m, const string& want) {
+	auto fast_forward = [] (int on) {
+		pg_exec_ok(admin.get(), "UPDATE pgsql_users SET fast_forward=" + std::to_string(on) + " WHERE username=" + sql_literal(cl.pgsql_root_username));
+		pg_exec_ok(admin.get(), "LOAD PGSQL USERS TO RUNTIME");
+	};
+	fast_forward(1);
+	{
+		PGConnPtr f = client("login_f");
+		is(run(f, "SELECT current_setting('application_name')"), want, m + "the name of a fast_forward session on the server");
+	}
+	fast_forward(0);
+}
+
 static void test_forward_set_config(const string& m) {
 	pg_set_admin_var(admin.get(), "pgsql-query_processor_parser", "1");
 	PGConnPtr a = client("login_a");
@@ -650,6 +701,7 @@ static void forward(bool on) {
 }
 
 static void test_runtime_change(const string& m) {
+	if (pg_pool_drain(admin.get(), HG) != 0) diag("%sthe pool is not empty", m.c_str());
 	PGConnPtr a = client("login_a");
 	PGConnPtr b = client("login_b");
 	const string pid = pid_of(a);
@@ -666,6 +718,13 @@ static void test_runtime_change(const string& m) {
 	const int sent = sets_in_log(from);
 	ok(sent == 1, "%strue to false: one SET of the name in all, the cleanup (%d)", m.c_str(), sent);
 	is(show(a), "x", m + "true to false: a SET is kept");
+	{
+		// The connection was opened with login_a, and a RESET ALL that PostgreSQL runs brings that back.
+		Raw r("login_r");
+		is(r.frame({ "RESET ALL" }, false), "[RESET]", m + "true to false: a RESET ALL ended by a Flush");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "login_a [SELECT 1] ZI", m + "true to false: the rest of its group runs");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "proxysql [SELECT 1] ZI", m + "true to false: the old name is taken off again");
+	}
 
 	forward(true);
 	is(on_server(a), "x", m + "false to true: the next query brings the name");
@@ -737,7 +796,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19)) + 3);
+	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19) + 12 + 3 + 2) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -757,6 +816,7 @@ int main(int, char**) {
 		test_unreadable(proto + "false: ", false, false);
 		test_unreadable(proto + "false: ", false, true);
 		test_local_implicit_txn(proto + "false: ", native);
+		test_fast_forward(proto + "false: ", "proxysql");
 		test_parameter_status(proto + "false, simple: ", false);
 		test_parameter_status(proto + "false, extended: ", true);
 		test_query_cache(proto + "false, simple: ", false);
@@ -768,6 +828,8 @@ int main(int, char**) {
 		test_unreadable(proto + "true: ", true, false);
 		test_unreadable(proto + "true: ", true, true);
 		test_forward_frames(proto + "true: ");
+		test_forward_start(proto + "true: ");
+		test_fast_forward(proto + "true: ", "login_f");
 		test_forward_set_config(proto + "true: ");
 		test_parameter_status(proto + "true, simple: ", false);
 		test_parameter_status(proto + "true, extended: ", true);

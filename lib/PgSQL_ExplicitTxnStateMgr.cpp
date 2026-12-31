@@ -27,7 +27,8 @@ void PgSQL_ExplicitTxnStateMgr::reset_variable_snapshot(PgSQL_Variable_Snapshot&
 
 static bool backend_name_is_reset(const PgSQL_Session* session) {
 	const PgSQL_Data_Stream* server = session->mybe ? session->mybe->server_myds : nullptr;
-	return server && server->myconn && server->myconn->var_hash[PGSQL_APPLICATION_NAME] == 0;
+	return server && server->myconn &&
+		server->myconn->var_hash[PGSQL_APPLICATION_NAME] == server->myconn->startup_parameters_hash[PGSQL_APPLICATION_NAME];
 }
 
 void verify_server_variables(PgSQL_Session* session) {
@@ -162,8 +163,8 @@ void PgSQL_ExplicitTxnStateMgr::restore_snapshot(const PgSQL_Variable_Snapshot& 
             if (backend_too) pgsql_variables.server_reset_value(session, idx, false);
         }
     }
-    // The next sync sends the client's name again.
-    if (backend_too && var_snapshot.backend_name_reset) pgsql_variables.server_reset_value(session, PGSQL_APPLICATION_NAME, false);
+    // Where that is not the client's name, the next sync sends it again.
+    if (backend_too && var_snapshot.backend_name_reset) session->mybe->server_myds->myconn->record_start_value(PGSQL_APPLICATION_NAME);
     // ROLLBACK, ROLLBACK TO, the abort restore, an aborted COMMIT and resolve_implicit(true) all land
     // here: the client copy changed, and libpq mode reports it at the next ReadyForQuery.
     session->settings_report_pending = true;

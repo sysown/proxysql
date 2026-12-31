@@ -88,7 +88,7 @@ Two values decide what a reset does:
 - The **start value** of a setting on a backend connection: the value that connection was opened with.
   ProxySQL opens a new backend connection with the critical settings the client that needed it had at that moment,
   passed as startup options. Non-critical settings are never startup options, so their start value is the server's
-  default.
+  default. The exception is `application_name` (see [application_name](#application_name)).
 
 `RESET TimeZone` on PostgreSQL goes back to the **start value of that connection**. For a client connected
 directly, that is its own login value. Through ProxySQL, the connection may have been opened by another client,
@@ -211,19 +211,22 @@ shows it. The next client on the backend connection never gets it.
 | `SET`, `RESET` in a multi-statement Query | PostgreSQL runs it, the session locks | Tracked, no lock |
 | `RESET ALL` in a multi-statement Query | ProxySQL resets the name, no lock | Tracked, no lock |
 | `pg_stat_activity` | `proxysql` | The client's name |
+| Name a backend connection is opened with | `proxysql` | That of the client that needs it |
 | Client without a name | `SHOW` is empty, as PostgreSQL gives | The same, and `pg_stat_activity` shows an empty name |
 
 With `false` ProxySQL sends no `SET application_name` of its own, with one exception below.
 
 **Changing the variable** needs no reconnect. A client follows at its next message, once it has no transaction, no
 open extended group and no hostgroup lock. After a change to `false`, a backend connection that still has a name gets
-one `SET application_name TO DEFAULT` before its next statement.
+one `SET application_name TO 'proxysql'` before its next statement. An open connection keeps the name it started with
+until it is replaced: after a change to `false`, a reset that PostgreSQL runs on an older one brings back the name of the
+client that opened it, until one more such `SET`.
 
 **The name never causes a refusal.** Where the value of another setting would make ProxySQL refuse a statement after a
 reset (see [What may follow a reset in the same frame](#what-may-follow-a-reset-in-the-same-frame) and
 [The check before sending](#the-check-before-sending)), a different name does not: it changes no query result. The sync
 corrects it before the next frame or Query. Until then, with `true`, the server has the name its connection was opened
-with, `proxysql`: `[RESET ALL, SHOW application_name]` gives `proxysql`.
+with, which can be another client's: `[RESET ALL, SHOW application_name]` gives that one.
 
 **The query cache** leaves the name out of its key: clients with different names share cached results.
 
@@ -237,8 +240,9 @@ Limits:
 - `false`: after `[SET application_name TO 'x', Flush]` a simple Query that fails before any Sync does not undo the SET,
   as PostgreSQL would, when ProxySQL answered all of that part. An error in the next extended part does undo it.
 - `true`: names that differ per process cost one more SET nearly every time a connection changes client. A client
-  without a name has the empty one, so it costs a SET too when the connection has another, or is new (`proxysql`).
-- `true`: in a locked session `RESET` and `RESET ALL` give `proxysql`, not the login name: PostgreSQL runs them.
+  without a name has the empty one, so it costs a SET too when the connection has another. A new connection needs none.
+- `true`: in a locked session `RESET` and `RESET ALL` give the name the connection was opened with, which can be another
+  client's, not the login name: PostgreSQL runs them.
 - `set_config()` is tracked only when its tracking is on (it is off by default). Otherwise PostgreSQL runs it and the
   name stays on the pooled connection, as any setting does.
 - A name written as `E'...'`, `U&'...'` or `$$...$$`, a number that is not a plain whole one, or a name with a
@@ -252,8 +256,8 @@ Limits:
 - A name is kept as printable ASCII, other bytes written as `\xNN`, and cut to 63 characters after that. PostgreSQL
   cuts first, so its `SHOW` gives more of a long name with such bytes. `pg_stat_activity` shows the same in both.
 - `SET LOCAL application_name` locks the session, as `SET LOCAL` does for every setting.
-- `fast_forward` sessions: ProxySQL does not look at their queries. The login name is not sent to PostgreSQL, also with
-  `true`: it has `proxysql`, while the ParameterStatus at login gives the client its own.
+- `fast_forward` sessions: ProxySQL does not look at their queries. With `true` the connection is opened with the login
+  name. With `false` it has `proxysql`, while the ParameterStatus at login gives the client its own.
 
 ## Simple query: one statement per Query
 
@@ -356,8 +360,8 @@ A tracked `SELECT set_config('name', 'value', false)` over the extended protocol
 2. ProxySQL keeps a pending reset.
 3. On success, for each setting the reset covers:
    - the **client value** becomes the client's login value (cleared for a non-critical setting it did not send);
-   - the **backend value** becomes this connection's start value (cleared for a non-critical setting, whose start
-     value is the server's default).
+   - the **backend value** becomes this connection's start value (cleared where that is the server's default, as for
+     every non-critical setting but `application_name`).
 
    This is exactly what the backend did.
 4. If the two values now differ, the sync before the **next frame** fixes the backend, while it is idle.
