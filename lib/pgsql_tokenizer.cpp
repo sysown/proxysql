@@ -550,7 +550,7 @@ enum pgsql_p_st get_next_st(const options* opts, struct pgsql_shared_st* pgsql_s
 		st = st_replace_null;
 	} // PostgreSQL type cast ::typename
 	else if (prev_char != '"' && 
-		pgsql_shared_st->q_cur_pos < pgsql_shared_st->q_len - 1 &&
+		pgsql_shared_st->q_cur_pos < pgsql_shared_st->q_len - 2 &&
 		*pgsql_shared_st->q == ':' && *(pgsql_shared_st->q + 1) == ':') {
 
 		// Peek the first char after '::'
@@ -2121,7 +2121,7 @@ void stage_1_parsing(pgsql_shared_st* pgsql_shared_st, pgsql_stage_1_st* pgsql_s
 					// if current position in result buffer is the first space found, we move to the next
 					// position, in order to respect the first space char.
 					if (!is_space_char(*(pgsql_shared_st->res_cur_pos-1))) {
-						pgsql_shared_st->res_cur_pos++;
+						*pgsql_shared_st->res_cur_pos++ = ' ';
 					}
 
 					pgsql_shared_st->prev_char = ' ';

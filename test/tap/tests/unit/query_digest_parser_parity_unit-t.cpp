@@ -27,6 +27,7 @@
 #include "query_digest_cache.h"
 
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -360,7 +361,7 @@ int main() {
 #else
 
 	const size_t parity_tests = 4 * (2 * common_queries.size() + mysql_queries.size() + pgsql_queries.size());
-	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6 + 4 * (sizeof(stable_digests) / sizeof(stable_digests[0])));
+	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6 + 4 * std::size(stable_digests));
 
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0) {
 		BAIL_OUT("test initialization failed");

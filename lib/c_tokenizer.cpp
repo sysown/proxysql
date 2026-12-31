@@ -1278,7 +1278,7 @@ void stage_1_parsing(shared_st* shared_st, stage_1_st* stage_1_st, const options
 					// if current position in result buffer is the first space found, we move to the next
 					// position, in order to respect the first space char.
 					if (!is_space_char(*(shared_st->res_cur_pos-1))) {
-						shared_st->res_cur_pos++;
+						*shared_st->res_cur_pos++ = ' ';
 					}
 
 					shared_st->prev_char = ' ';

@@ -38,7 +38,7 @@ applies to the batch.
 ## Review snapshot
 
 The compatibility digest integration uses ParserSQL commit
-[`60ceac6f88b791d13713753775972f022dd48e4f`](https://github.com/ProxySQL/ParserSQL/commit/60ceac6f88b791d13713753775972f022dd48e4f)
+[`aef6c7d38ab6fb57eac750ddc78821130d4e248c`](https://github.com/ProxySQL/ParserSQL/commit/aef6c7d38ab6fb57eac750ddc78821130d4e248c)
 from [PR #81](https://github.com/ProxySQL/ParserSQL/pull/81), based on v1.2.0.
 The archive is a review snapshot; replace it with the corresponding tagged
 upstream release after PR #81 is merged and before merging this ProxySQL change.
@@ -46,9 +46,9 @@ upstream release after PR #81 is merged and before merging this ProxySQL change.
 Reproduce the exact snapshot archive from the upstream checkout:
 
 ```bash
-git archive --format=tar.gz --prefix=ParserSQL-1.2.0-60ceac6/ \
-    60ceac6f88b791d13713753775972f022dd48e4f \
-    -o /tmp/parsersql-1.2.0-60ceac6.tar.gz
+git archive --format=tar.gz --prefix=ParserSQL-1.2.0-aef6c7d/ \
+    aef6c7d38ab6fb57eac750ddc78821130d4e248c \
+    -o /tmp/parsersql-1.2.0-aef6c7d.tar.gz
 ```
 
 ## Upstream
