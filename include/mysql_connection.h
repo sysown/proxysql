@@ -346,6 +346,9 @@ class MySQL_Connection {
 	bool IsKeepMultiplexEnabledVariables(char *query_digest_text);
 	void ProcessQueryAndSetStatusFlags(char *query_digest_text, bool user_variable_usage_is_safe);
 	static uint32_t classify_digest_facts(const char* query_digest_text);
+#ifdef PROXYSQL40
+	static bool has_session_dependent_read_facts(const char* digest_text, const MySQL_STMT_Global_info* stmt);
+#endif
 	void ProcessQueryAndSetStatusFlags(char *query_digest_text, bool user_variable_usage_is_safe, uint32_t facts);
 	void optimize();
 	void close_mysql();

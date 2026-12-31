@@ -3,6 +3,7 @@
 #ifndef PROXYSQL_PGSQL_SESSION_H
 #define PROXYSQL_PGSQL_SESSION_H
 
+#include "Backend_Pipeline.h"
 #include <functional>
 #include <vector>
 #include <variant>
@@ -475,6 +476,21 @@ private:
 	// first statement. Classified when it arrives, checked when it is sent, applied after its
 	// ReadyForQuery; cleared at RequestEnd().
 	PgSQL_Multi_Query multi_query;
+#ifdef PROXYSQL40
+	backend_pipeline::Observation pipeline_shadow;
+	void pipeline_shadow_begin();
+	void pipeline_shadow_check(PgSQL_Connection*, bool before_sync);
+	void pipeline_shadow_finish(PgSQL_Connection*, bool failed);
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	friend struct pgsql_pipeline::Lease;
+	PgSQL_Session** pipeline_recipient = nullptr;
+	bool pipeline_try_join();
+	bool pipeline_can_join(PgSQL_Connection*, std::string&);
+	bool pipeline_promote(PgSQL_Connection*);
+	bool pipeline_encode(std::string& out, unsigned id);
+	void pipeline_disown();
+#endif
+#endif
 	// classify_multi_stmts(): whether client_encoding, last seen with hash multi_enc_hash, is a client-only encoding.
 	uint32_t multi_enc_hash = 0;
 	bool multi_enc_client_only = false;
@@ -656,7 +672,7 @@ private:
 	int get_pkts_from_client(bool&, PtrSize_t&);
 	// these functions have code that used to be inline, and split into functions for readibility
 	int handler_ProcessingQueryError_CheckBackendConnectionStatus(PgSQL_Data_Stream* myds);
-	void SetQueryTimeout();
+	void SetQueryTimeout(PgSQL_Connection* backend = nullptr);
 	// Whether the statement whose backend connection just failed may be run again on
 	// a fresh one. Shared by every path that offers a retry so they cannot drift.
 	bool query_retry_allowed(PgSQL_Data_Stream* myds);

@@ -3227,6 +3227,14 @@ static uint32_t mysql_digest_facts(const char* query_digest_text) {
 #endif
 }
 
+#ifdef PROXYSQL40
+// Share the multiplexing classifier and its cache with RequestEnd.
+bool MySQL_Connection::has_session_dependent_read_facts(const char* digest_text, const MySQL_STMT_Global_info* stmt) {
+	const uint32_t facts = stmt ? stmt->digest_facts : mysql_digest_facts(digest_text);
+	return facts & (MYSQL_FACT_AT_SIGN | MYSQL_FACT_GET_LOCK | MYSQL_FACT_FOUND_ROWS);
+}
+#endif
+
 void MySQL_Connection::ProcessQueryAndSetStatusFlags_UserVariables(char *query_digest_text, int mul, uint32_t facts) {
 	if (get_status(STATUS_MYSQL_CONNECTION_USER_VARIABLE)==false) { // we search for variables only if not already set
 //			if (

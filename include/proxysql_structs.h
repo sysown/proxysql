@@ -189,6 +189,9 @@ enum MySQL_DS_type {
 	MYDS_LISTENER,
 	MYDS_BACKEND,
 	MYDS_BACKEND_NOT_CONNECTED,
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	MYDS_PIPELINE,
+#endif
 //	MYDS_BACKEND_PAUSE_CONNECT,
 //	MYDS_BACKEND_FAILED_CONNECT,
 	MYDS_FRONTEND,
@@ -1257,6 +1260,9 @@ __thread bool pgsql_thread___automatic_detect_sqli;
 
 __thread bool pgsql_thread___commands_stats;
 __thread bool pgsql_thread___query_digests;
+#ifdef PROXYSQL40
+__thread bool pgsql_thread___backend_pipeline_shadow;
+#endif
 __thread bool pgsql_thread___query_digests_lowercase;
 __thread bool pgsql_thread___query_digests_no_digits;
 __thread bool pgsql_thread___query_digests_replace_null;
@@ -1410,6 +1416,9 @@ __thread int mysql_thread___set_query_lock_on_hostgroup;
 __thread int mysql_thread___set_parser_algorithm;
 __thread int mysql_thread___query_processor_parser;
 __thread int mysql_thread___user_variable_tracking;
+#ifdef PROXYSQL40
+__thread bool mysql_thread___backend_pipeline_shadow;
+#endif
 __thread int mysql_thread___reset_connection_algorithm;
 __thread uint32_t mysql_thread___server_capabilities;
 __thread int mysql_thread___auto_increment_delay_multiplex;
@@ -1640,6 +1649,9 @@ extern __thread bool pgsql_thread___automatic_detect_sqli;
 
 extern __thread bool pgsql_thread___commands_stats;
 extern __thread bool pgsql_thread___query_digests;
+#ifdef PROXYSQL40
+extern __thread bool pgsql_thread___backend_pipeline_shadow;
+#endif
 extern __thread bool pgsql_thread___query_digests_lowercase;
 extern __thread bool pgsql_thread___query_digests_no_digits;
 extern __thread bool pgsql_thread___query_digests_replace_null;
@@ -1793,6 +1805,9 @@ extern __thread int mysql_thread___set_query_lock_on_hostgroup;
 extern __thread int mysql_thread___set_parser_algorithm;
 extern __thread int mysql_thread___query_processor_parser;
 extern __thread int mysql_thread___user_variable_tracking;
+#ifdef PROXYSQL40
+extern __thread bool mysql_thread___backend_pipeline_shadow;
+#endif
 extern __thread int mysql_thread___reset_connection_algorithm;
 extern __thread uint32_t mysql_thread___server_capabilities;
 extern __thread int mysql_thread___auto_increment_delay_multiplex;

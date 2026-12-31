@@ -1,4 +1,5 @@
 #include "../deps/json/json.hpp"
+#include "Backend_Pipeline_Config.h"
 using json = nlohmann::json;
 #define PROXYJSON
 
@@ -7172,6 +7173,8 @@ bool AWS_Aurora_Info::update(int r, int _port, char *_end_addr, int maxl, int al
 void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc) {
 	const uint32_t hid = myhgc->hid;
 #ifdef PROXYSQL40
+	using backend_pipeline::Warnings;
+	myhgc->pipeline_policy.store({});
 	myhgc->set_attribute_aws_iam_region(NULL);
 #endif // PROXYSQL40
 #ifdef PROXYSQL40
@@ -7214,6 +7217,29 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 			const auto handle_warnings_check = [](int8_t handle_warnings) -> bool { return handle_warnings == 0 || handle_warnings == 1; };
 			const int8_t handle_warnings = j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
 			myhgc->attributes.handle_warnings = handle_warnings;
+#ifdef PROXYSQL40
+			const auto pipe = j.find("backend_pipeline");
+			if (pipe != j.end()) {
+				const auto warnings = pipe->find("warnings");
+				backend_pipeline::Policy policy;
+				backend_pipeline::Capacity capacity;
+				const auto* ignored = myhgc->attributes.ignore_session_variables_text;
+				if (warnings != pipe->end() && (*warnings == "capture" || *warnings == "ignore") &&
+				    backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored) &&
+				    (!j.contains("handle_warnings") || j["handle_warnings"] == 0 || j["handle_warnings"] == 1)) {
+					policy.warnings = *warnings == "capture" ? Warnings::Capture : Warnings::Ignore;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+					const auto adaptive = pipe->find("adaptive_cooldown");
+					if (adaptive != pipe->end() && adaptive->is_boolean())
+						capacity.adaptive_cooldown = adaptive->get<bool>();
+					myhgc->pipeline_capacity.store(capacity);
+#endif
+					myhgc->pipeline_policy.store(policy);
+				} else {
+					proxy_error("Invalid or incompatible backend_pipeline settings for MySQL hostgroup %u. Shadow admission disabled.\n", hid);
+				}
+			}
+#endif
 
 			const auto monitor_slave_lag_when_null_check = [](int32_t monitor_slave_lag_when_null) -> bool 
 				{ return (monitor_slave_lag_when_null >= 0 && monitor_slave_lag_when_null <= 604800); };
@@ -7450,6 +7476,9 @@ void MySQL_HostGroups_Manager::generate_mysql_hostgroup_attributes_table() {
 				// if configured == false and previously it was configured == true , reset to defaults
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
 				myhgc->reset_attributes();
+#ifdef PROXYSQL40
+				myhgc->pipeline_policy.store({});
+#endif
 			}
 		}
 	}

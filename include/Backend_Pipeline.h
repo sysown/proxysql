@@ -1,0 +1,391 @@
+#pragma once
+
+#ifdef PROXYSQL40
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+namespace pgsql_pipeline { struct Lease; }
+#endif
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstring>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+
+// Shared admission, capacity and timing policy.
+namespace backend_pipeline {
+enum class Admission : uint8_t { None, Deny, Allow, Learn };
+enum class Warnings : uint8_t { Disabled, Capture, Ignore, InBand };
+
+// Published atomically by the hostgroup reload path.
+struct Policy {
+	uint32_t fast_us = 500000; // configured ceiling, clipped locally at dispatch
+	uint16_t cooldown_ms = 1000;
+	uint8_t samples = 32;
+	Warnings warnings = Warnings::Disabled;
+};
+
+// A follower's own observed interval starts at the preceding reply.
+// The configured ceiling always applies to the full dispatch-to-reply time.
+inline bool slow_response(uint64_t elapsed, uint64_t preceding, uint32_t threshold, uint32_t ceiling) {
+	return elapsed > ceiling || elapsed - std::min(elapsed, preceding) > threshold;
+}
+
+// The hostgroup supplies one percentage. Each server applies it to its
+// own current limit, even after a runtime change to the server configuration alone.
+struct Capacity {
+	uint32_t stall_ms = 0;
+	uint8_t max_connections_pct = 0;
+	uint8_t depth = 0;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+	bool adaptive_cooldown = true;
+#endif
+
+	int64_t max_leases(int64_t connections) const {
+		if (connections < 2 || !max_connections_pct || max_connections_pct > 100) return 0;
+		// Floor the percentage and leave an ordinary checkout available.
+		// Split the product to avoid overflowing for large server limits.
+		if (max_connections_pct == 100) return connections - 1;
+		return (connections / 100) * max_connections_pct +
+			(connections % 100) * max_connections_pct / 100;
+	}
+};
+
+// Once sealed, each slot holds the earliest deadline for itself and its
+// followers. Advancing the head removes completed commands from the timer.
+inline uint64_t earlier_deadline(uint64_t a, uint64_t b) {
+	return a && b ? std::min(a, b) : (a ? a : b);
+}
+
+template<class Slots>
+void seal_deadlines(Slots& slots) {
+	uint64_t pending = 0;
+	for (size_t i = slots.size(); i > 0; --i) {
+		auto& slot = slots[i - 1];
+		pending = earlier_deadline(slot.deadline, pending);
+		slot.deadline = pending;
+	}
+}
+
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+template<typename Worker, typename Clock>
+void drive(Worker& worker, bool flush, Clock clock) {
+	auto& pipelines = worker.pipelines;
+	for (size_t i = 0; i < pipelines.size();) {
+		auto* lease = pipelines[i];
+		if (!lease->drive(flush)) {
+			lease->retire(false);
+			delete lease;
+			pipelines[i] = pipelines.back();
+			pipelines.pop_back();
+			continue;
+		}
+		if (const auto deadline = flush ? lease->expires() : 0) {
+			const auto now = clock();
+			const auto remaining = deadline > now ? deadline - now : 1;
+			if (!worker.mypolls.poll_timeout || remaining < worker.mypolls.poll_timeout)
+				worker.mypolls.poll_timeout = std::min<uint64_t>(remaining, UINT32_MAX);
+		}
+		++i;
+	}
+}
+
+template<typename Worker>
+void shutdown(Worker& worker) {
+	auto& pipelines = worker.pipelines;
+	for (auto* lease : pipelines) {
+		lease->retire(true);
+		delete lease;
+	}
+	pipelines.clear();
+}
+
+template<typename Server>
+bool reserve(Server* server, const Capacity& capacity) {
+	const auto limit = capacity.max_leases(server->shared_max_connections.load());
+	auto count = server->pipeline_leases.load();
+	do {
+		if (count >= limit) return false;
+	} while (!server->pipeline_leases.compare_exchange_weak(count, count + 1));
+	return true;
+}
+#endif
+
+// One entry per worker, server, rule and exact effective state. A miss or
+// eviction starts cold. A slow sample affects subsequent requests only.
+struct Window {
+	uint64_t resume_at = 0;
+	uint64_t last_sample = 0;
+	unsigned good = 0;
+
+	bool ready(uint64_t now, const Policy& policy, Admission mode) const {
+		if (now < resume_at) return false;
+		return mode == Admission::Allow ||
+			(mode == Admission::Learn && good >= policy.samples && now - last_sample < 60000000);
+	}
+
+	// Report only transitions into cooldown, never further observations
+	// arriving while this key is already cooling down.
+	bool observe(uint64_t now, const Policy& policy, bool fast_success) {
+		if (now < resume_at) return false;
+		if (now - last_sample >= 60000000) good = 0;
+		last_sample = now;
+		if (!fast_success) {
+			good = 0;
+			resume_at = now + uint64_t(policy.cooldown_ms) * 1000;
+			return true;
+		}
+		if (good < policy.samples) ++good;
+		return false;
+	}
+};
+
+// One worker and hostgroup. Only completed waits for a physical checkout
+// enter this distribution. Followers never perform a checkout. Retain the
+// higher p95 of two adjacent half-second intervals so a burst of successful
+// sharing cannot immediately erase the pressure that justified it.
+class CheckoutWait {
+	static constexpr uint64_t interval_us = 500000;
+	uint64_t epoch = 0;
+	uint32_t previous = 0, peak = 0, cold = 0;
+	uint32_t waits[64] {};
+	unsigned used = 0;
+public:
+	void observe(uint64_t now, uint64_t elapsed) {
+		if (!elapsed) return;
+		const auto period = now / interval_us;
+		if (period != epoch) {
+			previous = period == epoch + 1 ? (peak ? peak : cold) : 0;
+			epoch = period;
+			peak = cold = used = 0;
+		}
+		const auto sample = static_cast<uint32_t>(std::min<uint64_t>(elapsed, UINT32_MAX));
+		waits[used++] = sample;
+		if (!peak) cold = std::max(cold, sample);
+		if (used == 64) {
+			// Nearest-rank p95 of 64 observations is the 61st smallest.
+			std::nth_element(waits, waits + 60, waits + 64);
+			peak = std::max(peak, waits[60]);
+			used = 0;
+		}
+	}
+
+	uint32_t threshold(uint64_t now, uint32_t ceiling) const {
+		const auto period = now / interval_us;
+		const auto current = peak ? peak : cold;
+		const auto estimate = period == epoch ? std::max(current, previous)
+			: period == epoch + 1 ? current : 0;
+		return estimate ? std::min(estimate, ceiling) : ceiling;
+	}
+};
+
+class History {
+	std::unordered_map<unsigned, CheckoutWait> waits;
+	std::unordered_map<std::string, Window> windows;
+public:
+	void checkout(unsigned hid, uint64_t now, uint64_t started) {
+		if (now <= started) return;
+		if (waits.size() == 256 && !waits.count(hid)) waits.erase(waits.begin());
+		waits[hid].observe(now, now - started);
+	}
+
+	uint32_t threshold(unsigned hid, uint64_t now, const Policy& policy) const {
+		const auto it = waits.find(hid);
+		return it == waits.end() ? policy.fast_us : it->second.threshold(now, policy.fast_us);
+	}
+
+	Window& get(const std::string& key) {
+		auto it = windows.find(key);
+		if (it != windows.end()) return it->second;
+		if (windows.size() == 256) windows.erase(windows.begin());
+		return windows[key];
+	}
+};
+
+// Query rules use malloc and are copied to each worker. Keep this trivially copyable.
+struct Rule {
+	uint64_t generation;
+	Admission admission;
+};
+
+// The same fields feed stats_mysql_global and stats_pgsql_global.
+#define BACKEND_PIPELINE_COUNTERS(X) \
+	X(evaluated) \
+	X(reject_sql) \
+	X(reject_policy) \
+	X(reject_state) \
+	X(ps_hits) \
+	X(ps_misses) \
+	X(as_is) \
+	X(setup) \
+	X(ready) \
+	X(completed) \
+	X(failed) \
+	X(elapsed_us) \
+	X(post_pin) \
+	X(learn_samples) \
+	X(eligible) \
+	X(slow) \
+	X(cooldown_starts) \
+	X(threshold_us)
+#define PIPELINE_INDEX(name) name,
+enum Counter : unsigned { BACKEND_PIPELINE_COUNTERS(PIPELINE_INDEX) counter_count };
+#undef PIPELINE_INDEX
+#define PIPELINE_NAME(name) "Backend_pipeline_shadow_" #name,
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+#define BACKEND_PIPELINE_BENCH_COUNTERS(X) \
+	X(cooldown_skipped) X(batches) X(submitted) X(followers) \
+	X(delivered) X(orphaned) X(aborted) X(timeouts)
+#else
+#define BACKEND_PIPELINE_BENCH_COUNTERS(X)
+#endif
+#define BENCH_NAME(name) "Backend_pipeline_bench_" #name,
+inline constexpr const char* counter_names[] = {
+	BACKEND_PIPELINE_COUNTERS(PIPELINE_NAME)
+	BACKEND_PIPELINE_BENCH_COUNTERS(BENCH_NAME)
+};
+#undef BENCH_NAME
+#undef PIPELINE_NAME
+
+struct Observation {
+	enum Stage { Inactive, Checkout, Verifying, Running, Finished } stage = Inactive;
+	bool matched = false;
+	bool eligible = false;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+	bool adaptive_cooldown = true;
+#endif
+	bool setup = false;
+	uint32_t threshold_us = 0;
+	uint64_t started = 0;
+	uint64_t preceding_us = 0;
+	uint64_t elapsed = 0;
+	bool success = false;
+	bool slow = false;
+	std::string key;
+	Policy policy;
+	Admission admission = Admission::None;
+
+	void before_sync(bool matches) {
+		if (stage == Verifying) setup = true;
+		else matched = matches;
+		stage = Verifying;
+	}
+
+	// Decide before an implicit prepare can turn a local miss into a hit.
+	bool prepared(bool hit, unsigned long long* counts) {
+		++counts[hit ? Counter::ps_hits : Counter::ps_misses];
+		if (!hit) *this = {};
+		return hit;
+	}
+
+	void start(History& history, unsigned hid, Admission mode, uint64_t now, unsigned long long* counts) {
+		admission = mode;
+		++counts[matched && !setup ? Counter::as_is : Counter::setup];
+		++counts[Counter::ready];
+		eligible = history.get(key).ready(now, policy, mode);
+		if (eligible) ++counts[Counter::eligible];
+		stage = Running;
+		started = now;
+		threshold_us = history.threshold(hid, now, policy);
+	}
+
+	void result(bool ok, unsigned long long* counts) {
+		stage = Finished;
+		eligible = false; // A retry must never reuse the previous checkout decision.
+		success = ok;
+		if (!ok) {
+			++counts[Counter::failed];
+			return;
+		}
+		++counts[Counter::completed];
+		counts[Counter::elapsed_us] += elapsed;
+		counts[Counter::threshold_us] += threshold_us;
+		slow = slow_response(elapsed, preceding_us, threshold_us, policy.fast_us);
+		if (slow) ++counts[Counter::slow];
+	}
+
+	// Multiplexing flags are final only after the normal response handler runs.
+	void finish(History& history, bool pinned, bool reusable, uint64_t now, unsigned long long* counts) {
+		if (pinned) ++counts[Counter::post_pin];
+		const bool ok = success && !pinned && reusable;
+		if (ok && admission == Admission::Learn) ++counts[Counter::learn_samples];
+		if (history.get(key).observe(now, policy, ok && !slow))
+			++counts[Counter::cooldown_starts];
+	}
+};
+
+struct Selection {
+	Admission admission = Admission::None;
+	uint64_t generation = 0;
+	int hostgroup = -1;
+
+	void apply(Rule rule, int destination, bool rewritten) {
+		if (rewritten || rule.admission == Admission::Deny) {
+			admission = Admission::Deny;
+		} else if (rule.admission != Admission::None && admission != Admission::Deny) {
+			*this = {rule.admission, rule.generation, destination};
+		}
+	}
+
+	bool allows(int destination) const {
+		return (admission == Admission::Allow || admission == Admission::Learn) && hostgroup == destination;
+	}
+};
+
+template<class Backend, class List>
+bool attached(List* backends) {
+	for (unsigned i = 0; i < backends->len; ++i) {
+		auto* backend = static_cast<Backend*>(backends->index(i));
+		if (backend && backend->server_myds && backend->server_myds->myconn) return true;
+	}
+	return false;
+}
+
+// Confirm the tracked values after the protocol's usual pool checks.
+template<class Connection, class Skip>
+bool variables_match(Connection* client, Connection* server, int count, Skip skip) {
+	unsigned mismatches = 0;
+	server->number_of_matching_session_variables(client, mismatches);
+	if (mismatches) return false;
+	for (int i = 0; i < count; ++i) {
+		if (skip(i)) continue;
+		if (client->var_hash[i] != server->var_hash[i]) return false;
+		if (!client->var_hash[i]) continue;
+		const char* want = client->variables[i].value;
+		const char* have = server->variables[i].value;
+		if (server->var_absent[i] || !want || !have || strcmp(want, have)) return false;
+	}
+	return true;
+}
+
+// Keep history separate across servers, settings, query rules and reloads.
+template<class Connection, class Skip>
+bool history_key(std::string& key, const Connection& conn, const Selection& rule, uint64_t digest,
+                 unsigned servers, unsigned variables, uint64_t options, const char* database,
+                 int count, Skip skip) {
+	auto number = [&](auto value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
+	auto text = [&](const char* value) {
+		if (!value) return false;
+		const size_t len = strlen(value) + 1;
+		if (key.size() + len > 4096) return false;
+		key.append(value, len);
+		return true;
+	};
+	const auto& server = *conn.parent;
+	number(rule.generation);
+	number(digest);
+	number(servers);
+	number(variables);
+	number(server.myhgc->hid);
+	number(server.port);
+	number(options);
+	if (!text(server.address) || !text(conn.userinfo->username) || !text(database)) return false;
+	for (int i = 0; i < count; ++i) {
+		if (skip(i) || !conn.var_hash[i]) continue;
+		number(i);
+		if (!text(conn.variables[i].value)) return false;
+	}
+	return true;
+}
+} // namespace backend_pipeline
+#endif // PROXYSQL40

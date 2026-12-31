@@ -20,6 +20,10 @@
 #include "Base_Session.h"
 #include "Aws_Iam_Provider.h"
 #include "MySQL_Backend_Auth.h"
+#ifdef PROXYSQL40
+#include "Backend_Pipeline.h"
+namespace mysql_pipeline { struct Lease; }
+#endif
 #ifdef PROXYSQL31
 #include "PgSQL_Waiter_List.h"
 #include "Session_Scheduler.h"
@@ -421,7 +425,7 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 
 	// these functions have code that used to be inline, and split into functions for readibility
 	int handler_ProcessingQueryError_CheckBackendConnectionStatus(MySQL_Data_Stream *myds);
-	void SetQueryTimeout();
+	void SetQueryTimeout(const MySQL_Connection* myconn);
 	bool handler_rc0_PROCESSING_STMT_PREPARE(enum session_status& st, MySQL_Data_Stream *myds, bool& prepared_stmt_with_no_params);
 	void handler_rc0_PROCESSING_STMT_EXECUTE(MySQL_Data_Stream *myds);
 	void cleanup_stmt_execute();
@@ -431,6 +435,20 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	void handler_minus1_GenerateErrorMessage(MySQL_Data_Stream *myds, MySQL_Connection *myconn, bool& wrong_pass);
 	void handler_minus1_HandleBackendConnection(MySQL_Data_Stream *myds, MySQL_Connection *myconn);
 	int RunQuery(MySQL_Data_Stream *myds, MySQL_Connection *myconn);
+#ifdef PROXYSQL40
+	backend_pipeline::Observation pipeline_shadow;
+	void pipeline_shadow_begin();
+	void pipeline_shadow_check(MySQL_Connection*, bool before_sync);
+	void pipeline_shadow_result(MySQL_Connection*, int rc);
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	friend struct mysql_pipeline::Lease;
+	MySQL_Session** pipeline_recipient = nullptr;
+	bool pipeline_try_join();
+	bool pipeline_promote(MySQL_Connection*);
+	bool pipeline_can_join(MySQL_Connection*, std::string&);
+	void pipeline_disown();
+#endif
+#endif
 	void handler___status_WAITING_CLIENT_DATA();
 	void handler_rc0_Process_GTID(MySQL_Connection *myconn);
 	/**

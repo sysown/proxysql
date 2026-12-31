@@ -1,4 +1,5 @@
 #include "../deps/json/json.hpp"
+#include "Backend_Pipeline_Config.h"
 using json = nlohmann::json;
 #define PROXYJSON
 
@@ -4352,6 +4353,9 @@ std::unique_ptr<SQLite3_result> PgSQL_HostGroups_Manager::get_pgsql_errors(bool 
  * @param myhgc The 'PgSQL_HGC' of the target hostgroup of the supplied 'hostgroup_settings'.
  */
 void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* myhgc) {
+#ifdef PROXYSQL40
+	myhgc->pipeline_policy.store({});
+#endif
 	const uint32_t hid = myhgc->hid;
 
 #ifdef PROXYSQL31
@@ -4365,6 +4369,24 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* my
 	if (hostgroup_settings[0] != '\0') {
 		try {
 			nlohmann::json j = nlohmann::json::parse(hostgroup_settings);
+#ifdef PROXYSQL40
+			const auto pipe = j.find("backend_pipeline");
+			if (pipe != j.end()) {
+				backend_pipeline::Policy policy;
+				backend_pipeline::Capacity capacity;
+				const char* ignored = myhgc->attributes.ignore_session_variables_text;
+				if (backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored)) {
+					// PostgreSQL notices belong to the response stream.
+					policy.warnings = backend_pipeline::Warnings::InBand;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+					myhgc->pipeline_capacity.store(capacity);
+#endif
+					myhgc->pipeline_policy.store(policy);
+				} else {
+					proxy_error("Invalid backend_pipeline settings for PgSQL hostgroup %u. Shadow admission disabled.\n", hid);
+				}
+			}
+#endif
 
 			const auto handle_warnings_check = [](int8_t handle_warnings) -> bool { return handle_warnings == 0 || handle_warnings == 1; };
 			int8_t handle_warnings = PgSQL_j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
@@ -4585,6 +4607,9 @@ void PgSQL_HostGroups_Manager::generate_pgsql_hostgroup_attributes_table() {
 			if (current_configured[i] == true) {
 				// if configured == false and previously it was configured == true , reset to defaults
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
+#ifdef PROXYSQL40
+				myhgc->pipeline_policy.store({});
+#endif
 				myhgc->reset_attributes();
 			}
 		}

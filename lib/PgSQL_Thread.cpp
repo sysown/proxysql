@@ -465,6 +465,9 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"show_processlist_extended",
 	(char *)"processlist_max_query_length",
 	(char*)"commands_stats",
+#ifdef PROXYSQL40
+	(char*)"backend_pipeline_mode",
+#endif
 	(char*)"query_digests",
 	(char*)"query_digests_lowercase",
 	(char*)"query_digests_replace_null",
@@ -1403,6 +1406,12 @@ void PgSQL_Threads_Handler::commit() {
 }
 
 char* PgSQL_Threads_Handler::get_variable_string(char* name) {
+#ifdef PROXYSQL40
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+	if (!strcasecmp(name, "backend_pipeline_mode") && variables.pipeline_benchmark) return strdup("benchmark");
+#endif
+	if (!strcasecmp(name, "backend_pipeline_mode")) return strdup(variables.backend_pipeline_shadow ? "shadow" : "off");
+#endif
 	if (!strncmp(name, "monitor_", 8)) {
 		if (!strcmp(name, "monitor_username")) return strdup(variables.monitor_username);
 		if (!strcmp(name, "monitor_password")) return strdup(variables.monitor_password);
@@ -1560,6 +1569,12 @@ int PgSQL_Threads_Handler::get_variable_int(const char* name) {
 }
 
 char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public function, accessible from admin
+#ifdef PROXYSQL40
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+	if (!strcasecmp(name, "backend_pipeline_mode") && variables.pipeline_benchmark) return strdup("benchmark");
+#endif
+	if (!strcasecmp(name, "backend_pipeline_mode")) return strdup(variables.backend_pipeline_shadow ? "shadow" : "off");
+#endif
 	//VALGRIND_DISABLE_ERROR_REPORTING;
 #define INTBUFSIZE	4096
 	char intbuf[INTBUFSIZE];
@@ -1729,6 +1744,10 @@ char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public fu
 #ifdef PROXYSQL40
 bool PgSQL_Threads_Handler::validate_variable(const char* name, const char* value) const {
  if (!name || !value) return false;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+ if (!strcasecmp(name, "backend_pipeline_mode") && !strcasecmp(value, "benchmark")) return true;
+#endif
+ if (!strcasecmp(name, "backend_pipeline_mode")) return !strcasecmp(value, "off") || !strcasecmp(value, "shadow");
  std::string key(name);
  std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
  auto boolean = [&]() { return !strcasecmp(value,"true") || !strcasecmp(value,"false") || !strcmp(value,"0") || !strcmp(value,"1"); };
@@ -1798,6 +1817,22 @@ bool PgSQL_Threads_Handler::validate_variable(const char* name, const char* valu
  * @return True if the variable accepts the supplied value, false otherwise.
  */
 bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// this is the public function, accessible from admin
+#ifdef PROXYSQL40
+	if (!strcasecmp(name, "backend_pipeline_mode")) {
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+		if (value && !strcasecmp(value, "benchmark")) {
+			variables.pipeline_benchmark = variables.backend_pipeline_shadow = true;
+			return true;
+		}
+#endif
+		if (!value || (strcasecmp(value, "off") && strcasecmp(value, "shadow"))) return false;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+		variables.pipeline_benchmark = false;
+#endif
+		variables.backend_pipeline_shadow = !strcasecmp(value, "shadow");
+		return true;
+	}
+#endif
 	// IN:
 	// name: variable name
 	// value: variable value
@@ -3695,7 +3730,12 @@ void PgSQL_Thread::run() {
 		}
 
 		pthread_mutex_lock(&thread_mutex);
-		if (shutdown == 1) { return; }
+		if (shutdown == 1) {
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+			shutdown_pipelines();
+#endif
+			return;
+		}
 		mypolls.poll_timeout = 0; // always reset this to 0 . If a session needs a specific timeout, it will set this one
 
 		curtime = monotonic_time();
@@ -3888,6 +3928,9 @@ void PgSQL_Thread::run() {
 		else {
 #endif // IDLE_THREADS
 			// iterate through all sessions and process the session logic
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+			if (!pipelines.empty()) drive_pipelines(false);
+#endif
 #if defined(PROXYSQL31) && PROXYSQL_PGSQL_ADAPTIVE_CACHE
 			const auto before = status_variables.stvar[st_var_ConnPool_get_conn_success];
 #endif
@@ -3902,6 +3945,9 @@ void PgSQL_Thread::run() {
 			}
 #else
 			process_all_sessions();
+#endif
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+			if (!pipelines.empty()) drive_pipelines(true);
 #endif
 
 #if defined(PROXYSQL31) && PROXYSQL_PGSQL_ADAPTIVE_CACHE
@@ -3930,6 +3976,9 @@ void PgSQL_Thread::run() {
 		}
 #endif
 	}
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	shutdown_pipelines();
+#endif
 }
 // end of ::run()
 
@@ -4099,6 +4148,9 @@ void PgSQL_Thread::ProcessAllMyDS_AfterPoll(ReadySessions *ready) {
 	notification_pipe_ready = false;
 	for (unsigned n = 0; n < mypolls.len; ++n) {
 		auto *ds = mypolls.myds[n];
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+		if (ds && ds->myds_type == MYDS_PIPELINE) continue;
+#endif
 		if (!ds) {
 			if (mypolls.fds[n].fd == pipefd[0] && mypolls.fds[n].revents)
 				notification_pipe_ready = true;
@@ -4990,6 +5042,12 @@ void PgSQL_Thread::refresh_variables() {
 	mysql_thread___autocommit_false_is_transaction = (bool)GloPTH->get_variable_int((char*)"autocommit_false_is_transaction");
 	*/
 	pgsql_thread___commands_stats = (bool)GloPTH->get_variable_int((char*)"commands_stats");
+#ifdef PROXYSQL40
+	pgsql_thread___backend_pipeline_shadow = GloPTH->variables.backend_pipeline_shadow;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+	pipeline_benchmark = GloPTH->variables.pipeline_benchmark;
+#endif
+#endif
 	pgsql_thread___query_digests = (bool)GloPTH->get_variable_int((char*)"query_digests");
 	pgsql_thread___query_digests_lowercase = (bool)GloPTH->get_variable_int((char*)"query_digests_lowercase");
 	pgsql_thread___query_digests_replace_null = (bool)GloPTH->get_variable_int((char*)"query_digests_replace_null");
@@ -5230,6 +5288,26 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	result->add_column_definition(SQLITE_TEXT, "Variable_Name");
 	result->add_column_definition(SQLITE_TEXT, "Variable_Value");
 	// NOTE: as there is no string copy, we do NOT free pta[0] and pta[1]
+#ifdef PROXYSQL40
+	const auto& names = backend_pipeline::counter_names;
+	constexpr unsigned count = sizeof(names) / sizeof(*names);
+	static_assert(st_var_pipeline_evaluated + count == PG_st_var_END);
+	unsigned long long totals[count] {};
+	if (pgsql_threads && !shutdown_ && __sync_fetch_and_add(&status_variables.threads_initialized, 0)) {
+		for (unsigned i = 0; i < num_threads; ++i) {
+			auto* worker = static_cast<PgSQL_Thread*>(pgsql_threads[i].worker);
+			if (!worker) continue;
+			for (unsigned j = 0; j < count; ++j)
+				totals[j] += __sync_fetch_and_add(&worker->status_variables.stvar[st_var_pipeline_evaluated + j], 0);
+		}
+	}
+	for (unsigned j = 0; j < count; ++j) {
+		pta[0] = const_cast<char*>(names[j]);
+		snprintf(buf, sizeof(buf), "%llu", totals[j]);
+		pta[1] = buf;
+		result->add_row(pta);
+	}
+#endif
 	{ // uptime
 		unsigned long long t1 = monotonic_time();
 		pta[0] = (char*)"ProxySQL_Uptime";

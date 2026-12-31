@@ -1,11 +1,15 @@
 #ifndef PROXYSQL_MYSQL_THREAD_H
 #define PROXYSQL_MYSQL_THREAD_H
 #define PROXYSQL_STANDARD_MYSQL_THREAD_H
+#include "Thread_Status_Variables.h"
 #include "prometheus/counter.h"
 #include "prometheus/gauge.h"
 
 #include "proxysql.h"
 #include "MySQL_Backend_Auth.h"
+#ifdef PROXYSQL40
+namespace mysql_pipeline { struct Lease; }
+#endif
 #include "cpp.h"
 #include "proxysql_admin.h"
 
@@ -155,66 +159,6 @@ typedef struct __attribute__((aligned(64))) _conn_exchange_t {
 } conn_exchange_t;
 #endif // IDLE_THREADS
 
-enum MySQL_Thread_status_variable {
-	st_var_backend_stmt_prepare,
-	st_var_backend_stmt_execute,
-	st_var_backend_stmt_close,
-	st_var_frontend_stmt_prepare,
-	st_var_frontend_stmt_execute,
-	st_var_frontend_stmt_close,
-	st_var_frontend_ping,
-	st_var_queries,
-	st_var_queries_slow,
-	st_var_queries_gtid,
-	st_var_queries_with_max_lag_ms,
-	st_var_queries_with_max_lag_ms__delayed,
-	st_var_queries_with_max_lag_ms__total_wait_time_us,
-	st_var_queries_backends_bytes_sent,
-	st_var_queries_backends_bytes_recv,
-	st_var_queries_frontends_bytes_sent,
-	st_var_queries_frontends_bytes_recv,
-	st_var_query_processor_time,
-	st_var_backend_query_time,
-	st_var_mysql_backend_buffers_bytes,
-	st_var_mysql_frontend_buffers_bytes,
-	st_var_mysql_session_internal_bytes,
-	st_var_ConnPool_get_conn_immediate,
-	st_var_ConnPool_get_conn_success,
-	st_var_ConnPool_get_conn_failure,
-	st_var_ConnPool_get_conn_latency_awareness,
-	st_var_gtid_binlog_collected,
-	st_var_gtid_session_collected,
-	st_var_generated_pkt_err,
-	st_var_max_connect_timeout_err,
-	st_var_backend_lagging_during_query,
-	st_var_backend_offline_during_query,
-	st_var_unexpected_com_quit,
-	st_var_unexpected_com_ping,
-	st_var_unexpected_packet,
-	st_var_killed_connections,
-	st_var_killed_queries,
-	st_var_hostgroup_locked,
-	st_var_hostgroup_locked_set_cmds,
-	st_var_hostgroup_locked_queries,
-	st_var_aws_aurora_replicas_skipped_during_query,
-	st_var_automatic_detected_sqli,
-	st_var_mysql_whitelisted_sqli_fingerprint,
-	// st_var_ai_detected_anomalies / st_var_ai_blocked_queries removed
-	// in Step 3 of the GenAI plugin carve-out -- the genai plugin now
-	// owns the equivalent counters as Prometheus metrics
-	// (proxysql_genai_detected_anomalies_total /
-	//  proxysql_genai_blocked_queries_total).
-	st_var_client_host_error_killed_connections,
-	st_var_set_wait_timeout_commands,
-	st_var_timeout_terminated_connections,
-	st_var_user_variable_assignments_tracked,
-	st_var_user_variable_replay_commands,
-	st_var_user_variable_replay_failures,
-	st_var_user_variable_fallback_unsupported,
-	st_var_user_variable_fallback_limits,
-	MY_st_var_END
-};
-
 class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 {
 	friend class PgSQL_Thread;
@@ -326,6 +270,13 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 
 	int pipefd[2];
 #ifdef PROXYSQL40
+	backend_pipeline::History pipeline_history;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+	bool pipeline_benchmark = false;
+	std::vector<mysql_pipeline::Lease*> pipelines;
+	void drive_pipelines(bool flush);
+	void shutdown_pipelines();
+#endif
 	std::shared_ptr<AwsIamWorkerInbox> aws_iam_inbox;
 	std::unordered_map<uint64_t, MySQL_Session*> aws_iam_waiters;
 	uint64_t next_aws_iam_waiter_id { 1 };
@@ -820,6 +771,12 @@ class MySQL_Threads_Handler
 		int set_query_lock_on_hostgroup;
 		int set_parser_algorithm;
 		int user_variable_tracking;
+#ifdef PROXYSQL40
+		bool backend_pipeline_shadow;
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+		bool pipeline_benchmark;
+#endif
+#endif
 		int reset_connection_algorithm;
 		int auto_increment_delay_multiplex;
 		int auto_increment_delay_multiplex_timeout_ms;

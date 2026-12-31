@@ -4,6 +4,7 @@
 #include "MySQL_Backend_Auth.h"
 #include "Session_Scheduler.h"
 #ifdef PROXYSQL40
+#include "Backend_Pipeline.h"
 #include "Aws_Locality_Manager.h"
 #include "ProxySQL_Plugin.h"
 #endif
@@ -219,6 +220,9 @@ class MySrvC {	// MySQL Server Container
 	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
 	// max_connections as workers read it without the manager lock.
 	std::atomic<int64_t> shared_max_connections {0};
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	std::atomic<unsigned> pipeline_leases {0};
+#endif
 #endif
 private:
 	// Worker-local pools need a coherent lag and deadline without the manager lock.
@@ -355,6 +359,12 @@ class MySrvList: public BaseSrvList<MyHGC> { // MySQL Server List
 
 class MyHGC: public BaseHGC<MyHGC> {
 	public:
+#ifdef PROXYSQL40
+	std::atomic<backend_pipeline::Policy> pipeline_policy { backend_pipeline::Policy{} };
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	std::atomic<backend_pipeline::Capacity> pipeline_capacity { backend_pipeline::Capacity{} };
+#endif
+#endif
 	MyHGC(int _hid) : BaseHGC<MyHGC>(_hid) {}
 	MySrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, MySQL_Session *sess, bool respect_priority = false);
 };

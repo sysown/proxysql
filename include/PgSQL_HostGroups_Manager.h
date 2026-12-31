@@ -1,5 +1,6 @@
 #ifndef PROXYSQL_PGSQL_HOSTGROUPS_MANAGER_H
 #define PROXYSQL_PGSQL_HOSTGROUPS_MANAGER_H
+#include "Backend_Pipeline.h"
 #include "PgSQL_Scheduler.h"
 #include "proxysql.h"
 #include "cpp.h"
@@ -192,6 +193,9 @@ class PgSQL_SrvC {	// MySQL Server Container
 	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
 	// max_connections as workers read it without the manager lock.
 	std::atomic<int64_t> shared_max_connections {0};
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	std::atomic<unsigned> pipeline_leases {0};
+#endif
 #endif
 	unsigned int aws_aurora_current_lag_us;
 	unsigned int max_replication_lag;
@@ -261,6 +265,12 @@ class PgSQL_SrvList: public BaseSrvList<PgSQL_HGC> {
 
 class PgSQL_HGC: public BaseHGC<PgSQL_HGC> {
 	public:
+#ifdef PROXYSQL40
+	std::atomic<backend_pipeline::Policy> pipeline_policy { backend_pipeline::Policy{} };
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	std::atomic<backend_pipeline::Capacity> pipeline_capacity { backend_pipeline::Capacity{} };
+#endif
+#endif
 	PgSQL_HGC(int _hid) : BaseHGC<PgSQL_HGC>(_hid) {}
 	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess, bool respect_priority = false);
 };
