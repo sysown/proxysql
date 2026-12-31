@@ -1,0 +1,83 @@
+# Worker-owned backend batches for controlled benchmarks
+
+**Do not use this build for application traffic.** The current digest facts cannot identify every function that reads or changes session state. The benchmark uses a disposable database, a SELECT-only account and stock Sysbench reads. Function classification is a prerequisite for live use. The other open issues below also need review.
+
+[Normal 4.0 builds](shadow.md) expose only `off` and `shadow`. A separate build with both `PROXYSQL40` and `PROXYSQL_PIPELINE_BENCHMARK` adds `mysql-backend_pipeline_mode=benchmark`. It defaults to off. The test binary runs the regular path in off mode, observes ordinary executions in shadow mode and can actually pipeline commands in benchmark mode. No mode accepts `on`.
+
+## Build and verify
+
+Use a separate build directory with a complete ProxySQL checkout and its 4.0 dependencies. All objects must use the same defines. From the repository root, an example for an optimized Linux build is
+
+```sh
+make PROXYSQL40=1 PROXYSQLCLICKHOUSE=1 O2='-O2 -fno-omit-frame-pointer -DPROXYSQL_PIPELINE_BENCHMARK'
+python3 -B doc/mysql-backend-pipelining/pipeline_probe.py ./src/proxysql
+```
+
+The [probe](pipeline_probe.py) uses a local MySQL 8.0 server, Python 3 and PyMySQL. It creates private frontend and admin sockets and a temporary loopback MySQL listener. ProxySQL disables compression over a Unix backend socket, so the probe checks the actual TLS cipher and compression status over TCP. It compares unique values across clients, including alternating integer and string binds and omitted bind types on later executions. It also checks a disconnect during a locked batch, error propagation, multiple rows and a watchdog timeout. A locked-table regression checks that a successful head with a short deadline cannot interrupt a slower follower. The [benchmark instructions](bench/README.md) cover the full comparison.
+
+## Saturation trigger
+
+The worker uses its existing per-hostgroup checkout queue as the pressure signal. With no local waiter, benchmark mode skips admission before the session and digest checks. The first request whose checkout fails gets evaluated as it enters the queue. A queue on a different worker or for a different hostgroup cannot activate sharing here.
+
+The worker checks the queue again after checkout and synchronization. If no one else is waiting, it dispatches normally. Active batches finish when pressure clears. This signal detects contention for checkout, which can include a transient pool miss. It measures neither MySQL CPU nor the fraction of busy server connections. The hostgroup percentage limits how many connections can carry batches. It does not activate the driver.
+
+Shadow mode observes requests even with an empty queue so operators can measure eligibility independently. In benchmark mode, use `evaluated / Questions` to see how much traffic reached admission under pressure. See the [measurements](bench/results.md) for both cases.
+
+## Timing consecutive replies
+
+The driver measures each complete reply when Connector/C finishes buffering it, before the frontend encoder handles it. An orphaned slot advances this timestamp too. The first request uses its dispatch time. Each follower uses the previous reply as the start of its interval for the [adaptive threshold](shadow.md#adaptive-slow-query-threshold). For example, if two commands finish 8 ms and 8.2 ms after dispatch, the second is charged 0.2 ms against a 4 ms adaptive threshold. A configured 7 ms hard ceiling would still classify both as slow.
+
+The gap can include response decoding, encoding the preceding response, network and scheduling delays. Responses may already be buffered together. It estimates incremental time observed at ProxySQL. The server's execution duration cannot be inferred exactly from it. Both `elapsed_us` and the configured `fast_us` ceiling still use the full dispatch-to-reply time. Client latency, watchdog and request deadlines retain their original clocks.
+
+See the [comparison of the two timing methods](bench/followers.md).
+
+## Comparing cooldown policies
+
+Only in a build with both experiment defines and `mysql-backend_pipeline_mode=benchmark`, setting the JSON boolean `backend_pipeline.adaptive_cooldown` to `false` in hostgroup settings skips cooldown for successful, reusable results exceeding the adaptive threshold within the configured hard ceiling. Omitting the key keeps the existing behavior. Shadow mode continues to apply the timing policy in either build.
+
+This switch leaves the local waiter trigger and the other admission checks in place. It applies to both ordinary observations and batched commands. A skipped overrun is still counted as slow. It leaves the digest's learning history alone and cannot train a cold digest as fast. Failures, state changes that pin a connection and full dispatch-to-reply time above `fast_us` still trigger cooldown. Request deadlines and the no-progress watchdog still apply.
+
+The [cooldown comparison](bench/cooldown.md) uses the switch as an experimental control. It does not choose a threshold for severe saturation automatically.
+
+## Where the backend changes hands
+
+1. `MySQL_Session::pipeline_shadow_begin` applies the same routing, session and digest checks in both modes. A pinned session bypasses the path. There is no second SQL parser. A prepared execution uses the statement's recorded digest facts.
+2. Before checkout a fresh request can join a compatible batch still forming on its worker. The worker checks the same effective backend state and timing history needed by the first request. A prepared execution needs the existing statement handle on that particular connection. A miss can try another batch or use ordinary checkout and lazy preparation. No parameter-type comparison is involved.
+
+   A session already waiting for capacity gets the same opportunity when the existing scheduler selects it for a retry, after the connect timeout check. A successful join unlinks the waiter, restores frontend monitoring, ends pool wait timing without recording a physical acquisition and restores the original request state. A miss continues the ordinary checkout. There is no separate scan of the waiter queue.
+3. Otherwise the normal state machine acquires and synchronizes a backend. Immediately before ordinary dispatch an eligible request can start a batch. A per-server atomic counter enforces [the hostgroup percentage](shadow.md#configure-an-experiment) across workers and reserves at least one physical slot for ordinary checkout. The worker retains the HGM checkout and takes the attachment accounting obligation before unplugging the session stream. This avoids publishing an early release to the waiter list.
+4. The [worker driver](../../lib/MySQL_Pipeline.cpp) owns the poll registration, the connection and the ordered commands. A session stays in its current processing state with a pending recipient link. It cannot dispatch a second command. Slot addresses are stable for the batch. Session reset or destruction clears the corresponding link. The worker still consumes the response for an orphan. Neither the session array index nor a file descriptor identifies a recipient.
+5. The end of a scheduler pass seals each new batch. All its commands are sent before the first reply is read. The driver accepts no refills during reads. Once the final reply has been consumed and the connector is clean, it releases the physical connection through the worker's existing cache and pool machinery.
+
+## Transport and completion
+
+[The adapter](../../lib/MySQL_Pipeline_Connector.cpp) uses the patched MariaDB Connector/C 3.4.11 coroutine and command interfaces. The connector owns TLS, its buffers and compression. The worker requests the socket readiness that the coroutine returns. It never uses plain descriptor reads or writes for MySQL packets. A prepared slot owns the encoded execute payload generated from the existing binds and local statement. Each slot records its own packet sequence state.
+
+For plain framing, Connector/C can buffer multiple commands in one NET write. With compression or a negotiated query-attributes capability, the driver issues separate connector writes before reading. This preserves the frame boundary for each compressed command and the connector's query header handling.
+
+The driver buffers a result and gives the recipient's normal result encoder a synchronous view of the connection during completion. Text and binary results use the existing frontend EOF handling, statement metadata updates, logging, digest accounting and `RequestEnd`. The session never owns the poll registration during that callback.
+
+## Limits of this experiment
+
+- Only `warnings=ignore` with effective warning handling and logging disabled uses the driver. `capture` stays on ordinary execution. Capturing and caching diagnostic companions is outstanding.
+- The earliest deadline among unresolved requests bounds the batch. Completing a slot removes its deadline immediately, even when its recipient disconnected. Optional hostgroup `backend_pipeline.stall_ms` limits time without a complete response. Zero or omission disables that extra watchdog. Invalid values disable admission on the hostgroup. A timeout, query kill, disconnect from the server, unexpected result boundary or state drift retires the connection. A server error goes to the affected recipient. Remaining unresolved requests get an interruption error. There is no automatic replay.
+- This is a fixed batch. The proposed [sliding window and long-lived lease](worker-ownership.md) still need independent send and receive scheduling. A slow command can delay all following clients. Outstanding work on a connection can also prevent a fresh request from finding an open batch.
+- The driver buffers one full result per active lease. Depth limits the command count. It does not bound result bytes. Large-result backpressure, memory accounting, full session-tracking and GTID handling, cancellation races, reloads, failover and shutdown under load need further testing.
+- The transport depends on private Connector/C interfaces. Revalidate it when changing connector versions. The current checks cover ordinary TLS, zlib, legacy and deprecated backend EOF framing, and legacy frontend EOF. There is no claim of exhaustive protocol coverage.
+
+## Counters
+
+In the benchmark build, inspect `stats_mysql_global` counters prefixed with `Backend_pipeline_bench_`. Use deltas over a common interval.
+
+| Counter | Meaning |
+|---|---|
+| `cooldown_skipped` | Successful adaptive overruns ignored by the experiment, including repeated observations for the same key |
+| `batches` | Physical batches sealed for writing |
+| `submitted` | Commands accepted by the connector, including batch heads |
+| `followers` | Submitted commands after the first in each batch |
+| `delivered` | Completed results handed to a live recipient |
+| `orphaned` | Slots whose recipient went away |
+| `aborted` | Failed live recipients, including server errors |
+| `timeouts` | Batches expired by the watchdog or a request deadline |
+
+Use `submitted / batches` for mean batch depth and `followers / Questions` for the fraction of all commands placed behind another command. The existing shadow counters continue to describe the common admission decision. Eligible commands can take the ordinary path when there is no capacity. In-flight work at the sampling boundaries can cause small differences between submissions and deliveries.
