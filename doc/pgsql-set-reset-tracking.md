@@ -231,12 +231,15 @@ multi-statement Query is refused with `0A000` (see
 often than in other settings, so this is more likely for the name, and nearly certain for names that hold a process ID.
 With `0` the name never causes a refusal: PostgreSQL does not have it.
 
-**The query cache** leaves the name out of its key: clients with different names share cached results.
+**The query cache** leaves the name out of its key: clients with different names share cached results. With `1` a
+cached query that reads the name, such as `SELECT current_setting('application_name')`, can therefore give a client
+another client's name. Do not cache such a query.
 
 Limits:
 
 - `0`: `current_setting('application_name')`, `SHOW ALL`, `pg_settings` and `pg_stat_activity` say `proxysql`. So
-  does `SHOW application_name` inside a multi-statement Query, or in a session that is locked.
+  does `SHOW application_name` inside a multi-statement Query, or in a session that is locked. When PostgreSQL got
+  the name from a SET it ran itself (`SET application_name TO 'm'; SELECT 1`), they all say that name instead.
 - `0`: an extended `SET` still sends PostgreSQL its Parse message, which holds the text. PostgreSQL never runs it.
 - `0`: when an error undoes a SET in a frame that no backend took part in, the ParameterStatus with the old name
   comes with the next statement a backend answers. `SHOW` is right at once.
@@ -256,9 +259,12 @@ Limits:
 - In a multi-statement Query such a SET, or with `0` any SET of the name, goes to PostgreSQL and locks the
   session. With `pgsql-set_query_lock_on_hostgroup=0` there is no lock, and the name can reach the next client.
 - With `pgsql-query_digests=false` a SET of the name is not tracked, as for every setting (see
-  [When it is active](#when-it-is-active)): also with `0` it reaches PostgreSQL and the next client.
+  [When it is active](#when-it-is-active)): also with `0` it reaches PostgreSQL and the next client. With `0`
+  PostgreSQL then answers `SHOW application_name` too: `proxysql`, or the name such a SET gave.
 - A name is kept as printable ASCII, other bytes written as `\xNN`, and cut to 63 characters after that. PostgreSQL
   cuts first, so its `SHOW` gives more of a long name with such bytes. `pg_stat_activity` shows the same in both.
+  With `1` an extended SET reaches PostgreSQL as written: `SHOW` gives PostgreSQL's longer form until ProxySQL next
+  sends the name. After a simple SET it gives the 63 characters.
 - `SET LOCAL application_name` locks the session, as `SET LOCAL` does for every setting.
 - `fast_forward` sessions: ProxySQL does not look at their queries. With `1` the connection is opened with the login
   name. With `0` it has `proxysql`, while the ParameterStatus at login gives the client its own.
