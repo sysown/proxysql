@@ -587,23 +587,29 @@ static void test_forward_frames(const string& m) {
 
 // A connection is opened with the name of the client that needs it. A RESET that PostgreSQL runs itself goes back to that.
 static void test_forward_start(const string& m) {
-	auto opened_by = [&m] (const string& name) {
+	auto name_at_open = [&m] (PGConnPtr& c) {
 		if (pg_pool_drain(admin.get(), HG) != 0) diag("%sthe pool is not empty", m.c_str());
-		PGConnPtr c = client(name);
 		return run(c, "SELECT current_setting('application_name')");
 	};
-	// What PostgreSQL starts with when it is sent no name.
-	const string role = string("ALTER ROLE \"") + cl.pgsql_root_username + "\" ";
-	pg_exec_ok(direct.get(), (role + "SET application_name TO 'role_name'").c_str());
-	for (const string& name : { string(""), string("login_n"), string("it's \\ a\\' -c x=y") }) {
-		const long long from = log_end();
-		is(opened_by(name), name, m + "a new connection has the client's name: '" + name + "'");
-		const int sent = sets_in_log(from);
-		ok(sent == 0, "%sit needed no SET of the name (%d)", m.c_str(), sent);
+	{
+		// Connected before the role is changed: client() can bail out, and nothing else puts the role back.
+		const string names[] = { "", "login_n", "it's \\ a\\' -c x=y" };
+		PGConnPtr clients[] = { client(names[0]), client(names[1]), client(names[2]) };
+		// What PostgreSQL starts with when it is sent no name.
+		const string role = string("ALTER ROLE \"") + cl.pgsql_root_username + "\" ";
+		if (!pg_exec_ok(direct.get(), role + "SET application_name TO 'role_name'")) BAIL_OUT("cannot give the role a default name");
+		for (size_t i = 0; i < 3; i++) {
+			const long long from = log_end();
+			is(name_at_open(clients[i]), names[i], m + "a new connection has the client's name: '" + names[i] + "'");
+			const int sent = sets_in_log(from);
+			ok(sent == 0, "%sit needed no SET of the name (%d)", m.c_str(), sent);
+		}
+		pg_exec_ok(direct.get(), role + "RESET application_name");
 	}
-	pg_exec_ok(direct.get(), (role + "RESET application_name").c_str());
-
-	opened_by("opener");
+	{
+		PGConnPtr o = client("opener");
+		name_at_open(o);
+	}
 	for (const char* reset : { "RESET application_name", "RESET ALL" }) {
 		PGConnPtr l = client("login_l");
 		run(l, "SET work_mem TO '8MB'");   // not tracked: the session locks
@@ -719,6 +725,7 @@ static void test_query_cache(const string& m, bool extended) {
 	run(b, "SET TimeZone TO 'Asia/Tokyo'");
 	const string other = cached(b);
 	ok(other != first && other.compare(0, 3, "ERR") != 0, "%sanother TimeZone does (%s, %s)", m.c_str(), first.c_str(), other.c_str());
+	pg_exec_ok(admin.get(), "PROXYSQL FLUSH PGSQL QUERY CACHE");   // the harness does not empty it
 }
 
 // ---- pgsql-forward_application_name changes while clients are connected ----

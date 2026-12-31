@@ -1576,8 +1576,9 @@ static void test_set_config_extended() {
     const int hg = rootDefaultHostgroup(admin.get());
     const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
     const std::string saved_native = saved_backend_mode(admin.get());
-    ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3"),
-        "set_config extended: pgsql-set_parser_algorithm=3 (was %s)", saved_algo.c_str());
+    ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3") &&
+        pg_set_admin_var(admin.get(), "pgsql-forward_application_name", "0"),
+        "set_config extended: pgsql-set_parser_algorithm=3 (was %s), application_name kept in ProxySQL", saved_algo.c_str());
     for (const bool native : { true, false }) {
         if (!select_backend_mode(admin.get(), saved_native, native, SC_EXT_PHASE_TESTS)) continue;
         if (hg >= 0) uncapHostgroup(admin.get(), hg);
