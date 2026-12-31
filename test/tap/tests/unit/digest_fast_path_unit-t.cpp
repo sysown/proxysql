@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -477,9 +478,13 @@ static void test_first_comment_termination() {
 		char buffer[128] = {};
 		char* comment = nullptr;
 		fn(query, sizeof(query) - 1, &comment, buffer, &default_options);
-		ok(comment && strcmp(comment, " unfinished") == 0,
-			"MySQL: partial first comment is terminated after the extracted text");
-		free(comment);
+		const std::unique_ptr<char, decltype(&free)> owned_comment(comment, &free);
+		const char* tokenizer = fn == dialects[0].fast ? "production" : "reference";
+		const bool matches = comment && strcmp(comment, " unfinished") == 0;
+		if (!matches) {
+			diag("Expected first comment ' unfinished', got '%s'", comment ? comment : "(null)");
+		}
+		ok(matches, "MySQL %s: partial first comment is terminated after the extracted text", tokenizer);
 	}
 }
 
