@@ -1251,7 +1251,7 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 #else
 	variables.use_native_backend_protocol = false;
 #endif
-	variables.forward_application_name = false;
+	variables.forward_application_name = 0;
 	variables.sessions_sort = true;
 #ifdef IDLE_THREADS
 	variables.session_idle_ms = 1;
@@ -1798,11 +1798,12 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c) { return std::tolower(c); });
 #ifdef PROXYSQL31
-	if (nameS == "local_cache_starvation_factor") {
+	// atoi() below reads any text as 0: 'true' would turn forward_application_name off.
+	if (nameS == "local_cache_starvation_factor" || nameS == "forward_application_name") {
 		char* end = nullptr;
 		errno = 0;
-		const long factor = strtol(value, &end, 10);
-		if (end == value || *end != '\0' || errno == ERANGE || factor < 0 || factor > INT_MAX) {
+		const long number = strtol(value, &end, 10);
+		if (end == value || *end != '\0' || errno == ERANGE || number < 0 || number > INT_MAX) {
 			return false;
 		}
 	}
@@ -2370,7 +2371,6 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 #ifdef PROXYSQL31
 		VariablesPointers_bool["use_native_backend_protocol"] = make_tuple(&variables.use_native_backend_protocol, false);
 #endif
-		VariablesPointers_bool["forward_application_name"] = make_tuple(&variables.forward_application_name, false);
 		VariablesPointers_bool["log_unhealthy_connections"] = make_tuple(&variables.log_unhealthy_connections, false);
 #ifdef PROXYSQLFFTO
 		VariablesPointers_bool["ffto_enabled"] = make_tuple(&variables.ffto_enabled, false);
@@ -2493,6 +2493,7 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 #endif
 		VariablesPointers_int["query_processor_parser"] = make_tuple(&variables.query_processor_parser, 0, 1, false);
 		VariablesPointers_int["query_retries_on_failure"] = make_tuple(&variables.query_retries_on_failure, 0, 1000, false);
+		VariablesPointers_int["forward_application_name"] = make_tuple(&variables.forward_application_name, 0, 1, false);
 		VariablesPointers_int["set_query_lock_on_hostgroup"] = make_tuple(&variables.set_query_lock_on_hostgroup, 0, 1, false);
 		VariablesPointers_int["set_parser_algorithm"] = make_tuple(&variables.set_parser_algorithm, 1, 3, false);
 
@@ -4742,7 +4743,7 @@ void PgSQL_Thread::refresh_variables() {
 	// v3.0-tier builds do not expose this setting and always use libpq.
 	pgsql_thread___use_native_backend_protocol = false;
 #endif
-	pgsql_thread___forward_application_name = (bool)GloPTH->get_variable_int((char*)"forward_application_name");
+	pgsql_thread___forward_application_name = GloPTH->get_variable_int((char*)"forward_application_name");
 	pgsql_thread___max_allowed_packet = GloPTH->get_variable_int((char*)"max_allowed_packet");
 	pgsql_thread___set_query_lock_on_hostgroup = GloPTH->get_variable_int((char*)"set_query_lock_on_hostgroup");
 	pgsql_thread___verbose_query_error = (bool)GloPTH->get_variable_int((char*)"verbose_query_error");

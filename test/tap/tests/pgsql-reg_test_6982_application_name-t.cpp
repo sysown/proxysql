@@ -47,7 +47,7 @@ static void is(const string& got, const string& want, const string& what) {
 }
 
 static bool set_mode(bool forward, bool native) {
-	bool good = pg_set_admin_var(admin.get(), "pgsql-forward_application_name", forward ? "true" : "false");
+	bool good = pg_set_admin_var(admin.get(), "pgsql-forward_application_name", forward ? "1" : "0");
 	good = pg_set_native_mode(admin.get(), native) && good;
 	// Pooled connections keep the protocol they were opened with.
 	return pg_pool_drain(admin.get(), HG) == 0 && good;
@@ -200,7 +200,7 @@ struct Raw {
 	string show() { return frame({ "SHOW application_name" }); }
 };
 
-// ---- false: the name stays in ProxySQL ----
+// ---- 0: the name stays in ProxySQL ----
 
 static void test_local_simple(const string& m) {
 	const long long from = log_end();
@@ -488,7 +488,7 @@ static void test_parameter_status(const string& m, bool extended) {
 	told_and_shown(c, "", "of a client without a name after RESET");
 }
 
-// ---- true: PostgreSQL has the name of the client it works for ----
+// ---- 1: PostgreSQL has the name of the client it works for ----
 
 static void test_forward(const string& m, bool extended) {
 	PGConnPtr a = client("login_a");
@@ -703,7 +703,17 @@ static void test_query_cache(const string& m, bool extended) {
 // ---- pgsql-forward_application_name changes while clients are connected ----
 
 static void forward(bool on) {
-	pg_set_admin_var(admin.get(), "pgsql-forward_application_name", on ? "true" : "false");
+	pg_set_admin_var(admin.get(), "pgsql-forward_application_name", on ? "1" : "0");
+}
+
+// A value that is not 0 or 1 is refused, not read as 0.
+static void test_values(const string& m) {
+	forward(true);
+	for (const char* value : { "true", "false", "2", "-1", "", "1x" }) {
+		pg_set_admin_var(admin.get(), "pgsql-forward_application_name", value);
+		is(pg_scalar(admin.get(), "SELECT variable_value FROM runtime_global_variables WHERE variable_name='pgsql-forward_application_name'"), "1",
+			m + "the value '" + value + "' is refused");
+	}
 }
 
 static void test_runtime_change(const string& m) {
@@ -716,35 +726,35 @@ static void test_runtime_change(const string& m) {
 	forward(false);
 	const long long from = log_end();
 	run(b, "SELECT 1");
-	is(name_on_server(pid), "proxysql", m + "true to false: the old name is taken off the connection");
-	is(show(a) + " " + show(b), "login_a login_b", m + "true to false: each client keeps its name");
+	is(name_on_server(pid), "proxysql", m + "1 to 0: the old name is taken off the connection");
+	is(show(a) + " " + show(b), "login_a login_b", m + "1 to 0: each client keeps its name");
 	PGConnPtr n = client("");
 	run(a, "SET application_name TO 'x'");
 	for (int i = 0; i < 10; i++) run(i % 2 ? a : b, "SELECT 1", i % 4 > 1);
 	const int sent = sets_in_log(from);
-	ok(sent == 1, "%strue to false: one SET of the name in all, the cleanup (%d)", m.c_str(), sent);
-	is(show(a), "x", m + "true to false: a SET is kept");
+	ok(sent == 1, "%s1 to 0: one SET of the name in all, the cleanup (%d)", m.c_str(), sent);
+	is(show(a), "x", m + "1 to 0: a SET is kept");
 	{
 		// The connection was opened with login_a, and a RESET ALL that PostgreSQL runs brings that back.
 		Raw r("login_r");
-		is(r.frame({ "RESET ALL" }, false), "[RESET]", m + "true to false: a RESET ALL ended by a Flush");
-		is(r.frame({ "SELECT current_setting('application_name')" }), "login_a [SELECT 1] ZI", m + "true to false: the rest of its group runs");
-		is(r.frame({ "SELECT current_setting('application_name')" }), "proxysql [SELECT 1] ZI", m + "true to false: the old name is taken off again");
+		is(r.frame({ "RESET ALL" }, false), "[RESET]", m + "1 to 0: a RESET ALL ended by a Flush");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "login_a [SELECT 1] ZI", m + "1 to 0: the rest of its group runs");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "proxysql [SELECT 1] ZI", m + "1 to 0: the old name is taken off again");
 	}
 
 	forward(true);
-	is(on_server(a), "x", m + "false to true: the next query brings the name");
-	is(on_server(b), "login_b", m + "false to true: and the other client's");
-	is(on_server(n), "", m + "false to true: and the empty one of a client without a name");
+	is(on_server(a), "x", m + "0 to 1: the next query brings the name");
+	is(on_server(b), "login_b", m + "0 to 1: and the other client's");
+	is(on_server(n), "", m + "0 to 1: and the empty one of a client without a name");
 
 	// A transaction ends in the mode it began in.
 	run(a, "RESET application_name");
 	run(a, "BEGIN");
 	run(a, "SELECT 1");
 	forward(false);
-	is(on_server(a), "login_a", m + "true to false in a transaction: the name stays until its end");
+	is(on_server(a), "login_a", m + "1 to 0 in a transaction: the name stays until its end");
 	run(a, "SET application_name TO 'in_txn'");
-	is(on_server(a), "in_txn", m + "true to false in a transaction: a SET is still sent");
+	is(on_server(a), "in_txn", m + "1 to 0 in a transaction: a SET is still sent");
 	run(a, "ROLLBACK");
 	is(run(b, "SELECT current_setting('application_name')"), "proxysql", m + "after its ROLLBACK the next client gets no name");
 	is(show(a), "login_a", m + "after its ROLLBACK the client has the name from before it");
@@ -756,14 +766,14 @@ static void test_runtime_change(const string& m) {
 		Raw r("login_r");
 		is(r.frame({ "SET application_name TO 'f'", "INSERT INTO reg_test_6982 VALUES (1)" }, false), "[SET] [INSERT 0 1]", m + "a group open at the change");
 		forward(false);
-		is(r.frame({ "SELECT current_setting('application_name')" }), "f [SELECT 1] ZI", m + "true to false in a group: the rest of it runs");
-		is(r.frame({ "SELECT current_setting('application_name')" }), "proxysql [SELECT 1] ZI", m + "true to false in a group: the name is off after it");
-		is(r.show(), "f [SHOW] ZI", m + "true to false in a group: the client keeps its name");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "f [SELECT 1] ZI", m + "1 to 0 in a group: the rest of it runs");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "proxysql [SELECT 1] ZI", m + "1 to 0 in a group: the name is off after it");
+		is(r.show(), "f [SHOW] ZI", m + "1 to 0 in a group: the client keeps its name");
 		// One that ProxySQL answered so far: brought to a connection now, the name would stay there after the error.
 		is(r.frame({ "SET application_name TO 'undone'" }, false), "[SET]", m + "a local group open at the change");
 		forward(true);
-		is(r.frame({ "SELECT 1/0" }), "!22012 ZI", m + "false to true in a group: an error in the rest of it");
-		is(r.frame({ "SELECT current_setting('application_name')" }), "f [SELECT 1] ZI", m + "false to true in a group: the error undoes the SET");
+		is(r.frame({ "SELECT 1/0" }), "!22012 ZI", m + "0 to 1 in a group: an error in the rest of it");
+		is(r.frame({ "SELECT current_setting('application_name')" }), "f [SELECT 1] ZI", m + "0 to 1 in a group: the error undoes the SET");
 	}
 	pg_exec_ok(direct.get(), "TRUNCATE reg_test_6982");
 
@@ -771,10 +781,10 @@ static void test_runtime_change(const string& m) {
 	run(a, "SET work_mem TO '1MB'");
 	ok(locked_on(a) == HG, "%sa SET of an untracked setting locks the session", m.c_str());
 	forward(false);
-	is(on_server(a), "login_a", m + "true to false in a locked session: the server keeps the name");
+	is(on_server(a), "login_a", m + "1 to 0 in a locked session: the server keeps the name");
 	run(a, "SET application_name TO 'raw'");
-	is(on_server(a), "raw", m + "true to false in a locked session: PostgreSQL runs its SET");
-	is(show(a), "raw", m + "true to false in a locked session: and answers its SHOW");
+	is(on_server(a), "raw", m + "1 to 0 in a locked session: PostgreSQL runs its SET");
+	is(show(a), "raw", m + "1 to 0 in a locked session: and answers its SHOW");
 }
 
 // The name on the server is not the client's when the transaction fails. A SET sent before the client's ROLLBACK
@@ -834,7 +844,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19) + 12 + 3 + 2 + 2 * 18 + 4) + 3);
+	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19) + 12 + 3 + 2 + 2 * 18 + 4 + 6) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -847,35 +857,36 @@ int main(int, char**) {
 
 	for (const bool native : { true, false }) {
 		const string proto = native ? "native, " : "libpq, ";
-		ok(set_mode(false, native), "%spgsql-forward_application_name=false", proto.c_str());
-		test_local_simple(proto + "false: ");
-		test_local_set_config(proto + "false: ");
-		test_local_extended(proto + "false: ");
-		test_unreadable(proto + "false: ", false, false);
-		test_unreadable(proto + "false: ", false, true);
-		test_local_implicit_txn(proto + "false: ", native);
-		test_fast_forward(proto + "false: ", "proxysql");
-		test_parameter_status(proto + "false, simple: ", false);
-		test_parameter_status(proto + "false, extended: ", true);
-		test_query_cache(proto + "false, simple: ", false);
-		test_query_cache(proto + "false, extended: ", true);
+		ok(set_mode(false, native), "%spgsql-forward_application_name=0", proto.c_str());
+		test_local_simple(proto + "0: ");
+		test_local_set_config(proto + "0: ");
+		test_local_extended(proto + "0: ");
+		test_unreadable(proto + "0: ", false, false);
+		test_unreadable(proto + "0: ", false, true);
+		test_local_implicit_txn(proto + "0: ", native);
+		test_fast_forward(proto + "0: ", "proxysql");
+		test_parameter_status(proto + "0, simple: ", false);
+		test_parameter_status(proto + "0, extended: ", true);
+		test_query_cache(proto + "0, simple: ", false);
+		test_query_cache(proto + "0, extended: ", true);
 
-		ok(set_mode(true, native), "%spgsql-forward_application_name=true", proto.c_str());
-		test_forward(proto + "true, simple: ", false);
-		test_forward(proto + "true, extended: ", true);
-		test_unreadable(proto + "true: ", true, false);
-		test_unreadable(proto + "true: ", true, true);
-		test_forward_frames(proto + "true: ");
-		test_forward_start(proto + "true: ");
-		test_fast_forward(proto + "true: ", "login_f");
-		test_failed_txn(proto + "true: ", true);
-		test_forward_set_config(proto + "true: ");
-		test_parameter_status(proto + "true, simple: ", false);
-		test_parameter_status(proto + "true, extended: ", true);
-		test_query_cache(proto + "true, simple: ", false);
-		test_query_cache(proto + "true, extended: ", true);
+		ok(set_mode(true, native), "%spgsql-forward_application_name=1", proto.c_str());
+		test_forward(proto + "1, simple: ", false);
+		test_forward(proto + "1, extended: ", true);
+		test_unreadable(proto + "1: ", true, false);
+		test_unreadable(proto + "1: ", true, true);
+		test_forward_frames(proto + "1: ");
+		test_forward_start(proto + "1: ");
+		test_fast_forward(proto + "1: ", "login_f");
+		test_failed_txn(proto + "1: ", true);
+		test_forward_set_config(proto + "1: ");
+		test_parameter_status(proto + "1, simple: ", false);
+		test_parameter_status(proto + "1, extended: ", true);
+		test_query_cache(proto + "1, simple: ", false);
+		test_query_cache(proto + "1, extended: ", true);
+		test_values(proto);
 		test_runtime_change(proto + "change: ");
-		test_failed_txn(proto + "true to false: ", false);
+		test_failed_txn(proto + "1 to 0: ", false);
 	}
 	pg_exec_ok(direct.get(), "DROP TABLE reg_test_6982");
 	return exit_status();

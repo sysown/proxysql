@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
 	//     reuses it). B seeing the default TimeZone proves the reset ran.
 	//
 	// TimeZone is used (not application_name): by default ProxySQL keeps a client's
-	// application_name to itself (pgsql-forward_application_name=false), so it
+	// application_name to itself (pgsql-forward_application_name=0), so it
 	// cannot probe the backend's state. TimeZone IS a tracked variable
 	// (pgsql_tracked_variables[] in include/proxysql_structs.h) that is forwarded
 	// to, and reset on, the backend. 'Antarctica/Troll' is a valid, distinctive,

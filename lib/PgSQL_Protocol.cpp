@@ -1744,7 +1744,7 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 
 		// Only PgSQL sessions have a PostgreSQL behind them to tell.
 		(*myds)->myconn->application_name_local =
-			sess->session_type != PROXYSQL_SESSION_PGSQL || pgsql_thread___forward_application_name == false;
+			sess->session_type != PROXYSQL_SESSION_PGSQL || pgsql_thread___forward_application_name == 0;
 		// No name is the empty one, as in PostgreSQL: a backend connection starts as "proxysql".
 		const char* name = (*myds)->myconn->conn_params.get_value(PG_APPLICATION_NAME);
 		pgsql_variables.client_set_value(sess, PGSQL_APPLICATION_NAME, pgsql_clean_application_name(name ? name : ""), false);

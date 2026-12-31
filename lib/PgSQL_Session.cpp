@@ -2482,7 +2482,7 @@ __implicit_flush:
 						}
 					} else {
 						char command = c = *((unsigned char*)pkt.ptr);
-						if (client_myds->myconn->application_name_local == pgsql_thread___forward_application_name) {
+						if (client_myds->myconn->application_name_local == (pgsql_thread___forward_application_name != 0)) {
 							refresh_application_name_mode();
 						}
 						// After an error in a group the client has not ended, PostgreSQL ignores every
@@ -5450,7 +5450,7 @@ void PgSQL_Session::refresh_application_name_mode() {
 	if (session_type != PROXYSQL_SESSION_PGSQL || locked_on_hostgroup != -1 || tx_poisoned ||
 		extended_query_frame.empty() == false || extq_group_open || extq_held_unsynced() ||
 		is_in_transaction() || NumActiveTransactions() != 0) return;
-	client_myds->myconn->application_name_local = pgsql_thread___forward_application_name == false;
+	client_myds->myconn->application_name_local = pgsql_thread___forward_application_name == 0;
 	client_myds->myconn->reorder_dynamic_variables_idx();
 }
 

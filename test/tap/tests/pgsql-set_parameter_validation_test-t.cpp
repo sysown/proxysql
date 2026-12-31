@@ -1164,7 +1164,7 @@ static void sc_phase(PGconn* admin, int hg, bool native) {
         ok(locked >= 0, "set_config %s, locks: the call after byte 70000 of a query (locked_on_hostgroup=%d)", mode, locked);
     }
     {
-        // Kept in ProxySQL (pgsql-forward_application_name=false) and answered there.
+        // Kept in ProxySQL (pgsql-forward_application_name=0) and answered there.
         PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         const std::string v = conn ? oneValue(conn.get(), "SELECT set_config('application_name','zz_app',false)") : "<no connection>";
         const int locked = conn ? lockedOnHostgroup(conn.get()) : -2;

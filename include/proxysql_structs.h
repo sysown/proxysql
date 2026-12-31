@@ -1221,7 +1221,7 @@ __thread int pgsql_thread___local_cache_starvation_factor;
 #endif // PROXYSQL31
 __thread bool pgsql_thread___kill_backend_connection_when_disconnect;
 __thread bool pgsql_thread___use_native_backend_protocol;
-__thread bool pgsql_thread___forward_application_name;
+__thread int pgsql_thread___forward_application_name;
 __thread int pgsql_thread___max_allowed_packet;
 
 /* variables used for SSL , from proxy to server (p2s) */
@@ -1607,7 +1607,7 @@ extern __thread int pgsql_thread___local_cache_starvation_factor;
 #endif // PROXYSQL31
 extern __thread bool pgsql_thread___kill_backend_connection_when_disconnect;
 extern __thread bool pgsql_thread___use_native_backend_protocol;
-extern __thread bool pgsql_thread___forward_application_name;
+extern __thread int pgsql_thread___forward_application_name;
 extern __thread int pgsql_thread___max_allowed_packet;
 
 extern __thread char* pgsql_thread___ssl_p2s_ca;
