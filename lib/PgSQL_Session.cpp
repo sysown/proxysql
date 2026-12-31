@@ -1384,12 +1384,13 @@ bool PgSQL_Session::handler_again___verify_backend_user_db() {
 				pgsql_variables.server_reset_value(this, idx, true);
 				continue;
 			}
+			// A name changes no result: it waits for the end of an open group, or for the ROLLBACK of a failed
+			// transaction (PostgreSQL would refuse the SET), instead of failing the client's statement.
+			if (idx == PGSQL_APPLICATION_NAME && (extq_held_unsynced() || myds->myconn->get_transaction_status_char() == 'E')) {
+				name_waits = true;
+				continue;
+			}
 			if (extq_held_unsynced()) {
-				// A name changes no result: it waits for the end of the group instead of failing it.
-				if (idx == PGSQL_APPLICATION_NAME) {
-					name_waits = true;
-					continue;
-				}
 				// No SET can go to a backend holding unsynced extended-query work: it would run inside the
 				// client's frame. Refused, as the variable sync refuses a difference inside a frame (D2).
 				// This ends the request: handler_again then finds WAITING_CLIENT_DATA.
@@ -4022,6 +4023,8 @@ handler_again:
 							for (; it_c != c_con->dynamic_variables_idx.end(); it_c++) {
 								auto i = *it_c;
 								if (c_con->var_hash[i] != myconn->var_hash[i] && !myconn->var_absent[i]) {
+									// Nor is it sent into a failed transaction: see handler_again___verify_backend_user_db().
+									if (i == PGSQL_APPLICATION_NAME && myconn->get_transaction_status_char() == 'E') continue;
 									const int in_frame = stale_in_frame();
 									// A name changes no result: it waits for the next frame instead of failing this one.
 									if (in_frame == 1 && i != PGSQL_APPLICATION_NAME) {
@@ -5498,8 +5501,9 @@ PgSQL_Local_Reply PgSQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SL
 	std::string app_name;
 	const PgSQL_App_Name_Set name_set = pgsql_read_set_application_name((const char*)CurrentQuery.QueryPointer, client_scs_off(this), app_name);
 	if (name_set == PgSQL_App_Name_Set::UNREADABLE) {
-		// The setting has no validator to refuse it: any text is a valid name.
-		refuse_parameter_value(pgsql_tracked_variables[PGSQL_APPLICATION_NAME].set_variable_name, app_name);
+		// The setting has no validator to refuse it: any text is a valid name. It is the client's raw text, so it is
+		// cleaned as a name is: the error goes to the log too, where a newline would start a line of its own.
+		refuse_parameter_value(pgsql_tracked_variables[PGSQL_APPLICATION_NAME].set_variable_name, pgsql_clean_application_name(app_name.c_str()));
 		RequestEnd(NULL, true);
 		return PgSQL_Local_Reply::SENT_ERROR;
 	}

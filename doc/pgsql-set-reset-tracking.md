@@ -226,7 +226,8 @@ client that opened it, until one more such `SET`.
 reset (see [What may follow a reset in the same frame](#what-may-follow-a-reset-in-the-same-frame) and
 [The check before sending](#the-check-before-sending)), a different name does not: it changes no query result. The sync
 corrects it before the next frame or Query. Until then, with `true`, the server has the name its connection was opened
-with, which can be another client's: `[RESET ALL, SHOW application_name]` gives that one.
+with, which can be another client's: `[RESET ALL, SHOW application_name]` gives that one. In a failed transaction the
+sync waits for the client's `ROLLBACK`: PostgreSQL would refuse the `SET`.
 
 **The query cache** leaves the name out of its key: clients with different names share cached results.
 

@@ -9,6 +9,7 @@
  * Every client is routed to a hostgroup of this test's own, a copy of the server's row with
  * max_connections=1: all of them share one backend connection, so a name left on it is seen.
  */
+#include <fstream>
 #include <regex>
 #include <string>
 #include <vector>
@@ -262,6 +263,11 @@ static void test_unreadable(const string& m, bool forward, bool extended) {
 		is(r, "ERR 22023", how + sql + " is refused");
 		ok(strstr(PQerrorMessage(a.get()), msg.c_str()) != NULL, "%sthe error says: %s (%s)", how.c_str(), msg.c_str(), PQerrorMessage(a.get()));
 	}
+	std::fstream log;
+	const int opened = open_file_and_seek_end(get_env("REGULAR_INFRA_DATADIR") + "/proxysql.log", log);
+	run(a, "SET application_name TO $$x\n6982 forged line$$", extended);
+	ok(opened == EXIT_SUCCESS && wait_for_log_match(log, ".*invalid value for parameter \"application_name\": \"\\$\\$x\\\\x0a6982 forged line\\$\\$\".*"),
+		"%sa name with a newline is one line in the error log", how.c_str());
 	is(show(a, extended), "login_a", how + "the refused SETs leave the name");
 	ok(locked_on(a) == -1, "%sthe refused SETs do not lock the session", how.c_str());
 	is(on_server(a), forward ? "login_a" : "proxysql", how + "the refused SETs leave the name on the server");
@@ -771,6 +777,38 @@ static void test_runtime_change(const string& m) {
 	is(show(a), "raw", m + "true to false in a locked session: and answers its SHOW");
 }
 
+// The name on the server is not the client's when the transaction fails. A SET sent before the client's ROLLBACK
+// would be refused, and the ROLLBACK with it.
+static void test_failed_txn(const string& m, bool on) {
+	// Whether the statements are extended, and whether the ROLLBACK is.
+	for (const auto& [extended, rollback_extended] : { std::pair(false, false), std::pair(true, false), std::pair(true, true) }) {
+		const string how = m + (extended ? "extended, " : "simple, ") + (rollback_extended ? "extended " : "simple ");
+		forward(true);
+		if (pg_pool_drain(admin.get(), HG) != 0) diag("%sthe pool is not empty", how.c_str());
+		{ PGConnPtr o = client("opener"); run(o, "SELECT 1"); }
+		forward(on);
+		Raw r("login_r");
+		auto rollback = [&, ext = rollback_extended] (const string& sql) { return ext ? r.frame({ sql }) : r.query(sql); };
+		auto send = [&, extended = extended] (const std::vector<string>& statements) {
+			if (extended) return r.frame(statements);
+			string all;
+			for (const string& sql : statements) all += (all.empty() ? "" : "; ") + sql;
+			return r.query(all);
+		};
+		send({ "BEGIN" });
+		is(send({ "RESET ALL", "SELECT 1/0" }), "[RESET] !22012 ZE", how + "an error after a RESET ALL in a transaction");
+		is(rollback("ROLLBACK"), "[ROLLBACK] ZI", how + "ROLLBACK after it");
+		send({ "BEGIN" });
+		send({ "SELECT 1" });
+		is(send({ "RESET ALL", "SAVEPOINT s" }), "[RESET] [SAVEPOINT] ZT", how + "a savepoint after a RESET ALL");
+		send({ "SELECT 1" });
+		send({ "SELECT 1/0" });
+		is(rollback("ROLLBACK TO s"), "[ROLLBACK] ZT", how + "ROLLBACK TO s after an error");
+		is(r.frame({ "SELECT current_setting('application_name')" }), string(on ? "login_r" : "proxysql") + " [SELECT 1] ZT", how + "the name after ROLLBACK TO s");
+		is(send({ "COMMIT" }), "[COMMIT] ZI", how + "the transaction is kept");
+	}
+}
+
 static bool setup() {
 	// The row of the server `direct` connects to.
 	const string server = "hostname=" + sql_literal(cl.pgsql_server_host) + " AND port=" + std::to_string(cl.pgsql_server_port);
@@ -796,7 +834,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19) + 12 + 3 + 2) + 3);
+	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19) + 12 + 3 + 2 + 2 * 18 + 4) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -830,12 +868,14 @@ int main(int, char**) {
 		test_forward_frames(proto + "true: ");
 		test_forward_start(proto + "true: ");
 		test_fast_forward(proto + "true: ", "login_f");
+		test_failed_txn(proto + "true: ", true);
 		test_forward_set_config(proto + "true: ");
 		test_parameter_status(proto + "true, simple: ", false);
 		test_parameter_status(proto + "true, extended: ", true);
 		test_query_cache(proto + "true, simple: ", false);
 		test_query_cache(proto + "true, extended: ", true);
 		test_runtime_change(proto + "change: ");
+		test_failed_txn(proto + "true to false: ", false);
 	}
 	pg_exec_ok(direct.get(), "DROP TABLE reg_test_6982");
 	return exit_status();
