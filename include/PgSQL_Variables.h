@@ -39,6 +39,30 @@ bool pgsql_classify_reset_form(const char* text, bool& all, int& idx);
  */
 bool pgsql_is_pool_cleanup(const char* text);
 
+enum class PgSQL_App_Name_Set {
+	OTHER,       // not a SET of the name; SET LOCAL and the reset forms are here too
+	NAME,        // the name was read
+	UNREADABLE   // a SET of the name whose value is in a form not read here (E'', $$, a list, ...)
+};
+
+/**
+ * @brief Reads SET [SESSION] application_name {TO | =} value from the query text: the shared SET parser
+ *        changes spaces and comments inside a literal.
+ * @param text One statement, NUL-terminated after it.
+ * @param scs_off standard_conforming_strings is off, so '\' in a literal is an escape.
+ * @param name The name, or for UNREADABLE the value's text for the error message.
+ */
+PgSQL_App_Name_Set pgsql_read_set_application_name(const char* text, bool scs_off, std::string& name);
+
+/** @brief Whether the text is SHOW application_name and nothing else. */
+bool pgsql_is_show_application_name(const char* text);
+
+/** @brief The name as PostgreSQL stores it: bytes outside printable ASCII as \xNN, then cut to 63 bytes. */
+std::string pgsql_clean_application_name(const char* name);
+
+/** @brief The value as an SQL literal that reads the same whatever standard_conforming_strings is. */
+std::string pgsql_quote_literal(const std::string& value);
+
 bool update_server_variable(PgSQL_Session* session, int idx, int &_rc);
 bool verify_server_variable(PgSQL_Session* session, int idx, uint32_t client_hash, uint32_t server_hash);
 

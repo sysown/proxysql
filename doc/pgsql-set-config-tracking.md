@@ -34,8 +34,9 @@ SELECT pg_catalog.set_config('search_path', 'app, public', 'off'); -- quoted boo
 ```
 
 - The name must be a setting ProxySQL tracks, spelled as PostgreSQL names it (any case).
-  `set_config('application_name', ...)` is forwarded without tracking or a lock, as
-  `SET application_name` is.
+  With `pgsql-forward_application_name=0`, ProxySQL answers a simple
+  `set_config('application_name', ...)` itself and never sends it. PostgreSQL runs an
+  extended one, so that locks the session.
 - The value goes through the same check as a `SET` of that setting. A value the check
   refuses gets `22023 invalid value for parameter "<name>": "<value>"`, as a refused `SET` does.
 - A NULL value resets the setting to the client's connect-time value, like

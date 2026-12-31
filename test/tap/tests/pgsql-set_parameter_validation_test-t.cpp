@@ -1164,11 +1164,11 @@ static void sc_phase(PGconn* admin, int hg, bool native) {
         ok(locked >= 0, "set_config %s, locks: the call after byte 70000 of a query (locked_on_hostgroup=%d)", mode, locked);
     }
     {
-        // Ignored by ProxySQL, as SET application_name: forwarded, no lock.
+        // Kept in ProxySQL (pgsql-forward_application_name=0) and answered there.
         PGConnPtr conn = pg_create_connection(cl, ConnType::BACKEND_ROOT);
         const std::string v = conn ? oneValue(conn.get(), "SELECT set_config('application_name','zz_app',false)") : "<no connection>";
         const int locked = conn ? lockedOnHostgroup(conn.get()) : -2;
-        ok(v == "zz_app" && locked == -1, "set_config %s: application_name forwarded without a lock (got '%s', locked %d)", mode, v.c_str(), locked);
+        ok(v == "zz_app" && locked == -1, "set_config %s: application_name does not lock (got '%s', locked %d)", mode, v.c_str(), locked);
     }
     {
         PGConnPtr a = pg_create_connection(cl, ConnType::BACKEND_ROOT);
@@ -1415,7 +1415,7 @@ static void test_set_config_tracking() {
 // Parse come from it; the ones it raises at Execute are answered by ProxySQL.
 // ---------------------------------------------------------------------------
 
-static const int SC_EXT_PHASE_TESTS = 9;
+static const int SC_EXT_PHASE_TESTS = 10;
 static const int SC_EXT_TESTS = 2 /* setup, restore */ + 2 * SC_EXT_PHASE_TESTS;
 
 static PGResultPtr runParams(PGconn* c, const char* sql, int n = 0, const char* const* values = nullptr) {
@@ -1473,6 +1473,18 @@ static void sc_ext_phase(bool native) {
             locked = lockedOnHostgroup(c.get());
         }
         ok(locked >= 0 && row == "SQL, DMY", "set_config %s, extended: $1 arguments lock (row '%s', locked %d)", mode, row.c_str(), locked);
+    }
+    {
+        // PostgreSQL runs an extended call, and a name kept in ProxySQL must not reach another client: it locks.
+        PGConnPtr c = pg_create_connection(cl, ConnType::BACKEND_ROOT);
+        int locked = -2;
+        std::string row;
+        if (c) {
+            PGResultPtr r = runParams(c.get(), "SELECT set_config('application_name','zz_app',false)");
+            row = PQresultStatus(r.get()) == PGRES_TUPLES_OK ? PQgetvalue(r.get(), 0, 0) : PQerrorMessage(c.get());
+            locked = lockedOnHostgroup(c.get());
+        }
+        ok(locked >= 0 && row == "zz_app", "set_config %s, extended: application_name locks (row '%s', locked %d)", mode, row.c_str(), locked);
     }
     {
         // Batched: the batching gate must send the call down the one-message path.
@@ -1564,8 +1576,9 @@ static void test_set_config_extended() {
     const int hg = rootDefaultHostgroup(admin.get());
     const std::string saved_algo = pg_global_var(admin.get(), "pgsql-set_parser_algorithm");
     const std::string saved_native = saved_backend_mode(admin.get());
-    ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3"),
-        "set_config extended: pgsql-set_parser_algorithm=3 (was %s)", saved_algo.c_str());
+    ok(admin && !saved_algo.empty() && pg_set_admin_var(admin.get(), "pgsql-set_parser_algorithm", "3") &&
+        pg_set_admin_var(admin.get(), "pgsql-forward_application_name", "0"),
+        "set_config extended: pgsql-set_parser_algorithm=3 (was %s), application_name kept in ProxySQL", saved_algo.c_str());
     for (const bool native : { true, false }) {
         if (!select_backend_mode(admin.get(), saved_native, native, SC_EXT_PHASE_TESTS)) continue;
         if (hg >= 0) uncapHostgroup(admin.get(), hg);

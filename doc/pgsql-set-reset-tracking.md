@@ -28,6 +28,7 @@ flowchart TD
 - [The tracked settings](#the-tracked-settings)
 - [How tracking works](#how-tracking-works)
 - [Reset forms and value SETs](#reset-forms-and-value-sets)
+- [application_name](#application_name)
 - [Simple query: one statement per Query](#simple-query-one-statement-per-query)
 - [Extended query](#extended-query)
 - [Simple query: several statements in one Query](#simple-query-several-statements-in-one-query)
@@ -46,9 +47,9 @@ flowchart TD
 - For sessions that are not locked on a hostgroup. A locked session forwards SET and RESET as written and does not
   track them; an extended RESET there may be refused (see [Errors answered by ProxySQL](#errors-answered-by-proxysql)).
 - Not in fast-forward or mirror sessions.
-- ProxySQL recognises `SET` and `RESET` from the query digest. With both `pgsql-query_digests` and
-  `pgsql-commands_stats` set to `false` there is no digest, and SET and RESET are not tracked at all. (The
-  transaction tracker and `set_config()` tracking work without a digest.)
+- ProxySQL recognises `SET` and `RESET` from the query digest. With `pgsql-query_digests=false` there is no digest,
+  whatever `pgsql-commands_stats` is, and SET and RESET are not tracked at all: a value set by one client can reach
+  the next. (The transaction tracker and `set_config()` tracking work without a digest.)
 - Native backend mode exists only in v3.1 and v4.0. v3.0 builds always use libpq backend mode, so what this document
   says about native mode applies to v3.1 and v4.0 only.
 
@@ -58,7 +59,7 @@ flowchart TD
 |---|---|---|
 | Critical | `client_encoding`, `DateStyle`, `IntervalStyle`, `standard_conforming_strings`, `TimeZone`, `search_path` | Always have a value. A client that does not send one at login gets the `pgsql-default_<setting>` value (for example `pgsql-default_timezone`). Sent to a new backend connection as startup options. All are reported to clients in ParameterStatus (PostgreSQL 16 and 17 do not report `search_path`; 18 does). |
 | Non-critical | `allow_in_place_tablespaces`, `bytea_output`, `client_min_messages`, `enable_bitmapscan`, `enable_hashjoin`, `enable_indexscan`, `enable_nestloop`, `enable_seqscan`, `enable_sort`, `escape_string_warning`, `extra_float_digits`, `maintenance_work_mem`, `synchronous_commit` | Have a value only when the client sent one at login or set one. Never sent as startup options. Not reported in ParameterStatus. |
-| Ignored | `application_name` | Accepted. Not tracked, no lock. Inside a multi-statement Query, a SET or reset of it locks. |
+| The client's name | `application_name` | Non-critical, but reported in ParameterStatus. `pgsql-forward_application_name` decides whether PostgreSQL gets it (see [application_name](#application_name)). |
 | Untracked | anything else: `work_mem`, `statement_timeout`, `app.tenant`, ... | A SET or RESET of one locks the session. |
 
 ## How tracking works
@@ -87,7 +88,7 @@ Two values decide what a reset does:
 - The **start value** of a setting on a backend connection: the value that connection was opened with.
   ProxySQL opens a new backend connection with the critical settings the client that needed it had at that moment,
   passed as startup options. Non-critical settings are never startup options, so their start value is the server's
-  default.
+  default. The exception is `application_name` (see [application_name](#application_name)).
 
 `RESET TimeZone` on PostgreSQL goes back to the **start value of that connection**. For a client connected
 directly, that is its own login value. Through ProxySQL, the connection may have been opened by another client,
@@ -190,9 +191,83 @@ A **value SET** sets a tracked setting to a value: `SET [SESSION] name {TO | =} 
 session, because ProxySQL cannot apply it again on another connection.
 
 `SET [LOCAL | SESSION] TRANSACTION ...` is forwarded without tracking or a lock: it only changes the transaction
-already open. `SET application_name ...` is accepted and ignored (in simple query ProxySQL answers it itself).
-In a multi-statement Query it reaches the backend, and the session locks: the lock keeps that connection out of the
-pool, so the next client does not inherit the name.
+already open.
+
+## application_name
+
+Each client keeps its own `application_name`, given at login or with a SET. `RESET` returns to the login name, a
+`ROLLBACK` or an error in the frame's implicit transaction to the name from before it. `PROXYSQL INTERNAL SESSION`
+shows it. The next client on the backend connection never gets it.
+
+`pgsql-forward_application_name` (an integer, default `0`; anything but `0` and `1` is refused) decides whether
+PostgreSQL is told:
+
+| | `0`: kept in ProxySQL | `1`: sent to PostgreSQL |
+|---|---|---|
+| Login name | ProxySQL keeps it | The sync sends it to the backend, as for `TimeZone` |
+| `SET`, `RESET` alone, simple or extended | ProxySQL answers | Tracked, as `TimeZone` |
+| `SHOW application_name` alone | ProxySQL answers | PostgreSQL answers |
+| `set_config()` alone, simple (when `set_config()` tracking is on) | ProxySQL answers | Tracked |
+| `set_config()` alone, extended (when `set_config()` tracking is on) | PostgreSQL runs it, the session locks | Tracked. With the value in `$1` the session locks, as for every setting |
+| `SET`, `RESET` in a multi-statement Query | PostgreSQL runs it, the session locks | Tracked, no lock |
+| `RESET ALL` in a multi-statement Query | ProxySQL resets the name, no lock | Tracked, no lock |
+| `pg_stat_activity` | `proxysql` | The client's name |
+| Name a backend connection is opened with | `proxysql` | That of the client that needs it |
+| Client without a name | `SHOW` is empty, as PostgreSQL gives | The same, and `pg_stat_activity` shows an empty name |
+
+With `0` ProxySQL sends no `SET application_name` of its own, with one exception below.
+
+**Changing the variable** needs no reconnect. A client follows at its next message, once it has no transaction, no
+open extended group and no hostgroup lock. After a change to `0`, a backend connection that still has a name gets
+one `SET application_name TO 'proxysql'` before its next statement, or after the end of an open extended group or a
+failed transaction. An open connection keeps the name it started with until it is replaced: after a change to `0`, a
+reset that PostgreSQL runs on an older one brings back the name of the client that opened it, until one more such `SET`.
+
+**After a reset** the name follows the rules for every other setting with `1`. The server goes back to the name its
+connection was opened with. Where that is another client's, what comes after the reset in the same frame or
+multi-statement Query is refused with `0A000` (see
+[What may follow a reset in the same frame](#what-may-follow-a-reset-in-the-same-frame) and
+[The check before sending](#the-check-before-sending)): `[RESET ALL, SELECT 1]`. Clients differ in their names more
+often than in other settings, so this is more likely for the name, and nearly certain for names that hold a process ID.
+With `0` the name never causes a refusal: PostgreSQL does not have it.
+
+**The query cache** leaves the name out of its key: clients with different names share cached results. With `1` a
+cached query that reads the name, such as `SELECT current_setting('application_name')`, can therefore give a client
+another client's name. Do not cache such a query.
+
+Limits:
+
+- `0`: `current_setting('application_name')`, `SHOW ALL`, `pg_settings` and `pg_stat_activity` say `proxysql`. So
+  does `SHOW application_name` inside a multi-statement Query, or in a session that is locked. When PostgreSQL got
+  the name from a SET it ran itself (`SET application_name TO 'm'; SELECT 1`), they all say that name instead.
+- `0`: an extended `SET` still sends PostgreSQL its Parse message, which holds the text. PostgreSQL never runs it.
+- `0`: when an error undoes a SET in a frame that no backend took part in, the ParameterStatus with the old name
+  comes with the next statement a backend answers. `SHOW` is right at once.
+- `0`: after `[SET application_name TO 'x', Flush]` a simple Query that fails before any Sync does not undo the SET,
+  as PostgreSQL would, when ProxySQL answered all of that part. An error in the next extended part does undo it.
+- `1`: names that differ per process cost one more SET nearly every time a connection changes client. A client
+  without a name has the empty one, so it costs a SET too when the connection has another. A new connection needs none.
+- `1`: in a locked session `RESET` and `RESET ALL` give the name the connection was opened with, which can be another
+  client's, not the login name: PostgreSQL runs them. An extended one is refused there when critical start values
+  differ; a different name alone does not refuse it.
+- `set_config()` is tracked only when its tracking is on (it is off by default). Otherwise PostgreSQL runs it and the
+  name stays on the pooled connection, as any setting does.
+- A name written as `E'...'`, `U&'...'` or `$$...$$`, a number that is not a plain whole one, or a name with a
+  backslash while `standard_conforming_strings` is off, is not read. ProxySQL answers
+  `22023 invalid value for parameter "application_name"`, as `TimeZone` gets for `E'...'`, and the name stays.
+  PostgreSQL would accept it. libpq's `PQescapeLiteral()` writes `E'...'` for a name that holds a backslash.
+- In a multi-statement Query such a SET, or with `0` any SET of the name, goes to PostgreSQL and locks the
+  session. With `pgsql-set_query_lock_on_hostgroup=0` there is no lock, and the name can reach the next client.
+- With `pgsql-query_digests=false` a SET of the name is not tracked, as for every setting (see
+  [When it is active](#when-it-is-active)): also with `0` it reaches PostgreSQL and the next client. With `0`
+  PostgreSQL then answers `SHOW application_name` too: `proxysql`, or the name such a SET gave.
+- A name is kept as printable ASCII, other bytes written as `\xNN`, and cut to 63 characters after that. PostgreSQL
+  cuts first, so its `SHOW` gives more of a long name with such bytes. `pg_stat_activity` shows the same in both.
+  With `1` an extended SET reaches PostgreSQL as written: `SHOW` gives PostgreSQL's longer form until ProxySQL next
+  sends the name. After a simple SET it gives the 63 characters.
+- `SET LOCAL application_name` locks the session, as `SET LOCAL` does for every setting.
+- `fast_forward` sessions: ProxySQL does not look at their queries. With `1` the connection is opened with the login
+  name. With `0` it has `proxysql`, while the ParameterStatus at login gives the client its own.
 
 ## Simple query: one statement per Query
 
@@ -295,8 +370,8 @@ A tracked `SELECT set_config('name', 'value', false)` over the extended protocol
 2. ProxySQL keeps a pending reset.
 3. On success, for each setting the reset covers:
    - the **client value** becomes the client's login value (cleared for a non-critical setting it did not send);
-   - the **backend value** becomes this connection's start value (cleared for a non-critical setting, whose start
-     value is the server's default).
+   - the **backend value** becomes this connection's start value (cleared where that is the server's default, as for
+     every non-critical setting but `application_name`).
 
    This is exactly what the backend did.
 4. If the two values now differ, the sync before the **next frame** fixes the backend, while it is idle.
@@ -784,8 +859,9 @@ connection so it is not shared with other clients. The lock costs pooling for th
 
 **A multi-statement Query** locks the session when it holds:
 
-- a SET or RESET of an untracked setting, `SET LOCAL`, `SET ROLE`, `SET SESSION AUTHORIZATION <user>`; also a reset
-  form or a SET of `application_name`, which alone is simply ignored;
+- a SET or RESET of an untracked setting, `SET LOCAL`, `SET ROLE`, `SET SESSION AUTHORIZATION <user>`; with
+  `pgsql-forward_application_name=0` also a SET or RESET of `application_name`, which ProxySQL answers when it is
+  alone;
 - a value the validator refuses, a time zone given as an `INTERVAL`, or a SET ProxySQL cannot parse;
 - a DateStyle SET of only a format or only an order after a transaction statement (`BEGIN`, `COMMIT`, `ROLLBACK`,
   `SAVEPOINT`, ...) in the same Query: that statement may have undone the DateStyle the SET keeps its other part from
@@ -828,7 +904,7 @@ settings ProxySQL cannot follow can reach other clients.
 
 | Input | PostgreSQL | ProxySQL |
 | --- | --- | --- |
-| A frame or Query with a statement after a reset, on a backend whose start values differ (`[RESET TimeZone, SHOW TimeZone]`, `Q: RESET ALL; SELECT now()::text`) | runs | refused with `0A000` |
+| A frame or Query with a statement after a reset, on a backend whose start values differ (`[RESET TimeZone, SHOW TimeZone]`, `Q: RESET ALL; SELECT now()::text`). With `pgsql-forward_application_name=1` another `application_name` is enough | runs | refused with `0A000` |
 | The same after `RESET ALL`, for a client that sent `extra_float_digits` at login, on any backend | runs | refused with `0A000` |
 | `SET SESSION AUTHORIZATION DEFAULT` alone | runs | runs, and the session locks |
 | `SET TimeZone TO 'europe/paris'`, where ProxySQL writes the ParameterStatus (simple query in both backend modes; extended query in libpq mode) | `TimeZone=Europe/Paris` | `TimeZone=europe/paris` |

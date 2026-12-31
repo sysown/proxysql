@@ -230,7 +230,7 @@ void PG_pkt::write_RowDescription(const char *tupdesc, ...) {
 }
 
 void SQLite3_to_Postgres(PtrSizeArray *psa, SQLite3_result *result, char *error, int affected_rows, const char *query_type, bool send_ready_for_query,
-	char txn_state) {
+	char txn_state, bool send_row_description) {
 	assert(psa != NULL);
 	const char *query = query_type ? query_type : "";
 	const size_t command_len = strcspn(query, " \t\r\n");
@@ -241,20 +241,22 @@ void SQLite3_to_Postgres(PtrSizeArray *psa, SQLite3_result *result, char *error,
 	if (result) {
 		int ncol = result->columns;
 		PG_pkt pkt(64);
-		pkt.start_packet('T');
-		pkt.put_uint16(ncol);
-		for (int i=0; i < ncol ; i++) {
-			char *name = result->column_definition[i]->name;
-			pkt.put_string(name);
-			pkt.put_uint32(0);
-			pkt.put_uint16(0);
-			pkt.put_uint32(TEXTOID); // we add all columns as TEXT
-			pkt.put_uint16(-1);
-			pkt.put_uint32(-1);
-			pkt.put_uint16(0);
+		if (send_row_description) {
+			pkt.start_packet('T');
+			pkt.put_uint16(ncol);
+			for (int i=0; i < ncol ; i++) {
+				char *name = result->column_definition[i]->name;
+				pkt.put_string(name);
+				pkt.put_uint32(0);
+				pkt.put_uint16(0);
+				pkt.put_uint32(TEXTOID); // we add all columns as TEXT
+				pkt.put_uint16(-1);
+				pkt.put_uint32(-1);
+				pkt.put_uint16(0);
+			}
+			pkt.finish_packet();
+			pkt.to_PtrSizeArray(psa);
 		}
-		pkt.finish_packet();
-		pkt.to_PtrSizeArray(psa);
 		for (int r=0; r<result->rows_count; r++) {
 			//PG_pkt pkt(128);
 			pkt.start_packet('D');
@@ -1740,6 +1742,13 @@ EXECUTION_STATE PgSQL_Protocol::process_handshake_response_packet(unsigned char*
 			pgsql_variables.client_set_value(sess, i, val, false);
 		}
 
+		// Only PgSQL sessions have a PostgreSQL behind them to tell.
+		(*myds)->myconn->application_name_local =
+			sess->session_type != PROXYSQL_SESSION_PGSQL || pgsql_thread___forward_application_name == 0;
+		// No name is the empty one, as in PostgreSQL: a backend connection starts as "proxysql".
+		const char* name = (*myds)->myconn->conn_params.get_value(PG_APPLICATION_NAME);
+		pgsql_variables.client_set_value(sess, PGSQL_APPLICATION_NAME, pgsql_clean_application_name(name ? name : ""), false);
+
 		sess->client_myds->myconn->reorder_dynamic_variables_idx();
 		sess->client_myds->myconn->copy_pgsql_variables_to_startup_parameters(false);
 	}
@@ -1795,9 +1804,9 @@ bool PgSQL_Protocol::welcome_client() {
 	if (sess->session_type == PROXYSQL_SESSION_ADMIN)
 		pgpkt.write_ParameterStatus("is_superuser", "on"); // only for admin
 
-	const char* application_name = (*myds)->myconn->conn_params.get_value(PG_APPLICATION_NAME);
-	if (application_name)
-		pgpkt.write_ParameterStatus("application_name", application_name);
+	const char* application_name = pgsql_variables.client_get_value(sess, PGSQL_APPLICATION_NAME);
+	pgpkt.write_ParameterStatus("application_name", application_name);
+	sess->note_reported_setting("application_name", application_name);
 
 	/*
 	 * PostgreSQL has two possible internal representations for date/time values:

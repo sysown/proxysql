@@ -282,8 +282,10 @@ public:
 	// variables followed by the client's own untracked options). Also records what is
 	// being sent via server_set_hash_and_value(), so requires_RESETTING_CONNECTION()
 	// does not afterwards see a false mismatch and resync settings already applied.
+	// application_name_out is what the application_name startup key must hold: "proxysql", or empty when the
+	// options hold the client's name (pgsql-forward_application_name).
 	// Returns false when there is no client session to read settings from, leaving
-	// both outputs untouched.
+	// the other outputs untouched.
 	// Escaping differs by transport. Conninfo goes through libpq's parser, which strips
 	// one level of backslashes before the value reaches the wire; the native path writes
 	// the wire bytes directly, so it must emit exactly what the backend's pg_split_opts()
@@ -291,6 +293,7 @@ public:
 	enum class StartupParamEscape { Conninfo, Wire };
 	bool build_and_record_startup_session_params(std::string& client_encoding_out,
 	                                             std::string& options_out,
+	                                             const char*& application_name_out,
 	                                             StartupParamEscape escape_mode);
 	void connect_cont(short event);
 	// Consults PgSQL_Monitor::dns_lookup; returns the cached IP on a hit,
@@ -785,6 +788,10 @@ public:
 	 */
 	void copy_startup_parameters_to_pgsql_variables(bool copy_only_critical_param);
 
+	// Backend connections only: records that PostgreSQL has the setting at its start value, the one this connection
+	// was opened with. No value recorded is the server's default.
+	void record_start_value(int idx);
+
 	struct {
 		unsigned long length;
 		const char* ptr;
@@ -816,6 +823,11 @@ public:
 	// we may need to fix that, but this will cost performance
 	std::array<bool, PGSQL_NAME_LAST_HIGH_WM> var_absent = {};
 	std::vector<uint32_t> dynamic_variables_idx;
+	// Client connections only: its application_name stays in ProxySQL (pgsql-forward_application_name).
+	bool application_name_local = false;
+	bool is_local_name(int idx) const { return application_name_local && idx == PGSQL_APPLICATION_NAME; }
+	// The hash a backend serving this client should have: none for a name kept local.
+	uint32_t hash_for_backend(int idx) const { return is_local_name(idx) ? 0 : var_hash[idx]; }
 
 	std::array<uint32_t, PGSQL_NAME_LAST_HIGH_WM> startup_parameters_hash = {};
 	std::array<char*, PGSQL_NAME_LAST_HIGH_WM> startup_parameters = {};
