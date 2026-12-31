@@ -3640,6 +3640,7 @@ static void qp_digest_parsersql(SQP_par_t* qp, const char* query, int query_leng
 	}
 }
 
+#ifndef PROXYSQL31
 template <typename QP_DERIVED>
 static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length) {
 	options opts;
@@ -3675,6 +3676,8 @@ static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length)
 #endif
 }
 
+#endif
+
 template <typename QP_DERIVED>
 void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *query, int query_length, int flags) {
 #ifndef PROXYSQL31
@@ -3683,6 +3686,9 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 	qp->digest_text=NULL;
 	qp->first_comment=NULL;
 	qp->query_prefix=NULL;
+#ifdef PROXYSQL31
+	qp->digest_hash_may_differ = false;
+#endif
 	if constexpr (std::is_same_v<QP_DERIVED, PgSQL_Query_Processor>) {
 		// PgSQL_Query_Info passes a length that includes the protocol's NUL
 		// terminator. The terminator is not part of the query: digested as a
@@ -3695,6 +3701,7 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 	}
 	if (GET_THREAD_VARIABLE(query_digests)) {
 #ifdef PROXYSQL31
+		qp->digest_hash_may_differ = query_length > GET_THREAD_VARIABLE(query_digests_max_query_length);
 		auto& cache = query_digest_cache<QUERY_DIGEST_BUF, std::is_same_v<QP_DERIVED, MySQL_Query_Processor>>();
 		const auto context = [&] { return Query_Digest_Cache_Context {
 			GET_THREAD_VARIABLE(query_digests_lowercase),
@@ -3709,13 +3716,16 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 		}; };
 		cache.get(qp, query, query_length, context, [&] {
 #endif
-		// v3.0 keeps the experimental ParserSQL digest path; newer tiers retain
-		// the legacy-digest integration while its redesign is tracked in #6508.
+#ifdef PROXYSQL31
+		// Both parser settings share the complete, compatible tokenizer.
+		qp_digest_parsersql<QP_DERIVED>(qp, query, query_length);
+#else
 		if (GET_THREAD_VARIABLE(query_processor_parser) == 1) {
 			qp_digest_parsersql<QP_DERIVED>(qp, query, query_length);
 		} else {
 			qp_digest_legacy<QP_DERIVED>(qp, query, query_length);
 		}
+#endif
 #ifdef PROXYSQL31
 		});
 #endif
@@ -3824,7 +3834,11 @@ void Query_Processor<QP_DERIVED>::update_query_digest(uint64_t digest_total, uin
 			if (it2 != digest_text_umap.end()) {
 				// found
 			} else {
+#ifdef PROXYSQL31
+				dt = strndup(digest_text, GET_THREAD_VARIABLE(query_digests_max_digest_length));
+#else
 				dt = strdup(digest_text);
+#endif
 				digest_text_umap.insert(std::make_pair(dig,dt));
 			}
 		}

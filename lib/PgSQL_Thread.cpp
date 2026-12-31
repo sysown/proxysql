@@ -1175,7 +1175,7 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.query_digests_max_query_length = 65000; // legacy default
 #ifdef PROXYSQL31
 	variables.query_classification_cache_size = Query_Classification_Cache::default_size;
-	variables.query_classification_cache_key_length = Query_Classification_Cache::default_key_length; // every digest of the default query_digests_max_digest_length
+	variables.query_classification_cache_key_length = Query_Classification_Cache::default_key_length; // full normalized classification keys up to 16 KiB
 	variables.query_digest_cache_size = Query_Digest_Cache<QUERY_DIGEST_BUF>::default_size;
 #endif // PROXYSQL31
 	variables.query_rules_fast_routing_algorithm = 1;

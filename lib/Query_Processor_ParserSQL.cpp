@@ -31,6 +31,9 @@
 #include "Query_Processor_ParserSQL.h"
 #include "sql_parser/parser.h"
 #include "sql_parser/digest.h"
+#ifdef PROXYSQL31
+#include "sql_parser/compatible_digest.h"
+#endif
 #include "sql_parser/set_parser.h"
 #include "sql_parser/subquery_parse_callback.h"
 #include "c_tokenizer.h"
@@ -472,6 +475,37 @@ static void parsersql_tokenizer_digest(SQP_par_t* qp, const char* query, int que
     options opts {};
     int max_digest_length;
     parsersql_tokenizer_options<D>(opts, max_digest_length);
+#ifdef PROXYSQL31
+    using Digester = sql_parser::CompatibleDigest<D>;
+    sql_parser::CompatibleDigestOptions settings {opts.lowercase, opts.replace_null,
+        opts.replace_number, opts.keep_comment, opts.grouping_limit,
+        opts.groups_grouping_limit, opts.max_query_length};
+    // Keep the historical statistics hash, including cases where a configured
+    // limit stopped normalization before the end of the input. The full digest
+    // is available to query rules and classification. Compute the bounded form
+    // only when the input exceeds the historical configured limit.
+    const bool may_differ = query_length > opts.max_query_length;
+    qp->digest_hash_may_differ = may_differ;
+    if (may_differ) {
+        char* historical_comment = nullptr;
+        char* historical = Digester::compute(query, query_length, &historical_comment, nullptr, settings);
+        if (!historical) {
+            free(historical_comment);
+            qp->digest = 0;
+            return;
+        }
+        qp->digest = SpookyHash::Hash64(historical, strnlen(historical, max_digest_length), 0);
+        free(historical);
+        free(historical_comment);
+    }
+    qp->digest_text = Digester::compute_full(query, query_length, &qp->first_comment,
+        qp->buf, sizeof(qp->buf), settings);
+    if (!qp->digest_text) {
+        qp->digest = 0;
+    } else if (!may_differ) {
+        qp->digest = SpookyHash::Hash64(qp->digest_text, strnlen(qp->digest_text, max_digest_length), 0);
+    }
+#else
     char* buffer = nullptr;
     if constexpr (D == Dialect::MySQL) {
         if (query_length < QUERY_DIGEST_BUF) buffer = qp->buf;
@@ -493,6 +527,7 @@ static void parsersql_tokenizer_digest(SQP_par_t* qp, const char* query, int que
         const size_t length = strnlen(qp->digest_text, max_digest_length);
         qp->digest = SpookyHash::Hash64(qp->digest_text, length, 0);
     }
+#endif
 }
 #ifndef PROXYSQL31
 static enum MYSQL_COM_QUERY_command stmt_type_to_mysql_command(StmtType st);

@@ -170,8 +170,13 @@ static void test_fallback_options(const char* dialect, DigestInit initialize,
 	const std::string sql = "ALTER TABLE " + std::string(200, 't') + " DISCARD TABLESPACE";
 	SQP_par_t qp {};
 	initialize(&qp, sql.data(), sql.size());
+#ifdef PROXYSQL31
+	ok(qp.digest_text && sql == qp.digest_text,
+		"%s fallback retains full text beyond the historical hash limit", dialect);
+#else
 	ok(qp.digest_text && std::strlen(qp.digest_text) == 64,
 		"%s fallback honors the configured tokenizer length limit", dialect);
+#endif
 	ok(qp.digest_text && std::strncmp(qp.digest_text, sql.data(), 64) == 0,
 		"%s limited fallback preserves the expected token prefix", dialect);
 	ok(qp.digest == SpookyHash::Hash64(sql.data(), 16, 0),

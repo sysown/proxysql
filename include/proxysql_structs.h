@@ -931,6 +931,9 @@ struct __SQP_query_parser_t {
 	char *digest_text;
 	char *first_comment;
 	char *query_prefix;
+#ifdef PROXYSQL31
+	bool digest_hash_may_differ;
+#endif
 #ifndef PROXYSQL31
 	// Reuse the classification obtained while generating a ParserSQL digest.
 	int parsersql_command_type { -1 };

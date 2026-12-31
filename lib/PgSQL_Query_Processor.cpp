@@ -793,7 +793,7 @@ enum PGSQL_QUERY_command PgSQL_Query_Processor::query_parser_command_type(SQP_pa
 	// The v3.1 classifier uses the digest as its entire input: the answer is kept with
 	// everything else derived from that digest (see query_classification_cache.h).
 	const auto ret = qp->digest_text == nullptr ? classify() : static_cast<PGSQL_QUERY_command>(
-		pgsql_query_classification_cache().get_digest(QC_COMMAND, text, qp->digest, pgsql_thread___query_digests_max_digest_length,
+		pgsql_query_classification_cache().get_digest(QC_COMMAND, text, qp->digest, qp->digest_hash_may_differ ? 0 : pgsql_thread___query_digests_max_digest_length,
 			pgsql_thread___query_processor_parser,
 			[&] { return static_cast<uint32_t>(classify()); }));
 #else

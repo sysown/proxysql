@@ -353,6 +353,56 @@ static void test_stable_digest_hashes() {
 	}
 }
 
+#ifdef PROXYSQL31
+template <typename QP, typename UserInfo>
+static void test_digest_stats_storage(QP* processor, bool& normalize_text, const char* dialect) {
+    UserInfo ui;
+    ui.username = strdup("digest_test_user");
+    ui.schemaname = strdup("digest_test_schema");
+    std::string text = "SELECT " + std::string(20000, 'a');
+    for (bool normalize : {false, true}) {
+        normalize_text = normalize;
+        processor->update_query_digest(1, 1, text.data(), 0, &ui, 1, 1, "", 0, 0);
+        umap_query_digest digests;
+        umap_query_digest_text texts;
+        processor->get_query_digests_reset(&digests, &texts);
+        auto it = digests.find(1);
+        auto* stats = it == digests.end() ? nullptr : static_cast<QP_query_digest_stats*>(it->second);
+        const char* stored = stats ? stats->get_digest_text(&texts) : nullptr;
+        ok(stored && std::strlen(stored) == 2048 && std::strncmp(stored, text.data(), 2048) == 0,
+            "%s normalized statistics=%d: stored text respects the digest length limit", dialect, normalize);
+        for (auto& entry : digests) delete static_cast<QP_query_digest_stats*>(entry.second);
+        for (auto& entry : texts) free(entry.second);
+    }
+    normalize_text = false;
+}
+
+static void test_full_digest_and_historical_hash() {
+    set_options(false, false);
+    mysql_thread___query_digests_replace_null = pgsql_thread___query_digests_replace_null = false;
+    mysql_thread___query_digests_no_digits = pgsql_thread___query_digests_no_digits = false;
+    mysql_thread___query_digests_max_digest_length = pgsql_thread___query_digests_max_digest_length = 2048;
+    mysql_thread___query_digests_max_query_length = pgsql_thread___query_digests_max_query_length = 64;
+    const std::string sql = "SELECT " + std::string(100000, 'a') + " FROM t WHERE id=123";
+    const std::string expected = "SELECT " + std::string(100000, 'a') + " FROM t WHERE id=?";
+    const options opts{false, false, false, false, 3, 1, 64};
+    for (bool pgsql : {false, true}) {
+        char* comment = nullptr;
+        char* historical = pgsql ? pgsql_query_digest_and_first_comment(sql.data(), sql.size(), &comment, nullptr, &opts) :
+            mysql_query_digest_and_first_comment(sql.data(), sql.size(), &comment, nullptr, &opts);
+        uint64_t expected_hash = historical ? SpookyHash::Hash64(historical, strlen(historical), 0) : 0;
+        free(historical);
+        free(comment);
+        for (int parser : {0, 1}) {
+            auto r = pgsql ? pgsql_digest(sql.c_str(), parser) : mysql_digest(sql.c_str(), parser);
+            ok(r.has_text && r.text == expected && r.digest == expected_hash,
+                "%s parser=%d: complete long digest and historical hash", pgsql ? "PgSQL" : "MySQL", parser);
+        }
+    }
+    mysql_thread___query_digests_max_query_length = pgsql_thread___query_digests_max_query_length = 65000;
+}
+#endif
+
 int main() {
 #ifndef PROXYSQL31
 	plan(1);
@@ -361,7 +411,7 @@ int main() {
 #else
 
 	const size_t parity_tests = 4 * (2 * common_queries.size() + mysql_queries.size() + pgsql_queries.size());
-	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6 + 4 * std::size(stable_digests));
+	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6 + 4 * std::size(stable_digests) + 8);
 
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0) {
 		BAIL_OUT("test initialization failed");
@@ -389,6 +439,9 @@ int main() {
 	test_cached_parser_results("MySQL", mysql_digest);
 	test_cached_parser_results("PgSQL", pgsql_digest);
 	test_stable_digest_hashes();
+	test_full_digest_and_historical_hash();
+	test_digest_stats_storage<MySQL_Query_Processor, MySQL_Connection_userinfo>(GloMyQPro, mysql_thread___query_digests_normalize_digest_text, "MySQL");
+	test_digest_stats_storage<PgSQL_Query_Processor, PgSQL_Connection_userinfo>(GloPgQPro, pgsql_thread___query_digests_normalize_digest_text, "PgSQL");
 
 	mysql_thread___query_processor_parser = pgsql_thread___query_processor_parser = 0;
 	test_cleanup_query_processor();

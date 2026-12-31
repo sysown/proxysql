@@ -187,8 +187,8 @@ static void test_variables(Handler* handler, const char* name, Query_Classificat
 	char key_name[] = "query_classification_cache_key_length";
 	ok(handler->get_variable_int(size_name) == static_cast<int>(Query_Classification_Cache::default_size) &&
 		handler->get_variable_int(key_name) == static_cast<int>(Query_Classification_Cache::default_key_length) &&
-		Query_Classification_Cache::default_size == 4096 && Query_Classification_Cache::default_key_length == 2048,
-		"%s: 4096 entries with keys of 2048 bytes by default: %d and %d", name,
+		Query_Classification_Cache::default_size == 4096 && Query_Classification_Cache::default_key_length == 16384,
+		"%s: 4096 entries with keys of 16384 bytes by default: %d and %d", name,
 		handler->get_variable_int(size_name), handler->get_variable_int(key_name));
 	ok(!handler->set_variable(size_name, "-1") && !handler->set_variable(size_name, "1048577") &&
 		!handler->set_variable(key_name, "15") && !handler->set_variable(key_name, "65537"),
@@ -196,7 +196,7 @@ static void test_variables(Handler* handler, const char* name, Query_Classificat
 	ok(handler->set_variable(size_name, "0") && handler->get_variable_int(size_name) == 0 &&
 		handler->set_variable(size_name, "1048576") && handler->set_variable(key_name, "16") &&
 		handler->set_variable(key_name, "65536"), "%s: the ends of both ranges are accepted", name);
-	ok(handler->set_variable(size_name, "4096") && handler->set_variable(key_name, "2048"), "%s: defaults restored", name);
+	ok(handler->set_variable(size_name, "4096") && handler->set_variable(key_name, "16384"), "%s: defaults restored", name);
 	char exact_name[] = "query_digest_cache_size";
 	ok(handler->get_variable_int(exact_name) == 128 && !handler->set_variable(exact_name, "-1") &&
 		!handler->set_variable(exact_name, "1048577"), "%s: exact cache defaults and range", name);
@@ -232,7 +232,7 @@ static void test_variables(Handler* handler, const char* name, Query_Classificat
 		digest() == 5 && digest() == 6 && digest() == 6, "%s: actual worker refresh installs new cache settings", name);
 	worker.refresh_variables();
 	ok(classify("SELECT ?") == 6 && digest() == 6, "%s: unrelated refresh retains cache contents", name);
-	ok(handler->set_variable(size_name, "4096") && handler->set_variable(key_name, "2048") &&
+	ok(handler->set_variable(size_name, "4096") && handler->set_variable(key_name, "16384") &&
 		handler->set_variable(exact_name, "128"), "%s: restore both cache defaults", name);
 	worker.refresh_variables();
 	ok(classify("SELECT ?") == 7 && digest() == 7, "%s: resizing clears previously admitted entries", name);

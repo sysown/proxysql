@@ -299,6 +299,10 @@ void PgSQL_Query_Info::begin(unsigned char *_p, int len, bool header, const PgSQ
 		// the inline buffer, as the parser puts it.
 		const size_t len = strlen(cached->digest_text) + 1;
 		QueryParserArgs.digest = cached->digest;
+#ifdef PROXYSQL31
+		// The statement may have been prepared with an earlier digest limit.
+		QueryParserArgs.digest_hash_may_differ = true;
+#endif
 		QueryParserArgs.digest_text = len <= sizeof(QueryParserArgs.buf) ?
 			(char*)memcpy(QueryParserArgs.buf, cached->digest_text, len) : strdup(cached->digest_text);
 		QueryParserArgs.first_comment = cached->first_comment ? strdup(cached->first_comment) : nullptr;
@@ -9484,6 +9488,9 @@ int PgSQL_Session::handle_post_sync_execute_message(PgSQL_Execute_Message* execu
 	CurrentQuery.QueryPointer = (unsigned char*)stmt_info->query;
 	CurrentQuery.QueryLength = stmt_info->query_length;
 	CurrentQuery.QueryParserArgs.digest = stmt_info->digest;
+#ifdef PROXYSQL31
+	CurrentQuery.QueryParserArgs.digest_hash_may_differ = true;
+#endif
 	CurrentQuery.QueryParserArgs.digest_text = stmt_info->digest_text ? strdup(stmt_info->digest_text) : nullptr;
 	CurrentQuery.QueryParserArgs.first_comment = stmt_info->first_comment ? strdup(stmt_info->first_comment) : nullptr;
 	//
