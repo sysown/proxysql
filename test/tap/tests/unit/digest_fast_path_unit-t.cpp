@@ -173,15 +173,6 @@ static std::string show(const options& o) {
 	return buf;
 }
 
-/**
- * @brief True when the text of the first comment is not defined, with or without shortcuts: c_tokenizer.cpp returns
- *   the comment that the end of the query leaves open without a terminator.
- */
-static bool has_undefined_comment(const Dialect& d, const std::string& query) {
-	const size_t open = query.rfind("/*");
-	return d.mysql && open != std::string::npos && query.find("*/", open + 2) == std::string::npos;
-}
-
 /** @brief Compares both tokenizers on a query. The result buffer is a heap block of the size they ask for, for ASAN. */
 static bool same_digest(const Dialect& d, const std::string& query, const options& opts, std::string& diff) {
 	std::string text[2];
@@ -200,7 +191,7 @@ static bool same_digest(const Dialect& d, const std::string& query, const option
 		fns[i](query.c_str(), len, &fst_cmnt, buf, &opts);
 		text[i] = buf;
 		has_comment[i] = fst_cmnt != NULL;
-		if (fst_cmnt && has_undefined_comment(d, query) == false) comment[i] = fst_cmnt;
+		if (fst_cmnt) comment[i] = fst_cmnt;
 		free(fst_cmnt);
 		free(buf);
 	}
@@ -479,6 +470,19 @@ static void test_legacy_output_bound() {
 	mysql_thread___query_digests_max_query_length = saved;
 }
 
+// A partially consumed first comment must be terminated at the number of bytes copied.
+static void test_first_comment_termination() {
+	const char query[] = "SELECT 1 /* unfinished";
+	for (const digest_fn fn : {dialects[0].fast, dialects[0].reference}) {
+		char buffer[128] = {};
+		char* comment = nullptr;
+		fn(query, sizeof(query) - 1, &comment, buffer, &default_options);
+		ok(comment && strcmp(comment, " unfinished") == 0,
+			"MySQL: partial first comment is terminated after the extracted text");
+		free(comment);
+	}
+}
+
 /** @brief The linker accepts two functions of the same name: the test would then compare one copy with itself. */
 static void test_two_copies() {
 	for (const Dialect& d : dialects) ok(d.fast != d.reference, "%s: the reference is another copy of the tokenizer", d.name);
@@ -487,11 +491,12 @@ static void test_two_copies() {
 int main() {
 	int n_expected = 0;
 	for (const Expected& e : expected) n_expected += e.mysql + e.pgsql;
-	plan(n_expected + 2 * (1 + 2 + 6 + 1 + 1) + 9 + 3);
+	plan(n_expected + 2 * (1 + 2 + 6 + 1 + 1) + 9 + 5);
 	if (test_init_minimal() != 0) return EXIT_FAILURE;
 	test_two_copies();
 	test_stage_starts();
 	test_legacy_output_bound();
+	test_first_comment_termination();
 	for (const Dialect& d : dialects) {
 		test_expected(d);
 		test_all_pairs(d);

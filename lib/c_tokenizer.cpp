@@ -329,6 +329,14 @@ typedef struct cmnt_type_1_st {
 	int fst_cmnt_len;
 } cmnt_type_1_st;
 
+// Parsing can stop before the first block comment closes, including when
+// the digest length limit is reached. Terminate at the actual copied length.
+static inline void finish_first_comment(const cmnt_type_1_st& state, char** fst_cmnt) {
+	if (*fst_cmnt && !state.fst_cmnt_end) {
+		(*fst_cmnt)[state.fst_cmnt_len] = 0;
+	}
+}
+
 /**
  * @brief State used for parsing 'literal strings' values, i.e: 'foo', "bar", etc..
  */
@@ -2143,6 +2151,7 @@ char* mysql_query_digest_first_stage(const char* const q, int q_len, char** cons
     // perform just the first stage parsing
 	stage_1_parsing(&shared_st, &stage_1_st, &opts, fst_cmnt);
 
+	finish_first_comment(stage_1_st.cmnt_type_1_st, fst_cmnt);
 	final_stage(&shared_st, &stage_1_st, &opts);
 
     return res;
@@ -2184,6 +2193,7 @@ char* mysql_query_digest_second_stage(const char* const q, int q_len, char** con
 	// second stage parsing
 	stage_2_parsing(&shared_st, &stage_1_st, &stage_2_st, &opts);
 
+	finish_first_comment(stage_1_st.cmnt_type_1_st, fst_cmnt);
 	final_stage(&shared_st, &stage_1_st, &opts);
 
     return res;
@@ -2285,6 +2295,7 @@ char* mysql_query_digest_and_first_comment(const char* const q, int q_len, char*
 		}
 	}
 
+	finish_first_comment(stage_1_st.cmnt_type_1_st, fst_cmnt);
 	final_stage(&shared_st, &stage_1_st, opts);
 
 	// Group savepoint statements regardless of the savepoint name (#6671)
@@ -2738,6 +2749,8 @@ char* mysql_query_digest_and_first_comment_one_it(char* q, int q_len, char** fst
 
 	// place the final null terminator
 	*shared_st.res_cur_pos = 0;
+
+	finish_first_comment(c_t_1_st, fst_cmnt);
 
 	return res;
 }
