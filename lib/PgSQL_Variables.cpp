@@ -244,15 +244,11 @@ PgSQL_App_Name_Set pgsql_read_set_application_name(const char* text, bool scs_of
 	p = reset_form_lead((p && *p == '=') ? p + 1 : reset_form_kw(p, "TO"));
 	if (p == nullptr) return PgSQL_App_Name_Set::UNREADABLE;
 
-	const bool e_literal = (*p == 'E' || *p == 'e') && p[1] == '\'';
-	if (e_literal) p++;
 	const char quote = *p;
 	if (quote == '\'' || quote == '"') {
 		for (p++; *p != quote || p[1] == quote; p++) {
-			// Of the escapes only '\\' is read, the one PQescapeLiteral() writes.
-			const bool escape = *p == '\\' && quote == '\'' && (e_literal || scs_off);
-			if (*p == '\0' || (escape && p[1] != '\\')) return PgSQL_App_Name_Set::UNREADABLE;
-			if (*p == quote || escape) p++;
+			if (*p == '\0' || (*p == '\\' && quote == '\'' && scs_off)) return PgSQL_App_Name_Set::UNREADABLE;
+			if (*p == quote) p++;
 			name += *p;
 		}
 		p++;

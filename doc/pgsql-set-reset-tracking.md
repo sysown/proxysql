@@ -241,9 +241,9 @@ Limits:
 - `true`: in a locked session `RESET` and `RESET ALL` give `proxysql`, not the login name: PostgreSQL runs them.
 - `set_config()` is tracked only when its tracking is on (it is off by default). Otherwise PostgreSQL runs it and the
   name stays on the pooled connection, as any setting does.
-- A value written as `U&'...'` or `$$...$$`, a number that is not a plain whole one, or an escape other than `\\` in
-  `E'...'` (or in `'...'` while `standard_conforming_strings` is off) is not decoded: the SET goes to PostgreSQL and
-  the session locks.
+- A value written as `E'...'`, `U&'...'` or `$$...$$`, a number that is not a plain whole one, or a value with a
+  backslash while `standard_conforming_strings` is off, is not decoded: the SET goes to PostgreSQL and the session
+  locks. libpq's `PQescapeLiteral()` writes `E'...'` for a name that holds a backslash.
 - These cases need the lock, so with `pgsql-set_query_lock_on_hostgroup=0` the name of such a SET, or with `false` of
   one in a multi-statement Query, can reach the next client.
 - With `pgsql-query_digests=false` a SET of the name is not tracked, as for every setting (see

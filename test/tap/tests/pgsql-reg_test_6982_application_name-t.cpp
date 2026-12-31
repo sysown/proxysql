@@ -221,8 +221,6 @@ static void test_local_simple(const string& m) {
 			run(a, reset);
 			is(show(a), "login_a", m + reset + " returns to the login name");
 		}
-		run(a, "SET application_name TO E'C:\\\\app'");
-		is(show(a), "C:\\app", m + "a name written as E'...', as PQescapeLiteral() does with a backslash");
 		run(a, "SET application_name TO 123");
 		is(show(a), "123", m + "a name written as a number");
 		run(a, "SET application_name TO ''");
@@ -236,7 +234,7 @@ static void test_local_simple(const string& m) {
 	const int sent = sets_in_log(from);
 	ok(sent == 0, "%sPostgreSQL ran no SET of the name (%d)", m.c_str(), sent);
 
-	for (const char* sql : { "SET application_name TO 'm'; SELECT 1", "RESET application_name; SELECT 1", "SET application_name TO $$e$$" }) {
+	for (const char* sql : { "SET application_name TO 'm'; SELECT 1", "RESET application_name; SELECT 1", "SET application_name TO E'e'" }) {
 		PGConnPtr c = client("login_c");
 		const string r = run(c, sql);
 		const int locked = locked_on(c);
@@ -480,7 +478,6 @@ static void test_forward(const string& m, bool extended) {
 		{ "SET application_name TO 'three'", "three" },
 		{ "RESET ALL", "login_a" },
 		{ "SET application_name TO 'four'", "four" },
-		{ "SET application_name TO E'e\\\\f'", "e\\f" },
 		{ "SET application_name TO 456", "456" },
 		{ "DISCARD ALL", "login_a" },
 	};
@@ -709,7 +706,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (28 + 2 + 22 + 38 + 1 + 72 + 55 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24) + 3);
+	plan(2 * (27 + 2 + 22 + 38 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
