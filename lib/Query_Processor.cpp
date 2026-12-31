@@ -3701,7 +3701,8 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 	}
 	if (GET_THREAD_VARIABLE(query_digests)) {
 #ifdef PROXYSQL31
-		qp->digest_hash_may_differ = query_length > GET_THREAD_VARIABLE(query_digests_max_query_length);
+		qp->digest_hash_may_differ = query_length > GET_THREAD_VARIABLE(query_digests_max_query_length) ||
+			(std::is_same_v<QP_DERIVED, MySQL_Query_Processor> && GET_THREAD_VARIABLE(query_digests_keep_comment));
 		auto& cache = query_digest_cache<QUERY_DIGEST_BUF, std::is_same_v<QP_DERIVED, MySQL_Query_Processor>>();
 		const auto context = [&] { return Query_Digest_Cache_Context {
 			GET_THREAD_VARIABLE(query_digests_lowercase),

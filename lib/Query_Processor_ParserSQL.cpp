@@ -484,7 +484,10 @@ static void parsersql_tokenizer_digest(SQP_par_t* qp, const char* query, int que
     // limit stopped normalization before the end of the input. The full digest
     // is available to query rules and classification. Compute the bounded form
     // only when the input exceeds the historical configured limit.
-    const bool may_differ = query_length > opts.max_query_length;
+    // MySQL's bounded tokenizer can also truncate preserved comments when
+    // inserted separators make the output longer than the original query.
+    const bool may_differ = query_length > opts.max_query_length ||
+        (D == Dialect::MySQL && opts.keep_comment);
     qp->digest_hash_may_differ = may_differ;
     if (may_differ) {
         char* historical_comment = nullptr;

@@ -385,14 +385,9 @@ static void test_full_digest_and_historical_hash() {
     mysql_thread___query_digests_max_query_length = pgsql_thread___query_digests_max_query_length = 64;
     const std::string sql = "SELECT " + std::string(100000, 'a') + " FROM t WHERE id=123";
     const std::string expected = "SELECT " + std::string(100000, 'a') + " FROM t WHERE id=?";
-    const options opts{false, false, false, false, 3, 1, 64};
+    // Captured from the pre-full-digest tokenizer with its 64-byte limit.
+    constexpr uint64_t expected_hash = 0x2bd16eb6e11ded1bULL;
     for (bool pgsql : {false, true}) {
-        char* comment = nullptr;
-        char* historical = pgsql ? pgsql_query_digest_and_first_comment(sql.data(), sql.size(), &comment, nullptr, &opts) :
-            mysql_query_digest_and_first_comment(sql.data(), sql.size(), &comment, nullptr, &opts);
-        uint64_t expected_hash = historical ? SpookyHash::Hash64(historical, strlen(historical), 0) : 0;
-        free(historical);
-        free(comment);
         for (int parser : {0, 1}) {
             auto r = pgsql ? pgsql_digest(sql.c_str(), parser) : mysql_digest(sql.c_str(), parser);
             ok(r.has_text && r.text == expected && r.digest == expected_hash,
@@ -401,6 +396,28 @@ static void test_full_digest_and_historical_hash() {
     }
     mysql_thread___query_digests_max_query_length = pgsql_thread___query_digests_max_query_length = 65000;
 }
+
+static void test_complete_preserved_comments() {
+    set_options(false, true);
+    std::string sql = "DELETE FROM t WHERE ";
+    std::string expected = sql;
+    for (int i = 0; i < 300; ++i) {
+        sql += "/*x*/1 OR ";
+        expected += "/*x*/ ? OR ";
+    }
+    sql += "1";
+    expected += "?";
+    for (bool pgsql : {false, true}) {
+        for (int parser : {0, 1}) {
+            auto r = pgsql ? pgsql_digest(sql.c_str(), parser) : mysql_digest(sql.c_str(), parser);
+            ok(r.has_text && r.text == expected && r.has_comment && r.comment == "x" &&
+                r.digest == 0xdec8c648e33067f8ULL,
+                "%s parser=%d: full repeated preserved comments and historical hash", pgsql ? "PgSQL" : "MySQL", parser);
+        }
+    }
+    set_options(false, false);
+}
+
 #endif
 
 int main() {
@@ -411,7 +428,7 @@ int main() {
 #else
 
 	const size_t parity_tests = 4 * (2 * common_queries.size() + mysql_queries.size() + pgsql_queries.size());
-	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6 + 4 * std::size(stable_digests) + 8);
+	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6 + 4 * std::size(stable_digests) + 12);
 
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0) {
 		BAIL_OUT("test initialization failed");
@@ -440,6 +457,7 @@ int main() {
 	test_cached_parser_results("PgSQL", pgsql_digest);
 	test_stable_digest_hashes();
 	test_full_digest_and_historical_hash();
+	test_complete_preserved_comments();
 	test_digest_stats_storage<MySQL_Query_Processor, MySQL_Connection_userinfo>(GloMyQPro, mysql_thread___query_digests_normalize_digest_text, "MySQL");
 	test_digest_stats_storage<PgSQL_Query_Processor, PgSQL_Connection_userinfo>(GloPgQPro, pgsql_thread___query_digests_normalize_digest_text, "PgSQL");
 
