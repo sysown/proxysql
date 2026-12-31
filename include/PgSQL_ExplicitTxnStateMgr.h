@@ -22,8 +22,8 @@
 struct PgSQL_Variable_Snapshot {
 	char* var_value[PGSQL_NAME_LAST_HIGH_WM] = {}; // Not using smart pointers because we need fine-grained control over hashing when values change
 	uint32_t var_hash[PGSQL_NAME_LAST_HIGH_WM] = {};
-	// The values are the client's, and the backend's too but for application_name: a reset earlier in the same
-	// frame or Query left the backend at its start value, and no sync has sent the client's yet.
+	// The values are the client's, and the backend's too but for an application_name kept in ProxySQL: a reset
+	// earlier in the same frame or Query left the backend at its start value, and no sync has replaced it yet.
 	bool backend_name_reset = false;
 };
 

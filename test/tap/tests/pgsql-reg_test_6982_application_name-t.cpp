@@ -10,6 +10,7 @@
  * max_connections=1: all of them share one backend connection, so a name left on it is seen.
  */
 #include <fstream>
+#include <functional>
 #include <regex>
 #include <string>
 #include <vector>
@@ -554,45 +555,18 @@ static void test_forward(const string& m, bool extended) {
 	ok(locked_on(a) == -1 && locked_on(b) == -1 && locked_on(c) == -1, "%snone of it locks a session", m.c_str());
 }
 
-// A reset puts the login name back at the next message; the rest of its own message is not refused.
+// The name in extended-query frames. What may follow a reset in its own frame: test_after_reset().
 static void test_forward_frames(const string& m) {
 	PGConnPtr b = client("login_b");
 	Raw r("login_r");
 	is(r.frame({ "SET application_name TO 'p'", "SELECT current_setting('application_name')" }), "[SET] p [SELECT 1] ZI",
 		m + "a statement after a SET in its frame has the name");
 	is(r.show(), "p [SHOW] ZI", m + "the name after the frame");
-	is(r.frame({ "RESET ALL", "SELECT 1" }), "[RESET] 1 [SELECT 1] ZI", m + "a statement after a RESET ALL in its frame is not refused");
+	is(r.frame({ "RESET ALL" }), "[RESET] ZI", m + "a RESET ALL");
 	is(r.frame({ "SELECT current_setting('application_name')" }), "login_r [SELECT 1] ZI", m + "the login name is back after the frame");
-	is(r.query("BEGIN"), "[BEGIN] ZT", m + "BEGIN");
-	r.query("INSERT INTO reg_test_6982 VALUES (6982)");
-	is(r.frame({ "RESET ALL", "SELECT 1" }), "[RESET] 1 [SELECT 1] ZT", m + "the same frame in a transaction");
-	is(r.frame({ "SELECT count(*) FROM reg_test_6982 WHERE i = 6982" }), "1 [SELECT 1] ZT", m + "the transaction is kept");
-	is(r.query("COMMIT"), "[COMMIT] ZI", m + "COMMIT");
-	is(r.frame({ "SELECT current_setting('application_name')" }), "login_r [SELECT 1] ZI", m + "the login name after the transaction");
-	// Only the name differs after the reset: ProxySQL still answers, and tracks, a simple SET that ends the group.
-	is(r.frame({ "RESET ALL" }, false), "[RESET]", m + "a RESET ALL ended by a Flush");
-	is(r.query("SET TimeZone TO 'Asia/Tokyo'"), "[SET] ZI", m + "a simple SET after it");
-	is(run(b, "SELECT current_setting('TimeZone') = 'Asia/Tokyo'"), "f", m + "the SET does not reach the next client");
-	is(r.frame({ "SELECT current_setting('TimeZone')" }), "Asia/Tokyo [SELECT 1] ZI", m + "the client keeps the SET");
 	is(r.frame({ "SET application_name TO 'x'", "SELECT 1/0" }), "[SET] !22012 ZI", m + "an error after a SET in its frame");
 	is(r.show(), "login_r [SHOW] ZI", m + "the error undoes the SET");
 	is(on_server(b), "login_b", m + "the other client has its own name after the frames");
-
-	// The savepoint is taken with the name the reset left on the server, and ROLLBACK TO puts that one back.
-	for (const bool frame : { false, true }) {
-		const string how = m + (frame ? "[RESET ALL][SAVEPOINT s]: " : "RESET ALL; SAVEPOINT s: ");
-		Raw s("login_s");
-		s.query("BEGIN");
-		s.query("SELECT 1");
-		if (frame) s.frame({ "RESET ALL", "SAVEPOINT s" }); else s.query("RESET ALL; SAVEPOINT s");
-		s.query("SELECT 1");
-		s.query("ROLLBACK TO s");
-		is(s.query("SELECT current_setting('application_name')"), "T login_s [SELECT 1] ZT", how + "the name after ROLLBACK TO s");
-		s.query("ROLLBACK TO s");
-		s.query("COMMIT");
-		PGConnPtr next = client("login_s");
-		is(on_server(next), "login_s", how + "the name of the next client with the same one");
-	}
 
 	PGConnPtr a = client("login_a");
 	run(a, "SET application_name TO 'copier'");
@@ -643,9 +617,56 @@ static void test_forward_start(const string& m) {
 		const int sent = sets_in_log(from);
 		ok(sent == 0, "%sa connection that was reset is known to have its opener's name (%d)", m.c_str(), sent);
 	}
+}
+
+// A reset puts back the value the server's connection was opened with. Where that is another client's, what follows
+// in the same message is refused, for the name as for TimeZone, and the client's own value is back afterwards.
+static void test_after_reset(const string& m) {
+	struct Case {
+		string what, want;
+		std::function<string(Raw&, const string&)> run;
+	};
+	const string POOL_RESET = "SET SESSION AUTHORIZATION DEFAULT;RESET ALL;CLOSE ALL;UNLISTEN *;SELECT pg_advisory_unlock_all()";
+	const std::vector<Case> cases = {
+		{ "[RESET ALL, SELECT 1]", "[RESET] !0A000 ZI", [] (Raw& r, const string&) { return r.frame({ "RESET ALL", "SELECT 1" }); } },
+		{ "[RESET x, SHOW x]", "[RESET] !0A000 ZI", [] (Raw& r, const string& x) { return r.frame({ "RESET " + x, "SHOW " + x }); } },
+		{ "[SET x TO DEFAULT, SELECT 1]", "[SET] !0A000 ZI", [] (Raw& r, const string& x) { return r.frame({ "SET " + x + " TO DEFAULT", "SELECT 1" }); } },
+		{ "[RESET ALL, Flush], then a simple SET", "[RESET] !0A000 ZI", [] (Raw& r, const string&) {
+			const string first = r.frame({ "RESET ALL" }, false);
+			return first + " " + r.query("SET DateStyle TO 'ISO, DMY'");
+		} },
+		{ "[RESET ALL, SAVEPOINT s] in a transaction", "[BEGIN] ZT [RESET] !0A000 ZE !25P02 ZE [ROLLBACK] ZI", [] (Raw& r, const string&) {
+			string all = r.query("BEGIN");
+			all += " " + r.frame({ "RESET ALL", "SAVEPOINT s" });
+			all += " " + r.query("SELECT 1");
+			return all + " " + r.query("ROLLBACK");
+		} },
+		{ "RESET ALL; SELECT 1", "!0A000 ZI", [] (Raw& r, const string&) { return r.query("RESET ALL; SELECT 1"); } },
+		{ "RESET x; SHOW x", "!0A000 ZI", [] (Raw& r, const string& x) { return r.query("RESET " + x + "; SHOW " + x); } },
+		{ "BEGIN; RESET ALL; COMMIT", "!0A000 ZI", [] (Raw& r, const string&) { return r.query("BEGIN; RESET ALL; COMMIT"); } },
+		{ "[RESET ALL]", "[RESET] ZI", [] (Raw& r, const string&) { return r.frame({ "RESET ALL" }); } },
+		{ "[RESET x, RESET ALL]", "[RESET] [RESET] ZI", [] (Raw& r, const string& x) { return r.frame({ "RESET " + x, "RESET ALL" }); } },
+		{ "a driver's pool reset", "[SET] [RESET] [CLOSE CURSOR ALL] [UNLISTEN] T [SELECT 1] ZI", [&POOL_RESET] (Raw& r, const string&) { return r.query(POOL_RESET); } },
+	};
+	struct Setting { string name, opener, login, value; };   // the clients' application_name and options, the value
+	for (const Setting& x : { Setting { "TimeZone", "same -c TimeZone=Asia/Tokyo", "same -c TimeZone=Europe/Paris", "Europe/Paris" },
+		Setting { "application_name", "opener", "login_r", "login_r" } }) {
+		for (const Case& c : cases) {
+			if (pg_pool_drain(admin.get(), HG) != 0) diag("%sthe pool is not empty", m.c_str());
+			{ Raw o(x.opener); o.query("SELECT 1"); }
+			Raw r(x.login);
+			is(c.run(r, x.name), c.want, m + x.name + " differs, " + c.what);
+			is(r.frame({ "SELECT current_setting('" + x.name + "')" }), x.value + " [SELECT 1] ZI", m + x.name + " after " + c.what);
+		}
+	}
+	// On a connection opened with the client's own name nothing is refused.
+	if (pg_pool_drain(admin.get(), HG) != 0) diag("%sthe pool is not empty", m.c_str());
 	Raw r("login_r");
-	is(r.frame({ "RESET ALL", "SHOW application_name" }), "[RESET] opener [SHOW] ZI", m + "a SHOW after a RESET ALL in its frame");
-	is(r.show(), "login_r [SHOW] ZI", m + "the login name is back after that frame");
+	r.query("SELECT 1");
+	r.query("SET application_name TO 'x'");
+	is(r.frame({ "RESET ALL", "SHOW application_name" }), "[RESET] login_r [SHOW] ZI", m + "its own connection, [RESET ALL, SHOW]");
+	r.query("SET application_name TO 'x'");
+	is(r.query("RESET application_name; SHOW application_name"), "[RESET] T login_r [SHOW] ZI", m + "its own connection, RESET; SHOW");
 }
 
 // ProxySQL does not look at a fast_forward session's queries: it has the name its connection was opened with.
@@ -805,14 +826,19 @@ static void test_failed_txn(const string& m, bool on) {
 			for (const string& sql : statements) all += (all.empty() ? "" : "; ") + sql;
 			return r.query(all);
 		};
+		// With 1, only another reset may follow a reset in its frame, and a pool cleanup in its simple Query.
+		const string failing = on == false ? "SELECT 1/0" : extended ? "RESET nosuch_6982" : "CLOSE nosuch_6982";
+		const string error = on == false ? "!22012" : extended ? "!42704" : "!34000";
 		send({ "BEGIN" });
-		is(send({ "RESET ALL", "SELECT 1/0" }), "[RESET] !22012 ZE", how + "an error after a RESET ALL in a transaction");
+		is(send({ "RESET ALL", failing }), "[RESET] " + error + " ZE", how + "an error after a RESET ALL in a transaction");
 		is(rollback("ROLLBACK"), "[ROLLBACK] ZI", how + "ROLLBACK after it");
 		send({ "BEGIN" });
 		send({ "SELECT 1" });
-		is(send({ "RESET ALL", "SAVEPOINT s" }), "[RESET] [SAVEPOINT] ZT", how + "a savepoint after a RESET ALL");
+		string savepoint = on ? send({ "RESET ALL" }) + " " : "";
+		savepoint += on ? send({ "SAVEPOINT s" }) : send({ "RESET ALL", "SAVEPOINT s" });
+		is(savepoint, on ? "[RESET] ZT [SAVEPOINT] ZT" : "[RESET] [SAVEPOINT] ZT", how + "a savepoint after a RESET ALL");
 		send({ "SELECT 1" });
-		send({ "SELECT 1/0" });
+		send({ "RESET ALL", failing });
 		is(rollback("ROLLBACK TO s"), "[ROLLBACK] ZT", how + "ROLLBACK TO s after an error");
 		is(r.frame({ "SELECT current_setting('application_name')" }), string(on ? "login_r" : "proxysql") + " [SELECT 1] ZT", how + "the name after ROLLBACK TO s");
 		is(send({ "COMMIT" }), "[COMMIT] ZI", how + "the transaction is kept");
@@ -844,7 +870,7 @@ int main(int, char**) {
 		diag("Failed to get the required environmental variables.");
 		return exit_status();
 	}
-	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 24 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19) + 12 + 3 + 2 + 2 * 18 + 4 + 6) + 3);
+	plan(2 * (26 + 2 + 22 + 42 + 1 + 72 + 51 + 11 + 11 + 8 + 4 * 9 + 4 * 3 + 24 + 2 * (21 + 19) + 10 + 3 + 2 + 2 * 18 + 4 + 6 + 2 * 2 * 11 + 2) + 3);
 	unsetenv("PGAPPNAME");   // libpq would send it for a client without a name
 
 	admin = pg_create_connection(cl, ADMIN);
@@ -877,6 +903,7 @@ int main(int, char**) {
 		test_unreadable(proto + "1: ", true, true);
 		test_forward_frames(proto + "1: ");
 		test_forward_start(proto + "1: ");
+		test_after_reset(proto + "1: ");
 		test_fast_forward(proto + "1: ", "login_f");
 		test_failed_txn(proto + "1: ", true);
 		test_forward_set_config(proto + "1: ");

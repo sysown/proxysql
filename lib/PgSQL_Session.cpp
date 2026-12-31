@@ -4023,11 +4023,8 @@ handler_again:
 							for (; it_c != c_con->dynamic_variables_idx.end(); it_c++) {
 								auto i = *it_c;
 								if (c_con->var_hash[i] != myconn->var_hash[i] && !myconn->var_absent[i]) {
-									// Nor is it sent into a failed transaction: see handler_again___verify_backend_user_db().
-									if (i == PGSQL_APPLICATION_NAME && myconn->get_transaction_status_char() == 'E') continue;
 									const int in_frame = stale_in_frame();
-									// A name changes no result: it waits for the next frame instead of failing this one.
-									if (in_frame == 1 && i != PGSQL_APPLICATION_NAME) {
+									if (in_frame == 1) {
 										extq_refuse_query_variable_sync(myds);
 										goto __exit_DSS__STATE_NOT_INITIALIZED;
 									}
@@ -10648,9 +10645,8 @@ bool PgSQL_Session::extq_held_backend_stale() const {
 	const PgSQL_Backend* held = extq_held_backend();
 	const PgSQL_Connection* s = held && held->server_myds ? held->server_myds->myconn : nullptr;
 	for (int i = 0; s && i < PGSQL_NAME_LAST_HIGH_WM; i++) {
-		const uint32_t h = client_myds->myconn->var_hash[i];
-		// A statement running under another application_name gives the same results: not worth a refusal.
-		if (i != PGSQL_NAME_LAST_LOW_WM && i != PGSQL_APPLICATION_NAME && h && h != s->var_hash[i] && !s->var_absent[i]) {
+		const uint32_t h = client_myds->myconn->hash_for_backend(i);
+		if (i != PGSQL_NAME_LAST_LOW_WM && h && h != s->var_hash[i] && !s->var_absent[i]) {
 			return true;
 		}
 	}
@@ -11047,11 +11043,9 @@ PgSQL_Multi_Stmt::Kind PgSQL_Session::classify_multi_set(const char* text, int& 
 
 bool PgSQL_Session::reset_differs(PgSQL_Connection* backend, bool all, int idx) {
 	for (int v = 0; v < PGSQL_NAME_LAST_HIGH_WM; v++) {
-		// application_name: as in extq_held_backend_stale().
-		if (v == PGSQL_NAME_LAST_LOW_WM || v == PGSQL_APPLICATION_NAME || (all == false && v != idx)) continue;
-		// A non-critical setting is never a startup option: the backend starts with the server's default.
-		const uint32_t start = v < PGSQL_NAME_LAST_LOW_WM ?
-			backend->get_startup_parameter_and_hash((enum pgsql_variable_name)v).second : 0;
+		if (v == PGSQL_NAME_LAST_LOW_WM || (all == false && v != idx) || client_myds->myconn->is_local_name(v)) continue;
+		// 0 for a setting that is no startup option: the backend starts with the server's default.
+		const uint32_t start = backend->get_startup_parameter_and_hash((enum pgsql_variable_name)v).second;
 		if (client_myds->myconn->get_startup_parameter_and_hash((enum pgsql_variable_name)v).second != start) return true;
 	}
 	return false;
