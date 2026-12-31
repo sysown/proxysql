@@ -1,0 +1,148 @@
+"""Cross-session in-flight and routing checks on a private PostgreSQL server."""
+import ctypes as ct
+import json
+import sys
+import time
+from contextlib import ExitStack, closing
+from pathlib import Path
+import psycopg2
+from pgsql_shadow_probe import postgres, prepared
+from shadow_probe import proxy, check, counters
+
+pq = ct.CDLL(psycopg2._psycopg.__file__)
+pq.PQgetResult.restype = ct.c_void_p
+pq.PQresultErrorField.restype = pq.PQgetvalue.restype = pq.PQresultErrorMessage.restype = ct.c_char_p
+sql = "SELECT 10000 / $1::integer FROM sample WHERE id=1"
+
+def send(db, i, ps):
+    conn = ct.c_void_p(db.pgconn_ptr)
+    if ps:
+        values = (ct.c_char_p * 1)(str(i).encode())
+        ok = pq.PQsendQueryPrepared(conn, b"lookup", 1, values, None, None, 0)
+    else:
+        ok = pq.PQsendQuery(conn, sql.replace("$1", str(i)).encode())
+    check(ok, "send")
+
+def receive(db, i, error=None, allow_timeout=False):
+    conn = ct.c_void_p(db.pgconn_ptr)
+    res = ct.c_void_p(pq.PQgetResult(conn))
+    check(res.value, "missing response")
+    try:
+        if allow_timeout and pq.PQresultStatus(res) == 7:
+            error = b"08006"
+        if error:
+            check(pq.PQresultStatus(res) == 7 and pq.PQresultErrorField(res, ord("C")) == error,
+                  (i, error, pq.PQresultErrorMessage(res)))
+        else:
+            check(pq.PQresultStatus(res) == 2, pq.PQresultErrorMessage(res))
+            check(pq.PQntuples(res) == 1 and pq.PQgetvalue(res, 0, 0) == str(10000 // i).encode(), i)
+    finally:
+        pq.PQclear(res)
+    check(not pq.PQgetResult(conn), "extra result")
+    return error
+
+def run(binary, tls):
+    with postgres(True, tls) as (port, password, directory), proxy(binary, pgsql=True) as (admin, frontend), ExitStack() as stack:
+        admin.execute("SET pgsql-use_native_backend_protocol='true'")
+        admin.execute("SET pgsql-backend_pipeline_mode='benchmark'")
+        admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
+        admin.execute("INSERT INTO pgsql_servers(hostgroup_id,hostname,port,max_connections,use_ssl) VALUES(17,'127.0.0.1',%s,2,%s)", (port, int(tls)))
+        settings = {"backend_pipeline": {"depth": 16, "max_connections_pct": 50, "stall_ms": 750}}
+        admin.execute("INSERT INTO pgsql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
+                      (json.dumps(settings),))
+        admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+        admin.execute("INSERT INTO pgsql_users(username,password,default_hostgroup) VALUES('reader',%s,17)", (password,))
+        admin.execute("LOAD PGSQL USERS TO RUNTIME")
+        admin.execute("INSERT INTO pgsql_query_rules(rule_id,active,username,destination_hostgroup,attributes,apply)"
+                      " VALUES(10,1,'reader',17,%s,1)", (json.dumps({"backend_pipeline": {"admission": "allow"}}),))
+        admin.execute("LOAD PGSQL QUERY RULES TO RUNTIME")
+
+        def stats():
+            admin.execute("SELECT Variable_Name,Variable_Value FROM stats_pgsql_global WHERE Variable_Name LIKE 'Backend_pipeline_bench_%'")
+            return {k.split('_bench_')[1]: int(v) for k,v in admin.fetchall()}
+
+        def connect(host, port, user):
+            db = stack.enter_context(closing(psycopg2.connect(host=host, port=port, user=user, dbname="postgres",
+                                                             password=password, connect_timeout=5)))
+            db.autocommit = True
+            return db
+        lock = connect(directory, port, "postgres").cursor()
+        clients = [connect(frontend, 5432, "reader") for _ in range(26)]
+        for db in clients:
+            prepared(db, b"lookup", sql.encode())
+        # Warm the statement on both backends and keep both occupied
+        # while independent requests queue. The SELECT 1 holders have
+        # no lock on sample and cannot conflict with the control lock.
+        for mode in ("simple", "prepared", "mixed", "timeout"):
+            mixed = mode == "mixed"
+            timeout = mode == "timeout"
+            # Locked responses can cool either digest. Start each independent
+            # scenario after that cooldown, including the mixed-error case.
+            if mode != "simple":
+                time.sleep(1.05)
+            if timeout:
+                clients = [db for db in clients if not db.closed]
+            for db in clients[:2]:
+                db.cursor().execute("BEGIN")
+                send(db, 100, True)
+                receive(db, 100)
+                db.cursor().execute("ROLLBACK")
+                db.cursor().execute("BEGIN")
+                db.cursor().execute("SELECT 1")
+            lock.execute("BEGIN")
+            lock.execute("LOCK TABLE sample IN ACCESS EXCLUSIVE MODE")
+            before = stats()
+            evaluated = counters(admin, pgsql=True)['evaluated']
+            for i, db in enumerate(clients[2:]):
+                send(db, 0 if mixed and i in (3, 6) else i+1, mode == "prepared" or (mixed and i % 2))
+            # Both backends are held. Even the request that establishes
+            # checkout pressure must go through admission, exactly once.
+            until = time.monotonic() + 2
+            while counters(admin, pgsql=True)['evaluated'] < evaluated + len(clients) - 2 and time.monotonic() < until:
+                time.sleep(.005)
+            observed = counters(admin, pgsql=True)['evaluated'] - evaluated
+            check(observed == len(clients) - 2, ("waiter admission", observed, len(clients) - 2))
+            clients[0].cursor().execute("ROLLBACK")
+            clients[1].cursor().execute("ROLLBACK")
+            until = time.monotonic() + 1
+            while True:
+                blocked = {k:v-before[k] for k,v in stats().items()}
+                if blocked['followers'] or time.monotonic() >= until:
+                    break
+                time.sleep(.01)
+            check(blocked['followers'] > 0 and blocked['delivered'] == 0, (blocked, counters(admin, pgsql=True)))
+            lock.execute("SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s USING(pid) "
+                         "WHERE usename='reader' AND wait_event_type='Lock' AND s.ssl=%s", (tls,))
+            check(lock.fetchone()[0] > 0, "backend lock and transport")
+            if mixed:
+                clients[10].cancel()
+                clients[12].close()
+                time.sleep(.05)
+            if timeout:
+                until = time.monotonic() + 2
+                while stats()['timeouts'] == before['timeouts'] and time.monotonic() < until:
+                    time.sleep(.02)
+                check(stats()['timeouts'] > before['timeouts'], "stall watchdog did not retire the lease")
+            lock.execute("ROLLBACK")
+            failures = 0
+            for i, db in enumerate(clients[2:]):
+                if db.closed:
+                    continue
+                error = None
+                if mixed:
+                    error = {3:b"22012", 6:b"22012", 8:b"57014"}.get(i)
+                failures += receive(db, i+1, error, timeout) == b"08006"
+            end = {k:v-before[k] for k,v in stats().items()}
+            check(end['submitted'] == end['delivered'] + end['aborted'] + end['orphaned'], end)
+            check(end['aborted'] == int(mixed) + failures and end['orphaned'] == int(mixed), end)
+            if timeout:
+                check(failures > 1, end)
+                for db in clients:
+                    cur = db.cursor()
+                    cur.execute("SELECT id FROM sample WHERE id=2")
+                    check(cur.fetchall() == [(2,)], "reuse after timeout")
+            print("PASS", "TLS" if tls else "plain", mode, "blocked", blocked, "done", end)
+
+if __name__ == "__main__":
+    for tls in (False, True):
+        run(str(Path(sys.argv[1]).resolve()), tls)

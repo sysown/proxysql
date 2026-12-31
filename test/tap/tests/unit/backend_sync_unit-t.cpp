@@ -10,6 +10,107 @@
 #include "test_init.h"
 #include "proxysql.h"
 #include "BackendSyncDecision.h"
+#ifdef PROXYSQL40
+#include <array>
+#include "Backend_Pipeline_Config.h"
+
+static void test_pipeline_shadow() {
+	using namespace backend_pipeline;
+	struct Slot { uint64_t deadline; };
+	std::array<Slot, 4> pending {{{100}, {0}, {300}, {0}}};
+	seal_deadlines(pending);
+	ok(pending[0].deadline == 100 && pending[1].deadline == 300 &&
+	   pending[2].deadline == 300 && pending[3].deadline == 0,
+	   "advancing the batch releases completed deadlines and preserves follower timeouts");
+	ok(earlier_deadline(300, 200) == 200 && earlier_deadline(300, 0) == 300 &&
+	   earlier_deadline(0, 200) == 200 && earlier_deadline(0, 0) == 0,
+	   "watchdog and query deadlines can each be disabled independently");
+	Policy policy;
+	Capacity limits;
+	auto config = nlohmann::json::parse(R"({"max_connections_pct":40,"depth":8,"stall_ms":-1})");
+	ok(!configure_limits(config, policy, limits), "invalid stall timeout cannot disable the watchdog");
+	config["stall_ms"] = 0u;
+	ok(configure_limits(config, policy, limits) && !limits.stall_ms,
+	   "an explicit zero disables the stall timeout");
+	Selection route;
+	route.apply({7, Admission::Allow}, 17, false);
+	ok(route.allows(17) && !route.allows(18), "admission follows the selected hostgroup");
+	route.apply({0, Admission::Deny}, -1, false);
+	route.apply({8, Admission::Allow}, 17, false);
+	ok(!route.allows(17), "a denial survives subsequent routing rules");
+	route = {};
+	route.apply({9, Admission::Learn}, 17, true);
+	ok(!route.allows(17), "a rewritten query cannot train the original digest");
+	Observation obs;
+	History samples;
+	unsigned long long counts[counter_count] {};
+	obs.matched = true;
+	obs.start(samples, 17, Admission::Allow, 500, counts);
+	obs.elapsed = 50;
+	obs.result(true, counts);
+	ok(!obs.eligible, "a completed observation cannot promote a later checkout");
+	obs.finish(samples, true, true, 550, counts);
+	ok(counts[as_is] == 1 && counts[eligible] == 1 && counts[completed] == 1 && counts[post_pin] == 1,
+	   "a successful result can still pin the backend");
+	ok(counts[cooldown_starts] == 1 && !samples.get(obs.key).ready(551, obs.policy, Admission::Allow),
+	   "post-response pinning starts cooldown");
+	Capacity capacity;
+	capacity.max_connections_pct = 40;
+	ok(capacity.max_leases(40) == 16 && capacity.max_leases(80) == 32,
+	   "same hostgroup percentage scales with each server limit");
+	ok(capacity.max_leases(9) == 3 && capacity.max_leases(2) == 0,
+	   "round down without exceeding the percentage");
+	capacity.max_connections_pct = 100;
+	ok(capacity.max_leases(40) == 39 && capacity.max_leases(1) == 0 && capacity.max_leases(0) == 0,
+	   "keep capacity available for ordinary checkout");
+	capacity.max_connections_pct = 101;
+	ok(capacity.max_leases(40) == 0 && Capacity{}.max_leases(40) == 0,
+	   "invalid or absent percentages cannot allocate leases");
+	Window w;
+	Policy p;
+	History history;
+	ok(p.fast_us == 500000 && p.cooldown_ms == 1000, "default ceiling 500 ms, cooldown one second");
+	history.checkout(1, 10000, 10000);
+	history.checkout(1, 10000, 10001);
+	ok(history.threshold(1, 10000, p) == 500000, "ignore empty or reversed wait intervals");
+	history.checkout(1, 11000, 7000);
+	auto dispatched = history.threshold(1, 11000, p);
+	ok(dispatched == 4000 && history.threshold(2, 11000, p) == 500000,
+	   "wait-derived budget is local to the hostgroup");
+	history.checkout(1, 24000, 12000);
+	ok(history.threshold(1, 24000, p) == 12000 && dispatched == 4000,
+	   "longer waits increase future budgets without retiming in-flight work");
+	for (unsigned i = 0; i < 62; ++i) history.checkout(1, 25000, 20000);
+	ok(history.threshold(1, 25000, p) == 5000, "p95 drops an isolated long checkout");
+	history.checkout(1, 510000, 509000);
+	ok(history.threshold(1, 510000, p) == 5000 &&
+	   history.threshold(1, 1000000, p) == 1000 &&
+	   history.threshold(1, 1500000, p) == p.fast_us, "lower waits replace stale pressure and idle history expires");
+	history.checkout(2, 700000, 100000);
+	p.fast_us = 3000;
+	ok(history.threshold(2, 700000, Policy{}) == 500000 &&
+	   history.threshold(2, 700000, p) == 3000, "a long checkout never overrides a configured ceiling");
+	ok(!slow_response(4000, 0, dispatched, 500000), "a completion exactly at the budget is fast");
+	ok(!slow_response(9000, 6000, dispatched, 500000) && slow_response(11000, 6000, dispatched, 500000),
+	   "only the follower's own interval counts toward the adaptive threshold");
+	ok(slow_response(9000, 6000, dispatched, 8000), "the ceiling applies even to followers delayed by a prior command");
+	p.fast_us = 1000;
+	p.samples = 2;
+	w = {};
+	w.observe(100, p, true);
+	ok(!w.ready(101, p, Admission::Learn) && w.ready(101, p, Admission::Allow), "learn starts cold");
+	w.observe(200, p, true);
+	ok(w.ready(201, p, Admission::Learn) && !w.ready(60000201, p, Admission::Learn), "promotion and expiry");
+	ok(w.observe(300, p, !slow_response(1001, 0, 1000, p.fast_us)), "first slow result starts cooldown");
+	ok(!w.observe(999999, p, false) && w.resume_at == 1000300,
+	   "another slow result during cooldown neither counts nor extends it");
+	ok(!w.ready(1000299, p, Admission::Allow) && w.ready(1000300, p, Admission::Allow) &&
+	   !w.ready(1000300, p, Admission::Learn),
+	   "slow read forces cooldown and relearning");
+	w.observe(30000300, p, false);
+	ok(!w.ready(30000301, p, Admission::Allow), "failed read forces cooldown");
+}
+#endif
 
 static void test_no_sync_needed() {
 	int a = determine_backend_sync_actions("user", "user", "db", "db", true, true);
@@ -69,7 +170,12 @@ static void test_null_handling() {
 }
 
 int main() {
+#ifdef PROXYSQL40
+	plan(47);
+	test_pipeline_shadow();
+#else
 	plan(17);
+#endif
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 

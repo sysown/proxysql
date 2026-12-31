@@ -1,0 +1,289 @@
+"""Private worker pipeline integration checks. Requires the benchmark build."""
+from contextlib import ExitStack, contextmanager
+import json
+from pathlib import Path
+import socket
+import struct
+import sys
+import time
+
+import pymysql
+from probe import check, server
+from shadow_probe import proxy, binary_client, counters
+
+
+def stats(admin):
+    admin.execute("SELECT Variable_Name,Variable_Value FROM stats_mysql_global "
+                  "WHERE Variable_Name LIKE 'Backend_pipeline_bench_%'")
+    return {k.removeprefix('Backend_pipeline_bench_'): int(v) for k, v in admin.fetchall()}
+
+
+def exercise(binary, port, compression, modern, root, total_clock):
+    with proxy(binary) as (admin, frontend), ExitStack() as stack:
+        admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,compression,max_connections) "
+                      "VALUES(17,'127.0.0.1',%s,1,%s,8)", (port, compression))
+        settings = {"handle_warnings": 0, "backend_pipeline": {
+            "depth": 32, "warnings": "ignore", "max_connections_pct": 50}}
+        admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
+                      (json.dumps(settings),))
+        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+        admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) "
+                      "VALUES('reader','fixture',17,'fixture')")
+        admin.execute("LOAD MYSQL USERS TO RUNTIME")
+        rule = {"backend_pipeline": {"admission": "allow"}}
+        admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,retries,attributes,apply)"
+                      " VALUES(10,1,'reader',17,0,%s,1)", (json.dumps(rule),))
+        admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
+        admin.execute("SET mysql-enable_server_deprecate_eof=%s", ('true' if modern else 'false',))
+        admin.execute("SET mysql-backend_pipeline_mode='benchmark'")
+        admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user="reader",
+                   password="fixture", database="fixture", autocommit=True, read_timeout=4)) for _ in range(24)]
+        cur = clients[0].cursor()
+        cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+        check(cur.fetchone()[1], 'TLS')
+        cur.execute("SHOW SESSION STATUS LIKE 'Compression'")
+        check(cur.fetchone()[1] == ('ON' if compression else 'OFF'), 'compression')
+        cur.execute("SELECT n FROM fast WHERE id=1")
+        check(cur.fetchone() == (12,), 'ordinary execution')
+        check(not counters(admin)['evaluated'] and not stats(admin)['submitted'], 'idle bypass')
+        wires = [binary_client(db) for db in clients]
+        stmts = [w.prepare() for w in wires]
+        for prepared in (False, True):
+            before = stats(admin)
+            for rep in range(15):
+                for i, w in enumerate(wires):
+                    value = 1000 * (rep + 1) + i
+                    if prepared:
+                        # Neighboring clients use different types. Reuse the
+                        # type on subsequent executes, as a real client can.
+                        text = str(value).encode()
+                        kind = 253 if i % 2 else 8
+                        param = bytes([len(text)]) + text if i % 2 else struct.pack('<q', value)
+                        types = b'' if rep else struct.pack('<H', kind)
+                        w.send([b'\x17' + stmts[i] + struct.pack('<BIBB', 0, 1, 0, bool(types)) + types + param])
+                    else:
+                        w.send([f'\x03SELECT {value} FROM fast WHERE id=1'.encode()])
+                for i, w in enumerate(wires):
+                    value = 1000 * (rep + 1) + i
+                    text = str(value).encode()
+                    want = b'\0\0' + struct.pack('<q', value) if prepared else bytes([len(text)]) + text
+                    rows, warnings = w.result(1)
+                    check(rows == [want] and not warnings, (value, rows, warnings))
+            after = stats(admin)
+            check(after['followers'] > before['followers'], (after, counters(admin)))
+            check(after['submitted'] == after['delivered'] and not after['aborted'], after)
+            print('PASS TLS compression', compression, 'modern backend', modern, 'PS', prepared, after, flush=True)
+
+        @contextmanager
+        def under_pressure(recipients, sql, limit=8):
+            # Pin the physical capacity, enqueue the reads, then return one
+            # connection. This forces the real checkout queue to be used.
+            pins = clients[-limit:]
+            for db in pins:
+                db.begin()
+            try:
+                before = counters(admin)['evaluated']
+                # Ensure queue order across independent TCP sessions. The
+                # error and disconnect cases require a specific batch head.
+                for i, (w, query) in enumerate(zip(recipients, sql, strict=True), 1):
+                    w.send([b'\x03' + query.encode()])
+                    for _ in range(150):
+                        if counters(admin)['evaluated'] >= before + i:
+                            break
+                        time.sleep(.005)
+                    else:
+                        raise AssertionError(('missing checkout pressure', limit, before, counters(admin)))
+                time.sleep(.005)
+                pins[0].rollback()
+                yield
+            finally:
+                for db in pins[1:]:
+                    db.rollback()
+
+        def error(w):
+            w.start_response()
+            pkt = w.next_packet()
+            check(pkt[0] == 255, pkt)
+            return int.from_bytes(pkt[1:3], 'little')
+
+        # Let any cooldown from the concurrent load test expire.
+        time.sleep(1.05)
+        before = stats(admin)
+        with under_pressure(wires[:2], ['SELECT n FROM fast ORDER BY id', 'SELECT 1 / 0']):
+            check(wires[0].result(1) == ([b'\x0212', b'\x0234'], 0), 'multiple rows')
+            check(wires[1].result(1) == ([b'\xfb'], 0), 'warning suppression')
+        check(stats(admin)['submitted'] == before['submitted'] + 2, stats(admin))
+        with under_pressure(wires[:2], ['SELECT missing FROM fast', 'SELECT 19']):
+            check(error(wires[0]) == 1054, 'missing server error')
+            check(stats(admin)['submitted'] == before['submitted'] + 4, (stats(admin), counters(admin)))
+            check(error(wires[1]) == 1158, 'uncertain follower must be interrupted')
+        cur.execute('SELECT 19')
+        check(cur.fetchone() == (19,), 'recovery after server error')
+        print('PASS multiple rows, warnings and server error', stats(admin))
+
+        before = stats(admin)
+        root.execute('LOCK TABLES fixture.fast WRITE')
+        try:
+            queries = [f'SELECT {200 + i} FROM fast WHERE id=1' for i in range(16)]
+            with under_pressure(wires[:16], queries):
+                for _ in range(100):
+                    if stats(admin)['followers'] >= before['followers'] + 15:
+                        break
+                    time.sleep(.01)
+                check(stats(admin)['followers'] >= before['followers'] + 15, 'no followers behind lock')
+                clients[0]._sock.shutdown(socket.SHUT_RDWR)
+                time.sleep(.05)
+        finally:
+            root.execute('UNLOCK TABLES')
+        for i, w in enumerate(wires[1:16], 1):
+            rows, _ = w.result(1)
+            check(rows == [b'\x03' + str(200 + i).encode()], ('disconnect', i, rows))
+        after = stats(admin)
+        check(after['orphaned'] > before['orphaned'], (before, after))
+        print('PASS disconnected recipient, surviving replies', after)
+
+        settings['backend_pipeline']['max_connections_pct'] = 40
+        admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                      (json.dumps(settings),))
+        surviving = clients[1].cursor()
+        for limit, allowed in ((2, False), (3, True), (2, False), (8, True)):
+            admin.execute("UPDATE mysql_servers SET max_connections=%s WHERE hostgroup_id=17", (limit,))
+            admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+            start = stats(admin)['submitted']
+            with under_pressure(wires[1:3], ['SELECT 55 FROM fast WHERE id=1'] * 2, limit):
+                for w in wires[1:3]:
+                    check(w.result(1) == ([b'\x0255'], 0), 'ordinary fallback')
+            check((stats(admin)['submitted'] > start) == allowed, (limit, stats(admin)))
+        print('PASS 40% follows runtime server limits 2 -> 3 -> 2 -> 8')
+
+        settings['backend_pipeline']['stall_ms'] = 100
+        has_switch = 'cooldown_skipped' in stats(admin)
+        if has_switch:
+            settings['backend_pipeline']['adaptive_cooldown'] = False
+        admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                      (json.dumps(settings),))
+        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+        before_stall = counters(admin)
+        root.execute('LOCK TABLES fixture.fast WRITE')
+        try:
+            start = time.monotonic()
+            with under_pressure(wires[1:3], ['SELECT n FROM fast WHERE id=2'] * 2):
+                for w in wires[1:3]:
+                    check(error(w) == 1158 and time.monotonic() - start < 2, 'stall timeout')
+        finally:
+            root.execute('UNLOCK TABLES')
+        check(stats(admin)['timeouts'] == 1, stats(admin))
+        before = counters(admin)
+        if has_switch:
+            # Two failed slots share one digest. Only one cooldown starts.
+            check(before['cooldown_starts'] == before_stall['cooldown_starts'] + 1,
+                  (before_stall, before))
+        surviving.execute('SELECT 31')
+        check(surviving.fetchone() == (31,), 'recovery after stall')
+        check(before == counters(admin), 'admission continued after pressure cleared')
+        print('PASS stalled backend retired, frontend usable, idle bypass', stats(admin))
+
+        # Block only the first digest. Both dispatch-to-reply intervals
+        # exceed the checkout wait, but the follower replies immediately
+        # after the head. A lower hard ceiling must still catch both.
+        settings['backend_pipeline'].pop('stall_ms')
+        pair = wires[1:3]
+        queries = ['SELECT n FROM fast WHERE id=1', 'SELECT 12']
+        scenarios = [(500000, 2 if total_clock else 1, True)]
+        if has_switch:
+            scenarios.append((500000, 1, False))
+        scenarios.append((1000, 2, False))
+        for ceiling, expected_slow, adaptive in scenarios:
+            if has_switch:
+                settings['backend_pipeline']['adaptive_cooldown'] = adaptive
+            settings['backend_pipeline']['fast_us'] = ceiling
+            admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                          (json.dumps(settings),))
+            admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+            time.sleep(1.05)  # expire earlier checkout estimates and cooldowns
+            before = counters(admin)
+            initial = stats(admin)
+            root.execute('LOCK TABLES fixture.fast WRITE')
+            try:
+                with under_pressure(pair, queries):
+                    for _ in range(100):
+                        if stats(admin)['submitted'] >= initial['submitted'] + 2:
+                            break
+                        time.sleep(.005)
+                    check(stats(admin)['followers'] == initial['followers'] + 1, 'missing follower')
+                    time.sleep(.08)
+            finally:
+                root.execute('UNLOCK TABLES')
+            for w in pair:
+                check(w.result(1) == ([b'\x0212'], 0), 'slow reply')
+            after = counters(admin)
+            budget = after['threshold_us'] - before['threshold_us']
+            check(2000 < budget < 160000 if ceiling == 500000 else budget == 2000, (before, after))
+            check(after['slow'] - before['slow'] == expected_slow, (before, after))
+            skipped = expected_slow if has_switch and not adaptive and ceiling == 500000 else 0
+            if has_switch:
+                check(after['cooldown_starts'] - before['cooldown_starts'] == expected_slow - skipped,
+                      (before, after))
+                check(stats(admin)['cooldown_skipped'] - initial['cooldown_skipped'] == skipped,
+                      (initial, stats(admin)))
+            print('PASS blocked head and fast follower, ceiling', ceiling, 'mean threshold', budget/2,
+                  'slow', expected_slow, 'skipped', skipped, flush=True)
+            if ceiling == 500000:
+                # The total-time control cools both digests. With inter-reply
+                # timing the head alone should be in cooldown.
+                with under_pressure(pair, queries):
+                    for w in pair:
+                        check(w.result(1) == ([b'\x0212'], 0), 'post-lock reply')
+                current = counters(admin)
+                eligible = current['eligible'] - after['eligible']
+                check(eligible == 2 - expected_slow + skipped, (after, current))
+                print('PASS eligible digests after slow head', eligible)
+        for delay, expected in ((0, 0), (1.05, 2)):
+            time.sleep(delay)
+            sent = stats(admin)['submitted']
+            with under_pressure(pair, queries):
+                for w in pair:
+                    check(w.result(1) == ([b'\x0212'], 0), 'cooldown reply')
+            check(stats(admin)['submitted'] == sent + expected, (delay, stats(admin), counters(admin)))
+        print('PASS configured ceiling, ordinary fallback and automatic return after one second')
+
+        # Only the head has a short query-rule timeout. Hold the follower
+        # past it, proving completion retired the head's deadline.
+        admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,match_pattern,timeout,apply)"
+                      " VALUES(1,1,'reader','^SELECT 777$',150,0)")
+        admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
+        initial = stats(admin)
+        root.execute('LOCK TABLES fixture.fast WRITE')
+        try:
+            with under_pressure(pair, ['SELECT 777', 'SELECT n FROM fast WHERE id=2']):
+                check(pair[0].result(1) == ([b'\x03777'], 0), 'short-deadline head')
+                check(stats(admin)['followers'] == initial['followers'] + 1, 'missing timed batch')
+                time.sleep(.25)
+        finally:
+            root.execute('UNLOCK TABLES')
+        check(pair[1].result(1) == ([b'\x0234'], 0), 'expired head interrupted its follower')
+        check(stats(admin)['timeouts'] == initial['timeouts'], 'stale batch deadline')
+        print('PASS completed request no longer times out a waiting follower')
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--total-clock']):
+        raise SystemExit('usage: pipeline_probe.py BINARY [--total-clock]')
+    binary = Path(sys.argv[1]).resolve()
+    with socket.socket() as reserve:
+        reserve.bind(('127.0.0.1', 0))
+        port = reserve.getsockname()[1]
+    with server(port) as (sock, _), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
+        with db.cursor() as c:
+            c.execute("CREATE DATABASE fixture")
+            c.execute("CREATE TABLE fixture.fast(id INT PRIMARY KEY, n INT)")
+            c.execute("INSERT INTO fixture.fast VALUES(1,12),(2,34)")
+            c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture' REQUIRE SSL")
+            c.execute("GRANT SELECT ON fixture.* TO 'reader'@'127.0.0.1'")
+        for compression, modern in ((0, True), (1, False)):
+            exercise(binary, port, compression, modern, db.cursor(), '--total-clock' in sys.argv[2:])
+
+
+if __name__ == '__main__':
+    main()
