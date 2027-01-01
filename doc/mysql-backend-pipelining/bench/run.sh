@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: bash run.sh /path/to/proxysql /path/to/extracted/mysql-root NEW_RESULTS_DIR [benchmark|paired|timing|pressure|adaptive|followers|cooldown|cooldown-near|ordinary]
+# Usage: bash run.sh /path/to/proxysql /path/to/extracted/mysql-root NEW_RESULTS_DIR [benchmark|paired|timing|pressure|adaptive|followers|cooldown|cooldown-near|ordinary|metadata]
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -7,7 +7,7 @@ here=$(dirname "$(realpath "$0")")
 suite=${4:-shadow}
 case "$suite" in
     shadow) profile=shadow ;;
-    benchmark|paired|timing|pressure|adaptive|followers|cooldown|cooldown-near|ordinary) profile=benchmark ;;
+    benchmark|paired|timing|pressure|adaptive|followers|cooldown|cooldown-near|ordinary|metadata) profile=benchmark ;;
     *) exit 1 ;;
 esac
 binary=$(realpath "$1")
@@ -31,15 +31,15 @@ cleanup() {
 trap cleanup EXIT
 cp "$binary" "$scratch/proxysql"
 cp "$here"/{setup,check,measure}.py "$scratch/"
-if [[ "$suite" == ordinary ]]; then
-    cp "$here"/{range_select,warning_point_select}.lua "$scratch/"
+if [[ "$suite" == ordinary || "$suite" == metadata ]]; then
+    cp "$here"/{range_select,warning_point_select,metadata_select}.lua "$scratch/"
 fi
 container=$(docker run --rm -d --network none --cap-add NET_ADMIN --ulimit nofile=65536:65536 \
     --mount type=bind,src=/usr,dst=/usr,readonly \
     --mount "type=bind,src=$mysqlroot,dst=/mysql84,readonly" \
     --mount "type=bind,src=$scratch,dst=/bench" ubuntu:24.04 sleep 7200)
 run=(docker exec -u "$(id -u):$(id -g)" -w /bench "$container" /usr/bin/python3)
-if [[ "$suite" == ordinary ]]; then
+if [[ "$suite" == ordinary || "$suite" == metadata ]]; then
     run=(docker exec -u "$(id -u):$(id -g)" -e PIPELINE_BENCH_WORKERS=1 -e PIPELINE_BENCH_CONNECTIONS=10
          -w /bench "$container" /usr/bin/python3)
 fi
@@ -51,7 +51,7 @@ arm() {
     local clients=${sweep_clients:-500}
     if [[ "$suite" == pressure && "$2" == 0 ]]; then clients=1; fi
     local suffix="" test_profile=$profile
-    if [[ "$suite" == cooldown || "$suite" == cooldown-near || "$suite" == ordinary ]]; then
+    if [[ "$suite" == cooldown || "$suite" == cooldown-near || "$suite" == ordinary || "$suite" == metadata ]]; then
         suffix="-$clients"
         test_profile=cooldown
     fi
@@ -71,10 +71,11 @@ if [[ "$suite" == followers ]]; then
     delays=(500 100 0)
     sha256sum "$total" "$binary" | awk '{print $1}' > builds.txt
 fi
-if [[ "$suite" == ordinary ]]; then
+if [[ "$suite" == ordinary || "$suite" == metadata ]]; then
     delays=(0 100)
     sha256sum "$binary" | awk '{print $1}' > builds.txt
 fi
+if [[ "$suite" == metadata ]]; then delays=(0); fi
 for delay in "${delays[@]}"; do
     if [[ "$suite" == pressure && "$delay" == 100 ]]; then continue; fi
     if ((delay)); then
@@ -82,7 +83,20 @@ for delay in "${delays[@]}"; do
         "${net[@]}" qdisc add dev lo parent 1:3 handle 30: netem delay "${delay}us" limit 10000
         "${net[@]}" filter add dev lo parent 1: protocol ip prio 1 u32 match ip sport 27480 0xffff flowid 1:3
     fi
-    if [[ "$suite" == ordinary ]]; then
+    if [[ "$suite" == metadata ]]; then
+        for shape in 1-1 1-8 1-32 0-1 0-8 0-32 100-1 100-8 100-32; do
+            for mode in off direct-rows direct-metadata; do
+                arm "metadata-$shape" "$delay" "$mode" 1 500000
+            done
+            for mode in direct-metadata direct-rows off; do
+                arm "metadata-$shape" "$delay" "$mode" 2 500000
+            done
+            if [[ "$shape" == 1-1 ]]; then
+                for mode in direct-rows off direct-metadata; do arm metadata-1-1 "$delay" "$mode" 3 500000; done
+                for mode in direct-metadata off direct-rows; do arm metadata-1-1 "$delay" "$mode" 4 500000; done
+            fi
+        done
+    elif [[ "$suite" == ordinary ]]; then
         for workload in range text warnings-100 warnings-90 warnings-10 warnings-0; do
             if [[ "$workload" == warnings-* ]]; then
                 a=warnings-capture

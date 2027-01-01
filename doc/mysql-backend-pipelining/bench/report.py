@@ -146,7 +146,33 @@ def ordinary_report(runs):
                   f'{ratio(c, cc):+.1f}% | {p:.2f} | {pp:.2f} | {n:.3f} | {nn:.3f} |')
 
 
+def metadata_report(runs):
+    modes = ('off', 'direct-rows', 'direct-metadata')
+    # Also allow a standalone forward/reverse repeat of one shape.
+    cases = {key[0] for key in runs}
+    assert (len(runs), len(cases)) in ((60, 9), (6, 1))
+    print('| Rows | Columns | CPU standard | CPU rows | CPU both | CPU change | QPS standard | QPS rows | QPS both | QPS change | p95 standard | p95 rows | p95 both |')
+    print('|---:' * 13 + '|')
+    for count in (1, 0, 100):
+        for width in (1, 8, 32):
+            case = f'metadata-{count}-{width}'
+            if case not in cases:
+                continue
+            reps = 4 if len(runs) == 60 and (count, width) == (1, 1) else 2
+            groups = [[runs[case, 0, mode, 500000, rep, 500] for rep in range(1, reps+1)] for mode in modes]
+            for group in groups:
+                for r in group:
+                    assert r['submitted'] == r['evaluated'] == 0 and max(r['pool0'], r['pool1']) <= 10
+            cpu, qps, p95 = [[mean(r[k] for r in group) for group in groups] for k in ('cost', 'qps', 'p95_ms')]
+            print(f'| {count} | {width} | {cpu[0]:.2f} | {cpu[1]:.2f} | {cpu[2]:.2f} | {ratio(cpu[0], cpu[2]):+.1f}% | '
+                  f'{qps[0]:,.0f} | {qps[1]:,.0f} | {qps[2]:,.0f} | {ratio(qps[0], qps[2]):+.1f}% | '
+                  f'{p95[0]:.2f} | {p95[1]:.2f} | {p95[2]:.2f} |')
+
+
 def report(runs):
+    if any(key[2] == 'direct-metadata' for key in runs):
+        metadata_report(runs)
+        return
     if any(key[2] == 'direct-rows' for key in runs):
         ordinary_report(runs)
         return

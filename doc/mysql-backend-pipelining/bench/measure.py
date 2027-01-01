@@ -65,7 +65,8 @@ def configure(c, mode, budget, override=None, benchmark=False):
         policy['adaptive_cooldown'] = False
         mode = 'benchmark'
     learn = mode == 'warnings-learn'
-    direct = mode == 'direct-rows'
+    metadata = mode == 'direct-metadata'
+    direct = mode == 'direct-rows' or metadata
     ordinary_capture = mode in ('warnings-capture', 'warnings-learn')
     ordinary_warnings = ordinary_capture or mode == 'warnings-pin'
     if ordinary_warnings or direct:
@@ -89,6 +90,7 @@ def configure(c, mode, budget, override=None, benchmark=False):
         settings['learn_warnings'] = True
     if direct:
         settings['direct_text_rows'] = True
+        settings['direct_text_metadata'] = metadata
     c.execute("INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) "
               f"VALUES(0,{literal(settings)})")
     c.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -121,7 +123,8 @@ def snapshot(c, pid, pool=False):
 
 def command(case, smoke=False, clients=500, sweep=False):
     warning_workload = case.startswith('warnings-')
-    text = case in ('text', 'range') or warning_workload
+    matrix = case.startswith('metadata-')
+    text = case in ('text', 'range') or warning_workload or matrix
     scripts = {'range': 'range_select.lua', 'mix': 'oltp_read_only'}
     script = 'warning_point_select.lua' if warning_workload else scripts.get(case, 'oltp_point_select')
     args = ['stdbuf', '-oL', 'sysbench', f'--config-file={base}/client.cnf', '--db-driver=mysql',
@@ -135,6 +138,10 @@ def command(case, smoke=False, clients=500, sweep=False):
         args.append('--skip-trx=on')
     if warning_workload:
         args.append('--warning-pct=' + case.removeprefix('warnings-'))
+    if matrix and case != 'metadata-1-1':  # use stock oltp_point_select for the single column point read
+        _, rows, columns = case.split('-')
+        args.extend(['--result-rows=' + rows, '--result-columns=' + columns])
+        script = 'metadata_select.lua'
     return args + [script, 'run']
 
 
@@ -173,7 +180,14 @@ def run(case, rtt, mode, rep, budget, suite='shadow', clients=500):
     assert errors == reconn == 0 and abs(sec - (reports[1] - reports[0])) < .5
     assert d['failed'] == 0, d
     assert mode not in ('off', 'off-capture', 'warnings-pin', 'warnings-capture', 'warnings-learn', 'direct-rows') or d['evaluated'] == 0
-    if mode == 'direct-rows':
+    if case.startswith('metadata-'):
+        _, rows, columns = case.split('-')
+        assert d['evaluated'] == d['submitted'] == d['Com_frontend_stmt_execute'] == 0, d
+        for counter, expected in [('rows', int(rows) if mode != 'off' else 0),
+                                  ('metadata', int(columns) if mode == 'direct-metadata' else 0)]:
+            observed = d['Backend_direct_text_' + counter]
+            assert abs(observed - expected * d['Questions']) <= expected * (clients + 10), d
+    elif mode == 'direct-rows':
         assert d['Backend_direct_text_rows'] > 0
     if mode == 'warnings-learn' and case == 'warnings-100':
         assert d['Backend_warning_prediction_hits'] > .98 * d['Questions'], d

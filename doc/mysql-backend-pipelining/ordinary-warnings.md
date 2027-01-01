@@ -16,14 +16,15 @@ The query cache lookup precedes checkout. A cache miss can populate the existing
 
 ## Benchmark-only experiments
 
-The following two hostgroup settings require both `PROXYSQL40` and `PROXYSQL_PIPELINE_BENCHMARK`. They are independent opt-ins, both default to false, and work with `mysql-backend_pipeline_mode=off`. Each command remains under the ordinary session's ownership. No other session can join the connection. In a combined test, requests handed to the worker driver continue to use its own warning policy.
+The experimental settings `learn_warnings`, `direct_text_rows` and `direct_text_metadata` require both `PROXYSQL40` and `PROXYSQL_PIPELINE_BENCHMARK`. They default to false and work with `mysql-backend_pipeline_mode=off`. Each command remains under the ordinary session's ownership. No other session can join the connection. In a combined test, requests handed to the worker driver continue to use its own warning policy.
 
 ```json
 {
   "handle_warnings": 1,
   "capture_warnings": true,
   "learn_warnings": true,
-  "direct_text_rows": true
+  "direct_text_rows": true,
+  "direct_text_metadata": true
 }
 ```
 
@@ -39,11 +40,22 @@ The following two hostgroup settings require both `PROXYSQL40` and `PROXYSQL_PIP
 
 ### Direct text rows
 
-`direct_text_rows` operates independently of warning handling. ProxySQL still uses Connector/C for authentication, commands, column metadata, TLS, compression, error processing and EOF/OK status, including session tracking. It bypasses `mysql_fetch_row`, per-field decoding, fetching field lengths and re-encoding text fields. After ordinary metadata handling, the [connection reader](../../lib/mysql_connection.cpp) consumes complete row payloads through `ma_net_safe_read`. The existing result writer copies each payload and applies the frontend sequence and packet framing. The read loop runs until NET would block, the usual byte or throttle budget is reached, or the result terminates. Byte accounting is aggregated once per return to the session. The frontend queue check and streaming handoff stay in the regular state machine.
+`direct_text_rows` operates independently of warning handling. By itself it keeps Connector/C for authentication, commands, column metadata, TLS, compression, error processing and EOF/OK status, including session tracking. It bypasses `mysql_fetch_row`, per-field decoding, fetching field lengths and re-encoding text fields. After ordinary metadata handling, the [connection reader](../../lib/mysql_connection.cpp) consumes complete row payloads through `ma_net_safe_read`. The existing result writer copies each payload and applies the frontend sequence and packet framing. The read loop runs until NET would block, the usual byte or throttle budget is reached, or the result terminates. Byte accounting is aggregated once per return to the session. The frontend queue check and streaming handoff stay in the regular state machine.
 
 Prepared rows already use the binary result writer. They continue to use the normal statement result path, including metadata refresh after ALTER TABLE. The text optimization also leaves mirror processing and the internal warning logger on the ordinary decoded path. It changes no SQL eligibility criteria.
 
 This is a partial bypass. Raw payload forwarding skips the connector's per-field bounds checks for text rows. It assumes well-formed rows from a trusted backend and still copies each row. Connector internals, malformed rows, cancellation races, large-result memory use and backpressure under sustained slow clients need further qualification before production use.
+
+### Direct text metadata
+
+To bypass both decoding steps on ordinary text results, set `{"direct_text_rows":true,"direct_text_metadata":true}` in the hostgroup. Warning capture and learning are independent. If direct rows are off, the metadata switch has no effect. The worker pipeline, prepared statements, mirrors, internal warning queries and filtered `COM_FIELD_LIST` requests keep their existing metadata paths. There is no new SQL classification.
+
+1. Before an ordinary text query or next result, [MySQL_Connection](../../lib/mysql_connection.cpp) selects the reader once for the result. The [adapter](../../lib/MySQL_Pipeline_Connector.cpp) arms a private hook on the physical connection. The [bundled 4.0 Connector/C patch](../../deps/mariadb-client-library/patches-3.4.11/direct_text_metadata.patch) consumes it at the start of one header, even for an OK or ERR. This prevents a pending diagnostic companion from inheriting it.
+2. Connector/C retains the column-count limit, NET reads, TLS, compression and metadata terminator processing. For standard ColumnDefinition41 it validates six length-encoded strings and the 12-byte fixed section, normalizes `NUM_FLAG` like `unpack_field` and clears the two filler bytes. Extended type information selects the original decoder before reading the first column. Malformed standard definitions produce a connector error.
+3. The callback copies each definition once into the reusable [result buffer](../../lib/MySQL_ResultSet.cpp) using the existing packet writer and frontend sequence numbers. No NET pointer survives a read. Only a complete header is published to the session. A partial header is discarded on error and the ordinary retry rules apply. EOF conversion runs after the backend status and warning count are available.
+4. The stream retains a small `MYSQL_RES` for ownership, EOF and row accounting. There is no decoded `MYSQL_FIELD` array, string arena, lengths array or row pointer array. The existing row reader, byte limits, backpressure, cache insertion, deadlines, cancellation and warning handling continue to operate. This optimization does not cache definitions across queries. A changed definition is read on each backend result.
+
+The [metadata benchmark](bench/metadata.md) compares all three paths and profiles point reads separately.
 
 ### Observability and tests
 
@@ -53,6 +65,7 @@ This is a partial bypass. Raw payload forwarding skips the connector's per-field
 | `Backend_warning_prediction_hits` | Successful predicted primaries with warnings |
 | `Backend_warning_reactive` | Successful warning-producing primaries without a prediction while learning was active |
 | `Backend_direct_text_rows` | Rows delivered through the direct text reader |
+| `Backend_direct_text_metadata` | Column definitions in successfully forwarded headers, including empty results |
 
 A prediction minus a hit can also mean a primary error or an in-flight request. Use a quiet boundary or allow for requests crossing a sample boundary.
 
@@ -60,14 +73,8 @@ A prediction minus a hit can also mean a primary error or an in-flight request. 
 python3 -B doc/mysql-backend-pipelining/ordinary_warning_probe.py ./src/proxysql --experiment
 ```
 
-The probe exercises cold and warm histories, the same digest with changed values, disabled classification caching, primary errors, failed companions, text and prepared execution, an ALTER TABLE before a predicted execution, a timeout of a predicted primary, query caching, transaction pins, multiple results and a streamed response with packet sequence wrap. It checks TLS with both backend EOF modes and with and without zlib. See [measurements and reproduction](bench/ordinary-experiments.md) and [the earlier reactive comparison](bench/ordinary-warnings.md).
+The probe exercises cold and warm histories, the same digest with changed values, disabled classification caching, primary errors, failed companions, text and prepared execution, an ALTER TABLE before a predicted execution, a timeout of a predicted primary, query caching, transaction pins, multiple results and a streamed response with packet sequence wrap. It compares frontend packets for both EOF modes against both backend modes over TLS, with and without zlib. It also checks wide headers, a filtered field list and a disconnect between two column definitions. See [measurements and reproduction](bench/ordinary-experiments.md) and [the earlier reactive comparison](bench/ordinary-warnings.md).
 
 ## Next Connector/C experiments
 
-The direct reader starts after [MySQL_ResultSet::init](../../lib/MySQL_ResultSet.cpp) has already encoded the column metadata. The [point and range results](bench/ordinary-experiments.md) suggest separating work per result set from work per row. The following steps are proposals.
-
-1. **Forward text column definitions.** In the bundled Connector/C, `mthd_my_read_metadata_ex` splits each definition into fields. `unpack_field` copies the catalog, schema, table and column names into the connector allocator. ProxySQL then calls [generate_pkt_field2](../../lib/MySQL_Protocol.cpp) to serialize them again. Prototype a narrow hook in the existing result-header reader before it mutates the field boundaries. Validate the incoming definition and copy the compatible payload directly into ProxySQL's output buffer. Preserve frontend packet numbering, numeric flag normalization (`NUM_FLAG`) and EOF conversion. Use the existing decoder when definitions need conversion, including extended type information and filtered field lists. Choose the decoder before consuming a packet or retain its bytes for conversion. Never resend a query to fall back.
-2. **Remove allocation of decoded row slots where possible.** Even the direct reader currently calls `mysql_use_result`, which allocates a result descriptor, lengths and a row pointer array. Keep a lightweight streaming state for encoded results. Verify the existing stream handoff and completion checks that currently use a non-null `MyRS->result`. Preserve the existing query-cache insertion, deadlines, cancellation, warning capture, byte limits and terminal status processing. Keep Connector/C in charge of NET, TLS and compression.
-3. **Measure prepared execution separately.** Binary rows already arrive encoded. [The execute handler](../../lib/MySQL_Session.cpp) takes the statement manager write lock, then [update_metadata](../../lib/MySQL_PreparedStatement.cpp) takes the statement write lock to compare descriptors. Measure time waiting and holding those locks with one and several workers. If material, test a read-side equality check on the existing statement reference. On change, reacquire the existing write locks in order and recheck before publishing. Retain the charset-aware comparison and test a change of type without a change of name or column count. A digest match alone cannot establish metadata equality.
-
-For text, compare the ordinary decoder, direct rows alone and direct rows plus direct metadata. Return zero rows, one row and 100 rows, varying the column count independently. Compare the actual frontend payloads across legacy and deprecated EOF, TLS, compression, multiple results and cache hits. Include empty results with many columns to isolate metadata costs. Measure CPU per query, allocations, throughput and p95. Count payloads forwarded and converted so each comparison proves which path ran.
+Prepared execution remains a separate experiment. Binary rows already arrive encoded. [The execute handler](../../lib/MySQL_Session.cpp) takes the statement manager write lock, then [update_metadata](../../lib/MySQL_PreparedStatement.cpp) takes the statement write lock to compare descriptors. Measure time waiting and holding those locks with one and several workers. If material, test a read-side equality check on the existing statement reference. On change, reacquire the existing write locks in order and recheck before publishing. Retain the charset-aware comparison and test a change of type without a change of name or column count. A digest match alone cannot establish metadata equality.
