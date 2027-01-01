@@ -62,7 +62,7 @@
      return(0);
 --- unittest/libmariadb/async.c
 +++ unittest/libmariadb/async.c
-@@ -416,6 +416,59 @@
+@@ -416,6 +416,69 @@
  }
  
  
@@ -71,6 +71,7 @@
 +{
 +  MYSQL *db= NULL;
 +  MYSQL_RES *res= NULL;
++  MYSQL_ROW row;
 +  struct mysql_async_context *ctxt;
 +  char lock_query[128], query[256];
 +  int status, result= FAIL;
@@ -78,8 +79,11 @@
 +  unsigned long id= mysql_thread_id(locker);
 +
 +  snprintf(lock_query, sizeof(lock_query), "SELECT GET_LOCK('async_result_%lu', 0)", id);
-+  if (mysql_query(locker, lock_query) || !(res= mysql_store_result(locker)))
++  if (mysql_query(locker, lock_query))
 +    return FAIL;
++  if (!(res= mysql_store_result(locker)) || !(row= mysql_fetch_row(res)) ||
++      !row[0] || strcmp(row[0], "1"))
++    goto cleanup;
 +  mysql_free_result(res);
 +  res= NULL;
 +
@@ -113,8 +117,14 @@
 +  if (db)
 +    mysql_close_no_command(db);
 +  snprintf(lock_query, sizeof(lock_query), "SELECT RELEASE_LOCK('async_result_%lu')", id);
-+  if (!mysql_query(locker, lock_query))
-+    mysql_free_result(mysql_store_result(locker));
++  res= NULL;
++  if (mysql_query(locker, lock_query) || !(res= mysql_store_result(locker)) ||
++      !(row= mysql_fetch_row(res)) || !row[0] || strcmp(row[0], "1"))
++  {
++    diag("Failed to release test lock: %s", mysql_error(locker));
++    result= FAIL;
++  }
++  mysql_free_result(res);
 +  return result;
 +}
 +
@@ -122,7 +132,7 @@
  struct my_tests_st my_tests[] = {
    {"test_async", test_async, TEST_CONNECTION_DEFAULT, 0,  NULL,  NULL},
    {"async1", async1, TEST_CONNECTION_DEFAULT, 0,  NULL,  NULL},
-@@ -424,6 +477,8 @@
+@@ -424,6 +487,8 @@
    {"test_conc622", test_conc622, TEST_CONNECTION_NONE, 0,  NULL,  NULL},
    {"test_auth_reply_cancel_cleanup", test_auth_reply_cancel_cleanup,
     TEST_CONNECTION_NONE, 0, NULL, NULL},
