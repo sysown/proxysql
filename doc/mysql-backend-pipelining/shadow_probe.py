@@ -13,7 +13,7 @@ from probe import Wire, check, server
 
 
 @contextmanager
-def proxy(binary, pgsql=False):
+def proxy(binary, pgsql=False, workers=1):
     with tempfile.TemporaryDirectory(prefix="pipeline-proxy-") as workdir:
         path = Path(workdir)
         admin, frontend = str(path / "admin.sock"), str(path / "mysql.sock")
@@ -21,7 +21,7 @@ def proxy(binary, pgsql=False):
         config = path / "proxy.cnf"
         config.write_text(f'''datadir="{workdir}"
 admin_variables={{ admin_credentials="admin:admin"; mysql_ifaces="{admin}" }}
-mysql_variables={{ threads=1; interfaces="{frontend}"; monitor_enabled=false }}
+mysql_variables={{ threads={workers}; interfaces="{frontend}"; monitor_enabled=false }}
 pgsql_variables={{ threads=1; interfaces="{pg_socket}"; monitor_enabled=false }}
 ''')
         with (path / "log").open("w+") as log:

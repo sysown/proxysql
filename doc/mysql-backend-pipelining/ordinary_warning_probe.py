@@ -371,6 +371,42 @@ def failures(binary, port, fault, root, experiment=False):
             print('PASS timeout of predicted primary and next checkout', flush=True)
 
 
+def shared_metadata(binary, port, root):
+    with proxy(binary, workers=4) as (admin, frontend), ExitStack() as stack:
+        configure(admin, port, False)
+        admin.execute('UPDATE mysql_servers SET max_connections=8 WHERE hostgroup_id=17')
+        admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+        sql = b'SELECT n FROM fast WHERE id=?'
+        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+                   database='fixture', autocommit=True, read_timeout=4)) for _ in range(8)]
+        # Warm every physical handle before DDL so a lazy backend PREPARE
+        # cannot conceal a missing refresh during EXECUTE.
+        for db in clients:
+            db.begin()
+        wires = [binary_client(db, expected_status=3) for db in clients]
+        commands = [b'\x17' + wire.prepare(sql, column_type=3) + struct.pack('<BIBBHq', 0, 1, 0, 1, 8, 1)
+                    for wire in wires]
+
+        def execute_all(fmt):
+            for wire, command in zip(wires, commands):
+                wire.send([command])
+            for wire in wires:
+                check(wire.result(1) == ([b'\0\0' + struct.pack('<' + fmt, 12)], 0), 'shared prepared value')
+
+        execute_all('i')
+        for db, wire in zip(clients, wires):
+            db.rollback()
+            wire.expected_status = 2
+        wait_pool(admin, 0)
+        for change, fmt, field_type in (('BIGINT', 'q', 8), ('INT', 'i', 3)):
+            root.execute('ALTER TABLE fixture.fast MODIFY n ' + change)
+            execute_all(fmt)
+            before = wait_pool(admin, 0)
+            wires[0].prepare(sql, column_type=field_type)
+            check(wait_pool(admin, 0) == before, 'metadata served from shared prepare cache')
+        print('PASS shared prepared metadata across four workers after two type changes', flush=True)
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     with socket.socket() as reserve:
@@ -386,6 +422,7 @@ def main():
         experiment = '--experiment' in sys.argv
         exercise(binary, port, root, True, False, experiment)
         exercise(binary, port, root, True, True, experiment)
+        shared_metadata(binary, port, root)
         with relay(port) as (backend_port, fault):
             failures(binary, backend_port, fault, root, experiment)
 
