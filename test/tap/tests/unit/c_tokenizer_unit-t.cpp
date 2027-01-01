@@ -432,6 +432,22 @@ static void test_digest_first_stage_string() {
 		"first_stage: string literal replaced");
 }
 
+static void test_optional_stage_comment_storage() {
+	for (auto stage : {mysql_query_digest_first_stage, mysql_query_digest_second_stage}) {
+		for (const char* query : {"SELECT 1", "/*x*/ SELECT 1"}) {
+			char* result = stage(query, strlen(query), nullptr, nullptr);
+			ok(result && strstr(result, "select ?"), "stage accepts omitted comment output: %s", query);
+			free(result);
+			char saved[] = "already captured";
+			char* comment = saved;
+			result = stage(query, strlen(query), &comment, nullptr);
+			ok(result && comment == saved && strcmp(saved, "already captured") == 0,
+				"stage preserves an existing comment: %s", query);
+			free(result);
+		}
+	}
+}
+
 // ============================================================================
 // 8. mysql_query_digest_and_first_comment_2 (thread-local wrapper)
 // ============================================================================
@@ -580,7 +596,7 @@ static void test_digest_in_clause_grouping() {
 // ============================================================================
 
 int main() {
-	plan(82);
+	plan(90);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -634,6 +650,7 @@ int main() {
 	// first_stage tests (2 tests)
 	test_digest_first_stage_basic();   // 1
 	test_digest_first_stage_string();  // 1
+	test_optional_stage_comment_storage(); // 8
 	// subtotal: 2
 
 	// digest_2 wrapper (1 test)

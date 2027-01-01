@@ -332,7 +332,7 @@ typedef struct cmnt_type_1_st {
 // Parsing can stop before the first block comment closes, including when
 // the digest length limit is reached. Terminate at the actual copied length.
 static inline void finish_first_comment(const cmnt_type_1_st& state, char** fst_cmnt) {
-	if (*fst_cmnt && !state.fst_cmnt_end) {
+	if (fst_cmnt && *fst_cmnt && state.fst_cmnt_len > 0 && !state.fst_cmnt_end) {
 		(*fst_cmnt)[state.fst_cmnt_len] = 0;
 	}
 }
@@ -671,21 +671,25 @@ enum p_st process_cmnt_type_1(const options* opts, shared_st* shared_st, cmnt_ty
 	}
 
 	// first comment hasn't finished, we are yet copying it
-	if (c_t_1_st->fst_cmnt_end == 0) {
+	// A caller may omit comment storage or already have a captured comment.
+	if (fst_cmnt && !c_t_1_st->fst_cmnt_end && (!*fst_cmnt || c_t_1_st->fst_cmnt_len > 0)) {
 		// copy the char into 'fst_cmnt' buffer
 		if (c_t_1_st->fst_cmnt_len < FIRST_COMMENT_MAX_LENGTH-1) {
 			if (*fst_cmnt == NULL) {
 				// initialize the 'first_comment' and set a final NULL terminator for safety
 				*fst_cmnt = (char*)malloc(FIRST_COMMENT_MAX_LENGTH);
-				*(*fst_cmnt + FIRST_COMMENT_MAX_LENGTH - 1) = 0;
+				if (*fst_cmnt) *(*fst_cmnt + FIRST_COMMENT_MAX_LENGTH - 1) = 0;
+				else c_t_1_st->fst_cmnt_end = 1;
 			}
-			char* next_fst_cmnt_char = *fst_cmnt + c_t_1_st->fst_cmnt_len;
-			*next_fst_cmnt_char = !is_space_char(*shared_st->q) ? *shared_st->q : ' ';
-			c_t_1_st->fst_cmnt_len++;
+			if (*fst_cmnt) {
+				char* next_fst_cmnt_char = *fst_cmnt + c_t_1_st->fst_cmnt_len;
+				*next_fst_cmnt_char = !is_space_char(*shared_st->q) ? *shared_st->q : ' ';
+				c_t_1_st->fst_cmnt_len++;
+			}
 		}
 
 		// detect comment end for first comment type
-		if (shared_st->prev_char == '*' && *shared_st->q == '/') {
+		if (*fst_cmnt && shared_st->prev_char == '*' && *shared_st->q == '/') {
 			// remove last two chars from length if it's at least size '2'.
 			if (c_t_1_st->fst_cmnt_len >= 2) {
 				c_t_1_st->fst_cmnt_len -= 2;
