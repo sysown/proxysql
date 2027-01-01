@@ -98,7 +98,7 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	result=_res;
 	resultset_size=0;
 	num_rows=0;
-	num_fields=mysql_field_count(mysql);
+	num_fields=mysql ? mysql_field_count(mysql) : mysql_num_fields(result);
 	PtrSize_t pkt;
 	// immediately generate the first set of packets
 	// columns count
@@ -135,7 +135,7 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	unsigned int nTrx=myds->sess->NumActiveTransactions();
 	uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
 	if (myds->sess->autocommit) setStatus += SERVER_STATUS_AUTOCOMMIT;
-	setStatus |= ( mysql->server_status & ~SERVER_STATUS_AUTOCOMMIT ); // get flags from server_status but ignore autocommit
+	if (mysql) setStatus |= ( mysql->server_status & ~SERVER_STATUS_AUTOCOMMIT ); // get flags from server_status but ignore autocommit
 	setStatus = setStatus & ~SERVER_STATUS_CURSOR_EXISTS; // Do not send cursor #1128
 //	if (_stmt) { // binary protocol , we also assume we have ALL the resultset
 //		myprot->generate_pkt_EOF(false,&pkt.ptr,&pkt.size,sid,0,mysql->server_status|setStatus);
@@ -146,7 +146,7 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	if (!deprecate_eof_active && myds->com_field_list==false) {
 		// If the backend uses CLIENT_DEPRECATE_EOF, suppress warnings in the
 		// intermediate EOF. Keep the metadata in the accumulation buffer.
-		add_eof(mysql->server_capabilities & CLIENT_DEPRECATE_EOF, true);
+		add_eof(!mysql || (mysql->server_capabilities & CLIENT_DEPRECATE_EOF), true);
 	}
 	// Set after the EOF above, which takes the server status as it is: when the
 	// backend sent the EOF that ends the column definitions, SERVER_PS_OUT_PARAMS
@@ -447,7 +447,7 @@ void MySQL_ResultSet::add_eof(bool suppress_warning_count, bool metadata) {
 		unsigned int nTrx=myds->sess->NumActiveTransactions();
 		uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
 		if (myds->sess->autocommit) setStatus += SERVER_STATUS_AUTOCOMMIT;
-		setStatus |= ( mysql->server_status & ~SERVER_STATUS_AUTOCOMMIT ); // get flags from server_status but ignore autocommit
+		if (mysql) setStatus |= ( mysql->server_status & ~SERVER_STATUS_AUTOCOMMIT ); // get flags from server_status but ignore autocommit
 		setStatus = setStatus & ~SERVER_STATUS_CURSOR_EXISTS; // Do not send cursor #1128
 		//myprot->generate_pkt_EOF(false,&pkt.ptr,&pkt.size,sid,0,mysql->server_status|setStatus);
 		//PSarrayOUT->add(pkt.ptr,pkt.size);

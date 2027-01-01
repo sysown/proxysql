@@ -17,6 +17,8 @@ base = Path.cwd()
 password = Path("pass").read_text()
 ticks = os.sysconf('SC_CLK_TCK')
 prefix = 'Backend_pipeline_shadow_'
+workers = int(os.environ.get('PIPELINE_BENCH_WORKERS', '4'))
+backend_connections = int(os.environ.get('PIPELINE_BENCH_CONNECTIONS', '40'))
 
 
 @contextmanager
@@ -25,11 +27,11 @@ def proxy():
         config = Path(work) / 'proxy.cnf'
         config.write_text(f'''datadir="{work}"
 admin_variables={{ admin_credentials="test:{password}"; mysql_ifaces="127.0.0.1:27453" }}
-mysql_variables={{ threads=4; max_connections=5000; interfaces="127.0.0.1:27452";
+mysql_variables={{ threads={workers}; max_connections=5000; interfaces="127.0.0.1:27452";
  free_connections_pct=100; have_ssl=false; query_digests=true; multiplexing=true;
  monitor_enabled=false; session_idle_ms=1 }}
 pgsql_variables={{ interfaces="{work}/pgsql.sock"; monitor_enabled=false }}
-mysql_servers=( {{address="127.0.0.1" port=27480 hostgroup=0 max_connections=40 use_ssl=0}} )
+mysql_servers=( {{address="127.0.0.1" port=27480 hostgroup=0 max_connections={backend_connections} use_ssl=0}} )
 mysql_users=( {{username="bench" password="{password}" default_hostgroup=0 active=1}} )
 ''')
         with open('proxy.log', 'w') as log:
@@ -62,7 +64,11 @@ def configure(c, mode, budget, override=None, benchmark=False):
         assert benchmark
         policy['adaptive_cooldown'] = False
         mode = 'benchmark'
-    if benchmark:
+    capture = mode in ('capture', 'off-capture')
+    if capture:
+        assert benchmark
+        mode = 'benchmark' if mode == 'capture' else 'off'
+    elif benchmark:
         policy['warnings'] = 'ignore'
     if override:
         policy['mode'] = override
@@ -70,7 +76,7 @@ def configure(c, mode, budget, override=None, benchmark=False):
     def literal(obj):
         return "'" + json.dumps(obj).replace("'", "''") + "'"
 
-    settings = {'backend_pipeline': policy, 'handle_warnings': int(not benchmark)}
+    settings = {'backend_pipeline': policy, 'handle_warnings': int(capture or not benchmark)}
     c.execute("INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) "
               f"VALUES(0,{literal(settings)})")
     c.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -149,7 +155,7 @@ def run(case, rtt, mode, rep, budget, suite='shadow', clients=500):
     reconn = int(field(r'reconnects:\s+(\d+)'))
     assert errors == reconn == 0 and abs(sec - (reports[1] - reports[0])) < .5
     assert d['failed'] == 0, d
-    assert mode != 'off' or d['evaluated'] == 0
+    assert mode not in ('off', 'off-capture') or d['evaluated'] == 0
     if sweep:
         assert d['aborted'] == d['orphaned'] == d['timeouts'] == 0, d
         assert abs(d['submitted'] - d['delivered']) <= clients + 10, d
@@ -159,17 +165,17 @@ def run(case, rtt, mode, rep, budget, suite='shadow', clients=500):
         assert d['aborted'] == d['orphaned'] == d['timeouts'] == 0, d
         if clients == 1:
             assert end['evaluated'] == end['submitted'] == 0, end
-        elif mode == 'benchmark' and budget in (1000, 500000):
+        elif mode in ('benchmark', 'capture') and budget in (1000, 500000):
             # Record even a fully suppressed sampling window.
             assert end['submitted'] > 0, end
         else:
-            assert (d['followers'] > 0) == (mode == 'benchmark'), d
+            assert (d['followers'] > 0) == (mode in ('benchmark', 'capture')), d
         if d['completed'] and 'threshold_us' in d:
             assert 0 < d['threshold_us'] <= (d['completed'] + 10) * budget, d
         assert abs(d['submitted'] - d['delivered']) <= 500, d
     if not sweep:
         assert abs(d['Questions'] / sec / qps - 1) < .20
-    assert max(n0, n1) <= 40
+    assert max(n0, n1) <= backend_connections
     result = dict(case=case, delay_us=rtt, mode=mode, rep=rep, fast_us=budget, qps=qps, clients=clients,
                   p95_ms=field(r'95th percentile:\s+([\d.]+)'), errors=errors, reconnects=reconn,
                   pool0=n0, pool1=n1, hz=ticks, slow_before=start['slow'], **d)

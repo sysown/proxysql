@@ -697,6 +697,37 @@ unsigned int MySQL_Connection::set_charset(unsigned int _c, enum charset_action 
 	return _c;
 }
 
+void MySQL_Connection::log_warning(MySQL_Session* sess, MYSQL_ROW row) {
+	if (mysql_thread___verbose_query_error) {
+		MySQL_Data_Stream* client_myds = sess->client_myds;
+		const char* username = "";
+		const char* schema = "";
+		const char* client_addr = "";
+		const char* digest_text = sess->CurrentQuery.show_warnings_prev_query_digest.c_str();
+
+		if (client_myds) {
+			client_addr = client_myds->addr.addr ? client_myds->addr.addr : (char *)"unknown";
+
+			if (client_myds->myconn && client_myds->myconn->userinfo) {
+				username = client_myds->myconn->userinfo->username;
+				schema = client_myds->myconn->userinfo->schemaname;
+			}
+		}
+
+		proxy_warning(
+			"Warning during query on (%d,%s,%d,%lu). User '%s@%s', schema '%s', digest_text '%s', level '%s', code '%s', message '%s'\n",
+			parent->myhgc->hid, parent->address, parent->port, get_mysql_thread_id(), username, client_addr,
+			schema, digest_text, row[0], row[1], row[2]
+		);
+	} else {
+		proxy_warning(
+			"Warning during query on (%d,%s,%d,%lu). Level '%s', code '%s', message '%s'\n",
+			parent->myhgc->hid, parent->address, parent->port, get_mysql_thread_id(), row[0], row[1],
+			row[2]
+		);
+	}
+}
+
 void MySQL_Connection::update_warning_count_from_connection() {
 	// if a prepared statement was cached while 'mysql_thread_query_digest' was true, and subsequently, 
 	// 'mysql_thread_query_digest' is set to false, fetching that statement from the cache may still contain the digest text.
@@ -2122,34 +2153,7 @@ handler_again:
 				async_fetch_row_start=false;
 				if (mysql_row) {
 					if (myds && myds->sess && myds->sess->status == SHOW_WARNINGS) {
-						if (mysql_thread___verbose_query_error) {
-							MySQL_Data_Stream* client_myds = myds->sess->client_myds;
-							const char* username = "";
-							const char* schema = "";
-							const char* client_addr = "";
-							const char* digest_text = myds->sess->CurrentQuery.show_warnings_prev_query_digest.c_str();
-
-							if (client_myds) {
-								client_addr = client_myds->addr.addr ? client_myds->addr.addr : (char *)"unknown";
-
-								if (client_myds->myconn && client_myds->myconn->userinfo) {
-									username = client_myds->myconn->userinfo->username;
-									schema = client_myds->myconn->userinfo->schemaname;
-								}
-							}
-
-							proxy_warning(
-								"Warning during query on (%d,%s,%d,%lu). User '%s@%s', schema '%s', digest_text '%s', level '%s', code '%s', message '%s'\n",
-								parent->myhgc->hid, parent->address, parent->port, get_mysql_thread_id(), username, client_addr,
-								schema, digest_text, mysql_row[0], mysql_row[1], mysql_row[2]
-							);
-						} else {
-							proxy_warning(
-								"Warning during query on (%d,%s,%d,%lu). Level '%s', code '%s', message '%s'\n",
-								parent->myhgc->hid, parent->address, parent->port, get_mysql_thread_id(), mysql_row[0], mysql_row[1],
-								mysql_row[2]
-							);
-						}
+						log_warning(myds->sess, mysql_row);
 					}
 					unsigned int br=MyRS->add_row(mysql_row);
 					__sync_fetch_and_add(&parent->bytes_recv,br);

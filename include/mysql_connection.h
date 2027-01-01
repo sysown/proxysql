@@ -127,6 +127,7 @@ class MySQL_Connection {
 	bool collect_gtid_to_buff(char *buff);
 	bool get_gtid_from_session_tracking(char *buff);
 	public:
+	void log_warning(MySQL_Session*, MYSQL_ROW);
 	struct {
 		char *server_version;
 		uint32_t session_track_gtids_int;

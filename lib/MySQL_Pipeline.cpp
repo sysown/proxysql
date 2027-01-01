@@ -10,6 +10,7 @@
 #include "MySQL_PreparedStatement.h"
 #include "MySQL_Pipeline_Connector.h"
 #include "MySQL_Protocol.h"
+#include "MySQL_encode.h"
 #include <utility>
 
 extern MySQL_Threads_Handler *GloMTH;
@@ -22,6 +23,9 @@ struct Slot {
 	std::string payload;
 	unsigned sequence = 0;
 	unsigned compressed_sequence = 0;
+	unsigned warning_sequence = 0;
+	unsigned warning_compressed_sequence = 0;
+	bool primary_complete = false;
 	uint64_t deadline = 0;
 };
 
@@ -34,6 +38,9 @@ struct Lease {
 	MySQL_Data_Stream watch;
 	std::vector<Slot> slots;
 	unsigned depth;
+	const backend_pipeline::Warnings warnings;
+	const bool capture;
+	bool companion = false;
 	bool accounted = false;
 	bool collecting = true;
 	bool buffered = false;
@@ -45,8 +52,9 @@ struct Lease {
 	size_t head = 0;
 	Operation op {};
 
-	Lease(MySQL_Thread& w, MySQL_Connection* c, Capacity capacity)
-		: worker(w), conn(c), depth(capacity.depth), stall_us(uint64_t(capacity.stall_ms) * 1000) {
+	Lease(MySQL_Thread& w, MySQL_Connection* c, Capacity capacity, backend_pipeline::Warnings mode)
+		: worker(w), conn(c), depth(capacity.depth), warnings(mode),
+		  capture(mode == backend_pipeline::Warnings::Capture), stall_us(uint64_t(capacity.stall_ms) * 1000) {
 		slots.reserve(depth); // recipient links must remain stable
 		watch.myds_type = MYDS_PIPELINE;
 	}
@@ -113,11 +121,19 @@ struct Lease {
 		++worker.status_variables.stvar[st_var_pipeline_aborted];
 	}
 
+	bool valid_reply() const {
+		return !op.error && op.result && !(conn->mysql->server_status & (SERVER_MORE_RESULTS_EXIST |
+			SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY | SERVER_STATUS_CURSOR_EXISTS)) &&
+			(conn->mysql->server_status & SERVER_STATUS_AUTOCOMMIT);
+	}
+
+	bool reusable() const {
+		return conn->healthy && conn->reusable && !conn->MultiplexDisabled() && !conn->IsActiveTransaction() && conn->IsAutoCommit();
+	}
+
 	bool complete(Slot& slot) {
 		auto* db = conn->mysql;
-		if (op.error || !op.result || (db->server_status & (SERVER_MORE_RESULTS_EXIST |
-		    SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY | SERVER_STATUS_CURSOR_EXISTS)) ||
-		    !(db->server_status & SERVER_STATUS_AUTOCOMMIT)) {
+		if (!valid_reply()) {
 			if (op.result) mysql_free_result(op.result);
 			if (mysql_errno(db)) {
 				fail(slot, mysql_errno(db), mysql_sqlstate(db), mysql_error(db));
@@ -129,8 +145,8 @@ struct Lease {
 		// proxy-side inter-reply interval, not MySQL's execution time.
 		const auto finished = monotonic_time();
 		const auto previous = std::exchange(previous_reply, finished);
-		auto* s = resolve(slot);
-		conn->warning_count = 0; // the benchmark driver implements ignore
+		auto* s = capture ? slot.recipient : resolve(slot);
+		conn->warning_count = capture ? (slot.stmt ? mysql_stmt_warning_count(slot.stmt) : mysql_warning_count(db)) : 0;
 		if (slot.stmt) {
 			conn->query.stmt = slot.stmt;
 			conn->query.stmt_result = op.result;
@@ -143,6 +159,9 @@ struct Lease {
 			auto* stream = s->mybe->server_myds;
 			stream->myconn = conn;
 			conn->myds = stream;
+			const auto stream_type = stream->myds_type;
+			stream->myds_type = MYDS_BACKEND;
+			if (capture) s->pipeline_warning_count = conn->warning_count;
 			auto& sample = s->pipeline_shadow;
 			sample.elapsed = finished - sample.started;
 			if (previous > sample.started) sample.preceding_us = previous - sample.started;
@@ -156,22 +175,79 @@ struct Lease {
 			} else {
 				while (auto row = mysql_fetch_row(op.result)) result->add_row(row);
 				result->add_eof();
-				s->pipeline_shadow_result(conn, 0);
-				s->MySQL_Result_to_MySQL_wire(db, result, 0, stream);
+				if (!capture) s->pipeline_shadow_result(conn, 0);
+				s->MySQL_Result_to_MySQL_wire(db, result, conn->warning_count, stream);
 			}
 			const auto bytes = result->resultset_size;
 			__sync_fetch_and_add(&conn->parent->bytes_recv, bytes);
 			conn->bytes_info.bytes_recv += bytes;
 			worker.status_variables.stvar[st_var_queries_backends_bytes_recv] += bytes;
-			s->RequestEnd(stream);
+			if (capture) {
+				if (conn->warning_count) {
+					const char* digest = slot.stmt ? s->CurrentQuery.stmt_info->digest_text : s->CurrentQuery.get_digest_text();
+					s->CurrentQuery.show_warnings_prev_query_digest = digest ? digest : "";
+				}
+				if (!slot.stmt) s->LogQuery(stream);
+				// Keep the request active until its diagnostics have been drained.
+				conn->async_free_result();
+			} else {
+				s->RequestEnd(stream);
+				++worker.status_variables.stvar[st_var_pipeline_delivered];
+			}
+			stream->myds_type = stream_type;
 			conn->myds = nullptr;
 			stream->myconn = nullptr;
-			++worker.status_variables.stvar[st_var_pipeline_delivered];
 		} else {
 			conn->async_free_result();
 		}
+		conn->warning_count = 0;
+		if (capture) slot.primary_complete = true;
+		else ++head;
+		return reusable();
+	}
+
+	void finish_capture(Slot& slot, bool success) {
+		auto* s = resolve(slot);
+		if (!s) return;
+		auto* stream = s->mybe->server_myds;
+		auto& sample = s->pipeline_shadow;
+		sample.elapsed = monotonic_time() - sample.started;
+		sample.result(success, worker.status_variables.stvar + st_var_pipeline_evaluated);
+		if (success) {
+			stream->myconn = conn;
+			conn->myds = stream;
+		}
+		s->RequestEnd(stream);
+		conn->myds = nullptr;
+		stream->myconn = nullptr;
+		++worker.status_variables.stvar[st_var_pipeline_delivered];
+	}
+
+	bool complete_warnings(Slot& slot) {
+		if (!valid_reply() || mysql_num_fields(op.result) != 3) {
+			if (op.result) mysql_free_result(op.result);
+			return false;
+		}
+		// Store the buffered connector result independently of the connection.
+		// Only the primary's warning count is meaningful to the client.
+		auto* s = slot.recipient;
+		uint64_t bytes = 0;
+		while (auto row = mysql_fetch_row(op.result)) {
+			const auto* lengths = mysql_fetch_lengths(op.result);
+			bytes += 4;
+			for (unsigned i = 0; i < 3; ++i) bytes += row[i] ? lengths[i] + mysql_encode_length(lengths[i], nullptr) : 1;
+			if (s && s->pipeline_warning_count && mysql_thread___log_mysql_warnings_enabled)
+				conn->log_warning(s, row);
+		}
+		__sync_fetch_and_add(&conn->parent->bytes_recv, bytes);
+		conn->bytes_info.bytes_recv += bytes;
+		worker.status_variables.stvar[st_var_queries_backends_bytes_recv] += bytes;
+		if (s && s->pipeline_warning_count) s->pipeline_warnings.reset(op.result);
+		else mysql_free_result(op.result);
+		previous_reply = monotonic_time();
+		finish_capture(slot, true);
 		++head;
-		return conn->healthy && conn->reusable && !conn->MultiplexDisabled() && !conn->IsActiveTransaction() && conn->IsAutoCommit();
+		return reusable();
 	}
 
 	uint64_t expires() const {
@@ -196,7 +272,7 @@ struct Lease {
 		if (collecting) {
 			collecting = false;
 			last_progress = monotonic_time();
-			buffered = slots.size() > 1 && Operation::begin_batch(conn->mysql);
+			buffered = (slots.size() > 1 || capture) && Operation::begin_batch(conn->mysql);
 			++stats[st_var_pipeline_batches];
 		} else {
 			// A KILL QUERY targets one logical request. Never send a kill
@@ -214,12 +290,15 @@ struct Lease {
 		while (head < slots.size()) {
 			const bool writing = sent < slots.size();
 			auto& slot = slots[writing ? sent : head];
+			static constexpr char warning_query[] = "SHOW WARNINGS";
+			const auto* payload = companion ? warning_query : slot.payload.data();
+			const size_t size = companion ? sizeof(warning_query) - 1 : slot.payload.size();
 			if (!op.mysql) {
-				op = {db, slot.stmt, writing ? slot.payload.data() : nullptr, slot.payload.size(), nullptr, 0,
-				      buffered && writing && sent + 1 == slots.size()};
+				op = {db, companion ? nullptr : slot.stmt, writing ? payload : nullptr, size, nullptr, 0,
+				      buffered && writing && sent + 1 == slots.size() && (!capture || companion)};
 				if (!writing) {
-					db->net.pkt_nr = slot.sequence;
-					db->net.compress_pkt_nr = slot.compressed_sequence;
+					db->net.pkt_nr = companion ? slot.warning_sequence : slot.sequence;
+					db->net.compress_pkt_nr = companion ? slot.warning_compressed_sequence : slot.compressed_sequence;
 				}
 			}
 			const int wait = op.step(events);
@@ -231,23 +310,31 @@ struct Lease {
 			}
 			if (writing) {
 				if (op.error) return false;
-				slot.sequence = db->net.pkt_nr;
-				slot.compressed_sequence = db->net.compress_pkt_nr;
-				++stats[st_var_pipeline_submitted];
-				if (sent++) ++stats[st_var_pipeline_followers];
+				if (companion) {
+					slot.warning_sequence = db->net.pkt_nr;
+					slot.warning_compressed_sequence = db->net.compress_pkt_nr;
+				} else {
+					slot.sequence = db->net.pkt_nr;
+					slot.compressed_sequence = db->net.compress_pkt_nr;
+					++stats[st_var_pipeline_submitted];
+					if (sent) ++stats[st_var_pipeline_followers];
+				}
+				if (!capture || companion) ++sent;
+				companion = capture && !companion;
 				__sync_fetch_and_add(&conn->parent->queries_sent, 1);
-				__sync_fetch_and_add(&conn->parent->bytes_sent, slot.payload.size());
-				stats[st_var_queries_backends_bytes_sent] += slot.payload.size();
-				conn->bytes_info.bytes_sent += slot.payload.size();
+				__sync_fetch_and_add(&conn->parent->bytes_sent, size);
+				stats[st_var_queries_backends_bytes_sent] += size;
+				conn->bytes_info.bytes_sent += size;
 				++conn->statuses.questions;
-				conn->largest_query_length = std::max<size_t>(conn->largest_query_length, slot.payload.size());
+				conn->largest_query_length = std::max<size_t>(conn->largest_query_length, size);
 				if (sent == slots.size()) {
 					op = {};
 					fd.events = POLLIN;
 					return true;
 				}
 			} else {
-				if (!complete(slot)) return false;
+				if (!(companion ? complete_warnings(slot) : complete(slot))) return false;
+				companion = capture && !companion;
 				last_progress = monotonic_time();
 			}
 			op = {};
@@ -263,6 +350,7 @@ struct Lease {
 			!conn->IsActiveTransaction() && conn->IsAutoCommit() && !conn->is_expired(worker.curtime);
 		for (; head < slots.size(); ++head) {
 			if (shutdown) resolve(slots[head]);
+			else if (slots[head].primary_complete) finish_capture(slots[head], false);
 			else fail(slots[head], 2013, "HY000", "Backend pipeline interrupted");
 		}
 		auto* server = conn->parent;
@@ -296,7 +384,7 @@ bool MySQL_Session::pipeline_try_join() {
 		auto* conn = lease->conn;
 		auto* hg = conn->parent->myhgc;
 		uint64_t key;
-		if (!pipeline_can_join(conn, key)) continue;
+		if (!pipeline_can_join(conn, lease->warnings, key)) continue;
 		MYSQL_STMT* stmt = nullptr;
 		if (CurrentQuery.stmt_info) {
 			stmt = conn->local_stmts->find_backend_stmt_by_global_id(CurrentQuery.stmt_global_id);
@@ -322,12 +410,11 @@ bool MySQL_Session::pipeline_try_join() {
 bool MySQL_Session::pipeline_promote(MySQL_Connection* conn) {
 	// Checkout or synchronization can outlast the queue. An empty queue
 	// needs no new lease. Already submitted batches finish normally.
-	if (thread->waiter_lists.empty(current_hostgroup) ||
-	    pipeline_shadow.policy.warnings != backend_pipeline::Warnings::Ignore) return false;
+	if (thread->waiter_lists.empty(current_hostgroup)) return false;
 	auto* server = conn->parent;
 	const auto capacity = server->myhgc->pipeline_capacity.load();
 	if (!backend_pipeline::reserve(server, capacity)) return false;
-	auto lease = std::make_unique<mysql_pipeline::Lease>(*thread, conn, capacity);
+	auto lease = std::make_unique<mysql_pipeline::Lease>(*thread, conn, capacity, pipeline_shadow.policy.warnings);
 	if (!lease->enqueue(*this, CurrentQuery.mysql_stmt)) {
 		server->pipeline_leases.fetch_sub(1);
 		return false;

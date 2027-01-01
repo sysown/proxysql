@@ -32,7 +32,7 @@ This is a fixed-batch implementation. The longer-lived sliding window, increment
 | Backend matching | The worker uses the same exact local-cache predicate as ordinary checkout, including identity, database/schema, tracked variables and required reset decisions. The MySQL predicate also respects capability backoff. Each follower matches the leased backend as-is. |
 | Authentication | The MySQL execution experiment is limited to resolved password authentication. LDAP and passthrough credentials remain with ordinary execution. |
 | Routing | Fresh-connection and replication-lag constraints remain on ordinary checkout. MySQL GTID constraints, query attributes, mirrors, cache and query-delay handling, and requests requiring retries also use the ordinary path. The head uses normal routing and checkout. Followers share a compatible connection in the selected hostgroup. |
-| Warnings and protocol | MySQL live batches use explicit warning ignore with warning handling and logging disabled. Capture is available for shadow admission only. PostgreSQL uses its native TCP backend and carries notices with the reply. TLS uses the existing transport in both drivers. MySQL's experimental connector has been exercised with TLS, zlib and both EOF modes. |
+| Warnings and protocol | MySQL experimental batches support explicit warning capture or ignore. Capture pairs each read with `SHOW WARNINGS` and retains diagnostics in the recipient session. PostgreSQL uses its native TCP backend and carries notices with the reply. TLS uses the existing transport in both drivers. MySQL's experimental connector has been exercised with TLS, zlib and both EOF modes. |
 | Capacity and timing | Only live execution requires local checkout pressure. A per-server percentage limits concurrent leases and leaves at least one ordinary checkout available. Depth bounds outstanding commands per batch. Shadow records compatibility independently of those live capacity checks. Learning and cooldown use the adaptive checkout-wait threshold and the configured hard ceiling. |
 | Failures and limits | Result bytes are buffered per active lease. Unexpected state or protocol boundaries, connection loss, request deadlines and the optional stall watchdog can retire a batch. There is no automatic replay. Function classification is incomplete, so live execution remains limited to trusted, disposable test workloads. |
 
@@ -153,7 +153,7 @@ The first shadow implementation has several [additional restrictions](admission-
 
 For the first shared canary in `ignore` mode require effective `handle_warnings_enabled() == false` **and** warning logging off. Apply the existing warning-count policy to frontend packets even then. Do not change these settings automatically. Require explicit `ignore` or `capture` for every pipeline. Missing or incompatible settings leave the request on the ordinary path with its existing warning behavior.
 
-The alternative `capture` mode pairs every primary with its own `SHOW WARNINGS` command and stores the result in the logical session. [The direct test](operating-policy.md#evidence-and-release-gates) passed across 12 protocol combinations. In capture mode all FIFO and completion rules below apply to the entire pair.
+`capture` pairs every primary with its own `SHOW WARNINGS` command and stores the buffered diagnostics in the logical session. The [worker driver](driver.md#warning-capture) implements the pairing in the benchmark build. In capture mode FIFO completion and the request deadline apply to the entire pair.
 
 ## Wire path
 

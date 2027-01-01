@@ -1389,6 +1389,7 @@ MySQL_Session::MySQL_Session() {
 void MySQL_Session::reset() {
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 	pipeline_disown();
+	clear_pipeline_warnings();
 #endif
 #ifdef PROXYSQL40
 	pipeline_shadow = {};
@@ -1972,7 +1973,23 @@ static bool is_load_data_local_infile(const char* query, size_t len) {
 	return match("LOCAL") && match("INFILE");
 }
 
+static bool is_show_warnings(const char* query, size_t len) {
+	return len == 13 && !strncasecmp(query, "SHOW WARNINGS", 13);
+}
+
+static bool is_show_warning_count(const char* query, size_t len) {
+	return len == 22 && !strncasecmp(query, "SHOW COUNT(*) WARNINGS", 22);
+}
+
 bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	if (pipeline_warning_count) {
+		const char* digest = CurrentQuery.QueryParserArgs.digest_text;
+		const char* query = digest ? digest : static_cast<const char*>(pkt->ptr) + 5;
+		const size_t len = digest ? strlen(digest) : pkt->size - 5;
+		if (!is_show_warnings(query, len) && !is_show_warning_count(query, len)) clear_pipeline_warnings();
+	}
+#endif
 	bool deprecate_eof_active = client_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
 
 	if (
@@ -2237,10 +2254,13 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	}
 	// if query digest is disabled, warnings in ProxySQL are also deactivated,
 	// resulting in an empty response being sent to the client.
-	if ((pkt->size == 18) && (strncasecmp((char*)"SHOW WARNINGS", (char*)pkt->ptr + 5, 13) == 0) &&
+	if (is_show_warnings(static_cast<const char*>(pkt->ptr) + 5, pkt->size - 5) &&
 		CurrentQuery.QueryParserArgs.digest_text == nullptr) {
 #ifdef PROXYSQL31
 		if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+		if (send_pipeline_warnings(pkt)) return true;
 #endif
 		SQLite3_result* resultset = new SQLite3_result(3);
 		resultset->add_column_definition(SQLITE_TEXT, "Level");
@@ -2259,7 +2279,7 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 	}
 	// if query digest is disabled, warnings in ProxySQL are also deactivated,
 	// resulting in zero warning count sent to the client.
-	if ((pkt->size == 27) && (strncasecmp((char*)"SHOW COUNT(*) WARNINGS", (char*)pkt->ptr + 5, 22) == 0) &&
+	if (is_show_warning_count(static_cast<const char*>(pkt->ptr) + 5, pkt->size - 5) &&
 		CurrentQuery.QueryParserArgs.digest_text == nullptr) {
 #ifdef PROXYSQL31
 		if (reject_query_attributes_for_local_query(pkt)) return true;
@@ -2267,7 +2287,12 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 		SQLite3_result* resultset = new SQLite3_result(1);
 		resultset->add_column_definition(SQLITE_TEXT, "@@session.warning_count");
 		char* pta[1];
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+		const auto count = std::to_string(pipeline_warning_count);
+		pta[0] = (char*)count.c_str();
+#else
 		pta[0] = (char*)"0";
+#endif
 		resultset->add_row(pta);
 		SQLite3_to_MySQL(resultset, NULL, 0, &client_myds->myprot, false, deprecate_eof_active);
 		delete resultset;
@@ -7645,9 +7670,9 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 }
 
 #if defined(PROXYSQL_PIPELINE_BENCHMARK)
-bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, uint64_t& key) {
+bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, backend_pipeline::Warnings warnings, uint64_t& key) {
 	const auto policy = conn->parent->myhgc->pipeline_policy.load();
-	if (policy.warnings != backend_pipeline::Warnings::Ignore ||
+	if (policy.warnings != warnings ||
 	    !pipeline_policy_allows(conn->parent, current_hostgroup, policy)) return false;
 	const auto auth = resolved_backend_auth_policy_for_session(*this).type;
 	// A collecting lease passed the backend-state checks at dispatch and
@@ -9667,7 +9692,7 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 		const size_t dig_len = strlen(dig_text);
 
 		if (dig_len > 0) {
-			if ((dig_len == 13) && (strncasecmp(dig_text, "SHOW WARNINGS", 13) == 0)) {
+			if (is_show_warnings(dig_text, dig_len)) {
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Intercepted '%s'\n", dig_text);
 				if (warning_in_hg > -1) {
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Changing current_hostgroup to '%d'\n", warning_in_hg);
@@ -9676,6 +9701,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				} else {
 #ifdef PROXYSQL31
 					if (reject_query_attributes_for_local_query(pkt)) return true;
+#endif
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+					if (send_pipeline_warnings(pkt)) return true;
 #endif
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "No warnings were detected in the previous query. Sending an empty response.\n");
 					std::unique_ptr<SQLite3_result> resultset(new SQLite3_result(3));
@@ -9693,19 +9721,22 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				}
 			}
 
-			if ((dig_len == 22) && (strncasecmp(dig_text, "SHOW COUNT(*) WARNINGS", 22) == 0)) {
+			if (is_show_warning_count(dig_text, dig_len)) {
 #ifdef PROXYSQL31
 				if (reject_query_attributes_for_local_query(pkt)) return true;
 #endif
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Intercepted '%s'\n", dig_text);
 				std::string warning_count = "0";
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+				warning_count = std::to_string(pipeline_warning_count);
+#endif
 				if (warning_in_hg > -1) {
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Changing current_hostgroup to '%d'\n", warning_in_hg);
 					current_hostgroup = warning_in_hg;
 					assert(mybe && mybe->server_myds && mybe->server_myds->myconn && mybe->server_myds->myconn->mysql);
 					warning_count = std::to_string(mybe->server_myds->myconn->warning_count);
 				}
-				else {
+				else if (warning_count == "0") {
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "No warnings were detected in the previous query. Sending an empty response.\n");
 				}
 				std::unique_ptr<SQLite3_result> resultset(new SQLite3_result(1));
@@ -11768,8 +11799,11 @@ void MySQL_Session::MySQL_Stmt_Result_to_MySQL_wire(MYSQL_STMT *stmt, MySQL_Conn
 		assert(MyRS->result);
 		MyRS->init_with_stmt(myconn);
 #ifdef PROXYSQL40
-		if (unlikely(pipeline_shadow.stage == decltype(pipeline_shadow)::Running))
-			pipeline_shadow_result(myconn, 0);
+		if (unlikely(pipeline_shadow.stage == decltype(pipeline_shadow)::Running)
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+		    && !pipeline_recipient // The capture companion completes this observation.
+#endif
+		) pipeline_shadow_result(myconn, 0);
 #endif
 #ifdef PROXYSQL31
 		bool transfer_started = MyRS->transfer_started;
@@ -12728,6 +12762,36 @@ void MySQL_Session::generate_status_one_hostgroup(int hid, std::string& s) {
 	delete resultset;
 }
 
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+void MySQL_Session::clear_pipeline_warnings() {
+	pipeline_warnings.reset();
+	pipeline_warning_count = 0;
+}
+
+bool MySQL_Session::send_pipeline_warnings(PtrSize_t* pkt) {
+	if (!pipeline_warning_count) return false;
+	if (pipeline_warnings) {
+		auto* rows = pipeline_warnings.get();
+		mysql_field_seek(rows, 0);
+		mysql_data_seek(rows, 0);
+		MySQL_ResultSet result;
+		result.init(&client_myds->myprot, rows, nullptr, nullptr);
+		while (auto row = mysql_fetch_row(rows)) result.add_row(row);
+		result.add_eof(true);
+		result.get_resultset(client_myds->PSarrayOUT);
+		CurrentQuery.rows_sent = result.num_rows;
+		RequestEnd(nullptr);
+	} else {
+		const char* message = "Backend pipeline warning capture interrupted";
+		client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, client_myds->pkt_sid + 1,
+			2013, (char*)"HY000", const_cast<char*>(message));
+		RequestEnd(nullptr, 2013, message);
+	}
+	l_free(pkt->size, pkt->ptr);
+	return true;
+}
+#endif
+
 /**
  * @brief Reset the warning hostgroup flag and release the MySQL connection back to the connection pool.
  *
@@ -12737,6 +12801,9 @@ void MySQL_Session::generate_status_one_hostgroup(int hid, std::string& s) {
  * can be safely returned to the connection pool.
  */
 void MySQL_Session::reset_warning_hostgroup_flag_and_release_connection() {
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	clear_pipeline_warnings();
+#endif
 	if (warning_in_hg > -1) {
 		// if we've reached this point, it means that warning was found in the previous query, but the
 		// current executed query is not 'SHOW WARNINGS' or 'SHOW COUNT(*) FROM WARNINGS', so we can safely reset warning_in_hg and

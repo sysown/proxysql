@@ -445,7 +445,11 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	MySQL_Session** pipeline_recipient = nullptr;
 	bool pipeline_try_join();
 	bool pipeline_promote(MySQL_Connection*);
-	bool pipeline_can_join(MySQL_Connection*, uint64_t&);
+	bool pipeline_can_join(MySQL_Connection*, backend_pipeline::Warnings, uint64_t&);
+	std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> pipeline_warnings{nullptr, mysql_free_result};
+	unsigned pipeline_warning_count = 0;
+	void clear_pipeline_warnings();
+	bool send_pipeline_warnings(PtrSize_t*);
 	void pipeline_disown();
 #endif
 #endif

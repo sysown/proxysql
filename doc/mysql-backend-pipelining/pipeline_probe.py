@@ -103,7 +103,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
                 # Ensure queue order across independent TCP sessions. The
                 # error and disconnect cases require a specific batch head.
                 for i, (w, query) in enumerate(zip(recipients, sql, strict=True), 1):
-                    w.send([b'\x03' + query.encode()])
+                    w.send([b'\x03' + query.encode() if isinstance(query, str) else query])
                     for _ in range(150):
                         if counters(admin)['evaluated'] >= before + i:
                             break
@@ -138,10 +138,106 @@ def exercise(binary, port, compression, modern, root, total_clock):
         check(cur.fetchone() == (19,), 'recovery after server error')
         print('PASS multiple rows, warnings and server error', stats(admin))
 
+        # Force one collecting lease to contain distinct warnings and a clean
+        # query. Check the original terminal, session snapshots and repetition.
+        settings['handle_warnings'] = 1
+        settings['backend_pipeline']['warnings'] = 'capture'
+        admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                      (json.dumps(settings),))
+        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+        admin.execute("SET mysql-log_mysql_warnings_enabled='true'")
+        admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+        def diagnostics(i, marker):
+            c = clients[i].cursor()
+            c.execute('SHOW COUNT(*) WARNINGS')
+            check(int(c.fetchone()[0]) == bool(marker), ('warning count', i))
+            for _ in range(2):
+                c.execute('SHOW WARNINGS')
+                rows = c.fetchall()
+                if marker:
+                    check(len(rows) == 1 and rows[0][0] == 'Warning' and rows[0][1] == 1292
+                          and marker in rows[0][2], (i, rows, marker))
+                else:
+                    check(not rows, (i, rows))
+            c.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'" if i == 0 else 'SELECT 42')
+            c.execute('SHOW WARNINGS')
+            check(not c.fetchall(), ('stale warnings', i))
+
+        before = stats(admin)
+        markers = ['pipeline-alpha', None, 'pipeline-omega']
+        with under_pressure(wires[:3], [f"SELECT CAST('{m}' AS UNSIGNED) FROM fast WHERE id=1" if m else
+                                        'SELECT 0 FROM fast WHERE id=1' for m in markers]):
+            for w, marker in zip(wires, markers):
+                check(w.result(1) == ([b'\x010'], int(bool(marker))), ('primary warning count', marker))
+        check(stats(admin)['followers'] == before['followers'] + 2, stats(admin))
+        for i, marker in enumerate(markers):
+            diagnostics(i, marker)
+        print('PASS captured text warnings, per-session snapshots, clear and repeat', flush=True)
+
+        # Ensure the statement is present on every backend before forcing
+        # prepared executes onto one of them.
+        warning_sql = b'SELECT CAST(? AS UNSIGNED) FROM fast WHERE id=1'
+        for db in clients[-8:]:
+            db.begin()
+        for db, w in zip(clients[-8:], wires[-8:]):
+            w.expected_status = 3
+            stmt = w.prepare(warning_sql)
+            w.send([b'\x17' + stmt + struct.pack('<BIBBH', 0, 1, 0, 1, 253) + b'\x011'])
+            check(w.result(1) == ([b'\0\0' + struct.pack('<Q', 1)], 0), 'warm PS')
+            w.expected_status = 2
+        for db in clients[-8:]:
+            db.rollback()
+        warning_stmts = [w.prepare(warning_sql) for w in wires[:3]]
+        packets = []
+        for stmt, marker in zip(warning_stmts, markers):
+            param = (marker or '0').encode()
+            packets.append(b'\x17' + stmt + struct.pack('<BIBBH', 0, 1, 0, 1, 253) + bytes([len(param)]) + param)
+        before = stats(admin)
+        with under_pressure(wires[:3], packets):
+            for w, marker in zip(wires, markers):
+                check(w.result(1) == ([b'\0' * 10], int(bool(marker))), ('prepared warning count', marker))
+        check(stats(admin)['followers'] == before['followers'] + 2, stats(admin))
+        for i, marker in enumerate(markers):
+            diagnostics(i, marker)
+        log_text = (Path(frontend).parent / 'log').read_text()
+        for marker in filter(None, markers):
+            check(log_text.count("message 'Truncated incorrect INTEGER value: '" + marker) == 2,
+                  ('captured warning logging', marker))
+        print('PASS captured prepared warnings, per-session snapshots, clear, repeat and logging', flush=True)
+        # Negotiate deprecated EOF on the frontend too. PyMySQL authenticates
+        # and initializes the session; the raw client reads its result packets.
+        with ExitStack() as modern_stack:
+            modern_pair = []
+            for _ in range(2):
+                db = modern_stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader',
+                    password='fixture', database='fixture', autocommit=True, read_timeout=4, client_flag=1 << 24))
+                # Use the same tracked variables as the pool warmed above.
+                db.cursor().execute('SET SESSION sql_select_limit=DEFAULT')
+                w = binary_client(db)
+                w.modern = True
+                w.send([b'\x03SELECT 0 FROM fast WHERE id=1'])
+                check(w.result(1) == ([b'\x010'], 0), 'warm modern frontend')
+                modern_pair.append(w)
+            before = stats(admin)
+            with under_pressure(modern_pair, [
+                    "SELECT CAST('modern-warning' AS UNSIGNED) FROM fast WHERE id=1",
+                    'SELECT 0 FROM fast WHERE id=1']):
+                check(modern_pair[0].result(1) == ([b'\x010'], 1), 'modern primary warning')
+                check(modern_pair[1].result(1) == ([b'\x010'], 0), 'modern clean follower')
+            check(stats(admin)['followers'] == before['followers'] + 1, (before, stats(admin)))
+            modern_wire = modern_pair[0]
+            modern_wire.send([b'\x03SHOW COUNT(*) WARNINGS'])
+            check(modern_wire.result(1) == ([b'\x011'], 0), 'modern count')
+            modern_wire.send([b'\x03SHOW WARNINGS'])
+            rows, warnings = modern_wire.result(3)
+            check(len(rows) == 1 and b'modern-warning' in rows[0] and not warnings, ('modern rows', rows))
+        print('PASS capture with deprecated frontend EOF', flush=True)
+
         before = stats(admin)
         root.execute('LOCK TABLES fixture.fast WRITE')
         try:
             queries = [f'SELECT {200 + i} FROM fast WHERE id=1' for i in range(16)]
+            queries[0] = "SELECT CAST('orphan-warning' AS UNSIGNED) FROM fast WHERE id=1"
             with under_pressure(wires[:16], queries):
                 for _ in range(100):
                     if stats(admin)['followers'] >= before['followers'] + 15:
@@ -153,11 +249,19 @@ def exercise(binary, port, compression, modern, root, total_clock):
         finally:
             root.execute('UNLOCK TABLES')
         for i, w in enumerate(wires[1:16], 1):
-            rows, _ = w.result(1)
-            check(rows == [b'\x03' + str(200 + i).encode()], ('disconnect', i, rows))
+            rows, warnings = w.result(1)
+            check(rows == [b'\x03' + str(200 + i).encode()] and not warnings, ('disconnect', i, rows))
         after = stats(admin)
         check(after['orphaned'] > before['orphaned'], (before, after))
-        print('PASS disconnected recipient, surviving replies', after)
+        print('PASS disconnected capture recipient, surviving replies', after)
+
+        admin.execute("SET mysql-log_mysql_warnings_enabled='false'")
+        admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+        settings['handle_warnings'] = 0
+        settings['backend_pipeline']['warnings'] = 'ignore'
+        admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                      (json.dumps(settings),))
+        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
 
         settings['backend_pipeline']['max_connections_pct'] = 40
         admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
