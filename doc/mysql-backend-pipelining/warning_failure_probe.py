@@ -15,7 +15,7 @@ import time
 
 import pymysql
 from pipeline_probe import stats, under_pressure
-from probe import check, server
+from probe import check, tcp_server
 from shadow_probe import proxy, binary_client
 
 
@@ -228,10 +228,7 @@ def exercise(binary, backend_port, fault):
 
 
 def main():
-    with socket.socket() as reserve:
-        reserve.bind(('127.0.0.1', 0))
-        port = reserve.getsockname()[1]
-    with server(port) as (sock, _), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
+    with tcp_server() as (sock, _, port), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
         with db.cursor() as c:
             c.execute('CREATE DATABASE fixture')
             c.execute('CREATE TABLE fixture.fast(id INT PRIMARY KEY)')

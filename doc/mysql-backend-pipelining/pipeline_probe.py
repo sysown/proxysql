@@ -8,7 +8,7 @@ import sys
 import time
 
 import pymysql
-from probe import check, server
+from probe import check, tcp_server
 from shadow_probe import proxy, binary_client, counters
 
 
@@ -534,10 +534,7 @@ def main():
     if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--total-clock']):
         raise SystemExit('usage: pipeline_probe.py BINARY [--total-clock]')
     binary = Path(sys.argv[1]).resolve()
-    with socket.socket() as reserve:
-        reserve.bind(('127.0.0.1', 0))
-        port = reserve.getsockname()[1]
-    with server(port) as (sock, _), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
+    with tcp_server() as (sock, _, port), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
         with db.cursor() as c:
             c.execute("CREATE DATABASE fixture")
             c.execute("CREATE TABLE fixture.fast(id INT PRIMARY KEY, n INT)")

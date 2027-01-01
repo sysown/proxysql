@@ -24,7 +24,7 @@ def check(condition, detail):
 
 
 @contextmanager
-def server(port=None):
+def server(port=None, reservation=None):
     with tempfile.TemporaryDirectory(prefix="mysql-pipeline-") as directory:
         path = Path(directory)
         sock = str(path / "mysql.sock")
@@ -36,6 +36,8 @@ def server(port=None):
         if port:
             args.remove("--skip-networking")
             args += ["--bind-address=127.0.0.1", f"--port={port}", "--skip-name-resolve"]
+        if reservation is not None:
+            reservation.close()
         process = subprocess.Popen(args)
         try:
             for _ in range(300):
@@ -55,6 +57,15 @@ def server(port=None):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+
+
+@contextmanager
+def tcp_server():
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        port = reservation.getsockname()[1]
+        with server(port, reservation) as (sock, ca):
+            yield sock, ca, port
 
 
 def uint(data):

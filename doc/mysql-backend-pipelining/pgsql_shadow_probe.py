@@ -19,9 +19,6 @@ def postgres(control=False, tls=False):
     bindir = Path(subprocess.check_output(["pg_config", "--bindir"], text=True).strip())
     with tempfile.TemporaryDirectory(prefix="pipeline-pg-") as workdir:
         data = Path(workdir) / "data"
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
         subprocess.run([bindir / "initdb", "-D", data, "-U", "postgres", "--no-locale",
                         "-E", "UTF8", "--auth-local=trust", "--auth-host=scram-sha-256"],
                        check=True, stdout=subprocess.DEVNULL)
@@ -31,6 +28,9 @@ def postgres(control=False, tls=False):
                             "-subj", "/CN=localhost", "-days", "1", "-keyout", data / "server.key",
                             "-out", data / "server.crt"], check=True, stderr=subprocess.DEVNULL)
             (data / "server.key").chmod(0o600)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
         subprocess.run(ctl + ["-l", data / "log", "-o", f"-k {workdir} -p {port} -h 127.0.0.1 -c ssl={'on' if tls else 'off'}",
                               "start"], check=True)
         try:
@@ -126,6 +126,9 @@ def run(binary, native):
                 now = counters(admin, pgsql=True)
                 delta = {k: v - before[k] for k, v in now.items() if v != before[k]}
                 check(all(delta.get(k, 0) == v for k, v in expected.items()), (label, expected, delta))
+                if expected.get("eligible") or expected.get("completed"):
+                    for key in ("failed", "reject_state", "reject_sql", "reject_policy", "post_pin", "ps_misses"):
+                        check(delta.get(key, 0) == expected.get(key, 0), (label, key, delta))
                 print("PASS", native, label, flush=True)
                 before = now
 

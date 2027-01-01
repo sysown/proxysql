@@ -13,7 +13,7 @@ import pymysql
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent))
-from probe import server
+from probe import tcp_server
 from shadow_probe import proxy
 from ordinary_warning_probe import configure, counter
 
@@ -91,10 +91,7 @@ def wrapper(path, binary, so, tally):
 if __name__ == '__main__':
     if len(sys.argv) != 3:
         raise SystemExit('usage: metadata_profile.py BINARY QUERIES')
-    with socket.socket() as reserve:
-        reserve.bind(('127.0.0.1', 0))
-        port = reserve.getsockname()[1]
-    with server(port) as (sock, _), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
+    with tcp_server() as (sock, _, port), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
         c = db.cursor()
         c.execute('CREATE DATABASE fixture')
         c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture'")

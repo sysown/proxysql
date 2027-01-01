@@ -166,6 +166,11 @@ static void exercise_policy() {
 		check(choose(i, Admission::Learn) == Action::Ordinary, "cold digest");
 		history.observe_ordinary(i, 100, true, p, Admission::Learn, c);
 	}
+	auto aged = history;
+	check(aged.decide(60000000 + p.samples, p, Admission::Learn, c) == Action::Ordinary,
+	      "idle digest expires");
+	aged.observe_ordinary(60000000 + p.samples, 100, true, p, Admission::Learn, c);
+	check(aged.good == 1, "idle digest relearns");
 	const Candidate valid = c;
 	const unsigned before = pipeline_visits;
 	session_multiplexable = false;

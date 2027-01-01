@@ -91,6 +91,7 @@ struct Candidate {
 struct SampleWindow {
 	unsigned good = 0;
 	Time resume_at = 0;
+	Time last_sample = 0;
 
 	void quarantine(Time now, const Policy& p) {
 		good = 0;
@@ -101,13 +102,15 @@ struct SampleWindow {
 	void observe_ordinary(Time now, Time elapsed, bool small_success, const Policy& p,
 	                      Admission rule, const Candidate& candidate) {
 		if (!candidate.eligible(p, rule) || now < resume_at) return;
+		if (now - last_sample >= 60000000) good = 0;
+		last_sample = now;
 		if (!small_success || elapsed > p.fast_us) quarantine(now, p);
 		else if (good < p.samples) ++good;
 	}
 
 	Action decide(Time now, const Policy& p, Admission rule, const Candidate& candidate) const {
 		if (!candidate.eligible(p, rule) || now < resume_at) return Action::Ordinary;
-		if (rule == Admission::Learn && good < p.samples) return Action::Ordinary;
+		if (rule == Admission::Learn && (good < p.samples || now - last_sample >= 60000000)) return Action::Ordinary;
 		return p.shadow ? Action::Shadow : Action::Pipeline;
 	}
 };
