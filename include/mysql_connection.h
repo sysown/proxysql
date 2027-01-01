@@ -119,8 +119,8 @@ class MySQL_Connection {
 	void ProcessQueryAndSetStatusFlags_UserVariables(char *, int, uint32_t);
 	void ProcessQueryAndSetStatusFlags_Savepoint(char *);
 	void ProcessQueryAndSetStatusFlags_SetBackslashEscapes();
-	uint8_t scalar_query_stage { 0 };
-	std::string scalar_query_sql;
+	uint8_t buffered_query_stage { 0 };
+	std::string buffered_query_sql;
 	// GTID collection steps, split out of get_gtid() to keep each one within the
 	// nesting and complexity budgets. They all assume get_gtid()'s preconditions
 	// (a live connection with no error and a changed session state) hold.
@@ -303,6 +303,10 @@ class MySQL_Connection {
 	int async_send_simple_command(short event, char *stmt, unsigned long length, bool redact_statement=false); // no result set expected
 	/** @brief Fetch one internal scalar without generating client result packets. */
 	int async_query_scalar(short event, const std::string& query, std::string& value);
+	int async_query_buffered(short event, const std::string& query, MYSQL_RES*& result);
+#ifdef PROXYSQL40
+	void account_captured_warnings(MYSQL_RES*, MySQL_Session*, unsigned long long* stats);
+#endif
 	int async_query(short event, char *stmt, unsigned long length, MYSQL_STMT **_stmt=NULL, stmt_execute_metadata_t *_stmt_meta=NULL);
 	int async_ping(short event);
 	int async_set_option(short event, bool mask);

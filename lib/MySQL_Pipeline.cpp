@@ -10,7 +10,7 @@
 #include "MySQL_PreparedStatement.h"
 #include "MySQL_Pipeline_Connector.h"
 #include "MySQL_Protocol.h"
-#include "MySQL_encode.h"
+#include <errmsg.h>
 #include <utility>
 
 extern MySQL_Threads_Handler *GloMTH;
@@ -26,6 +26,7 @@ struct Slot {
 	unsigned warning_sequence = 0;
 	unsigned warning_compressed_sequence = 0;
 	bool primary_complete = false;
+	bool primary_error = false;
 	uint64_t deadline = 0;
 };
 
@@ -105,12 +106,16 @@ struct Lease {
 		return s;
 	}
 
+	void send_error(MySQL_Session& s, unsigned code, const char* state, const char* message) {
+		auto* front = s.client_myds;
+		front->myprot.generate_pkt_ERR(true, nullptr, nullptr, front->pkt_sid + 1,
+			code, const_cast<char*>(state), const_cast<char*>(message));
+	}
+
 	void fail(Slot& slot, unsigned code, const char* state, const char* message) {
 		auto* s = resolve(slot);
 		if (!s) return;
-		auto* front = s->client_myds;
-		front->myprot.generate_pkt_ERR(true, nullptr, nullptr, front->pkt_sid + 1,
-			code, const_cast<char*>(state), const_cast<char*>(message));
+		send_error(*s, code, state, message);
 		if (slot.stmt) s->cleanup_stmt_execute();
 		// RequestEnd applies the same failure accounting and cooldown as
 		// an ordinary execution, even after the worker detached the stream.
@@ -131,12 +136,37 @@ struct Lease {
 		return conn->healthy && conn->reusable && !conn->MultiplexDisabled() && !conn->IsActiveTransaction() && conn->IsAutoCommit();
 	}
 
+	// Connector/C reserves its own error ranges. A server ERR terminates the
+	// current command, so the already submitted companion can be consumed.
+	// Client library failures do not establish a response boundary.
+	bool capture_error(Slot& slot, unsigned code, const char* state, const char* message) {
+		if (!capture || !op.error || !code || (code >= CR_MIN_ERROR && code <= CR_MAX_ERROR) ||
+		    (code >= CER_MIN_ERROR && code <= CR_MARIADB_LAST_ERROR)) return false;
+		slot.primary_complete = slot.primary_error = true;
+		if (auto* s = slot.recipient) {
+			send_error(*s, code, state, message);
+			// ERR carries no condition count. The companion supplies the
+			// retained diagnostics, or leaves the count unavailable on failure.
+			s->captured_warning_count.reset();
+			const char* digest = slot.stmt ? s->CurrentQuery.stmt_info->digest_text : s->CurrentQuery.get_digest_text();
+			s->CurrentQuery.show_warnings_prev_query_digest = digest ? digest : "";
+			s->LogQuery(s->mybe->server_myds, code, message);
+			if (slot.stmt) s->cleanup_stmt_execute();
+		}
+		return true;
+	}
+
 	bool complete(Slot& slot) {
 		auto* db = conn->mysql;
 		if (!valid_reply()) {
 			if (op.result) mysql_free_result(op.result);
-			if (mysql_errno(db)) {
-				fail(slot, mysql_errno(db), mysql_sqlstate(db), mysql_error(db));
+			const bool stmt_error = !mysql_errno(db) && slot.stmt;
+			const auto code = stmt_error ? mysql_stmt_errno(slot.stmt) : mysql_errno(db);
+			const char* state = stmt_error ? mysql_stmt_sqlstate(slot.stmt) : mysql_sqlstate(db);
+			const char* message = stmt_error ? mysql_stmt_error(slot.stmt) : mysql_error(db);
+			if (capture_error(slot, code, state, message)) return true;
+			if (code) {
+				fail(slot, code, state, message);
 				++head;
 			}
 			return false;
@@ -161,7 +191,7 @@ struct Lease {
 			conn->myds = stream;
 			const auto stream_type = stream->myds_type;
 			stream->myds_type = MYDS_BACKEND;
-			if (capture) s->pipeline_warning_count = conn->warning_count;
+			if (capture) s->captured_warning_count = conn->warning_count;
 			auto& sample = s->pipeline_shadow;
 			sample.elapsed = finished - sample.started;
 			if (previous > sample.started) sample.preceding_us = previous - sample.started;
@@ -212,15 +242,15 @@ struct Lease {
 		auto* stream = s->mybe->server_myds;
 		auto& sample = s->pipeline_shadow;
 		sample.elapsed = monotonic_time() - sample.started;
-		sample.result(success, worker.status_variables.stvar + st_var_pipeline_evaluated);
-		if (success) {
+		sample.result(success && !slot.primary_error, worker.status_variables.stvar + st_var_pipeline_evaluated);
+		if (success && !slot.primary_error) {
 			stream->myconn = conn;
 			conn->myds = stream;
 		}
 		s->RequestEnd(stream);
 		conn->myds = nullptr;
 		stream->myconn = nullptr;
-		++worker.status_variables.stvar[st_var_pipeline_delivered];
+		++worker.status_variables.stvar[slot.primary_error ? st_var_pipeline_aborted : st_var_pipeline_delivered];
 	}
 
 	bool complete_warnings(Slot& slot) {
@@ -229,25 +259,19 @@ struct Lease {
 			return false;
 		}
 		// Store the buffered connector result independently of the connection.
-		// Only the primary's warning count is meaningful to the client.
+		// For ERR, which has no count, use the number of retained conditions.
 		auto* s = slot.recipient;
-		uint64_t bytes = 0;
-		while (auto row = mysql_fetch_row(op.result)) {
-			const auto* lengths = mysql_fetch_lengths(op.result);
-			bytes += 4;
-			for (unsigned i = 0; i < 3; ++i) bytes += row[i] ? lengths[i] + mysql_encode_length(lengths[i], nullptr) : 1;
-			if (s && s->pipeline_warning_count && mysql_thread___log_mysql_warnings_enabled)
-				conn->log_warning(s, row);
-		}
-		__sync_fetch_and_add(&conn->parent->bytes_recv, bytes);
-		conn->bytes_info.bytes_recv += bytes;
-		worker.status_variables.stvar[st_var_queries_backends_bytes_recv] += bytes;
-		if (s && s->pipeline_warning_count) s->pipeline_warnings.reset(op.result);
+		if (s && slot.primary_error) s->captured_warning_count = mysql_num_rows(op.result);
+		conn->account_captured_warnings(op.result, s && s->captured_warning_count != 0 ? s : nullptr,
+			worker.status_variables.stvar);
+		if (s && (slot.primary_error || s->captured_warning_count != 0)) s->captured_warnings.reset(op.result);
 		else mysql_free_result(op.result);
 		previous_reply = monotonic_time();
 		finish_capture(slot, true);
 		++head;
-		return reusable();
+		// An ERR has no transaction-status flags. Preserve the existing
+		// retirement policy after retaining this command's diagnostics.
+		return !slot.primary_error && reusable();
 	}
 
 	uint64_t expires() const {

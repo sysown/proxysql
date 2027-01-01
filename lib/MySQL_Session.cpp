@@ -1389,9 +1389,10 @@ MySQL_Session::MySQL_Session() {
 void MySQL_Session::reset() {
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 	pipeline_disown();
-	clear_pipeline_warnings();
 #endif
 #ifdef PROXYSQL40
+	clear_captured_warnings();
+	capture_warnings_pending = capture_backend_needed = false;
 	pipeline_shadow = {};
 #endif
 	// A disconnected client can leave before the probe completion handler.
@@ -1982,12 +1983,12 @@ static bool is_show_warning_count(const char* query, size_t len) {
 }
 
 bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-	if (pipeline_warning_count) {
+#ifdef PROXYSQL40
+	if (captured_warning_count != 0 || captured_warnings) {
 		const char* digest = CurrentQuery.QueryParserArgs.digest_text;
 		const char* query = digest ? digest : static_cast<const char*>(pkt->ptr) + 5;
 		const size_t len = digest ? strlen(digest) : pkt->size - 5;
-		if (!is_show_warnings(query, len) && !is_show_warning_count(query, len)) clear_pipeline_warnings();
+		if (!is_show_warnings(query, len) && !is_show_warning_count(query, len)) clear_captured_warnings();
 	}
 #endif
 	bool deprecate_eof_active = client_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF;
@@ -2259,8 +2260,8 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 #ifdef PROXYSQL31
 		if (reject_query_attributes_for_local_query(pkt)) return true;
 #endif
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-		if (send_pipeline_warnings(pkt)) return true;
+#ifdef PROXYSQL40
+		if (send_captured_warnings(pkt)) return true;
 #endif
 		SQLite3_result* resultset = new SQLite3_result(3);
 		resultset->add_column_definition(SQLITE_TEXT, "Level");
@@ -2284,11 +2285,14 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 #ifdef PROXYSQL31
 		if (reject_query_attributes_for_local_query(pkt)) return true;
 #endif
+#ifdef PROXYSQL40
+		if (!captured_warning_count) return send_captured_warnings(pkt);
+#endif
 		SQLite3_result* resultset = new SQLite3_result(1);
 		resultset->add_column_definition(SQLITE_TEXT, "@@session.warning_count");
 		char* pta[1];
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-		const auto count = std::to_string(pipeline_warning_count);
+#ifdef PROXYSQL40
+		const auto count = std::to_string(*captured_warning_count);
 		pta[0] = (char*)count.c_str();
 #else
 		pta[0] = (char*)"0";
@@ -7570,7 +7574,7 @@ void MySQL_Session::pipeline_shadow_begin() {
 	// Execute does not initialize the stream's text-query retry counter.
 	const int retries = qpo->retries >= 0 ? qpo->retries : mysql_thread___query_retries_on_failure;
 	if (!qpo->pipeline.allows(current_hostgroup) || qpo->create_new_conn || qpo->min_gtid ||
-	    qpo->gtid_from_hostgroup >= 0 || qpo->max_lag_ms >= 0 || qpo->cache_ttl > 0 ||
+	    qpo->gtid_from_hostgroup >= 0 || qpo->max_lag_ms >= 0 ||
 	    qpo->mirror_hostgroup >= 0 || qpo->mirror_flagOUT >= 0 || !query_attrs.empty() ||
 	    qpo->delay > 0 || mysql_thread___default_query_delay || retries ||
 	    client_myds->com_field_list || use_ldap_auth || passthrough_credential || default_hostgroup < 0) {
@@ -8426,6 +8430,22 @@ handler_again:
 							// LCOV_EXCL_STOP
 					}
 
+#ifdef PROXYSQL40
+					if (myconn->warning_count && warning_in_hg < 0 && !mirror &&
+					    status != PROCESSING_STMT_PREPARE && myconn->parent->myhgc->capture_warnings.load()) {
+						captured_warning_count = myconn->warning_count;
+						const char* digest = CurrentQuery.stmt_info ? CurrentQuery.stmt_info->digest_text : CurrentQuery.get_digest_text();
+						CurrentQuery.show_warnings_prev_query_digest = digest ? digest : "";
+						myconn->warning_count = 0;
+						RequestEnd(myds);
+						capture_warnings_pending = true;
+						capture_backend_needed = warning_backend_needed(myconn) || (locked_on_hostgroup >= 0 && qpo->multiplex == -1);
+						writeout();
+						myds->DSS = STATE_MARIADB_QUERY;
+						NEXT_IMMEDIATE(SHOW_WARNINGS);
+					}
+#endif
+
 					if (mysql_thread___log_mysql_warnings_enabled) {
 						auto warn_no = mysql_warning_count(myconn->mysql);
 						if (warn_no > 0) {
@@ -8568,6 +8588,14 @@ handler_again:
 			break;
 
 		case SHOW_WARNINGS:
+#ifdef PROXYSQL40
+			if (capture_warnings_pending) {
+				// A buffered companion can suspend on connector I/O. Return to
+				// the worker poll loop, just as for other internal queries.
+				handler_capture_warnings(mybe->server_myds, mybe->server_myds->myconn);
+				break;
+			}
+#endif
 			if (handler_again___status_SHOW_WARNINGS(mybe->server_myds, prepared_stmt_with_no_params) == true) {
 				goto handler_again;
 			} else {
@@ -8625,6 +8653,50 @@ handler_again:
 // end ::handler()
 
 
+bool MySQL_Session::warning_backend_needed(MySQL_Connection* conn) const {
+	return !mysql_thread___multiplexing || !conn->reusable || conn->IsActiveTransaction() ||
+		conn->MultiplexDisabled(false) || conn->auto_increment_delay_token > 1;
+}
+
+void MySQL_Session::retire_warning_backend(MySQL_Data_Stream* myds, MySQL_Connection* conn, bool session_needs_conn, int error) {
+	if (error) MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, conn->parent->myhgc->hid,
+		conn->parent->address, conn->parent->port, error);
+	if (error) detected_broken_connection(__FILE__, __LINE__, __func__, "running SHOW WARNINGS", conn, error, mysql_error(conn->mysql), true);
+	myds->destroy_MySQL_Connection_From_Pool(false);
+	myds->fd = 0;
+	myds->wait_until = 0;
+	myds->DSS = STATE_NOT_INITIALIZED;
+	if (transaction_persistent) transaction_persistent_hostgroup = -1;
+	if (session_needs_conn) set_unhealthy();
+}
+
+#ifdef PROXYSQL40
+void MySQL_Session::handler_capture_warnings(MySQL_Data_Stream* myds, MySQL_Connection* conn) {
+	MYSQL_RES* rows = nullptr;
+	const bool timed_out = myds->wait_until && thread->curtime >= myds->wait_until;
+	const int rc = timed_out || killed ? -1 : conn->async_query_buffered(myds->revents, "SHOW WARNINGS", rows);
+	if (rc == 1) return;
+	capture_warnings_pending = false;
+	status = WAITING_CLIENT_DATA;
+	client_myds->DSS = STATE_SLEEP;
+	if (rc == 0 && mysql_num_fields(rows) == 3 && !(conn->mysql->server_status & SERVER_MORE_RESULTS_EXIST)) {
+		conn->account_captured_warnings(rows, this, thread->status_variables.stvar);
+		captured_warnings.reset(rows);
+		finishQuery(myds, conn, false);
+	} else {
+		if (rows) mysql_free_result(rows);
+		// The primary response was already delivered. Preserve its count and
+		// retire the connection if the diagnostic response is uncertain.
+		const int error = mysql_errno(conn->mysql);
+		proxy_warning("Warning capture interrupted on hostgroup %u, error %d%s\n",
+			conn->parent->myhgc->hid, error, timed_out ? " (timeout or cancellation)" : "");
+		conn->send_quit = false;
+		retire_warning_backend(myds, conn, capture_backend_needed, error);
+	}
+	capture_backend_needed = false;
+}
+#endif
+
 bool MySQL_Session::handler_again___status_SHOW_WARNINGS(MySQL_Data_Stream* myds, bool prepared_stmt_with_no_params) {
 	// Performs a 'SHOW WARNINGS' query over the current backend connection and returns the connection back
 	// to the connection pool when finished. Actual logging of received warnings is performed in
@@ -8674,22 +8746,7 @@ bool MySQL_Session::handler_again___status_SHOW_WARNINGS(MySQL_Data_Stream* myds
 			// It also keeps it after a statement that generated an id, for LAST_INSERT_ID() in
 			// the statements that follow (mysql-auto_increment_delay_multiplex): finishQuery()
 			// takes one token and keeps the connection while any is left, so above 1 here.
-			const bool session_needs_conn = mysql_thread___multiplexing == false || myconn->reusable == false
-				|| myconn->IsActiveTransaction() || myconn->MultiplexDisabled(false)
-				|| myconn->auto_increment_delay_token > 1;
-			MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, myconn->parent->myhgc->hid,
-				myconn->parent->address, myconn->parent->port, myerr);
-			detected_broken_connection(__FILE__, __LINE__, __func__, "running SHOW WARNINGS", myconn, myerr, mysql_error(myconn->mysql), true);
-			myds->destroy_MySQL_Connection_From_Pool(false);
-			myds->fd = 0;
-			myds->wait_until = 0;
-			myds->DSS = STATE_NOT_INITIALIZED;
-			if (transaction_persistent == true) {
-				transaction_persistent_hostgroup = -1;
-			}
-			if (session_needs_conn) {
-				set_unhealthy();
-			}
+			retire_warning_backend(myds, myconn, warning_backend_needed(myconn), myerr);
 			return false;
 		}
 		finishQuery(myds,myconn,prepared_stmt_with_no_params);
@@ -9702,8 +9759,8 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 #ifdef PROXYSQL31
 					if (reject_query_attributes_for_local_query(pkt)) return true;
 #endif
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-					if (send_pipeline_warnings(pkt)) return true;
+#ifdef PROXYSQL40
+					if (send_captured_warnings(pkt)) return true;
 #endif
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "No warnings were detected in the previous query. Sending an empty response.\n");
 					std::unique_ptr<SQLite3_result> resultset(new SQLite3_result(3));
@@ -9727,8 +9784,9 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 #endif
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Intercepted '%s'\n", dig_text);
 				std::string warning_count = "0";
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-				warning_count = std::to_string(pipeline_warning_count);
+#ifdef PROXYSQL40
+				if (!captured_warning_count) return send_captured_warnings(pkt);
+				warning_count = std::to_string(*captured_warning_count);
 #endif
 				if (warning_in_hg > -1) {
 					proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Changing current_hostgroup to '%d'\n", warning_in_hg);
@@ -12762,16 +12820,16 @@ void MySQL_Session::generate_status_one_hostgroup(int hid, std::string& s) {
 	delete resultset;
 }
 
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-void MySQL_Session::clear_pipeline_warnings() {
-	pipeline_warnings.reset();
-	pipeline_warning_count = 0;
+#ifdef PROXYSQL40
+void MySQL_Session::clear_captured_warnings() {
+	captured_warnings.reset();
+	captured_warning_count = 0;
 }
 
-bool MySQL_Session::send_pipeline_warnings(PtrSize_t* pkt) {
-	if (!pipeline_warning_count) return false;
-	if (pipeline_warnings) {
-		auto* rows = pipeline_warnings.get();
+bool MySQL_Session::send_captured_warnings(PtrSize_t* pkt) {
+	if (captured_warning_count == 0 && !captured_warnings) return false;
+	if (captured_warnings) {
+		auto* rows = captured_warnings.get();
 		mysql_field_seek(rows, 0);
 		mysql_data_seek(rows, 0);
 		MySQL_ResultSet result;
@@ -12782,7 +12840,8 @@ bool MySQL_Session::send_pipeline_warnings(PtrSize_t* pkt) {
 		CurrentQuery.rows_sent = result.num_rows;
 		RequestEnd(nullptr);
 	} else {
-		const char* message = "Backend pipeline warning capture interrupted";
+		const char* message = "Backend warning capture interrupted";
+		client_myds->setDSS_STATE_QUERY_SENT_NET();
 		client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, client_myds->pkt_sid + 1,
 			2013, (char*)"HY000", const_cast<char*>(message));
 		RequestEnd(nullptr, 2013, message);
@@ -12801,8 +12860,8 @@ bool MySQL_Session::send_pipeline_warnings(PtrSize_t* pkt) {
  * can be safely returned to the connection pool.
  */
 void MySQL_Session::reset_warning_hostgroup_flag_and_release_connection() {
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-	clear_pipeline_warnings();
+#ifdef PROXYSQL40
+	clear_captured_warnings();
 #endif
 	if (warning_in_hg > -1) {
 		// if we've reached this point, it means that warning was found in the previous query, but the

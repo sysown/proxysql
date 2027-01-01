@@ -1,0 +1,225 @@
+"""Private integration fixture for an interrupted diagnostic companion.
+
+The plain loopback relay forwards every backend response untouched. It can
+replace one known SHOW WARNINGS command with an error or a delayed response.
+No test hook is required in the ProxySQL binary.
+"""
+from contextlib import ExitStack, contextmanager
+import json
+from pathlib import Path
+import socket
+import socketserver
+import sys
+import threading
+import time
+
+import pymysql
+from pipeline_probe import stats, under_pressure
+from probe import check, server
+from shadow_probe import proxy, binary_client
+
+
+class CompanionFault:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.query = None
+        self.connection = None
+        self.triggered = threading.Event()
+
+    def arm(self, query):
+        with self.lock:
+            self.query = query.encode()
+            self.connection = None
+            self.triggered.clear()
+
+    def replace(self, header, body, connection):
+        with self.lock:
+            if self.query is None or header[3] != 0 or body != b'\x03SHOW WARNINGS':
+                return header + body
+            body = b'\x03' + self.query
+            self.query = None
+            self.connection = connection
+            self.triggered.set()
+            return len(body).to_bytes(3, 'little') + b'\0' + body
+
+    def disconnect(self):
+        check(self.triggered.wait(2), 'companion fault was not reached')
+        with self.lock:
+            for sock in self.connection:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+def read_exact(sock, size):
+    data = bytearray()
+    while len(data) < size:
+        part = sock.recv(size - len(data))
+        if not part:
+            raise EOFError
+        data.extend(part)
+    return bytes(data)
+
+
+@contextmanager
+def relay(port):
+    fault = CompanionFault()
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            with socket.create_connection(('127.0.0.1', port)) as backend:
+                client = self.request
+                connection = (client, backend)
+
+                def responses():
+                    try:
+                        while data := backend.recv(65536):
+                            client.sendall(data)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            client.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+
+                reader = threading.Thread(target=responses, daemon=True)
+                reader.start()
+                try:
+                    while True:
+                        header = read_exact(client, 4)
+                        body = read_exact(client, int.from_bytes(header[:3], 'little'))
+                        backend.sendall(fault.replace(header, body, connection))
+                except (EOFError, OSError):
+                    pass
+                finally:
+                    try:
+                        backend.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    reader.join(timeout=2)
+
+    with socketserver.ThreadingTCPServer(('127.0.0.1', 0), Handler) as listener:
+        listener.daemon_threads = True
+        thread = threading.Thread(target=listener.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield listener.server_address[1], fault
+        finally:
+            listener.shutdown()
+            thread.join()
+
+
+def error(wire, code, message=None):
+    wire.start_response()
+    pkt = wire.next_packet()
+    check(pkt[0] == 255 and int.from_bytes(pkt[1:3], 'little') == code, pkt)
+    if message:
+        check(message.encode() in pkt, pkt)
+
+
+def exercise(binary, backend_port, fault):
+    with proxy(binary) as (admin, frontend), ExitStack() as stack:
+        admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,max_connections) "
+                      "VALUES(17,'127.0.0.1',%s,3)", (backend_port,))
+        settings = {'handle_warnings': 1, 'backend_pipeline': {
+            'warnings': 'capture', 'depth': 8, 'max_connections_pct': 40, 'stall_ms': 100}}
+        admin.execute('INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)',
+                      (json.dumps(settings),))
+        admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+        admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) "
+                      "VALUES('reader','fixture',17,'fixture')")
+        admin.execute('LOAD MYSQL USERS TO RUNTIME')
+        rule = {'backend_pipeline': {'admission': 'allow'}}
+        admin.execute('INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,retries,attributes,apply) '
+                      "VALUES(10,1,'reader',17,0,%s,1)", (json.dumps(rule),))
+        admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+        admin.execute("SET mysql-enable_server_query_attributes='false'")
+        admin.execute("SET mysql-backend_pipeline_mode='benchmark'")
+        admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+                   database='fixture', autocommit=True, read_timeout=4)) for _ in range(5)]
+        pair = [binary_client(db) for db in clients[:2]]
+        killer = stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+                                     database='fixture', autocommit=True, read_timeout=4))
+        c = clients[0].cursor()
+        c.execute('SELECT CONNECTION_ID()')
+        target_id = int(c.fetchone()[0])
+
+
+        def recover(primary_error, warning_count):
+            w = pair[0]
+            w.send([b'\x03SHOW COUNT(*) WARNINGS'])
+            if primary_error:
+                error(w, 1158, 'warning capture interrupted')
+            else:
+                check(w.result(1) == ([b'\x01' + str(warning_count).encode()], 0), 'known primary count')
+            w.send([b'\x03SHOW WARNINGS'])
+            if primary_error or warning_count:
+                error(w, 1158, 'warning capture interrupted')
+            else:
+                check(w.result(3) == ([], 0), 'no conditions in a clean primary')
+            for db in clients[:2]:
+                c = db.cursor()
+                c.execute('SELECT 42')
+                check(c.fetchone() == (42,), 'recovery after companion failure')
+                c.execute('SHOW WARNINGS')
+                check(not c.fetchall(), 'stale diagnostics after recovery')
+
+        cases = [('server ERR', 'SELECT missing_companion_column', False, 1),
+                 ('server ERR after clean primary', 'SELECT missing_companion_column', False, 0),
+                 ('server ERR after primary ERR', 'SELECT missing_companion_column', True, 0),
+                 ('stall', 'SELECT SLEEP(2)', False, 1),
+                 ('disconnect', 'SELECT SLEEP(2)', False, 1),
+                 ('kill query', 'SELECT SLEEP(2)', False, 1)]
+        for name, replacement, primary_error, warning_count in cases:
+            # Keep each trial outside the preceding digest's cooldown.
+            time.sleep(1.05)
+            if name == 'kill query':
+                settings['backend_pipeline']['stall_ms'] = 1000
+                admin.execute('UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17', (json.dumps(settings),))
+                admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+            before = stats(admin)
+            fault.arm(replacement)
+            primary = 'SELECT missing FROM fast' if primary_error else ("SELECT CAST('lost-warning' AS UNSIGNED) FROM fast" if warning_count else 'SELECT 0 FROM fast')
+            with under_pressure(admin, clients, pair, [primary, 'SELECT 19'], limit=3):
+                if primary_error:
+                    error(pair[0], 1054, 'missing')
+                else:
+                    check(pair[0].result(1) == ([b'\x010'], warning_count), 'original success must stand')
+                check(fault.triggered.wait(2), (name, 'missing companion'))
+                if name == 'disconnect':
+                    fault.disconnect()
+                elif name == 'kill query':
+                    killer.cursor().execute(f'KILL QUERY {target_id}')
+                error(pair[1], 1158, 'Backend pipeline interrupted')
+            after = stats(admin)
+            check(after['submitted'] == before['submitted'] + 2, (name, before, after))
+            check(after['delivered'] == before['delivered'] + int(not primary_error), (name, after))
+            check(after['aborted'] == before['aborted'] + 1 + int(primary_error), (name, after))
+            if name == 'stall':
+                check(after['timeouts'] == before['timeouts'] + 1, (name, after))
+            elif name == 'kill query':
+                check(after['timeouts'] == before['timeouts'], ('cancelled before watchdog', after))
+            recover(primary_error, warning_count)
+            print('PASS companion', name, 'preserves original response and clears diagnostics', flush=True)
+
+
+def main():
+    with socket.socket() as reserve:
+        reserve.bind(('127.0.0.1', 0))
+        port = reserve.getsockname()[1]
+    with server(port) as (sock, _), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
+        with db.cursor() as c:
+            c.execute('CREATE DATABASE fixture')
+            c.execute('CREATE TABLE fixture.fast(id INT PRIMARY KEY)')
+            c.execute('INSERT INTO fixture.fast VALUES(1)')
+            c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture'")
+            c.execute("GRANT SELECT ON fixture.* TO 'reader'@'127.0.0.1'")
+        with relay(port) as (backend_port, fault):
+            exercise(Path(sys.argv[1]).resolve(), backend_port, fault)
+
+
+if __name__ == '__main__':
+    main()

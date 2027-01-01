@@ -15,6 +15,7 @@ using json = nlohmann::json;
 #include <errmsg.h>
 
 #include "MySQL_PreparedStatement.h"
+#include "MySQL_encode.h"
 #include "MySQL_Data_Stream.h"
 #include "MySQL_Query_Processor.h"
 #include "MySQL_Variables.h"
@@ -3544,53 +3545,76 @@ const char* mysql_simple_command_log_text(const char* stmt, bool redact_statemen
 	return redact_statement ? "<redacted>" : stmt;
 }
 
-int MySQL_Connection::async_query_scalar(short event, const std::string& stmt, std::string& value) {
+int MySQL_Connection::async_query_buffered(short event, const std::string& stmt, MYSQL_RES*& result) {
 	if (IsServerOffline()) return -1;
-	if (scalar_query_stage == 0) {
+	if (buffered_query_stage == 0) {
 		assert(async_state_machine == ASYNC_IDLE && mysql_result == nullptr && MyRS == nullptr);
-		scalar_query_sql = stmt;
-		scalar_query_stage = 1;
-		async_exit_status = mysql_real_query_start(&interr, mysql, scalar_query_sql.data(), scalar_query_sql.size());
+		buffered_query_sql = stmt;
+		buffered_query_stage = 1;
+		async_exit_status = mysql_real_query_start(&interr, mysql, buffered_query_sql.data(), buffered_query_sql.size());
 		__sync_fetch_and_add(&parent->queries_sent, 1);
-		__sync_fetch_and_add(&parent->bytes_sent, scalar_query_sql.size());
+		__sync_fetch_and_add(&parent->bytes_sent, buffered_query_sql.size());
 		statuses.questions++;
-		myds->sess->thread->status_variables.stvar[st_var_queries_backends_bytes_sent] += scalar_query_sql.size();
-		myds->bytes_info.bytes_sent += scalar_query_sql.size();
-		bytes_info.bytes_sent += scalar_query_sql.size();
-	} else if (scalar_query_stage == 1) {
+		myds->sess->thread->status_variables.stvar[st_var_queries_backends_bytes_sent] += buffered_query_sql.size();
+		myds->bytes_info.bytes_sent += buffered_query_sql.size();
+		bytes_info.bytes_sent += buffered_query_sql.size();
+	} else if (buffered_query_stage == 1) {
 		async_exit_status = mysql_real_query_cont(&interr, mysql, mysql_status(event, true));
 	} else {
 		async_exit_status = mysql_store_result_cont(&mysql_result, mysql, mysql_status(event, true));
 	}
 	if (async_exit_status) {
-		next_event(scalar_query_stage == 1 ? ASYNC_QUERY_CONT : ASYNC_STORE_RESULT_CONT);
+		next_event(buffered_query_stage == 1 ? ASYNC_QUERY_CONT : ASYNC_STORE_RESULT_CONT);
 		return 1;
 	}
-	if (scalar_query_stage == 1 && !interr) {
-		scalar_query_stage = 2;
+	if (buffered_query_stage == 1 && !interr) {
+		buffered_query_stage = 2;
 		async_exit_status = mysql_store_result_start(&mysql_result, mysql);
 		if (async_exit_status) {
 			next_event(ASYNC_STORE_RESULT_CONT);
 			return 1;
 		}
 	}
-	bool valid = !mysql_errno(mysql) && !interr && mysql_result &&
-		mysql_num_fields(mysql_result) == 1 && mysql_num_rows(mysql_result) == 1;
-	if (valid) {
-		MYSQL_ROW row = mysql_fetch_row(mysql_result);
-		valid = row && row[0];
-		if (valid) value.assign(row[0], mysql_fetch_lengths(mysql_result)[0]);
-	}
-	if (mysql_result) {
-		mysql_free_result(mysql_result);
-		mysql_result = nullptr;
-	}
-	scalar_query_stage = 0;
-	scalar_query_sql.clear();
+	const bool valid = !mysql_errno(mysql) && !interr && mysql_result;
+	if (valid) result = mysql_result;
+	else if (mysql_result) mysql_free_result(mysql_result);
+	mysql_result = nullptr;
+	buffered_query_stage = 0;
+	buffered_query_sql.clear();
 	async_state_machine = ASYNC_IDLE;
 	compute_unknown_transaction_status();
 	return valid ? 0 : -1;
 }
+
+int MySQL_Connection::async_query_scalar(short event, const std::string& stmt, std::string& value) {
+	MYSQL_RES* result = nullptr;
+	const int rc = async_query_buffered(event, stmt, result);
+	if (rc != 0) return rc;
+	bool valid = mysql_num_fields(result) == 1 && mysql_num_rows(result) == 1;
+	if (valid) {
+		MYSQL_ROW row = mysql_fetch_row(result);
+		valid = row && row[0];
+		if (valid) value.assign(row[0], mysql_fetch_lengths(result)[0]);
+	}
+	mysql_free_result(result);
+	return valid ? 0 : -1;
+}
+
+#ifdef PROXYSQL40
+void MySQL_Connection::account_captured_warnings(MYSQL_RES* result, MySQL_Session* sess, unsigned long long* stats) {
+	uint64_t bytes = 0;
+	while (auto row = mysql_fetch_row(result)) {
+		const auto* lengths = mysql_fetch_lengths(result);
+		bytes += 4;
+		for (unsigned i = 0; i < 3; ++i) bytes += row[i] ? lengths[i] + mysql_encode_length(lengths[i], nullptr) : 1;
+		if (sess && mysql_thread___log_mysql_warnings_enabled) log_warning(sess, row);
+	}
+	__sync_fetch_and_add(&parent->bytes_recv, bytes);
+	bytes_info.bytes_recv += bytes;
+	if (myds) myds->bytes_info.bytes_recv += bytes;
+	stats[st_var_queries_backends_bytes_recv] += bytes;
+}
+#endif
 
 // this function is identical to async_query() , with the only exception that MyRS should never be set
 int MySQL_Connection::async_send_simple_command(

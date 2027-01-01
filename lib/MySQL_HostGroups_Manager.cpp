@@ -7174,6 +7174,7 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 	const uint32_t hid = myhgc->hid;
 #ifdef PROXYSQL40
 	using backend_pipeline::Warnings;
+	myhgc->capture_warnings.store(false);
 	myhgc->pipeline_policy.store({});
 	myhgc->set_attribute_aws_iam_region(NULL);
 #endif // PROXYSQL40
@@ -7218,6 +7219,11 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 			const int8_t handle_warnings = j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
 			myhgc->attributes.handle_warnings = handle_warnings;
 #ifdef PROXYSQL40
+			const auto capture_warnings = j.find("capture_warnings");
+			if (capture_warnings != j.end()) {
+				if (capture_warnings->is_boolean()) myhgc->capture_warnings.store(capture_warnings->get<bool>());
+				else proxy_error("Invalid capture_warnings setting for MySQL hostgroup %u\n", hid);
+			}
 			const auto pipe = j.find("backend_pipeline");
 			if (pipe != j.end()) {
 				const auto warnings = pipe->find("warnings");
@@ -7477,6 +7483,7 @@ void MySQL_HostGroups_Manager::generate_mysql_hostgroup_attributes_table() {
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
 				myhgc->reset_attributes();
 #ifdef PROXYSQL40
+				myhgc->capture_warnings.store(false);
 				myhgc->pipeline_policy.store({});
 #endif
 			}

@@ -360,6 +360,7 @@ class MySrvList: public BaseSrvList<MyHGC> { // MySQL Server List
 class MyHGC: public BaseHGC<MyHGC> {
 	public:
 #ifdef PROXYSQL40
+	std::atomic<bool> capture_warnings { false };
 	std::atomic<backend_pipeline::Policy> pipeline_policy { backend_pipeline::Policy{} };
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 	std::atomic<backend_pipeline::Capacity> pipeline_capacity { backend_pipeline::Capacity{} };

@@ -18,6 +18,33 @@ def stats(admin):
     return {k.removeprefix('Backend_pipeline_bench_'): int(v) for k, v in admin.fetchall()}
 
 
+@contextmanager
+def under_pressure(admin, clients, recipients, sql, limit=8):
+    # Pin the physical capacity, enqueue the reads, then return one
+    # connection. This forces the real checkout queue to be used.
+    pins = clients[-limit:]
+    for db in pins:
+        db.begin()
+    try:
+        before = counters(admin)['evaluated']
+        # Ensure queue order across independent TCP sessions. The
+        # error and disconnect cases require a specific batch head.
+        for i, (w, query) in enumerate(zip(recipients, sql, strict=True), 1):
+            w.send([b'\x03' + query.encode() if isinstance(query, str) else query])
+            for _ in range(150):
+                if counters(admin)['evaluated'] >= before + i:
+                    break
+                time.sleep(.005)
+            else:
+                raise AssertionError(('missing checkout pressure', limit, before, counters(admin)))
+        time.sleep(.005)
+        pins[0].rollback()
+        yield
+    finally:
+        for db in pins[1:]:
+            db.rollback()
+
+
 def exercise(binary, port, compression, modern, root, total_clock):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,compression,max_connections) "
@@ -91,32 +118,6 @@ def exercise(binary, port, compression, modern, root, total_clock):
             db.cursor().execute("SET SESSION sql_select_limit=DEFAULT")
         print('PASS mixed sql_select_limit sessions retain their own result boundaries')
 
-        @contextmanager
-        def under_pressure(recipients, sql, limit=8):
-            # Pin the physical capacity, enqueue the reads, then return one
-            # connection. This forces the real checkout queue to be used.
-            pins = clients[-limit:]
-            for db in pins:
-                db.begin()
-            try:
-                before = counters(admin)['evaluated']
-                # Ensure queue order across independent TCP sessions. The
-                # error and disconnect cases require a specific batch head.
-                for i, (w, query) in enumerate(zip(recipients, sql, strict=True), 1):
-                    w.send([b'\x03' + query.encode() if isinstance(query, str) else query])
-                    for _ in range(150):
-                        if counters(admin)['evaluated'] >= before + i:
-                            break
-                        time.sleep(.005)
-                    else:
-                        raise AssertionError(('missing checkout pressure', limit, before, counters(admin)))
-                time.sleep(.005)
-                pins[0].rollback()
-                yield
-            finally:
-                for db in pins[1:]:
-                    db.rollback()
-
         def error(w):
             w.start_response()
             pkt = w.next_packet()
@@ -126,11 +127,11 @@ def exercise(binary, port, compression, modern, root, total_clock):
         # Let any cooldown from the concurrent load test expire.
         time.sleep(1.05)
         before = stats(admin)
-        with under_pressure(wires[:2], ['SELECT n FROM fast ORDER BY id', 'SELECT 1 / 0']):
+        with under_pressure(admin, clients, wires[:2], ['SELECT n FROM fast ORDER BY id', 'SELECT 1 / 0']):
             check(wires[0].result(1) == ([b'\x0212', b'\x0234'], 0), 'multiple rows')
             check(wires[1].result(1) == ([b'\xfb'], 0), 'warning suppression')
         check(stats(admin)['submitted'] == before['submitted'] + 2, stats(admin))
-        with under_pressure(wires[:2], ['SELECT missing FROM fast', 'SELECT 19']):
+        with under_pressure(admin, clients, wires[:2], ['SELECT missing FROM fast', 'SELECT 19']):
             check(error(wires[0]) == 1054, 'missing server error')
             check(stats(admin)['submitted'] == before['submitted'] + 4, (stats(admin), counters(admin)))
             check(error(wires[1]) == 1158, 'uncertain follower must be interrupted')
@@ -165,7 +166,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
 
         before = stats(admin)
         markers = ['pipeline-alpha', None, 'pipeline-omega']
-        with under_pressure(wires[:3], [f"SELECT CAST('{m}' AS UNSIGNED) FROM fast WHERE id=1" if m else
+        with under_pressure(admin, clients, wires[:3], [f"SELECT CAST('{m}' AS UNSIGNED) FROM fast WHERE id=1" if m else
                                         'SELECT 0 FROM fast WHERE id=1' for m in markers]):
             for w, marker in zip(wires, markers):
                 check(w.result(1) == ([b'\x010'], int(bool(marker))), ('primary warning count', marker))
@@ -193,7 +194,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
             param = (marker or '0').encode()
             packets.append(b'\x17' + stmt + struct.pack('<BIBBH', 0, 1, 0, 1, 253) + bytes([len(param)]) + param)
         before = stats(admin)
-        with under_pressure(wires[:3], packets):
+        with under_pressure(admin, clients, wires[:3], packets):
             for w, marker in zip(wires, markers):
                 check(w.result(1) == ([b'\0' * 10], int(bool(marker))), ('prepared warning count', marker))
         check(stats(admin)['followers'] == before['followers'] + 2, stats(admin))
@@ -219,7 +220,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
                 check(w.result(1) == ([b'\x010'], 0), 'warm modern frontend')
                 modern_pair.append(w)
             before = stats(admin)
-            with under_pressure(modern_pair, [
+            with under_pressure(admin, clients, modern_pair, [
                     "SELECT CAST('modern-warning' AS UNSIGNED) FROM fast WHERE id=1",
                     'SELECT 0 FROM fast WHERE id=1']):
                 check(modern_pair[0].result(1) == ([b'\x010'], 1), 'modern primary warning')
@@ -238,7 +239,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
         try:
             queries = [f'SELECT {200 + i} FROM fast WHERE id=1' for i in range(16)]
             queries[0] = "SELECT CAST('orphan-warning' AS UNSIGNED) FROM fast WHERE id=1"
-            with under_pressure(wires[:16], queries):
+            with under_pressure(admin, clients, wires[:16], queries):
                 for _ in range(100):
                     if stats(admin)['followers'] >= before['followers'] + 15:
                         break
@@ -254,6 +255,148 @@ def exercise(binary, port, compression, modern, root, total_clock):
         after = stats(admin)
         check(after['orphaned'] > before['orphaned'], (before, after))
         print('PASS disconnected capture recipient, surviving replies', after)
+
+        def error_diagnostics(db, code, message):
+            c = db.cursor()
+            c.execute('SHOW COUNT(*) WARNINGS')
+            check(int(c.fetchone()[0]) == 1, ('error condition count', code))
+            for _ in range(2):
+                c.execute('SHOW WARNINGS')
+                rows = c.fetchall()
+                check(len(rows) == 1 and rows[0][0:2] == ('Error', code)
+                      and message in rows[0][2], (code, rows))
+            c.execute('SELECT 42')
+            c.execute('SHOW WARNINGS')
+            check(not c.fetchall(), 'stale error diagnostics')
+
+        before = stats(admin)
+        with under_pressure(admin, clients, wires[1:3], ['SELECT missing FROM fast', 'SELECT 19']):
+            check(error(wires[1]) == 1054, 'capture primary error')
+            check(error(wires[2]) == 1158, 'uncertain follower must be interrupted')
+        check(stats(admin)['submitted'] == before['submitted'] + 2, stats(admin))
+        error_diagnostics(clients[1], 1054, 'missing')
+        print('PASS captured text primary error and retired uncertain followers', flush=True)
+
+        error_sql = b'SELECT (SELECT n FROM fast WHERE id <= ?)'
+        def execute_limit(stmt, value):
+            return b'\x17' + stmt + struct.pack('<BIBBHq', 0, 1, 0, 1, 8, value)
+        # Warm the statement on every physical backend, including the one
+        # that replaced the lease retired by the preceding error.
+        for db in clients[-8:]:
+            db.begin()
+        for w in wires[-8:]:
+            w.expected_status = 3
+            stmt = w.prepare(error_sql)
+            w.send([execute_limit(stmt, 1)])
+            check(w.result(1) == ([b'\0\0' + struct.pack('<i', 12)], 0), 'warm error PS')
+            w.expected_status = 2
+        for db in clients[-8:]:
+            db.rollback()
+        error_stmts = [w.prepare(error_sql) for w in wires[1:3]]
+        before = stats(admin)
+        with under_pressure(admin, clients, wires[1:3], [execute_limit(error_stmts[0], 2), execute_limit(error_stmts[1], 1)]):
+            check(error(wires[1]) == 1242, 'prepared primary error')
+            check(error(wires[2]) == 1158, 'uncertain prepared follower must be interrupted')
+        check(stats(admin)['submitted'] == before['submitted'] + 2, stats(admin))
+        error_diagnostics(clients[1], 1242, 'more than 1 row')
+        print('PASS captured prepared primary error and retired uncertain followers', flush=True)
+
+        # Existing result encoders populate the query cache on actual misses.
+        cache_rule = {'backend_pipeline': {'admission': 'allow'}}
+        admin.execute('INSERT INTO mysql_query_rules(rule_id,active,username,match_pattern,destination_hostgroup,retries,cache_ttl,attributes,apply) '
+                      "VALUES(5,1,'reader','^SELECT 9876',17,0,10000,%s,1)", (json.dumps(cache_rule),))
+        admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+        cache_queries = ['SELECT 98765 FROM fast WHERE id=1', 'SELECT 98766 FROM fast WHERE id=1']
+        before = stats(admin)
+        with under_pressure(admin, clients, wires[1:3], cache_queries):
+            for i, w in enumerate(wires[1:3]):
+                check(w.result(1) == ([b'\x05' + str(98765 + i).encode()], 0), 'pipeline cache miss')
+        check(stats(admin)['followers'] == before['followers'] + 1, (before, stats(admin)))
+        admin.execute('SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+        backend_count = int(admin.fetchone()[0])
+        for i, (w, query) in enumerate(zip(wires[1:3], cache_queries)):
+            w.send([b'\x03' + query.encode()])
+            check(w.result(1) == ([b'\x05' + str(98765 + i).encode()], 0), 'pipeline-populated cache hit')
+        admin.execute('SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+        check(int(admin.fetchone()[0]) == backend_count, 'cache hits must avoid backend execution')
+        admin.execute('DELETE FROM mysql_query_rules WHERE rule_id=5')
+        admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+        print('PASS cache misses pipelined and subsequent text cache hits', flush=True)
+        admin.execute("SET mysql-query_cache_handle_warnings=1")
+        admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+        admin.execute('INSERT INTO mysql_query_rules(rule_id,active,username,match_pattern,destination_hostgroup,retries,cache_ttl,attributes,apply) '
+                      "VALUES(5,1,'reader','^SELECT CAST',17,0,10000,%s,1)", (json.dumps(cache_rule),))
+        admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+        cache_queries = [f"SELECT CAST('cache-warning-{i}' AS UNSIGNED) FROM fast WHERE id=1" for i in range(2)]
+        before = stats(admin)
+        with under_pressure(admin, clients, wires[1:3], cache_queries):
+            for w in wires[1:3]:
+                check(w.result(1) == ([b'\x010'], 1), 'warning-bearing cache miss')
+        check(stats(admin)['followers'] == before['followers'] + 1, (before, stats(admin)))
+        admin.execute('SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+        backend_count = int(admin.fetchone()[0])
+        for i, (w, query) in enumerate(zip(wires[1:3], cache_queries)):
+            w.send([b'\x03' + query.encode()])
+            check(w.result(1) == ([b'\x010'], 0), 'cached result warning count cleared')
+            w.send([b'\x03SHOW WARNINGS'])
+            check(w.result(3) == ([], 0), 'cached result clears old diagnostics')
+        admin.execute('SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+        check(int(admin.fetchone()[0]) == backend_count, 'warning-bearing cache hits avoid the backend')
+        admin.execute('DELETE FROM mysql_query_rules WHERE rule_id=5')
+        admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+        admin.execute('SET mysql-query_cache_handle_warnings=0')
+        admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+        print('PASS explicitly cached warning results clear terminal count and diagnostics', flush=True)
+
+
+        # All physical handles have the old metadata at prepare time.
+        metadata_sql = b'SELECT n FROM fast WHERE id=?'
+        for db in clients[-8:]:
+            db.begin()
+        for w in wires[-8:]:
+            w.expected_status = 3
+            stmt = w.prepare(metadata_sql)
+            w.send([execute_limit(stmt, 1)])
+            check(w.result(1) == ([b'\0\0' + struct.pack('<i', 12)], 0), 'old prepared metadata')
+            w.expected_status = 2
+        for db in clients[-8:]:
+            db.rollback()
+        metadata_stmts = [w.prepare(metadata_sql) for w in wires[1:3]]
+        root.execute('ALTER TABLE fixture.fast MODIFY n BIGINT')
+        try:
+            before = stats(admin)
+            with under_pressure(admin, clients, wires[1:3], [execute_limit(stmt, 1) for stmt in metadata_stmts]):
+                for w in wires[1:3]:
+                    check(w.result(1) == ([b'\0\0' + struct.pack('<q', 12)], 0), 'new prepared metadata')
+            check(stats(admin)['followers'] == before['followers'] + 1, (before, stats(admin)))
+            admin.execute('SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+            backend_count = int(admin.fetchone()[0])
+            wires[3].prepare(metadata_sql, column_type=8)  # MYSQL_TYPE_LONGLONG
+            admin.execute('SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+            check(int(admin.fetchone()[0]) == backend_count, 'refreshed global statement metadata cache hit')
+            print('PASS prepared metadata refreshed inside pipeline after ALTER TABLE', flush=True)
+            admin.execute('INSERT INTO mysql_query_rules(rule_id,active,username,match_digest,destination_hostgroup,retries,cache_ttl,attributes,apply) '
+                          "VALUES(5,1,'reader','^SELECT n FROM fast WHERE id=',17,0,10000,%s,1)", (json.dumps(cache_rule),))
+            admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+            executions = [execute_limit(stmt, i + 1) for i, stmt in enumerate(metadata_stmts)]
+            before = stats(admin)
+            with under_pressure(admin, clients, wires[1:3], executions):
+                for i, w in enumerate(wires[1:3]):
+                    check(w.result(1) == ([b'\0\0' + struct.pack('<q', (12, 34)[i])], 0), 'prepared cache miss')
+            check(stats(admin)['followers'] == before['followers'] + 1, (before, stats(admin)))
+            admin.execute('SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+            backend_count = int(admin.fetchone()[0])
+            for i, (w, packet) in enumerate(zip(wires[1:3], executions)):
+                w.send([packet])
+                check(w.result(1) == ([b'\0\0' + struct.pack('<q', (12, 34)[i])], 0), 'prepared cache hit')
+            admin.execute('SELECT Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+            check(int(admin.fetchone()[0]) == backend_count, 'prepared cache hit must avoid backend execution')
+            admin.execute('DELETE FROM mysql_query_rules WHERE rule_id=5')
+            admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+            print('PASS pipeline populates and reuses prepared execution cache', flush=True)
+
+        finally:
+            root.execute('ALTER TABLE fixture.fast MODIFY n INT')
 
         admin.execute("SET mysql-log_mysql_warnings_enabled='false'")
         admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
@@ -271,7 +414,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
             admin.execute("UPDATE mysql_servers SET max_connections=%s WHERE hostgroup_id=17", (limit,))
             admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
             start = stats(admin)['submitted']
-            with under_pressure(wires[1:3], ['SELECT 55 FROM fast WHERE id=1'] * 2, limit):
+            with under_pressure(admin, clients, wires[1:3], ['SELECT 55 FROM fast WHERE id=1'] * 2, limit):
                 for w in wires[1:3]:
                     check(w.result(1) == ([b'\x0255'], 0), 'ordinary fallback')
             check((stats(admin)['submitted'] > start) == allowed, (limit, stats(admin)))
@@ -288,7 +431,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
         root.execute('LOCK TABLES fixture.fast WRITE')
         try:
             start = time.monotonic()
-            with under_pressure(wires[1:3], ['SELECT n FROM fast WHERE id=2'] * 2):
+            with under_pressure(admin, clients, wires[1:3], ['SELECT n FROM fast WHERE id=2'] * 2):
                 for w in wires[1:3]:
                     check(error(w) == 1158 and time.monotonic() - start < 2, 'stall timeout')
         finally:
@@ -326,7 +469,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
             initial = stats(admin)
             root.execute('LOCK TABLES fixture.fast WRITE')
             try:
-                with under_pressure(pair, queries):
+                with under_pressure(admin, clients, pair, queries):
                     for _ in range(100):
                         if stats(admin)['submitted'] >= initial['submitted'] + 2:
                             break
@@ -352,7 +495,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
             if ceiling == 500000:
                 # The total-time control cools both digests. With inter-reply
                 # timing the head alone should be in cooldown.
-                with under_pressure(pair, queries):
+                with under_pressure(admin, clients, pair, queries):
                     for w in pair:
                         check(w.result(1) == ([b'\x0212'], 0), 'post-lock reply')
                 current = counters(admin)
@@ -362,7 +505,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
         for delay, expected in ((0, 0), (1.05, 2)):
             time.sleep(delay)
             sent = stats(admin)['submitted']
-            with under_pressure(pair, queries):
+            with under_pressure(admin, clients, pair, queries):
                 for w in pair:
                     check(w.result(1) == ([b'\x0212'], 0), 'cooldown reply')
             check(stats(admin)['submitted'] == sent + expected, (delay, stats(admin), counters(admin)))
@@ -376,7 +519,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
         initial = stats(admin)
         root.execute('LOCK TABLES fixture.fast WRITE')
         try:
-            with under_pressure(pair, ['SELECT 777', 'SELECT n FROM fast WHERE id=2']):
+            with under_pressure(admin, clients, pair, ['SELECT 777', 'SELECT n FROM fast WHERE id=2']):
                 check(pair[0].result(1) == ([b'\x03777'], 0), 'short-deadline head')
                 check(stats(admin)['followers'] == initial['followers'] + 1, 'missing timed batch')
                 time.sleep(.25)

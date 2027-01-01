@@ -168,11 +168,14 @@ class Wire:
         self.sock.sendall(b"".join(frames))
 
     def definitions(self, count):
+        fields = []
         for _ in range(count):
             field = self.next_packet()
             check(field.startswith(b"\x03def"), field)
+            fields.append(field)
         if count and not self.modern:
             self.terminator(self.next_packet())
+        return fields
 
     def terminator(self, data):
         if self.modern:
@@ -199,13 +202,20 @@ class Wire:
             check(data[0] != 0xff, data)
             rows.append(data)
 
-    def prepare(self, sql=b"SELECT CAST(? AS SIGNED)"):
+    def prepare(self, sql=b"SELECT CAST(? AS SIGNED)", column_type=None):
         self.send([b"\x16" + sql])
         self.start_response()
         ok = self.next_packet()
         check(ok[0] == 0 and ok[5:9] == b"\1\0\1\0", ok)
         self.definitions(1)  # parameter
-        self.definitions(1)  # column
+        field, = self.definitions(1)  # column
+        if column_type is not None:
+            pos = 0
+            for _ in range(6):
+                size = field[pos]
+                check(size < 251, field)  # fixture identifiers are short
+                pos += 1 + size
+            check(field[pos + 7] == column_type, ('column type', column_type, field))
         return ok[1:5]
 
 

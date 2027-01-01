@@ -55,7 +55,7 @@ The [cooldown comparison](bench/cooldown.md) uses the switch as an experimental 
 
 For plain framing, Connector/C can buffer multiple commands in one NET write. With compression or a negotiated query-attributes capability, the driver issues separate connector writes before reading. This preserves the frame boundary for each compressed command and the connector's query header handling.
 
-The driver buffers a result and gives the recipient's normal result encoder a synchronous view of the connection during completion. Text and binary results use the existing frontend EOF handling, statement metadata updates, logging, digest accounting and `RequestEnd`. The session never owns the poll registration during that callback.
+The driver buffers a result and gives the recipient's normal result encoder a synchronous view of the connection during completion. Text and binary results use the existing frontend EOF handling, statement metadata updates, query-cache insertion, logging, digest accounting and `RequestEnd`. Cache hits are served by the existing cache lookup before any backend checkout. The session never owns the poll registration during that callback.
 
 ## Warning capture
 
@@ -65,7 +65,11 @@ The original result encoder uses the primary's warning count before the connecto
 
 The connector's buffered warning result owns its rows and field metadata independently of the connection. When the primary reports warnings, the worker transfers that result to the recipient session. Subsequent `SHOW WARNINGS` uses the ordinary MySQL result encoder with the original field types. `SHOW COUNT(*) WARNINGS` reports the primary count, including when the server retains fewer warning rows. Repeated diagnostics preserve the snapshot. A subsequent ordinary statement or session reset discards it. Warning logging uses the same row logger as ordinary execution and the original query's digest. Orphaned responses and their companions are drained without retaining a snapshot. Ignore mode sends no companion. See the [companion overhead benchmark](bench/warnings.md) for a single-worker saturated comparison.
 
-The original error and its outstanding followers follow the existing batch retirement policy. If the primary succeeded and the companion fails, the connection is retired and the original response stands. An affected session can retrieve the known count, and `SHOW WARNINGS` reports an interruption if the count is nonzero and the rows could not be captured. Each primary has one terminal response. The normal ProxySQL diagnostic forms supported here are `SHOW WARNINGS` and `SHOW COUNT(*) WARNINGS`. Other diagnostic forms, primary error diagnostics and retained-warning memory accounting need further review before production use.
+A complete server ERR still permits draining its already submitted companion. The original error is forwarded with its code, message and SQLSTATE, and the companion rows are retained by the session before the existing retirement policy interrupts outstanding followers. A primary ERR has no wire warning count, so its count is the number of retained conditions returned by `SHOW WARNINGS`. If the server truncates the diagnostics using `max_error_count`, this count may be smaller than the actual total. An exact total for every primary ERR would require another command for every pair.
+
+If a companion fails, the connection is retired and the original response stands. For a successful primary, the known count remains available and `SHOW WARNINGS` reports an interruption when the count is nonzero and rows could not be captured. For a primary ERR with a failed companion, both diagnostic commands report the interruption. Each primary has one terminal response. The supported diagnostic forms are `SHOW WARNINGS` and `SHOW COUNT(*) WARNINGS`. The [fault probe](warning_failure_probe.py) exercises companion SQL error, timeout, cancellation and disconnect, including a failed companion following a primary ERR. The [pipeline probe](pipeline_probe.py) tests errors from text and prepared queries. Other diagnostic forms and retained-warning memory accounting need further review before production use.
+
+See [ordinary warning capture and transport reuse](ordinary-warnings.md) for the independent 4.0 hostgroup opt-in and the transport design.
 
 ## Limits of this experiment
 

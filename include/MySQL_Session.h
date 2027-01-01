@@ -446,13 +446,18 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	bool pipeline_try_join();
 	bool pipeline_promote(MySQL_Connection*);
 	bool pipeline_can_join(MySQL_Connection*, backend_pipeline::Warnings, uint64_t&);
-	std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> pipeline_warnings{nullptr, mysql_free_result};
-	unsigned pipeline_warning_count = 0;
-	void clear_pipeline_warnings();
-	bool send_pipeline_warnings(PtrSize_t*);
 	void pipeline_disown();
 #endif
+	std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> captured_warnings{nullptr, mysql_free_result};
+	std::optional<unsigned> captured_warning_count = 0;
+	bool capture_warnings_pending = false;
+	bool capture_backend_needed = false;
+	void clear_captured_warnings();
+	bool send_captured_warnings(PtrSize_t*);
+	void handler_capture_warnings(MySQL_Data_Stream*, MySQL_Connection*);
 #endif
+	bool warning_backend_needed(MySQL_Connection*) const;
+	void retire_warning_backend(MySQL_Data_Stream*, MySQL_Connection*, bool session_needs_conn, int error);
 	void handler___status_WAITING_CLIENT_DATA();
 	void handler_rc0_Process_GTID(MySQL_Connection *myconn);
 	/**

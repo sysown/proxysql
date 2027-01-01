@@ -1,0 +1,204 @@
+"""Opt-in ordinary warning capture, isolated from the worker batch driver."""
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import socket
+import struct
+import sys
+import time
+
+import pymysql
+from probe import check, server
+from shadow_probe import proxy, binary_client
+from warning_failure_probe import relay, error
+
+
+def pool(admin):
+    admin.execute('SELECT ConnUsed,Queries FROM stats_mysql_connection_pool WHERE hostgroup=17')
+    return tuple(map(int, admin.fetchone()))
+
+
+def wait_pool(admin, used):
+    for _ in range(150):
+        if pool(admin)[0] == used:
+            return pool(admin)[1]
+        time.sleep(.01)
+    raise AssertionError(('pool usage', used, pool(admin)))
+
+
+def settings(admin, enabled):
+    value = json.dumps({'handle_warnings': 1, 'capture_warnings': enabled})
+    admin.execute('INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)', (value,))
+    admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+
+
+def configure(admin, port, tls, compression=False):
+    admin.execute('INSERT INTO mysql_servers(hostgroup_id,hostname,port,max_connections,use_ssl,compression) '
+                  "VALUES(17,'127.0.0.1',%s,1,%s,%s)", (port, int(tls), int(compression)))
+    settings(admin, False)
+    admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) VALUES('reader','fixture',17,'fixture')")
+    admin.execute('LOAD MYSQL USERS TO RUNTIME')
+    admin.execute("SET mysql-backend_pipeline_mode='off'")
+    admin.execute("SET mysql-enable_server_query_attributes='false'")
+    admin.execute('SET mysql-enable_server_deprecate_eof=%s', ('false' if compression else 'true',))
+    admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+
+
+def diagnostics(db, marker, code=1292, level='Warning'):
+    c = db.cursor()
+    c.execute('SHOW COUNT(*) WARNINGS')
+    check(int(c.fetchone()[0]) == 1, 'warning count')
+    for _ in range(2):
+        c.execute('SHOW WARNINGS')
+        rows = c.fetchall()
+        check(len(rows) == 1 and rows[0][:2] == (level, code) and marker in rows[0][2], rows)
+
+
+def exercise(binary, port, root, tls, compression=False):
+    with proxy(binary) as (admin, frontend), ExitStack() as stack:
+        configure(admin, port, tls, compression)
+        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+                   database='fixture', autocommit=True, read_timeout=4)) for _ in range(2)]
+        a, b = clients
+        c = a.cursor()
+        c.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
+        check(bool(c.fetchone()[1]) == tls, 'backend TLS negotiation')
+        c.execute("SHOW SESSION STATUS LIKE 'Compression'")
+        check(c.fetchone()[1] == ('ON' if compression else 'OFF'), 'backend compression negotiation')
+        query = "SELECT CAST('ordinary-warning' AS UNSIGNED) FROM fast WHERE id=1"
+        c.execute(query)
+        check(c.fetchone() == (0,) and c._result.warning_count == 1, 'ordinary warning result')
+        wait_pool(admin, 1)
+        diagnostics(a, 'ordinary-warning')
+        check(pool(admin)[0] == 1, 'baseline keeps warning backend')
+        settings(admin, True)
+        c.execute('SELECT 42')
+        wait_pool(admin, 0)
+        admin.execute("SET mysql-log_mysql_warnings_enabled='true'")
+        admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+        before = pool(admin)[1]
+        c.execute(query)
+        check(c.fetchone() == (0,) and c._result.warning_count == 1, 'captured warning result')
+        check(wait_pool(admin, 0) == before + 2, 'one primary and one companion')
+        b.cursor().execute('SELECT n FROM fast WHERE id=1')
+        before = wait_pool(admin, 0)
+        diagnostics(a, 'ordinary-warning')
+        check(pool(admin)[1] == before, 'local diagnostic snapshots')
+        other = b.cursor()
+        other.execute('SHOW WARNINGS')
+        check(not other.fetchall(), 'no cross-session warnings')
+        c.execute('SELECT 42')
+        c.execute('SHOW WARNINGS')
+        check(not c.fetchall(), 'discard old snapshot')
+        log = (Path(frontend).parent / 'log').read_text()
+        check(log.count("message 'Truncated incorrect INTEGER value: 'ordinary-warning") == 1, 'one warning log')
+        print('PASS ordinary capture frees the only backend while client is idle', flush=True)
+
+        w = binary_client(a)
+        stmt = w.prepare(b'SELECT CAST(? AS UNSIGNED) FROM fast WHERE id=1')
+        param = b'prepared-warning'
+        w.send([b'\x17' + stmt + struct.pack('<BIBBH', 0, 1, 0, 1, 253) + bytes([len(param)]) + param])
+        check(w.result(1) == ([b'\0' * 10], 1), 'prepared capture')
+        wait_pool(admin, 0)
+        diagnostics(a, 'prepared-warning')
+        print('PASS ordinary prepared warning capture', flush=True)
+
+        c.execute('INSERT IGNORE INTO fast(id,n) VALUES (1,12)')
+        check(c._result.warning_count == 1, 'DML primary warning')
+        wait_pool(admin, 0)
+        diagnostics(a, 'Duplicate entry', 1062)
+        a.begin()
+        c.execute(query)
+        diagnostics(a, 'ordinary-warning')
+        check(pool(admin)[0] == 1, 'transaction must remain pinned')
+        a.rollback()
+        wait_pool(admin, 0)
+        print('PASS DML warnings and transaction ownership', flush=True)
+
+        # Query caching uses the original normal result encoder and cache lookup.
+        admin.execute("INSERT INTO mysql_query_rules(rule_id,active,match_pattern,cache_ttl,apply) "
+                      "VALUES(10,1,'^SELECT 424242',10000,1)")
+        admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+        before = pool(admin)[1]
+        for db in clients:
+            cur = db.cursor()
+            cur.execute('SELECT 424242 FROM fast WHERE id=1')
+            check(cur.fetchone() == (424242,), 'cached result')
+        check(wait_pool(admin, 0) == before + 1, 'ordinary cache hit')
+        print('PASS ordinary capture configuration preserves query caching', flush=True)
+
+        stmt = w.prepare(b'SELECT n FROM fast WHERE id=?')
+        def execute():
+            w.send([b'\x17' + stmt + struct.pack('<BIBBHq', 0, 1, 0, 1, 8, 1)])
+            return w.result(1)
+        check(execute() == ([b'\0\0' + struct.pack('<i', 12)], 0), 'old prepared metadata')
+        wait_pool(admin, 0)
+        root.execute('ALTER TABLE fixture.fast MODIFY n BIGINT')
+        check(execute() == ([b'\0\0' + struct.pack('<q', 12)], 0), 'updated prepared metadata')
+        wait_pool(admin, 0)
+        root.execute('ALTER TABLE fixture.fast MODIFY n INT')
+        print('PASS ordinary prepared metadata change after ALTER TABLE', flush=True)
+        settings(admin, False)
+        c.execute(query)
+        wait_pool(admin, 1)
+        diagnostics(a, 'ordinary-warning')
+        print('PASS disabling capture restores ordinary warning pinning', flush=True)
+
+
+def failures(binary, port, fault):
+    with proxy(binary) as (admin, frontend), ExitStack() as stack:
+        configure(admin, port, False)
+        settings(admin, True)
+        # A separate query rule bounds the original command and its companion.
+        admin.execute("INSERT INTO mysql_query_rules(rule_id,active,match_digest,timeout,apply) VALUES(10,1,'^SELECT CAST',100,1)")
+        admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+        db = stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+                                 database='fixture', autocommit=True, read_timeout=4))
+        killer = stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+                                    database='fixture', autocommit=True, read_timeout=4))
+        c = db.cursor()
+        c.execute('SELECT CONNECTION_ID()')
+        target_id = int(c.fetchone()[0])
+        w = binary_client(db)
+        for name, replacement in [('server ERR', 'SELECT missing_companion_column'), ('timeout', 'SELECT SLEEP(2)'),
+                                  ('disconnect', 'SELECT SLEEP(2)'), ('kill query', 'SELECT SLEEP(2)')]:
+            if name == 'kill query':
+                admin.execute('UPDATE mysql_query_rules SET timeout=1000 WHERE rule_id=10')
+                admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+            fault.arm(replacement)
+            w.send([b"\x03SELECT CAST('ordinary-lost-warning' AS UNSIGNED) FROM fast WHERE id=1"])
+            check(w.result(1) == ([b'\x010'], 1), 'original warning result')
+            check(fault.triggered.wait(2), 'companion reached')
+            if name == 'disconnect':
+                fault.disconnect()
+            elif name == 'kill query':
+                killer.cursor().execute(f'KILL QUERY {target_id}')
+            w.send([b'\x03SHOW COUNT(*) WARNINGS'])
+            check(w.result(1) == ([b'\x011'], 0), 'known count after failure')
+            w.send([b'\x03SHOW WARNINGS'])
+            error(w, 1158, 'warning capture interrupted')
+            db.cursor().execute('SELECT 42')
+            check(wait_pool(admin, 0) >= 1, 'connection recovered')
+            print('PASS ordinary companion', name, flush=True)
+
+
+def main():
+    binary = Path(sys.argv[1]).resolve()
+    with socket.socket() as reserve:
+        reserve.bind(('127.0.0.1', 0))
+        port = reserve.getsockname()[1]
+    with server(port) as (sock, _), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
+        root = db.cursor()
+        root.execute('CREATE DATABASE fixture')
+        root.execute('CREATE TABLE fixture.fast(id INT PRIMARY KEY,n INT)')
+        root.execute('INSERT INTO fixture.fast VALUES(1,12)')
+        root.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture'")
+        root.execute("GRANT SELECT, INSERT ON fixture.* TO 'reader'@'127.0.0.1'")
+        exercise(binary, port, root, True)
+        exercise(binary, port, root, True, True)
+        with relay(port) as (backend_port, fault):
+            failures(binary, backend_port, fault)
+
+
+if __name__ == '__main__':
+    main()

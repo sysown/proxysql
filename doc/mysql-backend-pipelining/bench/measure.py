@@ -64,11 +64,15 @@ def configure(c, mode, budget, override=None, benchmark=False):
         assert benchmark
         policy['adaptive_cooldown'] = False
         mode = 'benchmark'
+    ordinary_capture = mode == 'warnings-capture'
+    ordinary_warnings = mode in ('warnings-pin', 'warnings-capture')
+    if ordinary_warnings:
+        mode = 'off'
     capture = mode in ('capture', 'off-capture')
     if capture:
         assert benchmark
         mode = 'benchmark' if mode == 'capture' else 'off'
-    elif benchmark:
+    elif benchmark and not ordinary_warnings:
         policy['warnings'] = 'ignore'
     if override:
         policy['mode'] = override
@@ -76,7 +80,9 @@ def configure(c, mode, budget, override=None, benchmark=False):
     def literal(obj):
         return "'" + json.dumps(obj).replace("'", "''") + "'"
 
-    settings = {'backend_pipeline': policy, 'handle_warnings': int(capture or not benchmark)}
+    settings = {'backend_pipeline': policy, 'handle_warnings': int(capture or ordinary_warnings or not benchmark)}
+    if ordinary_capture:
+        settings['capture_warnings'] = True
     c.execute("INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) "
               f"VALUES(0,{literal(settings)})")
     c.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -107,8 +113,9 @@ def snapshot(c, pid, pool=False):
 
 
 def command(case, smoke=False, clients=500, sweep=False):
-    text = case == 'text'
-    script = 'oltp_read_only' if case == 'mix' else 'oltp_point_select'
+    warning_workload = case.startswith('warnings-')
+    text = case == 'text' or warning_workload
+    script = 'warning_point_select.lua' if warning_workload else 'oltp_read_only' if case == 'mix' else 'oltp_point_select'
     args = ['stdbuf', '-oL', 'sysbench', f'--config-file={base}/client.cnf', '--db-driver=mysql',
             '--mysql-host=127.0.0.1', '--mysql-port=27452', '--mysql-db=bench', '--mysql-ssl=disabled',
             '--db-ps-mode=' + ('disable' if text else 'auto'), '--mysql-ignore-errors=0',
@@ -118,6 +125,8 @@ def command(case, smoke=False, clients=500, sweep=False):
         f'--threads={clients}', '--time=8' if sweep else '--time=20', '--warmup-time=2' if sweep else '--warmup-time=10']
     if case == 'mix':
         args.append('--skip-trx=on')
+    if warning_workload:
+        args.append('--warning-pct=' + case.removeprefix('warnings-'))
     return args + [script, 'run']
 
 
@@ -155,7 +164,7 @@ def run(case, rtt, mode, rep, budget, suite='shadow', clients=500):
     reconn = int(field(r'reconnects:\s+(\d+)'))
     assert errors == reconn == 0 and abs(sec - (reports[1] - reports[0])) < .5
     assert d['failed'] == 0, d
-    assert mode not in ('off', 'off-capture') or d['evaluated'] == 0
+    assert mode not in ('off', 'off-capture', 'warnings-pin', 'warnings-capture') or d['evaluated'] == 0
     if sweep:
         assert d['aborted'] == d['orphaned'] == d['timeouts'] == 0, d
         assert abs(d['submitted'] - d['delivered']) <= clients + 10, d
