@@ -4,6 +4,7 @@
 #include "proxysql.h"
 #include "cpp.h"
 #include "MySQL_User_Variables.h"
+#include "MySQL_Pipeline_Connector.h"
 
 //#include "../deps/json/json.hpp"
 //using json = nlohmann::json;
@@ -127,6 +128,10 @@ class MySQL_Connection {
 	bool collect_gtid_to_buff(char *buff);
 	bool get_gtid_from_session_tracking(char *buff);
 	public:
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	mysql_pipeline::Ordinary ordinary;
+	bool dispatch_warning_pair(int events, MYSQL_STMT* stmt);
+#endif
 	void log_warning(MySQL_Session*, MYSQL_ROW);
 	struct {
 		char *server_version;

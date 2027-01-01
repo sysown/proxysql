@@ -204,6 +204,12 @@ mythr_st_vars_t MySQL_Thread_status_variables_counter_array[] {
 	{ st_var_user_variable_fallback_unsupported, p_th_counter::mysql_user_variable_fallback_unsupported, (char *)"User_variable_fallback_unsupported" },
 	{ st_var_user_variable_fallback_limits, p_th_counter::mysql_user_variable_fallback_limits, (char *)"User_variable_fallback_limits" },
 #ifdef PROXYSQL40
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+	{ st_var_warning_predictions, p_th_counter::SIZE_, (char *)"Backend_warning_predictions" },
+	{ st_var_warning_hits, p_th_counter::SIZE_, (char *)"Backend_warning_prediction_hits" },
+	{ st_var_warning_reactive, p_th_counter::SIZE_, (char *)"Backend_warning_reactive" },
+	{ st_var_direct_text_rows, p_th_counter::SIZE_, (char *)"Backend_direct_text_rows" },
+#endif
 #define PIPELINE_STATUS(name) { st_var_pipeline_##name, p_th_counter::SIZE_, (char *)"Backend_pipeline_shadow_" #name },
 	BACKEND_PIPELINE_COUNTERS(PIPELINE_STATUS)
 #undef PIPELINE_STATUS

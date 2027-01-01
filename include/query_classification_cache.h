@@ -46,7 +46,18 @@ public:
 	static constexpr uint32_t default_key_length = 2048;
 
 private:
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	// Unlike classification facts, this is a hint from actual executions.
+	struct WarningHistory {
+		uint32_t context = 0;
+		uint32_t seconds = 0;
+		uint8_t recent = 0;
+	};
+#endif
 	struct Entry {
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+		WarningHistory warnings;
+#endif
 		static constexpr size_t inline_key_length = 128;
 		uint64_t hash = 0;
 		uint64_t hits = 0;
@@ -190,6 +201,9 @@ private:
 		if (!entry.set_key(text, length)) return nullptr;
 		if (table->free_head) table->free_head = entry.valid;
 		else ++table->next_unused;
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+		entry.warnings = {};
+#endif
 		entry.hash = hash;
 		entry.length_plus_one = static_cast<uint32_t>(length) + 1;
 		entry.valid = 0;
@@ -227,6 +241,21 @@ private:
 	}
 
 public:
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	// Never retain an entry across I/O. It can be evicted or reconfigured.
+	bool warning_prediction(const char* digest, uint32_t context, uint32_t seconds, int observed = -1) {
+		if (!digest || !size || unavailable) return false;
+		auto* entry = find(digest, strnlen(digest, static_cast<size_t>(key_length) + 1), nullptr);
+		if (!entry) return false;
+		auto& w = entry->warnings;
+		if (w.context != context || seconds - w.seconds >= 60) w = {context, seconds, 0};
+		if (observed >= 0) {
+			w.recent = (w.recent << 1) | (observed != 0);
+			w.seconds = seconds;
+		}
+		return __builtin_popcount(w.recent) >= 7;
+	}
+#endif
 	Query_Classification_Cache() = default;
 	Query_Classification_Cache(const Query_Classification_Cache&) = delete;
 	Query_Classification_Cache& operator=(const Query_Classification_Cache&) = delete;

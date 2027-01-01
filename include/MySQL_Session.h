@@ -443,6 +443,7 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 	friend struct mysql_pipeline::Lease;
 	MySQL_Session** pipeline_recipient = nullptr;
+	bool warning_prediction(MySQL_Connection*, int observed = -1);
 	bool pipeline_try_join();
 	bool pipeline_promote(MySQL_Connection*);
 	bool pipeline_can_join(MySQL_Connection*, backend_pipeline::Warnings, uint64_t&);
@@ -454,6 +455,7 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	bool capture_backend_needed = false;
 	void clear_captured_warnings();
 	bool send_captured_warnings(PtrSize_t*);
+	void begin_warning_capture(MySQL_Data_Stream*, int error = 0);
 	void handler_capture_warnings(MySQL_Data_Stream*, MySQL_Connection*);
 #endif
 	bool warning_backend_needed(MySQL_Connection*) const;

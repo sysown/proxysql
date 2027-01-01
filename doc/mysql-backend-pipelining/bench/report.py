@@ -124,7 +124,32 @@ def cooldown_report(runs):
                   f"{total('slow'):,} | {total('cooldown_starts')} | {total('cooldown_skipped'):,} | {excluded} |")
 
 
+def ordinary_report(runs):
+    assert len(runs) == 48
+    print('| Case | Added µs | QPS before | QPS after | Change | CPU µs/q before | CPU µs/q after | CPU change | '
+          'p95 ms before | p95 ms after | Commands/q before | Commands/q after |')
+    print('|---|' + '---:|' * 11)
+    for case in ('text', 'range', 'warnings-0', 'warnings-10', 'warnings-90', 'warnings-100'):
+        modes = ('warnings-capture', 'warnings-learn') if case.startswith('warnings-') else ('off', 'direct-rows')
+        for delay in (0, 100):
+            def averages(mode):
+                pair = [runs[case, delay, mode, 500000, rep, 500] for rep in (1, 2)]
+                for r in pair:
+                    assert r['submitted'] == r['evaluated'] == 0 and max(r['pool0'], r['pool1']) <= 10
+                    expected = (100 if case == 'range' else 1) if mode == 'direct-rows' else 0
+                    assert abs(r['Backend_direct_text_rows'] / r['Questions'] - expected) < .01 * max(1, expected)
+                return [mean(r[k] for r in pair) for k in ('qps', 'cost', 'p95_ms')] + [
+                    mean(r['backend']/r['Questions'] for r in pair)]
+            q, c, p, n = averages(modes[0])
+            qq, cc, pp, nn = averages(modes[1])
+            print(f'| {case} | {delay} | {q:,.0f} | {qq:,.0f} | {ratio(q, qq):+.1f}% | {c:.2f} | {cc:.2f} | '
+                  f'{ratio(c, cc):+.1f}% | {p:.2f} | {pp:.2f} | {n:.3f} | {nn:.3f} |')
+
+
 def report(runs):
+    if any(key[2] == 'direct-rows' for key in runs):
+        ordinary_report(runs)
+        return
     if any('wait_us' in r for r in runs.values()):
         cooldown_report(runs)
         return

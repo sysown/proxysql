@@ -1,6 +1,6 @@
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 // Connector/C 3.4.11 has async wrappers for whole executions, but not for
-// sending an encoded execute or reading just its reply. Keep the two uses
+// sending an encoded execute or reading just its reply. Keep uses
 // of its private coroutine interface here. No socket or TLS access.
 #include <ma_global.h>
 #include "MySQL_Pipeline_Connector.h"
@@ -9,6 +9,10 @@
 #include <ma_common.h>
 #pragma GCC diagnostic pop
 #include <ma_context.h>
+#include <errmsg.h>
+#include <cstring>
+
+extern "C" int ma_read_result_end(MYSQL*, unsigned long);
 
 extern "C" int ma_multi_command(MYSQL*, enum enum_multi_status);
 
@@ -47,16 +51,71 @@ void Operation::run(void* arg) {
 }
 
 // Mirror Connector/C's start/cont, using a stable operation as the argument.
-int Operation::step(int events) {
+static int advance(MYSQL* mysql, int events, void (*run)(void*), void* arg, int& error) {
 	auto* ctx = mysql->options.extension->async_context;
 	ctx->events_occurred = events;
 	ctx->active = 1;
 	const int rc = ctx->suspended ? my_context_continue(&ctx->async_context)
-		: my_context_spawn(&ctx->async_context, run, this);
+		: my_context_spawn(&ctx->async_context, run, arg);
 	ctx->active = 0;
 	ctx->suspended = rc > 0;
 	if (rc < 0) error = 1;
 	return rc > 0 ? ctx->events_to_wait_for : 0;
+}
+
+int Operation::step(int events) {
+	return advance(mysql, events, run, this, error);
+}
+
+int Ordinary::step(int events, void (*run)(void*), void* arg) {
+	const int wait = advance(db, events, run, arg, error);
+	if (!wait && error && !mysql_errno(db) && !(stmt && mysql_stmt_errno(stmt)))
+		my_set_error(db, CR_SERVER_LOST, SQLSTATE_UNKNOWN, 0);
+	return wait;
+}
+
+// Split just the submission and header read. Normal result streaming,
+// metadata refresh and multi-result processing resume after the header.
+void Ordinary::send_pair(void* arg) {
+	auto& op = *static_cast<Ordinary*>(arg);
+	auto* db = op.db;
+	const bool buffered = Operation::begin_batch(db);
+	db->options.extension->skip_read_response = 1;
+	op.error = op.stmt ? mysql_stmt_execute(op.stmt) : mysql_real_query(db, op.sql, op.length);
+	db->options.extension->skip_read_response = 0;
+	const unsigned seq = db->net.pkt_nr, compressed = db->net.compress_pkt_nr;
+	if (!op.error) op.error = mysql_send_query(db, "SHOW WARNINGS", 13);
+	if (buffered) op.error |= ma_multi_command(db, op.error ? COM_MULTI_CANCEL : COM_MULTI_END);
+	if (op.error) {
+		// No known pair boundary. Never wait for a companion on this connection.
+		op.companion = false;
+		my_set_error(db, CR_SERVER_LOST, SQLSTATE_UNKNOWN, 0);
+		return;
+	}
+	op.sequence = db->net.pkt_nr;
+	op.compressed_sequence = db->net.compress_pkt_nr;
+	db->net.pkt_nr = seq;
+	db->net.compress_pkt_nr = compressed;
+	op.error = op.stmt ? db->methods->db_read_execute_response(op.stmt) : mysql_read_query_result(db);
+}
+
+void Ordinary::start_companion() {
+	db->net.pkt_nr = sequence;
+	db->net.compress_pkt_nr = compressed_sequence;
+	CLEAR_CLIENT_ERROR(db);
+	db->affected_rows = MYSQL_COUNT_ERROR;
+	db->info = nullptr;
+}
+
+// Keep Connector/C's NET, TLS, compression, error and EOF/OK handling.
+// A text row is already encoded in the format needed by generate_pkt_row3.
+unsigned long Ordinary::read_row() {
+	my_bool data = 0;
+	const auto length = ma_net_safe_read(db, &data);
+	if (length == packet_error) return 0;
+	if (data) return length;
+	error = ma_read_result_end(db, length);
+	return 0;
 }
 }
 #endif

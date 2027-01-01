@@ -10,6 +10,8 @@ See the [4.0 operating policy](operating-policy.md) for warning modes, admission
 
 This document retains the protocol analysis and original source references against Vitor's base, `v3.1.14` (`31ed9cc97`, `PROXYSQL31`). The [wire probe](probe.py) exercises a real MySQL server directly. The [shadow integration probe](shadow_probe.py) exercises ProxySQL itself.
 
+[Ordinary MySQL execution](ordinary-warnings.md) has independent experiments for learned warning capture and forwarding encoded text rows. Both run with the worker pipeline off. See the [ordinary benchmarks](bench/ordinary-experiments.md).
+
 ## Current architecture
 
 The implementation shares admission, timing, capacity, deadlines and worker ownership between MySQL and PostgreSQL. Protocol-specific drivers handle command encoding and response delivery. [Shared policy and worker helpers](../../include/Backend_Pipeline.h) · [MySQL driver source](../../lib/MySQL_Pipeline.cpp) · [PostgreSQL driver source](../../lib/PgSQL_Pipeline.cpp)
@@ -155,15 +157,15 @@ For the first shared canary in `ignore` mode require effective `handle_warnings_
 
 `capture` pairs every primary with its own `SHOW WARNINGS` command and stores the buffered diagnostics in the logical session. The [worker driver](driver.md#warning-capture) implements the pairing in the benchmark build. In capture mode FIFO completion and the request deadline apply to the entire pair.
 
-Ordinary MySQL execution also supports an independent opt-in `capture_warnings` hostgroup setting in the 4.0 build. See [ordinary warning capture and transport reuse](ordinary-warnings.md) for its lifecycle, cache behavior and the proposed learned companion optimization.
+Ordinary MySQL execution also supports an independent opt-in `capture_warnings` hostgroup setting in the 4.0 build. See [ordinary warning capture and transport reuse](ordinary-warnings.md) for its lifecycle, cache behavior and the benchmark-only learned companion optimization.
 
 ## Wire path
 
-### Low-risk depth-one experiment
+### Session-owned row forwarding
 
-Start inside the existing `ASYNC_USE_RESULT_CONT` branch in [mysql_connection.cpp](https://github.com/sysown/proxysql/blob/v3.1.14/lib/mysql_connection.cpp#L2084-L2157). Today a text row passes through `mysql_fetch_row_start/cont`, field splitting, `mysql_fetch_lengths` and row generation. Add an opt-in Connector/C async fetch variant returning a borrowed encoded row after the library distinguishes data from ERR and EOF/OK, **before** `mthd_my_read_one_row` mutates the field boundaries. Copy the span once into owned result pages before the next fetch. Keep metadata, terminators, warning handling, transport, throttling and connection release on their normal paths. Internal consumers such as warning logging still need decoded fields.
+The [ordinary reader](../../lib/mysql_connection.cpp) now implements the depth-one experiment in benchmark builds. With `direct_text_rows` enabled, it forwards encoded row payloads through the existing result writer before the connector splits individual fields. See the [design and limits](ordinary-warnings.md#direct-text-rows) and [measurements](bench/ordinary-experiments.md). Prepared execution already has a length-aware binary path in `MySQL_ResultSet::add_row(MYSQL_ROWS*)` and `add_row2`.
 
-This experiment does not require the shared transport below. Prepared rows already have a length-aware binary path in `MySQL_ResultSet::add_row(MYSQL_ROWS*)` and `add_row2`. Profile their buffering and copies separately. Also benchmark the full worker-owned transport at depth one, using the same admission policy as depth two. That comparison isolates the value of the second outstanding command.
+The following section describes the original proposal for a broader transport change.
 
 ### One transport owner
 

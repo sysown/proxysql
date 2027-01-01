@@ -18,6 +18,7 @@ using json = nlohmann::json;
 
 #include "MySQL_Data_Stream.h"
 #include "MySQL_Query_Processor.h"
+#include "query_classification_cache.h"
 #include "Query_Processor_ParserSQL.h"
 #include "MySQL_PreparedStatement.h"
 #include "Embedded_MySQL_Prepared.h"
@@ -7552,6 +7553,17 @@ void MySQL_Session::handler_minus1_HandleBackendConnection(MySQL_Data_Stream *my
 
 // this function was inline
 #ifdef PROXYSQL40
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+bool MySQL_Session::warning_prediction(MySQL_Connection* conn, int observed) {
+	const auto* stmt = CurrentQuery.stmt_info;
+	const char* digest = stmt ? stmt->digest_text : CurrentQuery.QueryParserArgs.digest_text;
+	const auto identity = conn->userinfo->hash;
+	const uint32_t context = identity ^ (identity >> 32) ^ conn->var_hash[SQL_SQL_MODE] ^
+		(conn->parent->myhgc->hid * 2654435761u);
+	return mysql_query_classification_cache().warning_prediction(digest, context, thread->curtime / 1000000, observed);
+}
+#endif
+
 // Observe fresh COM_QUERY and COM_STMT_EXECUTE requests. Pinned sessions keep their backend
 // and never enter SQL classification, even when the matched rule says allow.
 void MySQL_Session::pipeline_shadow_begin() {
@@ -8299,6 +8311,17 @@ handler_again:
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
 					if (thread->pipeline_benchmark && pipeline_shadow.eligible && pipeline_promote(myconn))
 						break;
+					auto* hg = myconn->parent->myhgc;
+					auto& op = myconn->ordinary;
+					op = {};
+					if (hg->learn_warnings.load() && hg->capture_warnings.load() &&
+					    hg->handle_warnings_enabled() && mysql_thread___query_digests &&
+					    !mirror && warning_in_hg < 0 && status != PROCESSING_STMT_PREPARE) {
+						op.learn = true;
+						// An interactive file transfer must finish before the next command.
+						op.companion = !mysql_thread___enable_load_data_local_infile && warning_prediction(myconn);
+						if (op.companion) ++thread->status_variables.stvar[st_var_warning_predictions];
+					}
 #endif
 #endif
 				}
@@ -8431,17 +8454,19 @@ handler_again:
 					}
 
 #ifdef PROXYSQL40
-					if (myconn->warning_count && warning_in_hg < 0 && !mirror &&
-					    status != PROCESSING_STMT_PREPARE && myconn->parent->myhgc->capture_warnings.load()) {
-						captured_warning_count = myconn->warning_count;
-						const char* digest = CurrentQuery.stmt_info ? CurrentQuery.stmt_info->digest_text : CurrentQuery.get_digest_text();
-						CurrentQuery.show_warnings_prev_query_digest = digest ? digest : "";
-						myconn->warning_count = 0;
-						RequestEnd(myds);
-						capture_warnings_pending = true;
-						capture_backend_needed = warning_backend_needed(myconn) || (locked_on_hostgroup >= 0 && qpo->multiplex == -1);
-						writeout();
-						myds->DSS = STATE_MARIADB_QUERY;
+					bool capture = myconn->warning_count && warning_in_hg < 0 && !mirror &&
+						status != PROCESSING_STMT_PREPARE && myconn->parent->myhgc->capture_warnings.load();
+#ifdef PROXYSQL_PIPELINE_BENCHMARK
+					if (myconn->ordinary.learn) {
+						warning_prediction(myconn, myconn->warning_count != 0);
+						if (myconn->warning_count)
+							++thread->status_variables.stvar[myconn->ordinary.companion ? st_var_warning_hits : st_var_warning_reactive];
+						// Drain even false positives or a pair in flight during a reload.
+						capture = myconn->ordinary.companion || myconn->warning_count;
+					}
+#endif
+					if (capture) {
+						begin_warning_capture(myds);
 						NEXT_IMMEDIATE(SHOW_WARNINGS);
 					}
 #endif
@@ -8525,6 +8550,12 @@ handler_again:
 							}
 							myconn = myds->myconn;
 							handler_minus1_GenerateErrorMessage(myds, myconn, wrong_pass);
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+							if (myconn && myconn->ordinary.companion) {
+								begin_warning_capture(myds, myerr);
+								NEXT_IMMEDIATE(SHOW_WARNINGS);
+							}
+#endif
 							RequestEnd(myds, myerr);
 							handler_minus1_HandleBackendConnection(myds, myconn);
 						}
@@ -8671,6 +8702,25 @@ void MySQL_Session::retire_warning_backend(MySQL_Data_Stream* myds, MySQL_Connec
 }
 
 #ifdef PROXYSQL40
+void MySQL_Session::begin_warning_capture(MySQL_Data_Stream* myds, int error) {
+	auto* conn = myds->myconn;
+	const char* digest = CurrentQuery.stmt_info ? CurrentQuery.stmt_info->digest_text : CurrentQuery.get_digest_text();
+	CurrentQuery.show_warnings_prev_query_digest = digest ? digest : "";
+	if (error) {
+		captured_warning_count.reset(); // ERR has no wire count
+		if (status == PROCESSING_STMT_EXECUTE) cleanup_stmt_execute();
+	} else {
+		captured_warning_count = conn->warning_count;
+	}
+	conn->warning_count = 0;
+	const bool locked = locked_on_hostgroup >= 0 && qpo->multiplex == -1;
+	RequestEnd(myds, error);
+	capture_warnings_pending = true;
+	capture_backend_needed = warning_backend_needed(conn) || locked;
+	writeout();
+	myds->DSS = STATE_MARIADB_QUERY;
+}
+
 void MySQL_Session::handler_capture_warnings(MySQL_Data_Stream* myds, MySQL_Connection* conn) {
 	MYSQL_RES* rows = nullptr;
 	const bool timed_out = myds->wait_until && thread->curtime >= myds->wait_until;
@@ -8680,9 +8730,13 @@ void MySQL_Session::handler_capture_warnings(MySQL_Data_Stream* myds, MySQL_Conn
 	status = WAITING_CLIENT_DATA;
 	client_myds->DSS = STATE_SLEEP;
 	if (rc == 0 && mysql_num_fields(rows) == 3 && !(conn->mysql->server_status & SERVER_MORE_RESULTS_EXIST)) {
-		conn->account_captured_warnings(rows, this, thread->status_variables.stvar);
-		captured_warnings.reset(rows);
-		finishQuery(myds, conn, false);
+		const bool primary_error = !captured_warning_count;
+		if (primary_error) captured_warning_count = mysql_num_rows(rows);
+		conn->account_captured_warnings(rows, captured_warning_count != 0 ? this : nullptr, thread->status_variables.stvar);
+		if (captured_warning_count != 0 || primary_error) captured_warnings.reset(rows);
+		else mysql_free_result(rows);
+		if (primary_error) handler_minus1_HandleBackendConnection(myds, conn);
+		else finishQuery(myds, conn, false);
 	} else {
 		if (rows) mysql_free_result(rows);
 		// The primary response was already delivered. Preserve its count and

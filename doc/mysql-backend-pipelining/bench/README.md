@@ -2,7 +2,7 @@
 
 [Cooldown comparison](cooldown.md) · [Follower timing](followers.md) · [Earlier measurements](results.md) · [Admission and counters](../shadow.md) · [Worker implementation](../driver.md) · [Historical measurements](previous.md)
 
-The historical measurements predate digest-based admission and prepared execution support. The current harness runs unmodified Sysbench workloads. The optional benchmark suite sends real batches to a disposable database. Use only the isolated test build for this suite. Normal builds cannot enable the driver.
+The historical measurements predate digest-based admission and prepared execution support. The harness runs stock Sysbench workloads and two small Lua workloads for [ordinary execution](ordinary-experiments.md). The optional benchmark suite sends real batches to a disposable database. Use only the isolated test build for this suite. Normal builds cannot enable the driver.
 
 ## Reproduce
 
@@ -15,6 +15,9 @@ bash run.sh /path/to/proxysql /path/to/mysql84-root /path/to/new-results
 # Separate benchmark build, off, shadow and real pipelining
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-batch-results benchmark
 python3 -B report.py /path/to/new-batch-results/runs.csv
+
+# Session-owned text rows and learned warning capture with the worker pipeline off
+bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-ordinary ordinary
 
 # Repeat just the paired off and benchmark arms
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-pairs paired

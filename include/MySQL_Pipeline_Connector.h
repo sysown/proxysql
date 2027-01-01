@@ -4,6 +4,25 @@
 #include <mysql.h>
 
 namespace mysql_pipeline {
+// The ordinary state machine owns the connection throughout both operations.
+struct Ordinary {
+	bool learn = false;
+	bool companion = false;
+	bool direct = false;
+	unsigned sequence = 0, compressed_sequence = 0;
+	unsigned long long row_limit = 0;
+	MYSQL* db = nullptr;
+	MYSQL_STMT* stmt = nullptr;
+	const char* sql = nullptr;
+	unsigned long length = 0;
+	int error = 0;
+
+	static void send_pair(void*);
+	unsigned long read_row();
+	int step(int events, void (*run)(void*), void* arg);
+	void start_companion();
+};
+
 // Exactly one operation may use the connector's coroutine at a time.
 // All arguments outlive suspension, including the encoded command.
 struct Operation {

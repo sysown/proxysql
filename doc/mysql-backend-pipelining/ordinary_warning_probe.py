@@ -26,8 +26,11 @@ def wait_pool(admin, used):
     raise AssertionError(('pool usage', used, pool(admin)))
 
 
-def settings(admin, enabled):
-    value = json.dumps({'handle_warnings': 1, 'capture_warnings': enabled})
+def settings(admin, enabled, experiment=False):
+    policy = {'handle_warnings': 1, 'capture_warnings': enabled}
+    if experiment:
+        policy.update(learn_warnings=True, direct_text_rows=True)
+    value = json.dumps(policy)
     admin.execute('INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)', (value,))
     admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
 
@@ -54,11 +57,89 @@ def diagnostics(db, marker, code=1292, level='Warning'):
         check(len(rows) == 1 and rows[0][:2] == (level, code) and marker in rows[0][2], rows)
 
 
-def exercise(binary, port, root, tls, compression=False):
+def counter(admin, name):
+    admin.execute("SELECT Variable_Value FROM stats_mysql_global WHERE Variable_Name=%s", ('Backend_' + name,))
+    return int(admin.fetchone()[0])
+
+
+def learned(admin, db, root, w, stmt):
+    c = db.cursor()
+    hits = counter(admin, 'warning_prediction_hits')
+    before = counter(admin, 'warning_predictions')
+    for i in range(10):
+        c.execute(f"SELECT CAST('learn-{i}' AS UNSIGNED),n FROM fast WHERE id=1")
+        check(c.fetchone() == (0, 12) and c._result.warning_count == 1, 'learned primary')
+        diagnostics(db, f'learn-{i}')
+    check(counter(admin, 'warning_prediction_hits') == hits + 3, 'seven cold samples')
+    check(counter(admin, 'warning_predictions') == before + 3, 'three predicted pairs')
+
+    # A primary ERR has no wire warning count. The queued companion still belongs to it.
+    root.execute('RENAME TABLE fixture.fast TO fixture.renamed')
+    try:
+        try:
+            c.execute("SELECT CAST('learn-error' AS UNSIGNED),n FROM fast WHERE id=1")
+            raise AssertionError('missing primary error')
+        except pymysql.MySQLError as exc:
+            check(exc.args[0] == 1146, exc)
+        diagnostics(db, 'fixture.fast', 1146, 'Error')
+    finally:
+        root.execute('RENAME TABLE fixture.renamed TO fixture.fast')
+    wait_pool(admin, 0)
+    before = counter(admin, 'warning_predictions')
+    for _ in range(5):
+        c.execute("SELECT CAST('1' AS UNSIGNED),n FROM fast WHERE id=1")
+        check(c.fetchone() == (1, 12) and not c._result.warning_count, 'clean primary')
+        c.execute('SHOW WARNINGS')
+        check(not c.fetchall(), 'no stale snapshot after a false positive')
+    check(counter(admin, 'warning_predictions') == before + 2, 'stop after two clean results')
+    print('PASS learned text, primary ERR and false positives', flush=True)
+
+    hits = counter(admin, 'warning_prediction_hits')
+    for i in range(10):
+        param = f'learn-ps-{i}'.encode()
+        w.send([b'\x17' + stmt + struct.pack('<BIBBH', 0, 1, 0, 1, 253) + bytes([len(param)]) + param])
+        check(w.result(1) == ([b'\0' * 10], 1), 'learned prepared result')
+        diagnostics(db, param.decode())
+    check(counter(admin, 'warning_prediction_hits') >= hits + 3, 'prepared prediction hits')
+    print('PASS learned prepared execution', flush=True)
+
+    before = counter(admin, 'direct_text_rows')
+    c.execute("SELECT NULL,'',UNHEX('0000ff'),REPEAT('q',70000) UNION ALL SELECT NULL,'',NULL,'end'")
+    check(c.fetchall() == ((None, '', b'\0\0\xff', 'q'*70000), (None, '', None, 'end')), 'row values')
+    check(counter(admin, 'direct_text_rows') == before + 2, 'raw text path exercised')
+    print('PASS direct text rows with NULL, empty, binary and large fields', flush=True)
+
+    admin.execute('SET mysql-threshold_resultset_size=16384')
+    admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+    before = counter(admin, 'direct_text_rows')
+    c.execute("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<640) "
+              "SELECT n,REPEAT('r',4096) FROM seq")
+    check(c.fetchall() == tuple((i, 'r'*4096) for i in range(1, 641)), 'streamed row order and values')
+    check(counter(admin, 'direct_text_rows') == before + 640, 'streamed row count')
+    c.execute('SELECT 1; SELECT 2')
+    check(c.fetchall() == ((1,),) and c.nextset() and c.fetchall() == ((2,),) and not c.nextset(), 'two result sets')
+    print('PASS streamed result, packet sequence wrap and multiple result sets', flush=True)
+
+    # Reconfiguring the classifier drops old histories. With zero slots,
+    # even a known warning digest must continue to capture reactively.
+    admin.execute('SET mysql-query_classification_cache_size=0')
+    admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+    before = counter(admin, 'warning_predictions')
+    for _ in range(10):
+        c.execute("SELECT CAST('uncached' AS UNSIGNED) FROM fast WHERE id=1")
+        diagnostics(db, 'uncached')
+    check(counter(admin, 'warning_predictions') == before, 'classifier disabled')
+    admin.execute('SET mysql-query_classification_cache_size=4096')
+    admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+    print('PASS reactive fallback with classifier cache disabled', flush=True)
+
+
+def exercise(binary, port, root, tls, compression=False, experiment=False):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         configure(admin, port, tls, compression)
         clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
-                   database='fixture', autocommit=True, read_timeout=4)) for _ in range(2)]
+                   database='fixture', autocommit=True, read_timeout=4,
+                   client_flag=pymysql.constants.CLIENT.MULTI_STATEMENTS if experiment else 0)) for _ in range(2)]
         a, b = clients
         c = a.cursor()
         c.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
@@ -71,7 +152,7 @@ def exercise(binary, port, root, tls, compression=False):
         wait_pool(admin, 1)
         diagnostics(a, 'ordinary-warning')
         check(pool(admin)[0] == 1, 'baseline keeps warning backend')
-        settings(admin, True)
+        settings(admin, True, experiment)
         c.execute('SELECT 42')
         wait_pool(admin, 0)
         admin.execute("SET mysql-log_mysql_warnings_enabled='true'")
@@ -103,6 +184,9 @@ def exercise(binary, port, root, tls, compression=False):
         diagnostics(a, 'prepared-warning')
         print('PASS ordinary prepared warning capture', flush=True)
 
+        if experiment:
+            learned(admin, a, root, w, stmt)
+
         c.execute('INSERT IGNORE INTO fast(id,n) VALUES (1,12)')
         check(c._result.warning_count == 1, 'DML primary warning')
         wait_pool(admin, 0)
@@ -133,9 +217,23 @@ def exercise(binary, port, root, tls, compression=False):
             return w.result(1)
         check(execute() == ([b'\0\0' + struct.pack('<i', 12)], 0), 'old prepared metadata')
         wait_pool(admin, 0)
+        if experiment:
+            # Warm this exact handle, then exercise the metadata refresh on a prediction.
+            hits = counter(admin, 'warning_prediction_hits')
+            for _ in range(10):
+                w.send([b'\x17' + stmt + struct.pack('<BIBBH', 0, 1, 0, 1, 253) + b'\x041bad'])
+                rows, warnings = w.result(1)
+                check(rows == [b'\0\0' + struct.pack('<i', 12)] and warnings, (rows, warnings))
+                wait_pool(admin, 0)
+            check(counter(admin, 'warning_prediction_hits') >= hits + 3, 'trained before ALTER')
+            predictions = counter(admin, 'warning_predictions')
         root.execute('ALTER TABLE fixture.fast MODIFY n BIGINT')
         check(execute() == ([b'\0\0' + struct.pack('<q', 12)], 0), 'updated prepared metadata')
         wait_pool(admin, 0)
+        if experiment:
+            check(counter(admin, 'warning_predictions') == predictions + 1, 'predicted execute after ALTER')
+            c.execute('SHOW WARNINGS')
+            check(not c.fetchall(), 'ALTER execution was clean')
         root.execute('ALTER TABLE fixture.fast MODIFY n INT')
         print('PASS ordinary prepared metadata change after ALTER TABLE', flush=True)
         settings(admin, False)
@@ -145,10 +243,10 @@ def exercise(binary, port, root, tls, compression=False):
         print('PASS disabling capture restores ordinary warning pinning', flush=True)
 
 
-def failures(binary, port, fault):
+def failures(binary, port, fault, root, experiment=False):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         configure(admin, port, False)
-        settings(admin, True)
+        settings(admin, True, experiment)
         # A separate query rule bounds the original command and its companion.
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,match_digest,timeout,apply) VALUES(10,1,'^SELECT CAST',100,1)")
         admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
@@ -160,6 +258,11 @@ def failures(binary, port, fault):
         c.execute('SELECT CONNECTION_ID()')
         target_id = int(c.fetchone()[0])
         w = binary_client(db)
+        if experiment:
+            for _ in range(9):
+                c.execute("SELECT CAST('ordinary-lost-warning' AS UNSIGNED) FROM fast WHERE id=1")
+                wait_pool(admin, 0)
+            check(counter(admin, 'warning_prediction_hits') >= 2, 'predict before fault injection')
         for name, replacement in [('server ERR', 'SELECT missing_companion_column'), ('timeout', 'SELECT SLEEP(2)'),
                                   ('disconnect', 'SELECT SLEEP(2)'), ('kill query', 'SELECT SLEEP(2)')]:
             if name == 'kill query':
@@ -181,6 +284,26 @@ def failures(binary, port, fault):
             check(wait_pool(admin, 0) >= 1, 'connection recovered')
             print('PASS ordinary companion', name, flush=True)
 
+        if experiment:
+            admin.execute('UPDATE mysql_query_rules SET timeout=150 WHERE rule_id=10')
+            admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+            predictions = counter(admin, 'warning_predictions')
+            root.execute('LOCK TABLES fixture.fast WRITE')
+            try:
+                c.execute("SELECT CAST('ordinary-lost-warning' AS UNSIGNED) FROM fast WHERE id=1")
+                raise AssertionError('missing primary timeout')
+            except pymysql.MySQLError as exc:
+                check(exc.args[0] == 1907, exc)
+            finally:
+                root.execute('UNLOCK TABLES')
+            check(counter(admin, 'warning_predictions') == predictions + 1, 'predicted primary timed out')
+            other = killer.cursor()
+            other.execute('SELECT 42')
+            check(other.fetchone() == (42,), 'no pending companion on next checkout')
+            c.execute('SELECT 43')
+            check(c.fetchone() == (43,), 'same session recovers after timeout')
+            print('PASS timeout of predicted primary and next checkout', flush=True)
+
 
 def main():
     binary = Path(sys.argv[1]).resolve()
@@ -194,10 +317,11 @@ def main():
         root.execute('INSERT INTO fixture.fast VALUES(1,12)')
         root.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture'")
         root.execute("GRANT SELECT, INSERT ON fixture.* TO 'reader'@'127.0.0.1'")
-        exercise(binary, port, root, True)
-        exercise(binary, port, root, True, True)
+        experiment = '--experiment' in sys.argv
+        exercise(binary, port, root, True, False, experiment)
+        exercise(binary, port, root, True, True, experiment)
         with relay(port) as (backend_port, fault):
-            failures(binary, backend_port, fault)
+            failures(binary, backend_port, fault, root, experiment)
 
 
 if __name__ == '__main__':

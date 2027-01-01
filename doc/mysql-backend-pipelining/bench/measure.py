@@ -64,9 +64,11 @@ def configure(c, mode, budget, override=None, benchmark=False):
         assert benchmark
         policy['adaptive_cooldown'] = False
         mode = 'benchmark'
-    ordinary_capture = mode == 'warnings-capture'
-    ordinary_warnings = mode in ('warnings-pin', 'warnings-capture')
-    if ordinary_warnings:
+    learn = mode == 'warnings-learn'
+    direct = mode == 'direct-rows'
+    ordinary_capture = mode in ('warnings-capture', 'warnings-learn')
+    ordinary_warnings = ordinary_capture or mode == 'warnings-pin'
+    if ordinary_warnings or direct:
         mode = 'off'
     capture = mode in ('capture', 'off-capture')
     if capture:
@@ -83,6 +85,10 @@ def configure(c, mode, budget, override=None, benchmark=False):
     settings = {'backend_pipeline': policy, 'handle_warnings': int(capture or ordinary_warnings or not benchmark)}
     if ordinary_capture:
         settings['capture_warnings'] = True
+    if learn:
+        settings['learn_warnings'] = True
+    if direct:
+        settings['direct_text_rows'] = True
     c.execute("INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) "
               f"VALUES(0,{literal(settings)})")
     c.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -99,6 +105,7 @@ def configure(c, mode, budget, override=None, benchmark=False):
 def snapshot(c, pid, pool=False):
     c.execute("SELECT Variable_Name,Variable_Value FROM stats_mysql_global WHERE Variable_Name LIKE "
               "'Backend_pipeline_shadow_%' OR Variable_Name LIKE 'Backend_pipeline_bench_%' "
+              "OR Variable_Name LIKE 'Backend_warning_%' OR Variable_Name LIKE 'Backend_direct_%' "
               "OR Variable_Name IN ('Questions','Com_frontend_stmt_execute')")
     stamp = time.monotonic_ns()
     user, system = map(int, Path(f'/proc/{pid}/stat').read_text().split()[13:15])
@@ -114,8 +121,9 @@ def snapshot(c, pid, pool=False):
 
 def command(case, smoke=False, clients=500, sweep=False):
     warning_workload = case.startswith('warnings-')
-    text = case == 'text' or warning_workload
-    script = 'warning_point_select.lua' if warning_workload else 'oltp_read_only' if case == 'mix' else 'oltp_point_select'
+    text = case in ('text', 'range') or warning_workload
+    scripts = {'range': 'range_select.lua', 'mix': 'oltp_read_only'}
+    script = 'warning_point_select.lua' if warning_workload else scripts.get(case, 'oltp_point_select')
     args = ['stdbuf', '-oL', 'sysbench', f'--config-file={base}/client.cnf', '--db-driver=mysql',
             '--mysql-host=127.0.0.1', '--mysql-port=27452', '--mysql-db=bench', '--mysql-ssl=disabled',
             '--db-ps-mode=' + ('disable' if text else 'auto'), '--mysql-ignore-errors=0',
@@ -164,7 +172,11 @@ def run(case, rtt, mode, rep, budget, suite='shadow', clients=500):
     reconn = int(field(r'reconnects:\s+(\d+)'))
     assert errors == reconn == 0 and abs(sec - (reports[1] - reports[0])) < .5
     assert d['failed'] == 0, d
-    assert mode not in ('off', 'off-capture', 'warnings-pin', 'warnings-capture') or d['evaluated'] == 0
+    assert mode not in ('off', 'off-capture', 'warnings-pin', 'warnings-capture', 'warnings-learn', 'direct-rows') or d['evaluated'] == 0
+    if mode == 'direct-rows':
+        assert d['Backend_direct_text_rows'] > 0
+    if mode == 'warnings-learn' and case == 'warnings-100':
+        assert d['Backend_warning_prediction_hits'] > .98 * d['Questions'], d
     if sweep:
         assert d['aborted'] == d['orphaned'] == d['timeouts'] == 0, d
         assert abs(d['submitted'] - d['delivered']) <= clients + 10, d

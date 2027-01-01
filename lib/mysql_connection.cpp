@@ -1462,6 +1462,36 @@ void MySQL_Connection::apply_local_infile_policy() {
 	}
 }
 
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+// Read until NET suspends, the ordinary byte budget is exhausted or the
+// terminal packet arrives. Nothing on the parent stack survives a yield.
+static void read_direct_rows(void* arg) {
+	auto& conn = *static_cast<MySQL_Connection*>(arg);
+	auto& op = conn.ordinary;
+	while (const auto length = op.read_row()) {
+		MYSQL_ROWS raw {};
+		raw.data = reinterpret_cast<MYSQL_ROW>(conn.mysql->net.read_pos);
+		raw.length = length;
+		conn.MyRS->add_row(&raw);
+		if (conn.MyRS->resultset_size > op.row_limit) return;
+	}
+	conn.mysql_result->eof = 1;
+	conn.mysql_result->handle = nullptr;
+	conn.mysql->status = MYSQL_STATUS_READY;
+}
+
+bool MySQL_Connection::dispatch_warning_pair(int events, MYSQL_STMT* stmt) {
+	if (!ordinary.companion) return false;
+	ordinary.db = mysql;
+	ordinary.stmt = stmt;
+	ordinary.sql = query.ptr;
+	ordinary.length = query.length;
+	async_exit_status = ordinary.step(events, mysql_pipeline::Ordinary::send_pair, &ordinary);
+	interr = ordinary.error;
+	return true;
+}
+#endif
+
 void MySQL_Connection::real_query_start() {
 	PROXY_TRACE();
 	apply_local_infile_policy();
@@ -1478,12 +1508,18 @@ void MySQL_Connection::real_query_start() {
 		}
 	}
 #endif // PROXYSQL31
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	if (dispatch_warning_pair(0, nullptr)) return;
+#endif
 	async_exit_status = mysql_real_query_start(&interr , mysql, query.ptr, query.length);
 }
 
 void MySQL_Connection::real_query_cont(short event) {
 	if (event == 0) return;
 	proxy_debug(PROXY_DEBUG_MYSQL_PROTOCOL, 6,"event=%d\n", event);
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	if (dispatch_warning_pair(mysql_status(event, true), nullptr)) return;
+#endif
 	async_exit_status = mysql_real_query_cont(&interr ,mysql , mysql_status(event, true));
 }
 
@@ -1516,11 +1552,17 @@ void MySQL_Connection::stmt_execute_start() {
 	// I am not sure if this is a bug in the backend library or not
 	query.stmt->state= MYSQL_STMT_PREPARED;
 	apply_local_infile_policy();
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	if (dispatch_warning_pair(0, query.stmt)) return;
+#endif
 	async_exit_status = mysql_stmt_execute_start(&interr , query.stmt);
 }
 
 void MySQL_Connection::stmt_execute_cont(short event) {
 	proxy_debug(PROXY_DEBUG_MYSQL_PROTOCOL, 6,"event=%d\n", event);
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	if (dispatch_warning_pair(mysql_status(event, true), query.stmt)) return;
+#endif
 	async_exit_status = mysql_stmt_execute_cont(&interr , query.stmt , mysql_status(event, true));
 }
 
@@ -1551,6 +1593,23 @@ void MySQL_Connection::set_is_client() {
 }
 
 #define NEXT_IMMEDIATE(new_st) do { async_state_machine = new_st; goto handler_again; } while (0)
+
+static inline void account_result_bytes(MySQL_Connection& conn, uint64_t bytes) {
+	__sync_fetch_and_add(&conn.parent->bytes_recv, bytes);
+	conn.myds->sess->thread->status_variables.stvar[st_var_queries_backends_bytes_recv] += bytes;
+	conn.myds->bytes_info.bytes_recv += bytes;
+	conn.bytes_info.bytes_recv += bytes;
+}
+
+static inline uint64_t result_fetch_limit(MySQL_Session* sess) {
+	uint64_t limit = overflow_safe_multiply<8,unsigned int>(mysql_thread___threshold_resultset_size);
+	if (sess && sess->qpo && sess->qpo->cache_ttl > 0)
+		limit = std::max<uint64_t>(limit, uint64_t(mysql_thread___query_cache_size_MB) * 1024 * 1024);
+	if (mysql_thread___throttle_ratio_server_to_client && mysql_thread___throttle_max_bytes_per_second_to_client)
+		limit = std::min<uint64_t>(limit, uint64_t(mysql_thread___throttle_max_bytes_per_second_to_client) / 10 *
+			mysql_thread___throttle_ratio_server_to_client);
+	return limit;
+}
 
 MDB_ASYNC_ST MySQL_Connection::handler(short event) {
 	unsigned long long processed_bytes=0;	// issue #527 : this variable will store the amount of bytes processed during this event
@@ -1874,6 +1933,9 @@ handler_again:
 
 		case ASYNC_STMT_EXECUTE_STORE_RESULT_START:
 			PROXY_TRACE2();
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+			if (ordinary.error) NEXT_IMMEDIATE(ASYNC_STMT_EXECUTE_END);
+#endif
 			if (mysql_stmt_errno(query.stmt)) {
 				NEXT_IMMEDIATE(ASYNC_STMT_EXECUTE_END);
 			}
@@ -2125,6 +2187,15 @@ handler_again:
 						MyRS->init(NULL, mysql_result, mysql);
 					}
 				}
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+				ordinary.direct = myds->sess->status == PROCESSING_QUERY && !myds->sess->mirror &&
+					parent->myhgc->direct_text_rows.load();
+				if (ordinary.direct) {
+					ordinary.db = mysql;
+					ordinary.error = 0;
+					ordinary.stmt = nullptr;
+				}
+#endif
 				async_fetch_row_start=false;
 				NEXT_IMMEDIATE(ASYNC_USE_RESULT_CONT);
 			}
@@ -2142,6 +2213,25 @@ handler_again:
 					}
 				}
 			}
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+			if (ordinary.direct) {
+				const auto start = MyRS->resultset_size;
+				ordinary.row_limit = start + result_fetch_limit(myds->sess);
+				async_exit_status = ordinary.step(mysql_status(event, true), read_direct_rows, this);
+				auto* stats = myds->sess->thread->status_variables.stvar;
+				const auto bytes = MyRS->resultset_size - start;
+				if (bytes) {
+					stats[st_var_direct_text_rows] += MyRS->num_rows - mysql_result->row_count;
+					mysql_result->row_count = MyRS->num_rows;
+					account_result_bytes(*this, bytes);
+				}
+				if (!mysql_result->eof && !ordinary.error) {
+					next_event(ASYNC_USE_RESULT_CONT);
+					break;
+				}
+				mysql_row = nullptr; // common EOF/ERR below
+			} else
+#endif
 			if (async_fetch_row_start==false) {
 				async_exit_status=mysql_fetch_row_start(&mysql_row,mysql_result);
 				async_fetch_row_start=true;
@@ -2157,23 +2247,10 @@ handler_again:
 						log_warning(myds->sess, mysql_row);
 					}
 					unsigned int br=MyRS->add_row(mysql_row);
-					__sync_fetch_and_add(&parent->bytes_recv,br);
-					myds->sess->thread->status_variables.stvar[st_var_queries_backends_bytes_recv]+=br;
-					myds->bytes_info.bytes_recv += br;
-					bytes_info.bytes_recv += br;
+					account_result_bytes(*this, br);
 					processed_bytes+=br;	// issue #527 : this variable will store the amount of bytes processed during this event
 
-					bool suspend_resultset_fetch = (processed_bytes > overflow_safe_multiply<8,unsigned int>(mysql_thread___threshold_resultset_size));
-
-					if (suspend_resultset_fetch == true && myds->sess && myds->sess->qpo && myds->sess->qpo->cache_ttl > 0) {
-						suspend_resultset_fetch = (processed_bytes > ((uint64_t)mysql_thread___query_cache_size_MB) * 1024ULL * 1024ULL);
-					}
-
-					if (
-						suspend_resultset_fetch
-						||
-						( mysql_thread___throttle_ratio_server_to_client && mysql_thread___throttle_max_bytes_per_second_to_client && (processed_bytes > (unsigned long long)mysql_thread___throttle_max_bytes_per_second_to_client/10*(unsigned long long)mysql_thread___throttle_ratio_server_to_client) )
-					) {
+					if (processed_bytes > result_fetch_limit(myds->sess)) {
 						next_event(ASYNC_USE_RESULT_CONT); // we temporarily pause
 					} else {
 						NEXT_IMMEDIATE(ASYNC_USE_RESULT_CONT); // we continue looping
@@ -2644,6 +2721,9 @@ int MySQL_Connection::async_query(short event, char *stmt, unsigned long length,
 		processing_multi_statement=false; // the last result of a multi-result execute was read
 		async_state_machine=ASYNC_QUERY_END;
 		compute_unknown_transaction_status();
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+		if (ordinary.error) return -1;
+#endif
 		if (mysql_stmt_errno(query.stmt)) {
 			return -1;
 		} else {
@@ -3551,6 +3631,13 @@ int MySQL_Connection::async_query_buffered(short event, const std::string& stmt,
 		assert(async_state_machine == ASYNC_IDLE && mysql_result == nullptr && MyRS == nullptr);
 		buffered_query_sql = stmt;
 		buffered_query_stage = 1;
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+		if (ordinary.companion) {
+			ordinary.start_companion();
+			async_exit_status = mysql_read_query_result_start(&ret_bool, mysql);
+			if (!async_exit_status) interr = ret_bool;
+		} else
+#endif
 		async_exit_status = mysql_real_query_start(&interr, mysql, buffered_query_sql.data(), buffered_query_sql.size());
 		__sync_fetch_and_add(&parent->queries_sent, 1);
 		__sync_fetch_and_add(&parent->bytes_sent, buffered_query_sql.size());
@@ -3559,6 +3646,12 @@ int MySQL_Connection::async_query_buffered(short event, const std::string& stmt,
 		myds->bytes_info.bytes_sent += buffered_query_sql.size();
 		bytes_info.bytes_sent += buffered_query_sql.size();
 	} else if (buffered_query_stage == 1) {
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+		if (ordinary.companion) {
+			async_exit_status = mysql_read_query_result_cont(&ret_bool, mysql, mysql_status(event, true));
+			if (!async_exit_status) interr = ret_bool;
+		} else
+#endif
 		async_exit_status = mysql_real_query_cont(&interr, mysql, mysql_status(event, true));
 	} else {
 		async_exit_status = mysql_store_result_cont(&mysql_result, mysql, mysql_status(event, true));
@@ -3567,6 +3660,9 @@ int MySQL_Connection::async_query_buffered(short event, const std::string& stmt,
 		next_event(buffered_query_stage == 1 ? ASYNC_QUERY_CONT : ASYNC_STORE_RESULT_CONT);
 		return 1;
 	}
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	ordinary.companion = false;
+#endif
 	if (buffered_query_stage == 1 && !interr) {
 		buffered_query_stage = 2;
 		async_exit_status = mysql_store_result_start(&mysql_result, mysql);
