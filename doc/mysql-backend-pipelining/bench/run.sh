@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Usage: bash run.sh /path/to/proxysql /path/to/extracted/mysql-root NEW_RESULTS_DIR [benchmark|paired|timing|pressure|adaptive|followers|cooldown|cooldown-near|ordinary|metadata]
+# Use "metadata multirow" for range reads with 10, 100 and 1000 rows.
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -84,7 +85,9 @@ for delay in "${delays[@]}"; do
         "${net[@]}" filter add dev lo parent 1: protocol ip prio 1 u32 match ip sport 27480 0xffff flowid 1:3
     fi
     if [[ "$suite" == metadata ]]; then
-        for shape in 1-1 1-8 1-32 0-1 0-8 0-32 100-1 100-8 100-32; do
+        shapes=(1-1 1-8 1-32 0-1 0-8 0-32 100-1 100-8 100-32)
+        if [[ ${5:-} == multirow ]]; then shapes=(100-1 100-8 100-32 10-8 1000-8); fi
+        for shape in "${shapes[@]}"; do
             for mode in off direct-rows direct-metadata; do
                 arm "metadata-$shape" "$delay" "$mode" 1 500000
             done

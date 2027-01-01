@@ -96,7 +96,7 @@ class Wire:
             if self.codec:
                 header = self.raw(7)
                 check(header[3] == self.outer, ("outer sequence", header))
-                self.outer += 1
+                self.outer = (self.outer + 1) & 0xff
                 body = self.raw(uint(header[:3]))
                 size_out = uint(header[4:])
                 if size_out:
@@ -126,7 +126,7 @@ class Wire:
     def next_packet(self):
         header = self.read(4)
         check(header[3] == self.inner, ("inner sequence", self.inner, header))
-        self.inner += 1
+        self.inner = (self.inner + 1) & 0xff
         return self.read(uint(header[:3]))
 
     def connect(self, address, ca, tls, codec, modern):

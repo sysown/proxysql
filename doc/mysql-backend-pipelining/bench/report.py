@@ -150,10 +150,13 @@ def metadata_report(runs):
     modes = ('off', 'direct-rows', 'direct-metadata')
     # Also allow a standalone forward/reverse repeat of one shape.
     cases = {key[0] for key in runs}
-    assert (len(runs), len(cases)) in ((60, 9), (6, 1))
+    if len(runs) == 30:
+        assert cases == {'metadata-100-1', 'metadata-100-8', 'metadata-100-32', 'metadata-10-8', 'metadata-1000-8'}
+    else:
+        assert (len(runs), len(cases)) in ((60, 9), (6, 1))
     print('| Rows | Columns | CPU standard | CPU rows | CPU both | CPU change | QPS standard | QPS rows | QPS both | QPS change | p95 standard | p95 rows | p95 both |')
     print('|---:' * 13 + '|')
-    for count in (1, 0, 100):
+    for count in (1, 0, 10, 100, 1000):
         for width in (1, 8, 32):
             case = f'metadata-{count}-{width}'
             if case not in cases:

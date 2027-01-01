@@ -66,9 +66,13 @@ def metadata_equivalence(admin, frontend):
     # Compare complete frontend packets, including sequence IDs (checked by
     # Wire.next_packet), both EOF forms, numeric flags, aliases and padding.
     shapes = [(n, width) for n in (0, 1, 100) for width in (1, 8, 32)]
+    shapes.extend([(10, 8), (1000, 8)])
     cases = []
     for n, width in shapes:
-        columns = ','.join(['id', *(['n'] * (width - 1))])
+        # The 1,000-row range spans several packet sequence wraps and
+        # result buffers with a string the size of Sysbench's c column.
+        first = "RPAD(id,120,'x')" if n == 1000 else 'id'
+        columns = ','.join([first, *(['n'] * (width - 1))])
         sql = (f'WITH RECURSIVE seq(id,n) AS (SELECT 1,1 UNION ALL SELECT id+1,n+1 FROM seq WHERE id<{n}) '
                f'SELECT {columns} FROM seq WHERE id<={n}')
         cases.append((sql, width, n))
