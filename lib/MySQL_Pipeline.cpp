@@ -109,7 +109,7 @@ struct Lease {
 	void send_error(MySQL_Session& s, unsigned code, const char* state, const char* message) {
 		auto* front = s.client_myds;
 		front->myprot.generate_pkt_ERR(true, nullptr, nullptr, front->pkt_sid + 1,
-			code, const_cast<char*>(state), const_cast<char*>(message));
+			code, state, message);
 	}
 
 	void fail(Slot& slot, unsigned code, const char* state, const char* message) {
@@ -264,7 +264,12 @@ struct Lease {
 		if (s && slot.primary_error) s->captured_warning_count = mysql_num_rows(op.result);
 		conn->account_captured_warnings(op.result, s && s->captured_warning_count != 0 ? s : nullptr,
 			worker.status_variables.stvar);
-		if (s && (slot.primary_error || s->captured_warning_count != 0)) s->captured_warnings.reset(op.result);
+		if (s && (slot.primary_error || s->captured_warning_count != 0)) {
+			// account_captured_warnings iterates the result. Rewind it before
+			// transferring ownership so SHOW WARNINGS can read all rows.
+			mysql_data_seek(op.result, 0);
+			s->captured_warnings.reset(op.result);
+		}
 		else mysql_free_result(op.result);
 		previous_reply = monotonic_time();
 		finish_capture(slot, true);
@@ -432,6 +437,7 @@ bool MySQL_Session::pipeline_try_join() {
 }
 
 bool MySQL_Session::pipeline_promote(MySQL_Connection* conn) {
+	if (!CurrentQuery.is_select_NOT_for_update()) return false;
 	// Checkout or synchronization can outlast the queue. An empty queue
 	// needs no new lease. Already submitted batches finish normally.
 	if (thread->waiter_lists.empty(current_hostgroup)) return false;

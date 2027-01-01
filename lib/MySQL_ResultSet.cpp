@@ -162,7 +162,7 @@ void MySQL_ResultSet::finish_metadata() {
 	// Set after the EOF above, which takes the server status as it is: when the
 	// backend sent the EOF that ends the column definitions, SERVER_PS_OUT_PARAMS
 	// marks the OUT parameters of a prepared CALL.
-	if (stmt && (mysql->server_status & SERVER_PS_OUT_PARAMS)) {
+	if (stmt && mysql && (mysql->server_status & SERVER_PS_OUT_PARAMS)) {
 		ps_out_params = true;
 	}
 }

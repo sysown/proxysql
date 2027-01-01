@@ -14,7 +14,7 @@ inline bool configure_rule(Rule& rule, const nlohmann::json& attrs, bool apply, 
 	if (*mode == "deny") return true;
 	if (!apply || destination < 0 || (*mode != "allow" && *mode != "learn")) return false;
 	static std::atomic<uint64_t> next_generation {1};
-	rule.generation = next_generation.fetch_add(1, std::memory_order_relaxed);
+	rule.generation = next_generation.fetch_add(1);
 	rule.admission = *mode == "allow" ? Admission::Allow : Admission::Learn;
 	return true;
 }

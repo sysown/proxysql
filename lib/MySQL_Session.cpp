@@ -2287,7 +2287,7 @@ bool MySQL_Session::handler_special_queries(PtrSize_t *pkt) {
 		if (reject_query_attributes_for_local_query(pkt)) return true;
 #endif
 #ifdef PROXYSQL40
-		if (!captured_warning_count) return send_captured_warnings(pkt);
+		if (!captured_warning_count.has_value()) return send_captured_warnings(pkt);
 #endif
 		SQLite3_result* resultset = new SQLite3_result(1);
 		resultset->add_column_definition(SQLITE_TEXT, "@@session.warning_count");
@@ -7695,6 +7695,10 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 
 #if defined(PROXYSQL_PIPELINE_BENCHMARK)
 bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, backend_pipeline::Warnings warnings, uint64_t& key) {
+	// The benchmark driver only knows how to forward complete result sets.
+	// Keep the live path restricted to the existing SELECT classification;
+	// OK-only commands must continue through ordinary execution.
+	if (!CurrentQuery.is_select_NOT_for_update()) return false;
 	const auto policy = conn->parent->myhgc->pipeline_policy.load();
 	if (policy.warnings != warnings ||
 	    !pipeline_policy_allows(conn->parent, current_hostgroup, policy)) return false;
@@ -9849,7 +9853,7 @@ bool MySQL_Session::handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_C
 				proxy_debug(PROXY_DEBUG_MYSQL_COM, 5, "Intercepted '%s'\n", dig_text);
 				std::string warning_count = "0";
 #ifdef PROXYSQL40
-				if (!captured_warning_count) return send_captured_warnings(pkt);
+				if (!captured_warning_count.has_value()) return send_captured_warnings(pkt);
 				warning_count = std::to_string(*captured_warning_count);
 #endif
 				if (warning_in_hg > -1) {
