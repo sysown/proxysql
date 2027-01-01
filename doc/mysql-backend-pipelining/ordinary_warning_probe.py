@@ -1,5 +1,5 @@
 """Opt-in ordinary warning capture, isolated from the worker batch driver."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
 import socket
@@ -411,8 +411,8 @@ def shared_metadata(binary, port, root):
         print('PASS shared prepared metadata across four workers after two type changes', flush=True)
 
 
-def main():
-    binary = Path(sys.argv[1]).resolve()
+@contextmanager
+def fixture():
     with socket.socket() as reserve:
         reserve.bind(('127.0.0.1', 0))
         port = reserve.getsockname()[1]
@@ -423,6 +423,12 @@ def main():
         root.execute('INSERT INTO fixture.fast VALUES(1,12)')
         root.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture'")
         root.execute("GRANT SELECT, INSERT ON fixture.* TO 'reader'@'127.0.0.1'")
+        yield port, root
+
+
+def main():
+    binary = Path(sys.argv[1]).resolve()
+    with fixture() as (port, root):
         experiment = '--experiment' in sys.argv
         exercise(binary, port, root, True, False, experiment)
         exercise(binary, port, root, True, True, experiment)

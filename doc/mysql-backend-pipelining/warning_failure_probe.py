@@ -1,6 +1,6 @@
 """Private integration fixture for an interrupted diagnostic companion.
 
-The plain loopback relay can interrupt a result header after its first column
+The plain loopback relay can interrupt a result header or a selected row
 or replace one known SHOW WARNINGS command with an error or a delayed response.
 No test hook is required in the ProxySQL binary.
 """
@@ -26,6 +26,15 @@ class CompanionFault:
         self.connection = None
         self.triggered = threading.Event()
         self.cut_metadata = threading.Event()
+        self.row = None
+        self.paused = threading.Event()
+        self.resume = threading.Event()
+
+    def pause_row(self, row):
+        # Only the selected row on the first attempt is interrupted.
+        self.paused.clear()
+        self.resume.clear()
+        self.row = row
 
     def arm(self, query):
         with self.lock:
@@ -78,6 +87,12 @@ def relay(port):
                         while True:
                             header = read_exact(backend, 4)
                             body = read_exact(backend, int.from_bytes(header[:3], 'little'))
+                            if body == fault.row:
+                                fault.row = None
+                                client.sendall(header + body[:len(body) // 2])
+                                fault.paused.set()
+                                fault.resume.wait(8)
+                                return  # disconnect midway through the row
                             client.sendall(header + body)
                             if fault.cut_metadata.is_set() and header[3] == 2 and body.startswith(b'\x03def'):
                                 fault.cut_metadata.clear()

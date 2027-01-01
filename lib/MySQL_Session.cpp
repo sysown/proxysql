@@ -6169,7 +6169,6 @@ bool MySQL_Session::GPFC_QueryAttributes(PtrSize_t& pkt, uint8_t last_packet_id)
 	if (count > 0) {
 		// Kept byte for byte: order, names, types, NULLs and values reach the backend unchanged.
 		query_attrs.assign(reinterpret_cast<const char*>(payload), block_len);
-		query_attrs_last_packet_id = last_packet_id;
 	}
 	// From here on the packet is an ordinary COM_QUERY: command byte, then the SQL text. Every
 	// reader of the SQL (special queries, query rules, digests, rewrites, logging) is unchanged.
@@ -6764,6 +6763,7 @@ __get_pkts_from_client:
 								query_attrs.clear(); // they belong to the previous command
 							}
 							query_attrs_fresh_conn_tried = false;
+							command_last_packet_id = last_packet_id;
 							if (c == _MYSQL_COM_QUERY
 								&& (client_myds->myconn->options.client_flag & CLIENT_QUERY_ATTRIBUTES)) {
 								if (GPFC_QueryAttributes(pkt, last_packet_id) == false) {
@@ -7163,6 +7163,10 @@ int MySQL_Session::handler_ProcessingQueryError_CheckBackendConnectionStatus(MyS
 		myds->destroy_MySQL_Connection_From_Pool(false);
 		myds->fd=0;
 		if (retry_conn) {
+#ifdef PROXYSQL40
+			// A buffered response may already have advanced the frontend sequence.
+			client_myds->pkt_sid = command_last_packet_id;
+#endif
 			myds->DSS=STATE_NOT_INITIALIZED;
 			// Sets the previous status of the MySQL session according to the current status.
 			set_previous_status_mode3();
@@ -7372,6 +7376,10 @@ bool MySQL_Session::handler_minus1_ClientLibraryError(MySQL_Data_Stream *myds, i
 	myds->destroy_MySQL_Connection_From_Pool(false);
 	myds->fd=0;
 	if (retry_conn) {
+#ifdef PROXYSQL40
+		// A buffered response may already have advanced the frontend sequence.
+		client_myds->pkt_sid = command_last_packet_id;
+#endif
 		myds->DSS=STATE_NOT_INITIALIZED;
 		// Sets the previous status of the MySQL session according to the current status.
 		set_previous_status_mode3();
@@ -9659,7 +9667,7 @@ bool MySQL_Session::reject_query_attributes_for_local_query(PtrSize_t* pkt) {
 	}
 	const char* message = "Query attributes are not supported for commands ProxySQL handles locally";
 	client_myds->setDSS_STATE_QUERY_SENT_NET();
-	client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, query_attrs_last_packet_id + 1,
+	client_myds->myprot.generate_pkt_ERR(true, nullptr, nullptr, command_last_packet_id + 1,
 		ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL, "HY000", message, true);
 	RequestEnd_and_free_pkt(pkt, ER_PROXYSQL_QUERY_ATTRIBUTES_LOCAL, message);
 	return true;

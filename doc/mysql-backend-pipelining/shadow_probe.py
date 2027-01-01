@@ -37,15 +37,15 @@ pgsql_variables={{ threads=1; interfaces="{pg_socket}"; monitor_enabled=false }}
                     raise TimeoutError("ProxySQL startup")
                 with pymysql.connect(unix_socket=admin, user="admin", password="admin", autocommit=True) as db:
                     yield db.cursor(), workdir if pgsql else frontend
+                # A sanitizer can fail during shutdown after the last assertion.
+                child.terminate()
+                check(child.wait(timeout=10) == 0, ('ProxySQL exit', child.returncode))
             except Exception:
                 log.seek(0)
-                print(log.read()[-2500:], file=sys.stderr)
+                print(log.read()[-12000:], file=sys.stderr)
                 raise
             finally:
-                child.terminate()
-                try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
+                if child.poll() is None:
                     child.kill()
                     child.wait()
 

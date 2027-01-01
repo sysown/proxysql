@@ -27,3 +27,16 @@ IDIRS :=	-I$(PROXYSQL_IDIR) \
 
 sqlite_history_convert: sqlite_history_convert.cpp
 	g++ -ggdb ../lib/SpookyV2.cpp ../lib/debug.cpp ../deps/sqlite3/sqlite3/sqlite3.o sqlite_history_convert.cpp ../lib/sqlite3db.cpp -o sqlite_history_convert $(IDIRS) -pthread -ldl
+
+# A separate 4.0 build with PROXYSQL_PIPELINE_BENCHMARK is required.
+# Each probe starts disposable servers. No TAP environment is needed.
+MYSQL_PIPELINE_DIR := $(PROXYSQL_PATH)/doc/mysql-backend-pipelining
+MYSQL_PIPELINE_BINARY ?= $(PROXYSQL_PATH)/src/proxysql
+
+.PHONY: mysql-pipeline
+mysql-pipeline:
+	python3 -B $(MYSQL_PIPELINE_DIR)/probe.py
+	python3 -B $(MYSQL_PIPELINE_DIR)/ordinary_warning_probe.py "$(MYSQL_PIPELINE_BINARY)" --experiment
+	python3 -B $(MYSQL_PIPELINE_DIR)/direct_result_probe.py "$(MYSQL_PIPELINE_BINARY)"
+	python3 -B $(MYSQL_PIPELINE_DIR)/warning_failure_probe.py "$(MYSQL_PIPELINE_BINARY)"
+	python3 -B $(MYSQL_PIPELINE_DIR)/pipeline_probe.py "$(MYSQL_PIPELINE_BINARY)"

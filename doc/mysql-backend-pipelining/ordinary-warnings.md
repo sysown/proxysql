@@ -80,3 +80,37 @@ The probe exercises cold and warm histories, the same digest with changed values
 Binary rows already arrive encoded. On an ordinary or pipelined execution, [the execute handler](../../lib/MySQL_Session.cpp) refreshes the [shared metadata](../../lib/MySQL_PreparedStatement.cpp) from the backend statement after a single result. The final result of a multi-result call cannot describe the prepared statement as a whole. A digest hit provides no information about changes to the underlying columns.
 
 The [lock measurements](bench/ordinary-costs.md#prepared-execution) showed little change in CPU or throughput from checking equality under a shared lock first. The existing lock order and charset-aware comparison remain in place. The ordinary probe warms eight physical handles with four workers, changes a column from INT to BIGINT and back, and checks both binary rows and cached PREPARE responses.
+
+## Automated integration tests
+
+The experimental 4.0 core has a dedicated ASAN test target. Run it as a
+non-root user with local MySQL 8.0 (`mysqld` on PATH), Python 3 and PyMySQL.
+Install the `zstd` CLI to exercise the optional compressed transport cases.
+
+```sh
+ASAN_OPTIONS=detect_leaks=0:halt_on_error=1:abort_on_error=1 \
+  make -C test mysql-pipeline MYSQL_PIPELINE_BINARY=/path/to/experimental/proxysql
+```
+
+The [CI workflow](../../.github/workflows/CI-mysql-pipeline.yml) builds the
+experimental core from source and invokes the same target on relevant pull
+requests and manual runs. The target starts disposable MySQL and ProxySQL
+instances. It verifies clean ProxySQL shutdown along with the individual
+assertions.
+
+The [direct-result probe](direct_result_probe.py) exercises buffered and
+streamed responses using standard decoding, direct rows, and direct rows
+plus metadata. It checks retries after a disconnect during a buffered
+row, connection retirement when a result has already started streaming,
+frontend disconnects and recovery with a second session. It also checks
+server errors, killed queries and query timeouts after 300 rows have
+streamed over TLS, with and without backend compression. The tests verify
+packet sequences, returned data, query counts and direct forwarding counters.
+Concurrent 1,000-row reads across four workers and a cached 100-row result
+cover ordinary result ownership and caching.
+
+The target also runs the wire protocol, ordinary warning, companion failure
+and worker pipeline integration probes. These cover EOF conversion, warning
+capture, prepared statement metadata changes, multi-result commands, and
+backend and recipient failures. Leak detection is disabled for this ASAN
+target.
