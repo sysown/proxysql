@@ -66,12 +66,12 @@ def learned(admin, db, root, w, stmt):
     c = db.cursor()
     hits = counter(admin, 'warning_prediction_hits')
     before = counter(admin, 'warning_predictions')
-    for i in range(10):
+    for i in range(2):
         c.execute(f"SELECT CAST('learn-{i}' AS UNSIGNED),n FROM fast WHERE id=1")
         check(c.fetchone() == (0, 12) and c._result.warning_count == 1, 'learned primary')
         diagnostics(db, f'learn-{i}')
-    check(counter(admin, 'warning_prediction_hits') == hits + 3, 'seven cold samples')
-    check(counter(admin, 'warning_predictions') == before + 3, 'three predicted pairs')
+    check(counter(admin, 'warning_prediction_hits') == hits + 1, 'one warning trains the next execution')
+    check(counter(admin, 'warning_predictions') == before + 1, 'first request reactive, second predicted')
 
     # A primary ERR has no wire warning count. The queued companion still belongs to it.
     root.execute('RENAME TABLE fixture.fast TO fixture.renamed')
@@ -86,21 +86,21 @@ def learned(admin, db, root, w, stmt):
         root.execute('RENAME TABLE fixture.renamed TO fixture.fast')
     wait_pool(admin, 0)
     before = counter(admin, 'warning_predictions')
-    for _ in range(5):
+    for _ in range(9):
         c.execute("SELECT CAST('1' AS UNSIGNED),n FROM fast WHERE id=1")
         check(c.fetchone() == (1, 12) and not c._result.warning_count, 'clean primary')
         c.execute('SHOW WARNINGS')
         check(not c.fetchall(), 'no stale snapshot after a false positive')
-    check(counter(admin, 'warning_predictions') == before + 2, 'stop after two clean results')
+    check(counter(admin, 'warning_predictions') == before + 8, 'stop after eight clean results')
     print('PASS learned text, primary ERR and false positives', flush=True)
 
     hits = counter(admin, 'warning_prediction_hits')
-    for i in range(10):
+    for i in range(2):
         param = f'learn-ps-{i}'.encode()
         w.send([b'\x17' + stmt + struct.pack('<BIBBH', 0, 1, 0, 1, 253) + bytes([len(param)]) + param])
         check(w.result(1) == ([b'\0' * 10], 1), 'learned prepared result')
         diagnostics(db, param.decode())
-    check(counter(admin, 'warning_prediction_hits') >= hits + 3, 'prepared prediction hits')
+    check(counter(admin, 'warning_prediction_hits') >= hits + 1, 'prepared prediction after one warning')
     print('PASS learned prepared execution', flush=True)
 
     before = counter(admin, 'direct_text_rows')
@@ -220,12 +220,12 @@ def exercise(binary, port, root, tls, compression=False, experiment=False):
         if experiment:
             # Warm this exact handle, then exercise the metadata refresh on a prediction.
             hits = counter(admin, 'warning_prediction_hits')
-            for _ in range(10):
+            for _ in range(2):
                 w.send([b'\x17' + stmt + struct.pack('<BIBBH', 0, 1, 0, 1, 253) + b'\x041bad'])
                 rows, warnings = w.result(1)
                 check(rows == [b'\0\0' + struct.pack('<i', 12)] and warnings, (rows, warnings))
                 wait_pool(admin, 0)
-            check(counter(admin, 'warning_prediction_hits') >= hits + 3, 'trained before ALTER')
+            check(counter(admin, 'warning_prediction_hits') == hits + 1, 'trained before ALTER')
             predictions = counter(admin, 'warning_predictions')
         root.execute('ALTER TABLE fixture.fast MODIFY n BIGINT')
         check(execute() == ([b'\0\0' + struct.pack('<q', 12)], 0), 'updated prepared metadata')
@@ -259,10 +259,10 @@ def failures(binary, port, fault, root, experiment=False):
         target_id = int(c.fetchone()[0])
         w = binary_client(db)
         if experiment:
-            for _ in range(9):
+            for _ in range(2):
                 c.execute("SELECT CAST('ordinary-lost-warning' AS UNSIGNED) FROM fast WHERE id=1")
                 wait_pool(admin, 0)
-            check(counter(admin, 'warning_prediction_hits') >= 2, 'predict before fault injection')
+            check(counter(admin, 'warning_prediction_hits') == 1, 'predict before fault injection')
         for name, replacement in [('server ERR', 'SELECT missing_companion_column'), ('timeout', 'SELECT SLEEP(2)'),
                                   ('disconnect', 'SELECT SLEEP(2)'), ('kill query', 'SELECT SLEEP(2)')]:
             if name == 'kill query':

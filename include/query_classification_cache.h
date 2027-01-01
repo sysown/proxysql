@@ -253,7 +253,7 @@ public:
 			w.recent = (w.recent << 1) | (observed != 0);
 			w.seconds = seconds;
 		}
-		return __builtin_popcount(w.recent) >= 7;
+		return w.recent != 0; // One warning keeps the next eight executions speculative.
 	}
 #endif
 	Query_Classification_Cache() = default;

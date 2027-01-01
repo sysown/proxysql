@@ -10,7 +10,7 @@ See the [4.0 operating policy](operating-policy.md) for warning modes, admission
 
 This document retains the protocol analysis and original source references against Vitor's base, `v3.1.14` (`31ed9cc97`, `PROXYSQL31`). The [wire probe](probe.py) exercises a real MySQL server directly. The [shadow integration probe](shadow_probe.py) exercises ProxySQL itself.
 
-[Ordinary MySQL execution](ordinary-warnings.md) has independent experiments for learned warning capture and forwarding encoded text rows. Both run with the worker pipeline off. See the [ordinary benchmarks](bench/ordinary-experiments.md).
+[Ordinary MySQL execution](ordinary-warnings.md) has independent experiments for learned warning capture and forwarding encoded text rows. Both run with the worker pipeline off. See the [ordinary benchmarks](bench/ordinary-experiments.md), [warning threshold comparison](bench/warning-threshold.md) and [next Connector/C experiments](ordinary-warnings.md#next-connectorc-experiments).
 
 ## Current architecture
 
