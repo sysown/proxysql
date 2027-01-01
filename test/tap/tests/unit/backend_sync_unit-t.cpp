@@ -41,6 +41,38 @@ static void test_pipeline_shadow() {
 	route = {};
 	route.apply({9, Admission::Learn}, 17, true);
 	ok(!route.allows(17), "a rewritten query cannot train the original digest");
+	// No variable strings or per-request allocation are needed for timing.
+	struct Hostgroup { unsigned hid; } hg {17};
+	struct Server { Hostgroup* myhgc; unsigned port; const char* address; } server {&hg, 3306, "localhost"};
+	struct Userinfo { uint64_t hash; } userinfo {10};
+	struct Connection {
+		Server* parent;
+		Userinfo* userinfo;
+		uint32_t var_hash[3];
+	} conn {&server, &userinfo, {1, 2, 0}};
+	route = {Admission::Allow, 7, 17};
+	const auto key_for = [&](uint64_t digest) {
+		return history_key(conn, route, digest, 1, 1, 0, 3, [](int i) { return i == 1; });
+	};
+	const auto key = key_for(100);
+	ok(key == key_for(100) && key != key_for(101), "timing history distinguishes query digests");
+	conn.var_hash[1]++;
+	ok(key == key_for(100), "non-semantic variable changes do not fragment history");
+	conn.var_hash[0]++;
+	ok(key != key_for(100), "tracked variable changes produce a separate timing history");
+	const auto changed = key_for(100);
+	userinfo.hash++;
+	ok(changed != key_for(100), "identity and schema hash changes produce a separate timing history");
+	History lookups;
+	policy.samples = 1;
+	lookups.get(key).observe(100, policy, true);
+	ok(!lookups.ready(changed, 101, policy, Admission::Learn) &&
+	   lookups.ready(changed, 101, policy, Admission::Allow),
+	   "a missing timing sample follows the configured admission mode");
+	for (uint64_t i = 1; i < 400; ++i)
+		lookups.ready(key + i, 101, policy, Admission::Learn);
+	ok(lookups.ready(key, 101, policy, Admission::Learn),
+	   "checking other keys cannot evict learned timing state");
 	Observation obs;
 	History samples;
 	unsigned long long counts[counter_count] {};
@@ -171,7 +203,7 @@ static void test_null_handling() {
 
 int main() {
 #ifdef PROXYSQL40
-	plan(47);
+	plan(53);
 	test_pipeline_shadow();
 #else
 	plan(17);

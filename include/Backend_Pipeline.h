@@ -9,8 +9,11 @@ namespace pgsql_pipeline { struct Lease; }
 #include <cstddef>
 #include <cstring>
 #include <cstdint>
-#include <string>
 #include <unordered_map>
+#ifndef SPOOKYV2
+#include "SpookyV2.h"
+#define SPOOKYV2
+#endif
 
 // Shared admission, capacity and timing policy.
 namespace backend_pipeline {
@@ -111,7 +114,7 @@ bool reserve(Server* server, const Capacity& capacity) {
 }
 #endif
 
-// One entry per worker, server, rule and exact effective state. A miss or
+// One entry per worker, server, rule and tracked state. A miss or
 // eviction starts cold. A slow sample affects subsequent requests only.
 struct Window {
 	uint64_t resume_at = 0;
@@ -181,7 +184,7 @@ public:
 
 class History {
 	std::unordered_map<unsigned, CheckoutWait> waits;
-	std::unordered_map<std::string, Window> windows;
+	std::unordered_map<uint64_t, Window> windows;
 public:
 	void checkout(unsigned hid, uint64_t now, uint64_t started) {
 		if (now <= started) return;
@@ -194,7 +197,12 @@ public:
 		return it == waits.end() ? policy.fast_us : it->second.threshold(now, policy.fast_us);
 	}
 
-	Window& get(const std::string& key) {
+	bool ready(uint64_t key, uint64_t now, const Policy& policy, Admission mode) const {
+		const auto it = windows.find(key);
+		return it == windows.end() ? mode == Admission::Allow : it->second.ready(now, policy, mode);
+	}
+
+	Window& get(uint64_t key) {
 		auto it = windows.find(key);
 		if (it != windows.end()) return it->second;
 		if (windows.size() == 256) windows.erase(windows.begin());
@@ -261,7 +269,7 @@ struct Observation {
 	uint64_t elapsed = 0;
 	bool success = false;
 	bool slow = false;
-	std::string key;
+	uint64_t key = 0;
 	Policy policy;
 	Admission admission = Admission::None;
 
@@ -282,7 +290,7 @@ struct Observation {
 		admission = mode;
 		++counts[matched && !setup ? Counter::as_is : Counter::setup];
 		++counts[Counter::ready];
-		eligible = history.get(key).ready(now, policy, mode);
+		eligible = history.ready(key, now, policy, mode);
 		if (eligible) ++counts[Counter::eligible];
 		stage = Running;
 		started = now;
@@ -358,34 +366,26 @@ bool variables_match(Connection* client, Connection* server, int count, Skip ski
 	return true;
 }
 
-// Keep history separate across servers, settings, query rules and reloads.
+// Timing is a heuristic. Reuse the existing identity and variable hashes;
+// this key is never used to decide whether two sessions can share a backend.
 template<class Connection, class Skip>
-bool history_key(std::string& key, const Connection& conn, const Selection& rule, uint64_t digest,
-                 unsigned servers, unsigned variables, uint64_t options, const char* database,
-                 int count, Skip skip) {
-	auto number = [&](auto value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
-	auto text = [&](const char* value) {
-		if (!value) return false;
-		const size_t len = strlen(value) + 1;
-		if (key.size() + len > 4096) return false;
-		key.append(value, len);
-		return true;
-	};
+uint64_t history_key(const Connection& conn, const Selection& rule, uint64_t digest,
+                     unsigned servers, unsigned variables, uint64_t options, int count, Skip skip) {
 	const auto& server = *conn.parent;
-	number(rule.generation);
-	number(digest);
-	number(servers);
-	number(variables);
-	number(server.myhgc->hid);
-	number(server.port);
-	number(options);
-	if (!text(server.address) || !text(conn.userinfo->username) || !text(database)) return false;
+	SpookyHash hash;
+	hash.Init(conn.userinfo->hash, digest);
+	const uint64_t fields[] = {rule.generation, servers, variables, server.myhgc->hid,
+		static_cast<uint64_t>(server.port), options};
+	hash.Update(fields, sizeof(fields));
+	hash.Update(server.address, strlen(server.address) + 1);
 	for (int i = 0; i < count; ++i) {
 		if (skip(i) || !conn.var_hash[i]) continue;
-		number(i);
-		if (!text(conn.variables[i].value)) return false;
+		const uint32_t entry[] = {static_cast<uint32_t>(i), conn.var_hash[i]};
+		hash.Update(entry, sizeof(entry));
 	}
-	return true;
+	uint64_t key, unused;
+	hash.Final(&key, &unused);
+	return key;
 }
 } // namespace backend_pipeline
 #endif // PROXYSQL40

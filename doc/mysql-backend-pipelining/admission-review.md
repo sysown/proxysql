@@ -22,6 +22,6 @@ The query digest cannot establish that an arbitrary function, view or generated 
 
 A successful check before and after ordinary synchronization counts as `as_is` if no setup intervened. A backend that only became compatible after synchronization counts as `setup`. Both contribute to `ready`. Only the former could have joined a collecting batch immediately. A synchronized backend can start a new batch.
 
-The worker keys timing by rule generation, digest, configuration versions, server, flags, identity, schema and tracked values. It keeps up to 256 windows and rejects a serialized key over 4096 bytes even for `allow`. The [timing policy](shadow.md#adaptive-slow-query-threshold) applies to both categories of ready requests. The counters do not report the intersection of `as_is` and `eligible`.
+The worker keys timing by rule generation, digest, configuration versions, server, flags and existing identity and tracked variable hashes. It keeps up to 256 windows with fixed-size keys. Backend compatibility is checked independently. The [timing policy](shadow.md#adaptive-slow-query-threshold) applies to both categories of ready requests. The counters do not report the intersection of `as_is` and `eligible`.
 
 The isolated driver also needs checkout pressure on the same worker and hostgroup, warning mode `ignore` and capacity for a new lease or an open slot on a compatible lease. Use `Backend_pipeline_bench_followers` to count commands actually submitted behind another command.

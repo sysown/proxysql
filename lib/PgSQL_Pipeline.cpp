@@ -244,7 +244,7 @@ bool PgSQL_Session::pipeline_try_join() {
 	for (auto* lease : thread->pipelines) {
 		if (!lease->collecting || lease->slots.size() == lease->depth) continue;
 		auto* conn = lease->conn;
-		std::string key;
+		uint64_t key;
 		if (!pipeline_can_join(conn, key)) continue;
 		unsigned id = 0;
 		if (request == PROCESSING_STMT_EXECUTE) {
@@ -254,7 +254,7 @@ bool PgSQL_Session::pipeline_try_join() {
 		if (!lease->enqueue(*this, id)) return false;
 		auto* counts = thread->status_variables.stvar + st_var_pipeline_evaluated;
 		if (id) pipeline_shadow.prepared(true, counts);
-		pipeline_shadow.key = std::move(key);
+		pipeline_shadow.key = key;
 		pipeline_shadow.policy = conn->parent->myhgc->pipeline_policy.load();
 		pipeline_shadow.before_sync(true);
 		pipeline_shadow.start(thread->pipeline_history, current_hostgroup, qpo->pipeline.admission, monotonic_time(), counts);

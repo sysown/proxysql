@@ -5445,7 +5445,7 @@ static bool pipeline_matches_backend(PgSQL_Connection* client, PgSQL_Connection*
 }
 
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
-bool PgSQL_Session::pipeline_can_join(PgSQL_Connection* conn, std::string& key) {
+bool PgSQL_Session::pipeline_can_join(PgSQL_Connection* conn, uint64_t& key) {
 	auto* server = conn->parent;
 	auto* hg = server->myhgc;
 	if (hg->hid != static_cast<unsigned>(current_hostgroup) || !pgsql_thread___multiplexing ||
@@ -5455,10 +5455,9 @@ bool PgSQL_Session::pipeline_can_join(PgSQL_Connection* conn, std::string& key) 
 	if (policy.warnings == backend_pipeline::Warnings::Disabled) return false;
 	auto* stmt = CurrentQuery.extended_query_info.stmt_info;
 	auto digest = stmt ? stmt->digest : CurrentQuery.QueryParserArgs.digest;
-	return backend_pipeline::history_key(key, *conn, qpo->pipeline, digest, PgHGM->servers_table_version_relaxed(),
-		GloPTH->get_global_version(), conn->native_mode, conn->userinfo->dbname,
-		PGSQL_NAME_LAST_HIGH_WM, pgsql_skip_variable) &&
-		thread->pipeline_history.get(key).ready(monotonic_time(), policy, qpo->pipeline.admission);
+	key = backend_pipeline::history_key(*conn, qpo->pipeline, digest, PgHGM->servers_table_version_relaxed(),
+		GloPTH->get_global_version(), conn->native_mode, PGSQL_NAME_LAST_HIGH_WM, pgsql_skip_variable);
+	return thread->pipeline_history.ready(key, monotonic_time(), policy, qpo->pipeline.admission);
 }
 
 bool PgSQL_Session::pipeline_encode(std::string& out, unsigned id) {
@@ -5513,9 +5512,7 @@ void PgSQL_Session::pipeline_shadow_check(PgSQL_Connection* conn, bool before_sy
 	const auto* stmt = batch ? extq_entries.front().stmt.get() :
 		status == PROCESSING_STMT_EXECUTE ? info.extended_query_info.stmt_info : nullptr;
 	const auto digest = stmt ? stmt->digest : info.QueryParserArgs.digest;
-	if (!matches || !history_key(obs.key, *conn, qpo->pipeline, digest, PgHGM->servers_table_version_relaxed(),
-	    GloPTH->get_global_version(), conn->native_mode, conn->userinfo->dbname,
-	    PGSQL_NAME_LAST_HIGH_WM, pgsql_skip_variable)) {
+	if (!matches) {
 		++counts[st_var_pipeline_reject_state];
 		obs = {};
 		return;
@@ -5524,6 +5521,8 @@ void PgSQL_Session::pipeline_shadow_check(PgSQL_Connection* conn, bool before_sy
 		const bool hit = batch ? !extq_entries.front().parse_id : info.extended_query_info.stmt_backend_id != 0;
 		if (!obs.prepared(hit, counts + st_var_pipeline_evaluated)) return;
 	}
+	obs.key = history_key(*conn, qpo->pipeline, digest, PgHGM->servers_table_version_relaxed(),
+		GloPTH->get_global_version(), conn->native_mode, PGSQL_NAME_LAST_HIGH_WM, pgsql_skip_variable);
 	obs.start(thread->pipeline_history, hg->hid, qpo->pipeline.admission, monotonic_time(),
 		counts + st_var_pipeline_evaluated);
 }

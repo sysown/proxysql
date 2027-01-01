@@ -7593,10 +7593,10 @@ static bool pipeline_matches_backend(MySQL_Connection* client, MySQL_Connection*
 	return backend_pipeline::variables_match(client, server, SQL_NAME_LAST_HIGH_WM, pipeline_skip_variable);
 }
 
-static bool pipeline_history_key(std::string& key, const MySQL_Connection& conn, uint64_t digest,
-                                 const MySQL_Query_Processor_Output& policy) {
-	return backend_pipeline::history_key(key, conn, policy.pipeline, digest, MyHGM->servers_table_version_relaxed(),
-		GloMTH->get_global_version(), conn.options.client_flag, conn.userinfo->schemaname,
+static uint64_t pipeline_history_key(const MySQL_Connection& conn, uint64_t digest,
+                                     const MySQL_Query_Processor_Output& policy) {
+	return backend_pipeline::history_key(conn, policy.pipeline, digest, MyHGM->servers_table_version_relaxed(),
+		GloMTH->get_global_version(), conn.options.client_flag,
 		SQL_NAME_LAST_HIGH_WM, pipeline_skip_variable);
 }
 
@@ -7639,12 +7639,13 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 	}
 	const auto* stmt = CurrentQuery.stmt_info;
 	const uint64_t digest = stmt ? stmt->digest : CurrentQuery.QueryParserArgs.digest;
-	if (!matches || !pipeline_history_key(observation.key, *conn, digest, *qpo)) {
+	if (!matches) {
 		++counts[st_var_pipeline_reject_state];
 		observation = {};
 		return;
 	}
 	if (stmt && !observation.prepared(CurrentQuery.mysql_stmt != nullptr, counts + st_var_pipeline_evaluated)) return;
+	observation.key = pipeline_history_key(*conn, digest, *qpo);
 	observation.start(thread->pipeline_history, hg->hid, qpo->pipeline.admission, monotonic_time(),
 		counts + st_var_pipeline_evaluated);
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
@@ -7654,7 +7655,7 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 }
 
 #if defined(PROXYSQL_PIPELINE_BENCHMARK)
-bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, std::string& key) {
+bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, uint64_t& key) {
 	const auto policy = conn->parent->myhgc->pipeline_policy.load();
 	if (policy.warnings != backend_pipeline::Warnings::Ignore ||
 	    !pipeline_policy_allows(conn->parent, current_hostgroup, policy)) return false;
@@ -7663,8 +7664,8 @@ bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, std::string& key) 
 	    !pipeline_matches_backend(client_myds->myconn, conn, auth)) return false;
 	const auto* stmt = CurrentQuery.stmt_info;
 	const auto digest = stmt ? stmt->digest : CurrentQuery.QueryParserArgs.digest;
-	return pipeline_history_key(key, *conn, digest, *qpo) &&
-		thread->pipeline_history.get(key).ready(monotonic_time(),
+	key = pipeline_history_key(*conn, digest, *qpo);
+	return thread->pipeline_history.ready(key, monotonic_time(),
 			policy, qpo->pipeline.admission);
 }
 #endif

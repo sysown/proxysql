@@ -296,7 +296,7 @@ bool MySQL_Session::pipeline_try_join() {
 		auto* conn = lease->conn;
 		auto* hg = conn->parent->myhgc;
 		if (hg->hid != static_cast<unsigned>(current_hostgroup)) continue;
-		std::string key;
+		uint64_t key;
 		if (!pipeline_can_join(conn, key)) continue;
 		MYSQL_STMT* stmt = nullptr;
 		if (CurrentQuery.stmt_info) {
@@ -310,7 +310,7 @@ bool MySQL_Session::pipeline_try_join() {
 		}
 		auto* counts = thread->status_variables.stvar + st_var_pipeline_evaluated;
 		if (stmt) pipeline_shadow.prepared(true, counts);
-		pipeline_shadow.key = std::move(key);
+		pipeline_shadow.key = key;
 		pipeline_shadow.policy = hg->pipeline_policy.load();
 		pipeline_shadow.adaptive_cooldown = hg->pipeline_capacity.load().adaptive_cooldown;
 		pipeline_shadow.before_sync(true);

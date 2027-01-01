@@ -485,7 +485,7 @@ private:
 	friend struct pgsql_pipeline::Lease;
 	PgSQL_Session** pipeline_recipient = nullptr;
 	bool pipeline_try_join();
-	bool pipeline_can_join(PgSQL_Connection*, std::string&);
+	bool pipeline_can_join(PgSQL_Connection*, uint64_t&);
 	bool pipeline_promote(PgSQL_Connection*);
 	bool pipeline_encode(std::string& out, unsigned id);
 	void pipeline_disown();
