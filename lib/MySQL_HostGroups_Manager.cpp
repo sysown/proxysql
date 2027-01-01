@@ -7242,7 +7242,8 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 				const auto* ignored = myhgc->attributes.ignore_session_variables_text;
 				if (warnings != pipe->end() && (*warnings == "capture" || *warnings == "ignore") &&
 				    backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored) &&
-				    (!j.contains("handle_warnings") || j["handle_warnings"] == 0 || j["handle_warnings"] == 1)) {
+				    (!j.contains("handle_warnings") || (j["handle_warnings"].is_number_integer() &&
+					(j["handle_warnings"] == 0 || j["handle_warnings"] == 1)))) {
 					policy.warnings = *warnings == "capture" ? Warnings::Capture : Warnings::Ignore;
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
 					const auto adaptive = pipe->find("adaptive_cooldown");

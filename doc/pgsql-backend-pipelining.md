@@ -80,7 +80,7 @@ python3 -B doc/mysql-backend-pipelining/pgsql_shadow_probe.py ./src/proxysql
 
 The probe checks off and shadow behavior, normal reads, row locks, multi-statements, transactions, error recovery, prepared hits and misses after a pool drain, learning, rule reloads, hostgroup opt-out and a changed search path.
 
-For the isolated build, also run the [cross-session probe](mysql-backend-pipelining/pgsql_driver_probe.py). It locks the target table, verifies that followers were submitted before any reply, then releases the lock and checks a different result for each client. Plaintext and TLS runs cover simple and prepared executions, mixed batches with two SQL errors, a canceled command, a disconnected client and a stalled lease. The timeout case holds the lock for longer than 750 ms, verifies a single failure per outstanding pipelined request and checks that every surviving frontend can issue a fresh read.
+For the isolated build, also run the [cross-session probe](mysql-backend-pipelining/pgsql_driver_probe.py). It requires the `openssl` executable for its TLS fixture. It locks the target table, verifies that followers were submitted before any reply, then releases the lock and checks a different result for each client. Plaintext and TLS runs cover simple and prepared executions, mixed batches with two SQL errors, a canceled command, a disconnected client and a stalled lease. The timeout case holds the lock for longer than 750 ms, verifies a single failure per outstanding pipelined request and checks that every surviving frontend can issue a fresh read.
 
 ```sh
 python3 -B doc/mysql-backend-pipelining/pgsql_driver_probe.py ./src/proxysql

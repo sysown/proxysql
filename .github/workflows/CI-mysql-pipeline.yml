@@ -31,12 +31,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Install build and disposable MySQL test dependencies
+      - name: Install build and disposable database test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential automake libtool cmake \
             bison flex pkg-config libgnutls28-dev libssl-dev libunwind-dev uuid-dev libncurses-dev \
-            libicu-dev libevent-dev libtirpc-dev zlib1g-dev libzstd-dev mysql-server-core-8.0 python3-pymysql zstd
+            libicu-dev libevent-dev libtirpc-dev zlib1g-dev libzstd-dev mysql-server-core-8.0 python3-pymysql zstd \
+            postgresql-16 libpq-dev python3-psycopg2 openssl
           sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Build the experimental 4.0 core with AddressSanitizer
         env:
@@ -57,4 +58,4 @@ jobs:
       - name: Check text forwarding, recovery, diagnostics and worker batches
         env:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
-        run: make -C test mysql-pipeline
+        run: make -C test mysql-pipeline pgsql-pipeline

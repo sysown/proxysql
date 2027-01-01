@@ -200,8 +200,10 @@ struct Lease {
 			PgSQL_Backend_Msg msg;
 			auto rc = conn->native_framer.next(msg);
 			if (rc == FRAME_NEED_MORE) break;
-			if (rc != FRAME_OK || !consume(msg)) return false;
-			bytes += msg.payload_len + 5;
+			if (rc != FRAME_OK) return false;
+			const bool forwarded = slots[head].recipient && msg.type != '2';
+			if (!consume(msg)) return false;
+			if (forwarded) bytes += msg.payload_len + 5;
 		}
 		stats[st_var_queries_backends_bytes_recv] += bytes;
 		__sync_fetch_and_add(&conn->parent->bytes_recv, bytes);

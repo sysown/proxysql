@@ -2,7 +2,7 @@
 
 [Admission and counters](../shadow.md) · [Worker implementation](../driver.md) · [Ordinary execution](../ordinary-warnings.md)
 
-The harness runs stock Sysbench workloads and custom Lua workloads for [ordinary execution](../ordinary-warnings.md). Benchmark outputs belong in a separate output directory outside the repository. The optional benchmark suite sends real batches to a disposable database. Use only the isolated test build for this suite. Normal builds cannot enable the driver.
+The harness runs stock Sysbench workloads and custom Lua workloads for [ordinary execution](../ordinary-warnings.md). Benchmark outputs belong in a separate output directory outside the repository. Build with `NOJEMALLOC=1` for the allocation-interposition profiler (`metadata_profile.py`). The optional benchmark suite sends real batches to a disposable database. Use only the isolated test build for this suite. Normal builds cannot enable the driver.
 
 ## Reproduce
 
@@ -49,7 +49,7 @@ bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/near-capa
 
 ## Workload
 
-Use 500 closed-loop clients, four workers, one server capped at 40 connections, a 40% pipeline cap on that server (16 connections across all workers) and a maximum depth of 64. Delay only responses from the MySQL port. The added round-trip delays are 0, 100 and 500 µs. Timed runs use TCP without TLS or compression. The separate [integration probe](../pipeline_probe.py) exercises TLS and compression.
+Use 500 closed-loop clients, four workers, one server capped at 40 connections, a 40% pipeline cap on that server (16 connections across all workers) and a maximum depth of 64. Delay only responses from the MySQL port. The added round-trip delays are 0, 100 and 500 µs. Timed runs use TCP without TLS or compression. The `ordinary` and `metadata` suites use one worker and ten backend connections. The `ordinary` suite uses delays of 0 and 100 µs, while `metadata` uses 0 µs only. The separate [integration probe](../pipeline_probe.py) exercises TLS and compression.
 
 | Case | Script | Prepared mode | Queries per event |
 |---|---|---|---:|
@@ -57,7 +57,7 @@ Use 500 closed-loop clients, four workers, one server capped at 40 connections, 
 | text | `oltp_point_select` | disable | 1 |
 | mix | `oltp_read_only --skip-trx=on` | auto | 14 |
 
-Each arm starts a fresh ProxySQL. Except for the cooldown sweep, it warms up for 10 seconds and measures for 20 seconds. At each workload and delay the full suite runs off, shadow, benchmark, benchmark, shadow, off. A separate text shadow run at each delay relaxes the timing budget. The paired suite runs off, benchmark, benchmark, off and omits the shadow controls. All modes use one explicit allow rule and zero retries. Only the followers suite switches binaries within a run. The full and paired suites use warning policy `ignore` throughout. The shadow-only suite uses `capture`.
+Each arm starts a fresh ProxySQL. Except for the cooldown, ordinary and metadata sweeps, it warms up for 10 seconds and measures for 20 seconds. At each workload and delay the full suite runs off, shadow, benchmark, benchmark, shadow, off. A separate text shadow run at each delay relaxes the timing budget. The paired suite runs off, benchmark, benchmark, off and omits the shadow controls. All modes use one explicit allow rule and zero retries. Only the followers suite switches binaries within a run. The full and paired suites use warning policy `ignore` throughout. The shadow-only suite uses `capture`.
 
 The adaptive and followers suites omit `fast_us` and `cooldown_ms` to exercise the defaults of a 500 ms ceiling and 1 second cooldown. Both use the [adaptive threshold](../shadow.md#adaptive-slow-query-threshold). The adaptive suite runs one off and one enabled arm at each delay. The followers suite takes the current binary first and the earlier total-time binary last. At each delay, repetitions 1 and 4 use total latency. Repetitions 2 and 3 time followers from the preceding complete reply. The harness writes the two binary hashes in total, previous-reply order. Build the current driver following [the driver instructions](../driver.md#build-and-verify). To build the total-time control, use a separate source copy and pass zero for the preceding reply timestamp to `slow_response`.
 
@@ -73,7 +73,7 @@ The mean number queued is the increase in `stats_mysql_hostgroup_connection_pool
 
 ## Interpretation
 
-Sysbench reports throughput over the measurement window and p95 latency per event. Mix latency covers fourteen reads. CPU cost uses ProxySQL user and system CPU time divided by the increase in `Questions` during the middle 10 seconds, between the 5 s and 15 s Sysbench reports, or during the shorter interval above for the cooldown sweep. It excludes MySQL and load generator CPU. Counters cover the same interval as CPU. [report.py](report.py) averages per-run QPS, CPU cost and p95 for each pair and pools counters before dividing. Pooled overall CPU uses total process time divided by total questions in each mode.
+Sysbench reports throughput over the measurement window and p95 latency per event. Mix latency covers fourteen reads. CPU cost uses ProxySQL user and system CPU time divided by the increase in `Questions` during the middle 10 seconds, between the 5 s and 15 s Sysbench reports, or during the shorter interval above for the cooldown, ordinary and metadata sweeps. It excludes MySQL and load generator CPU. Counters cover the same interval as CPU. [report.py](report.py) averages per-run QPS, CPU cost and p95 for each pair and pools counters before dividing. Pooled overall CPU uses total process time divided by total questions in each mode.
 
 The prepared hit rate uses only executions reaching the backend statement check. Initial misses can occur during warmup. A hit can still be in cooldown. A miss takes the ordinary prepare-and-execute path and contributes no timing sample. Successful multirow replies contribute normal timing samples.
 

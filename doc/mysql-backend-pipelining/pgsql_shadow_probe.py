@@ -155,7 +155,7 @@ def run(binary, native):
             prepared(db, b"by_id", b"SELECT label FROM sample WHERE id=$1")
             expect("Parse", evaluated=0)
             prepared(db, b"by_id")
-            expect("prepared execution", eligible=1, ps_hits=1)
+            expect("prepared execution", eligible=1, ps_hits=1, as_is=1, setup=0)
             for status in ("OFFLINE_SOFT", "ONLINE"):
                 admin.execute("UPDATE pgsql_servers SET status=%s WHERE hostgroup_id=17", (status,))
                 admin.execute("LOAD PGSQL SERVERS TO RUNTIME")

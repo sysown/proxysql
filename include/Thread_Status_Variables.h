@@ -1,4 +1,5 @@
-#pragma once
+#ifndef __CLASS_THREAD_STATUS_VARIABLES_H
+#define __CLASS_THREAD_STATUS_VARIABLES_H
 #include "Backend_Pipeline.h"
 
 // Both protocol workers already use these indices in status_variables.stvar.
@@ -74,3 +75,5 @@ enum MySQL_Thread_status_variable {
 #endif
 	MY_st_var_END
 };
+
+#endif // __CLASS_THREAD_STATUS_VARIABLES_H

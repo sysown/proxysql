@@ -1,4 +1,5 @@
-#pragma once
+#ifndef __CLASS_BACKEND_PIPELINE_H
+#define __CLASS_BACKEND_PIPELINE_H
 
 #ifdef PROXYSQL40
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
@@ -361,3 +362,5 @@ uint64_t history_key(const Connection& conn, const Selection& rule, uint64_t dig
 }
 } // namespace backend_pipeline
 #endif // PROXYSQL40
+
+#endif // __CLASS_BACKEND_PIPELINE_H

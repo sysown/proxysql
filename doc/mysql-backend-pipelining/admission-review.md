@@ -24,4 +24,4 @@ A backend that passes the ordinary exact checkout predicate at dispatch counts a
 
 The worker keys timing by rule generation, digest, configuration versions, server, flags and existing identity and tracked variable hashes. It keeps up to 256 windows with fixed-size keys. Backend compatibility is checked independently. The [timing policy](shadow.md#adaptive-slow-query-threshold) applies to both categories of ready requests. The counters do not report the intersection of `as_is` and `eligible`.
 
-The isolated driver also needs checkout pressure on the same worker and hostgroup, warning mode `ignore` and capacity for a new lease or an open slot on a compatible lease. Use `Backend_pipeline_bench_followers` to count commands actually submitted behind another command.
+The isolated driver also needs checkout pressure on the same worker and hostgroup, explicit compatible warning mode `capture` or `ignore` and capacity for a new lease or an open slot on a compatible lease. Use `Backend_pipeline_bench_followers` to count commands actually submitted behind another command.

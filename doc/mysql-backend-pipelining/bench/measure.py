@@ -214,9 +214,13 @@ def run(case, rtt, mode, rep, budget, suite='shadow', clients=500):
     result = dict(case=case, delay_us=rtt, mode=mode, rep=rep, fast_us=budget, qps=qps, clients=clients,
                   p95_ms=field(r'95th percentile:\s+([\d.]+)'), errors=errors, reconnects=reconn,
                   pool0=n0, pool1=n1, hz=ticks, slow_before=start['slow'], **d)
-    with open('runs.csv', 'a') as f:
-        writer = csv.DictWriter(f, fieldnames=result, lineterminator='\n')
-        if not f.tell():
+    with open('runs.csv', 'a+') as f:
+        f.seek(0)
+        header = next(csv.reader(f), None)
+        if header is not None and set(header) != set(result):
+            raise ValueError('runs.csv has a different counter schema; use a new output directory')
+        writer = csv.DictWriter(f, fieldnames=header or list(result), lineterminator='\n')
+        if header is None:
             writer.writeheader()
         writer.writerow(result)
     print(name, qps, round(cpu / sec, 3), round(cpu * 1e6 / d['Questions'], 3), d)

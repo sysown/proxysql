@@ -70,7 +70,10 @@ def run(binary, port, samples):
                                 start = struct.unpack_from('QQQ', tally.read_bytes())
                                 sp.run(command, check=True, stdout=sp.DEVNULL)
                                 end = struct.unpack_from('QQQ', tally.read_bytes())
-                                table.writerow([*key, *measured[key], *[a-b for a,b in zip(end,start)]])
+                                delta_alloc = [a-b for a, b in zip(end, start)]
+                                if mode == 'off' and not any(delta_alloc):
+                                    raise RuntimeError('Allocator hook inactive; build ProxySQL with NOJEMALLOC=1')
+                                table.writerow([*key, *measured[key], *delta_alloc])
                                 sys.stdout.flush()
                             delta = counter(c, 'direct_text_metadata') - before
                             assert delta == (samples*width if mode == 'direct-metadata' else 0), (key, delta)

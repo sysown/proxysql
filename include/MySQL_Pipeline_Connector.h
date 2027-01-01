@@ -1,4 +1,5 @@
-#pragma once
+#ifndef __CLASS_MYSQL_PIPELINE_CONNECTOR_H
+#define __CLASS_MYSQL_PIPELINE_CONNECTOR_H
 
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 #include <mysql.h>
@@ -43,3 +44,5 @@ struct Operation {
 };
 }
 #endif
+
+#endif // __CLASS_MYSQL_PIPELINE_CONNECTOR_H

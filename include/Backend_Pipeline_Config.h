@@ -1,4 +1,5 @@
-#pragma once
+#ifndef __CLASS_BACKEND_PIPELINE_CONFIG_H
+#define __CLASS_BACKEND_PIPELINE_CONFIG_H
 #ifdef PROXYSQL40
 #include "Backend_Pipeline.h"
 #include "../deps/json/json.hpp"
@@ -42,3 +43,5 @@ inline bool configure_limits(const nlohmann::json& pipe, Policy& policy, Capacit
 }
 } // namespace backend_pipeline
 #endif
+
+#endif // __CLASS_BACKEND_PIPELINE_CONFIG_H

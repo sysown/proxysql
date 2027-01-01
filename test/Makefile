@@ -36,7 +36,13 @@ MYSQL_PIPELINE_BINARY ?= $(PROXYSQL_PATH)/src/proxysql
 .PHONY: mysql-pipeline
 mysql-pipeline:
 	python3 -B $(MYSQL_PIPELINE_DIR)/probe.py
+	python3 -B $(MYSQL_PIPELINE_DIR)/policy_probe.py
 	python3 -B $(MYSQL_PIPELINE_DIR)/ordinary_warning_probe.py "$(MYSQL_PIPELINE_BINARY)" --experiment
 	python3 -B $(MYSQL_PIPELINE_DIR)/direct_result_probe.py "$(MYSQL_PIPELINE_BINARY)"
 	python3 -B $(MYSQL_PIPELINE_DIR)/warning_failure_probe.py "$(MYSQL_PIPELINE_BINARY)"
 	python3 -B $(MYSQL_PIPELINE_DIR)/pipeline_probe.py "$(MYSQL_PIPELINE_BINARY)"
+
+.PHONY: pgsql-pipeline
+pgsql-pipeline:
+	python3 -B $(MYSQL_PIPELINE_DIR)/pgsql_shadow_probe.py "$(MYSQL_PIPELINE_BINARY)"
+	python3 -B $(MYSQL_PIPELINE_DIR)/pgsql_driver_probe.py "$(MYSQL_PIPELINE_BINARY)"

@@ -3987,17 +3987,22 @@ handler_again:
 			}
 			if (default_hostgroup >= 0) {
 #ifdef PROXYSQL40
-				if (unlikely(pipeline_shadow.stage == backend_pipeline::Observation::Checkout ||
-				             pipeline_shadow.stage == backend_pipeline::Observation::Verifying))
+				if (unlikely(pipeline_shadow.stage == backend_pipeline::Observation::Checkout))
 					pipeline_shadow_check(myconn, true);
 #endif
 				if (handler_again___verify_backend_user_db()) {
+#ifdef PROXYSQL40
+					pipeline_shadow.setup = true;
+#endif
 					goto handler_again;
 				}
 				if (mirror == false) { // do not care about autocommit and charset if mirror
 					proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session %p , default_HG=%d server_myds DSS=%d , locked_on_HG=%d\n", this, default_hostgroup, mybe->server_myds->DSS, locked_on_hostgroup);
 					if (mybe->server_myds->DSS == STATE_READY || mybe->server_myds->DSS == STATE_MARIADB_GENERIC) {
 						if (handler_again___verify_init_connect()) {
+#ifdef PROXYSQL40
+							pipeline_shadow.setup = true;
+#endif
 							goto handler_again;
 						}
 						// The batch that only carries a Sync to a held connection sends no statement: a SET
@@ -4033,6 +4038,9 @@ handler_again:
 										goto __exit_DSS__STATE_NOT_INITIALIZED;
 									}
 									if (in_frame == 0 && pgsql_variables.verify_variable(this, i)) {
+#ifdef PROXYSQL40
+										pipeline_shadow.setup = true;
+#endif
 										goto handler_again;
 									}
 								}
@@ -4048,6 +4056,9 @@ handler_again:
 										goto __exit_DSS__STATE_NOT_INITIALIZED;
 									}
 									if (in_frame == 0 && pgsql_variables.verify_variable(this, i)) {
+#ifdef PROXYSQL40
+										pipeline_shadow.setup = true;
+#endif
 										goto handler_again;
 									}
 								}

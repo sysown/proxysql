@@ -19,11 +19,14 @@ def pool(admin):
 
 
 def wait_pool(admin, used):
-    for _ in range(150):
-        if pool(admin)[0] == used:
-            return pool(admin)[1]
+    deadline = time.monotonic() + 10
+    while True:
+        state = pool(admin)
+        if state[0] == used:
+            return state[1]
+        if time.monotonic() >= deadline:
+            raise AssertionError(('pool usage', used, state))
         time.sleep(.01)
-    raise AssertionError(('pool usage', used, pool(admin)))
 
 
 def settings(admin, enabled, experiment=False, metadata=True):
