@@ -1,6 +1,6 @@
 # MySQL backend pipeline benchmarks
 
-[Point-select CPU and metadata forwarding](metadata.md) · [Cooldown comparison](cooldown.md) · [Follower timing](followers.md) · [Earlier measurements](results.md) · [Admission and counters](../shadow.md) · [Worker implementation](../driver.md) · [Historical measurements](previous.md)
+[Point-select CPU, system calls and prepared statements](ordinary-costs.md) · [Metadata forwarding](metadata.md) · [Cooldown comparison](cooldown.md) · [Follower timing](followers.md) · [Earlier measurements](results.md) · [Admission and counters](../shadow.md) · [Worker implementation](../driver.md) · [Historical measurements](previous.md)
 
 The historical measurements predate digest-based admission and prepared execution support. The harness runs stock Sysbench workloads and custom Lua workloads for [ordinary execution](ordinary-experiments.md). The optional benchmark suite sends real batches to a disposable database. Use only the isolated test build for this suite. Normal builds cannot enable the driver.
 
