@@ -1612,10 +1612,9 @@ pgsql_query_cache_allocation_unit-t: $(PROXYSQL_PATH)/lib/PgSQL_Query_Cache.cpp
 # The bounds fixture exercises the production tokenizer's internal compression stages.
 pgsql_digest_bounds_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp $(PROXYSQL_PATH)/include/digest_fast_path.h
 
-# These tests instantiate header-only ParserSQL cache templates. Extracted
-# header timestamps may predate the object built against a previous archive.
-$(ODIR)/unit-bundles/query_digest_parser_parity_unit-t.o: $(PARSERSQL_LDIR)/libsqlparser.a
-query_classification_cache_unit-t: $(PROXYSQL_PATH)/include/query_classification_cache.h $(PROXYSQL_PATH)/include/query_digest_cache.h $(PARSERSQL_LDIR)/libsqlparser.a
+# The standalone targets also include these header-only caches.
+query_digest_parser_parity_unit-t: $(PROXYSQL_PATH)/include/query_digest_cache.h
+query_classification_cache_unit-t: $(PROXYSQL_PATH)/include/query_classification_cache.h $(PROXYSQL_PATH)/include/query_digest_cache.h
 
 # Compiles both tokenizers again, without their shortcuts, as the reference.
 digest_fast_path_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp $(PROXYSQL_PATH)/lib/c_tokenizer.cpp \

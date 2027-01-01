@@ -247,12 +247,7 @@ $(GIT_VERSION_STAMP): FORCE | $(ODIR)
 $(ODIR)/ProxySQL_Build_Id.oo: $(GIT_VERSION_STAMP)
 
 # ParserSQL header/ABI updates accompany its rebuilt archive.
-$(addprefix $(ODIR)/,Query_Processor_ParserSQL.oo MySQL_ResultSet.oo MySQL_Session.oo PgSQL_Session.oo): $(PARSERSQL_LDIR)/libsqlparser.a
-ifeq ($(PROXYSQL31),1)
-$(addprefix $(ODIR)/,c_tokenizer.oo pgsql_tokenizer.oo Query_Processor.oo MySQL_Query_Processor.oo \
-    PgSQL_Query_Processor.oo MySQL_Thread.oo PgSQL_Thread.oo mysql_connection.oo PgSQL_Connection.oo \
-    MySQLFFTO.oo PgSQLFFTO.oo): $(PARSERSQL_LDIR)/libsqlparser.a
-endif
+$(addprefix $(ODIR)/,Query_Processor_ParserSQL.oo): $(PARSERSQL_LDIR)/libsqlparser.a
 
 $(ODIR)/%.oo: %.cpp $(HEADERS) $(MARIADB_BUILD_INPUTS) $(BUILD_FLAGS_STAMP)
 	$(CXX) -fPIC -c -o $@ $< $(MYCXXFLAGS) $(CXXFLAGS)
