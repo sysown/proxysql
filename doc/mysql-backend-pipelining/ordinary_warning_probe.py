@@ -26,10 +26,10 @@ def wait_pool(admin, used):
     raise AssertionError(('pool usage', used, pool(admin)))
 
 
-def settings(admin, enabled, experiment=False):
+def settings(admin, enabled, experiment=False, metadata=True):
     policy = {'handle_warnings': 1, 'capture_warnings': enabled}
     if experiment:
-        policy.update(learn_warnings=True, direct_text_rows=True, direct_text_metadata=True)
+        policy.update(learn_warnings=True, direct_text_rows=True, direct_text_metadata=metadata)
     value = json.dumps(policy)
     admin.execute('INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)', (value,))
     admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -84,13 +84,14 @@ def metadata_equivalence(admin, frontend):
             wire = binary_client(db)
             wire.modern = modern
             baseline = []
-            for fast in (False, True):
-                settings(admin, True, fast)
+            for fast, metadata in ((False, False), (True, False), (True, True)):
+                settings(admin, True, fast, metadata)
                 # With deprecated backend EOF, the synthetic metadata EOF
                 # reflects the previous status (including session setup).
                 wire.send([b'\x03SELECT n FROM fast WHERE id=1'])
                 check(wire.result(1) == ([b'\x0212'], 0), 'warm metadata comparison')
                 before = counter(admin, 'direct_text_metadata')
+                rows_before = counter(admin, "direct_text_rows")
                 for i, (sql, width, rows) in enumerate(cases):
                     wire.send([b'\x03' + sql.encode()])
                     wire.start_response()
@@ -108,7 +109,9 @@ def metadata_equivalence(admin, frontend):
                     check(field.startswith(b'\x03def') and b'\x01n\x01n' in field, 'filtered COM_FIELD_LIST')
                     wire.terminator(wire.next_packet())
                 count = counter(admin, 'direct_text_metadata') - before
-                check(count == (sum(case[1] for case in cases) if fast else 0), ('metadata count', count))
+                check(count == (sum(case[1] for case in cases) if metadata else 0), ('metadata count', count))
+                row_count = counter(admin, "direct_text_rows") - rows_before
+                check(row_count == (sum(case[2] for case in cases) if fast else 0), ("row count", row_count))
     settings(admin, False)
     print('PASS byte-identical metadata, rows and EOF for both frontend modes and wide headers', flush=True)
 

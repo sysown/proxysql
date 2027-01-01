@@ -8565,7 +8565,9 @@ handler_again:
 							// start sending to frontend if mysql_thread___threshold_resultset_size is reached
 							case 1:
 							case 3:
-								if (myconn->MyRS && myconn->MyRS->result && myconn->MyRS->resultset_size > (unsigned int) mysql_thread___threshold_resultset_size) {
+								// Only published results have a frontend writer. Direct text
+								// forwarding does not require a decoded connector result.
+								if (myconn->MyRS && myconn->MyRS->myprot && myconn->MyRS->resultset_size > (unsigned int) mysql_thread___threshold_resultset_size) {
 									myconn->MyRS->stream_resultset(client_myds->PSarrayOUT, CurrentQuery.stmt_info);
 								}
 								break;
@@ -11979,7 +11981,7 @@ void MySQL_Session::MySQL_Result_to_MySQL_wire(MYSQL *mysql, MySQL_ResultSet *My
                 return;
         }
 	if (MyRS) {
-		assert(MyRS->result);
+		assert(MyRS->myprot || mirror);
 		bool transfer_started=MyRS->transfer_started;
 		unsigned int result_start = client_myds->PSarrayOUT->len;
 		bool resultset_completed=MyRS->get_resultset(client_myds->PSarrayOUT);

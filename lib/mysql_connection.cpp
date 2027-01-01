@@ -1499,8 +1499,7 @@ static void read_direct_rows(void* arg) {
 		conn.MyRS->add_row(&raw);
 		if (conn.MyRS->resultset_size > op.row_limit) return;
 	}
-	conn.mysql_result->eof = 1;
-	conn.mysql_result->handle = nullptr;
+	// A paused read keeps USE_RESULT until the terminal packet or error.
 	conn.mysql->status = MYSQL_STATUS_READY;
 }
 
@@ -2194,26 +2193,15 @@ handler_again:
 			}
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 			if (ordinary.metadata) {
-				// Preserve the normal unbuffered result lifetime without allocating
-				// decoded field, length and row arrays for encoded data.
-				mysql_result = static_cast<MYSQL_RES*>(calloc(1, sizeof(MYSQL_RES)));
-				if (!mysql_result) {
-					delete MyRS_reuse;
-					MyRS_reuse = nullptr;
-					my_set_error(mysql, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, nullptr);
-					NEXT_IMMEDIATE(ASYNC_QUERY_END);
-				}
-				mysql_result->field_count = mysql->field_count;
-				mysql_result->handle = mysql;
+				// The staged header and encoded rows need no MYSQL_RES.
 				mysql->status = MYSQL_STATUS_USE_RESULT;
 			} else
 #endif
 			{
 				mysql_result = mysql_use_result(mysql);
+				if (!mysql_result) NEXT_IMMEDIATE(ASYNC_QUERY_END);
 			}
-			if (mysql_result==NULL) {
-				NEXT_IMMEDIATE(ASYNC_QUERY_END);
-			} else {
+			{
 				// since 'add_eof' utilizes 'warning_count,' we are setting the 'warning_count' here
 
 				// Note: There is a possibility of obtaining inaccurate warning_count and server_status at this point
@@ -2226,7 +2214,6 @@ handler_again:
 				MyRS_reuse = nullptr;
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 				if (ordinary.metadata) {
-					MyRS->result = mysql_result;
 					MyRS->finish_metadata();
 					myds->sess->thread->status_variables.stvar[st_var_direct_text_metadata] += MyRS->num_fields;
 				} else
@@ -2260,17 +2247,17 @@ handler_again:
 			}
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 			if (ordinary.direct) {
+				const auto rows = MyRS->num_rows;
 				const auto start = MyRS->resultset_size;
 				ordinary.row_limit = start + result_fetch_limit(myds->sess);
 				async_exit_status = ordinary.step(mysql_status(event, true), read_direct_rows, this);
 				auto* stats = myds->sess->thread->status_variables.stvar;
 				const auto bytes = MyRS->resultset_size - start;
 				if (bytes) {
-					stats[st_var_direct_text_rows] += MyRS->num_rows - mysql_result->row_count;
-					mysql_result->row_count = MyRS->num_rows;
+					stats[st_var_direct_text_rows] += MyRS->num_rows - rows;
 					account_result_bytes(*this, bytes);
 				}
-				if (!mysql_result->eof && !ordinary.error) {
+				if (mysql->status == MYSQL_STATUS_USE_RESULT && !ordinary.error) {
 					next_event(ASYNC_USE_RESULT_CONT);
 					break;
 				}
