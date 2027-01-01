@@ -878,8 +878,8 @@ void test_change_user_uses_requesting_policy(MySQL_Thread& worker) {
 		request.session->to_process = 1;
 		request.session->handler();
 		ok(request.session->status == WAITING_AWS_IAM_TOKEN &&
-			request.session->aws_iam_connection != nullptr &&
-			request.session->aws_iam_connection->backend_auth_type() == MySQLBackendAuthType::AWS_IAM &&
+			request.session->aws_iam_state && request.session->aws_iam_state->connection != nullptr &&
+			request.session->aws_iam_state->connection->backend_auth_type() == MySQLBackendAuthType::AWS_IAM &&
 			source.keys.size() == 1 && source.keys[0].database_user == kOtherUser &&
 			change_user_calls.load() == 0,
 			"different-user IAM reset acquires a fresh token for the requesting user");

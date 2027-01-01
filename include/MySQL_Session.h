@@ -763,37 +763,41 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	const char *passthrough_connect_fail_reason;
 
 #ifdef PROXYSQL40
-	// AWS IAM backend authentication state (v4.0 only).
-	// Owner-thread state for a fresh backend connection parked while an IAM
-	// token is acquired. Provider threads never receive any of these pointers.
-	AwsIamTokenSourceLease aws_iam_token_source_lease {};
-	AwsIamRequestHandle aws_iam_request_handle {};
-	AwsIamTokenKey aws_iam_token_key {};
-	AwsIamTokenResult aws_iam_completion {};
-	MySQL_Connection *aws_iam_connection { nullptr };
-	// Backend authentication policy (mysql_users.attributes 'backend_auth') of
-	// the session's backend user. Resolved on first use and kept for the life of
-	// the session, like the credentials in client userinfo: LOAD MYSQL USERS
-	// applies to new client connections only. Resolved again only if the user
-	// itself changes (COM_CHANGE_USER).
-	MySQLBackendAuthPolicy cached_backend_auth_policy {};
-	std::string cached_backend_auth_policy_user {};
-	bool cached_backend_auth_policy_valid { false };
-	const MySQLBackendAuthPolicy& backend_auth_policy_for(const char *backend_username);
-	uint64_t aws_iam_waiter_id { 0 };
-	unsigned long long aws_iam_deadline_us { 0 };
-	bool aws_iam_completion_ready { false };
-	bool aws_iam_waiting_session_counted { false };
-	// Authentication identity used by the current backend connect attempt.
-	// It outlives handshake-token cleanup so a terminal 1045 can invalidate
-	// only the exact failed cache generation before the connection is freed.
-	AwsIamTokenKey aws_iam_connect_token_key {};
-	uint64_t aws_iam_connect_token_generation { 0 };
-	bool aws_iam_fresh_token_retry_attempted { false };
-	// True once this session entered the AWS IAM backend-connect path, until
-	// cancel_aws_iam_wait() clears the IAM state again. Lets the reset and
-	// destroy paths of non-IAM sessions skip that cleanup entirely.
-	bool aws_iam_state_used { false };
+	// Only sessions starting an IAM backend connection need token/wait state.
+	// The worker owns it; provider threads never receive any of these pointers.
+	struct AwsIamState {
+		AwsIamTokenSourceLease token_source_lease {};
+		AwsIamRequestHandle request_handle {};
+		AwsIamTokenKey token_key {};
+		AwsIamTokenResult completion {};
+		MySQL_Connection* connection { nullptr };
+		uint64_t waiter_id { 0 };
+		unsigned long long deadline_us { 0 };
+		bool completion_ready { false };
+		bool waiting_session_counted { false };
+		// Retained until the connect attempt finishes, so an auth rejection
+		// can invalidate the exact token generation before retrying.
+		AwsIamTokenKey connect_token_key {};
+		uint64_t connect_token_generation { 0 };
+		bool fresh_token_retry_attempted { false };
+	};
+	std::unique_ptr<AwsIamState> aws_iam_state;
+
+	// Backend authentication policy is pinned to the authenticated session,
+	// like its credentials. The ordinary PASSWORD policy is shared; store
+	// resolved policy details only when needed. Reset/COM_CHANGE_USER clears
+	// the cache before a new identity is authenticated.
+	std::unique_ptr<MySQLBackendAuthPolicy> backend_auth_policy_storage;
+	std::string cached_backend_auth_policy_user;
+	bool cached_backend_auth_policy_has_user { false };
+	const MySQLBackendAuthPolicy* cached_backend_auth_policy { nullptr };
+	const MySQLBackendAuthPolicy* session_backend_auth_policy { nullptr };
+	const MySQLBackendAuthPolicy& backend_auth_policy_for(const char* backend_username);
+	const MySQLBackendAuthPolicy& resolve_backend_auth_policy_for_session();
+	const MySQLBackendAuthPolicy& backend_auth_policy_for_session() {
+		if (likely(session_backend_auth_policy != nullptr)) return *session_backend_auth_policy;
+		return resolve_backend_auth_policy_for_session();
+	}
 #endif // PROXYSQL40
 	// Fast forward grace close flags: track backend closure during fast forward mode
 	// to allow pending client data to drain before closing the session.

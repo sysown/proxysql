@@ -102,7 +102,7 @@ public:
 	void cancel(AwsIamRequestHandle handle) override {
 		if (handle.value != 0) {
 			if (cancel_observed_session != nullptr && cancel_observed_worker != nullptr) {
-				const uint64_t waiter_id = cancel_observed_session->aws_iam_waiter_id;
+				const uint64_t waiter_id = cancel_observed_session->aws_iam_state->waiter_id;
 				cancel_saw_live_waiter = waiter_id != 0 &&
 					cancel_observed_worker->aws_iam_waiters.count(waiter_id) == 1;
 				cancel_saw_waiting_metric = waiting_sessions == 1;
@@ -357,14 +357,14 @@ public:
 	// reservation held while the token is pending.
 	MySQL_Connection *selected_connection() const {
 		if (MySQL_Connection *attached = attached_connection()) return attached;
-		return session ? session->aws_iam_connection : nullptr;
+		return session && session->aws_iam_state ? session->aws_iam_state->connection : nullptr;
 	}
 
 	// True while waiting for a token: the reservation is held, nothing is
 	// attached to the backend stream, and the stream is not registered for poll.
 	bool waits_detached() const {
 		return session && session->status == WAITING_AWS_IAM_TOKEN &&
-			session->aws_iam_connection != nullptr && attached_connection() == nullptr &&
+			session->aws_iam_state && session->aws_iam_state->connection != nullptr && attached_connection() == nullptr &&
 			session->mybe->server_myds->poll_fds_idx < 0;
 	}
 
@@ -427,6 +427,49 @@ void test_password_decision_kept_when_iam_is_loaded(MySQL_Thread& worker) {
 	add_backend_user(kIamUser, "", "{\"backend_auth\":{\"type\":\"aws_iam\"}}");
 	add_backend_user(kPasswordUser, "ordinary-password", "");
 	add_backend_user(kMalformedPassthroughUser, "ordinary-password", "{\"backend_auth\":{\"type\":17}}");
+}
+
+// The ordinary query path reads a pinned policy without entering the resolver.
+// A new authentication identity still resolves again, including during an
+// unauthenticated backend-user mapping.
+void test_authenticated_policy_fast_path(MySQL_Thread& worker) {
+	GloMyAuth->set_all_inactive(USERNAME_BACKEND);
+	add_backend_user(kPasswordUser, "ordinary-password", "");
+	GloMyAuth->remove_inactives(USERNAME_BACKEND);
+	SessionFixture fixture(worker, kPasswordUser);
+	fixture.session->client_authenticated = true;
+	const auto& password = fixture.session->backend_auth_policy_for_session();
+	ok(password.type == MySQLBackendAuthType::PASSWORD &&
+		fixture.session->session_backend_auth_policy == &password &&
+		!fixture.session->backend_auth_policy_storage && !fixture.session->aws_iam_state,
+		"an authenticated password session pins the shared policy without allocating IAM state");
+	const bool reloaded = add_backend_user(kPasswordUser, "", "{\"backend_auth\":{\"type\":\"aws_iam\"}}");
+	ok(reloaded && &fixture.session->backend_auth_policy_for_session() == &password &&
+		fixture.session->backend_auth_policy_for_session().type == MySQLBackendAuthType::PASSWORD,
+		"the authenticated fast path preserves the session policy across LOAD MYSQL USERS");
+	fixture.session->set_status(WAITING_CLIENT_DATA);
+	fixture.frontend_stream->DSS = STATE_SLEEP;
+	while (!fixture.session->previous_status.empty()) fixture.session->previous_status.pop();
+	const unsigned char reset_packet[] = {1, 0, 0, 0, 0x1f}; // COM_RESET_CONNECTION
+	unsigned char* packet = static_cast<unsigned char*>(l_alloc(sizeof(reset_packet)));
+	memcpy(packet, reset_packet, sizeof(reset_packet));
+	fixture.frontend_stream->PSarrayIN->add(packet, sizeof(reset_packet));
+	fixture.run();
+	const bool cleared = fixture.session->session_backend_auth_policy == nullptr;
+	ok(cleared && fixture.session->backend_auth_policy_for_session().type == MySQLBackendAuthType::AWS_IAM &&
+		!fixture.session->aws_iam_state,
+		"COM_RESET_CONNECTION invalidates the pinned policy without allocating IAM connect state");
+	fixture.session->client_authenticated = false;
+	add_backend_user(kIamUser, "", "{\"backend_auth\":{\"type\":\"aws_iam\"}}");
+	add_backend_user(kPasswordUser, "ordinary-password", "");
+	add_backend_user(kMalformedPassthroughUser, "ordinary-password", "{\"backend_auth\":{\"type\":17}}");
+	SessionFixture unmapped(worker, kPasswordUser);
+	(void)unmapped.session->backend_auth_policy_for_session();
+	std::string mapped_user = kMalformedPassthroughUser;
+	unmapped.frontend->userinfo->set(&mapped_user[0], nullptr, nullptr, nullptr);
+	ok(unmapped.session->backend_auth_policy_for_session().type == MySQLBackendAuthType::INVALID &&
+		unmapped.session->session_backend_auth_policy == nullptr,
+		"an unauthenticated backend-user remapping resolves the new identity and fails closed for an invalid policy");
 }
 
 // The reverse transition: a session that resolved AWS IAM keeps it after a
@@ -738,7 +781,7 @@ void test_password_mode_unchanged(MySQL_Thread& worker) {
 	const unsigned int calls_before = connector_calls.load(std::memory_order_relaxed);
 	SessionFixture fixture(worker, kPasswordUser);
 	fixture.start();
-	ok(source.keys.empty() && fixture.session->status == CONNECTING_SERVER &&
+	ok(source.keys.empty() && !fixture.session->aws_iam_state && fixture.session->status == CONNECTING_SERVER &&
 		fixture.selected_connection() != nullptr &&
 		fixture.selected_connection()->backend_auth_type() == MySQLBackendAuthType::PASSWORD &&
 		connector_calls.load(std::memory_order_relaxed) == calls_before + 1,
@@ -775,7 +818,7 @@ void test_frontend_only_user_uses_password(MySQL_Thread& worker) {
 	SessionFixture fixture(worker, kFrontendOnlyUser);
 	fixture.session->passthrough_credential = false;
 	fixture.start();
-	ok(source.keys.empty() && fixture.session->status == CONNECTING_SERVER &&
+	ok(source.keys.empty() && !fixture.session->aws_iam_state && fixture.session->status == CONNECTING_SERVER &&
 		fixture.selected_connection() != nullptr &&
 		fixture.selected_connection()->backend_auth_type() == MySQLBackendAuthType::PASSWORD &&
 		connector_calls.load(std::memory_order_relaxed) == calls_before + 1,
@@ -840,7 +883,7 @@ int __wrap_mysql_real_connect_start(MYSQL **ret, MYSQL *mysql, const char *host,
 } // extern "C"
 
 int main() {
-	plan(39);
+	plan(43);
 	if (test_init_minimal() != 0 || test_init_auth() != 0 ||
 		test_init_query_processor() != 0 || test_init_hostgroups() != 0) {
 		BAIL_OUT("failed to initialize unit-test globals");
@@ -884,6 +927,7 @@ int main() {
 		test_late_completion_is_dropped(worker);
 		test_policy_cached_for_session(worker);
 		test_password_decision_kept_when_iam_is_loaded(worker);
+		test_authenticated_policy_fast_path(worker);
 		test_iam_decision_kept_when_iam_is_removed(worker);
 		test_shutdown_completion(worker);
 		test_fast_forward_provider_failure_is_terminal(worker);
