@@ -1,8 +1,8 @@
-# Experimental MySQL backend pipelining for ProxySQL 4.0
+# Experimental backend pipelining for ProxySQL 4.0
 
 See the [PostgreSQL experiment](../pgsql-backend-pipelining.md) for shared admission, timing, worker ownership and PostgreSQL execution tests.
 
-**Implemented in this branch** — [shadow admission and configuration](shadow.md) for MySQL text queries and prepared executions in 4.0. The mode defaults to off. A separate [benchmark-only driver](driver.md) sends real batches on worker-owned connections. Live use is blocked pending function classification and further validation.
+**Implemented in this branch** — shadow admission for MySQL and PostgreSQL text/simple queries and prepared executions in 4.0. Each mode defaults to off. Separate benchmark-only drivers send real batches on worker-owned connections. Live use is blocked pending function classification and further validation. [MySQL configuration](shadow.md) · [MySQL driver](driver.md) · [PostgreSQL configuration and driver](../pgsql-backend-pipelining.md)
 
 The benchmark driver starts sharing only when this worker has sessions waiting for a backend in the target hostgroup. Shadow mode continues to observe ordinary traffic at any load. See the [cooldown experiment](bench/cooldown.md), [adaptive follower timing comparison](bench/followers.md), [earlier measurements](bench/results.md), [benchmark harness](bench/README.md) and [historical measurements](bench/previous.md). The historical runs predate prepared execution support.
 
@@ -10,7 +10,37 @@ See the [4.0 operating policy](operating-policy.md) for warning modes, admission
 
 This document retains the protocol analysis and original source references against Vitor's base, `v3.1.14` (`31ed9cc97`, `PROXYSQL31`). The [wire probe](probe.py) exercises a real MySQL server directly. The [shadow integration probe](shadow_probe.py) exercises ProxySQL itself.
 
-## Decision
+## Current architecture
+
+The implementation shares admission, timing, capacity, deadlines and worker ownership between MySQL and PostgreSQL. Protocol-specific drivers handle command encoding and response delivery. [Shared policy and worker helpers](../../include/Backend_Pipeline.h) · [MySQL driver source](../../lib/MySQL_Pipeline.cpp) · [PostgreSQL driver source](../../lib/PgSQL_Pipeline.cpp)
+
+1. The session uses the normal query processor, routing rule, digest and multiplexing decision. An attached backend stays with its session, including all ordinary transaction and temporary-table pins.
+2. Shadow mode runs the ordinary checkout and synchronization path. At dispatch, it uses the same exact local-cache matching predicate as ordinary checkout and records whether setup was required. Shadow uses no extra backend or SQL command. [MySQL worker](../../lib/MySQL_Thread.cpp) · [PostgreSQL worker](../../lib/PgSQL_Thread.cpp)
+3. In the experimental execution mode, an eligible request can join a compatible batch only while it is collecting work on the same worker. Otherwise it opens a batch using a connection that has completed ordinary setup, provided the worker has waiters for the hostgroup and the server has available pipeline capacity.
+4. The worker takes responsibility for the physical connection, poll registration and existing pool accounting. It keeps an ordered queue of logical requests. The session retains its frontend and request completion state.
+5. At the end of the worker scheduling pass, the batch is sealed. MySQL uses its connector's asynchronous interfaces and PostgreSQL uses its native backend transport. Both send complete commands and consume the resulting replies in order.
+6. Completed replies are delivered to their sessions, including normal protocol conversion. An orphaned request still occupies its position until its reply is drained. After the last reply, the backend returns through the existing cache and pool. An unsafe or interrupted batch retires the physical connection.
+
+This is a fixed-batch implementation. The longer-lived sliding window, incremental result streaming and independent refill scheduling described in the original proposal remain future work.
+
+### Current activation and restrictions
+
+| Area | Current behavior |
+|---|---|
+| Build and runtime | `PROXYSQL40` exposes off and shadow modes, with off as the default. Actual batching requires the additional experimental `PROXYSQL_PIPELINE_BENCHMARK` build define. Each protocol has its own global mode. Hostgroup settings and final query rules opt traffic in or out within that mode. They cannot enable a globally disabled mode. |
+| Session and query | Normal multiplexing must permit sharing. Reads must be outside a transaction, and MySQL must be in autocommit. The existing digest classification excludes locking reads and known session-dependent operations. Prepared execution requires the statement to be present on the selected backend. PostgreSQL requires an independent Execute with Sync and no held portal or unfinished protocol group. |
+| Backend matching | The worker uses the same exact local-cache predicate as ordinary checkout, including identity, database/schema, tracked variables and required reset decisions. The MySQL predicate also respects capability backoff. Each follower matches the leased backend as-is. |
+| Authentication | The MySQL execution experiment is limited to resolved password authentication. LDAP and passthrough credentials remain with ordinary execution. |
+| Routing | Fresh-connection and replication-lag constraints remain on ordinary checkout. MySQL GTID constraints, query attributes, mirrors, cache and query-delay handling, and requests requiring retries also use the ordinary path. The head uses normal routing and checkout. Followers share a compatible connection in the selected hostgroup. |
+| Warnings and protocol | MySQL live batches use explicit warning ignore with warning handling and logging disabled. Capture is available for shadow admission only. PostgreSQL uses its native TCP backend and carries notices with the reply. TLS uses the existing transport in both drivers. MySQL's experimental connector has been exercised with TLS, zlib and both EOF modes. |
+| Capacity and timing | Only live execution requires local checkout pressure. A per-server percentage limits concurrent leases and leaves at least one ordinary checkout available. Depth bounds outstanding commands per batch. Shadow records compatibility independently of those live capacity checks. Learning and cooldown use the adaptive checkout-wait threshold and the configured hard ceiling. |
+| Failures and limits | Result bytes are buffered per active lease. Unexpected state or protocol boundaries, connection loss, request deadlines and the optional stall watchdog can retire a batch. There is no automatic replay. Function classification is incomplete, so live execution remains limited to trusted, disposable test workloads. |
+
+Use the detailed [MySQL admission reference](admission-review.md), [MySQL driver](driver.md), [PostgreSQL driver](../pgsql-backend-pipelining.md) and [configuration and counters](shadow.md) for the implemented behavior. The [worker ownership design](worker-ownership.md) and [operating policy](operating-policy.md) describe the architectural evolution and remaining work.
+
+Admission uses the existing parsed query metadata. There is no additional SQL parser, SQL template, identifier qualification, projection-type, row-count or result-size gate.
+
+## Original design proposal
 
 Keep Vitor Oliveira's idea of a **sliding window of independent commands on one backend connection**. Keep each frontend in the normal request lifecycle. Give a worker exclusive ownership of the physical connection for a bounded time. Each participating session owns one outstanding logical request. Only the worker reads the backend. Only the session completes its request.
 
@@ -21,7 +51,7 @@ Build and measure two optimizations separately.
 
 The second condition is stronger than ordinary multiplexing. With ordinary checkout, ProxySQL can decide *after* A whether to pin, reset, retry or release the connection. In a pipeline B may already have executed. A result parser cannot undo that decision.
 
-For the first deployment, use a dedicated read hostgroup, an explicitly approved query rule, text protocol, small results, no dependence on connection diagnostics and effective retries zero. Start in shadow mode, then validate worker ownership at depth one before sharing at depth two. Preserve the normal path for every miss. Keep the existing defaults for the rest of the system.
+The original staged deployment plan began with a dedicated read hostgroup and explicitly approved queries. The current experiment supports text and prepared executions and imposes no fixed projection or result-size gate. Start with shadow mode, then validate worker ownership before testing real batches. Ordinary processing handles misses.
 
 ## Evidence and limits
 

@@ -76,7 +76,7 @@ static void test_pipeline_shadow() {
 	Observation obs;
 	History samples;
 	unsigned long long counts[counter_count] {};
-	obs.matched = true;
+	obs.before_sync();
 	obs.start(samples, 17, Admission::Allow, 500, counts);
 	obs.elapsed = 50;
 	obs.result(true, counts);
@@ -86,6 +86,12 @@ static void test_pipeline_shadow() {
 	   "a successful result can still pin the backend");
 	ok(counts[cooldown_starts] == 1 && !samples.get(obs.key).ready(551, obs.policy, Admission::Allow),
 	   "post-response pinning starts cooldown");
+	Observation synced;
+	synced.before_sync();
+	synced.before_sync();
+	synced.start(samples, 17, Admission::Allow, 560, counts);
+	ok(counts[as_is] == 1 && counts[setup] == 1,
+	   "a second verification pass records ordinary setup without repeating the match");
 	Capacity capacity;
 	capacity.max_connections_pct = 40;
 	ok(capacity.max_leases(40) == 16 && capacity.max_leases(80) == 32,
@@ -203,7 +209,7 @@ static void test_null_handling() {
 
 int main() {
 #ifdef PROXYSQL40
-	plan(53);
+	plan(54);
 	test_pipeline_shadow();
 #else
 	plan(17);

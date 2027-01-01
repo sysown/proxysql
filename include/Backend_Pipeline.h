@@ -257,7 +257,6 @@ inline constexpr const char* counter_names[] = {
 
 struct Observation {
 	enum Stage { Inactive, Checkout, Verifying, Running, Finished } stage = Inactive;
-	bool matched = false;
 	bool eligible = false;
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
 	bool adaptive_cooldown = true;
@@ -273,9 +272,8 @@ struct Observation {
 	Policy policy;
 	Admission admission = Admission::None;
 
-	void before_sync(bool matches) {
+	void before_sync() {
 		if (stage == Verifying) setup = true;
-		else matched = matches;
 		stage = Verifying;
 	}
 
@@ -288,7 +286,7 @@ struct Observation {
 
 	void start(History& history, unsigned hid, Admission mode, uint64_t now, unsigned long long* counts) {
 		admission = mode;
-		++counts[matched && !setup ? Counter::as_is : Counter::setup];
+		++counts[setup ? Counter::setup : Counter::as_is];
 		++counts[Counter::ready];
 		eligible = history.ready(key, now, policy, mode);
 		if (eligible) ++counts[Counter::eligible];
@@ -339,32 +337,6 @@ struct Selection {
 		return (admission == Admission::Allow || admission == Admission::Learn) && hostgroup == destination;
 	}
 };
-
-template<class Backend, class List>
-bool attached(List* backends) {
-	for (unsigned i = 0; i < backends->len; ++i) {
-		auto* backend = static_cast<Backend*>(backends->index(i));
-		if (backend && backend->server_myds && backend->server_myds->myconn) return true;
-	}
-	return false;
-}
-
-// Confirm the tracked values after the protocol's usual pool checks.
-template<class Connection, class Skip>
-bool variables_match(Connection* client, Connection* server, int count, Skip skip) {
-	unsigned mismatches = 0;
-	server->number_of_matching_session_variables(client, mismatches);
-	if (mismatches) return false;
-	for (int i = 0; i < count; ++i) {
-		if (skip(i)) continue;
-		if (client->var_hash[i] != server->var_hash[i]) return false;
-		if (!client->var_hash[i]) continue;
-		const char* want = client->variables[i].value;
-		const char* have = server->variables[i].value;
-		if (server->var_absent[i] || !want || !have || strcmp(want, have)) return false;
-	}
-	return true;
-}
 
 // Timing is a heuristic. Reuse the existing identity and variable hashes;
 // this key is never used to decide whether two sessions can share a backend.

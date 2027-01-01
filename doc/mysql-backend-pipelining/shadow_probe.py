@@ -393,6 +393,47 @@ def run(binary):
                 mode("shadow")
                 prepared_checks(admin, frontend, db, mode, expect)
 
+                # Shadow eligibility is independent of the live lease cap.
+                # Start a new backend in a different hostgroup, so its
+                # ordinary init-connect and session synchronization run first.
+                admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,max_connections) "
+                              "VALUES(18,%s,0,1,1)", (sock,))
+                admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,init_connect,hostgroup_settings) "
+                              "VALUES(18,'DO 1',%s)", (json.dumps(settings),))
+                admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+                rule["backend_pipeline"]["admission"] = "allow"
+                admin.execute("UPDATE mysql_query_rules SET destination_hostgroup=18,attributes=%s WHERE rule_id=10",
+                              (json.dumps(rule),))
+                admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
+                mode("shadow")
+                with pymysql.connect(unix_socket=frontend, user="reader", password="fixture",
+                                     database="fixture", autocommit=True, read_timeout=8) as other:
+                    c = other.cursor()
+                    before = counters(admin)
+                    for _ in range(2):
+                        c.execute("SELECT n FROM fast WHERE id=1")
+                        check(c.fetchall() == ((12,),), "initialized backend read")
+                    expect(before, ready=2, completed=2, setup=1, as_is=1, eligible=2)
+                    print("PASS ordinary init-connect setup and shadow eligibility with one backend")
+
+                admin.execute("SET mysql-user_variable_tracking=1")
+                admin.execute("SET mysql-set_parser_algorithm=3")
+                admin.execute("SET mysql-query_processor_parser=0")
+                admin.execute("SET mysql-set_query_lock_on_hostgroup=1")
+                admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+                with pymysql.connect(unix_socket=frontend, user="reader", password="fixture",
+                                     database="fixture", autocommit=True, read_timeout=8) as other:
+                    c = other.cursor()
+                    c.execute("SET @pipeline_fixture=7")
+                    before = counters(admin)
+                    for _ in range(2):
+                        c.execute("SELECT n FROM fast WHERE id=1")
+                        check(c.fetchall() == ((12,),), "tracked user variable remains unused")
+                    expect(before, ready=2, completed=2, setup=1, as_is=1, eligible=2)
+                    c.execute("SELECT @pipeline_fixture")
+                    check(c.fetchall() == ((7,),), "tracked user variable preserved")
+                    print("PASS ordinary user-variable synchronization and independent reads")
+
 
 if __name__ == "__main__":
     run(str(Path(sys.argv[1]).resolve()))

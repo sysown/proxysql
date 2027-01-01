@@ -6728,58 +6728,26 @@ void PgSQL_Thread::Get_Memory_Stats() {
 }
 
 
+bool PgSQL_Thread::matches_cached_backend(PgSQL_Connection* backend, const PgSQL_Connection* client) {
+	if (!backend->has_same_connection_options(client) || backend->requires_RESETTING_CONNECTION(client)) return false;
+	unsigned int not_match = 0;
+	backend->number_of_matching_session_variables(client, not_match);
+	return not_match == 0;
+}
+
 PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Session * sess, char* gtid_uuid, uint64_t gtid_trxid, int max_lag_ms) {
-	// some sanity check
-	if (sess == NULL) return NULL;
-	if (sess->client_myds == NULL) return NULL;
-	if (sess->client_myds->myconn == NULL) return NULL;
-	if (sess->client_myds->myconn->userinfo == NULL) return NULL;
-	unsigned int i;
-	std::vector<PgSQL_SrvC*> parents; // this is a vector of srvers that needs to be excluded in case gtid_uuid is used
-	PgSQL_Connection* c = NULL;
-	for (i = 0; i < cached_connections->len; i++) {
-		c = (PgSQL_Connection*)cached_connections->index(i);
-		if (c->parent->myhgc->hid == _hid && sess->client_myds->myconn->has_same_connection_options(c)) { // options are all identical
-			if (
-				(gtid_uuid == NULL) || // gtid_uuid is not used
-				(gtid_uuid && find(parents.begin(), parents.end(), c->parent) == parents.end()) // the server is currently not excluded
-				) {
-				PgSQL_Connection* client_conn = sess->client_myds->myconn;
-				if (c->requires_RESETTING_CONNECTION(client_conn) == false) { // RESETTING CONNECTION is not required
-					unsigned int not_match = 0; // number of not matching session variables
-					c->number_of_matching_session_variables(client_conn, not_match);
-					if (not_match == 0) { // all session variables match
-						if (gtid_uuid) { // gtid_uuid is used
-							// we first check if we already excluded this parent (MySQL Server)
-							PgSQL_SrvC* mysrvc = c->parent;
-							std::vector<PgSQL_SrvC*>::iterator it;
-							it = find(parents.begin(), parents.end(), mysrvc);
-							if (it != parents.end()) {
-								// we didn't exclude this server (yet?)
-								bool gtid_found = false;
-								if (gtid_found) { // this server has the correct GTID
-									c = (PgSQL_Connection*)cached_connections->remove_index_fast(i);
-									return c;
-								} else {
-									parents.push_back(mysrvc); // stop evaluating this server
-								}
-							}
-						} else { // gtid_is not used
-							if (max_lag_ms >= 0) {
-								if ((unsigned int)max_lag_ms < (c->parent->aws_aurora_current_lag_us / 1000)) {
-									status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
-									continue;
-								}
-							}
-							// return the connection
-							c = (PgSQL_Connection*)cached_connections->remove_index_fast(i);
-							return c;
-						}
-					}
-					
-				}
-			}
+	if (!sess || !sess->client_myds || !sess->client_myds->myconn || !sess->client_myds->myconn->userinfo) return NULL;
+	// The GTID argument is shared with MySQL. PostgreSQL has no GTID checkout path.
+	if (gtid_uuid) return NULL;
+	auto* client = sess->client_myds->myconn;
+	for (unsigned int i = 0; i < cached_connections->len; ++i) {
+		auto* candidate = static_cast<PgSQL_Connection*>(cached_connections->index(i));
+		if (candidate->parent->myhgc->hid != _hid || !matches_cached_backend(candidate, client)) continue;
+		if (max_lag_ms >= 0 && static_cast<unsigned int>(max_lag_ms) < candidate->parent->aws_aurora_current_lag_us / 1000) {
+			status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
+			continue;
 		}
+		return static_cast<PgSQL_Connection*>(cached_connections->remove_index_fast(i));
 	}
 	return NULL;
 }

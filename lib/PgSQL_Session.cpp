@@ -5397,7 +5397,7 @@ void PgSQL_Session::pipeline_shadow_begin() {
 	if (!pgsql_thread___multiplexing || session_type != PROXYSQL_SESSION_PGSQL || mirror ||
 	    !qpo || qpo->multiplex == 0 || qpo->sticky_conn > 0 || locked_on_hostgroup >= 0 ||
 	    transaction_persistent_hostgroup >= 0 || session_fast_forward != SESSION_FORWARD_TYPE_NONE ||
-	    mybe->server_myds->DSS != STATE_NOT_INITIALIZED || attached<PgSQL_Backend>(mybes)) return;
+	    mybe->server_myds->DSS != STATE_NOT_INITIALIZED || has_any_backend()) return;
 
 	auto* counts = thread->status_variables.stvar;
 	++counts[st_var_pipeline_evaluated];
@@ -5410,9 +5410,9 @@ void PgSQL_Session::pipeline_shadow_begin() {
 	const auto request = status == CONNECTING_SERVER ? previous_status.top() : status;
 	const bool execute = request == PROCESSING_STMT_EXECUTE;
 	const auto& info = CurrentQuery.extended_query_info;
-	// The cached active_transactions may still describe a backend released
-	// after an error. Use the same current check as the extended-query cache.
-	if (NumActiveTransactions() || is_in_transaction() || tx_poisoned || !untracked_option_parameters.empty() ||
+	// Attached backends have already been excluded. The transaction tracker
+	// also represents state held by the frontend itself.
+	if (is_in_transaction() || tx_poisoned || !untracked_option_parameters.empty() ||
 	    extq_group_open || extq_flush_segment || extq_group_holds_work || !named_portals.empty() ||
 	    (execute && (!(info.flags & PGSQL_EXTENDED_QUERY_FLAG_SYNC) || !extq_entries.empty()))) {
 		++counts[st_var_pipeline_reject_state];
@@ -5439,20 +5439,25 @@ static bool pipeline_matches_backend(PgSQL_Connection* client, PgSQL_Connection*
 		!server->IsActiveTransaction() && !server->is_pipeline_active() &&
 		server->get_pg_transaction_status() == PQTRANS_IDLE &&
 		want && have && want->username && have->username && want->dbname && have->dbname &&
-		client->has_same_connection_options(server) && !strcmp(want->username, have->username) &&
-		!strcmp(want->dbname, have->dbname) && !server->requires_RESETTING_CONNECTION(client) &&
-		backend_pipeline::variables_match(client, server, PGSQL_NAME_LAST_HIGH_WM, pgsql_skip_variable);
+		PgSQL_Thread::matches_cached_backend(server, client);
+}
+
+static bool pipeline_policy_allows(PgSQL_SrvC* server, int hostgroup, backend_pipeline::Policy policy) {
+	auto* hg = server->myhgc;
+	return pgsql_thread___backend_pipeline_shadow && pgsql_thread___multiplexing &&
+		policy.warnings != backend_pipeline::Warnings::Disabled && hg->attributes.multiplex &&
+		hg->hid == static_cast<unsigned>(hostgroup) && server->status == MYSQL_SERVER_STATUS_ONLINE;
 }
 
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
 bool PgSQL_Session::pipeline_can_join(PgSQL_Connection* conn, uint64_t& key) {
 	auto* server = conn->parent;
 	auto* hg = server->myhgc;
-	if (hg->hid != static_cast<unsigned>(current_hostgroup) || !pgsql_thread___multiplexing ||
-	    !hg->attributes.multiplex || server->status != MYSQL_SERVER_STATUS_ONLINE ||
-	    !pipeline_matches_backend(client_myds->myconn, conn)) return false;
 	auto policy = hg->pipeline_policy.load();
-	if (policy.warnings == backend_pipeline::Warnings::Disabled) return false;
+	// A collecting lease has not sent any commands since its head was
+	// checked. Test compatibility of the new client using the pool matcher.
+	if (!pipeline_policy_allows(server, current_hostgroup, policy) ||
+	    !PgSQL_Thread::matches_cached_backend(conn, client_myds->myconn)) return false;
 	auto* stmt = CurrentQuery.extended_query_info.stmt_info;
 	auto digest = stmt ? stmt->digest : CurrentQuery.QueryParserArgs.digest;
 	key = backend_pipeline::history_key(*conn, qpo->pipeline, digest, PgHGM->servers_table_version_relaxed(),
@@ -5485,21 +5490,19 @@ void PgSQL_Session::pipeline_shadow_check(PgSQL_Connection* conn, bool before_sy
 	using namespace backend_pipeline;
 	auto& obs = pipeline_shadow;
 	auto* counts = thread->status_variables.stvar;
+	if (before_sync) {
+		obs.before_sync();
+		return;
+	}
 	auto* server = conn->parent;
 	auto* hg = server->myhgc;
 	obs.policy = hg->pipeline_policy.load();
-	if (!pgsql_thread___backend_pipeline_shadow || !pgsql_thread___multiplexing ||
-	    obs.policy.warnings == Warnings::Disabled || !hg->attributes.multiplex ||
-	    hg->hid != static_cast<unsigned>(current_hostgroup) || server->status != MYSQL_SERVER_STATUS_ONLINE) {
+	if (!pipeline_policy_allows(server, current_hostgroup, obs.policy)) {
 		++counts[st_var_pipeline_reject_policy];
 		obs = {};
 		return;
 	}
 	const bool matches = pipeline_matches_backend(client_myds->myconn, conn);
-	if (before_sync) {
-		obs.before_sync(matches);
-		return;
-	}
 	// The native renderer has already resolved any alternate settings. A
 	// generated Parse is a miss, even when it will succeed in this unit.
 	const bool batch = status == PROCESSING_EXTQ_BATCH;

@@ -256,7 +256,7 @@ bool PgSQL_Session::pipeline_try_join() {
 		if (id) pipeline_shadow.prepared(true, counts);
 		pipeline_shadow.key = key;
 		pipeline_shadow.policy = conn->parent->myhgc->pipeline_policy.load();
-		pipeline_shadow.before_sync(true);
+		pipeline_shadow.before_sync();
 		pipeline_shadow.start(thread->pipeline_history, current_hostgroup, qpo->pipeline.admission, monotonic_time(), counts);
 		return true;
 	}

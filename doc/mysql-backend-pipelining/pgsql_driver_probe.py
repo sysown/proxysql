@@ -23,7 +23,7 @@ def send(db, i, ps):
         ok = pq.PQsendQuery(conn, sql.replace("$1", str(i)).encode())
     check(ok, "send")
 
-def receive(db, i, error=None, allow_timeout=False):
+def receive(db, i, error=None, allow_timeout=False, expected=None):
     conn = ct.c_void_p(db.pgconn_ptr)
     res = ct.c_void_p(pq.PQgetResult(conn))
     check(res.value, "missing response")
@@ -35,7 +35,8 @@ def receive(db, i, error=None, allow_timeout=False):
                   (i, error, pq.PQresultErrorMessage(res)))
         else:
             check(pq.PQresultStatus(res) == 2, pq.PQresultErrorMessage(res))
-            check(pq.PQntuples(res) == 1 and pq.PQgetvalue(res, 0, 0) == str(10000 // i).encode(), i)
+            want = str(10000 // i).encode() if expected is None else expected
+            check(pq.PQntuples(res) == 1 and pq.PQgetvalue(res, 0, 0) == want, (i, want))
     finally:
         pq.PQclear(res)
     check(not pq.PQgetResult(conn), "extra result")
@@ -68,6 +69,24 @@ def run(binary, tls):
             return db
         lock = connect(directory, port, "postgres").cursor()
         clients = [connect(frontend, 5432, "reader") for _ in range(26)]
+        lock.execute("CREATE SCHEMA other")
+        lock.execute("CREATE TABLE other.sample(id int PRIMARY KEY, label text)")
+        lock.execute("INSERT INTO other.sample VALUES(1,'other')")
+        lock.execute("GRANT USAGE ON SCHEMA other TO reader")
+        lock.execute("GRANT SELECT ON other.sample TO reader")
+        for i, db in enumerate(clients):
+            db.cursor().execute("SET search_path=other" if i % 2 else "SET search_path=public")
+        before = stats()
+        for _ in range(5):
+            for db in clients:
+                check(pq.PQsendQuery(ct.c_void_p(db.pgconn_ptr),
+                                     b"SELECT label FROM sample WHERE id=1"), "send mixed search_path")
+            for i, db in enumerate(clients):
+                receive(db, i, expected=b"other" if i % 2 else b"one")
+        check(stats()['followers'] > before['followers'], "no followers in mixed search_path workload")
+        for db in clients:
+            db.cursor().execute("SET search_path TO DEFAULT")
+        print("PASS mixed search_path sessions retain their own schema")
         for db in clients:
             prepared(db, b"lookup", sql.encode())
         # Warm the statement on both backends and keep both occupied

@@ -75,6 +75,22 @@ def exercise(binary, port, compression, modern, root, total_clock):
             check(after['submitted'] == after['delivered'] and not after['aborted'], after)
             print('PASS TLS compression', compression, 'modern backend', modern, 'PS', prepared, after, flush=True)
 
+        # A collecting lease must match the new client's effective limit.
+        for i, db in enumerate(clients):
+            db.cursor().execute("SET SESSION sql_select_limit=1" if i % 2 else
+                                "SET SESSION sql_select_limit=DEFAULT")
+        before = stats(admin)
+        for _ in range(5):
+            for w in wires:
+                w.send([b'\x03SELECT n FROM fast ORDER BY id'])
+            for i, w in enumerate(wires):
+                want = [b'\x0212'] if i % 2 else [b'\x0212', b'\x0234']
+                check(w.result(1) == (want, 0), ('sql_select_limit', i))
+        check(stats(admin)['followers'] > before['followers'], 'no followers in mixed-state workload')
+        for db in clients:
+            db.cursor().execute("SET SESSION sql_select_limit=DEFAULT")
+        print('PASS mixed sql_select_limit sessions retain their own result boundaries')
+
         @contextmanager
         def under_pressure(recipients, sql, limit=8):
             # Pin the physical capacity, enqueue the reads, then return one

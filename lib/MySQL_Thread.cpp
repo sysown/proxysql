@@ -7550,6 +7550,19 @@ void MySQL_Thread::Get_Memory_Stats() {
 }
 
 
+bool MySQL_Thread::matches_cached_backend(MySQL_Connection* backend, const MySQL_Connection* client,
+	MySQLBackendAuthType requested_type) const {
+	if (!backend->healthy || !backend->reusable) return false;
+	if (mysql_thread___session_track_variables == session_track_variables::ENFORCED &&
+		backend->parent->session_track_backoff_until.load(std::memory_order_relaxed) > curtime) return false;
+	if (!backend->match_tracked_options(client) || backend->requires_CHANGE_USER(client, requested_type)) return false;
+	const char* schema = client->userinfo->schemaname;
+	if (schema && (!backend->userinfo->schemaname || strcmp(backend->userinfo->schemaname, schema))) return false;
+	unsigned int not_match = 0;
+	backend->number_of_matching_session_variables(client, not_match);
+	return not_match == 0;
+}
+
 /**
  * @brief Retrieves a MySQL connection from the local cache based on specified criteria.
  * 
@@ -7577,15 +7590,7 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 	if (sess->client_myds->myconn->userinfo == NULL) return NULL;
 	unsigned int i;
 	const uint64_t lag_now_ms = max_lag_ms >= 0 && !gtid_uuid ? monotonic_time() / 1000 : 0;
-	unsigned long long session_track_backoff_until;
-	// Mirror of the hot-path optimization in 'MyHGC::get_random_MySrvC()': only ENFORCED
-	// mode ever writes 'MySrvC::session_track_backoff_until', so in DISABLED/OPTIONAL we
-	// can skip the per-iteration atomic load entirely. The common case stays allocation-
-	// and atomic-free; the branch is well-predicted because the mode changes rarely.
-	const bool check_session_track_backoff =
-		(mysql_thread___session_track_variables == session_track_variables::ENFORCED);
 	std::vector<MySrvC *> parents; // this is a vector of srvers that needs to be excluded in case gtid_uuid is used
-	MySQL_Connection *c=NULL;
 	MySQL_Connection *client_conn = sess->client_myds->myconn;
 	bool use_aws_locality = false;
 #ifdef PROXYSQL40
@@ -7599,118 +7604,34 @@ MySQL_Connection * MySQL_Thread::get_MyConn_local(
 	}
 #endif
 	if (!use_aws_locality) {
-	for (i=0; i<cached_connections->len;) {
-		c = (MySQL_Connection *) cached_connections->index(i);
-
-		// Skip unhealthy or non-reusable connections
-		if (!c->healthy || !c->reusable) {
-			++i;
-			continue;
-		}
-
-		// Skip cached connections whose parent server is inside the session-tracking
-		// capability backoff window. See 'MySrvC::session_track_backoff_until' for the
-		// full rationale; reads are relaxed because the deadline is compared against
-		// 'curtime' and small reordering is harmless.
-		if (check_session_track_backoff) {
-			session_track_backoff_until = c->parent->session_track_backoff_until.load(std::memory_order_relaxed);
-			if (session_track_backoff_until > curtime) {
-				++i;
+		for (i = 0; i < cached_connections->len; ++i) {
+			auto* candidate = static_cast<MySQL_Connection*>(cached_connections->index(i));
+			auto* server = candidate->parent;
+			if (server->myhgc->hid != _hid ||
+				(gtid_uuid && find(parents.begin(), parents.end(), server) != parents.end()) ||
+				!matches_cached_backend(candidate, client_conn, requested_type)) continue;
+			if (gtid_uuid) {
+				if (!MyHGM->gtid_exists(server, gtid_uuid, gtid_trxid)) {
+					parents.push_back(server);
+					continue;
+				}
+			} else if (max_lag_ms >= 0 && !server->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
+				status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
 				continue;
 			}
+			return static_cast<MySQL_Connection*>(cached_connections->remove_index_fast(i));
 		}
-
-		if (c->parent->myhgc->hid==_hid && sess->client_myds->myconn->match_tracked_options(c)) { // options are all identical
-			if (
-				(gtid_uuid == NULL) || // gtid_uuid is not used
-				(gtid_uuid && find(parents.begin(), parents.end(), c->parent) == parents.end()) // the server is currently not excluded
-			) {
-				if (c->requires_CHANGE_USER(client_conn, requested_type)==false) { // CHANGE_USER is not required
-					char *schema = client_conn->userinfo->schemaname;
-					if (strcmp(c->userinfo->schemaname,schema)==0) { // same schema
-						unsigned int not_match = 0; // number of not matching session variables
-						c->number_of_matching_session_variables(client_conn, not_match);
-						if (not_match == 0) { // all session variables match
-							if (gtid_uuid) { // gtid_uuid is used
-								// we first check if we already excluded this parent (MySQL Server)
-								MySrvC *mysrvc = c->parent;
-								std::vector<MySrvC *>::iterator it;
-								it = find(parents.begin(), parents.end(), mysrvc);
-								if (it == parents.end()) {
-									// we didn't exclude this server (yet?)
-									bool gtid_found = false;
-									gtid_found = MyHGM->gtid_exists(mysrvc, gtid_uuid, gtid_trxid);
-									if (gtid_found) { // this server has the correct GTID
-										c=(MySQL_Connection *)cached_connections->remove_index_fast(i);
-										return c;
-									} else {
-										parents.push_back(mysrvc); // stop evaluating this server
-									}
-								}
-							} else { // gtid_is not used
-								if (max_lag_ms >= 0) {
-									if (!c->parent->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
-										status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
-										++i;
-										continue;
-									}
-								}
-								// return the connection
-								c=(MySQL_Connection *)cached_connections->remove_index_fast(i);
-								return c;
-							}
-						}
-					}
-				}
-			}
-		}
-		++i;
-	}
-	return NULL;
+		return NULL;
 	}
 
 #ifdef PROXYSQL40
-	const bool is_session_track_backoff_enabled = check_session_track_backoff;
-	const int max_lag_ms_local = max_lag_ms;
-	const char* requested_schema = client_conn->userinfo ? client_conn->userinfo->schemaname : nullptr;
-	MySQL_Connection* requested_connection = client_conn;
-	const MySQLBackendAuthType requested_auth_type = requested_type;
-	const time_t current_time = curtime;
-	auto& thread_status_variables = status_variables;
-
-	auto connection_is_eligible = [requested_connection, requested_auth_type, requested_schema,
-		is_session_track_backoff_enabled, max_lag_ms_local, current_time, lag_now_ms,
-			&thread_status_variables, gtid_uuid, _hid](
-		MySQL_Connection* candidate, bool record_lag_skip) -> bool {
-		if (!candidate->healthy || !candidate->reusable) {
-			return false;
-		}
-		if (is_session_track_backoff_enabled &&
-			candidate->parent->session_track_backoff_until.load(std::memory_order_relaxed) > current_time) {
-			return false;
-		}
+	auto connection_is_eligible = [&](MySQL_Connection* candidate, bool record_lag_skip) {
 		if (candidate->parent->myhgc->hid != _hid ||
-			!requested_connection->match_tracked_options(candidate) ||
-			candidate->requires_CHANGE_USER(requested_connection, requested_auth_type)) {
-			return false;
-		}
-			if (requested_schema != nullptr) {
-				const char* candidate_schema = candidate->userinfo ? candidate->userinfo->schemaname : nullptr;
-				if (candidate_schema == nullptr ||
-					strcmp(candidate_schema, requested_schema) != 0) {
-					return false;
-				}
-			}
-			unsigned int not_match = 0;
-		candidate->number_of_matching_session_variables(requested_connection, not_match);
-		if (not_match != 0) {
-			return false;
-		}
-		if (gtid_uuid == nullptr && max_lag_ms_local >= 0 &&
-			!candidate->parent->meets_aws_aurora_lag_limit(max_lag_ms_local, lag_now_ms)) {
+			!matches_cached_backend(candidate, client_conn, requested_type)) return false;
+		if (gtid_uuid == nullptr && max_lag_ms >= 0 &&
+			!candidate->parent->meets_aws_aurora_lag_limit(max_lag_ms, lag_now_ms)) {
 			if (record_lag_skip) {
-				thread_status_variables.stvar[
-					st_var_aws_aurora_replicas_skipped_during_query]++;
+				status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
 			}
 			return false;
 		}

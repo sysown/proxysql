@@ -349,6 +349,10 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
   void unregister_session_connection_handler(int idx, bool _new=false);
   void listener_handle_new_connection(MySQL_Data_Stream *myds, unsigned int n);
 	void Get_Memory_Stats();
+	// Exact state match for an immediate checkout or an already leased backend.
+	// Callers apply their hostgroup, GTID and replication lag constraints.
+	bool matches_cached_backend(MySQL_Connection* backend, const MySQL_Connection* client,
+		MySQLBackendAuthType requested_type) const;
 	MySQL_Connection * get_MyConn_local(unsigned int, MySQL_Session *sess, char *gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, MySQLBackendAuthType requested_type = MySQLBackendAuthType::PASSWORD);
 	void push_MyConn_local(MySQL_Connection *
 #ifdef PROXYSQL31

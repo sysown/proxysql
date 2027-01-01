@@ -7538,7 +7538,7 @@ void MySQL_Session::pipeline_shadow_begin() {
 	    !qpo || qpo->multiplex == 0 || qpo->sticky_conn > 0 || locked_on_hostgroup >= 0 ||
 	    transaction_persistent_hostgroup >= 0 || session_fast_forward != SESSION_FORWARD_TYPE_NONE ||
 	    mybe->server_myds->DSS != STATE_NOT_INITIALIZED) return;
-	if (attached<MySQL_Backend>(mybes)) return;
+	if (has_any_backend()) return;
 
 	auto* counts = thread->status_variables.stvar;
 	++counts[st_var_pipeline_evaluated];
@@ -7553,9 +7553,9 @@ void MySQL_Session::pipeline_shadow_begin() {
 		return;
 	}
 	auto* client = client_myds->myconn;
-	if (!autocommit || !client->options.autocommit || sending_set_autocommit || active_transactions ||
+	if (!autocommit || sending_set_autocommit ||
 	    pending_tracked_set || committing_tracked_set || user_variable_backend_authoritative ||
-	    client->user_variables.size() || client->var_hash[SQL_NEXT_ISOLATION_LEVEL] ||
+	    client->var_hash[SQL_NEXT_ISOLATION_LEVEL] ||
 	    client->var_hash[SQL_NEXT_TRANSACTION_READ] || current_query_user_variable_unsafe_fallback) {
 		++counts[st_var_pipeline_reject_state];
 		return;
@@ -7572,25 +7572,20 @@ void MySQL_Session::pipeline_shadow_begin() {
 	pipeline_shadow.stage = decltype(pipeline_shadow)::Checkout;
 }
 
-// Use the same tests as the worker's local cache. Also confirm the values
-// behind the hashes and status flags required for a pipeline.
 static bool pipeline_skip_variable(int i) {
 	// CHARACTER_ACTION records how the charset was set, not its effective value.
 	return i == SQL_CHARACTER_ACTION || i == SQL_NAME_LAST_LOW_WM;
 }
 
-static bool pipeline_matches_backend(MySQL_Connection* client, MySQL_Connection* server,
+static bool pipeline_matches_backend(MySQL_Thread* worker, MySQL_Connection* client, MySQL_Connection* server,
                                      MySQLBackendAuthType auth) {
-	if (!server->mysql || !server->healthy || !server->reusable || server->MultiplexDisabled() ||
-	    (server->options.init_connect && *server->options.init_connect) ||
+	// A batch starts after normal connection setup, so its backend is
+	// already initialized. Apply the ordinary exact checkout predicate.
+	if (!server->mysql || server->MultiplexDisabled() ||
 	    !server->IsAutoCommit() || server->IsActiveTransaction() ||
-	    !(server->mysql->server_status & SERVER_STATUS_AUTOCOMMIT) ||
-	    (server->mysql->server_status & SERVER_STATUS_IN_TRANS_READONLY) ||
-	    server->user_variables.size() || !client->match_tracked_options(server) ||
-	    !server->userinfo || !client->userinfo || server->requires_CHANGE_USER(client, auth) ||
-	    !client->userinfo->schemaname || !server->userinfo->schemaname ||
-	    strcmp(client->userinfo->schemaname, server->userinfo->schemaname)) return false;
-	return backend_pipeline::variables_match(client, server, SQL_NAME_LAST_HIGH_WM, pipeline_skip_variable);
+	    !server->userinfo || !client->userinfo ||
+	    !client->userinfo->schemaname || !server->userinfo->schemaname) return false;
+	return worker->matches_cached_backend(server, client, auth);
 }
 
 static uint64_t pipeline_history_key(const MySQL_Connection& conn, uint64_t digest,
@@ -7606,8 +7601,7 @@ static bool pipeline_policy_allows(MySrvC* server, int current_hostgroup, backen
 	const auto mode = policy.warnings;
 	if (!mysql_thread___backend_pipeline_shadow || !mysql_thread___multiplexing ||
 	    !hg->attributes.configured || !hg->attributes.multiplex || hg->hid != static_cast<unsigned>(current_hostgroup) ||
-	    server->get_status() != MYSQL_SERVER_STATUS_ONLINE ||
-	    server->shared_max_connections.load(std::memory_order_relaxed) < 2) return false;
+	    server->get_status() != MYSQL_SERVER_STATUS_ONLINE) return false;
 	if (mode == Warnings::Ignore)
 		return !hg->handle_warnings_enabled() && !mysql_thread___log_mysql_warnings_enabled;
 	return mode == Warnings::Capture && hg->handle_warnings_enabled() && mysql_thread___query_digests;
@@ -7618,8 +7612,8 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 	using Stage = decltype(pipeline_shadow);
 	auto& observation = pipeline_shadow;
 	auto* counts = thread->status_variables.stvar;
-	if (before_sync && observation.stage == Stage::Verifying) {
-		observation.setup = true;
+	if (before_sync) {
+		observation.before_sync();
 		return;
 	}
 	auto* server = conn->parent;
@@ -7632,11 +7626,7 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 	}
 	const auto auth = resolved_backend_auth_policy_for_session(*this).type;
 	const bool matches = auth == MySQLBackendAuthType::PASSWORD &&
-		pipeline_matches_backend(client_myds->myconn, conn, auth);
-	if (before_sync) {
-		observation.before_sync(matches);
-		return;
-	}
+		pipeline_matches_backend(thread, client_myds->myconn, conn, auth);
 	const auto* stmt = CurrentQuery.stmt_info;
 	const uint64_t digest = stmt ? stmt->digest : CurrentQuery.QueryParserArgs.digest;
 	if (!matches) {
@@ -7660,8 +7650,11 @@ bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, uint64_t& key) {
 	if (policy.warnings != backend_pipeline::Warnings::Ignore ||
 	    !pipeline_policy_allows(conn->parent, current_hostgroup, policy)) return false;
 	const auto auth = resolved_backend_auth_policy_for_session(*this).type;
-	if (auth != MySQLBackendAuthType::PASSWORD ||
-	    !pipeline_matches_backend(client_myds->myconn, conn, auth)) return false;
+	// A collecting lease passed the backend-state checks at dispatch and
+	// has not sent any commands yet. Only the new client's match is needed.
+	auto* client = client_myds->myconn;
+	if (auth != MySQLBackendAuthType::PASSWORD || !client->userinfo->schemaname ||
+	    !thread->matches_cached_backend(conn, client, auth)) return false;
 	const auto* stmt = CurrentQuery.stmt_info;
 	const auto digest = stmt ? stmt->digest : CurrentQuery.QueryParserArgs.digest;
 	key = pipeline_history_key(*conn, digest, *qpo);

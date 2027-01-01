@@ -652,6 +652,9 @@ public:
 	 */
 	void Get_Memory_Stats();
 
+	// Exact state match for an immediate checkout or an already leased backend.
+	static bool matches_cached_backend(PgSQL_Connection* backend, const PgSQL_Connection* client);
+
 	/**
 	 * @brief Retrieves a local connection from the thread's cached connection pool.
 	 *

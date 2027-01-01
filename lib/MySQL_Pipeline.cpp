@@ -295,7 +295,6 @@ bool MySQL_Session::pipeline_try_join() {
 		if (!lease->collecting || lease->slots.size() == lease->depth) continue;
 		auto* conn = lease->conn;
 		auto* hg = conn->parent->myhgc;
-		if (hg->hid != static_cast<unsigned>(current_hostgroup)) continue;
 		uint64_t key;
 		if (!pipeline_can_join(conn, key)) continue;
 		MYSQL_STMT* stmt = nullptr;
@@ -313,7 +312,7 @@ bool MySQL_Session::pipeline_try_join() {
 		pipeline_shadow.key = key;
 		pipeline_shadow.policy = hg->pipeline_policy.load();
 		pipeline_shadow.adaptive_cooldown = hg->pipeline_capacity.load().adaptive_cooldown;
-		pipeline_shadow.before_sync(true);
+		pipeline_shadow.before_sync();
 		pipeline_shadow.start(thread->pipeline_history, hg->hid, qpo->pipeline.admission, monotonic_time(), counts);
 		return true;
 	}

@@ -34,17 +34,19 @@ As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny
 |---|---|
 | Rule publication, limits and defaults | [Backend_Pipeline_Config.h](../include/Backend_Pipeline_Config.h) |
 | Applying matching rules | [Query_Processor.cpp](../lib/Query_Processor.cpp) and [Selection](../include/Backend_Pipeline.h) |
-| Attached backends, exact tracked values, history keys, prepared hits and misses | [Backend_Pipeline.h](../include/Backend_Pipeline.h) |
+| History keys, prepared hits and misses | [Backend_Pipeline.h](../include/Backend_Pipeline.h) |
+| Attached backends | Existing [Base_Session::has_any_backend()](../lib/Base_Session.cpp) |
+| Exact backend compatibility | [PgSQL_Thread.cpp](../lib/PgSQL_Thread.cpp) and [MySQL_Thread.cpp](../lib/MySQL_Thread.cpp) |
 | Checkout timing, learning, per-worker cooldown, failure and pin handling | [Observation and History](../include/Backend_Pipeline.h) |
 | Counter names and offsets | [Thread_Status_Variables.h](../include/Thread_Status_Variables.h) and [Backend_Pipeline.h](../include/Backend_Pipeline.h) |
 
 The PostgreSQL adapter lives in [PgSQL_Session.cpp](../lib/PgSQL_Session.cpp). It reuses the query command, digest, scan flags and nonlocking SELECT check from the extended-query cache. There is no new SQL parser. A missing command classification or digest cannot establish eligibility. For reproducible coverage enable `pgsql-commands_stats` and `pgsql-query_digests` before preparing statements. The digest checks remain approximate. Function classification is still outstanding.
 
-The observation starts only for an unpinned multiplexable frontend. A request requiring a fresh connection or a lag-constrained checkout stays on the ordinary path. A PostgreSQL read must be outside an active or failed transaction. The worker checks the actual backend before and after ordinary synchronization, including role, database, tracked variables such as `search_path`, reset requirements and idle transaction status. An attached backend already excludes session-local state. There is no separate temporary-table test.
+The observation starts only for an unpinned multiplexable frontend. A request requiring a fresh connection or a lag-constrained checkout stays on the ordinary path. A PostgreSQL read must be outside an active or failed transaction. At dispatch, the worker applies the exact local-cache matching predicate, including role, database, tracked variables such as `search_path` and reset requirements. The pipeline also requires idle transaction status and ordinary multiplexing eligibility. It records any intervening setup transitions. An attached backend already excludes session-local state. There is no separate temporary-table test.
 
 The shadow unit is a simple Query or an independent prepared Execute concluded by Sync. A client group with outstanding work, an open portal or an unfinished Flush stays with that session. An existing native batch with several operations does not count as several independently shareable reads. The ordinary statement path reports a miss before implicit prepare. Native rendering reports a miss when it had to generate a Parse for the Execute. Neither path adds a parameter-type gate.
 
-Read counter deltas over a workload. `as_is` counts exact matches at checkout, `setup` counts matches after normal synchronization, and `ready` includes both. Only an as-is match could immediately join an existing pipeline. `eligible` applies timing and learning to ready reads. These counts measure admission potential on the selected backend. Only driver counters measure actual batches. The same [timing policy](mysql-backend-pipelining/shadow.md#adaptive-slow-query-threshold) and [cooldown experiment](mysql-backend-pipelining/bench/cooldown.md) inform both designs. Automatic severe-saturation switching is unimplemented.
+Read counter deltas over a workload. `as_is` counts compatible connections requiring no ordinary setup transition, `setup` counts matches after normal synchronization, and `ready` includes both. Only an as-is match can immediately join an existing pipeline. `eligible` applies timing and learning to ready reads. These counts measure admission potential on the selected backend. Only driver counters measure actual batches. The same [timing policy](mysql-backend-pipelining/shadow.md#adaptive-slow-query-threshold) and [cooldown experiment](mysql-backend-pipelining/bench/cooldown.md) inform both designs. Automatic severe-saturation switching is unimplemented.
 
 ## Cross-session execution experiment
 
