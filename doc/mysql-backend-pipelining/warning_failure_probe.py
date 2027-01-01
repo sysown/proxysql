@@ -1,7 +1,7 @@
 """Private integration fixture for an interrupted diagnostic companion.
 
-The plain loopback relay forwards every backend response untouched. It can
-replace one known SHOW WARNINGS command with an error or a delayed response.
+The plain loopback relay can interrupt a result header after its first column
+or replace one known SHOW WARNINGS command with an error or a delayed response.
 No test hook is required in the ProxySQL binary.
 """
 from contextlib import ExitStack, contextmanager
@@ -25,6 +25,7 @@ class CompanionFault:
         self.query = None
         self.connection = None
         self.triggered = threading.Event()
+        self.cut_metadata = threading.Event()
 
     def arm(self, query):
         with self.lock:
@@ -74,9 +75,14 @@ def relay(port):
 
                 def responses():
                     try:
-                        while data := backend.recv(65536):
-                            client.sendall(data)
-                    except OSError:
+                        while True:
+                            header = read_exact(backend, 4)
+                            body = read_exact(backend, int.from_bytes(header[:3], 'little'))
+                            client.sendall(header + body)
+                            if fault.cut_metadata.is_set() and header[3] == 2 and body.startswith(b'\x03def'):
+                                fault.cut_metadata.clear()
+                                return  # disconnect after just the first column
+                    except (EOFError, OSError):
                         pass
                     finally:
                         try:

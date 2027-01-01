@@ -1463,6 +1463,30 @@ void MySQL_Connection::apply_local_infile_policy() {
 }
 
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+// Build the header in the reusable buffer. The session can only stream MyRS,
+// so it cannot see a partial header if NET yields or a later column fails.
+static void stage_text_column(void* arg, unsigned fields, unsigned char* data, unsigned long length) {
+	auto& conn = *static_cast<MySQL_Connection*>(arg);
+	auto*& rs = conn.MyRS_reuse;
+	if (!conn.ordinary.metadata) {
+		if (!rs) rs = new MySQL_ResultSet();
+		rs->start_result(&conn.myds->sess->client_myds->myprot, nullptr, conn.mysql, nullptr, fields);
+		conn.ordinary.metadata = true;
+	}
+	unsigned int bytes;
+	rs->sid = rs->myprot->generate_pkt_row3(rs, &bytes, rs->sid, 0, nullptr, reinterpret_cast<char**>(data), length) + 1;
+	rs->resultset_size += bytes;
+}
+
+static void prepare_text_result(MySQL_Connection& conn) {
+	auto* sess = conn.myds->sess;
+	auto& op = conn.ordinary;
+	op.metadata = false;
+	op.direct = sess->status == PROCESSING_QUERY && !sess->mirror && conn.parent->myhgc->direct_text_rows.load();
+	if (op.direct && !sess->client_myds->com_field_list && conn.parent->myhgc->direct_text_metadata.load())
+		op.set_column_reader(conn.mysql, stage_text_column, &conn);
+}
+
 // Read until NET suspends, the ordinary byte budget is exhausted or the
 // terminal packet arrives. Nothing on the parent stack survives a yield.
 static void read_direct_rows(void* arg) {
@@ -1509,6 +1533,7 @@ void MySQL_Connection::real_query_start() {
 	}
 #endif // PROXYSQL31
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+	prepare_text_result(*this);
 	if (dispatch_warning_pair(0, nullptr)) return;
 #endif
 	async_exit_status = mysql_real_query_start(&interr , mysql, query.ptr, query.length);
@@ -2095,6 +2120,9 @@ handler_again:
 				}
 				break;
 			}
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+			prepare_text_result(*this);
+#endif
 			async_exit_status = mysql_next_result_start(&interr, mysql);
 			if (async_exit_status) {
 				next_event(ASYNC_NEXT_RESULT_CONT);
@@ -2154,9 +2182,35 @@ handler_again:
 #endif // PROXYSQL_USE_RESULT
 		case ASYNC_USE_RESULT_START:
 			if (mysql_errno(mysql)) {
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+				// A send failure may precede the one-shot header reader.
+				ordinary.set_column_reader(mysql, nullptr, nullptr);
+				if (ordinary.metadata) {
+					delete MyRS_reuse;
+					MyRS_reuse = nullptr;
+				}
+#endif
 				NEXT_IMMEDIATE(ASYNC_QUERY_END);
 			}
-			mysql_result=mysql_use_result(mysql);
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+			if (ordinary.metadata) {
+				// Preserve the normal unbuffered result lifetime without allocating
+				// decoded field, length and row arrays for encoded data.
+				mysql_result = static_cast<MYSQL_RES*>(calloc(1, sizeof(MYSQL_RES)));
+				if (!mysql_result) {
+					delete MyRS_reuse;
+					MyRS_reuse = nullptr;
+					my_set_error(mysql, CR_OUT_OF_MEMORY, SQLSTATE_UNKNOWN, nullptr);
+					NEXT_IMMEDIATE(ASYNC_QUERY_END);
+				}
+				mysql_result->field_count = mysql->field_count;
+				mysql_result->handle = mysql;
+				mysql->status = MYSQL_STATUS_USE_RESULT;
+			} else
+#endif
+			{
+				mysql_result = mysql_use_result(mysql);
+			}
 			if (mysql_result==NULL) {
 				NEXT_IMMEDIATE(ASYNC_QUERY_END);
 			} else {
@@ -2168,28 +2222,19 @@ handler_again:
 				// Correct information becomes available only after fetching all rows,
 				// and the warning_count and status flag details are extracted from the final OK packet.
 				update_warning_count_from_connection();
-				if (myds->sess->mirror==false) {
-					if (MyRS_reuse == NULL) {
-						MyRS = new MySQL_ResultSet();
-						MyRS->init(&myds->sess->client_myds->myprot, mysql_result, mysql);
-					} else {
-						MyRS = MyRS_reuse;
-						MyRS_reuse = NULL;
-						MyRS->init(&myds->sess->client_myds->myprot, mysql_result, mysql);
-					}
-				} else {
-					if (MyRS_reuse == NULL) {
-						MyRS = new MySQL_ResultSet();
-						MyRS->init(NULL, mysql_result, mysql);
-					} else {
-						MyRS = MyRS_reuse;
-						MyRS_reuse = NULL;
-						MyRS->init(NULL, mysql_result, mysql);
-					}
+				MyRS = MyRS_reuse ? MyRS_reuse : new MySQL_ResultSet();
+				MyRS_reuse = nullptr;
+#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+				if (ordinary.metadata) {
+					MyRS->result = mysql_result;
+					MyRS->finish_metadata();
+					myds->sess->thread->status_variables.stvar[st_var_direct_text_metadata] += MyRS->num_fields;
+				} else
+#endif
+				{
+					MyRS->init(myds->sess->mirror ? nullptr : &myds->sess->client_myds->myprot, mysql_result, mysql);
 				}
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-				ordinary.direct = myds->sess->status == PROCESSING_QUERY && !myds->sess->mirror &&
-					parent->myhgc->direct_text_rows.load();
 				if (ordinary.direct) {
 					ordinary.db = mysql;
 					ordinary.error = 0;

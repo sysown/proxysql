@@ -9,6 +9,8 @@ struct Ordinary {
 	bool learn = false;
 	bool companion = false;
 	bool direct = false;
+	bool metadata = false;
+	static void set_column_reader(MYSQL*, void (*)(void*, unsigned, unsigned char*, unsigned long), void*);
 	unsigned sequence = 0, compressed_sequence = 0;
 	unsigned long long row_limit = 0;
 	MYSQL* db = nullptr;

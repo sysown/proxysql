@@ -66,6 +66,31 @@ void MySQL_ResultSet::buffer_init(MySQL_Protocol* myproto) {
 }
 
 void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my, MYSQL_STMT *_stmt) {
+	start_result(_myprot, _res, _my, _stmt, _my ? mysql_field_count(_my) : mysql_num_fields(_res));
+	if (!myprot) return; // mirror
+	MySQL_Data_Stream *c_myds = *(myprot->myds);
+	PtrSize_t pkt;
+	// columns description
+	for (unsigned int i=0; i<num_fields; i++) {
+		MYSQL_FIELD *field=mysql_fetch_field(result);
+		if (c_myds->com_field_list==false) {
+			// we are replacing generate_pkt_field() with a more efficient version
+			//myprot->generate_pkt_field(false,&pkt.ptr,&pkt.size,sid,field->db,field->table,field->org_table,field->name,field->org_name,field->charsetnr,field->length,field->type,field->flags,field->decimals,false,0,NULL,this);
+			myprot->generate_pkt_field2(&pkt.ptr,&pkt.size,sid,field,this);
+			resultset_size+=pkt.size;
+			sid++;
+		} else {
+			if (c_myds->com_field_wild==NULL || mywildcmp(c_myds->com_field_wild,field->name)) {
+				myprot->generate_pkt_field(false,&pkt.ptr,&pkt.size,sid,field->db,field->table,field->org_table,field->name,field->org_name,field->charsetnr,field->length,field->type,field->flags,field->decimals,true,4,(char *)"null",this);
+				resultset_size+=pkt.size;
+				sid++;
+			}
+		}
+	}
+	finish_metadata();
+}
+
+void MySQL_ResultSet::start_result(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my, MYSQL_STMT *_stmt, unsigned int fields) {
 	PROXY_TRACE2();
 	transfer_started=false;
 	resultset_completed=false;
@@ -98,7 +123,7 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	result=_res;
 	resultset_size=0;
 	num_rows=0;
-	num_fields=mysql ? mysql_field_count(mysql) : mysql_num_fields(result);
+	num_fields=fields;
 	PtrSize_t pkt;
 	// immediately generate the first set of packets
 	// columns count
@@ -111,24 +136,10 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 		sid++;
 		resultset_size+=pkt.size;
 	}
-	// columns description
-	for (unsigned int i=0; i<num_fields; i++) {
-		MYSQL_FIELD *field=mysql_fetch_field(result);
-		if (c_myds->com_field_list==false) {
-			// we are replacing generate_pkt_field() with a more efficient version
-			//myprot->generate_pkt_field(false,&pkt.ptr,&pkt.size,sid,field->db,field->table,field->org_table,field->name,field->org_name,field->charsetnr,field->length,field->type,field->flags,field->decimals,false,0,NULL,this);
-			myprot->generate_pkt_field2(&pkt.ptr,&pkt.size,sid,field,this);
-			resultset_size+=pkt.size;
-			sid++;
-		} else {
-			if (c_myds->com_field_wild==NULL || mywildcmp(c_myds->com_field_wild,field->name)) {
-				myprot->generate_pkt_field(false,&pkt.ptr,&pkt.size,sid,field->db,field->table,field->org_table,field->name,field->org_name,field->charsetnr,field->length,field->type,field->flags,field->decimals,true,4,(char *)"null",this);
-				resultset_size+=pkt.size;
-				sid++;
-			}
-		}
-	}
+}
 
+void MySQL_ResultSet::finish_metadata() {
+	MySQL_Data_Stream *c_myds = *(myprot->myds);
 	deprecate_eof_active = c_myds->myconn && (c_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF);
 
 	// first EOF
@@ -151,7 +162,7 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	// Set after the EOF above, which takes the server status as it is: when the
 	// backend sent the EOF that ends the column definitions, SERVER_PS_OUT_PARAMS
 	// marks the OUT parameters of a prepared CALL.
-	if (_stmt && (mysql->server_status & SERVER_PS_OUT_PARAMS)) {
+	if (stmt && (mysql->server_status & SERVER_PS_OUT_PARAMS)) {
 		ps_out_params = true;
 	}
 }

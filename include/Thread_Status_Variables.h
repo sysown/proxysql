@@ -65,6 +65,7 @@ enum MySQL_Thread_status_variable {
 	st_var_warning_hits,
 	st_var_warning_reactive,
 	st_var_direct_text_rows,
+	st_var_direct_text_metadata,
 #endif
 #define PIPELINE_STATUS(name) st_var_pipeline_##name,
 	BACKEND_PIPELINE_COUNTERS(PIPELINE_STATUS)

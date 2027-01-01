@@ -365,6 +365,7 @@ class MyHGC: public BaseHGC<MyHGC> {
 #if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 	std::atomic<bool> learn_warnings { false };
 	std::atomic<bool> direct_text_rows { false };
+	std::atomic<bool> direct_text_metadata { false };
 	std::atomic<backend_pipeline::Capacity> pipeline_capacity { backend_pipeline::Capacity{} };
 #endif
 #endif

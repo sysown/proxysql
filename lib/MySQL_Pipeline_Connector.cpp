@@ -67,6 +67,14 @@ int Operation::step(int events) {
 	return advance(mysql, events, run, this, error);
 }
 
+// Connector/C consumes this hook at the start of one text result header.
+void Ordinary::set_column_reader(MYSQL* db, void (*read)(void*, unsigned, unsigned char*, unsigned long), void* arg) {
+	if (db->extension) {
+		db->extension->text_column = read;
+		db->extension->text_column_arg = arg;
+	}
+}
+
 int Ordinary::step(int events, void (*run)(void*), void* arg) {
 	const int wait = advance(db, events, run, arg, error);
 	if (!wait && error && !mysql_errno(db) && !(stmt && mysql_stmt_errno(stmt)))

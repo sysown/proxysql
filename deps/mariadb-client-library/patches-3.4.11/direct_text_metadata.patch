@@ -1,0 +1,81 @@
+--- include/ma_common.h
++++ include/ma_common.h
+@@ -140,4 +140,7 @@
+   /* Something was sent and nothing was read since. */
+   my_bool reply_expected;
++  /* ProxySQL private hook for one streaming text result. */
++  void (*text_column)(void *, unsigned int, unsigned char *, unsigned long);
++  void *text_column_arg;
+ };
+
+--- libmariadb/mariadb_lib.c
++++ libmariadb/mariadb_lib.c
+@@ -3309,4 +3309,29 @@
+ }
+
++/* Forward a standard ColumnDefinition41 before the row reader overwrites
++   its length prefixes. Keep the same numeric flags as unpack_field(). */
++static int normalize_text_column(uchar *pos, ulong length)
++{
++  const uchar *end= pos + length;
++  MYSQL_FIELD field;
++  uint i;
++  for (i= 0; i < 6; i++)
++  {
++    ulonglong len;
++    if (pos == end || *pos == 251 || read_lenenc(&pos, end, &len) ||
++        len > (size_t)(end - pos))
++      return 1;
++    pos+= len;
++  }
++  if (end - pos != 13 || *pos != 12)
++    return 1;
++  field.length= uint4korr(pos + 3);
++  field.type= (enum enum_field_types)pos[7];
++  if (INTERNAL_NUM_FIELD(&field))
++    int2store(pos + 8, uint2korr(pos + 8) | NUM_FLAG);
++  pos[11]= pos[12]= 0;
++  return 0;
++}
++
+ int mthd_my_read_query_result(MYSQL *mysql)
+ {
+@@ -3317,6 +3342,10 @@
+   const uchar *end;
+   uchar has_metadata;
+-
++  void (*column)(void *, unsigned int, uchar *, ulong)= mysql->extension->text_column;
++  void *column_arg= mysql->extension->text_column_arg;
+   my_bool can_local_infile= (mysql->options.extension) && (mysql->extension->auto_local_infile != WAIT_FOR_QUERY);
++
++  mysql->extension->text_column= NULL;
++  mysql->extension->text_column_arg= NULL;
+
+   if (mysql->options.extension && mysql->extension->auto_local_infile == ACCEPT_FILE_REQUEST)
+@@ -3372,5 +3401,25 @@
+     mysql->server_status|= SERVER_STATUS_IN_TRANS;
+
+-  if (has_metadata)
++  if (column && has_metadata && !ma_has_extended_type_info(mysql))
++  {
++    ulong i;
++    for (i= 0; i < field_count; i++)
++    {
++      my_bool data;
++      length= ma_net_safe_read(mysql, &data);
++      if (length == packet_error)
++        return 1;
++      if (!data || normalize_text_column(mysql->net.read_pos, length))
++        goto malformed;
++      column(column_arg, (uint)field_count, mysql->net.read_pos, length);
++    }
++    if (!(mysql->server_capabilities & CLIENT_DEPRECATE_EOF))
++    {
++      length= ma_net_safe_read(mysql, NULL);
++      if (length == packet_error || ma_read_result_end(mysql, length))
++        return 1;
++    }
++  }
++  else if (has_metadata)
+   {
+     // read packet metadata

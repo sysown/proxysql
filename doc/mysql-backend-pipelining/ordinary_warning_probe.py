@@ -29,7 +29,7 @@ def wait_pool(admin, used):
 def settings(admin, enabled, experiment=False):
     policy = {'handle_warnings': 1, 'capture_warnings': enabled}
     if experiment:
-        policy.update(learn_warnings=True, direct_text_rows=True)
+        policy.update(learn_warnings=True, direct_text_rows=True, direct_text_metadata=True)
     value = json.dumps(policy)
     admin.execute('INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)', (value,))
     admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -60,6 +60,57 @@ def diagnostics(db, marker, code=1292, level='Warning'):
 def counter(admin, name):
     admin.execute("SELECT Variable_Value FROM stats_mysql_global WHERE Variable_Name=%s", ('Backend_' + name,))
     return int(admin.fetchone()[0])
+
+
+def metadata_equivalence(admin, frontend):
+    # Compare complete frontend packets, including sequence IDs (checked by
+    # Wire.next_packet), both EOF forms, numeric flags, aliases and padding.
+    shapes = [(n, width) for n in (0, 1, 100) for width in (1, 8, 32)]
+    cases = []
+    for n, width in shapes:
+        columns = ','.join(['id', *(['n'] * (width - 1))])
+        sql = (f'WITH RECURSIVE seq(id,n) AS (SELECT 1,1 UNION ALL SELECT id+1,n+1 FROM seq WHERE id<{n}) '
+               f'SELECT {columns} FROM seq WHERE id<={n}')
+        cases.append((sql, width, n))
+    cases.append(("SELECT id, n AS renamed, CAST(n AS DECIMAL(8,3)), NULL, _binary'xyz', "
+                  "DATE '2026-01-02', CAST(n AS UNSIGNED), n+0.5 FROM fast WHERE id=1", 8, 1))
+    # Cross a result buffer boundary and use multi-byte string lengths.
+    cases.append(('SELECT ' + ','.join(f'n AS `{i:03}{"a"*250}`' for i in range(160)) +
+                  ' FROM fast WHERE id=1', 160, 1))
+
+    for modern in (False, True):
+        with pymysql.connect(unix_socket=frontend, user='reader', password='fixture', database='fixture',
+                             autocommit=True, read_timeout=4, client_flag=int(modern) << 24) as db:
+            wire = binary_client(db)
+            wire.modern = modern
+            baseline = []
+            for fast in (False, True):
+                settings(admin, True, fast)
+                # With deprecated backend EOF, the synthetic metadata EOF
+                # reflects the previous status (including session setup).
+                wire.send([b'\x03SELECT n FROM fast WHERE id=1'])
+                check(wire.result(1) == ([b'\x0212'], 0), 'warm metadata comparison')
+                before = counter(admin, 'direct_text_metadata')
+                for i, (sql, width, rows) in enumerate(cases):
+                    wire.send([b'\x03' + sql.encode()])
+                    wire.start_response()
+                    packets = [wire.next_packet() for _ in range(1 + width + int(not modern) + rows + 1)]
+                    check(packets[0] == bytes([width]), packets[0])
+                    wire.terminator(packets[-1])
+                    if fast:
+                        check(packets == baseline[i], ('wire mismatch', modern, width, rows))
+                    else:
+                        baseline.append(packets)
+                if not modern:
+                    wire.send([b'\x04fast\0n'])
+                    wire.start_response()
+                    field = wire.next_packet()
+                    check(field.startswith(b'\x03def') and b'\x01n\x01n' in field, 'filtered COM_FIELD_LIST')
+                    wire.terminator(wire.next_packet())
+                count = counter(admin, 'direct_text_metadata') - before
+                check(count == (sum(case[1] for case in cases) if fast else 0), ('metadata count', count))
+    settings(admin, False)
+    print('PASS byte-identical metadata, rows and EOF for both frontend modes and wide headers', flush=True)
 
 
 def learned(admin, db, root, w, stmt):
@@ -137,6 +188,8 @@ def learned(admin, db, root, w, stmt):
 def exercise(binary, port, root, tls, compression=False, experiment=False):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         configure(admin, port, tls, compression)
+        if experiment:
+            metadata_equivalence(admin, frontend)
         clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
                    database='fixture', autocommit=True, read_timeout=4,
                    client_flag=pymysql.constants.CLIENT.MULTI_STATEMENTS if experiment else 0)) for _ in range(2)]
@@ -259,6 +312,16 @@ def failures(binary, port, fault, root, experiment=False):
         target_id = int(c.fetchone()[0])
         w = binary_client(db)
         if experiment:
+            admin.execute("INSERT INTO mysql_query_rules(rule_id,active,match_digest,retries,apply) "
+                          "VALUES(11,1,'^SELECT id,n',1,1)")
+            admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+            before = counter(admin, 'direct_text_metadata')
+            fault.cut_metadata.set()
+            w.send([b'\x03SELECT id,n FROM fast WHERE id=1'])
+            check(w.result(2) == ([b'\x011\x0212'], 0), 'complete reply after ordinary retry')
+            check(not fault.cut_metadata.is_set(), 'disconnect between column definitions')
+            check(counter(admin, 'direct_text_metadata') == before + 2, 'no partial header published')
+            print('PASS backend disconnect during column definitions and ordinary retry', flush=True)
             for _ in range(2):
                 c.execute("SELECT CAST('ordinary-lost-warning' AS UNSIGNED) FROM fast WHERE id=1")
                 wait_pool(admin, 0)

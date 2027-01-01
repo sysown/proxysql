@@ -7178,6 +7178,7 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
 	myhgc->learn_warnings.store(false);
 	myhgc->direct_text_rows.store(false);
+	myhgc->direct_text_metadata.store(false);
 #endif
 	myhgc->pipeline_policy.store({});
 	myhgc->set_attribute_aws_iam_region(NULL);
@@ -7231,6 +7232,7 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
 			myhgc->learn_warnings.store(j.contains("learn_warnings") && j["learn_warnings"] == true);
 			myhgc->direct_text_rows.store(j.contains("direct_text_rows") && j["direct_text_rows"] == true);
+			myhgc->direct_text_metadata.store(j.contains("direct_text_metadata") && j["direct_text_metadata"] == true);
 #endif
 			const auto pipe = j.find("backend_pipeline");
 			if (pipe != j.end()) {
@@ -7495,6 +7497,7 @@ void MySQL_HostGroups_Manager::generate_mysql_hostgroup_attributes_table() {
 #ifdef PROXYSQL_PIPELINE_BENCHMARK
 				myhgc->learn_warnings.store(false);
 				myhgc->direct_text_rows.store(false);
+				myhgc->direct_text_metadata.store(false);
 #endif
 				myhgc->pipeline_policy.store({});
 #endif
