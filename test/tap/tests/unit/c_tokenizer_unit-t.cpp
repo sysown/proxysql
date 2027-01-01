@@ -433,16 +433,21 @@ static void test_digest_first_stage_string() {
 }
 
 static void test_optional_stage_comment_storage() {
-	for (auto stage : {mysql_query_digest_first_stage, mysql_query_digest_second_stage}) {
+	const struct {
+		const char* name;
+		decltype(&mysql_query_digest_first_stage) parse;
+	} stages[] = {{"first_stage", mysql_query_digest_first_stage}, {"second_stage", mysql_query_digest_second_stage}};
+	for (const auto& stage : stages) {
 		for (const char* query : {"SELECT 1", "/*x*/ SELECT 1"}) {
-			char* result = stage(query, strlen(query), nullptr, nullptr);
-			ok(result && strstr(result, "select ?"), "stage accepts omitted comment output: %s", query);
+			char* result = stage.parse(query, strlen(query), nullptr, nullptr);
+			ok(result && strcmp(result, "select ?") == 0,
+				"%s omitted comment output: %s yields '%s'", stage.name, query, result ? result : "(null)");
 			free(result);
 			char saved[] = "already captured";
 			char* comment = saved;
-			result = stage(query, strlen(query), &comment, nullptr);
-			ok(result && comment == saved && strcmp(saved, "already captured") == 0,
-				"stage preserves an existing comment: %s", query);
+			result = stage.parse(query, strlen(query), &comment, nullptr);
+			ok(result && strcmp(result, "select ?") == 0 && comment == saved && strcmp(saved, "already captured") == 0,
+				"%s existing comment preserved: %s yields '%s'", stage.name, query, result ? result : "(null)");
 			free(result);
 		}
 	}
