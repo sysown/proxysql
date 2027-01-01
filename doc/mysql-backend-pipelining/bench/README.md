@@ -1,8 +1,8 @@
 # MySQL backend pipeline benchmarks
 
-[Multi-row text results](multirow.md) · [Point-select CPU, system calls and prepared statements](ordinary-costs.md) · [Metadata forwarding](metadata.md) · [Cooldown comparison](cooldown.md) · [Follower timing](followers.md) · [Earlier measurements](results.md) · [Admission and counters](../shadow.md) · [Worker implementation](../driver.md) · [Historical measurements](previous.md)
+[Admission and counters](../shadow.md) · [Worker implementation](../driver.md) · [Ordinary execution](../ordinary-warnings.md)
 
-The historical measurements predate digest-based admission and prepared execution support. The harness runs stock Sysbench workloads and custom Lua workloads for [ordinary execution](ordinary-experiments.md). The optional benchmark suite sends real batches to a disposable database. Use only the isolated test build for this suite. Normal builds cannot enable the driver.
+The harness runs stock Sysbench workloads and custom Lua workloads for [ordinary execution](../ordinary-warnings.md). Benchmark outputs belong in a separate output directory outside the repository. The optional benchmark suite sends real batches to a disposable database. Use only the isolated test build for this suite. Normal builds cannot enable the driver.
 
 ## Reproduce
 
@@ -59,11 +59,9 @@ Use 500 closed-loop clients, four workers, one server capped at 40 connections, 
 
 Each arm starts a fresh ProxySQL. Except for the cooldown sweep, it warms up for 10 seconds and measures for 20 seconds. At each workload and delay the full suite runs off, shadow, benchmark, benchmark, shadow, off. A separate text shadow run at each delay relaxes the timing budget. The paired suite runs off, benchmark, benchmark, off and omits the shadow controls. All modes use one explicit allow rule and zero retries. Only the followers suite switches binaries within a run. The full and paired suites use warning policy `ignore` throughout. The shadow-only suite uses `capture`.
 
-The adaptive and followers suites omit `fast_us` and `cooldown_ms` to exercise the defaults of a 500 ms ceiling and 1 second cooldown. Both use the [adaptive threshold](../shadow.md#adaptive-slow-query-threshold). The adaptive suite runs one off and one enabled arm at each delay. The followers suite takes the current binary first and the earlier total-time binary last. At each delay, repetitions 1 and 4 use total latency. Repetitions 2 and 3 time followers from the preceding complete reply. The harness writes the two binary hashes in total, previous-reply order. The [comparison](followers.md) includes instructions to reproduce both builds.
+The adaptive and followers suites omit `fast_us` and `cooldown_ms` to exercise the defaults of a 500 ms ceiling and 1 second cooldown. Both use the [adaptive threshold](../shadow.md#adaptive-slow-query-threshold). The adaptive suite runs one off and one enabled arm at each delay. The followers suite takes the current binary first and the earlier total-time binary last. At each delay, repetitions 1 and 4 use total latency. Repetitions 2 and 3 time followers from the preceding complete reply. The harness writes the two binary hashes in total, previous-reply order. Build the current driver following [the driver instructions](../driver.md#build-and-verify). To build the total-time control, use a separate source copy and pass zero for the preceding reply timestamp to `slow_response`.
 
 The existing full, paired, shadow, timing and pressure suites retain their explicit ceiling values. The 1 ms arms now limit the adaptive threshold to 1 ms. The 1 second arms permit it to grow as high as 1 second. All use the new default cooldown. The pressure suite runs a single prepared client at zero added delay in off and benchmark modes, then all three workloads at 500 clients and 500 µs with batching enabled.
-
-The [earlier measurements](results.md) predate the adaptive threshold and used a 30 s cooldown. Their 36 paired runs and three timing controls also predate the saturation trigger. Repeating those suites on the current source will use the new behavior.
 
 ## Cooldown sweep
 

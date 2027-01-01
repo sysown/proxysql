@@ -4,13 +4,13 @@ See the [PostgreSQL experiment](../pgsql-backend-pipelining.md) for shared admis
 
 **Implemented in this branch** — shadow admission for MySQL and PostgreSQL text/simple queries and prepared executions in 4.0. Each mode defaults to off. Separate benchmark-only drivers send real batches on worker-owned connections. Live use is blocked pending function classification and further validation. [MySQL configuration](shadow.md) · [MySQL driver](driver.md) · [PostgreSQL configuration and driver](../pgsql-backend-pipelining.md)
 
-The benchmark driver starts sharing only when this worker has sessions waiting for a backend in the target hostgroup. Shadow mode continues to observe ordinary traffic at any load. See the [cooldown experiment](bench/cooldown.md), [adaptive follower timing comparison](bench/followers.md), [earlier measurements](bench/results.md), [benchmark harness](bench/README.md) and [historical measurements](bench/previous.md). The historical runs predate prepared execution support.
+The benchmark driver starts sharing only when this worker has sessions waiting for a backend in the target hostgroup. Shadow mode continues to observe ordinary traffic at any load. See the [benchmark harness](bench/README.md) for reproduction instructions.
 
 See the [4.0 operating policy](operating-policy.md) for warning modes, admission, slow-query controls, bounded replay and [database experiments](policy_probe.py). See [worker ownership](worker-ownership.md) for the core redesign and patch comparison. Target the `PROXYSQL40=1` build of `5e5c7299f` on the v3.1 branch. Keep the experiment out of the default 3.1 build.
 
 This document retains the protocol analysis and original source references against Vitor's base, `v3.1.14` (`31ed9cc97`, `PROXYSQL31`). The [wire probe](probe.py) exercises a real MySQL server directly. The [shadow integration probe](shadow_probe.py) exercises ProxySQL itself.
 
-[Ordinary MySQL execution](ordinary-warnings.md) has independent experiments for learned warning capture and forwarding encoded text rows and column definitions. Both run with the worker pipeline off. See the [ordinary benchmarks](bench/ordinary-experiments.md), [metadata and point-select CPU measurements](bench/metadata.md), [warning threshold comparison](bench/warning-threshold.md) and [next Connector/C experiments](ordinary-warnings.md#next-connectorc-experiments).
+[Ordinary MySQL execution](ordinary-warnings.md) has independent experiments for learned warning capture and forwarding encoded text rows and column definitions. Both run with the worker pipeline off. See the [benchmark harness](bench/README.md) and [next Connector/C experiments](ordinary-warnings.md#next-connectorc-experiments).
 
 ## Current architecture
 
@@ -163,7 +163,7 @@ Ordinary MySQL execution also supports an independent opt-in `capture_warnings` 
 
 ### Session-owned row forwarding
 
-The [ordinary reader](../../lib/mysql_connection.cpp) now implements the depth-one experiment in benchmark builds. With `direct_text_rows` enabled, it forwards encoded row payloads through the existing result writer before the connector splits individual fields. See the [design and limits](ordinary-warnings.md#direct-text-rows) and [measurements](bench/ordinary-experiments.md). Prepared execution already has a length-aware binary path in `MySQL_ResultSet::add_row(MYSQL_ROWS*)` and `add_row2`.
+The [ordinary reader](../../lib/mysql_connection.cpp) now implements the depth-one experiment in benchmark builds. With `direct_text_rows` enabled, it forwards encoded row payloads through the existing result writer before the connector splits individual fields. See the [design and limits](ordinary-warnings.md#direct-text-rows). Prepared execution already has a length-aware binary path in `MySQL_ResultSet::add_row(MYSQL_ROWS*)` and `add_row2`.
 
 The following section describes the original proposal for a broader transport change.
 

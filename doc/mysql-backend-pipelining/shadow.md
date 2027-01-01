@@ -61,7 +61,7 @@ Each worker samples positive waits from the existing checkout timer for ordinary
 
 The worker tracks at most 256 hostgroups and computes the nearest-rank p95 for each group of 64 waits. It keeps the highest such p95 from the current and previous half-second intervals. During the first partial group in each interval it uses the largest available wait. This retains a recent busy period while allowing the estimate to fall within a second as the queue subsides. At dispatch, the worker takes the smaller of this estimate and `fast_us`. Without a recent estimate it uses the configured ceiling. Requests already in flight retain their original thresholds.
 
-Ordinary requests and batch heads use dispatch-to-reply time. For a follower the benchmark driver compares the gap from the preceding complete reply with the adaptive threshold. The configured ceiling still applies to the follower's entire dispatch-to-reply time. See [the timing comparison](bench/followers.md).
+Ordinary requests and batch heads use dispatch-to-reply time. For a follower the benchmark driver compares the gap from the preceding complete reply with the adaptive threshold. The configured ceiling still applies to the follower's entire dispatch-to-reply time.
 
 ### Prepared execution
 

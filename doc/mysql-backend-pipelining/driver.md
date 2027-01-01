@@ -21,7 +21,7 @@ The worker uses its existing per-hostgroup checkout queue as the pressure signal
 
 The worker checks the queue again after checkout and synchronization. If no one else is waiting, it dispatches normally. Active batches finish when pressure clears. This signal detects contention for checkout, which can include a transient pool miss. It measures neither MySQL CPU nor the fraction of busy server connections. The hostgroup percentage limits how many connections can carry batches. It does not activate the driver.
 
-Shadow mode observes requests even with an empty queue so operators can measure eligibility independently. In benchmark mode, use `evaluated / Questions` to see how much traffic reached admission under pressure. See the [measurements](bench/results.md) for both cases.
+Shadow mode observes requests even with an empty queue so operators can measure eligibility independently. In benchmark mode, use `evaluated / Questions` to see how much traffic reached admission under pressure.
 
 ## Timing consecutive replies
 
@@ -29,7 +29,7 @@ The driver measures each complete reply when Connector/C finishes buffering it, 
 
 The gap can include response decoding, encoding the preceding response, network and scheduling delays. Responses may already be buffered together. It estimates incremental time observed at ProxySQL. The server's execution duration cannot be inferred exactly from it. Both `elapsed_us` and the configured `fast_us` ceiling still use the full dispatch-to-reply time. Client latency, watchdog and request deadlines retain their original clocks.
 
-See the [comparison of the two timing methods](bench/followers.md).
+The [benchmark harness](bench/README.md) can compare the two timing methods.
 
 ## Comparing cooldown policies
 
@@ -37,7 +37,7 @@ Only in a build with both experiment defines and `mysql-backend_pipeline_mode=be
 
 This switch leaves the local waiter trigger and the other admission checks in place. It applies to both ordinary observations and batched commands. A skipped overrun is still counted as slow. It leaves the digest's learning history alone and cannot train a cold digest as fast. Failures, state changes that pin a connection and full dispatch-to-reply time above `fast_us` still trigger cooldown. Request deadlines and the no-progress watchdog still apply.
 
-The [cooldown comparison](bench/cooldown.md) uses the switch as an experimental control. It does not choose a threshold for severe saturation automatically.
+The [benchmark harness](bench/README.md#cooldown-sweep) uses the switch as an experimental control. Automatic severe-saturation detection is unimplemented.
 
 ## Where the backend changes hands
 
@@ -63,7 +63,7 @@ The hostgroup selects `warnings=capture` with effective warning handling and que
 
 The original result encoder uses the primary's warning count before the connector reads its companion. The session remains in its processing state until the companion has been fully consumed. A successful primary result can reach the frontend while its companion is pending. The next client command waits until the snapshot is ready. The slow-query observation includes the companion, and a follower's interval begins after the previous pair completes. The original query log retains its primary-response timing.
 
-The connector's buffered warning result owns its rows and field metadata independently of the connection. When the primary reports warnings, the worker transfers that result to the recipient session. Subsequent `SHOW WARNINGS` uses the ordinary MySQL result encoder with the original field types. `SHOW COUNT(*) WARNINGS` reports the primary count, including when the server retains fewer warning rows. Repeated diagnostics preserve the snapshot. A subsequent ordinary statement or session reset discards it. Warning logging uses the same row logger as ordinary execution and the original query's digest. Orphaned responses and their companions are drained without retaining a snapshot. Ignore mode sends no companion. See the [companion overhead benchmark](bench/warnings.md) for a single-worker saturated comparison.
+The connector's buffered warning result owns its rows and field metadata independently of the connection. When the primary reports warnings, the worker transfers that result to the recipient session. Subsequent `SHOW WARNINGS` uses the ordinary MySQL result encoder with the original field types. `SHOW COUNT(*) WARNINGS` reports the primary count, including when the server retains fewer warning rows. Repeated diagnostics preserve the snapshot. A subsequent ordinary statement or session reset discards it. Warning logging uses the same row logger as ordinary execution and the original query's digest. Orphaned responses and their companions are drained without retaining a snapshot. Ignore mode sends no companion.
 
 A complete server ERR still permits draining its already submitted companion. The original error is forwarded with its code, message and SQLSTATE, and the companion rows are retained by the session before the existing retirement policy interrupts outstanding followers. A primary ERR has no wire warning count, so its count is the number of retained conditions returned by `SHOW WARNINGS`. If the server truncates the diagnostics using `max_error_count`, this count may be smaller than the actual total. An exact total for every primary ERR would require another command for every pair.
 
