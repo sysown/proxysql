@@ -18,7 +18,10 @@ struct Slot {
 	bool bound = false;
 	bool terminal = false;
 	bool error = false;
+	bool answered = false; // interrupted while its command was still in the batch
 	uint64_t deadline = 0;
+	uint64_t timeout = 0;
+	int retries = 0;
 };
 
 struct Lease {
@@ -32,6 +35,10 @@ struct Lease {
 	bool accounted = false;
 	bool collecting = true;
 	bool submitted = false;
+	bool transport_failure = false;
+	bool head_failed = false; // the running command broke the batch, never repeat it
+	static constexpr const char* default_reason = "unexpected response";
+	const char* reason = default_reason;
 	uint64_t stall_us, last_progress = 0, previous_reply = 0;
 	std::unique_ptr<PgSQL_Query_Result> response;
 
@@ -54,6 +61,8 @@ struct Lease {
 		auto* stream = s.mybe->server_myds;
 		s.SetQueryTimeout(conn);
 		slots.back().deadline = stream->wait_until;
+		if (stream->wait_until > worker.curtime) slots.back().timeout = stream->wait_until - worker.curtime;
+		slots.back().retries = s.qpo->retries >= 0 ? s.qpo->retries : pgsql_thread___query_retries_on_failure;
 		stream->wait_until = stream->max_connect_time = 0;
 		return true;
 	}
@@ -65,56 +74,156 @@ struct Lease {
 		worker.mypolls.add(0, conn->fd, &watch, worker.curtime);
 	}
 
-	void finish(bool interrupted, bool shutdown = false) {
-		auto& slot = slots[head++];
+	PgSQL_Session* resolve(Slot& slot) {
 		auto* s = std::exchange(slot.recipient, nullptr);
-		auto* stats = worker.status_variables.stvar;
-		const auto now = monotonic_time();
-		const auto previous = std::exchange(previous_reply, now);
-		if (!s) {
-			++stats[st_var_pipeline_orphaned];
-			response.reset();
-			return;
-		}
-		s->pipeline_recipient = nullptr;
-		if (shutdown) return;
+		if (s) s->pipeline_recipient = nullptr;
+		else if (!slot.answered) ++worker.status_variables.stvar[st_var_pipeline_orphaned];
+		return s;
+	}
+
+	// RequestEnd runs synchronously. The worker keeps the poll entry and the
+	// attachment charge across every logical completion.
+	void end(PgSQL_Session& s, const Slot& slot, bool failed) {
+		auto* stream = s.mybe->server_myds;
+		s.pipeline_shadow.result(!failed, worker.status_variables.stvar + st_var_pipeline_evaluated);
+		s.RequestEnd(stream, failed);
+		stream->myconn = nullptr;
+		conn->myds = nullptr;
+		if (slot.prepared) s.extq_group_end();
+		s.to_process = 1;
+		s.writeout();
+		// The ready-session list was built before this response. Preserve
+		// already-buffered frontend requests even without another POLLIN.
+		auto* front = s.client_myds;
+		if (front->PSarrayIN && front->PSarrayIN->len)
+			worker.queue_session_continuation(&s);
+	}
+
+	// End a request that has no complete response.
+	void fail(Slot& slot, PGSQL_ERROR_CODES code, const char* message) {
+		auto* s = resolve(slot);
+		if (!s) return;
 		auto* stream = s->mybe->server_myds;
 		auto* front = s->client_myds;
-		const bool canceled = std::exchange(stream->cancel_query, false);
-		if (!interrupted) {
-			stream->myconn = conn;
-			conn->myds = stream;
+		auto* server = conn->parent;
+		const char* state = PgSQL_Error_Helper::get_error_code(code);
+		stream->cancel_query = false;
+		proxy_warning("Error during query on (%d,%s,%d,%d): [%s] %s\n", server->myhgc->hid, server->address,
+			server->port, conn->get_backend_pid(), state, message);
+		PgHGM->p_update_pgsql_error_counter(p_pgsql_error_type::pgsql, server->myhgc->hid, server->address, server->port, state);
+		PgHGM->add_pgsql_errors(server->myhgc->hid, server->address, server->port, front->myconn->userinfo->username,
+			front->addr.addr ? front->addr.addr : "unknown", front->myconn->userinfo->dbname, state, message);
+		front->myprot.generate_error_packet(true, true, message, code, false);
+		++worker.status_variables.stvar[st_var_pipeline_aborted];
+		end(*s, slot, true);
+	}
+
+	// The ordinary query retry policy decides whether a statement that may have run can
+	// run again. One that was not sent can always go back.
+	bool can_retry(const Slot& slot) const {
+		const auto* s = slot.recipient;
+		return s && !s->killed && !s->mybe->server_myds->cancel_query && !s->extq_group_holds_work &&
+			(collecting || slot.retries > 0) && (!slot.deadline || monotonic_time() < slot.deadline);
+	}
+
+	// Nothing of this request's response was sent. Return it to an ordinary checkout,
+	// never to another pipeline. Only the request that was running when the transport
+	// failed uses one of its retries.
+	void retry(Slot& slot, bool failed) {
+		auto* s = resolve(slot);
+		auto* stream = s->mybe->server_myds;
+		stream->query_retries_on_failure = slot.retries - failed;
+		s->qpo->pipeline.admission = backend_pipeline::Admission::Deny;
+		auto* counts = worker.status_variables.stvar + st_var_pipeline_evaluated;
+		s->pipeline_shadow.result(false, counts);
+		s->pipeline_shadow.finish(worker.pipeline_history, false, false, monotonic_time(), counts);
+		s->pipeline_shadow = {};
+		s->to_process = 1;
+		// A batch is also retired after the sessions of this pass have run.
+		worker.queue_session_continuation(s);
+	}
+
+	static bool gave_up(const Slot& slot, uint64_t now) {
+		return slot.recipient && (slot.recipient->mybe->server_myds->cancel_query ||
+			(slot.deadline && now >= slot.deadline));
+	}
+
+	// This client's own timeout or cancel request. Ordinary execution cancels the query on
+	// the server for both, and the client receives the server's error.
+	void interrupt(Slot& slot) {
+		fail(slot, PGSQL_ERROR_CODES::ERRCODE_QUERY_CANCELED, "canceling statement due to user request");
+	}
+
+	// Answer the waiting clients that gave up. Their commands stay in the batch and their
+	// replies are discarded. Returns false when the running command has to be abandoned.
+	bool expire(uint64_t now) {
+		for (size_t i = head; i < slots.size(); ++i) {
+			auto& slot = slots[i];
+			const bool expired = slot.deadline && now >= slot.deadline;
+			const bool given_up = gave_up(slot, now);
+			if (expired && (given_up || i == head)) ++worker.status_variables.stvar[st_var_pipeline_timeouts];
+			if (i == head) {
+				if (expired || given_up) {
+					reason = expired ? "query timeout" : "cancel request";
+					return false;
+				}
+			} else if (given_up) {
+				interrupt(slot);
+				slot.answered = true;
+			}
 		}
-		if (interrupted || canceled) {
-			front->myprot.generate_error_packet(true, true,
-				canceled ? "canceling statement due to user request" : "Backend pipeline interrupted",
-				canceled ? PGSQL_ERROR_CODES::ERRCODE_QUERY_CANCELED : PGSQL_ERROR_CODES::ERRCODE_CONNECTION_FAILURE, false);
-			++stats[st_var_pipeline_aborted];
-		} else {
-			// The native result builder and the ordinary completion path
-			// preserve query-cache population, row counts, notices and errors.
-			conn->query_result = response.release();
-			s->PgSQL_Result_to_PgSQL_wire(conn, stream);
-			++stats[st_var_pipeline_delivered];
-		}
+		return true;
+	}
+
+	// The running command is answered. The next one starts now.
+	void advance() {
 		response.reset();
+		conn->reset_error();
+		last_progress = monotonic_time();
+		if (++head < slots.size()) backend_pipeline::start_deadline(slots[head], last_progress);
+	}
+
+	// Deliver the complete response of the running command.
+	void finish() {
+		auto& slot = slots[head];
+		const auto now = monotonic_time();
+		const auto previous = std::exchange(previous_reply, now);
+		if (slot.error && slot.recipient && slot.prepared) {
+			auto* s = slot.recipient;
+			const auto& info = s->CurrentQuery.extended_query_info;
+			if (s->backend_stmt_is_stale(conn, info.stmt_info)) {
+				// The first client gets the error, as without a batch. The statement is then
+				// prepared again, also for the rest of this batch.
+				const bool erased = conn->local_stmts->find_backend_stmt_id_from_global_id(info.stmt_global_id) == 0;
+				if (erased && can_retry(slot)) {
+					retry(slot, false);
+					return advance();
+				}
+				if (!erased) conn->local_stmts->backend_erase(info.stmt_global_id, conn->is_stale_stmt_error());
+			}
+		}
+		auto* s = resolve(slot);
+		if (!s) return advance();
+		auto* stats = worker.status_variables.stvar;
+		auto* stream = s->mybe->server_myds;
+		stream->myconn = conn;
+		conn->myds = stream;
+		if (slot.error) {
+			auto* server = conn->parent;
+			PgHGM->p_update_pgsql_error_counter(p_pgsql_error_type::pgsql, server->myhgc->hid, server->address,
+				server->port, conn->get_counter_error_code_str());
+			s->handler_minus1_LogErrorDuringQuery(conn);
+		}
+		// The native result builder and the ordinary completion path
+		// preserve query-cache population, row counts, notices and errors.
+		conn->query_result = response.release();
+		s->PgSQL_Result_to_PgSQL_wire(conn, stream);
+		++stats[st_var_pipeline_delivered];
 		auto& obs = s->pipeline_shadow;
 		obs.elapsed = now - obs.started;
 		if (previous > obs.started) obs.preceding_us = previous - obs.started;
-		const bool failed = interrupted || canceled || slot.error;
-		obs.result(!failed, stats + st_var_pipeline_evaluated);
-		// RequestEnd runs synchronously. The worker keeps the poll entry
-		// and the attachment charge across every logical completion.
-		s->RequestEnd(stream, failed);
-		stream->myconn = nullptr;
-		conn->myds = nullptr;
-		if (slot.prepared) s->extq_group_end();
-		s->to_process = 1;
-		s->writeout();
-		// The ready-session list was built before this response. Preserve
-		// already-buffered frontend requests even without another POLLIN.
-		if (front->PSarrayIN && front->PSarrayIN->len)
-			worker.queue_session_continuation(s);
+		end(*s, slot, slot.error);
+		advance();
 	}
 
 	bool consume(const PgSQL_Backend_Msg& msg) {
@@ -139,13 +248,33 @@ struct Lease {
 		case 'E':
 			if (slot.terminal) return false;
 			slot.terminal = slot.error = true;
+			conn->native_fill_error_from_E(msg.payload, msg.payload_len);
+			switch (conn->get_error_code()) {
+			case PGSQL_ERROR_CODES::ERRCODE_ADMIN_SHUTDOWN:
+			case PGSQL_ERROR_CODES::ERRCODE_CRASH_SHUTDOWN:
+			case PGSQL_ERROR_CODES::ERRCODE_CANNOT_CONNECT_NOW:
+				// The server cannot serve any request. Report it and use another
+				// connection, like handler_minus1_HandleErrorCodes().
+				conn->parent->connect_error(conn->get_error_code());
+				transport_failure = true;
+				reason = "server is shutting down";
+				return false;
+			default: break;
+			}
+			break;
+		case 'S':
+			// A reported setting changed on the server. It can arrive at any point.
+			if (!slot.recipient || !slot.recipient->relay_backend_parameter_status(msg.payload, msg.payload_len)) {
+				conn->native_track_parameter_status(msg.payload, msg.payload_len);
+				return true;
+			}
 			break;
 		case 'Z':
 			if (!slot.terminal || msg.payload_len != 1 || *msg.payload != 'I') return false;
 			conn->set_ready_for_query_status('I');
 			break;
 		default:
-			// COPY, a settings change or an asynchronous notification
+			// COPY or an asynchronous notification
 			// cannot safely be attributed to an independent reader.
 			return false;
 		}
@@ -159,46 +288,61 @@ struct Lease {
 				if (msg.type == 'D') response->add_native_data_rows(msg.payload - 5, msg.payload_len + 5, 1);
 				else response->add_native_backend_message(msg.type, msg.payload, msg.payload_len);
 			} catch (const PgSQL_Query_Result::AllocationError&) {
+				reason = "out of memory";
 				return false;
 			}
 		}
 		if (msg.type == 'Z') {
-			finish(false);
-			last_progress = monotonic_time();
+			finish();
 			if (!conn->healthy || !conn->reusable || conn->MultiplexDisabled()) return false;
 		}
 		return true;
 	}
 
+	uint64_t stall_deadline() const { return stall_us && last_progress ? last_progress + stall_us : 0; }
+
 	uint64_t expires() const {
-		if (head == slots.size()) return 0;
-		const auto stall = stall_us && last_progress ? last_progress + stall_us : 0;
-		return backend_pipeline::earlier_deadline(slots[head].deadline, stall);
+		return backend_pipeline::earlier_deadline(backend_pipeline::next_deadline(slots, head), stall_deadline());
+	}
+
+	bool lost() {
+		transport_failure = true;
+		reason = "backend connection lost";
+		return false;
 	}
 
 	bool drive(bool flush) {
 		auto* stats = worker.status_variables.stvar;
 		if (flush != collecting) return true;
-		if (collecting) backend_pipeline::seal_deadlines(slots);
-		const auto deadline = expires();
-		if (deadline && monotonic_time() >= deadline) {
+		const auto now = monotonic_time();
+		if (!expire(now)) return false;
+		if (const auto stalled = stall_deadline(); stalled && now >= stalled) {
 			++stats[st_var_pipeline_timeouts];
+			head_failed = true;
+			reason = "no progress";
 			return false;
 		}
-		if (conn->parent->status != MYSQL_SERVER_STATUS_ONLINE) return false;
+		// As in ordinary execution, a server that only stops taking new work lets the
+		// running queries finish.
+		if (collecting ? conn->parent->status != MYSQL_SERVER_STATUS_ONLINE : conn->IsServerOffline()) {
+			transport_failure = true;
+			reason = "server is not available";
+			return false;
+		}
 		auto& fd = worker.mypolls.fds[watch.poll_fds_idx];
 		if (collecting) {
 			collecting = false;
-			last_progress = monotonic_time();
+			last_progress = now;
 			++stats[st_var_pipeline_batches];
 		} else {
 			if (!fd.revents) return true;
-			if (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+			// Complete replies can precede a close. The read below finds the end.
+			if (fd.revents & POLLNVAL) return lost();
 		}
 		// One native write buffer, including a separate Sync for each
 		// Execute. A partial write can coexist with incoming rows.
 		if (!conn->native_outbuf.empty() || !conn->native_ssl_outbuf.empty()) {
-			if (!conn->native_flush_outbuf()) return false;
+			if (!conn->native_flush_outbuf()) return lost();
 		}
 		const bool pending = !conn->native_outbuf.empty() || !conn->native_ssl_outbuf.empty();
 		if (!pending && !submitted) {
@@ -212,30 +356,59 @@ struct Lease {
 		}
 		fd.events = POLLIN | ((pending && conn->native_ssl_block_dir != PG_EVENT_READ) ? POLLOUT : 0);
 		if (flush) return true;
-		int n = conn->native_recv_into_framer();
-		if (n < 0) return false;
+		const bool closed = conn->native_recv_into_framer() < 0;
 		if (conn->native_ssl_block_dir == PG_EVENT_WRITE) fd.events |= POLLOUT;
 		uint64_t bytes = 0;
 		while (head < slots.size()) {
 			PgSQL_Backend_Msg msg;
 			auto rc = conn->native_framer.next(msg);
 			if (rc == FRAME_NEED_MORE) break;
-			if (rc != FRAME_OK) return false;
+			if (rc != FRAME_OK) {
+				head_failed = true;
+				return false;
+			}
 			const bool forwarded = slots[head].recipient && msg.type != '2';
-			if (!consume(msg)) return false;
+			const auto running = head;
+			if (!consume(msg)) {
+				// A response that broke the protocol is not repeated. One that only could not
+				// be kept in the batch is.
+				head_failed = head == running && !transport_failure && reason == default_reason;
+				return false;
+			}
 			if (forwarded) bytes += msg.payload_len + 5;
 		}
 		stats[st_var_queries_backends_bytes_recv] += bytes;
 		__sync_fetch_and_add(&conn->parent->bytes_recv, bytes);
 		conn->bytes_info.bytes_recv += bytes;
+		if (closed) return lost();
 		return head < slots.size();
 	}
 
 	void retire(bool shutdown) {
 		watch.unplug_backend();
-		bool clean = !shutdown && submitted && head == slots.size() && conn->native_framer.empty() &&
+		bool clean = !shutdown && !transport_failure && submitted && head == slots.size() && conn->native_framer.empty() &&
 			conn->healthy && conn->reusable && !conn->MultiplexDisabled() && !conn->is_expired(worker.curtime);
-		while (head < slots.size()) finish(true, shutdown);
+		if (!shutdown && head < slots.size()) {
+			proxy_warning("Backend pipeline on %s:%d interrupted with %lu unanswered requests: %s\n",
+				conn->parent->address, conn->parent->port, (unsigned long)(slots.size() - head), reason);
+			// Closing the socket does not stop the query that is running.
+			if (!collecting && !transport_failure) PgHGM->kill_backend_connection(conn);
+		}
+		// The running request may already have the server's own error.
+		const bool server_error = head < slots.size() && slots[head].error;
+		const auto code = server_error ? conn->get_error_code() : PGSQL_ERROR_CODES::ERRCODE_CONNECTION_FAILURE;
+		const std::string message = server_error ? conn->get_error_message() : "Backend pipeline interrupted";
+		const auto first = head;
+		const auto broken = head_failed ? head : slots.size();
+		const auto now = monotonic_time();
+		for (; head < slots.size(); ++head) {
+			auto& slot = slots[head];
+			if (shutdown) resolve(slot);
+			else if (gave_up(slot, now)) interrupt(slot);
+			else if (head != broken && can_retry(slot)) retry(slot, transport_failure && head == first && !collecting);
+			else if (head == first) fail(slot, code, message.c_str());
+			else fail(slot, PGSQL_ERROR_CODES::ERRCODE_CONNECTION_FAILURE, "Backend pipeline interrupted");
+		}
 		auto* server = conn->parent;
 		if (accounted) {
 			worker.account_backend_detach(server);

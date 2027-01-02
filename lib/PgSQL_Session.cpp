@@ -59,12 +59,11 @@ using std::vector;
 // ponytail: the refused one is never closed, it stays on the backend unused. It still counts toward
 // max_stmts_per_connection, so the reset on return to the pool frees it once too many pile up.
 // Send it a Close instead if those resets ever show up.
-static bool backend_stmt_is_stale(const PgSQL_Connection* conn, const PgSQL_Connection* client,
-	const PgSQL_STMT_Global_info* s) {
+bool PgSQL_Session::backend_stmt_is_stale(const PgSQL_Connection* conn, const PgSQL_STMT_Global_info* s) const {
 	if (conn->get_error_code() == PGSQL_ERROR_CODES::ERRCODE_INVALID_SQL_STATEMENT_NAME) {
 		return true;
 	}
-	return s && conn->is_stale_stmt_error() && s->parse_settings.search_path == client->var_hash[PGSQL_SEARCH_PATH];
+	return s && conn->is_stale_stmt_error() && s->parse_settings.search_path == client_myds->myconn->var_hash[PGSQL_SEARCH_PATH];
 }
 
 // set_config() is followed only with the ParserSQL SET walker; the legacy SET parsers do not.
@@ -4594,7 +4593,7 @@ handler_again:
 					} else {
 						if ((status == PROCESSING_STMT_DESCRIBE || status == PROCESSING_STMT_EXECUTE ||
 							status == PROCESSING_STMT_BIND) &&
-							backend_stmt_is_stale(myconn, client_myds->myconn, CurrentQuery.extended_query_info.stmt_info)) {
+							backend_stmt_is_stale(myconn, CurrentQuery.extended_query_info.stmt_info)) {
 							// The client gets the error; the next use prepares the statement again.
 							myconn->local_stmts->backend_erase(CurrentQuery.extended_query_info.stmt_global_id,
 								myconn->is_stale_stmt_error());
@@ -10701,7 +10700,7 @@ bool PgSQL_Session::extq_settle(PgSQL_Data_Stream* myds) {
 					p.suspended = ev.suspended;
 				}
 			}
-		} else if (ev.kind != Extq_Kind::PARSE && e.stmt && backend_stmt_is_stale(myconn, client_myds->myconn, e.stmt.get())) {
+		} else if (ev.kind != Extq_Kind::PARSE && e.stmt && backend_stmt_is_stale(myconn, e.stmt.get())) {
 			// Forget it, so the next batch prepares it again instead of failing the same way.
 			proxy_warning("native extq: backend fd=%d refused a prepared statement (%s); it will be prepared again\n",
 				myconn->fd, myconn->get_error_code_str());

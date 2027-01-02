@@ -1,9 +1,10 @@
 """Cross-session in-flight and routing checks on a private PostgreSQL server."""
 import ctypes as ct
 import json
+import select
 import sys
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import psycopg2
 from pgsql_shadow_probe import postgres, prepared
@@ -179,7 +180,10 @@ def run(binary, tls):
                     error = {3:b"22012", 6:b"22012", 8:b"57014"}.get(i)
                 failures += receive(db, i+1, error, timeout) == b"08006"
             end = {k:v-before[k] for k,v in stats().items()}
-            check(end['submitted'] == end['delivered'] + end['aborted'] + end['orphaned'], end)
+            # The stalled query fails. The queries waiting behind it run again on an
+            # ordinary checkout, which these counters do not include.
+            redispatched = end['submitted'] - end['delivered'] - end['aborted'] - end['orphaned']
+            check(redispatched > 0 if timeout else redispatched == 0, end)
             check(end['aborted'] == int(mixed) + failures and end['orphaned'] == int(mixed), end)
             if cached:
                 check(cache_sets() > sets, ("pipeline cache population", mode, cache_sets(), sets))
@@ -190,13 +194,162 @@ def run(binary, tls):
                 check(cache_hits() == hits + 2, ("pipeline cache reuse", mode, cache_hits(), hits))
                 print("PASS pipelined", mode, "cache insertion and reuse", flush=True)
             if timeout:
-                check(failures > 1, end)
+                check(failures == end['timeouts'], end)
                 for db in clients:
                     cur = db.cursor()
                     cur.execute("SELECT id FROM sample WHERE id=2")
                     check(cur.fetchall() == [(2,)], "reuse after timeout")
             print("PASS", "TLS" if tls else "plain", mode, "blocked", blocked, "done", end)
 
+def isolation(binary):
+    """Each client keeps its own outcome, whatever happens to the others in its batch."""
+    with postgres(True, False) as (port, password, directory), proxy(binary, pgsql=True) as (admin, frontend), ExitStack() as stack:
+        admin.execute("SET pgsql-use_native_backend_protocol='true'")
+        admin.execute("SET pgsql-backend_pipeline_mode='on'")
+        admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
+        admin.execute("INSERT INTO pgsql_servers(hostgroup_id,hostname,port,max_connections) VALUES(17,'127.0.0.1',%s,2)", (port,))
+        admin.execute("INSERT INTO pgsql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
+                      (json.dumps({"backend_pipeline": {"depth": 16, "max_connections_pct": 50}}),))
+        admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+        admin.execute("INSERT INTO pgsql_users(username,password,default_hostgroup) VALUES('reader',%s,17)", (password,))
+        admin.execute("LOAD PGSQL USERS TO RUNTIME")
+        admin.execute("INSERT INTO pgsql_query_rules(rule_id,active,username,destination_hostgroup,attributes,apply)"
+                      " VALUES(10,1,'reader',17,%s,1)", (json.dumps({"backend_pipeline": {"admission": "allow"}}),))
+        admin.execute("LOAD PGSQL QUERY RULES TO RUNTIME")
+
+        def connect(host, port, user):
+            db = stack.enter_context(closing(psycopg2.connect(host=host, port=port, user=user, dbname="postgres",
+                                                             password=password, connect_timeout=5)))
+            db.autocommit = True
+            return db
+        lock, control = connect(directory, port, "postgres").cursor(), connect(directory, port, "postgres").cursor()
+        clients = [connect(frontend, 5432, "reader") for _ in range(10)]
+        pins, readers = clients[:2], clients[2:]
+
+        def stats():
+            admin.execute("SELECT Variable_Name,Variable_Value FROM stats_pgsql_global WHERE Variable_Name LIKE 'Backend_pipeline_bench_%'")
+            return {k.split('_bench_')[1]: int(v) for k, v in admin.fetchall()}
+
+        def ready(db):
+            check(select.select([db.fileno()], [], [], 3)[0], "no answer")
+
+        def execute(db, name=None):
+            conn, text = ct.c_void_p(db.pgconn_ptr), b"SELECT label FROM sample WHERE id=1"
+            values = (ct.c_char_p * 1)(b"1")
+            check(pq.PQsendQueryPrepared(conn, name, 1, values, None, None, 0) if name else pq.PQsendQuery(conn, text), "send")
+
+        @contextmanager
+        def running(name=None, locked=True):
+            # The first query waits for a table lock, with the others behind it.
+            time.sleep(1.05)  # expire the cooldown of an earlier failure
+            for db in pins:
+                db.cursor().execute("BEGIN")
+                db.cursor().execute("SELECT 1")
+            if locked:
+                lock.execute("BEGIN")
+                lock.execute("LOCK TABLE sample IN ACCESS EXCLUSIVE MODE")
+            before, evaluated = stats(), counters(admin, pgsql=True)['evaluated']
+            try:
+                for i, db in enumerate(readers, 1):
+                    execute(db, name)
+                    until = time.monotonic() + 2
+                    while counters(admin, pgsql=True)['evaluated'] < evaluated + i and time.monotonic() < until:
+                        time.sleep(.005)
+                pins[0].cursor().execute("ROLLBACK")
+                until = time.monotonic() + 2
+                while stats()['submitted'] < before['submitted'] + len(readers) and time.monotonic() < until:
+                    time.sleep(.01)
+                check(stats()['submitted'] == before['submitted'] + len(readers), (before, stats()))
+                pins[1].cursor().execute("ROLLBACK")
+                yield
+            finally:
+                if locked:
+                    lock.execute("ROLLBACK")
+
+        def answers(dbs):
+            for db in dbs:
+                ready(db)
+                receive(db, 1, expected=b"one")
+
+        for victim, name in ((3, "waiting"), (0, "running")):
+            with running():
+                readers[victim].cancel()
+                ready(readers[victim])
+                receive(readers[victim], 1, b"57014")
+                if not victim:
+                    control.execute("SELECT count(*) FROM pg_stat_activity WHERE usename='reader' AND wait_event_type='Lock'")
+                    check(control.fetchone()[0] <= 2, "the cancelled query still runs on the server")
+            answers([db for i, db in enumerate(readers) if i != victim])
+            print("PASS cancel of a", name, "client", flush=True)
+
+        with running():
+            admin.execute("UPDATE pgsql_servers SET status='OFFLINE_SOFT'")
+            admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+            time.sleep(.3)
+        answers(readers)
+        admin.execute("UPDATE pgsql_servers SET status='ONLINE'")
+        admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+        print("PASS OFFLINE_SOFT lets the batch finish", flush=True)
+
+        with running():
+            control.execute("ALTER SYSTEM SET default_transaction_read_only=on")
+            control.execute("SELECT pg_reload_conf()")
+            time.sleep(.3)
+        answers(readers)
+        control.execute("SET default_transaction_read_only=off")
+        control.execute("ALTER SYSTEM RESET default_transaction_read_only")
+        control.execute("SELECT pg_reload_conf()")
+        print("PASS a setting reported by the server", flush=True)
+
+        with running():
+            control.execute("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
+                            "WHERE usename='reader' AND wait_event_type='Lock'")
+            check(control.fetchone()[0] == 1, "one backend serves the batch")
+            time.sleep(.3)
+        answers(readers)
+        print("PASS the batch is retried after its backend is terminated", flush=True)
+
+        # The plan of a prepared statement can go stale on each backend once. The client
+        # that meets it gets the error, like without a batch, and nobody else does.
+        for db in clients:
+            prepared(db, b"every", b"SELECT * FROM sample WHERE id=$1::integer")
+        for db in pins:
+            db.cursor().execute("BEGIN")
+            execute(db, b"every")
+            conn = ct.c_void_p(db.pgconn_ptr)
+            while res := pq.PQgetResult(conn):
+                pq.PQclear(ct.c_void_p(res))
+        for db in pins:
+            db.cursor().execute("ROLLBACK")
+        control.execute("ALTER TABLE sample ADD COLUMN extra int")
+
+        def outcomes():
+            codes = []
+            for db in readers:
+                ready(db)
+                conn = ct.c_void_p(db.pgconn_ptr)
+                while res := pq.PQgetResult(conn):
+                    res = ct.c_void_p(res)
+                    codes.append(pq.PQresultErrorField(res, ord("C")))
+                    pq.PQclear(res)
+            return codes
+        with running(b"every", locked=False):
+            codes = outcomes()
+        check(len(codes) == len(readers) and 1 <= len(codes) - codes.count(None) <= 2, codes)
+        for _ in range(4):
+            for db in readers:
+                execute(db, b"every")
+            codes += outcomes()
+        check(len(codes) == 5 * len(readers) and len(codes) - codes.count(None) <= 2, codes)
+        print("PASS a stale prepared statement is prepared again", flush=True)
+
+        admin.execute("SELECT sqlstate,SUM(count_star) FROM stats_pgsql_errors GROUP BY sqlstate")
+        recorded = {k: int(v) for k, v in admin.fetchall()}
+        check(recorded.get('57014') == 2 and recorded.get('0A000', 0) >= 1, recorded)
+        print("PASS errors of a batch are recorded", flush=True)
+
+
 if __name__ == "__main__":
+    isolation(str(Path(sys.argv[1]).resolve()))
     for tls in (False, True):
         run(str(Path(sys.argv[1]).resolve()), tls)

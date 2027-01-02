@@ -887,6 +887,7 @@ class PgSQL_HostGroups_Manager : public Base_HostGroups_Manager<PgSQL_HGC> {
 
 	void push_MyConn_to_pool(PgSQL_Connection *, bool _lock=true);
 	void push_MyConn_to_pool_array(PgSQL_Connection **, unsigned int);
+	void kill_backend_connection(PgSQL_Connection *);
 	void destroy_MyConn_from_pool(PgSQL_Connection *, bool _lock=true);	
 
 	void replication_lag_action_inner(PgSQL_HGC *, const char*, unsigned int, int);

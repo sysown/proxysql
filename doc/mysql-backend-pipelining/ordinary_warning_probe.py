@@ -256,6 +256,15 @@ def exercise(binary, port, root, tls, compression=False, experiment=False):
         c.execute(query)
         diagnostics(a, 'ordinary-warning')
         check(pool(admin)[0] == 1, 'transaction must remain pinned')
+        # Logging warnings runs its own SHOW WARNINGS, with or without capture.
+        admin.execute("SET mysql-log_mysql_warnings_enabled='false'")
+        admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+        for i in range(3):
+            c.execute('INSERT IGNORE INTO fast(id,n) VALUES (1,12),(%s,1)', (900 + i,))
+            check(c._result.warning_count == 1, 'warning of a DML in a transaction')
+            c.execute('SELECT ROW_COUNT()')
+            count = c.fetchone()
+            check(count == (1,), ('ROW_COUNT() after a warning', i, count))
         a.rollback()
         wait_pool(admin, 0)
         print('PASS DML warnings and transaction ownership', flush=True)

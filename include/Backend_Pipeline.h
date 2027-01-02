@@ -62,15 +62,30 @@ inline uint64_t earlier_deadline(uint64_t a, uint64_t b) {
 	return a && b ? std::min(a, b) : (a ? a : b);
 }
 
+// The next deadline that can act. A waiting client has its own, and the running
+// command (the head) has one even after its client left. A command still queued for
+// a client that left is only drained, so it has none until it starts.
 template<class Slots>
-void seal_deadlines(Slots& slots) {
-	uint64_t pending = 0;
-	for (size_t i = slots.size(); i > 0; --i) {
-		auto& slot = slots[i - 1];
-		pending = earlier_deadline(slot.deadline, pending);
-		slot.deadline = pending;
-	}
+uint64_t next_deadline(const Slots& slots, size_t head) {
+	uint64_t next = 0;
+	for (size_t i = head; i < slots.size(); ++i)
+		if (i == head || slots[i].recipient) next = earlier_deadline(next, slots[i].deadline);
+	return next;
 }
+
+// Called when a command becomes the running one. If its client already left, possibly
+// because the deadline passed while it was queued, the command may still run for as
+// long as its own timeout allows.
+template<class Slot>
+void start_deadline(Slot& slot, uint64_t now) {
+	if (!slot.recipient && slot.timeout) slot.deadline = now + slot.timeout;
+}
+
+// Bytes sent and not answered yet. A server blocked on a large reply reads nothing
+// more, so a write is safe only while it fits the socket buffers on its own. The
+// initial TCP receive window on Linux is 64 KB. A command sent with nothing ahead of
+// it is exempt: the server reads all of it before it answers.
+inline constexpr size_t send_window = 32 * 1024;
 
 template<typename Worker, typename Clock>
 void drive(Worker& worker, bool flush, Clock clock) {

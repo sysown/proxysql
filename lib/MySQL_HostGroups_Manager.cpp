@@ -3126,6 +3126,57 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 	return conn;
 }
 
+/**
+ * @brief Sends KILL CONNECTION for a backend connection from a separate thread.
+ * @details The connection itself is not touched, the caller destroys it.
+ */
+void MySQL_HostGroups_Manager::kill_backend_connection(MySQL_Connection *c) {
+	MySrvC *mysrvc=(MySrvC *)c->parent;
+	if (c->mysql->thread_id) {
+		MySQL_Connection_userinfo *ui=c->userinfo;
+		KillArgs *ka = nullptr;
+#ifdef PROXYSQL40
+		if (c->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
+			const std::string region_copy = c->aws_iam_region();
+			const char *region = region_copy.c_str();
+			ka = new KillArgs(
+				ui->username, nullptr, mysrvc->address, mysrvc->port,
+				mysrvc->myhgc->hid, c->mysql->thread_id,
+				KILL_CONNECTION, mysrvc->use_ssl, nullptr,
+				c->connected_host_details.ip,
+				MySQLBackendAuthType::AWS_IAM, mysrvc->address,
+				region, ui->username,
+				std::chrono::steady_clock::now() + std::chrono::seconds(5));
+		} else
+#endif // PROXYSQL40
+		{
+			char *auth_password=NULL;
+			if (ui->password) {
+				if (ui->password[0]=='*') { // we don't have the real password, let's pass sha1
+					auth_password=ui->sha1_pass;
+				} else {
+					auth_password=ui->password;
+				}
+			}
+			ka = new KillArgs(ui->username, auth_password, c->parent->address, c->parent->port, c->parent->myhgc->hid, c->mysql->thread_id, KILL_CONNECTION, c->parent->use_ssl, NULL, c->connected_host_details.ip);
+#ifdef PROXYSQL40
+			ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
+#endif
+		}
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		pthread_attr_setstacksize (&attr, 256*1024);
+		pthread_t pt;
+		if (pthread_create(&pt, &attr, &kill_query_thread, ka) != 0) {
+			// LCOV_EXCL_START
+			proxy_error("Thread creation\n");
+			assert(0);
+			// LCOV_EXCL_STOP
+		}
+	}
+}
+
 void MySQL_HostGroups_Manager::destroy_MyConn_from_pool(MySQL_Connection *c, bool _lock) {
 	// 'libmariadbclient' only performs a cleanup of SSL error queue during connect when making use of
 	// 'auth_caching_sha2_client|auth_sha256_client' during connect. If any SSL errors took place during the
@@ -3169,49 +3220,7 @@ void MySQL_HostGroups_Manager::destroy_MyConn_from_pool(MySQL_Connection *c, boo
 					case 1231:
 						break;
 					default:
-					if (c->mysql->thread_id) {
-						MySQL_Connection_userinfo *ui=c->userinfo;
-						KillArgs *ka = nullptr;
-#ifdef PROXYSQL40
-						if (c->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
-							const std::string region_copy = c->aws_iam_region();
-							const char *region = region_copy.c_str();
-							ka = new KillArgs(
-								ui->username, nullptr, mysrvc->address, mysrvc->port,
-								mysrvc->myhgc->hid, c->mysql->thread_id,
-								KILL_CONNECTION, mysrvc->use_ssl, nullptr,
-								c->connected_host_details.ip,
-								MySQLBackendAuthType::AWS_IAM, mysrvc->address,
-								region, ui->username,
-								std::chrono::steady_clock::now() + std::chrono::seconds(5));
-						} else
-#endif // PROXYSQL40
-						{
-							char *auth_password=NULL;
-							if (ui->password) {
-								if (ui->password[0]=='*') { // we don't have the real password, let's pass sha1
-									auth_password=ui->sha1_pass;
-								} else {
-									auth_password=ui->password;
-								}
-							}
-							ka = new KillArgs(ui->username, auth_password, c->parent->address, c->parent->port, c->parent->myhgc->hid, c->mysql->thread_id, KILL_CONNECTION, c->parent->use_ssl, NULL, c->connected_host_details.ip);
-#ifdef PROXYSQL40
-							ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
-#endif
-						}
-						pthread_attr_t attr;
-						pthread_attr_init(&attr);
-						pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-						pthread_attr_setstacksize (&attr, 256*1024);
-						pthread_t pt;
-						if (pthread_create(&pt, &attr, &kill_query_thread, ka) != 0) {
-							// LCOV_EXCL_START
-							proxy_error("Thread creation\n");
-							assert(0);
-							// LCOV_EXCL_STOP
-						}
-					}
+						kill_backend_connection(c);
 						break;
 				}
 			}

@@ -16,12 +16,19 @@
 
 static void test_pipeline_shadow() {
 	using namespace backend_pipeline;
-	struct Slot { uint64_t deadline; };
-	std::array<Slot, 4> pending {{{100}, {0}, {300}, {0}}};
-	seal_deadlines(pending);
-	ok(pending[0].deadline == 100 && pending[1].deadline == 300 &&
-	   pending[2].deadline == 300 && pending[3].deadline == 0,
-	   "advancing the batch releases completed deadlines and preserves follower timeouts");
+	struct Slot { uint64_t deadline; bool recipient = true; uint64_t timeout = 0; };
+	std::array<Slot, 4> pending {{{500}, {100}, {300}, {0}}};
+	ok(next_deadline(pending, 0) == 100 && next_deadline(pending, 2) == 300 && next_deadline(pending, 3) == 0,
+	   "the earliest deadline of a waiting client is not delayed by the running command");
+	pending[1].recipient = false;
+	ok(next_deadline(pending, 0) == 300 && next_deadline(pending, 1) == 100,
+	   "a command without a client has a deadline only while it runs");
+	pending[1].timeout = 50;
+	pending[2].timeout = 50;
+	start_deadline(pending[1], 1000);
+	start_deadline(pending[2], 1000);
+	ok(pending[1].deadline == 1050 && pending[2].deadline == 300,
+	   "an abandoned command may run for its own timeout once it starts");
 	ok(earlier_deadline(300, 200) == 200 && earlier_deadline(300, 0) == 300 &&
 	   earlier_deadline(0, 200) == 200 && earlier_deadline(0, 0) == 0,
 	   "watchdog and query deadlines can each be disabled independently");
@@ -228,7 +235,7 @@ static void test_null_handling() {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(59);
+	plan(61);
 	test_pipeline_shadow();
 #else
 	plan(17);

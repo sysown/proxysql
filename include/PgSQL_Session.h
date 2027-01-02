@@ -706,6 +706,7 @@ private:
 	// if the session changed status to run it.
 	bool start_poison_rollback();
 	void handler_minus1_LogErrorDuringQuery(PgSQL_Connection* myconn);
+	bool backend_stmt_is_stale(const PgSQL_Connection* conn, const PgSQL_STMT_Global_info* s) const;
 	bool handler_minus1_HandleErrorCodes(PgSQL_Data_Stream* myds, int& handler_ret);
 	void handler_minus1_GenerateErrorMessage(PgSQL_Data_Stream* myds);
 	void handler_minus1_HandleBackendConnection(PgSQL_Data_Stream* myds);

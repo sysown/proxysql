@@ -26,13 +26,22 @@ struct Slot {
 	unsigned warning_compressed_sequence = 0;
 	bool primary_complete = false;
 	bool primary_error = false;
+	bool answered = false; // interrupted while its command was still in the batch
 	uint64_t deadline = 0;
+	uint64_t timeout = 0;
 	int retries = 0;
 };
 
+// Connector/C reserves its own error ranges. Anything else came from the server.
+static bool client_error(unsigned code) {
+	return (code >= CR_MIN_ERROR && code <= CR_MAX_ERROR) ||
+		(code >= CER_MIN_ERROR && code <= CR_MARIADB_LAST_ERROR);
+}
+
 // A worker collects a batch during one scheduler pass. Once sealed, write
-// all commands, then consume their responses in order. Never interleave a
-// read and a write on the connector's single asynchronous context.
+// commands while their unanswered bytes fit the send window, and consume the
+// responses in order. A read and a write never overlap on the connector's single
+// asynchronous context: the direction changes only between complete commands.
 struct Lease {
 	MySQL_Thread& worker;
 	MySQL_Connection* conn;
@@ -42,16 +51,22 @@ struct Lease {
 	const backend_pipeline::Warnings warnings;
 	const bool capture;
 	bool companion = false;
+	bool writing = true;
 	bool accounted = false;
 	bool collecting = true;
 	bool buffered = false;
 	bool drained = false;
 	bool transport_failure = false;
+	bool head_failed = false; // the running command broke the batch, never repeat it
+	bool head_charged = false; // the request that met the transport failure was already handled
+	bool after_error = false; // the last reply was an ERR, which has no transaction flags
+	const char* reason = "unexpected response";
 	uint64_t stall_us = 0;
 	uint64_t last_progress = 0;
 	uint64_t previous_reply = 0;
 	size_t sent = 0;
 	size_t head = 0;
+	size_t unanswered = 0;
 	Operation op {};
 	std::unique_ptr<MySQL_ResultSet> staged;
 
@@ -83,6 +98,7 @@ struct Lease {
 		s.pipeline_recipient = &slots.back().recipient;
 		s.CurrentQuery.mysql_stmt = nullptr;
 		slots.back().deadline = stream->wait_until;
+		if (stream->wait_until > worker.curtime) slots.back().timeout = stream->wait_until - worker.curtime;
 		slots.back().retries = s.qpo->retries >= 0 ? s.qpo->retries : mysql_thread___query_retries_on_failure;
 		stream->wait_until = stream->max_connect_time = 0;
 		return true;
@@ -103,7 +119,7 @@ struct Lease {
 			assert(s->pipeline_recipient == &slot.recipient);
 			s->pipeline_recipient = nullptr;
 			s->to_process = 1;
-		} else {
+		} else if (!slot.answered) {
 			++worker.status_variables.stvar[st_var_pipeline_orphaned];
 		}
 		return s;
@@ -115,27 +131,47 @@ struct Lease {
 			code, state, message);
 	}
 
+	// Same counters and log line as ordinary execution.
+	void log_error(MySQL_Session& s, unsigned code, const char* message) {
+		auto* server = conn->parent;
+		MyHGM->p_update_mysql_error_counter(p_mysql_error_type::mysql, server->myhgc->hid,
+			server->address, server->port, code);
+		s.handler_minus1_LogErrorDuringQuery(conn, code, const_cast<char*>(message));
+	}
+
+	// The ordinary query retry policy decides whether a statement that may have run can
+	// run again. One that was not sent can always go back.
+	bool can_retry(size_t i) const {
+		const auto& slot = slots[i];
+		const auto* s = slot.recipient;
+		return s && !s->killed && !slot.primary_complete && !s->mybe->server_myds->wait_until &&
+			(i >= sent || slot.retries > 0) && (!slot.deadline || monotonic_time() < slot.deadline);
+	}
+
+	// Nothing of this read-only request's response was sent. Return it to an ordinary
+	// checkout, never to another pipeline. Only the request that was running when the
+	// transport failed uses one of its retries.
+	void retry(size_t i, bool failed) {
+		auto& slot = slots[i];
+		auto* s = resolve(slot);
+		auto* stream = s->mybe->server_myds;
+		stream->query_retries_on_failure = slot.retries - failed;
+		s->qpo->pipeline.admission = backend_pipeline::Admission::Deny;
+		auto* counts = worker.status_variables.stvar + st_var_pipeline_evaluated;
+		s->pipeline_shadow.result(false, counts);
+		s->pipeline_shadow.finish(worker.pipeline_history, false, false, monotonic_time(), counts);
+		s->pipeline_shadow = {};
+		s->client_myds->pkt_sid = s->command_last_packet_id;
+		// A batch is also retired after the sessions of this pass have run.
+		worker.queue_session_continuation(s);
+	}
+
 	void fail(Slot& slot, unsigned code, const char* state, const char* message) {
 		auto* s = resolve(slot);
 		if (!s) return;
-		// The ordinary query retry policy applies to a transport failure
-		// before any part of this read-only request's response was sent.
-		// A retry is an ordinary checkout, never another pipeline.
-		auto* stream = s->mybe->server_myds;
-		if (transport_failure && slot.retries > 0 && !s->killed && !stream->wait_until &&
-		    (!slot.deadline || monotonic_time() < slot.deadline)) {
-			stream->query_retries_on_failure = slot.retries - 1;
-			s->qpo->pipeline.admission = backend_pipeline::Admission::Deny;
-			auto* counts = worker.status_variables.stvar + st_var_pipeline_evaluated;
-			s->pipeline_shadow.result(false, counts);
-			s->pipeline_shadow.finish(worker.pipeline_history, false, false, monotonic_time(), counts);
-			s->pipeline_shadow = {};
-			s->client_myds->pkt_sid = s->command_last_packet_id;
-			return;
-		}
+		log_error(*s, code, message);
 		if (code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR) code = 1158;
-		else if ((code >= CR_MIN_ERROR && code <= CR_MAX_ERROR) ||
-		    (code >= CER_MIN_ERROR && code <= CR_MARIADB_LAST_ERROR)) code = 1105;
+		else if (client_error(code)) code = 1105;
 		send_error(*s, code, state, message);
 		if (slot.stmt) s->cleanup_stmt_execute();
 		// RequestEnd applies the same failure accounting and cooldown as
@@ -145,6 +181,55 @@ struct Lease {
 		s->RequestEnd(s->mybe->server_myds, code, message);
 		s->writeout();
 		++worker.status_variables.stvar[st_var_pipeline_aborted];
+	}
+
+	// KILL QUERY marks the session by setting wait_until, which a batch otherwise keeps at 0.
+	static bool gave_up(const Slot& slot, uint64_t now) {
+		return slot.recipient && (slot.recipient->mybe->server_myds->wait_until ||
+			(slot.deadline && now >= slot.deadline));
+	}
+
+	// This client's own timeout or KILL QUERY, with the errors of ordinary execution.
+	void interrupt(Slot& slot) {
+		if (slot.recipient->mybe->server_myds->wait_until)
+			fail(slot, 1317, "70100", "Query execution was interrupted");
+		else
+			fail(slot, 1907, "70100", "Query execution was interrupted, query_timeout exceeded");
+	}
+
+	// Answer the waiting clients that gave up. Their commands stay in the batch and their
+	// replies are discarded. Returns false when the running command has to be abandoned.
+	bool expire(uint64_t now) {
+		for (size_t i = head; i < slots.size(); ++i) {
+			auto& slot = slots[i];
+			const bool expired = slot.deadline && now >= slot.deadline;
+			const bool given_up = gave_up(slot, now);
+			if (expired && (given_up || i == head)) ++worker.status_variables.stvar[st_var_pipeline_timeouts];
+			if (i == head) {
+				if (expired || given_up) {
+					reason = expired ? "query timeout" : "KILL QUERY";
+					return false;
+				}
+			} else if (given_up) {
+				interrupt(slot);
+				slot.answered = true;
+			}
+		}
+		return true;
+	}
+
+	size_t wire_size(const Slot& slot) const {
+		return slot.payload.size() + 5 + (capture ? sizeof("SHOW WARNINGS") - 1 + 5 : 0);
+	}
+
+	bool can_send(size_t i, size_t pending) const {
+		return i < slots.size() && (!pending || pending + wire_size(slots[i]) <= backend_pipeline::send_window);
+	}
+
+	// The running command is answered. The next one starts now.
+	void advance() {
+		unanswered -= wire_size(slots[head]);
+		if (++head < slots.size()) backend_pipeline::start_deadline(slots[head], monotonic_time());
 	}
 
 	// Use the very same frontend result construction as ordinary direct
@@ -200,14 +285,13 @@ struct Lease {
 		return conn->healthy && conn->reusable && !conn->MultiplexDisabled() && !conn->IsActiveTransaction() && conn->IsAutoCommit();
 	}
 
-	// Connector/C reserves its own error ranges. A server ERR terminates the
-	// current command, so the already submitted companion can be consumed.
-	// Client library failures do not establish a response boundary.
+	// A server ERR terminates the current command, so the already submitted companion
+	// can be consumed. Client library failures do not establish a response boundary.
 	bool capture_error(Slot& slot, unsigned code, const char* state, const char* message) {
-		if (!capture || !op.error || !code || (code >= CR_MIN_ERROR && code <= CR_MAX_ERROR) ||
-		    (code >= CER_MIN_ERROR && code <= CR_MARIADB_LAST_ERROR)) return false;
+		if (!capture || !op.error || !code || client_error(code)) return false;
 		slot.primary_complete = slot.primary_error = true;
 		if (auto* s = slot.recipient) {
+			log_error(*s, code, message);
 			send_error(*s, code, state, message);
 			// ERR carries no condition count. The companion supplies the
 			// retained diagnostics, or leaves the count unavailable on failure.
@@ -229,14 +313,28 @@ struct Lease {
 			const auto code = stmt_error ? mysql_stmt_errno(slot.stmt) : mysql_errno(db);
 			const char* state = stmt_error ? mysql_stmt_sqlstate(slot.stmt) : mysql_sqlstate(db);
 			const char* message = stmt_error ? mysql_stmt_error(slot.stmt) : mysql_error(db);
-			if (capture_error(slot, code, state, message)) return true;
-			if (code) {
-				transport_failure = code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR;
-				fail(slot, code, state, message);
-				++head;
+			// The server cannot serve any request. Report it and use another connection,
+			// like handler_minus1_HandleErrorCodes().
+			if (code == 1047 || code == 1053) {
+				conn->parent->connect_error(code);
+				transport_failure = true;
+			} else if (capture_error(slot, code, state, message)) return true;
+			if (!code) {
+				head_failed = true;
+				return false;
 			}
-			return false;
+			if (code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR) transport_failure = true;
+			reason = transport_failure ? "backend connection lost" : "invalid response";
+			if (transport_failure && can_retry(head)) retry(head, true);
+			else fail(slot, code, state, message);
+			head_charged = transport_failure;
+			advance();
+			after_error = true;
+			// A server ERR answers only its own command. The next replies are intact.
+			return !transport_failure && !client_error(code) &&
+				conn->healthy && conn->reusable && !conn->MultiplexDisabled();
 		}
+		after_error = false;
 		// Record every terminal reply, including orphaned slots. This is a
 		// proxy-side inter-reply interval, not MySQL's execution time.
 		const auto finished = monotonic_time();
@@ -304,7 +402,7 @@ struct Lease {
 		}
 		conn->warning_count = 0;
 		if (capture) slot.primary_complete = true;
-		else ++head;
+		else advance();
 		return reusable();
 	}
 
@@ -330,8 +428,10 @@ struct Lease {
 			const auto code = mysql_errno(conn->mysql);
 			transport_failure = code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR;
 			if (op.result) mysql_free_result(op.result);
+			reason = "warning capture failed";
 			return false;
 		}
+		after_error = false;
 		// Store the buffered connector result independently of the connection.
 		// For ERR, which has no count, use the number of retained conditions.
 		auto* s = slot.recipient;
@@ -347,16 +447,15 @@ struct Lease {
 		else mysql_free_result(op.result);
 		previous_reply = monotonic_time();
 		finish_capture(slot, true);
-		++head;
-		// An ERR has no transaction-status flags. Preserve the existing
-		// retirement policy after retaining this command's diagnostics.
-		return !slot.primary_error && reusable();
+		advance();
+		// Unlike a primary ERR, this reply carries the transaction status flags.
+		return reusable();
 	}
 
+	uint64_t stall_deadline() const { return stall_us && last_progress ? last_progress + stall_us : 0; }
+
 	uint64_t expires() const {
-		if (head == slots.size()) return 0;
-		const auto stall = stall_us && last_progress ? last_progress + stall_us : 0;
-		return backend_pipeline::earlier_deadline(slots[head].deadline, stall);
+		return backend_pipeline::earlier_deadline(backend_pipeline::next_deadline(slots, head), stall_deadline());
 	}
 
 	// Return true while the worker still owns this connection.
@@ -364,47 +463,59 @@ struct Lease {
 		auto& fd = worker.mypolls.fds[watch.poll_fds_idx];
 		auto* stats = worker.status_variables.stvar;
 		if (flush != collecting) return true;
-		if (collecting) backend_pipeline::seal_deadlines(slots);
-		const auto deadline = expires();
-		if (deadline && monotonic_time() >= deadline) {
+		const auto now = monotonic_time();
+		if (!expire(now)) return false;
+		if (const auto stalled = stall_deadline(); stalled && now >= stalled) {
 			++stats[st_var_pipeline_timeouts];
+			head_failed = true;
+			reason = "no progress";
 			return false;
 		}
-		if (conn->parent->get_status() != MYSQL_SERVER_STATUS_ONLINE) {
+		// As in ordinary execution, a server that only stops taking new work lets the
+		// running queries finish.
+		if (collecting ? conn->parent->get_status() != MYSQL_SERVER_STATUS_ONLINE : conn->IsServerOffline()) {
 			transport_failure = true;
+			reason = "server is not available";
 			return false;
 		}
 		int events = 0;
 		if (collecting) {
 			collecting = false;
-			last_progress = monotonic_time();
-			buffered = (slots.size() > 1 || capture) && Operation::begin_batch(conn->mysql);
+			last_progress = now;
 			++stats[st_var_pipeline_batches];
 		} else {
-			// A KILL QUERY targets one logical request. Never send a kill
-			// against the backend thread shared by the batch.
-			for (size_t i = head; i < slots.size(); ++i) {
-				auto* s = slots[i].recipient;
-				if (s && s->mybe->server_myds->wait_until) return false;
-			}
 			if (!fd.revents) return true;
-			if (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+			if (fd.revents & POLLNVAL) {
 				transport_failure = true;
 				return false;
 			}
 			if (fd.revents & POLLIN) events |= MYSQL_WAIT_READ;
 			if (fd.revents & POLLOUT) events |= MYSQL_WAIT_WRITE;
+			// Complete replies can precede the close. Let the connector find the end.
+			if (fd.revents & (POLLERR | POLLHUP)) events |= MYSQL_WAIT_READ | MYSQL_WAIT_WRITE;
 		}
 		auto* db = conn->mysql;
 		while (head < slots.size()) {
-			const bool writing = sent < slots.size();
+			if (!op.mysql && !companion) {
+				const bool was_writing = std::exchange(writing, can_send(sent, unanswered) && Operation::can_write(db));
+				// Writes of the same run share one buffer, flushed with the last one.
+				if (writing && (!was_writing || !buffered))
+					buffered = (capture || can_send(sent + 1, unanswered + wire_size(slots[sent]))) &&
+						Operation::begin_batch(db);
+			}
+			if (!writing && head == sent) {
+				// Data follows the last expected reply.
+				reason = "unexpected data";
+				return false;
+			}
 			auto& slot = slots[writing ? sent : head];
 			static constexpr char warning_query[] = "SHOW WARNINGS";
 			const auto* payload = companion ? warning_query : slot.payload.data();
 			const size_t size = companion ? sizeof(warning_query) - 1 : slot.payload.size();
 			if (!op.mysql) {
 				op = {db, companion ? nullptr : slot.stmt, writing ? payload : nullptr, size, nullptr, 0,
-				      buffered && writing && sent + 1 == slots.size() && (!capture || companion)};
+				      buffered && writing && (!capture || companion) &&
+				      !can_send(sent + 1, unanswered + wire_size(slot))};
 				if (!writing) {
 					db->net.pkt_nr = companion ? slot.warning_sequence : slot.sequence;
 					db->net.compress_pkt_nr = companion ? slot.warning_compressed_sequence : slot.compressed_sequence;
@@ -428,6 +539,7 @@ struct Lease {
 				if (op.error) {
 					const auto code = mysql_errno(db);
 					transport_failure = code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR;
+					reason = "send failed";
 					return false;
 				}
 				if (companion) {
@@ -439,7 +551,11 @@ struct Lease {
 					++stats[st_var_pipeline_submitted];
 					if (sent) ++stats[st_var_pipeline_followers];
 				}
-				if (!capture || companion) ++sent;
+				if (!capture || companion) {
+					unanswered += wire_size(slot);
+					++sent;
+					if (op.flush_batch) buffered = false;
+				}
 				companion = capture && !companion;
 				__sync_fetch_and_add(&conn->parent->queries_sent, 1);
 				__sync_fetch_and_add(&conn->parent->bytes_sent, size);
@@ -447,11 +563,6 @@ struct Lease {
 				conn->bytes_info.bytes_sent += size;
 				++conn->statuses.questions;
 				conn->largest_query_length = std::max<size_t>(conn->largest_query_length, size);
-				if (sent == slots.size()) {
-					op = {};
-					fd.events = POLLIN;
-					return true;
-				}
 			} else {
 				if (!(companion ? complete_warnings(slot) : complete(slot))) return false;
 				companion = capture && !companion;
@@ -465,13 +576,25 @@ struct Lease {
 
 	void retire(bool shutdown) {
 		watch.unplug_backend();
-		const bool clean = drained && !shutdown && conn->healthy && conn->reusable &&
+		const bool clean = drained && !after_error && !shutdown && conn->healthy && conn->reusable &&
 			!conn->MultiplexDisabled() &&
 			!conn->IsActiveTransaction() && conn->IsAutoCommit() && !conn->is_expired(worker.curtime);
+		if (!shutdown && head < slots.size()) {
+			proxy_warning("Backend pipeline on %s:%d interrupted with %lu unanswered requests: %s\n",
+				conn->parent->address, conn->parent->port, (unsigned long)(slots.size() - head), reason);
+			// Closing the socket does not stop the query that is running.
+			if (sent > head && !transport_failure) MyHGM->kill_backend_connection(conn);
+		}
+		const auto first = head;
+		const auto broken = head_failed ? head : slots.size();
+		const auto now = monotonic_time();
 		for (; head < slots.size(); ++head) {
-			if (shutdown) resolve(slots[head]);
-			else if (slots[head].primary_complete) finish_capture(slots[head], false);
-			else fail(slots[head], 1158, "HY000", "Backend pipeline interrupted");
+			auto& slot = slots[head];
+			if (shutdown) resolve(slot);
+			else if (slot.primary_complete) finish_capture(slot, false);
+			else if (gave_up(slot, now)) interrupt(slot);
+			else if (head != broken && can_retry(head)) retry(head, transport_failure && !head_charged && head == first && head < sent);
+			else fail(slot, 1158, "HY000", "Backend pipeline interrupted");
 		}
 		auto* server = conn->parent;
 		if (accounted) {

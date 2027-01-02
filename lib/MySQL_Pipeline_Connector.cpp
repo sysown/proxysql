@@ -29,6 +29,8 @@ bool Operation::begin_batch(MYSQL* db) {
 		ma_multi_command(db, COM_MULTI_ENABLED) == 0;
 }
 
+bool Operation::can_write(MYSQL* db) { return !db->net.compress || !db->net.remain_in_buf; }
+
 void Operation::read_column(void* arg, unsigned fields, unsigned char* data, unsigned long length) {
 	auto& op = *static_cast<Operation*>(arg);
 	op.encoded_metadata = true;
@@ -45,7 +47,10 @@ void Operation::run(void* arg) {
 		if (!op.error && op.flush_batch) op.error = ma_multi_command(db, COM_MULTI_END);
 		return;
 	}
+	// A new command clears the error of the previous one. Here it was sent long ago.
+	CLEAR_CLIENT_ERROR(db);
 	if (stmt) {
+		CLEAR_CLIENT_STMT_ERROR(stmt);
 		stmt->state = MYSQL_STMT_PREPARED;
 		op.error = db->methods->db_read_execute_response(stmt);
 		if (op.error || !mysql_field_count(db)) return;

@@ -457,6 +457,7 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	void handler_capture_warnings(MySQL_Data_Stream*, MySQL_Connection*);
 #endif
 	bool warning_backend_needed(MySQL_Connection*) const;
+	bool session_keeps_backend(MySQL_Connection*) const;
 	void retire_warning_backend(MySQL_Data_Stream*, MySQL_Connection*, bool session_needs_conn, int error);
 	void handler___status_WAITING_CLIENT_DATA();
 	void handler_rc0_Process_GTID(MySQL_Connection *myconn);

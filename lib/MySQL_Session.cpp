@@ -7572,6 +7572,17 @@ bool MySQL_Session::warning_prediction(MySQL_Connection* conn, int observed) {
 
 // Observe fresh COM_QUERY and COM_STMT_EXECUTE requests. Pinned sessions keep their backend
 // and never enter SQL classification, even when the matched rule says allow.
+// Only a client that negotiated it can send several statements at once. A digest cut at
+// its length limits does not show whether another one follows.
+static bool may_hold_more_statements(const char* digest, unsigned long long query_length, unsigned long client_flag) {
+	if (!(client_flag & CLIENT_MULTI_STATEMENTS)) return false;
+	const size_t length = strlen(digest);
+	const char* semicolon = strchr(digest, ';');
+	return (semicolon && semicolon != digest + length - 1) ||
+		length + 1 >= (size_t)mysql_thread___query_digests_max_digest_length ||
+		query_length > (unsigned long long)mysql_thread___query_digests_max_query_length;
+}
+
 void MySQL_Session::pipeline_shadow_begin() {
 	using namespace backend_pipeline;
 	// Only this worker can fill its batches. A queue on another worker
@@ -7607,6 +7618,7 @@ void MySQL_Session::pipeline_shadow_begin() {
 	const auto* stmt = CurrentQuery.stmt_info;
 	const auto* digest_text = stmt ? stmt->digest_text : CurrentQuery.QueryParserArgs.digest_text;
 	if (!digest_text || !CurrentQuery.is_select_NOT_for_update() ||
+	    (!stmt && may_hold_more_statements(digest_text, CurrentQuery.QueryLength, client->options.client_flag)) ||
 	    MySQL_Connection::has_session_dependent_read_facts(digest_text, stmt)) {
 		++counts[st_var_pipeline_reject_sql];
 		return;
@@ -8323,7 +8335,8 @@ handler_again:
 					op.error = 0;
 					if (hg->capture_warnings.load() == 2 &&
 					    hg->handle_warnings_enabled() && mysql_thread___query_digests &&
-					    !mirror && warning_in_hg < 0 && status != PROCESSING_STMT_PREPARE) {
+					    !mirror && warning_in_hg < 0 && status != PROCESSING_STMT_PREPARE &&
+					    !session_keeps_backend(myconn)) {
 						op.learn = true;
 						// An interactive file transfer must finish before the next command.
 						op.companion = !mysql_thread___enable_load_data_local_infile && warning_prediction(myconn);
@@ -8461,13 +8474,14 @@ handler_again:
 
 #ifdef PROXYSQL31
 					bool capture = myconn->warning_count && warning_in_hg < 0 && !mirror &&
-						status != PROCESSING_STMT_PREPARE && myconn->parent->myhgc->capture_warnings.load();
+						status != PROCESSING_STMT_PREPARE && myconn->parent->myhgc->capture_warnings.load() &&
+						!session_keeps_backend(myconn);
 					if (myconn->ordinary.learn) {
 						warning_prediction(myconn, myconn->warning_count != 0);
 						if (myconn->warning_count)
 							++thread->status_variables.stvar[myconn->ordinary.companion ? st_var_warning_hits : st_var_warning_reactive];
 						// Drain even false positives or a pair in flight during a reload.
-						capture = myconn->ordinary.companion || myconn->warning_count;
+						capture = myconn->ordinary.companion || capture;
 					}
 					if (capture) {
 						begin_warning_capture(myds);
@@ -8689,6 +8703,14 @@ handler_again:
 }
 // end ::handler()
 
+
+#ifdef PROXYSQL31
+// The next statement runs on this same backend. SHOW WARNINGS works there without a
+// copy, and sending one now would change what ROW_COUNT() returns to the client.
+bool MySQL_Session::session_keeps_backend(MySQL_Connection* conn) const {
+	return locked_on_hostgroup >= 0 || !conn->IsAutoCommit() || warning_backend_needed(conn);
+}
+#endif
 
 bool MySQL_Session::warning_backend_needed(MySQL_Connection* conn) const {
 	return !mysql_thread___multiplexing || !conn->reusable || conn->IsActiveTransaction() ||

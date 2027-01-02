@@ -134,7 +134,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
         with under_pressure(admin, clients, wires[:2], ['SELECT missing FROM fast', 'SELECT 19']):
             check(error(wires[0]) == 1054, 'missing server error')
             check(stats(admin)['submitted'] == before['submitted'] + 4, (stats(admin), counters(admin)))
-            check(error(wires[1]) == 1158, 'uncertain follower must be interrupted')
+            check(wires[1].result(1) == ([b'\x0219'], 0), 'follower after a server error')
         cur.execute('SELECT 19')
         check(cur.fetchone() == (19,), 'recovery after server error')
         print('PASS multiple rows, warnings and server error', stats(admin))
@@ -287,10 +287,10 @@ def exercise(binary, port, compression, modern, root, total_clock):
         before = stats(admin)
         with under_pressure(admin, clients, wires[1:3], ['SELECT missing FROM fast', 'SELECT 19']):
             check(error(wires[1]) == 1054, 'capture primary error')
-            check(error(wires[2]) == 1158, 'uncertain follower must be interrupted')
+            check(wires[2].result(1) == ([b'\x0219'], 0), 'follower after a captured error')
         check(stats(admin)['submitted'] == before['submitted'] + 2, stats(admin))
         error_diagnostics(clients[1], 1054, 'missing')
-        print('PASS captured text primary error and retired uncertain followers', flush=True)
+        print('PASS captured text primary error and intact follower', flush=True)
 
         error_sql = b'SELECT (SELECT n FROM fast WHERE id <= ?)'
         def execute_limit(stmt, value):
@@ -311,10 +311,10 @@ def exercise(binary, port, compression, modern, root, total_clock):
         before = stats(admin)
         with under_pressure(admin, clients, wires[1:3], [execute_limit(error_stmts[0], 2), execute_limit(error_stmts[1], 1)]):
             check(error(wires[1]) == 1242, 'prepared primary error')
-            check(error(wires[2]) == 1158, 'uncertain prepared follower must be interrupted')
+            check(wires[2].result(1) == ([b'\0\0' + struct.pack('<i', 12)], 0), 'prepared follower after a captured error')
         check(stats(admin)['submitted'] == before['submitted'] + 2, stats(admin))
         error_diagnostics(clients[1], 1242, 'more than 1 row')
-        print('PASS captured prepared primary error and retired uncertain followers', flush=True)
+        print('PASS captured prepared primary error and intact follower', flush=True)
 
         # Existing result encoders populate the query cache on actual misses.
         cache_rule = {'backend_pipeline': {'admission': 'allow'}}
@@ -625,6 +625,135 @@ def production_defaults(binary, port):
         print("PASS function filtering deferred for pipeline admission", flush=True)
 
 
+def error_code(wire):
+    wire.start_response()
+    data = wire.next_packet()
+    check(data[0] == 255, data)
+    return int.from_bytes(data[1:3], 'little')
+
+
+def isolation(binary, port, root):
+    """Each client keeps its own outcome, whatever happens to the others in its batch."""
+    with proxy(binary) as (admin, frontend), ExitStack() as stack:
+        admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,max_connections) "
+                      "VALUES(17,'127.0.0.1',%s,1,8)", (port,))
+        admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
+                      (json.dumps({"handle_warnings": 0, "capture_warnings": 0, "backend_pipeline": {
+                          "depth": 32, "warnings": "ignore", "max_connections_pct": 50}}),))
+        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+        admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) "
+                      "VALUES('reader',%s,17,'fixture')", (READER_PASSWORD,))
+        admin.execute("LOAD MYSQL USERS TO RUNTIME")
+        allow = json.dumps({"backend_pipeline": {"admission": "allow"}})
+        admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,retries,attributes,apply)"
+                      " VALUES(10,1,'reader',17,1,%s,1)", (allow,))
+        admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,match_pattern,timeout,apply) VALUES"
+                      "(1,1,'reader','^SELECT 777$',150,0),(2,1,'reader','WHERE id=2$',150,0)")
+        admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
+        admin.execute("SET mysql-backend_pipeline_mode='on'")
+        admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user="reader",
+                   password=READER_PASSWORD, database="fixture", autocommit=True, read_timeout=5)) for _ in range(26)]
+        wires = [binary_client(db) for db in clients[:16]]
+        blocked = 'SELECT n FROM fast WHERE id=1'
+
+        @contextmanager
+        def running(queries, submitted=None):
+            # The first query waits for a table lock, with the others behind it.
+            time.sleep(1.05)  # expire the cooldown of an earlier failure
+            before = stats(admin)
+            root.execute('LOCK TABLES fixture.fast WRITE')
+            try:
+                with under_pressure(admin, clients, wires[:len(queries)], queries):
+                    expected = before['submitted'] + (len(queries) if submitted is None else submitted)
+                    for _ in range(100):
+                        if stats(admin)['submitted'] >= expected:
+                            break
+                        time.sleep(.01)
+                    time.sleep(.05)
+                    check(stats(admin)['submitted'] == expected, ('in flight', expected, stats(admin)))
+                    yield before
+            finally:
+                root.execute('UNLOCK TABLES')
+
+        def backend_reads():
+            root.execute("SELECT COUNT(*) FROM information_schema.processlist WHERE user='reader' AND info=%s", (blocked,))
+            return root.fetchone()[0]
+
+        def kill(i):
+            clients[20].cursor().execute(f'KILL QUERY {clients[i].thread_id()}')
+
+        with running([blocked, 'SELECT 43', 'SELECT 44']) as before:
+            kill(1)
+            check(error_code(wires[1]) == 1317, 'KILL QUERY answers the waiting client at once')
+        check(wires[0].result(1) == ([b'\x0212'], 0) and wires[2].result(1) == ([b'\x0244'], 0), 'others survive')
+        after = stats(admin)
+        check([after[k] - before[k] for k in ('delivered', 'aborted', 'orphaned')] == [2, 1, 0], (before, after))
+        print('PASS KILL QUERY of a waiting client', flush=True)
+
+        with running([blocked, 'SELECT 777', 'SELECT 44']) as before:
+            check(error_code(wires[1]) == 1907, 'timeout of a waiting client')
+        check(wires[0].result(1) == ([b'\x0212'], 0) and wires[2].result(1) == ([b'\x0244'], 0), 'others survive')
+        check(stats(admin)['timeouts'] == before['timeouts'] + 1, stats(admin))
+        print('PASS timeout of a waiting client', flush=True)
+
+        for name, query, code in (('KILL QUERY', blocked, 1317), ('timeout', 'SELECT n FROM fast WHERE id=2', 1907)):
+            with running([query, 'SELECT 43', 'SELECT 44']):
+                if code == 1317:
+                    kill(0)
+                check(error_code(wires[0]) == code, (name, 'running client'))
+                # The table is still locked: these run again on other connections.
+                check(wires[1].result(1) == ([b'\x0243'], 0) and wires[2].result(1) == ([b'\x0244'], 0), (name, 'others'))
+                for _ in range(100):
+                    if not backend_reads():
+                        break
+                    time.sleep(.01)
+                check(not backend_reads(), (name, 'the query still runs on the server'))
+            print('PASS', name, 'of the running client', flush=True)
+
+        with running([blocked, 'SELECT 43', 'SELECT 44']):
+            admin.execute("UPDATE mysql_servers SET status='OFFLINE_SOFT'")
+            admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+            time.sleep(.3)
+        for w, value in zip(wires, (b'12', b'43', b'44')):
+            check(w.result(1) == ([b'\x02' + value], 0), 'OFFLINE_SOFT drains the batch')
+        admin.execute("UPDATE mysql_servers SET status='ONLINE'")
+        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+        print('PASS OFFLINE_SOFT lets the batch finish', flush=True)
+
+        # Unanswered commands must fit the server's socket buffer. Otherwise it can
+        # block on a large reply while the proxy blocks on the next command.
+        for size, expected in ((3000, 10), (20000, 1)):
+            queries = [blocked] + [f'SELECT {100 + i}' for i in range(15)]
+            queries = [q + ' /*'.ljust(size - len(q) - 2, 'x') + '*/' for q in queries]
+            with running(queries, expected):
+                pass
+            for i, w in enumerate(wires):
+                check(w.result(1) == ([b'\x0212' if not i else b'\x03' + str(99 + i).encode()], 0), ('window', size, i))
+            print('PASS', expected, 'unanswered commands of', size, 'bytes', flush=True)
+
+        admin.execute("SELECT errno,SUM(count_star) FROM stats_mysql_errors GROUP BY errno")
+        check({int(k): int(v) for k, v in admin.fetchall()} == {1317: 2, 1907: 2}, 'stats_mysql_errors')
+        print('PASS errors of a batch are recorded', flush=True)
+
+        # Two statements in one command have two results.
+        multi = [binary_client(stack.enter_context(pymysql.connect(unix_socket=frontend, user="reader",
+                 password=READER_PASSWORD, database="fixture", autocommit=True, read_timeout=5,
+                 client_flag=1 << 16))) for _ in range(2)]
+        time.sleep(1.05)
+        before = stats(admin)
+        with under_pressure(admin, clients, multi, ['SELECT 41; SELECT 42', 'SELECT 43; SELECT 44']):
+            for w, values in zip(multi, ((b'41', b'42'), (b'43', b'44'))):
+                w.start_response()
+                for i, value in enumerate(values):
+                    check(w.next_packet() == b'\x01', 'column count')
+                    w.definitions(1)
+                    check(w.next_packet() == b'\x02' + value, 'multi-statement row')
+                    check(bool(w.terminator(w.next_packet())[0] & 8) == (i == 0), 'more results')
+        check(stats(admin)['submitted'] == before['submitted'], (before, stats(admin)))
+        print('PASS multi-statement text stays out of a batch', flush=True)
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--total-clock']):
         raise SystemExit('usage: pipeline_probe.py BINARY [--total-clock]')
@@ -638,6 +767,7 @@ def main():
             c.executemany("INSERT INTO fixture.big_reads VALUES(%s)", [(i,) for i in range(1, 1001)])
             c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY %s REQUIRE SSL", (READER_PASSWORD,))
             c.execute("GRANT SELECT ON fixture.* TO 'reader'@'127.0.0.1'")
+        isolation(binary, port, db.cursor())
         production_defaults(binary, port)
         for compression, modern in ((0, True), (1, False)):
             exercise(binary, port, compression, modern, db.cursor(), '--total-clock' in sys.argv[2:])

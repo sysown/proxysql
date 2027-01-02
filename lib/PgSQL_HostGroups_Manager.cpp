@@ -3002,6 +3002,40 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 	return conn;
 }
 
+/**
+ * @brief Runs pg_terminate_backend() for a backend connection from a separate thread.
+ * @details The connection itself is not touched, the caller destroys it.
+ */
+void PgSQL_HostGroups_Manager::kill_backend_connection(PgSQL_Connection *c) {
+	const PgSQL_Connection_userinfo* ui = c->userinfo;
+
+	std::unique_ptr<PgSQL_Backend_Kill_Args> backend_kill_args = std::make_unique<PgSQL_Backend_Kill_Args>(
+		(PGconn*)c->get_pg_connection(), ui, c->parent->address,
+		c->parent->port, c->parent->myhgc->hid, c->parent->use_ssl,
+		PgSQL_Backend_Kill_Args::TYPE::TERMINATE_CONNECTION, nullptr
+	);
+	// For native connections PQbackendPID(NULL)==0 in the ctor; use
+	// the real backend PID captured from BackendKeyData so the libpq
+	// pg_terminate_backend() path targets the correct backend.
+	if (c->native_mode) {
+		backend_kill_args->native_mode = true;
+		backend_kill_args->backend_pid = c->native_backend_pid;
+		backend_kill_args->native_secret_key = c->native_backend_secret;
+	}
+
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	pthread_attr_setstacksize(&attr, 256 * 1024);
+	pthread_t pt;
+	if (pthread_create(&pt, &attr, &PgSQL_backend_kill_thread, backend_kill_args.release()) != 0) {
+		// LCOV_EXCL_START
+		proxy_error("Thread creation\n");
+		assert(0);
+		// LCOV_EXCL_STOP
+	}
+}
+
 void PgSQL_HostGroups_Manager::destroy_MyConn_from_pool(PgSQL_Connection *c, bool _lock) {
 	bool to_del=true; // the default, legacy behavior
 	PgSQL_SrvC *mysrvc=(PgSQL_SrvC *)c->parent;
@@ -3013,33 +3047,7 @@ void PgSQL_HostGroups_Manager::destroy_MyConn_from_pool(PgSQL_Connection *c, boo
 
 			if (pgsql_thread___kill_backend_connection_when_disconnect) {
 				if (c->is_connected()) {
-					const PgSQL_Connection_userinfo* ui = c->userinfo;
-
-					std::unique_ptr<PgSQL_Backend_Kill_Args> backend_kill_args = std::make_unique<PgSQL_Backend_Kill_Args>(
-						(PGconn*)c->get_pg_connection(), ui, c->parent->address,
-						c->parent->port, c->parent->myhgc->hid, c->parent->use_ssl,
-						PgSQL_Backend_Kill_Args::TYPE::TERMINATE_CONNECTION, nullptr
-					);
-					// For native connections PQbackendPID(NULL)==0 in the ctor; use
-					// the real backend PID captured from BackendKeyData so the libpq
-					// pg_terminate_backend() path targets the correct backend.
-					if (c->native_mode) {
-						backend_kill_args->native_mode = true;
-						backend_kill_args->backend_pid = c->native_backend_pid;
-						backend_kill_args->native_secret_key = c->native_backend_secret;
-					}
-
-					pthread_attr_t attr;
-					pthread_attr_init(&attr);
-					pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-					pthread_attr_setstacksize(&attr, 256 * 1024);
-					pthread_t pt;
-					if (pthread_create(&pt, &attr, &PgSQL_backend_kill_thread, backend_kill_args.release()) != 0) {
-						// LCOV_EXCL_START
-						proxy_error("Thread creation\n");
-						assert(0);
-						// LCOV_EXCL_STOP
-					}
+					kill_backend_connection(c);
 				}
 			}
 		}
