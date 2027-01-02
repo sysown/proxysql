@@ -37,8 +37,7 @@ struct Lease {
 	bool submitted = false;
 	bool transport_failure = false;
 	bool head_failed = false; // the running command broke the batch, never repeat it
-	static constexpr const char* default_reason = "unexpected response";
-	const char* reason = default_reason;
+	const char* reason = "unexpected response";
 	uint64_t stall_us, last_progress = 0, previous_reply = 0;
 	std::unique_ptr<PgSQL_Query_Result> response;
 
@@ -118,12 +117,12 @@ struct Lease {
 		end(*s, slot, true);
 	}
 
-	// The ordinary query retry policy decides whether a statement that may have run can
-	// run again. One that was not sent can always go back.
+	// A request displaced by another client's failure always goes back, and so does one
+	// that was not sent. After a transport failure the ordinary retry policy decides.
 	bool can_retry(const Slot& slot) const {
 		const auto* s = slot.recipient;
 		return s && !s->killed && !s->mybe->server_myds->cancel_query && !s->extq_group_holds_work &&
-			(collecting || slot.retries > 0) && (!slot.deadline || monotonic_time() < slot.deadline);
+			(collecting || !transport_failure || slot.retries > 0) && (!slot.deadline || monotonic_time() < slot.deadline);
 	}
 
 	// Nothing of this request's response was sent. Return it to an ordinary checkout,
@@ -370,9 +369,7 @@ struct Lease {
 			const bool forwarded = slots[head].recipient && msg.type != '2';
 			const auto running = head;
 			if (!consume(msg)) {
-				// A response that broke the protocol is not repeated. One that only could not
-				// be kept in the batch is.
-				head_failed = head == running && !transport_failure && reason == default_reason;
+				head_failed = head == running && !transport_failure;
 				return false;
 			}
 			if (forwarded) bytes += msg.payload_len + 5;

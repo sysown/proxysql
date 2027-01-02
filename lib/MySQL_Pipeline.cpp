@@ -139,13 +139,13 @@ struct Lease {
 		s.handler_minus1_LogErrorDuringQuery(conn, code, const_cast<char*>(message));
 	}
 
-	// The ordinary query retry policy decides whether a statement that may have run can
-	// run again. One that was not sent can always go back.
+	// A request displaced by another client's failure always goes back, and so does one
+	// that was not sent. After a transport failure the ordinary retry policy decides.
 	bool can_retry(size_t i) const {
 		const auto& slot = slots[i];
 		const auto* s = slot.recipient;
 		return s && !s->killed && !slot.primary_complete && !s->mybe->server_myds->wait_until &&
-			(i >= sent || slot.retries > 0) && (!slot.deadline || monotonic_time() < slot.deadline);
+			(i >= sent || !transport_failure || slot.retries > 0) && (!slot.deadline || monotonic_time() < slot.deadline);
 	}
 
 	// Nothing of this read-only request's response was sent. Return it to an ordinary

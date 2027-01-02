@@ -458,13 +458,13 @@ def exercise(binary, port, compression, modern, root, total_clock):
         try:
             start = time.monotonic()
             with under_pressure(admin, clients, wires[1:3], ['SELECT n FROM fast WHERE id=2'] * 2):
-                for w in wires[1:3]:
-                    check(error(w) == 1158 and time.monotonic() - start < 2, 'stall timeout')
+                check(error(wires[1]) == 1158 and time.monotonic() - start < 2, 'stall timeout')
         finally:
             root.execute('UNLOCK TABLES')
+        check(wires[2].result(1) == ([b'\x0234'], 0), 'the stalled query does not fail the one behind it')
         check(stats(admin)['timeouts'] == 1, stats(admin))
         before = counters(admin)
-        # Two failed slots share one digest. Only one cooldown starts.
+        # The failed and the displaced request share one digest. Only one cooldown starts.
         check(before['cooldown_starts'] == before_stall['cooldown_starts'] + 1,
               (before_stall, before))
         surviving.execute('SELECT 31')
@@ -646,7 +646,7 @@ def isolation(binary, port, root):
         admin.execute("LOAD MYSQL USERS TO RUNTIME")
         allow = json.dumps({"backend_pipeline": {"admission": "allow"}})
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,retries,attributes,apply)"
-                      " VALUES(10,1,'reader',17,1,%s,1)", (allow,))
+                      " VALUES(10,1,'reader',17,0,%s,1)", (allow,))
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,match_pattern,timeout,apply) VALUES"
                       "(1,1,'reader','^SELECT 777$',150,0),(2,1,'reader','WHERE id=2$',150,0)")
         admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")

@@ -213,8 +213,9 @@ def isolation(binary):
         admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
         admin.execute("INSERT INTO pgsql_users(username,password,default_hostgroup) VALUES('reader',%s,17)", (password,))
         admin.execute("LOAD PGSQL USERS TO RUNTIME")
-        admin.execute("INSERT INTO pgsql_query_rules(rule_id,active,username,destination_hostgroup,attributes,apply)"
-                      " VALUES(10,1,'reader',17,%s,1)", (json.dumps({"backend_pipeline": {"admission": "allow"}}),))
+        # Only a lost connection needs a retry budget, which is raised for that case below.
+        admin.execute("INSERT INTO pgsql_query_rules(rule_id,active,username,destination_hostgroup,retries,attributes,apply)"
+                      " VALUES(10,1,'reader',17,0,%s,1)", (json.dumps({"backend_pipeline": {"admission": "allow"}}),))
         admin.execute("LOAD PGSQL QUERY RULES TO RUNTIME")
 
         def connect(host, port, user):
@@ -301,6 +302,8 @@ def isolation(binary):
         control.execute("SELECT pg_reload_conf()")
         print("PASS a setting reported by the server", flush=True)
 
+        admin.execute("UPDATE pgsql_query_rules SET retries=1")
+        admin.execute("LOAD PGSQL QUERY RULES TO RUNTIME")
         with running():
             control.execute("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
                             "WHERE usename='reader' AND wait_event_type='Lock'")
@@ -308,6 +311,8 @@ def isolation(binary):
             time.sleep(.3)
         answers(readers)
         print("PASS the batch is retried after its backend is terminated", flush=True)
+        admin.execute("UPDATE pgsql_query_rules SET retries=0")
+        admin.execute("LOAD PGSQL QUERY RULES TO RUNTIME")
 
         # The plan of a prepared statement can go stale on each backend once. The client
         # that meets it gets the error, like without a batch, and nobody else does.

@@ -224,11 +224,16 @@ def exercise(binary, backend_port, fault, replacement_port):
                     fault.disconnect()
                 elif name == 'kill query':
                     killer.cursor().execute(f'KILL QUERY {target_id}')
-                error(pair[1], 1158, 'Backend pipeline interrupted')
+                # Retries are disabled. They matter only when the server connection is lost.
+                lost = name == 'disconnect'
+                if lost:
+                    error(pair[1], 1158, 'Backend pipeline interrupted')
+                else:
+                    check(pair[1].result(1) == ([b'\x0219'], 0), (name, 'displaced client'))
             after = stats(admin)
             check(after['submitted'] == before['submitted'] + 2, (name, before, after))
             check(after['delivered'] == before['delivered'] + int(not primary_error), (name, after))
-            check(after['aborted'] == before['aborted'] + 1 + int(primary_error), (name, after))
+            check(after['aborted'] == before['aborted'] + int(lost) + int(primary_error), (name, after))
             if name == 'stall':
                 check(after['timeouts'] == before['timeouts'] + 1, (name, after))
             elif name == 'kill query':
@@ -240,9 +245,9 @@ def exercise(binary, backend_port, fault, replacement_port):
         fault.malformed_row(b'\x0242', b'\xfc')
         with under_pressure(admin, clients, pair, ['SELECT 42', 'SELECT 43'], limit=3):
             error(pair[0], 1105)
-            error(pair[1], 1158, 'Backend pipeline interrupted')
+            check(pair[1].result(1) == ([b'\x0243'], 0), 'client behind a malformed row')
         recover(False, 0)
-        print('PASS malformed pipelined row interrupts the batch without sending staged bytes', flush=True)
+        print('PASS malformed pipelined row fails only its client, without sending staged bytes', flush=True)
 
         # The configured ordinary retry budget also applies to an unresolved
         # read on a lost pipeline transport. The already delivered head is
