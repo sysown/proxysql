@@ -1,35 +1,37 @@
 """Recompute the Markdown tables from the aligned ProxySQL samples."""
 import csv
+from pathlib import Path
 from statistics import mean
 import sys
 
 
-def load(stream):
+def load(path):
     runs = {}
-    for record in csv.DictReader(stream):
-        case = record.pop('case')
-        mode = record.pop('mode')
-        row = {k: (float(v) if k in ('qps', 'p95_ms') else int(v)) for k, v in record.items()}
-        key = (case, row['delay_us'], mode, row['fast_us'], row['rep'])
-        if 'wait_us' in row:
-            key += (row['clients'],)
-        assert key not in runs, key
-        assert row['errors'] == row['reconnects'] == 0, key
-        assert row['failed'] == 0, key
-        # The worker counters are read in sequence while requests are in flight.
-        tolerance = max(10, row['Questions'] * .001)
-        assert abs(row['ready'] - row['as_is'] - row['setup']) <= tolerance, key
-        assert row['eligible'] <= row['ready'] + tolerance, key
-        assert mode != 'off' or row['evaluated'] == 0, key
-        if case in ('prepared', 'mix'):
-            assert abs(row['Questions'] - row['Com_frontend_stmt_execute']) <= tolerance, key
-        else:
-            assert row['Com_frontend_stmt_execute'] == 0, key
-        elapsed = row['ns'] * 1e-9
-        cpu = (row['user'] + row['system']) / row['hz']
-        row['cores'] = cpu / elapsed
-        row['cost'] = cpu * 1e6 / row['Questions']
-        runs[key] = row
+    with path.open() as stream:
+        for record in csv.DictReader(stream):
+            case = record.pop('case')
+            mode = record.pop('mode')
+            row = {k: (float(v) if k in ('qps', 'p95_ms') else int(v)) for k, v in record.items()}
+            key = (case, row['delay_us'], mode, row['fast_us'], row['rep'])
+            if 'wait_us' in row:
+                key += (row['clients'],)
+            assert key not in runs, key
+            assert row['errors'] == row['reconnects'] == 0, key
+            assert row['failed'] == 0, key
+            # The worker counters are read in sequence while requests are in flight.
+            tolerance = max(10, row['Questions'] * .001)
+            assert abs(row['ready'] - row['as_is'] - row['setup']) <= tolerance, key
+            assert row['eligible'] <= row['ready'] + tolerance, key
+            assert mode != 'off' or row['evaluated'] == 0, key
+            if case in ('prepared', 'mix'):
+                assert abs(row['Questions'] - row['Com_frontend_stmt_execute']) <= tolerance, key
+            else:
+                assert row['Com_frontend_stmt_execute'] == 0, key
+            elapsed = row['ns'] * 1e-9
+            cpu = (row['user'] + row['system']) / row['hz']
+            row['cores'] = cpu / elapsed
+            row['cost'] = cpu * 1e6 / row['Questions']
+            runs[key] = row
     return runs
 
 
@@ -287,6 +289,4 @@ def report(runs):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 1:
-        raise SystemExit('usage: report.py < runs.csv')
-    report(load(sys.stdin))
+    report(load(Path(sys.argv[1])))

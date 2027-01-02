@@ -168,4 +168,4 @@ for delay in "${delays[@]}"; do
         "${net[@]}" qdisc del dev lo root
     fi
 done
-python3 "$here/report.py" < runs.csv
+python3 "$here/report.py" runs.csv
