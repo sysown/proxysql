@@ -16,14 +16,14 @@ The query cache lookup precedes checkout. A cache miss can populate the existing
 
 ## Prediction and direct text forwarding
 
-Both versions support two numeric hostgroup settings for ordinary execution and pipeline text forwarding.
+Both versions support `capture_warnings` for ordinary execution and `connector_bypass` for ordinary and pipelined text forwarding. Pipeline warning capture is controlled by `backend_pipeline.warnings`.
 
 | Setting | Values | Default 3.1 | Default 4.0 |
 |---|---|---:|---:|
 | `capture_warnings` | 0 = disabled, 1 = reactive capture, 2 = reactive capture with prediction | 0 | 2 |
 | `connector_bypass` | 0 = decoded results, 1 = forward validated wire-format rows and column definitions | 0 | 1 |
 
-Both settings apply independently of the global backend pipeline mode.
+Ordinary capture and Connector/C bypass work independently of the global backend pipeline mode.
 
 ```json
 {

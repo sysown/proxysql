@@ -341,11 +341,12 @@ def run(binary):
                 before = expect(before, reject_policy=1, ready=0)
                 admin.execute("DELETE FROM mysql_query_rules WHERE rule_id=1")
                 admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
-                admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
-                              (json.dumps({"backend_pipeline": {"depth": 0}}),))
-                admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
-                lookup()
-                before = expect(before, reject_policy=1, ready=0)
+                for disable in ({"depth": 0}, {"max_connections_pct": 0}, {"enabled": False}):
+                    admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                                  (json.dumps({"backend_pipeline": disable}),))
+                    admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+                    lookup()
+                    before = expect(before, reject_policy=1, ready=0)
                 settings["backend_pipeline"]["warnings"] = "ignore"
 
                 def reload_settings():

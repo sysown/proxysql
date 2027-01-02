@@ -37,6 +37,8 @@ static void test_pipeline_shadow() {
 	config["max_connections_pct"] = 0u;
 	ok(configure_limits(config, policy, limits) && !limits.depth && !policy.cooldown_ms && !limits.max_connections_pct,
 	   "zero depth, percentage and cooldown are valid numeric settings");
+	config["enabled"] = false;
+	ok(!configure_limits(config, policy, limits), "retired enable field cannot silently activate a hostgroup");
 	Selection route;
 	route.apply({7, Admission::Allow}, 17, false);
 	ok(route.allows(17) && !route.allows(18), "admission follows the selected hostgroup");
@@ -226,7 +228,7 @@ static void test_null_handling() {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(58);
+	plan(59);
 	test_pipeline_shadow();
 #else
 	plan(17);

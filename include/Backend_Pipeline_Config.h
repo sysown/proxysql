@@ -21,7 +21,7 @@ inline bool configure_rule(Rule& rule, const nlohmann::json& attrs, bool apply, 
 }
 
 inline bool configure_limits(const nlohmann::json& pipe, Policy& policy, Capacity& capacity) {
-	if (!pipe.is_object()) return false;
+	if (!pipe.is_object() || pipe.contains("enabled")) return false;
 	// A malformed watchdog value must not silently disable the watchdog.
 	bool valid = true;
 	const auto limit = [&](const char* key, unsigned fallback, unsigned maximum) {
