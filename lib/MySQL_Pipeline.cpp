@@ -232,18 +232,6 @@ struct Lease {
 		if (++head < slots.size()) backend_pipeline::start_deadline(slots[head], monotonic_time());
 	}
 
-	// A learned query outgrew a batch before any row was sent to its client. An operator
-	// that allows a query explicitly keeps it in the batch.
-	bool oversized() const {
-		const auto bytes = op.encoded_metadata ? (staged ? staged->resultset_size : 0) : op.buffered();
-		if (bytes <= backend_pipeline::max_staged_bytes) return false;
-		const auto* s = slots[head].recipient;
-		if (s && s->pipeline_shadow.admission != backend_pipeline::Admission::Learn) return false;
-		for (size_t i = head; i < slots.size(); ++i)
-			if (slots[i].recipient && !can_retry(i)) return false;
-		return true;
-	}
-
 	// Use the very same frontend result construction as ordinary direct
 	// forwarding. The lease owns the partially constructed result across
 	// connector suspension, including if its frontend is disconnected.
@@ -543,10 +531,6 @@ struct Lease {
 			const int wait = op.step(events);
 			events = 0;
 			if (wait) {
-				if (!writing && !companion && oversized()) {
-					reason = "result too large for a batch";
-					return false;
-				}
 				fd.events = ((wait & MYSQL_WAIT_READ) ? POLLIN : 0) |
 					((wait & MYSQL_WAIT_WRITE) ? POLLOUT : 0);
 				return fd.events != 0;

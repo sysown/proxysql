@@ -609,25 +609,6 @@ def production_defaults(binary, port):
         check(stats(admin)["followers"] > 0, (stats(admin), counters(admin)))
         print("PASS default policy learns and batches without hostgroup or rule opt-in", flush=True)
 
-        # A learned query can return much more than before. A batch would hold all of it.
-        sized = "SELECT RPAD('x',%d,'y') FROM big_reads WHERE id<=%d"
-        for _ in range(12):
-            before = stats(admin)["followers"]
-            with under_pressure(admin, clients, wires, [sized % (10, 1)] * len(wires)):
-                for wire in wires:
-                    check(wire.result(1) == ([b'\x0ax' + b'y' * 9], 0), "small result")
-            if stats(admin)["followers"] > before:
-                break
-        before = stats(admin)
-        with under_pressure(admin, clients, wires[:2], [sized % (100000, 1000), sized % (10, 1)]):
-            check(wires[1].result(1) == ([b'\x0ax' + b'y' * 9], 0), "follower of a large result")
-            rows, _ = wires[0].result(1)
-            check(len(rows) == 1000 and all(row == rows[0] for row in rows) and
-                  rows[0] == b'\xfd' + (100000).to_bytes(3, 'little') + b'x' + b'y' * 99999, "large result")
-        check(stats(admin)["submitted"] == before["submitted"] + 2, (before, stats(admin)))
-        check('result too large for a batch' in (Path(frontend).parent / 'log').read_text(), 'batch kept the large result')
-        print("PASS a large result goes back to ordinary execution", flush=True)
-
         # General function filtering is deferred until the existing parser
         # exposes the function list. Test calls under the ordinary gates.
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,attributes,apply) "

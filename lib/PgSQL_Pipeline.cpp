@@ -226,16 +226,6 @@ struct Lease {
 		advance();
 	}
 
-	// A learned query outgrew a batch before any row was sent to its client. An operator
-	// that allows a query explicitly keeps it in the batch.
-	bool oversized() const {
-		if (!response || response->get_resultset_size() <= backend_pipeline::max_staged_bytes ||
-		    slots[head].recipient->pipeline_shadow.admission != backend_pipeline::Admission::Learn) return false;
-		for (size_t i = head; i < slots.size(); ++i)
-			if (slots[i].recipient && !can_retry(slots[i])) return false;
-		return true;
-	}
-
 	bool consume(const PgSQL_Backend_Msg& msg) {
 		auto& slot = slots[head];
 		if (!slot.started) {
@@ -299,10 +289,6 @@ struct Lease {
 				else response->add_native_backend_message(msg.type, msg.payload, msg.payload_len);
 			} catch (const PgSQL_Query_Result::AllocationError&) {
 				reason = "out of memory";
-				return false;
-			}
-			if (msg.type == 'D' && oversized()) {
-				reason = "result too large for a batch";
 				return false;
 			}
 		}
