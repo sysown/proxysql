@@ -375,6 +375,15 @@ bool validate_rsa_key(
 		error = "RSA key file '" + path + "' is weaker than 2048 bits";
 		return false;
 	}
+#ifdef OPENSSL_IS_AWSLC
+	// AWS-LC checks the public components and, when present, the private
+	// components and their pairwise consistency. Require factors for a
+	// private-key file so a public-only check cannot accept it.
+	std::unique_ptr<RSA, decltype(&RSA_free)> rsa(EVP_PKEY_get1_RSA(key), &RSA_free);
+	const bool valid = rsa &&
+		(!private_key || (RSA_get0_p(rsa.get()) && RSA_get0_q(rsa.get()))) &&
+		RSA_check_fips(rsa.get()) == 1;
+#else
 	EVP_PKEY_CTX* raw_context = EVP_PKEY_CTX_new(key, nullptr);
 	if (raw_context == nullptr) {
 		error = "cannot allocate validation context for RSA key file '" + path + "'";
@@ -387,6 +396,7 @@ bool validate_rsa_key(
 		EVP_PKEY_private_check(context.get()) > 0 &&
 			EVP_PKEY_pairwise_check(context.get()) > 0 :
 		EVP_PKEY_public_check(context.get()) > 0;
+#endif
 	if (!valid) {
 		error = "RSA key file '" + path + "' failed structural validation";
 		return false;

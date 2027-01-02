@@ -15,6 +15,10 @@
 
 #include <string>
 #include <string.h>
+#include <openssl/crypto.h>
+#ifdef OPENSSL_IS_AWSLC
+#include <openssl/service_indicator.h>
+#endif
 #include "mysql.h"
 #include "tap.h"
 #include "command_line.h"
@@ -117,7 +121,11 @@ int main() {
 	}
 
 	const string expected_version_prefix {
+#ifdef OPENSSL_IS_AWSLC
+		AWSLC_VERSION_STRING
+#else
 		"OpenSSL " PROXYSQL_VENDORED_OPENSSL_VERSION
+#endif
 	};
 	const bool version_matches {
 		ssl_version_ext.val.rfind(expected_version_prefix, 0) == 0
@@ -133,6 +141,10 @@ int main() {
 			"certificate-duration performance assertion skipped after runtime version mismatch"
 		);
 	}
+
+#ifdef OPENSSL_IS_AWSLC
+	return skip_performance_assertion(proxysql_admin, "OpenSSL certificate-duration threshold is specific to OpenSSL");
+#endif
 
 	// OPENSSL_VERSION_NUMBER: 0xMNN00PP0L
 	// https://docs.openssl.org/master/man3/OpenSSL_version/

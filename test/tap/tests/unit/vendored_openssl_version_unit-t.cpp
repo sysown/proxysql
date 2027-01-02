@@ -2,6 +2,9 @@
 
 #include <openssl/crypto.h>
 #include <openssl/opensslv.h>
+#ifdef OPENSSL_IS_AWSLC
+#include <openssl/service_indicator.h>
+#endif
 
 #include <string>
 
@@ -10,6 +13,13 @@
 #endif
 
 int main() {
+#ifdef OPENSSL_IS_AWSLC
+	plan(2);
+	ok(std::string(OpenSSL_version(OPENSSL_VERSION)) == AWSLC_VERSION_STRING,
+		"embedded runtime reports %s", AWSLC_VERSION_STRING);
+	ok(OpenSSL_version_num() == OPENSSL_VERSION_NUMBER,
+		"embedded runtime reports the AWS-LC header compatibility version");
+#else
 	const std::string expected_version { PROXYSQL_VENDORED_OPENSSL_VERSION };
 	const std::string expected_runtime_prefix { "OpenSSL " + expected_version };
 	const std::string header_version { OPENSSL_VERSION_STR };
@@ -28,5 +38,6 @@ int main() {
 	ok(((runtime_version_num & 0x00000FF0L) >> 4) == 10,
 		"embedded runtime patch version is 10");
 
+#endif
 	return exit_status();
 }

@@ -61,28 +61,6 @@ static char *ssl_key_fp = NULL;
 static char *ssl_cert_fp = NULL;
 static char *ssl_ca_fp = NULL;
 
-struct dh_st {
-	int pad;
-	int version;
-	BIGNUM *p;
-	BIGNUM *g;
-	long length;
-	BIGNUM *pub_key;
-	BIGNUM *priv_key;
-	int flags;
-	BN_MONT_CTX *method_mont_p;
-	BIGNUM *q;
-	BIGNUM *j;
-	unsigned char *seed;
-	int seedlen;
-	BIGNUM *counter;
-	int references;
-	CRYPTO_EX_DATA ex_data;
-	const DH_METHOD *meth;
-	ENGINE *engine;
-	CRYPTO_RWLOCK *lock;
-};
-
 int callback_ssl_verify_peer(int ok, X509_STORE_CTX* ctx) {
 	// for now only return 1
 	return 1;
@@ -316,8 +294,11 @@ int ssl_mkit(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int days, boo
 	if (bootstrap == true && nfiles == 0) {
 		proxy_info("No SSL keys/certificates found in datadir (%s). Generating new keys/certificates.\n", GloVars.datadir);
 		if ((pkeyp == NULL) || (*pkeyp == NULL)) {
-			// Generate RSA key using OpenSSL 3.0 EVP_PKEY API
+#ifdef OPENSSL_IS_AWSLC
+			EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+#else
 			EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, "RSA", NULL);
+#endif
 			if (!ctx) {
 				proxy_error("Unable to create EVP_PKEY_CTX for RSA\n");
 				exit(EXIT_SUCCESS); // we exit gracefully to avoid being restarted
@@ -332,7 +313,7 @@ int ssl_mkit(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int days, boo
 				EVP_PKEY_CTX_free(ctx);
 				exit(EXIT_SUCCESS); // we exit gracefully to avoid being restarted
 			}
-			if (EVP_PKEY_generate(ctx, &pk) <= 0) {
+			if (EVP_PKEY_keygen(ctx, &pk) <= 0) {
 				proxy_error("Unable to generate RSA key: %s\n", ERR_error_string(ERR_get_error(), NULL));
 				EVP_PKEY_CTX_free(ctx);
 				exit(EXIT_SUCCESS); // we exit gracefully to avoid being restarted
@@ -372,18 +353,32 @@ int ssl_mkit(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int days, boo
 	*pkeyp = pk;
 
 	if (bootstrap == true) {
+		// AWS-LC has no finite-field DHE cipher suites and its DH auto
+		// compatibility function always fails.
+#ifndef OPENSSL_IS_AWSLC
 		if (SSL_CTX_set_dh_auto(GloVars.global.ssl_ctx, 1) == 0) {
 			proxy_error("Error in SSL while initializing DH: %s . Shutting down.\n",ERR_error_string(ERR_get_error(), NULL));
 			exit(EXIT_SUCCESS); // EXIT_SUCCESS to avoid a restart loop
 		}
+#endif
 	} else {
 		SSL_METHOD *ssl_method;
 		ssl_method = (SSL_METHOD *)TLS_server_method();
 		GloVars.global.tmp_ssl_ctx = SSL_CTX_new(ssl_method);
+#ifdef OPENSSL_IS_AWSLC
+		if (!GloVars.global.tmp_ssl_ctx ||
+			!SSL_CTX_set_min_proto_version(GloVars.global.tmp_ssl_ctx, TLS1_2_VERSION)) {
+			SSL_CTX_free(GloVars.global.tmp_ssl_ctx);
+			GloVars.global.tmp_ssl_ctx = nullptr;
+			msg = "RELOAD TLS failed: unable to initialize a TLS 1.2 context";
+			return 1;
+		}
+#endif
 #ifdef PROXYSQL31
 		pgsql_install_alpn(GloVars.global.tmp_ssl_ctx);
 #endif
 
+#ifndef OPENSSL_IS_AWSLC
 		if (SSL_CTX_set_dh_auto(GloVars.global.ssl_ctx, 1) == 0) {
 			proxy_error("Error in SSL while initializing DH: %s . Shutting down.\n",ERR_error_string(ERR_get_error(), NULL));
 			proxy_error("Aborting PROXYSQL RELOAD TLS. Error in SSL while initializing DH: %s\n",ERR_error_string(ERR_get_error(), NULL));
@@ -391,6 +386,7 @@ int ssl_mkit(X509 **x509p, EVP_PKEY **pkeyp, int bits, int serial, int days, boo
 			msg += ERR_error_string(ERR_get_error(), NULL);
 			return 1;
 		}
+#endif
 	}
 
 	return 0;

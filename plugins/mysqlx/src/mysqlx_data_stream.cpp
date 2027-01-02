@@ -193,6 +193,7 @@ void MysqlxDataStream::init_ssl_connect(SSL_CTX* ctx) {
 		ssl_failed_ = true;
 		return;
 	}
+#ifndef OPENSSL_IS_AWSLC
 	// The shared core SSL_CTX is built with TLS_server_method(). Reuse it
 	// for every connection (no core lifecycle change), but switch this
 	// SSL object to the client method so SSL_do_handshake emits a
@@ -203,6 +204,9 @@ void MysqlxDataStream::init_ssl_connect(SSL_CTX* ctx) {
 		ssl_failed_ = true;
 		return;
 	}
+#endif
+	// AWS-LC's TLS_server_method() is an alias of TLS_method(). The
+	// SSL_set_connect_state() call below selects the backend client role.
 	// SSL objects inherit the SSL_CTX certificate/key. The shared core
 	// context carries ProxySQL's frontend server identity; presenting it
 	// to a backend that requests a client certificate gets the handshake

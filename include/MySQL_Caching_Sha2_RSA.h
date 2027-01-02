@@ -5,7 +5,7 @@
 #include <pthread.h>
 #include <string>
 
-#include <openssl/types.h>
+#include <openssl/ossl_typ.h>
 
 /**
  * @brief Requested caching_sha2_password RSA key configuration.
