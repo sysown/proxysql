@@ -216,6 +216,17 @@ int get_warnings(MYSQL* mysql, std::list<std::tuple<LEVEL,CODE,MESSAGE>>& warnin
 
 // check multiplexing status
 int check_proxysql_internal_session(MYSQL* proxysql, int exp_status) {
+#ifdef PROXYSQL40
+	// This test uses the product defaults. Captured warnings belong to the
+	// session in 4.0, so they no longer pin a backend. Preserve any pin for
+	// user variables, while still checking every warning count and message.
+	if (exp_status & MultiplexStatus::kHasWarnings) {
+		exp_status &= ~MultiplexStatus::kHasWarnings;
+		if (!(exp_status & MultiplexStatus::kUserVariables)) {
+			exp_status = MultiplexStatus::kMultiplexingDisabled;
+		}
+	}
+#endif
 	nlohmann::json j_status{};
 	MYSQL_RES* res = nullptr;
 	int status{};
@@ -526,7 +537,7 @@ int main(int argc, char** argv) {
 	diag("This test verifies that ProxySQL correctly tracks MySQL warnings and manages");
 	diag("multiplexing state based on warning generation. It ensures that:");
 	diag("  1. Warnings are correctly reported through the MYSQL connection.");
-	diag("  2. Multiplexing is disabled (status 6) when session state (warnings) exists.");
+	diag("  2. Warning pinning follows the product default, while other session state still pins the connection.");
 	diag("  3. Hostgroup attributes correctly override global mysql-handle_warnings settings.");
 	diag("================================================================================");
 

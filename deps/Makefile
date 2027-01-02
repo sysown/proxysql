@@ -290,7 +290,7 @@ jemalloc/jemalloc/lib/libjemalloc.a:
 jemalloc: jemalloc/jemalloc/lib/libjemalloc.a
 
 
-mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch mariadb-client-library/query_attributes.patch mariadb-client-library/mariadb_lib.c.patch mariadb-client-library/wait_before_read.patch mariadb-client-library/pipeline_3.3.8.patch
+mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch mariadb-client-library/query_attributes.patch mariadb-client-library/mariadb_lib.c.patch mariadb-client-library/wait_before_read.patch mariadb-client-library/empty_split_compress_packet.patch mariadb-client-library/pipeline_3.3.8.patch
 	cd mariadb-client-library && rm -rf mariadb-connector-c-3.3.8-src
 	cd mariadb-client-library && tar -zxf mariadb-connector-c-3.3.8-src.tar.gz
 	cd mariadb-client-library/mariadb_client && patch -p0 < ../plugin_auth_CMakeLists.txt.patch

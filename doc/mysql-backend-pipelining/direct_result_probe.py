@@ -230,12 +230,31 @@ def cached_results(binary, port):
         print('PASS buffered 100-row result served from query cache', flush=True)
 
 
+def compressed_split_rows(binary, port, root):
+    root.execute('SET GLOBAL max_allowed_packet=67108864')
+    with proxy(binary) as (admin, frontend), ExitStack() as stack:
+        configure(admin, port, False, True)
+        configure_direct(admin)
+        db = connect(stack, frontend)
+        cur = db.cursor()
+        before = counter(admin, 'direct_text_rows')
+        # A length-encoded field and its prefix fill exactly one or two
+        # maximum-size protocol packets. An empty packet terminates the row.
+        for size in (0xffffff - 4, 2 * 0xffffff - 9):
+            cur.execute(f"SELECT CAST(REPEAT('x',{size}) AS BINARY)")
+            check(cur.fetchone() == (b'x' * size,), ('compressed split row', size))
+        recover(admin, db)
+        check(counter(admin, 'direct_text_rows') == before + 3, 'all split and recovery rows forwarded')
+        print('PASS compressed exact-multiple text rows and following response', flush=True)
+
+
 def main():
     binary = Path(sys.argv[1]).resolve()
     with fixture() as (port, root):
         root.execute("CREATE FUNCTION fixture.fail_row() RETURNS INT NO SQL "
                      "BEGIN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='row failed'; RETURN 0; END")
         root.execute("GRANT EXECUTE ON FUNCTION fixture.fail_row TO 'reader'@'127.0.0.1'")
+        compressed_split_rows(binary, port, root)
         with relay(port) as (backend_port, fault):
             for direct, metadata in ((False, False), (True, False), (True, True)):
                 disconnects(binary, backend_port, fault, direct, metadata)

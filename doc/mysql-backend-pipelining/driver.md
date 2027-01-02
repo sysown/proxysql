@@ -48,7 +48,7 @@ The [benchmark harness](bench/README.md#cooldown-sweep) uses the switch as an ex
 
 ## Transport and completion
 
-[The adapter](../../lib/MySQL_Pipeline_Connector.cpp) uses the patched MariaDB Connector/C 3.4.11 coroutine and command interfaces. The connector owns TLS, its buffers and compression. The worker requests the socket readiness that the coroutine returns. It never uses plain descriptor reads or writes for MySQL packets. A prepared slot owns the encoded execute payload generated from the existing binds and local statement. Each slot records its own packet sequence state.
+[The adapter](../../lib/MySQL_Pipeline_Connector.cpp) uses the shared coroutine and command interfaces in patched MariaDB Connector/C 3.3.8 and 3.4.11. The connector owns TLS, its buffers and compression, including correct logical payload lengths for compressed rows ending at exact maximum-packet boundaries. The worker requests the socket readiness that the coroutine returns. It never uses plain descriptor reads or writes for MySQL packets. A prepared slot owns the encoded execute payload generated from the existing binds and local statement. Each slot records its own packet sequence state.
 
 For plain framing, Connector/C can buffer multiple commands in one NET write. With compression or a negotiated query-attributes capability, the driver issues separate connector writes before reading. This preserves the frame boundary for each compressed command and the connector's query header handling.
 
