@@ -81,10 +81,9 @@ void start_deadline(Slot& slot, uint64_t now) {
 	if (!slot.recipient && slot.timeout) slot.deadline = now + slot.timeout;
 }
 
-// Bytes sent and not answered yet. A server blocked on a large reply reads nothing
-// more, so a write is safe only while it fits the socket buffers on its own. The
-// initial TCP receive window on Linux is 64 KB. A command sent with nothing ahead of
-// it is exempt: the server reads all of it before it answers.
+// Bound the bytes sent and not answered yet to reduce the chance of both ends
+// blocking on writes. A command sent with nothing ahead of it is exempt: the
+// server reads all of it before it answers.
 inline constexpr size_t send_window = 32 * 1024;
 
 template<typename Worker, typename Clock>

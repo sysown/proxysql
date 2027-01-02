@@ -3028,8 +3028,12 @@ void PgSQL_HostGroups_Manager::kill_backend_connection(PgSQL_Connection *c) {
 	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 	pthread_attr_setstacksize(&attr, 256 * 1024);
 	pthread_t pt;
-	if (pthread_create(&pt, &attr, &PgSQL_backend_kill_thread, backend_kill_args.release()) != 0) {
+	auto* args = backend_kill_args.release();
+	const int rc = pthread_create(&pt, &attr, &PgSQL_backend_kill_thread, args);
+	pthread_attr_destroy(&attr);
+	if (rc != 0) {
 		// LCOV_EXCL_START
+		delete args;
 		proxy_error("Thread creation\n");
 		assert(0);
 		// LCOV_EXCL_STOP

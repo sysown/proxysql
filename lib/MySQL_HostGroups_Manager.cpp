@@ -3168,8 +3168,11 @@ void MySQL_HostGroups_Manager::kill_backend_connection(MySQL_Connection *c) {
 		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 		pthread_attr_setstacksize (&attr, 256*1024);
 		pthread_t pt;
-		if (pthread_create(&pt, &attr, &kill_query_thread, ka) != 0) {
+		const int rc = pthread_create(&pt, &attr, &kill_query_thread, ka);
+		pthread_attr_destroy(&attr);
+		if (rc != 0) {
 			// LCOV_EXCL_START
+			delete ka;
 			proxy_error("Thread creation\n");
 			assert(0);
 			// LCOV_EXCL_STOP
