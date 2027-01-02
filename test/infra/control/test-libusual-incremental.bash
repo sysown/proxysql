@@ -31,10 +31,11 @@ touch -t 200001010000 "$temporary/mariadb-client-library/x509cache.patch" \
     "$temporary/mariadb-client-library/mariadb_rpl_rows.patch" \
     "$temporary/mariadb-client-library/query_attributes.patch" \
     "$temporary/mariadb-client-library/mariadb_lib.c.patch" \
-    "$temporary/mariadb-client-library/wait_before_read.patch"
+    "$temporary/mariadb-client-library/wait_before_read.patch" \
+    "$temporary/mariadb-client-library/pipeline_3.3.8.patch"
 touch -t 200001020000 "$temporary/$target"
 for patch_name in x509cache.patch mariadb_rpl_rows.patch query_attributes.patch \
-    mariadb_lib.c.patch wait_before_read.patch; do
+    mariadb_lib.c.patch wait_before_read.patch pipeline_3.3.8.patch; do
     changed=$(make -C "$temporary" -f "$repo_root/deps/Makefile" \
         PROXYSQL_PATH="$repo_root" --no-print-directory -n "$target" \
         MAKE=true -o libssl/openssl/.proxysql-build-complete \

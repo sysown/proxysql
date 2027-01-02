@@ -353,8 +353,11 @@ def failures(binary, port, fault, root, experiment=False):
             check(w.result(1) == ([b'\x011'], 0), 'known count after failure')
             w.send([b'\x03SHOW WARNINGS'])
             error(w, 1158, 'warning capture interrupted')
-            db.cursor().execute('SELECT 42')
-            check(wait_pool(admin, 0) >= 1, 'connection recovered')
+            before = wait_pool(admin, 0)
+            recovered = db.cursor()
+            recovered.execute('SELECT n FROM fast WHERE id=1')
+            check(recovered.fetchone() == (12,), 'recovery query result')
+            check(wait_pool(admin, 0) == before + 1, 'connection recovered')
             print('PASS ordinary companion', name, flush=True)
 
         if experiment:
