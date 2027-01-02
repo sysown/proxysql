@@ -13,7 +13,7 @@ import pymysql
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent))
-from probe import tcp_server
+from probe import tcp_server, READER_PASSWORD
 from shadow_probe import proxy
 from ordinary_warning_probe import configure, counter
 
@@ -39,7 +39,7 @@ def run(binary, port, samples):
                         f.seek(24)
                         f.write(struct.pack('Q', worker))
                 for width in (1, 8, 32):
-                    cmd = ['sysbench', '--db-driver=mysql', '--mysql-user=reader', '--mysql-password=fixture',
+                    cmd = ['sysbench', '--db-driver=mysql', '--mysql-user=reader', f'--mysql-password={READER_PASSWORD}',
                            '--mysql-db=fixture', '--mysql-socket='+frontend, '--mysql-ssl=disabled',
                            '--db-ps-mode=disable', '--mysql-ignore-errors=0', '--threads=1', '--time=0',
                            '--table-size=100000', '--tables=1', '--rand-type=uniform', '--rand-seed=42']
@@ -94,7 +94,7 @@ if __name__ == '__main__':
     with tcp_server() as (sock, _, port), pymysql.connect(unix_socket=sock, user='root', autocommit=True) as db:
         c = db.cursor()
         c.execute('CREATE DATABASE fixture')
-        c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture'")
+        c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY %s", (READER_PASSWORD,))
         c.execute("GRANT SELECT ON fixture.* TO 'reader'@'127.0.0.1'")
         sp.run(['sysbench', '--mysql-user=root', f'--mysql-socket={sock}', '--mysql-db=fixture',
                 '--tables=1', '--table-size=100000', '--rand-seed=42', 'oltp_point_select', 'prepare'],

@@ -9,13 +9,13 @@ import sys
 import pymysql
 
 from ordinary_warning_probe import configure, counter, fixture, wait_pool
-from probe import check
+from probe import check, READER_PASSWORD
 from shadow_probe import binary_client, proxy
 from warning_failure_probe import relay
 
 
 def connect(stack, frontend):
-    return stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+    return stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password=READER_PASSWORD,
                                               database='fixture', autocommit=True, read_timeout=6))
 
 

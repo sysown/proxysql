@@ -7,7 +7,7 @@ import sys
 import time
 
 import pymysql
-from probe import check, tcp_server
+from probe import check, tcp_server, READER_PASSWORD
 from shadow_probe import proxy, binary_client
 from warning_failure_probe import relay, error
 
@@ -41,7 +41,7 @@ def configure(admin, port, tls, compression=False):
     admin.execute('INSERT INTO mysql_servers(hostgroup_id,hostname,port,max_connections,use_ssl,compression) '
                   "VALUES(17,'127.0.0.1',%s,1,%s,%s)", (port, int(tls), int(compression)))
     settings(admin, False)
-    admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) VALUES('reader','fixture',17,'fixture')")
+    admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) VALUES('reader',%s,17,'fixture')", (READER_PASSWORD,))
     admin.execute('LOAD MYSQL USERS TO RUNTIME')
     admin.execute("SET mysql-backend_pipeline_mode='off'")
     admin.execute("SET mysql-enable_server_query_attributes='false'")
@@ -85,7 +85,7 @@ def metadata_equivalence(admin, frontend):
                   ' FROM fast WHERE id=1', 160, 1))
 
     for modern in (False, True):
-        with pymysql.connect(unix_socket=frontend, user='reader', password='fixture', database='fixture',
+        with pymysql.connect(unix_socket=frontend, user='reader', password=READER_PASSWORD, database='fixture',
                              autocommit=True, read_timeout=4, client_flag=int(modern) << 24) as db:
             wire = binary_client(db)
             wire.modern = modern
@@ -199,7 +199,7 @@ def exercise(binary, port, root, tls, compression=False, experiment=False):
         configure(admin, port, tls, compression)
         if experiment:
             metadata_equivalence(admin, frontend)
-        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password=READER_PASSWORD,
                    database='fixture', autocommit=True, read_timeout=4,
                    client_flag=pymysql.constants.CLIENT.MULTI_STATEMENTS if experiment else 0)) for _ in range(2)]
         a, b = clients
@@ -312,9 +312,9 @@ def failures(binary, port, fault, root, experiment=False):
         # A separate query rule bounds the original command and its companion.
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,match_digest,timeout,apply) VALUES(10,1,'^SELECT CAST',100,1)")
         admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
-        db = stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+        db = stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password=READER_PASSWORD,
                                  database='fixture', autocommit=True, read_timeout=4))
-        killer = stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+        killer = stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password=READER_PASSWORD,
                                     database='fixture', autocommit=True, read_timeout=4))
         c = db.cursor()
         c.execute('SELECT CONNECTION_ID()')
@@ -383,7 +383,7 @@ def shared_metadata(binary, port, root):
         admin.execute('UPDATE mysql_servers SET max_connections=8 WHERE hostgroup_id=17')
         admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
         sql = b'SELECT n FROM fast WHERE id=?'
-        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password='fixture',
+        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password=READER_PASSWORD,
                    database='fixture', autocommit=True, read_timeout=4)) for _ in range(8)]
         # Warm every physical handle before DDL so a lazy backend PREPARE
         # cannot conceal a missing refresh during EXECUTE.
@@ -420,7 +420,7 @@ def fixture():
         root.execute('CREATE DATABASE fixture')
         root.execute('CREATE TABLE fixture.fast(id INT PRIMARY KEY,n INT)')
         root.execute('INSERT INTO fixture.fast VALUES(1,12)')
-        root.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture'")
+        root.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY %s", (READER_PASSWORD,))
         root.execute("GRANT SELECT, INSERT ON fixture.* TO 'reader'@'127.0.0.1'")
         yield port, root
 

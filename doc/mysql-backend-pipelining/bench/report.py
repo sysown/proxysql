@@ -7,7 +7,7 @@ import sys
 
 def load(path):
     runs = {}
-    with path.open() as stream:
+    with path.open() as stream:  # NOSONAR(pythonsecurity:S8707): local CLI intentionally reads the caller-selected input file.
         for record in csv.DictReader(stream):
             case = record.pop('case')
             mode = record.pop('mode')

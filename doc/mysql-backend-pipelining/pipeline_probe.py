@@ -8,7 +8,7 @@ import sys
 import time
 
 import pymysql
-from probe import check, tcp_server
+from probe import check, tcp_server, READER_PASSWORD
 from shadow_probe import proxy, binary_client, counters
 
 
@@ -55,7 +55,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
                       (json.dumps(settings),))
         admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
         admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) "
-                      "VALUES('reader','fixture',17,'fixture')")
+                      "VALUES('reader',%s,17,'fixture')", (READER_PASSWORD,))
         admin.execute("LOAD MYSQL USERS TO RUNTIME")
         rule = {"backend_pipeline": {"admission": "allow"}}
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,retries,attributes,apply)"
@@ -65,7 +65,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
         admin.execute("SET mysql-backend_pipeline_mode='benchmark'")
         admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
         clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user="reader",
-                   password="fixture", database="fixture", autocommit=True, read_timeout=4)) for _ in range(24)]
+                   password=READER_PASSWORD, database="fixture", autocommit=True, read_timeout=4)) for _ in range(24)]
         cur = clients[0].cursor()
         cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
         check(cur.fetchone()[1], 'TLS')
@@ -211,7 +211,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
             modern_pair = []
             for _ in range(2):
                 db = modern_stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader',
-                    password='fixture', database='fixture', autocommit=True, read_timeout=4, client_flag=1 << 24))
+                    password=READER_PASSWORD, database='fixture', autocommit=True, read_timeout=4, client_flag=1 << 24))
                 # Use the same tracked variables as the pool warmed above.
                 db.cursor().execute('SET SESSION sql_select_limit=DEFAULT')
                 w = binary_client(db)
@@ -539,7 +539,7 @@ def main():
             c.execute("CREATE DATABASE fixture")
             c.execute("CREATE TABLE fixture.fast(id INT PRIMARY KEY, n INT)")
             c.execute("INSERT INTO fixture.fast VALUES(1,12),(2,34)")
-            c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY 'fixture' REQUIRE SSL")
+            c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY %s REQUIRE SSL", (READER_PASSWORD,))
             c.execute("GRANT SELECT ON fixture.* TO 'reader'@'127.0.0.1'")
         for compression, modern in ((0, True), (1, False)):
             exercise(binary, port, compression, modern, db.cursor(), '--total-clock' in sys.argv[2:])

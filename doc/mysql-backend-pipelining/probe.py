@@ -1,11 +1,12 @@
 """Check backend assumptions directly against a disposable local MySQL 8.0 server.
 
-Run as a non-root user with mysqld on PATH. Install the zstd CLI for the
+Run as a non-root user with mysqld and openssl on PATH. Install the zstd CLI for the
 optional Zstandard cases. Only the fixed, small packets in this experiment
 are supported. The probe connects directly to the disposable server.
 """
 
 import itertools
+import secrets
 import shutil
 import socket
 import ssl
@@ -16,6 +17,9 @@ import time
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
+
+
+READER_PASSWORD = secrets.token_hex(16)
 
 
 def check(condition, detail):
@@ -33,6 +37,17 @@ def server(port=None, reservation=None):
                 "--skip-networking", "--mysqlx=OFF", "--skip-log-bin",
                 "--performance-schema=OFF", "--innodb-buffer-pool-size=32M"]
         subprocess.run(args + ["--initialize-insecure"], check=True, timeout=90)
+        # Issue a certificate for the actual test endpoint using the disposable
+        # MySQL-generated CA, so the wire probe can verify the server identity.
+        data = path / "data"
+        csr = path / "server.csr"
+        extensions = path / "server-cert.ext"
+        extensions.write_text("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+        subprocess.run(["openssl", "req", "-new", "-key", data / "server-key.pem",
+                        "-subj", "/CN=localhost", "-out", csr], check=True)
+        subprocess.run(["openssl", "x509", "-req", "-in", csr, "-CA", data / "ca.pem",
+                        "-CAkey", data / "ca-key.pem", "-set_serial", "1", "-days", "1",
+                        "-extfile", extensions, "-out", data / "server-cert.pem"], check=True)
         if port:
             args.remove("--skip-networking")
             args += ["--bind-address=127.0.0.1", f"--port={port}", "--skip-name-resolve"]
@@ -159,9 +174,7 @@ class Wire:
             self.sock.sendall(packet(prefix, self.inner))
             self.inner += 1
             context = ssl.create_default_context(cafile=ca)
-            # The disposable server's generated certificate has no DNS name.
-            context.check_hostname = False
-            self.sock = context.wrap_socket(self.sock)
+            self.sock = context.wrap_socket(self.sock, server_hostname="localhost")
         auth = prefix + b"root\0\0caching_sha2_password\0"
         if codec == "zstd":
             auth += b"\x03"  # compression level

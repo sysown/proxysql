@@ -1,5 +1,6 @@
 """Integration probe for a local ProxySQL binary. Uses private Unix sockets only."""
 import json
+import secrets
 import struct
 import subprocess
 import sys
@@ -9,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pymysql
-from probe import Wire, check, server
+from probe import Wire, check, server, READER_PASSWORD
 
 
 @contextmanager
@@ -19,8 +20,9 @@ def proxy(binary, pgsql=False, workers=1):
         admin, frontend = str(path / "admin.sock"), str(path / "mysql.sock")
         pg_socket = path / (".s.PGSQL.5432" if pgsql else "pgsql.sock")
         config = path / "proxy.cnf"
+        admin_password = secrets.token_hex(16)
         config.write_text(f'''datadir="{workdir}"
-admin_variables={{ admin_credentials="admin:admin"; mysql_ifaces="{admin}" }}
+admin_variables={{ admin_credentials="admin:{admin_password}"; mysql_ifaces="{admin}" }}
 mysql_variables={{ threads={workers}; interfaces="{frontend}"; monitor_enabled=false }}
 pgsql_variables={{ threads=1; interfaces="{pg_socket}"; monitor_enabled=false }}
 ''')
@@ -35,7 +37,7 @@ pgsql_variables={{ threads=1; interfaces="{pg_socket}"; monitor_enabled=false }}
                     time.sleep(0.1)
                 else:
                     raise TimeoutError("ProxySQL startup")
-                with pymysql.connect(unix_socket=admin, user="admin", password="admin", autocommit=True) as db:
+                with pymysql.connect(unix_socket=admin, user="admin", password=admin_password, autocommit=True) as db:
                     yield db.cursor(), workdir if pgsql else frontend
                 # A sanitizer can fail during shutdown after the last assertion.
                 child.terminate()
@@ -85,7 +87,7 @@ def prepared_checks(admin, frontend, db, mode, expect):
     stmt = first.prepare()
     execute_number(first, stmt, 10)
     expect(before, evaluated=0, ps_hits=0, ps_misses=0)
-    with pymysql.connect(unix_socket=frontend, user="reader", password="fixture",
+    with pymysql.connect(unix_socket=frontend, user="reader", password=READER_PASSWORD,
                          database="fixture", autocommit=True, read_timeout=8) as other:
         second = binary_client(other)
         before = counters(admin)
@@ -154,7 +156,7 @@ def run(binary):
             setup.execute("CREATE DATABASE fixture")
             setup.execute("CREATE TABLE fixture.fast(id INT PRIMARY KEY, n INT)")
             setup.execute("INSERT INTO fixture.fast VALUES(1,12)")
-            setup.execute("CREATE USER 'reader'@'localhost' IDENTIFIED WITH mysql_native_password BY 'fixture' REQUIRE SSL")
+            setup.execute("CREATE USER 'reader'@'localhost' IDENTIFIED WITH mysql_native_password BY %s REQUIRE SSL", (READER_PASSWORD,))
             setup.execute("GRANT SELECT ON fixture.* TO 'reader'@'localhost'")
             admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl) VALUES(17,%s,0,1)", (sock,))
             settings = {"handle_warnings": 1, "backend_pipeline": {
@@ -164,13 +166,13 @@ def run(binary):
                           (json.dumps(settings),))
             admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
             admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) "
-                          "VALUES('reader','fixture',17,'fixture')")
+                          "VALUES('reader',%s,17,'fixture')", (READER_PASSWORD,))
             admin.execute("LOAD MYSQL USERS TO RUNTIME")
             rule = {"backend_pipeline": {"admission": "allow"}}
             admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,retries,attributes,apply)"
                           " VALUES(10,1,'reader',17,0,%s,1)", (json.dumps(rule),))
             admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
-            with pymysql.connect(unix_socket=frontend, user="reader", password="fixture",
+            with pymysql.connect(unix_socket=frontend, user="reader", password=READER_PASSWORD,
                                  database="fixture", autocommit=True, read_timeout=8) as db:
                 cur = db.cursor()
                 def lookup():
@@ -237,7 +239,7 @@ def run(binary):
                 before = expect(before, reject_sql=1, ready=0)
                 print("PASS varied SELECTs including ABS and CONCAT, locking read excluded")
                 # Use a separate session since a variable reference can pin it.
-                with pymysql.connect(unix_socket=frontend, user="reader", password="fixture",
+                with pymysql.connect(unix_socket=frontend, user="reader", password=READER_PASSWORD,
                                      database="fixture", autocommit=True) as other:
                     before = counters(admin)
                     with other.cursor() as variable:
@@ -406,7 +408,7 @@ def run(binary):
                               (json.dumps(rule),))
                 admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
                 mode("shadow")
-                with pymysql.connect(unix_socket=frontend, user="reader", password="fixture",
+                with pymysql.connect(unix_socket=frontend, user="reader", password=READER_PASSWORD,
                                      database="fixture", autocommit=True, read_timeout=8) as other:
                     c = other.cursor()
                     before = counters(admin)
@@ -421,7 +423,7 @@ def run(binary):
                 admin.execute("SET mysql-query_processor_parser=0")
                 admin.execute("SET mysql-set_query_lock_on_hostgroup=1")
                 admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
-                with pymysql.connect(unix_socket=frontend, user="reader", password="fixture",
+                with pymysql.connect(unix_socket=frontend, user="reader", password=READER_PASSWORD,
                                      database="fixture", autocommit=True, read_timeout=8) as other:
                     c = other.cursor()
                     c.execute("SET @pipeline_fixture=7")
