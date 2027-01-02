@@ -1,4 +1,5 @@
 #include "../deps/json/json.hpp"
+#include "Backend_Pipeline_Config.h"
 using json = nlohmann::json;
 #define PROXYJSON
 
@@ -333,6 +334,9 @@ PgSQL_Query_Processor_Rule_t* PgSQL_Query_Processor::new_query_rule(int rule_id,
 	bool apply, const char* attributes, const char* comment) {
 
 	PgSQL_Query_Processor_Rule_t* newQR = (PgSQL_Query_Processor_Rule_t*)malloc(sizeof(PgSQL_Query_Processor_Rule_t));
+#ifdef PROXYSQL31
+	newQR->pipeline = {};
+#endif
 	newQR->rule_id = rule_id;
 	newQR->active = active;
 	newQR->username = (username ? strdup(username) : NULL);
@@ -413,6 +417,10 @@ PgSQL_Query_Processor_Rule_t* PgSQL_Query_Processor::new_query_rule(int rule_id,
 	if (newQR->attributes != NULL) {
 		if (strlen(newQR->attributes)) {
 			nlohmann::json j_attributes = nlohmann::json::parse(newQR->attributes);
+#ifdef PROXYSQL31
+			if (!backend_pipeline::configure_rule(newQR->pipeline, j_attributes, apply, destination_hostgroup))
+				proxy_error("Invalid backend_pipeline policy for PgSQL query rule %d. Shadow admission denied.\n", rule_id);
+#endif
 			if (j_attributes.find("flagOUTs") != j_attributes.end()) {
 				newQR->flagOUT_ids = new vector<int>;
 				newQR->flagOUT_weights = new vector<int>;
@@ -464,6 +472,9 @@ PgSQL_Query_Processor_Rule_t* PgSQL_Query_Processor::new_query_rule(const PgSQL_
 	}
 
 	PgSQL_Query_Processor_Rule_t* newQR = (PgSQL_Query_Processor_Rule_t*)malloc(sizeof(PgSQL_Query_Processor_Rule_t));
+#ifdef PROXYSQL31
+	newQR->pipeline = pqr->pipeline;
+#endif
 	newQR->rule_id = pqr->rule_id;
 	newQR->active = pqr->active;
 	newQR->username = (pqr->username ? strdup(pqr->username) : NULL);

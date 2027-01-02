@@ -7,31 +7,6 @@ static constexpr uint16_t kServerSessionStateChanged = 0x4000;
 static constexpr uint16_t kServerCursorExists = 0x40;
 static constexpr uint16_t kServerLastRowSent = 0x80;
 
-// True when payload is exactly m_column_count text-protocol fields (length-encoded
-// strings / 0xFB NULL), with nothing left over.
-static bool text_row_consumes_payload(const unsigned char* p, size_t n, uint64_t column_count) {
-	if (!p || column_count == 0) return false;
-	const unsigned char* cur = p;
-	size_t rem = n;
-	for (uint64_t i = 0; i < column_count; i++) {
-		if (rem == 0) return false;
-		if (cur[0] == 0xFB) { // NULL
-			cur++;
-			rem--;
-			continue;
-		}
-		const uint8_t fb = cur[0];
-		if (fb == 0xFF) return false;
-		if (fb == 0xFC && rem < 3) return false;
-		if (fb == 0xFD && rem < 4) return false;
-		if (fb == 0xFE && rem < 9) return false;
-		const uint64_t flen = mysql_read_lenenc_int(cur, rem);
-		if (flen > rem) return false;
-		cur += flen;
-		rem -= flen;
-	}
-	return rem == 0;
-}
 
 void MySQLResultsetFramer::reset() {
 	m_state = State::Idle;
@@ -210,7 +185,7 @@ bool MySQLResultsetFramer::looks_like_ok_terminator(const unsigned char* p, size
 	if (!m_binary) {
 		// Text row may start with 0x00 (empty first column). If the payload is
 		// exactly column_count length-encoded fields, it is a row, not OK.
-		if (text_row_consumes_payload(p, n, m_column_count)) return false;
+		if (mysql_validate_text_row(p, n, m_column_count)) return false;
 		return true;
 	}
 

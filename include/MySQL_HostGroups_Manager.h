@@ -4,6 +4,7 @@
 #include "MySQL_Backend_Auth.h"
 #include "Session_Scheduler.h"
 #ifdef PROXYSQL40
+#include "Backend_Pipeline.h"
 #include "Aws_Locality_Manager.h"
 #include "ProxySQL_Plugin.h"
 #endif
@@ -219,6 +220,7 @@ class MySrvC {	// MySQL Server Container
 	uint64_t pool_hold_turn = 0; // Protected by the hostgroup manager lock.
 	// max_connections as workers read it without the manager lock.
 	std::atomic<int64_t> shared_max_connections {0};
+	std::atomic<unsigned> pipeline_leases {0};
 #endif
 private:
 	// Worker-local pools need a coherent lag and deadline without the manager lock.
@@ -355,6 +357,27 @@ class MySrvList: public BaseSrvList<MyHGC> { // MySQL Server List
 
 class MyHGC: public BaseHGC<MyHGC> {
 	public:
+#ifdef PROXYSQL31
+	// Hostgroup pipeline overrides are copied into the existing worker snapshot.
+	backend_pipeline::Settings pipeline_settings;
+	std::atomic<int> capture_warnings {-1};
+	std::atomic<int> connector_bypass {-1};
+	int effective_capture_warnings(int inherited) const {
+		const int value = capture_warnings.load();
+		return value < 0 ? inherited : value;
+	}
+	bool connector_bypass_enabled(int inherited) const {
+		const int value = connector_bypass.load();
+		return value < 0 ? inherited : value;
+	}
+	backend_pipeline::Policy effective_pipeline_policy(backend_pipeline::Policy policy) const {
+		using backend_pipeline::Warnings;
+		if (policy.warnings == Warnings::Default)
+			policy.warnings = handle_warnings_enabled() ? Warnings::Capture :
+				(mysql_thread___log_mysql_warnings_enabled ? Warnings::Disabled : Warnings::Ignore);
+		return policy;
+	}
+#endif
 	MyHGC(int _hid) : BaseHGC<MyHGC>(_hid) {}
 	MySrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, MySQL_Session *sess, bool respect_priority = false);
 };
@@ -1150,6 +1173,7 @@ class MySQL_HostGroups_Manager : public Base_HostGroups_Manager<MyHGC> {
 
 	void push_MyConn_to_pool(MySQL_Connection *, bool _lock=true);
 	void push_MyConn_to_pool_array(MySQL_Connection **, unsigned int);
+	void kill_backend_connection(MySQL_Connection *);
 	void destroy_MyConn_from_pool(MySQL_Connection *, bool _lock=true);	
 
 	void replication_lag_action_inner(MyHGC *, const char*, unsigned int, int, bool);

@@ -51,6 +51,14 @@ jobs:
         run: bash test/infra/control/test-mariadb-connector-selection.bash --linked
 
   connector-regressions-asan:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - v40: "0"
+            connector: mariadb_client
+          - v40: "1"
+            connector: mariadb-connector-c-3.4.11-src
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -78,10 +86,11 @@ jobs:
         run: sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Build patched Connector/C regressions with AddressSanitizer
         env:
-          PROXYSQL40: '1'
+          PROXYSQL40: ${{ matrix.v40 }}
           WITHASAN: '1'
         run: make -C deps mariadb_client_regressions
       - name: Verify native passwords, default charset and result recovery
+        if: matrix.v40 == '1'
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
         run: |
@@ -103,5 +112,8 @@ jobs:
           MYSQL_TEST_PASSWD: root
           MYSQL_TEST_DB: test
         run: |
-          deps/mariadb-client-library/mariadb-connector-c-3.4.11-src/unittest/libmariadb/ps_new
-          deps/mariadb-client-library/mariadb-connector-c-3.4.11-src/unittest/libmariadb/async
+          connector=deps/mariadb-client-library/${{ matrix.connector }}
+          if [[ "${{ matrix.v40 }}" == 1 ]]; then
+            "$connector/unittest/libmariadb/ps_new"
+          fi
+          "$connector/unittest/libmariadb/async"

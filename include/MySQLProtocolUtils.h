@@ -29,6 +29,9 @@
  */
 uint64_t mysql_read_lenenc_int(const unsigned char* &buf, size_t &len);
 
+// Validate the full text row without decoding or allocating field arrays.
+bool mysql_validate_text_row(const unsigned char* payload, size_t length, uint64_t column_count);
+
 /**
  * @brief Build a MySQL protocol packet header + payload.
  *

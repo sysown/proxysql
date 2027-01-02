@@ -66,6 +66,31 @@ void MySQL_ResultSet::buffer_init(MySQL_Protocol* myproto) {
 }
 
 void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my, MYSQL_STMT *_stmt) {
+	start_result(_myprot, _res, _my, _stmt, _my ? mysql_field_count(_my) : mysql_num_fields(_res));
+	if (!myprot) return; // mirror
+	MySQL_Data_Stream *c_myds = *(myprot->myds);
+	PtrSize_t pkt;
+	// columns description
+	for (unsigned int i=0; i<num_fields; i++) {
+		MYSQL_FIELD *field=mysql_fetch_field(result);
+		if (c_myds->com_field_list==false) {
+			// we are replacing generate_pkt_field() with a more efficient version
+			//myprot->generate_pkt_field(false,&pkt.ptr,&pkt.size,sid,field->db,field->table,field->org_table,field->name,field->org_name,field->charsetnr,field->length,field->type,field->flags,field->decimals,false,0,NULL,this);
+			myprot->generate_pkt_field2(&pkt.ptr,&pkt.size,sid,field,this);
+			resultset_size+=pkt.size;
+			sid++;
+		} else {
+			if (c_myds->com_field_wild==NULL || mywildcmp(c_myds->com_field_wild,field->name)) {
+				myprot->generate_pkt_field(false,&pkt.ptr,&pkt.size,sid,field->db,field->table,field->org_table,field->name,field->org_name,field->charsetnr,field->length,field->type,field->flags,field->decimals,true,4,(char *)"null",this);
+				resultset_size+=pkt.size;
+				sid++;
+			}
+		}
+	}
+	finish_metadata();
+}
+
+void MySQL_ResultSet::start_result(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my, MYSQL_STMT *_stmt, unsigned int fields) {
 	PROXY_TRACE2();
 	transfer_started=false;
 	resultset_completed=false;
@@ -98,7 +123,7 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	result=_res;
 	resultset_size=0;
 	num_rows=0;
-	num_fields=mysql_field_count(mysql);
+	num_fields=fields;
 	PtrSize_t pkt;
 	// immediately generate the first set of packets
 	// columns count
@@ -111,31 +136,23 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 		sid++;
 		resultset_size+=pkt.size;
 	}
-	// columns description
-	for (unsigned int i=0; i<num_fields; i++) {
-		MYSQL_FIELD *field=mysql_fetch_field(result);
-		if (c_myds->com_field_list==false) {
-			// we are replacing generate_pkt_field() with a more efficient version
-			//myprot->generate_pkt_field(false,&pkt.ptr,&pkt.size,sid,field->db,field->table,field->org_table,field->name,field->org_name,field->charsetnr,field->length,field->type,field->flags,field->decimals,false,0,NULL,this);
-			myprot->generate_pkt_field2(&pkt.ptr,&pkt.size,sid,field,this);
-			resultset_size+=pkt.size;
-			sid++;
-		} else {
-			if (c_myds->com_field_wild==NULL || mywildcmp(c_myds->com_field_wild,field->name)) {
-				myprot->generate_pkt_field(false,&pkt.ptr,&pkt.size,sid,field->db,field->table,field->org_table,field->name,field->org_name,field->charsetnr,field->length,field->type,field->flags,field->decimals,true,4,(char *)"null",this);
-				resultset_size+=pkt.size;
-				sid++;
-			}
-		}
-	}
+}
 
+void MySQL_ResultSet::add_encoded_column(unsigned char* data, unsigned long length) {
+	unsigned int bytes;
+	sid = myprot->generate_pkt_row3(this, &bytes, sid, 0, nullptr, reinterpret_cast<char**>(data), length) + 1;
+	resultset_size += bytes;
+}
+
+void MySQL_ResultSet::finish_metadata() {
+	MySQL_Data_Stream *c_myds = *(myprot->myds);
 	deprecate_eof_active = c_myds->myconn && (c_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF);
 
 	// first EOF
 	unsigned int nTrx=myds->sess->NumActiveTransactions();
 	uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
 	if (myds->sess->autocommit) setStatus += SERVER_STATUS_AUTOCOMMIT;
-	setStatus |= ( mysql->server_status & ~SERVER_STATUS_AUTOCOMMIT ); // get flags from server_status but ignore autocommit
+	if (mysql) setStatus |= ( mysql->server_status & ~SERVER_STATUS_AUTOCOMMIT ); // get flags from server_status but ignore autocommit
 	setStatus = setStatus & ~SERVER_STATUS_CURSOR_EXISTS; // Do not send cursor #1128
 //	if (_stmt) { // binary protocol , we also assume we have ALL the resultset
 //		myprot->generate_pkt_EOF(false,&pkt.ptr,&pkt.size,sid,0,mysql->server_status|setStatus);
@@ -146,12 +163,12 @@ void MySQL_ResultSet::init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my,
 	if (!deprecate_eof_active && myds->com_field_list==false) {
 		// If the backend uses CLIENT_DEPRECATE_EOF, suppress warnings in the
 		// intermediate EOF. Keep the metadata in the accumulation buffer.
-		add_eof(mysql->server_capabilities & CLIENT_DEPRECATE_EOF, true);
+		add_eof(!mysql || (mysql->server_capabilities & CLIENT_DEPRECATE_EOF), true);
 	}
 	// Set after the EOF above, which takes the server status as it is: when the
 	// backend sent the EOF that ends the column definitions, SERVER_PS_OUT_PARAMS
 	// marks the OUT parameters of a prepared CALL.
-	if (_stmt && (mysql->server_status & SERVER_PS_OUT_PARAMS)) {
+	if (stmt && mysql && (mysql->server_status & SERVER_PS_OUT_PARAMS)) {
 		ps_out_params = true;
 	}
 }
@@ -447,7 +464,7 @@ void MySQL_ResultSet::add_eof(bool suppress_warning_count, bool metadata) {
 		unsigned int nTrx=myds->sess->NumActiveTransactions();
 		uint16_t setStatus = (nTrx ? SERVER_STATUS_IN_TRANS : 0 );
 		if (myds->sess->autocommit) setStatus += SERVER_STATUS_AUTOCOMMIT;
-		setStatus |= ( mysql->server_status & ~SERVER_STATUS_AUTOCOMMIT ); // get flags from server_status but ignore autocommit
+		if (mysql) setStatus |= ( mysql->server_status & ~SERVER_STATUS_AUTOCOMMIT ); // get flags from server_status but ignore autocommit
 		setStatus = setStatus & ~SERVER_STATUS_CURSOR_EXISTS; // Do not send cursor #1128
 		//myprot->generate_pkt_EOF(false,&pkt.ptr,&pkt.size,sid,0,mysql->server_status|setStatus);
 		//PSarrayOUT->add(pkt.ptr,pkt.size);

@@ -193,6 +193,7 @@ endif
 
 ifeq ($(PROXYSQL31),1)
 _OBJ_CXX += MySQL_Caching_Sha2_RSA.oo MySQL_Server_Version_By_Interface.oo MySQL_Query_Attributes.oo
+_OBJ_CXX += MySQL_Pipeline.oo MySQL_Pipeline_Connector.oo PgSQL_Pipeline.oo
 endif
 
 ifeq ($(PROXYSQL40),1)

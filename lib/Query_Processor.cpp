@@ -3359,6 +3359,12 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 				proxy_debug(PROXY_DEBUG_MYSQL_QUERY_PROCESSOR, 5, "query rule %d has set destination hostgroup: %d\n", qr->rule_id, qr->destination_hostgroup);
 				ret->destination_hostgroup=qr->destination_hostgroup;
 			}
+#ifdef PROXYSQL31
+			const bool observe = std::is_same_v<QP_DERIVED, MySQL_Query_Processor>
+				? mysql_thread___backend_pipeline_shadow : pgsql_thread___backend_pipeline_shadow;
+			if (unlikely(observe))
+				ret->pipeline.apply(qr->pipeline, qr->destination_hostgroup, !stmt_exec && qr->replace_pattern != nullptr);
+#endif
 			if constexpr (has_process_query_extended<QP_DERIVED>::value) {
 				(static_cast<QP_DERIVED*>(this))->process_query_extended(static_cast<TypeQPOutput*>(ret), static_cast<TypeQueryRule*>(qr));
 			}

@@ -465,6 +465,15 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"show_processlist_extended",
 	(char *)"processlist_max_query_length",
 	(char*)"commands_stats",
+#ifdef PROXYSQL31
+	(char *)"backend_pipeline_mode",
+	(char *)"backend_pipeline_max_connections_pct",
+	(char *)"backend_pipeline_depth",
+	(char *)"backend_pipeline_samples",
+	(char *)"backend_pipeline_fast_us",
+	(char *)"backend_pipeline_cooldown_ms",
+	(char *)"backend_pipeline_stall_ms",
+#endif
 	(char*)"query_digests",
 	(char*)"query_digests_lowercase",
 	(char*)"query_digests_replace_null",
@@ -1249,6 +1258,9 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.autocommit_false_not_reusable = false;
 	variables.autocommit_false_is_transaction = false;
 	variables.verbose_query_error = false;
+	#ifdef PROXYSQL31
+	variables.pipeline_defaults = backend_pipeline::Settings::defaults();
+#endif
 	variables.query_digests = true;
 	variables.query_digests_lowercase = false;
 	variables.query_digests_replace_null = false;
@@ -1814,7 +1826,7 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c) { return std::tolower(c); });
 #ifdef PROXYSQL31
-	if (nameS == "local_cache_starvation_factor"
+	if (nameS == "local_cache_starvation_factor" || nameS.rfind("backend_pipeline_", 0) == 0
 #if PROXYSQL_WORKER_EPOLL
 		|| nameS == "worker_epoll_threshold"
 #endif
@@ -2530,6 +2542,13 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["default_max_latency_ms"] = make_tuple(&variables.default_max_latency_ms, 0, 20 * 24 * 3600 * 1000, false);
 		VariablesPointers_int["free_connections_pct"] = make_tuple(&variables.free_connections_pct, 0, 100, false);
 #ifdef PROXYSQL31
+		VariablesPointers_int["backend_pipeline_mode"] = make_tuple(&variables.pipeline_defaults.mode, 0, 2, false);
+		VariablesPointers_int["backend_pipeline_max_connections_pct"] = make_tuple(&variables.pipeline_defaults.max_connections_pct, 0, 100, false);
+		VariablesPointers_int["backend_pipeline_depth"] = make_tuple(&variables.pipeline_defaults.depth, 0, 64, false);
+		VariablesPointers_int["backend_pipeline_samples"] = make_tuple(&variables.pipeline_defaults.samples, 1, 255, false);
+		VariablesPointers_int["backend_pipeline_fast_us"] = make_tuple(&variables.pipeline_defaults.fast_us, 1, 60000000, false);
+		VariablesPointers_int["backend_pipeline_cooldown_ms"] = make_tuple(&variables.pipeline_defaults.cooldown_ms, 0, 65535, false);
+		VariablesPointers_int["backend_pipeline_stall_ms"] = make_tuple(&variables.pipeline_defaults.stall_ms, 0, INT_MAX, false);
 		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
 #endif // PROXYSQL31
 #if PROXYSQL_WORKER_EPOLL
@@ -3695,7 +3714,12 @@ void PgSQL_Thread::run() {
 		}
 
 		pthread_mutex_lock(&thread_mutex);
-		if (shutdown == 1) { return; }
+		if (shutdown == 1) {
+#ifdef PROXYSQL31
+			shutdown_pipelines();
+#endif
+			return;
+		}
 		mypolls.poll_timeout = 0; // always reset this to 0 . If a session needs a specific timeout, it will set this one
 
 		curtime = monotonic_time();
@@ -3736,6 +3760,9 @@ void PgSQL_Thread::run() {
 		// Sessions read init_connect from this thread's copy; refresh it if
 		// LOAD PGSQL SERVERS TO RUNTIME changed it.
 		refresh_hostgroup_strings(PgHGM);
+#ifdef PROXYSQL31
+		pgsql_thread___backend_pipeline_shadow = pipeline_defaults.mode != 0 || pipeline_override_active;
+#endif
 
 		handle_kill_queues();
 
@@ -3888,6 +3915,9 @@ void PgSQL_Thread::run() {
 		else {
 #endif // IDLE_THREADS
 			// iterate through all sessions and process the session logic
+#ifdef PROXYSQL31
+			if (!pipelines.empty()) drive_pipelines(false);
+#endif
 #if defined(PROXYSQL31) && PROXYSQL_PGSQL_ADAPTIVE_CACHE
 			const auto before = status_variables.stvar[st_var_ConnPool_get_conn_success];
 #endif
@@ -3902,6 +3932,9 @@ void PgSQL_Thread::run() {
 			}
 #else
 			process_all_sessions();
+#endif
+#ifdef PROXYSQL31
+			if (!pipelines.empty()) drive_pipelines(true);
 #endif
 
 #if defined(PROXYSQL31) && PROXYSQL_PGSQL_ADAPTIVE_CACHE
@@ -3930,6 +3963,9 @@ void PgSQL_Thread::run() {
 		}
 #endif
 	}
+#ifdef PROXYSQL31
+	shutdown_pipelines();
+#endif
 }
 // end of ::run()
 
@@ -4099,6 +4135,7 @@ void PgSQL_Thread::ProcessAllMyDS_AfterPoll(ReadySessions *ready) {
 	notification_pipe_ready = false;
 	for (unsigned n = 0; n < mypolls.len; ++n) {
 		auto *ds = mypolls.myds[n];
+		if (ds && ds->myds_type == MYDS_PIPELINE) continue;
 		if (!ds) {
 			if (mypolls.fds[n].fd == pipefd[0] && mypolls.fds[n].revents)
 				notification_pipe_ready = true;
@@ -4990,6 +5027,10 @@ void PgSQL_Thread::refresh_variables() {
 	mysql_thread___autocommit_false_is_transaction = (bool)GloPTH->get_variable_int((char*)"autocommit_false_is_transaction");
 	*/
 	pgsql_thread___commands_stats = (bool)GloPTH->get_variable_int((char*)"commands_stats");
+#ifdef PROXYSQL31
+	pipeline_defaults = GloPTH->variables.pipeline_defaults;
+	pgsql_thread___backend_pipeline_shadow = pipeline_defaults.mode != 0 || pipeline_override_active;
+#endif
 	pgsql_thread___query_digests = (bool)GloPTH->get_variable_int((char*)"query_digests");
 	pgsql_thread___query_digests_lowercase = (bool)GloPTH->get_variable_int((char*)"query_digests_lowercase");
 	pgsql_thread___query_digests_replace_null = (bool)GloPTH->get_variable_int((char*)"query_digests_replace_null");
@@ -5230,6 +5271,26 @@ SQLite3_result* PgSQL_Threads_Handler::SQL3_GlobalStatus(bool _memory) {
 	result->add_column_definition(SQLITE_TEXT, "Variable_Name");
 	result->add_column_definition(SQLITE_TEXT, "Variable_Value");
 	// NOTE: as there is no string copy, we do NOT free pta[0] and pta[1]
+#ifdef PROXYSQL31
+	const auto& names = backend_pipeline::counter_names;
+	constexpr unsigned count = sizeof(names) / sizeof(*names);
+	static_assert(st_var_pipeline_evaluated + count == PG_st_var_END);
+	unsigned long long totals[count] {};
+	if (pgsql_threads && !shutdown_ && __sync_fetch_and_add(&status_variables.threads_initialized, 0)) {
+		for (unsigned i = 0; i < num_threads; ++i) {
+			auto* worker = static_cast<PgSQL_Thread*>(pgsql_threads[i].worker);
+			if (!worker) continue;
+			for (unsigned j = 0; j < count; ++j)
+				totals[j] += __sync_fetch_and_add(&worker->status_variables.stvar[st_var_pipeline_evaluated + j], 0);
+		}
+	}
+	for (unsigned j = 0; j < count; ++j) {
+		pta[0] = const_cast<char*>(names[j]);
+		snprintf(buf, sizeof(buf), "%llu", totals[j]);
+		pta[1] = buf;
+		result->add_row(pta);
+	}
+#endif
 	{ // uptime
 		unsigned long long t1 = monotonic_time();
 		pta[0] = (char*)"ProxySQL_Uptime";
@@ -6650,58 +6711,26 @@ void PgSQL_Thread::Get_Memory_Stats() {
 }
 
 
+bool PgSQL_Thread::matches_cached_backend(PgSQL_Connection* backend, const PgSQL_Connection* client) {
+	if (!backend->has_same_connection_options(client) || backend->requires_RESETTING_CONNECTION(client)) return false;
+	unsigned int not_match = 0;
+	backend->number_of_matching_session_variables(client, not_match);
+	return not_match == 0;
+}
+
 PgSQL_Connection* PgSQL_Thread::get_MyConn_local(unsigned int _hid, PgSQL_Session * sess, char* gtid_uuid, uint64_t gtid_trxid, int max_lag_ms) {
-	// some sanity check
-	if (sess == NULL) return NULL;
-	if (sess->client_myds == NULL) return NULL;
-	if (sess->client_myds->myconn == NULL) return NULL;
-	if (sess->client_myds->myconn->userinfo == NULL) return NULL;
-	unsigned int i;
-	std::vector<PgSQL_SrvC*> parents; // this is a vector of srvers that needs to be excluded in case gtid_uuid is used
-	PgSQL_Connection* c = NULL;
-	for (i = 0; i < cached_connections->len; i++) {
-		c = (PgSQL_Connection*)cached_connections->index(i);
-		if (c->parent->myhgc->hid == _hid && sess->client_myds->myconn->has_same_connection_options(c)) { // options are all identical
-			if (
-				(gtid_uuid == NULL) || // gtid_uuid is not used
-				(gtid_uuid && find(parents.begin(), parents.end(), c->parent) == parents.end()) // the server is currently not excluded
-				) {
-				PgSQL_Connection* client_conn = sess->client_myds->myconn;
-				if (c->requires_RESETTING_CONNECTION(client_conn) == false) { // RESETTING CONNECTION is not required
-					unsigned int not_match = 0; // number of not matching session variables
-					c->number_of_matching_session_variables(client_conn, not_match);
-					if (not_match == 0) { // all session variables match
-						if (gtid_uuid) { // gtid_uuid is used
-							// we first check if we already excluded this parent (MySQL Server)
-							PgSQL_SrvC* mysrvc = c->parent;
-							std::vector<PgSQL_SrvC*>::iterator it;
-							it = find(parents.begin(), parents.end(), mysrvc);
-							if (it != parents.end()) {
-								// we didn't exclude this server (yet?)
-								bool gtid_found = false;
-								if (gtid_found) { // this server has the correct GTID
-									c = (PgSQL_Connection*)cached_connections->remove_index_fast(i);
-									return c;
-								} else {
-									parents.push_back(mysrvc); // stop evaluating this server
-								}
-							}
-						} else { // gtid_is not used
-							if (max_lag_ms >= 0) {
-								if ((unsigned int)max_lag_ms < (c->parent->aws_aurora_current_lag_us / 1000)) {
-									status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
-									continue;
-								}
-							}
-							// return the connection
-							c = (PgSQL_Connection*)cached_connections->remove_index_fast(i);
-							return c;
-						}
-					}
-					
-				}
-			}
+	if (!sess || !sess->client_myds || !sess->client_myds->myconn || !sess->client_myds->myconn->userinfo) return NULL;
+	// The GTID argument is shared with MySQL. PostgreSQL has no GTID checkout path.
+	if (gtid_uuid) return NULL;
+	auto* client = sess->client_myds->myconn;
+	for (unsigned int i = 0; i < cached_connections->len; ++i) {
+		auto* candidate = static_cast<PgSQL_Connection*>(cached_connections->index(i));
+		if (candidate->parent->myhgc->hid != _hid || !matches_cached_backend(candidate, client)) continue;
+		if (max_lag_ms >= 0 && static_cast<unsigned int>(max_lag_ms) < candidate->parent->aws_aurora_current_lag_us / 1000) {
+			status_variables.stvar[st_var_aws_aurora_replicas_skipped_during_query]++;
+			continue;
 		}
+		return static_cast<PgSQL_Connection*>(cached_connections->remove_index_fast(i));
 	}
 	return NULL;
 }

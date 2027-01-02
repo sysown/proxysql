@@ -21,6 +21,10 @@
 #include "Aws_Iam_Provider.h"
 #include "MySQL_Backend_Auth.h"
 #ifdef PROXYSQL31
+#include "Backend_Pipeline.h"
+namespace mysql_pipeline { struct Lease; }
+#endif
+#ifdef PROXYSQL31
 #include "PgSQL_Waiter_List.h"
 #include "Session_Scheduler.h"
 #endif // PROXYSQL31
@@ -408,8 +412,8 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	bool GPFC_QueryAttributes_Restore(PtrSize_t& pkt);
 	// Reply with an error and finish the command if local handling would discard its attributes.
 	bool reject_query_attributes_for_local_query(PtrSize_t* pkt);
-	// Captured at dequeue and used for local replies while query_attrs is nonempty.
-	uint8_t query_attrs_last_packet_id { 0 };
+	// Sequence of the last physical request packet, before reassembly and rewriting.
+	uint8_t command_last_packet_id { 0 };
 #endif // PROXYSQL31
 
 	void handler___status_WAITING_CLIENT_DATA___STATE_SLEEP___MYSQL_COM_STMT_RESET(PtrSize_t&);
@@ -421,7 +425,7 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 
 	// these functions have code that used to be inline, and split into functions for readibility
 	int handler_ProcessingQueryError_CheckBackendConnectionStatus(MySQL_Data_Stream *myds);
-	void SetQueryTimeout();
+	void SetQueryTimeout(const MySQL_Connection* myconn);
 	bool handler_rc0_PROCESSING_STMT_PREPARE(enum session_status& st, MySQL_Data_Stream *myds, bool& prepared_stmt_with_no_params);
 	void handler_rc0_PROCESSING_STMT_EXECUTE(MySQL_Data_Stream *myds);
 	void cleanup_stmt_execute();
@@ -431,6 +435,30 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	void handler_minus1_GenerateErrorMessage(MySQL_Data_Stream *myds, MySQL_Connection *myconn, bool& wrong_pass);
 	void handler_minus1_HandleBackendConnection(MySQL_Data_Stream *myds, MySQL_Connection *myconn);
 	int RunQuery(MySQL_Data_Stream *myds, MySQL_Connection *myconn);
+#ifdef PROXYSQL31
+	backend_pipeline::Observation pipeline_shadow;
+	void pipeline_shadow_begin();
+	void pipeline_shadow_check(MySQL_Connection*, bool before_sync);
+	void pipeline_shadow_result(MySQL_Connection*, int rc);
+	friend struct mysql_pipeline::Lease;
+	MySQL_Session** pipeline_recipient = nullptr;
+	bool warning_prediction(MySQL_Connection*, int observed = -1);
+	bool pipeline_try_join();
+	bool pipeline_promote(MySQL_Connection*);
+	bool pipeline_can_join(MySQL_Connection*, backend_pipeline::Warnings, uint64_t&);
+	void pipeline_disown();
+	std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> captured_warnings{nullptr, mysql_free_result};
+	std::optional<unsigned> captured_warning_count = 0;
+	bool capture_warnings_pending = false;
+	bool capture_backend_needed = false;
+	void clear_captured_warnings();
+	bool send_captured_warnings(PtrSize_t*);
+	void begin_warning_capture(MySQL_Data_Stream*, int error = 0);
+	void handler_capture_warnings(MySQL_Data_Stream*, MySQL_Connection*);
+#endif
+	bool warning_backend_needed(MySQL_Connection*) const;
+	bool session_keeps_backend(MySQL_Connection*) const;
+	void retire_warning_backend(MySQL_Data_Stream*, MySQL_Connection*, bool session_needs_conn, int error);
 	void handler___status_WAITING_CLIENT_DATA();
 	void handler_rc0_Process_GTID(MySQL_Connection *myconn);
 	/**

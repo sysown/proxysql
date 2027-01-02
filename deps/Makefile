@@ -290,7 +290,7 @@ jemalloc/jemalloc/lib/libjemalloc.a:
 jemalloc: jemalloc/jemalloc/lib/libjemalloc.a
 
 
-mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch mariadb-client-library/query_attributes.patch mariadb-client-library/mariadb_lib.c.patch mariadb-client-library/wait_before_read.patch
+mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a: $(OPENSSL_BUILD_STAMP) mariadb-client-library/x509cache.patch mariadb-client-library/mariadb_rpl_rows.patch mariadb-client-library/query_attributes.patch mariadb-client-library/mariadb_lib.c.patch mariadb-client-library/wait_before_read.patch mariadb-client-library/empty_split_compress_packet.patch mariadb-client-library/pipeline_3.3.8.patch
 	cd mariadb-client-library && rm -rf mariadb-connector-c-3.3.8-src
 	cd mariadb-client-library && tar -zxf mariadb-connector-c-3.3.8-src.tar.gz
 	cd mariadb-client-library/mariadb_client && patch -p0 < ../plugin_auth_CMakeLists.txt.patch
@@ -355,12 +355,21 @@ endif
 	# Skip the read attempted right after sending a command. Off unless mariadb_set_wait_before_read()
 	# is called, as MySQL_Connection does. Keep it after query_attributes.patch.
 	cd mariadb-client-library/mariadb_client && patch -p0 < ../wait_before_read.patch
+	cd mariadb-client-library/mariadb_client && patch -p0 < ../pipeline_3.3.8.patch
 
 	cd mariadb-client-library/mariadb_client && CC=${CC} CXX=${CXX} ${MAKE} mariadbclient VERBOSE=1
 #	cd mariadb-client-library/mariadb_client/include && make my_config.h
 
 ifeq ($(PROXYSQL40),1)
 include $(PROXYSQL_PATH)/deps/mariadb-client-library/build-3.4.mk
+else
+.PHONY: mariadb_client_regressions
+mariadb_client_regressions: mariadb-client-library/mariadb_client/libmariadb/libmariadbclient.a
+ifeq ($(WITHASAN),1)
+	cd mariadb-client-library/mariadb_client && cmake . -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address
+endif
+	$(MAKE) -C mariadb-client-library/mariadb_client async
+	test -x mariadb-client-library/mariadb_client/unittest/libmariadb/async
 endif
 
 mariadb_client: $(MARIADB_VENDOR_DIR)/$(MARIADB_SOURCE)/libmariadb/libmariadbclient.a

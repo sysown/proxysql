@@ -15,6 +15,7 @@
 #include "test_init.h"
 #include "proxysql.h"
 #include "PgSQL_Connection.h"
+#include "PgSQL_Thread.h"
 
 #include <cstring>
 
@@ -47,7 +48,7 @@ static PgSQL_Connection* opened(bool native) {
 }
 
 int main(int, char**) {
-	plan(3);
+	plan(7);
 
 	PgSQL_Connection* c = opened(true);
 	c->reset();   // what the session does once DISCARD ALL has come back
@@ -77,6 +78,22 @@ int main(int, char**) {
 	ok(cnt == (unsigned int)PGSQL_NAME_LAST_LOW_WM && not_match == 0,
 	   "and the pool scores it a perfect match (%u matching, %u not)%s",
 	   cnt, not_match, not_match ? "  <-- never reaches connection_quality_level 3" : "");
+
+	char username[] = "reader";
+	char password[] = "password";
+	char dbname[] = "db";
+	c->userinfo->set(username, password, dbname, nullptr);
+	client->userinfo->set(username, password, dbname, nullptr);
+	const auto match = [&] { return PgSQL_Thread::matches_cached_backend(c, client); };
+	ok(match(), "the ordinary checkout predicate accepts the matching startup settings");
+	client->userinfo->set_dbname("other_db");
+	ok(!match(), "a different database prevents an as-is match");
+	client->userinfo->set_dbname(dbname);
+	client->var_hash[PGSQL_TIMEZONE] = hash_for(PGSQL_TIMEZONE) + 1;
+	ok(!match(), "a variable requiring synchronization prevents an as-is match");
+	client->var_hash[PGSQL_TIMEZONE] = 0;
+	ok(!match(), "a backend-only variable requiring reset prevents an as-is match");
+	client->var_hash[PGSQL_TIMEZONE] = hash_for(PGSQL_TIMEZONE);
 
 	delete client;
 	delete c;

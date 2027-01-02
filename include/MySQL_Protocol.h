@@ -86,6 +86,9 @@ class MySQL_ResultSet {
 	//PtrSizeArray *PSarrayOUT;
 	MySQL_ResultSet();
 	void init(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYSQL *_my, MYSQL_STMT *_stmt=NULL);
+	void start_result(MySQL_Protocol*, MYSQL_RES*, MYSQL*, MYSQL_STMT*, unsigned int fields);
+	void add_encoded_column(unsigned char* data, unsigned long length);
+	void finish_metadata();
 	void init_with_stmt(MySQL_Connection *myconn);
 	/**
 	 * @brief Simple initialization of resulset of 'MySQL_ResultSet' without a resulset.

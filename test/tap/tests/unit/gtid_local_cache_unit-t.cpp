@@ -176,6 +176,45 @@ void test_mixed_parents(MySQL_Thread& worker, SessionFixture& session,
 	worker.return_local_connections();
 }
 
+void test_exact_checkout_match(MySQL_Thread& worker, SessionFixture& session, MySrvC* server) {
+	auto* backend = cache_connection(worker, server);
+	auto* client = session.stream->myconn;
+	const auto match = [&] {
+		return worker.matches_cached_backend(backend, client, MySQLBackendAuthType::PASSWORD);
+	};
+	ok(match(), "the ordinary checkout predicate accepts the matching backend");
+	char other_schema[] = "other_schema";
+	backend->userinfo->set_schemaname(other_schema, strlen(other_schema));
+	ok(!match() && checkout(worker, session, nullptr) == nullptr,
+		"both the predicate and ordinary checkout reject a different schema");
+	set_userinfo(backend);
+	client->var_hash[SQL_TIME_ZONE] = 123;
+	client->reorder_dynamic_variables_idx();
+	ok(!match(), "a client variable requiring synchronization prevents an as-is match");
+	backend->var_hash[SQL_TIME_ZONE] = 123;
+	backend->reorder_dynamic_variables_idx();
+	ok(match(), "matching variable hashes qualify for ordinary checkout");
+	client->var_hash[SQL_TIME_ZONE] = 0;
+	client->reorder_dynamic_variables_idx();
+	ok(!match(), "a backend-only variable requiring reset prevents an as-is match");
+	backend->var_hash[SQL_TIME_ZONE] = 0;
+	backend->reorder_dynamic_variables_idx();
+	backend->options.client_flag ^= CLIENT_FOUND_ROWS;
+	ok(!match(), "tracked capability mismatch prevents an as-is match");
+	backend->options.client_flag ^= CLIENT_FOUND_ROWS;
+	const int old_track = mysql_thread___session_track_variables;
+	mysql_thread___session_track_variables = session_track_variables::ENFORCED;
+	server->session_track_backoff_until.store(worker.curtime + 1);
+	ok(!match() && checkout(worker, session, nullptr) == nullptr,
+		"the shared checkout predicate honors session-tracking capability backoff");
+	server->session_track_backoff_until.store(0);
+	mysql_thread___session_track_variables = old_track;
+	auto* selected = checkout(worker, session, nullptr);
+	ok(selected == backend, "the same connection becomes eligible once the mismatch is resolved");
+	return_selected(selected);
+	worker.return_local_connections();
+}
+
 } // namespace
 
 #ifdef __linux__
@@ -196,7 +235,7 @@ int main() {
 	skip(1, "requires GNU ld --wrap support");
 	return exit_status();
 #else
-	plan(10);
+	plan(18);
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0 ||
 		test_init_hostgroups() != 0) {
 		BAIL_OUT("failed to initialize unit-test globals");
@@ -217,6 +256,7 @@ int main() {
 		test_matching_parent(worker, session, matching);
 		test_missing_parent(worker, session, missing);
 		test_mixed_parents(worker, session, missing, matching);
+		test_exact_checkout_match(worker, session, matching);
 	}
 	test_cleanup_hostgroups();
 	delete GloMyLogger;

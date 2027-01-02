@@ -1,0 +1,69 @@
+name: CI-mysql-pipeline
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/CI-mysql-pipeline.yml
+      - Makefile
+      - common_mk/**
+      - deps/**
+      - doc/mysql-backend-pipelining/*.py
+      - include/**
+      - lib/**
+      - src/**
+      - test/Makefile
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mysql-pipeline-asan:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: "3.1"
+            v40: "0"
+          - tier: "4.0"
+            v40: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install build and disposable database test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential automake libtool cmake \
+            bison flex pkg-config libgnutls28-dev libssl-dev libunwind-dev uuid-dev libncurses-dev \
+            libicu-dev libevent-dev libtirpc-dev zlib1g-dev libzstd-dev mysql-server-core-8.0 python3-pymysql zstd \
+            postgresql-16 libpq-dev python3-psycopg2 openssl
+          sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Build the normal core with AddressSanitizer
+        env:
+          PROXYSQL40: ${{ matrix.v40 }}
+          WITHASAN: '1'
+          PROXYSQLCLICKHOUSE: '1'
+          PROXYSQLFFTO: '1'
+          PROXYSQLTSDB: '1'
+          PROXYSQLED25519: '1'
+          PROXYSQL31: '1'
+        run: |
+          export GIT_VERSION=$(git describe --tags --long --abbrev=7 | sed -E 's/^v?[0-9]+\.[0-9]+\./${{ matrix.tier }}./')
+          opt='-O0 -g1 -fno-omit-frame-pointer -no-pie'
+          # Only plugins use DuckDB and Protobuf.
+          make -C deps -j3 -o duckdb -o protobuf default
+          make -C lib -j3 OPTZ="$opt" libproxysql.a
+          make -C src -j3 OPTZ="$opt" default
+      - name: Check text forwarding, recovery, diagnostics and worker batches
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+        run: make -C test mysql-pipeline pgsql-pipeline

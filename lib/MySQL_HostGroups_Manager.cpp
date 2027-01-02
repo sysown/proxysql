@@ -1,4 +1,5 @@
 #include "../deps/json/json.hpp"
+#include "Backend_Pipeline_Config.h"
 using json = nlohmann::json;
 #define PROXYJSON
 
@@ -1213,6 +1214,10 @@ unsigned int MySQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 			strings.init_connect = myhgc->attributes.init_connect;
 		}
 		bool any = !strings.init_connect.empty();
+#ifdef PROXYSQL31
+		strings.pipeline = myhgc->pipeline_settings;
+		any = any || strings.pipeline.overridden();
+#endif
 #ifdef PROXYSQL40
 		if (myhgc->attributes.aws_iam_region != NULL) {
 			strings.aws_iam_region = myhgc->attributes.aws_iam_region;
@@ -3125,6 +3130,60 @@ MySQL_Connection * MySQL_HostGroups_Manager::get_MyConn_from_pool(
 	return conn;
 }
 
+/**
+ * @brief Sends KILL CONNECTION for a backend connection from a separate thread.
+ * @details The connection itself is not touched, the caller destroys it.
+ */
+void MySQL_HostGroups_Manager::kill_backend_connection(MySQL_Connection *c) {
+	MySrvC *mysrvc=(MySrvC *)c->parent;
+	if (c->mysql->thread_id) {
+		MySQL_Connection_userinfo *ui=c->userinfo;
+		KillArgs *ka = nullptr;
+#ifdef PROXYSQL40
+		if (c->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
+			const std::string region_copy = c->aws_iam_region();
+			const char *region = region_copy.c_str();
+			ka = new KillArgs(
+				ui->username, nullptr, mysrvc->address, mysrvc->port,
+				mysrvc->myhgc->hid, c->mysql->thread_id,
+				KILL_CONNECTION, mysrvc->use_ssl, nullptr,
+				c->connected_host_details.ip,
+				MySQLBackendAuthType::AWS_IAM, mysrvc->address,
+				region, ui->username,
+				std::chrono::steady_clock::now() + std::chrono::seconds(5));
+		} else
+#endif // PROXYSQL40
+		{
+			char *auth_password=NULL;
+			if (ui->password) {
+				if (ui->password[0]=='*') { // we don't have the real password, let's pass sha1
+					auth_password=ui->sha1_pass;
+				} else {
+					auth_password=ui->password;
+				}
+			}
+			ka = new KillArgs(ui->username, auth_password, c->parent->address, c->parent->port, c->parent->myhgc->hid, c->mysql->thread_id, KILL_CONNECTION, c->parent->use_ssl, NULL, c->connected_host_details.ip);
+#ifdef PROXYSQL40
+			ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
+#endif
+		}
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		pthread_attr_setstacksize (&attr, 256*1024);
+		pthread_t pt;
+		const int rc = pthread_create(&pt, &attr, &kill_query_thread, ka);
+		pthread_attr_destroy(&attr);
+		if (rc != 0) {
+			// LCOV_EXCL_START
+			delete ka;
+			proxy_error("Thread creation\n");
+			assert(0);
+			// LCOV_EXCL_STOP
+		}
+	}
+}
+
 void MySQL_HostGroups_Manager::destroy_MyConn_from_pool(MySQL_Connection *c, bool _lock) {
 	// 'libmariadbclient' only performs a cleanup of SSL error queue during connect when making use of
 	// 'auth_caching_sha2_client|auth_sha256_client' during connect. If any SSL errors took place during the
@@ -3168,49 +3227,7 @@ void MySQL_HostGroups_Manager::destroy_MyConn_from_pool(MySQL_Connection *c, boo
 					case 1231:
 						break;
 					default:
-					if (c->mysql->thread_id) {
-						MySQL_Connection_userinfo *ui=c->userinfo;
-						KillArgs *ka = nullptr;
-#ifdef PROXYSQL40
-						if (c->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
-							const std::string region_copy = c->aws_iam_region();
-							const char *region = region_copy.c_str();
-							ka = new KillArgs(
-								ui->username, nullptr, mysrvc->address, mysrvc->port,
-								mysrvc->myhgc->hid, c->mysql->thread_id,
-								KILL_CONNECTION, mysrvc->use_ssl, nullptr,
-								c->connected_host_details.ip,
-								MySQLBackendAuthType::AWS_IAM, mysrvc->address,
-								region, ui->username,
-								std::chrono::steady_clock::now() + std::chrono::seconds(5));
-						} else
-#endif // PROXYSQL40
-						{
-							char *auth_password=NULL;
-							if (ui->password) {
-								if (ui->password[0]=='*') { // we don't have the real password, let's pass sha1
-									auth_password=ui->sha1_pass;
-								} else {
-									auth_password=ui->password;
-								}
-							}
-							ka = new KillArgs(ui->username, auth_password, c->parent->address, c->parent->port, c->parent->myhgc->hid, c->mysql->thread_id, KILL_CONNECTION, c->parent->use_ssl, NULL, c->connected_host_details.ip);
-#ifdef PROXYSQL40
-							ka->native_password_sha1 = auth_password && auth_password == ui->sha1_pass;
-#endif
-						}
-						pthread_attr_t attr;
-						pthread_attr_init(&attr);
-						pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-						pthread_attr_setstacksize (&attr, 256*1024);
-						pthread_t pt;
-						if (pthread_create(&pt, &attr, &kill_query_thread, ka) != 0) {
-							// LCOV_EXCL_START
-							proxy_error("Thread creation\n");
-							assert(0);
-							// LCOV_EXCL_STOP
-						}
-					}
+						kill_backend_connection(c);
 						break;
 				}
 			}
@@ -7171,6 +7188,12 @@ bool AWS_Aurora_Info::update(int r, int _port, char *_end_addr, int maxl, int al
  */
 void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc) {
 	const uint32_t hid = myhgc->hid;
+#ifdef PROXYSQL31
+	using backend_pipeline::Warnings;
+	myhgc->capture_warnings.store(-1);
+	myhgc->connector_bypass.store(-1);
+	myhgc->pipeline_settings = {};
+#endif
 #ifdef PROXYSQL40
 	myhgc->set_attribute_aws_iam_region(NULL);
 #endif // PROXYSQL40
@@ -7179,6 +7202,8 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 #endif
 
 #ifdef PROXYSQL31
+	if (myhgc->attributes.ignore_session_variables_text && *myhgc->attributes.ignore_session_variables_text)
+		myhgc->pipeline_settings.warnings = backend_pipeline::Warnings::Disabled;
 	if (hostgroup_settings[0] == '\0') {
 		myhgc->attributes.backup_weight_threshold = 0;
 		myhgc->attributes.backup_availability = 0;
@@ -7214,6 +7239,31 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 			const auto handle_warnings_check = [](int8_t handle_warnings) -> bool { return handle_warnings == 0 || handle_warnings == 1; };
 			const int8_t handle_warnings = j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
 			myhgc->attributes.handle_warnings = handle_warnings;
+#ifdef PROXYSQL31
+			const auto warning_capture = j_get_srv_default_int_val<int64_t>(j, hid, "capture_warnings",
+				[](int64_t value) { return value >= 0 && value <= 2; }, "hostgroup_settings");
+			if (warning_capture >= 0) myhgc->capture_warnings.store(warning_capture);
+			const auto bypass = j_get_srv_default_int_val<int64_t>(j, hid, "connector_bypass",
+				[](int64_t value) { return value == 0 || value == 1; }, "hostgroup_settings");
+			if (bypass >= 0) myhgc->connector_bypass.store(bypass);
+			const auto pipe = j.find("backend_pipeline");
+			if (pipe != j.end()) {
+				myhgc->pipeline_settings.warnings = backend_pipeline::Warnings::Disabled;
+				const auto warnings = pipe->find("warnings");
+				backend_pipeline::Settings settings;
+				const auto* ignored = myhgc->attributes.ignore_session_variables_text;
+				if ((warnings == pipe->end() || *warnings == "capture" || *warnings == "ignore") &&
+				    backend_pipeline::configure_limits(*pipe, settings) && (!ignored || !*ignored) &&
+				    (!j.contains("handle_warnings") || (j["handle_warnings"].is_number_integer() &&
+					(j["handle_warnings"] == 0 || j["handle_warnings"] == 1)))) {
+					settings.warnings = warnings == pipe->end() ? Warnings::Default :
+						*warnings == "ignore" ? Warnings::Ignore : Warnings::Capture;
+					myhgc->pipeline_settings = settings;
+				} else {
+					proxy_error("Invalid or incompatible backend_pipeline settings for MySQL hostgroup %u. Shadow admission disabled.\n", hid);
+				}
+			}
+#endif
 
 			const auto monitor_slave_lag_when_null_check = [](int32_t monitor_slave_lag_when_null) -> bool 
 				{ return (monitor_slave_lag_when_null >= 0 && monitor_slave_lag_when_null <= 604800); };
@@ -7450,6 +7500,11 @@ void MySQL_HostGroups_Manager::generate_mysql_hostgroup_attributes_table() {
 				// if configured == false and previously it was configured == true , reset to defaults
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
 				myhgc->reset_attributes();
+#ifdef PROXYSQL31
+				myhgc->capture_warnings.store(-1);
+				myhgc->connector_bypass.store(-1);
+				myhgc->pipeline_settings = {};
+#endif
 			}
 		}
 	}

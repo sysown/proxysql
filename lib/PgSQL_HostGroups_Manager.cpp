@@ -1,4 +1,5 @@
 #include "../deps/json/json.hpp"
+#include "Backend_Pipeline_Config.h"
 using json = nlohmann::json;
 #define PROXYJSON
 
@@ -1131,6 +1132,10 @@ unsigned int PgSQL_HostGroups_Manager::copy_hostgroup_strings(HostgroupStringsMa
 			strings.init_connect = myhgc->attributes.init_connect;
 		}
 		bool any = !strings.init_connect.empty();
+#ifdef PROXYSQL31
+		strings.pipeline = myhgc->pipeline_settings;
+		any = any || strings.pipeline.overridden();
+#endif
 		if (any) {
 			out.emplace(myhgc->hid, std::move(strings));
 		}
@@ -3001,6 +3006,44 @@ PgSQL_Connection * PgSQL_HostGroups_Manager::get_MyConn_from_pool(unsigned int _
 	return conn;
 }
 
+/**
+ * @brief Runs pg_terminate_backend() for a backend connection from a separate thread.
+ * @details The connection itself is not touched, the caller destroys it.
+ */
+void PgSQL_HostGroups_Manager::kill_backend_connection(PgSQL_Connection *c) {
+	const PgSQL_Connection_userinfo* ui = c->userinfo;
+
+	std::unique_ptr<PgSQL_Backend_Kill_Args> backend_kill_args = std::make_unique<PgSQL_Backend_Kill_Args>(
+		(PGconn*)c->get_pg_connection(), ui, c->parent->address,
+		c->parent->port, c->parent->myhgc->hid, c->parent->use_ssl,
+		PgSQL_Backend_Kill_Args::TYPE::TERMINATE_CONNECTION, nullptr
+	);
+	// For native connections PQbackendPID(NULL)==0 in the ctor; use
+	// the real backend PID captured from BackendKeyData so the libpq
+	// pg_terminate_backend() path targets the correct backend.
+	if (c->native_mode) {
+		backend_kill_args->native_mode = true;
+		backend_kill_args->backend_pid = c->native_backend_pid;
+		backend_kill_args->native_secret_key = c->native_backend_secret;
+	}
+
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	pthread_attr_setstacksize(&attr, 256 * 1024);
+	pthread_t pt;
+	auto* args = backend_kill_args.release();
+	const int rc = pthread_create(&pt, &attr, &PgSQL_backend_kill_thread, args);
+	pthread_attr_destroy(&attr);
+	if (rc != 0) {
+		// LCOV_EXCL_START
+		delete args;
+		proxy_error("Thread creation\n");
+		assert(0);
+		// LCOV_EXCL_STOP
+	}
+}
+
 void PgSQL_HostGroups_Manager::destroy_MyConn_from_pool(PgSQL_Connection *c, bool _lock) {
 	bool to_del=true; // the default, legacy behavior
 	PgSQL_SrvC *mysrvc=(PgSQL_SrvC *)c->parent;
@@ -3012,33 +3055,7 @@ void PgSQL_HostGroups_Manager::destroy_MyConn_from_pool(PgSQL_Connection *c, boo
 
 			if (pgsql_thread___kill_backend_connection_when_disconnect) {
 				if (c->is_connected()) {
-					const PgSQL_Connection_userinfo* ui = c->userinfo;
-
-					std::unique_ptr<PgSQL_Backend_Kill_Args> backend_kill_args = std::make_unique<PgSQL_Backend_Kill_Args>(
-						(PGconn*)c->get_pg_connection(), ui, c->parent->address,
-						c->parent->port, c->parent->myhgc->hid, c->parent->use_ssl,
-						PgSQL_Backend_Kill_Args::TYPE::TERMINATE_CONNECTION, nullptr
-					);
-					// For native connections PQbackendPID(NULL)==0 in the ctor; use
-					// the real backend PID captured from BackendKeyData so the libpq
-					// pg_terminate_backend() path targets the correct backend.
-					if (c->native_mode) {
-						backend_kill_args->native_mode = true;
-						backend_kill_args->backend_pid = c->native_backend_pid;
-						backend_kill_args->native_secret_key = c->native_backend_secret;
-					}
-
-					pthread_attr_t attr;
-					pthread_attr_init(&attr);
-					pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-					pthread_attr_setstacksize(&attr, 256 * 1024);
-					pthread_t pt;
-					if (pthread_create(&pt, &attr, &PgSQL_backend_kill_thread, backend_kill_args.release()) != 0) {
-						// LCOV_EXCL_START
-						proxy_error("Thread creation\n");
-						assert(0);
-						// LCOV_EXCL_STOP
-					}
+					kill_backend_connection(c);
 				}
 			}
 		}
@@ -4352,9 +4369,14 @@ std::unique_ptr<SQLite3_result> PgSQL_HostGroups_Manager::get_pgsql_errors(bool 
  * @param myhgc The 'PgSQL_HGC' of the target hostgroup of the supplied 'hostgroup_settings'.
  */
 void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* myhgc) {
+#ifdef PROXYSQL31
+	myhgc->pipeline_settings = {};
+#endif
 	const uint32_t hid = myhgc->hid;
 
 #ifdef PROXYSQL31
+	if (myhgc->attributes.ignore_session_variables_text && *myhgc->attributes.ignore_session_variables_text)
+		myhgc->pipeline_settings.warnings = backend_pipeline::Warnings::Disabled;
 	if (hostgroup_settings[0] == '\0') {
 		myhgc->attributes.backup_weight_threshold = 0;
 		myhgc->attributes.backup_availability = 0;
@@ -4365,6 +4387,19 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* my
 	if (hostgroup_settings[0] != '\0') {
 		try {
 			nlohmann::json j = nlohmann::json::parse(hostgroup_settings);
+#ifdef PROXYSQL31
+			const auto pipe = j.find("backend_pipeline");
+			if (pipe != j.end()) {
+				myhgc->pipeline_settings.warnings = backend_pipeline::Warnings::Disabled;
+				backend_pipeline::Settings settings;
+				const char* ignored = myhgc->attributes.ignore_session_variables_text;
+				if (backend_pipeline::configure_limits(*pipe, settings) && (!ignored || !*ignored)) {
+					myhgc->pipeline_settings = settings;
+				} else {
+					proxy_error("Invalid backend_pipeline settings for PgSQL hostgroup %u. Shadow admission disabled.\n", hid);
+				}
+			}
+#endif
 
 			const auto handle_warnings_check = [](int8_t handle_warnings) -> bool { return handle_warnings == 0 || handle_warnings == 1; };
 			int8_t handle_warnings = PgSQL_j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
@@ -4585,6 +4620,9 @@ void PgSQL_HostGroups_Manager::generate_pgsql_hostgroup_attributes_table() {
 			if (current_configured[i] == true) {
 				// if configured == false and previously it was configured == true , reset to defaults
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
+#ifdef PROXYSQL31
+				myhgc->pipeline_settings = {};
+#endif
 				myhgc->reset_attributes();
 			}
 		}

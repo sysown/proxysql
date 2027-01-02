@@ -1,9 +1,19 @@
 --- libmariadb/ma_net.c
 +++ libmariadb/ma_net.c
-@@ -526,6 +526,7 @@
+@@ -526,6 +526,15 @@ ulong ma_net_read(NET *net)
          {
-           current+= 4; /* length + sequence_id,
-                           no more data will follow */
+-          current+= 4; /* length + sequence_id,
+-                          no more data will follow */
++          /* Strip the empty continuation header from the logical payload,
++             preserving any following packet in the decompressed buffer. */
++          if (is_multi_packet)
++          {
++            memmove(net->buff + current, net->buff + current + 4,
++                    buffer_length - current - 4);
++            buffer_length-= 4;
++          }
++          else
++            current+= 4;
 +          is_multi_packet = 0;
            break;
          }

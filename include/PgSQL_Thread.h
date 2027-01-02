@@ -5,6 +5,9 @@
 #ifndef PROXYSQL_PGSQL_THREAD_H
 #define PROXYSQL_PGSQL_THREAD_H
 #define PROXYSQL_STANDARD_PGSQL_THREAD_H
+#ifdef PROXYSQL31
+#include "Thread_Status_Variables.h"
+#endif
 #include <prometheus/counter.h>
 #include <prometheus/gauge.h>
 
@@ -136,7 +139,11 @@ enum PgSQL_Thread_status_variable {
 	st_var_mysql_whitelisted_sqli_fingerprint,
 	st_var_client_host_error_killed_connections,
 	*/
+#ifdef PROXYSQL31
+	PG_st_var_END = MY_st_var_END
+#else
 	PG_st_var_END = 42 // to avoid ASAN complaining. TO FIX
+#endif
 };
 
 
@@ -234,6 +241,12 @@ protected:
 	int nfds;
 
 public:
+#ifdef PROXYSQL31
+	backend_pipeline::History pipeline_history;
+	std::vector<pgsql_pipeline::Lease*> pipelines;
+	void drive_pipelines(bool flush);
+	void shutdown_pipelines();
+#endif
 
 	void* gen_args;	// this is a generic pointer to create any sort of structure
 
@@ -636,6 +649,9 @@ public:
 	 */
 	void Get_Memory_Stats();
 
+	// Exact state match for an immediate checkout or an already leased backend.
+	static bool matches_cached_backend(PgSQL_Connection* backend, const PgSQL_Connection* client);
+
 	/**
 	 * @brief Retrieves a local connection from the thread's cached connection pool.
 	 *
@@ -1021,6 +1037,9 @@ public:
 		int handle_unknown_charset;
 		bool servers_stats;
 		bool commands_stats;
+#ifdef PROXYSQL31
+		backend_pipeline::Settings pipeline_defaults;
+#endif
 		bool query_digests;
 		bool query_digests_lowercase;
 		bool query_digests_replace_null;
