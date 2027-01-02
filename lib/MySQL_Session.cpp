@@ -4536,7 +4536,7 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 		// The scheduler has selected this waiter and checked its deadline.
 		// Take a compatible slot before trying another physical checkout.
 		// Leave the queue untouched on a miss, including the worker's turn.
-		if (thread->pipeline_enabled && waiter_node.session &&
+		if (mysql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(current_hostgroup) == 1 && waiter_node.session &&
 		    pipeline_shadow.stage == decltype(pipeline_shadow)::Checkout &&
 		    !thread->pipelines.empty() && pipeline_try_join()) {
 			thread->leave_waiter(this);
@@ -7587,9 +7587,10 @@ void MySQL_Session::pipeline_shadow_begin() {
 	using namespace backend_pipeline;
 	// Only this worker can fill its batches. A queue on another worker
 	// or in another hostgroup is not evidence of local checkout pressure.
-	if (thread->pipeline_enabled && (thread->waiter_lists.empty() ||
-	    thread->waiter_lists.empty(current_hostgroup))) return;
 	pipeline_shadow = {};
+	const int mode = thread->pipeline_mode_for(current_hostgroup);
+	if (!mode || (mode == 1 && (thread->waiter_lists.empty() ||
+	    thread->waiter_lists.empty(current_hostgroup)))) return;
 	if (!mysql_thread___multiplexing || session_type != PROXYSQL_SESSION_MYSQL || mirror ||
 	    !qpo || qpo->multiplex == 0 || qpo->sticky_conn > 0 || locked_on_hostgroup >= 0 ||
 	    transaction_persistent_hostgroup >= 0 || session_fast_forward != SESSION_FORWARD_TYPE_NONE ||
@@ -7653,7 +7654,7 @@ static bool pipeline_policy_allows(MySrvC* server, int current_hostgroup, backen
 	using backend_pipeline::Warnings;
 	auto* hg = server->myhgc;
 	const auto mode = policy.warnings;
-	if (!mysql_thread___backend_pipeline_shadow || !mysql_thread___multiplexing ||
+	if (!mysql_thread___multiplexing ||
 	    !hg->attributes.multiplex || hg->hid != static_cast<unsigned>(current_hostgroup) ||
 	    server->get_status() != MYSQL_SERVER_STATUS_ONLINE) return false;
 	if (mode == Warnings::Ignore)
@@ -7672,8 +7673,8 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 	}
 	auto* server = conn->parent;
 	auto* hg = server->myhgc;
-	observation.policy = hg->effective_pipeline_policy();
-	if (!pipeline_policy_allows(server, current_hostgroup, observation.policy)) {
+	observation.policy = hg->effective_pipeline_policy(thread->pipeline_policy_for(hg->hid));
+	if (!thread->pipeline_mode_for(current_hostgroup) || !pipeline_policy_allows(server, current_hostgroup, observation.policy)) {
 		++counts[st_var_pipeline_reject_policy];
 		observation = {};
 		return;
@@ -7703,7 +7704,7 @@ bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, backend_pipeline::
 	// Keep the live path restricted to the existing SELECT classification;
 	// OK-only commands must continue through ordinary execution.
 	if (!CurrentQuery.is_select_NOT_for_update()) return false;
-	const auto policy = conn->parent->myhgc->effective_pipeline_policy();
+	const auto policy = conn->parent->myhgc->effective_pipeline_policy(thread->pipeline_policy_for(current_hostgroup));
 	if (policy.warnings != warnings ||
 	    !pipeline_policy_allows(conn->parent, current_hostgroup, policy)) return false;
 #ifdef PROXYSQL40
@@ -8142,7 +8143,7 @@ handler_again:
 		case PROCESSING_QUERY:
 #ifdef PROXYSQL31
 			if (pipeline_recipient) break;
-			if (thread->pipeline_enabled && pipeline_shadow.stage == decltype(pipeline_shadow)::Checkout &&
+			if (mysql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(current_hostgroup) == 1 && pipeline_shadow.stage == decltype(pipeline_shadow)::Checkout &&
 			    mybe->server_myds->DSS == STATE_NOT_INITIALIZED && !mybe->server_myds->myconn &&
 			    !thread->pipelines.empty() && pipeline_try_join()) break;
 #endif
@@ -8327,13 +8328,13 @@ handler_again:
 #ifdef PROXYSQL31
 					if (unlikely(pipeline_shadow.stage == decltype(pipeline_shadow)::Verifying))
 						pipeline_shadow_check(myconn, false);
-					if (thread->pipeline_enabled && pipeline_shadow.eligible && pipeline_promote(myconn))
+					if (mysql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(current_hostgroup) == 1 && pipeline_shadow.eligible && pipeline_promote(myconn))
 						break;
 					auto* hg = myconn->parent->myhgc;
 					auto& op = myconn->ordinary;
 					op.learn = op.companion = op.direct = op.metadata = false;
 					op.error = 0;
-					if (hg->capture_warnings.load() == 2 &&
+					if (hg->effective_capture_warnings(thread->pipeline_defaults.capture_warnings) == 2 &&
 					    hg->handle_warnings_enabled() && mysql_thread___query_digests &&
 					    !mirror && warning_in_hg < 0 && status != PROCESSING_STMT_PREPARE &&
 					    !session_keeps_backend(myconn)) {
@@ -8474,7 +8475,7 @@ handler_again:
 
 #ifdef PROXYSQL31
 					bool capture = myconn->warning_count && warning_in_hg < 0 && !mirror &&
-						status != PROCESSING_STMT_PREPARE && myconn->parent->myhgc->capture_warnings.load() &&
+						status != PROCESSING_STMT_PREPARE && myconn->parent->myhgc->effective_capture_warnings(thread->pipeline_defaults.capture_warnings) &&
 						!session_keeps_backend(myconn);
 					if (myconn->ordinary.learn) {
 						warning_prediction(myconn, myconn->warning_count != 0);
@@ -11755,8 +11756,9 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 		// observe() finishes a successful checkout and clears its start time.
 		// Include ordinary pool users even if their query cannot be batched.
 		if (unlikely(mysql_thread___backend_pipeline_shadow) && mc && waiter_node.eligible &&
+		    thread->pipeline_mode_for(pool_stats_hid) &&
 		    hostgroup_pool_wait.active_stats(pool_stats_hid) &&
-		    mc->parent->myhgc->effective_pipeline_policy().warnings != backend_pipeline::Warnings::Disabled)
+		    mc->parent->myhgc->effective_pipeline_policy(thread->pipeline_policy_for(pool_stats_hid)).warnings != backend_pipeline::Warnings::Disabled)
 			thread->pipeline_history.checkout(pool_stats_hid, thread->curtime, hostgroup_pool_wait.started_us());
 		hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid, waits_globally);
 #endif
@@ -11772,7 +11774,7 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 #ifdef PROXYSQL31
 			// The first failed checkout creates the pressure signal. It
 			// bypassed admission on arrival, so classify it exactly once.
-			const bool first = thread->pipeline_enabled &&
+			const bool first = mysql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(mybe->hostgroup_id) == 1 &&
 				thread->waiter_lists.empty(mybe->hostgroup_id);
 			thread->enter_waiter(this, mybe->hostgroup_id);
 			if (first && !previous_status.empty() &&

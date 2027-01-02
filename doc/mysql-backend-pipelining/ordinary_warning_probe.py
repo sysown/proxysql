@@ -42,7 +42,7 @@ def configure(admin, port, tls, compression=False):
     settings(admin, False)
     admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) VALUES('reader',%s,17,'fixture')", (READER_PASSWORD,))
     admin.execute('LOAD MYSQL USERS TO RUNTIME')
-    admin.execute("SET mysql-backend_pipeline_mode='off'")
+    admin.execute("SET mysql-backend_pipeline_mode=0")
     admin.execute("SET mysql-enable_server_query_attributes='false'")
     admin.execute('SET mysql-enable_server_deprecate_eof=%s', ('false' if compression else 'true',))
     admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')

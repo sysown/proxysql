@@ -358,18 +358,25 @@ class MySrvList: public BaseSrvList<MyHGC> { // MySQL Server List
 class MyHGC: public BaseHGC<MyHGC> {
 	public:
 #ifdef PROXYSQL31
-	std::atomic<uint8_t> capture_warnings { backend_pipeline::enabled_by_default ? 2u : 0u };
-	std::atomic<backend_pipeline::Policy> pipeline_policy { backend_pipeline::Policy{backend_pipeline::Warnings::Default} };
-	backend_pipeline::Policy effective_pipeline_policy() const {
+	// Hostgroup pipeline overrides are copied into the existing worker snapshot.
+	backend_pipeline::Settings pipeline_settings;
+	std::atomic<int> capture_warnings {-1};
+	std::atomic<int> connector_bypass {-1};
+	int effective_capture_warnings(int inherited) const {
+		const int value = capture_warnings.load();
+		return value < 0 ? inherited : value;
+	}
+	bool connector_bypass_enabled(int inherited) const {
+		const int value = connector_bypass.load();
+		return value < 0 ? inherited : value;
+	}
+	backend_pipeline::Policy effective_pipeline_policy(backend_pipeline::Policy policy) const {
 		using backend_pipeline::Warnings;
-		auto policy = pipeline_policy.load();
 		if (policy.warnings == Warnings::Default)
 			policy.warnings = handle_warnings_enabled() ? Warnings::Capture :
 				(mysql_thread___log_mysql_warnings_enabled ? Warnings::Disabled : Warnings::Ignore);
 		return policy;
 	}
-	std::atomic<uint8_t> connector_bypass { backend_pipeline::enabled_by_default };
-	std::atomic<backend_pipeline::Capacity> pipeline_capacity { backend_pipeline::Capacity{} };
 #endif
 	MyHGC(int _hid) : BaseHGC<MyHGC>(_hid) {}
 	MySrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, MySQL_Session *sess, bool respect_priority = false);

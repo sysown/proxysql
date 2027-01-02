@@ -76,14 +76,14 @@ def run(binary, native):
             admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
             admin.execute("SELECT variable_value FROM runtime_global_variables "
                           "WHERE variable_name='pgsql-backend_pipeline_mode'")
-            check(admin.fetchone() == (value,), value)
+            check(admin.fetchone() == (str(value),), value)
 
         admin.execute("SELECT variable_value FROM global_variables WHERE variable_name='pgsql-backend_pipeline_mode'")
         check(admin.fetchone() == (default_mode(binary),), "tier default")
-        mode("off")
+        mode(0)
         print("PASS", native, "tier default and runtime off")
         admin.execute("SET pgsql-use_native_backend_protocol=%s", ("true" if native else "false",))
-        mode("off")
+        mode(0)
         admin.execute("SELECT variable_value FROM runtime_global_variables "
                       "WHERE variable_name='pgsql-use_native_backend_protocol'")
         check(admin.fetchone() == ("true" if native else "false",), "backend selection")
@@ -110,7 +110,7 @@ def run(binary, native):
             before = counters(admin, pgsql=True)
             check(before and not any(before.values()), before)
             print("PASS", native, "off", flush=True)
-            mode("shadow")
+            mode(2)
             lookup()
             def expect(label, **expected):
                 nonlocal before
@@ -196,16 +196,44 @@ def run(binary, native):
                 admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
                 lookup()
                 expect(f"hostgroup opt-out {disable}", eligible=0, reject_policy=1)
+            mode(0)
+            settings["backend_pipeline"]["mode"] = 2
             admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
                           (json.dumps(settings),))
             admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+            lookup()
+            expect("hostgroup shadow overrides global off", ready=1, eligible=1)
+            mode(2)
+            settings["backend_pipeline"]["mode"] = 0
+            admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                          (json.dumps(settings),))
+            admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+            lookup()
+            expect("hostgroup off overrides global shadow", evaluated=0, ready=0)
+            settings["backend_pipeline"].pop("mode")
+            cap = settings["backend_pipeline"].pop("max_connections_pct")
+            admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                          (json.dumps(settings),))
+            admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+            admin.execute("SET pgsql-backend_pipeline_max_connections_pct=0")
+            admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
+            lookup()
+            expect("live global percentage inherited", eligible=0, reject_policy=1)
+            settings["backend_pipeline"]["max_connections_pct"] = cap
+            admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                          (json.dumps(settings),))
+            admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+            lookup()
+            expect("hostgroup percentage overrides global zero", ready=1, eligible=1)
+            admin.execute("SET pgsql-backend_pipeline_max_connections_pct=40")
+            admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
             cur.execute("SET search_path TO public")
             before = counters(admin, pgsql=True)
             lookup()
             expect("sync search_path", ready=1, setup=1, as_is=0)
             lookup()
             expect("same search_path", ready=1, as_is=1)
-            mode("off")
+            mode(0)
             lookup()
             expect("off after reload", evaluated=0)
 

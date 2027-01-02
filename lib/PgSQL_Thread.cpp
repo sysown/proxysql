@@ -466,7 +466,13 @@ static char* pgsql_thread_variables_names[] = {
 	(char *)"processlist_max_query_length",
 	(char*)"commands_stats",
 #ifdef PROXYSQL31
-	(char*)"backend_pipeline_mode",
+	(char *)"backend_pipeline_mode",
+	(char *)"backend_pipeline_max_connections_pct",
+	(char *)"backend_pipeline_depth",
+	(char *)"backend_pipeline_samples",
+	(char *)"backend_pipeline_fast_us",
+	(char *)"backend_pipeline_cooldown_ms",
+	(char *)"backend_pipeline_stall_ms",
 #endif
 	(char*)"query_digests",
 	(char*)"query_digests_lowercase",
@@ -1253,7 +1259,7 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.autocommit_false_is_transaction = false;
 	variables.verbose_query_error = false;
 	#ifdef PROXYSQL31
-	variables.backend_pipeline_shadow = variables.pipeline_enabled = backend_pipeline::enabled_by_default;
+	variables.pipeline_defaults = backend_pipeline::Settings::defaults();
 #endif
 	variables.query_digests = true;
 	variables.query_digests_lowercase = false;
@@ -1409,10 +1415,6 @@ void PgSQL_Threads_Handler::commit() {
 }
 
 char* PgSQL_Threads_Handler::get_variable_string(char* name) {
-#ifdef PROXYSQL31
-	if (!strcasecmp(name, "backend_pipeline_mode") && variables.pipeline_enabled) return strdup("on");
-	if (!strcasecmp(name, "backend_pipeline_mode")) return strdup(variables.backend_pipeline_shadow ? "shadow" : "off");
-#endif
 	if (!strncmp(name, "monitor_", 8)) {
 		if (!strcmp(name, "monitor_username")) return strdup(variables.monitor_username);
 		if (!strcmp(name, "monitor_password")) return strdup(variables.monitor_password);
@@ -1570,10 +1572,6 @@ int PgSQL_Threads_Handler::get_variable_int(const char* name) {
 }
 
 char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public function, accessible from admin
-#ifdef PROXYSQL31
-	if (!strcasecmp(name, "backend_pipeline_mode") && variables.pipeline_enabled) return strdup("on");
-	if (!strcasecmp(name, "backend_pipeline_mode")) return strdup(variables.backend_pipeline_shadow ? "shadow" : "off");
-#endif
 	//VALGRIND_DISABLE_ERROR_REPORTING;
 #define INTBUFSIZE	4096
 	char intbuf[INTBUFSIZE];
@@ -1743,8 +1741,6 @@ char* PgSQL_Threads_Handler::get_variable(char* name) {	// this is the public fu
 #ifdef PROXYSQL40
 bool PgSQL_Threads_Handler::validate_variable(const char* name, const char* value) const {
  if (!name || !value) return false;
- if (!strcasecmp(name, "backend_pipeline_mode") && !strcasecmp(value, "on")) return true;
- if (!strcasecmp(name, "backend_pipeline_mode")) return !strcasecmp(value, "off") || !strcasecmp(value, "shadow");
  std::string key(name);
  std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
  auto boolean = [&]() { return !strcasecmp(value,"true") || !strcasecmp(value,"false") || !strcmp(value,"0") || !strcmp(value,"1"); };
@@ -1814,18 +1810,6 @@ bool PgSQL_Threads_Handler::validate_variable(const char* name, const char* valu
  * @return True if the variable accepts the supplied value, false otherwise.
  */
 bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// this is the public function, accessible from admin
-#ifdef PROXYSQL31
-	if (!strcasecmp(name, "backend_pipeline_mode")) {
-		if (value && !strcasecmp(value, "on")) {
-			variables.pipeline_enabled = variables.backend_pipeline_shadow = true;
-			return true;
-		}
-		if (!value || (strcasecmp(value, "off") && strcasecmp(value, "shadow"))) return false;
-		variables.pipeline_enabled = false;
-		variables.backend_pipeline_shadow = !strcasecmp(value, "shadow");
-		return true;
-	}
-#endif
 	// IN:
 	// name: variable name
 	// value: variable value
@@ -1842,7 +1826,7 @@ bool PgSQL_Threads_Handler::set_variable(char* name, const char* value) {	// thi
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c) { return std::tolower(c); });
 #ifdef PROXYSQL31
-	if (nameS == "local_cache_starvation_factor"
+	if (nameS == "local_cache_starvation_factor" || nameS.rfind("backend_pipeline_", 0) == 0
 #if PROXYSQL_WORKER_EPOLL
 		|| nameS == "worker_epoll_threshold"
 #endif
@@ -2558,6 +2542,13 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["default_max_latency_ms"] = make_tuple(&variables.default_max_latency_ms, 0, 20 * 24 * 3600 * 1000, false);
 		VariablesPointers_int["free_connections_pct"] = make_tuple(&variables.free_connections_pct, 0, 100, false);
 #ifdef PROXYSQL31
+		VariablesPointers_int["backend_pipeline_mode"] = make_tuple(&variables.pipeline_defaults.mode, 0, 2, false);
+		VariablesPointers_int["backend_pipeline_max_connections_pct"] = make_tuple(&variables.pipeline_defaults.max_connections_pct, 0, 100, false);
+		VariablesPointers_int["backend_pipeline_depth"] = make_tuple(&variables.pipeline_defaults.depth, 0, 64, false);
+		VariablesPointers_int["backend_pipeline_samples"] = make_tuple(&variables.pipeline_defaults.samples, 1, 255, false);
+		VariablesPointers_int["backend_pipeline_fast_us"] = make_tuple(&variables.pipeline_defaults.fast_us, 1, 60000000, false);
+		VariablesPointers_int["backend_pipeline_cooldown_ms"] = make_tuple(&variables.pipeline_defaults.cooldown_ms, 0, 65535, false);
+		VariablesPointers_int["backend_pipeline_stall_ms"] = make_tuple(&variables.pipeline_defaults.stall_ms, 0, INT_MAX, false);
 		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
 #endif // PROXYSQL31
 #if PROXYSQL_WORKER_EPOLL
@@ -3769,6 +3760,9 @@ void PgSQL_Thread::run() {
 		// Sessions read init_connect from this thread's copy; refresh it if
 		// LOAD PGSQL SERVERS TO RUNTIME changed it.
 		refresh_hostgroup_strings(PgHGM);
+#ifdef PROXYSQL31
+		pgsql_thread___backend_pipeline_shadow = pipeline_defaults.mode != 0 || pipeline_override_active;
+#endif
 
 		handle_kill_queues();
 
@@ -5034,8 +5028,8 @@ void PgSQL_Thread::refresh_variables() {
 	*/
 	pgsql_thread___commands_stats = (bool)GloPTH->get_variable_int((char*)"commands_stats");
 #ifdef PROXYSQL31
-	pgsql_thread___backend_pipeline_shadow = GloPTH->variables.backend_pipeline_shadow;
-	pipeline_enabled = GloPTH->variables.pipeline_enabled;
+	pipeline_defaults = GloPTH->variables.pipeline_defaults;
+	pgsql_thread___backend_pipeline_shadow = pipeline_defaults.mode != 0 || pipeline_override_active;
 #endif
 	pgsql_thread___query_digests = (bool)GloPTH->get_variable_int((char*)"query_digests");
 	pgsql_thread___query_digests_lowercase = (bool)GloPTH->get_variable_int((char*)"query_digests_lowercase");

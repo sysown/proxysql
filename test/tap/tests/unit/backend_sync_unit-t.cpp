@@ -33,19 +33,32 @@ static void test_pipeline_shadow() {
 	   earlier_deadline(0, 200) == 200 && earlier_deadline(0, 0) == 0,
 	   "watchdog and query deadlines can each be disabled independently");
 	Policy policy;
-	Capacity limits;
+	Settings overrides;
+	auto defaults = Settings::defaults();
 	auto config = nlohmann::json::parse(R"({"max_connections_pct":40,"depth":8,"stall_ms":-1})");
-	ok(!configure_limits(config, policy, limits), "invalid stall timeout cannot disable the watchdog");
+	ok(!configure_limits(config, overrides), "invalid stall timeout cannot disable the watchdog");
 	config["stall_ms"] = 0u;
-	ok(configure_limits(config, policy, limits) && !limits.stall_ms,
+	ok(configure_limits(config, overrides) && !overrides.effective(defaults).capacity().stall_ms,
 	   "an explicit zero disables the stall timeout");
 	config["depth"] = 0u;
 	config["cooldown_ms"] = 0u;
 	config["max_connections_pct"] = 0u;
-	ok(configure_limits(config, policy, limits) && !limits.depth && !policy.cooldown_ms && !limits.max_connections_pct,
+	ok(configure_limits(config, overrides) && !overrides.depth && !overrides.cooldown_ms && !overrides.max_connections_pct,
 	   "zero depth, percentage and cooldown are valid numeric settings");
 	config["enabled"] = false;
-	ok(!configure_limits(config, policy, limits), "retired enable field cannot silently activate a hostgroup");
+	ok(!configure_limits(config, overrides), "retired enable field cannot silently activate a hostgroup");
+	config = nlohmann::json::parse(R"({"mode":2,"depth":8})");
+	ok(configure_limits(config, overrides), "numeric hostgroup mode is accepted");
+	defaults.mode = 0;
+	defaults.max_connections_pct = 75;
+	defaults.cooldown_ms = 250;
+	auto effective = overrides.effective(defaults);
+	ok(effective.mode == 2 && effective.depth == 8 && effective.max_connections_pct == 75 && effective.cooldown_ms == 250,
+	   "hostgroup overrides inherit other global settings");
+	defaults.max_connections_pct = 0;
+	effective = overrides.effective(defaults);
+	ok(effective.policy().warnings == Warnings::Disabled && effective.capacity().max_leases(40) == 0,
+	   "zero inherited capacity disables admission while the hostgroup mode remains set");
 	Selection route;
 	route.apply({7, Admission::Allow}, 17, false);
 	ok(route.allows(17) && !route.allows(18), "admission follows the selected hostgroup");
@@ -235,7 +248,7 @@ static void test_null_handling() {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(61);
+	plan(64);
 	test_pipeline_shadow();
 #else
 	plan(17);

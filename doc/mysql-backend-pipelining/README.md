@@ -30,7 +30,7 @@ This is a fixed-batch implementation. The longer-lived sliding window, increment
 
 | Area | Current behavior |
 |---|---|
-| Build and runtime | Both versions expose off, shadow and on. A default hostgroup policy learns eligible digests without a special query rule, and administrators can override it with hostgroup attributes and rules. The global mode controls admission. |
+| Build and runtime | Both versions expose numeric modes 0 (off), 1 (on) and 2 (shadow). A default hostgroup policy learns eligible digests without a special query rule, and administrators can override it with hostgroup attributes and rules. Hostgroups inherit global mode and policy values unless overridden. |
 | Session and query | Normal multiplexing must permit sharing. Reads must be outside a transaction, and MySQL must be in autocommit. The existing digest classifier excludes locking reads and the session-dependent operations it tracks. Prepared execution requires the statement to be present on the selected backend. PostgreSQL requires an independent Execute with Sync and no held portal or unfinished protocol group. General function filtering is deferred until the existing parser exposes the functions used by a statement. |
 | Backend matching | The worker uses the same exact local-cache predicate as ordinary checkout, including identity, database/schema, tracked variables and required reset decisions. The MySQL predicate also respects capability backoff. Each follower matches the leased backend as-is. |
 | Authentication | The MySQL execution experiment is limited to resolved password authentication. LDAP and passthrough credentials remain with ordinary execution. |

@@ -520,7 +520,7 @@ struct Lease {
 					db->net.pkt_nr = companion ? slot.warning_sequence : slot.sequence;
 					db->net.compress_pkt_nr = companion ? slot.warning_compressed_sequence : slot.compressed_sequence;
 					auto* hg = conn->parent->myhgc;
-					if (!companion && !slot.stmt && hg->connector_bypass.load()) {
+					if (!companion && !slot.stmt && hg->connector_bypass_enabled(worker.pipeline_defaults.connector_bypass)) {
 						op.receiver = this;
 						op.column = stage_column;
 						op.metadata_done = stage_metadata_end;
@@ -641,7 +641,7 @@ bool MySQL_Session::pipeline_try_join() {
 		auto* counts = thread->status_variables.stvar + st_var_pipeline_evaluated;
 		if (stmt) pipeline_shadow.prepared(true, counts);
 		pipeline_shadow.key = key;
-		pipeline_shadow.policy = hg->effective_pipeline_policy();
+		pipeline_shadow.policy = hg->effective_pipeline_policy(thread->pipeline_policy_for(hg->hid));
 		pipeline_shadow.before_sync();
 		pipeline_shadow.start(thread->pipeline_history, hg->hid, qpo->pipeline.admission, monotonic_time(), counts);
 		return true;
@@ -655,7 +655,7 @@ bool MySQL_Session::pipeline_promote(MySQL_Connection* conn) {
 	// needs no new lease. Already submitted batches finish normally.
 	if (thread->waiter_lists.empty(current_hostgroup)) return false;
 	auto* server = conn->parent;
-	const auto capacity = server->myhgc->pipeline_capacity.load();
+	const auto capacity = thread->pipeline_settings_for(server->myhgc->hid).capacity();
 	if (!backend_pipeline::reserve(server, capacity)) return false;
 	auto lease = std::make_unique<mysql_pipeline::Lease>(*thread, conn, capacity, pipeline_shadow.policy.warnings);
 	if (!lease->enqueue(*this, CurrentQuery.mysql_stmt)) {

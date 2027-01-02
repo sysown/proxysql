@@ -243,7 +243,6 @@ protected:
 public:
 #ifdef PROXYSQL31
 	backend_pipeline::History pipeline_history;
-	bool pipeline_enabled = false;
 	std::vector<pgsql_pipeline::Lease*> pipelines;
 	void drive_pipelines(bool flush);
 	void shutdown_pipelines();
@@ -1039,8 +1038,7 @@ public:
 		bool servers_stats;
 		bool commands_stats;
 #ifdef PROXYSQL31
-		bool backend_pipeline_shadow;
-		bool pipeline_enabled;
+		backend_pipeline::Settings pipeline_defaults;
 #endif
 		bool query_digests;
 		bool query_digests_lowercase;

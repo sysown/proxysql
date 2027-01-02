@@ -532,6 +532,14 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"user_variable_tracking",
 #ifdef PROXYSQL31
 	(char *)"backend_pipeline_mode",
+	(char *)"backend_pipeline_max_connections_pct",
+	(char *)"backend_pipeline_depth",
+	(char *)"backend_pipeline_samples",
+	(char *)"backend_pipeline_fast_us",
+	(char *)"backend_pipeline_cooldown_ms",
+	(char *)"backend_pipeline_stall_ms",
+	(char *)"capture_warnings",
+	(char *)"connector_bypass",
 #endif
 	(char *)"reset_connection_algorithm",
 	(char *)"auto_increment_delay_multiplex",
@@ -1513,7 +1521,7 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.set_parser_algorithm=2; // before 2.6.0 this was 1
 	variables.user_variable_tracking=0;
 #ifdef PROXYSQL31
-	variables.backend_pipeline_shadow = variables.pipeline_enabled = backend_pipeline::enabled_by_default;
+	variables.pipeline_defaults = backend_pipeline::Settings::defaults();
 #endif
 	variables.reset_connection_algorithm=2;
 	variables.auto_increment_delay_multiplex=5;
@@ -2093,10 +2101,6 @@ char * MySQL_Threads_Handler::get_variable_string(char *name) {
 	if (!strcmp(name,"keep_multiplexing_variables")) return strdup(variables.keep_multiplexing_variables);
 	if (!strcmp(name,"default_authentication_plugin")) return strdup(variables.default_authentication_plugin);
 #ifdef PROXYSQL31
-	if (!strcmp(name,"backend_pipeline_mode") && variables.pipeline_enabled) return strdup("on");
-	if (!strcmp(name,"backend_pipeline_mode")) return strdup(variables.backend_pipeline_shadow ? "shadow" : "off");
-#endif
-#ifdef PROXYSQL31
 	if (!strcmp(name,"caching_sha2_password_private_key_path")) return strdup(variables.caching_sha2_password_private_key_path);
 	if (!strcmp(name,"caching_sha2_password_public_key_path")) return strdup(variables.caching_sha2_password_public_key_path);
 #endif
@@ -2271,10 +2275,6 @@ char * MySQL_Threads_Handler::get_variable(const char *name) {	// this is the pu
 	if (!strcasecmp(name,"resolution_family")) return strdup(variables.resolution_family);
 	if (!strcasecmp(name,"keep_multiplexing_variables")) return strdup(variables.keep_multiplexing_variables);
 	if (!strcasecmp(name,"default_authentication_plugin")) return strdup(variables.default_authentication_plugin);
-#ifdef PROXYSQL31
-	if (!strcasecmp(name,"backend_pipeline_mode") && variables.pipeline_enabled) return strdup("on");
-	if (!strcasecmp(name,"backend_pipeline_mode")) return strdup(variables.backend_pipeline_shadow ? "shadow" : "off");
-#endif
 	if (!strcasecmp(name,"passthrough_default_schema")) return strdup(variables.passthrough_default_schema ? variables.passthrough_default_schema : "");
 	if (!strcasecmp(name,"passthrough_auth_username_pattern")) return strdup(variables.passthrough_auth_username_pattern ? variables.passthrough_auth_username_pattern : "");
 	if (!strcasecmp(name,"proxy_protocol_networks")) return strdup(variables.proxy_protocol_networks);
@@ -2401,10 +2401,6 @@ bool MySQL_Threads_Handler::validate_variable(const char* name, const char* valu
  if (key == "default_session_track_gtids") return !strcasecmp(value,"OFF") || !strcasecmp(value,"OWN_GTID");
  if (key == "default_authentication_plugin") return !strcmp(value,"mysql_native_password") || !strcmp(value,"caching_sha2_password");
  if (key == "resolution_family") return mysql_resolution_family_is_valid(value);
-#ifdef PROXYSQL31
- if (key == "backend_pipeline_mode" && !strcasecmp(value,"on")) return true;
- if (key == "backend_pipeline_mode") return !strcasecmp(value,"off") || !strcasecmp(value,"shadow");
-#endif
  if (key == "monitor_replication_lag_use_percona_heartbeat") {
   if (!value[0]) return true;
   re2::RE2::Options options(RE2::Quiet); options.set_case_sensitive(false);
@@ -2457,26 +2453,14 @@ static long parse_passthrough_failure_limit(const char* value) {
  */
 bool MySQL_Threads_Handler::set_variable(const char *name, const char *value) {	// this is the public function, accessible from admin
 	if (!value) return false;
-#ifdef PROXYSQL31
-	if (!strcasecmp(name, "backend_pipeline_mode")) {
-		if (!strcasecmp(value, "on")) {
-			variables.pipeline_enabled = variables.backend_pipeline_shadow = true;
-			return true;
-		}
-		if (!strcasecmp(value, "off") || !strcasecmp(value, "shadow"))
-			variables.pipeline_enabled = false;
-		if (strcasecmp(value, "off") && strcasecmp(value, "shadow")) return false;
-		variables.backend_pipeline_shadow = !strcasecmp(value, "shadow");
-		return true;
-	}
-#endif
 	size_t vallen=strlen(value);
 
 	// convert name to string, and lowercase
 	std::string nameS = string(name);
 	std::transform(nameS.begin(), nameS.end(), nameS.begin(), [](unsigned char c){ return std::tolower(c); });
 #ifdef PROXYSQL31
-	if (nameS == "local_cache_starvation_factor"
+	if (nameS == "local_cache_starvation_factor" || nameS.rfind("backend_pipeline_", 0) == 0 ||
+	    nameS == "capture_warnings" || nameS == "connector_bypass"
 #if PROXYSQL_WORKER_EPOLL
 		|| nameS == "worker_epoll_threshold"
 #endif
@@ -3285,6 +3269,15 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 		VariablesPointers_int["default_max_latency_ms"]      = make_tuple(&variables.default_max_latency_ms,      0, 20*24*3600*1000, false);
 		VariablesPointers_int["free_connections_pct"]        = make_tuple(&variables.free_connections_pct,        0,             100, false);
 #ifdef PROXYSQL31
+		VariablesPointers_int["backend_pipeline_mode"] = make_tuple(&variables.pipeline_defaults.mode, 0, 2, false);
+		VariablesPointers_int["backend_pipeline_max_connections_pct"] = make_tuple(&variables.pipeline_defaults.max_connections_pct, 0, 100, false);
+		VariablesPointers_int["backend_pipeline_depth"] = make_tuple(&variables.pipeline_defaults.depth, 0, 64, false);
+		VariablesPointers_int["backend_pipeline_samples"] = make_tuple(&variables.pipeline_defaults.samples, 1, 255, false);
+		VariablesPointers_int["backend_pipeline_fast_us"] = make_tuple(&variables.pipeline_defaults.fast_us, 1, 60000000, false);
+		VariablesPointers_int["backend_pipeline_cooldown_ms"] = make_tuple(&variables.pipeline_defaults.cooldown_ms, 0, 65535, false);
+		VariablesPointers_int["backend_pipeline_stall_ms"] = make_tuple(&variables.pipeline_defaults.stall_ms, 0, INT_MAX, false);
+		VariablesPointers_int["capture_warnings"] = make_tuple(&variables.pipeline_defaults.capture_warnings, 0, 2, false);
+		VariablesPointers_int["connector_bypass"] = make_tuple(&variables.pipeline_defaults.connector_bypass, 0, 1, false);
 		VariablesPointers_int["local_cache_starvation_factor"] = make_tuple(&variables.local_cache_starvation_factor, 0, INT_MAX, false);
 #endif // PROXYSQL31
 #if PROXYSQL_WORKER_EPOLL
@@ -4666,6 +4659,9 @@ __run_skip_1:
 		// Sessions read init_connect (and aws_iam_region) from this thread's
 		// copy; refresh it if LOAD MYSQL SERVERS TO RUNTIME changed them.
 		refresh_hostgroup_strings(MyHGM);
+#ifdef PROXYSQL31
+		mysql_thread___backend_pipeline_shadow = pipeline_defaults.mode != 0 || pipeline_override_active;
+#endif
 
 		handle_kill_queues();
 
@@ -5686,8 +5682,8 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(set_parser_algorithm);
 	REFRESH_VARIABLE_INT(user_variable_tracking);
 #ifdef PROXYSQL31
-	mysql_thread___backend_pipeline_shadow = GloMTH->variables.backend_pipeline_shadow;
-	pipeline_enabled = GloMTH->variables.pipeline_enabled;
+	pipeline_defaults = GloMTH->variables.pipeline_defaults;
+	mysql_thread___backend_pipeline_shadow = pipeline_defaults.mode != 0 || pipeline_override_active;
 #endif
 	REFRESH_VARIABLE_INT(reset_connection_algorithm);
 	REFRESH_VARIABLE_INT(auto_increment_delay_multiplex);

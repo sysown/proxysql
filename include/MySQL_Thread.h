@@ -271,7 +271,6 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 	int pipefd[2];
 #ifdef PROXYSQL31
 	backend_pipeline::History pipeline_history;
-	bool pipeline_enabled = false;
 	std::vector<mysql_pipeline::Lease*> pipelines;
 	void drive_pipelines(bool flush);
 	void shutdown_pipelines();
@@ -776,8 +775,7 @@ class MySQL_Threads_Handler
 		int set_parser_algorithm;
 		int user_variable_tracking;
 #ifdef PROXYSQL31
-		bool backend_pipeline_shadow;
-		bool pipeline_enabled;
+		backend_pipeline::Settings pipeline_defaults;
 #endif
 		int reset_connection_algorithm;
 		int auto_increment_delay_multiplex;

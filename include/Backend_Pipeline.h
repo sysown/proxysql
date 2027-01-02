@@ -56,6 +56,67 @@ struct Capacity {
 	}
 };
 
+// A negative value denotes an inherited hostgroup setting. Global values use
+// the existing bounded integer variable interface.
+struct Settings {
+	int mode = -1;
+	int fast_us = -1;
+	int samples = -1;
+	int cooldown_ms = -1;
+	int max_connections_pct = -1;
+	int depth = -1;
+	int stall_ms = -1;
+	int capture_warnings = -1;
+	int connector_bypass = -1;
+	Warnings warnings = Warnings::Default;
+
+	static Settings defaults() {
+		Settings settings;
+		settings.mode = enabled_by_default;
+		settings.fast_us = Policy{}.fast_us;
+		settings.samples = Policy{}.samples;
+		settings.cooldown_ms = Policy{}.cooldown_ms;
+		settings.max_connections_pct = Capacity{}.max_connections_pct;
+		settings.depth = Capacity{}.depth;
+		settings.stall_ms = Capacity{}.stall_ms;
+		settings.capture_warnings = enabled_by_default ? 2 : 0;
+		settings.connector_bypass = enabled_by_default;
+		return settings;
+	}
+
+	bool overridden() const {
+		return mode >= 0 || fast_us >= 0 || samples >= 0 || cooldown_ms >= 0 ||
+			max_connections_pct >= 0 || depth >= 0 || stall_ms >= 0 || warnings != Warnings::Default;
+	}
+
+	Settings effective(const Settings& defaults) const {
+		Settings result = *this;
+		const auto inherit = [](int& value, int fallback) { if (value < 0) value = fallback; };
+		inherit(result.mode, defaults.mode);
+		inherit(result.fast_us, defaults.fast_us);
+		inherit(result.samples, defaults.samples);
+		inherit(result.cooldown_ms, defaults.cooldown_ms);
+		inherit(result.max_connections_pct, defaults.max_connections_pct);
+		inherit(result.depth, defaults.depth);
+		inherit(result.stall_ms, defaults.stall_ms);
+		inherit(result.capture_warnings, defaults.capture_warnings);
+		inherit(result.connector_bypass, defaults.connector_bypass);
+		return result;
+	}
+
+	Policy policy() const {
+		Policy result { depth && max_connections_pct ? warnings : Warnings::Disabled };
+		result.fast_us = fast_us;
+		result.samples = samples;
+		result.cooldown_ms = cooldown_ms;
+		return result;
+	}
+
+	Capacity capacity() const {
+		return {static_cast<uint32_t>(stall_ms), static_cast<uint8_t>(max_connections_pct), static_cast<uint8_t>(depth)};
+	}
+};
+
 // Once sealed, each slot holds the earliest deadline for itself and its
 // followers. Advancing the head removes completed commands from the timer.
 inline uint64_t earlier_deadline(uint64_t a, uint64_t b) {

@@ -1751,7 +1751,7 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 	}
 	if (mybe->server_myds->myconn == NULL) {
 #ifdef PROXYSQL31
-		if (thread->pipeline_enabled && waiter_node.session && !thread->pipelines.empty() &&
+		if (pgsql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(current_hostgroup) == 1 && waiter_node.session && !thread->pipelines.empty() &&
 		    pipeline_shadow.stage == decltype(pipeline_shadow)::Checkout && pipeline_try_join()) {
 			thread->leave_waiter(this);
 			hostgroup_pool_wait.finish(thread->curtime);
@@ -3904,7 +3904,7 @@ handler_again:
 		//fprintf(stderr,"PROCESSING_QUERY\n");
 #ifdef PROXYSQL31
 		if (pipeline_recipient) break;
-		if (thread->pipeline_enabled && !thread->pipelines.empty() && pause_until <= thread->curtime &&
+		if (pgsql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(current_hostgroup) == 1 && !thread->pipelines.empty() && pause_until <= thread->curtime &&
 		    pipeline_shadow.stage == decltype(pipeline_shadow)::Checkout &&
 		    mybe->server_myds->DSS == STATE_NOT_INITIALIZED && !mybe->server_myds->myconn &&
 		    pipeline_try_join()) break;
@@ -4075,7 +4075,7 @@ handler_again:
 #ifdef PROXYSQL31
 					// Keep an independent Execute in CurrentQuery while the worker
 					// selects a lease. Compound units still use the native batch.
-					if (thread->pipeline_enabled && status == PROCESSING_STMT_EXECUTE &&
+					if (pgsql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(current_hostgroup) == 1 && status == PROCESSING_STMT_EXECUTE &&
 					    pipeline_shadow.stage == decltype(pipeline_shadow)::Verifying) extq_allowed = false;
 #endif
 					if (extq_allowed && extq_buffering == false && (status == PROCESSING_STMT_PREPARE ||
@@ -4271,7 +4271,7 @@ handler_again:
 				} else {
 					SetQueryTimeout();
 #ifdef PROXYSQL31
-					if (thread->pipeline_enabled && pipeline_shadow.eligible && pipeline_promote(myconn)) break;
+					if (pgsql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(current_hostgroup) == 1 && pipeline_shadow.eligible && pipeline_promote(myconn)) break;
 #endif
 				}
 			}
@@ -5401,7 +5401,8 @@ static bool pgsql_nonlocking_select(PGSQL_QUERY_command cmd, const char* digest)
 void PgSQL_Session::pipeline_shadow_begin() {
 	using namespace backend_pipeline;
 	pipeline_shadow = {};
-	if (thread->pipeline_enabled && thread->waiter_lists.empty(current_hostgroup)) return;
+	const int mode = thread->pipeline_mode_for(current_hostgroup);
+	if (!mode || (mode == 1 && thread->waiter_lists.empty(current_hostgroup))) return;
 	if (!pgsql_thread___multiplexing || session_type != PROXYSQL_SESSION_PGSQL || mirror ||
 	    !qpo || qpo->multiplex == 0 || qpo->sticky_conn > 0 || locked_on_hostgroup >= 0 ||
 	    transaction_persistent_hostgroup >= 0 || session_fast_forward != SESSION_FORWARD_TYPE_NONE ||
@@ -5452,7 +5453,7 @@ static bool pipeline_matches_backend(PgSQL_Connection* client, PgSQL_Connection*
 
 static bool pipeline_policy_allows(PgSQL_SrvC* server, int hostgroup, backend_pipeline::Policy policy) {
 	auto* hg = server->myhgc;
-	return pgsql_thread___backend_pipeline_shadow && pgsql_thread___multiplexing &&
+	return pgsql_thread___multiplexing &&
 		policy.warnings != backend_pipeline::Warnings::Disabled && hg->attributes.multiplex &&
 		hg->hid == static_cast<unsigned>(hostgroup) && server->status == MYSQL_SERVER_STATUS_ONLINE;
 }
@@ -5460,7 +5461,7 @@ static bool pipeline_policy_allows(PgSQL_SrvC* server, int hostgroup, backend_pi
 bool PgSQL_Session::pipeline_can_join(PgSQL_Connection* conn, uint64_t& key) {
 	auto* server = conn->parent;
 	auto* hg = server->myhgc;
-	auto policy = hg->pipeline_policy.load();
+	auto policy = thread->pipeline_policy_for(hg->hid, backend_pipeline::Warnings::InBand);
 	// A collecting lease has not sent any commands since its head was
 	// checked. Test compatibility of the new client using the pool matcher.
 	if (!pipeline_policy_allows(server, current_hostgroup, policy) ||
@@ -5502,8 +5503,8 @@ void PgSQL_Session::pipeline_shadow_check(PgSQL_Connection* conn, bool before_sy
 	}
 	auto* server = conn->parent;
 	auto* hg = server->myhgc;
-	obs.policy = hg->pipeline_policy.load();
-	if (!pipeline_policy_allows(server, current_hostgroup, obs.policy)) {
+	obs.policy = thread->pipeline_policy_for(hg->hid, backend_pipeline::Warnings::InBand);
+	if (!thread->pipeline_mode_for(current_hostgroup) || !pipeline_policy_allows(server, current_hostgroup, obs.policy)) {
 		++counts[st_var_pipeline_reject_policy];
 		obs = {};
 		return;
@@ -7016,8 +7017,9 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 	const bool waits_globally = mc || !vanilla_pool_checkout(last_pool_ff, last_pool_gtid ? "" : nullptr,
 		last_pool_max_lag_ms) || !pool_stats || !thread->waiter_lists.local_only(pool_stats_hid);
 	if (unlikely(pgsql_thread___backend_pipeline_shadow) && mc && waiter_node.eligible &&
+	    thread->pipeline_mode_for(pool_stats_hid) &&
 	    hostgroup_pool_wait.active_stats(pool_stats_hid) &&
-	    mc->parent->myhgc->pipeline_policy.load().warnings != backend_pipeline::Warnings::Disabled)
+	    thread->pipeline_policy_for(pool_stats_hid, backend_pipeline::Warnings::InBand).warnings != backend_pipeline::Warnings::Disabled)
 		thread->pipeline_history.checkout(pool_stats_hid, thread->curtime, hostgroup_pool_wait.started_us());
 	hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid, waits_globally);
 #endif
@@ -7032,7 +7034,7 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 	else {
 		thread->status_variables.stvar[st_var_ConnPool_get_conn_failure]++;
 #ifdef PROXYSQL31
-		const bool first = thread->pipeline_enabled && thread->waiter_lists.empty(mybe->hostgroup_id);
+		const bool first = pgsql_thread___backend_pipeline_shadow && thread->pipeline_mode_for(mybe->hostgroup_id) == 1 && thread->waiter_lists.empty(mybe->hostgroup_id);
 		thread->enter_waiter(this, mybe->hostgroup_id);
 		// The first failed checkout supplies the pressure missing at intake.
 		if (first && !previous_status.empty() &&

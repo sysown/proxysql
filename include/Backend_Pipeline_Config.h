@@ -20,27 +20,29 @@ inline bool configure_rule(Rule& rule, const nlohmann::json& attrs, bool apply, 
 	return true;
 }
 
-inline bool configure_limits(const nlohmann::json& pipe, Policy& policy, Capacity& capacity) {
+inline bool configure_limits(const nlohmann::json& pipe, Settings& settings) {
 	if (!pipe.is_object() || pipe.contains("enabled")) return false;
-	// A malformed watchdog value must not silently disable the watchdog.
 	bool valid = true;
-	const auto limit = [&](const char* key, unsigned fallback, unsigned maximum) {
+	const auto limit = [&](const char* key, int minimum, int maximum) {
 		const auto it = pipe.find(key);
-		if (it == pipe.end()) return fallback;
-		if (!it->is_number_unsigned() || it->get<uint64_t>() > maximum) {
+		if (it == pipe.end()) return -1;
+		if (!it->is_number_unsigned() || it->get<uint64_t>() < static_cast<unsigned>(minimum) ||
+		    it->get<uint64_t>() > static_cast<unsigned>(maximum)) {
 			valid = false;
-			return 0u;
+			return -1;
 		}
-		return it->get<unsigned>();
+		return it->get<int>();
 	};
-	policy.fast_us = limit("fast_us", policy.fast_us, 60000000);
-	policy.samples = limit("samples", policy.samples, 255);
-	policy.cooldown_ms = limit("cooldown_ms", policy.cooldown_ms, 65535);
-	capacity.max_connections_pct = limit("max_connections_pct", capacity.max_connections_pct, 100);
-	capacity.depth = limit("depth", capacity.depth, 64);
-	capacity.stall_ms = limit("stall_ms", 0, UINT32_MAX);
-	return valid && policy.samples && policy.fast_us;
+	settings.mode = limit("mode", 0, 2);
+	settings.fast_us = limit("fast_us", 1, 60000000);
+	settings.samples = limit("samples", 1, 255);
+	settings.cooldown_ms = limit("cooldown_ms", 0, 65535);
+	settings.max_connections_pct = limit("max_connections_pct", 0, 100);
+	settings.depth = limit("depth", 0, 64);
+	settings.stall_ms = limit("stall_ms", 0, INT32_MAX);
+	return valid;
 }
+
 } // namespace backend_pipeline
 #endif
 

@@ -1,6 +1,6 @@
 # MySQL backend pipeline runtime configuration
 
-Both production builds support `mysql-backend_pipeline_mode` with values `off`, `shadow` and `on`. The 3.1 default is off and the 4.0 default is on. Shadow runs the ordinary session state machine while recording the same eligibility facts as worker mode. It sends no companions on behalf of the pipeline and reserves no worker capacity. Ordinary warning capture is controlled independently.
+Both production builds support `mysql-backend_pipeline_mode` with integer values `0` (off), `1` (on) and `2` (shadow). The 3.1 default is off and the 4.0 default is on. Shadow runs the ordinary session state machine while recording the same eligibility facts as worker mode. It sends no companions on behalf of the pipeline and reserves no worker capacity. Ordinary warning capture is controlled independently.
 
 ## Try it locally
 
@@ -14,19 +14,27 @@ The account requires SSL. The probe checks the server's session cipher and MySQL
 
 ## Runtime policy
 
-The global mode is a master switch. Hostgroup configuration can disable admission with `{"backend_pipeline":{"depth":0}}` or `{"backend_pipeline":{"max_connections_pct":0}}`. Without pipeline-specific hostgroup attributes, the defaults below apply. Hostgroups with ignored session variables remain excluded. An explicit matching rule may choose allow, learn or deny.
+The global numeric variables supply the defaults for all hostgroups. Each protocol uses its own `mysql-` or `pgsql-` prefix. A hostgroup can override any individual setting in `hostgroup_settings.backend_pipeline`, including mode. An omitted setting inherits the current global value, including after a global variable reload.
 
-Merge overrides into `mysql_hostgroup_attributes.hostgroup_settings` and load MySQL servers to runtime. The example lists the defaults under the ordinary default of warning handling enabled. When ordinary warning handling and warning logging are both disabled, the default pipeline policy uses ignore. An explicit capture or ignore setting must be compatible with ordinary warning handling.
+| Global variable suffix | Hostgroup key | Default |
+|---|---|---:|
+| `backend_pipeline_mode` | `mode` | 0 in 3.1, 1 in 4.0 |
+| `backend_pipeline_max_connections_pct` | `max_connections_pct` | 40 |
+| `backend_pipeline_depth` | `depth` | 64 |
+| `backend_pipeline_samples` | `samples` | 32 |
+| `backend_pipeline_fast_us` | `fast_us` | 500000 |
+| `backend_pipeline_cooldown_ms` | `cooldown_ms` | 1000 |
+| `backend_pipeline_stall_ms` | `stall_ms` | 0 |
+
+A hostgroup can disable admission with `mode=0`, `depth=0` or `max_connections_pct=0`. Explicit modes of 1 and 2 enable live pipelining and shadow observation respectively, even when the global mode is 0. Hostgroups with ignored session variables remain excluded. An explicit matching rule may choose allow, learn or deny.
+
+Merge overrides into `mysql_hostgroup_attributes.hostgroup_settings` and load MySQL servers to runtime. The example overrides two inherited values. When ordinary warning handling and warning logging are both disabled, the default pipeline policy uses ignore. An explicit capture or ignore setting must be compatible with ordinary warning handling.
 
 ```json
 {
   "backend_pipeline": {
-    "warnings": "capture",
-    "max_connections_pct": 40,
-    "depth": 64,
-    "samples": 32,
-    "fast_us": 500000,
-    "cooldown_ms": 1000
+    "mode": 1,
+    "max_connections_pct": 80
   }
 }
 ```
@@ -74,7 +82,7 @@ After reviewing any other pending admin changes, load the corresponding server a
 ```sql
 LOAD MYSQL SERVERS TO RUNTIME;
 LOAD MYSQL QUERY RULES TO RUNTIME;
-SET mysql-backend_pipeline_mode='shadow';
+SET mysql-backend_pipeline_mode=2;
 LOAD MYSQL VARIABLES TO RUNTIME;
 
 SELECT Variable_Name, Variable_Value FROM stats_mysql_global
@@ -82,7 +90,7 @@ WHERE Variable_Name LIKE 'Backend_pipeline_shadow_%'
 ORDER BY Variable_Name;
 ```
 
-Use `SET mysql-backend_pipeline_mode='off'` followed by `LOAD MYSQL VARIABLES TO RUNTIME` to stop new observations. In-flight measurements can still finish. Use `on` to admit live batches under pressure.
+Use `SET mysql-backend_pipeline_mode=0` followed by `LOAD MYSQL VARIABLES TO RUNTIME` to stop new observations on hostgroups that inherit the global mode. An explicit hostgroup mode also needs to be set to 0 or removed. In-flight measurements can still finish. Use `1` to admit live batches under pressure.
 
 ## Read the counters
 

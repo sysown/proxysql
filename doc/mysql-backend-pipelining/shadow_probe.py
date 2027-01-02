@@ -107,12 +107,12 @@ def prepared_checks(admin, frontend, db, mode, expect):
         locked = second.prepare(b"SELECT CAST(? AS SIGNED) FROM fixture.fast FOR SHARE")
         execute_number(second, locked, 15)
         expect(before, evaluated=1, reject_sql=1, ps_hits=0, ps_misses=0, eligible=0)
-        mode("off")
+        mode(0)
         before = counters(admin)
         execute_number(second, shared, 16)
         expect(before, evaluated=0, ps_hits=0, ps_misses=0, eligible=0)
         print("PASS locking PS excluded and shadow off")
-        mode("shadow")
+        mode(2)
         # A backend PREPARE containing @ can itself pin the session. Prepare
         # on the already pinned first session so the second uses global metadata.
         sql = b"SELECT CAST(? AS SIGNED) FROM fixture.fast WHERE @@session.autocommit=1"
@@ -122,13 +122,13 @@ def prepared_checks(admin, frontend, db, mode, expect):
         execute_number(second, variable, 17)
         expect(before, evaluated=1, reject_sql=1, ps_hits=0, ps_misses=0, eligible=0)
         print("PASS prepared variable read excluded using statement digest facts")
-        mode("off")
+        mode(0)
     db.rollback()
 
 
 def default_mode(binary):
     version = subprocess.check_output([binary, "--version"], text=True)
-    return "on" if "4.0." in version else "off"
+    return "1" if "4.0." in version else "0"
 
 
 def run(binary):
@@ -138,8 +138,28 @@ def run(binary):
             admin.execute("SELECT variable_value FROM global_variables WHERE variable_name=%s",
                           (protocol + "-backend_pipeline_mode",))
             check(admin.fetchone() == (expected,), (protocol, expected))
+            defaults = dict(backend_pipeline_max_connections_pct=40, backend_pipeline_depth=64,
+                            backend_pipeline_samples=32, backend_pipeline_fast_us=500000,
+                            backend_pipeline_cooldown_ms=1000, backend_pipeline_stall_ms=0)
+            if protocol == "mysql":
+                defaults.update(capture_warnings=2 * int(expected), connector_bypass=int(expected))
+            for key, value in defaults.items():
+                admin.execute("SELECT variable_value FROM runtime_global_variables WHERE variable_name=%s",
+                              (protocol + "-" + key,))
+                check(admin.fetchone() == (str(value),), (protocol, key, value))
+            admin.execute(f"SET {protocol}-backend_pipeline_mode=2")
+            admin.execute(f"LOAD {protocol.upper()} VARIABLES TO RUNTIME")
+            for invalid in ("ABC", "-1", "3", "1.5", "2x"):
+                admin.execute(f"SET {protocol}-backend_pipeline_mode=%s", (invalid,))
+                admin.execute(f"LOAD {protocol.upper()} VARIABLES TO RUNTIME")
+                for table in ("global_variables", "runtime_global_variables"):
+                    admin.execute(f"SELECT variable_value FROM {table} WHERE variable_name=%s",
+                                  (protocol + "-backend_pipeline_mode",))
+                    check(admin.fetchone() == ("2",), (protocol, invalid))
+            admin.execute(f"SET {protocol}-backend_pipeline_mode=%s", (expected,))
+            admin.execute(f"LOAD {protocol.upper()} VARIABLES TO RUNTIME")
         print("PASS runtime defaults", expected)
-        admin.execute("SET mysql-backend_pipeline_mode='off'")
+        admin.execute("SET mysql-backend_pipeline_mode=0")
         admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
         with server() as (sock, _), pymysql.connect(unix_socket=sock, user="root", autocommit=True) as root:
             setup = root.cursor()
@@ -181,7 +201,7 @@ def run(binary):
                     admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
                     admin.execute("SELECT variable_value FROM runtime_global_variables "
                                   "WHERE variable_name='mysql-backend_pipeline_mode'")
-                    check(admin.fetchone() == (value,), value)
+                    check(admin.fetchone() == (str(value),), value)
 
                 def expect(before, **expected):
                     after = counters(admin)
@@ -191,7 +211,7 @@ def run(binary):
 
                 setup.execute("SET GLOBAL log_output='TABLE'")
                 setup.execute("SET GLOBAL general_log=ON")
-                mode("shadow")
+                mode(2)
                 for _ in range(4):
                     lookup()
                 before = expect(initial, evaluated=4, ready=4, as_is=4, completed=4, eligible=4, failed=0)
@@ -370,21 +390,43 @@ def run(binary):
                 reload_settings()
                 lookup()
                 before = expect(before, ready=1, completed=1)
-                print("PASS whole-number cap from 1 through 100 required")
+                print("PASS zero cap disables admission and invalid caps are rejected")
                 settings["backend_pipeline"]["warnings"] = "preserve"
                 reload_settings()
                 lookup()
                 before = expect(before, reject_policy=1, ready=0)
                 print("PASS warning policy requires compatible explicit capture or ignore")
-                mode("off")
+                mode(0)
                 lookup()
                 expect(before, evaluated=0, ready=0)
                 print("PASS deny precedence, hostgroup opt-out and runtime off")
 
                 settings["backend_pipeline"]["warnings"] = "capture"
                 settings["handle_warnings"] = 1
+                settings["backend_pipeline"]["mode"] = 2
                 reload_settings()
-                mode("shadow")
+                before = counters(admin)
+                lookup()
+                before = expect(before, evaluated=1, ready=1, completed=1)
+                mode(2)
+                settings["backend_pipeline"]["mode"] = 0
+                reload_settings()
+                lookup()
+                before = expect(before, evaluated=0, ready=0)
+                settings["backend_pipeline"].pop("mode")
+                depth = settings["backend_pipeline"].pop("depth")
+                reload_settings()
+                admin.execute("SET mysql-backend_pipeline_depth=0")
+                admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+                lookup()
+                before = expect(before, reject_policy=1, ready=0)
+                settings["backend_pipeline"]["depth"] = depth
+                reload_settings()
+                lookup()
+                before = expect(before, ready=1, completed=1)
+                admin.execute("SET mysql-backend_pipeline_depth=64")
+                admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+                print("PASS hostgroup mode overrides and live global depth inheritance")
                 prepared_checks(admin, frontend, db, mode, expect)
 
                 # Shadow eligibility is independent of the live lease cap.
@@ -399,7 +441,7 @@ def run(binary):
                 admin.execute("UPDATE mysql_query_rules SET destination_hostgroup=18,attributes=%s WHERE rule_id=10",
                               (json.dumps(rule),))
                 admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
-                mode("shadow")
+                mode(2)
                 with pymysql.connect(unix_socket=frontend, user="reader", password=READER_PASSWORD,
                                      database="fixture", autocommit=True, read_timeout=8) as other:
                     c = other.cursor()

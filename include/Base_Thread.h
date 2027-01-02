@@ -249,6 +249,11 @@ public:
 	 *   backend connections. See refresh_hostgroup_strings().
 	 */
 	HostgroupStringsMap hostgroup_strings;
+#ifdef PROXYSQL31
+	backend_pipeline::Settings pipeline_defaults = backend_pipeline::Settings::defaults();
+	bool pipeline_mode_overrides = false;
+	bool pipeline_override_active = false;
+#endif
 	/** @brief servers_table_version that 'hostgroup_strings' was copied at. */
 	unsigned int hostgroup_strings_version { 0 };
 	/**
@@ -265,12 +270,37 @@ public:
 		HostgroupStringsMap fresh;
 		hostgroup_strings_version = hgm->copy_hostgroup_strings(fresh);
 		hostgroup_strings.swap(fresh);
+#ifdef PROXYSQL31
+		pipeline_mode_overrides = pipeline_override_active = false;
+		for (const auto& entry : hostgroup_strings) {
+			pipeline_mode_overrides |= entry.second.pipeline.mode >= 0;
+			pipeline_override_active |= entry.second.pipeline.mode > 0;
+		}
+#endif
 	}
 	/** @brief This thread's copy of hostgroup 'hid' attribute strings, nullptr if none is set. */
 	const HostgroupStrings* hostgroup_strings_for(unsigned int hid) const {
 		const auto it = hostgroup_strings.find(hid);
 		return it != hostgroup_strings.end() ? &it->second : nullptr;
 	}
+#ifdef PROXYSQL31
+	int pipeline_mode_for(unsigned int hid) const {
+		if (pipeline_mode_overrides) {
+			const auto* settings = hostgroup_strings_for(hid);
+			if (settings && settings->pipeline.mode >= 0) return settings->pipeline.mode;
+		}
+		return pipeline_defaults.mode;
+	}
+	backend_pipeline::Settings pipeline_settings_for(unsigned int hid) const {
+		const auto* settings = hostgroup_strings_for(hid);
+		return settings ? settings->pipeline.effective(pipeline_defaults) : pipeline_defaults;
+	}
+	backend_pipeline::Policy pipeline_policy_for(unsigned int hid, backend_pipeline::Warnings default_warnings = backend_pipeline::Warnings::Default) const {
+		auto policy = pipeline_settings_for(hid).policy();
+		if (policy.warnings == backend_pipeline::Warnings::Default) policy.warnings = default_warnings;
+		return policy;
+	}
+#endif
 	Base_Thread();
 	~Base_Thread();
 	template<typename T, typename S>

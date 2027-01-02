@@ -51,6 +51,9 @@ def exercise(binary, port, compression, modern, root, total_clock):
                       "VALUES(17,'127.0.0.1',%s,1,%s,8)", (port, compression))
         settings = {"handle_warnings": 0, "capture_warnings": 0, "connector_bypass": 1, "backend_pipeline": {
             "depth": 32, "warnings": "ignore", "max_connections_pct": 50}}
+        hostgroup_mode = compression == 0 and modern
+        if hostgroup_mode:
+            settings['backend_pipeline']['mode'] = 1
         admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
                       (json.dumps(settings),))
         admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
@@ -62,7 +65,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
                       " VALUES(10,1,'reader',17,0,%s,1)", (json.dumps(rule),))
         admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
         admin.execute("SET mysql-enable_server_deprecate_eof=%s", ('true' if modern else 'false',))
-        admin.execute("SET mysql-backend_pipeline_mode='on'")
+        admin.execute("SET mysql-backend_pipeline_mode=%s", (0 if hostgroup_mode else 1,))
         admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
         clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user="reader",
                    password=READER_PASSWORD, database="fixture", autocommit=True, read_timeout=4)) for _ in range(24)]
@@ -566,7 +569,7 @@ def production_defaults(binary, port):
         admin.execute("SELECT Variable_Name,Variable_Value FROM stats_mysql_global WHERE Variable_Name IN "
                       "('Backend_direct_text_rows','Backend_direct_text_metadata')")
         direct = {name:int(value) for name,value in admin.fetchall()}
-        enabled = default_mode(binary) == "on"
+        enabled = default_mode(binary) == "1"
         check(all(value > 0 if enabled else value == 0 for value in direct.values()), direct)
         # Ordinary warning capture and learning are independent of sharing.
         if enabled:
@@ -579,7 +582,7 @@ def production_defaults(binary, port):
                           "WHERE Variable_Name='Backend_warning_predictions'")
             check(int(admin.fetchone()[0]) > 0, "default predictor")
         else:
-            admin.execute("SET mysql-backend_pipeline_mode='on'")
+            admin.execute("SET mysql-backend_pipeline_mode=1")
             admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
         invalid = {'capture_warnings': False, 'connector_bypass': 'false'}
         admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
@@ -599,6 +602,45 @@ def production_defaults(binary, port):
         admin.execute('DELETE FROM mysql_hostgroup_attributes WHERE hostgroup_id=17')
         admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
         print('PASS invalid numeric settings preserve tier defaults', flush=True)
+        # The existing hostgroup inherits changes to the global variables without a servers reload.
+        admin.execute("SET mysql-connector_bypass=1")
+        admin.execute("SET mysql-capture_warnings=2")
+        admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+        before = direct_counts()
+        cur.execute("SELECT n FROM fast WHERE id=1")
+        check(cur.fetchone() == (12,), 'globally enabled bypass')
+        after = direct_counts()
+        check(all(after[key] - before[key] == 1 for key in before), (before, after))
+
+        def predictions():
+            admin.execute("SELECT Variable_Value FROM stats_mysql_global WHERE Variable_Name='Backend_warning_predictions'")
+            return int(admin.fetchone()[0])
+
+        def warning_query():
+            cur.execute("SELECT CAST('global-warning' AS UNSIGNED)")
+            cur.fetchall()
+            cur.execute("SHOW WARNINGS")
+            check(len(cur.fetchall()) == 1, 'global warning capture')
+
+        before_predictions = predictions()
+        warning_query()
+        warning_query()
+        check(predictions() > before_predictions, 'globally enabled prediction')
+        admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
+                      (json.dumps({'capture_warnings': 1, 'connector_bypass': 0}),))
+        admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+        before = direct_counts()
+        before_predictions = predictions()
+        cur.execute("SELECT n FROM fast WHERE id=1")
+        check(cur.fetchone() == (12,), 'hostgroup disabled bypass')
+        warning_query()
+        check(direct_counts() == before and predictions() == before_predictions, 'ordinary hostgroup overrides')
+        admin.execute('DELETE FROM mysql_hostgroup_attributes WHERE hostgroup_id=17')
+        admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+        admin.execute('SET mysql-connector_bypass=%s', (int(enabled),))
+        admin.execute('SET mysql-capture_warnings=%s', (2 * int(enabled),))
+        admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
+        print('PASS global ordinary defaults with hostgroup overrides', flush=True)
         wires = [binary_client(db) for db in clients[:12]]
         for _ in range(12):
             with under_pressure(admin, clients, wires, ["SELECT n FROM fast WHERE id=1"] * len(wires)):
@@ -650,7 +692,7 @@ def isolation(binary, port, root):
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,match_pattern,timeout,apply) VALUES"
                       "(1,1,'reader','^SELECT 777$',150,0),(2,1,'reader','WHERE id=2$',150,0)")
         admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
-        admin.execute("SET mysql-backend_pipeline_mode='on'")
+        admin.execute("SET mysql-backend_pipeline_mode=1")
         admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
         clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user="reader",
                    password=READER_PASSWORD, database="fixture", autocommit=True, read_timeout=5)) for _ in range(26)]

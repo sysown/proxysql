@@ -447,7 +447,7 @@ bool PgSQL_Session::pipeline_try_join() {
 		auto* counts = thread->status_variables.stvar + st_var_pipeline_evaluated;
 		if (id) pipeline_shadow.prepared(true, counts);
 		pipeline_shadow.key = key;
-		pipeline_shadow.policy = conn->parent->myhgc->pipeline_policy.load();
+		pipeline_shadow.policy = thread->pipeline_policy_for(conn->parent->myhgc->hid, backend_pipeline::Warnings::InBand);
 		pipeline_shadow.before_sync();
 		pipeline_shadow.start(thread->pipeline_history, current_hostgroup, qpo->pipeline.admission, monotonic_time(), counts);
 		return true;
@@ -459,7 +459,7 @@ bool PgSQL_Session::pipeline_promote(PgSQL_Connection* conn) {
 	if (!conn->native_mode || thread->waiter_lists.empty(current_hostgroup) ||
 	    !conn->native_outbuf.empty() || !conn->native_ssl_outbuf.empty() || !conn->native_framer.empty()) return false;
 	auto* server = conn->parent;
-	const auto capacity = server->myhgc->pipeline_capacity.load();
+	const auto capacity = thread->pipeline_settings_for(server->myhgc->hid).capacity();
 	if (!backend_pipeline::reserve(server, capacity)) return false;
 	auto lease = std::make_unique<pgsql_pipeline::Lease>(*thread, conn, capacity);
 	unsigned id = status == PROCESSING_STMT_EXECUTE ? CurrentQuery.extended_query_info.stmt_backend_id : 0;

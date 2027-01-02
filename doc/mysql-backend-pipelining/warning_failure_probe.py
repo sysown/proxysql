@@ -167,7 +167,7 @@ def exercise(binary, backend_port, fault, replacement_port):
                       "VALUES(10,1,'reader',17,0,%s,1)", (json.dumps(rule),))
         admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
         admin.execute("SET mysql-enable_server_query_attributes='false'")
-        admin.execute("SET mysql-backend_pipeline_mode='on'")
+        admin.execute("SET mysql-backend_pipeline_mode=1")
         admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
         clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password=READER_PASSWORD,
                    database='fixture', autocommit=True, read_timeout=4)) for _ in range(5)]

@@ -6,7 +6,7 @@ The pipeline reuses ordinary multiplexing, backend matching and the existing que
 
 ## Run shadow mode
 
-The default is `off` in 3.1 and `on` in 4.0. Both support `off`, `shadow` and `on`. Live sharing uses the native transport and default learning policy. Each protocol has its own global mode, rule table, hostgroup settings, worker history and statistics. The default policy learns digests without special hostgroup settings. Hostgroup settings can override the limits or disable admission. They cannot enable a mode disabled globally.
+The global mode defaults to 0 (off) in 3.1 and 1 (on) in 4.0. Both support integer modes 0 (off), 1 (on) and 2 (shadow). Live sharing uses the native transport and default learning policy. Each protocol has its own global mode, rule table, hostgroup settings, worker history and statistics. The default policy learns digests without special hostgroup settings. Each hostgroup inherits the current global numeric mode and policy defaults, and can override any of them independently.
 
 For a test fixture with a reader in hostgroup 17, merge these attributes with any existing settings. This example assumes new rows.
 
@@ -19,14 +19,14 @@ INSERT INTO pgsql_query_rules(rule_id,active,username,destination_hostgroup,attr
 VALUES (10,1,'reader',17,'{"backend_pipeline":{"admission":"allow"}}',1);
 LOAD PGSQL QUERY RULES TO RUNTIME;
 
-SET pgsql-backend_pipeline_mode='shadow';
+SET pgsql-backend_pipeline_mode=2;
 LOAD PGSQL VARIABLES TO RUNTIME;
 
 SELECT Variable_Name, Variable_Value FROM stats_pgsql_global
 WHERE Variable_Name LIKE 'Backend_pipeline_shadow_%';
 ```
 
-As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny` or rewrite vetoes admission. Set `backend_pipeline.depth` or `backend_pipeline.max_connections_pct` to 0 to disable admission on that hostgroup. Set `backend_pipeline.cooldown_ms` to 0 to disable the timed cooldown. Both protocols validate the same capacity and timing fields. Shadow mode does not reserve capacity or require waiters. PostgreSQL notices travel with the response, so there is no MySQL warning setting.
+As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny` or rewrite vetoes admission. Set `backend_pipeline.depth` or `backend_pipeline.max_connections_pct` to 0 to disable admission on that hostgroup. Set `backend_pipeline.cooldown_ms` to 0 to disable the timed cooldown. Both protocols validate the same global capacity and timing fields and their hostgroup overrides. Shadow mode does not reserve capacity or require waiters. PostgreSQL notices travel with the response, so there is no MySQL warning setting.
 
 ## Code shared with MySQL
 
@@ -54,7 +54,7 @@ Use the normal build for either tier. The default hostgroup policy learns eligib
 
 ```sql
 SET pgsql-use_native_backend_protocol='true';
-SET pgsql-backend_pipeline_mode='on';
+SET pgsql-backend_pipeline_mode=1;
 LOAD PGSQL VARIABLES TO RUNTIME;
 SELECT Variable_Name, Variable_Value FROM stats_pgsql_global
 WHERE Variable_Name LIKE 'Backend_pipeline_bench_%';

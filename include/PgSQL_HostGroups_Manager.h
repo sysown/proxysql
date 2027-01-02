@@ -264,8 +264,7 @@ class PgSQL_SrvList: public BaseSrvList<PgSQL_HGC> {
 class PgSQL_HGC: public BaseHGC<PgSQL_HGC> {
 	public:
 #ifdef PROXYSQL31
-	std::atomic<backend_pipeline::Policy> pipeline_policy { backend_pipeline::Policy{backend_pipeline::Warnings::InBand} };
-	std::atomic<backend_pipeline::Capacity> pipeline_capacity { backend_pipeline::Capacity{} };
+	backend_pipeline::Settings pipeline_settings;
 #endif
 	PgSQL_HGC(int _hid) : BaseHGC<PgSQL_HGC>(_hid) {}
 	PgSQL_SrvC *get_random_MySrvC(char * gtid_uuid, uint64_t gtid_trxid, int max_lag_ms, PgSQL_Session *sess, bool respect_priority = false);

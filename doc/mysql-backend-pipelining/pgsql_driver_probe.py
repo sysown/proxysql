@@ -46,7 +46,7 @@ def receive(db, i, error=None, allow_timeout=False, expected=None):
 def run(binary, tls):
     with postgres(True, tls) as (port, password, directory), proxy(binary, pgsql=True) as (admin, frontend), ExitStack() as stack:
         admin.execute("SET pgsql-use_native_backend_protocol='true'")
-        admin.execute("SET pgsql-backend_pipeline_mode='on'")
+        admin.execute("SET pgsql-backend_pipeline_mode=1")
         admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
         admin.execute("INSERT INTO pgsql_servers(hostgroup_id,hostname,port,max_connections,use_ssl) VALUES(17,'127.0.0.1',%s,4,%s)", (port, int(tls)))
         admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
@@ -205,11 +205,11 @@ def isolation(binary):
     """Each client keeps its own outcome, whatever happens to the others in its batch."""
     with postgres(True, False) as (port, password, directory), proxy(binary, pgsql=True) as (admin, frontend), ExitStack() as stack:
         admin.execute("SET pgsql-use_native_backend_protocol='true'")
-        admin.execute("SET pgsql-backend_pipeline_mode='on'")
+        admin.execute("SET pgsql-backend_pipeline_mode=0")
         admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
         admin.execute("INSERT INTO pgsql_servers(hostgroup_id,hostname,port,max_connections) VALUES(17,'127.0.0.1',%s,2)", (port,))
         admin.execute("INSERT INTO pgsql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
-                      (json.dumps({"backend_pipeline": {"depth": 16, "max_connections_pct": 50}}),))
+                      (json.dumps({"backend_pipeline": {"mode": 1, "depth": 16, "max_connections_pct": 50}}),))
         admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
         admin.execute("INSERT INTO pgsql_users(username,password,default_hostgroup) VALUES('reader',%s,17)", (password,))
         admin.execute("LOAD PGSQL USERS TO RUNTIME")

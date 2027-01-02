@@ -1,6 +1,6 @@
 # Worker-owned MySQL backend batches
 
-Both tiers support `mysql-backend_pipeline_mode` with values `off`, `shadow` and `on`. On mode shares compatible connections under local checkout pressure. See [runtime defaults](shadow.md) and the [admission reference](admission-review.md).
+Both tiers support `mysql-backend_pipeline_mode` with integer values `0` (off), `1` (on) and `2` (shadow). On mode shares compatible connections under local checkout pressure. See [runtime defaults](shadow.md) and the [admission reference](admission-review.md).
 
 ## Build and verify
 
