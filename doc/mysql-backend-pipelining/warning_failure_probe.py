@@ -150,7 +150,7 @@ def error(wire, code, message=None):
         check(message.encode() in pkt, pkt)
 
 
-def exercise(binary, backend_port, fault):
+def exercise(binary, backend_port, fault, replacement_port):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,max_connections) "
                       "VALUES(17,'127.0.0.1',%s,3)", (backend_port,))
@@ -262,6 +262,22 @@ def exercise(binary, backend_port, fault):
         check(after['aborted'] == before['aborted'], (before, after))
         print('PASS transport failure retries only the unresolved follower through ordinary execution', flush=True)
 
+        time.sleep(1.05)
+        before = stats(admin)
+        fault.arm('SELECT SLEEP(2)')
+        with under_pressure(admin, clients, pair, ['SELECT 42', 'SELECT 43'], limit=3):
+            check(pair[0].result(1) == ([b'\x0242'], 0), 'completed primary')
+            check(fault.triggered.wait(2), 'companion reached')
+            admin.execute("UPDATE mysql_servers SET status='OFFLINE_SOFT' WHERE hostgroup_id=17")
+            admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,max_connections) "
+                          "VALUES(17,'127.0.0.1',%s,3)", (replacement_port,))
+            admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+            check(pair[1].result(1) == ([b'\x0243'], 0), 'ordinary retry on online server')
+        after = stats(admin)
+        check(after['submitted'] == before['submitted'] + 2, (before, after))
+        check(after['aborted'] == before['aborted'], (before, after))
+        print('PASS backend offline retries only the unresolved follower on an online server', flush=True)
+
 
 
 def main():
@@ -273,7 +289,7 @@ def main():
             c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY %s", (READER_PASSWORD,))
             c.execute("GRANT SELECT ON fixture.* TO 'reader'@'127.0.0.1'")
         with relay(port) as (backend_port, fault):
-            exercise(Path(sys.argv[1]).resolve(), backend_port, fault)
+            exercise(Path(sys.argv[1]).resolve(), backend_port, fault, port)
 
 
 if __name__ == '__main__':

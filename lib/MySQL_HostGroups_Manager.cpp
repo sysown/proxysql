@@ -7227,14 +7227,16 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 			const int8_t handle_warnings = j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
 			myhgc->attributes.handle_warnings = handle_warnings;
 #ifdef PROXYSQL31
-			const auto capture_warnings = j.find("capture_warnings");
-			if (capture_warnings != j.end()) {
-				if (capture_warnings->is_boolean()) myhgc->capture_warnings.store(capture_warnings->get<bool>());
-				else proxy_error("Invalid capture_warnings setting for MySQL hostgroup %u\n", hid);
-			}
-			if (j.contains("learn_warnings")) myhgc->learn_warnings.store(j["learn_warnings"] == true);
-			if (j.contains("direct_text_rows")) myhgc->direct_text_rows.store(j["direct_text_rows"] == true);
-			if (j.contains("direct_text_metadata")) myhgc->direct_text_metadata.store(j["direct_text_metadata"] == true);
+			const auto set_bool_setting = [&](const char* key, std::atomic<bool>& setting) {
+				const auto value = j.find(key);
+				if (value == j.end()) return;
+				if (value->is_boolean()) setting.store(value->get<bool>());
+				else proxy_error("Invalid %s setting for MySQL hostgroup %u\n", key, hid);
+			};
+			set_bool_setting("capture_warnings", myhgc->capture_warnings);
+			set_bool_setting("learn_warnings", myhgc->learn_warnings);
+			set_bool_setting("direct_text_rows", myhgc->direct_text_rows);
+			set_bool_setting("direct_text_metadata", myhgc->direct_text_metadata);
 			const auto pipe = j.find("backend_pipeline");
 			if (pipe != j.end()) {
 				myhgc->pipeline_policy.store({});

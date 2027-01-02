@@ -370,7 +370,10 @@ struct Lease {
 			++stats[st_var_pipeline_timeouts];
 			return false;
 		}
-		if (conn->parent->get_status() != MYSQL_SERVER_STATUS_ONLINE) return false;
+		if (conn->parent->get_status() != MYSQL_SERVER_STATUS_ONLINE) {
+			transport_failure = true;
+			return false;
+		}
 		int events = 0;
 		if (collecting) {
 			collecting = false;

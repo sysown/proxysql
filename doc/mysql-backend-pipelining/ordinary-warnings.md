@@ -1,6 +1,6 @@
 # Capturing warnings during ordinary execution
 
-Configure `mysql_hostgroup_attributes.hostgroup_settings` with `{"handle_warnings": 1, "capture_warnings": true}` in either product tier. The setting defaults to false in 3.1 and true in 4.0. It is independent of the global backend pipeline mode and its hostgroup policy. It defaults to false. Effective warning handling and query digests supply the warning count through the existing connector path.
+Configure `mysql_hostgroup_attributes.hostgroup_settings` with `{"handle_warnings": 1, "capture_warnings": true}` in either product tier. The setting defaults to false in 3.1 and true in 4.0. It is independent of the global backend pipeline mode and its hostgroup policy. Effective warning handling and query digests supply the warning count through the existing connector path.
 
 When a normally executed query or prepared execution actually reports warnings, ProxySQL retains the count from the primary response, runs its existing result encoder and completes the original request's accounting and session-state transitions. The session keeps the backend attached while the existing `SHOW_WARNINGS` state invokes the asynchronous connector to retrieve a buffered `SHOW WARNINGS` result. The ordinary session remains the connection's owner. Only the warning-induced pin is avoided, using the existing multiplexing state and `finishQuery()` for the release decision. A transaction, temporary table, routing restriction or other existing pin still applies.
 

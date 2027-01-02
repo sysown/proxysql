@@ -41,7 +41,7 @@ This is a fixed-batch implementation. The longer-lived sliding window, increment
 
 Use the detailed [MySQL admission reference](admission-review.md), [MySQL driver](driver.md), [PostgreSQL driver](../pgsql-backend-pipelining.md) and [configuration and counters](shadow.md) for the implemented behavior. The [worker ownership design](worker-ownership.md) and [operating policy](operating-policy.md) describe the architectural evolution and remaining work.
 
-Admission uses the existing parsed query metadata. There is no additional SQL parser, SQL template, identifier qualification, projection-type, row-count or result-size gate.
+Admission uses the existing parsed query metadata. There is no additional SQL parser, SQL template, table-name qualification, projection-type, row-count or result-size gate. PostgreSQL requires explicit `pg_catalog` qualification for recognized function calls whose identity depends on function lookup; SQL grammar constructs such as `COALESCE` remain eligible.
 
 ## Original design proposal
 
@@ -56,7 +56,7 @@ Build and measure two optimizations separately.
 
 The second condition is stronger than ordinary multiplexing. With ordinary checkout, ProxySQL can decide *after* A whether to pin, reset, retry or release the connection. In a pipeline B may already have executed. A result parser cannot undo that decision.
 
-The original staged deployment plan began with a dedicated read hostgroup and explicitly approved queries. The current experiment supports text and prepared executions and imposes no fixed projection or result-size gate. Start with shadow mode, then validate worker ownership before testing real batches. Ordinary processing handles misses.
+The original staged deployment plan began with a dedicated read hostgroup and explicitly approved queries. The implementation now supports text and prepared executions and imposes no fixed projection or result-size gate. Shadow mode remains available for observing admission, and ordinary processing handles misses.
 
 ## Evidence and limits
 
@@ -158,15 +158,15 @@ The first shadow implementation has several [additional restrictions](admission-
 
 For the first shared canary in `ignore` mode require effective `handle_warnings_enabled() == false` **and** warning logging off. Apply the existing warning-count policy to frontend packets even then. Do not change these settings automatically. Require explicit `ignore` or `capture` for every pipeline. Missing or incompatible settings leave the request on the ordinary path with its existing warning behavior.
 
-`capture` pairs every primary with its own `SHOW WARNINGS` command and stores the buffered diagnostics in the logical session. The [worker driver](driver.md#warning-capture) implements the pairing in the benchmark build. In capture mode FIFO completion and the request deadline apply to the entire pair.
+`capture` pairs every primary with its own `SHOW WARNINGS` command and stores the buffered diagnostics in the logical session. The [worker driver](driver.md#warning-capture) implements the pairing in both product versions. In capture mode FIFO completion and the request deadline apply to the entire pair.
 
-Ordinary MySQL execution also supports an independent opt-in `capture_warnings` hostgroup setting in the 4.0 build. See [ordinary warning capture and transport reuse](ordinary-warnings.md) for its lifecycle, cache behavior and the benchmark-only learned companion optimization.
+Ordinary MySQL execution also supports an independent `capture_warnings` hostgroup setting in both versions, enabled by default in 4.0. See [ordinary warning capture and transport reuse](ordinary-warnings.md) for its lifecycle, cache behavior and learned companion optimization.
 
 ## Wire path
 
 ### Session-owned row forwarding
 
-The [ordinary reader](../../lib/mysql_connection.cpp) now implements the depth-one experiment in benchmark builds. With `direct_text_rows` enabled, it forwards encoded row payloads through the existing result writer before the connector splits individual fields. See the [design and limits](ordinary-warnings.md#direct-text-rows). Prepared execution already has a length-aware binary path in `MySQL_ResultSet::add_row(MYSQL_ROWS*)` and `add_row2`.
+The [ordinary reader](../../lib/mysql_connection.cpp) supports depth-one forwarding in both versions. With `direct_text_rows` enabled, it forwards validated encoded row payloads through the existing result writer before the connector splits individual fields. See the [design and limits](ordinary-warnings.md#direct-text-rows). Prepared execution already has a length-aware binary path in `MySQL_ResultSet::add_row(MYSQL_ROWS*)` and `add_row2`.
 
 The following section describes the original proposal for a broader transport change.
 

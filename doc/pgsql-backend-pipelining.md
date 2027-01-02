@@ -2,7 +2,7 @@
 
 Both normal product builds can execute independent reads from multiple frontends on a worker-owned PostgreSQL connection. Existing native extended-query batching for one frontend remains independent.
 
-The pipeline reuses ordinary multiplexing and backend matching, and the shared ParserSQL classification admits complete read-only statements with known functions. Unknown or unsafe calls use ordinary execution. Database-defined views and operators with hidden session-dependent side effects require an explicit deny policy.
+The pipeline reuses ordinary multiplexing and backend matching. The shared ParserSQL classification admits complete read-only statements, SQL expression constructs such as `COALESCE`, and recognized functions explicitly qualified with `pg_catalog`. Other PostgreSQL calls use ordinary execution because function name and arguments can resolve to user-defined overloads. Custom operator syntax also uses ordinary execution. Database-defined views, ordinary operators and casts with hidden session-dependent side effects require an explicit deny policy.
 
 ## Run shadow mode
 

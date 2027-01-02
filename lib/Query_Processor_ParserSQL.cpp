@@ -791,17 +791,18 @@ static bool pipeline_safe_node(const AstNode& node) {
         case NodeType::NODE_FUNCTION_CALL: {
             if (node.flags & (FLAG_FUNCTION_TABLE | FLAG_FUNCTION_MYSQL_SPACE)) return false;
             auto name = node.value();
-            // Qualified MySQL functions are stored routines. Only explicit
-            // pg_catalog functions can use the PostgreSQL qualified form.
-            if (node.flags & FLAG_FUNCTION_QUALIFIED) {
-                if constexpr (D == Dialect::PostgreSQL) {
-                    constexpr char schema[] = "pg_catalog.";
-                    if (name.len <= sizeof(schema) - 1 ||
-                        strncasecmp(name.ptr, schema, sizeof(schema) - 1)) return false;
-                    name.ptr += sizeof(schema) - 1;
-                    name.len -= sizeof(schema) - 1;
-                } else return false;
-            }
+            if constexpr (D == Dialect::PostgreSQL) {
+                // SQL grammar constructs do not use function lookup. Other
+                // unqualified calls may resolve to user-defined overloads.
+                if (!(node.flags & FLAG_FUNCTION_QUALIFIED))
+                    return name.equals_ci("COALESCE", 8) || name.equals_ci("NULLIF", 6) ||
+                        name.equals_ci("GREATEST", 8) || name.equals_ci("LEAST", 5);
+                constexpr char schema[] = "pg_catalog.";
+                if (name.len <= sizeof(schema) - 1 ||
+                    strncasecmp(name.ptr, schema, sizeof(schema) - 1)) return false;
+                name.ptr += sizeof(schema) - 1;
+                name.len -= sizeof(schema) - 1;
+            } else if (node.flags & FLAG_FUNCTION_QUALIFIED) return false;
             return pipeline_builtin<D>(name);
         }
         case NodeType::NODE_IDENTIFIER:
@@ -840,6 +841,17 @@ static bool pipeline_safe_node(const AstNode& node) {
             return true;
         // Common SELECT structures and built-in expression syntax. The
         // children are checked too, including subqueries and CTE bodies.
+        case NodeType::NODE_BINARY_OP:
+        case NodeType::NODE_UNARY_OP:
+            if (node.value().equals_ci(":=", 2)) return false;
+            if constexpr (D == Dialect::PostgreSQL) {
+                if (node.flags & FLAG_PG_OPERATOR) {
+                    const auto op = node.value();
+                    return op.equals_ci("IS DISTINCT FROM", 16) ||
+                        op.equals_ci("IS NOT DISTINCT FROM", 20) || op.equals_ci("COLLATE", 7);
+                }
+            }
+            return true;
         case NodeType::NODE_SELECT_STMT:
         case NodeType::NODE_SELECT_OPTIONS:
         case NodeType::NODE_SELECT_ITEM_LIST:
@@ -857,14 +869,6 @@ static bool pipeline_safe_node(const AstNode& node) {
         case NodeType::NODE_SCHEMA_REF:
         case NodeType::NODE_QUALIFIED_NAME:
         case NodeType::NODE_EXPRESSION:
-        case NodeType::NODE_BINARY_OP:
-            if (node.value().equals_ci(":=", 2)) return false;
-            if constexpr (D == Dialect::PostgreSQL) {
-                const auto op = node.value();
-                if (op.len >= 8 && !strncasecmp(op.ptr, "OPERATOR", 8)) return false;
-            }
-            return true;
-        case NodeType::NODE_UNARY_OP:
         case NodeType::NODE_LITERAL_INT:
         case NodeType::NODE_LITERAL_FLOAT:
         case NodeType::NODE_LITERAL_STRING:

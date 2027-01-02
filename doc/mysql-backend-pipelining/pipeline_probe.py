@@ -579,6 +579,24 @@ def production_defaults(binary, port):
         else:
             admin.execute("SET mysql-backend_pipeline_mode='on'")
             admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+        invalid = dict.fromkeys(('capture_warnings', 'learn_warnings', 'direct_text_rows', 'direct_text_metadata'), 'false')
+        admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
+                      (json.dumps(invalid),))
+        admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+        def direct_counts():
+            admin.execute("SELECT Variable_Name,Variable_Value FROM stats_mysql_global WHERE Variable_Name IN "
+                          "('Backend_direct_text_rows','Backend_direct_text_metadata')")
+            return {name: int(value) for name, value in admin.fetchall()}
+        before = direct_counts()
+        cur.execute("SELECT n FROM fast WHERE id=1")
+        check(cur.fetchone() == (12,), 'lookup with invalid boolean settings')
+        after = direct_counts()
+        check(all(after[key] - before[key] == int(enabled) for key in before), (before, after))
+        log = (Path(frontend).parent / 'log').read_text()
+        check(all(f'Invalid {key} setting' in log for key in invalid), 'invalid settings logged')
+        admin.execute('DELETE FROM mysql_hostgroup_attributes WHERE hostgroup_id=17')
+        admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
+        print('PASS invalid boolean settings preserve tier defaults', flush=True)
         wires = [binary_client(db) for db in clients[:12]]
         for _ in range(12):
             with under_pressure(admin, clients, wires, ["SELECT n FROM fast WHERE id=1"] * len(wires)):
