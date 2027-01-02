@@ -5436,12 +5436,6 @@ void PgSQL_Session::pipeline_shadow_begin() {
 		++counts[st_var_pipeline_reject_sql];
 		return;
 	}
-	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
-	if (!parsersql_pipeline_select_pgsql(stmt ? stmt->query : reinterpret_cast<const char*>(CurrentQuery.QueryPointer),
-	    stmt ? stmt->query_length : CurrentQuery.QueryLength, !scs || strcmp(scs, "off"))) {
-		++counts[st_var_pipeline_reject_sql];
-		return;
-	}
 	pipeline_shadow.stage = Observation::Checkout;
 }
 

@@ -19,12 +19,7 @@ enum Query_Classification_Field : unsigned {
 	QC_COMMAND = 0,            // command type, for the commands counters and the session
 	QC_CONNECTION_FACTS = 1,   // what decides multiplexing: temporary table, lock, user variable...
 	QC_DIGEST_SCAN = 2,        // PostgreSQL: pgsql_digest_scan()
-#ifdef PROXYSQL31
-	QC_PIPELINE_SAFE = 3,      // complete SQL, with the session lexical mode
-	QC_FIELDS = 4
-#else
 	QC_FIELDS = 3
-#endif
 };
 
 // A bounded, worker-local cache of everything derived from a digest text: one entry per

@@ -38,7 +38,7 @@ The [benchmark harness](bench/README.md#cooldown-sweep) uses the switch as an ex
 
 ## Where the backend changes hands
 
-1. `MySQL_Session::pipeline_shadow_begin` applies the same routing, session and digest checks in both modes. A pinned session bypasses the path. The existing ParserSQL adapter classifies calls on the complete SQL under the session's lexical mode, using the worker classification cache. A prepared execution uses its statement text and digest facts.
+1. `MySQL_Session::pipeline_shadow_begin` applies the same routing, session and digest checks in both modes. A pinned session bypasses the path. A prepared execution uses its existing digest and digest facts. General function filtering is deferred until the parser exposes the function list.
 2. Before checkout a fresh request can join a compatible batch still forming on its worker. The worker checks the same effective backend state and timing history needed by the first request. A prepared execution needs the existing statement handle on that particular connection. A miss can try another batch or use ordinary checkout and lazy preparation. No parameter-type comparison is involved.
 
    A session already waiting for capacity gets the same opportunity when the existing scheduler selects it for a retry, after the connect timeout check. A successful join unlinks the waiter, restores frontend monitoring, ends pool wait timing without recording a physical acquisition and restores the original request state. A miss continues the ordinary checkout. There is no separate scan of the waiter queue.

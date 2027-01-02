@@ -7603,15 +7603,11 @@ void MySQL_Session::pipeline_shadow_begin() {
 		++counts[st_var_pipeline_reject_state];
 		return;
 	}
-	// Reuse the digest and existing session facts before requesting the
-	// complete function classification from the query processor.
+	// Admission reuses the query digest and existing multiplexing facts.
 	const auto* stmt = CurrentQuery.stmt_info;
 	const auto* digest_text = stmt ? stmt->digest_text : CurrentQuery.QueryParserArgs.digest_text;
 	if (!digest_text || !CurrentQuery.is_select_NOT_for_update() ||
-	    MySQL_Connection::has_session_dependent_read_facts(digest_text, stmt) ||
-	    !parsersql_pipeline_select_mysql(stmt ? stmt->query : reinterpret_cast<const char*>(CurrentQuery.QueryPointer),
-	        stmt ? stmt->query_length : CurrentQuery.QueryLength, client->options.no_backslash_escapes,
-	        mysql_variables.client_get_value(this, SQL_SQL_MODE))) {
+	    MySQL_Connection::has_session_dependent_read_facts(digest_text, stmt)) {
 		++counts[st_var_pipeline_reject_sql];
 		return;
 	}

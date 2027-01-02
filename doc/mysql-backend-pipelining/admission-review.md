@@ -11,12 +11,12 @@ The [shadow mode](shadow.md) counters measure requests that could share a backen
 | Execution policy | No forced fresh connection, GTID or lag constraint, delay, mirror target, query attributes or field list | An unresolved read may use the ordinary retry budget on a lost transport. |
 | Identity | Resolved password authentication, a valid default hostgroup and no LDAP or passthrough credentials | TLS, compression and negotiated EOF framing do not disqualify an identity. |
 | Session state | Autocommit, no active transaction, no pending tracked SET or transaction options, and known user-variable state | Tracked user variables are compared by the ordinary checkout predicate. A query referencing variables is excluded. |
-| SQL | Existing digest, nonlocking SELECT classification, cached multiplexing facts and complete AST function classification | No template, table-name qualification, projection, predicate or row-count requirement. Unknown or unsafe calls and unsupported syntax stay ordinary. PostgreSQL catalog functions require explicit `pg_catalog` qualification to avoid unqualified overload resolution. |
+| SQL | Existing digest, nonlocking SELECT classification and cached multiplexing facts | No template, qualification, projection, predicate or row-count requirement. General function filtering is deferred until the existing parser provides the function list. |
 | Hostgroup | Multiplexable hostgroup with valid limits and compatible warning policy, no ignored session variables, ONLINE server | Shadow measures compatibility independently of lease capacity. The global mode takes precedence. |
 | Backend | Initialized, healthy, reusable, multiplexable, in autocommit and outside a transaction | The worker's exact [local-cache matching predicate](../../lib/MySQL_Thread.cpp) also checks session-tracking backoff, tracked options, change-user requirements, schema and variable matching. |
 | Prepared execution | The selected connection already has the mapped statement | A miss follows normal lazy preparation. The [probe](shadow_probe.py) exercises cold and warm handles. Parameter types introduce no extra admission check. |
 
-Function classification checks the complete SQL through the existing ParserSQL adapter. As with ordinary multiplexing, database-defined objects that conceal session-dependent side effects require an explicit deny policy. See [driver limitations](driver.md#failure-handling-and-remaining-limits).
+The current admission gate does not classify function calls beyond existing digest facts. Use a deny policy for calls and database-defined objects that depend on or change session state outside those facts. The planned parser metadata will supply the function list for the shared admission policy. See [driver limitations](driver.md#failure-handling-and-remaining-limits).
 
 ## Interpreting eligibility
 

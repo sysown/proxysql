@@ -607,19 +607,20 @@ def production_defaults(binary, port):
         check(stats(admin)["followers"] > 0, (stats(admin), counters(admin)))
         print("PASS default policy learns and batches without hostgroup or rule opt-in", flush=True)
 
-        # Even an explicit allow rule cannot override function classification.
+        # General function filtering is deferred until the existing parser
+        # exposes the function list. Test calls under the ordinary gates.
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,attributes,apply) "
                       "VALUES(10,1,'reader',17,%s,1)", (json.dumps({"backend_pipeline": {"admission": "allow"}}),))
         admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
         before = stats(admin)["submitted"]
         rejects = counters(admin)["reject_sql"]
-        queries = ["SELECT SLEEP(0)", "SELECT /*!50000 SLEEP(0) */", "SELECT LAST_INSERT_ID(77)"]
+        queries = ["SELECT SLEEP(0)", "SELECT REVERSE('abc')", "SELECT LENGTH('abc')"]
         with under_pressure(admin, clients, wires[:len(queries)], queries):
-            for wire, value in zip(wires, (b'\x010', b'\x010', b'\x0277')):
-                check(wire.result(1) == ([value], 0), "unsafe ordinary response")
-        check(stats(admin)["submitted"] == before and counters(admin)["reject_sql"] == rejects + len(queries),
+            for wire, value in zip(wires, (b'\x010', b'\x03cba', b'\x013')):
+                check(wire.result(1) == ([value], 0), "function result")
+        check(stats(admin)["submitted"] == before + len(queries) and counters(admin)["reject_sql"] == rejects,
               (stats(admin), counters(admin)))
-        print("PASS unknown and session-dependent calls and executable comments stay ordinary", flush=True)
+        print("PASS function filtering deferred for pipeline admission", flush=True)
 
 
 def main():

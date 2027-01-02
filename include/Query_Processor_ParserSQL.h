@@ -101,15 +101,6 @@ enum MYSQL_COM_QUERY_command parsersql_command_type_mysql(const char* query, int
  */
 enum PGSQL_QUERY_command parsersql_command_type_pgsql(const char* query, int query_length);
 
-#ifdef PROXYSQL31
-// Use the worker parser/classification cache when admission needs a complete
-// function and side-effect check. The cache key includes the actual SQL and
-// lexical mode because digest normalization can hide expressions.
-bool parsersql_pipeline_select_mysql(const char* query, size_t length, bool no_backslash_escapes, const char* sql_mode);
-bool parsersql_pipeline_select_pgsql(const char* query, size_t length, bool standard_conforming_strings);
-#endif
-
-
 /**
  * @brief Parses a MySQL SET statement into variable-value pairs.
  *

@@ -2,7 +2,7 @@
 
 Both normal product builds can execute independent reads from multiple frontends on a worker-owned PostgreSQL connection. Existing native extended-query batching for one frontend remains independent.
 
-The pipeline reuses ordinary multiplexing and backend matching. The shared ParserSQL classification admits complete read-only statements, SQL expression constructs such as `COALESCE`, and recognized functions explicitly qualified with `pg_catalog`. Other PostgreSQL calls use ordinary execution because function name and arguments can resolve to user-defined overloads. Custom operator syntax also uses ordinary execution. Database-defined views, ordinary operators and casts with hidden session-dependent side effects require an explicit deny policy.
+The pipeline reuses ordinary multiplexing, backend matching and the existing query digest and classification. General function filtering is deferred until the existing parser provides the function list. Use a deny policy for functions and database-defined objects whose session-dependent side effects fall outside the existing classification.
 
 ## Run shadow mode
 
@@ -40,7 +40,7 @@ As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny
 | Checkout timing, learning, per-worker cooldown, failure and pin handling | [Observation and History](../include/Backend_Pipeline.h) |
 | Counter names and offsets | [Thread_Status_Variables.h](../include/Thread_Status_Variables.h) and [Backend_Pipeline.h](../include/Backend_Pipeline.h) |
 
-The PostgreSQL adapter lives in [PgSQL_Session.cpp](../lib/PgSQL_Session.cpp). It reuses the query command, digest, scan flags and nonlocking SELECT check from the extended-query cache. There is no new SQL parser. A missing command classification or digest cannot establish eligibility. For reproducible coverage enable `pgsql-commands_stats` and `pgsql-query_digests` before preparing statements. The shared cached AST classifier checks the entire statement and rejects unknown calls, locking constructs, user variables and incomplete parses.
+The PostgreSQL adapter lives in [PgSQL_Session.cpp](../lib/PgSQL_Session.cpp). It reuses the query command, digest, scan flags and nonlocking SELECT check from the extended-query cache. There is no new SQL parser. A missing command classification or digest cannot establish eligibility. For reproducible coverage enable `pgsql-commands_stats` and `pgsql-query_digests` before preparing statements. General function filtering remains deferred.
 
 The observation starts only for an unpinned multiplexable frontend. A request requiring a fresh connection or a lag-constrained checkout stays on the ordinary path. A PostgreSQL read must be outside an active or failed transaction. At dispatch, the worker applies the exact local-cache matching predicate, including role, database, tracked variables such as `search_path` and reset requirements. The pipeline also requires idle transaction status and ordinary multiplexing eligibility. It records any intervening setup transitions. An attached backend already excludes session-local state. There is no separate temporary-table test.
 
