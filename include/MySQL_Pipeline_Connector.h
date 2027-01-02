@@ -51,6 +51,8 @@ struct Operation {
 	static bool begin_batch(MYSQL*);
 	// Commands and replies share one network buffer.
 	static bool can_write(MYSQL*);
+	// Bytes of the reply the connector holds so far.
+	size_t buffered() const;
 
 	static void run(void*);
 	int step(int events);

@@ -31,6 +31,18 @@ bool Operation::begin_batch(MYSQL* db) {
 
 bool Operation::can_write(MYSQL* db) { return !db->net.compress || !db->net.remain_in_buf; }
 
+size_t Operation::buffered() const {
+	const MYSQL_DATA* rows = nullptr;
+	if (stmt) rows = &stmt->result;
+	else if (const auto* res = mysql->options.extension->async_context->pending_store_result) rows = res->data;
+	size_t bytes = 0;
+	if (!rows) return bytes;
+	// The allocator grows its blocks, so these lists stay short.
+	for (const auto* block = rows->alloc.used; block; block = block->next) bytes += block->size;
+	for (const auto* block = rows->alloc.free; block; block = block->next) bytes += block->size;
+	return bytes;
+}
+
 void Operation::read_column(void* arg, unsigned fields, unsigned char* data, unsigned long length) {
 	auto& op = *static_cast<Operation*>(arg);
 	op.encoded_metadata = true;

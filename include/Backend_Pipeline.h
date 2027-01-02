@@ -87,6 +87,10 @@ void start_deadline(Slot& slot, uint64_t now) {
 // it is exempt: the server reads all of it before it answers.
 inline constexpr size_t send_window = 32 * 1024;
 
+// A batch keeps whole replies in memory. Over this size a learned query goes back to
+// ordinary execution, which streams its rows and applies backpressure.
+inline constexpr uint64_t max_staged_bytes = 64 * 1024 * 1024;
+
 template<typename Worker, typename Clock>
 void drive(Worker& worker, bool flush, Clock clock) {
 	auto& pipelines = worker.pipelines;
