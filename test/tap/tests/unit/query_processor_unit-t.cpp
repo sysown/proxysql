@@ -44,6 +44,9 @@
 // Extern declarations for Glo* pointers (defined in test_globals.cpp)
 extern MySQL_Query_Processor *GloMyQPro;
 extern PgSQL_Query_Processor *GloPgQPro;
+#ifdef PROXYSQL31
+extern MySQL_STMT_Manager_v14* GloMyStmt;
+#endif
 
 // ============================================================================
 // Helpers
@@ -287,76 +290,93 @@ static void test_mysql_switch_to_fast_forward_matcher() {
 
 #ifdef PROXYSQL31
 static void test_query_function_metadata() {
-	// Exercise the real protocol query-processor entry points (including the
-	// prepared-execute path) with no backend and independently of digest mode.
-	MySQL_Session mysql;
-	mysql.connections_handler = true;
-	mysql.client_myds = new MySQL_Data_Stream();
-	mysql.client_myds->init(MYDS_FRONTEND, &mysql, 0);
-	auto* conn = new MySQL_Connection();
-	mysql.client_myds->attach_connection(conn);
-	conn->set_is_client();
-	conn->userinfo->set((char*)"functions", (char*)"", (char*)"test", (char*)"");
-	PgSQL_Session pgsql;
-	pgsql.connections_handler = true;
-	pgsql.client_myds = new PgSQL_Data_Stream();
-	pgsql.client_myds->init(MYDS_FRONTEND, &pgsql, 0);
-	pgsql.client_myds->myconn = new PgSQL_Connection(true);
-	pgsql.client_myds->myconn->userinfo->set((char*)"functions", (char*)"", (char*)"test", nullptr);
-	GloMyQPro->init_thread();
-	GloPgQPro->init_thread();
-	query_function_cache<true>().configure(2, 128);
-	query_function_cache<false>().configure(2, 128);
+	// Each protocol owns its query-processor TLS for the duration of its fixture.
 	const std::string sql = "SELECT ABS(1), custom_fn(2)";
-	std::vector<unsigned char> packet(sizeof(mysql_hdr) + 1 + sql.size());
-	packet[sizeof(mysql_hdr)] = PROXYSQL_COM_QUERY;
-	memcpy(packet.data() + sizeof(mysql_hdr) + 1, sql.data(), sql.size());
-	auto my = [&] { return GloMyQPro->process_query(&mysql, packet.data(), packet.size(), nullptr); };
-	auto pg = [&] { return GloPgQPro->process_query(&pgsql, const_cast<char*>(sql.c_str()), sql.size() + 1, nullptr); };
-	mysql_thread___query_processor_function_analysis = 0;
-	pgsql_thread___query_processor_function_analysis = 0;
-	ok(!my()->function_analysis && !pg()->function_analysis, "both protocols omit function metadata when disabled");
-	mysql_thread___query_processor_function_analysis = 1;
-	pgsql_thread___query_processor_function_analysis = 1;
-	const auto m = my()->function_analysis;
-	const auto p = pg()->function_analysis;
-	ok(m && m->complete && m->names == std::vector<std::string>{"ABS", "CUSTOM_FN"}, "MySQL query processor exposes names");
-	ok(p && p->complete && p->names == std::vector<std::string>{"abs", "custom_fn"}, "PostgreSQL query processor exposes names");
-	ok(m && my()->function_analysis == m && p && pg()->function_analysis == p, "both protocol paths reuse cached metadata");
+	char user[] = "functions", schema[] = "test";
+	{
+		MySQL_Session mysql;
+		mysql.connections_handler = true;
+		mysql.client_myds = new MySQL_Data_Stream();
+		mysql.client_myds->init(MYDS_FRONTEND, &mysql, 0);
+		auto* conn = new MySQL_Connection();
+		mysql.client_myds->attach_connection(conn);
+		conn->set_is_client();
+		conn->userinfo->set(user, (char*)"", schema, (char*)"");
+		GloMyQPro->init_thread();
+		query_function_cache<true>().configure(2, 128);
+		std::vector<unsigned char> packet(sizeof(mysql_hdr) + 1 + sql.size());
+		packet[sizeof(mysql_hdr)] = PROXYSQL_COM_QUERY;
+		memcpy(packet.data() + sizeof(mysql_hdr) + 1, sql.data(), sql.size());
+		auto my = [&] { return GloMyQPro->process_query(&mysql, packet.data(), packet.size(), nullptr); };
+		mysql_thread___query_processor_function_analysis = 0;
+		ok(!my()->function_analysis, "MySQL omits function metadata when disabled");
+		mysql_thread___query_processor_function_analysis = 1;
+		const auto m = my()->function_analysis;
+		ok(m && m->complete && m->names == std::vector<std::string>{"ABS", "CUSTOM_FN"}, "MySQL query processor exposes names");
+		ok(m && my()->function_analysis == m, "MySQL query processor reuses cached metadata");
 
-	char user[] = "functions", schema[] = "test", prepared_sql[] = "SELECT abs(?)";
-	MYSQL* mysql_handle = mysql_init(nullptr);
-	MYSQL_STMT* mysql_statement = mysql_handle ? mysql_stmt_init(mysql_handle) : nullptr;
-	if (!mysql_statement) BAIL_OUT("mysql_stmt_init failed");
-	MySQL_STMT_Global_info mysql_stmt(1, user, schema, prepared_sql, strlen(prepared_sql), nullptr, mysql_statement, 1);
-	mysql_stmt.set_digest("SELECT abs(?)", 1, MYSQL_COM_QUERY_SELECT);
-	mysql.CurrentQuery.stmt_info = &mysql_stmt;
-	mysql.CurrentQuery.stmt_client_id = 1;
-	// The client handle snapshots the mode under which the SQL was prepared.
-	// Use a temporary handle without touching the global statement manager.
-	conn->local_stmts->client_stmt_to_global_ids.emplace(1, MySQL_STMTs_local_v14::client_stmt_t{1, {}, 0});
-	const auto m_exec = GloMyQPro->process_query(&mysql, nullptr, 0, &mysql.CurrentQuery)->function_analysis;
-	ok(m_exec && m_exec->complete && m_exec->names == std::vector<std::string>{"ABS"}, "MySQL prepared execution analyzes the stored SQL");
-	conn->local_stmts->client_stmt_to_global_ids.erase(1);
-	mysql.CurrentQuery.stmt_info = nullptr;
-	mysql_stmt_close(mysql_statement);
-	mysql_close(mysql_handle);
-
-	const char* pg_prepared = "SELECT abs($1)";
-	PgSQL_STMT_Global_info pg_stmt(1, user, schema, pg_prepared, strlen(pg_prepared), {}, nullptr, 1, {});
-	pg_stmt.set_digest("SELECT abs($1)", 1, PGSQL_QUERY_SELECT);
-	pgsql.CurrentQuery.extended_query_info.stmt_info = &pg_stmt;
-	const auto p_exec = GloPgQPro->process_query(&pgsql, nullptr, 0, &pgsql.CurrentQuery)->function_analysis;
-	ok(p_exec && p_exec->complete && p_exec->names == std::vector<std::string>{"abs"}, "PostgreSQL prepared execution analyzes the stored SQL");
-	pgsql.CurrentQuery.extended_query_info.stmt_info = nullptr;
-
-	mysql_thread___query_processor_function_analysis = 0;
-	pgsql_thread___query_processor_function_analysis = 0;
-	ok(!my()->function_analysis && !pg()->function_analysis, "disabling the feature clears prior query output");
-	query_function_cache<true>().configure(0, 0);
-	query_function_cache<false>().configure(0, 0);
-	GloMyQPro->end_thread();
-	GloPgQPro->end_thread();
+		// Use the actual client-handle creation path under ANSI_QUOTES and
+		// change the session mode before Execute. The name is a function only
+		// with the prepared statement's lexical settings.
+		char prepared_sql[] = "SELECT \"abs\"(?)";
+		MYSQL* mysql_handle = mysql_init(nullptr);
+		MYSQL_STMT* mysql_statement = mysql_handle ? mysql_stmt_init(mysql_handle) : nullptr;
+		if (!mysql_statement) BAIL_OUT("mysql_stmt_init failed");
+		MySQL_STMT_Manager_v14 manager;
+		auto* saved_manager = GloMyStmt;
+		GloMyStmt = &manager;
+		conn->variables[SQL_SQL_MODE].value = strdup("ANSI_QUOTES");
+		manager.wrlock();
+		auto* mysql_stmt = manager.add_prepared_statement(user, schema, prepared_sql, strlen(prepared_sql), nullptr, mysql_statement, false);
+		mysql_stmt->set_digest(prepared_sql, 1, MYSQL_COM_QUERY_SELECT);
+		const uint32_t client_id = conn->local_stmts->generate_new_client_stmt_id(mysql_stmt->statement_id);
+		manager.unlock();
+		free(conn->variables[SQL_SQL_MODE].value);
+		conn->variables[SQL_SQL_MODE].value = nullptr;
+		mysql.CurrentQuery.stmt_info = mysql_stmt;
+		mysql.CurrentQuery.stmt_client_id = client_id;
+		const auto m_exec = GloMyQPro->process_query(&mysql, nullptr, 0, &mysql.CurrentQuery)->function_analysis;
+		const auto normal = parsersql_query_functions_mysql(prepared_sql, strlen(prepared_sql), 0);
+		ok(m_exec && m_exec->complete && !m_exec->names.empty() && normal && m_exec->names != normal->names,
+			"MySQL prepared execution retains the captured ANSI_QUOTES setting");
+		conn->local_stmts->client_close(client_id);
+		mysql.CurrentQuery.stmt_info = nullptr;
+		GloMyStmt = saved_manager;
+		mysql_stmt_close(mysql_statement);
+		mysql_close(mysql_handle);
+		mysql_thread___query_processor_function_analysis = 0;
+		ok(!my()->function_analysis, "MySQL disabling the feature clears previous output");
+		query_function_cache<true>().configure(0, 0);
+		GloMyQPro->end_thread();
+	}
+	{
+		PgSQL_Session pgsql;
+		pgsql.connections_handler = true;
+		pgsql.client_myds = new PgSQL_Data_Stream();
+		pgsql.client_myds->init(MYDS_FRONTEND, &pgsql, 0);
+		pgsql.client_myds->myconn = new PgSQL_Connection(true);
+		pgsql.client_myds->myconn->userinfo->set(user, (char*)"", schema, nullptr);
+		GloPgQPro->init_thread();
+		query_function_cache<false>().configure(2, 128);
+		auto pg = [&] { return GloPgQPro->process_query(&pgsql, const_cast<char*>(sql.c_str()), sql.size() + 1, nullptr); };
+		pgsql_thread___query_processor_function_analysis = 0;
+		ok(!pg()->function_analysis, "PostgreSQL omits function metadata when disabled");
+		pgsql_thread___query_processor_function_analysis = 1;
+		const auto p = pg()->function_analysis;
+		ok(p && p->complete && p->names == std::vector<std::string>{"abs", "custom_fn"}, "PostgreSQL query processor excludes the wire terminator");
+		ok(p && pg()->function_analysis == p, "PostgreSQL query processor reuses cached metadata");
+		const char* pg_prepared = "SELECT abs($1)";
+		PgSQL_STMT_Global_info pg_stmt(1, user, schema, pg_prepared, strlen(pg_prepared) + 1, {}, nullptr, 1, {});
+		pg_stmt.set_digest("SELECT abs($1)", 1, PGSQL_QUERY_SELECT);
+		pgsql.CurrentQuery.extended_query_info.stmt_info = &pg_stmt;
+		const auto p_exec = GloPgQPro->process_query(&pgsql, nullptr, 0, &pgsql.CurrentQuery)->function_analysis;
+		ok(p_exec && p_exec->complete && p_exec->names == std::vector<std::string>{"abs"}, "PostgreSQL prepared execution excludes the stored terminator");
+		pgsql.CurrentQuery.extended_query_info.stmt_info = nullptr;
+		pgsql_thread___query_processor_function_analysis = 0;
+		ok(!pg()->function_analysis, "PostgreSQL disabling the feature clears previous output");
+		query_function_cache<false>().configure(0, 0);
+		GloPgQPro->end_thread();
+	}
 }
 #endif
 
@@ -1847,7 +1867,7 @@ static void test_pgsql_memory_tracking() {
 
 int main() {
 	#ifdef PROXYSQL31
-	plan(292);
+	plan(295);
 #else
 	plan(285);
 #endif

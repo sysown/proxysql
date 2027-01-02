@@ -906,7 +906,6 @@ uint32_t MySQL_STMTs_local_v14::generate_new_client_stmt_id(uint64_t global_stat
 	if (sess && sess->client_myds && sess->client_myds->myconn) {
 		const auto* connection = sess->client_myds->myconn;
 		const char* sql_mode = connection->variables[SQL_SQL_MODE].value;
-		if (!sql_mode) sql_mode = mysql_thread___default_variables[SQL_SQL_MODE];
 		entry.function_lexical_mode = mysql_function_lexical_mode(sql_mode, connection->options.no_backslash_escapes);
 	}
 #endif

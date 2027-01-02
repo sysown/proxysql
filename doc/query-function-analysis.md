@@ -30,5 +30,6 @@ Each worker caches results by exact SQL text and lexical mode. The per-protocol
 `query_classification_cache_size` and `query_classification_cache_key_length`
 settings bound the cache entry count and retained SQL key length. A size of zero
 or a query exceeding the key-length limit bypasses caching while still allowing
-analysis. Turning the feature off releases the worker's function cache at the
-next variable refresh.
+analysis. SQL larger than 1 MiB returns incomplete analysis before parsing,
+consistent with the worker parser memory budget. Turning the feature off
+releases the worker's function cache at the next variable refresh.

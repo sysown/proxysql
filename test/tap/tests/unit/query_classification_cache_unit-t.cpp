@@ -316,6 +316,12 @@ static void test_function_analysis() {
 	ok(mysql("SELECT f(1)") != mysql("SELECT f(1)"), "oversized SQL is analyzed without caching");
 	query_function_cache<false>().configure(0, 128);
 	ok(pg("SELECT f(1)") != pg("SELECT f(1)"), "a disabled cache still returns function analysis");
+	const std::string large(1024 * 1024 + 1, ' ');
+	const auto limited = parsersql_query_functions_mysql(large.data(), large.size(), 0);
+	ok(limited && !limited->complete, "input beyond the worker analysis budget is incomplete");
+	const std::string embedded("SELECT f()\0SELECT g()", 21);
+	const auto invalid = parsersql_query_functions_pgsql(embedded.data(), embedded.size(), 0);
+	ok(invalid && !invalid->complete, "embedded NUL cannot certify complete analysis");
 	query_function_cache<true>().configure(0, 0);
 }
 #endif
@@ -484,7 +490,7 @@ static void test_thread_local_storage() {
 int main() {
 	int tests = 59;
 #ifdef PROXYSQL31
-	tests += 31 + 16 + 15;
+	tests += 31 + 16 + 17;
 #endif
 #ifndef __linux__
 	--tests;

@@ -125,7 +125,13 @@ uint8_t pgsql_function_lexical_mode(const char* standard_conforming_strings) {
 template <Dialect D>
 static Query_Function_Analysis parsersql_query_functions(const char* query, size_t length, uint8_t mode) {
     if (!query) return {};
+    // Protocol callers supply the SQL length without a wire terminator.
+    // Bound the input before parse_all() allocates its batch result records.
+    // Returning incomplete analysis is cheaper than constructing a partial AST
+    // for an input beyond the worker's existing parser memory budget.
     try {
+        if (length > worker_arena_limit)
+            return std::make_shared<const FunctionAnalysis>(FunctionAnalysis{{}, false});
         return query_function_cache<D == Dialect::MySQL>().get(std::string_view(query, length), mode, [&] {
             // These parsers are private to the optional feature. Lexical modes
             // never leak into command classification or the SET parser.

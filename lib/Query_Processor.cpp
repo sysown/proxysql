@@ -3105,7 +3105,6 @@ static Query_Function_Analysis query_function_analysis(MySQL_Session* sess, bool
 		mode = handle->function_lexical_mode;
 	} else {
 		const char* sql_mode = connection->variables[SQL_SQL_MODE].value;
-		if (!sql_mode) sql_mode = mysql_thread___default_variables[SQL_SQL_MODE];
 		mode = mysql_function_lexical_mode(sql_mode, connection->options.no_backslash_escapes);
 	}
 	return parsersql_query_functions_mysql(query, length, mode);

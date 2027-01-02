@@ -1,5 +1,5 @@
-#ifndef PROXYSQL_QUERY_FUNCTION_CACHE_H
-#define PROXYSQL_QUERY_FUNCTION_CACHE_H
+#ifndef __CLASS_QUERY_FUNCTION_CACHE_H
+#define __CLASS_QUERY_FUNCTION_CACHE_H
 
 #ifdef PROXYSQL31
 #include "sql_parser/function_analysis.h"
@@ -99,4 +99,4 @@ inline Query_Function_Cache& query_function_cache() {
 	return cache;
 }
 #endif // PROXYSQL31
-#endif // PROXYSQL_QUERY_FUNCTION_CACHE_H
+#endif // __CLASS_QUERY_FUNCTION_CACHE_H
