@@ -3596,7 +3596,7 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 		ret->firewall_whitelist_mode = WUS_NOT_FOUND;
 	}
 #ifdef PROXYSQL31
-	if (GET_THREAD_VARIABLE(query_processor_function_analysis)) {
+	if (GET_THREAD_VARIABLE(query_processor_function_analysis) == 1) {
 		const auto* effective = ret->new_query;
 		ret->function_analysis = query_function_analysis(sess, stmt_exec,
 			effective ? effective->data() : query, effective ? effective->size() : len);

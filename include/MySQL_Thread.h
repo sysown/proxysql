@@ -790,7 +790,7 @@ class MySQL_Threads_Handler
 		int query_digests_max_digest_length;
 		int query_digests_max_query_length;
 #ifdef PROXYSQL31
-		bool query_processor_function_analysis;
+		int query_processor_function_analysis;
 		int query_classification_cache_size;
 		int query_classification_cache_key_length;
 		int query_digest_cache_size;

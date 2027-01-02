@@ -242,7 +242,7 @@ static void test_variables(Handler* handler, const char* name, Query_Classificat
 	ok(classify("SELECT ?") == 7 && digest() == 7, "%s: resizing clears previously admitted entries", name);
 
 	char function_name[] = "query_processor_function_analysis";
-	bool& enabled = MySQL ? mysql_thread___query_processor_function_analysis : pgsql_thread___query_processor_function_analysis;
+	int& enabled = MySQL ? mysql_thread___query_processor_function_analysis : pgsql_thread___query_processor_function_analysis;
 	auto& functions = query_function_cache<MySQL>();
 	unsigned analyses = 0;
 	auto function = [&] {
@@ -251,18 +251,20 @@ static void test_variables(Handler* handler, const char* name, Query_Classificat
 			return std::make_shared<const sql_parser::FunctionAnalysis>();
 		});
 	};
-	ok(handler->get_variable_int(function_name) == 0 && !enabled && function() != function(),
+	ok(handler->get_variable_int(function_name) == 0 && enabled == 0 && function() != function(),
 		"%s: function extraction is disabled by default and cache is inactive", name);
-	ok(handler->set_variable(function_name, "true"), "%s: enable function analysis", name);
+	ok(handler->set_variable(function_name, "1"), "%s: enable function analysis", name);
+	ok(!handler->set_variable(function_name, "-1") && !handler->set_variable(function_name, "2") &&
+		handler->get_variable_int(function_name) == 1, "%s: function analysis rejects modes outside 0 and 1", name);
 	worker.refresh_variables();
-	ok(enabled && function() == function() && analyses == 3, "%s: worker enables function-result caching", name);
+	ok(enabled == 1 && function() == function() && analyses == 3, "%s: worker enables function-result caching", name);
 	ok(handler->set_variable(size_name, "0"), "%s: disable classification caching", name);
 	worker.refresh_variables();
-	ok(enabled && function() != function(), "%s: analysis remains enabled with the cache disabled", name);
-	ok(handler->set_variable(size_name, "4096") && handler->set_variable(function_name, "false"),
+	ok(enabled == 1 && function() != function(), "%s: analysis remains enabled with the cache disabled", name);
+	ok(handler->set_variable(size_name, "4096") && handler->set_variable(function_name, "0"),
 		"%s: restore function-analysis defaults", name);
 	worker.refresh_variables();
-	ok(!enabled && function() != function(), "%s: disabling analysis releases the cache", name);
+	ok(enabled == 0 && function() != function(), "%s: disabling analysis releases the cache", name);
 
 }
 #endif // PROXYSQL31
@@ -482,7 +484,7 @@ static void test_thread_local_storage() {
 int main() {
 	int tests = 59;
 #ifdef PROXYSQL31
-	tests += 31 + 14 + 15;
+	tests += 31 + 16 + 15;
 #endif
 #ifndef __linux__
 	--tests;

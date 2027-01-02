@@ -1,13 +1,14 @@
 # Query function analysis
 
 ProxySQL 3.1 can expose the function names found in a query by ParserSQL. The
-feature is independent of the command classifier and is disabled by default.
+feature is independent of the command classifier. Both settings are integers:
+`0` disables analysis (the default), and `1` enables it.
 Enable it for either protocol in the admin interface:
 
 ```sql
-SET mysql-query_processor_function_analysis = true;
+SET mysql-query_processor_function_analysis = 1;
 LOAD MYSQL VARIABLES TO RUNTIME;
-SET pgsql-query_processor_function_analysis = true;
+SET pgsql-query_processor_function_analysis = 1;
 LOAD PGSQL VARIABLES TO RUNTIME;
 ```
 

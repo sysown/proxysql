@@ -313,11 +313,11 @@ static void test_query_function_metadata() {
 	memcpy(packet.data() + sizeof(mysql_hdr) + 1, sql.data(), sql.size());
 	auto my = [&] { return GloMyQPro->process_query(&mysql, packet.data(), packet.size(), nullptr); };
 	auto pg = [&] { return GloPgQPro->process_query(&pgsql, const_cast<char*>(sql.c_str()), sql.size() + 1, nullptr); };
-	mysql_thread___query_processor_function_analysis = false;
-	pgsql_thread___query_processor_function_analysis = false;
+	mysql_thread___query_processor_function_analysis = 0;
+	pgsql_thread___query_processor_function_analysis = 0;
 	ok(!my()->function_analysis && !pg()->function_analysis, "both protocols omit function metadata when disabled");
-	mysql_thread___query_processor_function_analysis = true;
-	pgsql_thread___query_processor_function_analysis = true;
+	mysql_thread___query_processor_function_analysis = 1;
+	pgsql_thread___query_processor_function_analysis = 1;
 	const auto m = my()->function_analysis;
 	const auto p = pg()->function_analysis;
 	ok(m && m->complete && m->names == std::vector<std::string>{"ABS", "CUSTOM_FN"}, "MySQL query processor exposes names");
@@ -350,8 +350,8 @@ static void test_query_function_metadata() {
 	ok(p_exec && p_exec->complete && p_exec->names == std::vector<std::string>{"abs"}, "PostgreSQL prepared execution analyzes the stored SQL");
 	pgsql.CurrentQuery.extended_query_info.stmt_info = nullptr;
 
-	mysql_thread___query_processor_function_analysis = false;
-	pgsql_thread___query_processor_function_analysis = false;
+	mysql_thread___query_processor_function_analysis = 0;
+	pgsql_thread___query_processor_function_analysis = 0;
 	ok(!my()->function_analysis && !pg()->function_analysis, "disabling the feature clears prior query output");
 	query_function_cache<true>().configure(0, 0);
 	query_function_cache<false>().configure(0, 0);
