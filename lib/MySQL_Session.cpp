@@ -257,21 +257,6 @@ extern MySQL_STMT_Manager_v14 *GloMyStmt;
 
 extern SQLite3_Server *GloSQLite3Server;
 
-#ifdef PROXYSQL40
-// Returns the session's cached policy by reference: the caller in
-// handler_again___verify_backend_user_schema() runs for every query.
-static const MySQLBackendAuthPolicy& resolved_backend_auth_policy_for_session(
-	MySQL_Session& session)
-{
-	const char *backend_username =
-		session.client_myds != nullptr &&
-		session.client_myds->myconn != nullptr &&
-		session.client_myds->myconn->userinfo != nullptr
-			? session.client_myds->myconn->userinfo->username : nullptr;
-	return session.backend_auth_policy_for(backend_username);
-}
-#endif // PROXYSQL40
-
 #ifdef PROXYSQLCLICKHOUSE
 extern ClickHouse_Authentication *GloClickHouseAuth;
 extern ClickHouse_Server *GloClickHouseServer;
@@ -1047,7 +1032,7 @@ bool Query_Info::can_run_with_backend_autocommit() {
 
 void MySQL_Session::set_status(enum session_status e) {
 #ifdef PROXYSQL40
-	if (e != WAITING_AWS_IAM_TOKEN && aws_iam_waiter_id != 0) {
+	if (aws_iam_state && e != WAITING_AWS_IAM_TOKEN && aws_iam_state->waiter_id != 0) {
 		cancel_aws_iam_wait();
 	}
 #endif // PROXYSQL40
@@ -1072,12 +1057,12 @@ void MySQL_Session::accept_aws_iam_completion(
 	// The worker registry has already consumed opaque_id. Re-check the
 	// session-side gate because a timeout/state transition may have won just
 	// before this drain.
-	if (status != WAITING_AWS_IAM_TOKEN || aws_iam_waiter_id != opaque_id ||
-		aws_iam_connection == nullptr) {
+	if (!aws_iam_state || status != WAITING_AWS_IAM_TOKEN || aws_iam_state->waiter_id != opaque_id ||
+		aws_iam_state->connection == nullptr) {
 		return;
 	}
-	aws_iam_completion = std::move(result);
-	aws_iam_completion_ready = true;
+	aws_iam_state->completion = std::move(result);
+	aws_iam_state->completion_ready = true;
 	pause_until = 0;
 	to_process = 1;
 }
@@ -1091,86 +1076,81 @@ static const MySQLBackendAuthPolicy k_password_backend_auth_policy = [] {
 	return policy;
 }();
 
-const MySQLBackendAuthPolicy& MySQL_Session::backend_auth_policy_for(const char *backend_username) {
-	// No backend row uses a non-PASSWORD policy (no AWS IAM user configured):
-	// skip the cache lookup and its username compare, which run for every query.
-	// Users apply to new client connections only, so the session keeps the
-	// policy it resolved across a later LOAD MYSQL USERS:
-	// - the first decision taken here is stored in the cache, so the session
-	//   keeps PASSWORD if its user gets another policy later;
-	// - a session that cached another policy (AWS IAM resolved while such rows
-	//   existed) takes the full path, which returns that cached policy.
-	// A null username still takes the full path (it resolves to INVALID).
-	if (backend_username != nullptr && !GloMyAuth->has_non_password_backend_auth() &&
-		(!cached_backend_auth_policy_valid || cached_backend_auth_policy.type == MySQLBackendAuthType::PASSWORD)) {
-		if (!cached_backend_auth_policy_valid) {
-			cached_backend_auth_policy = k_password_backend_auth_policy;
-			cached_backend_auth_policy_user = backend_username;
-			cached_backend_auth_policy_valid = true;
-		}
-		return k_password_backend_auth_policy;
+const MySQLBackendAuthPolicy& MySQL_Session::backend_auth_policy_for(const char* backend_username) {
+	// An explicit resolution may be for a different identity. Invalidate the
+	// authenticated-session fast path before the owned policy can change.
+	session_backend_auth_policy = nullptr;
+	const bool has_user = backend_username != nullptr;
+	const char* user = has_user ? backend_username : "";
+	if (cached_backend_auth_policy && cached_backend_auth_policy_has_user == has_user &&
+		cached_backend_auth_policy_user == user) {
+		return *cached_backend_auth_policy;
 	}
-	const char *user = backend_username != nullptr ? backend_username : "";
-	if (!cached_backend_auth_policy_valid || cached_backend_auth_policy_user != user) {
-		cached_backend_auth_policy = resolve_mysql_backend_auth_policy(*GloMyAuth, backend_username);
-		cached_backend_auth_policy_user = user;
-		cached_backend_auth_policy_valid = true;
+
+	cached_backend_auth_policy_user = user;
+	cached_backend_auth_policy_has_user = has_user;
+	if (has_user && !GloMyAuth->has_non_password_backend_auth()) {
+		backend_auth_policy_storage.reset();
+		cached_backend_auth_policy = &k_password_backend_auth_policy;
+	} else {
+		backend_auth_policy_storage = std::make_unique<MySQLBackendAuthPolicy>(
+			resolve_mysql_backend_auth_policy(*GloMyAuth, backend_username));
+		cached_backend_auth_policy = backend_auth_policy_storage.get();
 	}
-	return cached_backend_auth_policy;
+	return *cached_backend_auth_policy;
+}
+
+const MySQLBackendAuthPolicy& MySQL_Session::resolve_backend_auth_policy_for_session() {
+	const char* backend_username = client_myds && client_myds->myconn && client_myds->myconn->userinfo
+		? client_myds->myconn->userinfo->username : nullptr;
+	const auto& policy = backend_auth_policy_for(backend_username);
+	// During frontend authentication the mapped username may still change.
+	// Once authenticated, reset() invalidates the cache before another login.
+	if (client_authenticated) session_backend_auth_policy = &policy;
+	return policy;
 }
 
 void MySQL_Session::cancel_aws_iam_wait() {
-	if (!aws_iam_state_used) {
+	if (!aws_iam_state) {
 		// Nothing to release or clear; keep the one side effect callers rely on.
 		pause_until = 0;
 		return;
 	}
-	if (!aws_iam_completion_ready && aws_iam_token_source_lease &&
-		aws_iam_request_handle.value != 0) {
-		aws_iam_token_source_lease->cancel(aws_iam_request_handle);
+	auto& iam = *aws_iam_state;
+	if (!iam.completion_ready && iam.token_source_lease &&
+		iam.request_handle.value != 0) {
+		iam.token_source_lease->cancel(iam.request_handle);
 	}
-	if (aws_iam_waiter_id != 0 && thread != nullptr) {
-		thread->cancel_aws_iam_waiter(aws_iam_waiter_id);
+	if (iam.waiter_id != 0 && thread != nullptr) {
+		thread->cancel_aws_iam_waiter(iam.waiter_id);
 	}
-	if (aws_iam_waiting_session_counted && aws_iam_token_source_lease) {
-		aws_iam_token_source_lease->record_waiting_session(false);
+	if (iam.waiting_session_counted && iam.token_source_lease) {
+		iam.token_source_lease->record_waiting_session(false);
 	}
-	aws_iam_waiting_session_counted = false;
+	iam.waiting_session_counted = false;
 
-	if (aws_iam_connection != nullptr) {
+	if (iam.connection != nullptr) {
 		if (mybe != nullptr && mybe->server_myds != nullptr &&
-			mybe->server_myds->myconn == aws_iam_connection) {
+			mybe->server_myds->myconn == iam.connection) {
 			// Not yet detached (a failure before the token wait started).
 			mybe->server_myds->destroy_MySQL_Connection_From_Pool(false);
 		} else {
 			// The detached reservation held during the token wait.
-			if (thread != nullptr) aws_iam_connection->last_time_used = thread->curtime;
-			aws_iam_connection->send_quit = false;
-			MyHGM->destroy_MyConn_from_pool(aws_iam_connection);
+			if (thread != nullptr) iam.connection->last_time_used = thread->curtime;
+			iam.connection->send_quit = false;
+			MyHGM->destroy_MyConn_from_pool(iam.connection);
 		}
 	}
 
-	aws_iam_completion.token.clear();
-	aws_iam_completion = AwsIamTokenResult {};
-	aws_iam_token_key = AwsIamTokenKey {};
-	aws_iam_request_handle = {};
-	aws_iam_connection = nullptr;
-	aws_iam_waiter_id = 0;
-	aws_iam_deadline_us = 0;
-	aws_iam_completion_ready = false;
-	aws_iam_connect_token_key = AwsIamTokenKey {};
-	aws_iam_connect_token_generation = 0;
-	aws_iam_fresh_token_retry_attempted = false;
 	pause_until = 0;
-	aws_iam_token_source_lease = AwsIamTokenSourceLease {};
-	aws_iam_state_used = false;
+	aws_iam_state.reset();
 }
 
 void MySQL_Session::fail_aws_iam_backend(
 	const char *failure_code, const AwsIamRedactedFailure *provider_failure) {
-	const std::string database_user = aws_iam_token_key.database_user;
-	const std::string endpoint = aws_iam_token_key.endpoint;
-	const std::string region = aws_iam_token_key.region;
+	const std::string database_user = aws_iam_state ? aws_iam_state->token_key.database_user : "";
+	const std::string endpoint = aws_iam_state ? aws_iam_state->token_key.endpoint : "";
+	const std::string region = aws_iam_state ? aws_iam_state->token_key.region : "";
 	const char *category = provider_failure != nullptr &&
 		!provider_failure->category.empty()
 		? provider_failure->category.c_str()
@@ -1233,27 +1213,28 @@ void MySQL_Session::fail_invalid_backend_auth_policy(
 }
 
 int MySQL_Session::handler_again___status_WAITING_AWS_IAM_TOKEN() {
-	if (status != WAITING_AWS_IAM_TOKEN || aws_iam_waiter_id == 0 ||
-		aws_iam_connection == nullptr || mybe == nullptr ||
+	if (!aws_iam_state || status != WAITING_AWS_IAM_TOKEN || aws_iam_state->waiter_id == 0 ||
+		aws_iam_state->connection == nullptr || mybe == nullptr ||
 		mybe->server_myds == nullptr ||
 		mybe->server_myds->myconn != nullptr) {
 		fail_aws_iam_backend("invalid_wait_state");
 		return 0;
 	}
 
+	auto& iam = *aws_iam_state;
 	const unsigned long long backend_deadline = mybe->server_myds->max_connect_time;
 	if ((backend_deadline != 0 && thread->curtime >= backend_deadline) ||
-		(aws_iam_deadline_us != 0 && thread->curtime >= aws_iam_deadline_us)) {
+		(iam.deadline_us != 0 && thread->curtime >= iam.deadline_us)) {
 		fail_aws_iam_backend(
-			backend_deadline != 0 && backend_deadline <= aws_iam_deadline_us
+			backend_deadline != 0 && backend_deadline <= iam.deadline_us
 				? "backend_deadline" : "token_timeout");
 		return 0;
 	}
 
-	if (!aws_iam_completion_ready) return 0;
-	if (aws_iam_completion.status != AwsIamStatus::OK ||
-		aws_iam_completion.token.empty()) {
-		AwsIamRedactedFailure failure = aws_iam_completion.failure;
+	if (!iam.completion_ready) return 0;
+	if (iam.completion.status != AwsIamStatus::OK ||
+		iam.completion.token.empty()) {
+		AwsIamRedactedFailure failure = iam.completion.failure;
 		fail_aws_iam_backend("token_request_failed", &failure);
 		return 0;
 	}
@@ -1262,26 +1243,26 @@ int MySQL_Session::handler_again___status_WAITING_AWS_IAM_TOKEN() {
 		return 0;
 	}
 
-	MySQL_Connection *connection = aws_iam_connection;
-	AwsIamTokenKey key = std::move(aws_iam_token_key);
-	AwsIamTokenResult completion = std::move(aws_iam_completion);
-	aws_iam_connect_token_key = key;
-	aws_iam_connect_token_generation = completion.generation;
+	MySQL_Connection *connection = iam.connection;
+	AwsIamTokenKey key = std::move(iam.token_key);
+	AwsIamTokenResult completion = std::move(iam.completion);
+	iam.connect_token_key = key;
+	iam.connect_token_generation = completion.generation;
 	previous_status.pop();
-	if (aws_iam_waiting_session_counted && aws_iam_token_source_lease) {
-		aws_iam_token_source_lease->record_waiting_session(false);
+	if (iam.waiting_session_counted && iam.token_source_lease) {
+		iam.token_source_lease->record_waiting_session(false);
 	}
-	aws_iam_waiting_session_counted = false;
-	aws_iam_request_handle = {};
-	aws_iam_connection = nullptr;
-	aws_iam_waiter_id = 0;
-	aws_iam_deadline_us = 0;
-	aws_iam_completion_ready = false;
-	aws_iam_completion = AwsIamTokenResult {};
-	aws_iam_token_key = AwsIamTokenKey {};
+	iam.waiting_session_counted = false;
+	iam.request_handle = {};
+	iam.connection = nullptr;
+	iam.waiter_id = 0;
+	iam.deadline_us = 0;
+	iam.completion_ready = false;
+	iam.completion = AwsIamTokenResult {};
+	iam.token_key = AwsIamTokenKey {};
 	pause_until = 0;
 	set_status(CONNECTING_SERVER);
-	aws_iam_token_source_lease = AwsIamTokenSourceLease {};
+	iam.token_source_lease = AwsIamTokenSourceLease {};
 
 	// Attach and connect in one step, as for any other new connection: the
 	// backend stream gets the connection and its socket together.
@@ -1423,7 +1404,11 @@ void MySQL_Session::reset() {
 
 #ifdef PROXYSQL40
 	cancel_aws_iam_wait();
-	cached_backend_auth_policy_valid = false;
+	session_backend_auth_policy = nullptr;
+	cached_backend_auth_policy = nullptr;
+	backend_auth_policy_storage.reset();
+	cached_backend_auth_policy_user.clear();
+	cached_backend_auth_policy_has_user = false;
 #endif // PROXYSQL40
 	current_query_user_variable_safe = false;
 	current_query_user_variable_unsafe_fallback = false;
@@ -3703,7 +3688,7 @@ bool MySQL_Session::handler_again___verify_backend_user_schema() {
 	MySQL_Data_Stream *myds=mybe->server_myds;
 #ifdef PROXYSQL40
 	const MySQLBackendAuthPolicy& requested_policy =
-		resolved_backend_auth_policy_for_session(*this);
+		backend_auth_policy_for_session();
 	if (requested_policy.type == MySQLBackendAuthType::INVALID) {
 		fail_invalid_backend_auth_policy(
 			myds, requested_policy.database_user.c_str(),
@@ -4480,9 +4465,7 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 				RequestEnd(mybe->server_myds, 9002, generic_error);
 				while (!previous_status.empty()) previous_status.pop();
 				mybe->server_myds->destroy_MySQL_Connection_From_Pool(false);
-				aws_iam_connect_token_key = AwsIamTokenKey {};
-				aws_iam_connect_token_generation = 0;
-				aws_iam_fresh_token_retry_attempted = false;
+				aws_iam_state.reset();
 				mybe->server_myds->max_connect_time = 0;
 				NEXT_IMMEDIATE_NEW(WAITING_CLIENT_DATA);
 			}
@@ -4595,9 +4578,7 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 #ifdef PROXYSQL40
 			if (mybe->server_myds->myconn->backend_auth_type() ==
 				MySQLBackendAuthType::AWS_IAM) {
-				aws_iam_connect_token_key = AwsIamTokenKey {};
-				aws_iam_connect_token_generation = 0;
-				aws_iam_fresh_token_retry_attempted = false;
+				aws_iam_state.reset();
 			}
 #endif // PROXYSQL40
 			if (handle_session_track_capabilities() == false) {
@@ -4632,9 +4613,7 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 #ifdef PROXYSQL40
 				if (myconn->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
 					record_aws_iam_backend_connection(true);
-					aws_iam_connect_token_key = AwsIamTokenKey {};
-					aws_iam_connect_token_generation = 0;
-					aws_iam_fresh_token_retry_attempted = false;
+					aws_iam_state.reset();
 				}
 #endif // PROXYSQL40
 				myds->myds_type=MYDS_BACKEND;
@@ -4749,14 +4728,13 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 				const unsigned int connect_errno = mysql_errno(myconn->mysql);
 				if (myconn->backend_auth_type() == MySQLBackendAuthType::AWS_IAM) {
 					record_aws_iam_backend_connection(false);
-					const AwsIamTokenKey failed_key = aws_iam_connect_token_key;
-					const uint64_t failed_generation =
-						aws_iam_connect_token_generation;
+					const AwsIamTokenKey failed_key = aws_iam_state ? aws_iam_state->connect_token_key : AwsIamTokenKey {};
+					const uint64_t failed_generation = aws_iam_state ? aws_iam_state->connect_token_generation : 0;
 					const unsigned int failed_hostgroup = myconn->parent->myhgc->hid;
 					AwsIamTokenSourceLease invalidation_source;
 					if (connect_errno == ER_ACCESS_DENIED_ERROR &&
-						!aws_iam_fresh_token_retry_attempted &&
 						failed_generation != 0 &&
+						!aws_iam_state->fresh_token_retry_attempted &&
 						!failed_key.endpoint.empty() && failed_key.port != 0 &&
 						!failed_key.region.empty() &&
 						!failed_key.database_user.empty()) {
@@ -4772,13 +4750,13 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 							failed_key, failed_generation);
 						myds->connect_retries_on_failure = 0;
 						myds->destroy_MySQL_Connection_From_Pool(false);
-						aws_iam_connect_token_key = AwsIamTokenKey {};
-						aws_iam_connect_token_generation = 0;
-						aws_iam_fresh_token_retry_attempted = true;
+						aws_iam_state->connect_token_key = AwsIamTokenKey {};
+						aws_iam_state->connect_token_generation = 0;
+						aws_iam_state->fresh_token_retry_attempted = true;
 						NEXT_IMMEDIATE_NEW(CONNECTING_SERVER);
 					}
-					if (connect_errno == ER_ACCESS_DENIED_ERROR &&
-						aws_iam_fresh_token_retry_attempted) {
+					if (connect_errno == ER_ACCESS_DENIED_ERROR && aws_iam_state &&
+						aws_iam_state->fresh_token_retry_attempted) {
 						proxy_error(
 							"AWS IAM backend connection failure user='%s' hostgroup=%u endpoint='%s'"
 							" region='%s' category='backend_auth_rejected' code='' request_id=''"
@@ -4799,9 +4777,7 @@ bool MySQL_Session::handler_again___status_CONNECTING_SERVER(int *_rc) {
 					RequestEnd(myds, 9002, generic_error);
 					while (!previous_status.empty()) previous_status.pop();
 					myds->destroy_MySQL_Connection_From_Pool(false);
-					aws_iam_connect_token_key = AwsIamTokenKey {};
-					aws_iam_connect_token_generation = 0;
-					aws_iam_fresh_token_retry_attempted = false;
+					aws_iam_state.reset();
 					myds->max_connect_time = 0;
 					NEXT_IMMEDIATE_NEW(WAITING_CLIENT_DATA);
 				}
@@ -4993,7 +4969,7 @@ bool MySQL_Session::handler_again___status_CHANGING_USER_SERVER(int *_rc) {
 	}
 #ifdef PROXYSQL40
 	const MySQLBackendAuthPolicy& requested_policy =
-		resolved_backend_auth_policy_for_session(*this);
+		backend_auth_policy_for_session();
 	const MySQLBackendAuthType requested_type = requested_policy.type;
 	if (requested_type == MySQLBackendAuthType::INVALID) {
 		fail_invalid_backend_auth_policy(
@@ -7680,7 +7656,7 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 		return;
 	}
 #ifdef PROXYSQL40
-	const auto auth = resolved_backend_auth_policy_for_session(*this).type;
+	const auto auth = backend_auth_policy_for_session().type;
 #else
 	constexpr auto auth = MySQLBackendAuthType::PASSWORD;
 #endif
@@ -7708,7 +7684,7 @@ bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, backend_pipeline::
 	if (policy.warnings != warnings ||
 	    !pipeline_policy_allows(conn->parent, current_hostgroup, policy)) return false;
 #ifdef PROXYSQL40
-	const auto auth = resolved_backend_auth_policy_for_session(*this).type;
+	const auto auth = backend_auth_policy_for_session().type;
 #else
 	constexpr auto auth = MySQLBackendAuthType::PASSWORD;
 #endif
@@ -11487,15 +11463,11 @@ bool MySQL_Session::route_unusable_tracked_gtid_to_writer() {
 void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED__get_connection() {
 		// Get a MySQL Connection
 #ifdef PROXYSQL40
-		const char *backend_username =
-			client_myds != nullptr && client_myds->myconn != nullptr &&
-			client_myds->myconn->userinfo != nullptr
-				? client_myds->myconn->userinfo->username : nullptr;
-		const MySQLBackendAuthPolicy& backend_auth_policy = backend_auth_policy_for(backend_username);
+		const MySQLBackendAuthPolicy& backend_auth_policy = backend_auth_policy_for_session();
 		const MySQLBackendAuthType backend_auth_type = backend_auth_policy.type;
 		const bool force_fresh_iam_connection =
-			backend_auth_type == MySQLBackendAuthType::AWS_IAM &&
-			aws_iam_fresh_token_retry_attempted;
+			backend_auth_type == MySQLBackendAuthType::AWS_IAM && aws_iam_state &&
+			aws_iam_state->fresh_token_retry_attempted;
 		// Only a backend row whose 'backend_auth' is malformed is INVALID: a
 		// missing row is PASSWORD (issue #6413). It is not an AWS IAM failure.
 		if (backend_auth_type == MySQLBackendAuthType::INVALID) {
@@ -11828,8 +11800,9 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 
 		if (backend_auth_policy.type == MySQLBackendAuthType::AWS_IAM) {
 			MySrvC *server = myconn->parent;
-			aws_iam_state_used = true;
-			aws_iam_connection = myconn;
+			if (!aws_iam_state) aws_iam_state = std::make_unique<AwsIamState>();
+			auto& iam = *aws_iam_state;
+			iam.connection = myconn;
 			std::unique_ptr<MySQLServers_SslParams> ssl_params(
 				MyHGM->get_Server_SSL_Params(
 					server->address, server->port, myconn->userinfo->username));
@@ -11853,10 +11826,10 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 
 			AwsIamConnectionConfigResult config =
 				validate_mysql_aws_iam_connection(input);
-			aws_iam_token_key = config.key;
+			iam.token_key = config.key;
 			if (config.status != AwsIamConnectionConfigStatus::OK || !lease) {
-				if (aws_iam_token_key.database_user.empty()) {
-					aws_iam_token_key = {
+				if (iam.token_key.database_user.empty()) {
+					iam.token_key = {
 						input.configured_endpoint, input.port, input.region,
 						input.database_user };
 				}
@@ -11866,14 +11839,14 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 				return;
 			}
 
-			aws_iam_deadline_us = thread->curtime + 5000000ULL;
-			aws_iam_waiter_id = thread->register_aws_iam_waiter(this);
-			if (aws_iam_waiter_id == 0) {
+			iam.deadline_us = thread->curtime + 5000000ULL;
+			iam.waiter_id = thread->register_aws_iam_waiter(this);
+			if (iam.waiter_id == 0) {
 				fail_aws_iam_backend("worker_inbox_unavailable");
 				return;
 			}
 
-			aws_iam_token_source_lease = std::move(lease);
+			iam.token_source_lease = std::move(lease);
 			// The core invariant is that a connection attached to the backend
 			// stream has a socket. This one has none until the token arrives, so
 			// keep the reservation (it still counts against max_connections) in
@@ -11881,16 +11854,16 @@ void MySQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 			mybe->server_myds->detach_connection();
 			previous_status.push(CONNECTING_SERVER);
 			set_status(WAITING_AWS_IAM_TOKEN);
-			aws_iam_token_source_lease->record_waiting_session(true);
-			aws_iam_waiting_session_counted = true;
-			unsigned long long wake_deadline = aws_iam_deadline_us;
+			iam.token_source_lease->record_waiting_session(true);
+			iam.waiting_session_counted = true;
+			unsigned long long wake_deadline = iam.deadline_us;
 			if (mybe->server_myds->max_connect_time != 0 &&
 				mybe->server_myds->max_connect_time < wake_deadline) {
 				wake_deadline = mybe->server_myds->max_connect_time;
 			}
 			pause_until = wake_deadline;
-			aws_iam_request_handle = aws_iam_token_source_lease->request(
-				aws_iam_token_key, aws_iam_waiter_id,
+			iam.request_handle = iam.token_source_lease->request(
+				iam.token_key, iam.waiter_id,
 				thread->aws_iam_completion_sink());
 			return;
 		}

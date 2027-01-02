@@ -607,10 +607,6 @@ void MySQL_Connection::set_backend_auth_type(MySQLBackendAuthType type) {
 	backend_auth_type_ = type;
 }
 
-MySQLBackendAuthType MySQL_Connection::backend_auth_type() const {
-	return backend_auth_type_;
-}
-
 bool MySQL_Connection::can_reset_for_backend_auth_policy(
 	const MySQLBackendAuthPolicy& policy) const
 {
@@ -782,18 +778,6 @@ void MySQL_Connection::set_status_sql_log_bin0(bool v) {
 bool MySQL_Connection::get_status_sql_log_bin0() {
 	return status_flags & STATUS_MYSQL_CONNECTION_SQL_LOG_BIN0;
 }
-
-#ifdef PROXYSQL40
-bool MySQL_Connection::backend_auth_compatible(
-	const char *requested_username, MySQLBackendAuthType) const
-{
-	// Authentication is established when the connection opens. Its original
-	// mode and token lifetime do not change the authenticated username.
-	return requested_username != nullptr && userinfo != nullptr &&
-		userinfo->username != nullptr &&
-		strcmp(userinfo->username, requested_username) == 0;
-}
-#endif // PROXYSQL40
 
 bool MySQL_Connection::requires_CHANGE_USER(
 	const MySQL_Connection *client_conn,

@@ -102,12 +102,6 @@ unsigned int mysql_user_variable_replay_error_code(unsigned int backend_error_co
 
 class MySQL_Connection {
 	private:
-#ifdef PROXYSQL40
-	MySQLBackendAuthType backend_auth_type_{MySQLBackendAuthType::PASSWORD};
-	std::unique_ptr<MySQLAwsIamIdentity> aws_iam_identity_;
-	bool aws_iam_connector_secret_active_{false};
-	bool aws_iam_async_connect_pending_{false};
-#endif // PROXYSQL40
 	void update_warning_count_from_connection();
 	void update_warning_count_from_statement();
 	unsigned long long inserted_into_pool;
@@ -121,6 +115,11 @@ class MySQL_Connection {
 	void ProcessQueryAndSetStatusFlags_Savepoint(char *);
 	void ProcessQueryAndSetStatusFlags_SetBackslashEscapes();
 	uint8_t buffered_query_stage { 0 };
+#ifdef PROXYSQL40
+	MySQLBackendAuthType backend_auth_type_{MySQLBackendAuthType::PASSWORD};
+	bool aws_iam_connector_secret_active_{false};
+	bool aws_iam_async_connect_pending_{false};
+#endif // PROXYSQL40
 	std::string buffered_query_sql;
 	// GTID collection steps, split out of get_gtid() to keep each one within the
 	// nesting and complexity budgets. They all assume get_gtid()'s preconditions
@@ -251,7 +250,7 @@ class MySQL_Connection {
 	~MySQL_Connection();
 #ifdef PROXYSQL40
 	void set_backend_auth_type(MySQLBackendAuthType);
-	MySQLBackendAuthType backend_auth_type() const;
+	MySQLBackendAuthType backend_auth_type() const { return backend_auth_type_; }
 	/** Check whether the current resolved policy permits password reset/reuse. */
 	bool can_reset_for_backend_auth_policy(const MySQLBackendAuthPolicy&) const;
 	void attach_aws_iam_token(const AwsIamTokenKey&, AwsIamTokenResult&&);
@@ -414,9 +413,11 @@ class MySQL_Connection {
 #endif
 	bool match_tracked_options(const MySQL_Connection *c);
 #ifdef PROXYSQL40
-	bool backend_auth_compatible(
-		const char *requested_username,
-		MySQLBackendAuthType requested_type) const;
+	bool backend_auth_compatible(const char* requested_username, MySQLBackendAuthType) const {
+		// The established authentication mode and token lifetime do not change the username.
+		return requested_username != nullptr && userinfo != nullptr &&
+			userinfo->username != nullptr && strcmp(userinfo->username, requested_username) == 0;
+	}
 #endif // PROXYSQL40
 	bool requires_CHANGE_USER(
 		const MySQL_Connection *client_conn,
@@ -427,5 +428,9 @@ class MySQL_Connection {
 
 	void get_mysql_info_json(nlohmann::json&);
 	void get_backend_conn_info_json(nlohmann::json&);
+#ifdef PROXYSQL40
+private:
+	std::unique_ptr<MySQLAwsIamIdentity> aws_iam_identity_;
+#endif // PROXYSQL40
 };
 #endif /* PROXYSQL_MYSQL_CONNECTION_H */

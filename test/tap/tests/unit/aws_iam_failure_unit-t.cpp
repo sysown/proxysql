@@ -120,7 +120,7 @@ public:
 		else {
 			++backend_failures;
 			if (corrupt_port_on_failure != nullptr) {
-				corrupt_port_on_failure->aws_iam_connect_token_key.port = 0;
+				corrupt_port_on_failure->aws_iam_state->connect_token_key.port = 0;
 			}
 		}
 	}
@@ -444,7 +444,8 @@ void test_fresh_retry_bypasses_local_and_global_idle_iam(MySQL_Thread& worker) {
 	failure_server->ConnectionsUsed->add(local);
 	worker.push_MyConn_local(local);
 	failure_server->ConnectionsFree->add(global);
-	fixture.session->aws_iam_fresh_token_retry_attempted = true;
+	fixture.session->aws_iam_state = std::make_unique<MySQL_Session::AwsIamState>();
+	fixture.session->aws_iam_state->fresh_token_retry_attempted = true;
 	fixture.session->previous_status.pop();
 	fixture.session->previous_status.push(WAITING_CLIENT_DATA);
 
@@ -459,7 +460,7 @@ void test_fresh_retry_bypasses_local_and_global_idle_iam(MySQL_Thread& worker) {
 	worker.return_local_connections();
 	// While the token is pending the new connection is a detached reservation:
 	// nothing socket-less is attached to the backend stream.
-	MySQL_Connection *selected = fixture.session->aws_iam_connection;
+	MySQL_Connection *selected = fixture.session->aws_iam_state ? fixture.session->aws_iam_state->connection : nullptr;
 	ok(selected != nullptr && selected != local && selected != global &&
 		selected->fd == -1 && fixture.backend()->myconn == nullptr &&
 		local->myds == nullptr && global->myds == nullptr &&
@@ -489,7 +490,8 @@ void test_pooled_success_clears_latch_for_later_1045(MySQL_Thread& worker) {
 	MySQL_Connection *pooled = established_iam_connection(603);
 	failure_server->ConnectionsUsed->add(pooled);
 	fixture.backend()->attach_connection(pooled);
-	fixture.session->aws_iam_fresh_token_retry_attempted = true;
+	fixture.session->aws_iam_state = std::make_unique<MySQL_Session::AwsIamState>();
+	fixture.session->aws_iam_state->fresh_token_retry_attempted = true;
 	fixture.session->previous_status.pop();
 	fixture.session->previous_status.push(WAITING_CLIENT_DATA);
 	fixture.frontend_stream->active = 0;
@@ -505,7 +507,7 @@ void test_pooled_success_clears_latch_for_later_1045(MySQL_Thread& worker) {
 
 	ok(source.invalidated_generations.size() == 1 &&
 		source.invalidated_generations[0] == 1 && source.keys.size() == 2 &&
-		fixture.session->aws_iam_fresh_token_retry_attempted &&
+		fixture.session->aws_iam_state && fixture.session->aws_iam_state->fresh_token_retry_attempted &&
 		fixture.session->status == WAITING_AWS_IAM_TOKEN,
 		"a pooled IAM acquisition success clears the retry latch so a later independent 1045 gets one fresh attempt");
 }
