@@ -26,7 +26,7 @@ SELECT Variable_Name, Variable_Value FROM stats_pgsql_global
 WHERE Variable_Name LIKE 'Backend_pipeline_shadow_%';
 ```
 
-As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny` or rewrite vetoes admission. Set the nested `backend_pipeline.enabled` attribute to false to disable admission on that hostgroup. Both protocols validate the same capacity and timing fields. Shadow mode does not reserve capacity or require waiters. PostgreSQL notices travel with the response, so there is no MySQL warning setting.
+As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny` or rewrite vetoes admission. Set `backend_pipeline.depth` to 0 to disable admission on that hostgroup. Set `backend_pipeline.cooldown_ms` to 0 to disable the timed cooldown. Both protocols validate the same capacity and timing fields. Shadow mode does not reserve capacity or require waiters. PostgreSQL notices travel with the response, so there is no MySQL warning setting.
 
 ## Code shared with MySQL
 

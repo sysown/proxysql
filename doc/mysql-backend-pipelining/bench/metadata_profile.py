@@ -47,11 +47,10 @@ def run(binary, port, samples):
                     if width > 1:
                         script = str(here/'metadata_select.lua')
                         cmd += [f'--result-columns={width}']
-                    modes = ['off', 'direct-rows', 'direct-metadata']
+                    modes = ['off', 'connector-bypass']
                     for rep in (1, 2):
                         for mode in modes:
-                            policy = dict(handle_warnings=0, direct_text_rows=mode != 'off',
-                                          direct_text_metadata=mode == 'direct-metadata')
+                            policy = dict(handle_warnings=0, capture_warnings=0, connector_bypass=int(mode != 'off'))
                             c.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
                                       (json.dumps(policy),))
                             c.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -76,7 +75,7 @@ def run(binary, port, samples):
                                 table.writerow([*key, *measured[key], *delta_alloc])
                                 sys.stdout.flush()
                             delta = counter(c, 'direct_text_metadata') - before
-                            assert delta == (samples*width if mode == 'direct-metadata' else 0), (key, delta)
+                            assert delta == (samples*width if mode == 'connector-bypass' else 0), (key, delta)
                             assert counter(c, 'direct_text_rows') - rows == (0 if mode == 'off' else samples), key
                         modes.reverse()
 

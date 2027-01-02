@@ -1,6 +1,6 @@
 # Capturing warnings during ordinary execution
 
-Configure `mysql_hostgroup_attributes.hostgroup_settings` with `{"handle_warnings": 1, "capture_warnings": true}` in either product tier. The setting defaults to false in 3.1 and true in 4.0. It is independent of the global backend pipeline mode and its hostgroup policy. Effective warning handling and query digests supply the warning count through the existing connector path.
+Configure `mysql_hostgroup_attributes.hostgroup_settings` with `{"handle_warnings": 1, "capture_warnings": 1}` in either product tier. The setting defaults to 0 in 3.1 and 2 in 4.0. It is independent of the global backend pipeline mode and its hostgroup policy. Effective warning handling and query digests supply the warning count through the existing connector path.
 
 When a normally executed query or prepared execution actually reports warnings, ProxySQL retains the count from the primary response, runs its existing result encoder and completes the original request's accounting and session-state transitions. The session keeps the backend attached while the existing `SHOW_WARNINGS` state invokes the asynchronous connector to retrieve a buffered `SHOW WARNINGS` result. The ordinary session remains the connection's owner. Only the warning-induced pin is avoided, using the existing multiplexing state and `finishQuery()` for the release decision. A transaction, temporary table, routing restriction or other existing pin still applies.
 
@@ -16,21 +16,26 @@ The query cache lookup precedes checkout. A cache miss can populate the existing
 
 ## Prediction and direct text forwarding
 
-The settings `learn_warnings`, `direct_text_rows` and `direct_text_metadata` are available in both versions. They default to false in 3.1 and true in 4.0, and can be overridden independently in hostgroup settings. They apply when worker pipelining is disabled as well as when it is on.
+Both versions support two numeric hostgroup settings for ordinary execution and pipeline text forwarding.
+
+| Setting | Values | Default 3.1 | Default 4.0 |
+|---|---|---:|---:|
+| `capture_warnings` | 0 = disabled, 1 = reactive capture, 2 = reactive capture with prediction | 0 | 2 |
+| `connector_bypass` | 0 = decoded results, 1 = forward validated wire-format rows and column definitions | 0 | 1 |
+
+Both settings apply independently of the global backend pipeline mode.
 
 ```json
 {
   "handle_warnings": 1,
-  "capture_warnings": true,
-  "learn_warnings": true,
-  "direct_text_rows": true,
-  "direct_text_metadata": true
+  "capture_warnings": 2,
+  "connector_bypass": 1
 }
 ```
 
 ### Learning warning frequency
 
-`learn_warnings` uses the worker's [classification cache](../../include/query_classification_cache.h). A digest's warning history is an observation about recent outcomes. It is separate from the immutable command and multiplexing facts and has no effect on admission. There is no new SQL parsing, global digest-table lookup or lock.
+`capture_warnings=2` uses the worker's [classification cache](../../include/query_classification_cache.h). A digest's warning history is an observation about recent outcomes. It is separate from the immutable command and multiplexing facts and has no effect on admission. There is no new SQL parsing, global digest-table lookup or lock.
 
 * ProxySQL looks up the existing digest text on dispatch and again when a successful primary completes. A prepared execution uses the digest from `stmt_info`. No pointer into the cache survives a yield. A disabled cache, a key too long for the cache or an allocation failure leaves ordinary reactive capture in place.
 * Each cache entry holds the last eight successful executions as eight bits. A single warning in those eight samples triggers an early companion on the next execution. Eight consecutive clean completions turn prediction off. A new warning restarts that window. The experiment clears history on entry replacement, after 60 idle seconds, or when the context changes. A short fingerprint of the existing user and schema hash, hostgroup and SQL mode identifies the most recent context. Alternating contexts can keep a digest cold. Other state or values can change warning likelihood. A collision or an incorrect prediction changes work performed, never which client's diagnostics are used.
@@ -40,7 +45,7 @@ The settings `learn_warnings`, `direct_text_rows` and `direct_text_metadata` are
 
 ### Direct text rows
 
-`direct_text_rows` operates independently of warning handling. By itself it keeps Connector/C for authentication, commands, column metadata, TLS, compression, error processing and EOF/OK status, including session tracking. It bypasses `mysql_fetch_row`, per-field decoding, fetching field lengths and re-encoding text fields. After ordinary metadata handling, the [connection reader](../../lib/mysql_connection.cpp) consumes complete row payloads through `ma_net_safe_read`. The existing result writer copies each payload and applies the frontend sequence and packet framing. The read loop runs until NET would block, the usual byte or throttle budget is reached, or the result terminates. Byte accounting is aggregated once per return to the session. The frontend queue check and streaming handoff stay in the regular state machine.
+`connector_bypass=1` operates independently of warning handling. It keeps Connector/C for authentication, commands, TLS, compression, error processing and EOF/OK status, including session tracking. It bypasses `mysql_fetch_row`, per-field decoding, fetching field lengths and re-encoding text fields. After ordinary metadata handling, the [connection reader](../../lib/mysql_connection.cpp) consumes complete row payloads through `ma_net_safe_read`. The existing result writer copies each payload and applies the frontend sequence and packet framing. The read loop runs until NET would block, the usual byte or throttle budget is reached, or the result terminates. Byte accounting is aggregated once per return to the session. The frontend queue check and streaming handoff stay in the regular state machine.
 
 Prepared rows already use the binary result writer. They continue to use the normal statement result path, including metadata refresh after ALTER TABLE. The text optimization also leaves mirror processing and the internal warning logger on the ordinary decoded path. It changes no SQL eligibility criteria.
 
@@ -48,7 +53,7 @@ The raw path validates the complete length-encoded row with the same bounded che
 
 ### Direct text metadata
 
-To bypass both decoding steps on ordinary text results, set `{"direct_text_rows":true,"direct_text_metadata":true}` in the hostgroup. Warning capture and learning are independent. If direct rows are off, the metadata switch has no effect. The worker pipeline uses the same direct forwarding when both switches are enabled. Prepared statements, mirrors, internal warning queries and filtered `COM_FIELD_LIST` requests keep their existing metadata paths. There is no new SQL classification.
+Set `{"connector_bypass":1}` in the hostgroup to bypass both decoding steps. The worker pipeline uses the same direct forwarding. Prepared statements, mirrors, internal warning queries and filtered `COM_FIELD_LIST` requests keep their existing metadata paths. There is no new SQL classification.
 
 1. Before an ordinary text query or next result, [MySQL_Connection](../../lib/mysql_connection.cpp) selects the reader once for the result. The [adapter](../../lib/MySQL_Pipeline_Connector.cpp) arms a private hook on the physical connection. The [3.4.11 patch](../../deps/mariadb-client-library/patches-3.4.11/direct_text_metadata.patch) and [3.3.8 backport](../../deps/mariadb-client-library/pipeline_3.3.8.patch) consumes it at the start of one header, even for an OK or ERR. This prevents a pending diagnostic companion from inheriting it.
 2. Connector/C retains the column-count limit, NET reads, TLS, compression and metadata terminator processing. For standard ColumnDefinition41 it validates six length-encoded strings and the 12-byte fixed section, normalizes `NUM_FLAG` like `unpack_field` and clears the two filler bytes. Extended type information selects the original decoder before reading the first column. Malformed standard definitions produce a connector error.
@@ -99,8 +104,8 @@ instances. It verifies clean ProxySQL shutdown along with the individual
 assertions.
 
 The [direct-result probe](direct_result_probe.py) exercises buffered and
-streamed responses using standard decoding, direct rows, and direct rows
-plus metadata. It checks retries after a disconnect during a buffered
+streamed responses using standard decoding and combined direct row and
+metadata forwarding. It checks retries after a disconnect during a buffered
 row, connection retirement when a result has already started streaming,
 frontend disconnects and recovery with a second session. It also checks
 server errors, killed queries and query timeouts after 300 rows have

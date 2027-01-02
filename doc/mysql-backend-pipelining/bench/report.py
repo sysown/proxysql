@@ -96,12 +96,12 @@ def cooldown_report(runs):
         settings = near
     elif len(runs) == 66:
         settings = sorted(settings + near, key=lambda x: (-x[0], x[1]))
-    labels = {'off': 'Off', 'benchmark': 'Adaptive', 'bypass': 'Bypass'}
+    labels = {'off': 'Off', 'benchmark': 'Adaptive', 'bypass': 'No cooldown'}
     expected = {('prepared', d, m, 500000, rep, c)
                 for d, c in settings for m in labels for rep in (1, 2)}
     assert runs.keys() == expected, runs.keys() ^ expected
-    print('| RTT µs | Clients | Mode | QPS | CPU µs/q | p95 ms | Mean queued | Wait ms | Followers | Slow | Starts | Skipped | Excluded |')
-    print('|---:|---:|---|' + '---:|' * 10)
+    print('| RTT µs | Clients | Mode | QPS | CPU µs/q | p95 ms | Mean queued | Wait ms | Followers | Slow | Starts | Excluded |')
+    print('|---:|---:|---|' + '---:|' * 9)
     for delay, clients in settings:
         for mode, label in labels.items():
             rows = [runs['prepared', delay, mode, 500000, rep, clients] for rep in (1, 2)]
@@ -109,7 +109,7 @@ def cooldown_report(runs):
                 assert r['aborted'] == r['orphaned'] == r['timeouts'] == 0
                 assert max(r['pool0'], r['pool1']) <= 40
                 assert abs(r['submitted'] - r['delivered']) <= clients + 10
-                assert mode == 'bypass' or not r['cooldown_skipped']
+                assert mode != 'bypass' or not r['cooldown_starts']
                 assert mode != 'off' or not (r['submitted'] or r['cooldown_starts'])
             qps, cost, p95 = (mean(r[k] for r in rows) for k in ('qps', 'cost', 'p95_ms'))
 
@@ -121,7 +121,7 @@ def cooldown_report(runs):
             excluded = f"{1 - total('eligible')/total('ready'):.1%}" if total('ready') else '—'
             print(f'| {delay} | {clients} | {label} | {qps:,.0f} | {cost:.2f} | {p95:.2f} | '
                   f"{queued:.1f} | {wait} | {total('followers')/total('Questions'):.1%} | "
-                  f"{total('slow'):,} | {total('cooldown_starts')} | {total('cooldown_skipped'):,} | {excluded} |")
+                  f"{total('slow'):,} | {total('cooldown_starts')} | {excluded} |")
 
 
 def ordinary_report(runs):
@@ -130,13 +130,13 @@ def ordinary_report(runs):
           'p95 ms before | p95 ms after | Commands/q before | Commands/q after |')
     print('|---|' + '---:|' * 11)
     for case in ('text', 'range', 'warnings-0', 'warnings-10', 'warnings-90', 'warnings-100'):
-        modes = ('warnings-capture', 'warnings-learn') if case.startswith('warnings-') else ('off', 'direct-rows')
+        modes = ('warnings-capture', 'warnings-learn') if case.startswith('warnings-') else ('off', 'connector-bypass')
         for delay in (0, 100):
             def averages(mode):
                 pair = [runs[case, delay, mode, 500000, rep, 500] for rep in (1, 2)]
                 for r in pair:
                     assert r['submitted'] == r['evaluated'] == 0 and max(r['pool0'], r['pool1']) <= 10
-                    expected = (100 if case == 'range' else 1) if mode == 'direct-rows' else 0
+                    expected = (100 if case == 'range' else 1) if mode == 'connector-bypass' else 0
                     assert abs(r['Backend_direct_text_rows'] / r['Questions'] - expected) < .01 * max(1, expected)
                 return [mean(r[k] for r in pair) for k in ('qps', 'cost', 'p95_ms')] + [
                     mean(r['backend']/r['Questions'] for r in pair)]
@@ -147,36 +147,31 @@ def ordinary_report(runs):
 
 
 def metadata_report(runs):
-    modes = ('off', 'direct-rows', 'direct-metadata')
-    # Also allow a standalone forward/reverse repeat of one shape.
+    modes = ('off', 'connector-bypass')
     cases = {key[0] for key in runs}
-    if len(runs) == 30:
-        assert cases == {'metadata-100-1', 'metadata-100-8', 'metadata-100-32', 'metadata-10-8', 'metadata-1000-8'}
-    else:
-        assert (len(runs), len(cases)) in ((60, 9), (6, 1))
-    print('| Rows | Columns | CPU standard | CPU rows | CPU both | CPU change | QPS standard | QPS rows | QPS both | QPS change | p95 standard | p95 rows | p95 both |')
-    print('|---:' * 13 + '|')
+    print('| Rows | Columns | CPU standard | CPU bypass | CPU change | QPS standard | QPS bypass | QPS change | p95 standard | p95 bypass |')
+    print('|---:' * 10 + '|')
     for count in (1, 0, 10, 100, 1000):
         for width in (1, 8, 32):
             case = f'metadata-{count}-{width}'
             if case not in cases:
                 continue
-            reps = 4 if len(runs) == 60 and (count, width) == (1, 1) else 2
-            groups = [[runs[case, 0, mode, 500000, rep, 500] for rep in range(1, reps+1)] for mode in modes]
+            reps = sorted({key[4] for key in runs if key[0] == case})
+            groups = [[runs[case, 0, mode, 500000, rep, 500] for rep in reps] for mode in modes]
             for group in groups:
                 for r in group:
                     assert r['submitted'] == r['evaluated'] == 0 and max(r['pool0'], r['pool1']) <= 10
             cpu, qps, p95 = [[mean(r[k] for r in group) for group in groups] for k in ('cost', 'qps', 'p95_ms')]
-            print(f'| {count} | {width} | {cpu[0]:.2f} | {cpu[1]:.2f} | {cpu[2]:.2f} | {ratio(cpu[0], cpu[2]):+.1f}% | '
-                  f'{qps[0]:,.0f} | {qps[1]:,.0f} | {qps[2]:,.0f} | {ratio(qps[0], qps[2]):+.1f}% | '
-                  f'{p95[0]:.2f} | {p95[1]:.2f} | {p95[2]:.2f} |')
+            print(f'| {count} | {width} | {cpu[0]:.2f} | {cpu[1]:.2f} | {ratio(cpu[0], cpu[1]):+.1f}% | '
+                  f'{qps[0]:,.0f} | {qps[1]:,.0f} | {ratio(qps[0], qps[1]):+.1f}% | '
+                  f'{p95[0]:.2f} | {p95[1]:.2f} |')
 
 
 def report(runs):
-    if any(key[2] == 'direct-metadata' for key in runs):
+    if any(key[0].startswith('metadata-') for key in runs):
         metadata_report(runs)
         return
-    if any(key[2] == 'direct-rows' for key in runs):
+    if any(key[2] == 'connector-bypass' for key in runs):
         ordinary_report(runs)
         return
     if any('wait_us' in r for r in runs.values()):

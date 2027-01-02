@@ -16,7 +16,7 @@ bash run.sh /path/to/proxysql /path/to/mysql84-root /path/to/new-results
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-batch-results benchmark
 python3 -B report.py /path/to/new-batch-results/runs.csv
 
-# Standard execution, direct text rows, and direct rows plus metadata
+# Standard execution and Connector/C bypass
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-metadata metadata
 
 # Range reads, 10 to 1,000 rows, one worker and ten backends
@@ -40,7 +40,7 @@ bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-adapt
 # Compare previous-reply timing to a build using total elapsed time
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-followers followers /path/to/total/proxysql
 
-# Compare ordinary execution, adaptive cooldown and skipping adaptive cooldown
+# Compare ordinary execution, adaptive cooldown and zero cooldown
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-cooldown cooldown
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/near-capacity cooldown-near
 ```
@@ -65,7 +65,7 @@ The existing full, paired, shadow, timing and pressure suites retain their expli
 
 ## Cooldown sweep
 
-The `cooldown` suite runs the prepared workload with 10, 40, 60, 100, 200, 500 and 1,000 clients at 500 µs added RTT. It repeats 500 clients at 100 and 0 µs. The follow-up `cooldown-near` suite adds 44 and 50 clients at 500 µs with identical settings. At each point, the order is off, adaptive, bypass, bypass, adaptive, off. The CSV calls the adaptive arm `benchmark`. Both enabled arms use benchmark mode. The bypass arm alone sets [`adaptive_cooldown`](../driver.md#comparing-cooldown-policies) to false. Both retain the default 500 ms ceiling and 1 second cooldown for hard overruns and failures.
+The `cooldown` suite runs the prepared workload with 10, 40, 60, 100, 200, 500 and 1,000 clients at 500 µs added RTT. It repeats 500 clients at 100 and 0 µs. The follow-up `cooldown-near` suite adds 44 and 50 clients at 500 µs with identical settings. At each point, the order is off, adaptive, bypass, bypass, adaptive, off. The CSV calls the adaptive arm `benchmark`. Both enabled arms use benchmark mode. The bypass arm alone sets [`cooldown_ms`](../driver.md#comparing-cooldown-policies) to 0. Both retain the default 500 ms classification ceiling.
 
 For this sweep each run warms up for 2 seconds and measures for 8 seconds. The 1 and 7 second reports delimit the 6 second counter sample. The first and second repetitions of a mode therefore contribute a combined 12 seconds of counter data. Use the same binary for every arm. To recompute the table run `python3 -B report.py /path/to/new-cooldown/runs.csv`.
 

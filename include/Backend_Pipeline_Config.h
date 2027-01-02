@@ -22,8 +22,6 @@ inline bool configure_rule(Rule& rule, const nlohmann::json& attrs, bool apply, 
 
 inline bool configure_limits(const nlohmann::json& pipe, Policy& policy, Capacity& capacity) {
 	if (!pipe.is_object()) return false;
-	const auto enabled = pipe.find("enabled");
-	if (enabled != pipe.end() && (!enabled->is_boolean() || !enabled->get<bool>())) return false;
 	// A malformed watchdog value must not silently disable the watchdog.
 	bool valid = true;
 	const auto limit = [&](const char* key, unsigned fallback, unsigned maximum) {
@@ -41,7 +39,7 @@ inline bool configure_limits(const nlohmann::json& pipe, Policy& policy, Capacit
 	capacity.max_connections_pct = limit("max_connections_pct", capacity.max_connections_pct, 100);
 	capacity.depth = limit("depth", capacity.depth, 64);
 	capacity.stall_ms = limit("stall_ms", 0, UINT32_MAX);
-	return valid && capacity.max_connections_pct && capacity.depth && policy.samples && policy.fast_us && policy.cooldown_ms;
+	return valid && capacity.max_connections_pct && policy.samples && policy.fast_us;
 }
 } // namespace backend_pipeline
 #endif

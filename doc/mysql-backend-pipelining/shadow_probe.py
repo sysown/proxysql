@@ -149,8 +149,7 @@ def run(binary):
             setup.execute("CREATE USER 'reader'@'localhost' IDENTIFIED WITH mysql_native_password BY %s REQUIRE SSL", (READER_PASSWORD,))
             setup.execute("GRANT SELECT ON fixture.* TO 'reader'@'localhost'")
             admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl) VALUES(17,%s,0,1)", (sock,))
-            settings = {"handle_warnings": 1, "capture_warnings": False, "learn_warnings": False,
-                        "direct_text_rows": False, "direct_text_metadata": False, "backend_pipeline": {
+            settings = {"handle_warnings": 1, "capture_warnings": 0, "connector_bypass": 0, "backend_pipeline": {
                 "depth": 2, "warnings": "capture", "max_connections_pct": 40,
                 "samples": 2, "fast_us": 1000000}}
             admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
@@ -343,7 +342,7 @@ def run(binary):
                 admin.execute("DELETE FROM mysql_query_rules WHERE rule_id=1")
                 admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
                 admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
-                              (json.dumps({"backend_pipeline": {"enabled": False}}),))
+                              (json.dumps({"backend_pipeline": {"depth": 0}}),))
                 admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
                 lookup()
                 before = expect(before, reject_policy=1, ready=0)

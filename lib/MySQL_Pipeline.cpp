@@ -409,7 +409,7 @@ struct Lease {
 					db->net.pkt_nr = companion ? slot.warning_sequence : slot.sequence;
 					db->net.compress_pkt_nr = companion ? slot.warning_compressed_sequence : slot.compressed_sequence;
 					auto* hg = conn->parent->myhgc;
-					if (!companion && !slot.stmt && hg->direct_text_rows.load() && hg->direct_text_metadata.load()) {
+					if (!companion && !slot.stmt && hg->connector_bypass.load()) {
 						op.receiver = this;
 						op.column = stage_column;
 						op.metadata_done = stage_metadata_end;
@@ -519,7 +519,6 @@ bool MySQL_Session::pipeline_try_join() {
 		if (stmt) pipeline_shadow.prepared(true, counts);
 		pipeline_shadow.key = key;
 		pipeline_shadow.policy = hg->effective_pipeline_policy();
-		pipeline_shadow.adaptive_cooldown = hg->pipeline_capacity.load().adaptive_cooldown;
 		pipeline_shadow.before_sync();
 		pipeline_shadow.start(thread->pipeline_history, hg->hid, qpo->pipeline.admission, monotonic_time(), counts);
 		return true;

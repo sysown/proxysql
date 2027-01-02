@@ -166,7 +166,7 @@ Ordinary MySQL execution also supports an independent `capture_warnings` hostgro
 
 ### Session-owned row forwarding
 
-The [ordinary reader](../../lib/mysql_connection.cpp) supports depth-one forwarding in both versions. With `direct_text_rows` enabled, it forwards validated encoded row payloads through the existing result writer before the connector splits individual fields. See the [design and limits](ordinary-warnings.md#direct-text-rows). Prepared execution already has a length-aware binary path in `MySQL_ResultSet::add_row(MYSQL_ROWS*)` and `add_row2`.
+The [ordinary reader](../../lib/mysql_connection.cpp) supports depth-one forwarding in both versions. With `connector_bypass=1`, it forwards validated encoded row payloads through the existing result writer before the connector splits individual fields. See the [design and limits](ordinary-warnings.md#direct-text-rows). Prepared execution already has a length-aware binary path in `MySQL_ResultSet::add_row(MYSQL_ROWS*)` and `add_row2`.
 
 The following section describes the original proposal for a broader transport change.
 

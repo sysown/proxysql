@@ -1480,8 +1480,8 @@ static void prepare_text_result(MySQL_Connection& conn) {
 	auto* sess = conn.myds->sess;
 	auto& op = conn.ordinary;
 	op.metadata = false;
-	op.direct = sess->status == PROCESSING_QUERY && !sess->mirror && conn.parent->myhgc->direct_text_rows.load();
-	if (op.direct && !sess->client_myds->com_field_list && conn.parent->myhgc->direct_text_metadata.load())
+	op.direct = sess->status == PROCESSING_QUERY && !sess->mirror && conn.parent->myhgc->connector_bypass.load();
+	if (op.direct && !sess->client_myds->com_field_list)
 		op.set_column_reader(conn.mysql, stage_text_column, &conn);
 }
 

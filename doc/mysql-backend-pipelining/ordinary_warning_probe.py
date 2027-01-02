@@ -28,11 +28,9 @@ def wait_pool(admin, used):
         time.sleep(.01)
 
 
-def settings(admin, enabled, experiment=False, metadata=True):
-    policy = {'handle_warnings': 1, 'capture_warnings': enabled,
-              'learn_warnings': False, 'direct_text_rows': False, 'direct_text_metadata': False}
-    if experiment:
-        policy.update(learn_warnings=True, direct_text_rows=True, direct_text_metadata=metadata)
+def settings(admin, enabled, experiment=False):
+    policy = {'handle_warnings': 1, 'capture_warnings': (2 if experiment else 1) if enabled else 0,
+              'connector_bypass': int(experiment)}
     value = json.dumps(policy)
     admin.execute('INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)', (value,))
     admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -91,8 +89,8 @@ def metadata_equivalence(admin, frontend):
             wire = binary_client(db)
             wire.modern = modern
             baseline = []
-            for fast, metadata in ((False, False), (True, False), (True, True)):
-                settings(admin, True, fast, metadata)
+            for fast in (False, True):
+                settings(admin, True, fast)
                 # With deprecated backend EOF, the synthetic metadata EOF
                 # reflects the previous status (including session setup).
                 wire.send([b'\x03SELECT n FROM fast WHERE id=1'])
@@ -116,7 +114,7 @@ def metadata_equivalence(admin, frontend):
                     check(field.startswith(b'\x03def') and b'\x01n\x01n' in field, 'filtered COM_FIELD_LIST')
                     wire.terminator(wire.next_packet())
                 count = counter(admin, 'direct_text_metadata') - before
-                check(count == (sum(case[1] for case in cases) if metadata else 0), ('metadata count', count))
+                check(count == (sum(case[1] for case in cases) if fast else 0), ('metadata count', count))
                 row_count = counter(admin, "direct_text_rows") - rows_before
                 check(row_count == (sum(case[2] for case in cases) if fast else 0), ("row count", row_count))
     settings(admin, False)

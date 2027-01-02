@@ -7174,10 +7174,8 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 	const uint32_t hid = myhgc->hid;
 #ifdef PROXYSQL31
 	using backend_pipeline::Warnings;
-	myhgc->capture_warnings.store(backend_pipeline::enabled_by_default);
-	myhgc->learn_warnings.store(backend_pipeline::enabled_by_default);
-	myhgc->direct_text_rows.store(backend_pipeline::enabled_by_default);
-	myhgc->direct_text_metadata.store(backend_pipeline::enabled_by_default);
+	myhgc->capture_warnings.store(backend_pipeline::enabled_by_default ? 2 : 0);
+	myhgc->connector_bypass.store(backend_pipeline::enabled_by_default);
 	myhgc->pipeline_policy.store({backend_pipeline::Warnings::Default});
 	myhgc->pipeline_capacity.store({});
 #endif
@@ -7227,38 +7225,29 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 			const int8_t handle_warnings = j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
 			myhgc->attributes.handle_warnings = handle_warnings;
 #ifdef PROXYSQL31
-			const auto set_bool_setting = [&](const char* key, std::atomic<bool>& setting) {
-				const auto value = j.find(key);
-				if (value == j.end()) return;
-				if (value->is_boolean()) setting.store(value->get<bool>());
-				else proxy_error("Invalid %s setting for MySQL hostgroup %u\n", key, hid);
-			};
-			set_bool_setting("capture_warnings", myhgc->capture_warnings);
-			set_bool_setting("learn_warnings", myhgc->learn_warnings);
-			set_bool_setting("direct_text_rows", myhgc->direct_text_rows);
-			set_bool_setting("direct_text_metadata", myhgc->direct_text_metadata);
+			const auto warning_capture = j_get_srv_default_int_val<int64_t>(j, hid, "capture_warnings",
+				[](int64_t value) { return value >= 0 && value <= 2; }, "hostgroup_settings");
+			if (warning_capture >= 0) myhgc->capture_warnings.store(warning_capture);
+			const auto bypass = j_get_srv_default_int_val<int64_t>(j, hid, "connector_bypass",
+				[](int64_t value) { return value == 0 || value == 1; }, "hostgroup_settings");
+			if (bypass >= 0) myhgc->connector_bypass.store(bypass);
 			const auto pipe = j.find("backend_pipeline");
 			if (pipe != j.end()) {
 				myhgc->pipeline_policy.store({});
-				if (!(pipe->is_object() && pipe->contains("enabled") && (*pipe)["enabled"] == false)) {
-					const auto warnings = pipe->find("warnings");
-					backend_pipeline::Policy policy;
-					backend_pipeline::Capacity capacity;
-					const auto* ignored = myhgc->attributes.ignore_session_variables_text;
-					if ((warnings == pipe->end() || *warnings == "capture" || *warnings == "ignore") &&
-					    backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored) &&
-					    (!j.contains("handle_warnings") || (j["handle_warnings"].is_number_integer() &&
-						(j["handle_warnings"] == 0 || j["handle_warnings"] == 1)))) {
-						policy.warnings = warnings == pipe->end() ? Warnings::Default :
-							*warnings == "ignore" ? Warnings::Ignore : Warnings::Capture;
-						const auto adaptive = pipe->find("adaptive_cooldown");
-						if (adaptive != pipe->end() && adaptive->is_boolean())
-							capacity.adaptive_cooldown = adaptive->get<bool>();
-						myhgc->pipeline_capacity.store(capacity);
-						myhgc->pipeline_policy.store(policy);
-					} else {
-						proxy_error("Invalid or incompatible backend_pipeline settings for MySQL hostgroup %u. Shadow admission disabled.\n", hid);
-					}
+				const auto warnings = pipe->find("warnings");
+				backend_pipeline::Policy policy;
+				backend_pipeline::Capacity capacity;
+				const auto* ignored = myhgc->attributes.ignore_session_variables_text;
+				if ((warnings == pipe->end() || *warnings == "capture" || *warnings == "ignore") &&
+				    backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored) &&
+				    (!j.contains("handle_warnings") || (j["handle_warnings"].is_number_integer() &&
+					(j["handle_warnings"] == 0 || j["handle_warnings"] == 1)))) {
+					policy.warnings = !capacity.depth ? Warnings::Disabled : warnings == pipe->end() ? Warnings::Default :
+						*warnings == "ignore" ? Warnings::Ignore : Warnings::Capture;
+					myhgc->pipeline_capacity.store(capacity);
+					myhgc->pipeline_policy.store(policy);
+				} else {
+					proxy_error("Invalid or incompatible backend_pipeline settings for MySQL hostgroup %u. Shadow admission disabled.\n", hid);
 				}
 			}
 #endif
@@ -7499,10 +7488,8 @@ void MySQL_HostGroups_Manager::generate_mysql_hostgroup_attributes_table() {
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
 				myhgc->reset_attributes();
 #ifdef PROXYSQL31
-				myhgc->capture_warnings.store(backend_pipeline::enabled_by_default);
-				myhgc->learn_warnings.store(backend_pipeline::enabled_by_default);
-				myhgc->direct_text_rows.store(backend_pipeline::enabled_by_default);
-				myhgc->direct_text_metadata.store(backend_pipeline::enabled_by_default);
+				myhgc->capture_warnings.store(backend_pipeline::enabled_by_default ? 2 : 0);
+				myhgc->connector_bypass.store(backend_pipeline::enabled_by_default);
 				myhgc->pipeline_policy.store({backend_pipeline::Warnings::Default});
 				myhgc->pipeline_capacity.store({});
 #endif

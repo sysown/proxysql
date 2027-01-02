@@ -30,11 +30,9 @@ The [benchmark harness](bench/README.md) can compare the two timing methods.
 
 ## Comparing cooldown policies
 
-With `mysql-backend_pipeline_mode=on`, setting the JSON boolean `backend_pipeline.adaptive_cooldown` to `false` in hostgroup settings skips cooldown for successful, reusable results exceeding the adaptive threshold within the configured hard ceiling. Omitting the key keeps the existing behavior. Shadow mode continues to apply the timing policy in either build.
+Set `backend_pipeline.cooldown_ms` to 0 in hostgroup settings to disable the timed cooldown in MySQL and PostgreSQL. The default is 1000 ms. Slow or unsuccessful observations still reset learned fast-query history. The configured ceiling, query deadlines, backend ownership checks and the no-progress watchdog remain in effect.
 
-This switch leaves the local waiter trigger and the other admission checks in place. It applies to both ordinary observations and batched commands. A skipped overrun is still counted as slow. It leaves the digest's learning history alone and cannot train a cold digest as fast. Failures, state changes that pin a connection and full dispatch-to-reply time above `fast_us` still trigger cooldown. Request deadlines and the no-progress watchdog still apply.
-
-The [benchmark harness](bench/README.md#cooldown-sweep) uses the switch as an experimental control. Automatic severe-saturation detection is unimplemented.
+The [benchmark harness](bench/README.md#cooldown-sweep) compares the default duration with zero cooldown. Automatic severe-saturation detection is not implemented.
 
 ## Where the backend changes hands
 
@@ -85,7 +83,6 @@ Inspect `stats_mysql_global` counters prefixed with `Backend_pipeline_bench_`. U
 
 | Counter | Meaning |
 |---|---|
-| `cooldown_skipped` | Successful adaptive overruns ignored by the experiment, including repeated observations for the same key |
 | `batches` | Physical batches sealed for writing |
 | `submitted` | Commands accepted by the connector, including batch heads |
 | `followers` | Submitted commands after the first in each batch |

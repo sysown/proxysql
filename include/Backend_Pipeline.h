@@ -45,10 +45,9 @@ struct Capacity {
 	uint32_t stall_ms = 0;
 	uint8_t max_connections_pct = 40;
 	uint8_t depth = 64;
-	bool adaptive_cooldown = true;
 
 	int64_t max_leases(int64_t connections) const {
-		if (connections < 2 || !max_connections_pct || max_connections_pct > 100) return 0;
+		if (connections < 2 || !depth || !max_connections_pct || max_connections_pct > 100) return 0;
 		// Floor the percentage and leave an ordinary checkout available.
 		// Split the product to avoid overflowing for large server limits.
 		if (max_connections_pct == 100) return connections - 1;
@@ -137,7 +136,7 @@ struct Window {
 		if (!fast_success) {
 			good = 0;
 			resume_at = now + uint64_t(policy.cooldown_ms) * 1000;
-			return true;
+			return policy.cooldown_ms != 0;
 		}
 		if (good < policy.samples) ++good;
 		return false;
@@ -242,7 +241,7 @@ enum Counter : unsigned { BACKEND_PIPELINE_COUNTERS(PIPELINE_INDEX) counter_coun
 #undef PIPELINE_INDEX
 #define PIPELINE_NAME(name) "Backend_pipeline_shadow_" #name,
 #define BACKEND_PIPELINE_BENCH_COUNTERS(X) \
-	X(cooldown_skipped) X(batches) X(submitted) X(followers) \
+	X(batches) X(submitted) X(followers) \
 	X(delivered) X(orphaned) X(aborted) X(timeouts)
 #define BENCH_NAME(name) "Backend_pipeline_bench_" #name,
 inline constexpr const char* counter_names[] = {
@@ -255,7 +254,6 @@ inline constexpr const char* counter_names[] = {
 struct Observation {
 	enum Stage { Inactive, Checkout, Verifying, Running, Finished } stage = Inactive;
 	bool eligible = false;
-	bool adaptive_cooldown = true;
 	bool setup = false;
 	uint32_t threshold_us = 0;
 	uint64_t started = 0;

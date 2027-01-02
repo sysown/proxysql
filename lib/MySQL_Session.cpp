@@ -7684,8 +7684,6 @@ void MySQL_Session::pipeline_shadow_check(MySQL_Connection* conn, bool before_sy
 	observation.key = pipeline_history_key(*conn, digest, *qpo);
 	observation.start(thread->pipeline_history, hg->hid, qpo->pipeline.admission, monotonic_time(),
 		counts + st_var_pipeline_evaluated);
-	if (thread->pipeline_enabled)
-		observation.adaptive_cooldown = hg->pipeline_capacity.load().adaptive_cooldown;
 }
 
 bool MySQL_Session::pipeline_can_join(MySQL_Connection* conn, backend_pipeline::Warnings warnings, uint64_t& key) {
@@ -8323,7 +8321,7 @@ handler_again:
 					auto& op = myconn->ordinary;
 					op.learn = op.companion = op.direct = op.metadata = false;
 					op.error = 0;
-					if (hg->learn_warnings.load() && hg->capture_warnings.load() &&
+					if (hg->capture_warnings.load() == 2 &&
 					    hg->handle_warnings_enabled() && mysql_thread___query_digests &&
 					    !mirror && warning_in_hg < 0 && status != PROCESSING_STMT_PREPARE) {
 						op.learn = true;
@@ -12256,12 +12254,6 @@ void MySQL_Session::RequestEnd(MySQL_Data_Stream *myds,const unsigned int myerrn
 			const bool pinned = conn && (conn->MultiplexDisabled() || conn->IsActiveTransaction());
 			const bool reusable = conn && conn->healthy && conn->reusable && conn->IsAutoCommit();
 			auto* counts = thread->status_variables.stvar;
-			if (!pipeline_shadow.adaptive_cooldown && pipeline_shadow.success && !pinned && reusable &&
-			    pipeline_shadow.slow && pipeline_shadow.elapsed <= pipeline_shadow.policy.fast_us) {
-				++counts[st_var_pipeline_cooldown_skipped];
-				if (pipeline_shadow.admission == backend_pipeline::Admission::Learn)
-					++counts[st_var_pipeline_learn_samples];
-			} else
 			pipeline_shadow.finish(thread->pipeline_history, pinned, reusable, monotonic_time(),
 				counts + st_var_pipeline_evaluated);
 		}

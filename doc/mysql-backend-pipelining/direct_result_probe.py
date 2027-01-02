@@ -47,10 +47,10 @@ def recover(admin, db):
     wait_pool(admin, 0)
 
 
-def disconnects(binary, port, fault, direct, metadata):
+def disconnects(binary, port, fault, direct):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         configure(admin, port, False)
-        configure_direct(admin, metadata, direct)
+        configure_direct(admin, direct)
         admin.execute("INSERT INTO mysql_query_rules(rule_id,active,retries,apply) VALUES(1,1,1,1)")
         admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
         db = connect(stack, frontend)
@@ -67,7 +67,7 @@ def disconnects(binary, port, fault, direct, metadata):
         check(wait_pool(admin, 0) == before + 2, 'one retry of buffered result')
         check(counter(admin, 'direct_text_rows') == rows_before + (4 if direct else 0), 'one complete row before retry and three after')
         recover(admin, other)
-        print('PASS partial row before streaming retries once', 'direct', direct, 'metadata', metadata, flush=True)
+        print('PASS partial row before streaming retries once', 'direct', direct, flush=True)
 
         before = wait_pool(admin, 0)
         fault.pause_row(row(301))
@@ -88,7 +88,7 @@ def disconnects(binary, port, fault, direct, metadata):
             pass
         check(wait_pool(admin, 0) == before + 1, 'no replay after streaming')
         recover(admin, other)
-        print('PASS lost backend after streaming with no replay', 'direct', direct, 'metadata', metadata, flush=True)
+        print('PASS lost backend after streaming with no replay', 'direct', direct, flush=True)
 
         # Close the frontend during an outstanding row. The subsequent
         # checkout must not see the abandoned response.
@@ -107,7 +107,7 @@ def disconnects(binary, port, fault, direct, metadata):
         wait_pool(admin, 0)
         recover(admin, other)
         check(wait_pool(admin, 0) == before + 2, 'abandoned query and one recovery query')
-        print('PASS client disconnect during streaming', 'direct', direct, 'metadata', metadata, flush=True)
+        print('PASS client disconnect during streaming', 'direct', direct, flush=True)
 
 
 def malformed_rows(binary, port, fault):
@@ -133,8 +133,8 @@ def malformed_rows(binary, port, fault):
         print("PASS malformed raw rows rejected, connection retired and query retried", flush=True)
 
 
-def configure_direct(admin, metadata=True, direct=True):
-    policy = dict(handle_warnings=0, direct_text_rows=direct, direct_text_metadata=metadata)
+def configure_direct(admin, direct=True):
+    policy = dict(handle_warnings=0, capture_warnings=0, connector_bypass=int(direct))
     admin.execute("INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) "
                   "VALUES(17,%s)", (json.dumps(policy),))
     admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -151,35 +151,34 @@ def interrupted(binary, port, compression):
         c.execute('SELECT CONNECTION_ID()')
         target = int(c.fetchone()[0])
         wire = binary_client(db)
-        for metadata in (False, True):
-            configure_direct(admin, metadata)
-            locked = '(SELECT n FROM fast WHERE id=i-300 FOR UPDATE)'
-            for name, last, code in [('signal', 'fail_row()', 1644), ('kill', locked, 1317),
-                                     ('timeout', locked, 1907)]:
-                timeout = 1000 if name == 'timeout' else 5000
-                admin.execute("INSERT OR REPLACE INTO mysql_query_rules(rule_id,active,timeout,retries,apply) "
-                              "VALUES(1,1,%s,0,1)", (timeout,))
-                admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
-                before = counter(admin, 'direct_text_rows')
-                cols = counter(admin, 'direct_text_metadata')
-                wire.send([b'\x03' + query(last).encode()])
-                start(wire)
-                expect_row(wire, 1)
-                if name == 'kill':
-                    other.cursor().execute(f'KILL QUERY {target}')
-                for i in range(2, 301):
-                    expect_row(wire, i)
-                err = wire.next_packet()
-                check(err[0] == 255 and int.from_bytes(err[1:3], 'little') == code, (name, err[:80]))
-                if name == 'signal':
-                    check(err[3:] == b'#45000row failed', err)
-                check(counter(admin, 'direct_text_rows') == before + 300, 'complete row count')
-                check(counter(admin, 'direct_text_metadata') == cols + int(metadata), 'column count')
-                # A server ERR can pin a backend until a successful command
-                # gives ProxySQL a definitive transaction status.
-                recover(admin, db)
-                recover(admin, other)
-                print('PASS', name, 'after 300 rows, TLS compression', compression, 'metadata', metadata, flush=True)
+        configure_direct(admin)
+        locked = '(SELECT n FROM fast WHERE id=i-300 FOR UPDATE)'
+        for name, last, code in [('signal', 'fail_row()', 1644), ('kill', locked, 1317),
+                                 ('timeout', locked, 1907)]:
+            timeout = 1000 if name == 'timeout' else 5000
+            admin.execute("INSERT OR REPLACE INTO mysql_query_rules(rule_id,active,timeout,retries,apply) "
+                          "VALUES(1,1,%s,0,1)", (timeout,))
+            admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
+            before = counter(admin, 'direct_text_rows')
+            cols = counter(admin, 'direct_text_metadata')
+            wire.send([b'\x03' + query(last).encode()])
+            start(wire)
+            expect_row(wire, 1)
+            if name == 'kill':
+                other.cursor().execute(f'KILL QUERY {target}')
+            for i in range(2, 301):
+                expect_row(wire, i)
+            err = wire.next_packet()
+            check(err[0] == 255 and int.from_bytes(err[1:3], 'little') == code, (name, err[:80]))
+            if name == 'signal':
+                check(err[3:] == b'#45000row failed', err)
+            check(counter(admin, 'direct_text_rows') == before + 300, 'complete row count')
+            check(counter(admin, 'direct_text_metadata') == cols + 1, 'column count')
+            # A server ERR can pin a backend until a successful command
+            # gives ProxySQL a definitive transaction status.
+            recover(admin, db)
+            recover(admin, other)
+            print('PASS', name, 'after 300 rows, TLS compression', compression, flush=True)
 
 
 def shared_results(binary, port):
@@ -256,8 +255,8 @@ def main():
         root.execute("GRANT EXECUTE ON FUNCTION fixture.fail_row TO 'reader'@'127.0.0.1'")
         compressed_split_rows(binary, port, root)
         with relay(port) as (backend_port, fault):
-            for direct, metadata in ((False, False), (True, False), (True, True)):
-                disconnects(binary, backend_port, fault, direct, metadata)
+            for direct in (False, True):
+                disconnects(binary, backend_port, fault, direct)
             malformed_rows(binary, backend_port, fault)
         shared_results(binary, port)
         cached_results(binary, port)

@@ -358,7 +358,7 @@ class MySrvList: public BaseSrvList<MyHGC> { // MySQL Server List
 class MyHGC: public BaseHGC<MyHGC> {
 	public:
 #ifdef PROXYSQL31
-	std::atomic<bool> capture_warnings { backend_pipeline::enabled_by_default };
+	std::atomic<uint8_t> capture_warnings { backend_pipeline::enabled_by_default ? 2u : 0u };
 	std::atomic<backend_pipeline::Policy> pipeline_policy { backend_pipeline::Policy{backend_pipeline::Warnings::Default} };
 	backend_pipeline::Policy effective_pipeline_policy() const {
 		using backend_pipeline::Warnings;
@@ -368,9 +368,7 @@ class MyHGC: public BaseHGC<MyHGC> {
 				(mysql_thread___log_mysql_warnings_enabled ? Warnings::Disabled : Warnings::Ignore);
 		return policy;
 	}
-	std::atomic<bool> learn_warnings { backend_pipeline::enabled_by_default };
-	std::atomic<bool> direct_text_rows { backend_pipeline::enabled_by_default };
-	std::atomic<bool> direct_text_metadata { backend_pipeline::enabled_by_default };
+	std::atomic<uint8_t> connector_bypass { backend_pipeline::enabled_by_default };
 	std::atomic<backend_pipeline::Capacity> pipeline_capacity { backend_pipeline::Capacity{} };
 #endif
 	MyHGC(int _hid) : BaseHGC<MyHGC>(_hid) {}

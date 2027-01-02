@@ -32,6 +32,10 @@ static void test_pipeline_shadow() {
 	config["stall_ms"] = 0u;
 	ok(configure_limits(config, policy, limits) && !limits.stall_ms,
 	   "an explicit zero disables the stall timeout");
+	config["depth"] = 0u;
+	config["cooldown_ms"] = 0u;
+	ok(configure_limits(config, policy, limits) && !limits.depth && !policy.cooldown_ms,
+	   "zero depth and cooldown are valid numeric settings");
 	Selection route;
 	route.apply({7, Admission::Allow}, 17, false);
 	ok(route.allows(17) && !route.allows(18), "admission follows the selected hostgroup");
@@ -104,6 +108,9 @@ static void test_pipeline_shadow() {
 	capacity.max_connections_pct = 101;
 	ok(capacity.max_leases(40) == 0 && Capacity{}.max_leases(40) == 16,
 	   "invalid percentage cannot allocate leases; default capacity is 40 percent");
+	capacity = {};
+	capacity.depth = 0;
+	ok(capacity.max_leases(40) == 0, "zero depth disables leases");
 	Window w;
 	Policy p;
 	History history;
@@ -147,6 +154,12 @@ static void test_pipeline_shadow() {
 	   "slow read forces cooldown and relearning");
 	w.observe(30000300, p, false);
 	ok(!w.ready(30000301, p, Admission::Allow), "failed read forces cooldown");
+	w = {};
+	p.cooldown_ms = 0;
+	w.observe(100, p, true);
+	w.observe(200, p, true);
+	ok(!w.observe(300, p, false) && w.ready(301, p, Admission::Allow) &&
+	   !w.ready(301, p, Admission::Learn), "zero cooldown preserves immediate allow and resets learning");
 }
 #endif
 
@@ -209,7 +222,7 @@ static void test_null_handling() {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(54);
+	plan(57);
 	test_pipeline_shadow();
 #else
 	plan(17);

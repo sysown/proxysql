@@ -88,15 +88,15 @@ for delay in "${delays[@]}"; do
         shapes=(1-1 1-8 1-32 0-1 0-8 0-32 100-1 100-8 100-32)
         if [[ ${5:-} == multirow ]]; then shapes=(100-1 100-8 100-32 10-8 1000-8); fi
         for shape in "${shapes[@]}"; do
-            for mode in off direct-rows direct-metadata; do
+            for mode in off connector-bypass; do
                 arm "metadata-$shape" "$delay" "$mode" 1 500000
             done
-            for mode in direct-metadata direct-rows off; do
+            for mode in connector-bypass off; do
                 arm "metadata-$shape" "$delay" "$mode" 2 500000
             done
             if [[ "$shape" == 1-1 ]]; then
-                for mode in direct-rows off direct-metadata; do arm metadata-1-1 "$delay" "$mode" 3 500000; done
-                for mode in direct-metadata off direct-rows; do arm metadata-1-1 "$delay" "$mode" 4 500000; done
+                for mode in off connector-bypass; do arm metadata-1-1 "$delay" "$mode" 3 500000; done
+                for mode in connector-bypass off; do arm metadata-1-1 "$delay" "$mode" 4 500000; done
             fi
         done
     elif [[ "$suite" == ordinary ]]; then
@@ -106,7 +106,7 @@ for delay in "${delays[@]}"; do
                 b=warnings-learn
             else
                 a=off
-                b=direct-rows
+                b=connector-bypass
             fi
             arm "$workload" "$delay" "$a" 1 500000
             arm "$workload" "$delay" "$b" 1 500000

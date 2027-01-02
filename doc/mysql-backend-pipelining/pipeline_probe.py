@@ -49,8 +49,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,compression,max_connections) "
                       "VALUES(17,'127.0.0.1',%s,1,%s,8)", (port, compression))
-        settings = {"handle_warnings": 0, "capture_warnings": False, "learn_warnings": False,
-                    "direct_text_rows": True, "direct_text_metadata": True, "backend_pipeline": {
+        settings = {"handle_warnings": 0, "capture_warnings": 0, "connector_bypass": 1, "backend_pipeline": {
             "depth": 32, "warnings": "ignore", "max_connections_pct": 50}}
         admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
                       (json.dumps(settings),))
@@ -436,10 +435,19 @@ def exercise(binary, port, compression, modern, root, total_clock):
             check((stats(admin)['submitted'] > start) == allowed, (limit, stats(admin)))
         print('PASS 40% follows runtime server limits 2 -> 3 -> 2 -> 8')
 
+        settings['backend_pipeline']['depth'] = 0
+        admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                      (json.dumps(settings),))
+        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+        before = stats(admin)['submitted']
+        with under_pressure(admin, clients, wires[1:3], ['SELECT 55 FROM fast WHERE id=1'] * 2):
+            for w in wires[1:3]:
+                check(w.result(1) == ([b'\x0255'], 0), 'zero depth uses ordinary execution')
+        check(stats(admin)['submitted'] == before, 'zero depth disables pipeline')
+        settings['backend_pipeline']['depth'] = 32
+        print('PASS zero depth disables live admission')
+
         settings['backend_pipeline']['stall_ms'] = 100
-        has_switch = 'cooldown_skipped' in stats(admin)
-        if has_switch:
-            settings['backend_pipeline']['adaptive_cooldown'] = False
         admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
                       (json.dumps(settings),))
         admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
@@ -454,10 +462,9 @@ def exercise(binary, port, compression, modern, root, total_clock):
             root.execute('UNLOCK TABLES')
         check(stats(admin)['timeouts'] == 1, stats(admin))
         before = counters(admin)
-        if has_switch:
-            # Two failed slots share one digest. Only one cooldown starts.
-            check(before['cooldown_starts'] == before_stall['cooldown_starts'] + 1,
-                  (before_stall, before))
+        # Two failed slots share one digest. Only one cooldown starts.
+        check(before['cooldown_starts'] == before_stall['cooldown_starts'] + 1,
+              (before_stall, before))
         surviving.execute('SELECT 31')
         check(surviving.fetchone() == (31,), 'recovery after stall')
         check(before == counters(admin), 'admission continued after pressure cleared')
@@ -469,13 +476,10 @@ def exercise(binary, port, compression, modern, root, total_clock):
         settings['backend_pipeline'].pop('stall_ms')
         pair = wires[1:3]
         queries = ['SELECT n FROM fast WHERE id=1', 'SELECT 12']
-        scenarios = [(500000, 2 if total_clock else 1, True)]
-        if has_switch:
-            scenarios.append((500000, 1, False))
-        scenarios.append((1000, 2, False))
-        for ceiling, expected_slow, adaptive in scenarios:
-            if has_switch:
-                settings['backend_pipeline']['adaptive_cooldown'] = adaptive
+        scenarios = [(500000, 2 if total_clock else 1, 1000),
+                     (500000, 1, 0), (1000, 2, 1000)]
+        for ceiling, expected_slow, cooldown in scenarios:
+            settings['backend_pipeline']['cooldown_ms'] = cooldown
             settings['backend_pipeline']['fast_us'] = ceiling
             admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
                           (json.dumps(settings),))
@@ -500,14 +504,10 @@ def exercise(binary, port, compression, modern, root, total_clock):
             budget = after['threshold_us'] - before['threshold_us']
             check(2000 < budget < 160000 if ceiling == 500000 else budget == 2000, (before, after))
             check(after['slow'] - before['slow'] == expected_slow, (before, after))
-            skipped = expected_slow if has_switch and not adaptive and ceiling == 500000 else 0
-            if has_switch:
-                check(after['cooldown_starts'] - before['cooldown_starts'] == expected_slow - skipped,
-                      (before, after))
-                check(stats(admin)['cooldown_skipped'] - initial['cooldown_skipped'] == skipped,
-                      (initial, stats(admin)))
+            starts = expected_slow if cooldown else 0
+            check(after['cooldown_starts'] - before['cooldown_starts'] == starts, (before, after))
             print('PASS blocked head and fast follower, ceiling', ceiling, 'mean threshold', budget/2,
-                  'slow', expected_slow, 'skipped', skipped, flush=True)
+                  'slow', expected_slow, 'cooldown', cooldown, flush=True)
             if ceiling == 500000:
                 # The total-time control cools both digests. With inter-reply
                 # timing the head alone should be in cooldown.
@@ -516,7 +516,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
                         check(w.result(1) == ([b'\x0212'], 0), 'post-lock reply')
                 current = counters(admin)
                 eligible = current['eligible'] - after['eligible']
-                check(eligible == 2 - expected_slow + skipped, (after, current))
+                check(eligible == 2 - starts, (after, current))
                 print('PASS eligible digests after slow head', eligible)
         for delay, expected in ((0, 0), (1.05, 2)):
             time.sleep(delay)
@@ -579,7 +579,7 @@ def production_defaults(binary, port):
         else:
             admin.execute("SET mysql-backend_pipeline_mode='on'")
             admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
-        invalid = dict.fromkeys(('capture_warnings', 'learn_warnings', 'direct_text_rows', 'direct_text_metadata'), 'false')
+        invalid = {'capture_warnings': False, 'connector_bypass': 'false'}
         admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
                       (json.dumps(invalid),))
         admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -589,14 +589,14 @@ def production_defaults(binary, port):
             return {name: int(value) for name, value in admin.fetchall()}
         before = direct_counts()
         cur.execute("SELECT n FROM fast WHERE id=1")
-        check(cur.fetchone() == (12,), 'lookup with invalid boolean settings')
+        check(cur.fetchone() == (12,), 'lookup with invalid numeric settings')
         after = direct_counts()
         check(all(after[key] - before[key] == int(enabled) for key in before), (before, after))
         log = (Path(frontend).parent / 'log').read_text()
-        check(all(f'Invalid {key} setting' in log for key in invalid), 'invalid settings logged')
+        check(all(f'hostgroup_settings.{key}' in log for key in invalid), 'invalid settings logged')
         admin.execute('DELETE FROM mysql_hostgroup_attributes WHERE hostgroup_id=17')
         admin.execute('LOAD MYSQL SERVERS TO RUNTIME')
-        print('PASS invalid boolean settings preserve tier defaults', flush=True)
+        print('PASS invalid numeric settings preserve tier defaults', flush=True)
         wires = [binary_client(db) for db in clients[:12]]
         for _ in range(12):
             with under_pressure(admin, clients, wires, ["SELECT n FROM fast WHERE id=1"] * len(wires)):

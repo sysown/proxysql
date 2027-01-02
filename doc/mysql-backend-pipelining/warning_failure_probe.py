@@ -154,8 +154,7 @@ def exercise(binary, backend_port, fault, replacement_port):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,max_connections) "
                       "VALUES(17,'127.0.0.1',%s,3)", (backend_port,))
-        settings = {'handle_warnings': 1, 'capture_warnings': False, 'learn_warnings': False,
-                    'direct_text_rows': True, 'direct_text_metadata': True, 'backend_pipeline': {
+        settings = {'handle_warnings': 1, 'capture_warnings': 0, 'connector_bypass': 1, 'backend_pipeline': {
             'warnings': 'capture', 'depth': 8, 'max_connections_pct': 40, 'stall_ms': 100}}
         admin.execute('INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)',
                       (json.dumps(settings),))

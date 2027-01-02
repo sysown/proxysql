@@ -191,7 +191,7 @@ def run(binary, native):
             lookup()
             expect("allow", eligible=1)
             admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
-                          (json.dumps({"backend_pipeline": {"enabled": False}}),))
+                          (json.dumps({"backend_pipeline": {"depth": 0}}),))
             admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
             lookup()
             expect("hostgroup opt-out", eligible=0, reject_policy=1)

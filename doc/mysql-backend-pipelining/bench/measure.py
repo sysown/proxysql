@@ -62,11 +62,10 @@ def configure(c, mode, budget, override=None, benchmark=False):
         policy['fast_us'] = budget
     if mode == 'bypass':
         assert benchmark
-        policy['adaptive_cooldown'] = False
+        policy['cooldown_ms'] = 0
         mode = 'benchmark'
     learn = mode == 'warnings-learn'
-    metadata = mode == 'direct-metadata'
-    direct = mode == 'direct-rows' or metadata
+    direct = mode == 'connector-bypass'
     ordinary_capture = mode in ('warnings-capture', 'warnings-learn')
     ordinary_warnings = ordinary_capture or mode == 'warnings-pin'
     if ordinary_warnings or direct:
@@ -84,8 +83,7 @@ def configure(c, mode, budget, override=None, benchmark=False):
         return "'" + json.dumps(obj).replace("'", "''") + "'"
 
     settings = {'backend_pipeline': policy, 'handle_warnings': int(capture or ordinary_warnings or not benchmark),
-                'capture_warnings': ordinary_capture, 'learn_warnings': learn,
-                'direct_text_rows': direct, 'direct_text_metadata': metadata}
+                'capture_warnings': 2 if learn else int(ordinary_capture), 'connector_bypass': int(direct)}
     c.execute("INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) "
               f"VALUES(0,{literal(settings)})")
     c.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -174,23 +172,23 @@ def run(case, rtt, mode, rep, budget, suite='shadow', clients=500):
     reconn = int(field(r'reconnects:\s+(\d+)'))
     assert errors == reconn == 0 and abs(sec - (reports[1] - reports[0])) < .5
     assert d['failed'] == 0, d
-    assert mode not in ('off', 'off-capture', 'warnings-pin', 'warnings-capture', 'warnings-learn', 'direct-rows') or d['evaluated'] == 0
+    assert mode not in ('off', 'off-capture', 'warnings-pin', 'warnings-capture', 'warnings-learn', 'connector-bypass') or d['evaluated'] == 0
     if case.startswith('metadata-'):
         _, rows, columns = case.split('-')
         assert d['evaluated'] == d['submitted'] == d['Com_frontend_stmt_execute'] == 0, d
         for counter, expected in [('rows', int(rows) if mode != 'off' else 0),
-                                  ('metadata', int(columns) if mode == 'direct-metadata' else 0)]:
+                                  ('metadata', int(columns) if mode == 'connector-bypass' else 0)]:
             observed = d['Backend_direct_text_' + counter]
             assert abs(observed - expected * d['Questions']) <= expected * (clients + 10), d
-    elif mode == 'direct-rows':
+    elif mode == 'connector-bypass':
         assert d['Backend_direct_text_rows'] > 0
     if mode == 'warnings-learn' and case == 'warnings-100':
         assert d['Backend_warning_prediction_hits'] > .98 * d['Questions'], d
     if sweep:
         assert d['aborted'] == d['orphaned'] == d['timeouts'] == 0, d
         assert abs(d['submitted'] - d['delivered']) <= clients + 10, d
-        if mode != 'bypass':
-            assert not d['cooldown_skipped'], d
+        if mode == 'bypass':
+            assert not d['cooldown_starts'], d
     elif suite == 'benchmark':
         assert d['aborted'] == d['orphaned'] == d['timeouts'] == 0, d
         if clients == 1:
