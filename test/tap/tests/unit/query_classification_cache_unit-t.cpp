@@ -18,6 +18,10 @@
 #include "tap.h"
 #include "query_classification_cache.h"
 #include "query_digest_cache.h"
+#ifdef PROXYSQL31
+#include "query_function_cache.h"
+#include "Query_Processor_ParserSQL.h"
+#endif
 #include "proxysql.h"
 #include "cpp.h"
 #include "MySQL_Query_Processor.h"
@@ -237,8 +241,82 @@ static void test_variables(Handler* handler, const char* name, Query_Classificat
 	worker.refresh_variables();
 	ok(classify("SELECT ?") == 7 && digest() == 7, "%s: resizing clears previously admitted entries", name);
 
+	char function_name[] = "query_processor_function_analysis";
+	bool& enabled = MySQL ? mysql_thread___query_processor_function_analysis : pgsql_thread___query_processor_function_analysis;
+	auto& functions = query_function_cache<MySQL>();
+	unsigned analyses = 0;
+	auto function = [&] {
+		return functions.get("SELECT abs(1)", 0, [&] {
+			++analyses;
+			return std::make_shared<const sql_parser::FunctionAnalysis>();
+		});
+	};
+	ok(handler->get_variable_int(function_name) == 0 && !enabled && function() != function(),
+		"%s: function extraction is disabled by default and cache is inactive", name);
+	ok(handler->set_variable(function_name, "true"), "%s: enable function analysis", name);
+	worker.refresh_variables();
+	ok(enabled && function() == function() && analyses == 3, "%s: worker enables function-result caching", name);
+	ok(handler->set_variable(size_name, "0"), "%s: disable classification caching", name);
+	worker.refresh_variables();
+	ok(enabled && function() != function(), "%s: analysis remains enabled with the cache disabled", name);
+	ok(handler->set_variable(size_name, "4096") && handler->set_variable(function_name, "false"),
+		"%s: restore function-analysis defaults", name);
+	worker.refresh_variables();
+	ok(!enabled && function() != function(), "%s: disabling analysis releases the cache", name);
+
 }
 #endif // PROXYSQL31
+
+#ifdef PROXYSQL31
+static void test_function_analysis() {
+	query_function_cache<true>().configure(2, 128);
+	query_function_cache<false>().configure(2, 128);
+	auto mysql = [](const char* text, uint8_t mode = 0) {
+		return parsersql_query_functions_mysql(text, strlen(text), mode);
+	};
+	auto pg = [](const char* text, uint8_t mode = 0) {
+		return parsersql_query_functions_pgsql(text, strlen(text), mode);
+	};
+	const auto m = mysql("SELECT f(ABS(1)), db.custom_fn(2), abs(3)");
+	ok(m && m->complete && m->names == std::vector<std::string>{"F", "ABS", "db.custom_fn"},
+		"MySQL extracts unique nested and qualified function names from the original SQL");
+	ok(m && mysql("SELECT f(ABS(1)), db.custom_fn(2), abs(3)") == m, "MySQL repeated SQL reuses the immutable result");
+	const auto p = pg("SELECT custom(ABS(i)), public.\"Mixed\"(1) FROM generate_series(1,3) AS s(i)");
+	ok(p && p->complete && p->names == std::vector<std::string>{"custom", "abs", "public.\"Mixed\"", "generate_series"},
+		"PostgreSQL extracts nested, quoted, qualified and table calls");
+	ok(p && pg("SELECT custom(ABS(i)), public.\"Mixed\"(1) FROM generate_series(1,3) AS s(i)") == p,
+		"PostgreSQL reuses the cached result");
+	const auto empty = mysql("SELECT 'f(1)' /* ignored(2) */");
+	ok(empty && empty->complete && empty->names.empty(), "literals and comments do not create function calls");
+	const auto incomplete = pg("SELECT f(");
+	ok(incomplete && !incomplete->complete, "incomplete SQL is explicitly marked");
+	const auto opaque = pg("DO $$ BEGIN PERFORM f(); END $$");
+	ok(opaque && !opaque->complete, "opaque PostgreSQL function bodies are incomplete");
+	const auto batch = mysql("SELECT a(); SELECT b(); SELECT a()");
+	ok(batch && batch->complete && batch->names == std::vector<std::string>{"A", "B"}, "batch extraction deduplicates calls across statements");
+	ok(m && m->names.size() == 3 && mysql("SELECT f(ABS(1)), db.custom_fn(2), abs(3)") != m,
+		"eviction preserves outstanding results and recomputes the evicted key");
+	const auto m_case = mysql("SELECT db.Foo(1)");
+	const auto m_other = mysql("SELECT db.foo(1)");
+	ok(m_case && m_other && m_case->names != m_other->names,
+		"raw SQL preserves spelling that a lowercased digest could conflate");
+	const auto normal = mysql("SELECT \"CURRENT_TIMESTAMP\"", 0);
+	const auto ansi = mysql("SELECT \"CURRENT_TIMESTAMP\"", QF_ANSI_QUOTES);
+	ok(normal && ansi && normal != ansi, "MySQL lexical context is part of the cache key");
+	ok(mysql_function_lexical_mode(" strict_trans_tables, ANSI, NO_BACKSLASH_ESCAPES ", false) ==
+		(QF_ANSI_QUOTES | QF_NO_BACKSLASH_ESCAPES) && mysql_function_lexical_mode(nullptr, true) == QF_NO_BACKSLASH_ESCAPES,
+		"MySQL lexical mode snapshots recognize aliases and escape settings");
+	const auto pg_normal = pg("SELECT 1", 0);
+	const auto pg_legacy = pg("SELECT 1", QF_PG_NONSTANDARD_STRINGS);
+	ok(pg_normal && pg_legacy && pg_normal != pg_legacy && pgsql_function_lexical_mode("off") == QF_PG_NONSTANDARD_STRINGS,
+		"PostgreSQL lexical context is part of the cache key");
+	query_function_cache<true>().configure(2, 8);
+	ok(mysql("SELECT f(1)") != mysql("SELECT f(1)"), "oversized SQL is analyzed without caching");
+	query_function_cache<false>().configure(0, 128);
+	ok(pg("SELECT f(1)") != pg("SELECT f(1)"), "a disabled cache still returns function analysis");
+	query_function_cache<true>().configure(0, 0);
+}
+#endif
 
 static void test_commands() {
 	int pass = 0;
@@ -404,7 +482,7 @@ static void test_thread_local_storage() {
 int main() {
 	int tests = 59;
 #ifdef PROXYSQL31
-	tests += 31;
+	tests += 31 + 14 + 15;
 #endif
 #ifndef __linux__
 	--tests;
@@ -431,6 +509,7 @@ int main() {
 	test_connection_flags();
 #ifdef PROXYSQL31
 	test_prepared_facts();
+	test_function_analysis();
 #endif
 	test_raw_fallback();
 	test_thread_local_storage();

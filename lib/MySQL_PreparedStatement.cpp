@@ -10,6 +10,10 @@
 #endif
 
 #include "MySQL_PreparedStatement.h"
+#ifdef PROXYSQL31
+#include "Query_Processor_ParserSQL.h"
+#include "MySQL_Data_Stream.h"
+#endif
 #include "MySQL_Protocol.h"
 #include "proxysql_find_charset.h"
 
@@ -896,7 +900,17 @@ uint32_t MySQL_STMTs_local_v14::generate_new_client_stmt_id(uint64_t global_stat
 		ret=local_max_stmt_id;
 	}
 	assert(ret);
-	client_stmt_to_global_ids.insert(std::make_pair(ret, client_stmt_t{ global_statement_id, {} }));
+	client_stmt_t entry{global_statement_id, {}};
+#ifdef PROXYSQL31
+	// Retain the prepare-time mode even when analysis is currently disabled.
+	if (sess && sess->client_myds && sess->client_myds->myconn) {
+		const auto* connection = sess->client_myds->myconn;
+		const char* sql_mode = connection->variables[SQL_SQL_MODE].value;
+		if (!sql_mode) sql_mode = mysql_thread___default_variables[SQL_SQL_MODE];
+		entry.function_lexical_mode = mysql_function_lexical_mode(sql_mode, connection->options.no_backslash_escapes);
+	}
+#endif
+	client_stmt_to_global_ids.emplace(ret, std::move(entry));
 	global_stmt_to_client_ids.insert(std::make_pair(global_statement_id,ret));
 	GloMyStmt->ref_count_client(global_statement_id, 1, false); // do not lock!
 	return ret;

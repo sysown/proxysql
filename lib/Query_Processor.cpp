@@ -30,6 +30,11 @@ using json = nlohmann::json;
 #include "PgSQL_Query_Processor.h"
 #include "Query_Processor_ParserSQL.h"
 #include "query_digest_cache.h"
+#ifdef PROXYSQL31
+#include "query_function_cache.h"
+#include "MySQL_PreparedStatement.h"
+#include "PgSQL_PreparedStatement.h"
+#endif
 
 #ifdef DEBUG
 #define DEB "_DEBUG"
@@ -3087,6 +3092,42 @@ SQLite3_result * Query_Processor<QP_DERIVED>::get_query_digests_reset() {
 	}
 	return result;
 }
+#ifdef PROXYSQL31
+static Query_Function_Analysis query_function_analysis(MySQL_Session* sess, bool stmt_exec,
+	const char* query, size_t length) {
+	if (!sess->client_myds || !sess->client_myds->myconn) return {};
+	auto* connection = sess->client_myds->myconn;
+	uint8_t mode;
+	if (stmt_exec) {
+		const auto* handle = connection->local_stmts ?
+			connection->local_stmts->find_client_stmt(sess->CurrentQuery.stmt_client_id) : nullptr;
+		if (!handle) return {};
+		mode = handle->function_lexical_mode;
+	} else {
+		const char* sql_mode = connection->variables[SQL_SQL_MODE].value;
+		if (!sql_mode) sql_mode = mysql_thread___default_variables[SQL_SQL_MODE];
+		mode = mysql_function_lexical_mode(sql_mode, connection->options.no_backslash_escapes);
+	}
+	return parsersql_query_functions_mysql(query, length, mode);
+}
+
+static Query_Function_Analysis query_function_analysis(PgSQL_Session* sess, bool stmt_exec,
+	const char* query, size_t length) {
+	if (!sess->client_myds || !sess->client_myds->myconn) return {};
+	uint8_t mode;
+	if (stmt_exec) {
+		const auto* stmt = sess->CurrentQuery.extended_query_info.stmt_info;
+		if (!stmt) return {};
+		mode = stmt->parse_settings.standard_conforming_strings ? 0 : QF_PG_NONSTANDARD_STRINGS;
+	} else {
+		const char* scs = sess->client_myds->myconn->variables[PGSQL_STANDARD_CONFORMING_STRINGS].value;
+		if (!scs) scs = pgsql_thread___default_variables[PGSQL_STANDARD_CONFORMING_STRINGS];
+		mode = pgsql_function_lexical_mode(scs);
+	}
+	return parsersql_query_functions_pgsql(query, length, mode);
+}
+#endif
+
 template <typename QP_DERIVED>
 Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* sess, bool stmt_exec, const char *query,
 	unsigned int len, Query_Processor_Output* ret, SQP_par_t* qp) {
@@ -3554,6 +3595,13 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 	} else {
 		ret->firewall_whitelist_mode = WUS_NOT_FOUND;
 	}
+#ifdef PROXYSQL31
+	if (GET_THREAD_VARIABLE(query_processor_function_analysis)) {
+		const auto* effective = ret->new_query;
+		ret->function_analysis = query_function_analysis(sess, stmt_exec,
+			effective ? effective->data() : query, effective ? effective->size() : len);
+	}
+#endif
 	return ret;
 };
 
@@ -4371,6 +4419,12 @@ void Query_Processor_Output::get_info_json(json& j) {
 	j["timeout"] = timeout;
 	j["retries"] = retries;
 	j["max_lag_ms"] = max_lag_ms;
+#ifdef PROXYSQL31
+	if (function_analysis) {
+		j["function_analysis"]["names"] = function_analysis->names;
+		j["function_analysis"]["complete"] = function_analysis->complete;
+	}
+#endif
 }
 template
 class Query_Processor<MySQL_Query_Processor>;

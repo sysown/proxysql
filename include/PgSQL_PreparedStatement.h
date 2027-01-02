@@ -16,6 +16,9 @@ struct PgSQL_Parse_Settings {
 	// client_encoding, DateStyle, IntervalStyle, standard_conforming_strings and TimeZone: how its
 	// literals are read. PostgreSQL keeps what it read at Parse, whatever they are when it runs.
 	uint32_t literals = 0;
+#ifdef PROXYSQL31
+	bool standard_conforming_strings = true; // explicit lexical setting at Parse
+#endif
 };
 
 // class PgSQL_STMT_Global_info represents information about a PgSQL Prepared Statement

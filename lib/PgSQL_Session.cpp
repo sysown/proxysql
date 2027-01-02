@@ -789,18 +789,7 @@ void PgSQL_Session::generate_proxysql_internal_session_json(json& j) {
 	j["locked_on_hostgroup"] = locked_on_hostgroup;
 	j["active_transactions"] = active_transactions;
 	j["transaction_time_ms"] = thread->curtime - transaction_started_at;
-	j["qpo"]["create_new_connection"] = qpo->create_new_conn;
-	j["qpo"]["reconnect"] = qpo->reconnect;
-	j["qpo"]["sticky_conn"] = qpo->sticky_conn;
-	j["qpo"]["cache_timeout"] = qpo->cache_timeout;
-	j["qpo"]["cache_ttl"] = qpo->cache_ttl;
-	j["qpo"]["delay"] = qpo->delay;
-	j["qpo"]["destination_hostgroup"] = qpo->destination_hostgroup;
-	j["qpo"]["firewall_whitelist_mode"] = qpo->firewall_whitelist_mode;
-	j["qpo"]["multiplex"] = qpo->multiplex;
-	j["qpo"]["timeout"] = qpo->timeout;
-	j["qpo"]["retries"] = qpo->retries;
-	j["qpo"]["max_lag_ms"] = qpo->max_lag_ms;
+	qpo->get_info_json(j["qpo"]);
 	j["user_attributes"] = (user_attributes ? user_attributes : "");
 	j["transaction_persistent"] = transaction_persistent;
 

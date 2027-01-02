@@ -41,7 +41,13 @@
 #include "sql_parser/ast.h"
 #include "sql_parser/common.h"
 #include "sql_parser/user_variable.h"
+#ifndef SPOOKYV2
 #include "SpookyV2.h"
+#define SPOOKYV2
+#endif
+#ifdef PROXYSQL31
+#include "query_function_cache.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -85,6 +91,71 @@ static ParseResult parse_worker_statement(Parser<D>& parser, const char* query, 
     }
     return result;
 }
+
+#ifdef PROXYSQL31
+uint8_t mysql_function_lexical_mode(const char* sql_mode, bool no_backslash_escapes) {
+    uint8_t mode = no_backslash_escapes ? QF_NO_BACKSLASH_ESCAPES : 0;
+    if (!sql_mode) return mode;
+    std::string_view remaining(sql_mode);
+    while (!remaining.empty()) {
+        const size_t comma = remaining.find(',');
+        auto word = remaining.substr(0, comma);
+        const auto first = word.find_first_not_of(" \t\r\n");
+        if (first != std::string_view::npos) {
+            word = word.substr(first, word.find_last_not_of(" \t\r\n") - first + 1);
+            for (const char* alias : {"ANSI_QUOTES", "ANSI", "DB2", "MAXDB", "MSSQL", "ORACLE", "POSTGRESQL"}) {
+                if (word.size() == strlen(alias) && strncasecmp(word.data(), alias, word.size()) == 0)
+                    mode |= QF_ANSI_QUOTES;
+            }
+            if (word.size() == sizeof("NO_BACKSLASH_ESCAPES") - 1 &&
+                strncasecmp(word.data(), "NO_BACKSLASH_ESCAPES", word.size()) == 0)
+                mode |= QF_NO_BACKSLASH_ESCAPES;
+        }
+        if (comma == std::string_view::npos) break;
+        remaining.remove_prefix(comma + 1);
+    }
+    return mode;
+}
+
+uint8_t pgsql_function_lexical_mode(const char* standard_conforming_strings) {
+    return standard_conforming_strings && strcasecmp(standard_conforming_strings, "off") == 0
+        ? QF_PG_NONSTANDARD_STRINGS : 0;
+}
+
+template <Dialect D>
+static Query_Function_Analysis parsersql_query_functions(const char* query, size_t length, uint8_t mode) {
+    if (!query) return {};
+    try {
+        return query_function_cache<D == Dialect::MySQL>().get(std::string_view(query, length), mode, [&] {
+            // These parsers are private to the optional feature. Lexical modes
+            // never leak into command classification or the SET parser.
+            static thread_local Parser<D> parser(worker_parser_config);
+            if constexpr (D == Dialect::MySQL) {
+                parser.set_mysql_backslash_escapes(!(mode & QF_NO_BACKSLASH_ESCAPES));
+                parser.set_mysql_ansi_quotes(mode & QF_ANSI_QUOTES);
+            } else {
+                parser.set_pg_standard_conforming_strings(!(mode & QF_PG_NONSTANDARD_STRINGS));
+            }
+            auto batch = parser.parse_all(query, length);
+            auto analysis = analyze_functions(D, batch, {1000000, worker_ast_depth_limit});
+            // Empty batches, embedded NUL or a partial AST cannot certify the
+            // absence of calls. Expose any names obtained with complete=false.
+            if (batch.statements.empty() || memchr(query, 0, length)) analysis.complete = false;
+            return std::make_shared<const FunctionAnalysis>(std::move(analysis));
+        });
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+
+Query_Function_Analysis parsersql_query_functions_mysql(const char* query, size_t length, uint8_t mode) {
+    return parsersql_query_functions<Dialect::MySQL>(query, length, mode);
+}
+
+Query_Function_Analysis parsersql_query_functions_pgsql(const char* query, size_t length, uint8_t mode) {
+    return parsersql_query_functions<Dialect::PostgreSQL>(query, length, mode);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Helpers

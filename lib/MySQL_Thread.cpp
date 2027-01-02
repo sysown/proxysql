@@ -18,6 +18,7 @@ using json = nlohmann::json;
 #define MYSQL_THREAD_IMPLEMENTATION
 #include "proxysql.h"
 #include "query_classification_cache.h"
+#include "query_function_cache.h"
 #include "query_digest_cache.h"
 #include "cpp.h"
 #include "MySQL_Thread.h"
@@ -492,6 +493,7 @@ static char * mysql_thread_variables_names[]= {
 	(char *)"query_digests_max_digest_length",
 	(char *)"query_digests_max_query_length",
 #ifdef PROXYSQL31
+	(char *)"query_processor_function_analysis",
 	(char *)"query_classification_cache_size",
 	(char *)"query_classification_cache_key_length",
 	(char *)"query_digest_cache_size",
@@ -1466,6 +1468,7 @@ MySQL_Threads_Handler::MySQL_Threads_Handler() {
 	variables.query_digests_max_digest_length=2*1024;
 	variables.query_digests_max_query_length=65000; // legacy default
 #ifdef PROXYSQL31
+	variables.query_processor_function_analysis = false;
 	variables.query_classification_cache_size=Query_Classification_Cache::default_size;
 	variables.query_classification_cache_key_length=Query_Classification_Cache::default_key_length; // full normalized classification keys up to 16 KiB
 	variables.query_digest_cache_size = Query_Digest_Cache<QUERY_DIGEST_BUF>::default_size;
@@ -3202,6 +3205,7 @@ char ** MySQL_Threads_Handler::get_variables_list() {
 #ifdef PROXYSQL31
 		// 0 disables the cache. Size is a hard limit on the number of entries;
 		// the worker allocates its hash index and entries on the first eligible lookup.
+		VariablesPointers_bool["query_processor_function_analysis"] = make_tuple(&variables.query_processor_function_analysis, false);
 		VariablesPointers_int["query_classification_cache_size"]       = make_tuple(&variables.query_classification_cache_size,        0, 1024*1024, false);
 		VariablesPointers_int["query_classification_cache_key_length"] = make_tuple(&variables.query_classification_cache_key_length, 16,   64*1024, false);
 		VariablesPointers_int["query_digest_cache_size"] = make_tuple(&variables.query_digest_cache_size, 0, 1024 * 1024, false);
@@ -5606,6 +5610,10 @@ void MySQL_Thread::refresh_variables() {
 	REFRESH_VARIABLE_INT(query_digests_max_query_length);
 #ifdef PROXYSQL31
 	// The cache of this thread keeps its settings: its users do not read them on every query.
+	mysql_thread___query_processor_function_analysis = GloMTH->get_variable_int("query_processor_function_analysis");
+	query_function_cache<true>().configure(mysql_thread___query_processor_function_analysis ?
+		GloMTH->get_variable_int("query_classification_cache_size") : 0,
+		GloMTH->get_variable_int("query_classification_cache_key_length"));
 	mysql_query_classification_cache().configure(GloMTH->get_variable_int((char *)"query_classification_cache_size"),
 		GloMTH->get_variable_int((char *)"query_classification_cache_key_length"));
 	query_digest_cache<QUERY_DIGEST_BUF, true>().configure(GloMTH->get_variable_int("query_digest_cache_size"));

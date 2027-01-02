@@ -6319,7 +6319,14 @@ bool PgSQL_Connection::get_status(uint32_t status_flag) {
 PgSQL_Parse_Settings PgSQL_Connection::parse_settings() const {
 	static_assert(PGSQL_CLIENT_ENCODING == 0 && PGSQL_SEARCH_PATH + 1 == PGSQL_NAME_LAST_LOW_WM,
 		"the settings before search_path are the ones that change how literals are read");
-	return { var_hash[PGSQL_SEARCH_PATH], SpookyHash::Hash32(var_hash.data(), sizeof(var_hash[0]) * PGSQL_SEARCH_PATH, 0) };
+	PgSQL_Parse_Settings settings{var_hash[PGSQL_SEARCH_PATH],
+		SpookyHash::Hash32(var_hash.data(), sizeof(var_hash[0]) * PGSQL_SEARCH_PATH, 0)};
+#ifdef PROXYSQL31
+	const char* scs = variables[PGSQL_STANDARD_CONFORMING_STRINGS].value;
+	if (!scs) scs = pgsql_thread___default_variables[PGSQL_STANDARD_CONFORMING_STRINGS];
+	settings.standard_conforming_strings = !scs || strcasecmp(scs, "off") != 0;
+#endif
+	return settings;
 }
 
 bool PgSQL_Connection::MultiplexDisabled(bool check_delay_token) {

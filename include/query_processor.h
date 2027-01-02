@@ -3,6 +3,10 @@
 #include <atomic>
 #include <type_traits>
 #include <set>
+#ifdef PROXYSQL31
+#include <memory>
+namespace sql_parser { struct FunctionAnalysis; }
+#endif
 #include "proxysql.h"
 #include "cpp.h"
 
@@ -353,6 +357,10 @@ class Query_Processor_Output {
 	
 	bool create_new_conn;
 	std::string *new_query;
+#ifdef PROXYSQL31
+	// Null when disabled or unavailable. The result survives worker-cache eviction.
+	std::shared_ptr<const sql_parser::FunctionAnalysis> function_analysis;
+#endif
 	void * operator new(size_t size) {
 		return l_alloc(size);
 	}
@@ -384,6 +392,9 @@ class Query_Processor_Output {
 		max_lag_ms=-1;
 		log=-1;
 		new_query=NULL;
+#ifdef PROXYSQL31
+		function_analysis.reset();
+#endif
 		error_msg=NULL;
 		OK_msg=NULL;
 		attributes=NULL;
