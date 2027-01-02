@@ -12,6 +12,9 @@ Depends: libgnutls28 | libgnutls30
 # Changelog: CHANGELOG.md
 # Readme: README.md
 Files: proxysql /usr/bin/
+ licenses/LICENSE /usr/share/licenses/proxysql/
+ licenses/THIRD_PARTY_NOTICES /usr/share/licenses/proxysql/
+ licenses/SOURCE /usr/share/licenses/proxysql/
  etc/proxysql.cnf /etc/
  etc/logrotate.d/proxysql /etc/logrotate.d/
  systemd/system/proxysql-initial.service /lib/systemd/system/

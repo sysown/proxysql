@@ -84,10 +84,10 @@ echo "==> Packaging"
 mkdir -p /opt/proxysql/pkgroot/tmp || true
 pushd /opt/proxysql/pkgroot
 cp /root/ctl/proxysql.ctl ./proxysql.ctl
-cp /root/ctl/copyright ./copyright
+python3 ../tools/stage-package-licenses.py licenses --v40 "${PROXYSQL40:-0}" --clickhouse "${PROXYSQLCLICKHOUSE:-1}" --debian-copyright
+mv licenses/copyright ./copyright
 sed -i "s/PKG_VERSION_CURVER/${CURVER}/g" ./proxysql.ctl
 sed -i "s/PKG_ARCH/${ARCH}/g" ./proxysql.ctl
-sed -i "s/PKG_YEAR/$(date +%Y)/g" ./copyright
 cp ../src/proxysql ./
 cp -r ../etc ./etc
 cp -r ../tools ./tools
@@ -147,6 +147,8 @@ if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     bash ../tools/split-debug-symbols.sh symbols "${PACKAGE_ELFS[@]}"
     mkdir -p symbols/DEBIAN "symbols/usr/share/doc/${SYMBOL_NAME}"
     cp copyright "symbols/usr/share/doc/${SYMBOL_NAME}/copyright"
+    mkdir -p "symbols/usr/share/licenses/${SYMBOL_NAME}"
+    cp licenses/* "symbols/usr/share/licenses/${SYMBOL_NAME}/"
     BUILD_IDS=$(find symbols/usr/lib/debug/.build-id -type f -name '*.debug' -printf '%P\n' | sed 's|/||;s/\.debug$//' | LC_ALL=C sort | paste -sd ' ')
     cat > symbols/DEBIAN/control <<EOF
 Package: ${SYMBOL_NAME}
@@ -161,6 +163,7 @@ Build-Ids: ${BUILD_IDS}
 Description: Debug symbols for ProxySQL (${PKG_RELEASE})
 EOF
     dpkg-deb --root-owner-group -Zxz --build symbols "${SYMBOL_PKG}"
+    bash ../tools/verify-package-licenses.sh "${SYMBOL_PKG}" "usr/share/licenses/${SYMBOL_NAME}" licenses
 fi
 # The staged files already have their final contents. Keep equivs from
 # modifying them, including their build IDs and debug links.
@@ -183,6 +186,8 @@ if ! ar t "${PKG}" | grep -q '^data\.tar\.xz$'; then
 	dpkg-deb -Zxz -b "${REPACK_DIR}" "${PKG}"
 	rm -rf "${REPACK_DIR}"
 fi
+
+bash ../tools/verify-package-licenses.sh "${PKG}" usr/share/licenses/proxysql licenses
 
 # get SHA256 of the packaged executable (always xz after the repack above)
 ar -p "${PKG}" $(ar t "${PKG}" | grep '^data\.tar') | unxz -c - | tar xvf - ./usr/bin/proxysql -O > tmp/proxysql

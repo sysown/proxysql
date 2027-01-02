@@ -29,4 +29,5 @@ cp -a usr %{buildroot}/
 
 %files
 %defattr(-,root,root,-)
+%license /usr/share/licenses/%{name}/
 /usr/lib/debug/.build-id/

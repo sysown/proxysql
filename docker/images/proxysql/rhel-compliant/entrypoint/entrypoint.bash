@@ -103,6 +103,8 @@ if [[ "${PROXYSQL40:-}" == "1" ]]; then
 fi
 
 # Belt-and-braces: the spec gates `/usr/lib/proxysql/*.so` under
+python3 tools/stage-package-licenses.py "proxysql/usr/share/licenses/proxysql" --v40 "${PROXYSQL40:-0}" --clickhouse "${PROXYSQLCLICKHOUSE:-1}"
+
 # `%if 0%{?with_plugins}`, but rpmbuild aborts with "File not found
 # by glob" if the directory exists with no .so files.  This can
 # happen if a plugin build silently produced no artefact (link
@@ -113,6 +115,8 @@ if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     shopt -s nullglob
     PACKAGE_ELFS=("proxysql/usr/bin/proxysql" "proxysql/usr/lib/proxysql/"*.so)
     bash tools/split-debug-symbols.sh pkgroot/symbols "${PACKAGE_ELFS[@]}"
+    mkdir -p "pkgroot/symbols/usr/share/licenses/${SYMBOL_NAME}"
+    cp "proxysql/usr/share/licenses/proxysql/"* "pkgroot/symbols/usr/share/licenses/${SYMBOL_NAME}/"
 fi
 
 RPMBUILD_WITH_PLUGINS=0
@@ -132,10 +136,12 @@ if [[ "${RPMBUILD_WITH_PLUGINS}" == "1" ]]; then
     RPMBUILD_DEFINES+=( --define "with_plugins 1" )
 fi
 cd /root/rpmbuild && rpmbuild -ba SPECS/proxysql.spec "${RPMBUILD_DEFINES[@]}"
+bash /opt/proxysql/tools/verify-package-licenses.sh "/root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm" usr/share/licenses/proxysql "/opt/proxysql/proxysql-${CURVER}/usr/share/licenses/proxysql"
 if [[ "${PROXYSQL_PACKAGE_SYMBOLS:-1}" == 1 ]]; then
     tar -czf "/root/rpmbuild/SOURCES/${SYMBOL_NAME}-${CURVER}.tar.gz" -C /opt/proxysql/pkgroot symbols
     rpmbuild -bb /opt/proxysql/tools/proxysql-debuginfo.spec \
         --define "version ${CURVER}" --define "symbol_name ${SYMBOL_NAME}"
+    bash /opt/proxysql/tools/verify-package-licenses.sh "/root/rpmbuild/RPMS/${ARCH}/${SYMBOL_NAME}-${CURVER}-1.${ARCH}.rpm" "usr/share/licenses/${SYMBOL_NAME}" "/opt/proxysql/proxysql-${CURVER}/usr/share/licenses/proxysql"
     cp "/root/rpmbuild/RPMS/${ARCH}/${SYMBOL_NAME}-${CURVER}-1.${ARCH}.rpm" "/opt/proxysql/binaries/${SYMBOL_PKG}"
 fi
 cp "/root/rpmbuild/RPMS/${ARCH}/proxysql-${CURVER}-1.${ARCH}.rpm" "/opt/proxysql/binaries/proxysql-${CURVER}-1-${PKG_RELEASE}.${ARCH}.rpm"

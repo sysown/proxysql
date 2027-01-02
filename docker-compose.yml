@@ -20,6 +20,7 @@ services:
       - WITHTSAN
       - BLD_NAME
       - PROXYSQL40
+      - PROXYSQLCLICKHOUSE
       - PROXYSQL31
       - PROXYSQLFFTO
       - PROXYSQLTSDB
