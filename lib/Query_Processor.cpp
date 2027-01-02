@@ -30,6 +30,11 @@ using json = nlohmann::json;
 #include "PgSQL_Query_Processor.h"
 #include "Query_Processor_ParserSQL.h"
 #include "query_digest_cache.h"
+#ifdef PROXYSQL31
+#include "query_function_cache.h"
+#include "MySQL_PreparedStatement.h"
+#include "PgSQL_PreparedStatement.h"
+#endif
 
 #ifdef DEBUG
 #define DEB "_DEBUG"
@@ -3087,6 +3092,41 @@ SQLite3_result * Query_Processor<QP_DERIVED>::get_query_digests_reset() {
 	}
 	return result;
 }
+#ifdef PROXYSQL31
+static Query_Function_Analysis query_function_analysis(MySQL_Session* sess, bool stmt_exec,
+	const char* query, size_t length) {
+	if (!sess->client_myds || !sess->client_myds->myconn) return {};
+	auto* connection = sess->client_myds->myconn;
+	uint8_t mode;
+	if (stmt_exec) {
+		const auto* handle = connection->local_stmts ?
+			connection->local_stmts->find_client_stmt(sess->CurrentQuery.stmt_client_id) : nullptr;
+		if (!handle) return {};
+		mode = handle->function_lexical_mode;
+	} else {
+		const char* sql_mode = connection->variables[SQL_SQL_MODE].value;
+		mode = mysql_function_lexical_mode(sql_mode, connection->options.no_backslash_escapes);
+	}
+	return parsersql_query_functions_mysql(query, length, mode);
+}
+
+static Query_Function_Analysis query_function_analysis(PgSQL_Session* sess, bool stmt_exec,
+	const char* query, size_t length) {
+	if (!sess->client_myds || !sess->client_myds->myconn) return {};
+	uint8_t mode;
+	if (stmt_exec) {
+		const auto* stmt = sess->CurrentQuery.extended_query_info.stmt_info;
+		if (!stmt) return {};
+		mode = stmt->parse_settings.standard_conforming_strings ? 0 : QF_PG_NONSTANDARD_STRINGS;
+	} else {
+		const char* scs = sess->client_myds->myconn->variables[PGSQL_STANDARD_CONFORMING_STRINGS].value;
+		if (!scs) scs = pgsql_thread___default_variables[PGSQL_STANDARD_CONFORMING_STRINGS];
+		mode = pgsql_function_lexical_mode(scs);
+	}
+	return parsersql_query_functions_pgsql(query, length, mode);
+}
+#endif
+
 template <typename QP_DERIVED>
 Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* sess, bool stmt_exec, const char *query,
 	unsigned int len, Query_Processor_Output* ret, SQP_par_t* qp) {
@@ -3560,6 +3600,13 @@ Query_Processor_Output* Query_Processor<QP_DERIVED>::process_query(TypeSession* 
 	} else {
 		ret->firewall_whitelist_mode = WUS_NOT_FOUND;
 	}
+#ifdef PROXYSQL31
+	if (GET_THREAD_VARIABLE(query_processor_function_analysis) == 1) {
+		const auto* effective = ret->new_query;
+		ret->function_analysis = query_function_analysis(sess, stmt_exec,
+			effective ? effective->data() : query, effective ? effective->size() : len);
+	}
+#endif
 	return ret;
 };
 
@@ -3646,6 +3693,7 @@ static void qp_digest_parsersql(SQP_par_t* qp, const char* query, int query_leng
 	}
 }
 
+#ifndef PROXYSQL31
 template <typename QP_DERIVED>
 static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length) {
 	options opts;
@@ -3668,6 +3716,10 @@ static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length)
 		qp->digest_text = pgsql_query_digest_and_first_comment(query, query_length, &qp->first_comment,
 			buffer, &opts);
 	}
+	if (!qp->digest_text) {
+		qp->digest = 0;
+		return;
+	}
 	const int digest_text_length=strnlen(qp->digest_text, GET_THREAD_VARIABLE(query_digests_max_digest_length));
 	qp->digest=SpookyHash::Hash64(qp->digest_text, digest_text_length, 0);
 #ifdef DEBUG
@@ -3677,6 +3729,8 @@ static void qp_digest_legacy(SQP_par_t* qp, const char* query, int query_length)
 #endif
 }
 
+#endif
+
 template <typename QP_DERIVED>
 void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *query, int query_length, int flags) {
 #ifndef PROXYSQL31
@@ -3685,6 +3739,9 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 	qp->digest_text=NULL;
 	qp->first_comment=NULL;
 	qp->query_prefix=NULL;
+#ifdef PROXYSQL31
+	qp->digest_hash_may_differ = false;
+#endif
 	if constexpr (std::is_same_v<QP_DERIVED, PgSQL_Query_Processor>) {
 		// PgSQL_Query_Info passes a length that includes the protocol's NUL
 		// terminator. The terminator is not part of the query: digested as a
@@ -3697,6 +3754,8 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 	}
 	if (GET_THREAD_VARIABLE(query_digests)) {
 #ifdef PROXYSQL31
+		qp->digest_hash_may_differ = query_length > GET_THREAD_VARIABLE(query_digests_max_query_length) ||
+			(std::is_same_v<QP_DERIVED, MySQL_Query_Processor> && GET_THREAD_VARIABLE(query_digests_keep_comment));
 		auto& cache = query_digest_cache<QUERY_DIGEST_BUF, std::is_same_v<QP_DERIVED, MySQL_Query_Processor>>();
 		const auto context = [&] { return Query_Digest_Cache_Context {
 			GET_THREAD_VARIABLE(query_digests_lowercase),
@@ -3711,13 +3770,16 @@ void Query_Processor<QP_DERIVED>::query_parser_init(SQP_par_t *qp, const char *q
 		}; };
 		cache.get(qp, query, query_length, context, [&] {
 #endif
-		// v3.0 keeps the experimental ParserSQL digest path; newer tiers retain
-		// the legacy-digest integration while its redesign is tracked in #6508.
+#ifdef PROXYSQL31
+		// Both parser settings share the complete, compatible tokenizer.
+		qp_digest_parsersql<QP_DERIVED>(qp, query, query_length);
+#else
 		if (GET_THREAD_VARIABLE(query_processor_parser) == 1) {
 			qp_digest_parsersql<QP_DERIVED>(qp, query, query_length);
 		} else {
 			qp_digest_legacy<QP_DERIVED>(qp, query, query_length);
 		}
+#endif
 #ifdef PROXYSQL31
 		});
 #endif
@@ -3826,7 +3888,11 @@ void Query_Processor<QP_DERIVED>::update_query_digest(uint64_t digest_total, uin
 			if (it2 != digest_text_umap.end()) {
 				// found
 			} else {
+#ifdef PROXYSQL31
+				dt = strndup(digest_text, GET_THREAD_VARIABLE(query_digests_max_digest_length));
+#else
 				dt = strdup(digest_text);
+#endif
 				digest_text_umap.insert(std::make_pair(dig,dt));
 			}
 		}
@@ -4358,6 +4424,12 @@ void Query_Processor_Output::get_info_json(json& j) {
 	j["timeout"] = timeout;
 	j["retries"] = retries;
 	j["max_lag_ms"] = max_lag_ms;
+#ifdef PROXYSQL31
+	if (function_analysis) {
+		j["function_analysis"]["names"] = function_analysis->names;
+		j["function_analysis"]["complete"] = function_analysis->complete;
+	}
+#endif
 }
 template
 class Query_Processor<MySQL_Query_Processor>;

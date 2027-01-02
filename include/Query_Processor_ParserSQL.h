@@ -34,6 +34,18 @@
 #include <string>
 #include <vector>
 
+#ifdef PROXYSQL31
+#include <memory>
+namespace sql_parser { struct FunctionAnalysis; }
+using Query_Function_Analysis = std::shared_ptr<const sql_parser::FunctionAnalysis>;
+
+// Snapshot the lexical settings that affect the interpretation of SQL text.
+uint8_t mysql_function_lexical_mode(const char* sql_mode, bool no_backslash_escapes);
+uint8_t pgsql_function_lexical_mode(const char* standard_conforming_strings);
+Query_Function_Analysis parsersql_query_functions_mysql(const char* query, size_t length, uint8_t mode);
+Query_Function_Analysis parsersql_query_functions_pgsql(const char* query, size_t length, uint8_t mode);
+#endif
+
 enum class UserVariableQueryDisposition : uint8_t {
 	LEGACY,
 	SUPPORTED_SET,

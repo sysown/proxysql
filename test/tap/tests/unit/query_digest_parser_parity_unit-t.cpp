@@ -27,6 +27,7 @@
 #include "query_digest_cache.h"
 
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -267,6 +268,208 @@ static void test_cached_parser_results(const char* dialect, DigestResult (*diges
 	}
 }
 
+// Values obtained from the production tokenizers and SpookyHash in
+// 7bd47c262 (the v3.1 parent of PR #6963). Keep these fixed across tokenizer
+// and cache changes: digest hashes are part of the stable query-rule API.
+struct StableDigest {
+	bool pgsql;
+	bool alternate_options;
+	const char* query;
+	const char* text;
+	uint64_t full_hash;
+	uint64_t truncated_hash;
+};
+static const StableDigest stable_digests[] = {
+	{false, false, "SELECT 1",
+		"SELECT ?", 0x1c46ae529dd5a40eULL, 0x1c46ae529dd5a40eULL},
+	{false, true, "SELECT 1",
+		"select ?", 0x1e092daeffbbf262ULL, 0x1e092daeffbbf262ULL},
+	{true, false, "SELECT 1",
+		"SELECT ?", 0x1c46ae529dd5a40eULL, 0x1c46ae529dd5a40eULL},
+	{true, true, "SELECT 1",
+		"select ?", 0x1e092daeffbbf262ULL, 0x1e092daeffbbf262ULL},
+	{false, false, "SELECT Customer_ID FROM Account_12 WHERE id=12345678 AND status IN (1,2,3,4,5,6)",
+		"SELECT Customer_ID FROM Account_12 WHERE id=? AND status IN (?,?,?,...)", 0x93bb5eb6c922dca7ULL, 0x2c4d99ba178efe62ULL},
+	{false, true, "SELECT Customer_ID FROM Account_12 WHERE id=12345678 AND status IN (1,2,3,4,5,6)",
+		"select customer_id from account_? where id=? and status in (?,?,?,...)", 0x77ba6159ca593bdULL, 0x6e1c5b0d0769d4c5ULL},
+	{true, false, "SELECT Customer_ID FROM Account_12 WHERE id=12345678 AND status IN (1,2,3,4,5,6)",
+		"SELECT Customer_ID FROM Account_12 WHERE id=? AND status IN (?,?,?,...)", 0x93bb5eb6c922dca7ULL, 0x2c4d99ba178efe62ULL},
+	{true, true, "SELECT Customer_ID FROM Account_12 WHERE id=12345678 AND status IN (1,2,3,4,5,6)",
+		"select customer_id from account_? where id=? and status in (?,?,?,...)", 0x77ba6159ca593bdULL, 0x6e1c5b0d0769d4c5ULL},
+	{false, false, "/* route */ SELECT NULL, 12.5, 1e-3, 0xFF, 'a''b' FROM `T`",
+		"SELECT NULL,?,?,?,? FROM `T`", 0x2485bcf4b6f37f09ULL, 0x1861eda8eec5d8c5ULL},
+	{false, true, "/* route */ SELECT NULL, 12.5, 1e-3, 0xFF, 'a''b' FROM `T`",
+		"/* route */ select ?,?,?,?,? from `t`", 0x241fe158c06de5e6ULL, 0xc577b60abe7e3566ULL},
+	{true, false, "/* route */ SELECT NULL, TRUE, 12.5, 1e-3, $$a'b$$, ARRAY[1,2,3] FROM \"T\"",
+		"SELECT NULL,?,?,?,?,? FROM \"T\"", 0xaa59496271a61f6ULL, 0x1861eda8eec5d8c5ULL},
+	{true, true, "/* route */ SELECT NULL, TRUE, 12.5, 1e-3, $$a'b$$, ARRAY[1,2,3] FROM \"T\"",
+		"/* route */ select ?,?,?,?,?,? from \"t\"", 0xe1eb4a428828fd05ULL, 0xc577b60abe7e3566ULL},
+	{false, false, "INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')",
+		"INSERT INTO t VALUES (?,?),(?,?),(?,?),(?,?),(?,?)", 0x255b52a510a38fdaULL, 0x657f8b48e0f9e8f1ULL},
+	{false, true, "INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')",
+		"insert into t values (?,?),(?,?),(?,?),(?,?),(?,?)", 0xc842e0e964fa7afaULL, 0x46e5b9875c2158ddULL},
+	{true, false, "INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')",
+		"INSERT INTO t VALUES (?,?),(?,?),(?,?),(?,?),(?,?)", 0x255b52a510a38fdaULL, 0x657f8b48e0f9e8f1ULL},
+	{true, true, "INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')",
+		"insert into t values (?,?),(?,?),(?,?),(?,?),(?,?)", 0xc842e0e964fa7afaULL, 0x46e5b9875c2158ddULL},
+	{false, false, "SAVEPOINT my_savepoint",
+		"SAVEPOINT ?", 0xffe2d7e9f6fc88e2ULL, 0xffe2d7e9f6fc88e2ULL},
+	{false, true, "SAVEPOINT my_savepoint",
+		"savepoint ?", 0x9c7fd8296905307fULL, 0x9c7fd8296905307fULL},
+	{true, false, "SAVEPOINT my_savepoint",
+		"SAVEPOINT my_savepoint", 0xf73fa9c622c46c1ULL, 0x5f7bc3ad1aa39a8dULL},
+	{true, true, "SAVEPOINT my_savepoint",
+		"savepoint my_savepoint", 0xfddf21738b8615dfULL, 0x74a75ca16f49c753ULL},
+	{false, false, "SELECT 1; SELECT 2;",
+		"SELECT ?; SELECT ?", 0x9a0e5576ec994270ULL, 0xe4376d913a89756eULL},
+	{false, true, "SELECT 1; SELECT 2;",
+		"select ?; select ?", 0x67ef44a313bfbe6ULL, 0xf30f94ce79d53f1cULL},
+	{true, false, "SELECT 1; SELECT 2;",
+		"SELECT ?; SELECT ?", 0x9a0e5576ec994270ULL, 0xe4376d913a89756eULL},
+	{true, true, "SELECT 1; SELECT 2;",
+		"select ?; select ?", 0x67ef44a313bfbe6ULL, 0xf30f94ce79d53f1cULL},
+};
+
+static void test_stable_digest_hashes() {
+	for (const auto& test : stable_digests) {
+		set_options(test.alternate_options, test.alternate_options);
+		mysql_thread___query_digests_replace_null = pgsql_thread___query_digests_replace_null = test.alternate_options;
+		mysql_thread___query_digests_no_digits = pgsql_thread___query_digests_no_digits = test.alternate_options;
+		mysql_thread___query_digests_groups_grouping_limit = pgsql_thread___query_digests_groups_grouping_limit = test.alternate_options ? 1 : 10;
+		for (int hash_length : {2048, 16}) {
+			mysql_thread___query_digests_max_digest_length = pgsql_thread___query_digests_max_digest_length = hash_length;
+			const uint64_t expected_hash = hash_length == 2048 ? test.full_hash : test.truncated_hash;
+			for (int parser : {0, 1}) {
+				const auto digest = test.pgsql ? pgsql_digest : mysql_digest;
+				const auto first = digest(test.query, parser);
+				digest(test.query, parser);
+				const auto repeated = digest(test.query, parser);
+				ok(first.has_text && first.text == test.text && first.digest == expected_hash && first == repeated,
+					"%s parser=%d options=%d hash_length=%d: stable digest for '%s' (got '%s' 0x%016llX)",
+					test.pgsql ? "PgSQL" : "MySQL", parser, test.alternate_options, hash_length,
+					test.query, show(first), static_cast<unsigned long long>(first.digest));
+			}
+		}
+	}
+}
+
+#ifdef PROXYSQL31
+template <typename QP, typename UserInfo>
+static void test_digest_stats_storage(QP* processor, bool& normalize_text, const char* dialect) {
+    UserInfo ui;
+    ui.username = strdup("digest_test_user");
+    ui.schemaname = strdup("digest_test_schema");
+    std::string text = "SELECT " + std::string(20000, 'a');
+    for (bool normalize : {false, true}) {
+        normalize_text = normalize;
+        processor->update_query_digest(1, 1, text.data(), 0, &ui, 1, 1, "", 0, 0);
+        umap_query_digest digests;
+        umap_query_digest_text texts;
+        processor->get_query_digests_reset(&digests, &texts);
+        auto it = digests.find(1);
+        auto* stats = it == digests.end() ? nullptr : static_cast<QP_query_digest_stats*>(it->second);
+        const char* stored = stats ? stats->get_digest_text(&texts) : nullptr;
+        ok(stored && std::strlen(stored) == 2048 && std::strncmp(stored, text.data(), 2048) == 0,
+            "%s normalized statistics=%d: stored text respects the digest length limit", dialect, normalize);
+        for (auto& entry : digests) delete static_cast<QP_query_digest_stats*>(entry.second);
+        for (auto& entry : texts) free(entry.second);
+    }
+    normalize_text = false;
+}
+
+static void test_full_digest_and_historical_hash() {
+    set_options(false, false);
+    mysql_thread___query_digests_replace_null = pgsql_thread___query_digests_replace_null = false;
+    mysql_thread___query_digests_no_digits = pgsql_thread___query_digests_no_digits = false;
+    mysql_thread___query_digests_max_digest_length = pgsql_thread___query_digests_max_digest_length = 2048;
+    mysql_thread___query_digests_max_query_length = pgsql_thread___query_digests_max_query_length = 64;
+    const std::string sql = "SELECT " + std::string(100000, 'a') + " FROM t WHERE id=123";
+    const std::string expected = "SELECT " + std::string(100000, 'a') + " FROM t WHERE id=?";
+    // Captured from the pre-full-digest tokenizer with its 64-byte limit.
+    constexpr uint64_t expected_hash = 0x2bd16eb6e11ded1bULL;
+    for (bool pgsql : {false, true}) {
+        for (int parser : {0, 1}) {
+            auto r = pgsql ? pgsql_digest(sql.c_str(), parser) : mysql_digest(sql.c_str(), parser);
+            ok(r.has_text && r.text == expected && r.digest == expected_hash,
+                "%s parser=%d: complete long digest and historical hash", pgsql ? "PgSQL" : "MySQL", parser);
+        }
+    }
+    mysql_thread___query_digests_max_query_length = pgsql_thread___query_digests_max_query_length = 65000;
+}
+
+static void test_complete_preserved_comments() {
+    set_options(false, true);
+    std::string sql = "DELETE FROM t WHERE ";
+    for (int i = 0; i < 300; ++i) sql += "/*x*/1 OR ";
+    sql += "1";
+    // Independently recorded full normalized digest; the historical hash
+    // below also comes from the original bounded implementation.
+    const std::string expected =
+        "DELETE FROM t WHERE "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "/*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR /*x*/ ? OR "
+        "?";
+    for (bool pgsql : {false, true}) {
+        for (int parser : {0, 1}) {
+            auto r = pgsql ? pgsql_digest(sql.c_str(), parser) : mysql_digest(sql.c_str(), parser);
+            ok(r.has_text && r.text == expected && r.has_comment && r.comment == "x" &&
+                r.digest == 0xdec8c648e33067f8ULL,
+                "%s parser=%d: full repeated preserved comments and historical hash", pgsql ? "PgSQL" : "MySQL", parser);
+        }
+    }
+    set_options(false, false);
+}
+
+#endif
+
 int main() {
 #ifndef PROXYSQL31
 	plan(1);
@@ -275,7 +478,7 @@ int main() {
 #else
 
 	const size_t parity_tests = 4 * (2 * common_queries.size() + mysql_queries.size() + pgsql_queries.size());
-	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6);
+	plan(parity_tests + 2 * 7 + 2 * 6 + 9 + 2 * 6 + 4 * std::size(stable_digests) + 12);
 
 	if (test_init_minimal() != 0 || test_init_query_processor() != 0) {
 		BAIL_OUT("test initialization failed");
@@ -302,6 +505,11 @@ int main() {
 	test_exact_cache();
 	test_cached_parser_results("MySQL", mysql_digest);
 	test_cached_parser_results("PgSQL", pgsql_digest);
+	test_stable_digest_hashes();
+	test_full_digest_and_historical_hash();
+	test_complete_preserved_comments();
+	test_digest_stats_storage<MySQL_Query_Processor, MySQL_Connection_userinfo>(GloMyQPro, mysql_thread___query_digests_normalize_digest_text, "MySQL");
+	test_digest_stats_storage<PgSQL_Query_Processor, PgSQL_Connection_userinfo>(GloPgQPro, pgsql_thread___query_digests_normalize_digest_text, "PgSQL");
 
 	mysql_thread___query_processor_parser = pgsql_thread___query_processor_parser = 0;
 	test_cleanup_query_processor();

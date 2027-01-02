@@ -11,7 +11,8 @@ related dialect-aware parsing paths.
 
 - `parsersql-<VERSION>.tar.gz` — vendored upstream release tarball,
   expected to be byte-identical to `git archive --prefix=ParserSQL-<VERSION>/
-  v<VERSION>` against the [upstream repo][ParserSQL].
+  v<VERSION>` against the [upstream repo][ParserSQL]. A review snapshot may
+  use a full upstream commit instead of a release tag, as recorded below.
 - `parsersql` — symlink to the extracted source directory
   (`parsersql-<VERSION>/`), created by the top-level build at extract
   time. The symlink is what every other Makefile rule and `-I` /
@@ -33,6 +34,18 @@ ProxySQL's worker adapters retain their 1 MiB arena and 1024-level AST
 limits when accepting results for session tracking or classification.
 Batch parsing shares the arena across statements, so the arena memory limit
 applies to the batch.
+
+## Current release
+
+ParserSQL [v1.3.0](https://github.com/ProxySQL/ParserSQL/releases/tag/v1.3.0)
+includes the compatible digest generator and caches from
+[ParserSQL PR #81](https://github.com/ProxySQL/ParserSQL/pull/81), function
+analysis from [ParserSQL PR #82](https://github.com/ProxySQL/ParserSQL/pull/82),
+and native ARM64 NEON acceleration. The archive was generated using the
+versioned release tag and the command in the version-bump instructions below.
+
+Upstream commit: `869172a9976af123103310a35e33a22121bdd517`.
+SHA-256: `e7bfcbebb44d5a9bcb7285e22c2c28f207f92f62e2cabd4eb78509cef85cb914`.
 
 ## Upstream
 

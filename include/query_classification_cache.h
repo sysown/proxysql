@@ -22,6 +22,13 @@ enum Query_Classification_Field : unsigned {
 	QC_FIELDS = 3
 };
 
+#ifdef PROXYSQL31
+#include "sql_parser/classification_cache.h"
+struct QueryClassificationHash {
+    uint64_t operator()(const char* text, size_t length) const { return SpookyHash::Hash64(text, length, 0); }
+};
+using Query_Classification_Cache = sql_parser::ClassificationCache<QC_FIELDS, QueryClassificationHash>;
+#else
 // A bounded, worker-local cache of everything derived from a digest text: one entry per
 // text, holding all the fields above. The hash only selects a slot; the complete text (and
 // the context of a field) must match to reuse a value. No lock on hits or misses.
@@ -313,6 +320,8 @@ public:
 		return lookup(field, text, length, &hash, context, compute);
 	}
 };
+
+#endif
 
 // The cache of the calling thread, one per protocol module.
 inline Query_Classification_Cache& mysql_query_classification_cache() {

@@ -31,6 +31,9 @@
 #include "Query_Processor_ParserSQL.h"
 #include "sql_parser/parser.h"
 #include "sql_parser/digest.h"
+#ifdef PROXYSQL31
+#include "sql_parser/compatible_digest.h"
+#endif
 #include "sql_parser/set_parser.h"
 #include "sql_parser/subquery_parse_callback.h"
 #include "c_tokenizer.h"
@@ -38,7 +41,13 @@
 #include "sql_parser/ast.h"
 #include "sql_parser/common.h"
 #include "sql_parser/user_variable.h"
+#ifndef SPOOKYV2
 #include "SpookyV2.h"
+#define SPOOKYV2
+#endif
+#ifdef PROXYSQL31
+#include "query_function_cache.h"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -82,6 +91,77 @@ static ParseResult parse_worker_statement(Parser<D>& parser, const char* query, 
     }
     return result;
 }
+
+#ifdef PROXYSQL31
+uint8_t mysql_function_lexical_mode(const char* sql_mode, bool no_backslash_escapes) {
+    uint8_t mode = no_backslash_escapes ? QF_NO_BACKSLASH_ESCAPES : 0;
+    if (!sql_mode) return mode;
+    std::string_view remaining(sql_mode);
+    while (!remaining.empty()) {
+        const size_t comma = remaining.find(',');
+        auto word = remaining.substr(0, comma);
+        const auto first = word.find_first_not_of(" \t\r\n");
+        if (first != std::string_view::npos) {
+            word = word.substr(first, word.find_last_not_of(" \t\r\n") - first + 1);
+            for (const char* alias : {"ANSI_QUOTES", "ANSI", "DB2", "MAXDB", "MSSQL", "ORACLE", "POSTGRESQL"}) {
+                if (word.size() == strlen(alias) && strncasecmp(word.data(), alias, word.size()) == 0)
+                    mode |= QF_ANSI_QUOTES;
+            }
+            if (word.size() == sizeof("NO_BACKSLASH_ESCAPES") - 1 &&
+                strncasecmp(word.data(), "NO_BACKSLASH_ESCAPES", word.size()) == 0)
+                mode |= QF_NO_BACKSLASH_ESCAPES;
+        }
+        if (comma == std::string_view::npos) break;
+        remaining.remove_prefix(comma + 1);
+    }
+    return mode;
+}
+
+uint8_t pgsql_function_lexical_mode(const char* standard_conforming_strings) {
+    return standard_conforming_strings && strcasecmp(standard_conforming_strings, "off") == 0
+        ? QF_PG_NONSTANDARD_STRINGS : 0;
+}
+
+template <Dialect D>
+static Query_Function_Analysis parsersql_query_functions(const char* query, size_t length, uint8_t mode) {
+    if (!query) return {};
+    // Protocol callers supply the SQL length without a wire terminator.
+    // Bound the input before parse_all() allocates its batch result records.
+    // Returning incomplete analysis is cheaper than constructing a partial AST
+    // for an input beyond the worker's existing parser memory budget.
+    try {
+        if (length > worker_arena_limit)
+            return std::make_shared<const FunctionAnalysis>(FunctionAnalysis{{}, false});
+        return query_function_cache<D == Dialect::MySQL>().get(std::string_view(query, length), mode, [&] {
+            // These parsers are private to the optional feature. Lexical modes
+            // never leak into command classification or the SET parser.
+            static thread_local Parser<D> parser(worker_parser_config);
+            if constexpr (D == Dialect::MySQL) {
+                parser.set_mysql_backslash_escapes(!(mode & QF_NO_BACKSLASH_ESCAPES));
+                parser.set_mysql_ansi_quotes(mode & QF_ANSI_QUOTES);
+            } else {
+                parser.set_pg_standard_conforming_strings(!(mode & QF_PG_NONSTANDARD_STRINGS));
+            }
+            auto batch = parser.parse_all(query, length);
+            auto analysis = analyze_functions(D, batch, {1000000, worker_ast_depth_limit});
+            // Empty batches, embedded NUL or a partial AST cannot certify the
+            // absence of calls. Expose any names obtained with complete=false.
+            if (batch.statements.empty() || memchr(query, 0, length)) analysis.complete = false;
+            return std::make_shared<const FunctionAnalysis>(std::move(analysis));
+        });
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+
+Query_Function_Analysis parsersql_query_functions_mysql(const char* query, size_t length, uint8_t mode) {
+    return parsersql_query_functions<Dialect::MySQL>(query, length, mode);
+}
+
+Query_Function_Analysis parsersql_query_functions_pgsql(const char* query, size_t length, uint8_t mode) {
+    return parsersql_query_functions<Dialect::PostgreSQL>(query, length, mode);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -460,7 +540,7 @@ static void parsersql_tokenizer_options(options& opts, int& max_digest_length) {
 }
 
 /**
- * @brief Produce the digest text, hash and first comment with the legacy tokenizer.
+ * @brief Produce compatible digest text, hash and first comment.
  *
  * This is the only digest path, taken in parser mode as well as in legacy mode,
  * so that *-query_processor_parser never changes a digest. The command type is
@@ -472,6 +552,40 @@ static void parsersql_tokenizer_digest(SQP_par_t* qp, const char* query, int que
     options opts {};
     int max_digest_length;
     parsersql_tokenizer_options<D>(opts, max_digest_length);
+#ifdef PROXYSQL31
+    using Digester = sql_parser::CompatibleDigest<D>;
+    sql_parser::CompatibleDigestOptions settings {opts.lowercase, opts.replace_null,
+        opts.replace_number, opts.keep_comment, opts.grouping_limit,
+        opts.groups_grouping_limit, opts.max_query_length};
+    // Keep the historical statistics hash, including cases where a configured
+    // limit stopped normalization before the end of the input. The full digest
+    // is available to query rules and classification. Compute the bounded form
+    // only when the input exceeds the historical configured limit.
+    // MySQL's bounded tokenizer can also truncate preserved comments when
+    // inserted separators make the output longer than the original query.
+    const bool may_differ = query_length > opts.max_query_length ||
+        (D == Dialect::MySQL && opts.keep_comment);
+    qp->digest_hash_may_differ = may_differ;
+    if (may_differ) {
+        char* historical_comment = nullptr;
+        char* historical = Digester::compute(query, query_length, &historical_comment, nullptr, settings);
+        if (!historical) {
+            free(historical_comment);
+            qp->digest = 0;
+            return;
+        }
+        qp->digest = SpookyHash::Hash64(historical, strnlen(historical, max_digest_length), 0);
+        free(historical);
+        free(historical_comment);
+    }
+    qp->digest_text = Digester::compute_full(query, query_length, &qp->first_comment,
+        qp->buf, sizeof(qp->buf), settings);
+    if (!qp->digest_text) {
+        qp->digest = 0;
+    } else if (!may_differ) {
+        qp->digest = SpookyHash::Hash64(qp->digest_text, strnlen(qp->digest_text, max_digest_length), 0);
+    }
+#else
     char* buffer = nullptr;
     if constexpr (D == Dialect::MySQL) {
         if (query_length < QUERY_DIGEST_BUF) buffer = qp->buf;
@@ -493,6 +607,7 @@ static void parsersql_tokenizer_digest(SQP_par_t* qp, const char* query, int que
         const size_t length = strnlen(qp->digest_text, max_digest_length);
         qp->digest = SpookyHash::Hash64(qp->digest_text, length, 0);
     }
+#endif
 }
 #ifndef PROXYSQL31
 static enum MYSQL_COM_QUERY_command stmt_type_to_mysql_command(StmtType st);

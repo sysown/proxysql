@@ -432,6 +432,27 @@ static void test_digest_first_stage_string() {
 		"first_stage: string literal replaced");
 }
 
+static void test_optional_stage_comment_storage() {
+	const struct {
+		const char* name;
+		decltype(&mysql_query_digest_first_stage) parse;
+	} stages[] = {{"first_stage", mysql_query_digest_first_stage}, {"second_stage", mysql_query_digest_second_stage}};
+	for (const auto& stage : stages) {
+		for (const char* query : {"SELECT 1", "/*x*/ SELECT 1"}) {
+			char* result = stage.parse(query, strlen(query), nullptr, nullptr);
+			ok(result && strcmp(result, "select ?") == 0,
+				"%s omitted comment output: %s yields '%s'", stage.name, query, result ? result : "(null)");
+			free(result);
+			char saved[] = "already captured";
+			char* comment = saved;
+			result = stage.parse(query, strlen(query), &comment, nullptr);
+			ok(result && strcmp(result, "select ?") == 0 && comment == saved && strcmp(saved, "already captured") == 0,
+				"%s existing comment preserved: %s yields '%s'", stage.name, query, result ? result : "(null)");
+			free(result);
+		}
+	}
+}
+
 // ============================================================================
 // 8. mysql_query_digest_and_first_comment_2 (thread-local wrapper)
 // ============================================================================
@@ -580,7 +601,7 @@ static void test_digest_in_clause_grouping() {
 // ============================================================================
 
 int main() {
-	plan(82);
+	plan(90);
 	int rc = test_init_minimal();
 	ok(rc == 0, "test_init_minimal() succeeds");
 
@@ -634,6 +655,7 @@ int main() {
 	// first_stage tests (2 tests)
 	test_digest_first_stage_basic();   // 1
 	test_digest_first_stage_string();  // 1
+	test_optional_stage_comment_storage(); // 8
 	// subtotal: 2
 
 	// digest_2 wrapper (1 test)

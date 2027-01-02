@@ -1614,7 +1614,7 @@ pgsql_digest_bounds_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp $(PROXYSQL_
 
 # The standalone targets also include these header-only caches.
 query_digest_parser_parity_unit-t: $(PROXYSQL_PATH)/include/query_digest_cache.h
-query_classification_cache_unit-t: $(PROXYSQL_PATH)/include/query_classification_cache.h $(PROXYSQL_PATH)/include/query_digest_cache.h
+query_classification_cache_unit-t: $(PROXYSQL_PATH)/include/query_classification_cache.h $(PROXYSQL_PATH)/include/query_digest_cache.h $(PROXYSQL_PATH)/include/query_function_cache.h
 
 # Compiles both tokenizers again, without their shortcuts, as the reference.
 digest_fast_path_unit-t: $(PROXYSQL_PATH)/lib/pgsql_tokenizer.cpp $(PROXYSQL_PATH)/lib/c_tokenizer.cpp \

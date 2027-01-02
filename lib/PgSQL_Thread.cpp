@@ -18,6 +18,7 @@ using json = nlohmann::json;
 #include "cpp.h"
 #include "PgSQL_Thread.h"
 #include "query_classification_cache.h"
+#include "query_function_cache.h"
 #include "query_digest_cache.h"
 #ifdef PROXYSQL31
 #include "AdaptiveLocalCache.h"
@@ -416,6 +417,7 @@ static char* pgsql_thread_variables_names[] = {
 	(char*)"query_digests_max_digest_length",
 	(char*)"query_digests_max_query_length",
 #ifdef PROXYSQL31
+	(char*)"query_processor_function_analysis",
 	(char*)"query_classification_cache_size",
 	(char*)"query_classification_cache_key_length",
 	(char*)"query_digest_cache_size",
@@ -1183,8 +1185,9 @@ PgSQL_Threads_Handler::PgSQL_Threads_Handler() {
 	variables.query_digests_max_digest_length = 2 * 1024;
 	variables.query_digests_max_query_length = 65000; // legacy default
 #ifdef PROXYSQL31
+	variables.query_processor_function_analysis = 0;
 	variables.query_classification_cache_size = Query_Classification_Cache::default_size;
-	variables.query_classification_cache_key_length = Query_Classification_Cache::default_key_length; // every digest of the default query_digests_max_digest_length
+	variables.query_classification_cache_key_length = Query_Classification_Cache::default_key_length; // full normalized classification keys up to 16 KiB
 	variables.query_digest_cache_size = Query_Digest_Cache<QUERY_DIGEST_BUF>::default_size;
 #endif // PROXYSQL31
 	variables.query_rules_fast_routing_algorithm = 1;
@@ -2515,6 +2518,7 @@ char** PgSQL_Threads_Handler::get_variables_list() {
 #ifdef PROXYSQL31
 		// 0 disables the cache. Size is a hard limit on the number of entries;
 		// the worker allocates its hash index and entries on the first eligible lookup.
+		VariablesPointers_int["query_processor_function_analysis"] = make_tuple(&variables.query_processor_function_analysis, 0, 1, false);
 		VariablesPointers_int["query_classification_cache_size"] = make_tuple(&variables.query_classification_cache_size, 0, 1024 * 1024, false);
 		VariablesPointers_int["query_classification_cache_key_length"] = make_tuple(&variables.query_classification_cache_key_length, 16, 64 * 1024, false);
 		VariablesPointers_int["query_digest_cache_size"] = make_tuple(&variables.query_digest_cache_size, 0, 1024 * 1024, false);
@@ -4854,6 +4858,10 @@ void PgSQL_Thread::refresh_variables() {
 	pgsql_thread___query_digests_max_query_length = GloPTH->get_variable_int((char*)"query_digests_max_query_length");
 #ifdef PROXYSQL31
 	// The cache of this thread keeps its settings: its users do not read them on every query.
+	pgsql_thread___query_processor_function_analysis = GloPTH->get_variable_int("query_processor_function_analysis");
+	query_function_cache<false>().configure(pgsql_thread___query_processor_function_analysis == 1 ?
+		GloPTH->get_variable_int("query_classification_cache_size") : 0,
+		GloPTH->get_variable_int("query_classification_cache_key_length"));
 	pgsql_query_classification_cache().configure(GloPTH->get_variable_int((char*)"query_classification_cache_size"),
 		GloPTH->get_variable_int((char*)"query_classification_cache_key_length"));
 	query_digest_cache<QUERY_DIGEST_BUF, false>().configure(GloPTH->get_variable_int("query_digest_cache_size"));

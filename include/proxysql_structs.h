@@ -934,6 +934,9 @@ struct __SQP_query_parser_t {
 	char *digest_text;
 	char *first_comment;
 	char *query_prefix;
+#ifdef PROXYSQL31
+	bool digest_hash_may_differ;
+#endif
 #ifndef PROXYSQL31
 	// Reuse the classification obtained while generating a ParserSQL digest.
 	int parsersql_command_type { -1 };
@@ -1297,6 +1300,9 @@ __thread int pgsql_thread___query_processor_iterations;
 __thread int pgsql_thread___query_processor_first_comment_parsing;
 __thread int pgsql_thread___query_processor_regex;
 __thread int pgsql_thread___query_processor_parser;
+#ifdef PROXYSQL31
+__thread int pgsql_thread___query_processor_function_analysis;
+#endif
 
 __thread bool pgsql_thread___monitor_enabled;
 __thread int pgsql_thread___monitor_history;
@@ -1415,6 +1421,9 @@ __thread int mysql_thread___query_processor_regex;
 __thread int mysql_thread___set_query_lock_on_hostgroup;
 __thread int mysql_thread___set_parser_algorithm;
 __thread int mysql_thread___query_processor_parser;
+#ifdef PROXYSQL31
+__thread int mysql_thread___query_processor_function_analysis;
+#endif
 __thread int mysql_thread___user_variable_tracking;
 #ifdef PROXYSQL31
 __thread bool mysql_thread___backend_pipeline_shadow;
@@ -1686,6 +1695,9 @@ extern __thread int pgsql_thread___query_processor_iterations;
 extern __thread int pgsql_thread___query_processor_first_comment_parsing;
 extern __thread int pgsql_thread___query_processor_regex;
 extern __thread int pgsql_thread___query_processor_parser;
+#ifdef PROXYSQL31
+extern __thread int pgsql_thread___query_processor_function_analysis;
+#endif
 
 extern __thread bool pgsql_thread___monitor_enabled;
 extern __thread int pgsql_thread___monitor_history;
@@ -1804,6 +1816,9 @@ extern __thread int mysql_thread___query_processor_regex;
 extern __thread int mysql_thread___set_query_lock_on_hostgroup;
 extern __thread int mysql_thread___set_parser_algorithm;
 extern __thread int mysql_thread___query_processor_parser;
+#ifdef PROXYSQL31
+extern __thread int mysql_thread___query_processor_function_analysis;
+#endif
 extern __thread int mysql_thread___user_variable_tracking;
 #ifdef PROXYSQL31
 extern __thread bool mysql_thread___backend_pipeline_shadow;

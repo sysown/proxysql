@@ -298,6 +298,10 @@ void PgSQL_Query_Info::begin(unsigned char *_p, int len, bool header, const PgSQ
 		// the inline buffer, as the parser puts it.
 		const size_t len = strlen(cached->digest_text) + 1;
 		QueryParserArgs.digest = cached->digest;
+#ifdef PROXYSQL31
+		// The statement may have been prepared with an earlier digest limit.
+		QueryParserArgs.digest_hash_may_differ = true;
+#endif
 		QueryParserArgs.digest_text = len <= sizeof(QueryParserArgs.buf) ?
 			(char*)memcpy(QueryParserArgs.buf, cached->digest_text, len) : strdup(cached->digest_text);
 		QueryParserArgs.first_comment = cached->first_comment ? strdup(cached->first_comment) : nullptr;
@@ -793,18 +797,7 @@ void PgSQL_Session::generate_proxysql_internal_session_json(json& j) {
 	j["locked_on_hostgroup"] = locked_on_hostgroup;
 	j["active_transactions"] = active_transactions;
 	j["transaction_time_ms"] = thread->curtime - transaction_started_at;
-	j["qpo"]["create_new_connection"] = qpo->create_new_conn;
-	j["qpo"]["reconnect"] = qpo->reconnect;
-	j["qpo"]["sticky_conn"] = qpo->sticky_conn;
-	j["qpo"]["cache_timeout"] = qpo->cache_timeout;
-	j["qpo"]["cache_ttl"] = qpo->cache_ttl;
-	j["qpo"]["delay"] = qpo->delay;
-	j["qpo"]["destination_hostgroup"] = qpo->destination_hostgroup;
-	j["qpo"]["firewall_whitelist_mode"] = qpo->firewall_whitelist_mode;
-	j["qpo"]["multiplex"] = qpo->multiplex;
-	j["qpo"]["timeout"] = qpo->timeout;
-	j["qpo"]["retries"] = qpo->retries;
-	j["qpo"]["max_lag_ms"] = qpo->max_lag_ms;
+	qpo->get_info_json(j["qpo"]);
 	j["user_attributes"] = (user_attributes ? user_attributes : "");
 	j["transaction_persistent"] = transaction_persistent;
 
@@ -9730,6 +9723,9 @@ int PgSQL_Session::handle_post_sync_execute_message(PgSQL_Execute_Message* execu
 	CurrentQuery.QueryPointer = (unsigned char*)stmt_info->query;
 	CurrentQuery.QueryLength = stmt_info->query_length;
 	CurrentQuery.QueryParserArgs.digest = stmt_info->digest;
+#ifdef PROXYSQL31
+	CurrentQuery.QueryParserArgs.digest_hash_may_differ = true;
+#endif
 	CurrentQuery.QueryParserArgs.digest_text = stmt_info->digest_text ? strdup(stmt_info->digest_text) : nullptr;
 	CurrentQuery.QueryParserArgs.first_comment = stmt_info->first_comment ? strdup(stmt_info->first_comment) : nullptr;
 	//

@@ -4,6 +4,9 @@
 #include <ctype.h>
 #include "c_tokenizer.h"
 #include "digest_fast_path.h"
+#if defined(PROXYSQL31) && DIGEST_FAST_PATH
+#include "sql_parser/compatible_digest.h"
+#endif
 
 extern __thread int  mysql_thread___query_digests_max_query_length;
 extern __thread bool mysql_thread___query_digests_lowercase;
@@ -325,6 +328,14 @@ typedef struct cmnt_type_1_st {
 	/* @brief Counter keeping track of the number of chars copied into 'first_comment' buffer. */
 	int fst_cmnt_len;
 } cmnt_type_1_st;
+
+// Parsing can stop before the first block comment closes, including when
+// the digest length limit is reached. Terminate at the actual copied length.
+static inline void finish_first_comment(const cmnt_type_1_st& state, char** fst_cmnt) {
+	if (fst_cmnt && *fst_cmnt && state.fst_cmnt_len > 0 && !state.fst_cmnt_end) {
+		(*fst_cmnt)[state.fst_cmnt_len] = 0;
+	}
+}
 
 /**
  * @brief State used for parsing 'literal strings' values, i.e: 'foo', "bar", etc..
@@ -660,21 +671,25 @@ enum p_st process_cmnt_type_1(const options* opts, shared_st* shared_st, cmnt_ty
 	}
 
 	// first comment hasn't finished, we are yet copying it
-	if (c_t_1_st->fst_cmnt_end == 0) {
+	// A caller may omit comment storage or already have a captured comment.
+	if (fst_cmnt && !c_t_1_st->fst_cmnt_end && (!*fst_cmnt || c_t_1_st->fst_cmnt_len > 0)) {
 		// copy the char into 'fst_cmnt' buffer
 		if (c_t_1_st->fst_cmnt_len < FIRST_COMMENT_MAX_LENGTH-1) {
 			if (*fst_cmnt == NULL) {
 				// initialize the 'first_comment' and set a final NULL terminator for safety
 				*fst_cmnt = (char*)malloc(FIRST_COMMENT_MAX_LENGTH);
-				*(*fst_cmnt + FIRST_COMMENT_MAX_LENGTH - 1) = 0;
+				if (*fst_cmnt) *(*fst_cmnt + FIRST_COMMENT_MAX_LENGTH - 1) = 0;
+				else c_t_1_st->fst_cmnt_end = 1;
 			}
-			char* next_fst_cmnt_char = *fst_cmnt + c_t_1_st->fst_cmnt_len;
-			*next_fst_cmnt_char = !is_space_char(*shared_st->q) ? *shared_st->q : ' ';
-			c_t_1_st->fst_cmnt_len++;
+			if (*fst_cmnt) {
+				char* next_fst_cmnt_char = *fst_cmnt + c_t_1_st->fst_cmnt_len;
+				*next_fst_cmnt_char = !is_space_char(*shared_st->q) ? *shared_st->q : ' ';
+				c_t_1_st->fst_cmnt_len++;
+			}
 		}
 
 		// detect comment end for first comment type
-		if (shared_st->prev_char == '*' && *shared_st->q == '/') {
+		if (*fst_cmnt && shared_st->prev_char == '*' && *shared_st->q == '/') {
 			// remove last two chars from length if it's at least size '2'.
 			if (c_t_1_st->fst_cmnt_len >= 2) {
 				c_t_1_st->fst_cmnt_len -= 2;
@@ -1275,7 +1290,7 @@ void stage_1_parsing(shared_st* shared_st, stage_1_st* stage_1_st, const options
 					// if current position in result buffer is the first space found, we move to the next
 					// position, in order to respect the first space char.
 					if (!is_space_char(*(shared_st->res_cur_pos-1))) {
-						shared_st->res_cur_pos++;
+						*shared_st->res_cur_pos++ = ' ';
 					}
 
 					shared_st->prev_char = ' ';
@@ -2140,6 +2155,7 @@ char* mysql_query_digest_first_stage(const char* const q, int q_len, char** cons
     // perform just the first stage parsing
 	stage_1_parsing(&shared_st, &stage_1_st, &opts, fst_cmnt);
 
+	finish_first_comment(stage_1_st.cmnt_type_1_st, fst_cmnt);
 	final_stage(&shared_st, &stage_1_st, &opts);
 
     return res;
@@ -2181,6 +2197,7 @@ char* mysql_query_digest_second_stage(const char* const q, int q_len, char** con
 	// second stage parsing
 	stage_2_parsing(&shared_st, &stage_1_st, &stage_2_st, &opts);
 
+	finish_first_comment(stage_1_st.cmnt_type_1_st, fst_cmnt);
 	final_stage(&shared_st, &stage_1_st, &opts);
 
     return res;
@@ -2205,6 +2222,12 @@ char* mysql_query_digest_second_stage(const char* const q, int q_len, char** con
  * @return A pointer to the start of the supplied buffer, or the allocated memory containing the digest.
  */
 char* mysql_query_digest_and_first_comment(const char* const q, int q_len, char** const fst_cmnt, char* const buf, const options* opts) {
+#if defined(PROXYSQL31) && DIGEST_FAST_PATH
+	const sql_parser::CompatibleDigestOptions settings {opts->lowercase, opts->replace_null,
+		opts->replace_number, opts->keep_comment, opts->grouping_limit,
+		opts->groups_grouping_limit, opts->max_query_length};
+	return sql_parser::CompatibleDigest<sql_parser::Dialect::MySQL>::compute(q, q_len, fst_cmnt, buf, settings);
+#else
 #ifdef DEBUG
 	if (buf != NULL) {
 		memset(buf, 0, 127);
@@ -2276,12 +2299,14 @@ char* mysql_query_digest_and_first_comment(const char* const q, int q_len, char*
 		}
 	}
 
+	finish_first_comment(stage_1_st.cmnt_type_1_st, fst_cmnt);
 	final_stage(&shared_st, &stage_1_st, opts);
 
 	// Group savepoint statements regardless of the savepoint name (#6671)
 	shared_st.res_cur_pos = normalize_savepoint_name(res, shared_st.res_cur_pos);
 
 	return res;
+#endif
 }
 
 // For TAP tests
@@ -2728,6 +2753,8 @@ char* mysql_query_digest_and_first_comment_one_it(char* q, int q_len, char** fst
 
 	// place the final null terminator
 	*shared_st.res_cur_pos = 0;
+
+	finish_first_comment(c_t_1_st, fst_cmnt);
 
 	return res;
 }

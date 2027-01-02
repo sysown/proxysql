@@ -1,4 +1,7 @@
 #include "proxysql.h"
+#ifdef PROXYSQL31
+#include "Query_Processor_ParserSQL.h"
+#endif
 #include "PgSQL_HostGroups_Manager.h"
 #include "PgSQL_Thread.h"
 #include "PgSQL_Session.h"
@@ -272,6 +275,12 @@ void PgSQLFFTO::report_query_stats(const std::string& query, unsigned long long 
     char empty_schema[] = "";
     char* schemaname = ui->schemaname ? ui->schemaname : empty_schema;
 
+#ifdef PROXYSQL31
+    SQP_par_t qp {};
+    parsersql_digest_init_pgsql(&qp, query.c_str(), static_cast<int>(query.length()));
+    char* digest_text = qp.digest_text;
+    char* fst_cmnt = qp.first_comment;
+#else
     options opts;
     opts.lowercase = pgsql_thread___query_digests_lowercase;
     opts.replace_null = pgsql_thread___query_digests_replace_null;
@@ -287,10 +296,13 @@ void PgSQLFFTO::report_query_stats(const std::string& query, unsigned long long 
         qp.buf : NULL;
     char* digest_text = pgsql_query_digest_and_first_comment(query.c_str(), query.length(), &fst_cmnt,
         digest_buffer, &opts);
+#endif
     if (digest_text) {
         qp.digest_text = digest_text;
+#ifndef PROXYSQL31
 		const int digest_len = static_cast<int>(strnlen(digest_text, pgsql_thread___query_digests_max_digest_length));
         qp.digest = SpookyHash::Hash64(digest_text, digest_len, 0);
+#endif
         char* ca = (char*)"";
         if (pgsql_thread___query_digests_track_hostname && m_session->client_myds->addr.addr) ca = m_session->client_myds->addr.addr;
         uint64_t hash2; SpookyHash myhash; myhash.Init(19, 3);

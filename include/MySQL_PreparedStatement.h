@@ -211,6 +211,9 @@ class MySQL_STMTs_local_v14 {
 	struct client_stmt_t {
 		uint64_t global_id;
 		std::vector<unsigned char> param_types;
+#ifdef PROXYSQL31
+		uint8_t function_lexical_mode = 0; // the SQL was parsed under this mode
+#endif
 	};
 	// this map associate client_stmt_id to global_stmt_id : this is used only for client connections
 	std::map<uint32_t, client_stmt_t> client_stmt_to_global_ids;

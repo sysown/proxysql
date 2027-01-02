@@ -597,7 +597,7 @@ enum MYSQL_COM_QUERY_command MySQL_Query_Processor::query_parser_command_type(SQ
 	// The v3.1 classifier uses the digest as its entire input: the answer is kept with
 	// everything else derived from that digest (see query_classification_cache.h).
 	const auto ret = qp->digest_text == nullptr ? classify() : static_cast<MYSQL_COM_QUERY_command>(
-		mysql_query_classification_cache().get_digest(QC_COMMAND, text, qp->digest, mysql_thread___query_digests_max_digest_length,
+		mysql_query_classification_cache().get_digest(QC_COMMAND, text, qp->digest, qp->digest_hash_may_differ ? 0 : mysql_thread___query_digests_max_digest_length,
 			mysql_thread___query_processor_parser,
 			[&] { return static_cast<uint32_t>(classify()); }));
 #else
