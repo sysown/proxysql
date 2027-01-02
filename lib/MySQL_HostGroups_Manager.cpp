@@ -7242,10 +7242,10 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 				    backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored) &&
 				    (!j.contains("handle_warnings") || (j["handle_warnings"].is_number_integer() &&
 					(j["handle_warnings"] == 0 || j["handle_warnings"] == 1)))) {
-					policy.warnings = !capacity.depth ? Warnings::Disabled : warnings == pipe->end() ? Warnings::Default :
+					policy.warnings = warnings == pipe->end() ? Warnings::Default :
 						*warnings == "ignore" ? Warnings::Ignore : Warnings::Capture;
 					myhgc->pipeline_capacity.store(capacity);
-					myhgc->pipeline_policy.store(policy);
+					if (capacity.depth && capacity.max_connections_pct) myhgc->pipeline_policy.store(policy);
 				} else {
 					proxy_error("Invalid or incompatible backend_pipeline settings for MySQL hostgroup %u. Shadow admission disabled.\n", hid);
 				}

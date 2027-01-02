@@ -435,17 +435,19 @@ def exercise(binary, port, compression, modern, root, total_clock):
             check((stats(admin)['submitted'] > start) == allowed, (limit, stats(admin)))
         print('PASS 40% follows runtime server limits 2 -> 3 -> 2 -> 8')
 
-        settings['backend_pipeline']['depth'] = 0
-        admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
-                      (json.dumps(settings),))
-        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
-        before = stats(admin)['submitted']
-        with under_pressure(admin, clients, wires[1:3], ['SELECT 55 FROM fast WHERE id=1'] * 2):
-            for w in wires[1:3]:
-                check(w.result(1) == ([b'\x0255'], 0), 'zero depth uses ordinary execution')
-        check(stats(admin)['submitted'] == before, 'zero depth disables pipeline')
-        settings['backend_pipeline']['depth'] = 32
-        print('PASS zero depth disables live admission')
+        for key in ('depth', 'max_connections_pct'):
+            original = settings['backend_pipeline'][key]
+            settings['backend_pipeline'][key] = 0
+            admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                          (json.dumps(settings),))
+            admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+            before = stats(admin)['submitted']
+            with under_pressure(admin, clients, wires[1:3], ['SELECT 55 FROM fast WHERE id=1'] * 2):
+                for w in wires[1:3]:
+                    check(w.result(1) == ([b'\x0255'], 0), 'zero capacity uses ordinary execution')
+            check(stats(admin)['submitted'] == before, f'zero {key} disables pipeline')
+            settings['backend_pipeline'][key] = original
+            print(f'PASS zero {key} disables live admission')
 
         settings['backend_pipeline']['stall_ms'] = 100
         admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",

@@ -4381,9 +4381,9 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* my
 				const char* ignored = myhgc->attributes.ignore_session_variables_text;
 				if (backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored)) {
 					// PostgreSQL notices belong to the response stream.
-					policy.warnings = capacity.depth ? backend_pipeline::Warnings::InBand : backend_pipeline::Warnings::Disabled;
+					policy.warnings = backend_pipeline::Warnings::InBand;
 					myhgc->pipeline_capacity.store(capacity);
-					myhgc->pipeline_policy.store(policy);
+					if (capacity.depth && capacity.max_connections_pct) myhgc->pipeline_policy.store(policy);
 				} else {
 					proxy_error("Invalid backend_pipeline settings for PgSQL hostgroup %u. Shadow admission disabled.\n", hid);
 				}

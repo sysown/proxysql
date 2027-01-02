@@ -14,7 +14,7 @@ The account requires SSL. The probe checks the server's session cipher and MySQL
 
 ## Runtime policy
 
-The global mode is a master switch. Hostgroup configuration can disable admission with `{"backend_pipeline":{"depth":0}}`. Without pipeline-specific hostgroup attributes, the defaults below apply. Hostgroups with ignored session variables remain excluded. An explicit matching rule may choose allow, learn or deny.
+The global mode is a master switch. Hostgroup configuration can disable admission with `{"backend_pipeline":{"depth":0}}` or `{"backend_pipeline":{"max_connections_pct":0}}`. Without pipeline-specific hostgroup attributes, the defaults below apply. Hostgroups with ignored session variables remain excluded. An explicit matching rule may choose allow, learn or deny.
 
 Merge overrides into `mysql_hostgroup_attributes.hostgroup_settings` and load MySQL servers to runtime. The example lists the defaults under the ordinary default of warning handling enabled. When ordinary warning handling and warning logging are both disabled, the default pipeline policy uses ignore. An explicit capture or ignore setting must be compatible with ordinary warning handling.
 
@@ -31,7 +31,7 @@ Merge overrides into `mysql_hostgroup_attributes.hostgroup_settings` and load My
 }
 ```
 
-Require effective `handle_warnings=1` and query digests for `capture`. For `ignore` require effective `handle_warnings=0` and disabled warning logging. Depth accepts 0–64, with 0 disabling admission. Require an integer `max_connections_pct` from 1 through 100. Replace the earlier experimental `max_connections_per_server` key when upgrading a test configuration. The old absolute value alone no longer enables admission. Shadow mode reserves no capacity and simulates no queue. The final three settings above show their defaults. Their supported ranges are 1–255, 1–60,000,000 µs and 0–65,535 ms respectively.
+Require effective `handle_warnings=1` and query digests for `capture`. For `ignore` require effective `handle_warnings=0` and disabled warning logging. Depth accepts 0–64 and `max_connections_pct` accepts 0–100. Zero in either setting disables admission. Replace the earlier experimental `max_connections_per_server` key when upgrading a test configuration. The old absolute value alone no longer enables admission. Shadow mode reserves no capacity and simulates no queue. The final three settings above show their defaults. Their supported ranges are 1–255, 1–60,000,000 µs and 0–65,535 ms respectively.
 
 In live execution, each server's cap is the smaller of `floor(max_connections × max_connections_pct / 100)` and `max_connections − 1`, with a lower bound of zero. The limit is shared across workers. The driver uses the current server limit at each new batch, so changing only `mysql_servers.max_connections` and loading it to runtime also changes the cap. A reduction allows existing batches to drain. It does not kill a running batch. At 40%, servers limited to 40 and 80 allow 16 and 32 shared connections respectively. A server limited to 2 allows none at 40%.
 

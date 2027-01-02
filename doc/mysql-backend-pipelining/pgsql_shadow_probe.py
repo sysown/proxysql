@@ -190,11 +190,12 @@ def run(binary, native):
             rule("allow")
             lookup()
             expect("allow", eligible=1)
-            admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
-                          (json.dumps({"backend_pipeline": {"depth": 0}}),))
-            admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
-            lookup()
-            expect("hostgroup opt-out", eligible=0, reject_policy=1)
+            for key in ("depth", "max_connections_pct"):
+                admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                              (json.dumps({"backend_pipeline": {key: 0}}),))
+                admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+                lookup()
+                expect(f"hostgroup opt-out {key}=0", eligible=0, reject_policy=1)
             admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
                           (json.dumps(settings),))
             admin.execute("LOAD PGSQL SERVERS TO RUNTIME")

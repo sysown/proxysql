@@ -34,8 +34,9 @@ static void test_pipeline_shadow() {
 	   "an explicit zero disables the stall timeout");
 	config["depth"] = 0u;
 	config["cooldown_ms"] = 0u;
-	ok(configure_limits(config, policy, limits) && !limits.depth && !policy.cooldown_ms,
-	   "zero depth and cooldown are valid numeric settings");
+	config["max_connections_pct"] = 0u;
+	ok(configure_limits(config, policy, limits) && !limits.depth && !policy.cooldown_ms && !limits.max_connections_pct,
+	   "zero depth, percentage and cooldown are valid numeric settings");
 	Selection route;
 	route.apply({7, Admission::Allow}, 17, false);
 	ok(route.allows(17) && !route.allows(18), "admission follows the selected hostgroup");
@@ -111,6 +112,9 @@ static void test_pipeline_shadow() {
 	capacity = {};
 	capacity.depth = 0;
 	ok(capacity.max_leases(40) == 0, "zero depth disables leases");
+	capacity = {};
+	capacity.max_connections_pct = 0;
+	ok(capacity.max_leases(40) == 0, "zero percent disables leases");
 	Window w;
 	Policy p;
 	History history;
@@ -222,7 +226,7 @@ static void test_null_handling() {
 
 int main() {
 #ifdef PROXYSQL31
-	plan(57);
+	plan(58);
 	test_pipeline_shadow();
 #else
 	plan(17);
