@@ -217,14 +217,10 @@ int get_warnings(MYSQL* mysql, std::list<std::tuple<LEVEL,CODE,MESSAGE>>& warnin
 // check multiplexing status
 int check_proxysql_internal_session(MYSQL* proxysql, int exp_status) {
 #ifdef PROXYSQL40
-	// This test uses the product defaults. Captured warnings belong to the
-	// session in 4.0, so they no longer pin a backend. Preserve any pin for
-	// user variables, while still checking every warning count and message.
-	if (exp_status & MultiplexStatus::kHasWarnings) {
-		exp_status &= ~MultiplexStatus::kHasWarnings;
-		if (!(exp_status & MultiplexStatus::kUserVariables)) {
-			exp_status = MultiplexStatus::kMultiplexingDisabled;
-		}
+	// The 4.0 default captures warnings on otherwise reusable backends.
+	// A backend already pinned by user variables retains its diagnostics.
+	if ((exp_status & MultiplexStatus::kHasWarnings) && !(exp_status & MultiplexStatus::kUserVariables)) {
+		exp_status = MultiplexStatus::kMultiplexingDisabled;
 	}
 #endif
 	nlohmann::json j_status{};
