@@ -57,7 +57,7 @@ static void test_pipeline_shadow() {
 	   "hostgroup overrides inherit other global settings");
 	defaults.max_connections_pct = 0;
 	effective = overrides.effective(defaults);
-	ok(effective.policy().warnings == Warnings::Disabled && effective.capacity().max_leases(40) == 0,
+	ok(effective.mode == 2 && effective.policy().warnings == Warnings::Disabled && effective.capacity().max_leases(40) == 0,
 	   "zero inherited capacity disables admission while the hostgroup mode remains set");
 	Selection route;
 	route.apply({7, Admission::Allow}, 17, false);
