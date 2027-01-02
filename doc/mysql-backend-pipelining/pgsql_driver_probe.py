@@ -45,18 +45,13 @@ def receive(db, i, error=None, allow_timeout=False, expected=None):
 def run(binary, tls):
     with postgres(True, tls) as (port, password, directory), proxy(binary, pgsql=True) as (admin, frontend), ExitStack() as stack:
         admin.execute("SET pgsql-use_native_backend_protocol='true'")
-        admin.execute("SET pgsql-backend_pipeline_mode='benchmark'")
+        admin.execute("SET pgsql-backend_pipeline_mode='on'")
         admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
-        admin.execute("INSERT INTO pgsql_servers(hostgroup_id,hostname,port,max_connections,use_ssl) VALUES(17,'127.0.0.1',%s,2,%s)", (port, int(tls)))
-        settings = {"backend_pipeline": {"depth": 16, "max_connections_pct": 50, "stall_ms": 750}}
-        admin.execute("INSERT INTO pgsql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
-                      (json.dumps(settings),))
+        admin.execute("INSERT INTO pgsql_servers(hostgroup_id,hostname,port,max_connections,use_ssl) VALUES(17,'127.0.0.1',%s,4,%s)", (port, int(tls)))
         admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
         admin.execute("INSERT INTO pgsql_users(username,password,default_hostgroup) VALUES('reader',%s,17)", (password,))
         admin.execute("LOAD PGSQL USERS TO RUNTIME")
-        admin.execute("INSERT INTO pgsql_query_rules(rule_id,active,username,destination_hostgroup,attributes,apply)"
-                      " VALUES(10,1,'reader',17,%s,1)", (json.dumps({"backend_pipeline": {"admission": "allow"}}),))
-        admin.execute("LOAD PGSQL QUERY RULES TO RUNTIME")
+
 
         def stats():
             admin.execute("SELECT Variable_Name,Variable_Value FROM stats_pgsql_global WHERE Variable_Name LIKE 'Backend_pipeline_bench_%'")
@@ -69,6 +64,26 @@ def run(binary, tls):
             return db
         lock = connect(directory, port, "postgres").cursor()
         clients = [connect(frontend, 5432, "reader") for _ in range(26)]
+        # No explicit configuration beyond the mode and backend selection.
+        # The default timing history needs 32 successful samples.
+        for _ in range(12):
+            for db in clients:
+                check(pq.PQsendQuery(ct.c_void_p(db.pgconn_ptr),
+                                     b"SELECT label FROM sample WHERE id=1"), "send default")
+            for db in clients:
+                receive(db, 1, expected=b"one")
+            if stats()["followers"]:
+                break
+        check(stats()["followers"] > 0, stats())
+        print("PASS PostgreSQL default learned policy without hostgroup or rule opt-in", flush=True)
+        admin.execute("UPDATE pgsql_servers SET max_connections=2 WHERE hostgroup_id=17")
+        settings = {"backend_pipeline": {"depth": 16, "max_connections_pct": 50, "stall_ms": 750}}
+        admin.execute("INSERT INTO pgsql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
+                      (json.dumps(settings),))
+        admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
+        admin.execute("INSERT INTO pgsql_query_rules(rule_id,active,username,destination_hostgroup,attributes,apply)"
+                      " VALUES(10,1,'reader',17,%s,1)", (json.dumps({"backend_pipeline": {"admission": "allow"}}),))
+        admin.execute("LOAD PGSQL QUERY RULES TO RUNTIME")
         lock.execute("CREATE SCHEMA other")
         lock.execute("CREATE TABLE other.sample(id int PRIMARY KEY, label text)")
         lock.execute("INSERT INTO other.sample VALUES(1,'other')")
@@ -92,7 +107,19 @@ def run(binary, tls):
         # Warm the statement on both backends and keep both occupied
         # while independent requests queue. The SELECT 1 holders have
         # no lock on sample and cannot conflict with the control lock.
+        def cache_hits():
+            admin.execute("SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='Query_Cache_count_GET_OK'")
+            return int(admin.fetchone()[0])
+
+        def cache_sets():
+            admin.execute("SELECT Variable_Value FROM stats_pgsql_global WHERE Variable_Name='Query_Cache_count_SET'")
+            return int(admin.fetchone()[0])
+
         for mode in ("simple", "prepared", "mixed", "timeout"):
+            cached = mode in ("simple", "prepared")
+            admin.execute("UPDATE pgsql_query_rules SET cache_ttl=%s WHERE rule_id=10", (10000 if cached else None,))
+            admin.execute("LOAD PGSQL QUERY RULES TO RUNTIME")
+            sets = cache_sets()
             mixed = mode == "mixed"
             timeout = mode == "timeout"
             # Locked responses can cool either digest. Start each independent
@@ -154,6 +181,14 @@ def run(binary, tls):
             end = {k:v-before[k] for k,v in stats().items()}
             check(end['submitted'] == end['delivered'] + end['aborted'] + end['orphaned'], end)
             check(end['aborted'] == int(mixed) + failures and end['orphaned'] == int(mixed), end)
+            if cached:
+                check(cache_sets() > sets, ("pipeline cache population", mode, cache_sets(), sets))
+                hits = cache_hits()
+                for i, db in enumerate(clients[2:4], 1):
+                    send(db, i, mode == "prepared")
+                    receive(db, i)
+                check(cache_hits() == hits + 2, ("pipeline cache reuse", mode, cache_hits(), hits))
+                print("PASS pipelined", mode, "cache insertion and reuse", flush=True)
             if timeout:
                 check(failures > 1, end)
                 for db in clients:

@@ -189,7 +189,7 @@ enum MySQL_DS_type {
 	MYDS_LISTENER,
 	MYDS_BACKEND,
 	MYDS_BACKEND_NOT_CONNECTED,
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 	MYDS_PIPELINE,
 #endif
 //	MYDS_BACKEND_PAUSE_CONNECT,
@@ -1260,7 +1260,7 @@ __thread bool pgsql_thread___automatic_detect_sqli;
 
 __thread bool pgsql_thread___commands_stats;
 __thread bool pgsql_thread___query_digests;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 __thread bool pgsql_thread___backend_pipeline_shadow;
 #endif
 __thread bool pgsql_thread___query_digests_lowercase;
@@ -1416,7 +1416,7 @@ __thread int mysql_thread___set_query_lock_on_hostgroup;
 __thread int mysql_thread___set_parser_algorithm;
 __thread int mysql_thread___query_processor_parser;
 __thread int mysql_thread___user_variable_tracking;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 __thread bool mysql_thread___backend_pipeline_shadow;
 #endif
 __thread int mysql_thread___reset_connection_algorithm;
@@ -1649,7 +1649,7 @@ extern __thread bool pgsql_thread___automatic_detect_sqli;
 
 extern __thread bool pgsql_thread___commands_stats;
 extern __thread bool pgsql_thread___query_digests;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 extern __thread bool pgsql_thread___backend_pipeline_shadow;
 #endif
 extern __thread bool pgsql_thread___query_digests_lowercase;
@@ -1805,7 +1805,7 @@ extern __thread int mysql_thread___set_query_lock_on_hostgroup;
 extern __thread int mysql_thread___set_parser_algorithm;
 extern __thread int mysql_thread___query_processor_parser;
 extern __thread int mysql_thread___user_variable_tracking;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 extern __thread bool mysql_thread___backend_pipeline_shadow;
 #endif
 extern __thread int mysql_thread___reset_connection_algorithm;

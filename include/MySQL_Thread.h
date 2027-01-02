@@ -7,7 +7,7 @@
 
 #include "proxysql.h"
 #include "MySQL_Backend_Auth.h"
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 namespace mysql_pipeline { struct Lease; }
 #endif
 #include "cpp.h"
@@ -269,14 +269,14 @@ class __attribute__((aligned(64))) MySQL_Thread : public Base_Thread
 #endif // IDLE_THREADS
 
 	int pipefd[2];
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	backend_pipeline::History pipeline_history;
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
-	bool pipeline_benchmark = false;
+	bool pipeline_enabled = false;
 	std::vector<mysql_pipeline::Lease*> pipelines;
 	void drive_pipelines(bool flush);
 	void shutdown_pipelines();
 #endif
+#ifdef PROXYSQL40
 	std::shared_ptr<AwsIamWorkerInbox> aws_iam_inbox;
 	std::unordered_map<uint64_t, MySQL_Session*> aws_iam_waiters;
 	uint64_t next_aws_iam_waiter_id { 1 };
@@ -775,11 +775,9 @@ class MySQL_Threads_Handler
 		int set_query_lock_on_hostgroup;
 		int set_parser_algorithm;
 		int user_variable_tracking;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 		bool backend_pipeline_shadow;
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
-		bool pipeline_benchmark;
-#endif
+		bool pipeline_enabled;
 #endif
 		int reset_connection_algorithm;
 		int auto_increment_delay_multiplex;

@@ -1462,7 +1462,7 @@ void MySQL_Connection::apply_local_infile_policy() {
 	}
 }
 
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 // Build the header in the reusable buffer. The session can only stream MyRS,
 // so it cannot see a partial header if NET yields or a later column fails.
 static void stage_text_column(void* arg, unsigned fields, unsigned char* data, unsigned long length) {
@@ -1473,9 +1473,7 @@ static void stage_text_column(void* arg, unsigned fields, unsigned char* data, u
 		rs->start_result(&conn.myds->sess->client_myds->myprot, nullptr, conn.mysql, nullptr, fields);
 		conn.ordinary.metadata = true;
 	}
-	unsigned int bytes;
-	rs->sid = rs->myprot->generate_pkt_row3(rs, &bytes, rs->sid, 0, nullptr, reinterpret_cast<char**>(data), length) + 1;
-	rs->resultset_size += bytes;
+	rs->add_encoded_column(data, length);
 }
 
 static void prepare_text_result(MySQL_Connection& conn) {
@@ -1503,15 +1501,13 @@ static void read_direct_rows(void* arg) {
 	conn.mysql->status = MYSQL_STATUS_READY;
 }
 
-bool MySQL_Connection::dispatch_warning_pair(int events, MYSQL_STMT* stmt) {
-	if (!ordinary.companion) return false;
+void MySQL_Connection::dispatch_warning_pair(int events, MYSQL_STMT* stmt) {
 	ordinary.db = mysql;
 	ordinary.stmt = stmt;
 	ordinary.sql = query.ptr;
 	ordinary.length = query.length;
 	async_exit_status = ordinary.step(events, mysql_pipeline::Ordinary::send_pair, &ordinary);
 	interr = ordinary.error;
-	return true;
 }
 #endif
 
@@ -1531,9 +1527,12 @@ void MySQL_Connection::real_query_start() {
 		}
 	}
 #endif // PROXYSQL31
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 	prepare_text_result(*this);
-	if (dispatch_warning_pair(0, nullptr)) return;
+	if (unlikely(ordinary.companion)) {
+		dispatch_warning_pair(0, nullptr);
+		return;
+	}
 #endif
 	async_exit_status = mysql_real_query_start(&interr , mysql, query.ptr, query.length);
 }
@@ -1541,8 +1540,11 @@ void MySQL_Connection::real_query_start() {
 void MySQL_Connection::real_query_cont(short event) {
 	if (event == 0) return;
 	proxy_debug(PROXY_DEBUG_MYSQL_PROTOCOL, 6,"event=%d\n", event);
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-	if (dispatch_warning_pair(mysql_status(event, true), nullptr)) return;
+#ifdef PROXYSQL31
+	if (unlikely(ordinary.companion)) {
+		dispatch_warning_pair(mysql_status(event, true), nullptr);
+		return;
+	}
 #endif
 	async_exit_status = mysql_real_query_cont(&interr ,mysql , mysql_status(event, true));
 }
@@ -1576,16 +1578,22 @@ void MySQL_Connection::stmt_execute_start() {
 	// I am not sure if this is a bug in the backend library or not
 	query.stmt->state= MYSQL_STMT_PREPARED;
 	apply_local_infile_policy();
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-	if (dispatch_warning_pair(0, query.stmt)) return;
+#ifdef PROXYSQL31
+	if (unlikely(ordinary.companion)) {
+		dispatch_warning_pair(0, query.stmt);
+		return;
+	}
 #endif
 	async_exit_status = mysql_stmt_execute_start(&interr , query.stmt);
 }
 
 void MySQL_Connection::stmt_execute_cont(short event) {
 	proxy_debug(PROXY_DEBUG_MYSQL_PROTOCOL, 6,"event=%d\n", event);
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-	if (dispatch_warning_pair(mysql_status(event, true), query.stmt)) return;
+#ifdef PROXYSQL31
+	if (unlikely(ordinary.companion)) {
+		dispatch_warning_pair(mysql_status(event, true), query.stmt);
+		return;
+	}
 #endif
 	async_exit_status = mysql_stmt_execute_cont(&interr , query.stmt , mysql_status(event, true));
 }
@@ -1957,7 +1965,7 @@ handler_again:
 
 		case ASYNC_STMT_EXECUTE_STORE_RESULT_START:
 			PROXY_TRACE2();
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 			if (ordinary.error) NEXT_IMMEDIATE(ASYNC_STMT_EXECUTE_END);
 #endif
 			if (mysql_stmt_errno(query.stmt)) {
@@ -2119,7 +2127,7 @@ handler_again:
 				}
 				break;
 			}
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 			prepare_text_result(*this);
 #endif
 			async_exit_status = mysql_next_result_start(&interr, mysql);
@@ -2181,7 +2189,7 @@ handler_again:
 #endif // PROXYSQL_USE_RESULT
 		case ASYNC_USE_RESULT_START:
 			if (mysql_errno(mysql)) {
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 				// A send failure may precede the one-shot header reader.
 				ordinary.set_column_reader(mysql, nullptr, nullptr);
 				if (ordinary.metadata) {
@@ -2191,7 +2199,7 @@ handler_again:
 #endif
 				NEXT_IMMEDIATE(ASYNC_QUERY_END);
 			}
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 			if (ordinary.metadata) {
 				// The staged header and encoded rows need no MYSQL_RES.
 				mysql->status = MYSQL_STATUS_USE_RESULT;
@@ -2212,7 +2220,7 @@ handler_again:
 				update_warning_count_from_connection();
 				MyRS = MyRS_reuse ? MyRS_reuse : new MySQL_ResultSet();
 				MyRS_reuse = nullptr;
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 				if (ordinary.metadata) {
 					MyRS->finish_metadata();
 					myds->sess->thread->status_variables.stvar[st_var_direct_text_metadata] += MyRS->num_fields;
@@ -2221,7 +2229,7 @@ handler_again:
 				{
 					MyRS->init(myds->sess->mirror ? nullptr : &myds->sess->client_myds->myprot, mysql_result, mysql);
 				}
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 				if (ordinary.direct) {
 					ordinary.db = mysql;
 					ordinary.error = 0;
@@ -2245,7 +2253,7 @@ handler_again:
 					}
 				}
 			}
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 			if (ordinary.direct) {
 				const auto rows = MyRS->num_rows;
 				const auto start = MyRS->resultset_size;
@@ -2753,7 +2761,7 @@ int MySQL_Connection::async_query(short event, char *stmt, unsigned long length,
 		processing_multi_statement=false; // the last result of a multi-result execute was read
 		async_state_machine=ASYNC_QUERY_END;
 		compute_unknown_transaction_status();
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 		if (ordinary.error) return -1;
 #endif
 		if (mysql_stmt_errno(query.stmt)) {
@@ -3344,7 +3352,7 @@ static uint32_t mysql_digest_facts(const char* query_digest_text) {
 #endif
 }
 
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 // Share the multiplexing classifier and its cache with RequestEnd.
 bool MySQL_Connection::has_session_dependent_read_facts(const char* digest_text, const MySQL_STMT_Global_info* stmt) {
 	const uint32_t facts = stmt ? stmt->digest_facts : mysql_digest_facts(digest_text);
@@ -3663,7 +3671,7 @@ int MySQL_Connection::async_query_buffered(short event, const std::string& stmt,
 		assert(async_state_machine == ASYNC_IDLE && mysql_result == nullptr && MyRS == nullptr);
 		buffered_query_sql = stmt;
 		buffered_query_stage = 1;
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 		if (ordinary.companion) {
 			ordinary.start_companion();
 			async_exit_status = mysql_read_query_result_start(&ret_bool, mysql);
@@ -3678,7 +3686,7 @@ int MySQL_Connection::async_query_buffered(short event, const std::string& stmt,
 		myds->bytes_info.bytes_sent += buffered_query_sql.size();
 		bytes_info.bytes_sent += buffered_query_sql.size();
 	} else if (buffered_query_stage == 1) {
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 		if (ordinary.companion) {
 			async_exit_status = mysql_read_query_result_cont(&ret_bool, mysql, mysql_status(event, true));
 			if (!async_exit_status) interr = ret_bool;
@@ -3692,7 +3700,7 @@ int MySQL_Connection::async_query_buffered(short event, const std::string& stmt,
 		next_event(buffered_query_stage == 1 ? ASYNC_QUERY_CONT : ASYNC_STORE_RESULT_CONT);
 		return 1;
 	}
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 	ordinary.companion = false;
 #endif
 	if (buffered_query_stage == 1 && !interr) {
@@ -3728,7 +3736,7 @@ int MySQL_Connection::async_query_scalar(short event, const std::string& stmt, s
 	return valid ? 0 : -1;
 }
 
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 void MySQL_Connection::account_captured_warnings(MYSQL_RES* result, MySQL_Session* sess, unsigned long long* stats) {
 	uint64_t bytes = 0;
 	while (auto row = mysql_fetch_row(result)) {

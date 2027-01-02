@@ -110,6 +110,29 @@ def disconnects(binary, port, fault, direct, metadata):
         print('PASS client disconnect during streaming', 'direct', direct, 'metadata', metadata, flush=True)
 
 
+def malformed_rows(binary, port, fault):
+    with proxy(binary) as (admin, frontend), ExitStack() as stack:
+        configure(admin, port, False)
+        configure_direct(admin)
+        admin.execute("INSERT INTO mysql_query_rules(rule_id,active,retries,apply) VALUES(1,1,1,1)")
+        admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
+        db = connect(stack, frontend)
+        wire = binary_client(db)
+        recover(admin, db)
+        # Each replacement is a complete wire packet with an invalid field
+        # encoding, length, column count or trailing bytes. No invalid row
+        # may be forwarded. The normal single-query retry recovers once.
+        valid = b'\x0242'
+        for invalid in (b'\xfc', b'\xfd\x01', b'\xfe\xff\xff\xff\xff\xff\xff\xff\x7f',
+                        b'\x0342', b'\x0242\x00', b'\x00\x00'):
+            before = wait_pool(admin, 0)
+            fault.malformed_row(valid, invalid)
+            wire.send([b'\x03SELECT 42'])
+            check(wire.result(1) == ([valid], 0), ("malformed row recovery", invalid))
+            check(wait_pool(admin, 0) == before + 2, ("one retry", invalid))
+        print("PASS malformed raw rows rejected, connection retired and query retried", flush=True)
+
+
 def configure_direct(admin, metadata=True, direct=True):
     policy = dict(handle_warnings=0, direct_text_rows=direct, direct_text_metadata=metadata)
     admin.execute("INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) "
@@ -216,6 +239,7 @@ def main():
         with relay(port) as (backend_port, fault):
             for direct, metadata in ((False, False), (True, False), (True, True)):
                 disconnects(binary, backend_port, fault, direct, metadata)
+            malformed_rows(binary, backend_port, fault)
         shared_results(binary, port)
         cached_results(binary, port)
         # Only the last row needs the lock. The initial 300 rows can stream

@@ -38,7 +38,7 @@
 #include "sql_parser/ast.h"
 #include "sql_parser/common.h"
 #include "sql_parser/user_variable.h"
-#include "SpookyV2.h"
+#include "query_classification_cache.h"
 
 #include <algorithm>
 #include <cctype>
@@ -763,6 +763,228 @@ enum PGSQL_QUERY_command parsersql_command_type_pgsql(const char* query, int que
     }
     return PGSQL_QUERY_UNKNOWN;
 }
+
+#ifdef PROXYSQL31
+// Function classification is a property of the existing AST. Unknown calls
+// and grammar forms with hidden expressions use the ordinary execution path.
+template <Dialect D>
+static bool pipeline_builtin(StringRef name) {
+    if constexpr (D == Dialect::MySQL) {
+        if (name.equals_ci("IF", 2) || name.equals_ci("IFNULL", 6)) return true;
+    }
+    for (const char* builtin : {
+        "COUNT", "SUM", "AVG", "MIN", "MAX", "ABS", "ROUND", "CEIL", "CEILING", "FLOOR",
+        "COALESCE", "NULLIF", "GREATEST", "LEAST", "CONCAT", "CONCAT_WS",
+        "REPEAT", "LOWER", "UPPER", "LENGTH", "CHAR_LENGTH", "OCTET_LENGTH", "SUBSTRING",
+        "SUBSTR", "LEFT", "RIGHT", "TRIM", "LTRIM", "RTRIM", "REPLACE", "LPAD", "RPAD",
+        "MOD", "POWER", "SQRT", "SIGN", "STDDEV", "STDDEV_POP", "STDDEV_SAMP",
+        "VARIANCE", "VAR_POP", "VAR_SAMP", "BIT_AND", "BIT_OR", "BIT_XOR"
+    }) {
+        if (name.equals_ci(builtin, strlen(builtin))) return true;
+    }
+    return false;
+}
+
+template <Dialect D>
+static bool pipeline_safe_node(const AstNode& node) {
+    switch (node.type) {
+        case NodeType::NODE_FUNCTION_CALL: {
+            if (node.flags & (FLAG_FUNCTION_TABLE | FLAG_FUNCTION_MYSQL_SPACE)) return false;
+            auto name = node.value();
+            // Qualified MySQL functions are stored routines. Only explicit
+            // pg_catalog functions can use the PostgreSQL qualified form.
+            if (node.flags & FLAG_FUNCTION_QUALIFIED) {
+                if constexpr (D == Dialect::PostgreSQL) {
+                    constexpr char schema[] = "pg_catalog.";
+                    if (name.len <= sizeof(schema) - 1 ||
+                        strncasecmp(name.ptr, schema, sizeof(schema) - 1)) return false;
+                    name.ptr += sizeof(schema) - 1;
+                    name.len -= sizeof(schema) - 1;
+                } else return false;
+            }
+            return pipeline_builtin<D>(name);
+        }
+        case NodeType::NODE_IDENTIFIER:
+            // SQL_CALC_FOUND_ROWS is a SELECT option in the AST.
+            return !node.value().equals_ci("SQL_CALC_FOUND_ROWS", 19);
+        case NodeType::NODE_COLUMN_REF: {
+            const auto name = node.value();
+            if (node.flags & FLAG_IDENT_DELIMITED) return true;
+            if (name.len && name.ptr[0] == '@') return false;
+            for (const char* value : {"CURRENT_USER", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
+                "LOCALTIME", "LOCALTIMESTAMP"}) {
+                if (name.equals_ci(value, strlen(value))) return false;
+            }
+            if constexpr (D == Dialect::PostgreSQL) {
+                for (const char* value : {"CURRENT_ROLE", "CURRENT_SCHEMA", "CURRENT_CATALOG",
+                    "SESSION_USER", "SYSTEM_USER", "USER"}) {
+                    if (name.equals_ci(value, strlen(value))) return false;
+                }
+            } else {
+                for (const char* value : {"UTC_DATE", "UTC_TIME", "UTC_TIMESTAMP"}) {
+                    if (name.equals_ci(value, strlen(value))) return false;
+                }
+            }
+            return true;
+        }
+        case NodeType::NODE_TYPE_NAME:
+            // PostgreSQL casts may invoke arbitrary user-defined functions.
+            if constexpr (D == Dialect::PostgreSQL) {
+                const auto type = node.value();
+                for (const char* name : {"integer", "int", "int4", "bigint", "int8", "smallint", "int2",
+                    "text", "varchar", "boolean", "bool", "real", "float4", "float8", "numeric", "decimal"}) {
+                    if (type.equals_ci(name, strlen(name))) return true;
+                }
+                return false;
+            }
+            return true;
+        // Common SELECT structures and built-in expression syntax. The
+        // children are checked too, including subqueries and CTE bodies.
+        case NodeType::NODE_SELECT_STMT:
+        case NodeType::NODE_SELECT_OPTIONS:
+        case NodeType::NODE_SELECT_ITEM_LIST:
+        case NodeType::NODE_SELECT_ITEM:
+        case NodeType::NODE_FROM_CLAUSE:
+        case NodeType::NODE_JOIN_CLAUSE:
+        case NodeType::NODE_WHERE_CLAUSE:
+        case NodeType::NODE_GROUP_BY_CLAUSE:
+        case NodeType::NODE_HAVING_CLAUSE:
+        case NodeType::NODE_ORDER_BY_CLAUSE:
+        case NodeType::NODE_ORDER_BY_ITEM:
+        case NodeType::NODE_LIMIT_CLAUSE:
+        case NodeType::NODE_ALIAS:
+        case NodeType::NODE_TABLE_REF:
+        case NodeType::NODE_SCHEMA_REF:
+        case NodeType::NODE_QUALIFIED_NAME:
+        case NodeType::NODE_EXPRESSION:
+        case NodeType::NODE_BINARY_OP:
+            if (node.value().equals_ci(":=", 2)) return false;
+            if constexpr (D == Dialect::PostgreSQL) {
+                const auto op = node.value();
+                if (op.len >= 8 && !strncasecmp(op.ptr, "OPERATOR", 8)) return false;
+            }
+            return true;
+        case NodeType::NODE_UNARY_OP:
+        case NodeType::NODE_LITERAL_INT:
+        case NodeType::NODE_LITERAL_FLOAT:
+        case NodeType::NODE_LITERAL_STRING:
+        case NodeType::NODE_LITERAL_NULL:
+        case NodeType::NODE_LITERAL_HEX:
+        case NodeType::NODE_LITERAL_BIT:
+        case NodeType::NODE_LITERAL_UNICODE_STRING:
+        case NodeType::NODE_PLACEHOLDER:
+        case NodeType::NODE_SUBQUERY:
+        case NodeType::NODE_ASTERISK:
+        case NodeType::NODE_IS_NULL:
+        case NodeType::NODE_IS_NOT_NULL:
+        case NodeType::NODE_BETWEEN:
+        case NodeType::NODE_IN_LIST:
+        case NodeType::NODE_CASE_WHEN:
+        case NodeType::NODE_TUPLE:
+        case NodeType::NODE_ARRAY_CONSTRUCTOR:
+        case NodeType::NODE_ARRAY_SUBSCRIPT:
+        case NodeType::NODE_FIELD_ACCESS:
+        case NodeType::NODE_TYPE_CAST:
+        case NodeType::NODE_COMPOUND_QUERY:
+        case NodeType::NODE_SET_OPERATION:
+        case NodeType::NODE_CTE:
+        case NodeType::NODE_CTE_DEFINITION:
+        case NodeType::NODE_CTE_COLUMNS:
+        case NodeType::NODE_DISTINCT_ON:
+        case NodeType::NODE_AGGREGATE_FILTER:
+        case NodeType::NODE_AGGREGATE_ORDER_BY:
+        case NodeType::NODE_WINDOW_FUNCTION:
+        case NodeType::NODE_WINDOW_SPEC:
+        case NodeType::NODE_WINDOW_PARTITION:
+        case NodeType::NODE_WINDOW_ORDER:
+        case NodeType::NODE_WINDOW_CLAUSE:
+        case NodeType::NODE_WINDOW_DEFINITION:
+        case NodeType::NODE_WINDOW_REFERENCE:
+        case NodeType::NODE_WINDOW_FRAME:
+        case NodeType::NODE_WINDOW_BOUND:
+        case NodeType::NODE_WINDOW_EXCLUSION:
+        case NodeType::NODE_PG_JOIN_TREE:
+        case NodeType::NODE_PG_TABLE_GROUP:
+        case NodeType::NODE_PG_JOIN_USING:
+        case NodeType::NODE_PG_PATTERN_PREDICATE:
+        case NodeType::NODE_PG_BETWEEN:
+        case NodeType::NODE_PG_IS_PREDICATE:
+        case NodeType::NODE_LATERAL:
+        case NodeType::NODE_OFFSET_CLAUSE:
+        case NodeType::NODE_FETCH_CLAUSE:
+        case NodeType::NODE_MYSQL_SUBSTRING:
+        case NodeType::NODE_MYSQL_CONVERT:
+        case NodeType::NODE_MYSQL_BINARY_CAST:
+        case NodeType::NODE_MYSQL_TABLE_GROUP:
+        case NodeType::NODE_MYSQL_INDEX_HINT:
+        case NodeType::NODE_MYSQL_PARTITION_SELECTION:
+        case NodeType::NODE_MYSQL_COLLATE:
+        case NodeType::NODE_MYSQL_LIKE_ESCAPE:
+        case NodeType::NODE_MYSQL_TEMPORAL_LITERAL:
+        case NodeType::NODE_MYSQL_EXTRACT:
+        case NodeType::NODE_MYSQL_GROUP_CONCAT:
+        case NodeType::NODE_PG_EXTRACT:
+        case NodeType::NODE_PG_SUBSTRING:
+        case NodeType::NODE_PG_TRIM:
+        case NodeType::NODE_PG_POSITION:
+        case NodeType::NODE_PG_OVERLAY:
+            return true;
+        default:
+            break;
+    }
+    return false;
+}
+
+template <Dialect D>
+static bool pipeline_safe_tree(const AstNode* node) {
+    // parse_worker_statement already bounds tree depth and arena usage.
+    for (; node; node = node->next_sibling) {
+        if (!pipeline_safe_node<D>(*node) || !pipeline_safe_tree<D>(node->first_child)) return false;
+    }
+    return true;
+}
+
+template <Dialect D>
+static bool pipeline_select(Parser<D>& parser, const char* query, size_t length, uint32_t mode) {
+    if (!query || !length) return false;
+    if constexpr (D == Dialect::PostgreSQL) {
+        if (query[length - 1] == '\0') --length;
+    }
+    if (!length || memchr(query, '\0', length)) return false;
+    auto& cache = D == Dialect::MySQL ? mysql_query_classification_cache() : pgsql_query_classification_cache();
+    return cache.get(QC_PIPELINE_SAFE, query, length, Query_Classification_Cache::digest_hash(query, length), mode, [&] {
+        if constexpr (D == Dialect::MySQL) {
+            parser.set_mysql_backslash_escapes(!(mode & 1));
+            parser.set_mysql_ansi_quotes(mode & 2);
+        } else {
+            parser.set_pg_standard_conforming_strings(mode != 0);
+        }
+        const auto parsed = parse_worker_statement(parser, query, length);
+        const bool safe = parsed.ok() && parsed.full_input && parsed.stmt_type == StmtType::SELECT &&
+            parsed.ast && !parsed.has_user_variables && !parsed.has_executable_comments &&
+            pipeline_safe_tree<D>(parsed.ast);
+        parser.reset();
+        if constexpr (D == Dialect::MySQL) {
+            parser.set_mysql_backslash_escapes(true);
+            parser.set_mysql_ansi_quotes(false);
+        } else {
+            parser.set_pg_standard_conforming_strings(true);
+        }
+        return safe;
+    });
+}
+
+bool parsersql_pipeline_select_mysql(const char* query, size_t length, bool no_backslash_escapes, const char* sql_mode) {
+    const bool ansi_quotes = sql_mode && (strcasestr(sql_mode, "ANSI") || strcasestr(sql_mode, "DB2") ||
+        strcasestr(sql_mode, "MAXDB") || strcasestr(sql_mode, "MSSQL") || strcasestr(sql_mode, "ORACLE") ||
+        strcasestr(sql_mode, "POSTGRESQL"));
+    return pipeline_select(tl_mysql_parser, query, length, unsigned(no_backslash_escapes) | (unsigned(ansi_quotes) << 1));
+}
+
+bool parsersql_pipeline_select_pgsql(const char* query, size_t length, bool standard_conforming_strings) {
+    return pipeline_select(tl_pgsql_parser, query, length, standard_conforming_strings);
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // MySQL user-variable tracking contract

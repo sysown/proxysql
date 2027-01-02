@@ -262,7 +262,7 @@ bool qp_addr_predicate_init(qp_addr_predicate_t *pred, const char *value, qp_add
 bool validate_qp_addr_value(const char *rule_id, const qp_addr_field_t field, const char *value);
 
 typedef struct _Query_Processor_rule_t {
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	backend_pipeline::Rule pipeline;
 #endif
 	int rule_id;
@@ -322,7 +322,7 @@ typedef struct _Query_Processor_rule_t {
 
 class Query_Processor_Output {
 	public:
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	backend_pipeline::Selection pipeline;
 #endif
 	void *ptr;
@@ -373,7 +373,7 @@ class Query_Processor_Output {
 		//destroy();
 	}
 	void init() {
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 		pipeline = {};
 #endif
 		ptr=NULL;

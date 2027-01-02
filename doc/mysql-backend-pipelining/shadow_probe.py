@@ -126,31 +126,21 @@ def prepared_checks(admin, frontend, db, mode, expect):
     db.rollback()
 
 
-def check_31(binary):
-    with proxy(binary) as (admin, _):
-        admin.execute("SELECT variable_name FROM global_variables WHERE variable_name LIKE 'mysql-backend_pipeline%'")
-        check(not admin.fetchall() and not counters(admin), "pipeline visible on 3.1")
-        admin.execute("SELECT variable_name FROM global_variables WHERE variable_name LIKE 'pgsql-backend_pipeline%'")
-        check(not admin.fetchall() and not counters(admin, pgsql=True), "PostgreSQL pipeline visible on 3.1")
-        print("PASS no MySQL or PostgreSQL pipeline controls or counters on 3.1")
+def default_mode(binary):
+    version = subprocess.check_output([binary, "--version"], text=True)
+    return "on" if "4.0." in version else "off"
 
 
 def run(binary):
     with proxy(binary) as (admin, frontend):
-        admin.execute("SELECT variable_value FROM global_variables WHERE variable_name='mysql-backend_pipeline_mode'")
-        check(admin.fetchall() == (("off",),), "default off")
-        admin.execute("SELECT Variable_Name FROM stats_mysql_global WHERE Variable_Name LIKE 'Backend_pipeline_bench_%'")
-        if not admin.fetchall():
-            for value in ('benchmark', 'on'):
-                try:
-                    admin.execute("SET mysql-backend_pipeline_mode=%s", (value,))
-                    admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
-                except pymysql.MySQLError:
-                    pass
-                admin.execute("SELECT variable_value FROM runtime_global_variables "
-                              "WHERE variable_name='mysql-backend_pipeline_mode'")
-                check(admin.fetchone() == ("off",), 'driver enabled in normal build')
-            print("PASS normal build refuses benchmark and on")
+        expected = default_mode(binary)
+        for protocol in ("mysql", "pgsql"):
+            admin.execute("SELECT variable_value FROM global_variables WHERE variable_name=%s",
+                          (protocol + "-backend_pipeline_mode",))
+            check(admin.fetchone() == (expected,), (protocol, expected))
+        print("PASS runtime defaults", expected)
+        admin.execute("SET mysql-backend_pipeline_mode='off'")
+        admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
         with server() as (sock, _), pymysql.connect(unix_socket=sock, user="root", autocommit=True) as root:
             setup = root.cursor()
             setup.execute("CREATE DATABASE fixture")
@@ -159,7 +149,8 @@ def run(binary):
             setup.execute("CREATE USER 'reader'@'localhost' IDENTIFIED WITH mysql_native_password BY %s REQUIRE SSL", (READER_PASSWORD,))
             setup.execute("GRANT SELECT ON fixture.* TO 'reader'@'localhost'")
             admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl) VALUES(17,%s,0,1)", (sock,))
-            settings = {"handle_warnings": 1, "backend_pipeline": {
+            settings = {"handle_warnings": 1, "capture_warnings": False, "learn_warnings": False,
+                        "direct_text_rows": False, "direct_text_metadata": False, "backend_pipeline": {
                 "depth": 2, "warnings": "capture", "max_connections_pct": 40,
                 "samples": 2, "fast_us": 1000000}}
             admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
@@ -184,7 +175,7 @@ def run(binary):
                 cur.execute("SHOW SESSION STATUS LIKE 'Ssl_cipher'")
                 cipher = cur.fetchone()[1]
                 check(cipher, "backend TLS")
-                print("PASS disabled by default, backend TLS", cipher)
+                print("PASS runtime off, backend TLS", cipher)
 
                 def mode(value):
                     admin.execute("SET mysql-backend_pipeline_mode=%s", (value,))
@@ -219,7 +210,7 @@ def run(binary):
                     ("select  id, n  from fast where id in (1, 2) limit 1", ((1, 12),)),
                     ("SELECT * FROM fast WHERE n = '12'", ((1, 12),)),
                     ("SELECT count(*), max(n) FROM fast", ((1, 12),)),
-                    # Function filtering is deferred until the parser reports calls.
+                    # Common side-effect-free builtins are admitted.
                     ("SELECT ABS(-n), CONCAT('value=', n) FROM fast", ((12, "value=12"),)),
                     ("SELECT a.n FROM fast a JOIN fast b ON a.id=b.id WHERE a.id > -1", ((12,),)),
                     ("SELECT n FROM fast WHERE id=4294967296", ()),
@@ -308,8 +299,8 @@ def run(binary):
                 before = counters(admin)
                 cur.execute(unqualified + "1")
                 check(cur.fetchall() == ((12,),), "ordinary lookup with default retries")
-                expect(before, reject_policy=1, ready=0)
-                print("PASS default query retries veto unqualified shadow lookup")
+                expect(before, reject_policy=0, ready=1)
+                print("PASS default query retries allow shadow lookup")
 
                 admin.execute("UPDATE mysql_query_rules SET retries=0 WHERE rule_id=10")
                 admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
@@ -351,7 +342,8 @@ def run(binary):
                 before = expect(before, reject_policy=1, ready=0)
                 admin.execute("DELETE FROM mysql_query_rules WHERE rule_id=1")
                 admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
-                admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings='{}' WHERE hostgroup_id=17")
+                admin.execute("UPDATE mysql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                              (json.dumps({"backend_pipeline": {"enabled": False}}),))
                 admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
                 lookup()
                 before = expect(before, reject_policy=1, ready=0)
@@ -440,4 +432,4 @@ def run(binary):
 if __name__ == "__main__":
     run(str(Path(sys.argv[1]).resolve()))
     if len(sys.argv) > 2:
-        check_31(str(Path(sys.argv[2]).resolve()))
+        run(str(Path(sys.argv[2]).resolve()))

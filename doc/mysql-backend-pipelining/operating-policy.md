@@ -1,5 +1,7 @@
 # Operating policy for experimental MySQL backend pipelining
 
+> Historical design proposal. The [current runtime behavior](README.md) and [driver](driver.md) supersede earlier rollout, retry and compile-time recommendations.
+
 **Recommendation for 4.0** — compile the whole experiment under `PROXYSQL40`, ship it off and start with shadow observations. Require a hostgroup budget, a query rule and the [semantic safety checks](#mandatory-admission-checks) before sharing. Learn **speed** only after establishing **safety**. Use a stall watchdog even for explicitly allowed reads. A pipeline timeout and a client query timeout have different meanings.
 
 This document supersedes the earlier rollout and warning recommendations. [Worker ownership](worker-ownership.md) describes the connection lifecycle. See [implemented shadow mode](shadow.md) for the subset available in the 4.0 build. The [benchmark-only driver](driver.md) implements finite batches, worker ownership and a stall watchdog. The rest of this document describes the target policy.

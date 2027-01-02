@@ -83,14 +83,9 @@ def configure(c, mode, budget, override=None, benchmark=False):
     def literal(obj):
         return "'" + json.dumps(obj).replace("'", "''") + "'"
 
-    settings = {'backend_pipeline': policy, 'handle_warnings': int(capture or ordinary_warnings or not benchmark)}
-    if ordinary_capture:
-        settings['capture_warnings'] = True
-    if learn:
-        settings['learn_warnings'] = True
-    if direct:
-        settings['direct_text_rows'] = True
-        settings['direct_text_metadata'] = metadata
+    settings = {'backend_pipeline': policy, 'handle_warnings': int(capture or ordinary_warnings or not benchmark),
+                'capture_warnings': ordinary_capture, 'learn_warnings': learn,
+                'direct_text_rows': direct, 'direct_text_metadata': metadata}
     c.execute("INSERT OR REPLACE INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) "
               f"VALUES(0,{literal(settings)})")
     c.execute('LOAD MYSQL SERVERS TO RUNTIME')
@@ -98,10 +93,10 @@ def configure(c, mode, budget, override=None, benchmark=False):
     c.execute("INSERT OR REPLACE INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,"
               f"retries,attributes,apply) VALUES(10,1,'bench',0,0,{literal(rule)},1)")
     c.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
-    c.execute('SET mysql-backend_pipeline_mode=%s', (mode,))
+    c.execute('SET mysql-backend_pipeline_mode=%s', ('on' if mode == 'benchmark' else mode,))
     c.execute('LOAD MYSQL VARIABLES TO RUNTIME')
     c.execute("SELECT variable_value FROM runtime_global_variables WHERE variable_name='mysql-backend_pipeline_mode'")
-    assert c.fetchone()[0] == mode
+    assert c.fetchone()[0] == ("on" if mode == "benchmark" else mode)
 
 
 def snapshot(c, pid, pool=False):

@@ -60,14 +60,12 @@ enum MySQL_Thread_status_variable {
 	st_var_user_variable_replay_failures,
 	st_var_user_variable_fallback_unsupported,
 	st_var_user_variable_fallback_limits,
-#ifdef PROXYSQL40
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
+#ifdef PROXYSQL31
 	st_var_warning_predictions,
 	st_var_warning_hits,
 	st_var_warning_reactive,
 	st_var_direct_text_rows,
 	st_var_direct_text_metadata,
-#endif
 #define PIPELINE_STATUS(name) st_var_pipeline_##name,
 	BACKEND_PIPELINE_COUNTERS(PIPELINE_STATUS)
 	BACKEND_PIPELINE_BENCH_COUNTERS(PIPELINE_STATUS)

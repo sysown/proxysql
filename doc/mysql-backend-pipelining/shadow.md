@@ -1,12 +1,10 @@
-# MySQL backend pipeline shadow mode
+# MySQL backend pipeline runtime configuration
 
-The normal 4.0 build on v3.1 observes both `COM_QUERY` and `COM_STMT_EXECUTE`. It can estimate how many approved requests reached a compatible backend, how often setup was necessary and how many met the speed policy. **Every command still follows the ordinary session state machine.** No shared connections, companion commands, replay, extra checkouts or worker I/O changes. The default 3.1 build has no pipeline variable, counters or hooks.
-
-See the separate [benchmark-only build](driver.md) for experiments with actual shared backend traffic.
+Both production builds support `mysql-backend_pipeline_mode` with values `off`, `shadow` and `on`. The 3.1 default is off and the 4.0 default is on. Shadow runs the ordinary session state machine while recording the same eligibility facts as worker mode. It sends no companions on behalf of the pipeline and reserves no worker capacity. Ordinary warning capture is controlled independently.
 
 ## Try it locally
 
-Build with `make PROXYSQL40=1`. Run the [integration probe](shadow_probe.py) as a non-root user with PyMySQL and MySQL 8.0 `mysqld` on PATH. It launches private ProxySQL and MySQL instances with temporary directories and Unix sockets. Optionally supply a second binary built from the same source with the default 3.1 profile to check isolation.
+Build normally for either tier. Run the [integration probe](shadow_probe.py) as a non-root user with PyMySQL and MySQL 8.0 `mysqld` on PATH. It launches private ProxySQL and MySQL instances with temporary directories and Unix sockets. Optionally supply a second binary from the same source using the other product tier.
 
 ```sh
 python3 -B doc/mysql-backend-pipelining/shadow_probe.py ./src/proxysql
@@ -14,18 +12,18 @@ python3 -B doc/mysql-backend-pipelining/shadow_probe.py ./src/proxysql
 
 The account requires SSL. The probe checks the server's session cipher and MySQL general log, exercises setup and immediate reuse, checks transaction bypass, verifies cold and warm decisions, reloads rules and hostgroup policy, and turns observation back off.
 
-## Configure an experiment
+## Runtime policy
 
-**The global mode is a master switch.** With `mysql-backend_pipeline_mode=off`, hostgroups cannot turn observation on. With `shadow`, an approved query still needs a compatible hostgroup policy and a matching query rule. The hostgroup parser ignores a nested `"mode"` key, including `"mode":"off"`. To exclude one hostgroup, remove just `backend_pipeline` from its `hostgroup_settings` and load MySQL servers to runtime. The global `evaluated` counter can still advance before the hostgroup check.
+The global mode is a master switch. Hostgroup configuration can disable admission with `{"backend_pipeline":{"enabled":false}}`. Without pipeline-specific hostgroup attributes, the defaults below apply. Hostgroups with ignored session variables remain excluded. An explicit matching rule may choose allow, learn or deny.
 
-Use an existing, audited read hostgroup. Merge the following example into its `mysql_hostgroup_attributes.hostgroup_settings`. Choose a warning policy compatible with existing behavior. Shadow mode never changes the warning count or sends SHOW WARNINGS on its own.
+Merge overrides into `mysql_hostgroup_attributes.hostgroup_settings` and load MySQL servers to runtime. The example lists the defaults under the ordinary default of warning handling enabled. When ordinary warning handling and warning logging are both disabled, the default pipeline policy uses ignore. An explicit capture or ignore setting must be compatible with ordinary warning handling.
 
 ```json
 {
   "backend_pipeline": {
     "warnings": "capture",
     "max_connections_pct": 40,
-    "depth": 2,
+    "depth": 64,
     "samples": 32,
     "fast_us": 500000,
     "cooldown_ms": 1000
@@ -35,9 +33,9 @@ Use an existing, audited read hostgroup. Merge the following example into its `m
 
 Require effective `handle_warnings=1` and query digests for `capture`. For `ignore` require effective `handle_warnings=0` and disabled warning logging. Require depth 1–64 and an integer `max_connections_pct` from 1 through 100. Replace the earlier experimental `max_connections_per_server` key when upgrading a test configuration. The old absolute value alone no longer enables admission. Shadow mode reserves no capacity and simulates no queue. The final three settings above show their defaults. Their supported ranges are 1–255, 1–60,000,000 µs and 1–65,535 ms respectively.
 
-In the benchmark driver, each server's cap is the smaller of `floor(max_connections × max_connections_pct / 100)` and `max_connections − 1`, with a lower bound of zero. The limit is shared across workers. The driver uses the current server limit at each new batch, so changing only `mysql_servers.max_connections` and loading it to runtime also changes the cap. A reduction allows existing batches to drain. It does not kill a running batch. At 40%, servers limited to 40 and 80 allow 16 and 32 shared connections respectively. A server limited to 2 allows none at 40%.
+In live execution, each server's cap is the smaller of `floor(max_connections × max_connections_pct / 100)` and `max_connections − 1`, with a lower bound of zero. The limit is shared across workers. The driver uses the current server limit at each new batch, so changing only `mysql_servers.max_connections` and loading it to runtime also changes the cap. A reduction allows existing batches to drain. It does not kill a running batch. At 40%, servers limited to 40 and 80 allow 16 and 32 shared connections respectively. A server limited to 2 allows none at 40%.
 
-Add this attribute to an existing final MySQL routing rule with `apply=1`, explicit `destination_hostgroup` and effective retries zero. Keep the existing route. Adding or changing a routing rule, retry count or warning setting can itself change ordinary query behavior.
+The default admission is learn. To override it, add this attribute to an existing final routing rule with `apply=1` and explicit `destination_hostgroup`. Preserve the existing route and retry policy.
 
 ```json
 {"backend_pipeline":{"admission":"learn"}}
@@ -45,11 +43,11 @@ Add this attribute to an existing final MySQL routing rule with `apply=1`, expli
 
 Use ordinary query rule fields such as `digest`, `match_digest`, `username` and `schemaname` to choose traffic. Pipeline admission no longer reads a SQL template. **Review old rules before enabling shadow.** A previously narrow rule may now cover every SELECT matching its ordinary query rule criteria.
 
-The session requires an existing digest, uses `Query_Info::is_select_NOT_for_update()` and reuses the multiplexing classifier’s cached facts for variable references, `GET_LOCK` and `SQL_CALC_FOUND_ROWS`. It does no additional SQL parsing. There is no pipeline-specific restriction on identifiers, formatting, projections, literals, joins or predicates.
+The session requires an existing digest, uses `Query_Info::is_select_NOT_for_update()` and reuses the multiplexing classifier’s cached facts for variable references, `GET_LOCK` and `SQL_CALC_FOUND_ROWS`. There is no separate SQL parser. There is no pipeline-specific restriction on identifiers, formatting, projections, literals, joins or predicates.
 
-**Function filtering is deferred in shadow mode.** The current digest metadata does not enumerate function calls. A SELECT invoking a function, including a stored function, may be counted. Reintroduce the function policy when the parser supplies that information. The counters estimate candidates and cannot establish the safety of live sharing.
+Function admission uses the existing ParserSQL adapter and the worker classification cache. The AST must represent a complete read-only SELECT and every call must be recognized as safe. The cache uses complete SQL and lexical mode for this decision, because a normalized digest can lose information. Timing history continues to use the digest. The parser and classification run only for requests reaching admission. Unknown functions, user-defined routines, executable comments, locks, variables, and incomplete or unsupported syntax fall back to ordinary execution. SQL-level classification assumes referenced tables, views, operators and built-ins have their normal read-only semantics. Use a deny rule for database objects that execute custom side effects hidden from the SQL.
 
-- `allow` skips warm-up. `learn` requires consecutive fast successes. A matching `deny`, invalid pipeline attribute or rewrite vetoes the request. Unapproved statements follow ordinary execution.
+- `allow` skips warm-up. `learn` requires consecutive fast successes. A matching `deny`, invalid pipeline attribute or rewrite vetoes the request. Unsafe statements follow ordinary execution.
 - Pinned sessions bypass shadow classification. Only fresh requests can qualify. Keep normal multiplexing and routing restrictions, autocommit on both sides, no transaction uncertainty and no pending next-transaction options. Tracked user variables participate in ordinary backend matching, and init-connect runs through ordinary setup. Requests with unknown user-variable state, ignored session variables, unsupported identities, mirrors, query attributes, delays, forced fresh connections and lag or GTID constraints stay on the ordinary path.
 - Hostgroup, server, rule or variable changes can invalidate history. Each worker retains up to 256 timing windows. The 64-bit timing key includes the query digest, rule generation, server and configuration versions, hostgroup, address, port, backend flags and existing connection identity and tracked variable hashes. Different digests under one rule have independent histories. Queries with different literals that normalize to the same digest share history when the other key fields match. Existing backend compatibility checks govern connection sharing independently of this timing key. Learned windows expire after 60 seconds without samples. A failed, newly pinned or slow result resets learning and starts cooldown. Timing includes backend execution and transfer through the terminal reply. It excludes pool wait and setup. The cost of a future warning companion is unmeasured.
 
@@ -61,11 +59,11 @@ Each worker samples positive waits from the existing checkout timer for ordinary
 
 The worker tracks at most 256 hostgroups and computes the nearest-rank p95 for each group of 64 waits. It keeps the highest such p95 from the current and previous half-second intervals. During the first partial group in each interval it uses the largest available wait. This retains a recent busy period while allowing the estimate to fall within a second as the queue subsides. At dispatch, the worker takes the smaller of this estimate and `fast_us`. Without a recent estimate it uses the configured ceiling. Requests already in flight retain their original thresholds.
 
-Ordinary requests and batch heads use dispatch-to-reply time. For a follower the benchmark driver compares the gap from the preceding complete reply with the adaptive threshold. The configured ceiling still applies to the follower's entire dispatch-to-reply time.
+Ordinary requests and batch heads use dispatch-to-reply time. For a follower the worker compares the gap from the preceding complete reply with the adaptive threshold. The configured ceiling still applies to the follower's entire dispatch-to-reply time.
 
 ### Prepared execution
 
-Both protocols use the same rule, session, backend compatibility and timing checks. For an execution, the digest, digest facts and nonlocking SELECT decision come from `CurrentQuery.stmt_info`. The usual client statement mapping and binding path remains responsible for parameters. Shadow does no additional SQL parsing or parameter type comparison.
+Both protocols use the same rule, session, backend compatibility and timing checks. For an execution, the digest, digest facts and nonlocking SELECT decision come from `CurrentQuery.stmt_info`. The usual client statement mapping and binding path remains responsible for parameters. Function classification uses the prepared statement text and the same cache as text execution. There is no parameter type comparison.
 
 The one additional check uses the result of the existing `find_backend_stmt_by_global_id()` lookup on the selected connection. A global entry alone cannot satisfy it. A miss ends observation for this request. ProxySQL still prepares and executes it normally. A subsequent request can hit. A client `COM_STMT_PREPARE` or an internal prepare is never a separate sample.
 
@@ -84,7 +82,7 @@ WHERE Variable_Name LIKE 'Backend_pipeline_shadow_%'
 ORDER BY Variable_Name;
 ```
 
-Use `SET mysql-backend_pipeline_mode='off'` followed by `LOAD MYSQL VARIABLES TO RUNTIME` to stop new observations. In-flight measurements can still finish. There is no live mode.
+Use `SET mysql-backend_pipeline_mode='off'` followed by `LOAD MYSQL VARIABLES TO RUNTIME` to stop new observations. In-flight measurements can still finish. Use `on` to admit live batches under pressure.
 
 ## Read the counters
 
@@ -114,4 +112,4 @@ The prepared statement hit rate is `ps_hits / (ps_hits + ps_misses)` when the de
 
 There is no new file descriptor I/O. The standard `RunQuery` and `MySQL_Connection::async_query` path uses the 4.0 build's patched MariaDB Connector/C 3.4.11. Its `ma_pvio_read` and `ma_pvio_write` dispatch through the negotiated TLS context when present. Its NET layer handles compressed packet framing.
 
-For live sharing the proposed [transport adapter](README.md#one-transport-owner) must integrate with the connector's async scheduling. Plain descriptor reads or writes would bypass TLS and connector buffering. Calling synchronous PVIO functions from the worker can block. Live TLS support still requires independent read and write state, retry buffers, readiness in either direction, pending plaintext and compression sequence handling.
+Live sharing uses the private connector adapter described in the [worker implementation](driver.md). The connector retains ownership of NET, TLS and compression. Both product tiers use this adapter with their own bundled connector.

@@ -1,5 +1,5 @@
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-// Disposable test clusters only. The parser does not yet classify functions.
+#ifdef PROXYSQL31
+// Worker-owned leases use the existing native PostgreSQL transport.
 #include "PgSQL_HostGroups_Manager.h"
 #include "PgSQL_Thread.h"
 #include "proxysql.h"
@@ -14,6 +14,7 @@ namespace pgsql_pipeline {
 struct Slot {
 	PgSQL_Session* recipient;
 	bool prepared;
+	bool started = false;
 	bool bound = false;
 	bool terminal = false;
 	bool error = false;
@@ -32,7 +33,7 @@ struct Lease {
 	bool collecting = true;
 	bool submitted = false;
 	uint64_t stall_us, last_progress = 0, previous_reply = 0;
-	std::string response;
+	std::unique_ptr<PgSQL_Query_Result> response;
 
 	Lease(PgSQL_Thread& w, PgSQL_Connection* c, backend_pipeline::Capacity capacity)
 		: worker(w), conn(c), depth(capacity.depth), stall_us(uint64_t(capacity.stall_ms) * 1000) {
@@ -72,7 +73,7 @@ struct Lease {
 		const auto previous = std::exchange(previous_reply, now);
 		if (!s) {
 			++stats[st_var_pipeline_orphaned];
-			response.clear();
+			response.reset();
 			return;
 		}
 		s->pipeline_recipient = nullptr;
@@ -80,18 +81,23 @@ struct Lease {
 		auto* stream = s->mybe->server_myds;
 		auto* front = s->client_myds;
 		const bool canceled = std::exchange(stream->cancel_query, false);
+		if (!interrupted) {
+			stream->myconn = conn;
+			conn->myds = stream;
+		}
 		if (interrupted || canceled) {
 			front->myprot.generate_error_packet(true, true,
 				canceled ? "canceling statement due to user request" : "Backend pipeline interrupted",
 				canceled ? PGSQL_ERROR_CODES::ERRCODE_QUERY_CANCELED : PGSQL_ERROR_CODES::ERRCODE_CONNECTION_FAILURE, false);
 			++stats[st_var_pipeline_aborted];
 		} else {
-			auto* data = l_alloc(response.size());
-			memcpy(data, response.data(), response.size());
-			front->PSarrayOUT->add(data, response.size());
+			// The native result builder and the ordinary completion path
+			// preserve query-cache population, row counts, notices and errors.
+			conn->query_result = response.release();
+			s->PgSQL_Result_to_PgSQL_wire(conn, stream);
 			++stats[st_var_pipeline_delivered];
 		}
-		response.clear();
+		response.reset();
 		auto& obs = s->pipeline_shadow;
 		obs.elapsed = now - obs.started;
 		if (previous > obs.started) obs.preceding_us = previous - obs.started;
@@ -99,10 +105,6 @@ struct Lease {
 		obs.result(!failed, stats + st_var_pipeline_evaluated);
 		// RequestEnd runs synchronously. The worker keeps the poll entry
 		// and the attachment charge across every logical completion.
-		if (!interrupted) {
-			stream->myconn = conn;
-			conn->myds = stream;
-		}
 		s->RequestEnd(stream, failed);
 		stream->myconn = nullptr;
 		conn->myds = nullptr;
@@ -117,6 +119,12 @@ struct Lease {
 
 	bool consume(const PgSQL_Backend_Msg& msg) {
 		auto& slot = slots[head];
+		if (!slot.started) {
+			slot.started = true;
+			conn->reset_error();
+			conn->processing_multi_statement = false;
+			conn->native_result_had_notification = false;
+		}
 		switch (msg.type) {
 		case '2': // the frontend already received BindComplete at Bind intake
 			if (!slot.prepared || slot.bound || slot.terminal || msg.payload_len) return false;
@@ -141,7 +149,19 @@ struct Lease {
 			// cannot safely be attributed to an independent reader.
 			return false;
 		}
-		if (slot.recipient) response.append(reinterpret_cast<const char*>(msg.payload) - 5, msg.payload_len + 5);
+		if (auto* s = slot.recipient) {
+			if (!response) {
+				response.reset(std::exchange(conn->query_result_reuse, nullptr));
+				if (!response) response = std::make_unique<PgSQL_Query_Result>();
+				response->init(&s->client_myds->myprot, s->mybe->server_myds, conn);
+			}
+			try {
+				if (msg.type == 'D') response->add_native_data_rows(msg.payload - 5, msg.payload_len + 5, 1);
+				else response->add_native_backend_message(msg.type, msg.payload, msg.payload_len);
+			} catch (const PgSQL_Query_Result::AllocationError&) {
+				return false;
+			}
+		}
 		if (msg.type == 'Z') {
 			finish(false);
 			last_progress = monotonic_time();

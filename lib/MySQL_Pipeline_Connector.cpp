@@ -1,14 +1,17 @@
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-// Connector/C 3.4.11 has async wrappers for whole executions, but not for
+#ifdef PROXYSQL31
+// Connector/C has async wrappers for whole executions, but not for
 // sending an encoded execute or reading just its reply. Keep uses
 // of its private coroutine interface here. No socket or TLS access.
 #include <ma_global.h>
 #include "MySQL_Pipeline_Connector.h"
+#include "MySQLProtocolUtils.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wregister"
 #include <ma_common.h>
 #pragma GCC diagnostic pop
+extern "C" {
 #include <ma_context.h>
+}
 #include <errmsg.h>
 #include <cstring>
 
@@ -24,6 +27,12 @@ namespace mysql_pipeline {
 bool Operation::begin_batch(MYSQL* db) {
 	return !db->net.compress && !(db->client_flag & CLIENT_QUERY_ATTRIBUTES) &&
 		ma_multi_command(db, COM_MULTI_ENABLED) == 0;
+}
+
+void Operation::read_column(void* arg, unsigned fields, unsigned char* data, unsigned long length) {
+	auto& op = *static_cast<Operation*>(arg);
+	op.encoded_metadata = true;
+	op.column(op.receiver, fields, data, length);
 }
 
 void Operation::run(void* arg) {
@@ -43,8 +52,25 @@ void Operation::run(void* arg) {
 		op.error = mysql_stmt_store_result(stmt);
 		if (!op.error) op.result = mysql_stmt_result_metadata(stmt);
 	} else {
+		if (op.column) Ordinary::set_column_reader(db, read_column, &op);
 		op.error = mysql_read_query_result(db);
 		if (op.error || !mysql_field_count(db)) return;
+		if (op.encoded_metadata) {
+			db->status = MYSQL_STATUS_USE_RESULT;
+			op.metadata_done(op.receiver);
+			Ordinary reader;
+			reader.db = db;
+			unsigned long long rows = 0;
+			while (const auto length = reader.read_row()) {
+				op.row(op.receiver, length);
+				++rows;
+			}
+			db->status = MYSQL_STATUS_READY;
+			op.error = reader.error || mysql_errno(db);
+			op.encoded_result = !op.error;
+			if (op.encoded_result) db->affected_rows = rows;
+			return;
+		}
 		op.result = mysql_store_result(db);
 	}
 	if (!op.result) op.error = 1;
@@ -121,7 +147,13 @@ unsigned long Ordinary::read_row() {
 	my_bool data = 0;
 	const auto length = ma_net_safe_read(db, &data);
 	if (length == packet_error) return 0;
-	if (data) return length;
+	if (data) {
+		if (mysql_validate_text_row(db->net.read_pos, length, db->field_count)) return length;
+		db->net.error = 2;
+		my_set_error(db, CR_MALFORMED_PACKET, SQLSTATE_UNKNOWN, 0);
+		error = 1;
+		return 0;
+	}
 	error = ma_read_result_end(db, length);
 	return 0;
 }

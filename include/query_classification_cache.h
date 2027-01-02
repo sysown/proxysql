@@ -19,7 +19,12 @@ enum Query_Classification_Field : unsigned {
 	QC_COMMAND = 0,            // command type, for the commands counters and the session
 	QC_CONNECTION_FACTS = 1,   // what decides multiplexing: temporary table, lock, user variable...
 	QC_DIGEST_SCAN = 2,        // PostgreSQL: pgsql_digest_scan()
+#ifdef PROXYSQL31
+	QC_PIPELINE_SAFE = 3,      // complete SQL, with the session lexical mode
+	QC_FIELDS = 4
+#else
 	QC_FIELDS = 3
+#endif
 };
 
 // A bounded, worker-local cache of everything derived from a digest text: one entry per
@@ -46,7 +51,7 @@ public:
 	static constexpr uint32_t default_key_length = 2048;
 
 private:
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 	// Unlike classification facts, this is a hint from actual executions.
 	struct WarningHistory {
 		uint32_t context = 0;
@@ -55,7 +60,7 @@ private:
 	};
 #endif
 	struct Entry {
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 		WarningHistory warnings;
 #endif
 		static constexpr size_t inline_key_length = 128;
@@ -201,7 +206,7 @@ private:
 		if (!entry.set_key(text, length)) return nullptr;
 		if (table->free_head) table->free_head = entry.valid;
 		else ++table->next_unused;
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 		entry.warnings = {};
 #endif
 		entry.hash = hash;
@@ -241,7 +246,7 @@ private:
 	}
 
 public:
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 	// Never retain an entry across I/O. It can be evicted or reconfigured.
 	bool warning_prediction(const char* digest, uint32_t context, uint32_t seconds, int observed = -1) {
 		if (!digest || !size || unavailable) return false;

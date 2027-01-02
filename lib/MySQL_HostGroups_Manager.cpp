@@ -7172,15 +7172,16 @@ bool AWS_Aurora_Info::update(int r, int _port, char *_end_addr, int maxl, int al
  */
 void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc) {
 	const uint32_t hid = myhgc->hid;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	using backend_pipeline::Warnings;
-	myhgc->capture_warnings.store(false);
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
-	myhgc->learn_warnings.store(false);
-	myhgc->direct_text_rows.store(false);
-	myhgc->direct_text_metadata.store(false);
+	myhgc->capture_warnings.store(backend_pipeline::enabled_by_default);
+	myhgc->learn_warnings.store(backend_pipeline::enabled_by_default);
+	myhgc->direct_text_rows.store(backend_pipeline::enabled_by_default);
+	myhgc->direct_text_metadata.store(backend_pipeline::enabled_by_default);
+	myhgc->pipeline_policy.store({backend_pipeline::Warnings::Default});
+	myhgc->pipeline_capacity.store({});
 #endif
-	myhgc->pipeline_policy.store({});
+#ifdef PROXYSQL40
 	myhgc->set_attribute_aws_iam_region(NULL);
 #endif // PROXYSQL40
 #ifdef PROXYSQL40
@@ -7188,6 +7189,8 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 #endif
 
 #ifdef PROXYSQL31
+	if (myhgc->attributes.ignore_session_variables_text && *myhgc->attributes.ignore_session_variables_text)
+		myhgc->pipeline_policy.store({});
 	if (hostgroup_settings[0] == '\0') {
 		myhgc->attributes.backup_weight_threshold = 0;
 		myhgc->attributes.backup_availability = 0;
@@ -7223,37 +7226,37 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, MyHGC* myhgc)
 			const auto handle_warnings_check = [](int8_t handle_warnings) -> bool { return handle_warnings == 0 || handle_warnings == 1; };
 			const int8_t handle_warnings = j_get_srv_default_int_val<int8_t>(j, hid, "handle_warnings", handle_warnings_check, "hostgroup_settings");
 			myhgc->attributes.handle_warnings = handle_warnings;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 			const auto capture_warnings = j.find("capture_warnings");
 			if (capture_warnings != j.end()) {
 				if (capture_warnings->is_boolean()) myhgc->capture_warnings.store(capture_warnings->get<bool>());
 				else proxy_error("Invalid capture_warnings setting for MySQL hostgroup %u\n", hid);
 			}
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
-			myhgc->learn_warnings.store(j.contains("learn_warnings") && j["learn_warnings"] == true);
-			myhgc->direct_text_rows.store(j.contains("direct_text_rows") && j["direct_text_rows"] == true);
-			myhgc->direct_text_metadata.store(j.contains("direct_text_metadata") && j["direct_text_metadata"] == true);
-#endif
+			if (j.contains("learn_warnings")) myhgc->learn_warnings.store(j["learn_warnings"] == true);
+			if (j.contains("direct_text_rows")) myhgc->direct_text_rows.store(j["direct_text_rows"] == true);
+			if (j.contains("direct_text_metadata")) myhgc->direct_text_metadata.store(j["direct_text_metadata"] == true);
 			const auto pipe = j.find("backend_pipeline");
 			if (pipe != j.end()) {
-				const auto warnings = pipe->find("warnings");
-				backend_pipeline::Policy policy;
-				backend_pipeline::Capacity capacity;
-				const auto* ignored = myhgc->attributes.ignore_session_variables_text;
-				if (warnings != pipe->end() && (*warnings == "capture" || *warnings == "ignore") &&
-				    backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored) &&
-				    (!j.contains("handle_warnings") || (j["handle_warnings"].is_number_integer() &&
-					(j["handle_warnings"] == 0 || j["handle_warnings"] == 1)))) {
-					policy.warnings = *warnings == "capture" ? Warnings::Capture : Warnings::Ignore;
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
-					const auto adaptive = pipe->find("adaptive_cooldown");
-					if (adaptive != pipe->end() && adaptive->is_boolean())
-						capacity.adaptive_cooldown = adaptive->get<bool>();
-					myhgc->pipeline_capacity.store(capacity);
-#endif
-					myhgc->pipeline_policy.store(policy);
-				} else {
-					proxy_error("Invalid or incompatible backend_pipeline settings for MySQL hostgroup %u. Shadow admission disabled.\n", hid);
+				myhgc->pipeline_policy.store({});
+				if (!(pipe->is_object() && pipe->contains("enabled") && (*pipe)["enabled"] == false)) {
+					const auto warnings = pipe->find("warnings");
+					backend_pipeline::Policy policy;
+					backend_pipeline::Capacity capacity;
+					const auto* ignored = myhgc->attributes.ignore_session_variables_text;
+					if ((warnings == pipe->end() || *warnings == "capture" || *warnings == "ignore") &&
+					    backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored) &&
+					    (!j.contains("handle_warnings") || (j["handle_warnings"].is_number_integer() &&
+						(j["handle_warnings"] == 0 || j["handle_warnings"] == 1)))) {
+						policy.warnings = warnings == pipe->end() ? Warnings::Default :
+							*warnings == "ignore" ? Warnings::Ignore : Warnings::Capture;
+						const auto adaptive = pipe->find("adaptive_cooldown");
+						if (adaptive != pipe->end() && adaptive->is_boolean())
+							capacity.adaptive_cooldown = adaptive->get<bool>();
+						myhgc->pipeline_capacity.store(capacity);
+						myhgc->pipeline_policy.store(policy);
+					} else {
+						proxy_error("Invalid or incompatible backend_pipeline settings for MySQL hostgroup %u. Shadow admission disabled.\n", hid);
+					}
 				}
 			}
 #endif
@@ -7493,14 +7496,13 @@ void MySQL_HostGroups_Manager::generate_mysql_hostgroup_attributes_table() {
 				// if configured == false and previously it was configured == true , reset to defaults
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
 				myhgc->reset_attributes();
-#ifdef PROXYSQL40
-				myhgc->capture_warnings.store(false);
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
-				myhgc->learn_warnings.store(false);
-				myhgc->direct_text_rows.store(false);
-				myhgc->direct_text_metadata.store(false);
-#endif
-				myhgc->pipeline_policy.store({});
+#ifdef PROXYSQL31
+				myhgc->capture_warnings.store(backend_pipeline::enabled_by_default);
+				myhgc->learn_warnings.store(backend_pipeline::enabled_by_default);
+				myhgc->direct_text_rows.store(backend_pipeline::enabled_by_default);
+				myhgc->direct_text_metadata.store(backend_pipeline::enabled_by_default);
+				myhgc->pipeline_policy.store({backend_pipeline::Warnings::Default});
+				myhgc->pipeline_capacity.store({});
 #endif
 			}
 		}

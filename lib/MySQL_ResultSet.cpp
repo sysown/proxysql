@@ -138,6 +138,12 @@ void MySQL_ResultSet::start_result(MySQL_Protocol *_myprot, MYSQL_RES *_res, MYS
 	}
 }
 
+void MySQL_ResultSet::add_encoded_column(unsigned char* data, unsigned long length) {
+	unsigned int bytes;
+	sid = myprot->generate_pkt_row3(this, &bytes, sid, 0, nullptr, reinterpret_cast<char**>(data), length) + 1;
+	resultset_size += bytes;
+}
+
 void MySQL_ResultSet::finish_metadata() {
 	MySQL_Data_Stream *c_myds = *(myprot->myds);
 	deprecate_eof_active = c_myds->myconn && (c_myds->myconn->options.client_flag & CLIENT_DEPRECATE_EOF);

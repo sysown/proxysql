@@ -1,4 +1,4 @@
-"""Private worker pipeline integration checks. Requires the benchmark build."""
+"""Worker pipeline integration checks for normal production builds."""
 from contextlib import ExitStack, contextmanager
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import time
 
 import pymysql
 from probe import check, tcp_server, READER_PASSWORD
-from shadow_probe import proxy, binary_client, counters
+from shadow_probe import proxy, binary_client, counters, default_mode
 
 
 def stats(admin):
@@ -49,7 +49,8 @@ def exercise(binary, port, compression, modern, root, total_clock):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,compression,max_connections) "
                       "VALUES(17,'127.0.0.1',%s,1,%s,8)", (port, compression))
-        settings = {"handle_warnings": 0, "backend_pipeline": {
+        settings = {"handle_warnings": 0, "capture_warnings": False, "learn_warnings": False,
+                    "direct_text_rows": True, "direct_text_metadata": True, "backend_pipeline": {
             "depth": 32, "warnings": "ignore", "max_connections_pct": 50}}
         admin.execute("INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)",
                       (json.dumps(settings),))
@@ -62,7 +63,7 @@ def exercise(binary, port, compression, modern, root, total_clock):
                       " VALUES(10,1,'reader',17,0,%s,1)", (json.dumps(rule),))
         admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
         admin.execute("SET mysql-enable_server_deprecate_eof=%s", ('true' if modern else 'false',))
-        admin.execute("SET mysql-backend_pipeline_mode='benchmark'")
+        admin.execute("SET mysql-backend_pipeline_mode='on'")
         admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
         clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user="reader",
                    password=READER_PASSWORD, database="fixture", autocommit=True, read_timeout=4)) for _ in range(24)]
@@ -138,6 +139,21 @@ def exercise(binary, port, compression, modern, root, total_clock):
         cur.execute('SELECT 19')
         check(cur.fetchone() == (19,), 'recovery after server error')
         print('PASS multiple rows, warnings and server error', stats(admin))
+
+        # A large first result is staged in its own frontend packet buffer.
+        # Leave that frontend unread until the second response completes.
+        time.sleep(1.05)
+        before = stats(admin)
+        large = "SELECT RPAD(id,4096,'x') FROM big_reads ORDER BY id"
+        with under_pressure(admin, clients, wires[:2], [large, 'SELECT 42']):
+            check(wires[1].result(1) == ([b'\x0242'], 0), 'fast follower with slow reader')
+            rows, warning_count = wires[0].result(1)
+            check(len(rows) == 1000 and not warning_count, 'large primary result')
+            for i, row in enumerate(rows, 1):
+                check(row == b'\xfc\x00\x10' + str(i).encode().ljust(4096, b'x'), ('large row', i))
+        check(stats(admin)['submitted'] == before['submitted'] + 2, stats(admin))
+        print('PASS large direct pipeline result and independent slow frontend', flush=True)
+
 
         # Force one collecting lease to contain distinct warnings and a clean
         # query. Check the original terminal, session snapshots and repetition.
@@ -530,6 +546,64 @@ def exercise(binary, port, compression, modern, root, total_clock):
         print('PASS completed request no longer times out a waiting follower')
 
 
+def production_defaults(binary, port):
+    # No hostgroup attributes or query rules. Prove that the normal runtime
+    # defaults train a digest and form batches when physical capacity is busy.
+    with proxy(binary) as (admin, frontend), ExitStack() as stack:
+        admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,use_ssl,max_connections) "
+                      "VALUES(17,'127.0.0.1',%s,1,8)", (port,))
+        admin.execute("LOAD MYSQL SERVERS TO RUNTIME")
+        admin.execute("INSERT INTO mysql_users(username,password,default_hostgroup,default_schema) "
+                      "VALUES('reader',%s,17,'fixture')", (READER_PASSWORD,))
+        admin.execute("LOAD MYSQL USERS TO RUNTIME")
+        clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user="reader",
+                   password=READER_PASSWORD, database="fixture", autocommit=True, read_timeout=8)) for _ in range(24)]
+        cur = clients[0].cursor()
+        cur.execute("SELECT n FROM fast WHERE id=1")
+        check(cur.fetchone() == (12,), "default lookup")
+        admin.execute("SELECT Variable_Name,Variable_Value FROM stats_mysql_global WHERE Variable_Name IN "
+                      "('Backend_direct_text_rows','Backend_direct_text_metadata')")
+        direct = {name:int(value) for name,value in admin.fetchall()}
+        enabled = default_mode(binary) == "on"
+        check(all(value > 0 if enabled else value == 0 for value in direct.values()), direct)
+        # Ordinary warning capture and learning are independent of sharing.
+        if enabled:
+            for _ in range(2):
+                cur.execute("SELECT CAST('default-warning' AS UNSIGNED)")
+                cur.fetchall()
+                cur.execute("SHOW WARNINGS")
+                check(len(cur.fetchall()) == 1, "default warning snapshot")
+            admin.execute("SELECT Variable_Value FROM stats_mysql_global "
+                          "WHERE Variable_Name='Backend_warning_predictions'")
+            check(int(admin.fetchone()[0]) > 0, "default predictor")
+        else:
+            admin.execute("SET mysql-backend_pipeline_mode='on'")
+            admin.execute("LOAD MYSQL VARIABLES TO RUNTIME")
+        wires = [binary_client(db) for db in clients[:12]]
+        for _ in range(12):
+            with under_pressure(admin, clients, wires, ["SELECT n FROM fast WHERE id=1"] * len(wires)):
+                for wire in wires:
+                    check(wire.result(1) == ([b'\x0212'], 0), "default learned result")
+            if stats(admin)["followers"]:
+                break
+        check(stats(admin)["followers"] > 0, (stats(admin), counters(admin)))
+        print("PASS default policy learns and batches without hostgroup or rule opt-in", flush=True)
+
+        # Even an explicit allow rule cannot override function classification.
+        admin.execute("INSERT INTO mysql_query_rules(rule_id,active,username,destination_hostgroup,attributes,apply) "
+                      "VALUES(10,1,'reader',17,%s,1)", (json.dumps({"backend_pipeline": {"admission": "allow"}}),))
+        admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
+        before = stats(admin)["submitted"]
+        rejects = counters(admin)["reject_sql"]
+        queries = ["SELECT SLEEP(0)", "SELECT /*!50000 SLEEP(0) */", "SELECT LAST_INSERT_ID(77)"]
+        with under_pressure(admin, clients, wires[:len(queries)], queries):
+            for wire, value in zip(wires, (b'\x010', b'\x010', b'\x0277')):
+                check(wire.result(1) == ([value], 0), "unsafe ordinary response")
+        check(stats(admin)["submitted"] == before and counters(admin)["reject_sql"] == rejects + len(queries),
+              (stats(admin), counters(admin)))
+        print("PASS unknown and session-dependent calls and executable comments stay ordinary", flush=True)
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--total-clock']):
         raise SystemExit('usage: pipeline_probe.py BINARY [--total-clock]')
@@ -539,8 +613,11 @@ def main():
             c.execute("CREATE DATABASE fixture")
             c.execute("CREATE TABLE fixture.fast(id INT PRIMARY KEY, n INT)")
             c.execute("INSERT INTO fixture.fast VALUES(1,12),(2,34)")
+            c.execute("CREATE TABLE fixture.big_reads(id INT PRIMARY KEY)")
+            c.executemany("INSERT INTO fixture.big_reads VALUES(%s)", [(i,) for i in range(1, 1001)])
             c.execute("CREATE USER 'reader'@'127.0.0.1' IDENTIFIED WITH mysql_native_password BY %s REQUIRE SSL", (READER_PASSWORD,))
             c.execute("GRANT SELECT ON fixture.* TO 'reader'@'127.0.0.1'")
+        production_defaults(binary, port)
         for compression, modern in ((0, True), (1, False)):
             exercise(binary, port, compression, modern, db.cursor(), '--total-clock' in sys.argv[2:])
 

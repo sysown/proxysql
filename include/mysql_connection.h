@@ -128,9 +128,9 @@ class MySQL_Connection {
 	bool collect_gtid_to_buff(char *buff);
 	bool get_gtid_from_session_tracking(char *buff);
 	public:
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 	mysql_pipeline::Ordinary ordinary;
-	bool dispatch_warning_pair(int events, MYSQL_STMT* stmt);
+	void dispatch_warning_pair(int events, MYSQL_STMT* stmt);
 #endif
 	void log_warning(MySQL_Session*, MYSQL_ROW);
 	struct {
@@ -309,7 +309,7 @@ class MySQL_Connection {
 	/** @brief Fetch one internal scalar without generating client result packets. */
 	int async_query_scalar(short event, const std::string& query, std::string& value);
 	int async_query_buffered(short event, const std::string& query, MYSQL_RES*& result);
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	void account_captured_warnings(MYSQL_RES*, MySQL_Session*, unsigned long long* stats);
 #endif
 	int async_query(short event, char *stmt, unsigned long length, MYSQL_STMT **_stmt=NULL, stmt_execute_metadata_t *_stmt_meta=NULL);
@@ -356,7 +356,7 @@ class MySQL_Connection {
 	bool IsKeepMultiplexEnabledVariables(char *query_digest_text);
 	void ProcessQueryAndSetStatusFlags(char *query_digest_text, bool user_variable_usage_is_safe);
 	static uint32_t classify_digest_facts(const char* query_digest_text);
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	static bool has_session_dependent_read_facts(const char* digest_text, const MySQL_STMT_Global_info* stmt);
 #endif
 	void ProcessQueryAndSetStatusFlags(char *query_digest_text, bool user_variable_usage_is_safe, uint32_t facts);

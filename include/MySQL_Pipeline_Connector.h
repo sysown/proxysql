@@ -1,7 +1,7 @@
 #ifndef __CLASS_MYSQL_PIPELINE_CONNECTOR_H
 #define __CLASS_MYSQL_PIPELINE_CONNECTOR_H
 
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 #include <mysql.h>
 
 namespace mysql_pipeline {
@@ -36,6 +36,17 @@ struct Operation {
 	MYSQL_RES* result;
 	int error;
 	bool flush_batch;
+	// Only primary text results may use the metadata hook. The worker
+	// callbacks check recipient ownership on every invocation.
+	void* receiver = nullptr;
+	void (*column)(void*, unsigned, unsigned char*, unsigned long) = nullptr;
+	void (*metadata_done)(void*) = nullptr;
+	void (*row)(void*, unsigned long) = nullptr;
+	bool encoded_metadata = false;
+	bool encoded_result = false;
+
+	static void read_column(void*, unsigned, unsigned char*, unsigned long);
+
 
 	static bool begin_batch(MYSQL*);
 

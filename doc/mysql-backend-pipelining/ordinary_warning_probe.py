@@ -29,7 +29,8 @@ def wait_pool(admin, used):
 
 
 def settings(admin, enabled, experiment=False, metadata=True):
-    policy = {'handle_warnings': 1, 'capture_warnings': enabled}
+    policy = {'handle_warnings': 1, 'capture_warnings': enabled,
+              'learn_warnings': False, 'direct_text_rows': False, 'direct_text_metadata': False}
     if experiment:
         policy.update(learn_warnings=True, direct_text_rows=True, direct_text_metadata=metadata)
     value = json.dumps(policy)

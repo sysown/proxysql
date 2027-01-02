@@ -1,12 +1,12 @@
-# PostgreSQL backend pipelining draft
+# PostgreSQL backend pipelining
 
-The normal 4.0 build measures which reads could share a backend across frontend sessions. The isolated experiment also executes independent reads from multiple clients on one worker-owned PostgreSQL connection. Existing native extended-query batching for one frontend remains independent.
+Both normal product builds can execute independent reads from multiple frontends on a worker-owned PostgreSQL connection. Existing native extended-query batching for one frontend remains independent.
 
-**Use only disposable test clusters with trusted queries for the execution experiment.** There is no production enablement. The SELECT classifier lacks function metadata, so even an admitted read can change backend state or depend on a prior client. A post-execution check cannot undo side effects or protect commands that already followed it.
+The pipeline reuses ordinary multiplexing and backend matching, and the shared ParserSQL classification admits complete read-only statements with known functions. Unknown or unsafe calls use ordinary execution. Database-defined views and operators with hidden session-dependent side effects require an explicit deny policy.
 
 ## Run shadow mode
 
-The default is `off`. The normal 4.0 build accepts only `off` and `shadow` for PostgreSQL. The [isolated benchmark build](mysql-backend-pipelining/driver.md) adds `benchmark` for each protocol separately. The normal 3.1 build exposes neither the setting nor the counters. Each protocol has its own global mode, rule table, hostgroup settings, worker history and statistics. Hostgroup settings opt a hostgroup in or out and configure its limits. They cannot enable a mode disabled globally.
+The default is `off` in 3.1 and `on` in 4.0. Both support `off`, `shadow` and `on`. Live sharing uses the native transport and default learning policy. Each protocol has its own global mode, rule table, hostgroup settings, worker history and statistics. The default policy learns digests without special hostgroup settings. Hostgroup settings can override the limits or disable admission. They cannot enable a mode disabled globally.
 
 For a test fixture with a reader in hostgroup 17, merge these attributes with any existing settings. This example assumes new rows.
 
@@ -26,7 +26,7 @@ SELECT Variable_Name, Variable_Value FROM stats_pgsql_global
 WHERE Variable_Name LIKE 'Backend_pipeline_shadow_%';
 ```
 
-As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny` or rewrite vetoes admission. Removing the hostgroup setting disables observation on that hostgroup. Both protocols validate the same capacity and timing fields. Shadow mode does not reserve capacity or require waiters. PostgreSQL notices travel with the response, so there is no MySQL warning setting.
+As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny` or rewrite vetoes admission. Set the nested `backend_pipeline.enabled` attribute to false to disable admission on that hostgroup. Both protocols validate the same capacity and timing fields. Shadow mode does not reserve capacity or require waiters. PostgreSQL notices travel with the response, so there is no MySQL warning setting.
 
 ## Code shared with MySQL
 
@@ -40,7 +40,7 @@ As in MySQL, a terminating rule can specify `allow` or `learn`. A matching `deny
 | Checkout timing, learning, per-worker cooldown, failure and pin handling | [Observation and History](../include/Backend_Pipeline.h) |
 | Counter names and offsets | [Thread_Status_Variables.h](../include/Thread_Status_Variables.h) and [Backend_Pipeline.h](../include/Backend_Pipeline.h) |
 
-The PostgreSQL adapter lives in [PgSQL_Session.cpp](../lib/PgSQL_Session.cpp). It reuses the query command, digest, scan flags and nonlocking SELECT check from the extended-query cache. There is no new SQL parser. A missing command classification or digest cannot establish eligibility. For reproducible coverage enable `pgsql-commands_stats` and `pgsql-query_digests` before preparing statements. The digest checks remain approximate. Function classification is still outstanding.
+The PostgreSQL adapter lives in [PgSQL_Session.cpp](../lib/PgSQL_Session.cpp). It reuses the query command, digest, scan flags and nonlocking SELECT check from the extended-query cache. There is no new SQL parser. A missing command classification or digest cannot establish eligibility. For reproducible coverage enable `pgsql-commands_stats` and `pgsql-query_digests` before preparing statements. The shared cached AST classifier checks the entire statement and rejects unknown calls, locking constructs, user variables and incomplete parses.
 
 The observation starts only for an unpinned multiplexable frontend. A request requiring a fresh connection or a lag-constrained checkout stays on the ordinary path. A PostgreSQL read must be outside an active or failed transaction. At dispatch, the worker applies the exact local-cache matching predicate, including role, database, tracked variables such as `search_path` and reset requirements. The pipeline also requires idle transaction status and ordinary multiplexing eligibility. It records any intervening setup transitions. An attached backend already excludes session-local state. There is no separate temporary-table test.
 
@@ -48,13 +48,13 @@ The shadow unit is a simple Query or an independent prepared Execute concluded b
 
 Read counter deltas over a workload. `as_is` counts compatible connections requiring no ordinary setup transition, `setup` counts matches after normal synchronization, and `ready` includes both. Only an as-is match can immediately join an existing pipeline. `eligible` applies timing and learning to ready reads. These counts measure admission potential on the selected backend. Only driver counters measure actual batches. Both protocols share the [timing policy](mysql-backend-pipelining/shadow.md#adaptive-slow-query-threshold). Automatic severe-saturation switching is unimplemented.
 
-## Cross-session execution experiment
+## Cross-session execution
 
-Build with both `PROXYSQL40` and `PROXYSQL_PIPELINE_BENCHMARK`. Use the same hostgroup and allow rule as above. Enable the native PostgreSQL transport and use a TCP backend. The libpq transport keeps ordinary execution.
+Use the normal build for either tier. The default hostgroup policy learns eligible reads without a specific rule. Enable the native PostgreSQL transport (the default) and use a TCP backend. The libpq transport keeps ordinary execution.
 
 ```sql
 SET pgsql-use_native_backend_protocol='true';
-SET pgsql-backend_pipeline_mode='benchmark';
+SET pgsql-backend_pipeline_mode='on';
 LOAD PGSQL VARIABLES TO RUNTIME;
 SELECT Variable_Name, Variable_Value FROM stats_pgsql_global
 WHERE Variable_Name LIKE 'Backend_pipeline_bench_%';
@@ -68,7 +68,7 @@ The native framer splits incoming bytes. An ErrorResponse and any notices stay w
 
 Measure `submitted` after complete native writes. `followers` counts commands behind a batch head. `submitted / batches` estimates depth, including singletons. `delivered` includes routed SQL errors. Check `aborted`, `orphaned` and `timeouts` separately. Snapshot boundaries can bisect a batch. Admission counters alone cannot prove execution.
 
-The prototype buffers a full response at a time per lease. It bypasses parts of ordinary result conversion, cache population, logging metadata and accounting. Large results, slow frontends, fairness, cancellation latency and recovery from unexpected state changes need further work. Gains include these processing differences. The test driver leaves adaptive cooldown enabled and measures followers from the previous completion, retaining the configured ceiling on total time.
+The worker buffers one full response at a time using the existing native result builder. It hands each completed response to the ordinary session result and request-completion handlers, preserving row counts, logging, and simple and prepared query-cache insertion. Large results, slow frontends, fairness, cancellation latency and recovery from unexpected state changes need further work. The test driver leaves adaptive cooldown enabled and measures followers from the previous completion, retaining the configured ceiling on total time.
 
 ## Verification
 
@@ -80,7 +80,7 @@ python3 -B doc/mysql-backend-pipelining/pgsql_shadow_probe.py ./src/proxysql
 
 The probe checks off and shadow behavior, normal reads, row locks, multi-statements, transactions, error recovery, prepared hits and misses after a pool drain, learning, rule reloads, hostgroup opt-out and a changed search path.
 
-For the isolated build, also run the [cross-session probe](mysql-backend-pipelining/pgsql_driver_probe.py). It requires the `openssl` executable for its TLS fixture. It locks the target table, verifies that followers were submitted before any reply, then releases the lock and checks a different result for each client. Plaintext and TLS runs cover simple and prepared executions, mixed batches with two SQL errors, a canceled command, a disconnected client and a stalled lease. The timeout case holds the lock for longer than 750 ms, verifies a single failure per outstanding pipelined request and checks that every surviving frontend can issue a fresh read.
+Also run the [cross-session probe](mysql-backend-pipelining/pgsql_driver_probe.py). It requires the `openssl` executable for its TLS fixture. It locks the target table, verifies that followers were submitted before any reply, then releases the lock and checks a different result for each client. Plaintext and TLS runs cover simple and prepared executions, mixed batches with two SQL errors, a canceled command, a disconnected client and a stalled lease. The timeout case holds the lock for longer than 750 ms, verifies a single failure per outstanding pipelined request and checks that every surviving frontend can issue a fresh read.
 
 ```sh
 python3 -B doc/mysql-backend-pipelining/pgsql_driver_probe.py ./src/proxysql

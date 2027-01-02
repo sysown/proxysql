@@ -1,5 +1,7 @@
 # Worker ownership of MySQL backends
 
+> Historical design proposal. The [current runtime behavior](README.md) and [driver](driver.md) supersede earlier rollout, retry and compile-time recommendations.
+
 Target the **4.0 build** of [the v3.1 branch at 5e5c7299f](https://github.com/sysown/proxysql/tree/5e5c7299f58a0a415a716c203c6110c051b88664), with `PROXYSQL40=1`. See the [operating policy](operating-policy.md) for build isolation, warning capture, slow-query controls and replay. This is the core integration proposal for the [pipeline design](README.md). It supersedes the tag-specific integration notes there. The proposed types and transitions below are design work. The [benchmark-only implementation](driver.md) exercises the transfer with fixed batches and the existing connector.
 
 ## The architectural decision

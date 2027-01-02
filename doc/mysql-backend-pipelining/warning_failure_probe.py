@@ -27,6 +27,7 @@ class CompanionFault:
         self.triggered = threading.Event()
         self.cut_metadata = threading.Event()
         self.row = None
+        self.replacement_row = None
         self.paused = threading.Event()
         self.resume = threading.Event()
 
@@ -35,6 +36,10 @@ class CompanionFault:
         self.paused.clear()
         self.resume.clear()
         self.row = row
+
+    def malformed_row(self, row, replacement):
+        with self.lock:
+            self.replacement_row = (row, replacement)
 
     def arm(self, query):
         with self.lock:
@@ -93,6 +98,11 @@ def relay(port):
                                 fault.paused.set()
                                 fault.resume.wait(8)
                                 return  # disconnect midway through the row
+                            with fault.lock:
+                                if fault.replacement_row and body == fault.replacement_row[0]:
+                                    body = fault.replacement_row[1]
+                                    fault.replacement_row = None
+                                    header = len(body).to_bytes(3, 'little') + header[3:]
                             client.sendall(header + body)
                             if fault.cut_metadata.is_set() and header[3] == 2 and body.startswith(b'\x03def'):
                                 fault.cut_metadata.clear()
@@ -144,7 +154,8 @@ def exercise(binary, backend_port, fault):
     with proxy(binary) as (admin, frontend), ExitStack() as stack:
         admin.execute("INSERT INTO mysql_servers(hostgroup_id,hostname,port,max_connections) "
                       "VALUES(17,'127.0.0.1',%s,3)", (backend_port,))
-        settings = {'handle_warnings': 1, 'backend_pipeline': {
+        settings = {'handle_warnings': 1, 'capture_warnings': False, 'learn_warnings': False,
+                    'direct_text_rows': True, 'direct_text_metadata': True, 'backend_pipeline': {
             'warnings': 'capture', 'depth': 8, 'max_connections_pct': 40, 'stall_ms': 100}}
         admin.execute('INSERT INTO mysql_hostgroup_attributes(hostgroup_id,hostgroup_settings) VALUES(17,%s)',
                       (json.dumps(settings),))
@@ -157,7 +168,7 @@ def exercise(binary, backend_port, fault):
                       "VALUES(10,1,'reader',17,0,%s,1)", (json.dumps(rule),))
         admin.execute('LOAD MYSQL QUERY RULES TO RUNTIME')
         admin.execute("SET mysql-enable_server_query_attributes='false'")
-        admin.execute("SET mysql-backend_pipeline_mode='benchmark'")
+        admin.execute("SET mysql-backend_pipeline_mode='on'")
         admin.execute('LOAD MYSQL VARIABLES TO RUNTIME')
         clients = [stack.enter_context(pymysql.connect(unix_socket=frontend, user='reader', password=READER_PASSWORD,
                    database='fixture', autocommit=True, read_timeout=4)) for _ in range(5)]
@@ -225,6 +236,32 @@ def exercise(binary, backend_port, fault):
                 check(after['timeouts'] == before['timeouts'], ('cancelled before watchdog', after))
             recover(primary_error, warning_count)
             print('PASS companion', name, 'preserves original response and clears diagnostics', flush=True)
+
+        time.sleep(1.05)
+        fault.malformed_row(b'\x0242', b'\xfc')
+        with under_pressure(admin, clients, pair, ['SELECT 42', 'SELECT 43'], limit=3):
+            error(pair[0], 1105)
+            error(pair[1], 1158, 'Backend pipeline interrupted')
+        recover(False, 0)
+        print('PASS malformed pipelined row interrupts the batch without sending staged bytes', flush=True)
+
+        # The configured ordinary retry budget also applies to an unresolved
+        # read on a lost pipeline transport. The already delivered head is
+        # never replayed, and the follower takes the ordinary checkout path.
+        time.sleep(1.05)
+        admin.execute("UPDATE mysql_query_rules SET retries=1")
+        admin.execute("LOAD MYSQL QUERY RULES TO RUNTIME")
+        before = stats(admin)
+        fault.arm('SELECT SLEEP(2)')
+        with under_pressure(admin, clients, pair, ['SELECT 42', 'SELECT 43'], limit=3):
+            check(pair[0].result(1) == ([b'\x0242'], 0), 'completed primary')
+            fault.disconnect()
+            check(pair[1].result(1) == ([b'\x0243'], 0), 'ordinary retry')
+        after = stats(admin)
+        check(after['submitted'] == before['submitted'] + 2, (before, after))
+        check(after['aborted'] == before['aborted'], (before, after))
+        print('PASS transport failure retries only the unresolved follower through ordinary execution', flush=True)
+
 
 
 def main():

@@ -334,7 +334,7 @@ PgSQL_Query_Processor_Rule_t* PgSQL_Query_Processor::new_query_rule(int rule_id,
 	bool apply, const char* attributes, const char* comment) {
 
 	PgSQL_Query_Processor_Rule_t* newQR = (PgSQL_Query_Processor_Rule_t*)malloc(sizeof(PgSQL_Query_Processor_Rule_t));
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	newQR->pipeline = {};
 #endif
 	newQR->rule_id = rule_id;
@@ -417,7 +417,7 @@ PgSQL_Query_Processor_Rule_t* PgSQL_Query_Processor::new_query_rule(int rule_id,
 	if (newQR->attributes != NULL) {
 		if (strlen(newQR->attributes)) {
 			nlohmann::json j_attributes = nlohmann::json::parse(newQR->attributes);
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 			if (!backend_pipeline::configure_rule(newQR->pipeline, j_attributes, apply, destination_hostgroup))
 				proxy_error("Invalid backend_pipeline policy for PgSQL query rule %d. Shadow admission denied.\n", rule_id);
 #endif
@@ -472,7 +472,7 @@ PgSQL_Query_Processor_Rule_t* PgSQL_Query_Processor::new_query_rule(const PgSQL_
 	}
 
 	PgSQL_Query_Processor_Rule_t* newQR = (PgSQL_Query_Processor_Rule_t*)malloc(sizeof(PgSQL_Query_Processor_Rule_t));
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	newQR->pipeline = pqr->pipeline;
 #endif
 	newQR->rule_id = pqr->rule_id;

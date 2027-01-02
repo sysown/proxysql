@@ -20,7 +20,7 @@
 #include "Base_Session.h"
 #include "Aws_Iam_Provider.h"
 #include "MySQL_Backend_Auth.h"
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 #include "Backend_Pipeline.h"
 namespace mysql_pipeline { struct Lease; }
 #endif
@@ -435,12 +435,11 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	void handler_minus1_GenerateErrorMessage(MySQL_Data_Stream *myds, MySQL_Connection *myconn, bool& wrong_pass);
 	void handler_minus1_HandleBackendConnection(MySQL_Data_Stream *myds, MySQL_Connection *myconn);
 	int RunQuery(MySQL_Data_Stream *myds, MySQL_Connection *myconn);
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	backend_pipeline::Observation pipeline_shadow;
 	void pipeline_shadow_begin();
 	void pipeline_shadow_check(MySQL_Connection*, bool before_sync);
 	void pipeline_shadow_result(MySQL_Connection*, int rc);
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 	friend struct mysql_pipeline::Lease;
 	MySQL_Session** pipeline_recipient = nullptr;
 	bool warning_prediction(MySQL_Connection*, int observed = -1);
@@ -448,7 +447,6 @@ class MySQL_Session: public Base_Session<MySQL_Session, MySQL_Data_Stream, MySQL
 	bool pipeline_promote(MySQL_Connection*);
 	bool pipeline_can_join(MySQL_Connection*, backend_pipeline::Warnings, uint64_t&);
 	void pipeline_disown();
-#endif
 	std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> captured_warnings{nullptr, mysql_free_result};
 	std::optional<unsigned> captured_warning_count = 0;
 	bool capture_warnings_pending = false;

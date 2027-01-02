@@ -1,6 +1,5 @@
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-// Isolated test driver. Do not expose this path in the normal 4.0 build.
-// Function classification is still missing from the parser's digest facts.
+#ifdef PROXYSQL31
+// Worker-owned backend leases use the ordinary connector transport.
 #include "MySQL_HostGroups_Manager.h"
 #include "MySQL_Thread.h"
 #include "proxysql.h"
@@ -28,6 +27,7 @@ struct Slot {
 	bool primary_complete = false;
 	bool primary_error = false;
 	uint64_t deadline = 0;
+	int retries = 0;
 };
 
 // A worker collects a batch during one scheduler pass. Once sealed, write
@@ -46,12 +46,14 @@ struct Lease {
 	bool collecting = true;
 	bool buffered = false;
 	bool drained = false;
+	bool transport_failure = false;
 	uint64_t stall_us = 0;
 	uint64_t last_progress = 0;
 	uint64_t previous_reply = 0;
 	size_t sent = 0;
 	size_t head = 0;
 	Operation op {};
+	std::unique_ptr<MySQL_ResultSet> staged;
 
 	Lease(MySQL_Thread& w, MySQL_Connection* c, Capacity capacity, backend_pipeline::Warnings mode)
 		: worker(w), conn(c), depth(capacity.depth), warnings(mode),
@@ -81,6 +83,7 @@ struct Lease {
 		s.pipeline_recipient = &slots.back().recipient;
 		s.CurrentQuery.mysql_stmt = nullptr;
 		slots.back().deadline = stream->wait_until;
+		slots.back().retries = s.qpo->retries >= 0 ? s.qpo->retries : mysql_thread___query_retries_on_failure;
 		stream->wait_until = stream->max_connect_time = 0;
 		return true;
 	}
@@ -115,6 +118,24 @@ struct Lease {
 	void fail(Slot& slot, unsigned code, const char* state, const char* message) {
 		auto* s = resolve(slot);
 		if (!s) return;
+		// The ordinary query retry policy applies to a transport failure
+		// before any part of this read-only request's response was sent.
+		// A retry is an ordinary checkout, never another pipeline.
+		auto* stream = s->mybe->server_myds;
+		if (transport_failure && slot.retries > 0 && !s->killed && !stream->wait_until &&
+		    (!slot.deadline || monotonic_time() < slot.deadline)) {
+			stream->query_retries_on_failure = slot.retries - 1;
+			s->qpo->pipeline.admission = backend_pipeline::Admission::Deny;
+			auto* counts = worker.status_variables.stvar + st_var_pipeline_evaluated;
+			s->pipeline_shadow.result(false, counts);
+			s->pipeline_shadow.finish(worker.pipeline_history, false, false, monotonic_time(), counts);
+			s->pipeline_shadow = {};
+			s->client_myds->pkt_sid = s->command_last_packet_id;
+			return;
+		}
+		if (code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR) code = 1158;
+		else if ((code >= CR_MIN_ERROR && code <= CR_MAX_ERROR) ||
+		    (code >= CER_MIN_ERROR && code <= CR_MARIADB_LAST_ERROR)) code = 1105;
 		send_error(*s, code, state, message);
 		if (slot.stmt) s->cleanup_stmt_execute();
 		// RequestEnd applies the same failure accounting and cooldown as
@@ -126,8 +147,51 @@ struct Lease {
 		++worker.status_variables.stvar[st_var_pipeline_aborted];
 	}
 
+	// Use the very same frontend result construction as ordinary direct
+	// forwarding. The lease owns the partially constructed result across
+	// connector suspension, including if its frontend is disconnected.
+	static void stage_column(void* arg, unsigned fields, unsigned char* data, unsigned long length) {
+		auto& lease = *static_cast<Lease*>(arg);
+		auto* s = lease.slots[lease.head].recipient;
+		if (!s) return;
+		if (!lease.staged) {
+			lease.staged.reset(std::exchange(lease.conn->MyRS_reuse, nullptr));
+			if (!lease.staged) lease.staged = std::make_unique<MySQL_ResultSet>();
+			lease.staged->start_result(&s->client_myds->myprot, nullptr, lease.conn->mysql, nullptr, fields);
+		}
+		lease.staged->add_encoded_column(data, length);
+	}
+
+	static void stage_metadata_end(void* arg) {
+		auto& lease = *static_cast<Lease*>(arg);
+		auto* s = lease.slots[lease.head].recipient;
+		if (!s) return;
+		auto* stream = s->mybe->server_myds;
+		const auto stream_type = stream->myds_type;
+		const auto sequence = s->client_myds->pkt_sid;
+		lease.conn->warning_count = lease.capture ? mysql_warning_count(lease.conn->mysql) : 0;
+		stream->myconn = lease.conn;
+		stream->myds_type = MYDS_BACKEND;
+		lease.staged->finish_metadata();
+		stream->myconn = nullptr;
+		stream->myds_type = stream_type;
+		// Metadata EOF generation may update the frontend sequence.
+		// The entire reply is still staged and a later error starts at
+		// the original command boundary.
+		s->client_myds->pkt_sid = sequence;
+	}
+
+	static void stage_row(void* arg, unsigned long length) {
+		auto& lease = *static_cast<Lease*>(arg);
+		if (!lease.slots[lease.head].recipient) return;
+		MYSQL_ROWS raw {};
+		raw.data = reinterpret_cast<MYSQL_ROW>(lease.conn->mysql->net.read_pos);
+		raw.length = length;
+		lease.staged->add_row(&raw);
+	}
+
 	bool valid_reply() const {
-		return !op.error && op.result && !(conn->mysql->server_status & (SERVER_MORE_RESULTS_EXIST |
+		return !op.error && (op.result || op.encoded_result) && !(conn->mysql->server_status & (SERVER_MORE_RESULTS_EXIST |
 			SERVER_STATUS_IN_TRANS | SERVER_STATUS_IN_TRANS_READONLY | SERVER_STATUS_CURSOR_EXISTS)) &&
 			(conn->mysql->server_status & SERVER_STATUS_AUTOCOMMIT);
 	}
@@ -159,6 +223,7 @@ struct Lease {
 	bool complete(Slot& slot) {
 		auto* db = conn->mysql;
 		if (!valid_reply()) {
+			staged.reset();
 			if (op.result) mysql_free_result(op.result);
 			const bool stmt_error = !mysql_errno(db) && slot.stmt;
 			const auto code = stmt_error ? mysql_stmt_errno(slot.stmt) : mysql_errno(db);
@@ -166,6 +231,7 @@ struct Lease {
 			const char* message = stmt_error ? mysql_stmt_error(slot.stmt) : mysql_error(db);
 			if (capture_error(slot, code, state, message)) return true;
 			if (code) {
+				transport_failure = code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR;
 				fail(slot, code, state, message);
 				++head;
 			}
@@ -195,15 +261,20 @@ struct Lease {
 			auto& sample = s->pipeline_shadow;
 			sample.elapsed = finished - sample.started;
 			if (previous > sample.started) sample.preceding_us = previous - sample.started;
-			auto* result = std::exchange(conn->MyRS_reuse, nullptr);
+			auto* result = op.encoded_result ? staged.release() : std::exchange(conn->MyRS_reuse, nullptr);
 			if (!result) result = new MySQL_ResultSet();
 			conn->MyRS = result;
-			result->init(&s->client_myds->myprot, op.result, db, slot.stmt);
+			if (!op.encoded_result) result->init(&s->client_myds->myprot, op.result, db, slot.stmt);
 			if (slot.stmt) {
 				s->CurrentQuery.mysql_stmt = slot.stmt;
 				s->handler_rc0_PROCESSING_STMT_EXECUTE(stream);
 			} else {
-				while (auto row = mysql_fetch_row(op.result)) result->add_row(row);
+				if (op.encoded_result) {
+					worker.status_variables.stvar[st_var_direct_text_rows] += result->num_rows;
+					worker.status_variables.stvar[st_var_direct_text_metadata] += result->num_fields;
+				} else {
+					while (auto row = mysql_fetch_row(op.result)) result->add_row(row);
+				}
 				result->add_eof();
 				if (!capture) s->pipeline_shadow_result(conn, 0);
 				s->MySQL_Result_to_MySQL_wire(db, result, conn->warning_count, stream);
@@ -228,6 +299,7 @@ struct Lease {
 			conn->myds = nullptr;
 			stream->myconn = nullptr;
 		} else {
+			staged.reset();
 			conn->async_free_result();
 		}
 		conn->warning_count = 0;
@@ -255,6 +327,8 @@ struct Lease {
 
 	bool complete_warnings(Slot& slot) {
 		if (!valid_reply() || mysql_num_fields(op.result) != 3) {
+			const auto code = mysql_errno(conn->mysql);
+			transport_failure = code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR;
 			if (op.result) mysql_free_result(op.result);
 			return false;
 		}
@@ -311,7 +385,10 @@ struct Lease {
 				if (s && s->mybe->server_myds->wait_until) return false;
 			}
 			if (!fd.revents) return true;
-			if (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+			if (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+				transport_failure = true;
+				return false;
+			}
 			if (fd.revents & POLLIN) events |= MYSQL_WAIT_READ;
 			if (fd.revents & POLLOUT) events |= MYSQL_WAIT_WRITE;
 		}
@@ -328,6 +405,13 @@ struct Lease {
 				if (!writing) {
 					db->net.pkt_nr = companion ? slot.warning_sequence : slot.sequence;
 					db->net.compress_pkt_nr = companion ? slot.warning_compressed_sequence : slot.compressed_sequence;
+					auto* hg = conn->parent->myhgc;
+					if (!companion && !slot.stmt && hg->direct_text_rows.load() && hg->direct_text_metadata.load()) {
+						op.receiver = this;
+						op.column = stage_column;
+						op.metadata_done = stage_metadata_end;
+						op.row = stage_row;
+					}
 				}
 			}
 			const int wait = op.step(events);
@@ -338,7 +422,11 @@ struct Lease {
 				return fd.events != 0;
 			}
 			if (writing) {
-				if (op.error) return false;
+				if (op.error) {
+					const auto code = mysql_errno(db);
+					transport_failure = code == CR_SERVER_LOST || code == CR_SERVER_GONE_ERROR;
+					return false;
+				}
 				if (companion) {
 					slot.warning_sequence = db->net.pkt_nr;
 					slot.warning_compressed_sequence = db->net.compress_pkt_nr;
@@ -380,7 +468,7 @@ struct Lease {
 		for (; head < slots.size(); ++head) {
 			if (shutdown) resolve(slots[head]);
 			else if (slots[head].primary_complete) finish_capture(slots[head], false);
-			else fail(slots[head], 2013, "HY000", "Backend pipeline interrupted");
+			else fail(slots[head], 1158, "HY000", "Backend pipeline interrupted");
 		}
 		auto* server = conn->parent;
 		if (accounted) {
@@ -427,7 +515,7 @@ bool MySQL_Session::pipeline_try_join() {
 		auto* counts = thread->status_variables.stvar + st_var_pipeline_evaluated;
 		if (stmt) pipeline_shadow.prepared(true, counts);
 		pipeline_shadow.key = key;
-		pipeline_shadow.policy = hg->pipeline_policy.load();
+		pipeline_shadow.policy = hg->effective_pipeline_policy();
 		pipeline_shadow.adaptive_cooldown = hg->pipeline_capacity.load().adaptive_cooldown;
 		pipeline_shadow.before_sync();
 		pipeline_shadow.start(thread->pipeline_history, hg->hid, qpo->pipeline.admission, monotonic_time(), counts);

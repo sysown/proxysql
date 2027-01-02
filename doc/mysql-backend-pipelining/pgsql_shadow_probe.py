@@ -11,7 +11,7 @@ from pathlib import Path
 
 import psycopg2
 import pymysql
-from shadow_probe import check, counters, proxy
+from shadow_probe import check, counters, proxy, default_mode
 
 
 @contextmanager
@@ -79,18 +79,9 @@ def run(binary, native):
             check(admin.fetchone() == (value,), value)
 
         admin.execute("SELECT variable_value FROM global_variables WHERE variable_name='pgsql-backend_pipeline_mode'")
-        check(admin.fetchall() == (("off",),), "default off")
-        admin.execute("SELECT COUNT(*) FROM stats_pgsql_global WHERE Variable_Name='Backend_pipeline_bench_submitted'")
-        for value in (("on",) if int(admin.fetchone()[0]) else ("on", "benchmark")):
-            try:
-                admin.execute("SET pgsql-backend_pipeline_mode=%s", (value,))
-                admin.execute("LOAD PGSQL VARIABLES TO RUNTIME")
-            except pymysql.MySQLError:
-                pass
-            admin.execute("SELECT variable_value FROM runtime_global_variables "
-                          "WHERE variable_name='pgsql-backend_pipeline_mode'")
-            check(admin.fetchone() == ("off",), "unsupported mode accepted")
-        print("PASS", native, "unsupported modes rejected")
+        check(admin.fetchone() == (default_mode(binary),), "tier default")
+        mode("off")
+        print("PASS", native, "tier default and runtime off")
         admin.execute("SET pgsql-use_native_backend_protocol=%s", ("true" if native else "false",))
         mode("off")
         admin.execute("SELECT variable_value FROM runtime_global_variables "
@@ -139,6 +130,13 @@ def run(binary, native):
             for lock in ("UPDATE", "SHARE", "NO KEY UPDATE", "KEY SHARE"):
                 cur.execute("SELECT label FROM sample WHERE id=1 FOR " + lock)
                 expect(lock, reject_sql=1, eligible=0)
+            cur.execute("SELECT count(*), max(id) FROM sample")
+            check(cur.fetchone() == (2, 2), "known aggregates")
+            expect("known aggregates", eligible=1, completed=1)
+            for sql in ("SELECT pg_sleep(0)", "SELECT pg_catalog.pg_sleep(0)", "SELECT random()"):
+                cur.execute(sql)
+                cur.fetchall()
+                expect("unsafe or unknown function", reject_sql=1, eligible=0)
             cur.execute("SELECT 1; SELECT 2")
             expect("multiple statements", reject_sql=1, eligible=0)
             cur.execute("BEGIN")
@@ -186,7 +184,8 @@ def run(binary, native):
             rule("allow")
             lookup()
             expect("allow", eligible=1)
-            admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings='' WHERE hostgroup_id=17")
+            admin.execute("UPDATE pgsql_hostgroup_attributes SET hostgroup_settings=%s WHERE hostgroup_id=17",
+                          (json.dumps({"backend_pipeline": {"enabled": False}}),))
             admin.execute("LOAD PGSQL SERVERS TO RUNTIME")
             lookup()
             expect("hostgroup opt-out", eligible=0, reject_policy=1)

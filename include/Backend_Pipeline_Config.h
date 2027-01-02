@@ -1,6 +1,6 @@
 #ifndef __CLASS_BACKEND_PIPELINE_CONFIG_H
 #define __CLASS_BACKEND_PIPELINE_CONFIG_H
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 #include "Backend_Pipeline.h"
 #include "../deps/json/json.hpp"
 
@@ -22,6 +22,8 @@ inline bool configure_rule(Rule& rule, const nlohmann::json& attrs, bool apply, 
 
 inline bool configure_limits(const nlohmann::json& pipe, Policy& policy, Capacity& capacity) {
 	if (!pipe.is_object()) return false;
+	const auto enabled = pipe.find("enabled");
+	if (enabled != pipe.end() && (!enabled->is_boolean() || !enabled->get<bool>())) return false;
 	// A malformed watchdog value must not silently disable the watchdog.
 	bool valid = true;
 	const auto limit = [&](const char* key, unsigned fallback, unsigned maximum) {
@@ -36,8 +38,8 @@ inline bool configure_limits(const nlohmann::json& pipe, Policy& policy, Capacit
 	policy.fast_us = limit("fast_us", policy.fast_us, 60000000);
 	policy.samples = limit("samples", policy.samples, 255);
 	policy.cooldown_ms = limit("cooldown_ms", policy.cooldown_ms, 65535);
-	capacity.max_connections_pct = limit("max_connections_pct", 0, 100);
-	capacity.depth = limit("depth", 0, 64);
+	capacity.max_connections_pct = limit("max_connections_pct", capacity.max_connections_pct, 100);
+	capacity.depth = limit("depth", capacity.depth, 64);
 	capacity.stall_ms = limit("stall_ms", 0, UINT32_MAX);
 	return valid && capacity.max_connections_pct && capacity.depth && policy.samples && policy.fast_us && policy.cooldown_ms;
 }

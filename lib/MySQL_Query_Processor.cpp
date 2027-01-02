@@ -801,7 +801,7 @@ MySQL_Query_Processor_Rule_t* MySQL_Query_Processor::new_query_rule(int rule_id,
 	newQR->multiplex = multiplex;
 	newQR->gtid_from_hostgroup = gtid_from_hostgroup;
 	newQR->switch_to_fast_forward = false;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	newQR->pipeline = {};
 #endif
 	newQR->apply = apply;
@@ -844,7 +844,7 @@ MySQL_Query_Processor_Rule_t* MySQL_Query_Processor::new_query_rule(int rule_id,
 	if (newQR->attributes != NULL) {
 		if (strlen(newQR->attributes)) {
 			nlohmann::json j_attributes = nlohmann::json::parse(newQR->attributes);
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 			if (!backend_pipeline::configure_rule(newQR->pipeline, j_attributes, apply, destination_hostgroup))
 				proxy_error("Invalid backend_pipeline policy for MySQL query rule %d. Shadow admission denied.\n", rule_id);
 #endif
@@ -950,7 +950,7 @@ MySQL_Query_Processor_Rule_t* MySQL_Query_Processor::new_query_rule(const MySQL_
 	newQR->multiplex = mqr->multiplex;
 	newQR->gtid_from_hostgroup = mqr->gtid_from_hostgroup;
 	newQR->switch_to_fast_forward = mqr->switch_to_fast_forward;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	newQR->pipeline = mqr->pipeline;
 #endif
 	newQR->apply = mqr->apply;

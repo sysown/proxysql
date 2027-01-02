@@ -2,7 +2,7 @@
 
 [Admission and counters](../shadow.md) · [Worker implementation](../driver.md) · [Ordinary execution](../ordinary-warnings.md)
 
-The harness runs stock Sysbench workloads and custom Lua workloads for [ordinary execution](../ordinary-warnings.md). Benchmark outputs belong in a separate output directory outside the repository. Build with `NOJEMALLOC=1` for the allocation-interposition profiler (`metadata_profile.py`). The optional benchmark suite sends real batches to a disposable database. Use only the isolated test build for this suite. Normal builds cannot enable the driver.
+The harness runs stock Sysbench workloads and custom Lua workloads for [ordinary execution](../ordinary-warnings.md). Benchmark outputs belong in a separate output directory outside the repository. Build with `NOJEMALLOC=1` for the allocation-interposition profiler (`metadata_profile.py`). The benchmark suite sends real batches to a disposable database using the normal production binary. The harness names its pipelined arm benchmark and sets the runtime mode to on.
 
 ## Reproduce
 
@@ -12,7 +12,7 @@ Use an unprivileged user on Linux with Docker, an Ubuntu 24.04 compatible usersp
 # Ordinary 4.0 build, off and shadow
 bash run.sh /path/to/proxysql /path/to/mysql84-root /path/to/new-results
 
-# Separate benchmark build, off, shadow and real pipelining
+# Normal build, off, shadow and real pipelining
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-batch-results benchmark
 python3 -B report.py /path/to/new-batch-results/runs.csv
 

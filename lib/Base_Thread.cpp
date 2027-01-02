@@ -684,7 +684,7 @@ void Base_Thread::ProcessAllMyDS_AfterPoll() {
 		proxy_debug(PROXY_DEBUG_NET,3, "poll for fd %d events %d revents %d\n", thr->mypolls.fds[n].fd , thr->mypolls.fds[n].events, thr->mypolls.fds[n].revents);
 
 		auto * myds = thr->mypolls.myds[n];
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 		if (myds && myds->myds_type == MYDS_PIPELINE) continue;
 #endif
 		if (myds==NULL) {
@@ -1002,7 +1002,7 @@ void Base_Thread::ProcessAllMyDS_BeforePoll() {
 	for (unsigned int n = 0; n < thr->mypolls.len; n++) {
 		auto * myds=thr->mypolls.myds[n];
 		thr->mypolls.fds[n].revents=0;
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 		if (myds && myds->myds_type == MYDS_PIPELINE) continue;
 #endif
 		if (myds) {

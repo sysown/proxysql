@@ -490,10 +490,10 @@ PgSQL_Session::PgSQL_Session() {
 }
 
 void PgSQL_Session::reset() {
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 	pipeline_disown();
 #endif
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	pipeline_shadow = {};
 #endif
 #ifdef PROXYSQL40
@@ -567,7 +567,7 @@ void PgSQL_Session::reset() {
 }
 
 PgSQL_Session::~PgSQL_Session() {
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 	pipeline_disown();
 #endif
 #ifdef PROXYSQL31
@@ -1751,8 +1751,8 @@ bool PgSQL_Session::handler_again___status_CONNECTING_SERVER(int* _rc) {
 		}
 	}
 	if (mybe->server_myds->myconn == NULL) {
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-		if (thread->pipeline_benchmark && waiter_node.session && !thread->pipelines.empty() &&
+#ifdef PROXYSQL31
+		if (thread->pipeline_enabled && waiter_node.session && !thread->pipelines.empty() &&
 		    pipeline_shadow.stage == decltype(pipeline_shadow)::Checkout && pipeline_try_join()) {
 			thread->leave_waiter(this);
 			hostgroup_pool_wait.finish(thread->curtime);
@@ -2803,7 +2803,7 @@ __implicit_flush:
 									extq_query_ends_group = true;
 								}
 								status = PROCESSING_QUERY;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 								if (unlikely(pgsql_thread___backend_pipeline_shadow)) pipeline_shadow_begin();
 #endif
 								// set query retries
@@ -3903,9 +3903,9 @@ handler_again:
 	case PROCESSING_EXTQ_BATCH:
 	case PROCESSING_QUERY: {
 		//fprintf(stderr,"PROCESSING_QUERY\n");
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 		if (pipeline_recipient) break;
-		if (thread->pipeline_benchmark && !thread->pipelines.empty() && pause_until <= thread->curtime &&
+		if (thread->pipeline_enabled && !thread->pipelines.empty() && pause_until <= thread->curtime &&
 		    pipeline_shadow.stage == decltype(pipeline_shadow)::Checkout &&
 		    mybe->server_myds->DSS == STATE_NOT_INITIALIZED && !mybe->server_myds->myconn &&
 		    pipeline_try_join()) break;
@@ -3986,12 +3986,12 @@ handler_again:
 				thread->mypolls.add(POLLIN | POLLOUT, mybe->server_myds->fd, mybe->server_myds, thread->curtime);
 			}
 			if (default_hostgroup >= 0) {
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 				if (unlikely(pipeline_shadow.stage == backend_pipeline::Observation::Checkout))
 					pipeline_shadow_check(myconn, true);
 #endif
 				if (handler_again___verify_backend_user_db()) {
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 					pipeline_shadow.setup = true;
 #endif
 					goto handler_again;
@@ -4000,7 +4000,7 @@ handler_again:
 					proxy_debug(PROXY_DEBUG_MYSQL_CONNECTION, 5, "Session %p , default_HG=%d server_myds DSS=%d , locked_on_HG=%d\n", this, default_hostgroup, mybe->server_myds->DSS, locked_on_hostgroup);
 					if (mybe->server_myds->DSS == STATE_READY || mybe->server_myds->DSS == STATE_MARIADB_GENERIC) {
 						if (handler_again___verify_init_connect()) {
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 							pipeline_shadow.setup = true;
 #endif
 							goto handler_again;
@@ -4038,7 +4038,7 @@ handler_again:
 										goto __exit_DSS__STATE_NOT_INITIALIZED;
 									}
 									if (in_frame == 0 && pgsql_variables.verify_variable(this, i)) {
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 										pipeline_shadow.setup = true;
 #endif
 										goto handler_again;
@@ -4056,7 +4056,7 @@ handler_again:
 										goto __exit_DSS__STATE_NOT_INITIALIZED;
 									}
 									if (in_frame == 0 && pgsql_variables.verify_variable(this, i)) {
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 										pipeline_shadow.setup = true;
 #endif
 										goto handler_again;
@@ -4073,10 +4073,10 @@ handler_again:
 					// here on the unit goes out in one batch. A libpq connection cannot carry one (a
 					// Unix-socket server, or a connection pooled before the native protocol was turned on):
 					// a pooled one is swapped for a native one, otherwise the unit runs one message at a time.
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
+#ifdef PROXYSQL31
 					// Keep an independent Execute in CurrentQuery while the worker
 					// selects a lease. Compound units still use the native batch.
-					if (thread->pipeline_benchmark && status == PROCESSING_STMT_EXECUTE &&
+					if (thread->pipeline_enabled && status == PROCESSING_STMT_EXECUTE &&
 					    pipeline_shadow.stage == decltype(pipeline_shadow)::Verifying) extq_allowed = false;
 #endif
 					if (extq_allowed && extq_buffering == false && (status == PROCESSING_STMT_PREPARE ||
@@ -4118,7 +4118,7 @@ handler_again:
 						// or 'proxysql_ps_<id>' can collide with a statement that already exists on
 						// this connection (42P05). See issue #6197.
 						CurrentQuery.extended_query_info.stmt_backend_id = backend_stmt_id;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 						if (unlikely(!backend_stmt_id && pipeline_shadow.stage == backend_pipeline::Observation::Verifying))
 							pipeline_shadow_check(myconn, false);
 #endif
@@ -4263,7 +4263,7 @@ handler_again:
 						}
 					}
 				}
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 				if (unlikely(pipeline_shadow.stage == backend_pipeline::Observation::Verifying))
 					pipeline_shadow_check(myconn, false);
 #endif
@@ -4271,8 +4271,8 @@ handler_again:
 					extq_arm_timeout();
 				} else {
 					SetQueryTimeout();
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-					if (thread->pipeline_benchmark && pipeline_shadow.eligible && pipeline_promote(myconn)) break;
+#ifdef PROXYSQL31
+					if (thread->pipeline_enabled && pipeline_shadow.eligible && pipeline_promote(myconn)) break;
 #endif
 				}
 			}
@@ -4282,7 +4282,7 @@ handler_again:
 				clock_gettime(CLOCK_THREAD_CPUTIME_ID, &begint);
 			}
 			rc = RunQuery(myds, myconn);
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 			if (unlikely(pipeline_shadow.stage == backend_pipeline::Observation::Running) && rc != 1) {
 				pipeline_shadow.elapsed = monotonic_time() - pipeline_shadow.started;
 				pipeline_shadow.result(rc == 0 && !myconn->is_error_present(), thread->status_variables.stvar + st_var_pipeline_evaluated);
@@ -5398,13 +5398,11 @@ static bool pgsql_nonlocking_select(PGSQL_QUERY_command cmd, const char* digest)
 }
 #endif
 
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 void PgSQL_Session::pipeline_shadow_begin() {
 	using namespace backend_pipeline;
 	pipeline_shadow = {};
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
-	if (thread->pipeline_benchmark && thread->waiter_lists.empty(current_hostgroup)) return;
-#endif
+	if (thread->pipeline_enabled && thread->waiter_lists.empty(current_hostgroup)) return;
 	if (!pgsql_thread___multiplexing || session_type != PROXYSQL_SESSION_PGSQL || mirror ||
 	    !qpo || qpo->multiplex == 0 || qpo->sticky_conn > 0 || locked_on_hostgroup >= 0 ||
 	    transaction_persistent_hostgroup >= 0 || session_fast_forward != SESSION_FORWARD_TYPE_NONE ||
@@ -5438,6 +5436,12 @@ void PgSQL_Session::pipeline_shadow_begin() {
 		++counts[st_var_pipeline_reject_sql];
 		return;
 	}
+	const char* scs = pgsql_variables.client_get_value(this, PGSQL_STANDARD_CONFORMING_STRINGS);
+	if (!parsersql_pipeline_select_pgsql(stmt ? stmt->query : reinterpret_cast<const char*>(CurrentQuery.QueryPointer),
+	    stmt ? stmt->query_length : CurrentQuery.QueryLength, !scs || strcmp(scs, "off"))) {
+		++counts[st_var_pipeline_reject_sql];
+		return;
+	}
 	pipeline_shadow.stage = Observation::Checkout;
 }
 
@@ -5460,7 +5464,6 @@ static bool pipeline_policy_allows(PgSQL_SrvC* server, int hostgroup, backend_pi
 		hg->hid == static_cast<unsigned>(hostgroup) && server->status == MYSQL_SERVER_STATUS_ONLINE;
 }
 
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
 bool PgSQL_Session::pipeline_can_join(PgSQL_Connection* conn, uint64_t& key) {
 	auto* server = conn->parent;
 	auto* hg = server->myhgc;
@@ -5495,7 +5498,6 @@ bool PgSQL_Session::pipeline_encode(std::string& out, unsigned id) {
 	info.stmt_backend_id = id;
 	return true;
 }
-#endif
 
 void PgSQL_Session::pipeline_shadow_check(PgSQL_Connection* conn, bool before_sync) {
 	using namespace backend_pipeline;
@@ -7020,12 +7022,10 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 	}
 	const bool waits_globally = mc || !vanilla_pool_checkout(last_pool_ff, last_pool_gtid ? "" : nullptr,
 		last_pool_max_lag_ms) || !pool_stats || !thread->waiter_lists.local_only(pool_stats_hid);
-#ifdef PROXYSQL40
 	if (unlikely(pgsql_thread___backend_pipeline_shadow) && mc && waiter_node.eligible &&
 	    hostgroup_pool_wait.active_stats(pool_stats_hid) &&
 	    mc->parent->myhgc->pipeline_policy.load().warnings != backend_pipeline::Warnings::Disabled)
 		thread->pipeline_history.checkout(pool_stats_hid, thread->curtime, hostgroup_pool_wait.started_us());
-#endif
 	hostgroup_pool_wait.observe(pool_stats, thread->curtime, mc != nullptr, pool_stats_hid, waits_globally);
 #endif
 	if (mc) {
@@ -7039,16 +7039,12 @@ void PgSQL_Session::handler___client_DSS_QUERY_SENT___server_DSS_NOT_INITIALIZED
 	else {
 		thread->status_variables.stvar[st_var_ConnPool_get_conn_failure]++;
 #ifdef PROXYSQL31
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
-		const bool first = thread->pipeline_benchmark && thread->waiter_lists.empty(mybe->hostgroup_id);
-#endif
+		const bool first = thread->pipeline_enabled && thread->waiter_lists.empty(mybe->hostgroup_id);
 		thread->enter_waiter(this, mybe->hostgroup_id);
-#if defined(PROXYSQL40) && defined(PROXYSQL_PIPELINE_BENCHMARK)
 		// The first failed checkout supplies the pressure missing at intake.
 		if (first && !previous_status.empty() &&
 		    (previous_status.top() == PROCESSING_QUERY || previous_status.top() == PROCESSING_STMT_EXECUTE))
 			pipeline_shadow_begin();
-#endif
 #endif // PROXYSQL31
 	}
 	if (qpo->max_lag_ms >= 0) {
@@ -7140,8 +7136,22 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 			 CurrentQuery.have_affected_rows = true;
 		}
 		CurrentQuery.rows_sent = num_rows;
-#ifdef PROXYSQL31
 		const unsigned int result_begin = client_myds->PSarrayOUT->len;
+		const auto copy_cache_result = [&]() -> unsigned char* {
+			size_t length = 0;
+			for (unsigned int i = result_begin; i < client_myds->PSarrayOUT->len; ++i)
+				length += client_myds->PSarrayOUT->index(i)->size;
+			if (length != resultset_size || length < 6 || length > UINT32_MAX) return nullptr;
+			unsigned char* value = (unsigned char*)l_alloc(length);
+			size_t offset = 0;
+			for (unsigned int i = result_begin; i < client_myds->PSarrayOUT->len; ++i) {
+				const auto* packet = client_myds->PSarrayOUT->index(i);
+				memcpy(value + offset, packet->ptr, packet->size);
+				offset += packet->size;
+			}
+			return value;
+		};
+#ifdef PROXYSQL31
 		const auto packet_type = query_result->get_result_packet_type();
 		const unsigned int num_fields = query_result->get_num_fields();
 		// libpq marks TUPLE for a forwarded RowDescription; the native builder
@@ -7176,22 +7186,12 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 			qpo && qpo->cache_ttl > 0 && resultset_size <= UINT32_MAX &&
 			(qpo->cache_empty_result == 1 || num_rows ||
 				(qpo->cache_empty_result == -1 && thread->variables.query_cache_stores_empty_result))) {
-			// Earlier Parse/Bind responses may already be queued. Copy ONLY the
-			// buffers appended by this execution, never the entire output queue.
-			size_t length = 0;
-			for (unsigned int i = result_begin; i < client_myds->PSarrayOUT->len; ++i)
-				length += client_myds->PSarrayOUT->index(i)->size;
-			if (length == resultset_size && length >= 6) {
-				unsigned char* value = (unsigned char*)l_alloc(length);
-				size_t offset = 0;
-				for (unsigned int i = result_begin; i < client_myds->PSarrayOUT->len; ++i) {
-					const auto* packet = client_myds->PSarrayOUT->index(i);
-					memcpy(value + offset, packet->ptr, packet->size);
-					offset += packet->size;
-				}
+			// Earlier Parse/Bind responses may already be queued. Cache
+			// only the buffers added by this execution.
+			if (auto* value = copy_cache_result()) {
 				GloPgQC->set(client_myds->myconn->userinfo->hash,
 					(const unsigned char*)CurrentQuery.stmt_cache_key, sizeof(CurrentQuery.stmt_cache_key),
-					value, length, thread->curtime / 1000, thread->curtime / 1000,
+					value, resultset_size, thread->curtime / 1000, thread->curtime / 1000,
 					thread->curtime / 1000 + qpo->cache_ttl, num_rows, _affected_rows);
 			}
 		}
@@ -7260,10 +7260,8 @@ void PgSQL_Session::PgSQL_Result_to_PgSQL_wire(PgSQL_Connection* _conn, PgSQL_Da
 								(thread->variables.query_cache_stores_empty_result || num_rows)
 							)
 						) {
-						// Query Cache will have the ownership to buff. No need to free it here
-						unsigned char* buff = PgSQL_Data_Stream::copy_array_to_buffer(client_myds->PSarrayOUT, 
-							resultset_size, false);
-						GloPgQC->set(
+						// The cache owns the copied result, excluding prior frontend output.
+						if (auto* buff = copy_cache_result()) GloPgQC->set(
 							CurrentQuery.simple_cache_seed ? CurrentQuery.simple_cache_seed :
 								simple_query_cache_seed(client_myds->myconn),
 							CurrentQuery.QueryPointer,
@@ -7570,7 +7568,7 @@ void PgSQL_Session::RequestEnd(PgSQL_Data_Stream* myds, bool called_on_failure) 
 	LogQuery(myds);
 
 __cleanup:
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	if (unlikely(pipeline_shadow.stage != backend_pipeline::Observation::Inactive))
 		pipeline_shadow_finish(myds ? myds->myconn : nullptr, called_on_failure);
 #endif
@@ -9838,7 +9836,7 @@ int PgSQL_Session::handle_post_sync_execute_message(PgSQL_Execute_Message* execu
 	}
 
 	status = PROCESSING_STMT_EXECUTE;
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	if (unlikely(pgsql_thread___backend_pipeline_shadow)) pipeline_shadow_begin();
 #endif
 	mybe->server_myds->connect_retries_on_failure = pgsql_thread___connect_retries_on_failure;

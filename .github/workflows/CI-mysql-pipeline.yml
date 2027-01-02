@@ -26,6 +26,14 @@ jobs:
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'ci:skip') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: "3.1"
+            v40: "0"
+          - tier: "4.0"
+            v40: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -39,9 +47,9 @@ jobs:
             libicu-dev libevent-dev libtirpc-dev zlib1g-dev libzstd-dev mysql-server-core-8.0 python3-pymysql zstd \
             postgresql-16 libpq-dev python3-psycopg2 openssl
           sudo sysctl -w vm.mmap_rnd_bits=28
-      - name: Build the experimental 4.0 core with AddressSanitizer
+      - name: Build the normal core with AddressSanitizer
         env:
-          PROXYSQL40: '1'
+          PROXYSQL40: ${{ matrix.v40 }}
           WITHASAN: '1'
           PROXYSQLCLICKHOUSE: '1'
           PROXYSQLFFTO: '1'
@@ -49,8 +57,8 @@ jobs:
           PROXYSQLED25519: '1'
           PROXYSQL31: '1'
         run: |
-          export GIT_VERSION=$(git describe --tags --long --abbrev=7 | sed -E 's/^v?[0-9]+\.[0-9]+\./4.0./')
-          opt='-O0 -g1 -fno-omit-frame-pointer -no-pie -DPROXYSQL_PIPELINE_BENCHMARK'
+          export GIT_VERSION=$(git describe --tags --long --abbrev=7 | sed -E 's/^v?[0-9]+\.[0-9]+\./${{ matrix.tier }}./')
+          opt='-O0 -g1 -fno-omit-frame-pointer -no-pie'
           # Only plugins use DuckDB and Protobuf.
           make -C deps -j3 -o duckdb -o protobuf default
           make -C lib -j3 OPTZ="$opt" libproxysql.a

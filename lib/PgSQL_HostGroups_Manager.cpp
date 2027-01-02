@@ -4353,12 +4353,15 @@ std::unique_ptr<SQLite3_result> PgSQL_HostGroups_Manager::get_pgsql_errors(bool 
  * @param myhgc The 'PgSQL_HGC' of the target hostgroup of the supplied 'hostgroup_settings'.
  */
 void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* myhgc) {
-#ifdef PROXYSQL40
-	myhgc->pipeline_policy.store({});
+#ifdef PROXYSQL31
+	myhgc->pipeline_policy.store({backend_pipeline::Warnings::InBand});
+	myhgc->pipeline_capacity.store({});
 #endif
 	const uint32_t hid = myhgc->hid;
 
 #ifdef PROXYSQL31
+	if (myhgc->attributes.ignore_session_variables_text && *myhgc->attributes.ignore_session_variables_text)
+		myhgc->pipeline_policy.store({});
 	if (hostgroup_settings[0] == '\0') {
 		myhgc->attributes.backup_weight_threshold = 0;
 		myhgc->attributes.backup_availability = 0;
@@ -4369,21 +4372,22 @@ void init_myhgc_hostgroup_settings(const char* hostgroup_settings, PgSQL_HGC* my
 	if (hostgroup_settings[0] != '\0') {
 		try {
 			nlohmann::json j = nlohmann::json::parse(hostgroup_settings);
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 			const auto pipe = j.find("backend_pipeline");
 			if (pipe != j.end()) {
-				backend_pipeline::Policy policy;
-				backend_pipeline::Capacity capacity;
-				const char* ignored = myhgc->attributes.ignore_session_variables_text;
-				if (backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored)) {
-					// PostgreSQL notices belong to the response stream.
-					policy.warnings = backend_pipeline::Warnings::InBand;
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
-					myhgc->pipeline_capacity.store(capacity);
-#endif
-					myhgc->pipeline_policy.store(policy);
-				} else {
-					proxy_error("Invalid backend_pipeline settings for PgSQL hostgroup %u. Shadow admission disabled.\n", hid);
+				myhgc->pipeline_policy.store({});
+				if (!(pipe->is_object() && pipe->contains("enabled") && (*pipe)["enabled"] == false)) {
+					backend_pipeline::Policy policy;
+					backend_pipeline::Capacity capacity;
+					const char* ignored = myhgc->attributes.ignore_session_variables_text;
+					if (backend_pipeline::configure_limits(*pipe, policy, capacity) && (!ignored || !*ignored)) {
+						// PostgreSQL notices belong to the response stream.
+						policy.warnings = backend_pipeline::Warnings::InBand;
+						myhgc->pipeline_capacity.store(capacity);
+						myhgc->pipeline_policy.store(policy);
+					} else {
+						proxy_error("Invalid backend_pipeline settings for PgSQL hostgroup %u. Shadow admission disabled.\n", hid);
+					}
 				}
 			}
 #endif
@@ -4607,8 +4611,9 @@ void PgSQL_HostGroups_Manager::generate_pgsql_hostgroup_attributes_table() {
 			if (current_configured[i] == true) {
 				// if configured == false and previously it was configured == true , reset to defaults
 				proxy_info("Resetting hostgroup attributes for hostgroup %u\n", myhgc->hid);
-#ifdef PROXYSQL40
-				myhgc->pipeline_policy.store({});
+#ifdef PROXYSQL31
+				myhgc->pipeline_policy.store({backend_pipeline::Warnings::InBand});
+				myhgc->pipeline_capacity.store({});
 #endif
 				myhgc->reset_attributes();
 			}

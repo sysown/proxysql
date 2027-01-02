@@ -1,6 +1,6 @@
 # Capturing warnings during ordinary execution
 
-Configure `mysql_hostgroup_attributes.hostgroup_settings` with `{"handle_warnings": 1, "capture_warnings": true}` in a `PROXYSQL40` build. The new setting is independent of the global backend pipeline mode and its hostgroup policy. It defaults to false. Effective warning handling and query digests supply the warning count through the existing connector path.
+Configure `mysql_hostgroup_attributes.hostgroup_settings` with `{"handle_warnings": 1, "capture_warnings": true}` in either product tier. The setting defaults to false in 3.1 and true in 4.0. It is independent of the global backend pipeline mode and its hostgroup policy. It defaults to false. Effective warning handling and query digests supply the warning count through the existing connector path.
 
 When a normally executed query or prepared execution actually reports warnings, ProxySQL retains the count from the primary response, runs its existing result encoder and completes the original request's accounting and session-state transitions. The session keeps the backend attached while the existing `SHOW_WARNINGS` state invokes the asynchronous connector to retrieve a buffered `SHOW WARNINGS` result. The ordinary session remains the connection's owner. Only the warning-induced pin is avoided, using the existing multiplexing state and `finishQuery()` for the release decision. A transaction, temporary table, routing restriction or other existing pin still applies.
 
@@ -14,9 +14,9 @@ The worker driver uses the connector's internal command writer and response read
 
 The query cache lookup precedes checkout. A cache miss can populate the existing cache. When caching warning-bearing results is explicitly enabled, the cache clears the terminal warning count in the stored wire result. Cached responses have no diagnostic snapshot. The [pipeline probe](pipeline_probe.py) covers text and prepared cache hits and metadata refresh on a shared backend.
 
-## Benchmark-only experiments
+## Prediction and direct text forwarding
 
-The experimental settings `learn_warnings`, `direct_text_rows` and `direct_text_metadata` require both `PROXYSQL40` and `PROXYSQL_PIPELINE_BENCHMARK`. They default to false and work with `mysql-backend_pipeline_mode=off`. Each command remains under the ordinary session's ownership. No other session can join the connection. In a combined test, requests handed to the worker driver continue to use its own warning policy.
+The settings `learn_warnings`, `direct_text_rows` and `direct_text_metadata` are available in both versions. They default to false in 3.1 and true in 4.0, and can be overridden independently in hostgroup settings. They apply when worker pipelining is disabled as well as when it is on.
 
 ```json
 {
@@ -44,13 +44,13 @@ The experimental settings `learn_warnings`, `direct_text_rows` and `direct_text_
 
 Prepared rows already use the binary result writer. They continue to use the normal statement result path, including metadata refresh after ALTER TABLE. The text optimization also leaves mirror processing and the internal warning logger on the ordinary decoded path. It changes no SQL eligibility criteria.
 
-This is a partial bypass. Raw payload forwarding skips the connector's per-field bounds checks for text rows. It assumes well-formed rows from a trusted backend and still copies each row. Connector internals, malformed rows, cancellation races, large-result memory use and backpressure under sustained slow clients need further qualification before production use.
+The raw path validates the complete length-encoded row with the same bounded checker as the native result framer. It verifies the advertised field count and lengths, handles NULL and rejects trailing bytes. It neither creates field arrays nor decodes and re-encodes values. A malformed row terminates the result with a connector error. Ordinary retry and backend retirement follow the existing error path.
 
 ### Direct text metadata
 
-To bypass both decoding steps on ordinary text results, set `{"direct_text_rows":true,"direct_text_metadata":true}` in the hostgroup. Warning capture and learning are independent. If direct rows are off, the metadata switch has no effect. The worker pipeline, prepared statements, mirrors, internal warning queries and filtered `COM_FIELD_LIST` requests keep their existing metadata paths. There is no new SQL classification.
+To bypass both decoding steps on ordinary text results, set `{"direct_text_rows":true,"direct_text_metadata":true}` in the hostgroup. Warning capture and learning are independent. If direct rows are off, the metadata switch has no effect. The worker pipeline uses the same direct forwarding when both switches are enabled. Prepared statements, mirrors, internal warning queries and filtered `COM_FIELD_LIST` requests keep their existing metadata paths. There is no new SQL classification.
 
-1. Before an ordinary text query or next result, [MySQL_Connection](../../lib/mysql_connection.cpp) selects the reader once for the result. The [adapter](../../lib/MySQL_Pipeline_Connector.cpp) arms a private hook on the physical connection. The [bundled 4.0 Connector/C patch](../../deps/mariadb-client-library/patches-3.4.11/direct_text_metadata.patch) consumes it at the start of one header, even for an OK or ERR. This prevents a pending diagnostic companion from inheriting it.
+1. Before an ordinary text query or next result, [MySQL_Connection](../../lib/mysql_connection.cpp) selects the reader once for the result. The [adapter](../../lib/MySQL_Pipeline_Connector.cpp) arms a private hook on the physical connection. The [3.4.11 patch](../../deps/mariadb-client-library/patches-3.4.11/direct_text_metadata.patch) and [3.3.8 backport](../../deps/mariadb-client-library/pipeline_3.3.8.patch) consumes it at the start of one header, even for an OK or ERR. This prevents a pending diagnostic companion from inheriting it.
 2. Connector/C retains the column-count limit, NET reads, TLS, compression and metadata terminator processing. For standard ColumnDefinition41 it validates six length-encoded strings and the 12-byte fixed section, normalizes `NUM_FLAG` like `unpack_field` and clears the two filler bytes. Extended type information selects the original decoder before reading the first column. Malformed standard definitions produce a connector error.
 3. The callback copies each definition once into the reusable [result buffer](../../lib/MySQL_ResultSet.cpp) using the existing packet writer and frontend sequence numbers. No NET pointer survives a read. Only a complete header is published to the session. A partial header is discarded on error and the ordinary retry rules apply. EOF conversion runs after the backend status and warning count are available.
 4. A fully forwarded result needs no `MYSQL_RES`. The connector stays in `MYSQL_STATUS_USE_RESULT` across a pause and returns to `MYSQL_STATUS_READY` at EOF or error. ProxySQL counts rows in its result buffer. A result that still uses the connector to decode metadata retains its normal descriptor. The existing row reader, byte limits, backpressure, cache insertion, deadlines, cancellation and warning handling continue to operate. This optimization does not cache definitions across queries. A changed definition is read on each backend result.

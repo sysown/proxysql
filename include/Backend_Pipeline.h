@@ -1,10 +1,8 @@
 #ifndef __CLASS_BACKEND_PIPELINE_H
 #define __CLASS_BACKEND_PIPELINE_H
 
-#ifdef PROXYSQL40
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
+#ifdef PROXYSQL31
 namespace pgsql_pipeline { struct Lease; }
-#endif
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -18,11 +16,17 @@ namespace pgsql_pipeline { struct Lease; }
 
 // Shared admission, capacity and timing policy.
 namespace backend_pipeline {
+#ifdef PROXYSQL40
+inline constexpr bool enabled_by_default = true;
+#else
+inline constexpr bool enabled_by_default = false;
+#endif
 enum class Admission : uint8_t { None, Deny, Allow, Learn };
-enum class Warnings : uint8_t { Disabled, Capture, Ignore, InBand };
+enum class Warnings : uint8_t { Disabled, Capture, Ignore, InBand, Default };
 
 // Published atomically by the hostgroup reload path.
 struct Policy {
+	constexpr Policy(Warnings mode = Warnings::Disabled) : warnings(mode) {}
 	uint32_t fast_us = 500000; // configured ceiling, clipped locally at dispatch
 	uint16_t cooldown_ms = 1000;
 	uint8_t samples = 32;
@@ -39,11 +43,9 @@ inline bool slow_response(uint64_t elapsed, uint64_t preceding, uint32_t thresho
 // own current limit, even after a runtime change to the server configuration alone.
 struct Capacity {
 	uint32_t stall_ms = 0;
-	uint8_t max_connections_pct = 0;
-	uint8_t depth = 0;
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
+	uint8_t max_connections_pct = 40;
+	uint8_t depth = 64;
 	bool adaptive_cooldown = true;
-#endif
 
 	int64_t max_leases(int64_t connections) const {
 		if (connections < 2 || !max_connections_pct || max_connections_pct > 100) return 0;
@@ -71,7 +73,6 @@ void seal_deadlines(Slots& slots) {
 	}
 }
 
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
 template<typename Worker, typename Clock>
 void drive(Worker& worker, bool flush, Clock clock) {
 	auto& pipelines = worker.pipelines;
@@ -113,7 +114,6 @@ bool reserve(Server* server, const Capacity& capacity) {
 	} while (!server->pipeline_leases.compare_exchange_weak(count, count + 1));
 	return true;
 }
-#endif
 
 // One entry per worker, server, rule and tracked state. A miss or
 // eviction starts cold. A slow sample affects subsequent requests only.
@@ -241,13 +241,9 @@ struct Rule {
 enum Counter : unsigned { BACKEND_PIPELINE_COUNTERS(PIPELINE_INDEX) counter_count };
 #undef PIPELINE_INDEX
 #define PIPELINE_NAME(name) "Backend_pipeline_shadow_" #name,
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
 #define BACKEND_PIPELINE_BENCH_COUNTERS(X) \
 	X(cooldown_skipped) X(batches) X(submitted) X(followers) \
 	X(delivered) X(orphaned) X(aborted) X(timeouts)
-#else
-#define BACKEND_PIPELINE_BENCH_COUNTERS(X)
-#endif
 #define BENCH_NAME(name) "Backend_pipeline_bench_" #name,
 inline constexpr const char* counter_names[] = {
 	BACKEND_PIPELINE_COUNTERS(PIPELINE_NAME)
@@ -259,9 +255,7 @@ inline constexpr const char* counter_names[] = {
 struct Observation {
 	enum Stage { Inactive, Checkout, Verifying, Running, Finished } stage = Inactive;
 	bool eligible = false;
-#ifdef PROXYSQL_PIPELINE_BENCHMARK
 	bool adaptive_cooldown = true;
-#endif
 	bool setup = false;
 	uint32_t threshold_us = 0;
 	uint64_t started = 0;
@@ -322,7 +316,7 @@ struct Observation {
 };
 
 struct Selection {
-	Admission admission = Admission::None;
+	Admission admission = Admission::Learn;
 	uint64_t generation = 0;
 	int hostgroup = -1;
 
@@ -335,7 +329,7 @@ struct Selection {
 	}
 
 	bool allows(int destination) const {
-		return (admission == Admission::Allow || admission == Admission::Learn) && hostgroup == destination;
+		return (admission == Admission::Allow || admission == Admission::Learn) && (hostgroup < 0 || hostgroup == destination);
 	}
 };
 
@@ -361,6 +355,6 @@ uint64_t history_key(const Connection& conn, const Selection& rule, uint64_t dig
 	return key;
 }
 } // namespace backend_pipeline
-#endif // PROXYSQL40
+#endif // PROXYSQL31
 
 #endif // __CLASS_BACKEND_PIPELINE_H

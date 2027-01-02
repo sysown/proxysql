@@ -1,27 +1,24 @@
-# Worker-owned backend batches for controlled benchmarks
+# Worker-owned MySQL backend batches
 
-**Do not use this build for application traffic.** The current digest facts cannot identify every function that reads or changes session state. The benchmark uses a disposable database, a SELECT-only account and stock Sysbench reads. Function classification is a prerequisite for live use. The other open issues below also need review.
-
-[Normal 4.0 builds](shadow.md) expose only `off` and `shadow`. A separate build with both `PROXYSQL40` and `PROXYSQL_PIPELINE_BENCHMARK` adds `mysql-backend_pipeline_mode=benchmark`. It defaults to off. The test binary runs the regular path in off mode, observes ordinary executions in shadow mode and can actually pipeline commands in benchmark mode. No mode accepts `on`.
+Both tiers support `mysql-backend_pipeline_mode` with values `off`, `shadow` and `on`. On mode shares compatible connections under local checkout pressure. See [runtime defaults](shadow.md) and the [admission reference](admission-review.md).
 
 ## Build and verify
 
-Use a separate build directory with a complete ProxySQL checkout and its 4.0 dependencies. All objects must use the same defines. From the repository root, an example for an optimized Linux build is
+Use the normal 3.1 or 4.0 build with the corresponding connector. From the repository root, the integration target tests both protocols.
 
 ```sh
-make PROXYSQL40=1 PROXYSQLCLICKHOUSE=1 O2='-O2 -fno-omit-frame-pointer -DPROXYSQL_PIPELINE_BENCHMARK'
-python3 -B doc/mysql-backend-pipelining/pipeline_probe.py ./src/proxysql
+make -C test mysql-pipeline pgsql-pipeline
 ```
 
 The [probe](pipeline_probe.py) starts its own MySQL 8.0 server using `mysqld` from `PATH`. Run as a non-root user with Python 3.10 or later, PyMySQL and the `openssl` executable installed. The fixture generates its own credentials and a certificate for localhost. It creates private frontend and admin sockets and a temporary loopback MySQL listener. ProxySQL disables compression over a Unix backend socket, so the probe checks the actual TLS cipher and compression status over TCP. It compares unique values across clients, including alternating integer and string binds and omitted bind types on later executions. It also checks a disconnect during a locked batch, error propagation, multiple rows and a watchdog timeout. A locked-table regression checks that a successful head with a short deadline cannot interrupt a slower follower. The [benchmark instructions](bench/README.md) cover the full comparison.
 
 ## Saturation trigger
 
-The worker uses its existing per-hostgroup checkout queue as the pressure signal. With no local waiter, benchmark mode skips admission before the session and digest checks. The first request whose checkout fails gets evaluated as it enters the queue. A queue on a different worker or for a different hostgroup cannot activate sharing here.
+The worker uses its existing per-hostgroup checkout queue as the pressure signal. With no local waiter, on mode skips admission before the session and digest checks. The first request whose checkout fails gets evaluated as it enters the queue. A queue on a different worker or for a different hostgroup cannot activate sharing here.
 
 The worker checks the queue again after checkout and synchronization. If no one else is waiting, it dispatches normally. Active batches finish when pressure clears. This signal detects contention for checkout, which can include a transient pool miss. It measures neither MySQL CPU nor the fraction of busy server connections. The hostgroup percentage limits how many connections can carry batches. It does not activate the driver.
 
-Shadow mode observes requests even with an empty queue so operators can measure eligibility independently. In benchmark mode, use `evaluated / Questions` to see how much traffic reached admission under pressure.
+Shadow mode observes requests even with an empty queue so operators can measure eligibility independently. In on mode, use `evaluated / Questions` to see how much traffic reached admission under pressure.
 
 ## Timing consecutive replies
 
@@ -33,7 +30,7 @@ The [benchmark harness](bench/README.md) can compare the two timing methods.
 
 ## Comparing cooldown policies
 
-Only in a build with both experiment defines and `mysql-backend_pipeline_mode=benchmark`, setting the JSON boolean `backend_pipeline.adaptive_cooldown` to `false` in hostgroup settings skips cooldown for successful, reusable results exceeding the adaptive threshold within the configured hard ceiling. Omitting the key keeps the existing behavior. Shadow mode continues to apply the timing policy in either build.
+With `mysql-backend_pipeline_mode=on`, setting the JSON boolean `backend_pipeline.adaptive_cooldown` to `false` in hostgroup settings skips cooldown for successful, reusable results exceeding the adaptive threshold within the configured hard ceiling. Omitting the key keeps the existing behavior. Shadow mode continues to apply the timing policy in either build.
 
 This switch leaves the local waiter trigger and the other admission checks in place. It applies to both ordinary observations and batched commands. A skipped overrun is still counted as slow. It leaves the digest's learning history alone and cannot train a cold digest as fast. Failures, state changes that pin a connection and full dispatch-to-reply time above `fast_us` still trigger cooldown. Request deadlines and the no-progress watchdog still apply.
 
@@ -41,7 +38,7 @@ The [benchmark harness](bench/README.md#cooldown-sweep) uses the switch as an ex
 
 ## Where the backend changes hands
 
-1. `MySQL_Session::pipeline_shadow_begin` applies the same routing, session and digest checks in both modes. A pinned session bypasses the path. There is no second SQL parser. A prepared execution uses the statement's recorded digest facts.
+1. `MySQL_Session::pipeline_shadow_begin` applies the same routing, session and digest checks in both modes. A pinned session bypasses the path. The existing ParserSQL adapter classifies calls on the complete SQL under the session's lexical mode, using the worker classification cache. A prepared execution uses its statement text and digest facts.
 2. Before checkout a fresh request can join a compatible batch still forming on its worker. The worker checks the same effective backend state and timing history needed by the first request. A prepared execution needs the existing statement handle on that particular connection. A miss can try another batch or use ordinary checkout and lazy preparation. No parameter-type comparison is involved.
 
    A session already waiting for capacity gets the same opportunity when the existing scheduler selects it for a retry, after the connect timeout check. A successful join unlinks the waiter, restores frontend monitoring, ends pool wait timing without recording a physical acquisition and restores the original request state. A miss continues the ordinary checkout. There is no separate scan of the waiter queue.
@@ -57,6 +54,10 @@ For plain framing, Connector/C can buffer multiple commands in one NET write. Wi
 
 The driver buffers a result and gives the recipient's normal result encoder a synchronous view of the connection during completion. Text and binary results use the existing frontend EOF handling, statement metadata updates, query-cache insertion, logging, digest accounting and `RequestEnd`. Cache hits are served by the existing cache lookup before any backend checkout. The session never owns the poll registration during that callback.
 
+When both direct text switches are enabled, the worker uses the same connector metadata hook, encoded-column writer, bounded row validation and result writer as ordinary execution. The lease owns the staged frontend result across coroutine suspension, and callbacks check recipient ownership before accessing the frontend. A disconnected recipient's response is drained without constructing more packets. Standard text results avoid allocating or copying into a connector row array. Extended metadata fallback, prepared replies and warning companions retain the connector decoder. The normal session completion handles cache insertion and diagnostics.
+
+This avoids simultaneously retaining a complete decoded connector result and an encoded frontend result. It still retains the complete frontend result until its terminal packet. Incremental worker delivery would require coordinating frontend backpressure, partial-response errors, timeouts and cache insertion across ownership boundaries.
+
 ## Warning capture
 
 The hostgroup selects `warnings=capture` with effective warning handling and query digests enabled, or `warnings=ignore` with effective warning handling and warning logging disabled. The mode is fixed when the worker collects a lease. Capture places an independent text `SHOW WARNINGS` immediately after each original text query or prepared execute in the wire queue. Both commands have their own packet and compression sequence. Depth and submitted/follower counters count original client commands. Backend query and byte counters include the companion work (received bytes use the existing result-size accounting convention).
@@ -69,18 +70,18 @@ A complete server ERR still permits draining its already submitted companion. Th
 
 If a companion fails, the connection is retired and the original response stands. For a successful primary, the known count remains available and `SHOW WARNINGS` reports an interruption when the count is nonzero and rows could not be captured. For a primary ERR with a failed companion, both diagnostic commands report the interruption. Each primary has one terminal response. The supported diagnostic forms are `SHOW WARNINGS` and `SHOW COUNT(*) WARNINGS`. The [fault probe](warning_failure_probe.py) exercises companion SQL error, timeout, cancellation and disconnect, including a failed companion following a primary ERR. The [pipeline probe](pipeline_probe.py) tests errors from text and prepared queries. Other diagnostic forms and retained-warning memory accounting need further review before production use.
 
-See [ordinary warning capture and transport reuse](ordinary-warnings.md) for the independent 4.0 hostgroup opt-in and the transport design.
+See [ordinary warning capture and transport reuse](ordinary-warnings.md) for the independent hostgroup controls and the transport design.
 
-## Limits of this experiment
+## Failure handling and remaining limits
 
-- The earliest deadline among unresolved requests bounds the batch. Completing a slot removes its deadline immediately, even when its recipient disconnected. Optional hostgroup `backend_pipeline.stall_ms` limits time without a complete response. Zero or omission disables that extra watchdog. Invalid values disable admission on the hostgroup. A timeout, query kill, disconnect from the server, unexpected result boundary or state drift retires the connection. A server error goes to the affected recipient. Remaining unresolved requests get an interruption error. There is no automatic replay.
+- The earliest deadline among unresolved requests bounds the batch. Completing a slot removes its deadline immediately, even when its recipient disconnected. Optional hostgroup `backend_pipeline.stall_ms` limits time without a complete response. Zero or omission disables that extra watchdog. Invalid values disable admission on the hostgroup. A timeout, query kill, disconnect from the server, unexpected result boundary or state drift retires the connection. A server error goes to the affected recipient. An unresolved read may use its configured retry budget and return to ordinary checkout after a transport failure before any of its response was sent. The retry cannot join another pipeline. A timeout, explicit kill, server error or invalid response boundary fails unresolved requests using the interruption policy.
 - This is a fixed batch. The proposed [sliding window and long-lived lease](worker-ownership.md) still need independent send and receive scheduling. A slow command can delay all following clients. Outstanding work on a connection can also prevent a fresh request from finding an open batch.
-- The driver buffers one full result per active lease and sessions can retain their warning snapshots. Depth limits logical command count. Result bytes are unbounded by the pipeline depth. Large-result backpressure, memory accounting, full session-tracking and GTID handling, cancellation races, reloads, failover and shutdown under load need further testing.
+- The driver buffers one full result per active lease and sessions can retain their warning snapshots. Depth limits logical command count. Result bytes are unbounded by the pipeline depth. Large results remain eligible, and ordinary execution retains its existing incremental streaming and backpressure. GTID-constrained requests follow ordinary checkout.
 - The transport depends on private Connector/C interfaces. Revalidate it when changing connector versions. The current checks cover ordinary TLS, zlib, legacy and deprecated backend EOF framing, and legacy frontend EOF. There is no claim of exhaustive protocol coverage.
 
 ## Counters
 
-In the benchmark build, inspect `stats_mysql_global` counters prefixed with `Backend_pipeline_bench_`. Use deltas over a common interval.
+Inspect `stats_mysql_global` counters prefixed with `Backend_pipeline_bench_`. Use deltas over a common interval.
 
 | Counter | Meaning |
 |---|---|

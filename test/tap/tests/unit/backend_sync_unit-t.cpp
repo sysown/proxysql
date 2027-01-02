@@ -10,7 +10,7 @@
 #include "test_init.h"
 #include "proxysql.h"
 #include "BackendSyncDecision.h"
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 #include <array>
 #include "Backend_Pipeline_Config.h"
 
@@ -102,8 +102,8 @@ static void test_pipeline_shadow() {
 	ok(capacity.max_leases(40) == 39 && capacity.max_leases(1) == 0 && capacity.max_leases(0) == 0,
 	   "keep capacity available for ordinary checkout");
 	capacity.max_connections_pct = 101;
-	ok(capacity.max_leases(40) == 0 && Capacity{}.max_leases(40) == 0,
-	   "invalid or absent percentages cannot allocate leases");
+	ok(capacity.max_leases(40) == 0 && Capacity{}.max_leases(40) == 16,
+	   "invalid percentage cannot allocate leases; default capacity is 40 percent");
 	Window w;
 	Policy p;
 	History history;
@@ -208,7 +208,7 @@ static void test_null_handling() {
 }
 
 int main() {
-#ifdef PROXYSQL40
+#ifdef PROXYSQL31
 	plan(54);
 	test_pipeline_shadow();
 #else
