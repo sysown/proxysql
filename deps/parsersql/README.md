@@ -35,21 +35,17 @@ limits when accepting results for session tracking or classification.
 Batch parsing shares the arena across statements, so the arena memory limit
 applies to the batch.
 
-## Review snapshot
+## Current release
 
-The compatibility digest integration uses ParserSQL commit
-[`1982c4f6c3b9a63c10a8965db450ae2ef7f207f1`](https://github.com/ProxySQL/ParserSQL/commit/1982c4f6c3b9a63c10a8965db450ae2ef7f207f1)
-from [PR #81](https://github.com/ProxySQL/ParserSQL/pull/81), based on v1.2.0.
-The archive is a review snapshot; replace it with the corresponding tagged
-upstream release after PR #81 is merged and before merging this ProxySQL change.
+ParserSQL [v1.3.0](https://github.com/ProxySQL/ParserSQL/releases/tag/v1.3.0)
+includes the compatible digest generator and caches from
+[ParserSQL PR #81](https://github.com/ProxySQL/ParserSQL/pull/81), function
+analysis from [ParserSQL PR #82](https://github.com/ProxySQL/ParserSQL/pull/82),
+and native ARM64 NEON acceleration. The archive was generated using the
+versioned release tag and the command in the version-bump instructions below.
 
-Reproduce the exact snapshot archive from the upstream checkout:
-
-```bash
-git archive --format=tar.gz --prefix=ParserSQL-1.2.0-1982c4f/ \
-    1982c4f6c3b9a63c10a8965db450ae2ef7f207f1 \
-    -o /tmp/parsersql-1.2.0-1982c4f.tar.gz
-```
+Upstream commit: `869172a9976af123103310a35e33a22121bdd517`.
+SHA-256: `e7bfcbebb44d5a9bcb7285e22c2c28f207f92f62e2cabd4eb78509cef85cb914`.
 
 ## Upstream
 
