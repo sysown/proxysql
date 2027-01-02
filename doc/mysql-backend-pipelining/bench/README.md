@@ -14,7 +14,7 @@ bash run.sh /path/to/proxysql /path/to/mysql84-root /path/to/new-results
 
 # Separate benchmark build, off, shadow and real pipelining
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-batch-results benchmark
-python3 -B report.py /path/to/new-batch-results/runs.csv
+python3 -B report.py < /path/to/new-batch-results/runs.csv
 
 # Standard execution, direct text rows, and direct rows plus metadata
 bash run.sh /path/to/benchmark/proxysql /path/to/mysql84-root /path/to/new-metadata metadata
@@ -67,7 +67,7 @@ The existing full, paired, shadow, timing and pressure suites retain their expli
 
 The `cooldown` suite runs the prepared workload with 10, 40, 60, 100, 200, 500 and 1,000 clients at 500 µs added RTT. It repeats 500 clients at 100 and 0 µs. The follow-up `cooldown-near` suite adds 44 and 50 clients at 500 µs with identical settings. At each point, the order is off, adaptive, bypass, bypass, adaptive, off. The CSV calls the adaptive arm `benchmark`. Both enabled arms use benchmark mode. The bypass arm alone sets [`adaptive_cooldown`](../driver.md#comparing-cooldown-policies) to false. Both retain the default 500 ms ceiling and 1 second cooldown for hard overruns and failures.
 
-For this sweep each run warms up for 2 seconds and measures for 8 seconds. The 1 and 7 second reports delimit the 6 second counter sample. The first and second repetitions of a mode therefore contribute a combined 12 seconds of counter data. Use the same binary for every arm. To recompute the table run `python3 -B report.py /path/to/new-cooldown/runs.csv`.
+For this sweep each run warms up for 2 seconds and measures for 8 seconds. The 1 and 7 second reports delimit the 6 second counter sample. The first and second repetitions of a mode therefore contribute a combined 12 seconds of counter data. Use the same binary for every arm. To recompute the table run `python3 -B report.py < /path/to/new-cooldown/runs.csv`.
 
 The mean number queued is the increase in `stats_mysql_hostgroup_connection_pool.wait_time_us_total` divided by elapsed microseconds. The mean wait per queued request divides that increase by the increase in `waits_total`. Both include waits ended by joining a batch. Some waits straddle the sampling boundaries, so both measures are estimates. The adaptive threshold uses a separate subset of waits ending in physical checkout. Excluded is the fraction of ready requests missing eligibility. The explicit allow rule removes learning as a source of exclusions.
 
